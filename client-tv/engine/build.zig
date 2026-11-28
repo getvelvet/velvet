@@ -109,6 +109,7 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, spec: AndroidBuildS
         .target = spec.target,
         .optimize = spec.optimize,
         .strip = false,
+        .single_threaded = true,
     });
     lib.root_module.addAnonymousImport("font_regular", .{ .root_source_file = b.path("assets/NotoSans-Regular.ttf") });
     lib.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/NotoSans-Bold.ttf") });
@@ -122,7 +123,7 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, spec: AndroidBuildS
 
     lib.addCSourceFiles(.{
         .files = &.{"deps/c_impl.c"},
-        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-D__ANDROID_API__=28" },
+        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-femulated-tls", "-D__ANDROID_API__=28" },
     });
 
     lib.linkLibC();

@@ -18,18 +18,39 @@ const MeasureBridge = struct {
     user_data: ?*anyopaque,
 };
 
-fn clayMeasureAdapter(
-    slice: clay.Clay_StringSlice,
-    config: [*c]clay.Clay_TextElementConfig,
+const VelvetMeasureTextFlatFn = *const fn (
+    chars: [*c]const u8,
+    len: i32,
+    font_id: u16,
+    font_size: u16,
+    letter_spacing: u16,
     user_data: ?*anyopaque,
-) callconv(.C) clay.Clay_Dimensions {
-    const bridge: *const MeasureBridge = @ptrCast(@alignCast(user_data orelse return .{ .width = 0, .height = 20 }));
-    const len: usize = if (slice.length > 0) @intCast(slice.length) else 0;
-    const bytes: []const u8 = if (len > 0 and slice.chars != null) slice.chars[0..len] else "";
-    const font_id = if (config != null) config.*.fontId else 0;
-    const font_size = if (config != null) config.*.fontSize else 20;
-    const letter_spacing = if (config != null) config.*.letterSpacing else 0;
-    return bridge.func(bytes, font_id, font_size, letter_spacing, bridge.user_data);
+    out_w: *f32,
+    out_h: *f32,
+) callconv(.C) void;
+
+extern fn velvet_clay_set_measure_text_flat(fn_ptr: VelvetMeasureTextFlatFn, user_data: ?*anyopaque) callconv(.C) void;
+
+fn clayMeasureFlatAdapter(
+    chars: [*c]const u8,
+    len_i32: i32,
+    font_id: u16,
+    font_size: u16,
+    letter_spacing: u16,
+    user_data: ?*anyopaque,
+    out_w: *f32,
+    out_h: *f32,
+) callconv(.C) void {
+    const bridge: *const MeasureBridge = @ptrCast(@alignCast(user_data orelse {
+        out_w.* = 0.0;
+        out_h.* = 20.0;
+        return;
+    }));
+    const len: usize = if (len_i32 > 0) @intCast(len_i32) else 0;
+    const bytes: []const u8 = if (len > 0 and chars != null) chars[0..len] else "";
+    const dims = bridge.func(bytes, font_id, font_size, letter_spacing, bridge.user_data);
+    out_w.* = dims.width;
+    out_h.* = dims.height;
 }
 
 fn clayErrorHandler(_: clay.Clay_ErrorData) callconv(.C) void {
@@ -79,7 +100,7 @@ pub const VelvetUi = struct {
         ) orelse return error.ClayInitFailed;
         self.clay_ctx = ctx;
 
-        clay.Clay_SetMeasureTextFunction(clayMeasureAdapter, &self.measure_bridge);
+        velvet_clay_set_measure_text_flat(clayMeasureFlatAdapter, &self.measure_bridge);
         return self;
     }
 
