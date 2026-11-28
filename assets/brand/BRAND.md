@@ -2,6 +2,8 @@
 
 Approved brand system for **Velvet** (`brand/velvet-identity-neon` `c355cc8`), extending the v2 **"Projection Room x Monolith"** UI into a complete surface-level identity.
 
+> This file is the approved identity record and asset inventory. The full cross-surface rules (palette scoping, type scale, materials, motion, surface playbooks and voice) live in [**docs/BRAND-LANGUAGE.md**](../../docs/BRAND-LANGUAGE.md).
+
 ## 1. Core Rule: Strict Either / Or (Netflix / Criterion Standard)
 
 **Never** combine the Parted Curtain `V` symbol and the `velvet` wordmark in the same lockup, and **never** substitute the Parted Curtain `V` for the initial `v` in `velvet`.

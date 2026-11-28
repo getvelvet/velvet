@@ -60,6 +60,7 @@ cd client-tv/engine && zig build test && zig build && ./zig-out/bin/velvet-sim
 - Always-on Linux host guide: [docs/DEPLOY-LINUX.md](docs/DEPLOY-LINUX.md)
 - System design & headless protocol: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Brand identity & surface marks: [assets/brand/BRAND.md](assets/brand/BRAND.md)
+- Brand language (palette, type, motion, surface playbooks, voice): [docs/BRAND-LANGUAGE.md](docs/BRAND-LANGUAGE.md)
 - Sideload multi-ABI APK via ADB:
 
 ```bash
