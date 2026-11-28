@@ -352,7 +352,7 @@ test "settings screen and pairing modal emit balanced layout and QR element" {
 
     // Populated pairing info renders spaced code + QR custom element with exact URL.
     try app.setPairingJson(
-        \\{"brain_name":"Velvet Brain","iroh_endpoint_id":"vlt999","lan_url":"http://192.168.1.50:7420","tailscale_url":null,"pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
+        \\{"brain_name":"Velvet Brain","lan_url":"http://192.168.1.50:7420","tailscale_url":null,"pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
     );
     for (0..10) |_| app.update(0.05);
     const ready_cmds = ui.layout(&app);

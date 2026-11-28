@@ -260,35 +260,20 @@
   }
 
   function handleEvent(event) {
-    if (!event || typeof event !== "object") return;
-    if (event.type === "device_list" && Array.isArray(event.devices)) {
-      const listed = new Set();
-      for (const entry of event.devices) {
-        if (!entry || !entry.device_id) continue;
-        listed.add(entry.device_id);
-        upsert(entry.device_id, {
-          name: entry.name || "TV",
-          model: entry.model || "",
-          online: entry.online === true,
-          ...(typeof entry.screen === "string" ? { screen: entry.screen } : {}),
-          ...(entry.online === true ? nowPlayingChanges(entry.device_id, entry.now_playing) : { nowPlaying: null }),
-        });
-      }
-      for (const id of devices.keys()) if (!listed.has(id)) devices.delete(id);
-    } else if (event.type === "device_state") {
-      upsert(event.device_id, {
-        ...(event.device_name ? { name: event.device_name } : {}),
-        online: true,
-        screen: event.screen || "",
-        ...nowPlayingChanges(event.device_id, event.now_playing),
+    if (!event || typeof event !== "object" || event.type !== "device_list" || !Array.isArray(event.devices)) return;
+    const listed = new Set();
+    for (const entry of event.devices) {
+      if (!entry || !entry.device_id) continue;
+      listed.add(entry.device_id);
+      upsert(entry.device_id, {
+        name: entry.name || "TV",
+        model: entry.model || "",
+        online: entry.online === true,
+        ...(typeof entry.screen === "string" ? { screen: entry.screen } : {}),
+        ...(entry.online === true ? nowPlayingChanges(entry.device_id, entry.now_playing) : { nowPlaying: null }),
       });
-    } else if (event.type === "register_device" && event.profile) {
-      upsert(event.profile.device_id, {
-        name: event.profile.name || "TV", model: event.profile.model || "", online: true,
-      });
-    } else {
-      return; // commands from other remotes
     }
+    for (const id of devices.keys()) if (!listed.has(id)) devices.delete(id);
     render();
   }
 
@@ -918,7 +903,6 @@
     const pairShare = $("pair-share");
     const pairManual = $("pair-manual");
     const pairCodeNode = $("pair-code");
-    const copyIroh = $("copy-iroh");
     if (pairing.status === "fulfilled") {
       const info = pairing.value || {};
       const rawCode = typeof info.pair_code === "string" ? info.pair_code.trim() : "";
@@ -939,9 +923,6 @@
         pairShare.open = false;
         pairManual.open = true;
       }
-      const irohId = typeof info.iroh_endpoint_id === "string" ? info.iroh_endpoint_id.trim() : "";
-      setText($("iroh-id"), irohId || "Not reported");
-      copyIroh.hidden = !irohId;
       fact(list, "Name", info.brain_name);
       fact(list, "LAN", info.lan_url);
       fact(list, "Tailscale", info.tailscale_url);
@@ -952,8 +933,6 @@
       pairShare.hidden = true;
       pairShare.open = false;
       pairManual.open = true;
-      setText($("iroh-id"), "Not reported");
-      copyIroh.hidden = true;
     }
     if (health.status === "fulfilled" && health.value && typeof health.value === "object") {
       for (const [key, value] of Object.entries(health.value)) {

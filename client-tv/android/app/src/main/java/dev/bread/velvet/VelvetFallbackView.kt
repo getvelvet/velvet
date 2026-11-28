@@ -30,7 +30,6 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
         val status: VelvetBrainClient.Status? = null,
         val pairCode: String? = null,
         val remoteUrl: String? = null,
-        val irohId: String? = null,
         val library: String? = null,
         val deviceLine: String = "",
         val lastInput: String? = null,
@@ -112,11 +111,6 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
         label(canvas, formattedCode, 1008f, 478f, 92f, TEXT, display, tracking = 0.04f, maxWidth = 744f)
         label(canvas, "Open on your phone", 1008f, 556f, 22f, MUTED)
         label(canvas, state.remoteUrl ?: "Waiting for the brain", 1008f, 598f, 30f, TEXT, maxWidth = 744f)
-        label(canvas, "Iroh endpoint", 1008f, 672f, 22f, MUTED)
-        val iroh = state.irohId ?: "Not reported"
-        iroh.chunked(40).take(3).forEachIndexed { line, chunk ->
-            label(canvas, chunk, 1008f, 712f + line * 34f, 24f, TEXT, mono)
-        }
 
         label(canvas, state.deviceLine, 120f, 892f, 26f, TEXT, maxWidth = 1680f)
         label(canvas, "Engine: $engineReason", 120f, 938f, 22f, MUTED, maxWidth = 1680f)

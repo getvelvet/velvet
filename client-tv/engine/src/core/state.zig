@@ -46,7 +46,6 @@ pub const KEYBOARD_KEYS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 pub const KEYBOARD_COLS: usize = 6;
 pub const KEYBOARD_GRID_KEYS: usize = 36;
 pub const KEYBOARD_ACTIONS = [_][]const u8{ "SPACE", "DEL", "CLEAR" };
-pub const KEYBOARD_TOTAL_KEYS: usize = KEYBOARD_GRID_KEYS + KEYBOARD_ACTIONS.len;
 pub const SEARCH_COLS: usize = 5;
 
 pub const SETTINGS_COUNT: usize = 7;
@@ -84,6 +83,7 @@ const BuiltinCategory = struct { id: []const u8, label: []const u8, group: []con
 /// Sensible defaults mirroring `velvet-brain::series::discovery_catalog()` until `nativeSetDiscoveryJson` arrives.
 const BUILTIN_CATEGORIES = [_]BuiltinCategory{
     .{ .id = "trending_movies", .label = "Trending Now", .group = "list", .section = "movies" },
+    .{ .id = "popular_movies", .label = "Popular Movies", .group = "list", .section = "movies" },
     .{ .id = "boxoffice_movies", .label = "Box Office Top 10", .group = "list", .section = "movies" },
     .{ .id = "blockbusters", .label = "All-Time Blockbusters", .group = "list", .section = "movies" },
     .{ .id = "top_rated_movies", .label = "Top Rated Classics", .group = "list", .section = "movies" },
@@ -101,6 +101,7 @@ const BUILTIN_CATEGORIES = [_]BuiltinCategory{
     .{ .id = "genre:movie:16", .label = "Animation", .group = "genre", .section = "movies" },
     .{ .id = "genre:movie:99", .label = "Documentary", .group = "genre", .section = "movies" },
     .{ .id = "trending_tv", .label = "Trending Shows", .group = "list", .section = "tv" },
+    .{ .id = "popular_tv", .label = "Popular Shows", .group = "list", .section = "tv" },
     .{ .id = "top_rated_tv", .label = "Top Rated Shows", .group = "list", .section = "tv" },
     .{ .id = "on_the_air_tv", .label = "On The Air", .group = "list", .section = "tv" },
     .{ .id = "anticipated_tv", .label = "Most Anticipated", .group = "list", .section = "tv" },
@@ -110,6 +111,7 @@ const BUILTIN_CATEGORIES = [_]BuiltinCategory{
     .{ .id = "genre:tv:80", .label = "Crime", .group = "genre", .section = "tv" },
     .{ .id = "genre:tv:18", .label = "Drama", .group = "genre", .section = "tv" },
     .{ .id = "genre:tv:35", .label = "Comedy", .group = "genre", .section = "tv" },
+    .{ .id = "genre:tv:99", .label = "Documentary", .group = "genre", .section = "tv" },
     .{ .id = "trending_anime", .label = "Trending Anime", .group = "list", .section = "anime" },
     .{ .id = "popular_anime", .label = "All-Time Popular", .group = "list", .section = "anime" },
     .{ .id = "genre:anime:10759", .label = "Shonen & Action", .group = "genre", .section = "anime" },
@@ -847,15 +849,11 @@ pub const AppState = struct {
     pub fn categoryCount(self: *const AppState, tab: types.FilterTab) usize {
         var n: usize = 0;
         var i: usize = 0;
-        while (self.categoryAtRaw(tab, i)) |_| : (i += 1) n += 1;
+        while (self.categoryAt(tab, i)) |_| : (i += 1) n += 1;
         return n;
     }
 
     pub fn categoryAt(self: *const AppState, tab: types.FilterTab, idx: usize) ?CategoryRef {
-        return self.categoryAtRaw(tab, idx);
-    }
-
-    fn categoryAtRaw(self: *const AppState, tab: types.FilterTab, idx: usize) ?CategoryRef {
         const sec = self.section.railSectionKey();
         const group = groupKey(tab);
         var seen: usize = 0;
@@ -2332,11 +2330,6 @@ pub const AppState = struct {
         self.syncCaptionSafeRect();
     }
 
-    pub fn trailerDwellProgress(self: *const AppState) f32 {
-        if (self.trailer_active) return 1.0;
-        return std.math.clamp(self.trailer_dwell_secs / TRAILER_DWELL_THRESHOLD_SECS, 0.0, 1.0);
-    }
-
     // =============================================================================
     // Outbound commands
     // =============================================================================
@@ -2447,12 +2440,7 @@ pub fn parseTrailingId(s: []const u8) u64 {
 }
 
 /// Largest prefix length <= max that ends on a UTF-8 boundary.
-pub fn utf8Floor(s: []const u8, max: usize) usize {
-    if (s.len <= max) return s.len;
-    var n = max;
-    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
-    return n;
-}
+pub const utf8Floor = types.utf8FloorLen;
 
 pub fn formatStreamBadge(cand: *const types.StreamCandidate, buf: []u8) []const u8 {
     const res: []const u8 = switch (cand.parsed.resolution) {

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow};
 use futures::StreamExt;
 use serde::Deserialize;
-use velvet_db::{KvFreshness, normalize_watched};
 use velvet_artwork::ArtworkVariant;
+use velvet_db::normalize_watched;
 use velvet_proto::{
     DiscoveryCatalog, DiscoveryCategory, EpisodeItem, FeedPageResponse, MediaItem, MediaKind,
     NextUpEpisode, SeasonEpisodesResponse, SeasonSummary, SeriesDetailResponse, WatchProgress,
@@ -13,7 +13,6 @@ use velvet_proto::{
 
 use crate::BrainState;
 
-const TMDB_API: &str = "https://api.themoviedb.org/3";
 const TMDB_IMG: &str = "https://image.tmdb.org/t/p";
 
 /// TTL for TMDb show/season JSON that may still change (airing shows,
@@ -189,13 +188,13 @@ pub async fn fetch_feed_page(
         });
     }
     let cache_key = format!("{FEED_PAGE_CACHE_VERSION}:{feed}:{page}");
-    let cached = match state.db.kv_get_fresh(&cache_key, FEED_PAGE_TTL_SECS).await {
-        Ok(KvFreshness::Fresh(raw)) => serde_json::from_str::<CachedFeedPage>(&raw)
+    let cached = match state.db.kv_get_with_updated_at(&cache_key).await {
+        Ok(Some((raw, updated_at))) => serde_json::from_str::<CachedFeedPage>(&raw)
             .ok()
-            .map(|page| (page, true)),
-        Ok(KvFreshness::Stale(raw)) => serde_json::from_str::<CachedFeedPage>(&raw)
-            .ok()
-            .map(|page| (page, false)),
+            .map(|page_data| {
+                let fresh = velvet_db::is_fresh(updated_at, chrono::Utc::now(), FEED_PAGE_TTL_SECS);
+                (page_data, fresh)
+            }),
         _ => None,
     };
     let CachedFeedPage { has_more, mut items } = match cached {
@@ -312,11 +311,9 @@ pub async fn fetch_series_detail(
     state: &Arc<BrainState>,
     tmdb_id: u64,
 ) -> Result<SeriesDetailResponse> {
-    let api_key = state
-        .secrets
-        .tmdb_api_key
-        .as_deref()
-        .ok_or_else(|| anyhow!("TMDb API key is required for series seasons"))?;
+    if state.secrets.tmdb_api_key.is_none() {
+        return Err(anyhow!("TMDb API key is required for series seasons"));
+    }
 
     // 1. Hydrate show metadata (with IMDb ID, clearlogo, trailer) if needed
     let item = load_or_fetch_show_item(state, tmdb_id).await?;
@@ -325,15 +322,19 @@ pub async fn fetch_series_detail(
     let show_raw = fetch_tmdb_cached(
         state,
         &format!("tmdb:tv:{tmdb_id}"),
-        &format!("{TMDB_API}/tv/{tmdb_id}?api_key={api_key}&language=en-US"),
+        &format!("/tv/{tmdb_id}"),
+        &[("language", "en-US")],
         show_ttl_secs,
     )
     .await?;
     let show: TmdbShowSummary =
         serde_json::from_str(&show_raw).context("failed to parse TMDb show seasons JSON")?;
 
-    // 3. Load all per-episode progress rows (anime finishes at 88%).
-    let all_progress = series_progress(state, tmdb_id, Some(item.kind)).await?;
+    // 3. Load all per-episode progress rows (anime finishes at 88%) and
+    //    deduplicate across `series:<id>` / `anime:<id>` aliases once so
+    //    season counts, active season, episodes, and Next Up agree.
+    let raw_progress = series_progress(state, tmdb_id, Some(item.kind)).await?;
+    let all_progress: Vec<WatchProgress> = build_progress_map(&raw_progress).into_values().collect();
 
     // 4. Build SeasonSummary list (prefer seasons >= 1 first, put Specials/Season 0 last if present)
     let mut raw_seasons: Vec<TmdbSeasonEntry> = show
@@ -420,12 +421,13 @@ pub async fn fetch_series_detail(
         })
         .unwrap_or(1);
 
-    // 6. Load episodes for the active season
-    let season_resp = fetch_season_episodes(state, tmdb_id, active_season).await?;
+    // 6. Load episodes for the active season (reusing already-loaded progress)
+    let season_resp =
+        load_season_episodes_with_progress(state, tmdb_id, active_season, &all_progress).await?;
     // When the active season is finished, Next Up moves to S(n+1): load its
     // real episode titles (cached JSON only, no still downloads).
     let next_season_episodes = match next_season_needed(&season_resp.episodes, &all_progress, &seasons) {
-        Some(next) => load_season_detail(state, api_key, tmdb_id, next)
+        Some(next) => load_season_detail(state, tmdb_id, next)
             .await
             .map(|detail| bare_episodes(detail, next, &all_progress))
             .unwrap_or_default(),
@@ -452,22 +454,22 @@ pub async fn fetch_season_episodes(
     tmdb_id: u64,
     season: u16,
 ) -> Result<SeasonEpisodesResponse> {
-    let api_key = state
-        .secrets
-        .tmdb_api_key
-        .as_deref()
-        .ok_or_else(|| anyhow!("TMDb API key is required for season episodes"))?;
-
-    let detail = load_season_detail(state, api_key, tmdb_id, season).await?;
-
+    if state.secrets.tmdb_api_key.is_none() {
+        return Err(anyhow!("TMDb API key is required for season episodes"));
+    }
     let kind_hint = show_kind_hint(state, tmdb_id).await;
     let all_progress = series_progress(state, tmdb_id, kind_hint).await?;
-    let mut progress_map: HashMap<(u16, u16), WatchProgress> = HashMap::new();
-    for p in all_progress {
-        if let (Some(s), Some(e)) = (p.season, p.episode) {
-            progress_map.insert((s, e), p);
-        }
-    }
+    load_season_episodes_with_progress(state, tmdb_id, season, &all_progress).await
+}
+
+async fn load_season_episodes_with_progress(
+    state: &Arc<BrainState>,
+    tmdb_id: u64,
+    season: u16,
+    all_progress: &[WatchProgress],
+) -> Result<SeasonEpisodesResponse> {
+    let detail = load_season_detail(state, tmdb_id, season).await?;
+    let mut progress_map = build_progress_map(all_progress);
 
     // Cache stills for an eager window (bounded concurrency) around where
     // the viewer is; every other episode gets its content-addressed URL now
@@ -517,26 +519,15 @@ pub async fn fetch_season_episodes(
     spawn_still_prewarm(state, tmdb_id, season, deferred);
     let mut stills = stills.into_iter();
 
-    let mut episodes = Vec::with_capacity(detail.episodes.len());
-    for ep in detail.episodes {
-        let snum = ep.season_number.unwrap_or(season);
-        let still_path = stills.next().flatten();
-        let progress = progress_map.remove(&(snum, ep.episode_number));
-        episodes.push(EpisodeItem {
-            season: snum,
-            episode: ep.episode_number,
-            title: ep
-                .name
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| format!("Episode {}", ep.episode_number)),
-            overview: ep.overview.unwrap_or_default(),
-            air_date: ep.air_date.filter(|d| !d.trim().is_empty()),
-            runtime_mins: ep.runtime,
-            rating: ep.vote_average.filter(|r| *r > 0.05),
-            still_path,
-            progress,
-        });
-    }
+    let episodes = detail
+        .episodes
+        .into_iter()
+        .map(|ep| {
+            let snum = ep.season_number.unwrap_or(season);
+            let progress = progress_map.remove(&(snum, ep.episode_number));
+            build_episode_item(ep, season, stills.next().flatten(), progress)
+        })
+        .collect();
 
     Ok(SeasonEpisodesResponse {
         media_id: format!("series:{tmdb_id}"),
@@ -548,6 +539,44 @@ pub async fn fetch_season_episodes(
             .unwrap_or_else(|| format!("Season {season}")),
         episodes,
     })
+}
+
+fn build_progress_map(all_progress: &[WatchProgress]) -> HashMap<(u16, u16), WatchProgress> {
+    let mut map: HashMap<(u16, u16), WatchProgress> = HashMap::new();
+    for p in all_progress {
+        if let (Some(s), Some(e)) = (p.season, p.episode) {
+            match map.get(&(s, e)) {
+                Some(existing) if existing.last_played >= p.last_played => {}
+                _ => {
+                    map.insert((s, e), p.clone());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn build_episode_item(
+    ep: TmdbEpisodeEntry,
+    default_season: u16,
+    still_path: Option<String>,
+    progress: Option<WatchProgress>,
+) -> EpisodeItem {
+    let season = ep.season_number.unwrap_or(default_season);
+    EpisodeItem {
+        season,
+        episode: ep.episode_number,
+        title: ep
+            .name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| format!("Episode {}", ep.episode_number)),
+        overview: ep.overview.unwrap_or_default(),
+        air_date: ep.air_date.filter(|d| !d.trim().is_empty()),
+        runtime_mins: ep.runtime,
+        rating: ep.vote_average.filter(|r| *r > 0.05),
+        still_path,
+        progress,
+    }
 }
 
 /// Indices of the episodes whose stills are cached synchronously: `limit`
@@ -649,28 +678,14 @@ fn bare_episodes(
     season: u16,
     all_progress: &[WatchProgress],
 ) -> Vec<EpisodeItem> {
+    let mut progress_map = build_progress_map(all_progress);
     detail
         .episodes
         .into_iter()
         .map(|ep| {
             let snum = ep.season_number.unwrap_or(season);
-            EpisodeItem {
-                season: snum,
-                episode: ep.episode_number,
-                title: ep
-                    .name
-                    .filter(|n| !n.trim().is_empty())
-                    .unwrap_or_else(|| format!("Episode {}", ep.episode_number)),
-                overview: ep.overview.unwrap_or_default(),
-                air_date: ep.air_date.filter(|d| !d.trim().is_empty()),
-                runtime_mins: ep.runtime,
-                rating: ep.vote_average.filter(|r| *r > 0.05),
-                still_path: None,
-                progress: all_progress
-                    .iter()
-                    .find(|p| p.season == Some(snum) && p.episode == Some(ep.episode_number))
-                    .cloned(),
-            }
+            let progress = progress_map.remove(&(snum, ep.episode_number));
+            build_episode_item(ep, season, None, progress)
         })
         .collect()
 }
@@ -796,14 +811,14 @@ async fn series_progress(
 
 async fn load_season_detail(
     state: &Arc<BrainState>,
-    api_key: &str,
     tmdb_id: u64,
     season: u16,
 ) -> Result<TmdbSeasonDetail> {
     let raw = fetch_tmdb_cached(
         state,
         &format!("tmdb:tv:{tmdb_id}:s:{season}"),
-        &format!("{TMDB_API}/tv/{tmdb_id}/season/{season}?api_key={api_key}&language=en-US"),
+        &format!("/tv/{tmdb_id}/season/{season}"),
+        &[("language", "en-US")],
         season_ttl_secs,
     )
     .await?;
@@ -847,24 +862,23 @@ fn season_ttl_at(raw: &str, today: chrono::NaiveDate) -> u64 {
 async fn fetch_tmdb_cached(
     state: &Arc<BrainState>,
     kv_key: &str,
-    url: &str,
+    path: &str,
+    query: &[(&str, &str)],
     ttl_for: fn(&str) -> u64,
 ) -> Result<String> {
     let mut stale = None;
-    match state.db.kv_get_fresh(kv_key, TMDB_TTL_LIVE_SECS).await {
-        Ok(KvFreshness::Fresh(cached)) if !cached.is_empty() => return Ok(cached),
-        Ok(KvFreshness::Fresh(cached)) | Ok(KvFreshness::Stale(cached)) if !cached.is_empty() => {
-            let ttl = ttl_for(&cached);
-            if ttl > TMDB_TTL_LIVE_SECS {
-                if let Ok(KvFreshness::Fresh(_)) = state.db.kv_get_fresh(kv_key, ttl).await {
-                    return Ok(cached);
-                }
+    if let Ok(Some((cached, updated_at))) = state.db.kv_get_with_updated_at(kv_key).await {
+        if !cached.is_empty() {
+            let now = chrono::Utc::now();
+            if velvet_db::is_fresh(updated_at, now, TMDB_TTL_LIVE_SECS)
+                || velvet_db::is_fresh(updated_at, now, ttl_for(&cached))
+            {
+                return Ok(cached);
             }
             stale = Some(cached);
         }
-        _ => {}
     }
-    match fetch_tmdb_live(state, url).await {
+    match state.tmdb_get_text(path, query).await {
         Ok(body) => {
             let _ = state.db.kv_set(kv_key, &body).await;
             Ok(body)
@@ -877,22 +891,6 @@ async fn fetch_tmdb_cached(
             None => Err(err),
         },
     }
-}
-
-async fn fetch_tmdb_live(state: &Arc<BrainState>, url: &str) -> Result<String> {
-    let response = state
-        .http
-        .get(url)
-        .send()
-        .await
-        .map_err(|err| anyhow!("failed to query TMDb series endpoint: {}", err.without_url()))?;
-    if !response.status().is_success() {
-        return Err(anyhow!("TMDb returned HTTP {}", response.status()));
-    }
-    response
-        .text()
-        .await
-        .map_err(|err| anyhow!("failed to read TMDb series response: {}", err.without_url()))
 }
 
 #[cfg(test)]
@@ -1049,7 +1047,6 @@ mod tests {
             bind_addr: "127.0.0.1:0".into(),
             data_dir: dir.clone(),
             plugins_dir: dir.join("plugins"),
-            enable_iroh_quic: false,
             ..Default::default()
         };
         let secrets = velvet_plugins::SecretConfig {

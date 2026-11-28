@@ -131,32 +131,27 @@ pub const SmoothRgb = struct {
 pub const AnimatedPalette = struct {
     focus: SmoothRgb,
     ambient: SmoothRgb,
-    on_focus: SmoothRgb,
 
     pub fn init(p: types.AdaptivePalette) AnimatedPalette {
         return .{
             .focus = SmoothRgb.init(p.focus_rgb, 0.28),
             .ambient = SmoothRgb.init(p.ambient_rgb, 0.28),
-            .on_focus = SmoothRgb.init(p.on_focus_rgb, 0.28),
         };
     }
 
     pub fn setTarget(self: *AnimatedPalette, p: types.AdaptivePalette) void {
         self.focus.setTarget(p.focus_rgb);
         self.ambient.setTarget(p.ambient_rgb);
-        self.on_focus.setTarget(p.on_focus_rgb);
     }
 
     pub fn snap(self: *AnimatedPalette, p: types.AdaptivePalette) void {
         self.focus.snap(p.focus_rgb);
         self.ambient.snap(p.ambient_rgb);
-        self.on_focus.snap(p.on_focus_rgb);
     }
 
     pub fn step(self: *AnimatedPalette, dt: f32, reduced_motion: bool) void {
         self.focus.step(dt, reduced_motion);
         self.ambient.step(dt, reduced_motion);
-        self.on_focus.step(dt, reduced_motion);
     }
 };
 

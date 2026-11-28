@@ -1314,7 +1314,7 @@ test "pairing modal parses payload, builds QR URL, refreshes, handles errors and
     drainCmds(&app);
 
     const payload =
-        \\{"brain_name":"Theater Brain","iroh_endpoint_id":"vlt123456","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://theater.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
+        \\{"brain_name":"Theater Brain","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://theater.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
     ;
     try app.setPairingJson(payload);
     try std.testing.expect(!app.pairing.loading);

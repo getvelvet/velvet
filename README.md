@@ -9,7 +9,7 @@ __     __   _            _
 # Velvet
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-5C1420.svg)](LICENSE)
-[![Brain: Rust + Turso + Wasmtime + Iroh](https://img.shields.io/badge/brain-Rust%20%7C%20Turso%20%7C%20Wasmtime%20%7C%20Iroh-12100E.svg)](docs/ARCHITECTURE.md)
+[![Brain: Rust + Turso + Wasmtime](https://img.shields.io/badge/brain-Rust%20%7C%20Turso%20%7C%20Wasmtime-12100E.svg)](docs/ARCHITECTURE.md)
 [![Ranker: Goose](https://img.shields.io/badge/ranker-Goose-E89B4F.svg)](crates/velvet-ranker)
 [![Plugins: MoonBit WIT](https://img.shields.io/badge/plugins-MoonBit%20WIT-6C5CE7.svg)](wit/velvet-provider.wit)
 [![TV Client: Zig + Clay + GLES 3.2](https://img.shields.io/badge/tv%20client-Zig%20%7C%20Clay%20%7C%20GLES%203.2-F7A41D.svg)](client-tv/engine)
@@ -20,8 +20,8 @@ It does **not** transcode video. 4K HDR and Dolby Vision streams flow straight f
 
 ## Architecture at a glance
 
-- **Headless Brain (`crates/velvet-brain`)** — Rust control plane speaking versioned `velvet-proto` over **Iroh QUIC (`velvet/1`)** and HTTP/WebSocket (`:7420`). Completely decoupled from any specific UI so you can hot-swap frontends (TV, desktop, Swift, web, CLI) without touching the engine.
-- **Database (`crates/velvet-db`)** — Embedded async **Turso DB** (`tursodatabase/turso`) for watch history, Continue Watching, warm catalogs, artwork palettes, device profiles, and a built-in Kodi Red Light `watched.db` importer.
+- **Headless Brain (`crates/velvet-brain`)** — Rust control plane speaking versioned `velvet-proto` over HTTP/WebSocket (`:7420`, LAN or Tailscale). Completely decoupled from any specific UI so you can hot-swap frontends (TV, desktop, Swift, web, CLI) without touching the engine.
+- **Database (`crates/velvet-db`)** — Embedded async **Turso DB** (`tursodatabase/turso`) for watch history, Continue Watching, warm catalogs, artwork palettes, and device profiles. Watch history from other apps can be imported via `POST /api/v1/progress/batch` and [`scripts/import_history.py`](scripts/import_history.py).
 - **Stream Parser & Optical Ranker (`crates/velvet-ranker`)** — Written in **Goose** (`aardappel/goose`), compiled to zero-allocation C, and linked into Rust via `cc`. Scores release titles against each TV's real hardware capabilities (Dolby Vision, HDR10, AV1, HEVC, and Fire TV optical SPDIF AC-3/DTS/PCM vs HDMI eARC).
 - **Sandboxed Provider Plugins (`crates/velvet-plugins` + `plugins/`)** — **MoonBit** WebAssembly Components targeting [`wit/velvet-provider.wit`](wit/velvet-provider.wit) inside **Wasmtime**. Plugins get capability-gated HTTP where the host injects Debrid/catalog API tokens only for allowlisted domains — untrusted scrapers never see your keys. Ships with TMDb, Trakt, Torrentio, Comet, Torz, Premiumize, and Real-Debrid plugins.
 - **Bespoke TV Client (`client-tv/engine` + `client-tv/android`)** — Modular **Zig + Clay + OpenGL ES 3.2** cinema UI (split cleanly into `core/`, `ui/`, `render/`, and `platform/`) wrapped in a zero-GMS Kotlin/JNI Android TV / Fire TV shell (`armeabi-v7a` + `arm64-v8a`) running **Media3 (`ExoPlayer`)** on a zero-copy `SurfaceView` underneath a transparent 60 fps HUD.

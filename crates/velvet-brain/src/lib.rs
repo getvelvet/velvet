@@ -1,17 +1,16 @@
 pub mod config;
 pub mod demo;
 pub mod http;
-pub mod iroh_rpc;
 pub mod remote;
 pub mod series;
+pub mod trailer;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, UdpSocket};
-use std::path::PathBuf;
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use config::BrainConfig;
 use futures::StreamExt;
 use remote::RemoteHub;
@@ -36,7 +35,6 @@ pub struct BrainState {
     /// Public-IP-only client with per-hop redirect validation for artwork.
     pub artwork_http: reqwest::Client,
     pub started: Instant,
-    pub iroh_endpoint_id: RwLock<Option<String>>,
     pair_code: RwLock<String>,
     pairing_attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     catalog_lock: tokio::sync::Mutex<()>,
@@ -62,7 +60,6 @@ pub const PAIRING_ATTEMPTS_PER_MINUTE: usize = 5;
 pub enum PairingError {
     RateLimited,
     InvalidCode,
-    InvalidPeer,
     Storage(String),
 }
 
@@ -71,7 +68,6 @@ impl std::fmt::Display for PairingError {
         match self {
             Self::RateLimited => write!(f, "too many pairing attempts; wait a minute"),
             Self::InvalidCode => write!(f, "invalid pairing code"),
-            Self::InvalidPeer => write!(f, "invalid iroh node id"),
             Self::Storage(err) => write!(f, "failed to store enrollment: {err}"),
         }
     }
@@ -110,7 +106,6 @@ impl BrainState {
             http,
             artwork_http,
             started: Instant::now(),
-            iroh_endpoint_id: RwLock::new(None),
             pair_code: RwLock::new(pair_code),
             pairing_attempts: Mutex::new(HashMap::new()),
             catalog_lock: tokio::sync::Mutex::new(()),
@@ -124,15 +119,7 @@ impl BrainState {
         for profile in self.db.devices().await.unwrap_or_default() {
             self.hub.register_disconnected_device(profile);
         }
-        if let Some(path) = &self.config.import_redlight {
-            let stats = self.db.import_redlight_watched_db(path).await?;
-            tracing::info!(?stats, path = %path.display(), "imported Red Light watched.db");
-        }
         Ok(())
-    }
-
-    pub fn set_iroh_endpoint_id(&self, endpoint_id: String) {
-        *self.iroh_endpoint_id.write().unwrap() = Some(endpoint_id);
     }
 
     pub fn pairing_info(&self) -> PairingInfo {
@@ -143,12 +130,6 @@ impl BrainState {
             .unwrap_or_else(|| infer_lan_url(&self.config.bind_addr));
         PairingInfo {
             brain_name: self.config.name.clone(),
-            iroh_endpoint_id: self
-                .iroh_endpoint_id
-                .read()
-                .unwrap()
-                .clone()
-                .unwrap_or_default(),
             remote_url: format!("{}/remote", lan_url.trim_end_matches('/')),
             lan_url,
             tailscale_url: self.config.tailscale_url.clone(),
@@ -164,7 +145,6 @@ impl BrainState {
         client_ip: IpAddr,
         code: &str,
         device_name: &str,
-        iroh_node_id: Option<&str>,
     ) -> Result<String, PairingError> {
         if !self.note_pairing_attempt(client_ip, Instant::now()) {
             return Err(PairingError::RateLimited);
@@ -173,19 +153,11 @@ impl BrainState {
         if !constant_time_eq(code.trim().as_bytes(), expected.as_bytes()) {
             return Err(PairingError::InvalidCode);
         }
-        let iroh_node_id = match iroh_node_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => Some(
-                raw.parse::<iroh::PublicKey>()
-                    .map_err(|_| PairingError::InvalidPeer)?
-                    .to_string(),
-            ),
-            None => None,
-        };
         let token = generate_device_token();
         let name: String = device_name.trim().chars().take(64).collect();
         let name = if name.is_empty() { "Velvet device".to_string() } else { name };
         self.db
-            .enroll_device(&sha256_hex(token.as_bytes()), &name, iroh_node_id.as_deref())
+            .enroll_device(&sha256_hex(token.as_bytes()), &name)
             .await
             .map_err(|err| PairingError::Storage(err.to_string()))?;
         let next = generate_pair_code();
@@ -257,17 +229,17 @@ impl BrainState {
             match self.plugins.fetch_feed(feed, 1).await {
                 Ok(items) if !items.is_empty() => {
                     let items = self.materialize_catalog_items(items).await;
+                    let rail = HomeRail {
+                        id: format!("warm-{section}"),
+                        section: section.into(),
+                        title: title.into(),
+                        card_style: CardStyle::Poster,
+                        items,
+                    };
+                    // Atomically upsert warm-{section} and delete demo-{section}
+                    // so concurrent home reads never see both merged together.
                     self.db
-                        .upsert_home_rail(
-                            &HomeRail {
-                                id: format!("warm-{section}"),
-                                section: section.into(),
-                                title: title.into(),
-                                card_style: CardStyle::Poster,
-                                items,
-                            },
-                            position,
-                        )
+                        .replace_demo_with_warm_rail(&rail, position, &format!("demo-{section}"))
                         .await?;
                     inserted = true;
                 }
@@ -279,56 +251,33 @@ impl BrainState {
         if !inserted && self.db.catalog_rail_count().await? == 0 {
             demo::install_demo_catalog(&self.db, &self.config.data_dir).await?;
         }
-        // Hydrate any Continue Watching items (e.g. imported from Red Light watched.db)
+        // Hydrate any Continue Watching items (e.g. imported via `/api/v1/progress/batch`)
         // that don't yet have TMDb artwork/metadata in catalog_items.
         self.hydrate_continue_watching_metadata().await;
         Ok(())
     }
 
     pub async fn hydrate_continue_watching_metadata(&self) {
-        let Ok(snap) = self.db.build_home_snapshot(&self.config.name).await else {
+        let Ok(continue_items) = self.db.continue_watching_items().await else {
             return;
         };
         let mut seen = std::collections::HashSet::new();
-        let mut missing: Vec<(String, MediaKind, u64)> = Vec::new();
-        for rail in snap.rails.iter().filter(|r| r.id.starts_with("continue-")) {
-            for it in &rail.items {
-                if it.poster_path.is_none() && it.backdrop_path.is_none() {
-                    if let Some(tmdb_id) = it.ids.tmdb {
-                        if seen.insert(it.id.clone()) {
-                            missing.push((it.id.clone(), it.kind, tmdb_id));
-                        }
+        let mut missing = Vec::new();
+        for item in continue_items {
+            if item.poster_path.is_none() && item.backdrop_path.is_none() {
+                if let Some(tmdb_id) = item.ids.tmdb {
+                    if seen.insert(item.id.clone()) {
+                        missing.push((item.id, item.kind, tmdb_id));
                     }
                 }
             }
         }
-        if missing.is_empty() {
-            return;
-        }
-        let mut hydrated = Vec::new();
-        for (orig_id, kind, tmdb_id) in missing {
-            let tmdb_kind = match kind {
-                MediaKind::Movie => "movie",
-                MediaKind::Series | MediaKind::Anime => "tv",
-            };
-            let feed = format!("details:{tmdb_kind}:{tmdb_id}");
-            if let Ok(mut items) = self.plugins.fetch_feed(&feed, 1).await {
-                if let Some(mut item) = items.drain(..).next() {
-                    item.id = orig_id;
-                    if item.kind != MediaKind::Anime {
-                        item.kind = kind;
-                    }
-                    if item.landscape_path.is_none() {
-                        item.landscape_path = item.backdrop_path.clone();
-                    }
-                    hydrated.push(item);
-                }
-            }
-        }
-        if !hydrated.is_empty() {
-            let materialized = self.materialize_catalog_items(hydrated).await;
-            let _ = self.db.upsert_catalog_items(&materialized).await;
-        }
+        futures::stream::iter(missing.into_iter().map(|(id, kind, tmdb_id)| async move {
+            let _ = self.hydrate_media_item(&id, kind, Some(tmdb_id)).await;
+        }))
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await;
     }
 
     pub async fn materialize_catalog_items(&self, items: Vec<MediaItem>) -> Vec<MediaItem> {
@@ -346,34 +295,37 @@ impl BrainState {
     }
 
     async fn materialize_catalog_item(&self, mut item: MediaItem) -> MediaItem {
-        let poster = self
-            .cache_remote_artwork(ArtworkVariant::Poster, item.poster_path.as_deref())
-            .await;
-        if let Some(cached) = &poster {
-            item.poster_path = Some(brain_artwork_path(cached.variant, &cached.sha256));
-        }
-        let landscape = self
-            .cache_remote_artwork(ArtworkVariant::Landscape, item.landscape_path.as_deref())
-            .await;
-        if let Some(cached) = &landscape {
-            item.landscape_path = Some(brain_artwork_path(cached.variant, &cached.sha256));
-        }
-        let backdrop = self
-            .cache_remote_artwork(ArtworkVariant::Backdrop, item.backdrop_path.as_deref())
-            .await;
-        if let Some(cached) = &backdrop {
-            item.backdrop_path = Some(brain_artwork_path(cached.variant, &cached.sha256));
-        }
-        let clearlogo = self
-            .cache_remote_artwork(ArtworkVariant::Clearlogo, item.clearlogo_path.as_deref())
-            .await;
-        if let Some(cached) = &clearlogo {
-            item.clearlogo_path = Some(brain_artwork_path(cached.variant, &cached.sha256));
+        let mut cached_slots: [Option<CachedArtwork>; 4] = [None, None, None, None];
+        let variants = [
+            ArtworkVariant::Poster,
+            ArtworkVariant::Landscape,
+            ArtworkVariant::Backdrop,
+            ArtworkVariant::Clearlogo,
+        ];
+        let fields = [
+            &mut item.poster_path,
+            &mut item.landscape_path,
+            &mut item.backdrop_path,
+            &mut item.clearlogo_path,
+        ];
+        for ((variant, field), slot) in variants
+            .into_iter()
+            .zip(fields)
+            .zip(cached_slots.iter_mut())
+        {
+            if let Some(cached) = self.cache_remote_artwork(variant, field.as_deref()).await {
+                *field = Some(brain_artwork_path(cached.variant, &cached.sha256));
+                *slot = Some(cached);
+            }
         }
 
-        if let Some(palette_source) = poster.as_ref().or(backdrop.as_ref()).or(landscape.as_ref()) {
-            if let Some(palette) = self.palette_for(palette_source).await {
-                item.palette = palette;
+        let [poster, landscape, backdrop, _] = cached_slots;
+        if item.palette == AdaptivePalette::default() || poster.is_some() {
+            if let Some(palette_source) = poster.as_ref().or(backdrop.as_ref()).or(landscape.as_ref())
+            {
+                if let Some(palette) = self.palette_for(palette_source).await {
+                    item.palette = palette;
+                }
             }
         }
         item
@@ -407,7 +359,7 @@ impl BrainState {
     /// content-addressed path immediately (cached or not) and remembers the
     /// source so the artwork route can fetch it through on first request.
     pub(crate) fn deferred_artwork_path(&self, variant: ArtworkVariant, url: &str) -> Option<String> {
-        if !is_safe_remote_artwork_url(url) {
+        if velvet_artwork::validate_artwork_url(url).is_err() {
             return None;
         }
         let sha = sha256_hex(url.as_bytes());
@@ -446,7 +398,8 @@ impl BrainState {
         source: Option<&str>,
     ) -> Option<CachedArtwork> {
         let url = source?;
-        if !is_safe_remote_artwork_url(url) {
+        // Local brain paths (`/api/v1/artwork/...`) are already materialized.
+        if !url.starts_with("https://") {
             return None;
         }
         match fetch_and_cache(&self.artwork_http, &self.config.data_dir, variant, url).await {
@@ -456,6 +409,54 @@ impl BrainState {
                 None
             }
         }
+    }
+
+    /// Query a TMDb v3 REST path (`"/tv/123"`), authenticating with
+    /// `Authorization: Bearer <token>` for v4 Read Access JWTs and `?api_key=`
+    /// for v3 API keys (matching the plugin host policy).
+    pub(crate) async fn tmdb_get_text(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<String> {
+        self.tmdb_get_text_from("https://api.themoviedb.org/3", path, query)
+            .await
+    }
+
+    async fn tmdb_get_text_from(
+        &self,
+        base_url: &str,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<String> {
+        let api_key = self
+            .secrets
+            .tmdb_api_key
+            .as_deref()
+            .ok_or_else(|| anyhow!("TMDb API key is required"))?;
+        let mut req = self.http.get(format!("{base_url}{path}"));
+        if velvet_plugins::looks_like_jwt(api_key) {
+            req = req.bearer_auth(api_key);
+            if !query.is_empty() {
+                req = req.query(query);
+            }
+        } else {
+            let mut params: Vec<(&str, &str)> = Vec::with_capacity(query.len() + 1);
+            params.push(("api_key", api_key));
+            params.extend_from_slice(query);
+            req = req.query(&params);
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|err| anyhow!("failed to query TMDb: {}", err.without_url()))?;
+        if !response.status().is_success() {
+            return Err(anyhow!("TMDb returned HTTP {}", response.status()));
+        }
+        response
+            .text()
+            .await
+            .map_err(|err| anyhow!("failed to read TMDb response: {}", err.without_url()))
     }
 
     pub async fn resolve_streams(
@@ -555,10 +556,10 @@ impl BrainState {
         }
         let marker = format!("hydrated:{media_id}");
         if cached.is_some() {
-            if let Ok(velvet_db::KvFreshness::Fresh(_)) =
-                self.db.kv_get_fresh(&marker, 24 * 3600).await
-            {
-                return cached;
+            if let Ok(Some((_, updated_at))) = self.db.kv_get_with_updated_at(&marker).await {
+                if velvet_db::is_fresh(updated_at, chrono::Utc::now(), 24 * 3600) {
+                    return cached;
+                }
             }
         }
         let tmdb_id = tmdb_hint
@@ -571,11 +572,7 @@ impl BrainState {
         let Some(tmdb_id) = tmdb_id else {
             return cached;
         };
-        let tmdb_kind = match kind {
-            MediaKind::Movie => "movie",
-            MediaKind::Series | MediaKind::Anime => "tv",
-        };
-        let feed = format!("details:{tmdb_kind}:{tmdb_id}");
+        let feed = format!("details:{}:{tmdb_id}", kind.tmdb_path());
         let detailed = match self.plugins.fetch_feed(&feed, 1).await {
             Ok(mut items) => items.drain(..).next(),
             Err(err) => {
@@ -600,15 +597,6 @@ impl BrainState {
         self.db.upsert_watch_progress(&progress).await?;
         self.hub.broadcast_progress(&progress);
         Ok(())
-    }
-
-    pub fn secrets_configured(&self) -> bool {
-        self.secrets.tmdb_api_key.is_some()
-            || self.secrets.trakt_client_id.is_some()
-            || self.secrets.mdblist_api_key.is_some()
-            || self.secrets.premiumize_api_key.is_some()
-            || self.secrets.realdebrid_api_key.is_some()
-            || !self.secrets.extra_slots.is_empty()
     }
 }
 
@@ -690,28 +678,36 @@ const LEGACY_CONTAINER_PENALTY: i32 = 2_000;
 /// different film (title tokens / year ±1), demote AVI/XviD releases, and
 /// re-sort. Falls back to the unfiltered list if filtering would empty it.
 pub fn refine_ranked_candidates(
-    candidates: Vec<StreamCandidate>,
+    mut candidates: Vec<StreamCandidate>,
     kind: MediaKind,
     title: &str,
     year: Option<u16>,
 ) -> Vec<StreamCandidate> {
-    let mut out: Vec<StreamCandidate> = if kind == MediaKind::Movie {
-        let filtered: Vec<StreamCandidate> = candidates
+    if kind == MediaKind::Movie {
+        let wanted = significant_title_tokens(title);
+        let mask: Vec<bool> = candidates
             .iter()
-            .filter(|c| movie_candidate_matches(title, year, &c.raw_title, c.filename.as_deref()))
-            .cloned()
+            .map(|c| {
+                movie_candidate_matches_tokens(
+                    &wanted,
+                    year,
+                    &c.raw_title,
+                    c.filename.as_deref(),
+                )
+            })
             .collect();
-        if filtered.is_empty() { candidates } else { filtered }
-    } else {
-        candidates
-    };
-    for candidate in &mut out {
+        if mask.iter().any(|&keep| keep) {
+            let mut keep = mask.into_iter();
+            candidates.retain(|_| keep.next().unwrap_or(false));
+        }
+    }
+    for candidate in &mut candidates {
         if is_legacy_release(&candidate.raw_title, candidate.filename.as_deref()) {
             candidate.score = candidate.score.saturating_sub(LEGACY_CONTAINER_PENALTY);
         }
     }
-    out.sort_by_key(|c| std::cmp::Reverse(c.score));
-    out
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.score));
+    candidates
 }
 
 fn is_legacy_release(raw_title: &str, filename: Option<&str>) -> bool {
@@ -734,6 +730,12 @@ fn release_tokens(text: &str) -> impl Iterator<Item = String> + '_ {
 
 const TITLE_STOPWORDS: &[&str] = &["the", "a", "an", "of", "and", "&", "in", "on", "at", "to"];
 
+fn significant_title_tokens(title: &str) -> Vec<String> {
+    release_tokens(title)
+        .filter(|t| !TITLE_STOPWORDS.contains(&t.as_str()))
+        .collect()
+}
+
 /// True when the candidate's release text contains the movie's significant
 /// title tokens (one may be missing for titles of 4+ words) and, if it names
 /// any plausible year, one within ±1 of the movie's year.
@@ -743,9 +745,15 @@ pub fn movie_candidate_matches(
     raw_title: &str,
     filename: Option<&str>,
 ) -> bool {
-    let wanted: Vec<String> = release_tokens(title)
-        .filter(|t| !TITLE_STOPWORDS.contains(&t.as_str()))
-        .collect();
+    movie_candidate_matches_tokens(&significant_title_tokens(title), year, raw_title, filename)
+}
+
+fn movie_candidate_matches_tokens(
+    wanted: &[String],
+    year: Option<u16>,
+    raw_title: &str,
+    filename: Option<&str>,
+) -> bool {
     let text = format!("{raw_title}\n{}", filename.unwrap_or_default());
     let have: std::collections::HashSet<String> = release_tokens(&text).collect();
     if !wanted.is_empty() {
@@ -777,15 +785,13 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// 256 random bits from the OS CSPRNG (via iroh's ed25519 key generator), hex.
+/// 256 random bits derived from OS CSPRNG bytes via `uuid::Uuid::new_v4`, hex.
 fn generate_device_token() -> String {
-    let bytes = iroh::SecretKey::generate().to_bytes();
-    let mut out = String::with_capacity(64);
-    for byte in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02x}");
+    let mut entropy = [0u8; 48];
+    for chunk in entropy.as_chunks_mut::<16>().0 {
+        *chunk = *uuid::Uuid::new_v4().as_bytes();
     }
-    out
+    sha256_hex(&entropy)
 }
 
 fn brain_artwork_path(variant: ArtworkVariant, sha256: &str) -> String {
@@ -798,30 +804,6 @@ async fn extract_palette_async(cached: &CachedArtwork) -> Option<AdaptivePalette
         .await
         .ok()
         .and_then(|result| result.ok())
-}
-
-fn is_safe_remote_artwork_url(raw: &str) -> bool {
-    if !raw.starts_with("https://") {
-        return false;
-    }
-    let Ok(url) = reqwest::Url::parse(raw) else {
-        return false;
-    };
-    if !url.username().is_empty() || url.password().is_some() {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-    {
-        return false;
-    }
-    host.parse::<std::net::IpAddr>().is_err()
 }
 
 pub fn infer_lan_url(bind_addr: &str) -> String {
@@ -851,23 +833,6 @@ fn generate_pair_code() -> String {
     let bytes = id.as_bytes();
     let value = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % 1_000_000;
     format!("{value:06}")
-}
-
-pub fn database_path(config: &BrainConfig) -> PathBuf {
-    config.data_dir.join("velvet.db")
-}
-
-pub fn kind_from_str(raw: &str) -> Option<MediaKind> {
-    match raw {
-        "movie" | "movies" => Some(MediaKind::Movie),
-        "series" | "tv" | "tvshow" | "show" => Some(MediaKind::Series),
-        "anime" => Some(MediaKind::Anime),
-        _ => None,
-    }
-}
-
-pub fn default_candidates() -> Vec<StreamCandidate> {
-    Vec::new()
 }
 
 #[cfg(test)]
@@ -1006,5 +971,121 @@ mod tests {
         assert!(constant_time_eq(b"123456", b"123456"));
         assert!(!constant_time_eq(b"123456", b"123457"));
         assert!(!constant_time_eq(b"12345", b"123456"));
+    }
+
+    #[tokio::test]
+    async fn tmdb_get_text_uses_bearer_for_v4_jwt_and_query_for_v3_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_echo_server() -> (String, tokio::task::JoinHandle<String>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                raw
+            });
+            (format!("http://{addr}"), handle)
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("velvet-tmdb-auth-{}-{nanos}", std::process::id()));
+        let config = BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            ..Default::default()
+        };
+
+        // v4 JWT must use Authorization: Bearer and never leak into query string.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl";
+        let state_jwt = BrainState::new(
+            config.clone(),
+            SecretConfig {
+                tmdb_api_key: Some(jwt.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (base_jwt, req_jwt) = spawn_echo_server().await;
+        state_jwt
+            .tmdb_get_text_from(&base_jwt, "/tv/123", &[("language", "en-US")])
+            .await
+            .unwrap();
+        let raw_jwt = req_jwt.await.unwrap();
+        assert!(raw_jwt.starts_with("GET /tv/123?language=en-US "), "{raw_jwt}");
+        assert!(!raw_jwt.contains("api_key="), "v4 JWT must not be sent as ?api_key=: {raw_jwt}");
+        assert!(
+            raw_jwt
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {}", jwt.to_ascii_lowercase())),
+            "v4 JWT must be sent via Authorization: Bearer: {raw_jwt}"
+        );
+
+        // v3 API key must use ?api_key= query parameter.
+        let state_v3 = BrainState::new(
+            config,
+            SecretConfig {
+                tmdb_api_key: Some("abc123v3key".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (base_v3, req_v3) = spawn_echo_server().await;
+        state_v3
+            .tmdb_get_text_from(&base_v3, "/tv/123", &[("language", "en-US")])
+            .await
+            .unwrap();
+        let raw_v3 = req_v3.await.unwrap();
+        assert!(raw_v3.contains("api_key=abc123v3key"), "{raw_v3}");
+        assert!(raw_v3.contains("language=en-US"), "{raw_v3}");
+        assert!(!raw_v3.to_ascii_lowercase().contains("authorization:"), "{raw_v3}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn demo_rail_deletion_prevents_merging_with_warm_rail() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("velvet-demo-purge-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = VelvetDb::open(dir.join("velvet.db")).await.unwrap();
+        demo::install_demo_catalog(&db, &dir).await.unwrap();
+
+        let live_movie = item("movie:999999", MediaKind::Movie);
+        db.replace_demo_with_warm_rail(
+            &HomeRail {
+                id: "warm-movies".into(),
+                section: "movies".into(),
+                title: "Movies".into(),
+                card_style: CardStyle::Poster,
+                items: vec![live_movie],
+            },
+            0,
+            "demo-movies",
+        )
+        .await
+        .unwrap();
+
+        let snap = db.build_home_snapshot("Test").await.unwrap();
+        let movies = snap
+            .rails
+            .iter()
+            .find(|r| r.section == "movies" && !r.id.starts_with("continue-"))
+            .unwrap();
+        let ids: Vec<&str> = movies.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["movie:999999"], "demo-movies must not merge into warm-movies");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

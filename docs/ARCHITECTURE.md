@@ -17,8 +17,7 @@
 │                        ▼                                                   │
 │  ┌──────────────────────────────────────────────────────────────────────┐  │
 │  │ Transport & Control Plane                                            │  │
-│  │ • Iroh QUIC endpoint (ALPN: velvet/1) — zero-config pairing & sync   │  │
-│  │ • HTTP/WS API on :7420 — TV artwork/API + live remote WebSocket hub  │  │
+│  │ • HTTP/WS API on :7420 (LAN / Tailscale) + live remote WebSocket hub │  │
 │  │ • Embedded Mobile Web Remote at /remote                              │  │
 │  │ • Artwork Pre-Sizer + Dominant Focus Color Extractor (WebP)          │  │
 │  │ • Instant Trailer Resolver (TMDb -> direct playable stream URL)      │  │
@@ -45,14 +44,14 @@
 | Parallel scrape + optical rank | Multi-second on 32-bit ARM | ~250 – 400 ms on Linux Host |
 | 4K Dolby Vision / HEVC / AV1 | Native MediaCodec | Native Media3 `SurfaceView` (zero-copy) |
 
-## HTTP / WebSocket API Contract (`:7420`, shared with Iroh QUIC `velvet/1`)
+## HTTP / WebSocket API Contract (`:7420`)
 
 All JSON structs are defined canonically in [`crates/velvet-proto/src/lib.rs`](../crates/velvet-proto/src/lib.rs).
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/health` | `GET` | Health + brain uptime + loaded Wasm plugins + Goose kernel status |
-| `/api/v1/pairing` | `GET` | `PairingInfo`: `iroh_endpoint_id`, `lan_url`, `tailscale_url`, `pair_code`, `remote_url` |
+| `/api/v1/pairing` | `GET` | `PairingInfo`: `lan_url`, `tailscale_url`, `pair_code`, `remote_url` |
 | `/api/v1/home` | `GET` | `HomeSnapshot`: warm Continue Watching (16:9) + Movies/TV/Anime rails with `AdaptivePalette` |
 | `/api/v1/search?q=...&kind=...` | `GET` | `Vec<MediaItem>`: instant search across TMDb/warm cache |
 | `/api/v1/media/{id}` | `GET` | Full `MediaItem` detail + episodes/seasons if series |
@@ -60,14 +59,14 @@ All JSON structs are defined canonically in [`crates/velvet-proto/src/lib.rs`](.
 | `/api/v1/streams/play` | `POST` | Resolve selected `info_hash` / `file_idx` through configured Debrid plugin -> direct CDN URL |
 | `/api/v1/trailer/{kind}/{tmdb_id}` | `GET` | `TrailerResponse`: cached direct streamable MP4/WebM URL for instant hero preview |
 | `/api/v1/progress` | `POST` | Upsert `WatchProgress` (position, percent, watched) -> broadcasts live delta over WS |
+| `/api/v1/progress/batch` | `POST` | Transactionally upsert up to 5,000 `WatchProgress` entries idempotently (used by `scripts/import_history.py`) |
 | `/api/v1/devices/register` | `POST` | Register/update `DeviceProfile` (`AFTDCT31` optical vs `sabrina` vs HDMI eARC) |
 | `/api/v1/artwork/{variant}/{hash}.webp` | `GET` | Pre-sized WebP (`poster`, `landscape`, `backdrop`, `clearlogo`) with immutable cache headers |
-| `/api/v1/import/redlight` | `POST` | Import Kodi Red Light `watched.db` (59 watched + 27 in-progress) idempotently |
 | `/ws/remote` | `WS` | Bidirectional `RemoteEvent` stream for TV clients + phone web remote |
 | `/remote` | `GET` | Lightweight zero-install dark-velvet mobile/desktop web remote SPA |
 
 ## Headless-First & Swappable UI Contract (Open-Source Architecture)
-- **Zero UI coupling in `velvet-brain`:** The brain is a pure headless control plane exposing versioned contracts (`velvet-proto` over Iroh QUIC `velvet/1` + HTTP/WS `/api/v1/*`). Any client (our Zig/Clay TV app, a future Swift/Apple TV app, Web/Tauri desktop client, CLI, or third-party skin) can hot-swap in without changing a line of brain, database, ranker, or plugin code.
+- **Zero UI coupling in `velvet-brain`:** The brain is a pure headless control plane exposing versioned contracts (`velvet-proto` over HTTP/WS `/api/v1/*`, reachable over LAN or Tailscale). Any client (our Zig/Clay TV app, a future Swift/Apple TV app, Web/Tauri desktop client, CLI, or third-party skin) can hot-swap in without changing a line of brain, database, ranker, or plugin code.
 - **Modular client layers (`client-tv/engine`):**
   - `src/core/` — Renderer-agnostic TV state store, spatial D-pad navigator, spring physics, and Brain client interface (zero GL/Clay dependencies).
   - `src/ui/` — Swappable Clay UI layout & Velvet visual theme consuming `core/`.

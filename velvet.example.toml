@@ -7,8 +7,6 @@ bind_addr = "0.0.0.0:7420"
 data_dir = "./data"
 plugins_dir = "./plugins/dist"
 enable_web_remote = true
-# Opt-in WAN/relay transport (only enrolled Iroh peers are accepted once enabled)
-enable_iroh_quic = false
 # Enforce Bearer token auth on REST/WebSocket control routes (pair via POST /api/v1/pairing/exchange)
 # require_auth = true
 # Optional explicit LAN / Tailscale base URLs advertised in pairing payloads

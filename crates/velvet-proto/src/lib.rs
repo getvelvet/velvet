@@ -10,6 +10,97 @@ pub enum MediaKind {
     Anime,
 }
 
+impl MediaKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Movie => "movie",
+            Self::Series => "series",
+            Self::Anime => "anime",
+        }
+    }
+
+    pub const fn tmdb_path(self) -> &'static str {
+        match self {
+            Self::Movie => "movie",
+            Self::Series | Self::Anime => "tv",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "movie" | "movies" => Some(Self::Movie),
+            "series" | "tv" | "tvshow" | "show" => Some(Self::Series),
+            "anime" => Some(Self::Anime),
+            _ => None,
+        }
+    }
+}
+
+/// Shared SSRF / egress network classification used by both `velvet-artwork`
+/// and `velvet-plugins` so public-IP and local-hostname rules never drift.
+pub mod net {
+    use std::net::IpAddr;
+
+    pub const LOCAL_HOST_SUFFIXES: &[&str] = &[
+        ".localhost",
+        ".local",
+        ".internal",
+        ".lan",
+        ".home.arpa",
+        ".localdomain",
+    ];
+
+    /// True when `host` (already lowercased and stripped of any trailing dot)
+    /// is a single-label name or a reserved local/internal suffix.
+    pub fn is_local_hostname(host: &str) -> bool {
+        !host.contains('.')
+            || host == "localhost"
+            || LOCAL_HOST_SUFFIXES
+                .iter()
+                .any(|suffix| host.ends_with(suffix))
+    }
+
+    /// True for globally routable unicast addresses only.
+    pub fn is_public_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                !(v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_documentation()
+                    || v4.is_multicast()
+                    || o[0] == 0
+                    || o[0] >= 240
+                    || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT / Tailscale 100.64/10
+                    || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // Benchmarking
+                    || (o[0] == 192 && o[1] == 0 && o[2] == 0)) // IETF protocol assignments
+            }
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return is_public_ip(IpAddr::V4(v4));
+                }
+                let seg = v6.segments();
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (seg[0] & 0xfe00) == 0xfc00 // Unique local (fc00::/7)
+                    || (seg[0] & 0xffc0) == 0xfe80 // Link local (fe80::/10)
+                    || (seg[0] == 0
+                        && seg[1] == 0
+                        && seg[2] == 0
+                        && seg[3] == 0
+                        && seg[4] == 0
+                        && seg[5] == 0) // Deprecated IPv4-compatible (::/96)
+                    || (seg[0] == 0x64 && seg[1] == 0xff9b) // NAT64 well-known prefix
+                    || (seg[0] == 0x2001 && seg[1] == 0x0db8)) // Documentation
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalIds {
     pub tmdb: Option<u64>,
@@ -324,7 +415,6 @@ pub struct TrailerResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairingInfo {
     pub brain_name: String,
-    pub iroh_endpoint_id: String,
     pub lan_url: String,
     pub tailscale_url: Option<String>,
     pub pair_code: String,

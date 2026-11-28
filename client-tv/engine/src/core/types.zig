@@ -10,14 +10,6 @@ pub const MediaKind = enum {
         if (std.mem.eql(u8, s, "anime")) return .anime;
         return .movie;
     }
-
-    pub fn toWire(self: MediaKind) []const u8 {
-        return switch (self) {
-            .movie => "movie",
-            .series => "series",
-            .anime => "anime",
-        };
-    }
 };
 
 pub const CardStyle = enum {
@@ -63,14 +55,6 @@ pub const Rgb = struct {
             .r = @as(f32, @floatFromInt(rgb[0])) / 255.0,
             .g = @as(f32, @floatFromInt(rgb[1])) / 255.0,
             .b = @as(f32, @floatFromInt(rgb[2])) / 255.0,
-        };
-    }
-
-    pub fn toU8(self: Rgb) [3]u8 {
-        return .{
-            @intFromFloat(std.math.clamp(self.r * 255.0 + 0.5, 0.0, 255.0)),
-            @intFromFloat(std.math.clamp(self.g * 255.0 + 0.5, 0.0, 255.0)),
-            @intFromFloat(std.math.clamp(self.b * 255.0 + 0.5, 0.0, 255.0)),
         };
     }
 
@@ -222,7 +206,7 @@ pub const MediaItem = struct {
     }
 };
 
-fn dupeOpt(allocator: std.mem.Allocator, s: ?[]const u8) !?[]u8 {
+pub fn dupeOpt(allocator: std.mem.Allocator, s: ?[]const u8) !?[]u8 {
     const v = s orelse return null;
     return try allocator.dupe(u8, v);
 }
@@ -420,7 +404,6 @@ pub const FocusZone = enum {
 
 pub const PairingInfo = struct {
     brain_name: []u8,
-    iroh_endpoint_id: []u8,
     lan_url: []u8,
     tailscale_url: ?[]u8 = null,
     pair_code: []u8,
@@ -428,7 +411,6 @@ pub const PairingInfo = struct {
 
     pub fn deinit(self: *PairingInfo, allocator: std.mem.Allocator) void {
         allocator.free(self.brain_name);
-        allocator.free(self.iroh_endpoint_id);
         allocator.free(self.lan_url);
         if (self.tailscale_url) |s| allocator.free(s);
         allocator.free(self.pair_code);
@@ -439,7 +421,6 @@ pub const PairingInfo = struct {
         return self.remote_url.len == 0 and
             self.lan_url.len == 0 and
             self.pair_code.len == 0 and
-            self.iroh_endpoint_id.len == 0 and
             self.brain_name.len == 0;
     }
 };

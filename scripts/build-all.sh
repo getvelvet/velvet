@@ -15,7 +15,7 @@ if [ -x "$ROOT/plugins/build.sh" ]; then
   (cd "$ROOT" && ./plugins/build.sh)
 fi
 
-echo "==> [2/4] Building Rust workspace (Goose ranker + Turso DB + Wasmtime + Iroh brain)..."
+echo "==> [2/4] Building Rust workspace (Goose ranker + Turso DB + Wasmtime brain)..."
 (cd "$ROOT" && cargo build --release --workspace)
 
 echo "==> [3/4] Cross-compiling Zig + Clay + GLES 3.2 TV engine (armv7 + arm64 + desktop sim)..."

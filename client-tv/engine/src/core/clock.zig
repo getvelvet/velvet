@@ -91,19 +91,6 @@ pub const WallClock = struct {
     }
 };
 
-/// Formats runtime minutes as "2 hrs 55 mins" or "52 mins".
-pub fn formatRuntime(mins: u16, buf: []u8) []const u8 {
-    const h = mins / 60;
-    const m = mins % 60;
-    if (h == 0) {
-        return std.fmt.bufPrint(buf, "{d} mins", .{m}) catch "0 mins";
-    }
-    if (m == 0) {
-        return std.fmt.bufPrint(buf, "{d} {s}", .{ h, if (h == 1) "hr" else "hrs" }) catch "1 hr";
-    }
-    return std.fmt.bufPrint(buf, "{d} {s} {d} mins", .{ h, if (h == 1) "hr" else "hrs", m }) catch "1 hr";
-}
-
 /// Formats playback seconds as "1:12:04" or "42:18".
 pub fn formatDurationSecs(secs_f: f32, buf: []u8) []const u8 {
     const secs: u32 = if (!(secs_f > 0.0)) 0 else if (secs_f >= 4.0e9) 4_000_000_000 else @intFromFloat(secs_f);

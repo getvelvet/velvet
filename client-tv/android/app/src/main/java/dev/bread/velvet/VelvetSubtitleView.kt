@@ -3,6 +3,7 @@
 package dev.bread.velvet
 
 import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -545,6 +546,9 @@ class VelvetSubtitleView @JvmOverloads constructor(
         prepared = result
     }
 
+    // Layout.BREAK_STRATEGY_BALANCED (value 2, API 23+) matches LineBreaker.BREAK_STRATEGY_BALANCED
+    // (API 29+); keeping Layout.* preserves Fire OS 7 (API 28) compatibility without extra branching.
+    @SuppressLint("WrongConstant")
     private fun buildStaticLayout(
         text: CharSequence,
         widthPx: Int,

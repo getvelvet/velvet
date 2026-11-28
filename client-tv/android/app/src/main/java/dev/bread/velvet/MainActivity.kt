@@ -419,7 +419,7 @@ class MainActivity :
         engine?.setDiscoveryJson(JSONObject().put("categories", JSONArray()).toString())
         engine?.setHomeJson(JSONObject().put("brain_name", "").put("rails", JSONArray()).toString())
         engine?.setPairingJson("{}")
-        updateFallback { it.copy(pairCode = null, remoteUrl = null, irohId = null, library = null, status = null) }
+        updateFallback { it.copy(pairCode = null, remoteUrl = null, library = null, status = null) }
         showNotice("Brain: $next")
         if (started) connect()
     }
@@ -652,9 +652,9 @@ class MainActivity :
             EngineCommand.CycleAudio -> cycleAudio()
             EngineCommand.CycleSubtitle -> cycleSubtitle()
             is EngineCommand.Search -> search(command.query)
-            EngineCommand.FetchPairing -> brain?.fetchPairing {
+            EngineCommand.FetchPairing -> brain.fetchPairing {
                 engine?.setPairingJson(EnginePayloads.REQUEST_FAILED)
-            } ?: engine?.setPairingJson(EnginePayloads.REQUEST_FAILED)
+            }
             is EngineCommand.LoadArt -> artwork.request(ArtRequest(command.key, ArtVariant.fromPath(command.key)))
             is EngineCommand.SetSubtitleSettings -> {
                 val updated = CaptionSettings(
@@ -734,7 +734,6 @@ class MainActivity :
             it.copy(
                 pairCode = info.str("pair_code"),
                 remoteUrl = info.str("remote_url"),
-                irohId = info.str("iroh_endpoint_id"),
             )
         }
     }

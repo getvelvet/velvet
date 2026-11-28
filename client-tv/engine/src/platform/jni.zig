@@ -6,26 +6,6 @@ const jni = @cImport({
     @cInclude("jni.h");
 });
 
-comptime {
-    // Ensure plain-C `velvet_*` symbols are retained in the compiled shared library as well.
-    _ = engine.velvet_set_shader_cache_dir;
-    _ = engine.velvet_init;
-    _ = engine.velvet_resize;
-    _ = engine.velvet_frame;
-    _ = engine.velvet_on_dpad;
-    _ = engine.velvet_set_home_json;
-    _ = engine.velvet_set_streams_json;
-    _ = engine.velvet_set_feed_json;
-    _ = engine.velvet_set_discovery_json;
-    _ = engine.velvet_set_series_json;
-    _ = engine.velvet_set_pairing_json;
-    _ = engine.velvet_set_playback_state;
-    _ = engine.velvet_set_subtitle_settings;
-    _ = engine.velvet_poll_command;
-    _ = engine.velvet_upload_texture_rgba;
-    _ = engine.velvet_destroy;
-}
-
 fn withJString(env: [*c]jni.JNIEnv, jstr: jni.jstring, ctx: anytype, comptime func: anytype) void {
     if (env == null or jstr == null) return;
     const fns = env.*.*;

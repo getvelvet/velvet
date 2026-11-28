@@ -34,6 +34,7 @@ use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
 use bindings::{catalog, debrid, scraper, wit_http, wit_types};
+pub use policy::looks_like_jwt;
 pub use transport::{HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, OutboundResponse, ReqwestTransport};
 
 /// Per-plugin budget for one scrape fan-out; a slow scraper never stalls playback.
@@ -108,8 +109,8 @@ struct PluginState {
     fetches: u32,
 }
 
-impl PluginState {
-    async fn do_fetch(&mut self, req: wit_http::Request) -> Result<wit_http::Response, String> {
+impl wit_http::Host for PluginState {
+    async fn fetch(&mut self, req: wit_http::Request) -> Result<wit_http::Response, String> {
         self.fetches += 1;
         if self.fetches > MAX_FETCHES_PER_CALL {
             return Err(format!("fetch budget of {MAX_FETCHES_PER_CALL} requests per call exhausted"));
@@ -162,12 +163,6 @@ impl PluginState {
     }
 }
 
-impl wit_http::Host for PluginState {
-    async fn fetch(&mut self, req: wit_http::Request) -> Result<wit_http::Response, String> {
-        self.do_fetch(req).await
-    }
-}
-
 impl wit_types::Host for PluginState {}
 
 // ---------------------------------------------------------------------------
@@ -184,9 +179,9 @@ enum PluginKind {
 impl PluginKind {
     fn world_roles(&self) -> &'static [&'static str] {
         match self {
-            PluginKind::Catalog(_) => &["catalog", "metadata"],
+            PluginKind::Catalog(_) => policy::CATALOG_ROLES,
             PluginKind::Scraper(_) => &["scraper"],
-            PluginKind::Debrid(_) => &["debrid"],
+            PluginKind::Debrid(_) => policy::DEBRID_ROLES,
         }
     }
 }
@@ -456,6 +451,50 @@ impl PluginHost {
         Ok(items.into_iter().take(MAX_GUEST_LIST_ITEMS).map(media_item_from_wit).collect())
     }
 
+    /// Run `call` across `plugins` concurrently with per-plugin `timeout` and
+    /// return `(plugin_id, elapsed_ms, result)` sorted in plugin load order.
+    async fn fan_out<T, F, Fut>(
+        &self,
+        plugins: Vec<Arc<LoadedPlugin>>,
+        timeout: Duration,
+        call: F,
+    ) -> Vec<(String, u64, Result<T, String>)>
+    where
+        T: Send + 'static,
+        F: Fn(Arc<LoadedPlugin>, Store<PluginState>) -> Fut + Send + Sync + Clone + 'static,
+        Fut: std::future::Future<Output = wasmtime::Result<Result<T, String>>> + Send + 'static,
+    {
+        let mut set = JoinSet::new();
+        for (order, plugin) in plugins.into_iter().enumerate() {
+            let inner = self.inner.clone();
+            let call = call.clone();
+            set.spawn(async move {
+                let started = std::time::Instant::now();
+                let store = inner.plugin_store(&plugin);
+                let id = plugin.info.id.clone();
+                let res = with_timeout(&inner.call_permits, &id, timeout, call(plugin, store)).await;
+                (order, id, started.elapsed().as_millis() as u64, res)
+            });
+        }
+        let mut outcomes = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((order, id, elapsed_ms, res)) => outcomes.push((order, id, elapsed_ms, res)),
+                Err(e) => outcomes.push((
+                    usize::MAX,
+                    "<task>".into(),
+                    0,
+                    Err(format!("plugin task failed: {e}")),
+                )),
+            }
+        }
+        outcomes.sort_by_key(|(order, _, _, _)| *order);
+        outcomes
+            .into_iter()
+            .map(|(_, id, elapsed_ms, res)| (id, elapsed_ms, res))
+            .collect()
+    }
+
     /// Search every configured catalog plugin in parallel; TMDb results first,
     /// duplicates (same kind + TMDb/IMDb id) merged.
     pub async fn search(&self, query: &str, kind: Option<MediaKind>) -> Result<Vec<MediaItem>> {
@@ -464,42 +503,40 @@ impl PluginHost {
             bail!("no configured catalog plugins loaded");
         }
         let wit_kind = kind.map(media_kind_to_wit);
-        let mut set = JoinSet::new();
-        for (order, plugin) in catalogs.into_iter().enumerate() {
-            let inner = self.inner.clone();
-            let query = query.to_string();
-            set.spawn(async move {
-                let PluginKind::Catalog(pre) = &plugin.kind else { unreachable!() };
-                let mut store = inner.plugin_store(&plugin);
-                let res = with_timeout(&inner.call_permits, &plugin.info.id, CATALOG_TIMEOUT, async {
+        let query = Arc::<str>::from(query);
+        let outcomes = self
+            .fan_out(catalogs, CATALOG_TIMEOUT, move |plugin, mut store| {
+                let query = query.clone();
+                async move {
+                    let PluginKind::Catalog(pre) = &plugin.kind else { unreachable!() };
                     let inst = pre.instantiate_async(&mut store).await?;
-                    inst.velvet_provider_catalog_provider().call_search(&mut store, &query, wit_kind).await
-                })
-                .await;
-                (order, res)
-            });
-        }
+                    let res = inst
+                        .velvet_provider_catalog_provider()
+                        .call_search(&mut store, &query, wit_kind)
+                        .await?;
+                    Ok(res.map(|mut items| {
+                        items.truncate(MAX_GUEST_LIST_ITEMS);
+                        items
+                    }))
+                }
+            })
+            .await;
+
         let mut results = Vec::new();
         let mut errors = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok((order, Ok(mut items))) => {
-                    items.truncate(MAX_GUEST_LIST_ITEMS);
-                    results.push((order, items))
-                }
-                Ok((_, Err(e))) => errors.push(e),
-                Err(e) => errors.push(format!("search task failed: {e}")),
+        for (_, _, outcome) in outcomes {
+            match outcome {
+                Ok(items) => results.push(items),
+                Err(e) => errors.push(e),
             }
         }
         if results.is_empty() {
             bail!("search failed: {}", errors.join("; "));
         }
-        results.sort_by_key(|(order, _)| *order);
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for item in results.into_iter().flat_map(|(_, items)| items).map(media_item_from_wit) {
-            let key = dedupe_key(&item);
-            if seen.insert(key) {
+        for item in results.into_iter().flatten().map(media_item_from_wit) {
+            if seen.insert(dedupe_key(&item)) {
                 out.push(item);
             }
         }
@@ -517,7 +554,7 @@ impl PluginHost {
         season: Option<u16>,
         episode: Option<u16>,
     ) -> Vec<StreamCandidate> {
-        let query = wit_types::ScrapeQuery {
+        let query = Arc::new(wit_types::ScrapeQuery {
             ids: wit_types::ExternalIds { tmdb: ids.tmdb, imdb: ids.imdb.clone(), trakt: ids.trakt },
             kind: media_kind_to_wit(kind),
             title: title.to_string(),
@@ -527,43 +564,48 @@ impl PluginHost {
                 (None, Some(episode)) => Some(wit_types::EpisodeRef { season: 1, episode }),
                 _ => None,
             },
-        };
-        let mut set = JoinSet::new();
-        for (order, plugin) in self.inner.plugins.iter().enumerate() {
-            if !matches!(plugin.kind, PluginKind::Scraper(_)) {
-                continue;
-            }
-            let inner = self.inner.clone();
-            let plugin = plugin.clone();
-            let query = query.clone();
-            set.spawn(async move {
-                let PluginKind::Scraper(pre) = &plugin.kind else { unreachable!() };
-                let mut store = inner.plugin_store(&plugin);
-                let started = std::time::Instant::now();
-                let res = with_timeout(&inner.call_permits, &plugin.info.id, SCRAPE_TIMEOUT, async {
+        });
+        let scrapers: Vec<Arc<LoadedPlugin>> = self
+            .inner
+            .plugins
+            .iter()
+            .filter(|p| matches!(p.kind, PluginKind::Scraper(_)))
+            .cloned()
+            .collect();
+        let outcomes = self
+            .fan_out(scrapers, SCRAPE_TIMEOUT, move |plugin, mut store| {
+                let query = query.clone();
+                async move {
+                    let PluginKind::Scraper(pre) = &plugin.kind else { unreachable!() };
                     let inst = pre.instantiate_async(&mut store).await?;
-                    inst.velvet_provider_scraper_provider().call_scrape(&mut store, &query).await
-                })
-                .await;
-                tracing::debug!(plugin = %plugin.info.id, elapsed_ms = started.elapsed().as_millis() as u64, ok = res.is_ok(), "scrape finished");
-                (order, plugin.info.id.clone(), res)
-            });
-        }
-        let mut batches = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok((order, id, Ok(mut streams))) => {
-                    streams.truncate(MAX_GUEST_LIST_ITEMS);
-                    batches.push((order, id, streams))
+                    let res = inst
+                        .velvet_provider_scraper_provider()
+                        .call_scrape(&mut store, &query)
+                        .await?;
+                    Ok(res.map(|mut streams| {
+                        streams.truncate(MAX_GUEST_LIST_ITEMS);
+                        streams
+                    }))
                 }
-                Ok((_, id, Err(e))) => tracing::warn!(plugin = %id, error = %e, "scraper failed"),
-                Err(e) => tracing::warn!(error = %e, "scraper task failed"),
-            }
-        }
-        batches.sort_by_key(|(order, _, _)| *order);
+            })
+            .await;
+
         let mut out: Vec<StreamCandidate> = Vec::new();
         let mut index: HashMap<(String, Option<u32>), usize> = HashMap::new();
-        for (_, plugin_id, streams) in batches {
+        for (plugin_id, elapsed_ms, outcome) in outcomes {
+            tracing::debug!(
+                plugin = %plugin_id,
+                elapsed_ms,
+                ok = outcome.is_ok(),
+                "scrape finished"
+            );
+            let streams = match outcome {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(plugin = %plugin_id, error = %e, "scraper failed");
+                    continue;
+                }
+            };
             for raw in streams {
                 let Some(candidate) = stream_candidate_from_wit(&plugin_id, raw) else { continue };
                 let key = (
@@ -609,35 +651,31 @@ impl PluginHost {
         if normalized.is_empty() {
             return out;
         }
-        let mut set = JoinSet::new();
-        for (order, plugin) in self.debrids().into_iter().enumerate() {
-            let inner = self.inner.clone();
-            let hashes = normalized.clone();
-            set.spawn(async move {
-                let PluginKind::Debrid(pre) = &plugin.kind else { unreachable!() };
-                let mut store = inner.plugin_store(&plugin);
-                let res = with_timeout(&inner.call_permits, &plugin.info.id, CACHE_CHECK_TIMEOUT, async {
+        let hashes = Arc::new(normalized);
+        let hashes_for_fanout = hashes.clone();
+        let outcomes = self
+            .fan_out(self.debrids(), CACHE_CHECK_TIMEOUT, move |plugin, mut store| {
+                let hashes = hashes_for_fanout.clone();
+                async move {
+                    let PluginKind::Debrid(pre) = &plugin.kind else { unreachable!() };
                     let inst = pre.instantiate_async(&mut store).await?;
-                    inst.velvet_provider_debrid_provider().call_check_cache(&mut store, &hashes).await
-                })
-                .await;
-                (order, plugin.info.id.clone(), res)
-            });
-        }
-        let mut results = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok((order, id, Ok(flags))) => results.push((order, id, flags)),
-                Ok((_, id, Err(e))) => tracing::warn!(plugin = %id, error = %e, "debrid cache check failed"),
-                Err(e) => tracing::warn!(error = %e, "debrid cache task failed"),
-            }
-        }
-        results.sort_by_key(|(order, _, _)| *order);
-        for (_, id, flags) in results {
-            for (hash, cached) in normalized.iter().zip(flags) {
-                if cached {
-                    out.entry(originals[hash].clone()).or_insert_with(|| id.clone());
+                    inst.velvet_provider_debrid_provider()
+                        .call_check_cache(&mut store, &hashes)
+                        .await
                 }
+            })
+            .await;
+
+        for (id, _, outcome) in outcomes {
+            match outcome {
+                Ok(flags) => {
+                    for (hash, cached) in hashes.iter().zip(flags) {
+                        if cached {
+                            out.entry(originals[hash].clone()).or_insert_with(|| id.clone());
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(plugin = %id, error = %e, "debrid cache check failed"),
             }
         }
         out
@@ -817,17 +855,9 @@ fn media_kind_from_wit(kind: wit_types::MediaKind) -> MediaKind {
     }
 }
 
-fn kind_prefix(kind: MediaKind) -> &'static str {
-    match kind {
-        MediaKind::Movie => "movie",
-        MediaKind::Series => "series",
-        MediaKind::Anime => "anime",
-    }
-}
-
 /// `movie:474350` / `series:94404` / `anime:...`; falls back to IMDb or Trakt ids.
 fn media_id(kind: MediaKind, ids: &ExternalIds) -> String {
-    let prefix = kind_prefix(kind);
+    let prefix = kind.as_str();
     if let Some(tmdb) = ids.tmdb {
         format!("{prefix}:{tmdb}")
     } else if let Some(imdb) = &ids.imdb {
@@ -843,8 +873,11 @@ fn media_id(kind: MediaKind, ids: &ExternalIds) -> String {
 /// brain-served pre-sized WebP paths.
 fn media_item_from_wit(item: wit_types::CatalogItem) -> MediaItem {
     let kind = media_kind_from_wit(item.kind);
-    let ids = ExternalIds { tmdb: item.ids.tmdb, imdb: item.ids.imdb, trakt: item.ids.trakt };
-    let ids = ExternalIds { tmdb: ids.tmdb, imdb: cap_opt_str(ids.imdb), trakt: ids.trakt };
+    let ids = ExternalIds {
+        tmdb: item.ids.tmdb,
+        imdb: cap_opt_str(item.ids.imdb),
+        trakt: item.ids.trakt,
+    };
     let backdrop = cap_url(item.backdrop_url);
     MediaItem {
         id: media_id(kind, &ids),

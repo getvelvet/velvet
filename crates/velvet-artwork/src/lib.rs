@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 /// Re-exported so dependents can build images for tests without their own dep.
 pub use image;
 use velvet_proto::AdaptivePalette;
+use velvet_proto::net::is_public_ip;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArtworkVariant {
@@ -182,7 +183,8 @@ fn read_magic(path: &Path) -> Option<[u8; 12]> {
 /// format and should be transcoded once by [`upgrade_legacy_artwork`].
 pub fn is_legacy_artwork(path: &Path, variant: ArtworkVariant) -> bool {
     variant.is_opaque()
-        && read_magic(path).is_some_and(|magic| sniff_content_type(&magic) != "image/jpeg")
+        && read_magic(path)
+            .is_some_and(|magic| matches!(sniff_content_type(&magic), "image/webp" | "image/png"))
 }
 
 /// One-time transcode of a legacy lossless opaque file to JPEG q84 in place
@@ -196,19 +198,6 @@ pub fn upgrade_legacy_artwork(path: &Path, variant: ArtworkVariant) -> Result<Op
     let encoded = encode_jpeg(&img, OPAQUE_JPEG_QUALITY)?;
     write_atomic(path, &encoded)?;
     Ok(Some((img.width(), img.height())))
-}
-
-/// Write via a unique temp file + rename so concurrent readers never see a
-/// partial image.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
-    std::fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
-        anyhow!("failed to move artwork into {}: {err}", path.display())
-    })
 }
 
 pub fn encode_webp(img: &DynamicImage) -> Result<Vec<u8>> {
@@ -235,6 +224,61 @@ pub fn cache_image_bytes(
     cache_image(data_dir, variant, key, &img)
 }
 
+/// Fast O(1) integrity + header-dimension probe for a cached artwork file
+/// stored under `.webp` (actual format is JPEG q84 for opaque variants or
+/// lossless WebP for clearlogos). Rejects garbage and truncated files without
+/// performing a full pixel decode.
+fn probe_cached_artwork(path: &Path) -> Option<(u32, u32)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 12 {
+        return None;
+    }
+    let mut magic = [0u8; 12];
+    file.read_exact(&mut magic).ok()?;
+    match sniff_content_type(&magic) {
+        "image/jpeg" => {
+            // Require JPEG EOI (0xFF 0xD9) at EOF (ignoring any trailing NUL pad).
+            let tail_len = file_len.min(16) as usize;
+            file.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
+            let mut tail = [0u8; 16];
+            file.read_exact(&mut tail[..tail_len]).ok()?;
+            let trimmed = tail[..tail_len]
+                .iter()
+                .rposition(|&b| b != 0)
+                .map(|end| &tail[..=end])
+                .unwrap_or(&[]);
+            if !trimmed.ends_with(&[0xFF, 0xD9]) {
+                return None;
+            }
+        }
+        "image/webp" => {
+            // RIFF container header: bytes 4..8 are LE payload size; total file
+            // size must be at least 8 + riff_size (catches truncated WebPs).
+            let riff_size = u64::from(u32::from_le_bytes([
+                magic[4], magic[5], magic[6], magic[7],
+            ]));
+            if riff_size < 4 || file_len < 8 + riff_size {
+                return None;
+            }
+        }
+        "image/png" => {
+            const IEND: [u8; 12] = [
+                0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+            ];
+            file.seek(SeekFrom::End(-12)).ok()?;
+            let mut tail = [0u8; 12];
+            file.read_exact(&mut tail).ok()?;
+            if tail != IEND {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    cached_dimensions(path).ok()
+}
+
 pub fn cache_image(
     data_dir: &Path,
     variant: ArtworkVariant,
@@ -243,19 +287,25 @@ pub fn cache_image(
 ) -> Result<CachedArtwork> {
     let hash = sha256_hex(key);
     let path = artwork_cache_path(data_dir, variant, &hash);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create artwork cache directory {}",
-                parent.display()
-            )
-        })?;
+    if !is_legacy_artwork(&path, variant)
+        && let Some((width, height)) = probe_cached_artwork(&path)
+    {
+        return Ok(CachedArtwork {
+            variant,
+            sha256: hash,
+            path,
+            width,
+            height,
+        });
     }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("artwork cache path has no parent: {}", path.display()))?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create artwork cache directory {}", parent.display()))?;
     let resized = pre_size(img, variant);
-    if !path.exists() || is_legacy_artwork(&path, variant) {
-        let encoded = encode_artwork(&resized, variant)?;
-        write_atomic(&path, &encoded)?;
-    }
+    let encoded = encode_artwork(&resized, variant)?;
+    write_atomic(&path, &encoded)?;
     Ok(CachedArtwork {
         variant,
         sha256: hash,
@@ -263,6 +313,42 @@ pub fn cache_image(
         width: resized.width(),
         height: resized.height(),
     })
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Write via a unique hidden temp file + rename so concurrent readers never see
+/// a partial image.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("artwork cache path has no parent: {}", path.display()))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".tmp-{}-{seq}.webp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("failed to create temporary artwork {}", tmp.display()))?;
+    let mut guard = TempFileGuard(Some(tmp.clone()));
+    file.write_all(bytes)
+        .with_context(|| format!("failed to write temporary artwork {}", tmp.display()))?;
+    drop(file);
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("failed to commit {}", path.display()))?;
+    guard.0 = None;
+    Ok(())
 }
 
 /// Largest encoded artwork body we will download (image-bomb / disk guard).
@@ -330,12 +416,7 @@ pub fn validate_artwork_url(raw: &str) -> Result<reqwest::Url> {
         Some(_) => return Err(anyhow!("artwork url must not use an IP literal")),
         None => return Err(anyhow!("artwork url has no host")),
     };
-    if !host.contains('.')
-        || host == "localhost"
-        || [".localhost", ".local", ".internal", ".lan", ".home.arpa", ".localdomain"]
-            .iter()
-            .any(|suffix| host.ends_with(suffix))
-    {
+    if velvet_proto::net::is_local_hostname(&host) {
         return Err(anyhow!("artwork host {host} is local"));
     }
     Ok(url)
@@ -350,18 +431,21 @@ pub async fn fetch_and_cache(
     let hash = sha256_hex(url.as_bytes());
     let path = artwork_cache_path(data_dir, variant, &hash);
     if path.exists() {
-        // Header-only read on the hot path; legacy lossless opaque files get a
-        // one-time local transcode (no network). Unreadable files re-fetch.
-        let dims = if is_legacy_artwork(&path, variant) {
-            let legacy = path.clone();
-            tokio::task::spawn_blocking(move || upgrade_legacy_artwork(&legacy, variant))
-                .await
-                .ok()
-                .and_then(|res| res.ok())
-                .flatten()
-        } else {
-            cached_dimensions(&path).ok()
-        };
+        // Header + container integrity check on the hot path (no full pixel
+        // decode); legacy lossless opaque files get a one-time local transcode.
+        // Corrupt or truncated files fall through to re-fetch.
+        let probe_path = path.clone();
+        let dims = tokio::task::spawn_blocking(move || {
+            if is_legacy_artwork(&probe_path, variant) {
+                upgrade_legacy_artwork(&probe_path, variant)
+                    .ok()
+                    .flatten()
+            } else {
+                probe_cached_artwork(&probe_path)
+            }
+        })
+        .await
+        .context("artwork cache probe task panicked")?;
         if let Some((width, height)) = dims {
             return Ok(CachedArtwork {
                 variant,
@@ -414,6 +498,7 @@ pub async fn download_capped(
     Ok(body)
 }
 
+/// Public-IP-only DNS resolver backed by [`velvet_proto::net::is_public_ip`].
 struct PublicOnlyResolver;
 
 impl reqwest::dns::Resolve for PublicOnlyResolver {
@@ -429,42 +514,6 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
-    }
-}
-
-/// True for globally routable unicast addresses only.
-pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_multicast()
-                || o[0] == 0
-                || o[0] >= 240
-                || (o[0] == 100 && (o[1] & 0xC0) == 64)
-                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0))
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public_ip(IpAddr::V4(v4));
-            }
-            let seg = v6.segments();
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg[0] & 0xfe00) == 0xfc00
-                || (seg[0] & 0xffc0) == 0xfe80
-                || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
-                || (seg[0] == 0x64 && seg[1] == 0xff9b)
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8))
-        }
     }
 }
 
@@ -999,6 +1048,27 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_cached_artwork_is_atomically_repaired_on_rewrite() {
+        let dir = temp_dir("corrupt-repair");
+        let hash = sha256_hex(b"corrupt-key");
+        let path = artwork_cache_path(&dir, ArtworkVariant::Poster, &hash);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"not a valid webp").unwrap();
+
+        let img = test_image([40, 120, 200], 600, 900);
+        let mut buf = Vec::new();
+        WebPEncoder::new_lossless(&mut buf)
+            .write_image(img.to_rgba8().as_raw(), 600, 900, ExtendedColorType::Rgba8)
+            .unwrap();
+
+        let repaired = cache_image_bytes(&dir, ArtworkVariant::Poster, b"corrupt-key", &buf).unwrap();
+        assert_eq!(repaired.path, path);
+        let decoded = open_cached(&path).expect("corrupt cache entry should be replaced");
+        assert_eq!((decoded.width(), decoded.height()), (300, 450));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn adaptive_palette_guarantees_wcag_contrast_on_velvet_canvas() {
         for color in [
             [4, 8, 30],
@@ -1166,6 +1236,42 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("IP literal"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn truncated_artwork_with_valid_header_is_atomically_repaired() {
+        let dir = temp_dir("truncated-repair");
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(420, 630, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }));
+        // 1. Opaque JPEG poster truncated mid-stream (header intact, EOI missing).
+        let poster_key = b"https://example.invalid/truncated-poster.jpg";
+        let cached = cache_image(&dir, ArtworkVariant::Poster, poster_key, &img).unwrap();
+        let valid_jpeg = std::fs::read(&cached.path).unwrap();
+        assert_eq!(sniff_content_type(&valid_jpeg), "image/jpeg");
+        std::fs::write(&cached.path, &valid_jpeg[..valid_jpeg.len() / 2]).unwrap();
+        assert!(cached_dimensions(&cached.path).is_ok());
+        assert!(probe_cached_artwork(&cached.path).is_none());
+
+        let repaired = cache_image(&dir, ArtworkVariant::Poster, poster_key, &img).unwrap();
+        assert_eq!((repaired.width, repaired.height), (300, 450));
+        assert!(probe_cached_artwork(&repaired.path).is_some());
+        assert!(open_cached(&repaired.path).is_ok());
+
+        // 2. Lossless WebP clearlogo truncated after RIFF header.
+        let logo_key = b"https://example.invalid/truncated-logo.png";
+        let cached_logo = cache_image(&dir, ArtworkVariant::Clearlogo, logo_key, &img).unwrap();
+        let valid_webp = std::fs::read(&cached_logo.path).unwrap();
+        assert_eq!(sniff_content_type(&valid_webp), "image/webp");
+        assert!(valid_webp.len() > 64);
+        std::fs::write(&cached_logo.path, &valid_webp[..64]).unwrap();
+        assert!(cached_dimensions(&cached_logo.path).is_ok());
+        assert!(probe_cached_artwork(&cached_logo.path).is_none());
+
+        let repaired_logo = cache_image(&dir, ArtworkVariant::Clearlogo, logo_key, &img).unwrap();
+        assert!(probe_cached_artwork(&repaired_logo.path).is_some());
+        assert!(open_cached(&repaired_logo.path).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

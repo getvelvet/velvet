@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
 use velvet_plugins::SecretConfig;
 
 #[derive(Debug, Clone)]
@@ -11,26 +12,16 @@ pub struct BrainConfig {
     pub data_dir: PathBuf,
     pub plugins_dir: PathBuf,
     pub enable_web_remote: bool,
-    pub enable_iroh_quic: bool,
     pub lan_url: Option<String>,
     pub tailscale_url: Option<String>,
     pub web_remote_dir: PathBuf,
     pub warm_interval_mins: u64,
     pub prewarm_artwork: bool,
     pub secrets_path: PathBuf,
-    pub import_redlight: Option<PathBuf>,
     /// Enforce `Authorization: Bearer <token>` (from the pairing exchange) on
     /// every API/WS route except health and pairing. Off by default so
     /// existing Fire TV / LAN web-remote setups keep working.
     pub require_auth: bool,
-    /// Iroh node ids allowed to call the RPC in addition to enrolled peers.
-    pub iroh_allowed_peers: Vec<String>,
-    /// Explicit escape hatch: accept any Iroh peer. Never the default.
-    pub iroh_allow_any_peer: bool,
-    /// Gate for `POST /api/v1/import/redlight` (`VELVET_ENABLE_LOCAL_IMPORT=1`).
-    pub enable_local_import: bool,
-    /// Only files beneath this directory may be imported over HTTP.
-    pub import_dir: PathBuf,
 }
 
 impl Default for BrainConfig {
@@ -41,37 +32,15 @@ impl Default for BrainConfig {
             data_dir: PathBuf::from("./data"),
             plugins_dir: PathBuf::from("./plugins/dist"),
             enable_web_remote: true,
-            // Opt-in: an iroh endpoint is reachable from the internet via relays.
-            enable_iroh_quic: false,
             lan_url: None,
             tailscale_url: None,
             web_remote_dir: PathBuf::from("./web-remote"),
             warm_interval_mins: 30,
             prewarm_artwork: true,
             secrets_path: PathBuf::from("./secrets.toml"),
-            import_redlight: None,
             require_auth: false,
-            iroh_allowed_peers: Vec::new(),
-            iroh_allow_any_peer: false,
-            enable_local_import: false,
-            import_dir: default_import_dir(),
         }
     }
-}
-
-fn default_import_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".local/share/velvet/imports")
-}
-
-fn split_list(raw: &str) -> Vec<String> {
-    raw.split([',', ' ', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -87,8 +56,6 @@ pub struct CliOptions {
     pub data_dir: Option<PathBuf>,
     pub plugins_dir: Option<PathBuf>,
     pub no_web_remote: bool,
-    pub no_iroh: bool,
-    pub import_redlight: Option<PathBuf>,
 }
 
 pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions> {
@@ -107,15 +74,8 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions> {
                 out.plugins_dir = Some(PathBuf::from(required_value(&mut args, "--plugins-dir")?))
             }
             "--no-web-remote" => out.no_web_remote = true,
-            "--no-iroh" => out.no_iroh = true,
-            "--import-redlight" => {
-                out.import_redlight = Some(PathBuf::from(required_value(
-                    &mut args,
-                    "--import-redlight",
-                )?))
-            }
             "--help" | "-h" => bail!(
-                "usage: velvet-brain [--config PATH] [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--no-web-remote] [--no-iroh] [--import-redlight PATH]"
+                "usage: velvet-brain [--config PATH] [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--no-web-remote]"
             ),
             other if other.starts_with("--") => bail!("unknown velvet-brain flag {other}"),
             other => bail!("unexpected positional argument {other}"),
@@ -140,9 +100,9 @@ pub fn load(cli: &CliOptions) -> Result<LoadedConfig> {
     if config_path.exists() {
         let text = std::fs::read_to_string(&config_path)
             .with_context(|| format!("failed to read {}", config_path.display()))?;
-        let values = parse_simple_toml(&text)
+        let parsed: FileConfig = toml::from_str(&text)
             .with_context(|| format!("invalid {}", config_path.display()))?;
-        apply_brain_values(&mut brain, &values)?;
+        apply_brain_file(&mut brain, parsed)?;
     } else if explicit_config {
         bail!("config file does not exist: {}", config_path.display());
     }
@@ -160,233 +120,168 @@ pub fn load(cli: &CliOptions) -> Result<LoadedConfig> {
     if cli.no_web_remote {
         brain.enable_web_remote = false;
     }
-    if cli.no_iroh {
-        brain.enable_iroh_quic = false;
-    }
-    if let Some(path) = &cli.import_redlight {
-        brain.import_redlight = Some(path.clone());
-    }
 
     let mut secrets = SecretConfig::default();
     if brain.secrets_path.exists() {
         ensure_private_file(&brain.secrets_path);
         let text = std::fs::read_to_string(&brain.secrets_path)
             .with_context(|| format!("failed to read {}", brain.secrets_path.display()))?;
-        let values = parse_simple_toml(&text)
-            .with_context(|| format!("invalid {}", brain.secrets_path.display()))?;
-        apply_secret_values(&mut secrets, &values)?;
+        let parsed: SecretsFile = parse_secrets_sanitized(&text, &brain.secrets_path)?;
+        apply_secrets_file(&mut secrets, parsed);
     }
     apply_secret_env(&mut secrets);
 
     Ok(LoadedConfig { brain, secrets })
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum TomlValue {
-    String(String),
-    Integer(i64),
-    Boolean(bool),
+/// Parse `secrets.toml` without letting `toml`'s diagnostic render the raw
+/// offending line (which could leak API keys into startup logs).
+fn parse_secrets_sanitized(text: &str, path: &Path) -> Result<SecretsFile> {
+    toml::from_str(text).map_err(|err| {
+        let loc = err
+            .span()
+            .map(|span| {
+                let prefix = text.get(..span.start).unwrap_or("");
+                let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = prefix
+                    .rsplit_once('\n')
+                    .map(|(_, rest)| rest.len() + 1)
+                    .unwrap_or(prefix.len() + 1);
+                format!(" at line {line}, column {col}")
+            })
+            .unwrap_or_default();
+        anyhow!("invalid {}: TOML syntax or type error{loc}", path.display())
+    })
 }
 
-fn parse_simple_toml(input: &str) -> Result<HashMap<(String, String), TomlValue>> {
-    let mut section = String::new();
-    let mut out = HashMap::new();
-    for (line_index, raw_line) in input.lines().enumerate() {
-        let line = strip_comment(raw_line).trim().to_string();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') {
-            if !line.ends_with(']') || line.starts_with("[[") {
-                bail!("line {}: malformed section header", line_index + 1);
-            }
-            section = line.trim_matches(['[', ']']).trim().to_string();
-            if section.is_empty() {
-                bail!("line {}: empty section header", line_index + 1);
-            }
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            bail!("line {}: expected key = value", line_index + 1);
-        };
-        let key = key.trim();
-        if key.is_empty() {
-            bail!("line {}: empty key", line_index + 1);
-        }
-        let value =
-            parse_value(value.trim()).map_err(|err| anyhow!("line {}: {err}", line_index + 1))?;
-        out.insert((section.clone(), key.to_string()), value);
-    }
-    Ok(out)
+#[derive(Debug, Default, Deserialize)]
+struct FileConfig {
+    #[serde(default)]
+    brain: BrainSection,
+    #[serde(default)]
+    catalog: CatalogSection,
+    #[serde(default)]
+    secrets: SecretsPathSection,
 }
 
-fn strip_comment(line: &str) -> String {
-    let mut out = String::new();
-    let mut in_string = false;
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            continue;
-        }
-        if in_string && ch == '\\' {
-            out.push(ch);
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_string = !in_string;
-            out.push(ch);
-            continue;
-        }
-        if ch == '#' && !in_string {
-            break;
-        }
-        out.push(ch);
-    }
-    out
+#[derive(Debug, Default, Deserialize)]
+struct BrainSection {
+    name: Option<String>,
+    bind_addr: Option<String>,
+    data_dir: Option<PathBuf>,
+    plugins_dir: Option<PathBuf>,
+    enable_web_remote: Option<bool>,
+    require_auth: Option<bool>,
+    lan_url: Option<String>,
+    tailscale_url: Option<String>,
+    web_remote_dir: Option<PathBuf>,
 }
 
-fn parse_value(raw: &str) -> Result<TomlValue> {
-    if raw.starts_with('"') {
-        if !raw.ends_with('"') || raw.len() < 2 {
-            bail!("unterminated string");
-        }
-        let value: String =
-            serde_json::from_str(raw).map_err(|_| anyhow!("invalid string escape"))?;
-        return Ok(TomlValue::String(value));
-    }
-    match raw {
-        "true" => return Ok(TomlValue::Boolean(true)),
-        "false" => return Ok(TomlValue::Boolean(false)),
-        _ => {}
-    }
-    if let Ok(value) = raw.replace('_', "").parse::<i64>() {
-        return Ok(TomlValue::Integer(value));
-    }
-    bail!("unsupported value {raw:?}; supported values are strings, booleans, and integers")
+#[derive(Debug, Default, Deserialize)]
+struct CatalogSection {
+    warm_interval_mins: Option<i64>,
+    prewarm_artwork: Option<bool>,
 }
 
-fn string_value(
-    values: &HashMap<(String, String), TomlValue>,
-    section: &str,
-    key: &str,
-) -> Option<String> {
-    match values.get(&(section.into(), key.into())) {
-        Some(TomlValue::String(value)) => Some(value.clone()),
-        _ => None,
-    }
+#[derive(Debug, Default, Deserialize)]
+struct SecretsPathSection {
+    path: Option<PathBuf>,
 }
 
-fn bool_value(
-    values: &HashMap<(String, String), TomlValue>,
-    section: &str,
-    key: &str,
-) -> Option<bool> {
-    match values.get(&(section.into(), key.into())) {
-        Some(TomlValue::Boolean(value)) => Some(*value),
-        _ => None,
-    }
+#[derive(Debug, Default, Deserialize)]
+struct SecretKeySection {
+    tmdb_api_key: Option<String>,
+    trakt_client_id: Option<String>,
+    mdblist_api_key: Option<String>,
+    premiumize_api_key: Option<String>,
+    realdebrid_api_key: Option<String>,
+    #[serde(default)]
+    extra_slots: HashMap<String, String>,
 }
 
-fn integer_value(
-    values: &HashMap<(String, String), TomlValue>,
-    section: &str,
-    key: &str,
-) -> Option<i64> {
-    match values.get(&(section.into(), key.into())) {
-        Some(TomlValue::Integer(value)) => Some(*value),
-        _ => None,
-    }
+#[derive(Debug, Default, Deserialize)]
+struct SecretsFile {
+    #[serde(default)]
+    api_keys: SecretKeySection,
+    #[serde(default)]
+    secrets: SecretKeySection,
+    #[serde(flatten)]
+    root: SecretKeySection,
 }
 
-fn apply_brain_values(
-    config: &mut BrainConfig,
-    values: &HashMap<(String, String), TomlValue>,
-) -> Result<()> {
-    if let Some(v) = string_value(values, "brain", "name") {
+fn apply_brain_file(config: &mut BrainConfig, file: FileConfig) -> Result<()> {
+    let b = file.brain;
+    if let Some(v) = b.name {
         config.name = v;
     }
-    if let Some(v) = string_value(values, "brain", "bind_addr") {
+    if let Some(v) = b.bind_addr {
         config.bind_addr = v;
     }
-    if let Some(v) = string_value(values, "brain", "data_dir") {
-        config.data_dir = PathBuf::from(v);
+    if let Some(v) = b.data_dir {
+        config.data_dir = v;
     }
-    if let Some(v) = string_value(values, "brain", "plugins_dir") {
-        config.plugins_dir = PathBuf::from(v);
+    if let Some(v) = b.plugins_dir {
+        config.plugins_dir = v;
     }
-    if let Some(v) = bool_value(values, "brain", "enable_web_remote") {
+    if let Some(v) = b.enable_web_remote {
         config.enable_web_remote = v;
     }
-    if let Some(v) = bool_value(values, "brain", "enable_iroh_quic") {
-        config.enable_iroh_quic = v;
-    }
-    if let Some(v) = bool_value(values, "brain", "iroh_enabled") {
-        config.enable_iroh_quic = v;
-    }
-    if let Some(v) = string_value(values, "brain", "iroh_allowed_peers") {
-        config.iroh_allowed_peers = split_list(&v);
-    }
-    if let Some(v) = bool_value(values, "brain", "iroh_allow_any_peer") {
-        config.iroh_allow_any_peer = v;
-    }
-    if let Some(v) = bool_value(values, "brain", "require_auth") {
+    if let Some(v) = b.require_auth {
         config.require_auth = v;
     }
-    if let Some(v) = bool_value(values, "brain", "enable_local_import") {
-        config.enable_local_import = v;
-    }
-    if let Some(v) = string_value(values, "brain", "import_dir") {
-        config.import_dir = PathBuf::from(v);
-    }
-    if let Some(v) = string_value(values, "brain", "lan_url") {
+    if let Some(v) = b.lan_url {
         config.lan_url = non_empty(v);
     }
-    if let Some(v) = string_value(values, "brain", "tailscale_url") {
+    if let Some(v) = b.tailscale_url {
         config.tailscale_url = non_empty(v);
     }
-    if let Some(v) = string_value(values, "brain", "web_remote_dir") {
-        config.web_remote_dir = PathBuf::from(v);
+    if let Some(v) = b.web_remote_dir {
+        config.web_remote_dir = v;
     }
-    if let Some(v) = integer_value(values, "catalog", "warm_interval_mins") {
+    if let Some(v) = file.catalog.warm_interval_mins {
         config.warm_interval_mins =
             u64::try_from(v).map_err(|_| anyhow!("catalog.warm_interval_mins must be positive"))?;
     }
-    if let Some(v) = bool_value(values, "catalog", "prewarm_artwork") {
+    if let Some(v) = file.catalog.prewarm_artwork {
         config.prewarm_artwork = v;
     }
-    if let Some(v) = string_value(values, "secrets", "path") {
-        config.secrets_path = PathBuf::from(v);
+    if let Some(v) = file.secrets.path {
+        config.secrets_path = v;
     }
     Ok(())
 }
 
-fn apply_secret_values(
-    secrets: &mut SecretConfig,
-    values: &HashMap<(String, String), TomlValue>,
-) -> Result<()> {
-    secrets.tmdb_api_key = secret_string(values, "tmdb_api_key");
-    secrets.trakt_client_id = secret_string(values, "trakt_client_id");
-    secrets.mdblist_api_key = secret_string(values, "mdblist_api_key");
-    secrets.premiumize_api_key = secret_string(values, "premiumize_api_key");
-    secrets.realdebrid_api_key = secret_string(values, "realdebrid_api_key");
-    for ((section, key), value) in values {
-        if section == "secrets.extra_slots" || section == "extra_slots" {
-            if let TomlValue::String(secret) = value {
-                secrets.extra_slots.insert(key.clone(), secret.clone());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn secret_string(values: &HashMap<(String, String), TomlValue>, key: &str) -> Option<String> {
-    string_value(values, "api_keys", key)
-        .or_else(|| string_value(values, "secrets", key))
-        .or_else(|| string_value(values, "", key))
-        .and_then(non_empty)
+fn apply_secrets_file(secrets: &mut SecretConfig, file: SecretsFile) {
+    let pick = |a: Option<String>, b: Option<String>, c: Option<String>| {
+        a.or(b).or(c).and_then(non_empty)
+    };
+    secrets.tmdb_api_key = pick(
+        file.api_keys.tmdb_api_key,
+        file.secrets.tmdb_api_key,
+        file.root.tmdb_api_key,
+    );
+    secrets.trakt_client_id = pick(
+        file.api_keys.trakt_client_id,
+        file.secrets.trakt_client_id,
+        file.root.trakt_client_id,
+    );
+    secrets.mdblist_api_key = pick(
+        file.api_keys.mdblist_api_key,
+        file.secrets.mdblist_api_key,
+        file.root.mdblist_api_key,
+    );
+    secrets.premiumize_api_key = pick(
+        file.api_keys.premiumize_api_key,
+        file.secrets.premiumize_api_key,
+        file.root.premiumize_api_key,
+    );
+    secrets.realdebrid_api_key = pick(
+        file.api_keys.realdebrid_api_key,
+        file.secrets.realdebrid_api_key,
+        file.root.realdebrid_api_key,
+    );
+    secrets.extra_slots.extend(file.root.extra_slots);
+    secrets.extra_slots.extend(file.secrets.extra_slots);
 }
 
 fn non_empty(value: String) -> Option<String> {
@@ -422,26 +317,8 @@ fn apply_brain_env(config: &mut BrainConfig) -> Result<()> {
     if let Some(v) = env_bool("VELVET_ENABLE_WEB_REMOTE") {
         config.enable_web_remote = v;
     }
-    if let Some(v) = env_bool("VELVET_ENABLE_IROH_QUIC") {
-        config.enable_iroh_quic = v;
-    }
-    if let Some(v) = env_bool("VELVET_IROH_ENABLED") {
-        config.enable_iroh_quic = v;
-    }
-    if let Some(v) = env_string("VELVET_IROH_ALLOWED_PEERS") {
-        config.iroh_allowed_peers = split_list(&v);
-    }
-    if let Some(v) = env_bool("VELVET_IROH_ALLOW_ANY_PEER") {
-        config.iroh_allow_any_peer = v;
-    }
     if let Some(v) = env_bool("VELVET_REQUIRE_AUTH") {
         config.require_auth = v;
-    }
-    if let Some(v) = env_bool("VELVET_ENABLE_LOCAL_IMPORT") {
-        config.enable_local_import = v;
-    }
-    if let Some(v) = env_string("VELVET_IMPORT_DIR") {
-        config.import_dir = PathBuf::from(v);
     }
     if let Some(v) = env_string("VELVET_LAN_URL") {
         config.lan_url = Some(v);
@@ -462,9 +339,6 @@ fn apply_brain_env(config: &mut BrainConfig) -> Result<()> {
     }
     if let Some(v) = env_bool("VELVET_PREWARM_ARTWORK") {
         config.prewarm_artwork = v;
-    }
-    if let Some(v) = env_string("VELVET_IMPORT_REDLIGHT") {
-        config.import_redlight = Some(PathBuf::from(v));
     }
     Ok(())
 }
@@ -487,8 +361,8 @@ fn apply_secret_env(secrets: &mut SecretConfig) {
     }
 }
 
-/// Warn about and repair group/world-readable secret files (secrets.toml,
-/// the iroh key) to mode 0600. No-op off Unix.
+/// Warn about and repair group/world-readable secret files (`secrets.toml`)
+/// to mode 0600. No-op off Unix.
 pub fn ensure_private_file(path: &Path) {
     #[cfg(unix)]
     {
@@ -511,12 +385,6 @@ pub fn ensure_private_file(path: &Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
-}
-
-pub fn config_file_path(cli: &CliOptions) -> &Path {
-    cli.config_path
-        .as_deref()
-        .unwrap_or_else(|| Path::new("velvet.toml"))
 }
 
 #[cfg(test)]
@@ -547,19 +415,11 @@ mod tests {
             "--plugins-dir".into(),
             "/tmp/plugins".into(),
             "--no-web-remote".into(),
-            "--no-iroh".into(),
-            "--import-redlight".into(),
-            "/tmp/watched.db".into(),
         ])
         .unwrap();
         assert_eq!(cli.config_path.as_deref(), Some(Path::new("custom.toml")));
         assert_eq!(cli.bind_addr.as_deref(), Some("127.0.0.1:9999"));
         assert!(cli.no_web_remote);
-        assert!(cli.no_iroh);
-        assert_eq!(
-            cli.import_redlight.as_deref(),
-            Some(Path::new("/tmp/watched.db"))
-        );
     }
 
     #[test]
@@ -578,7 +438,6 @@ bind_addr = "127.0.0.1:17420"
 data_dir = "{}"
 plugins_dir = "./plugins-test"
 enable_web_remote = true
-enable_iroh_quic = false
 lan_url = "http://example.test:17420"
 
 [catalog]
@@ -611,7 +470,6 @@ torz = "torz-test"
         let loaded = load(&cli).unwrap();
         assert_eq!(loaded.brain.name, "Test Brain");
         assert_eq!(loaded.brain.bind_addr, "127.0.0.1:17420");
-        assert!(!loaded.brain.enable_iroh_quic);
         assert_eq!(loaded.brain.warm_interval_mins, 12);
         assert_eq!(loaded.secrets.tmdb_api_key.as_deref(), Some("tmdb-test"));
         assert_eq!(
@@ -627,33 +485,31 @@ torz = "torz-test"
 
     #[test]
     fn comments_and_escapes_are_handled() {
-        let values = parse_simple_toml(
+        let parsed: FileConfig = toml::from_str(
             "[brain]\nname = \"A \\\"quoted\\\" brain\" # comment\nbind_addr=\"x\"\n",
         )
         .unwrap();
-        assert_eq!(
-            string_value(&values, "brain", "name").as_deref(),
-            Some("A \"quoted\" brain")
-        );
+        assert_eq!(parsed.brain.name.as_deref(), Some("A \"quoted\" brain"));
     }
 
     #[test]
     fn secure_defaults_and_toggles() {
         let config = BrainConfig::default();
-        assert!(!config.enable_iroh_quic, "iroh must be opt-in");
         assert!(!config.require_auth);
-        assert!(!config.enable_local_import);
-        assert!(!config.iroh_allow_any_peer);
-        assert!(config.import_dir.ends_with(".local/share/velvet/imports"));
 
-        let values = parse_simple_toml(
-            "[brain]\niroh_enabled = true\nrequire_auth = true\niroh_allowed_peers = \"a, b\"\n",
+        let parsed: FileConfig = toml::from_str("[brain]\nrequire_auth = true\n").unwrap();
+        let mut config = BrainConfig::default();
+        apply_brain_file(&mut config, parsed).unwrap();
+        assert!(config.require_auth);
+
+        let sec_parsed: SecretsFile = toml::from_str(
+            "[secrets]\ntmdb_api_key = 'single-quoted-ok'\n[secrets.extra_slots]\ncomet = 'c'\n",
         )
         .unwrap();
-        let mut config = BrainConfig::default();
-        apply_brain_values(&mut config, &values).unwrap();
-        assert!(config.enable_iroh_quic && config.require_auth);
-        assert_eq!(config.iroh_allowed_peers, ["a", "b"]);
+        let mut sec = SecretConfig::default();
+        apply_secrets_file(&mut sec, sec_parsed);
+        assert_eq!(sec.tmdb_api_key.as_deref(), Some("single-quoted-ok"));
+        assert_eq!(sec.extra_slots.get("comet").map(String::as_str), Some("c"));
     }
 
     #[cfg(unix)]
@@ -667,5 +523,22 @@ torz = "torz-test"
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn malformed_secrets_toml_never_leaks_secret_in_error() {
+        let dir = temp_path("redact-secret");
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets_path = dir.join("secrets.toml");
+        let sentinel = "SENTINEL_SECRET_KEY_NEVER_LEAK_9981";
+        let malformed = format!("tmdb_api_key = \"{sentinel}\n");
+        let err = parse_secrets_sanitized(&malformed, &secrets_path).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            !rendered.contains(sentinel),
+            "secrets.toml parse error must never include credential text: {rendered}"
+        );
+        assert!(rendered.contains("line 1"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

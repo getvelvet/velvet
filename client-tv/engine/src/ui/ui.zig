@@ -112,8 +112,6 @@ const EP_LIST_TOP: f32 = 148.0;
 const EP_LIST_BOTTOM: f32 = 984.0; // never under the remote hints (1004..1040)
 const SEASON_STACK_BOTTOM: f32 = 968.0;
 
-const CANVAS_N = [3]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0 };
-
 /// Swappable Clay 10-foot cinema UI layout engine.
 /// Consumes `core.AppState` and produces `Clay_RenderCommandArray` in 1920x1080 virtual coordinates.
 pub const VelvetUi = struct {
@@ -313,17 +311,6 @@ pub const VelvetUi = struct {
         });
     }
 
-    fn textSpaced(s: []const u8, font: u16, size: u16, color: clay.Clay_Color, line_h: u16, spacing: u16) void {
-        clay_wrap.text(s, .{
-            .textColor = color,
-            .fontId = font,
-            .fontSize = size,
-            .lineHeight = line_h,
-            .letterSpacing = spacing,
-            .wrapMode = clay.CLAY_TEXT_WRAP_NONE,
-        });
-    }
-
     /// Micro-caps label with generous editorial tracking (+0.12em).
     fn microCaps(s: []const u8, color: clay.Clay_Color) void {
         text(s, theme.tracked(theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, 0.12), theme.SIZE_MICRO_CAPS, color, 24);
@@ -466,7 +453,6 @@ pub const VelvetUi = struct {
                 // With the serif category strip showing, the art finishes fading before the strip so the
                 // words sit on calm obsidian (no bright art behind small type).
                 .hero_height = if (app.section.isBrowsable() and app.tab.hasCategoryStrip()) 500.0 else 640.0,
-                .elapsed_secs = app.elapsed_secs,
             } },
         };
         open(.{
@@ -480,7 +466,7 @@ pub const VelvetUi = struct {
     /// Top bar: `velvet | ≡ Movies` (or `← Details`) on the left, local clock on the right.
     fn buildTopBar(self: *VelvetUi, app: *const core.AppState, label: []const u8, lead_icon: custom.IconKind, z: i16) void {
         // Soft top-edge vignette so the clock and topbar never wash out over bright backdrops
-        self.scrim(0, 0, theme.VIRTUAL_WIDTH, 148, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 0.68 }, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 0.0 }, false, z - 1);
+        self.scrim(0, 0, theme.VIRTUAL_WIDTH, 148, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.68 }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 }, false, z - 1);
         open(.{
             .layout = .{
                 .sizing = fixed(CONTENT_W, TOPBAR_H),
@@ -596,8 +582,8 @@ pub const VelvetUi = struct {
             self.buildBackdrop(app, if (browsable) .hero else .calm);
         } else {
             // Full-screen dwell/Trailer-key preview plays underneath: keep text legible with soft obsidian scrims.
-            self.scrim(0, 0, 1100, 1080, .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 0.86 }, .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 0.0 }, true, 1);
-            self.scrim(0, 440, 1920, 640, .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 0.0 }, .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 0.94 }, false, 2);
+            self.scrim(0, 0, 1100, 1080, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.86 }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 }, true, 1);
+            self.scrim(0, 440, 1920, 640, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.94 }, false, 2);
         }
 
         self.buildTopBar(app, app.section.label(), .menu, 10);
@@ -830,12 +816,12 @@ pub const VelvetUi = struct {
     }
 
     /// Peeking next row dissolves seamlessly full-width down to the screen bottom (no rectangular box edge).
-    fn peekFade(self: *VelvetUi, _: f32, _: f32, row_bottom: f32, grid_bottom: f32) void {
+    fn peekFade(self: *VelvetUi, row_bottom: f32, grid_bottom: f32) void {
         const top = row_bottom + 18.0;
         if (grid_bottom - top < 40.0) return;
         // Drawn at z=11 (above grid at z=10, below buildHints at z=12) full-width 0..1920 so there is zero seam.
-        self.scrim(0, top, theme.VIRTUAL_WIDTH, grid_bottom - top + 1.0, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 0.0 }, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 1.0 }, false, 11);
-        self.scrim(0, grid_bottom, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT - grid_bottom, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 1.0 }, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 1.0 }, false, 11);
+        self.scrim(0, top, theme.VIRTUAL_WIDTH, grid_bottom - top + 1.0, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 }, false, 11);
+        self.scrim(0, grid_bottom, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT - grid_bottom, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 }, false, 11);
     }
 
     fn buildPosterWall(self: *VelvetUi, app: *const core.AppState) void {
@@ -861,7 +847,7 @@ pub const VelvetUi = struct {
             close();
         }
         close();
-        if (rows > 1) self.peekFade(PAD_X, CONTENT_W, top + S.POSTER_H, GRID_BOTTOM);
+        if (rows > 1) self.peekFade(top + S.POSTER_H, GRID_BOTTOM);
     }
 
     fn buildLandscapeWall(self: *VelvetUi, app: *const core.AppState) void {
@@ -917,7 +903,7 @@ pub const VelvetUi = struct {
             close();
         }
         close();
-        if (rows > 1) self.peekFade(PAD_X, CONTENT_W, GRID_TOP_PLAIN + S.LANDSCAPE_H, GRID_BOTTOM);
+        if (rows > 1) self.peekFade(GRID_TOP_PLAIN + S.LANDSCAPE_H, GRID_BOTTOM);
     }
 
     // -------------------------------------------------------------------------
@@ -1146,7 +1132,7 @@ pub const VelvetUi = struct {
             }
             close();
             // Two full rows are always framed; only the third row peeks.
-            if (rows > 2) self.peekFade(RESULTS_X, w, RESULTS_TOP + S.SEARCH_ROW_PITCH + S.SEARCH_POSTER_H, GRID_BOTTOM);
+            if (rows > 2) self.peekFade(RESULTS_TOP + S.SEARCH_ROW_PITCH + S.SEARCH_POSTER_H, GRID_BOTTOM);
         }
 
         const in_results = app.focus_zone == .search_results;
@@ -1203,7 +1189,7 @@ pub const VelvetUi = struct {
         }
 
         space(1, 10);
-        text("SUBTITLES", theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, theme.COLOR_PEWTER, 24);
+        microCaps("SUBTITLES", theme.COLOR_PEWTER);
         space(1, 2);
 
         const subtitle_labels = [_][]const u8{
@@ -1884,8 +1870,8 @@ pub const VelvetUi = struct {
         // Seamless obsidian fade over the list's bottom edge extending cleanly to screen bottom (above list z=10, behind hints z=12).
         // Only with rows to fade: over "Loading episodes…" it would read as a stray darker rectangle.
         if (series.episodes.len > 0) {
-            self.scrim(EP_LIST_X - 24, EP_LIST_BOTTOM - 64, theme.VIRTUAL_WIDTH - (EP_LIST_X - 24), 65, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 0.0 }, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 1.0 }, false, 11);
-            self.scrim(EP_LIST_X - 24, EP_LIST_BOTTOM, theme.VIRTUAL_WIDTH - (EP_LIST_X - 24), theme.VIRTUAL_HEIGHT - EP_LIST_BOTTOM, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 1.0 }, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 1.0 }, false, 11);
+            self.scrim(EP_LIST_X - 24, EP_LIST_BOTTOM - 64, theme.VIRTUAL_WIDTH - (EP_LIST_X - 24), 65, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 }, false, 11);
+            self.scrim(EP_LIST_X - 24, EP_LIST_BOTTOM, theme.VIRTUAL_WIDTH - (EP_LIST_X - 24), theme.VIRTUAL_HEIGHT - EP_LIST_BOTTOM, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 }, false, 11);
         }
 
         self.buildHints(self.fmt("Back to {s}", .{app.section.label()}), "Play", "Hold OK for sources", 10);
@@ -2116,10 +2102,8 @@ pub const VelvetUi = struct {
     fn buildPlaybackOsd(self: *VelvetUi, app: *const core.AppState) void {
         const a = app.osd_alpha.value;
         if (a <= 0.01) return;
-        const canvas = [3]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0 };
-
-        self.scrim(0, 0, theme.VIRTUAL_WIDTH, 280, .{ canvas[0], canvas[1], canvas[2], 0.90 * a }, .{ canvas[0], canvas[1], canvas[2], 0.0 }, false, 20);
-        self.scrim(0, 740, theme.VIRTUAL_WIDTH, 340, .{ canvas[0], canvas[1], canvas[2], 0.0 }, .{ canvas[0], canvas[1], canvas[2], 0.94 * a }, false, 20);
+        self.scrim(0, 0, theme.VIRTUAL_WIDTH, 280, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.90 * a }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 }, false, 20);
+        self.scrim(0, 740, theme.VIRTUAL_WIDTH, 340, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.94 * a }, false, 20);
 
         // Top: serif title + quiet stream line; right: clock + Ends at
         openAbs(PAD_X, 52, CONTENT_W, 110, 22, clay.CLAY_LEFT_TO_RIGHT, 20);

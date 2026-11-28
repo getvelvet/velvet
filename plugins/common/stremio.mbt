@@ -1,6 +1,24 @@
 // Stremio addon protocol helpers shared by Torrentio, Comet, and Torz.
 
 ///|
+/// Shared Stremio addon scrape flow: build the stream path, fetch JSON, and
+/// parse raw streams with consistent provider-prefixed errors.
+pub fn scrape_stremio(
+  provider : String,
+  base_url : String,
+  query : @types.ScrapeQuery,
+) -> Result[Array[@types.RawStream], String] {
+  let path = match stremio_path(query) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  match get_json("\{base_url}/stream/\{path}") {
+    Ok(body) => Ok(parse_streams(provider, body))
+    Err(e) => Err("\{provider}: " + e)
+  }
+}
+
+///|
 /// `movie/tt0133093.json` or `series/tt0944947:1:2.json`.
 pub fn stremio_path(q : @types.ScrapeQuery) -> Result[String, String] {
   let imdb = match q.ids.imdb {
@@ -42,12 +60,11 @@ fn or_else(a : String?, b : String?) -> String? {
 }
 
 ///|
-/// Parse a Stremio `{ "streams": [...] }` response into Velvet raw streams.
-/// `require_hash` drops url-only entries (addon notices, playback proxies).
+/// Parse a Stremio `{ "streams": [...] }` response into Velvet raw streams,
+/// dropping url-only entries (addon notices, playback proxies) without an infoHash.
 pub fn parse_streams(
   provider : String,
   body : Json,
-  require_hash~ : Bool = true,
 ) -> Array[@types.RawStream] {
   let out : Array[@types.RawStream] = []
   for s in get_arr(body, "streams") {
@@ -56,7 +73,7 @@ pub fn parse_streams(
       None => None
     }
     let direct_url = get_str(s, "url")
-    if info_hash is None && (require_hash || direct_url is None) {
+    if info_hash is None {
       continue
     }
     let name = get_str(s, "name").unwrap_or("")

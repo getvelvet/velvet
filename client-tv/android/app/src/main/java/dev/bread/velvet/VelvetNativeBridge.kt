@@ -30,11 +30,8 @@ object VelvetNativeBridge {
         "lib$LIBRARY.so could not be loaded"
     }
 
-    val isAvailable: Boolean get() = loadError == null
-
     /** Optional directory for GLES 3.0 compiled shader binaries (`glProgramBinary`). Call before [nativeInit]. */
     external fun nativeSetShaderCacheDir(dirPath: String)
-
     external fun nativeInit(width: Int, height: Int)
 
     external fun nativeResize(width: Int, height: Int)

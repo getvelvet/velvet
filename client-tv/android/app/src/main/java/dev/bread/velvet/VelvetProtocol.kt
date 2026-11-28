@@ -370,23 +370,20 @@ object StreamPayloads {
      */
     fun prepareForEngine(responseJson: String): String {
         val root = parseObject(responseJson) ?: return responseJson
-        val autoPlay = root.optJSONObject("auto_play")
-        if (autoPlay != null) {
-            val id = autoPlay.str("id")
-            if (id != null && autoPlay.str("direct_url") == null) {
-                autoPlay.put("direct_url", PLACEHOLDER + id)
+        fun ensurePlaceholder(candidate: JSONObject) {
+            val id = candidate.str("id")
+            if (id != null && candidate.str("direct_url") == null) {
+                candidate.put("direct_url", PLACEHOLDER + id)
             }
         }
+        root.optJSONObject("auto_play")?.let(::ensurePlaceholder)
         val orig = root.optJSONArray("candidates")
         if (orig != null) {
             val trimmed = JSONArray()
             val limit = minOf(orig.length(), MAX_ENGINE_CANDIDATES)
             for (i in 0 until limit) {
                 val candidate = orig.optJSONObject(i) ?: continue
-                val id = candidate.str("id")
-                if (id != null && candidate.str("direct_url") == null) {
-                    candidate.put("direct_url", PLACEHOLDER + id)
-                }
+                ensurePlaceholder(candidate)
                 trimmed.put(candidate)
             }
             root.put("candidates", trimmed)

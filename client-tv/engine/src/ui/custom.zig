@@ -73,7 +73,6 @@ pub const AmbientBackdrop = struct {
     focus_rgb: core.Rgb,
     mode: BackdropMode,
     hero_height: f32,
-    elapsed_secs: f32,
 };
 
 pub const MediaCard = struct {
