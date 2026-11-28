@@ -1,0 +1,397 @@
+package dev.bread.velvet
+
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+
+// Pure wire-format helpers (no Android types, so they run in JVM unit tests).
+// Canonical structs: crates/velvet-proto/src/lib.rs.
+
+/** Android's `optString` turns JSON null into the text "null"; these do not. */
+fun JSONObject.str(name: String): String? =
+    if (isNull(name)) null else optString(name).takeIf { it.isNotEmpty() }
+
+fun JSONObject.intOrNull(name: String): Int? {
+    if (isNull(name)) return null
+    val value = optDouble(name)
+    return if (value.isNaN()) null else value.toInt()
+}
+
+fun JSONObject.doubleOrNull(name: String): Double? {
+    if (isNull(name)) return null
+    return optDouble(name).takeIf { !it.isNaN() && !it.isInfinite() }
+}
+
+fun JSONArray.objects(): List<JSONObject> = (0 until length()).mapNotNull { optJSONObject(it) }
+
+private fun parseObject(json: String): JSONObject? =
+    try {
+        JSONObject(json)
+    } catch (_: org.json.JSONException) {
+        null
+    }
+
+/** D-pad codes shared by the JNI ABI (`code`) and `velvet_proto::DpadAction` (`wire`). */
+enum class DpadAction(val code: Int, val wire: String) {
+    UP(0, "up"),
+    DOWN(1, "down"),
+    LEFT(2, "left"),
+    RIGHT(3, "right"),
+    SELECT(4, "select"),
+    LONG_SELECT(5, "long_select"),
+    BACK(6, "back"),
+    HOME(7, "home"),
+    PLAY_PAUSE(8, "play_pause"),
+    TRAILER(9, "trailer");
+
+    companion object {
+        fun fromWire(value: String?): DpadAction? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+/** Commands the Zig UI returns from `nativePollCommand()`. */
+sealed interface EngineCommand {
+    data class PlayMedia(val mediaId: String, val season: Int?, val episode: Int?) : EngineCommand
+    data class FetchStreams(val mediaId: String, val season: Int?, val episode: Int?) : EngineCommand
+    data class PlayStream(
+        val url: String,
+        val title: String,
+        val badge: String,
+        val streamId: String?,
+    ) : EngineCommand
+
+    /** `muted == null` lets the shell decide: muted on dwell, audible after the Trailer key. */
+    data class PlayTrailer(val url: String?, val mediaId: String?, val muted: Boolean?) : EngineCommand
+    data object StopTrailer : EngineCommand
+    data object PlaybackToggle : EngineCommand
+    data class Seek(val secs: Double, val relative: Boolean) : EngineCommand
+    data object CycleAudio : EngineCommand
+    data object CycleSubtitle : EngineCommand
+    data class Search(val query: String) : EngineCommand
+
+    // Optional extensions beyond the required set.
+    data class LoadArt(val key: String) : EngineCommand
+    data object StopPlayback : EngineCommand
+    data object Exit : EngineCommand
+
+    companion object {
+        fun parse(json: String): EngineCommand? {
+            val o = parseObject(json) ?: return null
+            val season = o.intOrNull("season")
+            val episode = o.intOrNull("episode")
+            return when (o.str("cmd")) {
+                "play_media" -> o.str("media_id")?.let { PlayMedia(it, season, episode) }
+                "fetch_streams" -> o.str("media_id")?.let { FetchStreams(it, season, episode) }
+                "play_stream" -> {
+                    val url = o.str("url")
+                    val streamId = o.str("stream_id")
+                    if (url == null && streamId == null) {
+                        null
+                    } else {
+                        PlayStream(url.orEmpty(), o.str("title").orEmpty(), o.str("badge").orEmpty(), streamId)
+                    }
+                }
+                "play_trailer" -> {
+                    val url = o.str("url")
+                    val mediaId = o.str("media_id")
+                    if (url == null && mediaId == null) {
+                        null
+                    } else {
+                        PlayTrailer(url, mediaId, if (o.isNull("muted")) null else o.optBoolean("muted"))
+                    }
+                }
+                "stop_trailer" -> StopTrailer
+                "playback_toggle" -> PlaybackToggle
+                "seek" -> o.doubleOrNull("secs")?.let {
+                    // Absolute by default. A negative position is meaningless, so it is a skip.
+                    Seek(it, o.optBoolean("relative", false) || it < 0)
+                }
+                "cycle_audio" -> CycleAudio
+                "cycle_subtitle" -> CycleSubtitle
+                // An empty query is meaningful: it clears the results.
+                "search" -> if (o.isNull("query")) null else Search(o.optString("query"))
+                "load_art" -> o.str("key")?.let { LoadArt(it) }
+                "stop" -> StopPlayback
+                "exit" -> Exit
+                else -> null
+            }
+        }
+    }
+}
+
+enum class PlaybackAction(val wire: String) {
+    PLAY("play"),
+    PAUSE("pause"),
+    TOGGLE("toggle"),
+    SEEK("seek"),
+    STOP("stop"),
+    AUDIO_TRACK_NEXT("audio_track_next"),
+    SUBTITLE_TRACK_NEXT("subtitle_track_next");
+
+    companion object {
+        fun fromWire(value: String?): PlaybackAction? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+/** The subset of `velvet_proto::RemoteEvent` a TV acts on. */
+sealed interface RemoteCommand {
+    data class Dpad(val action: DpadAction) : RemoteCommand
+    data class PlayMedia(
+        val mediaId: String,
+        val season: Int?,
+        val episode: Int?,
+        val streamId: String?,
+    ) : RemoteCommand
+
+    data class Control(val action: PlaybackAction, val seekSecs: Double?) : RemoteCommand
+    data class SearchText(val query: String) : RemoteCommand
+
+    companion object {
+        /** Returns null for other devices' commands and for events a TV only ever sends. */
+        fun parse(json: String, deviceId: String): RemoteCommand? {
+            val o = parseObject(json) ?: return null
+            if (o.str("target_device_id") != deviceId) return null
+            return when (o.str("type")) {
+                "dpad" -> DpadAction.fromWire(o.str("action"))?.let { Dpad(it) }
+                "play_media" -> o.str("media_id")?.let {
+                    PlayMedia(it, o.intOrNull("season"), o.intOrNull("episode"), o.str("stream_id"))
+                }
+                "playback_control" -> PlaybackAction.fromWire(o.str("action"))?.let {
+                    Control(it, o.doubleOrNull("seek_secs"))
+                }
+                "search_text" -> if (o.isNull("query")) null else SearchText(o.optString("query"))
+                else -> null
+            }
+        }
+    }
+}
+
+object BrainUrls {
+    /** Accepts "host:port" or a full http(s) URL; returns it without a trailing slash. */
+    fun normalize(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val withScheme = if ("://" in trimmed) trimmed else "http://$trimmed"
+        val url = withScheme.toHttpUrlOrNull() ?: return null
+        return url.newBuilder().query(null).fragment(null).build().toString().trimEnd('/')
+    }
+
+    /** Joins a brain-relative path onto the base; absolute http(s) URLs pass through. */
+    fun resolve(base: String, path: String): String? {
+        if (isHttp(path)) return path
+        if ("://" in path) return null
+        return "$base/${path.trimStart('/')}".toHttpUrlOrNull()?.toString()
+    }
+
+    /** The player only ever opens http(s), whatever the brain or engine hands over. */
+    fun isHttp(url: String): Boolean =
+        url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+}
+
+/** "movie:474350" -> (movie, 474350). */
+data class MediaRef(val kind: String, val tmdbId: Long?) {
+    companion object {
+        fun parse(mediaId: String): MediaRef {
+            val parts = mediaId.split(':')
+            val kind = parts.first().takeIf { it == "movie" || it == "series" || it == "anime" } ?: "movie"
+            return MediaRef(kind, parts.getOrNull(1)?.toLongOrNull())
+        }
+    }
+}
+
+object StreamPayloads {
+    private const val PLACEHOLDER = "velvet-stream:"
+
+    /**
+     * Debrid candidates often have no `direct_url` until `/streams/play`. The engine only
+     * echoes a URL back in `play_stream`, so give those a placeholder that names the candidate.
+     */
+    fun prepareForEngine(responseJson: String): String {
+        val root = parseObject(responseJson) ?: return responseJson
+        val all = root.optJSONArray("candidates")?.objects().orEmpty() +
+            listOfNotNull(root.optJSONObject("auto_play"))
+        for (candidate in all) {
+            val id = candidate.str("id") ?: continue
+            if (candidate.str("direct_url") == null) candidate.put("direct_url", PLACEHOLDER + id)
+        }
+        return root.toString()
+    }
+
+    /** Finds the candidate a `play_stream` command or a remote `stream_id` refers to. */
+    fun findCandidate(response: JSONObject?, url: String?, streamId: String?): JSONObject? {
+        response ?: return null
+        val wanted = streamId ?: url?.takeIf { it.startsWith(PLACEHOLDER) }?.removePrefix(PLACEHOLDER)
+        val all = response.optJSONArray("candidates")?.objects().orEmpty() +
+            listOfNotNull(response.optJSONObject("auto_play"))
+        if (wanted != null) return all.firstOrNull { it.str("id") == wanted }
+        return url?.let { u -> all.firstOrNull { it.str("direct_url") == u } }
+    }
+
+    /** e.g. "4K · DV · HEVC · AC3 5.1 · Optical native". */
+    fun badge(candidate: JSONObject, audioOutput: AudioOutput): String {
+        val parsed = candidate.optJSONObject("parsed") ?: JSONObject()
+        val parts = mutableListOf<String>()
+        when (val resolution = parsed.intOrNull("resolution") ?: 0) {
+            0 -> Unit
+            2160 -> parts += "4K"
+            else -> parts += "${resolution}p"
+        }
+        for (key in listOf("hdr", "codec")) {
+            parsed.str(key)?.takeIf { it != "UNKNOWN" && it != "SDR" }?.let { parts += it }
+        }
+        parsed.str("audio")?.takeIf { it != "UNKNOWN" }?.let { audio ->
+            parts += listOfNotNull(audio, parsed.str("channels")).joinToString(" ")
+        }
+        if (audioOutput == AudioOutput.OPTICAL_SPDIF) {
+            when (candidate.str("optical_badge")) {
+                "optical_native" -> parts += "Optical native"
+                "optical_downmix" -> parts += "Optical downmix"
+                "optical_heavy" -> parts += "Optical heavy downmix"
+            }
+        }
+        return parts.joinToString(" · ")
+    }
+
+    /**
+     * Body for `POST /api/v1/streams/play`. velvet-proto has no struct for it yet, so the
+     * selector fields are sent flat (what the architecture doc names) plus the whole candidate.
+     */
+    fun playRequest(candidate: JSONObject, context: PlayContext, deviceId: String): JSONObject {
+        val body = JSONObject()
+            .put("media_id", context.mediaId)
+            .put("device_id", deviceId)
+            .put("stream_id", candidate.str("id"))
+            .putOpt("season", context.season)
+            .putOpt("episode", context.episode)
+        for (key in listOf("info_hash", "file_idx", "provider", "debrid_provider")) {
+            if (!candidate.isNull(key)) body.put(key, candidate.get(key))
+        }
+        return body.put("candidate", candidate)
+    }
+
+    fun playableUrl(response: JSONObject): String? =
+        listOf("url", "direct_url", "stream_url")
+            .firstNotNullOfOrNull { response.str(it) }
+            ?.takeIf { BrainUrls.isHttp(it) }
+}
+
+/** What is being resolved or played: enough to resolve streams and report progress. */
+data class PlayContext(
+    val mediaId: String,
+    val kind: String,
+    val title: String,
+    val season: Int?,
+    val episode: Int?,
+    val item: JSONObject?,
+) {
+    val subtitle: String?
+        get() = if (season != null && episode != null) "S$season · E$episode" else null
+
+    /** Saved position to resume from, or 0 for a fresh start. */
+    fun resumeSecs(): Double {
+        val progress = item?.optJSONObject("progress") ?: return 0.0
+        if (progress.optBoolean("watched")) return 0.0
+        if (kind != "movie" &&
+            (progress.intOrNull("season") != season || progress.intOrNull("episode") != episode)
+        ) {
+            return 0.0
+        }
+        val position = progress.doubleOrNull("position_secs") ?: return 0.0
+        return if (position > 30) position else 0.0
+    }
+
+    /** Body for `POST /api/v1/streams/resolve` (`velvet_proto::StreamResolveRequest`). */
+    fun resolveRequest(deviceId: String): JSONObject {
+        val ids = item?.optJSONObject("ids")
+            ?: JSONObject()
+                .put("tmdb", MediaRef.parse(mediaId).tmdbId ?: JSONObject.NULL)
+                .put("imdb", JSONObject.NULL)
+                .put("trakt", JSONObject.NULL)
+        return JSONObject()
+            .put("media_id", mediaId)
+            .put("ids", ids)
+            .put("kind", kind)
+            .put("title", title)
+            .put("year", item?.intOrNull("year") ?: JSONObject.NULL)
+            .put("season", season ?: JSONObject.NULL)
+            .put("episode", episode ?: JSONObject.NULL)
+            .put("device_id", deviceId)
+    }
+
+    companion object {
+        /** Series without an explicit episode continue where the viewer was, else S1E1. */
+        fun of(mediaId: String, item: JSONObject?, season: Int?, episode: Int?): PlayContext {
+            val kind = item?.str("kind") ?: MediaRef.parse(mediaId).kind
+            val progress = item?.optJSONObject("progress")
+            val episodic = kind != "movie"
+            return PlayContext(
+                mediaId = mediaId,
+                kind = kind,
+                title = item?.str("title") ?: mediaId,
+                season = season ?: if (episodic) progress?.intOrNull("season") ?: 1 else null,
+                episode = episode ?: if (episodic) progress?.intOrNull("episode") ?: 1 else null,
+                item = item,
+            )
+        }
+    }
+}
+
+object ProgressReports {
+    private const val WATCHED_PERCENT = 90.0
+
+    /** `velvet_proto::WatchProgress`, or null when there is nothing worth saving. */
+    fun build(
+        context: PlayContext,
+        positionSecs: Double,
+        durationSecs: Double,
+        ended: Boolean = false,
+        now: Instant = Instant.now(),
+    ): JSONObject? {
+        if (durationSecs <= 0 || (!ended && positionSecs < 5)) return null
+        val position = if (ended) durationSecs else positionSecs.coerceAtMost(durationSecs)
+        val percent = (position / durationSecs * 100).coerceIn(0.0, 100.0)
+        return JSONObject()
+            .put("media_id", context.mediaId)
+            .put("kind", context.kind)
+            .put("title", context.title)
+            .put("season", context.season ?: JSONObject.NULL)
+            .put("episode", context.episode ?: JSONObject.NULL)
+            .put("position_secs", position)
+            .put("duration_secs", durationSecs)
+            .put("percent", percent)
+            .put("watched", percent >= WATCHED_PERCENT)
+            .put("last_played", now.truncatedTo(ChronoUnit.MILLIS).toString())
+    }
+}
+
+/**
+ * Search results reach the engine as an extra rail. The engine jumps to search whenever that
+ * rail is first, so it only leads when the results are new; later refreshes put it last.
+ */
+object SearchRail {
+    const val ID = "search"
+
+    fun compose(
+        homeJson: String?,
+        query: String,
+        results: JSONArray,
+        lead: Boolean,
+        now: Instant = Instant.now(),
+    ): String {
+        val home = homeJson?.let { parseObject(it) }
+            ?: JSONObject()
+                .put("generated_at", now.truncatedTo(ChronoUnit.MILLIS).toString())
+                .put("brain_name", "Velvet Brain")
+        val search = JSONObject()
+            .put("id", ID)
+            .put("section", ID)
+            .put("title", "Search: $query")
+            .put("card_style", "poster")
+            .put("items", results)
+        val others = home.optJSONArray("rails")?.objects().orEmpty().filter { it.str("id") != ID }
+        val ordered = if (lead) listOf(search) + others else others + search
+        return home.put("rails", JSONArray(ordered)).toString()
+    }
+}

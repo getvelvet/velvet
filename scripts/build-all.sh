@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$HOME/.local/bin:$HOME/.moon/bin:$PATH"
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
+if command -v mise >/dev/null 2>&1; then
+  JAVA_HOME="${JAVA_HOME:-$(mise where java@temurin-17.0.21+9 2>/dev/null || true)}"
+  export JAVA_HOME
+  [ -n "${JAVA_HOME:-}" ] && export PATH="$JAVA_HOME/bin:$PATH"
+fi
+
+echo "==> [1/4] Building MoonBit WIT provider components..."
+if [ -x "$ROOT/plugins/build.sh" ]; then
+  (cd "$ROOT" && ./plugins/build.sh)
+fi
+
+echo "==> [2/4] Building Rust workspace (Goose ranker + Turso DB + Wasmtime + Iroh brain)..."
+(cd "$ROOT" && cargo build --release --workspace)
+
+echo "==> [3/4] Cross-compiling Zig + Clay + GLES 3.2 TV engine (armv7 + arm64 + desktop sim)..."
+(
+  cd "$ROOT/client-tv/engine"
+  zig build
+  zig build android-armv7
+  zig build android-arm64
+)
+
+mkdir -p "$ROOT/client-tv/android/app/src/main/jniLibs/armeabi-v7a"
+mkdir -p "$ROOT/client-tv/android/app/src/main/jniLibs/arm64-v8a"
+cp "$ROOT/client-tv/engine/zig-out/android-armv7/libvelvet_engine.so" \
+   "$ROOT/client-tv/android/app/src/main/jniLibs/armeabi-v7a/libvelvet_engine.so"
+cp "$ROOT/client-tv/engine/zig-out/android-arm64/libvelvet_engine.so" \
+   "$ROOT/client-tv/android/app/src/main/jniLibs/arm64-v8a/libvelvet_engine.so"
+
+echo "==> [4/4] Building multi-ABI zero-GMS Android TV / Fire TV APK..."
+(cd "$ROOT/client-tv/android" && ./gradlew assembleDebug)
+
+echo "==> Build complete:"
+ls -lh "$ROOT/target/release/velvet-brain" \
+       "$ROOT/client-tv/android/app/build/outputs/apk/debug/app-debug.apk"

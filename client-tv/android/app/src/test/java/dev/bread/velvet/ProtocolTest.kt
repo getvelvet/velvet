@@ -1,0 +1,186 @@
+package dev.bread.velvet
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.Instant
+
+class ProtocolTest {
+    @Test
+    fun parsesEveryRequiredEngineCommand() {
+        fun parse(json: String) = EngineCommand.parse(json)
+        assertEquals(EngineCommand.PlayMedia("movie:1", null, null), parse("""{"cmd":"play_media","media_id":"movie:1"}"""))
+        assertEquals(EngineCommand.FetchStreams("series:2", 3, 4), parse("""{"cmd":"fetch_streams","media_id":"series:2","season":3,"episode":4}"""))
+        assertEquals(
+            EngineCommand.PlayStream("http://x/v.mkv", "T", "B", null),
+            parse("""{"cmd":"play_stream","url":"http://x/v.mkv","title":"T","badge":"B"}"""),
+        )
+        assertEquals(EngineCommand.PlayTrailer("http://x/t.mp4", null, null), parse("""{"cmd":"play_trailer","url":"http://x/t.mp4"}"""))
+        assertEquals(EngineCommand.StopTrailer, parse("""{"cmd":"stop_trailer"}"""))
+        assertEquals(EngineCommand.PlaybackToggle, parse("""{"cmd":"playback_toggle"}"""))
+        assertEquals(EngineCommand.Seek(90.5, false), parse("""{"cmd":"seek","secs":90.5}"""))
+        assertEquals(EngineCommand.CycleAudio, parse("""{"cmd":"cycle_audio"}"""))
+        assertEquals(EngineCommand.CycleSubtitle, parse("""{"cmd":"cycle_subtitle"}"""))
+        assertEquals(EngineCommand.Search("dune"), parse("""{"cmd":"search","query":"dune"}"""))
+    }
+
+    @Test
+    fun negativeSeekIsASkipAndBadCommandsAreIgnored() {
+        assertEquals(EngineCommand.Seek(-15.0, true), EngineCommand.parse("""{"cmd":"seek","secs":-15}"""))
+        assertEquals(EngineCommand.Search(""), EngineCommand.parse("""{"cmd":"search","query":""}"""))
+        assertNull(EngineCommand.parse("""{"cmd":"search"}"""))
+        assertNull(EngineCommand.parse("not json"))
+        assertNull(EngineCommand.parse("""{"cmd":"play_media","media_id":null}"""))
+        assertNull(EngineCommand.parse("""{"cmd":"seek"}"""))
+        assertNull(EngineCommand.parse("""{"cmd":"format_disk"}"""))
+    }
+
+    @Test
+    fun remoteCommandsOnlyApplyToTheTargetedTv() {
+        val dpad = """{"type":"dpad","target_device_id":"tv-1","action":"long_select"}"""
+        assertEquals(RemoteCommand.Dpad(DpadAction.LONG_SELECT), RemoteCommand.parse(dpad, "tv-1"))
+        assertNull(RemoteCommand.parse(dpad, "tv-2"))
+        assertEquals(
+            RemoteCommand.Control(PlaybackAction.SEEK, 120.0),
+            RemoteCommand.parse("""{"type":"playback_control","target_device_id":"tv-1","action":"seek","seek_secs":120}""", "tv-1"),
+        )
+        assertEquals(
+            RemoteCommand.PlayMedia("movie:9", null, null, null),
+            RemoteCommand.parse(
+                """{"type":"play_media","target_device_id":"tv-1","media_id":"movie:9","season":null,"episode":null,"stream_id":null}""",
+                "tv-1",
+            ),
+        )
+        assertNull(RemoteCommand.parse("""{"type":"device_list","devices":[]}""", "tv-1"))
+    }
+
+    @Test
+    fun dpadCodesMatchTheJniContract() {
+        assertEquals((0..9).toList(), DpadAction.entries.map { it.code })
+        assertEquals(
+            listOf("up", "down", "left", "right", "select", "long_select", "back", "home", "play_pause", "trailer"),
+            DpadAction.entries.map { it.wire },
+        )
+    }
+
+    @Test
+    fun brainUrlsNormaliseAndRejectOtherSchemes() {
+        assertEquals("http://192.168.1.5:7420", BrainUrls.normalize(" 192.168.1.5:7420/ "))
+        assertEquals("https://brain.example.ts.net", BrainUrls.normalize("https://brain.example.ts.net/"))
+        assertNull(BrainUrls.normalize("file:///sdcard/x"))
+        assertNull(BrainUrls.normalize(""))
+        assertEquals("http://b:7420/api/v1/artwork/poster/a.webp", BrainUrls.resolve("http://b:7420", "/api/v1/artwork/poster/a.webp"))
+        assertNull(BrainUrls.resolve("http://b:7420", "content://media/1"))
+    }
+
+    @Test
+    fun candidatesWithoutAUrlSurviveTheRoundTripThroughTheEngine() {
+        val raw = """{"elapsed_ms":1,"auto_play":{"id":"a","direct_url":null},
+            "candidates":[{"id":"a","direct_url":null},{"id":"b","direct_url":"http://cdn/b.mkv"}]}"""
+        val forEngine = JSONObject(StreamPayloads.prepareForEngine(raw))
+        val echoed = forEngine.getJSONArray("candidates").getJSONObject(0).getString("direct_url")
+        val original = JSONObject(raw)
+        val found = StreamPayloads.findCandidate(original, echoed, null)!!
+        assertEquals("a", found.getString("id"))
+        assertTrue("the brain's copy keeps no placeholder", found.isNull("direct_url"))
+        assertEquals("b", StreamPayloads.findCandidate(original, "http://cdn/b.mkv", null)!!.getString("id"))
+        assertNull(StreamPayloads.findCandidate(original, "http://cdn/other.mkv", null))
+    }
+
+    @Test
+    fun playableUrlNeverAcceptsNonHttpSchemes() {
+        assertEquals("https://cdn/x", StreamPayloads.playableUrl(JSONObject("""{"url":null,"direct_url":"https://cdn/x"}""")))
+        assertNull(StreamPayloads.playableUrl(JSONObject("""{"url":"file:///data/data/x"}""")))
+    }
+
+    @Test
+    fun badgeShowsOpticalCompatibilityOnlyOnOpticalOutput() {
+        val candidate = JSONObject(
+            """{"optical_badge":"optical_native","parsed":{"resolution":2160,"hdr":"DV","codec":"HEVC","audio":"AC3","channels":"5.1"}}""",
+        )
+        assertEquals("4K · DV · HEVC · AC3 5.1 · Optical native", StreamPayloads.badge(candidate, AudioOutput.OPTICAL_SPDIF))
+        assertEquals("4K · DV · HEVC · AC3 5.1", StreamPayloads.badge(candidate, AudioOutput.HDMI_EARC))
+    }
+
+    @Test
+    fun seriesResumeOnTheSavedEpisodeOnly() {
+        val item = JSONObject(
+            """{"id":"series:5","kind":"series","title":"S","ids":{"tmdb":5},"year":2020,
+               "progress":{"season":2,"episode":7,"position_secs":600,"watched":false}}""",
+        )
+        val resumed = PlayContext.of("series:5", item, null, null)
+        assertEquals(2 to 7, resumed.season to resumed.episode)
+        assertEquals(600.0, resumed.resumeSecs(), 0.0)
+        assertEquals(0.0, PlayContext.of("series:5", item, 2, 8).resumeSecs(), 0.0)
+
+        val request = resumed.resolveRequest("tv-1")
+        assertEquals(
+            setOf("media_id", "ids", "kind", "title", "year", "season", "episode", "device_id"),
+            request.keys().asSequence().toSet(),
+        )
+    }
+
+    @Test
+    fun unknownMediaStillResolvesFromItsId() {
+        val request = PlayContext.of("movie:474350", null, null, null).resolveRequest("tv-1")
+        assertEquals("movie", request.getString("kind"))
+        assertEquals(474350, request.getJSONObject("ids").getInt("tmdb"))
+        assertTrue(request.isNull("season"))
+    }
+
+    @Test
+    fun progressMarksWatchedAtNinetyPercentAndSkipsAccidentalStarts() {
+        val context = PlayContext.of("movie:1", null, null, null)
+        val now = Instant.parse("2026-11-28T10:00:00.123456Z")
+        assertNull(ProgressReports.build(context, 2.0, 6000.0, now = now))
+        assertNull(ProgressReports.build(context, 100.0, 0.0, now = now))
+        val half = ProgressReports.build(context, 3000.0, 6000.0, now = now)!!
+        assertEquals(50.0, half.getDouble("percent"), 0.001)
+        assertEquals(false, half.getBoolean("watched"))
+        assertEquals("2026-11-28T10:00:00.123Z", half.getString("last_played"))
+        assertEquals(true, ProgressReports.build(context, 5500.0, 6000.0, now = now)!!.getBoolean("watched"))
+        assertEquals(100.0, ProgressReports.build(context, 0.0, 6000.0, ended = true, now = now)!!.getDouble("percent"), 0.001)
+    }
+
+    @Test
+    fun searchRailLeadsOnlyWhenNewAndReplacesAnyPreviousSearch() {
+        val home = """{"brain_name":"b","generated_at":"x","rails":[{"id":"search"},{"id":"cw"}]}"""
+        fun rails(lead: Boolean) =
+            JSONObject(SearchRail.compose(home, "dune", JSONArray("""[{"id":"movie:1"}]"""), lead))
+                .getJSONArray("rails").objects()
+        assertEquals(listOf("search", "cw"), rails(lead = true).map { it.getString("id") })
+        assertEquals(listOf("cw", "search"), rails(lead = false).map { it.getString("id") })
+        assertEquals("poster", rails(lead = true).first().getString("card_style"))
+    }
+
+    @Test
+    fun artworkPrefetchNeverOverflowsTheEngineTextureCache() {
+        val rails = (0 until 10).joinToString(",") { rail ->
+            val items = (0 until 20).joinToString(",") { """{"poster_path":"/p/$rail-$it","backdrop_path":"/b/$rail-$it"}""" }
+            """{"card_style":"poster","items":[$items]}"""
+        }
+        assertEquals(ArtworkPlan.MAX_PREFETCH, ArtworkPlan.forHome(JSONObject("""{"rails":[$rails]}""")).size)
+    }
+
+    @Test
+    fun artworkPlanKeysAreTheJsonPathsAndFirstHeroLoadsFirst() {
+        val home = JSONObject(
+            """{"rails":[{"card_style":"landscape","items":[
+                {"backdrop_path":"/api/v1/artwork/backdrop/b.webp","clearlogo_path":"/api/v1/artwork/clearlogo/c.webp",
+                 "landscape_path":"/api/v1/artwork/landscape/l.webp","poster_path":"/api/v1/artwork/poster/p.webp"}]}]}""",
+        )
+        val plan = ArtworkPlan.forHome(home)
+        assertEquals(
+            listOf(
+                "/api/v1/artwork/backdrop/b.webp",
+                "/api/v1/artwork/clearlogo/c.webp",
+                "/api/v1/artwork/landscape/l.webp",
+            ),
+            plan.map { it.key },
+        )
+        assertEquals(ArtVariant.CLEARLOGO, ArtVariant.fromPath(plan[1].key))
+    }
+}

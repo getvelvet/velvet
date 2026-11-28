@@ -1,0 +1,170 @@
+const std = @import("std");
+const engine = @import("engine.zig");
+
+const jni = @cImport({
+    @cInclude("jni.h");
+});
+
+comptime {
+    // Ensure plain-C `velvet_*` symbols are retained in the compiled shared library as well.
+    _ = engine.velvet_init;
+    _ = engine.velvet_resize;
+    _ = engine.velvet_frame;
+    _ = engine.velvet_on_dpad;
+    _ = engine.velvet_set_home_json;
+    _ = engine.velvet_set_streams_json;
+    _ = engine.velvet_set_playback_state;
+    _ = engine.velvet_poll_command;
+    _ = engine.velvet_upload_texture_rgba;
+    _ = engine.velvet_destroy;
+}
+
+fn withJString(env: [*c]jni.JNIEnv, jstr: jni.jstring, ctx: anytype, comptime func: anytype) void {
+    if (env == null or jstr == null) return;
+    const fns = env.*.*;
+    const get_fn = fns.GetStringUTFChars orelse return;
+    const rel_fn = fns.ReleaseStringUTFChars orelse return;
+    const chars = get_fn(env, jstr, null) orelse return;
+    defer rel_fn(env, jstr, chars);
+    func(ctx, std.mem.span(chars));
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeInit(
+    _: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    width: jni.jint,
+    height: jni.jint,
+) callconv(.C) void {
+    _ = engine.velvet_init(width, height);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeResize(
+    _: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    width: jni.jint,
+    height: jni.jint,
+) callconv(.C) void {
+    engine.velvet_resize(width, height);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeFrame(
+    _: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    dt_seconds: jni.jfloat,
+) callconv(.C) void {
+    engine.velvet_frame(dt_seconds);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnDpad(
+    _: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    action_code: jni.jint,
+) callconv(.C) void {
+    engine.velvet_on_dpad(action_code);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetHomeJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    withJString(env, json, eng, struct {
+        fn call(e: *engine.VelvetEngine, s: []const u8) void {
+            e.setHomeJson(s);
+        }
+    }.call);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetStreamsJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    withJString(env, json, eng, struct {
+        fn call(e: *engine.VelvetEngine, s: []const u8) void {
+            e.setStreamsJson(s);
+        }
+    }.call);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackState(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    playing: jni.jboolean,
+    paused: jni.jboolean,
+    pos_secs: jni.jfloat,
+    dur_secs: jni.jfloat,
+    title: jni.jstring,
+    badge: jni.jstring,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    if (env == null) return;
+    const fns = env.*.*;
+    const get_fn = fns.GetStringUTFChars orelse return;
+    const rel_fn = fns.ReleaseStringUTFChars orelse return;
+
+    const t_ptr = if (title != null) get_fn(env, title, null) else null;
+    defer if (title != null and t_ptr != null) rel_fn(env, title, t_ptr);
+
+    const b_ptr = if (badge != null) get_fn(env, badge, null) else null;
+    defer if (badge != null and b_ptr != null) rel_fn(env, badge, b_ptr);
+
+    const t_slice = if (t_ptr != null) std.mem.span(t_ptr) else "";
+    const b_slice = if (b_ptr != null) std.mem.span(b_ptr) else "";
+    eng.setPlaybackState(playing != 0, paused != 0, pos_secs, dur_secs, t_slice, b_slice);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePollCommand(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+) callconv(.C) jni.jstring {
+    if (env == null) return null;
+    const eng = engine.getGlobal() orelse return null;
+    const cmd = eng.pollCommand() orelse return null;
+    defer eng.allocator.free(cmd);
+
+    const zcmd = eng.allocator.dupeZ(u8, cmd) catch return null;
+    defer eng.allocator.free(zcmd);
+
+    const new_str = env.*.*.NewStringUTF orelse return null;
+    return new_str(env, zcmd.ptr);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureRgba(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    key: jni.jstring,
+    width: jni.jint,
+    height: jni.jint,
+    rgba: jni.jbyteArray,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    if (env == null or key == null or rgba == null) return;
+    const fns = env.*.*;
+    const get_str = fns.GetStringUTFChars orelse return;
+    const rel_str = fns.ReleaseStringUTFChars orelse return;
+    const get_len = fns.GetArrayLength orelse return;
+    const get_bytes = fns.GetByteArrayElements orelse return;
+    const rel_bytes = fns.ReleaseByteArrayElements orelse return;
+
+    const k_ptr = get_str(env, key, null) orelse return;
+    defer rel_str(env, key, k_ptr);
+
+    const arr_len = get_len(env, rgba);
+    if (arr_len <= 0) return;
+
+    const bytes_ptr = get_bytes(env, rgba, null) orelse return;
+    defer rel_bytes(env, rgba, bytes_ptr, jni.JNI_ABORT);
+
+    const raw_u8: [*]const u8 = @ptrCast(bytes_ptr);
+    eng.uploadTextureRgba(std.mem.span(k_ptr), width, height, raw_u8[0..@intCast(arr_len)]);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeDestroy(
+    _: [*c]jni.JNIEnv,
+    _: jni.jobject,
+) callconv(.C) void {
+    engine.velvet_destroy();
+}

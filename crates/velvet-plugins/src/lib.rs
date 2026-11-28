@@ -1,8 +1,52 @@
-use std::collections::HashMap;
+//! Velvet plugin host: loads MoonBit (or any language) WebAssembly Components
+//! targeting `wit/velvet-provider.wit` into Wasmtime and exposes catalog,
+//! scraper, and debrid operations to the brain.
+//!
+//! Security model:
+//! - Each call runs in a fresh `Store` with memory limits and epoch-based
+//!   preemption, so a hung plugin is cancelled by its timeout.
+//! - The only capability a plugin gets is `velvet:provider/http.fetch`, gated
+//!   by the plugin's declared host allowlist plus SSRF guards (https only, no
+//!   IP literals / local names, public-only DNS answers in production).
+//! - Credentials never enter plugin memory: plugins name an `auth-slot` and
+//!   the host injects the secret only for that slot's own domain and only for
+//!   plugins whose *implemented world* grants the slot's role. Any echo of a
+//!   secret in responses or errors is redacted before it reaches the guest.
+
+mod bindings;
+mod policy;
+mod transport;
+
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use anyhow::Result;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use velvet_proto::{ExternalIds, MediaItem, MediaKind, StreamCandidate};
+use tokio::task::JoinSet;
+use velvet_proto::{
+    AdaptivePalette, ExternalIds, MediaItem, MediaKind, OpticalAudioBadge, ParsedRelease, StreamCandidate,
+};
+use wasmtime::component::{Component, HasSelf, Linker};
+use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
+
+use bindings::{catalog, debrid, scraper, wit_http, wit_types};
+pub use transport::{HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, OutboundResponse, ReqwestTransport};
+
+/// Per-plugin budget for one scrape fan-out; a slow scraper never stalls playback.
+pub const SCRAPE_TIMEOUT: Duration = Duration::from_secs(3);
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
+const CACHE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
+const META_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_FETCHES_PER_CALL: u32 = 64;
+const MAX_REQUEST_BODY: usize = 1024 * 1024;
+const MAX_PLUGIN_MEMORY: usize = 128 * 1024 * 1024;
+const EPOCH_TICK: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SecretConfig {
@@ -31,54 +75,805 @@ pub struct ResolvedPlayback {
     pub headers: Vec<(String, String)>,
 }
 
+// ---------------------------------------------------------------------------
+// Store state + capability-gated http host import
+// ---------------------------------------------------------------------------
+
+struct HostContext {
+    secrets: SecretConfig,
+    transport: Arc<dyn HttpTransport>,
+    redactions: Vec<Vec<u8>>,
+}
+
+struct PluginState {
+    plugin_id: String,
+    roles: Arc<Vec<String>>,
+    allowed_hosts: Arc<Vec<String>>,
+    ctx: Arc<HostContext>,
+    limits: StoreLimits,
+    fetches: u32,
+}
+
+impl PluginState {
+    async fn do_fetch(&mut self, req: wit_http::Request) -> Result<wit_http::Response, String> {
+        self.fetches += 1;
+        if self.fetches > MAX_FETCHES_PER_CALL {
+            return Err(format!("fetch budget of {MAX_FETCHES_PER_CALL} requests per call exhausted"));
+        }
+        let mut url = policy::authorize_url(&req.url, &self.allowed_hosts)?;
+        let method = req.method.to_ascii_uppercase();
+        if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD") {
+            return Err(format!("method '{method}' denied"));
+        }
+        if req.body.as_ref().is_some_and(|b| b.len() > MAX_REQUEST_BODY) {
+            return Err("request body too large".into());
+        }
+        let mut headers: Vec<(String, String)> = req
+            .headers
+            .into_iter()
+            .filter(|h| policy::header_allowed(&h.name))
+            .map(|h| (h.name, h.value))
+            .collect();
+        if let Some(slot) = req.auth_slot.as_deref() {
+            let injections = policy::credential_injections(slot, &url, &self.roles, &self.ctx.secrets)?;
+            policy::apply_injections(&mut url, &mut headers, injections);
+        }
+        let timeout = match req.timeout_ms {
+            0 => DEFAULT_FETCH_TIMEOUT,
+            ms => Duration::from_millis(ms as u64).min(MAX_FETCH_TIMEOUT),
+        };
+        tracing::debug!(plugin = %self.plugin_id, %method, host = url.host_str().unwrap_or(""), "plugin fetch");
+        let outbound = OutboundRequest { method, url, headers, body: req.body, timeout };
+        let needles = &self.ctx.redactions;
+        let resp = match tokio::time::timeout(timeout, self.ctx.transport.send(outbound)).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => return Err(policy::redact_str(&e, needles)),
+            Err(_) => return Err(format!("request timed out after {} ms", timeout.as_millis())),
+        };
+        if resp.body.len() > MAX_RESPONSE_BYTES {
+            return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
+        }
+        Ok(wit_http::Response {
+            status: resp.status,
+            headers: resp
+                .headers
+                .into_iter()
+                .map(|(name, value)| wit_http::Header {
+                    name: policy::redact_str(&name, needles),
+                    value: policy::redact_str(&value, needles),
+                })
+                .collect(),
+            body: policy::redact_bytes(&resp.body, needles),
+        })
+    }
+}
+
+impl wit_http::Host for PluginState {
+    async fn fetch(&mut self, req: wit_http::Request) -> Result<wit_http::Response, String> {
+        self.do_fetch(req).await
+    }
+}
+
+impl wit_types::Host for PluginState {}
+
+// ---------------------------------------------------------------------------
+// Loaded plugins
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum PluginKind {
+    Catalog(catalog::CatalogPluginPre<PluginState>),
+    Scraper(scraper::ScraperPluginPre<PluginState>),
+    Debrid(debrid::DebridPluginPre<PluginState>),
+}
+
+impl PluginKind {
+    fn world_roles(&self) -> &'static [&'static str] {
+        match self {
+            PluginKind::Catalog(_) => &["catalog", "metadata"],
+            PluginKind::Scraper(_) => &["scraper"],
+            PluginKind::Debrid(_) => &["debrid"],
+        }
+    }
+}
+
+struct LoadedPlugin {
+    info: LoadedPluginInfo,
+    roles: Arc<Vec<String>>,
+    allowed_hosts: Arc<Vec<String>>,
+    kind: PluginKind,
+}
+
+struct Inner {
+    engine: Engine,
+    ctx: Arc<HostContext>,
+    plugins: Vec<Arc<LoadedPlugin>>,
+    ticker_stop: Arc<AtomicBool>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.ticker_stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Inner {
+    fn store(&self, plugin_id: &str, roles: Arc<Vec<String>>, allowed_hosts: Arc<Vec<String>>) -> Store<PluginState> {
+        let state = PluginState {
+            plugin_id: plugin_id.to_string(),
+            roles,
+            allowed_hosts,
+            ctx: self.ctx.clone(),
+            limits: StoreLimitsBuilder::new()
+                .memory_size(MAX_PLUGIN_MEMORY)
+                .instances(16)
+                .tables(32)
+                .memories(4)
+                .build(),
+            fetches: 0,
+        };
+        let mut store = Store::new(&self.engine, state);
+        store.limiter(|s| &mut s.limits);
+        // Yield back to the executor on every epoch tick so tokio timeouts
+        // can cancel CPU-bound guests.
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_async_yield_and_update(1);
+        store
+    }
+
+    fn plugin_store(&self, plugin: &LoadedPlugin) -> Store<PluginState> {
+        self.store(&plugin.info.id, plugin.roles.clone(), plugin.allowed_hosts.clone())
+    }
+
+    fn slot_configured(&self, plugin_id: &str) -> bool {
+        !policy::is_known_slot(plugin_id) || policy::secret_for_slot(plugin_id, &self.ctx.secrets).is_some()
+    }
+}
+
+/// Run `fut` with a deadline, flattening timeout + plugin errors into one string.
+async fn with_timeout<T>(
+    plugin_id: &str,
+    limit: Duration,
+    fut: impl Future<Output = wasmtime::Result<Result<T, String>>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(limit, fut).await {
+        Ok(Ok(Ok(v))) => Ok(v),
+        Ok(Ok(Err(e))) => Err(format!("{plugin_id}: {e}")),
+        Ok(Err(trap)) => Err(format!("{plugin_id}: trapped: {trap:#}")),
+        Err(_) => Err(format!("{plugin_id}: timed out after {} ms", limit.as_millis())),
+    }
+}
+
 pub struct PluginHost {
-    _secrets: SecretConfig,
+    inner: Arc<Inner>,
 }
 
 impl PluginHost {
-    pub async fn load_from_dir(_dir: &Path, secrets: SecretConfig) -> Result<Self> {
-        Ok(Self { _secrets: secrets })
+    /// Load every `*.component.wasm` in `dir` using the production reqwest transport.
+    pub async fn load_from_dir(dir: &Path, secrets: SecretConfig) -> Result<Self> {
+        let transport = Arc::new(ReqwestTransport::new()?);
+        Self::load_from_dir_with_transport(dir, secrets, transport).await
+    }
+
+    /// Like [`PluginHost::load_from_dir`] but with an injected transport —
+    /// used by tests to serve deterministic upstream responses. Allowlists,
+    /// SSRF guards, credential injection and redaction still apply.
+    pub async fn load_from_dir_with_transport(
+        dir: &Path,
+        secrets: SecretConfig,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Result<Self> {
+        let mut config = Config::new();
+        config.wasm_component_model(true);
+        config.epoch_interruption(true);
+        let engine = Engine::new(&config).map_err(|e| anyhow!("wasmtime engine: {e:#}"))?;
+
+        let ticker_stop = Arc::new(AtomicBool::new(false));
+        {
+            let engine = engine.clone();
+            let stop = ticker_stop.clone();
+            std::thread::Builder::new()
+                .name("velvet-wasm-epoch".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(EPOCH_TICK);
+                        engine.increment_epoch();
+                    }
+                })
+                .context("spawn epoch ticker")?;
+        }
+
+        let redactions = policy::redaction_needles(&secrets);
+        let ctx = Arc::new(HostContext { secrets, transport, redactions });
+
+        let mut linker: Linker<PluginState> = Linker::new(&engine);
+        wit_http::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
+            .map_err(|e| anyhow!("link http: {e:#}"))?;
+        wit_types::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
+            .map_err(|e| anyhow!("link types: {e:#}"))?;
+
+        let mut inner = Inner { engine: engine.clone(), ctx, plugins: Vec::new(), ticker_stop };
+
+        let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
+            Ok(rd) => rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.to_string_lossy().ends_with(".component.wasm"))
+                .collect(),
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e, "plugin directory unreadable; no plugins loaded");
+                Vec::new()
+            }
+        };
+        paths.sort();
+
+        // Compile in parallel on the blocking pool (Cranelift is CPU-bound).
+        let mut compiles = JoinSet::new();
+        for (idx, path) in paths.into_iter().enumerate() {
+            let engine = engine.clone();
+            compiles.spawn_blocking(move || {
+                let res = Component::from_file(&engine, &path).map_err(|e| anyhow!("{e:#}"));
+                (idx, path, res)
+            });
+        }
+        let mut compiled = Vec::new();
+        while let Some(joined) = compiles.join_next().await {
+            compiled.push(joined.context("compile task panicked")?);
+        }
+        compiled.sort_by_key(|(idx, _, _)| *idx);
+
+        let mut seen_ids = HashSet::new();
+        for (_, path, component) in compiled {
+            let component = match component {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "failed to compile plugin; skipping");
+                    continue;
+                }
+            };
+            match inner.instantiate_plugin(&linker, &component, &path).await {
+                Ok(plugin) => {
+                    if !seen_ids.insert(plugin.info.id.clone()) {
+                        tracing::warn!(id = %plugin.info.id, path = %path.display(), "duplicate plugin id; skipping");
+                        continue;
+                    }
+                    tracing::info!(id = %plugin.info.id, roles = ?plugin.roles, hosts = ?plugin.allowed_hosts, "loaded plugin");
+                    inner.plugins.push(Arc::new(plugin));
+                }
+                Err(e) => tracing::warn!(path = %path.display(), error = %e, "failed to load plugin; skipping"),
+            }
+        }
+        Ok(Self { inner: Arc::new(inner) })
     }
 
     pub fn loaded_plugins(&self) -> Vec<LoadedPluginInfo> {
-        Vec::new()
+        self.inner.plugins.iter().map(|p| p.info.clone()).collect()
     }
 
-    pub async fn fetch_feed(&self, _feed: &str, _page: u32) -> Result<Vec<MediaItem>> {
-        Ok(Vec::new())
+    fn catalogs(&self) -> Vec<Arc<LoadedPlugin>> {
+        let mut v: Vec<_> = self
+            .inner
+            .plugins
+            .iter()
+            .filter(|p| matches!(p.kind, PluginKind::Catalog(_)) && self.inner.slot_configured(&p.info.id))
+            .cloned()
+            .collect();
+        // TMDb is the primary catalog (artwork + trailers); others are fallbacks.
+        v.sort_by_key(|p| p.info.id != "tmdb");
+        v
     }
 
-    pub async fn search(&self, _query: &str, _kind: Option<MediaKind>) -> Result<Vec<MediaItem>> {
-        Ok(Vec::new())
+    fn debrids(&self) -> Vec<Arc<LoadedPlugin>> {
+        self.inner
+            .plugins
+            .iter()
+            .filter(|p| matches!(p.kind, PluginKind::Debrid(_)) && self.inner.slot_configured(&p.info.id))
+            .cloned()
+            .collect()
     }
 
+    /// Fetch a named feed. `feed` may be routed explicitly with a plugin
+    /// prefix (`"trakt/trending_movies"`); otherwise catalog plugins are tried
+    /// in priority order (TMDb first) and the first non-empty result wins.
+    pub async fn fetch_feed(&self, feed: &str, page: u32) -> Result<Vec<MediaItem>> {
+        let (targets, feed_name) = match feed.split_once('/') {
+            Some((id, rest)) => {
+                let p = self
+                    .catalogs()
+                    .into_iter()
+                    .find(|p| p.info.id == id)
+                    .ok_or_else(|| anyhow!("no configured catalog plugin '{id}'"))?;
+                (vec![p], rest)
+            }
+            None => (self.catalogs(), feed),
+        };
+        if targets.is_empty() {
+            bail!("no configured catalog plugins loaded");
+        }
+        let mut errors = Vec::new();
+        let mut any_ok = false;
+        for plugin in targets {
+            match self.call_feed(&plugin, feed_name, page).await {
+                Ok(items) if !items.is_empty() => return Ok(items),
+                Ok(_) => any_ok = true,
+                Err(e) => errors.push(e),
+            }
+        }
+        if any_ok { Ok(Vec::new()) } else { bail!("feed '{feed}' failed: {}", errors.join("; ")) }
+    }
+
+    async fn call_feed(&self, plugin: &LoadedPlugin, feed: &str, page: u32) -> Result<Vec<MediaItem>, String> {
+        let PluginKind::Catalog(pre) = &plugin.kind else { return Err("not a catalog plugin".into()) };
+        let mut store = self.inner.plugin_store(plugin);
+        let items = with_timeout(&plugin.info.id, CATALOG_TIMEOUT, async {
+            let inst = pre.instantiate_async(&mut store).await?;
+            inst.velvet_provider_catalog_provider().call_fetch_feed(&mut store, feed, page).await
+        })
+        .await?;
+        Ok(items.into_iter().map(media_item_from_wit).collect())
+    }
+
+    /// Search every configured catalog plugin in parallel; TMDb results first,
+    /// duplicates (same kind + TMDb/IMDb id) merged.
+    pub async fn search(&self, query: &str, kind: Option<MediaKind>) -> Result<Vec<MediaItem>> {
+        let catalogs = self.catalogs();
+        if catalogs.is_empty() {
+            bail!("no configured catalog plugins loaded");
+        }
+        let wit_kind = kind.map(media_kind_to_wit);
+        let mut set = JoinSet::new();
+        for (order, plugin) in catalogs.into_iter().enumerate() {
+            let inner = self.inner.clone();
+            let query = query.to_string();
+            set.spawn(async move {
+                let PluginKind::Catalog(pre) = &plugin.kind else { unreachable!() };
+                let mut store = inner.plugin_store(&plugin);
+                let res = with_timeout(&plugin.info.id, CATALOG_TIMEOUT, async {
+                    let inst = pre.instantiate_async(&mut store).await?;
+                    inst.velvet_provider_catalog_provider().call_search(&mut store, &query, wit_kind).await
+                })
+                .await;
+                (order, res)
+            });
+        }
+        let mut results = Vec::new();
+        let mut errors = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((order, Ok(items))) => results.push((order, items)),
+                Ok((_, Err(e))) => errors.push(e),
+                Err(e) => errors.push(format!("search task failed: {e}")),
+            }
+        }
+        if results.is_empty() {
+            bail!("search failed: {}", errors.join("; "));
+        }
+        results.sort_by_key(|(order, _)| *order);
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for item in results.into_iter().flat_map(|(_, items)| items).map(media_item_from_wit) {
+            let key = dedupe_key(&item);
+            if seen.insert(key) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fan out to every scraper in parallel. Each scraper gets [`SCRAPE_TIMEOUT`];
+    /// late or failing scrapers are dropped (logged) without delaying the rest.
     pub async fn scrape_all(
         &self,
-        _ids: &ExternalIds,
-        _kind: MediaKind,
-        _title: &str,
-        _year: Option<u16>,
-        _season: Option<u16>,
-        _episode: Option<u16>,
+        ids: &ExternalIds,
+        kind: MediaKind,
+        title: &str,
+        year: Option<u16>,
+        season: Option<u16>,
+        episode: Option<u16>,
     ) -> Vec<StreamCandidate> {
-        Vec::new()
+        let query = wit_types::ScrapeQuery {
+            ids: wit_types::ExternalIds { tmdb: ids.tmdb, imdb: ids.imdb.clone(), trakt: ids.trakt },
+            kind: media_kind_to_wit(kind),
+            title: title.to_string(),
+            year,
+            episode: match (season, episode) {
+                (Some(season), Some(episode)) => Some(wit_types::EpisodeRef { season, episode }),
+                (None, Some(episode)) => Some(wit_types::EpisodeRef { season: 1, episode }),
+                _ => None,
+            },
+        };
+        let mut set = JoinSet::new();
+        for (order, plugin) in self.inner.plugins.iter().enumerate() {
+            if !matches!(plugin.kind, PluginKind::Scraper(_)) {
+                continue;
+            }
+            let inner = self.inner.clone();
+            let plugin = plugin.clone();
+            let query = query.clone();
+            set.spawn(async move {
+                let PluginKind::Scraper(pre) = &plugin.kind else { unreachable!() };
+                let mut store = inner.plugin_store(&plugin);
+                let started = std::time::Instant::now();
+                let res = with_timeout(&plugin.info.id, SCRAPE_TIMEOUT, async {
+                    let inst = pre.instantiate_async(&mut store).await?;
+                    inst.velvet_provider_scraper_provider().call_scrape(&mut store, &query).await
+                })
+                .await;
+                tracing::debug!(plugin = %plugin.info.id, elapsed_ms = started.elapsed().as_millis() as u64, ok = res.is_ok(), "scrape finished");
+                (order, plugin.info.id.clone(), res)
+            });
+        }
+        let mut batches = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((order, id, Ok(streams))) => batches.push((order, id, streams)),
+                Ok((_, id, Err(e))) => tracing::warn!(plugin = %id, error = %e, "scraper failed"),
+                Err(e) => tracing::warn!(error = %e, "scraper task failed"),
+            }
+        }
+        batches.sort_by_key(|(order, _, _)| *order);
+        let mut out: Vec<StreamCandidate> = Vec::new();
+        let mut index: HashMap<(String, Option<u32>), usize> = HashMap::new();
+        for (_, plugin_id, streams) in batches {
+            for raw in streams {
+                let Some(candidate) = stream_candidate_from_wit(&plugin_id, raw) else { continue };
+                let key = (
+                    candidate.info_hash.clone().or_else(|| candidate.direct_url.clone()).unwrap_or_default(),
+                    candidate.file_idx,
+                );
+                match index.get(&key) {
+                    Some(&i) => {
+                        let existing = &mut out[i];
+                        existing.seeders = existing.seeders.max(candidate.seeders);
+                        if existing.size_bytes == 0 {
+                            existing.size_bytes = candidate.size_bytes;
+                        }
+                        existing.cached |= candidate.cached;
+                        if existing.filename.is_none() {
+                            existing.filename = candidate.filename;
+                        }
+                    }
+                    None => {
+                        index.insert(key, out.len());
+                        out.push(candidate);
+                    }
+                }
+            }
+        }
+        out
     }
 
-    pub async fn check_debrid_cache(
-        &self,
-        _info_hashes: &[String],
-    ) -> HashMap<String, String> {
-        HashMap::new()
+    /// Ask every configured debrid plugin (in parallel) which hashes are
+    /// instantly cached. Returns `info_hash -> debrid plugin id`, preferring
+    /// plugins in load order when several have the same hash cached.
+    pub async fn check_debrid_cache(&self, info_hashes: &[String]) -> HashMap<String, String> {
+        let mut originals: HashMap<String, String> = HashMap::new();
+        let mut normalized: Vec<String> = Vec::new();
+        for h in info_hashes {
+            let n = h.trim().to_ascii_lowercase();
+            if is_valid_info_hash(&n) && !originals.contains_key(&n) {
+                originals.insert(n.clone(), h.clone());
+                normalized.push(n);
+            }
+        }
+        let mut out = HashMap::new();
+        if normalized.is_empty() {
+            return out;
+        }
+        let mut set = JoinSet::new();
+        for (order, plugin) in self.debrids().into_iter().enumerate() {
+            let inner = self.inner.clone();
+            let hashes = normalized.clone();
+            set.spawn(async move {
+                let PluginKind::Debrid(pre) = &plugin.kind else { unreachable!() };
+                let mut store = inner.plugin_store(&plugin);
+                let res = with_timeout(&plugin.info.id, CACHE_CHECK_TIMEOUT, async {
+                    let inst = pre.instantiate_async(&mut store).await?;
+                    inst.velvet_provider_debrid_provider().call_check_cache(&mut store, &hashes).await
+                })
+                .await;
+                (order, plugin.info.id.clone(), res)
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((order, id, Ok(flags))) => results.push((order, id, flags)),
+                Ok((_, id, Err(e))) => tracing::warn!(plugin = %id, error = %e, "debrid cache check failed"),
+                Err(e) => tracing::warn!(error = %e, "debrid cache task failed"),
+            }
+        }
+        results.sort_by_key(|(order, _, _)| *order);
+        for (_, id, flags) in results {
+            for (hash, cached) in normalized.iter().zip(flags) {
+                if cached {
+                    out.entry(originals[hash].clone()).or_insert_with(|| id.clone());
+                }
+            }
+        }
+        out
     }
 
+    /// Resolve an info-hash to a direct CDN URL through `debrid_id`, or through
+    /// each configured debrid plugin in order until one succeeds.
     pub async fn resolve_debrid(
         &self,
-        _debrid_id: Option<&str>,
-        _info_hash: &str,
-        _file_idx: Option<u32>,
-        _season: Option<u16>,
-        _episode: Option<u16>,
+        debrid_id: Option<&str>,
+        info_hash: &str,
+        file_idx: Option<u32>,
+        season: Option<u16>,
+        episode: Option<u16>,
     ) -> Result<ResolvedPlayback> {
-        anyhow::bail!("plugin host not yet implemented")
+        let hash = info_hash.trim().to_ascii_lowercase();
+        if !is_valid_info_hash(&hash) {
+            bail!("invalid info hash '{info_hash}'");
+        }
+        let candidates: Vec<Arc<LoadedPlugin>> = match debrid_id {
+            Some(id) => {
+                let p = self
+                    .inner
+                    .plugins
+                    .iter()
+                    .find(|p| p.info.id == id && matches!(p.kind, PluginKind::Debrid(_)))
+                    .cloned()
+                    .ok_or_else(|| anyhow!("no debrid plugin '{id}' loaded"))?;
+                if !self.inner.slot_configured(id) {
+                    bail!("debrid plugin '{id}' has no credential configured");
+                }
+                vec![p]
+            }
+            None => self.debrids(),
+        };
+        if candidates.is_empty() {
+            bail!("no configured debrid plugins loaded");
+        }
+        let mut errors = Vec::new();
+        for plugin in candidates {
+            let PluginKind::Debrid(pre) = &plugin.kind else { continue };
+            let mut store = self.inner.plugin_store(&plugin);
+            let res = with_timeout(&plugin.info.id, RESOLVE_TIMEOUT, async {
+                let inst = pre.instantiate_async(&mut store).await?;
+                inst.velvet_provider_debrid_provider()
+                    .call_resolve(&mut store, &hash, file_idx, season, episode)
+                    .await
+            })
+            .await;
+            match res {
+                Ok(stream) if stream.direct_url.starts_with("https://") || stream.direct_url.starts_with("http://") => {
+                    return Ok(ResolvedPlayback {
+                        direct_url: stream.direct_url,
+                        filename: stream.filename,
+                        size_bytes: stream.size_bytes,
+                        headers: stream.headers,
+                    });
+                }
+                Ok(stream) => errors.push(format!("{}: invalid direct url '{}'", plugin.info.id, stream.direct_url)),
+                Err(e) => errors.push(e),
+            }
+        }
+        bail!("debrid resolve failed: {}", errors.join("; "))
+    }
+}
+
+impl Inner {
+    async fn instantiate_plugin(
+        &self,
+        linker: &Linker<PluginState>,
+        component: &Component,
+        path: &Path,
+    ) -> Result<LoadedPlugin> {
+        let pre = linker.instantiate_pre(component).map_err(|e| anyhow!("link: {e:#}"))?;
+        let exports: Vec<String> = component
+            .component_type()
+            .exports(&self.engine)
+            .map(|(name, _)| name.to_string())
+            .collect();
+        let has = |iface: &str| exports.iter().any(|e| e.starts_with(&format!("velvet:provider/{iface}@")));
+        let kind = if has("catalog-provider") {
+            PluginKind::Catalog(catalog::CatalogPluginPre::new(pre).map_err(|e| anyhow!("{e:#}"))?)
+        } else if has("scraper-provider") {
+            PluginKind::Scraper(scraper::ScraperPluginPre::new(pre).map_err(|e| anyhow!("{e:#}"))?)
+        } else if has("debrid-provider") {
+            PluginKind::Debrid(debrid::DebridPluginPre::new(pre).map_err(|e| anyhow!("{e:#}"))?)
+        } else {
+            bail!("component exports no velvet:provider interface (exports: {exports:?})");
+        };
+
+        // meta() runs with an empty allowlist: it cannot reach the network.
+        let mut store = self.store("<loading>", Arc::new(Vec::new()), Arc::new(Vec::new()));
+        let fut = async {
+            let meta = match &kind {
+                PluginKind::Catalog(pre) => {
+                    let inst = pre.instantiate_async(&mut store).await?;
+                    inst.velvet_provider_catalog_provider().call_meta(&mut store).await?
+                }
+                PluginKind::Scraper(pre) => {
+                    let inst = pre.instantiate_async(&mut store).await?;
+                    inst.velvet_provider_scraper_provider().call_meta(&mut store).await?
+                }
+                PluginKind::Debrid(pre) => {
+                    let inst = pre.instantiate_async(&mut store).await?;
+                    inst.velvet_provider_debrid_provider().call_meta(&mut store).await?
+                }
+            };
+            Ok::<_, wasmtime::Error>(meta)
+        };
+        let meta = tokio::time::timeout(META_TIMEOUT, fut)
+            .await
+            .map_err(|_| anyhow!("meta() timed out"))?
+            .map_err(|e| anyhow!("meta() trapped: {e:#}"))?;
+        if meta.id.trim().is_empty() || meta.id.contains('/') {
+            bail!("invalid plugin id '{}'", meta.id);
+        }
+
+        // Effective roles come from the implemented world, never from claims alone.
+        let world_roles = kind.world_roles();
+        let mut roles: Vec<String> = meta
+            .roles
+            .iter()
+            .filter(|r| world_roles.contains(&r.as_str()))
+            .cloned()
+            .collect();
+        if roles.is_empty() {
+            roles.push(world_roles[0].to_string());
+        }
+        let allowed_hosts: Vec<String> = meta
+            .allowed_hosts
+            .iter()
+            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && h != "*" && !h.starts_with("*.*"))
+            .collect();
+
+        Ok(LoadedPlugin {
+            info: LoadedPluginInfo {
+                id: meta.id,
+                name: meta.name,
+                version: meta.version,
+                roles: roles.clone(),
+                path: path.to_path_buf(),
+            },
+            roles: Arc::new(roles),
+            allowed_hosts: Arc::new(allowed_hosts),
+            kind,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WIT <-> velvet-proto conversions
+// ---------------------------------------------------------------------------
+
+fn media_kind_to_wit(kind: MediaKind) -> wit_types::MediaKind {
+    match kind {
+        MediaKind::Movie => wit_types::MediaKind::Movie,
+        MediaKind::Series => wit_types::MediaKind::Series,
+        MediaKind::Anime => wit_types::MediaKind::Anime,
+    }
+}
+
+fn media_kind_from_wit(kind: wit_types::MediaKind) -> MediaKind {
+    match kind {
+        wit_types::MediaKind::Movie => MediaKind::Movie,
+        wit_types::MediaKind::Series => MediaKind::Series,
+        wit_types::MediaKind::Anime => MediaKind::Anime,
+    }
+}
+
+fn kind_prefix(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Movie => "movie",
+        MediaKind::Series => "series",
+        MediaKind::Anime => "anime",
+    }
+}
+
+/// `movie:474350` / `series:94404` / `anime:...`; falls back to IMDb or Trakt ids.
+fn media_id(kind: MediaKind, ids: &ExternalIds) -> String {
+    let prefix = kind_prefix(kind);
+    if let Some(tmdb) = ids.tmdb {
+        format!("{prefix}:{tmdb}")
+    } else if let Some(imdb) = &ids.imdb {
+        format!("{prefix}:{imdb}")
+    } else if let Some(trakt) = ids.trakt {
+        format!("{prefix}:trakt-{trakt}")
+    } else {
+        format!("{prefix}:unknown")
+    }
+}
+
+/// Artwork fields carry the upstream URL; `velvet-artwork` rewrites them to
+/// brain-served pre-sized WebP paths.
+fn media_item_from_wit(item: wit_types::CatalogItem) -> MediaItem {
+    let kind = media_kind_from_wit(item.kind);
+    let ids = ExternalIds { tmdb: item.ids.tmdb, imdb: item.ids.imdb, trakt: item.ids.trakt };
+    MediaItem {
+        id: media_id(kind, &ids),
+        ids,
+        kind,
+        title: item.title,
+        year: item.year,
+        premiered: None,
+        overview: item.overview,
+        rating: item.rating,
+        mdblist_score: None,
+        runtime_mins: item.runtime_mins,
+        certification: item.certification,
+        director: None,
+        genres: item.genres,
+        poster_path: item.poster_url,
+        landscape_path: item.backdrop_url.clone(),
+        backdrop_path: item.backdrop_url,
+        clearlogo_path: item.clearlogo_url,
+        trailer_youtube_key: item.trailer_youtube_key,
+        palette: AdaptivePalette::default(),
+        progress: None,
+    }
+}
+
+fn dedupe_key(item: &MediaItem) -> String {
+    let family = if item.kind == MediaKind::Movie { "m" } else { "s" };
+    if let Some(t) = item.ids.tmdb {
+        format!("{family}:tmdb:{t}")
+    } else if let Some(i) = &item.ids.imdb {
+        format!("imdb:{i}")
+    } else {
+        format!("{family}:{}:{:?}", item.title.to_lowercase(), item.year)
+    }
+}
+
+fn is_valid_info_hash(h: &str) -> bool {
+    (h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        || (h.len() == 32 && h.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')))
+}
+
+fn stream_candidate_from_wit(plugin_id: &str, raw: wit_types::RawStream) -> Option<StreamCandidate> {
+    let info_hash = raw.info_hash.map(|h| h.trim().to_ascii_lowercase()).filter(|h| is_valid_info_hash(h));
+    let direct_url = raw.direct_url.filter(|u| u.starts_with("https://"));
+    if info_hash.is_none() && direct_url.is_none() {
+        return None;
+    }
+    let id = match (&info_hash, raw.file_idx) {
+        (Some(h), Some(idx)) => format!("{plugin_id}:{h}:{idx}"),
+        (Some(h), None) => format!("{plugin_id}:{h}"),
+        (None, _) => format!("{plugin_id}:url:{:016x}", fnv1a(direct_url.as_deref().unwrap_or_default())),
+    };
+    Some(StreamCandidate {
+        id,
+        provider: plugin_id.to_string(),
+        debrid_provider: None,
+        raw_title: raw.title,
+        filename: raw.filename,
+        info_hash,
+        file_idx: raw.file_idx,
+        direct_url,
+        size_bytes: raw.size_bytes.unwrap_or(0),
+        seeders: raw.seeders.unwrap_or(0),
+        cached: raw.cached_hint.unwrap_or(false),
+        parsed: ParsedRelease::default(),
+        score: 0,
+        optical_badge: OpticalAudioBadge::Unknown,
+    })
+}
+
+fn fnv1a(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn info_hash_validation() {
+        assert!(is_valid_info_hash("61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c9"));
+        assert!(!is_valid_info_hash("61065ea115b7cc3e8db9fb5ab1f6f327f08bd1cz"));
+        assert!(!is_valid_info_hash("../../etc/passwd"));
+    }
+
+    #[test]
+    fn media_ids() {
+        let ids = ExternalIds { tmdb: Some(603), imdb: Some("tt0133093".into()), trakt: None };
+        assert_eq!(media_id(MediaKind::Movie, &ids), "movie:603");
+        let ids = ExternalIds { tmdb: None, imdb: Some("tt0944947".into()), trakt: Some(1) };
+        assert_eq!(media_id(MediaKind::Series, &ids), "series:tt0944947");
     }
 }

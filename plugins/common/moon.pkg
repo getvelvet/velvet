@@ -1,0 +1,9 @@
+import {
+  "velvet/plugin/interface/velvet/provider/http" @http,
+  "velvet/plugin/interface/velvet/provider/types" @types,
+  "moonbitlang/core/json" @json,
+  "moonbitlang/core/string" @string,
+  "moonbitlang/core/encoding/utf8" @utf8,
+}
+
+warnings = "-44"

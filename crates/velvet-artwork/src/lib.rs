@@ -1,1 +1,682 @@
-// Implemented by Dept 3 (velvet-artwork: WebP pre-sizer + adaptive focus color extractor).
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
+use image::codecs::webp::WebPEncoder;
+use image::{
+    DynamicImage, ExtendedColorType, ImageEncoder, RgbImage, RgbaImage, imageops::FilterType,
+};
+use sha2::{Digest, Sha256};
+use velvet_proto::AdaptivePalette;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArtworkVariant {
+    Poster,
+    Landscape,
+    Backdrop,
+    Clearlogo,
+}
+
+impl ArtworkVariant {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Poster => "poster",
+            Self::Landscape => "landscape",
+            Self::Backdrop => "backdrop",
+            Self::Clearlogo => "clearlogo",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "poster" => Some(Self::Poster),
+            "landscape" => Some(Self::Landscape),
+            "backdrop" => Some(Self::Backdrop),
+            "clearlogo" => Some(Self::Clearlogo),
+            _ => None,
+        }
+    }
+
+    pub fn target_size(self) -> (u32, u32) {
+        match self {
+            Self::Poster => (300, 450),
+            Self::Landscape => (640, 360),
+            Self::Backdrop => (1280, 720),
+            Self::Clearlogo => (520, 200),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedArtwork {
+    pub variant: ArtworkVariant,
+    pub sha256: String,
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DemoArtworkSet {
+    pub poster_hash: String,
+    pub landscape_hash: String,
+    pub backdrop_hash: String,
+    pub clearlogo_hash: String,
+}
+
+impl DemoArtworkSet {
+    pub fn paths(&self) -> DemoArtworkPaths {
+        DemoArtworkPaths {
+            poster_path: format!("/api/v1/artwork/poster/{}.webp", self.poster_hash),
+            landscape_path: format!("/api/v1/artwork/landscape/{}.webp", self.landscape_hash),
+            backdrop_path: format!("/api/v1/artwork/backdrop/{}.webp", self.backdrop_hash),
+            clearlogo_path: format!("/api/v1/artwork/clearlogo/{}.webp", self.clearlogo_hash),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DemoArtworkPaths {
+    pub poster_path: String,
+    pub landscape_path: String,
+    pub backdrop_path: String,
+    pub clearlogo_path: String,
+}
+
+pub fn sha256_hex(input: &[u8]) -> String {
+    let digest = Sha256::digest(input);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+pub fn artwork_cache_path(data_dir: &Path, variant: ArtworkVariant, sha256: &str) -> PathBuf {
+    data_dir
+        .join("artwork")
+        .join(variant.as_str())
+        .join(format!("{sha256}.webp"))
+}
+
+pub fn pre_size(img: &DynamicImage, variant: ArtworkVariant) -> DynamicImage {
+    let (width, height) = variant.target_size();
+    match variant {
+        ArtworkVariant::Clearlogo => img.thumbnail(width, height),
+        _ => img.resize_to_fill(width, height, FilterType::Lanczos3),
+    }
+}
+
+pub fn encode_webp(img: &DynamicImage) -> Result<Vec<u8>> {
+    let rgba = img.to_rgba8();
+    let mut out = Vec::new();
+    WebPEncoder::new_lossless(&mut out)
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .context("failed to encode WebP")?;
+    Ok(out)
+}
+
+pub fn cache_image_bytes(
+    data_dir: &Path,
+    variant: ArtworkVariant,
+    key: &[u8],
+    bytes: &[u8],
+) -> Result<CachedArtwork> {
+    let img = image::load_from_memory(bytes).context("failed to decode source artwork")?;
+    cache_image(data_dir, variant, key, &img)
+}
+
+pub fn cache_image(
+    data_dir: &Path,
+    variant: ArtworkVariant,
+    key: &[u8],
+    img: &DynamicImage,
+) -> Result<CachedArtwork> {
+    let hash = sha256_hex(key);
+    let path = artwork_cache_path(data_dir, variant, &hash);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create artwork cache directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    let resized = pre_size(img, variant);
+    if !path.exists() {
+        let encoded = encode_webp(&resized)?;
+        std::fs::write(&path, encoded)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+    }
+    Ok(CachedArtwork {
+        variant,
+        sha256: hash,
+        path,
+        width: resized.width(),
+        height: resized.height(),
+    })
+}
+
+pub async fn fetch_and_cache(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    variant: ArtworkVariant,
+    url: &str,
+) -> Result<CachedArtwork> {
+    let hash = sha256_hex(url.as_bytes());
+    let path = artwork_cache_path(data_dir, variant, &hash);
+    if path.exists() {
+        if let Ok(img) = image::open(&path) {
+            return Ok(CachedArtwork {
+                variant,
+                sha256: hash,
+                path,
+                width: img.width(),
+                height: img.height(),
+            });
+        }
+    }
+    let bytes = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch artwork {url}"))?
+        .error_for_status()
+        .with_context(|| format!("artwork fetch returned an error status for {url}"))?
+        .bytes()
+        .await
+        .context("failed to read artwork response body")?;
+    cache_image_bytes(data_dir, variant, url.as_bytes(), &bytes)
+}
+
+pub fn write_demo_artwork_set(
+    data_dir: &Path,
+    seed: &str,
+    hue_degrees: f32,
+) -> Result<DemoArtworkSet> {
+    Ok(DemoArtworkSet {
+        poster_hash: write_one_demo(data_dir, ArtworkVariant::Poster, seed, hue_degrees)?,
+        landscape_hash: write_one_demo(data_dir, ArtworkVariant::Landscape, seed, hue_degrees)?,
+        backdrop_hash: write_one_demo(data_dir, ArtworkVariant::Backdrop, seed, hue_degrees)?,
+        clearlogo_hash: write_one_demo(data_dir, ArtworkVariant::Clearlogo, seed, hue_degrees)?,
+    })
+}
+
+fn write_one_demo(
+    data_dir: &Path,
+    variant: ArtworkVariant,
+    seed: &str,
+    hue: f32,
+) -> Result<String> {
+    let key = format!("velvet-demo:{seed}:{}", variant.as_str());
+    let hash = sha256_hex(key.as_bytes());
+    let path = artwork_cache_path(data_dir, variant, &hash);
+    if path.exists() {
+        return Ok(hash);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (width, height) = variant.target_size();
+    let (width, height) = if variant == ArtworkVariant::Clearlogo {
+        (520, 160)
+    } else {
+        (width, height)
+    };
+    let img = paint_demo_image(
+        width,
+        height,
+        seed,
+        hue,
+        variant == ArtworkVariant::Clearlogo,
+    );
+    let encoded = encode_webp(&img)?;
+    std::fs::write(path, encoded)?;
+    Ok(hash)
+}
+
+fn paint_demo_image(
+    width: u32,
+    height: u32,
+    seed: &str,
+    hue: f32,
+    transparent_logo: bool,
+) -> DynamicImage {
+    if transparent_logo {
+        let mut img = RgbaImage::new(width, height);
+        let accent = hsl_to_rgb(hue, 0.82, 0.64);
+        let bright = hsl_to_rgb(hue + 18.0, 0.9, 0.78);
+        for y in 0..height {
+            for x in 0..width {
+                let center = height as f32 * 0.5;
+                let band = ((x as f32 * 0.035) + (y as f32 - center).abs() * 0.09).sin();
+                let in_mark = y > height / 3 && y < height * 2 / 3 && x > 38 && x < width - 42;
+                if in_mark {
+                    let edge = ((x - 38)
+                        .min(width - 42 - x)
+                        .min(y - height / 3)
+                        .min(height * 2 / 3 - y) as f32
+                        / 14.0)
+                        .clamp(0.0, 1.0);
+                    let mixv = (x as f32 / width as f32 * 0.65 + band * 0.08).clamp(0.0, 1.0);
+                    let rgb = mix_rgb(accent, bright, mixv);
+                    img.put_pixel(
+                        x,
+                        y,
+                        image::Rgba([rgb[0], rgb[1], rgb[2], (210.0 * edge) as u8]),
+                    );
+                }
+            }
+        }
+        let seed_shift = seed
+            .bytes()
+            .fold(0u32, |acc, b| acc.wrapping_add(u32::from(b)))
+            % 90;
+        for i in 0..5 {
+            let bar_x = 70 + i * (74 + seed_shift % 9);
+            let bar_h = 42 + ((i * 23 + seed_shift) % 54);
+            for y in (height / 2 - bar_h / 2)..(height / 2 + bar_h / 2) {
+                for x in bar_x..(bar_x + 24) {
+                    if x < width && y < height {
+                        img.put_pixel(x, y, image::Rgba([248, 247, 252, 230]));
+                    }
+                }
+            }
+        }
+        return DynamicImage::ImageRgba8(img);
+    }
+
+    let mut img = RgbImage::new(width, height);
+    let base = hsl_to_rgb(hue, 0.68, 0.3);
+    let glow = hsl_to_rgb(hue + 32.0, 0.86, 0.58);
+    let deep = hsl_to_rgb(hue - 24.0, 0.72, 0.08);
+    let seed_num = seed.bytes().fold(0u32, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(u32::from(b))
+    });
+    let cx = 0.24 + f32::from((seed_num % 38) as u8) / 100.0;
+    let cy = 0.22 + f32::from(((seed_num / 7) % 28) as u8) / 100.0;
+    for y in 0..height {
+        let ny = y as f32 / height.max(1) as f32;
+        let band = ((ny * 12.0) as u8 % 4) as f32 * 0.025;
+        let row_base = mix_rgb(deep, base, (0.22 + ny * 0.58 + band).clamp(0.0, 1.0));
+        for x in 0..width {
+            let nx = x as f32 / width.max(1) as f32;
+            let dx = nx - cx;
+            let dy = ny - cy;
+            let distance = (dx * dx * 2.4 + dy * dy * 3.2).sqrt();
+            let glow_step = ((1.0 - distance).clamp(0.0, 1.0) * 5.0).floor() / 5.0;
+            let mut rgb = mix_rgb(row_base, glow, glow_step * 0.68);
+            let slash = nx * 0.72 + ny * 0.28;
+            if slash > 0.68 && slash < 0.76 {
+                rgb = mix_rgb(rgb, [248, 247, 252], 0.06);
+            }
+            if ny > 0.78 {
+                rgb = mix_rgb(rgb, [6, 5, 12], (ny - 0.78) * 1.8);
+            }
+            img.put_pixel(x, y, image::Rgb(rgb));
+        }
+    }
+    DynamicImage::ImageRgb8(img)
+}
+
+pub fn extract_adaptive_palette_from_path(path: &Path) -> Result<AdaptivePalette> {
+    let img = image::open(path)
+        .with_context(|| format!("failed to decode cached artwork {}", path.display()))?;
+    Ok(extract_adaptive_palette(&img))
+}
+
+pub fn extract_adaptive_palette(img: &DynamicImage) -> AdaptivePalette {
+    let rgba = img.to_rgba8();
+    let width = rgba.width();
+    let height = rgba.height();
+    if width == 0 || height == 0 {
+        return AdaptivePalette::default();
+    }
+
+    let sample_count = width as u64 * height as u64;
+    let step = ((sample_count / 12_000).max(1) as f64).sqrt().ceil() as u32;
+    let mut buckets: HashMap<(u8, u8, u8), Bucket> = HashMap::new();
+    let mut total_weight = 0.0f32;
+    let mut average = [0.0f32; 3];
+
+    for y in (0..height).step_by(step as usize) {
+        for x in (0..width).step_by(step as usize) {
+            let px = rgba.get_pixel(x, y).0;
+            if px[3] < 128 {
+                continue;
+            }
+            let (h, s, l) = rgb_to_hsl(px[0], px[1], px[2]);
+            let _ = h;
+            let vibrance = (0.12 + s).powi(2) * (1.0 - (l - 0.52).abs() * 0.72).max(0.16);
+            total_weight += vibrance;
+            average[0] += f32::from(px[0]) * vibrance;
+            average[1] += f32::from(px[1]) * vibrance;
+            average[2] += f32::from(px[2]) * vibrance;
+            let key = (px[0] >> 4, px[1] >> 4, px[2] >> 4);
+            let bucket = buckets.entry(key).or_default();
+            bucket.weight += vibrance;
+            bucket.r += f32::from(px[0]) * vibrance;
+            bucket.g += f32::from(px[1]) * vibrance;
+            bucket.b += f32::from(px[2]) * vibrance;
+        }
+    }
+
+    let dominant = buckets
+        .values()
+        .max_by(|a, b| {
+            a.weight
+                .partial_cmp(&b.weight)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|bucket| {
+            [
+                (bucket.r / bucket.weight).round() as u8,
+                (bucket.g / bucket.weight).round() as u8,
+                (bucket.b / bucket.weight).round() as u8,
+            ]
+        })
+        .or_else(|| {
+            (total_weight > 0.0).then(|| {
+                [
+                    (average[0] / total_weight).round() as u8,
+                    (average[1] / total_weight).round() as u8,
+                    (average[2] / total_weight).round() as u8,
+                ]
+            })
+        })
+        .unwrap_or([139, 124, 255]);
+
+    let (mut hue, mut saturation, lightness) = rgb_to_hsl(dominant[0], dominant[1], dominant[2]);
+    if saturation < 0.18 {
+        hue = 248.0;
+        saturation = 0.72;
+    } else {
+        saturation = saturation.clamp(0.46, 0.9);
+    }
+
+    let mut focus_lightness = lightness.clamp(0.5, 0.72);
+    let mut focus_rgb = hsl_to_rgb(hue, saturation, focus_lightness);
+    for _ in 0..80 {
+        if contrast_ratio(focus_rgb, [6, 5, 12]) >= 4.5 {
+            break;
+        }
+        focus_lightness = (focus_lightness + 0.008).min(1.0);
+        focus_rgb = hsl_to_rgb(hue, saturation, focus_lightness);
+    }
+    if contrast_ratio(focus_rgb, [6, 5, 12]) < 4.5 {
+        focus_rgb = hsl_to_rgb(hue, saturation * 0.35, 0.88);
+    }
+
+    let ambient_saturation = (saturation * 0.46).clamp(0.16, 0.42);
+    let ambient_rgb = hsl_to_rgb(hue, ambient_saturation, 0.095);
+    let white_contrast = contrast_ratio([248, 247, 252], focus_rgb);
+    let black_contrast = contrast_ratio([6, 5, 12], focus_rgb);
+    let on_focus_rgb = if white_contrast >= black_contrast {
+        [248, 247, 252]
+    } else {
+        [6, 5, 12]
+    };
+
+    AdaptivePalette {
+        focus_rgb,
+        ambient_rgb,
+        on_focus_rgb,
+    }
+}
+
+#[derive(Default)]
+struct Bucket {
+    weight: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+}
+
+pub fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (light, dark) = if la >= lb { (la, lb) } else { (lb, la) };
+    (light + 0.05) / (dark + 0.05)
+}
+
+fn relative_luminance(rgb: [u8; 3]) -> f32 {
+    fn channel(v: u8) -> f32 {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2])
+}
+
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let r = f32::from(r) / 255.0;
+    let g = f32::from(g) / 255.0;
+    let b = f32::from(b) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let lightness = (max + min) / 2.0;
+    if (max - min).abs() < f32::EPSILON {
+        return (0.0, 0.0, lightness);
+    }
+    let delta = max - min;
+    let saturation = if lightness > 0.5 {
+        delta / (2.0 - max - min)
+    } else {
+        delta / (max + min)
+    };
+    let hue = if max == r {
+        60.0 * (((g - b) / delta) % 6.0)
+    } else if max == g {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    (hue.rem_euclid(360.0), saturation, lightness)
+}
+
+fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> [u8; 3] {
+    let hue = hue.rem_euclid(360.0) / 360.0;
+    let saturation = saturation.clamp(0.0, 1.0);
+    let lightness = lightness.clamp(0.0, 1.0);
+    if saturation == 0.0 {
+        let v = (lightness * 255.0).round() as u8;
+        return [v, v, v];
+    }
+    let q = if lightness < 0.5 {
+        lightness * (1.0 + saturation)
+    } else {
+        lightness + saturation - lightness * saturation
+    };
+    let p = 2.0 * lightness - q;
+    fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 1.0 / 2.0 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    }
+    [
+        (hue_to_rgb(p, q, hue + 1.0 / 3.0) * 255.0).round() as u8,
+        (hue_to_rgb(p, q, hue) * 255.0).round() as u8,
+        (hue_to_rgb(p, q, hue - 1.0 / 3.0) * 255.0).round() as u8,
+    ]
+}
+
+fn mix_rgb(a: [u8; 3], b: [u8; 3], amount: f32) -> [u8; 3] {
+    let amount = amount.clamp(0.0, 1.0);
+    [
+        (f32::from(a[0]) * (1.0 - amount) + f32::from(b[0]) * amount).round() as u8,
+        (f32::from(a[1]) * (1.0 - amount) + f32::from(b[1]) * amount).round() as u8,
+        (f32::from(a[2]) * (1.0 - amount) + f32::from(b[2]) * amount).round() as u8,
+    ]
+}
+
+pub fn ensure_valid_hash_filename(filename: &str) -> Result<&str> {
+    let hash = filename
+        .strip_suffix(".webp")
+        .ok_or_else(|| anyhow!("artwork filename must end in .webp"))?;
+    if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(hash)
+    } else {
+        Err(anyhow!("invalid artwork hash"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "velvet-artwork-test-{name}-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn test_image(color: [u8; 3], width: u32, height: u32) -> DynamicImage {
+        let mut img = RgbImage::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                let variance = ((x + y) % 17) as u8;
+                img.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([
+                        color[0].saturating_sub(variance / 4),
+                        color[1].saturating_sub(variance / 5),
+                        color[2].saturating_sub(variance / 6),
+                    ]),
+                );
+            }
+        }
+        DynamicImage::ImageRgb8(img)
+    }
+
+    #[test]
+    fn presizing_uses_exact_cinema_dimensions_and_clearlogo_bounds() {
+        let img = test_image([180, 20, 20], 900, 900);
+        let poster = pre_size(&img, ArtworkVariant::Poster);
+        assert_eq!((poster.width(), poster.height()), (300, 450));
+        let landscape = pre_size(&img, ArtworkVariant::Landscape);
+        assert_eq!((landscape.width(), landscape.height()), (640, 360));
+        let backdrop = pre_size(&img, ArtworkVariant::Backdrop);
+        assert_eq!((backdrop.width(), backdrop.height()), (1280, 720));
+
+        let wide = test_image([30, 30, 180], 1200, 300);
+        let logo = pre_size(&wide, ArtworkVariant::Clearlogo);
+        assert!(logo.width() <= 520);
+        assert!(logo.height() <= 200);
+        assert!((logo.width() as f32 / logo.height() as f32 - 4.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn cache_writes_valid_webp_at_expected_hash_path() {
+        let dir = temp_dir("cache");
+        let img = test_image([180, 30, 20], 600, 900);
+        let mut buf = Vec::new();
+        WebPEncoder::new_lossless(&mut buf)
+            .write_image(img.to_rgba8().as_raw(), 600, 900, ExtendedColorType::Rgba8)
+            .unwrap();
+        let cached = cache_image_bytes(&dir, ArtworkVariant::Poster, b"test-key", &buf).unwrap();
+        assert_eq!(cached.sha256, sha256_hex(b"test-key"));
+        let expected_filename = format!("{}.webp", cached.sha256);
+        assert_eq!(
+            cached.path.file_name().and_then(|name| name.to_str()),
+            Some(expected_filename.as_str())
+        );
+        assert!(cached.path.exists());
+        let decoded = image::open(&cached.path).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (300, 450));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn adaptive_palette_guarantees_wcag_contrast_on_velvet_canvas() {
+        for color in [
+            [4, 8, 30],
+            [0, 0, 0],
+            [190, 20, 18],
+            [15, 80, 190],
+            [240, 160, 40],
+        ] {
+            let img = test_image(color, 96, 96);
+            let palette = extract_adaptive_palette(&img);
+            assert!(
+                contrast_ratio(palette.focus_rgb, [6, 5, 12]) >= 4.5,
+                "color {color:?} produced {:?} with contrast {}",
+                palette.focus_rgb,
+                contrast_ratio(palette.focus_rgb, [6, 5, 12])
+            );
+            assert!(contrast_ratio(palette.on_focus_rgb, palette.focus_rgb) >= 3.0);
+            assert!(palette.ambient_rgb.iter().all(|v| *v < 90));
+        }
+    }
+
+    #[test]
+    fn vibrant_dominant_color_wins_over_dark_background() {
+        let mut img = RgbImage::new(120, 120);
+        for y in 0..120 {
+            for x in 0..120 {
+                let px = if x > 45 && x < 100 && y > 35 && y < 105 {
+                    image::Rgb([235, 80, 24])
+                } else {
+                    image::Rgb([8, 7, 12])
+                };
+                img.put_pixel(x, y, px);
+            }
+        }
+        let palette = extract_adaptive_palette(&DynamicImage::ImageRgb8(img));
+        assert!(palette.focus_rgb[0] > palette.focus_rgb[1]);
+        assert!(palette.focus_rgb[0] > palette.focus_rgb[2]);
+        assert!(contrast_ratio(palette.focus_rgb, [6, 5, 12]) >= 4.5);
+    }
+
+    #[test]
+    fn demo_artwork_writes_all_variants() {
+        let dir = temp_dir("demo");
+        let set = write_demo_artwork_set(&dir, "movie:1", 260.0).unwrap();
+        for (variant, hash) in [
+            (ArtworkVariant::Poster, set.poster_hash),
+            (ArtworkVariant::Landscape, set.landscape_hash),
+            (ArtworkVariant::Backdrop, set.backdrop_hash),
+            (ArtworkVariant::Clearlogo, set.clearlogo_hash),
+        ] {
+            let path = artwork_cache_path(&dir, variant, &hash);
+            assert!(path.exists(), "missing {}", path.display());
+            let decoded = image::open(path).unwrap();
+            assert!(decoded.width() <= variant.target_size().0);
+            assert!(decoded.height() <= variant.target_size().1);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

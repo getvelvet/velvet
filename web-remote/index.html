@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>Velvet Remote</title>
+  <script>
+    // The brain serves this page at /remote. Without the trailing slash, relative asset
+    // URLs would resolve against the site root, so anchor them under /remote/.
+    if (location.pathname === "/remote") document.write('<base href="/remote/">');
+  </script>
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#06050C">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Velvet">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23100E17'/%3E%3Cpath d='M12 17h11l13 28-4 6-4-1z' fill='%237565E0'/%3E%3Cpath d='M52 17H41L28 47l4 4 4-1z' fill='%23B4ABFF'/%3E%3C/svg%3E">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <svg width="0" height="0" aria-hidden="true" focusable="false" class="sprite">
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 14 6-6 6 6"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 10 6 6 6-6"/></symbol>
+    <symbol id="i-left" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="m10 6 6 6-6 6"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M9 7 4 12l5 5M4 12h11a5 5 0 0 1 0 10h-2"/></symbol>
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="m4 11 8-7 8 7v9h-5v-6H9v6H4z"/></symbol>
+    <symbol id="i-trailer" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m10 9 5 3-5 3z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path class="solid" d="M8 5.5v13l11-6.5z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path class="solid" d="M7 5h3.6v14H7zm6.4 0H17v14h-3.6z"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect class="solid" x="7" y="7" width="10" height="10" rx="1.5"/></symbol>
+    <symbol id="i-audio" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 19V5L7.500 9.500zM16 9a4.500 4.500 0 0 1 0 6M18.500 6.500a8 8 0 0 1 0 11"/></symbol>
+    <symbol id="i-subs" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 14.500h4M14 14.500h3M7 11h2M12 11h5"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M9 7H7a5 5 0 0 0 0 10h2M15 7h2a5 5 0 0 1 0 10h-2M8 12h8"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  </svg>
+
+  <main class="app">
+    <header class="top">
+      <h1 class="wordmark">Velvet</h1>
+      <p class="link-state" id="link-state" data-state="connecting" role="status">Connecting…</p>
+      <button type="button" class="icon-button" id="open-pairing" aria-label="Pairing and brain status" aria-haspopup="dialog">
+        <svg class="icon"><use href="#i-link"/></svg>
+      </button>
+    </header>
+
+    <div class="devices" id="devices" role="radiogroup" aria-label="Active TV"></div>
+
+    <section class="now" id="now" aria-label="Now playing" data-active="false">
+      <div class="now-idle" id="now-idle">
+        <p class="now-idle-title" id="idle-title">No TV connected</p>
+        <p class="now-idle-detail" id="idle-detail">Open Velvet on a TV and it appears here.</p>
+      </div>
+
+      <div class="now-live" id="now-live" hidden>
+        <div class="now-head">
+          <img class="now-art" id="now-art" alt="" width="48" height="72" hidden>
+          <div class="now-text">
+            <p class="now-title" id="now-title"></p>
+            <p class="now-subtitle" id="now-subtitle"></p>
+            <ul class="badges" id="now-badges" aria-label="Stream format"></ul>
+          </div>
+          <button type="button" class="icon-button quiet" data-playback="stop" aria-label="Stop playback">
+            <svg class="icon"><use href="#i-stop"/></svg>
+          </button>
+        </div>
+
+        <input type="range" class="scrub" id="scrub" min="0" max="1" step="1" value="0" aria-label="Playback position">
+        <div class="times"><span id="time-position">0:00</span><span id="time-ends"></span><span id="time-duration">0:00</span></div>
+
+        <div class="transport">
+          <button type="button" class="chip-button" data-playback="audio_track_next" aria-label="Next audio track">
+            <svg class="icon"><use href="#i-audio"/></svg><span>Audio</span>
+          </button>
+          <button type="button" class="round-button" data-skip="-15" aria-label="Skip back 15 seconds">−15</button>
+          <button type="button" class="round-button primary" id="play-pause" aria-label="Pause">
+            <svg class="icon"><use href="#i-pause" id="play-pause-icon"/></svg>
+          </button>
+          <button type="button" class="round-button" data-skip="15" aria-label="Skip forward 15 seconds">+15</button>
+          <button type="button" class="chip-button" data-playback="subtitle_track_next" aria-label="Next subtitle track">
+            <svg class="icon"><use href="#i-subs"/></svg><span>Subs</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <div class="thumb-zone">
+      <button type="button" class="search-open" id="open-search" aria-haspopup="dialog">
+        <svg class="icon"><use href="#i-search"/></svg>
+        <span>Search and send to TV</span>
+      </button>
+
+      <div class="dpad" role="group" aria-label="Directional pad">
+        <button type="button" class="wedge up" data-repeat="up" aria-label="Up"><svg class="icon"><use href="#i-up"/></svg></button>
+        <button type="button" class="wedge right" data-repeat="right" aria-label="Right"><svg class="icon"><use href="#i-right"/></svg></button>
+        <button type="button" class="wedge down" data-repeat="down" aria-label="Down"><svg class="icon"><use href="#i-down"/></svg></button>
+        <button type="button" class="wedge left" data-repeat="left" aria-label="Left"><svg class="icon"><use href="#i-left"/></svg></button>
+        <button type="button" class="ok" id="ok" aria-label="OK. Press and hold for sources" aria-describedby="ok-hint">
+          <span class="ok-label">OK</span>
+        </button>
+      </div>
+      <p class="hint" id="ok-hint">Hold OK for sources</p>
+
+      <div class="cluster">
+        <button type="button" class="key" data-dpad="back"><svg class="icon"><use href="#i-back"/></svg><span>Back</span></button>
+        <button type="button" class="key" data-dpad="home"><svg class="icon"><use href="#i-home"/></svg><span>Home</span></button>
+        <button type="button" class="key" data-dpad="trailer"><svg class="icon"><use href="#i-trailer"/></svg><span>Trailer</span></button>
+      </div>
+    </div>
+  </main>
+
+  <p class="toast" id="toast" role="status" aria-live="polite" popover="manual"></p>
+
+  <dialog class="sheet search-sheet" id="search-sheet" aria-labelledby="search-heading">
+    <div class="sheet-head">
+      <h2 id="search-heading">Search</h2>
+      <button type="button" class="icon-button" data-close aria-label="Close search"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <form class="search-form" id="search-form" role="search">
+      <input type="search" id="search-input" name="q" placeholder="Movies, shows, anime" aria-label="Search titles"
+             enterkeyhint="search" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" autofocus>
+    </form>
+    <div class="filters" id="filters" role="radiogroup" aria-label="Filter by type">
+      <button type="button" role="radio" aria-checked="true" data-kind="">All</button>
+      <button type="button" role="radio" aria-checked="false" data-kind="movie">Movies</button>
+      <button type="button" role="radio" aria-checked="false" data-kind="series">TV</button>
+      <button type="button" role="radio" aria-checked="false" data-kind="anime">Anime</button>
+    </div>
+    <div class="sheet-body">
+      <p class="search-status" id="search-status" role="status">Type at least two letters.</p>
+      <button type="button" class="text-button" id="search-retry" hidden>Try again</button>
+      <button type="button" class="text-button" id="show-on-tv" hidden>Show these results on the TV</button>
+      <ul class="results" id="results"></ul>
+    </div>
+  </dialog>
+
+  <dialog class="sheet pairing-sheet" id="pairing-sheet" aria-labelledby="pairing-heading">
+    <div class="sheet-head">
+      <h2 id="pairing-heading">Pairing and brain</h2>
+      <button type="button" class="icon-button" data-close aria-label="Close pairing"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="sheet-body">
+      <p class="search-status" id="pairing-error" role="alert" hidden></p>
+
+      <section class="panel">
+        <h3>Pair code</h3>
+        <p class="pair-code" id="pair-code">······</p>
+        <button type="button" class="text-button" data-copy="pair-code">Copy pair code</button>
+      </section>
+
+      <section class="panel">
+        <h3>Iroh EndpointId</h3>
+        <p class="mono wrap" id="iroh-id">Not reported yet</p>
+        <button type="button" class="text-button" data-copy="iroh-id">Copy EndpointId</button>
+      </section>
+
+      <section class="panel">
+        <h3>Brain</h3>
+        <dl class="facts" id="brain-facts"></dl>
+      </section>
+    </div>
+  </dialog>
+</body>
+</html>

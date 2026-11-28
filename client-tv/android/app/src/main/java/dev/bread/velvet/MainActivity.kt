@@ -1,0 +1,984 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
+package dev.bread.velvet
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.util.TypedValue
+import android.view.Display
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.TextView
+import androidx.media3.common.MimeTypes
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.SubtitleView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+/**
+ * Wires remote input, the brain, the player and the engine together. Layer order, bottom up:
+ * video `SurfaceView`, translucent engine `GLSurfaceView`, then window views (subtitles,
+ * notices, or the fallback canvas when there is no engine).
+ */
+class MainActivity :
+    Activity(),
+    VelvetBrainClient.Listener,
+    VelvetPlaybackController.Listener,
+    VelvetEngineView.Listener {
+
+    private val main = Handler(Looper.getMainLooper())
+
+    private lateinit var profile: VelvetDeviceProfile
+    private lateinit var brain: VelvetBrainClient
+    private lateinit var artwork: ArtworkLoader
+    private lateinit var playback: VelvetPlaybackController
+    private lateinit var root: FrameLayout
+    private lateinit var subtitles: SubtitleView
+    private lateinit var notice: TextView
+
+    @Volatile private var engine: VelvetEngineView? = null
+    private var fallback: VelvetFallbackView? = null
+    private var fallbackState = VelvetFallbackView.State()
+
+    private var brainUrl = ""
+    private var artworkBase = ""
+    private var started = false
+
+    private var homeText: String? = null
+    private var home: JSONObject? = null
+    private var searchResults: Pair<String, JSONArray>? = null
+    private val mediaIndex = HashMap<String, JSONObject>()
+
+    /** The most recent resolve, which `play_stream` commands pick from. */
+    private var sources: Pair<PlayContext, JSONObject>? = null
+
+    // Bumping a generation orphans the matching in-flight request.
+    private var playGeneration = 0
+    private var sourcesGeneration = 0
+    private var trailerGeneration = 0
+    private var searchGeneration = 0
+    private var playPending = false
+
+    /** The engine is showing a source picker over the video, so Back belongs to it. */
+    private var sourcePickerOpen = false
+    private var backPressSeen = false
+    private var trailerKeyAt = Long.MIN_VALUE / 2
+    private var lastInputAt = 0L
+
+    private var trackNote: String? = null
+    private var trackNoteUntil = 0L
+    private var lastProgressAt = 0L
+    private var wasPaused = false
+    private var lastDeviceStateKey = ""
+    private var lastDeviceStateAt = 0L
+
+    private val select by lazy {
+        SelectPressTracker(
+            schedule = { task, delay -> main.postDelayed(task, delay) },
+            cancel = { main.removeCallbacks(it) },
+            onSelect = { onInput(DpadAction.SELECT) },
+            onLongSelect = { onInput(DpadAction.LONG_SELECT) },
+        )
+    }
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            syncPlayback()
+            main.postDelayed(this, TICK_MS)
+        }
+    }
+
+    private val hideNotice = Runnable { notice.visibility = View.GONE }
+
+    // ---- Lifecycle ------------------------------------------------------------------------
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        applyIntentExtras(intent)
+        profile = buildProfile()
+        brainUrl = preferences().getString(PREF_BRAIN_URL, null)
+            ?: BrainUrls.normalize(BuildConfig.DEFAULT_BRAIN_URL).orEmpty()
+
+        brain = VelvetBrainClient(cacheDir, filesDir, profile, this)
+        artwork = ArtworkLoader(brain.http) { key, width, height, rgba ->
+            engine?.uploadTexture(key, width, height, rgba)
+        }
+        val videoFrame = buildViews()
+        val videoSurface = videoFrame.getChildAt(0) as SurfaceView
+        playback = VelvetPlaybackController(
+            this, brain.http, profile.audioOutput, videoSurface, videoFrame, subtitles, this,
+        )
+
+        val loadError = VelvetNativeBridge.loadError
+        if (loadError == null) attachEngine() else attachFallback(loadError)
+        setContentView(root)
+        Log.i(TAG, "Velvet ${profile.model} audio=${profile.audioOutput.wire} brain=$brainUrl")
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val previousAudio = profile.audioOutput
+        applyIntentExtras(intent)
+        if (buildProfile().audioOutput != previousAudio) {
+            recreate()
+            return
+        }
+        val next = preferences().getString(PREF_BRAIN_URL, null) ?: return
+        if (next != brainUrl) switchBrain(next)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        started = true
+        connect()
+        main.post(ticker)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        engine?.onResume()
+        hideSystemBars()
+    }
+
+    override fun onPause() {
+        select.reset()
+        playback.pause()
+        engine?.onPause()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        started = false
+        cancelPending()
+        // Release before stopping the client so the final progress report goes out.
+        playback.release()
+        syncPlayback()
+        main.removeCallbacks(ticker)
+        brain.stop()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        main.removeCallbacksAndMessages(null)
+        engine?.destroyEngine()
+        artwork.shutdown()
+        brain.shutdown()
+        super.onDestroy()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars() else select.reset()
+    }
+
+    // ---- Setup ----------------------------------------------------------------------------
+
+    private fun preferences() = getSharedPreferences(PREFS, MODE_PRIVATE)
+
+    private fun applyIntentExtras(intent: Intent?) {
+        val editor = preferences().edit()
+        intent?.getStringExtra(EXTRA_BRAIN_URL)?.let { raw ->
+            val url = BrainUrls.normalize(raw)
+            if (url == null) Log.w(TAG, "Ignoring invalid brain_url extra") else editor.putString(PREF_BRAIN_URL, url)
+        }
+        intent?.getStringExtra(EXTRA_AUDIO_OUTPUT)?.let { raw ->
+            // "auto" (or anything unknown) goes back to the device preset.
+            if (AudioOutput.fromWire(raw) == null) {
+                editor.remove(PREF_AUDIO_OUTPUT)
+            } else {
+                editor.putString(PREF_AUDIO_OUTPUT, raw)
+            }
+        }
+        editor.apply()
+    }
+
+    private fun buildProfile(): VelvetDeviceProfile {
+        val prefs = preferences()
+        val deviceId = prefs.getString(PREF_DEVICE_ID, null) ?: run {
+            val slug = Build.DEVICE.lowercase().filter { it.isLetterOrDigit() }.ifEmpty { "tv" }
+            "$slug-${UUID.randomUUID().toString().take(8)}".also {
+                prefs.edit().putString(PREF_DEVICE_ID, it).apply()
+            }
+        }
+        return DeviceProfiles.resolve(
+            Build.MODEL.orEmpty(), Build.DEVICE.orEmpty(), deviceId, ::probeCodecs,
+            prefs.getString(PREF_AUDIO_OUTPUT, null),
+        )
+    }
+
+    private fun probeCodecs(): CodecSupport {
+        val types = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .filterNot { it.isEncoder }
+            .flatMap { it.supportedTypes.asList() }
+            .map { it.lowercase() }
+            .toSet()
+        @Suppress("DEPRECATION")
+        val hdrTypes = windowManager.defaultDisplay.hdrCapabilities?.supportedHdrTypes ?: IntArray(0)
+        return CodecSupport(
+            hevc = MediaFormat.MIMETYPE_VIDEO_HEVC in types,
+            av1 = "video/av01" in types,
+            dolbyVision = "video/dolby-vision" in types,
+            hdr10 = Display.HdrCapabilities.HDR_TYPE_HDR10 in hdrTypes,
+        )
+    }
+
+    private fun buildViews(): AspectRatioFrameLayout {
+        root = FrameLayout(this)
+        val videoFrame = AspectRatioFrameLayout(this)
+        videoFrame.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+        videoFrame.addView(SurfaceView(this), FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        root.addView(videoFrame, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
+
+        subtitles = SubtitleView(this)
+        subtitles.setUserDefaultStyle()
+        subtitles.setUserDefaultTextSize()
+        subtitles.setBottomPaddingFraction(0.08f)
+        root.addView(subtitles, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        notice = TextView(this)
+        notice.setTextColor(Color.parseColor("#EBE9F5"))
+        notice.setTextSize(TypedValue.COMPLEX_UNIT_PX, resources.displayMetrics.heightPixels / 1080f * 24)
+        notice.background = GradientDrawable().apply {
+            setColor(Color.parseColor("#F2100E17"))
+            setStroke(2, Color.parseColor("#43414C"))
+            cornerRadius = 999f
+        }
+        val pad = resources.displayMetrics.heightPixels / 1080 * 20
+        notice.setPadding(pad * 2, pad, pad * 2, pad)
+        notice.visibility = View.GONE
+        root.addView(
+            notice,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+                .apply { topMargin = resources.displayMetrics.heightPixels / 20 },
+        )
+        return videoFrame
+    }
+
+    /** Surfaces sit right above the video; subtitles and notices stay on top of both. */
+    private fun attachEngine() {
+        val view = VelvetEngineView(this, this)
+        engine = view
+        root.addView(view, 1, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+    }
+
+    private fun attachFallback(reason: String) {
+        val view = VelvetFallbackView(this, reason)
+        fallback = view
+        root.addView(view, 1, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        fallbackState = fallbackState.copy(
+            deviceLine = "${profile.name} · ${profile.model} · ${profile.audioOutput.label} · ${profile.deviceId}",
+        )
+        updateFallback { it.copy(brainUrl = brainUrl) }
+    }
+
+    private fun updateFallback(change: (VelvetFallbackView.State) -> VelvetFallbackView.State) {
+        fallbackState = change(fallbackState)
+        fallback?.state = fallbackState
+    }
+
+    private fun hideSystemBars() {
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+            View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+    }
+
+    private fun connect() {
+        if (artworkBase != brainUrl) {
+            artworkBase = brainUrl
+            artwork.reset(brainUrl)
+        }
+        updateFallback { it.copy(brainUrl = brainUrl) }
+        brain.start(brainUrl)
+    }
+
+    private fun switchBrain(next: String) {
+        cancelPending()
+        playback.stop()
+        brainUrl = next
+        // Nothing from the old brain may survive into the new one.
+        homeText = null
+        home = null
+        searchResults = null
+        sources = null
+        mediaIndex.clear()
+        engine?.setHomeJson(JSONObject().put("brain_name", "").put("rails", JSONArray()).toString())
+        updateFallback { it.copy(pairCode = null, remoteUrl = null, irohId = null, library = null, status = null) }
+        showNotice("Brain: $next")
+        if (started) connect()
+    }
+
+    // ---- Remote input ---------------------------------------------------------------------
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val key = RemoteKey.fromKeyCode(event.keyCode) ?: return super.dispatchKeyEvent(event)
+        val down = event.action == KeyEvent.ACTION_DOWN
+        val firstDown = down && event.repeatCount == 0
+        when (key) {
+            RemoteKey.SELECT -> if (down) select.down(event.repeatCount) else select.up(event.isCanceled)
+            // Arrows auto-repeat for fast scrolling.
+            RemoteKey.UP -> if (down) onInput(DpadAction.UP)
+            RemoteKey.DOWN -> if (down) onInput(DpadAction.DOWN)
+            RemoteKey.LEFT -> if (down) onInput(DpadAction.LEFT)
+            RemoteKey.RIGHT -> if (down) onInput(DpadAction.RIGHT)
+            // Act on release so the matching key-up cannot leak to whatever shows next.
+            RemoteKey.BACK -> if (down) {
+                if (firstDown) backPressSeen = true
+            } else if (backPressSeen) {
+                backPressSeen = false
+                if (!event.isCanceled) onInput(DpadAction.BACK)
+            }
+            RemoteKey.MENU -> if (firstDown) onInput(DpadAction.LONG_SELECT)
+            RemoteKey.TRAILER -> if (firstDown) onInput(DpadAction.TRAILER)
+            RemoteKey.PLAY_PAUSE -> if (firstDown) {
+                if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+                    touchOsd()
+                    playback.toggle()
+                } else {
+                    onInput(DpadAction.PLAY_PAUSE)
+                }
+            }
+            RemoteKey.PLAY -> if (firstDown) {
+                if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+                    touchOsd()
+                    playback.play()
+                } else {
+                    onInput(DpadAction.PLAY_PAUSE)
+                }
+            }
+            RemoteKey.PAUSE -> if (firstDown) {
+                touchOsd()
+                playback.pause()
+            }
+            RemoteKey.STOP -> if (firstDown) stopEverything()
+            // Holding scrubs, but not at the raw key-repeat rate.
+            RemoteKey.FAST_FORWARD -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(SKIP_SECS)
+            RemoteKey.REWIND -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(-SKIP_SECS)
+        }
+        return true
+    }
+
+    /** One path for the physical remote and the phone remote. */
+    private fun onInput(action: DpadAction) {
+        touchOsd()
+        updateFallback { it.copy(lastInput = action.wire.replace('_', ' ')) }
+        if (action == DpadAction.TRAILER) trailerKeyAt = SystemClock.elapsedRealtime()
+        val view = engine
+
+        if (action == DpadAction.HOME) {
+            stopEverything()
+            searchResults = null
+            publishHome()
+            view?.sendDpad(action)
+            return
+        }
+
+        if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            when {
+                action == DpadAction.PLAY_PAUSE -> playback.toggle()
+                action == DpadAction.BACK && sourcePickerOpen -> {
+                    sourcePickerOpen = false
+                    sourcesGeneration++
+                    view?.sendDpad(action)
+                }
+                action == DpadAction.BACK -> stopEverything()
+                view != null -> view.sendDpad(action)
+                else -> fallbackPlaybackInput(action)
+            }
+            return
+        }
+
+        if (action == DpadAction.BACK && playPending) {
+            cancelPending()
+            showNotice("Cancelled")
+            return
+        }
+        if (view != null) {
+            view.sendDpad(action)
+            return
+        }
+        when (action) {
+            DpadAction.SELECT -> connect()
+            DpadAction.BACK ->
+                if (playback.mode == VelvetPlaybackController.Mode.TRAILER) playback.stopTrailer() else moveTaskToBack(true)
+            else -> Unit
+        }
+    }
+
+    private fun fallbackPlaybackInput(action: DpadAction) {
+        when (action) {
+            DpadAction.SELECT -> playback.toggle()
+            DpadAction.LEFT -> playback.seekBy(-SKIP_SECS)
+            DpadAction.RIGHT -> playback.seekBy(SKIP_SECS)
+            DpadAction.UP -> cycleAudio()
+            DpadAction.DOWN -> cycleSubtitle()
+            else -> Unit
+        }
+    }
+
+    private fun skip(deltaSecs: Double) {
+        touchOsd()
+        playback.seekBy(deltaSecs)
+    }
+
+    private fun touchOsd() {
+        lastInputAt = SystemClock.elapsedRealtime()
+    }
+
+    private fun stopEverything() {
+        cancelPending()
+        playback.stop()
+    }
+
+    private fun cancelPending() {
+        playGeneration++
+        sourcesGeneration++
+        trailerGeneration++
+        searchGeneration++
+        sourcePickerOpen = false
+        if (playPending) {
+            playPending = false
+            hideNotice.run()
+        }
+    }
+
+    // ---- Engine ---------------------------------------------------------------------------
+
+    override fun onEngineCommand(json: String) {
+        if (!started) return
+        val command = EngineCommand.parse(json)
+        if (command == null) {
+            Log.w(TAG, "Unrecognised engine command")
+            return
+        }
+        when (command) {
+            is EngineCommand.PlayMedia -> playMedia(command.mediaId, command.season, command.episode, null)
+            is EngineCommand.FetchStreams -> fetchStreams(command)
+            is EngineCommand.PlayStream -> playStream(command)
+            is EngineCommand.PlayTrailer -> playTrailer(command)
+            EngineCommand.StopTrailer -> {
+                trailerGeneration++
+                playback.stopTrailer()
+            }
+            EngineCommand.PlaybackToggle -> playback.toggle()
+            is EngineCommand.Seek ->
+                if (command.relative) playback.seekBy(command.secs) else playback.seekTo(command.secs)
+            EngineCommand.CycleAudio -> cycleAudio()
+            EngineCommand.CycleSubtitle -> cycleSubtitle()
+            is EngineCommand.Search -> search(command.query)
+            is EngineCommand.LoadArt -> artwork.request(ArtRequest(command.key, ArtVariant.fromPath(command.key)))
+            EngineCommand.StopPlayback -> stopEverything()
+            EngineCommand.Exit -> moveTaskToBack(true)
+        }
+    }
+
+    override fun onEngineRecreated() {
+        artwork.reset(brainUrl)
+        home?.let { artwork.prefetch(ArtworkPlan.forHome(it)) }
+        searchResults?.let { requestSearchArt(it.second) }
+    }
+
+    override fun onEngineFailed(reason: String) {
+        val view = engine ?: return
+        engine = null
+        root.removeView(view)
+        attachFallback(reason)
+    }
+
+    // ---- Brain ----------------------------------------------------------------------------
+
+    override fun onHome(json: String, home: JSONObject, cached: Boolean) {
+        homeText = json
+        this.home = home
+        val rails = home.optJSONArray("rails")?.objects().orEmpty()
+        val items = rails.flatMap { it.optJSONArray("items")?.objects().orEmpty() }
+        // Continue Watching comes first and carries progress; later duplicates must not erase it.
+        mediaIndex.clear()
+        for (item in items + searchResults?.second?.objects().orEmpty()) {
+            val id = item.str("id") ?: continue
+            val known = mediaIndex[id]
+            if (known == null || (known.isNull("progress") && !item.isNull("progress"))) mediaIndex[id] = item
+        }
+        publishHome()
+        if (engine != null) artwork.prefetch(ArtworkPlan.forHome(home))
+        updateFallback {
+            val source = if (cached) " (cached)" else ""
+            fun count(n: Int, noun: String) = "$n $noun${if (n == 1) "" else "s"}"
+            it.copy(library = "${count(rails.size, "rail")} · ${count(items.size, "title")}$source")
+        }
+    }
+
+    private fun publishHome(newSearch: Boolean = false) {
+        val search = searchResults
+        val json = if (search != null) {
+            SearchRail.compose(homeText, search.first, search.second, lead = newSearch)
+        } else {
+            homeText
+        }
+        json?.let { engine?.setHomeJson(it) }
+    }
+
+    override fun onStatus(status: VelvetBrainClient.Status) {
+        updateFallback { it.copy(status = status) }
+    }
+
+    override fun onPairing(info: JSONObject) {
+        updateFallback {
+            it.copy(
+                pairCode = info.str("pair_code"),
+                remoteUrl = info.str("remote_url"),
+                irohId = info.str("iroh_endpoint_id"),
+            )
+        }
+    }
+
+    override fun onRemoteConnected() {
+        lastDeviceStateKey = ""
+        syncPlayback()
+    }
+
+    override fun onRemoteCommand(command: RemoteCommand) {
+        when (command) {
+            is RemoteCommand.Dpad -> onInput(command.action)
+            is RemoteCommand.PlayMedia ->
+                playMedia(command.mediaId, command.season, command.episode, command.streamId)
+            is RemoteCommand.SearchText -> search(command.query)
+            is RemoteCommand.Control -> {
+                touchOsd()
+                when (command.action) {
+                    PlaybackAction.PLAY -> playback.play()
+                    PlaybackAction.PAUSE -> playback.pause()
+                    PlaybackAction.TOGGLE -> playback.toggle()
+                    PlaybackAction.SEEK -> command.seekSecs?.let { playback.seekTo(it) }
+                    PlaybackAction.STOP -> stopEverything()
+                    PlaybackAction.AUDIO_TRACK_NEXT -> cycleAudio()
+                    PlaybackAction.SUBTITLE_TRACK_NEXT -> cycleSubtitle()
+                }
+            }
+        }
+    }
+
+    private fun search(query: String) {
+        val generation = ++searchGeneration
+        if (query.isBlank()) {
+            searchResults = null
+            publishHome()
+            return
+        }
+        brain.search(query.trim()) { result ->
+            if (generation != searchGeneration) return@search
+            result.onSuccess { results ->
+                for (item in results.objects()) item.str("id")?.let { mediaIndex.putIfAbsent(it, item) }
+                searchResults = query.trim() to results
+                publishHome(newSearch = true)
+                requestSearchArt(results)
+                if (engine == null) showNotice("${results.length()} results for “${query.trim()}”")
+            }.onFailure { showNotice("Search failed: ${it.message}") }
+        }
+    }
+
+    private fun requestSearchArt(results: JSONArray) {
+        if (engine == null) return
+        // request() pushes to the front of the queue, so go backwards to load in order.
+        results.objects().take(SEARCH_ART).asReversed().forEach { item ->
+            item.str("poster_path")?.let { artwork.request(ArtRequest(it, ArtVariant.POSTER)) }
+        }
+    }
+
+    // ---- Resolve and play -----------------------------------------------------------------
+
+    private fun withMedia(mediaId: String, then: (JSONObject?) -> Unit) {
+        mediaIndex[mediaId]?.let { return then(it) }
+        brain.fetchMedia(mediaId) { result ->
+            val body = result.getOrNull()
+            // Tolerate a detail response that wraps the MediaItem.
+            val item = when {
+                body == null -> null
+                body.has("id") -> body
+                else -> body.optJSONObject("item") ?: body.optJSONObject("media")
+            }
+            item?.let { mediaIndex[mediaId] = it }
+            then(item)
+        }
+    }
+
+    private fun resolve(
+        mediaId: String,
+        season: Int?,
+        episode: Int?,
+        isCurrent: () -> Boolean,
+        done: (PlayContext, String, JSONObject) -> Unit,
+        failed: (String) -> Unit,
+    ) {
+        withMedia(mediaId) { item ->
+            if (!isCurrent()) return@withMedia
+            val context = PlayContext.of(mediaId, item, season, episode)
+            brain.resolveStreams(context.resolveRequest(profile.deviceId)) { result ->
+                if (!isCurrent()) return@resolveStreams
+                result.mapCatching { it to JSONObject(it) }
+                    .onSuccess { (raw, response) -> done(context, raw, response) }
+                    .onFailure { failed(it.message ?: "unknown error") }
+            }
+        }
+    }
+
+    private fun playMedia(mediaId: String, season: Int?, episode: Int?, streamId: String?) {
+        cancelPending()
+        val generation = playGeneration
+        playback.stopTrailer()
+        playPending = true
+        showNotice("Finding the best stream…", persist = true)
+        resolve(
+            mediaId, season, episode,
+            isCurrent = { generation == playGeneration },
+            done = { context, raw, response ->
+                sources = context to response
+                val chosen = if (streamId != null) {
+                    StreamPayloads.findCandidate(response, null, streamId)
+                } else {
+                    response.optJSONObject("auto_play")
+                }
+                if (chosen != null) {
+                    playCandidate(chosen, context, generation, context.resumeSecs())
+                } else {
+                    playPending = false
+                    if (response.optJSONArray("candidates")?.length() ?: 0 > 0) {
+                        engine?.setStreamsJson(StreamPayloads.prepareForEngine(raw))
+                        sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
+                        showNotice("Choose a source")
+                    } else {
+                        showNotice("No streams found for ${context.title}")
+                    }
+                }
+            },
+            failed = {
+                playPending = false
+                showNotice("Could not resolve streams: $it")
+            },
+        )
+    }
+
+    private fun fetchStreams(command: EngineCommand.FetchStreams) {
+        val generation = ++sourcesGeneration
+        val playing = playback.session?.context?.takeIf { it.mediaId == command.mediaId }
+        if (playback.mode == VelvetPlaybackController.Mode.MEDIA) sourcePickerOpen = true
+        resolve(
+            command.mediaId,
+            // A source switch must stay on the episode that is playing.
+            command.season ?: playing?.season,
+            command.episode ?: playing?.episode,
+            isCurrent = { generation == sourcesGeneration },
+            done = { context, raw, response ->
+                sources = context to response
+                engine?.setStreamsJson(StreamPayloads.prepareForEngine(raw))
+            },
+            failed = {
+                sourcePickerOpen = false // nothing opened, so Back goes back to stopping
+                showNotice("Could not load sources: $it")
+            },
+        )
+    }
+
+    private fun playStream(command: EngineCommand.PlayStream) {
+        val resolved = sources
+        val candidate = StreamPayloads.findCandidate(resolved?.second, command.url, command.streamId)
+        val context = resolved?.first?.takeIf { candidate != null } ?: playback.session?.context
+        cancelPending()
+        val generation = playGeneration
+        playback.stopTrailer()
+
+        // Switching sources mid-title keeps the viewer's place.
+        val current = playback.session?.context
+        val switching = context != null && current != null && current.mediaId == context.mediaId &&
+            current.season == context.season && current.episode == context.episode
+        val startAt = if (switching) playback.snapshot().positionSecs else context?.resumeSecs() ?: 0.0
+
+        if (candidate != null && context != null) {
+            playPending = true
+            playCandidate(candidate, context, generation, startAt, command.title, command.badge)
+        } else if (BrainUrls.isHttp(command.url)) {
+            startPlayback(
+                VelvetPlaybackController.Session(command.url, command.title, command.badge, context),
+                startAt,
+            )
+        } else {
+            showNotice("That source is no longer available")
+        }
+    }
+
+    private fun playCandidate(
+        candidate: JSONObject,
+        context: PlayContext,
+        generation: Int,
+        startAtSecs: Double,
+        title: String = "",
+        badge: String = "",
+    ) {
+        fun start(url: String) = startPlayback(
+            VelvetPlaybackController.Session(
+                url,
+                title.ifEmpty { context.title },
+                // Ours adds optical compatibility, which the engine's badge leaves out.
+                StreamPayloads.badge(candidate, profile.audioOutput).ifEmpty { badge },
+                context,
+            ),
+            startAtSecs,
+        )
+
+        val direct = candidate.str("direct_url")?.takeIf { BrainUrls.isHttp(it) }
+        if (direct != null) {
+            start(direct)
+            return
+        }
+        showNotice("Preparing the stream…", persist = true)
+        brain.playStream(StreamPayloads.playRequest(candidate, context, profile.deviceId)) { result ->
+            if (generation != playGeneration) return@playStream
+            val url = result.getOrNull()?.let { StreamPayloads.playableUrl(it) }
+            if (url != null) {
+                start(url)
+            } else {
+                playPending = false
+                showNotice("Could not open that source: ${result.exceptionOrNull()?.message ?: "no playable URL"}")
+            }
+        }
+    }
+
+    private fun startPlayback(session: VelvetPlaybackController.Session, startAtSecs: Double) {
+        playPending = false
+        sourcePickerOpen = false
+        trailerGeneration++
+        hideNotice.run()
+        touchOsd()
+        lastProgressAt = SystemClock.elapsedRealtime()
+        wasPaused = false
+        playback.playMedia(session, startAtSecs)
+    }
+
+    private fun playTrailer(command: EngineCommand.PlayTrailer) {
+        if (playback.mode == VelvetPlaybackController.Mode.MEDIA || playPending) return
+        val generation = ++trailerGeneration
+        // Dwell previews are silent; a deliberate press of the Trailer key gets sound.
+        val muted = command.muted ?: (SystemClock.elapsedRealtime() - trailerKeyAt > TRAILER_KEY_WINDOW_MS)
+
+        fun start(result: Result<JSONObject>) {
+            if (generation != trailerGeneration) return
+            val trailer = result.getOrNull()
+            val url = trailer?.str("stream_url")?.let { BrainUrls.resolve(brainUrl, it) }
+            if (url == null) {
+                if (!muted) showNotice("No trailer available")
+                return
+            }
+            val hls = trailer.str("mime_type")?.contains("mpegurl", ignoreCase = true) == true
+            playback.playTrailer(
+                url, trailer.str("title") ?: "Trailer",
+                if (hls) MimeTypes.APPLICATION_M3U8 else null, muted,
+            )
+        }
+
+        val direct = command.url?.let { BrainUrls.resolve(brainUrl, it) }
+        when {
+            direct != null && "/api/v1/trailer/" in direct -> brain.fetchTrailerAt(direct, ::start)
+            direct != null -> playback.playTrailer(direct, "Trailer", null, muted)
+            else -> command.mediaId?.let { id ->
+                withMedia(id) { item ->
+                    if (generation != trailerGeneration) return@withMedia
+                    val ref = MediaRef.parse(id)
+                    val tmdb = item?.optJSONObject("ids")?.doubleOrNull("tmdb")?.toLong() ?: ref.tmdbId
+                    brain.fetchTrailer(MediaRef(item?.str("kind") ?: ref.kind, tmdb), ::start)
+                }
+            }
+        }
+    }
+
+    private fun cycleAudio() {
+        if (playback.mode != VelvetPlaybackController.Mode.MEDIA) return
+        showTrackNote(playback.cycleAudio() ?: "No other audio tracks")
+    }
+
+    private fun cycleSubtitle() {
+        if (playback.mode != VelvetPlaybackController.Mode.MEDIA) return
+        showTrackNote(playback.cycleSubtitle() ?: return)
+    }
+
+    /** Shown as a notice and, briefly, in place of the OSD badge. */
+    private fun showTrackNote(message: String) {
+        trackNote = message
+        trackNoteUntil = SystemClock.elapsedRealtime() + NOTICE_MS
+        touchOsd()
+        showNotice(message)
+        syncPlayback()
+    }
+
+    private fun showNotice(message: String, persist: Boolean = false) {
+        main.removeCallbacks(hideNotice)
+        notice.text = message
+        notice.visibility = View.VISIBLE
+        if (!persist) main.postDelayed(hideNotice, NOTICE_MS)
+    }
+
+    // ---- Playback state -------------------------------------------------------------------
+
+    override fun onPlaybackChanged() {
+        // Posted: the player calls this from inside its own methods.
+        main.post { syncPlayback() }
+    }
+
+    override fun onMediaClosing(
+        session: VelvetPlaybackController.Session,
+        positionSecs: Double,
+        durationSecs: Double,
+        ended: Boolean,
+    ) {
+        sourcePickerOpen = false
+        reportProgress(session, positionSecs, durationSecs, ended, refreshAfter = true)
+    }
+
+    override fun onPlaybackError(mode: VelvetPlaybackController.Mode, message: String) {
+        if (mode == VelvetPlaybackController.Mode.MEDIA) {
+            showNotice("Playback failed ($message). Hold OK for other sources.")
+        }
+    }
+
+    private fun reportProgress(
+        session: VelvetPlaybackController.Session,
+        positionSecs: Double,
+        durationSecs: Double,
+        ended: Boolean = false,
+        refreshAfter: Boolean = false,
+    ) {
+        val context = session.context ?: return
+        val report = ProgressReports.build(context, positionSecs, durationSecs, ended) ?: return
+        // Replaying right away must resume from here, even before the home refresh lands.
+        mediaIndex[context.mediaId]?.put("progress", report)
+        brain.postProgress(report) { if (refreshAfter) brain.refreshHome() }
+    }
+
+    private fun syncPlayback() {
+        if (isDestroyed) return
+        val snapshot = playback.snapshot()
+        val now = SystemClock.elapsedRealtime()
+        val media = snapshot.mode == VelvetPlaybackController.Mode.MEDIA
+        val badge = if (media && now < trackNoteUntil) trackNote ?: snapshot.badge else snapshot.badge
+
+        engine?.setPlaybackState(
+            when (snapshot.mode) {
+                VelvetPlaybackController.Mode.MEDIA -> VelvetEngineView.PlaybackState(
+                    true, snapshot.paused, snapshot.positionSecs.toFloat(),
+                    snapshot.durationSecs.toFloat(), snapshot.title, badge,
+                )
+                // Not "playing": the UI stays in browse. The badge appears with the first
+                // frame, which is when the engine can safely turn its hero transparent.
+                VelvetPlaybackController.Mode.TRAILER -> VelvetEngineView.PlaybackState(
+                    false, false, 0f, 0f, snapshot.title, if (snapshot.videoVisible) "TRAILER" else "",
+                )
+                VelvetPlaybackController.Mode.IDLE -> VelvetEngineView.PlaybackState(false, false, 0f, 0f, "", "")
+            },
+        )
+        if (fallback != null) {
+            updateFallback {
+                val trailerOnScreen = snapshot.mode == VelvetPlaybackController.Mode.TRAILER && snapshot.videoVisible
+                val shown = if (snapshot.mode == VelvetPlaybackController.Mode.TRAILER && !trailerOnScreen) {
+                    null // keep the status canvas up until there is a picture
+                } else {
+                    snapshot.copy(badge = badge)
+                }
+                it.copy(playback = shown, osdVisible = media && (snapshot.paused || now - lastInputAt < OSD_MS))
+            }
+        }
+
+        if (media && !snapshot.paused) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+
+        if (media) {
+            val session = snapshot.session
+            val justPaused = snapshot.paused && !wasPaused
+            val periodic = !snapshot.paused && now - lastProgressAt >= PROGRESS_INTERVAL_MS
+            if (session != null && (justPaused || periodic)) {
+                lastProgressAt = now
+                reportProgress(session, snapshot.positionSecs, snapshot.durationSecs)
+            }
+            wasPaused = snapshot.paused
+        }
+        sendDeviceState(snapshot, badge, now)
+    }
+
+    private fun sendDeviceState(snapshot: VelvetPlaybackController.Snapshot, badge: String, now: Long) {
+        val media = snapshot.mode == VelvetPlaybackController.Mode.MEDIA
+        val screen = when {
+            media -> "player"
+            snapshot.mode == VelvetPlaybackController.Mode.TRAILER -> "trailer"
+            searchResults != null -> "search"
+            else -> "browse"
+        }
+        // Changes go out at once; otherwise a 1 s position tick or an idle heartbeat.
+        val key = "$screen|${snapshot.paused}|${snapshot.title}|$badge|${snapshot.durationSecs.toInt()}"
+        val interval = if (media && !snapshot.paused) 1_000L else 10_000L
+        if (key == lastDeviceStateKey && now - lastDeviceStateAt < interval) return
+        lastDeviceStateKey = key
+        lastDeviceStateAt = now
+
+        val context = snapshot.session?.context
+        val nowPlaying = if (media) {
+            JSONObject()
+                .put("media_id", context?.mediaId.orEmpty())
+                .put("title", snapshot.title)
+                .put("subtitle", context?.subtitle ?: JSONObject.NULL)
+                .put("position_secs", snapshot.positionSecs)
+                .put("duration_secs", snapshot.durationSecs)
+                .put("paused", snapshot.paused)
+                .put("stream_badge", badge)
+        } else {
+            JSONObject.NULL
+        }
+        brain.sendEvent(
+            JSONObject()
+                .put("type", "device_state")
+                .put("device_id", profile.deviceId)
+                .put("device_name", profile.name)
+                .put("screen", screen)
+                .put("now_playing", nowPlaying),
+        )
+    }
+
+    companion object {
+        const val EXTRA_BRAIN_URL = "brain_url"
+        const val EXTRA_AUDIO_OUTPUT = "audio_output"
+
+        private const val TAG = "VelvetMain"
+        private const val PREFS = "velvet"
+        private const val PREF_BRAIN_URL = "brain_url"
+        private const val PREF_AUDIO_OUTPUT = "audio_output"
+        private const val PREF_DEVICE_ID = "device_id"
+
+        private const val TICK_MS = 250L
+        private const val OSD_MS = 4_000L
+        private const val NOTICE_MS = 3_000L
+        private const val PROGRESS_INTERVAL_MS = 15_000L
+        private const val TRAILER_KEY_WINDOW_MS = 4_000L
+        private const val SKIP_SECS = 15.0
+        private const val SCRUB_REPEAT_STRIDE = 5
+        private const val SEARCH_ART = 18
+    }
+}

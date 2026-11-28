@@ -1,0 +1,12 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+captures/
+*.apk
+*.aab
+*.jks
+*.keystore
+# Native engine is a build output of client-tv/engine (copied in by scripts/build-all.sh)
+app/src/main/jniLibs/**/*.so

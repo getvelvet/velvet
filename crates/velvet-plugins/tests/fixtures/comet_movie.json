@@ -1,0 +1,27 @@
+{
+ "streams": [
+  {
+   "name": "[⛔️] Comet",
+   "description": "Non-debrid searches disabled on this instance",
+   "url": "https://comet.elfhosted.com/playback/notice"
+  },
+  {
+   "name": "[TORRENT🧲] Comet\n2160p",
+   "description": "📄 The.Matrix.1999.RERIP.2160p.UHD.BluRay.x265.10bit.HDR.TrueHD.7.1.Atmos-IAMABLE.mkv\n💾 35.09 GB 👤 140 🔎 RARBG",
+   "infoHash": "03DD34FEA0FF15A451C1723062A901AA3A0AD458",
+   "fileIdx": 2,
+   "behaviorHints": {
+    "filename": "The.Matrix.1999.RERIP.2160p.UHD.BluRay.x265.10bit.HDR.TrueHD.7.1.Atmos-IAMABLE.mkv",
+    "videoSize": 37677853491
+   }
+  },
+  {
+   "name": "[TORRENT🧲] Comet\n1080p",
+   "description": "📄 The.Matrix.1999.1080p.BluRay.DD5.1.x264-CtrlHD.mkv\n💾 12.4 GB 👤 52 🔎 TorrentGalaxy",
+   "infoHash": "c0ffee0000000000000000000000000000c0ffee",
+   "behaviorHints": {
+    "filename": "The.Matrix.1999.1080p.BluRay.DD5.1.x264-CtrlHD.mkv"
+   }
+  }
+ ]
+}

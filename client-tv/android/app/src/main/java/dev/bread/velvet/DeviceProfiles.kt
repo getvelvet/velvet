@@ -1,0 +1,120 @@
+package dev.bread.velvet
+
+import org.json.JSONObject
+
+/** Wire values and track preference for `velvet_proto::AudioOutputProfile`. */
+enum class AudioOutput(
+    val wire: String,
+    val label: String,
+    /** Best first. Media3 only ranks by this among tracks the device can actually output. */
+    val preferredAudioMimeTypes: List<String>,
+) {
+    OPTICAL_SPDIF(
+        "optical_spdif",
+        "Optical SPDIF",
+        // AC-3 / DTS / PCM reach the soundbar untouched. AAC decodes to PCM. DD+ needs a
+        // TV-side downmix, so it ranks last; TrueHD and DTS-HD are deliberately unlisted.
+        listOf("audio/ac3", "audio/vnd.dts", "audio/raw", "audio/mp4a-latm", "audio/eac3"),
+    ),
+    HDMI_EARC(
+        "hdmi_earc",
+        "HDMI eARC",
+        listOf(
+            "audio/true-hd",
+            "audio/vnd.dts.hd",
+            "audio/eac3-joc",
+            "audio/eac3",
+            "audio/ac3",
+            "audio/vnd.dts",
+        ),
+    ),
+    STEREO_PCM(
+        "stereo_pcm",
+        "Stereo PCM",
+        listOf("audio/raw", "audio/mp4a-latm", "audio/ac3"),
+    );
+
+    companion object {
+        fun fromWire(value: String?): AudioOutput? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+/** What the platform decoders report; only consulted for devices without a preset. */
+data class CodecSupport(
+    val hevc: Boolean,
+    val av1: Boolean,
+    val dolbyVision: Boolean,
+    val hdr10: Boolean,
+)
+
+/** Mirrors `velvet_proto::DeviceProfile`. */
+data class VelvetDeviceProfile(
+    val deviceId: String,
+    val name: String,
+    val model: String,
+    val maxWidth: Int,
+    val maxHeight: Int,
+    val supportsHevc: Boolean,
+    val supportsAv1: Boolean,
+    val supportsDolbyVision: Boolean,
+    val supportsHdr10: Boolean,
+    val audioOutput: AudioOutput,
+    val maxBitrateMbps: Int,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("device_id", deviceId)
+        .put("name", name)
+        .put("model", model)
+        .put("max_width", maxWidth)
+        .put("max_height", maxHeight)
+        .put("supports_hevc", supportsHevc)
+        .put("supports_av1", supportsAv1)
+        .put("supports_dolby_vision", supportsDolbyVision)
+        .put("supports_hdr10", supportsHdr10)
+        .put("audio_output", audioOutput.wire)
+        .put("max_bitrate_mbps", maxBitrateMbps)
+}
+
+object DeviceProfiles {
+    /**
+     * @param model `Build.MODEL`
+     * @param device `Build.DEVICE`. Chromecast with Google TV reports MODEL "Chromecast" and
+     *   DEVICE "sabrina", so both have to be checked.
+     * @param audioOverride optional wire value, for a device wired differently than its preset.
+     */
+    fun resolve(
+        model: String,
+        device: String,
+        deviceId: String,
+        probe: () -> CodecSupport,
+        audioOverride: String? = null,
+    ): VelvetDeviceProfile {
+        val base = when {
+            model.equals("AFTDCT31", ignoreCase = true) -> VelvetDeviceProfile(
+                deviceId, "Living Room Fire TV", "AFTDCT31", 3840, 2160,
+                supportsHevc = true, supportsAv1 = true, supportsDolbyVision = true,
+                supportsHdr10 = true, audioOutput = AudioOutput.OPTICAL_SPDIF, maxBitrateMbps = 65,
+            )
+
+            model.equals("sabrina", ignoreCase = true) ||
+                device.equals("sabrina", ignoreCase = true) -> VelvetDeviceProfile(
+                deviceId, "Chromecast (sabrina)", "sabrina", 3840, 2160,
+                supportsHevc = true, supportsAv1 = false, supportsDolbyVision = true,
+                supportsHdr10 = true, audioOutput = AudioOutput.OPTICAL_SPDIF, maxBitrateMbps = 65,
+            )
+
+            else -> {
+                val codecs = probe()
+                VelvetDeviceProfile(
+                    deviceId, "Velvet TV ($model)", model, 1920, 1080,
+                    supportsHevc = codecs.hevc, supportsAv1 = codecs.av1,
+                    supportsDolbyVision = codecs.dolbyVision, supportsHdr10 = codecs.hdr10,
+                    // Stereo is the only output that is safe to assume on unknown hardware.
+                    audioOutput = AudioOutput.STEREO_PCM, maxBitrateMbps = 40,
+                )
+            }
+        }
+        val override = AudioOutput.fromWire(audioOverride) ?: return base
+        return base.copy(audioOutput = override)
+    }
+}

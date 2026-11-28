@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Velvet" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">@color/velvet_canvas</item>
+        <item name="android:colorBackground">@color/velvet_canvas</item>
+        <item name="android:colorAccent">@color/velvet_accent</item>
+        <item name="android:statusBarColor">@color/velvet_canvas</item>
+        <item name="android:navigationBarColor">@color/velvet_canvas</item>
+    </style>
+</resources>

@@ -1,0 +1,61 @@
+{
+ "streams": [
+  {
+   "infoHash": "bd25c3ccb27fd04219bc3b083ef976a1b47f57a6",
+   "name": "[P2P]\nTorz\n4k",
+   "description": "💿 BluRay REMUX 🎞️ HEVC\n📺 HDR10 🎧 5.1, stereo, mono, 7.1\n📦 68 GB 〽️ 8.9 MB/s 👤 8\n🎙️ 🇷🇺 🇺🇦 🇬🇧\n💬 🇷🇺 🇬🇧\n📄 The.Matrix.1999.Lic.BDRemux.2160p.4K.UltraHD.HEVC.HDR.IVA(14xRUS.UKR.ENG).ExKinoRay.mkv",
+   "behaviorHints": {
+    "bingeGroup": "torz:bd25c3ccb27fd04219bc3b083ef976a1b47f57a6",
+    "videoHash": "fe5dc781e297ccf4",
+    "videoSize": 73413618673,
+    "filename": "The.Matrix.1999.Lic.BDRemux.2160p.4K.UltraHD.HEVC.HDR.IVA(14xRUS.UKR.ENG).ExKinoRay.mkv"
+   }
+  },
+  {
+   "infoHash": "9bf4f6f499e9a7e1747e248a0ce6688f58f5405a",
+   "fileIdx": 1,
+   "name": "[P2P]\nTorz\n4k",
+   "description": "💿 BluRay REMUX 🎞️ HEVC\n📺 HDR10 🎧 DTS Lossless, Atmos, TrueHD | 7.1, 5.1, stereo\n📦 62 GB 〽️ 8.1 MB/s 👤 2\n🎙️ 🇬🇧 🇩🇪 🇮🇹 🇪🇸 🇵🇹 🇨🇿 🇭🇺 🇵🇱 🇷🇺 🇹🇭 🇹🇷 🇯🇵\n💬 🇬🇧 🇩🇪 🇯🇵 🇮🇹 🇪🇸 🇨🇳 🇰🇷 🇵🇹 🇸🇦 🇭🇷 🇨🇿 🇩🇰 🇫🇮 🇬🇷 🇳🇴 🇭🇺 🇵🇱 🇷🇴 🇷🇺 🇸🇪 🇹🇭 🇹🇷\n⚙️ FGT \n📄 The.Matrix.1999.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT.mkv",
+   "behaviorHints": {
+    "bingeGroup": "torz:9bf4f6f499e9a7e1747e248a0ce6688f58f5405a",
+    "videoHash": "872270448c05f565",
+    "videoSize": 66553456626,
+    "filename": "The.Matrix.1999.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT.mkv"
+   }
+  },
+  {
+   "infoHash": "2ae3f5fdbe7459815463960bf22e74a0ed590eb5",
+   "fileIdx": 1,
+   "name": "[P2P]\nTorz\n4k",
+   "description": "💿 BluRay REMUX 🎞️ HEVC\n📺 DV HDR10 🎧 DTS Lossless, Atmos, TrueHD | 7.1, 5.1, stereo\n📦 61 GB 〽️ 8.0 MB/s 👤 57\n🎙️ 🇬🇧 🇩🇪 🇮🇹 🇪🇸 🇵🇹 🇨🇿 🇭🇺 🇵🇱 🇷🇺 🇹🇭 🇹🇷\n💬 🇬🇧 🇩🇪 🇮🇹 🇪🇸 🇨🇳 🇰🇷 🇵🇹 🇸🇦 🇭🇷 🇨🇿 🇩🇰 🇫🇮 🇬🇷 🇭🇺 🇳🇴 🇵🇱 🇷🇴 🇷🇺 🇸🇪 🇹🇭 🇹🇷\n⚙️ FGT \n📄 The.Matrix.1999.PROPER.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT.mkv",
+   "behaviorHints": {
+    "bingeGroup": "torz:2ae3f5fdbe7459815463960bf22e74a0ed590eb5",
+    "videoHash": "d1c337db63a0f38f",
+    "videoSize": 65695950412,
+    "filename": "The.Matrix.1999.PROPER.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT.mkv"
+   }
+  },
+  {
+   "infoHash": "f11ccc32c2a7dde0c4e554ba568e885d945d4c29",
+   "name": "[P2P]\nTorz\n4k",
+   "description": "💿 BluRay REMUX 🎞️ HEVC\n📺 DV HDR10 🎧 Atmos | 7.1, 5.1, stereo\n📦 59 GB 〽️ 7.7 MB/s 👤 4\n🎙️ 🇬🇧 🇫🇷 🇩🇪 🇮🇹 🇵🇹 🇪🇸 🇨🇿 🇭🇺 🇵🇱 🇷🇺 🇹🇭 🇹🇷 🇯🇵\n💬 🇬🇧 🇫🇷 🇩🇪 🇮🇹 🇧🇷 🇪🇸 🇲🇽 🇨🇿 🇭🇺 🇵🇱 🇷🇺 🇹🇭 🇹🇷 🇯🇵 🇸🇦 🇨🇳 🇭🇷 🇩🇰 🇳🇱 🇫🇮 🇬🇷 🇰🇷 🇳🇴 🇵🇹 🇷🇴 🇸🇪\n⚙️ SGF 🔍 TheRARBG\n📄 The.Matrix.1999.Eng.Fre.Ger.Ita.Por.Spa.Cze.Hun.Pol.Rus.Tha.Tur.Jpn.2160p.BluRay.Remux.DV.HDR.HEVC.Atmos-SGF.mkv",
+   "behaviorHints": {
+    "bingeGroup": "torz:f11ccc32c2a7dde0c4e554ba568e885d945d4c29",
+    "videoHash": "72df74767dd060c0",
+    "videoSize": 62910411606,
+    "filename": "The.Matrix.1999.Eng.Fre.Ger.Ita.Por.Spa.Cze.Hun.Pol.Rus.Tha.Tur.Jpn.2160p.BluRay.Remux.DV.HDR.HEVC.Atmos-SGF.mkv"
+   }
+  },
+  {
+   "infoHash": "19922d2231a24408e72a03d5ca981f61f97af819",
+   "name": "[P2P]\nTorz\n4k",
+   "description": "💿 BluRay REMUX 🎞️ HEVC\n📺 DV HDR10 🎧 7.1, 5.1\n📦 58 GB 〽️ 7.7 MB/s\n🎙️ 🇷🇺 🇬🇧\n💬 🇷🇺 🇬🇧\n⚙️ TheEqualizer \n📄 The.Matrix.1999.2160p.UHDRemux.HDR.DV-TheEqualizer.mkv",
+   "behaviorHints": {
+    "bingeGroup": "torz:19922d2231a24408e72a03d5ca981f61f97af819",
+    "videoHash": "2acf92b94c05b7e9",
+    "videoSize": 62680742111,
+    "filename": "The.Matrix.1999.2160p.UHDRemux.HDR.DV-TheEqualizer.mkv"
+   }
+  }
+ ]
+}

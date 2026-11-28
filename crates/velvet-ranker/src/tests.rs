@@ -1,0 +1,361 @@
+use super::*;
+use OpticalAudioBadge::{OpticalDownmix, OpticalHeavy, OpticalNative, Unknown};
+use std::time::{Duration, Instant};
+
+const GB: u64 = 1_000_000_000;
+
+// Public stream labels from https://github.com/rivenmedia/riven/issues/1342
+const TORRENTIO_TITLE: &str = "Sketch 2024 1080p WEBRip\n👤 100 💾 1.55 GB ⚙️ YTS";
+const TORRENTIO_FILE: &str = "Sketch.2024.1080p.WEBRip.x265.10bit.AAC5.1-[YTS.MX].mp4";
+// Comet result reported at https://github.com/g0ldyy/comet/issues/639
+const COMET_TITLE: &str = "Weapons (2025) mkv 720p WEB-DL DDP 5 1 iTA ENG H264 - FHC";
+
+const UHD_REMUX: &str = "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1.Atmos";
+const UHD_AC3: &str = "Dune Part Two 2024 2160p WEB-DL HDR10 HEVC AC3 5.1";
+const UHD_AV1: &str = "Dune.Part.Two.2024.2160p.WEB-DL.HDR10.AV1.AC3.5.1";
+const UHD_CAM: &str = "Dune.Part.Two.2024.2160p.HDCAM.H.264.AC3.5.1";
+
+fn candidate(
+    id: usize,
+    provider: &str,
+    raw_title: &str,
+    filename: Option<&str>,
+    size_bytes: u64,
+) -> StreamCandidate {
+    StreamCandidate {
+        id: id.to_string(),
+        provider: provider.into(),
+        debrid_provider: None,
+        raw_title: raw_title.into(),
+        filename: filename.map(str::to_owned),
+        info_hash: None,
+        file_idx: None,
+        direct_url: None,
+        size_bytes,
+        seeders: 40,
+        cached: true,
+        parsed: ParsedRelease::default(),
+        score: 0,
+        optical_badge: Unknown,
+    }
+}
+
+#[test]
+fn parses_reported_torrentio_and_comet_results() {
+    let torrentio = parse_release(TORRENTIO_TITLE, Some(TORRENTIO_FILE));
+    assert_eq!(torrentio.resolution, 1080);
+    assert_eq!(torrentio.codec, "HEVC");
+    assert_eq!(torrentio.hdr, "SDR");
+    assert_eq!(torrentio.audio, "AAC");
+    assert_eq!(torrentio.channels, "5.1");
+    assert!(torrentio.is_webdl);
+
+    let comet = parse_release(COMET_TITLE, None);
+    assert_eq!(comet.resolution, 720);
+    assert_eq!(comet.codec, "AVC");
+    assert_eq!(comet.audio, "EAC3");
+    assert_eq!(comet.channels, "5.1");
+    assert!(comet.is_webdl);
+}
+
+#[test]
+fn recognizes_release_aliases() {
+    for (label, height, codec) in [
+        ("Film 2160 HEVC", 2160, "HEVC"),
+        ("Film 4K H.265", 2160, "HEVC"),
+        ("Film UHD x265", 2160, "HEVC"),
+        ("Film.1080.AV1", 1080, "AV1"),
+        ("Film.720.x264", 720, "AVC"),
+        ("Film.480.H.264", 480, "AVC"),
+        ("Film.480p.AVC", 480, "AVC"),
+    ] {
+        let release = parse_release(label, None);
+        assert_eq!(
+            (release.resolution, release.codec.as_str()),
+            (height, codec),
+            "{label}"
+        );
+    }
+
+    for (label, hdr) in [
+        ("Film.DV+HDR10", "DV+HDR10"),
+        ("Film.HDR10.DoVi", "DV+HDR10"),
+        ("Film.Dolby Vision", "DV"),
+        ("Film.Dolby.Vision", "DV"),
+        ("Film.HDR10+", "HDR10+"),
+        ("Film.HDR10", "HDR10"),
+        ("Film.HLG", "HLG"),
+        ("Film.SDR", "SDR"),
+    ] {
+        assert_eq!(parse_release(label, None).hdr, hdr, "{label}");
+    }
+
+    for (label, audio, channels) in [
+        ("Film.TRUEHD.7.1.Atmos", "TRUEHD", "7.1"),
+        ("Film.ATMOS.7.1", "TRUEHD", "7.1"),
+        ("Film.DDP5.1.Atmos", "EAC3", "5.1"),
+        ("Film.DTS-HD MA 7.1", "DTS-HD", "7.1"),
+        ("Film.DTS-MA 5.1", "DTS-HD", "5.1"),
+        ("Film.DTS:X.7.1", "DTS-HD", "7.1"),
+        ("Film.DTSHDMA7.1", "DTS-HD", "7.1"),
+        ("Film.EAC3.5.1", "EAC3", "5.1"),
+        ("Film.DD+5.1", "EAC3", "5.1"),
+        ("Film.AC3.5.1", "AC3", "5.1"),
+        ("Film.DD5.1", "AC3", "5.1"),
+        ("Film.DTS.5.1", "DTS", "5.1"),
+        ("Film.AAC2.0", "AAC", "2.0"),
+        ("Film.FLAC.2.0", "PCM", "2.0"),
+        ("Film.PCM.2.0", "PCM", "2.0"),
+        ("Film.AC3.2.0.DTS-HD.MA.5.1", "DTS-HD", "5.1"),
+    ] {
+        let release = parse_release(label, None);
+        assert_eq!(
+            (release.audio.as_str(), release.channels.as_str()),
+            (audio, channels),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn classifies_sources_and_prioritizes_filename_tags() {
+    for source in ["CAM", "TS", "HDCAM", "TELESYNC", "SCR", "DVDSCR"] {
+        assert!(
+            parse_release(&format!("Film.720p.{source}.mkv"), None).is_cam,
+            "{source}"
+        );
+    }
+    for source in ["WEB-DL", "WEBRip", "WEB.RIP"] {
+        assert!(
+            parse_release(&format!("Film.720p.{source}.mkv"), None).is_webdl,
+            "{source}"
+        );
+    }
+    assert!(parse_release(UHD_REMUX, None).is_remux);
+    assert_eq!(KernelRelease::parse("Film.1080p.Blu-Ray", None).source, 1);
+
+    let release = parse_release(
+        "Film 2160p AV1 Dolby Vision TRUEHD 7.1",
+        Some("CAM/Season 01/Film.S01E03.1080p.WEB-DL.HDR10.x264.DD5.1.ts"),
+    );
+    assert_eq!(release.resolution, 1080);
+    assert_eq!(release.codec, "AVC");
+    assert_eq!(release.hdr, "DV+HDR10");
+    assert_eq!(release.audio, "AC3");
+    assert_eq!(release.channels, "5.1");
+    assert!(release.is_webdl);
+    assert!(!release.is_cam);
+
+    let transport = "Film.S01E03.1080p.WEB-DL.ts";
+    assert!(!parse_release(transport, Some(transport)).is_cam);
+    assert!(parse_release("Film HDCAM", Some("Film.1080p.x264.mkv")).is_cam);
+    assert_eq!(
+        parse_release("Film 5.1", Some("Film.1080p.AC3.mkv")).channels,
+        "5.1"
+    );
+    assert_eq!(
+        parse_release("Film TrueHD 7.1", Some("Film.1080p.AC3.mkv")).channels,
+        ""
+    );
+}
+
+#[test]
+fn handles_empty_and_untrusted_text() {
+    for (title, filename) in [
+        ("", None),
+        ("", Some("")),
+        ("", Some("C:\\CAM\\S01\\")),
+        ("Cats 🎬 DTSoundcam AV10 HDR10bit 10800 4KTV 12.0", None),
+    ] {
+        let release = parse_release(title, filename);
+        assert_eq!(release.resolution, 0);
+        assert_eq!(release.codec, "UNKNOWN");
+        assert_eq!(release.hdr, "SDR");
+        assert_eq!(release.audio, "UNKNOWN");
+        assert_eq!(release.channels, "");
+        assert!(!release.is_cam);
+    }
+    assert_eq!(parse_release("東京\0[1080p].h264", None).resolution, 1080);
+}
+
+#[test]
+fn applies_optical_audio_and_cache_weights() {
+    let fire_tv = DeviceProfile::fire_tv_aftdct31("optical");
+    for (tag, expected_score, expected_badge) in [
+        ("AC3", 180, OpticalNative),
+        ("DTS", 180, OpticalNative),
+        ("PCM", 180, OpticalNative),
+        ("EAC3", -40, OpticalDownmix),
+        ("DD+", -40, OpticalDownmix),
+        ("TrueHD", -220, OpticalHeavy),
+        ("DTS-HD", -220, OpticalHeavy),
+        ("AAC", 0, Unknown),
+    ] {
+        let parsed = parse_release(tag, None);
+        assert_eq!(
+            score_candidate(&parsed, 0, 0, false, &fire_tv),
+            (expected_score, expected_badge),
+            "{tag}"
+        );
+        assert_eq!(
+            score_candidate(&parsed, 0, 0, true, &fire_tv),
+            (expected_score + 1000, expected_badge),
+            "{tag}"
+        );
+    }
+    assert_eq!(
+        score_candidate(&parse_release("720p TS", None), 0, 0, true, &fire_tv).0,
+        score_candidate(&parse_release("720p", None), 0, 0, true, &fire_tv).0 - 2500,
+    );
+}
+
+#[test]
+fn prefers_two_channel_audio_in_stereo_mode() {
+    let mut device = DeviceProfile::fire_tv_aftdct31("stereo");
+    device.audio_output = AudioOutputProfile::StereoPcm;
+    let score = |label| score_candidate(&parse_release(label, None), 0, 0, false, &device);
+    for stereo in ["AAC2.0", "PCM 2.0", "AC3 2.0"] {
+        assert_eq!(score(stereo), (180, Unknown));
+        assert!(score(stereo).0 > score("AC3 5.1").0);
+        assert!(score(stereo).0 > score("TrueHD 7.1").0);
+    }
+}
+
+#[test]
+fn honors_device_video_and_bitrate_limits() {
+    let mut device = DeviceProfile::chromecast_sabrina("sabrina");
+    let dual_layer = parse_release("1080p HEVC DV HDR10", None);
+    let dv = parse_release("1080p HEVC Dolby Vision", None);
+    let mut score = score_candidate(&dv, 0, 0, true, &device).0;
+
+    device.supports_dolby_vision = false;
+    assert!(score_candidate(&dual_layer, 0, 0, true, &device).0 > 1000);
+    assert!(score_candidate(&dv, 0, 0, true, &device).0 < score - 1000);
+
+    device.supports_hdr10 = false;
+    assert!(score_candidate(&dual_layer, 0, 0, true, &device).0 < score - 1000);
+
+    let hevc = parse_release("1080p HEVC", None);
+    score = score_candidate(&hevc, 0, 0, true, &device).0;
+    device.supports_hevc = false;
+    assert!(score_candidate(&hevc, 0, 0, true, &device).0 < score - 1000);
+
+    let hd = parse_release("1080p AVC", None);
+    let uhd = parse_release("2160p AVC", None);
+    let rank = |parsed: &ParsedRelease, size, profile: &DeviceProfile| {
+        score_candidate(parsed, size, 0, true, profile).0
+    };
+    assert!(rank(&uhd, 0, &device) > rank(&hd, 0, &device));
+    device.max_height = 1080;
+    assert!(rank(&uhd, 0, &device) < rank(&hd, 0, &device));
+
+    let budget = u64::from(device.max_bitrate_mbps) * 900_000_000;
+    assert_eq!(rank(&hd, budget, &device), rank(&hd, 1, &device));
+    assert!(rank(&hd, budget + 1, &device) < rank(&hd, budget, &device));
+    assert!(rank(&hd, 120 * GB, &device) < rank(&hd, 65 * GB, &device));
+    assert!(rank(&hd, u64::MAX, &device) < rank(&hd, 120 * GB, &device));
+}
+
+#[test]
+fn ranks_for_optical_earc_and_sabrina() {
+    let releases = [
+        candidate(0, "Torrentio", UHD_REMUX, None, 50 * GB),
+        candidate(1, "Comet", UHD_AC3, None, 16 * GB),
+        candidate(2, "Comet", UHD_AV1, None, 10 * GB),
+        candidate(3, "Torrentio", UHD_CAM, None, 3 * GB),
+        candidate(4, "Torrentio", TORRENTIO_TITLE, Some(TORRENTIO_FILE), GB),
+        candidate(5, "Comet", COMET_TITLE, None, GB),
+    ];
+    let fire_tv = DeviceProfile::fire_tv_aftdct31("fire-tv");
+    let mut earc = fire_tv.clone();
+    earc.audio_output = AudioOutputProfile::HdmiEarc;
+    let sabrina = DeviceProfile::chromecast_sabrina("sabrina");
+
+    for (device, expected_top, expected_badge) in [
+        (&fire_tv, "1", OpticalNative),
+        (&earc, "0", Unknown),
+        (&sabrina, "1", OpticalNative),
+    ] {
+        let mut ranked = releases.clone();
+        rank_candidates(&mut ranked, device);
+        assert_eq!(ranked[0].id, expected_top, "{}", device.model);
+        assert_eq!(ranked[0].optical_badge, expected_badge);
+        assert_eq!(ranked.last().unwrap().id, "3");
+        assert!(ranked.windows(2).all(|pair| pair[0].score >= pair[1].score));
+        for candidate in ranked {
+            assert_eq!(
+                (candidate.score, candidate.optical_badge),
+                score_candidate(
+                    &candidate.parsed,
+                    candidate.size_bytes,
+                    candidate.seeders,
+                    candidate.cached,
+                    device
+                ),
+            );
+        }
+    }
+
+    let av1 = parse_release(UHD_AV1, None);
+    let av1_score = |device| score_candidate(&av1, 10 * GB, 0, true, device).0;
+    assert!(av1_score(&sabrina) < av1_score(&fire_tv) - 1000);
+}
+
+#[test]
+fn supports_parallel_callers_and_preserves_tie_order() {
+    std::thread::scope(|scope| {
+        for id in 0..4 {
+            scope.spawn(move || {
+                let device = DeviceProfile::fire_tv_aftdct31(id.to_string());
+                let mut candidates = [
+                    candidate(1, "Torrentio", UHD_AC3, None, 16 * GB),
+                    candidate(0, "Comet", UHD_AC3, None, 16 * GB),
+                ];
+                rank_candidates(&mut candidates, &device);
+                assert_eq!(candidates[0].score, candidates[1].score);
+                assert_eq!(candidates[0].id, "1");
+                assert_eq!(candidates[0].optical_badge, OpticalNative);
+            });
+        }
+    });
+}
+
+#[test]
+fn ranks_500_candidates_under_five_milliseconds() {
+    assert_eq!(kernel_engine_name(), "goose-c");
+    let device = DeviceProfile::fire_tv_aftdct31("latency");
+    let fixtures = [
+        candidate(0, "Torrentio", TORRENTIO_TITLE, Some(TORRENTIO_FILE), GB),
+        candidate(0, "Comet", COMET_TITLE, None, 4 * GB),
+        candidate(0, "Comet", UHD_REMUX, None, 65 * GB),
+        candidate(0, "Comet", UHD_AV1, None, 10 * GB),
+        candidate(0, "Torrentio", UHD_CAM, None, 2 * GB),
+    ];
+    let mut candidates: Vec<_> = (0..500)
+        .map(|i| {
+            let mut candidate = fixtures[i % fixtures.len()].clone();
+            candidate.id = i.to_string();
+            candidate.seeders = (i % 113) as u32;
+            candidate.cached = i % 4 != 0;
+            candidate
+        })
+        .collect();
+
+    let start = Instant::now();
+    rank_candidates(&mut candidates, &device);
+    let elapsed = start.elapsed();
+
+    println!("ranked {} candidates in {elapsed:?}", candidates.len());
+    assert!(
+        candidates
+            .windows(2)
+            .all(|pair| pair[0].score >= pair[1].score)
+    );
+    assert_eq!(candidates[0].parsed.resolution, 2160);
+    assert_eq!(candidates[0].optical_badge, OpticalNative);
+    assert!(candidates.iter().all(|candidate| candidate.score != 0));
+    assert!(
+        elapsed < Duration::from_millis(5),
+        "ranking took {elapsed:?}"
+    );
+}

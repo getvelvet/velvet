@@ -1,0 +1,369 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
+package dev.bread.velvet
+
+import android.content.Context
+import android.util.Log
+import android.view.SurfaceView
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.text.CueGroup
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.SubtitleView
+import okhttp3.OkHttpClient
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+/**
+ * Owns the single Media3 player behind the full-bleed video `SurfaceView`. The decoder
+ * renders straight into that surface (no GL copy), which is what keeps 4K HDR and Dolby
+ * Vision intact; the engine UI lives on a separate translucent surface above it.
+ *
+ * Trailers and features share the player. A trailer never touches browse state.
+ */
+class VelvetPlaybackController(
+    private val context: Context,
+    brainHttp: OkHttpClient,
+    private val audioOutput: AudioOutput,
+    private val videoSurface: SurfaceView,
+    private val videoFrame: AspectRatioFrameLayout,
+    private val subtitles: SubtitleView,
+    private val listener: Listener,
+) {
+    enum class Mode { IDLE, TRAILER, MEDIA }
+
+    data class Session(
+        val url: String,
+        val title: String,
+        val badge: String,
+        /** Null for streams with no catalog identity; progress is not reported for those. */
+        val context: PlayContext?,
+    )
+
+    data class Snapshot(
+        val mode: Mode,
+        val paused: Boolean,
+        val positionSecs: Double,
+        val durationSecs: Double,
+        val title: String,
+        val badge: String,
+        val session: Session?,
+        /** True once the first video frame of the current item is on screen. */
+        val videoVisible: Boolean,
+    )
+
+    interface Listener {
+        fun onPlaybackChanged()
+
+        /** A feature is going away (stop, replace, end): last chance to save its position. */
+        fun onMediaClosing(session: Session, positionSecs: Double, durationSecs: Double, ended: Boolean)
+
+        fun onPlaybackError(mode: Mode, message: String)
+    }
+
+    var mode = Mode.IDLE
+        private set
+    var session: Session? = null
+        private set
+
+    private var player: ExoPlayer? = null
+    private var trailerTitle = ""
+    private var videoVisible = false
+
+    // Debrid CDN traffic: no HTTP cache (these are multi-gigabyte bodies), patient reads.
+    private val streamingHttp = brainHttp.newBuilder()
+        .cache(null)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val playerListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_ENDED) {
+                when (mode) {
+                    Mode.MEDIA -> close(ended = true)
+                    Mode.TRAILER -> close(ended = false)
+                    Mode.IDLE -> Unit
+                }
+            }
+            listener.onPlaybackChanged()
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = listener.onPlaybackChanged()
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (videoSize.width == 0 || videoSize.height == 0) return
+            videoFrame.setAspectRatio(videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height)
+        }
+
+        override fun onRenderedFirstFrame() {
+            videoVisible = true
+            listener.onPlaybackChanged()
+        }
+
+        override fun onCues(cueGroup: CueGroup) {
+            subtitles.setCues(cueGroup.cues)
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            Log.w(TAG, "Playback error ${error.errorCodeName}", error)
+            val failedMode = mode
+            close(ended = false)
+            listener.onPlaybackError(failedMode, error.errorCodeName)
+        }
+    }
+
+    fun playMedia(next: Session, startPositionSecs: Double) {
+        require(BrainUrls.isHttp(next.url)) { "Only http(s) streams are playable" }
+        closeCurrentMedia()
+        session = next
+        mode = Mode.MEDIA
+        prepare(next.url, mimeType = null, (startPositionSecs * 1000).toLong(), muted = false)
+        listener.onPlaybackChanged()
+    }
+
+    /** Ignored while a feature is playing: a preview must never replace what is being watched. */
+    fun playTrailer(url: String, title: String, mimeType: String?, muted: Boolean) {
+        if (mode == Mode.MEDIA || !BrainUrls.isHttp(url)) return
+        mode = Mode.TRAILER
+        trailerTitle = title
+        prepare(url, mimeType, startPositionMs = 0, muted = muted)
+        listener.onPlaybackChanged()
+    }
+
+    fun stopTrailer() {
+        if (mode == Mode.TRAILER) close(ended = false)
+    }
+
+    fun stop() {
+        if (mode != Mode.IDLE) close(ended = false)
+    }
+
+    fun play() {
+        if (mode == Mode.MEDIA) player?.play()
+    }
+
+    fun pause() {
+        if (mode == Mode.MEDIA) player?.pause()
+    }
+
+    fun toggle() {
+        val p = player ?: return
+        if (mode == Mode.MEDIA) p.playWhenReady = !p.playWhenReady
+    }
+
+    fun seekTo(positionSecs: Double) {
+        val p = player ?: return
+        if (mode != Mode.MEDIA) return
+        var target = (positionSecs * 1000).toLong().coerceAtLeast(0)
+        if (p.duration != C.TIME_UNSET) target = target.coerceAtMost(p.duration)
+        p.seekTo(target)
+        listener.onPlaybackChanged()
+    }
+
+    fun seekBy(deltaSecs: Double) {
+        val p = player ?: return
+        seekTo(p.currentPosition / 1000.0 + deltaSecs)
+    }
+
+    /** Selects the next playable audio track and describes it, or null if there is no choice. */
+    fun cycleAudio(): String? {
+        val p = player?.takeIf { mode == Mode.MEDIA } ?: return null
+        val tracks = supportedTracks(p.currentTracks, C.TRACK_TYPE_AUDIO)
+        if (tracks.size < 2) return null
+        val current = tracks.indexOfFirst { (group, index) -> group.isTrackSelected(index) }
+        val (group, index) = tracks[(current + 1) % tracks.size]
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+            .build()
+        return "Audio: ${describeAudio(group.getTrackFormat(index))}"
+    }
+
+    /** Cycles off -> track 1 -> ... -> track n -> off. */
+    fun cycleSubtitle(): String? {
+        val p = player?.takeIf { mode == Mode.MEDIA } ?: return null
+        val tracks = supportedTracks(p.currentTracks, C.TRACK_TYPE_TEXT)
+        if (tracks.isEmpty()) return "No subtitle tracks"
+        val textDisabled = C.TRACK_TYPE_TEXT in p.trackSelectionParameters.disabledTrackTypes
+        val current = if (textDisabled) {
+            -1
+        } else {
+            tracks.indexOfFirst { (group, index) -> group.isTrackSelected(index) }
+        }
+        val next = current + 1
+        val builder = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        if (next == tracks.size) {
+            p.trackSelectionParameters = builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+            subtitles.setCues(emptyList())
+            return "Subtitles off"
+        }
+        val (group, index) = tracks[next]
+        p.trackSelectionParameters = builder
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+            .build()
+        val format = group.getTrackFormat(index)
+        return "Subtitles: ${format.label ?: languageName(format.language) ?: "Track ${next + 1}"}"
+    }
+
+    fun snapshot(): Snapshot {
+        val p = player
+        val active = mode != Mode.IDLE && p != null
+        val duration = if (active && p!!.duration != C.TIME_UNSET) p.duration / 1000.0 else 0.0
+        return Snapshot(
+            mode = mode,
+            paused = active && !p!!.playWhenReady,
+            positionSecs = if (active) p!!.currentPosition / 1000.0 else 0.0,
+            durationSecs = duration,
+            title = when (mode) {
+                Mode.MEDIA -> session?.title.orEmpty()
+                Mode.TRAILER -> trailerTitle
+                Mode.IDLE -> ""
+            },
+            badge = if (mode == Mode.MEDIA) session?.badge.orEmpty() else "",
+            session = session,
+            videoVisible = videoVisible,
+        )
+    }
+
+    /** Frees decoders and buffers. The next play call builds a new player. */
+    fun release() {
+        stop()
+        player?.run {
+            removeListener(playerListener)
+            release()
+        }
+        player = null
+    }
+
+    private fun prepare(url: String, mimeType: String?, startPositionMs: Long, muted: Boolean) {
+        val p = player ?: buildPlayer().also { player = it }
+        videoVisible = false
+        subtitles.setCues(emptyList())
+        p.stop()
+        p.clearMediaItems()
+        // Track picks belong to the previous item.
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .clearOverrides()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .build()
+        // A silent preview must not take audio focus from whatever else is playing.
+        p.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build(),
+            /* handleAudioFocus = */ !muted,
+        )
+        p.volume = if (muted) 0f else 1f
+        val item = MediaItem.Builder().setUri(url).apply { if (mimeType != null) setMimeType(mimeType) }.build()
+        p.setMediaItem(item, startPositionMs)
+        p.prepare()
+        p.playWhenReady = true
+    }
+
+    private fun buildPlayer(): ExoPlayer {
+        val selector = DefaultTrackSelector(context)
+        // Language outranks codec in Media3, so an optical-friendly dub can never win over
+        // the viewer's language.
+        val languages = listOf(Locale.getDefault().language, "en").distinct()
+        selector.parameters = selector.buildUponParameters()
+            .setPreferredAudioMimeTypes(*audioOutput.preferredAudioMimeTypes.toTypedArray())
+            .setPreferredAudioLanguages(*languages.toTypedArray())
+            .build()
+
+        // TV boxes have little RAM (and AFTDCT31 is 32-bit): cap the buffer by bytes.
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
+            .setTargetBufferBytes(MAX_BUFFER_BYTES)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
+
+        val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+        return ExoPlayer.Builder(context, renderers)
+            .setTrackSelector(selector)
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(context)
+                    .setDataSourceFactory(OkHttpDataSource.Factory(streamingHttp)),
+            )
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+            .also {
+                it.addListener(playerListener)
+                it.setVideoSurfaceView(videoSurface)
+            }
+    }
+
+    private fun closeCurrentMedia(ended: Boolean = false) {
+        val closing = session ?: return
+        val snapshot = snapshot()
+        session = null
+        listener.onMediaClosing(closing, snapshot.positionSecs, snapshot.durationSecs, ended)
+    }
+
+    private fun close(ended: Boolean) {
+        if (mode == Mode.MEDIA) closeCurrentMedia(ended)
+        // Leave IDLE before stop() so the callbacks it triggers see a closed controller.
+        mode = Mode.IDLE
+        videoVisible = false
+        trailerTitle = ""
+        player?.run {
+            stop()
+            clearMediaItems()
+        }
+        subtitles.setCues(emptyList())
+        listener.onPlaybackChanged()
+    }
+
+    private fun supportedTracks(tracks: Tracks, type: Int): List<Pair<Tracks.Group, Int>> =
+        tracks.groups.filter { it.type == type }.flatMap { group ->
+            (0 until group.length).filter { group.isTrackSupported(it) }.map { group to it }
+        }
+
+    private fun describeAudio(format: Format): String {
+        val codec = when (format.sampleMimeType) {
+            "audio/ac3" -> "AC-3"
+            "audio/eac3", "audio/eac3-joc" -> "DD+"
+            "audio/true-hd" -> "TrueHD"
+            "audio/vnd.dts" -> "DTS"
+            "audio/vnd.dts.hd" -> "DTS-HD"
+            "audio/mp4a-latm" -> "AAC"
+            "audio/raw" -> "PCM"
+            else -> format.sampleMimeType?.substringAfter('/')?.uppercase(Locale.ROOT)
+        }
+        val channels = when (format.channelCount) {
+            Format.NO_VALUE -> null
+            1 -> "mono"
+            2 -> "2.0"
+            6 -> "5.1"
+            8 -> "7.1"
+            else -> "${format.channelCount}ch"
+        }
+        return listOfNotNull(
+            format.label ?: languageName(format.language),
+            listOfNotNull(codec, channels).joinToString(" ").takeIf { it.isNotEmpty() },
+        ).joinToString(" · ").ifEmpty { "next track" }
+    }
+
+    private fun languageName(code: String?): String? =
+        code?.takeIf { it != "und" }?.let { Locale.forLanguageTag(it).displayLanguage.ifEmpty { it } }
+
+    private companion object {
+        const val TAG = "VelvetPlayback"
+        const val MAX_BUFFER_BYTES = 64 * 1024 * 1024
+    }
+}
