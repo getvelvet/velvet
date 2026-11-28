@@ -1449,24 +1449,34 @@ pub const VelvetUi = struct {
         });
         clay_wrap.closeElement();
 
-        // Ranked Stream Rows
+        // Ranked Stream Rows (strictly bounded & clipped both X and Y inside SourceModalCard)
         clay_wrap.openElement(.{
             .id = clay_wrap.id("SourceListClip"),
             .layout = .{
-                .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingGrow() },
+                .sizing = .{ .width = clay_wrap.sizingFixed(1268.0), .height = clay_wrap.sizingFixed(492.0) },
                 .padding = .{ .left = 4, .right = 4, .top = 6, .bottom = 6 },
                 .childGap = 12,
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             },
             .clip = .{
-                .horizontal = false,
+                .horizontal = true,
                 .vertical = true,
                 .childOffset = .{ .x = 0.0, .y = -app.source_picker.scroll_y.value },
             },
         });
 
         if (app.source_picker.response) |resp| {
-            for (resp.candidates, 0..) |*cand, idx| {
+            if (resp.candidates.len == 0) {
+                clay_wrap.text("No cached streams found for this title — press Back to close.", .{
+                    .textColor = theme.COLOR_TEXT_MUTED,
+                    .fontId = theme.FONT_REGULAR,
+                    .fontSize = 21,
+                    .lineHeight = 28,
+                    .wrapMode = clay.CLAY_TEXT_WRAP_NONE,
+                });
+            }
+            const max_rows = @min(resp.candidates.len, 36);
+            for (resp.candidates[0..max_rows], 0..) |*cand, idx| {
                 const is_sel = (idx == app.source_picker.selected_idx);
 
                 const row_payload = self.allocCustom(.{
@@ -1499,7 +1509,7 @@ pub const VelvetUi = struct {
                 clay_wrap.openElement(.{
                     .id = clay_wrap.idi("StreamRow", @intCast(idx)),
                     .layout = .{
-                        .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(86.0) },
+                        .sizing = .{ .width = clay_wrap.sizingFixed(1260.0), .height = clay_wrap.sizingFixed(86.0) },
                         .padding = clay_wrap.paddingXY(22, 12),
                         .childGap = 18,
                         .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
@@ -1535,11 +1545,11 @@ pub const VelvetUi = struct {
                 });
                 clay_wrap.closeElement();
 
-                // Center Stream Specs & Title
+                // Center Stream Specs & Title (fixed width + clamped so long titles never push row out of modal)
                 clay_wrap.openElement(.{
                     .id = clay_wrap.idi("StreamInfo", @intCast(idx)),
                     .layout = .{
-                        .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+                        .sizing = .{ .width = clay_wrap.sizingFixed(926.0), .height = clay_wrap.sizingFit() },
                         .childGap = 6,
                         .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
                     },
@@ -1595,11 +1605,14 @@ pub const VelvetUi = struct {
 
                 clay_wrap.closeElement(); // StreamChips
 
-                // Raw release title (clamped cleanly)
-                const trunc_title = if (cand.raw_title.len > 78)
-                    self.fmt("{s}...", .{cand.raw_title[0..75]})
-                else
-                    cand.raw_title;
+                // Raw release title (clamped cleanly on a UTF-8 boundary so it never overflows 926px)
+                const trunc_title = blk: {
+                    const max_len: usize = 68;
+                    if (cand.raw_title.len <= max_len) break :blk cand.raw_title;
+                    var end: usize = max_len - 3;
+                    while (end > 0 and (cand.raw_title[end] & 0xC0) == 0x80) : (end -= 1) {}
+                    break :blk self.fmt("{s}...", .{cand.raw_title[0..end]});
+                };
                 clay_wrap.text(trunc_title, .{
                     .textColor = theme.withAlpha(theme.COLOR_TEXT_SUB, 240.0 * alpha),
                     .fontId = theme.FONT_REGULAR,

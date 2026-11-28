@@ -264,7 +264,9 @@ pub fn parseStreamResolveResponse(allocator: std.mem.Allocator, json_bytes: []co
 
     if (root.get("candidates")) |cv| {
         if (cv == .array) {
+            const max_cands: usize = 36;
             for (cv.array.items) |elem| {
+                if (cands.items.len >= max_cands) break;
                 if (elem != .object) continue;
                 try cands.append(try parseStreamCandidate(allocator, elem.object));
             }

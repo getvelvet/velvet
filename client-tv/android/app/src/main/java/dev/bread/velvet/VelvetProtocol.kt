@@ -204,17 +204,36 @@ data class MediaRef(val kind: String, val tmdbId: Long?) {
 object StreamPayloads {
     private const val PLACEHOLDER = "velvet-stream:"
 
+    private const val MAX_ENGINE_CANDIDATES = 36
+
     /**
      * Debrid candidates often have no `direct_url` until `/streams/play`. The engine only
      * echoes a URL back in `play_stream`, so give those a placeholder that names the candidate.
+     * Also trims the list sent to the UI engine to the top ranked candidates so huge scrapes
+     * (400-1000+ streams) stay instant and never overflow the TV layout arena.
      */
     fun prepareForEngine(responseJson: String): String {
         val root = parseObject(responseJson) ?: return responseJson
-        val all = root.optJSONArray("candidates")?.objects().orEmpty() +
-            listOfNotNull(root.optJSONObject("auto_play"))
-        for (candidate in all) {
-            val id = candidate.str("id") ?: continue
-            if (candidate.str("direct_url") == null) candidate.put("direct_url", PLACEHOLDER + id)
+        val autoPlay = root.optJSONObject("auto_play")
+        if (autoPlay != null) {
+            val id = autoPlay.str("id")
+            if (id != null && autoPlay.str("direct_url") == null) {
+                autoPlay.put("direct_url", PLACEHOLDER + id)
+            }
+        }
+        val orig = root.optJSONArray("candidates")
+        if (orig != null) {
+            val trimmed = JSONArray()
+            val limit = minOf(orig.length(), MAX_ENGINE_CANDIDATES)
+            for (i in 0 until limit) {
+                val candidate = orig.optJSONObject(i) ?: continue
+                val id = candidate.str("id")
+                if (id != null && candidate.str("direct_url") == null) {
+                    candidate.put("direct_url", PLACEHOLDER + id)
+                }
+                trimmed.put(candidate)
+            }
+            root.put("candidates", trimmed)
         }
         return root.toString()
     }

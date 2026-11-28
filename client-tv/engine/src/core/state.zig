@@ -598,10 +598,10 @@ pub const AppState = struct {
     }
 
     fn updateSourcePickerScroll(self: *AppState) void {
-        const visible_rows: usize = 6;
-        const row_h: f32 = 86.0;
+        const visible_rows: usize = 5;
+        const row_pitch: f32 = 98.0; // 86px row + 12px childGap
         if (self.source_picker.selected_idx >= visible_rows) {
-            const scroll = @as(f32, @floatFromInt(self.source_picker.selected_idx - visible_rows + 1)) * row_h;
+            const scroll = @as(f32, @floatFromInt(self.source_picker.selected_idx - visible_rows + 1)) * row_pitch;
             self.source_picker.scroll_y.setTarget(scroll, self.reduced_motion);
         } else {
             self.source_picker.scroll_y.setTarget(0.0, self.reduced_motion);
