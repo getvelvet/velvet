@@ -60,6 +60,12 @@ class ShellSeamTest {
             series += json
         }
 
+        val pairings = CopyOnWriteArrayList<String>()
+
+        override fun setPairingJson(json: String) {
+            pairings += json
+        }
+
         override fun setPlaybackState(state: VelvetEngineView.PlaybackState) {
             playback = state
         }
@@ -78,6 +84,9 @@ class ShellSeamTest {
     private lateinit var activity: MainActivity
 
     @Volatile private var resolveReply: () -> MockResponse = { json("""{"candidates":[]}""") }
+    @Volatile private var pairingReply: () -> MockResponse = {
+        json("""{"brain_name":"Test Brain","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote","iroh_endpoint_id":"vlt123"}""")
+    }
 
     private fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)
 
@@ -90,6 +99,7 @@ class ShellSeamTest {
                 requests += "${request.method} $path" to request.body.readUtf8()
                 return when {
                     path == "/api/v1/discovery" -> json("""{"categories":[]}""")
+                    path == "/api/v1/pairing" -> pairingReply()
                     path.startsWith("/api/v1/search") -> json("[]")
                     path == "/api/v1/streams/resolve" -> resolveReply()
                     path == "/api/v1/media/series:1" -> json(
@@ -403,6 +413,25 @@ class ShellSeamTest {
         activity.onEngineRecreated()
         val rails = engine.homes.single().getJSONArray("rails")
         assertEquals("popular", rails.getJSONObject(0).getString("id"))
+    }
+
+    @Test
+    fun fetchPairingCommandFetchesBrainEndpointAndForwardsJsonToEngine() {
+        engine.pairings.clear()
+        activity.onEngineCommand("""{"cmd":"fetch_pairing"}""")
+        await("pairing payload") { engine.pairings.isNotEmpty() }
+        val payload = JSONObject(engine.pairings.last())
+        assertEquals("482913", payload.getString("pair_code"))
+        assertEquals("http://192.168.1.50:7420/remote", payload.getString("remote_url"))
+    }
+
+    @Test
+    fun failedPairingFetchNotifiesEngineWithEmptyFailurePayload() {
+        engine.pairings.clear()
+        pairingReply = { MockResponse().setResponseCode(500) }
+        activity.onEngineCommand("""{"cmd":"fetch_pairing"}""")
+        await("pairing failure") { engine.pairings.isNotEmpty() }
+        assertEquals(EnginePayloads.REQUEST_FAILED, engine.pairings.last())
     }
 
     private companion object {

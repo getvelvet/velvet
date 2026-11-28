@@ -72,7 +72,7 @@ This is what the shell does at the JNI boundary. The C signatures alone don't pi
 | `nativeFrame` | `(F)V` |
 | `nativeOnDpad` | `(I)V` |
 | `nativeSetHomeJson`, `nativeSetStreamsJson` | `(Ljava/lang/String;)V` |
-| `nativeSetDiscoveryJson`, `nativeSetSeriesJson` | `(Ljava/lang/String;)V` |
+| `nativeSetDiscoveryJson`, `nativeSetSeriesJson`, `nativeSetPairingJson` | `(Ljava/lang/String;)V` |
 | `nativeSetFeedJson` | `(Ljava/lang/String;Z)V` |
 | `nativeSetPlaybackState` | `(ZZFFLjava/lang/String;Ljava/lang/String;)V` |
 | `nativePollCommand` | `()Ljava/lang/String;` |
@@ -155,7 +155,7 @@ The required set works as specified, with these details:
 - `set_trailer_muted` takes a required `muted` boolean. It also applies to a trailer that's still loading, if it arrives after that `play_trailer`.
 - Trailers are ignored while a feature is playing. While one is starting, or the activity is paused, they're refused with `"TRAILER_STOPPED"`.
 - For `play_stream`, the shell shows its own badge when it knows the candidate (it adds optical compatibility) and uses your `badge` otherwise.
-- Optional extras: `load_art` (`key`), `playback_play`, `stop` and `exit`. Back is always forwarded while browsing, so send `exit` from the root screen if Back should leave the app.
+- Optional extras: `fetch_pairing`, `load_art` (`key`), `playback_play`, `stop` and `exit`. Back is always forwarded while browsing, so send `exit` from the root screen if Back should leave the app.
 
 During playback the shell forwards Back to the engine (cancelling a loading `fetch_streams` first) so the engine can close the source picker, dismiss the OSD and resume if paused (`playback_play`), or emit `stop` when nothing is on screen. The picker stays yours after a failed lookup, so Back closes it without dismissing the OSD underneath or stopping playback.
 

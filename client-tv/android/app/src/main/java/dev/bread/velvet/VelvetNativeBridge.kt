@@ -57,6 +57,9 @@ object VelvetNativeBridge {
     /** A `SeriesDetailResponse` or a `SeasonEpisodesResponse`. */
     external fun nativeSetSeriesJson(json: String)
 
+    /** A `PairingInfo` JSON payload, or empty string on fetch failure. */
+    external fun nativeSetPairingJson(json: String)
+
     external fun nativeSetPlaybackState(
         playing: Boolean,
         paused: Boolean,

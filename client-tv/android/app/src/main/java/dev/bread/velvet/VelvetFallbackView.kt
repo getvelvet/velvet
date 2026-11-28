@@ -48,18 +48,18 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val text = TextPaint(Paint.ANTI_ALIAS_FLAG)
     private val rect = RectF()
-    private val display = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    private val display = Typeface.create("serif", Typeface.NORMAL)
     private val body = Typeface.create("sans-serif", Typeface.NORMAL)
     private val mono = Typeface.MONOSPACE
     private val halo = RadialGradient(
         260f, 120f, 1100f,
-        intArrayOf(Color.argb(46, 139, 124, 255), Color.argb(14, 139, 124, 255), Color.TRANSPARENT),
+        intArrayOf(Color.argb(46, 233, 218, 187), Color.argb(14, 233, 218, 187), Color.TRANSPARENT),
         floatArrayOf(0f, 0.45f, 1f),
         Shader.TileMode.CLAMP,
     )
     private val scrim = LinearGradient(
         0f, 640f, 0f, 1080f,
-        Color.TRANSPARENT, Color.argb(235, 6, 5, 12), Shader.TileMode.CLAMP,
+        Color.TRANSPARENT, Color.argb(235, 10, 9, 8), Shader.TileMode.CLAMP,
     )
 
     override fun onDraw(canvas: Canvas) {
@@ -148,7 +148,7 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
     }
 
     private fun drawTrailerPill(canvas: Canvas) {
-        fill.color = Color.argb(214, 16, 14, 23)
+        fill.color = Color.argb(214, 24, 19, 16)
         rect.set(1620f, 980f, 1800f, 1032f)
         canvas.drawRoundRect(rect, 26f, 26f, fill)
         label(canvas, "Trailer", 1710f, 1015f, 24f, TEXT, align = Paint.Align.CENTER)
@@ -207,14 +207,14 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
     }
 
     private companion object {
-        val CANVAS = Color.parseColor("#06050C")
-        val SURFACE = Color.parseColor("#100E17")
-        val CONTROL = Color.parseColor("#292732")
-        val CONTROL_BORDER = Color.parseColor("#868492")
-        val TEXT = Color.parseColor("#EBE9F5")
-        val MUTED = Color.parseColor("#9E9DA7")
-        val ACCENT = Color.parseColor("#8B7CFF")
-        val ACCENT_TEXT = Color.parseColor("#9C95FF")
-        val ONLINE = Color.parseColor("#72D6A1")
+        val CANVAS = Color.parseColor("#0A0908")
+        val SURFACE = Color.parseColor("#12100E")
+        val CONTROL = Color.parseColor("#1C1815")
+        val CONTROL_BORDER = Color.parseColor("#8E877D")
+        val TEXT = Color.parseColor("#F2EFEA")
+        val MUTED = Color.parseColor("#BDB6AB")
+        val ACCENT = Color.parseColor("#E9DABB")
+        val ACCENT_TEXT = Color.parseColor("#E9DABB")
+        val ONLINE = Color.parseColor("#9AC8A2")
     }
 }

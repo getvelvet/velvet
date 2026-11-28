@@ -708,7 +708,7 @@ async fn serve_remote_file(state: Arc<BrainState>, path: &str) -> Response {
 
 fn remote_fallback(message: &str) -> Response {
     Html(format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Velvet Remote</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#06050C;color:#EBE9F5;font:16px system-ui}}main{{max-width:34rem;padding:2rem;border:1px solid #43414C;border-radius:1.25rem;background:#100E17}}h1{{color:#8B7CFF}}p{{color:#9E9DA7;line-height:1.5}}</style></head><body><main><h1>Velvet Remote</h1><p>{message}</p></main></body></html>"#
+        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Velvet Remote</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0A0908;background-image:radial-gradient(110% 55% at 50% -10%,rgba(233,218,187,0.12),transparent 70%);color:#F2EFEA;font:16px/1.5 Inter,system-ui,sans-serif}}main{{max-width:34rem;margin:1.5rem;padding:2rem;border:1px solid rgba(242,239,234,0.14);border-radius:1.25rem;background:#12100E}}h1{{margin:0 0 .75rem;color:#E9DABB;font-family:Newsreader,Georgia,serif;font-weight:500;letter-spacing:-0.01em}}p{{margin:0;color:#BDB6AB;line-height:1.55}}</style></head><body><main><h1>Velvet Remote</h1><p>{message}</p></main></body></html>"#
     ))
     .into_response()
 }
@@ -1991,6 +1991,102 @@ mod tests {
         assert!(!leak.text().await.unwrap().contains("TOP-SECRET"));
         let _ = std::fs::remove_file(secret);
         let _ = std::fs::remove_dir_all(remote_dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn web_remote_and_fallback_use_v2_branding_and_manual_pairing_ui() {
+        let body_bytes = axum::body::to_bytes(
+            remote_fallback("Remote unavailable in test.").into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        let fallback_html = String::from_utf8(body_bytes.to_vec()).unwrap();
+        assert!(fallback_html.contains("#0A0908"));
+        assert!(fallback_html.contains("#12100E"));
+        assert!(fallback_html.contains("#E9DABB"));
+        assert!(fallback_html.contains("Newsreader"));
+        assert!(!fallback_html.contains("#8B7CFF"));
+        assert!(!fallback_html.contains("#06050C"));
+
+        let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web-remote");
+        let (base, state, dir) = test_server_with(move |c| {
+            c.web_remote_dir = web_dir;
+            c.require_auth = true;
+        })
+        .await;
+        let client = reqwest::Client::new();
+
+        let index = client
+            .get(format!("{base}/remote"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(index.contains("id=\"pair-form\""));
+        assert!(index.contains("id=\"pair-input\""));
+        assert!(index.contains("id=\"pair-code-panel\""));
+        assert!(index.contains("#0A0908"));
+
+        let css = client
+            .get(format!("{base}/remote/styles.css"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(css.contains("#0a0908"));
+        assert!(css.contains("#e9dabb"));
+        assert!(css.contains("Newsreader"));
+        assert!(!css.contains("#8b7cff"));
+
+        let js = client
+            .get(format!("{base}/remote/app.js"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(js.contains("exchangePairCode"));
+        assert!(js.contains("Newsreader"));
+
+        let pairing: serde_json::Value = client
+            .get(format!("{base}/api/v1/pairing"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = pairing["pair_code"].as_str().unwrap();
+        assert_eq!(code.len(), 6);
+
+        let exchanged: serde_json::Value = client
+            .post(format!("{base}/api/v1/pairing/exchange"))
+            .json(&serde_json::json!({ "code": code, "device_name": "Browser Test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = exchanged["token"].as_str().unwrap();
+        assert!(!token.is_empty());
+        assert_ne!(state.pairing_info().pair_code, code);
+
+        let authed = client
+            .get(format!("{base}/health"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

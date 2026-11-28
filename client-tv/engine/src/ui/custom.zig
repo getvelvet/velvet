@@ -13,6 +13,7 @@ pub const CustomKind = enum(u8) {
     clearlogo_image,
     video_hole,
     glass_panel,
+    qr_code,
 };
 
 pub const IconKind = enum(u8) {
@@ -36,6 +37,7 @@ pub const IconKind = enum(u8) {
     speaker = 17,
     speaker_muted = 18,
     stop = 19,
+    phone = 20,
 };
 
 pub const CustomElement = struct {
@@ -51,6 +53,7 @@ pub const CustomElement = struct {
         clearlogo_image: ClearlogoImage,
         video_hole: VideoHole,
         glass_panel: GlassPanel,
+        qr_code: QrCode,
     },
 };
 
@@ -155,4 +158,10 @@ pub const GlassPanel = struct {
 /// Punches transparent alpha=0 through the UI so the native SurfaceView trailer shows inside the frame.
 pub const VideoHole = struct {
     active: bool,
+};
+
+/// Crisp QR matrix rendered directly via GPU texture with nearest-neighbor sampling.
+pub const QrCode = struct {
+    data: []const u8,
+    alpha: f32,
 };

@@ -414,7 +414,34 @@ pub const FocusZone = enum {
     series_seasons,
     series_episodes,
     source_picker,
+    pairing_modal,
     playback_osd,
+};
+
+pub const PairingInfo = struct {
+    brain_name: []u8,
+    iroh_endpoint_id: []u8,
+    lan_url: []u8,
+    tailscale_url: ?[]u8 = null,
+    pair_code: []u8,
+    remote_url: []u8,
+
+    pub fn deinit(self: *PairingInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.brain_name);
+        allocator.free(self.iroh_endpoint_id);
+        allocator.free(self.lan_url);
+        if (self.tailscale_url) |s| allocator.free(s);
+        allocator.free(self.pair_code);
+        allocator.free(self.remote_url);
+    }
+
+    pub fn isEmpty(self: *const PairingInfo) bool {
+        return self.remote_url.len == 0 and
+            self.lan_url.len == 0 and
+            self.pair_code.len == 0 and
+            self.iroh_endpoint_id.len == 0 and
+            self.brain_name.len == 0;
+    }
 };
 
 pub const SearchFilter = enum(usize) {

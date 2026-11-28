@@ -122,14 +122,16 @@ class ProtocolV2Test {
     }
 
     @Test
-    fun theBridgeDeclaresAllFourteenContractExports() {
+    fun theBridgeDeclaresAllFifteenContractExports() {
         val natives = Class.forName("dev.bread.velvet.VelvetNativeBridge", false, javaClass.classLoader)
             .declaredMethods.filter { Modifier.isNative(it.modifiers) }
             .associate { method -> method.name to method.parameterTypes.map { it.simpleName } }
-        assertEquals(14, natives.size)
+        assertEquals(15, natives.size)
         assertEquals(listOf("String"), natives["nativeSetShaderCacheDir"])
         assertEquals(listOf("String", "boolean"), natives["nativeSetFeedJson"])
         assertEquals(listOf("String"), natives["nativeSetDiscoveryJson"])
         assertEquals(listOf("String"), natives["nativeSetSeriesJson"])
+        assertEquals(listOf("String"), natives["nativeSetPairingJson"])
+        assertEquals(EngineCommand.FetchPairing, EngineCommand.parse("""{"cmd":"fetch_pairing"}"""))
     }
 }

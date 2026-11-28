@@ -1,21 +1,21 @@
 /* Velvet web remote. Palette, type and motion follow .local-design/design/velvet/record.json. */
 :root {
-  --canvas: #06050c;
-  --surface: #100e17;
-  --control: #292732;
-  --text: #ebe9f5;
-  --muted: #9e9da7;
-  --divider: #43414c;
-  --control-border: #868492;
-  --accent: #8b7cff;
-  --accent-text: #9c95ff;
-  --on-accent: #000000;
-  --focus-ring: #968cff;
-  --online: #72d6a1;
-  /* Retinted to the playing poster's AdaptivePalette; defaults to Velvet Iris. */
+  --canvas: #0a0908;
+  --surface: #12100e;
+  --control: #1c1815;
+  --text: #f2efea;
+  --muted: #bdb6ab;
+  --divider: rgb(242 239 234 / 0.14);
+  --control-border: #8e877d;
+  --accent: #e9dabb;
+  --accent-text: #e9dabb;
+  --on-accent: #12100e;
+  --focus-ring: #e9dabb;
+  --online: #9ac8a2;
+  /* Retinted to the playing poster's AdaptivePalette; defaults to Projection Room Champagne. */
   --media-accent: var(--accent);
 
-  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Newsreader", Georgia, "Times New Roman", serif;
   --font-body: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
@@ -38,7 +38,7 @@ html {
 body {
   min-height: 100dvh;
   background:
-    radial-gradient(120% 55% at 50% -8%, rgb(139 124 255 / 0.13), transparent 70%),
+    radial-gradient(120% 55% at 50% -8%, rgb(233 218 187 / 0.12), transparent 70%),
     var(--canvas);
   color: var(--text);
   font: 15px/1.4 var(--font-body);
@@ -93,9 +93,9 @@ button {
 
 .top { display: flex; align-items: center; gap: 10px; }
 .wordmark {
-  font: 700 18px/1 var(--font-display);
-  letter-spacing: 0.24em;
-  text-transform: uppercase;
+  font: 500 22px/1 var(--font-display);
+  letter-spacing: -0.01em;
+  text-transform: lowercase;
   margin-right: auto;
 }
 
@@ -305,7 +305,7 @@ button {
   border-radius: 50%;
   background: var(--control);
   box-shadow:
-    0 1px 0 rgb(235 233 245 / 0.09) inset,
+    0 1px 0 rgb(242 239 234 / 0.08) inset,
     0 18px 40px -18px #000,
     0 0 0 6px var(--surface);
   touch-action: none;
@@ -325,9 +325,9 @@ button {
 .wedge.right { clip-path: polygon(50% 50%, 100% 0, 100% 100%); align-items: center; justify-content: flex-end; padding-right: 7%; }
 .wedge.down { clip-path: polygon(50% 50%, 100% 100%, 0 100%); align-items: flex-end; justify-content: center; padding-bottom: 7%; }
 .wedge.left { clip-path: polygon(50% 50%, 0 100%, 0 0); align-items: center; justify-content: flex-start; padding-left: 7%; }
-.wedge:active, .wedge.held { background: rgb(139 124 255 / 0.26); }
+.wedge:active, .wedge.held { background: rgb(233 218 187 / 0.24); }
 /* clip-path would swallow an outline, so keyboard focus tints the wedge instead. */
-.wedge:focus-visible { outline: none; background: rgb(150 140 255 / 0.38); }
+.wedge:focus-visible { outline: none; background: rgb(233 218 187 / 0.34); }
 
 .ok {
   position: absolute;
@@ -371,7 +371,7 @@ button {
   background: var(--control);
   font-size: 12px;
   font-weight: 500;
-  box-shadow: 0 1px 0 rgb(235 233 245 / 0.07) inset;
+  box-shadow: 0 1px 0 rgb(242 239 234 / 0.06) inset;
   transition: transform var(--press) var(--ease-out), box-shadow var(--press);
 }
 .key:active { transform: scale(0.96); box-shadow: 0 0 0 1px var(--accent) inset; }
@@ -418,13 +418,13 @@ button {
   overflow: hidden;
 }
 .sheet[open] { display: flex; flex-direction: column; animation: sheet-up var(--glide) var(--ease-out); }
-.sheet::backdrop { background: rgb(6 5 12 / 0.74); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+.sheet::backdrop { background: rgb(10 9 8 / 0.78); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
 @keyframes sheet-up { from { transform: translateY(40px); opacity: 0; } }
 .search-sheet { height: calc(100dvh - env(safe-area-inset-top, 0px) - 12px); max-height: none; }
 .pairing-sheet { max-height: 88dvh; }
 
 .sheet-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px 8px 20px; }
-.sheet-head h2 { font: 700 20px/1.2 var(--font-display); }
+.sheet-head h2 { font: 500 22px/1.15 var(--font-display); }
 .sheet-head .icon-button { background: var(--control); }
 .sheet-body {
   flex: 1;
@@ -468,7 +468,7 @@ button {
   gap: 12px;
   align-items: center;
   padding: 10px 0;
-  border-bottom: 1px solid rgb(67 65 76 / 0.55);
+  border-bottom: 1px solid var(--divider);
 }
 .poster {
   width: 56px;
@@ -507,9 +507,55 @@ button {
 .play-on-tv:active { transform: scale(0.95); }
 .play-on-tv[data-sent="true"] { background: var(--control); color: var(--text); }
 
-.panel { background: var(--canvas); border-radius: 18px; padding: 14px 16px; margin-top: 10px; }
+.panel {
+  background: var(--canvas);
+  border: 1px solid var(--divider);
+  border-radius: 18px;
+  padding: 14px 16px;
+  margin-top: 10px;
+}
 .panel h3 { font: 600 13px/1.2 var(--font-body); color: var(--accent-text); margin-bottom: 6px; }
-.pair-code { font: 700 34px/1.2 var(--font-mono); letter-spacing: 0.08em; overflow-wrap: anywhere; user-select: all; }
+.pair-code {
+  font: 500 36px/1.15 var(--font-display);
+  letter-spacing: 0.08em;
+  color: var(--accent);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.pair-hint { color: var(--muted); font-size: 13px; line-height: 1.45; margin-bottom: 10px; }
+.pair-form { display: flex; gap: 10px; align-items: stretch; }
+.pair-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--control-border);
+  background: var(--surface);
+  color: var(--text);
+  font: 600 18px/1 var(--font-mono);
+  letter-spacing: 0.14em;
+  text-align: center;
+}
+.pair-input::placeholder { color: var(--muted); opacity: 0.45; letter-spacing: 0.14em; }
+.pair-input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-color: var(--accent); }
+.pair-submit {
+  flex: none;
+  min-width: 84px;
+  min-height: 44px;
+  padding: 0 18px;
+  border-radius: 12px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 14px;
+  font-weight: 700;
+  transition: transform var(--press) var(--ease-out), opacity var(--press);
+}
+.pair-submit:active { transform: scale(0.96); }
+.pair-submit:disabled { opacity: 0.55; }
+.pair-feedback { margin-top: 8px; font-size: 13px; color: var(--muted); }
+.pair-feedback[data-state="ok"] { color: var(--online); }
+.pair-feedback[data-state="error"] { color: #e5a09a; }
 .mono { font-family: var(--font-mono); font-size: 13px; }
 .wrap { overflow-wrap: anywhere; user-select: all; }
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 7px 14px; font-size: 14px; }
@@ -523,8 +569,8 @@ button {
   .sheet-head .icon-button:hover { filter: brightness(1.2); }
   .device:hover, .search-open:hover { border-color: var(--control-border); }
   .device[aria-checked="true"]:hover { border-color: var(--accent); }
-  .round-button:hover, .key:hover, .play-on-tv:hover { filter: brightness(1.12); }
-  .wedge:hover { background: rgb(235 233 245 / 0.06); }
+  .round-button:hover, .key:hover, .play-on-tv:hover, .pair-submit:hover { filter: brightness(1.08); }
+  .wedge:hover { background: rgb(242 239 234 / 0.06); }
   .text-button:hover { text-decoration: underline; }
 }
 

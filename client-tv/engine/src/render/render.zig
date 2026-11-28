@@ -1,5 +1,6 @@
 const std = @import("std");
 const gl = @import("gl.zig").c;
+const core = @import("../core/core.zig");
 pub const shaders = @import("shaders.zig");
 pub const text = @import("text.zig");
 const text_mod = text;
@@ -54,6 +55,11 @@ pub const GlesRenderer = struct {
     // Font atlas & RGBA texture cache
     text_atlas: *text_mod.TextAtlas,
     textures: textures_mod.TextureCache,
+
+    // Cached pairing QR code texture (single GL_NEAREST RGBA8 texture)
+    qr_tex: gl.GLuint = 0,
+    qr_key_buf: [core.qr.MAX_PAYLOAD_BYTES]u8 = undefined,
+    qr_key_len: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, width: i32, height: i32) !*GlesRenderer {
         const self = try allocator.create(GlesRenderer);
@@ -193,6 +199,7 @@ pub const GlesRenderer = struct {
             if (self.text_vbo != 0) gl.glDeleteBuffers(1, &self.text_vbo);
             if (self.blur_fbo[0] != 0) gl.glDeleteFramebuffers(2, &self.blur_fbo);
             if (self.blur_tex[0] != 0) gl.glDeleteTextures(2, &self.blur_tex);
+            if (self.qr_tex != 0) gl.glDeleteTextures(1, &self.qr_tex);
         }
         self.textures.deinitEx(gl_valid);
         self.text_atlas.deinitEx(gl_valid);
@@ -395,6 +402,7 @@ pub const GlesRenderer = struct {
             .clearlogo_image => self.drawClearlogo(bb, &elem.payload.clearlogo_image),
             .video_hole => self.drawVideoHole(bb, &elem.payload.video_hole),
             .glass_panel => self.drawGlassPanel(bb, &elem.payload.glass_panel),
+            .qr_code => self.drawQrCode(bb, &elem.payload.qr_code),
         }
     }
 
@@ -597,6 +605,63 @@ pub const GlesRenderer = struct {
         setVec4(self.prog_hole, "uRect", bb.x, bb.y, bb.width, bb.height);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
         gl.glEnable(gl.GL_BLEND);
+    }
+
+    fn drawQrCode(self: *GlesRenderer, bb: clay.Clay_BoundingBox, qr_elem: *const custom.QrCode) void {
+        if (qr_elem.data.len == 0 or qr_elem.alpha <= 0.01) return;
+        const cached = self.qr_tex != 0 and
+            qr_elem.data.len == self.qr_key_len and
+            std.mem.eql(u8, self.qr_key_buf[0..self.qr_key_len], qr_elem.data);
+        if (!cached) {
+            const mat = core.qr.encode(qr_elem.data) orelse return;
+            const quiet: usize = 4;
+            const dim: usize = @as(usize, mat.size) + quiet * 2;
+            var rgba: [(core.qr.MAX_SIZE + 8) * (core.qr.MAX_SIZE + 8) * 4]u8 = undefined;
+            for (0..dim) |y| {
+                for (0..dim) |x| {
+                    const in_qr = x >= quiet and y >= quiet and x < quiet + mat.size and y < quiet + mat.size;
+                    const dark = in_qr and mat.get(x - quiet, y - quiet);
+                    const off = (y * dim + x) * 4;
+                    if (dark) {
+                        rgba[off + 0] = 10;
+                        rgba[off + 1] = 9;
+                        rgba[off + 2] = 8;
+                    } else {
+                        rgba[off + 0] = 242;
+                        rgba[off + 1] = 239;
+                        rgba[off + 2] = 234;
+                    }
+                    rgba[off + 3] = 255;
+                }
+            }
+            if (self.qr_tex == 0) gl.glGenTextures(1, &self.qr_tex);
+            if (self.qr_tex == 0) return;
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.qr_tex);
+            gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
+            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, @intCast(dim), @intCast(dim), 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &rgba);
+            gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
+
+            const copy_len = @min(qr_elem.data.len, self.qr_key_buf.len);
+            @memcpy(self.qr_key_buf[0..copy_len], qr_elem.data[0..copy_len]);
+            self.qr_key_len = copy_len;
+        }
+
+        gl.glUseProgram(self.prog_logo);
+        gl.glBindVertexArray(self.quad_vao);
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.qr_tex);
+        setInt(self.prog_logo, "uTex", 0);
+        setVec2(self.prog_logo, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setVec4(self.prog_logo, "uRect", @floor(bb.x), @floor(bb.y), @floor(bb.width), @floor(bb.height));
+        setFloat(self.prog_logo, "uTint", 0.0);
+        setFloat(self.prog_logo, "uAlpha", qr_elem.alpha);
+        setFloat(self.prog_logo, "uInvert", 0.0);
+        setVec2(self.prog_logo, "uLumaRange", 0.0, 1.0);
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
 
     const MAX_WRAP_LINES: usize = 4;

@@ -82,25 +82,42 @@
   /** Bearer token from the one-time pairing exchange; absent on open LAN brains. */
   let authToken = readPreference("velvet.token");
 
-  /** `/remote#pair=123456` exchanges the code once, then forgets it. */
-  async function pairFromHash() {
-    const params = new URLSearchParams(location.hash.replace(/^#/, ""));
-    const code = params.get("pair");
-    if (!code) return;
-    history.replaceState(null, "", location.pathname + location.search);
+  /** Exchange a 6-digit pairing code for a durable bearer token. */
+  async function exchangePairCode(rawCode) {
+    const code = String(rawCode || "").replace(/\D+/g, "");
+    if (!/^\d{6}$/.test(code)) {
+      return { ok: false, error: "Enter the 6-digit code shown on your TV." };
+    }
     try {
       const response = await fetch("/api/v1/pairing/exchange", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({ code, device_name: "Web Remote" }),
       });
-      if (!response.ok) return;
-      const body = await response.json();
-      if (typeof body.token === "string") {
-        authToken = body.token;
-        writePreference("velvet.token", authToken);
+      if (!response.ok) {
+        if (response.status === 403) return { ok: false, error: "That code is invalid or expired." };
+        if (response.status === 429) return { ok: false, error: "Too many attempts. Wait a moment and try again." };
+        return { ok: false, error: `Pairing failed (HTTP ${response.status}).` };
       }
-    } catch { /* pairing is optional; the socket reports the outcome */ }
+      const body = await response.json();
+      if (typeof body.token !== "string" || !body.token) {
+        return { ok: false, error: "Brain did not return a pairing token." };
+      }
+      authToken = body.token;
+      writePreference("velvet.token", authToken);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Could not reach brain to exchange pair code." };
+    }
+  }
+
+  /** `/remote#pair=123456` exchanges the code once, then forgets it. */
+  async function pairFromHash() {
+    const params = new URLSearchParams(location.hash.replace(/^#/, ""));
+    const code = params.get("pair");
+    if (!code) return;
+    history.replaceState(null, "", location.pathname + location.search);
+    await exchangePairCode(code);
   }
 
   function authHeaders(extra) {
@@ -124,6 +141,17 @@
   let everConnected = false;
 
   const isLive = () => socket !== null && socket.readyState === WebSocket.OPEN;
+
+  function reconnect() {
+    clearTimeout(retryTimer);
+    retryMs = 500;
+    if (socket) {
+      const previous = socket;
+      socket = null;
+      try { previous.close(); } catch { /* ignore stale socket close */ }
+    }
+    connect();
+  }
 
   function connect() {
     clearTimeout(retryTimer);
@@ -409,7 +437,7 @@
       });
       return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     };
-    const canvas = luminance([6, 5, 12]);
+    const canvas = luminance([10, 9, 8]);
     let colour = rgb.map((v) => Math.min(255, Math.max(0, v)));
     for (let i = 0; i < 20 && (luminance(colour) + 0.05) / (canvas + 0.05) < 4.5; i++) {
       colour = colour.map((v) => v + (255 - v) * 0.12);
@@ -838,14 +866,23 @@
 
     const list = $("brain-facts");
     list.replaceChildren();
+    const pairCodePanel = $("pair-code-panel");
+    const pairCodeNode = $("pair-code");
     if (pairing.status === "fulfilled") {
       const info = pairing.value || {};
-      setText($("pair-code"), info.pair_code || "······");
+      const rawCode = typeof info.pair_code === "string" ? info.pair_code.trim() : "";
+      const spacedCode = /^\d{6}$/.test(rawCode) ? `${rawCode.slice(0, 3)} ${rawCode.slice(3)}` : (rawCode || "······");
+      pairCodeNode.dataset.raw = rawCode;
+      setText(pairCodeNode, spacedCode);
+      pairCodePanel.hidden = !rawCode;
       setText($("iroh-id"), info.iroh_endpoint_id || "Not reported");
       fact(list, "Name", info.brain_name);
       fact(list, "LAN", info.lan_url);
       fact(list, "Tailscale", info.tailscale_url);
       fact(list, "Remote", info.remote_url);
+    } else {
+      pairCodeNode.dataset.raw = "";
+      pairCodePanel.hidden = true;
     }
     if (health.status === "fulfilled" && health.value && typeof health.value === "object") {
       for (const [key, value] of Object.entries(health.value)) {
@@ -862,13 +899,41 @@
   }
 
   $("open-pairing").addEventListener("click", () => {
+    $("pair-feedback").hidden = true;
     openSheet($("pairing-sheet"));
     loadPairing();
   });
 
+  $("pair-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const input = $("pair-input");
+    const submit = $("pair-submit");
+    const feedback = $("pair-feedback");
+    feedback.hidden = false;
+    feedback.dataset.state = "";
+    setText(feedback, "Pairing...");
+    submit.disabled = true;
+    try {
+      const result = await exchangePairCode(input.value);
+      if (!result.ok) {
+        feedback.dataset.state = "error";
+        setText(feedback, result.error);
+        return;
+      }
+      input.value = "";
+      feedback.dataset.state = "ok";
+      setText(feedback, "Paired with brain");
+      toast("Paired");
+      reconnect();
+      loadPairing();
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
   /** The brain is plain HTTP on the LAN, where the async clipboard API is unavailable. */
   async function copyText(node) {
-    const value = node.textContent;
+    const value = node.dataset.raw || node.textContent;
     try {
       if (window.isSecureContext && navigator.clipboard) {
         await navigator.clipboard.writeText(value);
@@ -896,7 +961,7 @@
   // Brand faces load without blocking; the system stack covers offline LANs.
   const fonts = element("link");
   fonts.rel = "stylesheet";
-  fonts.href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@600;700&display=swap";
+  fonts.href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap";
   document.head.append(fonts);
 
   render();

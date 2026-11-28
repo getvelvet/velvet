@@ -315,3 +315,74 @@ test "shader binary cache: key sensitivity and wire format validation" {
     bad[0] = 'X';
     try std.testing.expect(shaders.decodeCachedBinary(bad) == null);
 }
+
+test "settings screen and pairing modal emit balanced layout and QR element" {
+    const alloc = std.testing.allocator;
+    const a = try atlas();
+    defer a.deinit();
+    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
+    defer ui.deinit();
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+
+    // Open Settings via Drawer row 4 and open Phone Pairing modal.
+    app.onDpad(.left);
+    while (app.drawer_idx < 4) app.onDpad(.down);
+    app.onDpad(.select);
+    app.openPairingModal();
+    for (0..20) |_| app.update(0.05);
+
+    // Loading state still renders modal controls with balanced scissors and no QR yet.
+    const loading_cmds = ui.layout(&app);
+    var loading_arr = loading_cmds;
+    var i: i32 = 0;
+    var qr_count: usize = 0;
+    var scissor_depth: isize = 0;
+    while (i < loading_cmds.length) : (i += 1) {
+        const c = clay.Clay_RenderCommandArray_Get(&loading_arr, i);
+        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START) scissor_depth += 1;
+        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END) scissor_depth -= 1;
+        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const el: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData orelse continue));
+            if (el.kind == .qr_code) qr_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(isize, 0), scissor_depth);
+    try std.testing.expectEqual(@as(usize, 0), qr_count);
+
+    // Populated pairing info renders spaced code + QR custom element with exact URL.
+    try app.setPairingJson(
+        \\{"brain_name":"Velvet Brain","iroh_endpoint_id":"vlt999","lan_url":"http://192.168.1.50:7420","tailscale_url":null,"pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
+    );
+    for (0..10) |_| app.update(0.05);
+    const ready_cmds = ui.layout(&app);
+    var ready_arr = ready_cmds;
+    i = 0;
+    qr_count = 0;
+    scissor_depth = 0;
+    var saw_spaced_code = false;
+    var saw_refresh = false;
+    var qr_url_ok = false;
+    while (i < ready_cmds.length) : (i += 1) {
+        const c = clay.Clay_RenderCommandArray_Get(&ready_arr, i);
+        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START) scissor_depth += 1;
+        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END) scissor_depth -= 1;
+        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const el: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData orelse continue));
+            if (el.kind == .qr_code) {
+                qr_count += 1;
+                qr_url_ok = std.mem.eql(u8, el.payload.qr_code.data, "http://192.168.1.50:7420/remote#pair=482913");
+            }
+        } else if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_TEXT) {
+            const t = c.*.renderData.text.stringContents;
+            const s = t.chars[0..@intCast(t.length)];
+            if (std.mem.eql(u8, s, "482 913")) saw_spaced_code = true;
+            if (std.mem.eql(u8, s, "Refresh code")) saw_refresh = true;
+        }
+    }
+    try std.testing.expectEqual(@as(isize, 0), scissor_depth);
+    try std.testing.expectEqual(@as(usize, 1), qr_count);
+    try std.testing.expect(qr_url_ok);
+    try std.testing.expect(saw_spaced_code);
+    try std.testing.expect(saw_refresh);
+}

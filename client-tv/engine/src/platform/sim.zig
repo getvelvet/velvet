@@ -797,5 +797,21 @@ pub fn main() !void {
     sim.settle(30);
     try sim.shot("v2-search.png", .none, null);
 
+    // 10. Settings screen + Phone Pairing modal with real QR code
+    while (eng.state.focus_zone != .drawer) sim.dpad(.left);
+    while (eng.state.drawer_idx < 4) sim.dpad(.down);
+    sim.dpad(.select); // Settings focused at row 0 (Phone Remote & Pairing)
+    const SIM_PAIRING_JSON =
+        \\{"brain_name":"Velvet Home Theater","iroh_endpoint_id":"vlt7n9x2q4k8m3p6r5w2y9z4b8c6d1f3h5j7k9m2p4r6s8t","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://velvet-brain.tailnet-9c2a.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
+    ;
+    eng.setPairingJson(SIM_PAIRING_JSON);
+    sim.settle(25);
+    try sim.shot("v2-settings.png", .none, null);
+
+    sim.dpad(.select); // opens Phone Pairing modal
+    eng.setPairingJson(SIM_PAIRING_JSON);
+    sim.settle(30);
+    try sim.shot("v2-pairing.png", .none, null);
+
     std.debug.print("[velvet-sim] All {d} v2 captures rendered successfully!\n", .{sim.count});
 }

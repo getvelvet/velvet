@@ -4,18 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <title>Velvet Remote</title>
-  <script>
-    // The brain serves this page at /remote. Without the trailing slash, relative asset
-    // URLs would resolve against the site root, so anchor them under /remote/.
-    if (location.pathname === "/remote") document.write('<base href="/remote/">');
-  </script>
+  <!-- The brain serves this page at /remote. Static <base> anchors assets before Chromium's preload scanner runs. -->
+  <base href="/remote/">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#06050C">
+  <meta name="theme-color" content="#0A0908">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Velvet">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23100E17'/%3E%3Cpath d='M12 17h11l13 28-4 6-4-1z' fill='%237565E0'/%3E%3Cpath d='M52 17H41L28 47l4 4 4-1z' fill='%23B4ABFF'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2312100E'/%3E%3Cpath d='M12 17h11l13 28-4 6-4-1z' fill='%23BDB6AB'/%3E%3Cpath d='M52 17H41L28 47l4 4 4-1z' fill='%23E9DABB'/%3E%3C/svg%3E">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="stylesheet" href="styles.css">
   <script src="app.js" defer></script>
@@ -146,10 +143,29 @@
     <div class="sheet-body">
       <p class="search-status" id="pairing-error" role="alert" hidden></p>
 
-      <section class="panel">
+      <section class="panel" id="pair-code-panel">
         <h3>Pair code</h3>
         <p class="pair-code" id="pair-code">······</p>
         <button type="button" class="text-button" data-copy="pair-code">Copy pair code</button>
+      </section>
+
+      <section class="panel" id="pair-entry-panel">
+        <h3>Pair with a TV</h3>
+        <p class="pair-hint">Open Settings &rarr; Phone Remote &amp; Pairing on your TV and enter the 6-digit code.</p>
+        <form class="pair-form" id="pair-form">
+          <input
+            id="pair-input"
+            class="pair-input"
+            type="text"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            maxlength="7"
+            placeholder="000 000"
+            aria-label="6-digit pair code"
+          >
+          <button type="submit" class="pair-submit" id="pair-submit">Pair</button>
+        </form>
+        <p class="pair-feedback" id="pair-feedback" role="status" hidden></p>
       </section>
 
       <section class="panel">

@@ -170,6 +170,7 @@ class ShellV2Test {
             override fun setSeriesJson(json: String) {
                 series += json
             }
+            override fun setPairingJson(json: String) = Unit
             override fun setPlaybackState(state: VelvetEngineView.PlaybackState) = Unit
             override fun notifyTrailerStopped() = Unit
             override fun uploadTexture(key: String, art: DecodedArt, priority: Boolean) = emptyList<String>()

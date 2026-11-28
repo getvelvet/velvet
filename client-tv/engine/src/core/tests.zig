@@ -1251,3 +1251,105 @@ test "source picker over video closes on Back, then next Back hides OSD, then th
     try expectCmd(&app, "{\"cmd\":\"stop\"}");
     try std.testing.expect(!app.playback.active);
 }
+
+test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behavior" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    // Move focus to Drawer and select Settings (drawer_idx == 4).
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.FocusZone.drawer, app.focus_zone);
+    while (app.drawer_idx < 4) app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.settings, app.section);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 0), app.settings_idx);
+
+    // Row 0 invokes Phone Pairing modal and dispatches fetch_pairing.
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(app.pairing.open);
+    try std.testing.expect(app.pairing.loading);
+    try std.testing.expectEqual(types.FocusZone.pairing_modal, app.focus_zone);
+    try expectCmd(&app, "{\"cmd\":\"fetch_pairing\"}");
+
+    // Back returns focus to Settings row 0.
+    app.onDpad(.back);
+    try std.testing.expect(!app.pairing.open);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 0), app.settings_idx);
+
+    // Rows 1, 2, 3 toggle reduced_motion, instant_trailer_enabled, optical_spdif_mode.
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expect(app.reduced_motion);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expect(app.instant_trailer_enabled);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expect(!app.optical_spdif_mode);
+}
+
+test "pairing modal parses payload, builds QR URL, refreshes, handles errors and auto-closes" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    app.openPairingModal();
+    drainCmds(&app);
+
+    const payload =
+        \\{"brain_name":"Theater Brain","iroh_endpoint_id":"vlt123456","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://theater.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
+    ;
+    try app.setPairingJson(payload);
+    try std.testing.expect(!app.pairing.loading);
+    try std.testing.expect(!app.pairing.load_failed);
+    const info = app.pairing.info orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Theater Brain", info.brain_name);
+    try std.testing.expectEqualStrings("482913", info.pair_code);
+    try std.testing.expectEqualStrings("http://theater.ts.net:7420", info.tailscale_url.?);
+
+    var qr_buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("http://192.168.1.50:7420/remote#pair=482913", app.pairingQrUrl(&qr_buf));
+
+    // Action 0 is Refresh code; pressing select re-fetches.
+    try std.testing.expectEqual(@as(usize, 0), app.pairing.action_idx);
+    app.onDpad(.select);
+    try std.testing.expect(app.pairing.loading);
+    try expectCmd(&app, "{\"cmd\":\"fetch_pairing\"}");
+
+    // Failed fetch stops spinner, marks load_failed, and preserves prior info.
+    try std.testing.expectError(error.UnexpectedEndOfInput, app.setPairingJson(""));
+    try std.testing.expect(!app.pairing.loading);
+    try std.testing.expect(app.pairing.load_failed);
+    try std.testing.expect(app.pairing.info != null);
+
+    // Timeout stops spinning cleanly (AppState.update clamps dt to 0.1s).
+    app.onDpad(.select);
+    drainCmds(&app);
+    var t: usize = 0;
+    while (t < 125) : (t += 1) app.update(0.1);
+    try std.testing.expect(!app.pairing.loading);
+    try std.testing.expect(app.pairing.load_failed);
+
+    // Action 1 is Close; right -> select closes modal.
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 1), app.pairing.action_idx);
+    app.onDpad(.select);
+    try std.testing.expect(!app.pairing.open);
+
+    // Clearing with empty JSON drops cached pairing info.
+    try app.setPairingJson("{}");
+    try std.testing.expect(app.pairing.info == null);
+    try std.testing.expect(!app.pairing.load_failed);
+
+    // Playback auto-closes an open pairing modal.
+    app.openPairingModal();
+    drainCmds(&app);
+    app.setPlaybackState(true, false, 10.0, 100.0, "Movie", "4K");
+    try std.testing.expect(!app.pairing.open);
+}
