@@ -205,17 +205,26 @@
     });
   }
 
-  function linkLabel(state) {
-    if (state === "live") {
-      return [...devices.values()].some((d) => d.online) ? "Connected" : "Brain online";
-    }
-    return { connecting: "Connecting…", reconnecting: "Reconnecting…" }[state];
-  }
-
   function setLinkState(state) {
     const node = $("link-state");
+    const label = $("link-label");
     node.dataset.state = state;
-    setText(node, linkLabel(state));
+    if (state === "live") {
+      const device = activeDevice();
+      if (device && device.online) {
+        node.dataset.tv = "online";
+        setText(label, device.name);
+      } else if (device) {
+        node.dataset.tv = "offline";
+        setText(label, `${device.name} offline`);
+      } else {
+        node.dataset.tv = "none";
+        setText(label, "Brain online");
+      }
+      return;
+    }
+    node.dataset.tv = "none";
+    setText(label, { connecting: "Connecting…", reconnecting: "Reconnecting…" }[state]);
   }
 
   // Phones drop sockets in the background; come back without waiting out the backoff.
@@ -333,8 +342,8 @@
         deviceButtons.delete(id);
       }
     }
-    container.hidden = devices.size === 0;
-    if (devices.size === 0) return;
+    container.hidden = devices.size <= 1;
+    if (devices.size <= 1) return;
     const multiTv = devices.size > 1;
     for (const device of devices.values()) {
       let button = deviceButtons.get(device.id);

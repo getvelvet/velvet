@@ -144,15 +144,26 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 196px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
   font-size: 13px;
+  font-weight: 500;
   color: var(--muted);
-  white-space: nowrap;
 }
-.link-state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--control-border); }
-.link-state[data-state="live"]::before { background: var(--online); }
+.link-state::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--control-border); }
+.link-state[data-state="live"][data-tv="online"] { color: var(--text); border-color: rgb(233 218 187 / 0.34); }
+.link-state[data-state="live"][data-tv="online"]::before { background: var(--online); }
+.link-state[data-state="live"][data-tv="none"]::before { background: var(--accent); }
 .link-state[data-state="connecting"]::before,
 .link-state[data-state="reconnecting"]::before { background: var(--accent); animation: breathe 1.2s ease-in-out infinite; }
 .link-state[data-state="reconnecting"] { color: var(--text); }
+.link-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @keyframes breathe { 50% { opacity: 0.25; } }
 
 .icon-button {
@@ -207,7 +218,6 @@ button {
   box-shadow: 0 0 0 1px var(--accent) inset, 0 0 18px -6px var(--accent);
 }
 .device:active { transform: scale(0.97); }
-.devices[data-count="1"] .device { cursor: default; pointer-events: none; }
 .device:disabled:active { transform: none; }
 .device-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--control-border); flex: none; }
 .device[data-online="true"] .device-dot { background: var(--online); }
