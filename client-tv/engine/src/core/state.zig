@@ -15,6 +15,8 @@ pub const REQUEST_TIMEOUT_SECS: f32 = 12.0;
 pub const OUT_OF_GRID_DIM: f32 = 0.86;
 pub const TRAILER_DWELL_THRESHOLD_SECS: f32 = 1.8;
 pub const OSD_AUTO_HIDE_SECS: f32 = 4.0;
+pub const RESUME_PENDING_TIMEOUT_SECS: f32 = 1.0;
+pub const STOP_PENDING_TIMEOUT_SECS: f32 = 1.5;
 
 // ---------------------------------------------------------------------------------
 // Layout constants shared by core (scroll targets) and ui (geometry) — 1920x1080 space.
@@ -279,6 +281,11 @@ pub const AppState = struct {
     // Transparent Playback OSD
     playback: types.PlaybackState = .{},
     osd_alpha: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
+    osd_dismissed_by_back: bool = false,
+    osd_resume_pending: bool = false,
+    osd_resume_pending_secs: f32 = 0.0,
+    playback_stop_pending: bool = false,
+    playback_stop_pending_secs: f32 = 0.0,
     playback_return_zone: types.FocusZone = .content_grid,
     /// What the engine last asked the shell to play (OSD "Sources" resolves for THIS, not the browse focus).
     last_play_media_buf: [96]u8 = undefined,
@@ -561,11 +568,30 @@ pub const AppState = struct {
         title: []const u8,
         badge: []const u8,
     ) void {
+        if (playing and self.playback_stop_pending) return;
+        if (!playing) {
+            self.playback_stop_pending = false;
+            self.playback_stop_pending_secs = 0.0;
+        }
+
         const was_active = self.playback.active;
         const was_paused = self.playback.paused;
         const was_trailer_live = self.trailer_surface_ready;
         self.playback.active = playing;
-        self.playback.paused = paused;
+        var suppress_wake = false;
+        if (playing and self.osd_resume_pending) {
+            if (paused) {
+                self.playback.paused = false;
+                suppress_wake = true;
+            } else {
+                self.osd_resume_pending = false;
+                self.osd_resume_pending_secs = 0.0;
+                self.playback.paused = false;
+                suppress_wake = true;
+            }
+        } else {
+            self.playback.paused = paused;
+        }
         self.playback.pos_secs = types.sanitizeSecs(pos_secs);
         self.playback.dur_secs = types.sanitizeSecs(dur_secs);
         self.playback.setTitle(title);
@@ -575,11 +601,15 @@ pub const AppState = struct {
             self.trailer_surface_ready = false;
             self.trailer_active = false;
             if (!was_active) {
+                self.playback.osd_control = .scrub;
+                self.osd_dismissed_by_back = false;
+                self.osd_resume_pending = false;
+                self.osd_resume_pending_secs = 0.0;
                 if (self.focus_zone != .playback_osd and self.focus_zone != .source_picker) {
                     self.playback_return_zone = self.focus_zone;
                 }
             }
-            if (!was_active or paused != was_paused) {
+            if (!was_active or (!suppress_wake and self.playback.paused != was_paused)) {
                 self.wakeOsd();
             }
             if (!self.source_picker.open) {
@@ -602,6 +632,10 @@ pub const AppState = struct {
             }
             if (was_active) {
                 self.playback.osd_timer = 0.0;
+                self.playback.osd_control = .scrub;
+                self.osd_dismissed_by_back = false;
+                self.osd_resume_pending = false;
+                self.osd_resume_pending_secs = 0.0;
                 self.osd_alpha.setTarget(0.0, self.reduced_motion);
                 if (self.source_picker.open) {
                     // Playback stopped underneath the picker: close it and return to the screen below.
@@ -612,9 +646,49 @@ pub const AppState = struct {
         }
     }
 
+    /// True while the playback overlay is on screen (awake, paused, or still visibly fading from
+    /// auto-hide). Once explicitly dismissed with Back, returns false immediately so a second Back
+    /// stops playback without waiting out the ~200ms fade tail.
+    pub fn isOsdVisible(self: *const AppState) bool {
+        if (self.osd_alpha.target > 0.01) return true;
+        if (!self.osd_dismissed_by_back and self.osd_alpha.value > 0.01) return true;
+        return false;
+    }
+
     pub fn wakeOsd(self: *AppState) void {
         self.playback.osd_timer = OSD_AUTO_HIDE_SECS;
+        self.osd_dismissed_by_back = false;
+        self.osd_resume_pending = false;
+        self.osd_resume_pending_secs = 0.0;
         self.osd_alpha.setTarget(1.0, self.reduced_motion);
+    }
+
+    fn dismissOsd(self: *AppState) void {
+        self.playback.osd_timer = 0.0;
+        self.playback.osd_control = .scrub;
+        self.osd_dismissed_by_back = true;
+        self.osd_alpha.setTarget(0.0, self.reduced_motion);
+        if (self.playback.paused) {
+            self.playback.paused = false;
+            self.osd_resume_pending = true;
+            self.osd_resume_pending_secs = 0.0;
+            self.pushCommand("{\"cmd\":\"playback_play\"}");
+        }
+    }
+
+    fn stopPlayback(self: *AppState) void {
+        self.pushCommand("{\"cmd\":\"stop\"}");
+        self.playback.active = false;
+        self.playback.paused = false;
+        self.playback.osd_timer = 0.0;
+        self.playback.osd_control = .scrub;
+        self.osd_dismissed_by_back = false;
+        self.osd_resume_pending = false;
+        self.osd_resume_pending_secs = 0.0;
+        self.playback_stop_pending = true;
+        self.playback_stop_pending_secs = 0.0;
+        self.osd_alpha.setTarget(0.0, self.reduced_motion);
+        self.focus_zone = self.playback_return_zone;
     }
 
     // =============================================================================
@@ -927,6 +1001,14 @@ pub const AppState = struct {
         if (self.playback.active) {
             self.pushCommand("{\"cmd\":\"stop\"}");
             self.playback.active = false;
+            self.playback.paused = false;
+            self.playback.osd_timer = 0.0;
+            self.playback.osd_control = .scrub;
+            self.osd_dismissed_by_back = false;
+            self.osd_resume_pending = false;
+            self.osd_resume_pending_secs = 0.0;
+            self.playback_stop_pending = true;
+            self.playback_stop_pending_secs = 0.0;
             self.osd_alpha.setTarget(0.0, self.reduced_motion);
         }
         if (self.detail_item) |*d| d.deinit(self.allocator);
@@ -1672,6 +1754,14 @@ pub const AppState = struct {
     }
 
     fn handlePlaybackOsdDpad(self: *AppState, action: types.DpadAction) void {
+        if (action == .back) {
+            if (self.isOsdVisible()) {
+                self.dismissOsd();
+            } else {
+                self.stopPlayback();
+            }
+            return;
+        }
         self.wakeOsd();
         switch (action) {
             .play_pause => {
@@ -1709,17 +1799,12 @@ pub const AppState = struct {
                     self.playback.paused = !self.playback.paused;
                     self.pushCommand("{\"cmd\":\"playback_toggle\"}");
                 },
+                .stop => self.stopPlayback(),
                 .audio => self.pushCommand("{\"cmd\":\"cycle_audio\"}"),
                 .subtitles => self.pushCommand("{\"cmd\":\"cycle_subtitle\"}"),
                 .sources => self.openSourcePickerForPlayback(),
             },
             .long_select => self.openSourcePickerForPlayback(),
-            .back => {
-                self.pushCommand("{\"cmd\":\"stop\"}");
-                self.playback.active = false;
-                self.osd_alpha.setTarget(0.0, self.reduced_motion);
-                self.focus_zone = self.playback_return_zone;
-            },
             else => {},
         }
     }
@@ -1977,12 +2062,28 @@ pub const AppState = struct {
             }
         }
 
+        if (self.osd_resume_pending) {
+            self.osd_resume_pending_secs += dt;
+            if (self.osd_resume_pending_secs >= RESUME_PENDING_TIMEOUT_SECS) {
+                self.osd_resume_pending = false;
+                self.osd_resume_pending_secs = 0.0;
+            }
+        }
+        if (self.playback_stop_pending) {
+            self.playback_stop_pending_secs += dt;
+            if (self.playback_stop_pending_secs >= STOP_PENDING_TIMEOUT_SECS) {
+                self.playback_stop_pending = false;
+                self.playback_stop_pending_secs = 0.0;
+            }
+        }
+
         // Playback OSD 4-second auto-hide
         if (self.playback.active) {
             if (!self.playback.paused and self.playback.osd_timer > 0.0) {
                 self.playback.osd_timer -= dt;
                 if (self.playback.osd_timer <= 0.0) {
                     self.playback.osd_timer = 0.0;
+                    self.playback.osd_control = .scrub;
                     self.osd_alpha.setTarget(0.0, self.reduced_motion);
                 }
             } else if (self.playback.paused) {
@@ -2031,6 +2132,8 @@ pub const AppState = struct {
     fn emitPlayMediaRaw(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16, from_beginning: bool) void {
         // Starting playback may trigger an unsolicited "choose a source" picker if no stream auto-plays.
         self.source_picker.dismissed_pending = false;
+        self.playback_stop_pending = false;
+        self.playback_stop_pending_secs = 0.0;
         self.rememberPlay(media_id, season, episode);
         var buf: [512]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
@@ -2045,6 +2148,8 @@ pub const AppState = struct {
     }
 
     fn emitPlayStream(self: *AppState, cand: *const types.StreamCandidate) void {
+        self.playback_stop_pending = false;
+        self.playback_stop_pending_secs = 0.0;
         self.rememberPlay(self.source_picker.mediaId(), self.source_picker.season, self.source_picker.episode);
         // 4 KB: signed Debrid URLs routinely exceed 1 KB and must never truncate.
         var buf: [4096]u8 = undefined;

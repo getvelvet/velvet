@@ -120,6 +120,7 @@ sealed interface EngineCommand {
     data class LoadSeries(val tmdbId: Long, val mediaId: String?) : EngineCommand
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
     data object PlaybackToggle : EngineCommand
+    data object PlaybackPlay : EngineCommand
     data class Seek(val secs: Double, val relative: Boolean) : EngineCommand
     data object CycleAudio : EngineCommand
     data object CycleSubtitle : EngineCommand
@@ -178,6 +179,7 @@ sealed interface EngineCommand {
                     if (tmdbId == null || season == null || season < 0) null else LoadSeason(tmdbId, season)
                 }
                 "playback_toggle" -> PlaybackToggle
+                "playback_play" -> PlaybackPlay
                 "seek" -> o.doubleOrNull("secs")?.let {
                     // Absolute by default. A negative position is meaningless, so it is a skip.
                     Seek(it, o.optBoolean("relative", false) || it < 0)

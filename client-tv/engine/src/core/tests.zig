@@ -1058,3 +1058,196 @@ test "search backspace removes a whole UTF-8 codepoint" {
     try std.testing.expectEqualStrings("sh", app.searchQuery());
     drainCmds(&app);
 }
+
+test "playback Back dismisses visible OSD without stopping, then second Back stops playback" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    app.setPlaybackState(true, false, 120.0, 7200.0, "Constantine", "4K");
+    for (0..20) |_| app.update(0.05);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expect(app.osd_alpha.value > 0.85);
+    drainCmds(&app);
+
+    // Move to Subtitles pill, then press Back -> hides OSD, resets control to .scrub, keeps playing.
+    app.onDpad(.down);
+    app.onDpad(.right); // .stop
+    app.onDpad(.right); // .audio
+    app.onDpad(.right); // .subtitles
+    try std.testing.expectEqual(types.OsdControl.subtitles, app.playback.osd_control);
+    app.onDpad(.back);
+    try std.testing.expect(app.playback.active);
+    try std.testing.expectEqual(@as(f32, 0.0), app.osd_alpha.target);
+    try std.testing.expectEqual(@as(f32, 0.0), app.playback.osd_timer);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // Immediately pressing Back again (even before fade completes) stops playback.
+    app.onDpad(.back);
+    try expectCmd(&app, "{\"cmd\":\"stop\"}");
+    try std.testing.expect(!app.playback.active);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+}
+
+test "playback Back during auto-hide fade dismisses OSD instead of stopping" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 60.0, 3600.0, "Constantine", "4K");
+    for (0..80) |_| app.update(0.05); // 4.0s -> osd_timer hits 0, target -> 0
+    app.update(0.02); // still visibly fading out (value > 0.05)
+    try std.testing.expectEqual(@as(f32, 0.0), app.playback.osd_timer);
+    try std.testing.expectEqual(@as(f32, 0.0), app.osd_alpha.target);
+    try std.testing.expect(app.osd_alpha.value > 0.05);
+    try std.testing.expect(!app.osd_dismissed_by_back);
+    try std.testing.expect(app.isOsdVisible());
+
+    app.onDpad(.back);
+    try std.testing.expect(app.playback.active);
+    try std.testing.expect(app.osd_dismissed_by_back);
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // Second Back with nothing on screen stops playback.
+    app.onDpad(.back);
+    try expectCmd(&app, "{\"cmd\":\"stop\"}");
+    try std.testing.expect(!app.playback.active);
+}
+
+test "playback Back while paused resumes full-screen video and ignores stale pause ticks" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, true, 300.0, 7200.0, "Constantine", "4K");
+    for (0..20) |_| app.update(0.05);
+    try std.testing.expect(app.playback.paused);
+    try std.testing.expect(app.isOsdVisible());
+    drainCmds(&app);
+
+    app.onDpad(.back);
+    try std.testing.expect(app.playback.active);
+    try std.testing.expect(!app.playback.paused);
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expectEqual(@as(f32, 0.0), app.osd_alpha.target);
+    try expectCmd(&app, "{\"cmd\":\"playback_play\"}");
+
+    // Stale ticker frame reporting paused=true before shell processes playback_play is ignored.
+    app.setPlaybackState(true, true, 300.0, 7200.0, "Constantine", "4K");
+    try std.testing.expect(!app.playback.paused);
+    try std.testing.expect(!app.isOsdVisible());
+
+    // Matching ticker frame reporting paused=false completes handoff without re-waking OSD.
+    app.setPlaybackState(true, false, 301.0, 7200.0, "Constantine", "4K");
+    try std.testing.expect(!app.playback.paused);
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expect(!app.osd_resume_pending);
+
+    // A later genuine pause still wakes the OSD.
+    app.setPlaybackState(true, true, 305.0, 7200.0, "Constantine", "4K");
+    try std.testing.expect(app.playback.paused);
+    try std.testing.expect(app.isOsdVisible());
+}
+
+test "OSD explicit Stop pill navigation, execution, and stale tick guard" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    app.setPlaybackState(true, false, 400.0, 7200.0, "Constantine", "4K");
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+
+    // Down from scrub lands on Pause/Resume (not Stop); Right steps Pause -> Stop -> Audio -> Subtitles -> Sources.
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.stop, app.playback.osd_control);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.audio, app.playback.osd_control);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.subtitles, app.playback.osd_control);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.sources, app.playback.osd_control);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.sources, app.playback.osd_control);
+
+    // Navigate back to Stop and press Select.
+    app.onDpad(.left);
+    app.onDpad(.left);
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.OsdControl.stop, app.playback.osd_control);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"stop\"}");
+    try std.testing.expect(!app.playback.active);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Stale playing=true tick before shell stops is ignored.
+    app.setPlaybackState(true, false, 400.0, 7200.0, "Constantine", "4K");
+    try std.testing.expect(!app.playback.active);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Once shell reports IDLE, a new playback session enters normally.
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    app.setPlaybackState(true, false, 10.0, 7200.0, "The Sea Beast", "4K");
+    try std.testing.expect(app.playback.active);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try std.testing.expect(app.isOsdVisible());
+}
+
+test "OSD 4-second auto-hide resets osd_control to scrub so blind Select pauses instead of stopping" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 500.0, 7200.0, "Constantine", "4K");
+    app.onDpad(.down);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.stop, app.playback.osd_control);
+
+    for (0..82) |_| app.update(0.05); // > 4.0s auto-hide
+    try std.testing.expectEqual(@as(f32, 0.0), app.playback.osd_timer);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"playback_toggle\"}");
+    try std.testing.expect(app.playback.active);
+}
+
+test "source picker over video closes on Back, then next Back hides OSD, then third Back stops" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    app.setPlaybackState(true, false, 100.0, 7200.0, "Constantine", "4K");
+    for (0..20) |_| app.update(0.05);
+    app.onDpad(.long_select);
+    try std.testing.expect(app.source_picker.open);
+    drainCmds(&app);
+
+    // 1st Back: closes source picker only; playback & OSD remain active.
+    app.onDpad(.back);
+    try std.testing.expect(!app.source_picker.open);
+    try std.testing.expect(app.playback.active);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // 2nd Back: hides OSD; playback still active.
+    app.onDpad(.back);
+    try std.testing.expect(app.playback.active);
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // 3rd Back: stops playback.
+    app.onDpad(.back);
+    try expectCmd(&app, "{\"cmd\":\"stop\"}");
+    try std.testing.expect(!app.playback.active);
+}

@@ -189,9 +189,57 @@ class ShellSeamTest {
         assertEquals(listOf(DpadAction.BACK), engine.dpads.toList())
         assertEquals(true, engine.playback?.playing)
 
-        // With the picker gone, Back stops the feature as usual.
+        // With the picker gone, Back is forwarded to the engine so it can dismiss the OSD first.
         remote(DpadAction.BACK)
+        settle()
+        assertEquals(listOf(DpadAction.BACK, DpadAction.BACK), engine.dpads.toList())
+        assertEquals(true, engine.playback?.playing)
+
+        // An explicit stop command from the engine stops playback.
+        command("""{"cmd":"stop"}""")
         await("stop") { engine.playback?.playing == false }
+    }
+
+    @Test
+    fun playbackPlayCommandResumesPausedPlayback() {
+        playEpisode()
+        activity.onRemoteCommand(RemoteCommand.Control(PlaybackAction.PAUSE, null))
+        await("paused") { engine.playback?.paused == true }
+
+        command("""{"cmd":"playback_play"}""")
+        await("resumed") { engine.playback?.playing == true && engine.playback?.paused == false }
+    }
+
+    @Test
+    fun fallbackPlaybackBackDismissesOsdAndResumesBeforeStopping() {
+        playEpisode()
+        activity.onRemoteCommand(RemoteCommand.Control(PlaybackAction.PAUSE, null))
+        await("paused") { engine.playback?.paused == true }
+
+        val fallback = findFallback(activity.window.decorView)
+            ?: error("fallback canvas should exist under Robolectric")
+        activity.engine = null
+
+        // 1st Back while paused & OSD visible: dismisses OSD and resumes without stopping playback.
+        remote(DpadAction.BACK)
+        await("fallback resumed with OSD hidden") {
+            fallback.state.playback?.mode == VelvetPlaybackController.Mode.MEDIA &&
+                fallback.state.playback?.paused == false &&
+                !fallback.state.osdVisible
+        }
+
+        // 2nd Back with OSD hidden: stops playback.
+        remote(DpadAction.BACK)
+        await("fallback stopped") {
+            fallback.state.playback?.mode == VelvetPlaybackController.Mode.IDLE
+        }
+    }
+
+    private fun findFallback(view: android.view.View): VelvetFallbackView? = when (view) {
+        is VelvetFallbackView -> view
+        is android.view.ViewGroup ->
+            (0 until view.childCount).firstNotNullOfOrNull { findFallback(view.getChildAt(it)) }
+        else -> null
     }
 
     @Test

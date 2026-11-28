@@ -122,7 +122,7 @@ class MainActivity :
     private var trailerKeyAt = Long.MIN_VALUE / 2
     /** A `set_trailer_muted` that may arrive while the trailer is still being looked up. */
     private var trailerMuteOverride: Boolean? = null
-    private var lastInputAt = 0L
+    private var lastInputAt = Long.MIN_VALUE / 2
 
     private var trackNote: String? = null
     private var trackNoteUntil = 0L
@@ -453,7 +453,9 @@ class MainActivity :
 
     /** One path for the physical remote and the phone remote. */
     private fun onInput(action: DpadAction) {
-        touchOsd()
+        val fallbackOsdVisible = playback.mode == VelvetPlaybackController.Mode.MEDIA &&
+            (playback.snapshot().paused || SystemClock.elapsedRealtime() - lastInputAt < OSD_MS)
+        if (action != DpadAction.BACK) touchOsd()
         updateFallback { it.copy(lastInput = action.wire.replace('_', ' ')) }
         if (action == DpadAction.TRAILER) trailerKeyAt = SystemClock.elapsedRealtime()
         val view = engine
@@ -483,7 +485,20 @@ class MainActivity :
                     sourcesGeneration++
                     view?.sendDpad(action)
                 }
-                action == DpadAction.BACK -> stopEverything()
+                action == DpadAction.BACK && view != null -> {
+                    clearTrackNote()
+                    view.sendDpad(action)
+                }
+                action == DpadAction.BACK -> {
+                    if (fallbackOsdVisible) {
+                        lastInputAt = Long.MIN_VALUE / 2
+                        clearTrackNote()
+                        if (playback.snapshot().paused) playback.play()
+                        syncPlayback()
+                    } else {
+                        stopEverything()
+                    }
+                }
                 view != null -> view.sendDpad(action)
                 else -> fallbackPlaybackInput(action)
             }
@@ -607,6 +622,7 @@ class MainActivity :
             is EngineCommand.LoadSeries -> loadSeries(command)
             is EngineCommand.LoadSeason -> loadSeason(command)
             EngineCommand.PlaybackToggle -> playback.toggle()
+            EngineCommand.PlaybackPlay -> playback.play()
             is EngineCommand.Seek ->
                 if (command.relative) playback.seekBy(command.secs) else playback.seekTo(command.secs)
             EngineCommand.CycleAudio -> cycleAudio()
@@ -1180,6 +1196,16 @@ class MainActivity :
         trackNoteUntil = SystemClock.elapsedRealtime() + NOTICE_MS
         touchOsd()
         showNotice(message)
+        syncPlayback()
+    }
+
+    private fun clearTrackNote() {
+        val active = SystemClock.elapsedRealtime() < trackNoteUntil
+        trackNote = null
+        trackNoteUntil = 0L
+        if (!active) return
+        main.removeCallbacks(hideNotice)
+        hideNotice.run()
         syncPlayback()
     }
 

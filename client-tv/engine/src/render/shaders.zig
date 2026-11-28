@@ -553,6 +553,9 @@ pub const ICON_FRAG_SRC =
     \\        vec2 ba = 0.45 * vec2(-k1.y, k1.x) - vec2(0.0, 1.0);
     \\        float h = clamp(dot(q, ba) / dot(ba, ba), 0.0, 0.78);
     \\        d = length(q - ba * h) * sign(q.y * ba.x - q.x * ba.y);
+    \\    } else if (uIcon == 19) {
+    \\        // Stop: rounded square optically balanced with Play/Pause
+    \\        d = sdBox(p, vec2(0.52, 0.52), 0.14);
     \\    } else {
     \\        // Sources: 3 stacked horizontal layers
     \\        float l1 = sdBox(p - vec2(0.0, -0.46), vec2(0.68, 0.12), 0.06);

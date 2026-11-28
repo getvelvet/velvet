@@ -117,6 +117,11 @@ class ProtocolV2Test {
     }
 
     @Test
+    fun parsesPlaybackPlay() {
+        assertEquals(EngineCommand.PlaybackPlay, parse("""{"cmd":"playback_play"}"""))
+    }
+
+    @Test
     fun theBridgeDeclaresAllFourteenContractExports() {
         val natives = Class.forName("dev.bread.velvet.VelvetNativeBridge", false, javaClass.classLoader)
             .declaredMethods.filter { Modifier.isNative(it.modifiers) }

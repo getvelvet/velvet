@@ -35,6 +35,7 @@ pub const IconKind = enum(u8) {
     episodes = 16,
     speaker = 17,
     speaker_muted = 18,
+    stop = 19,
 };
 
 pub const CustomElement = struct {

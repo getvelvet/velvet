@@ -615,11 +615,12 @@ pub const SeriesPayload = union(enum) {
 pub const OsdControl = enum(usize) {
     scrub = 0,
     play_pause = 1,
-    audio = 2,
-    subtitles = 3,
-    sources = 4,
+    stop = 2,
+    audio = 3,
+    subtitles = 4,
+    sources = 5,
 
-    pub const count: usize = 5;
+    pub const count: usize = 6;
 };
 
 pub const PlaybackState = struct {
