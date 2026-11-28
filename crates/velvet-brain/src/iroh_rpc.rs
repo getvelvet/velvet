@@ -238,9 +238,9 @@ async fn handle_rpc_stream(
         tokio::time::timeout(STREAM_IO_TIMEOUT, recv.read_exact(&mut payload))
             .await
             .map_err(|_| anyhow!("iroh RPC frame read timed out"))??;
-        let request = decode_request(codec, &payload)?;
+        let request: BrainRpcRequest = decode_payload(codec, &payload)?;
         let response = process_request(&state, request).await;
-        let encoded = encode_response(codec, &response)?;
+        let encoded = encode_payload(codec, &response)?;
         tokio::time::timeout(STREAM_IO_TIMEOUT, write_frame(&mut send, codec, &encoded))
             .await
             .map_err(|_| anyhow!("iroh RPC frame write timed out"))??;
@@ -290,22 +290,6 @@ pub fn decode_payload<T: DeserializeOwned>(codec: u8, bytes: &[u8]) -> Result<T>
         CODEC_POSTCARD => postcard::from_bytes(bytes).context("invalid postcard RPC frame"),
         _ => Err(anyhow!("unsupported codec")),
     }
-}
-
-pub fn encode_request(codec: u8, request: &BrainRpcRequest) -> Result<Vec<u8>> {
-    encode_payload(codec, request)
-}
-
-pub fn decode_request(codec: u8, bytes: &[u8]) -> Result<BrainRpcRequest> {
-    decode_payload(codec, bytes)
-}
-
-pub fn encode_response(codec: u8, response: &BrainRpcResponse) -> Result<Vec<u8>> {
-    encode_payload(codec, response)
-}
-
-pub fn decode_response(codec: u8, bytes: &[u8]) -> Result<BrainRpcResponse> {
-    decode_payload(codec, bytes)
 }
 
 pub async fn write_frame<W>(writer: &mut W, codec: u8, payload: &[u8]) -> Result<()>
@@ -396,8 +380,8 @@ mod tests {
             BrainRpcRequest::Progress { progress },
         ] {
             for codec in [CODEC_JSON, CODEC_POSTCARD] {
-                let bytes = encode_request(codec, &request).unwrap();
-                let decoded = decode_request(codec, &bytes).unwrap();
+                let bytes = encode_payload(codec, &request).unwrap();
+                let decoded: BrainRpcRequest = decode_payload(codec, &bytes).unwrap();
                 match (&request, &decoded) {
                     (BrainRpcRequest::Pairing, BrainRpcRequest::Pairing) => {}
                     (
@@ -448,12 +432,12 @@ mod tests {
             .await
             .unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        let payload = encode_request(CODEC_JSON, &BrainRpcRequest::Pairing).unwrap();
+        let payload = encode_payload(CODEC_JSON, &BrainRpcRequest::Pairing).unwrap();
         write_frame(&mut send, CODEC_JSON, &payload).await.unwrap();
         send.finish().unwrap();
         let (codec, response_bytes) = read_frame(&mut recv).await.unwrap();
         assert_eq!(codec, CODEC_JSON);
-        let response = decode_response(codec, &response_bytes).unwrap();
+        let response: BrainRpcResponse = decode_payload(codec, &response_bytes).unwrap();
         match response {
             BrainRpcResponse::Pairing { pairing } => {
                 assert_eq!(pairing.iroh_endpoint_id, service.endpoint_id())
@@ -477,7 +461,7 @@ mod tests {
         let outcome = async {
             let conn = client.connect(service.endpoint().addr(), VELVET_ALPN).await?;
             let (mut send, mut recv) = conn.open_bi().await?;
-            let payload = encode_request(CODEC_JSON, &BrainRpcRequest::Pairing)?;
+            let payload = encode_payload(CODEC_JSON, &BrainRpcRequest::Pairing)?;
             write_frame(&mut send, CODEC_JSON, &payload).await?;
             send.finish()?;
             read_frame(&mut recv).await

@@ -141,7 +141,7 @@ pub const VelvetEngine = struct {
 };
 
 // =============================================================================
-// Plain-C ABI Exports (`velvet_*`) for headless/non-Android embedders
+// Lifecycle entry points invoked by `jni.zig`
 // =============================================================================
 var global_engine: ?*VelvetEngine = null;
 

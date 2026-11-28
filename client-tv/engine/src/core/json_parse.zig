@@ -182,24 +182,7 @@ pub fn parseHomeSnapshot(allocator: std.mem.Allocator, json_bytes: []const u8) !
                 rail.id = try allocator.dupe(u8, getStr(ro, "id") orelse "rail");
                 rail.section = try allocator.dupe(u8, getStr(ro, "section") orelse "movies");
                 rail.title = try allocator.dupe(u8, getStr(ro, "title") orelse "Browse");
-
-                var items_list = std.ArrayList(types.MediaItem).init(allocator);
-                errdefer {
-                    for (items_list.items) |*it| it.deinit(allocator);
-                    items_list.deinit();
-                }
-
-                if (ro.get("items")) |iv| {
-                    if (iv == .array) {
-                        for (iv.array.items) |item_val| {
-                            if (item_val != .object) continue;
-                            // Reserve first so a failed append can never orphan a parsed item.
-                            try items_list.ensureUnusedCapacity(1);
-                            items_list.appendAssumeCapacity(try parseMediaItem(allocator, item_val.object));
-                        }
-                    }
-                }
-                rail.items = try items_list.toOwnedSlice();
+                rail.items = try parseItemsArray(allocator, ro.get("items"));
                 rails_list.appendAssumeCapacity(rail);
             }
         }

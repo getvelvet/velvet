@@ -27,7 +27,6 @@ use velvet_proto::{
 };
 
 use crate::BrainState;
-pub use crate::trailer::trailer_cache_valid;
 
 struct ApiError(StatusCode, String);
 
@@ -166,8 +165,8 @@ fn bearer_token_from_headers(headers: &HeaderMap) -> Option<String> {
 }
 
 fn bearer_token(request: &Request) -> Option<String> {
-    if let Some(token) = bearer_token_from_headers(request.headers()) {
-        return Some(token);
+    if request.headers().contains_key(header::AUTHORIZATION) {
+        return bearer_token_from_headers(request.headers());
     }
     // Browsers cannot set headers on WebSocket upgrades: allow `?token=`.
     if request.uri().path() == "/ws/remote" {

@@ -241,22 +241,17 @@ impl BrainState {
             match self.plugins.fetch_feed(feed, 1).await {
                 Ok(items) if !items.is_empty() => {
                     let items = self.materialize_catalog_items(items).await;
+                    let rail = HomeRail {
+                        id: format!("warm-{section}"),
+                        section: section.into(),
+                        title: title.into(),
+                        card_style: CardStyle::Poster,
+                        items,
+                    };
+                    // Atomically upsert warm-{section} and delete demo-{section}
+                    // so concurrent home reads never see both merged together.
                     self.db
-                        .upsert_home_rail(
-                            &HomeRail {
-                                id: format!("warm-{section}"),
-                                section: section.into(),
-                                title: title.into(),
-                                card_style: CardStyle::Poster,
-                                items,
-                            },
-                            position,
-                        )
-                        .await?;
-                    // Remove the offline demo rail for this section once real
-                    // feed items arrive so demo rows never merge permanently.
-                    self.db
-                        .delete_catalog_rail(&format!("demo-{section}"))
+                        .replace_demo_with_warm_rail(&rail, position, &format!("demo-{section}"))
                         .await?;
                     inserted = true;
                 }
@@ -279,17 +274,22 @@ impl BrainState {
             return;
         };
         let mut seen = std::collections::HashSet::new();
+        let mut missing = Vec::new();
         for item in continue_items {
             if item.poster_path.is_none() && item.backdrop_path.is_none() {
                 if let Some(tmdb_id) = item.ids.tmdb {
                     if seen.insert(item.id.clone()) {
-                        let _ = self
-                            .hydrate_media_item(&item.id, item.kind, Some(tmdb_id))
-                            .await;
+                        missing.push((item.id, item.kind, tmdb_id));
                     }
                 }
             }
         }
+        futures::stream::iter(missing.into_iter().map(|(id, kind, tmdb_id)| async move {
+            let _ = self.hydrate_media_item(&id, kind, Some(tmdb_id)).await;
+        }))
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await;
     }
 
     pub async fn materialize_catalog_items(&self, items: Vec<MediaItem>) -> Vec<MediaItem> {
@@ -331,8 +331,8 @@ impl BrainState {
             }
         }
 
-        if item.palette == AdaptivePalette::default() {
-            let [poster, landscape, backdrop, _] = cached_slots;
+        let [poster, landscape, backdrop, _] = cached_slots;
+        if item.palette == AdaptivePalette::default() || poster.is_some() {
             if let Some(palette_source) = poster.as_ref().or(backdrop.as_ref()).or(landscape.as_ref())
             {
                 if let Some(palette) = extract_palette_async(palette_source).await {
@@ -516,10 +516,10 @@ impl BrainState {
         }
         let marker = format!("hydrated:{media_id}");
         if cached.is_some() {
-            if let Ok(velvet_db::KvFreshness::Fresh(_)) =
-                self.db.kv_get_fresh(&marker, 24 * 3600).await
-            {
-                return cached;
+            if let Ok(Some((_, updated_at))) = self.db.kv_get_with_updated_at(&marker).await {
+                if velvet_db::is_fresh(updated_at, chrono::Utc::now(), 24 * 3600) {
+                    return cached;
+                }
             }
         }
         let tmdb_id = tmdb_hint
@@ -568,7 +568,6 @@ fn needs_hydration(item: &MediaItem) -> bool {
     !non_blank(item.ids.imdb.as_deref())
         || item.clearlogo_path.is_none()
         || item.poster_path.is_none()
-        || item.backdrop_path.is_none()
         || item.runtime_mins.is_none()
         || item.certification.is_none()
         || item.trailer_youtube_key.is_none()
@@ -1028,7 +1027,7 @@ mod tests {
         demo::install_demo_catalog(&db, &dir).await.unwrap();
 
         let live_movie = item("movie:999999", MediaKind::Movie);
-        db.upsert_home_rail(
+        db.replace_demo_with_warm_rail(
             &HomeRail {
                 id: "warm-movies".into(),
                 section: "movies".into(),
@@ -1037,10 +1036,10 @@ mod tests {
                 items: vec![live_movie],
             },
             0,
+            "demo-movies",
         )
         .await
         .unwrap();
-        db.delete_catalog_rail("demo-movies").await.unwrap();
 
         let snap = db.build_home_snapshot("Test").await.unwrap();
         let movies = snap

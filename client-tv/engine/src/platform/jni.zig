@@ -6,15 +6,6 @@ const jni = @cImport({
     @cInclude("jni.h");
 });
 
-comptime {
-    // Ensure plain-C `velvet_*` symbols called by JNI remain exported.
-    _ = engine.velvet_init;
-    _ = engine.velvet_resize;
-    _ = engine.velvet_frame;
-    _ = engine.velvet_on_dpad;
-    _ = engine.velvet_destroy;
-}
-
 fn withJString(env: [*c]jni.JNIEnv, jstr: jni.jstring, ctx: anytype, comptime func: anytype) void {
     if (env == null or jstr == null) return;
     const fns = env.*.*;

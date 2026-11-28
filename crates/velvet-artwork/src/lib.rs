@@ -8,7 +8,7 @@ use image::{
 };
 use sha2::{Digest, Sha256};
 use velvet_proto::AdaptivePalette;
-pub use velvet_proto::net::is_public_ip;
+use velvet_proto::net::is_public_ip;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArtworkVariant {
@@ -133,6 +133,13 @@ pub fn cache_image_bytes(
     cache_image(data_dir, variant, key, &img)
 }
 
+/// Verify a cached WebP decodes cleanly (catches both corrupt headers and
+/// truncated payloads left behind by interrupted writes).
+fn probe_cached_webp(path: &Path) -> Option<(u32, u32)> {
+    let img = image::open(path).ok()?;
+    Some((img.width(), img.height()))
+}
+
 pub fn cache_image(
     data_dir: &Path,
     variant: ArtworkVariant,
@@ -141,7 +148,7 @@ pub fn cache_image(
 ) -> Result<CachedArtwork> {
     let hash = sha256_hex(key);
     let path = artwork_cache_path(data_dir, variant, &hash);
-    if let Ok((width, height)) = image::image_dimensions(&path) {
+    if let Some((width, height)) = probe_cached_webp(&path) {
         return Ok(CachedArtwork {
             variant,
             sha256: hash,
@@ -167,17 +174,34 @@ pub fn cache_image(
     })
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn write_atomic(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".tmp-{}-{seq}.webp", std::process::id()));
-    std::fs::write(&tmp, bytes)
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("failed to create temporary artwork {}", tmp.display()))?;
+    let mut guard = TempFileGuard(Some(tmp.clone()));
+    file.write_all(bytes)
         .with_context(|| format!("failed to write temporary artwork {}", tmp.display()))?;
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("failed to commit {}", path.display()));
-    }
+    drop(file);
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("failed to commit {}", path.display()))?;
+    guard.0 = None;
     Ok(())
 }
 
@@ -261,7 +285,7 @@ pub async fn fetch_and_cache(
     let hash = sha256_hex(url.as_bytes());
     let path = artwork_cache_path(data_dir, variant, &hash);
     let probe_path = path.clone();
-    let cached_dims = tokio::task::spawn_blocking(move || image::image_dimensions(&probe_path).ok())
+    let cached_dims = tokio::task::spawn_blocking(move || probe_cached_webp(&probe_path))
         .await
         .context("artwork cache probe task panicked")?;
     if let Some((width, height)) = cached_dims {
@@ -945,6 +969,29 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("IP literal"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn truncated_webp_with_valid_header_is_atomically_repaired() {
+        let dir = temp_dir("truncated-repair");
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(420, 630, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }));
+        let key = b"https://example.invalid/truncated-poster.jpg";
+        let cached = cache_image(&dir, ArtworkVariant::Poster, key, &img).unwrap();
+        let valid_bytes = std::fs::read(&cached.path).unwrap();
+        assert!(valid_bytes.len() > 64);
+        std::fs::write(&cached.path, &valid_bytes[..64]).unwrap();
+        assert!(
+            image::image_dimensions(&cached.path).is_ok(),
+            "truncated WebP still exposes dimensions header"
+        );
+        assert!(image::open(&cached.path).is_err());
+
+        let repaired = cache_image(&dir, ArtworkVariant::Poster, key, &img).unwrap();
+        assert_eq!((repaired.width, repaired.height), (300, 450));
+        assert!(image::open(&repaired.path).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

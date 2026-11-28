@@ -44,7 +44,6 @@ pub const KEYBOARD_KEYS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 pub const KEYBOARD_COLS: usize = 6;
 pub const KEYBOARD_GRID_KEYS: usize = 36;
 pub const KEYBOARD_ACTIONS = [_][]const u8{ "SPACE", "DEL", "CLEAR" };
-pub const KEYBOARD_TOTAL_KEYS: usize = KEYBOARD_GRID_KEYS + KEYBOARD_ACTIONS.len;
 pub const SEARCH_COLS: usize = 5;
 
 pub const SETTINGS_COUNT: usize = 3;

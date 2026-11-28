@@ -237,8 +237,7 @@ impl VelvetDb {
 
     /// Latest progress for any media kind. Movies use their single
     /// `season = -1` row; TV/Anime return the most recently played episode row
-    /// across both the `series:<id>` and `anime:<id>` spellings (the old
-    /// `watch_progress(id, None, None)` lookup always returned `None` for shows).
+    /// across both the `series:<id>` and `anime:<id>` spellings.
     pub async fn latest_media_progress(
         &self,
         media_id: &str,
@@ -250,34 +249,52 @@ impl VelvetDb {
         let raw = media_id
             .split_once(':')
             .map(|(_, raw)| raw)
-            .unwrap_or(media_id)
-            .to_string();
+            .unwrap_or(media_id);
+        let series_alias = format!("series:{raw}");
+        let anime_alias = format!("anime:{raw}");
         let conn = self.conn.lock().await;
         let sql = format!(
-            "SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id = ?1 OR media_id = ?2 OR media_id = ?3 ORDER BY last_played DESC LIMIT 1"
+            "SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id = ?1 OR media_id = ?2 OR media_id = ?3 ORDER BY last_played DESC"
         );
         let mut rows = conn
             .query(
                 &sql,
-                (
-                    media_id.to_string(),
-                    format!("series:{raw}"),
-                    format!("anime:{raw}"),
-                ),
+                (media_id.to_string(), series_alias.clone(), anime_alias.clone()),
             )
             .await
             .context("failed to query latest media progress")?;
-        let Some(row) = rows.next().await? else {
+        let mut best: Option<(usize, WatchProgress)> = None;
+        while let Some(row) = rows.next().await? {
+            let progress = match row_to_progress(&row) {
+                Ok(p) => p,
+                Err(err) => {
+                    tracing::warn!(media_id, error = %err, "skipping malformed watch_progress row");
+                    continue;
+                }
+            };
+            let priority = alias_priority(&progress.media_id, media_id, &series_alias, &anime_alias);
+            let better = match &best {
+                None => true,
+                Some((best_pri, best_prog)) => {
+                    progress.last_played > best_prog.last_played
+                        || (progress.last_played == best_prog.last_played && priority < *best_pri)
+                }
+            };
+            if better {
+                best = Some((priority, progress));
+            }
+        }
+        let Some((_, mut progress)) = best else {
             return Ok(None);
         };
-        let mut progress = row_to_progress(&row)?;
         normalize_watched(&mut progress, Some(kind));
         Ok(Some(progress))
     }
 
-    /// Attach the latest watch progress to every item in a single batched query
+    /// Attach the latest watch progress to every item using batched queries
     /// (chunked to stay well under SQLite's bind parameter limit). Preserves
-    /// movie `season = -1` semantics and TV/Anime `series:` / `anime:` aliases.
+    /// movie `season = -1` semantics, TV/Anime `series:` / `anime:` aliases,
+    /// deterministic UTC + alias-priority tie-breaking, and skips malformed rows.
     pub async fn attach_latest_progress(&self, items: &mut [MediaItem]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
@@ -288,21 +305,27 @@ impl VelvetDb {
             }
             return Ok(());
         }
-        let mut lookup_ids: Vec<String> = Vec::with_capacity(items.len() * 2);
-        let mut seen_ids = std::collections::HashSet::with_capacity(items.len() * 2);
+        let mut movie_ids: Vec<String> = Vec::new();
+        let mut seen_movies = std::collections::HashSet::new();
+        let mut show_ids: Vec<String> = Vec::new();
+        let mut seen_shows = std::collections::HashSet::new();
         for item in items.iter() {
-            if seen_ids.insert(item.id.clone()) {
-                lookup_ids.push(item.id.clone());
-            }
-            if item.kind != MediaKind::Movie {
+            if item.kind == MediaKind::Movie {
+                if seen_movies.insert(item.id.clone()) {
+                    movie_ids.push(item.id.clone());
+                }
+            } else {
+                if seen_shows.insert(item.id.clone()) {
+                    show_ids.push(item.id.clone());
+                }
                 let raw = item
                     .id
                     .split_once(':')
                     .map(|(_, r)| r)
                     .unwrap_or(&item.id);
                 for alias in [format!("series:{raw}"), format!("anime:{raw}")] {
-                    if seen_ids.insert(alias.clone()) {
-                        lookup_ids.push(alias);
+                    if seen_shows.insert(alias.clone()) {
+                        show_ids.push(alias);
                     }
                 }
             }
@@ -312,29 +335,47 @@ impl VelvetDb {
         let mut latest_by_id: HashMap<String, WatchProgress> = HashMap::new();
         {
             let conn = self.conn.lock().await;
-            for chunk in lookup_ids.chunks(BATCH_CHUNK_SIZE) {
-                let sql = if chunk.len() == 1 {
-                    format!("SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id = ?1")
-                } else {
-                    let placeholders = (1..=chunk.len())
-                        .map(|i| format!("?{i}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!(
-                        "SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id IN ({placeholders})"
-                    )
-                };
+            for chunk in movie_ids.chunks(BATCH_CHUNK_SIZE) {
+                let filter = in_clause(chunk.len());
+                let sql = format!(
+                    "SELECT {PROGRESS_COLS} FROM watch_progress WHERE season = -1 AND episode = -1 AND media_id {filter}"
+                );
                 let params: Vec<TursoValue> =
                     chunk.iter().cloned().map(TursoValue::Text).collect();
                 let mut rows = conn
                     .query(&sql, params)
                     .await
-                    .context("failed to batch query watch progress")?;
+                    .context("failed to batch query movie progress")?;
                 while let Some(row) = rows.next().await? {
-                    let progress = row_to_progress(&row)?;
-                    if progress.season.is_none() && progress.episode.is_none() {
-                        movie_rows.insert(progress.media_id.clone(), progress.clone());
+                    match row_to_progress(&row) {
+                        Ok(progress) => {
+                            movie_rows.insert(progress.media_id.clone(), progress);
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "skipping malformed movie watch_progress row");
+                        }
                     }
+                }
+            }
+            for chunk in show_ids.chunks(BATCH_CHUNK_SIZE) {
+                let filter = in_clause(chunk.len());
+                let sql = format!(
+                    "SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id {filter}"
+                );
+                let params: Vec<TursoValue> =
+                    chunk.iter().cloned().map(TursoValue::Text).collect();
+                let mut rows = conn
+                    .query(&sql, params)
+                    .await
+                    .context("failed to batch query show progress")?;
+                while let Some(row) = rows.next().await? {
+                    let progress = match row_to_progress(&row) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "skipping malformed show watch_progress row");
+                            continue;
+                        }
+                    };
                     match latest_by_id.get(&progress.media_id) {
                         Some(existing) if existing.last_played >= progress.last_played => {}
                         _ => {
@@ -361,11 +402,27 @@ impl VelvetDb {
                     .unwrap_or(&item.id);
                 let s_alias = format!("series:{raw}");
                 let a_alias = format!("anime:{raw}");
-                let best = [item.id.as_str(), s_alias.as_str(), a_alias.as_str()]
+                // Prefer newer UTC timestamp; on ties prefer exact item.id, then series:, then anime:.
+                let mut best: Option<(usize, &WatchProgress)> = None;
+                for (pri, key) in [item.id.as_str(), s_alias.as_str(), a_alias.as_str()]
                     .into_iter()
-                    .filter_map(|id| latest_by_id.get(id))
-                    .max_by_key(|p| p.last_played);
-                if let Some(mut progress) = best.cloned() {
+                    .enumerate()
+                {
+                    if let Some(p) = latest_by_id.get(key) {
+                        let better = match best {
+                            None => true,
+                            Some((best_pri, best_p)) => {
+                                p.last_played > best_p.last_played
+                                    || (p.last_played == best_p.last_played && pri < best_pri)
+                            }
+                        };
+                        if better {
+                            best = Some((pri, p));
+                        }
+                    }
+                }
+                if let Some((_, progress)) = best {
+                    let mut progress = progress.clone();
                     normalize_watched(&mut progress, Some(item.kind));
                     item.progress = Some(progress);
                 }
@@ -493,11 +550,90 @@ impl VelvetDb {
         Ok(())
     }
 
-    pub async fn delete_catalog_rail(&self, id: &str) -> Result<u64> {
+    pub async fn replace_demo_with_warm_rail(
+        &self,
+        rail: &HomeRail,
+        position: i64,
+        demo_rail_id: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let rail_payload = serde_json::to_string(rail).context("failed to encode home rail")?;
+        let encoded_items: Vec<(String, String, String)> = rail
+            .items
+            .iter()
+            .map(|item| {
+                Ok((
+                    item.id.clone(),
+                    item.kind.as_str().to_string(),
+                    serde_json::to_string(item).context("failed to encode catalog item")?,
+                ))
+            })
+            .collect::<Result<_>>()?;
         let conn = self.conn.lock().await;
-        conn.execute("DELETE FROM catalog_rails WHERE id = ?1", (id.to_string(),))
+        conn.execute("BEGIN IMMEDIATE", ())
             .await
-            .context("failed to delete catalog rail")
+            .context("failed to begin warm rail transaction")?;
+        let result: Result<()> = async {
+            for (id, kind, payload) in encoded_items {
+                conn.execute(
+                    r#"
+                    INSERT INTO catalog_items(id, kind, payload, updated_at)
+                    VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(id) DO UPDATE SET
+                        kind = excluded.kind,
+                        payload = excluded.payload,
+                        updated_at = excluded.updated_at
+                    "#,
+                    (id, kind, payload, now.clone()),
+                )
+                .await
+                .context("failed to upsert catalog item")?;
+            }
+            conn.execute(
+                r#"
+                INSERT INTO catalog_rails(id, section, title, card_style, position, payload, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ON CONFLICT(id) DO UPDATE SET
+                    section = excluded.section,
+                    title = excluded.title,
+                    card_style = excluded.card_style,
+                    position = excluded.position,
+                    payload = excluded.payload,
+                    updated_at = excluded.updated_at
+                "#,
+                (
+                    rail.id.clone(),
+                    rail.section.clone(),
+                    rail.title.clone(),
+                    card_style_str(rail.card_style).to_string(),
+                    position,
+                    rail_payload,
+                    now,
+                ),
+            )
+            .await
+            .context("failed to upsert catalog rail")?;
+            conn.execute(
+                "DELETE FROM catalog_rails WHERE id = ?1",
+                (demo_rail_id.to_string(),),
+            )
+            .await
+            .context("failed to delete demo rail")?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                conn.execute("COMMIT", ())
+                    .await
+                    .context("failed to commit warm rail transaction")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn catalog_rail_count(&self) -> Result<u64> {
@@ -590,14 +726,6 @@ impl VelvetDb {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub async fn cached_trailer(&self, cache_key: &str) -> Result<Option<TrailerResponse>> {
-        Ok(self
-            .cached_trailer_entry(cache_key)
-            .await?
-            .map(|(response, _)| response))
-    }
-
     /// Cached trailer plus the time it was fetched, so callers can apply TTLs
     /// (YouTube `expire=` stream URLs, short-lived failure entries).
     pub async fn cached_trailer_entry(
@@ -642,15 +770,6 @@ impl VelvetDb {
         let value: String = row.get(0)?;
         let updated_at = parse_timestamp(&row.get::<String>(1)?);
         Ok(Some((value, updated_at)))
-    }
-
-    /// Like [`VelvetDb::kv_get`] but classifies the entry by its `updated_at`
-    /// age so callers can refresh stale copies yet still fall back to them.
-    pub async fn kv_get_fresh(&self, key: &str, max_age_secs: u64) -> Result<KvFreshness> {
-        let Some((value, updated_at)) = self.kv_get_with_updated_at(key).await? else {
-            return Ok(KvFreshness::Missing);
-        };
-        Ok(classify_freshness(value, updated_at, Utc::now(), max_age_secs))
     }
 
     /// Store a device enrolled through the one-time pairing exchange. Only the
@@ -743,47 +862,33 @@ impl VelvetDb {
     }
 
     pub async fn build_home_snapshot(&self, brain_name: &str) -> Result<HomeSnapshot> {
-        let mut rails = Vec::new();
-        let continue_items = self.continue_watching_items().await?;
-
-        let cw_movies: Vec<MediaItem> = continue_items
-            .iter()
-            .filter(|it| it.kind == MediaKind::Movie)
-            .cloned()
-            .collect();
+        let mut rails = Vec::with_capacity(6);
+        let mut cw_movies = Vec::new();
+        let mut cw_tv = Vec::new();
+        let mut cw_anime = Vec::new();
         // Anime lives only in `continue-anime`; `continue-tv` stays live-action.
-        let cw_tv: Vec<MediaItem> = continue_items
-            .iter()
-            .filter(|it| it.kind == MediaKind::Series && !item_is_anime(it))
-            .cloned()
-            .collect();
-        let cw_anime: Vec<MediaItem> = continue_items
-            .iter()
-            .filter(|it| it.kind != MediaKind::Movie && item_is_anime(it))
-            .cloned()
-            .collect();
-
-        rails.push(HomeRail {
-            id: "continue-movies".into(),
-            section: "movies".into(),
-            title: "Continue Watching".into(),
-            card_style: CardStyle::Landscape,
-            items: cw_movies,
-        });
-        rails.push(HomeRail {
-            id: "continue-tv".into(),
-            section: "tv".into(),
-            title: "Continue Watching".into(),
-            card_style: CardStyle::Landscape,
-            items: cw_tv,
-        });
-        rails.push(HomeRail {
-            id: "continue-anime".into(),
-            section: "anime".into(),
-            title: "Continue Watching".into(),
-            card_style: CardStyle::Landscape,
-            items: cw_anime,
-        });
+        for item in self.continue_watching_items().await? {
+            if item.kind == MediaKind::Movie {
+                cw_movies.push(item);
+            } else if item_is_anime(&item) {
+                cw_anime.push(item);
+            } else if item.kind == MediaKind::Series {
+                cw_tv.push(item);
+            }
+        }
+        for (id, section, items) in [
+            ("continue-movies", "movies", cw_movies),
+            ("continue-tv", "tv", cw_tv),
+            ("continue-anime", "anime", cw_anime),
+        ] {
+            rails.push(HomeRail {
+                id: id.into(),
+                section: section.into(),
+                title: "Continue Watching".into(),
+                card_style: CardStyle::Landscape,
+                items,
+            });
+        }
 
         let mut warm_rails = Vec::new();
         {
@@ -1244,39 +1349,33 @@ async fn attach_progress_to_items(db: &VelvetDb, items: Vec<MediaItem>) -> Resul
     Ok(out)
 }
 
-/// Result of [`VelvetDb::kv_get_fresh`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KvFreshness {
-    Fresh(String),
-    Stale(String),
-    Missing,
+fn in_clause(len: usize) -> String {
+    if len == 1 {
+        "= ?1".into()
+    } else {
+        let placeholders = (1..=len)
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("IN ({placeholders})")
+    }
 }
 
-impl KvFreshness {
-    pub fn value(&self) -> Option<&str> {
-        match self {
-            Self::Fresh(v) | Self::Stale(v) => Some(v),
-            Self::Missing => None,
-        }
+fn alias_priority(found: &str, exact: &str, series_alias: &str, anime_alias: &str) -> usize {
+    if found == exact {
+        0
+    } else if found == series_alias {
+        1
+    } else if found == anime_alias {
+        2
+    } else {
+        3
     }
 }
 
 pub fn is_fresh(updated_at: DateTime<Utc>, now: DateTime<Utc>, max_age_secs: u64) -> bool {
     let age = now.signed_duration_since(updated_at).num_seconds();
     age >= 0 && (age as u64) < max_age_secs
-}
-
-fn classify_freshness(
-    value: String,
-    updated_at: DateTime<Utc>,
-    now: DateTime<Utc>,
-    max_age_secs: u64,
-) -> KvFreshness {
-    if is_fresh(updated_at, now, max_age_secs) {
-        KvFreshness::Fresh(value)
-    } else {
-        KvFreshness::Stale(value)
-    }
 }
 
 /// Unparseable timestamps are treated as ancient so the entry counts as stale.
@@ -1459,10 +1558,11 @@ mod tests {
         };
         db.cache_trailer("movie:1", &trailer).await.unwrap();
         assert_eq!(
-            db.cached_trailer("movie:1")
+            db.cached_trailer_entry("movie:1")
                 .await
                 .unwrap()
                 .unwrap()
+                .0
                 .youtube_key,
             "abc"
         );
@@ -1756,22 +1856,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kv_get_fresh_classifies_by_age() {
+    async fn kv_get_with_updated_at_and_is_fresh_classify_by_age() {
         let (db, path) = test_db("kv-fresh").await;
-        assert_eq!(db.kv_get_fresh("missing", 60).await.unwrap(), KvFreshness::Missing);
+        assert!(db.kv_get_with_updated_at("missing").await.unwrap().is_none());
         db.kv_set("k", "v").await.unwrap();
-        assert_eq!(db.kv_get_fresh("k", 3600).await.unwrap(), KvFreshness::Fresh("v".into()));
-        assert_eq!(db.kv_get_fresh("k", 0).await.unwrap(), KvFreshness::Stale("v".into()));
+        let (val, updated_at) = db.kv_get_with_updated_at("k").await.unwrap().unwrap();
+        assert_eq!(val, "v");
         let now = Utc::now();
+        assert!(is_fresh(updated_at, now, 3600));
+        assert!(!is_fresh(updated_at, now, 0));
         let old = now - chrono::Duration::hours(13);
-        assert_eq!(
-            classify_freshness("x".into(), old, now, 12 * 3600),
-            KvFreshness::Stale("x".into())
-        );
-        assert_eq!(
-            classify_freshness("x".into(), old, now, 30 * 24 * 3600).value(),
-            Some("x")
-        );
+        assert!(!is_fresh(old, now, 12 * 3600));
+        assert!(is_fresh(old, now, 30 * 24 * 3600));
         let _ = std::fs::remove_file(path);
     }
 

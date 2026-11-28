@@ -254,8 +254,11 @@ pub async fn fetch_series_detail(
     let show: TmdbShowSummary =
         serde_json::from_str(&show_raw).context("failed to parse TMDb show seasons JSON")?;
 
-    // 3. Load all per-episode progress rows (anime finishes at 88%).
-    let all_progress = series_progress(state, tmdb_id, Some(item.kind)).await?;
+    // 3. Load all per-episode progress rows (anime finishes at 88%) and
+    //    deduplicate across `series:<id>` / `anime:<id>` aliases once so
+    //    season counts, active season, episodes, and Next Up agree.
+    let raw_progress = series_progress(state, tmdb_id, Some(item.kind)).await?;
+    let all_progress: Vec<WatchProgress> = build_progress_map(&raw_progress).into_values().collect();
 
     // 4. Build SeasonSummary list (prefer seasons >= 1 first, put Specials/Season 0 last if present)
     let mut raw_seasons: Vec<TmdbSeasonEntry> = show

@@ -19,5 +19,5 @@ pub fn meta() -> @types.PluginMeta {
 
 ///|
 pub fn scrape(query : @types.ScrapeQuery) -> Result[Array[@types.RawStream], String] {
-  @common.scrape_stremio("comet", base_url, query, require_hash=true)
+  @common.scrape_stremio("comet", base_url, query)
 }

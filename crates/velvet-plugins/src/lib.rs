@@ -452,13 +452,13 @@ impl PluginHost {
     }
 
     /// Run `call` across `plugins` concurrently with per-plugin `timeout` and
-    /// return results sorted in plugin load order.
+    /// return `(plugin_id, elapsed_ms, result)` sorted in plugin load order.
     async fn fan_out<T, F, Fut>(
         &self,
         plugins: Vec<Arc<LoadedPlugin>>,
         timeout: Duration,
         call: F,
-    ) -> Vec<(String, Result<T, String>)>
+    ) -> Vec<(String, u64, Result<T, String>)>
     where
         T: Send + 'static,
         F: Fn(Arc<LoadedPlugin>, Store<PluginState>) -> Fut + Send + Sync + Clone + 'static,
@@ -469,21 +469,30 @@ impl PluginHost {
             let inner = self.inner.clone();
             let call = call.clone();
             set.spawn(async move {
+                let started = std::time::Instant::now();
                 let store = inner.plugin_store(&plugin);
                 let id = plugin.info.id.clone();
                 let res = with_timeout(&inner.call_permits, &id, timeout, call(plugin, store)).await;
-                (order, id, res)
+                (order, id, started.elapsed().as_millis() as u64, res)
             });
         }
         let mut outcomes = Vec::new();
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok((order, id, res)) => outcomes.push((order, id, res)),
-                Err(e) => outcomes.push((usize::MAX, "<task>".into(), Err(format!("plugin task failed: {e}")))),
+                Ok((order, id, elapsed_ms, res)) => outcomes.push((order, id, elapsed_ms, res)),
+                Err(e) => outcomes.push((
+                    usize::MAX,
+                    "<task>".into(),
+                    0,
+                    Err(format!("plugin task failed: {e}")),
+                )),
             }
         }
-        outcomes.sort_by_key(|(order, _, _)| *order);
-        outcomes.into_iter().map(|(_, id, res)| (id, res)).collect()
+        outcomes.sort_by_key(|(order, _, _, _)| *order);
+        outcomes
+            .into_iter()
+            .map(|(_, id, elapsed_ms, res)| (id, elapsed_ms, res))
+            .collect()
     }
 
     /// Search every configured catalog plugin in parallel; TMDb results first,
@@ -501,21 +510,23 @@ impl PluginHost {
                 async move {
                     let PluginKind::Catalog(pre) = &plugin.kind else { unreachable!() };
                     let inst = pre.instantiate_async(&mut store).await?;
-                    inst.velvet_provider_catalog_provider()
+                    let res = inst
+                        .velvet_provider_catalog_provider()
                         .call_search(&mut store, &query, wit_kind)
-                        .await
+                        .await?;
+                    Ok(res.map(|mut items| {
+                        items.truncate(MAX_GUEST_LIST_ITEMS);
+                        items
+                    }))
                 }
             })
             .await;
 
         let mut results = Vec::new();
         let mut errors = Vec::new();
-        for (_, outcome) in outcomes {
+        for (_, _, outcome) in outcomes {
             match outcome {
-                Ok(mut items) => {
-                    items.truncate(MAX_GUEST_LIST_ITEMS);
-                    results.push(items);
-                }
+                Ok(items) => results.push(items),
                 Err(e) => errors.push(e),
             }
         }
@@ -566,34 +577,35 @@ impl PluginHost {
                 let query = query.clone();
                 async move {
                     let PluginKind::Scraper(pre) = &plugin.kind else { unreachable!() };
-                    let started = std::time::Instant::now();
                     let inst = pre.instantiate_async(&mut store).await?;
                     let res = inst
                         .velvet_provider_scraper_provider()
                         .call_scrape(&mut store, &query)
-                        .await;
-                    tracing::debug!(
-                        plugin = %plugin.info.id,
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        ok = res.as_ref().is_ok_and(Result::is_ok),
-                        "scrape finished"
-                    );
-                    res
+                        .await?;
+                    Ok(res.map(|mut streams| {
+                        streams.truncate(MAX_GUEST_LIST_ITEMS);
+                        streams
+                    }))
                 }
             })
             .await;
 
         let mut out: Vec<StreamCandidate> = Vec::new();
         let mut index: HashMap<(String, Option<u32>), usize> = HashMap::new();
-        for (plugin_id, outcome) in outcomes {
-            let mut streams = match outcome {
+        for (plugin_id, elapsed_ms, outcome) in outcomes {
+            tracing::debug!(
+                plugin = %plugin_id,
+                elapsed_ms,
+                ok = outcome.is_ok(),
+                "scrape finished"
+            );
+            let streams = match outcome {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(plugin = %plugin_id, error = %e, "scraper failed");
                     continue;
                 }
             };
-            streams.truncate(MAX_GUEST_LIST_ITEMS);
             for raw in streams {
                 let Some(candidate) = stream_candidate_from_wit(&plugin_id, raw) else { continue };
                 let key = (
@@ -654,7 +666,7 @@ impl PluginHost {
             })
             .await;
 
-        for (id, outcome) in outcomes {
+        for (id, _, outcome) in outcomes {
             match outcome {
                 Ok(flags) => {
                     for (hash, cached) in hashes.iter().zip(flags) {

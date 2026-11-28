@@ -173,13 +173,32 @@ pub fn load(cli: &CliOptions) -> Result<LoadedConfig> {
         ensure_private_file(&brain.secrets_path);
         let text = std::fs::read_to_string(&brain.secrets_path)
             .with_context(|| format!("failed to read {}", brain.secrets_path.display()))?;
-        let parsed: SecretsFile = toml::from_str(&text)
-            .with_context(|| format!("invalid {}", brain.secrets_path.display()))?;
+        let parsed: SecretsFile = parse_secrets_sanitized(&text, &brain.secrets_path)?;
         apply_secrets_file(&mut secrets, parsed);
     }
     apply_secret_env(&mut secrets);
 
     Ok(LoadedConfig { brain, secrets })
+}
+
+/// Parse `secrets.toml` without letting `toml`'s diagnostic render the raw
+/// offending line (which could leak API keys into startup logs).
+fn parse_secrets_sanitized(text: &str, path: &Path) -> Result<SecretsFile> {
+    toml::from_str(text).map_err(|err| {
+        let loc = err
+            .span()
+            .map(|span| {
+                let prefix = text.get(..span.start).unwrap_or("");
+                let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = prefix
+                    .rsplit_once('\n')
+                    .map(|(_, rest)| rest.len() + 1)
+                    .unwrap_or(prefix.len() + 1);
+                format!(" at line {line}, column {col}")
+            })
+            .unwrap_or_default();
+        anyhow!("invalid {}: TOML syntax or type error{loc}", path.display())
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -642,5 +661,22 @@ torz = "torz-test"
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn malformed_secrets_toml_never_leaks_secret_in_error() {
+        let dir = temp_path("redact-secret");
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets_path = dir.join("secrets.toml");
+        let sentinel = "SENTINEL_SECRET_KEY_NEVER_LEAK_9981";
+        let malformed = format!("tmdb_api_key = \"{sentinel}\n");
+        let err = parse_secrets_sanitized(&malformed, &secrets_path).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            !rendered.contains(sentinel),
+            "secrets.toml parse error must never include credential text: {rendered}"
+        );
+        assert!(rendered.contains("line 1"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

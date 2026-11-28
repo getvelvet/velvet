@@ -50,51 +50,55 @@ pub async fn resolve_trailer(
         .and_then(|item| item.trailer_youtube_key)
         .filter(|key| valid_youtube_key(key));
 
-    let mut keys: Vec<String> = Vec::new();
-    let mut resolved = None;
+    let mut failed_cached: Option<String> = None;
+    let mut attempts_used: usize = 0;
     if let Some(key) = cached_key {
+        attempts_used = 1;
         match resolve_with_yt_dlp(&key).await {
-            Ok(response) => resolved = Some(response),
+            Ok(response) => {
+                state.db.cache_trailer(&cache_key, &response).await?;
+                return Ok(response);
+            }
             Err(err) => {
                 tracing::debug!(key, error = %err, "yt-dlp failed for cached trailer key");
-                keys.push(key);
+                failed_cached = Some(key);
             }
         }
     }
 
-    if resolved.is_none() {
-        let tmdb_keys = fetch_tmdb_youtube_keys(state, kind, tmdb_id)
-            .await
-            .unwrap_or_default();
-        let mut to_try = Vec::new();
-        for key in tmdb_keys {
-            if !keys.contains(&key) {
-                to_try.push(key.clone());
-                keys.push(key);
-            }
-        }
-        if keys.is_empty() {
-            if let Some(key) = search_youtube_key(state, kind, tmdb_id).await? {
-                to_try.push(key.clone());
-                keys.push(key);
-            }
-        }
-        for key in &to_try {
-            match resolve_with_yt_dlp(key).await {
-                Ok(response) => {
-                    resolved = Some(response);
-                    break;
-                }
-                Err(err) => tracing::debug!(key, error = %err, "yt-dlp trailer resolve failed"),
-            }
+    let mut keys = fetch_tmdb_youtube_keys(state, kind, tmdb_id)
+        .await
+        .unwrap_or_default();
+    if keys.is_empty() {
+        if let Some(key) = search_youtube_key(state, kind, tmdb_id).await? {
+            keys.push(key);
         }
     }
 
+    // Prefer TMDb / search's top key for fallback; fall back to the failed
+    // cached key only if upstream lookup produced nothing at all.
     let first_key = keys
         .first()
         .cloned()
-        .or_else(|| resolved.as_ref().map(|r| r.youtube_key.clone()))
+        .or_else(|| failed_cached.clone())
         .ok_or_else(|| anyhow!("no trailer found for {kind_str} TMDb id {tmdb_id}"))?;
+
+    // yt-dlp first (≈2s); age-restricted or broken keys fall through to the
+    // next TMDb trailer/teaser key, staying within MAX_TRAILER_KEYS attempts.
+    let mut resolved = None;
+    for key in keys
+        .iter()
+        .filter(|k| failed_cached.as_deref() != Some(k.as_str()))
+        .take(MAX_TRAILER_KEYS.saturating_sub(attempts_used))
+    {
+        match resolve_with_yt_dlp(key).await {
+            Ok(response) => {
+                resolved = Some(response);
+                break;
+            }
+            Err(err) => tracing::debug!(key, error = %err, "yt-dlp trailer resolve failed"),
+        }
+    }
 
     // Piped/Invidious only as a bounded last resort.
     if resolved.is_none() {
@@ -482,23 +486,28 @@ fn select_trailer_format(info: &serde_json::Value) -> Option<TrailerPick> {
     })
 }
 
+fn stream_mime(map: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    map.get("mimeType")
+        .or_else(|| map.get("mime_type"))
+        .or_else(|| map.get("type"))
+        .and_then(|v| v.as_str())
+}
+
 fn parse_stream_response(youtube_key: &str, value: &serde_json::Value) -> Option<TrailerResponse> {
     let title = value
         .get("title")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    let stream = find_stream_object(value)?;
+    let mut best: Option<(u64, &serde_json::Map<String, serde_json::Value>)> = None;
+    find_best_stream(value, &mut best);
+    let (_, stream) = best?;
     Some(TrailerResponse {
         youtube_key: youtube_key.into(),
         stream_url: stream
             .get("url")
             .and_then(|v| v.as_str())
             .map(str::to_string),
-        mime_type: stream
-            .get("mimeType")
-            .or_else(|| stream.get("mime_type"))
-            .or_else(|| stream.get("type"))
-            .and_then(|v| v.as_str())
+        mime_type: stream_mime(stream)
             .map(|m| m.split(';').next().unwrap_or(m).trim().to_string()),
         width: stream
             .get("width")
@@ -513,60 +522,48 @@ fn parse_stream_response(youtube_key: &str, value: &serde_json::Value) -> Option
 }
 
 /// Best Piped/Invidious stream that is explicitly audio+video (never
-/// `videoOnly`), not AV1, and not an HLS URL mislabelled as MP4.
-fn find_stream_object(value: &serde_json::Value) -> Option<serde_json::Value> {
-    let mut streams = Vec::new();
-    collect_stream_objects(value, &mut streams);
-    streams.retain(|stream| {
-        let explicit_av = stream.get("videoOnly").and_then(|v| v.as_bool()) == Some(false);
-        let mime = stream
-            .get("mimeType")
-            .or_else(|| stream.get("mime_type"))
-            .or_else(|| stream.get("type"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let audio_in_mime = ["mp4a", "opus", "vorbis", "ac-3", "ec-3"]
-            .iter()
-            .any(|codec| mime.contains(codec));
-        let url = stream.get("url").and_then(|v| v.as_str()).unwrap_or_default();
-        let codec = stream
-            .get("codec")
-            .or_else(|| stream.get("encoding"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        (explicit_av || audio_in_mime)
-            && !codec.starts_with("av01")
-            && !mime.contains("av01")
-            && !url.contains(".m3u8")
-    });
-    streams.sort_by_key(|stream| stream.get("width").and_then(|v| v.as_u64()).unwrap_or(0));
-    streams.pop()
-}
-
-fn collect_stream_objects(value: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+/// `videoOnly`), not AV1, and not an HLS URL mislabelled as MP4. Single
+/// borrowed traversal replacing on `>=` width to preserve stable-sort ties.
+fn find_best_stream<'a>(
+    value: &'a serde_json::Value,
+    best: &mut Option<(u64, &'a serde_json::Map<String, serde_json::Value>)>,
+) {
     match value {
         serde_json::Value::Object(map) => {
-            let has_url = map
-                .get("url")
-                .and_then(|v| v.as_str())
-                .is_some_and(|url| url.starts_with("http"));
-            let mime = map
-                .get("mimeType")
-                .or_else(|| map.get("mime_type"))
-                .or_else(|| map.get("type"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            if has_url && mime.starts_with("video/") {
-                out.push(serde_json::Value::Object(map.clone()));
+            if let (Some(url), Some(mime)) = (
+                map.get("url").and_then(|v| v.as_str()),
+                stream_mime(map),
+            ) {
+                if url.starts_with("http") && mime.starts_with("video/") {
+                    let explicit_av = map.get("videoOnly").and_then(|v| v.as_bool()) == Some(false);
+                    let mime_lower = mime.to_ascii_lowercase();
+                    let audio_in_mime = ["mp4a", "opus", "vorbis", "ac-3", "ec-3"]
+                        .iter()
+                        .any(|codec| mime_lower.contains(codec));
+                    let codec = map
+                        .get("codec")
+                        .or_else(|| map.get("encoding"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if (explicit_av || audio_in_mime)
+                        && !codec.starts_with("av01")
+                        && !mime_lower.contains("av01")
+                        && !url.contains(".m3u8")
+                    {
+                        let width = map.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if best.as_ref().is_none_or(|(w, _)| width >= *w) {
+                            *best = Some((width, map));
+                        }
+                    }
+                }
             }
             for child in map.values() {
-                collect_stream_objects(child, out);
+                find_best_stream(child, best);
             }
         }
         serde_json::Value::Array(items) => {
             for child in items {
-                collect_stream_objects(child, out);
+                find_best_stream(child, best);
             }
         }
         _ => {}
