@@ -289,3 +289,29 @@ test "series screen: long synopsis ends on an ellipsis and the bottom fade waits
     try std.testing.expectEqual(@as(usize, 2), app.series.episodes.len);
     try std.testing.expectEqual(@as(usize, 2), scanSeries(ui.layout(&app)).bottom_scrims);
 }
+
+test "shader binary cache: key sensitivity and wire format validation" {
+    const shaders = @import("render/shaders.zig");
+    const alloc = std.testing.allocator;
+
+    const k1 = shaders.programCacheKey("ARM|Mali-G52|3.2", "v1", "f1");
+    const k2 = shaders.programCacheKey("ARM|Mali-G52|3.2", "v1", "f2");
+    const k3 = shaders.programCacheKey("ARM|Mali-G52|3.3", "v1", "f1");
+    try std.testing.expect(k1 != k2);
+    try std.testing.expect(k1 != k3);
+
+    const payload = "mali-shader-binary-bytes-0123456789";
+    const enc = try shaders.encodeCachedBinary(alloc, 0x8E51, payload);
+    defer alloc.free(enc);
+
+    const dec = shaders.decodeCachedBinary(enc) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 0x8E51), dec.format);
+    try std.testing.expectEqualStrings(payload, dec.bytes);
+
+    // Truncated or bad magic must be rejected cleanly
+    try std.testing.expect(shaders.decodeCachedBinary(enc[0 .. enc.len - 1]) == null);
+    var bad = try alloc.dupe(u8, enc);
+    defer alloc.free(bad);
+    bad[0] = 'X';
+    try std.testing.expect(shaders.decodeCachedBinary(bad) == null);
+}

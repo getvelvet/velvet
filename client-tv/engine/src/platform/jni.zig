@@ -8,6 +8,7 @@ const jni = @cImport({
 
 comptime {
     // Ensure plain-C `velvet_*` symbols are retained in the compiled shared library as well.
+    _ = engine.velvet_set_shader_cache_dir;
     _ = engine.velvet_init;
     _ = engine.velvet_resize;
     _ = engine.velvet_frame;
@@ -44,6 +45,21 @@ fn utf8Fixed(raw: []const u8, buf: []u8) []const u8 {
     const n = core_state.utf8Floor(fixed, buf.len);
     @memcpy(buf[0..n], fixed[0..n]);
     return buf[0..n];
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetShaderCacheDir(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    dir: jni.jstring,
+) callconv(.C) void {
+    if (env == null or dir == null) return;
+    withJString(env, dir, {}, struct {
+        fn call(_: void, s: []const u8) void {
+            const z = std.heap.c_allocator.dupeZ(u8, s) catch return;
+            defer std.heap.c_allocator.free(z);
+            engine.velvet_set_shader_cache_dir(z.ptr);
+        }
+    }.call);
 }
 
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeInit(

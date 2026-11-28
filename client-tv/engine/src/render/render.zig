@@ -1,6 +1,6 @@
 const std = @import("std");
 const gl = @import("gl.zig").c;
-const shaders = @import("shaders.zig");
+pub const shaders = @import("shaders.zig");
 pub const text = @import("text.zig");
 const text_mod = text;
 const textures_mod = @import("textures.zig");
@@ -81,19 +81,29 @@ pub const GlesRenderer = struct {
         };
         errdefer self.deinitEx(true);
 
-        // Compile & link all GLES 3.0 (#version 300 es) shader programs
-        self.prog_sdf_rect = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.SDF_RECT_FRAG_SRC);
-        self.prog_blur = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.BLUR_FRAG_SRC);
-        self.prog_backdrop = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.BACKDROP_COMP_FRAG_SRC);
-        self.prog_card = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.MEDIA_CARD_FRAG_SRC);
-        self.prog_pie = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.RADIAL_PIE_FRAG_SRC);
-        self.prog_scrub = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.SCRUB_BAR_FRAG_SRC);
-        self.prog_icon = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.ICON_FRAG_SRC);
-        self.prog_text = try shaders.linkProgram(shaders.TEXT_VERT_SRC, shaders.TEXT_FRAG_SRC);
-        self.prog_scrim = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.SCRIM_FRAG_SRC);
-        self.prog_logo = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.CLEARLOGO_FRAG_SRC);
-        self.prog_hole = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.VIDEO_HOLE_FRAG_SRC);
-        self.prog_glass = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.GLASS_FRAG_SRC);
+        // Compile & link all 12 GLES 3.0 (#version 300 es) shader programs (using disk binary cache when available)
+        const sh_t0 = std.time.nanoTimestamp();
+        var pcache = shaders.ProgramCache.init(allocator);
+        defer pcache.deinit();
+        self.prog_sdf_rect = try pcache.linkQuad(shaders.SDF_RECT_FRAG_SRC);
+        self.prog_blur = try pcache.linkQuad(shaders.BLUR_FRAG_SRC);
+        self.prog_backdrop = try pcache.linkQuad(shaders.BACKDROP_COMP_FRAG_SRC);
+        self.prog_card = try pcache.linkQuad(shaders.MEDIA_CARD_FRAG_SRC);
+        self.prog_pie = try pcache.linkQuad(shaders.RADIAL_PIE_FRAG_SRC);
+        self.prog_scrub = try pcache.linkQuad(shaders.SCRUB_BAR_FRAG_SRC);
+        self.prog_icon = try pcache.linkQuad(shaders.ICON_FRAG_SRC);
+        self.prog_text = try pcache.linkText(shaders.TEXT_FRAG_SRC);
+        self.prog_scrim = try pcache.linkQuad(shaders.SCRIM_FRAG_SRC);
+        self.prog_logo = try pcache.linkQuad(shaders.CLEARLOGO_FRAG_SRC);
+        self.prog_hole = try pcache.linkQuad(shaders.VIDEO_HOLE_FRAG_SRC);
+        self.prog_glass = try pcache.linkQuad(shaders.GLASS_FRAG_SRC);
+        const sh_ns: u64 = @intCast(@max(0, std.time.nanoTimestamp() - sh_t0));
+        std.log.info("Velvet shaders: {d}/12 cached, {d} compiled in {d:.1} ms (cache_enabled={})", .{
+            pcache.hits,
+            pcache.misses,
+            nsToMs(sh_ns),
+            pcache.enabled,
+        });
 
         // Unit quad VAO/VBO
         const quad_verts = [_]f32{

@@ -153,6 +153,14 @@ pub fn getGlobal() ?*VelvetEngine {
     return global_engine;
 }
 
+pub export fn velvet_set_shader_cache_dir(dir: ?[*:0]const u8) callconv(.C) void {
+    const ptr = dir orelse {
+        render_mod.shaders.setCacheDir("");
+        return;
+    };
+    render_mod.shaders.setCacheDir(std.mem.span(ptr));
+}
+
 pub export fn velvet_init(width: i32, height: i32) callconv(.C) i32 {
     if (global_engine) |eng| {
         // Re-init on a live engine = new EGL context: keep app state, rebuild GL + Clay only.

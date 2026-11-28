@@ -7,6 +7,7 @@ import android.opengl.GLSurfaceView
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import java.io.File
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -202,6 +203,7 @@ class VelvetEngineView(
             // No nativeDestroy first: nativeInit keeps the UI state across a lost context and
             // only rebuilds GL resources.
             val startNanos = System.nanoTime()
+            VelvetNativeBridge.nativeSetShaderCacheDir(File(context.cacheDir, "velvet-shaders").absolutePath)
             VelvetNativeBridge.nativeInit(width, height)
             val ms = (System.nanoTime() - startNanos) / 1_000_000
             Log.i(TAG, "nativeInit ${width}x${height} took ${ms}ms")
