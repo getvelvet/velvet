@@ -510,16 +510,21 @@ impl VelvetDb {
             .collect();
         let cw_tv: Vec<MediaItem> = continue_items
             .iter()
-            .filter(|it| it.kind == MediaKind::Series)
+            .filter(|it| {
+                it.kind == MediaKind::Series
+                    || (it.kind == MediaKind::Anime
+                        && it
+                            .progress
+                            .as_ref()
+                            .is_some_and(|p| p.kind == MediaKind::Series || p.season.is_some()))
+            })
             .cloned()
             .collect();
         let cw_anime: Vec<MediaItem> = continue_items
             .iter()
             .filter(|it| {
                 it.kind == MediaKind::Anime
-                    || it.genres.iter().any(|g| {
-                        g.eq_ignore_ascii_case("anime") || g.eq_ignore_ascii_case("animation")
-                    })
+                    || it.genres.iter().any(|g| g.eq_ignore_ascii_case("anime"))
             })
             .cloned()
             .collect();

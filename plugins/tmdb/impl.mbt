@@ -135,6 +135,9 @@ fn parse_item(j : Json, media : String, force_anime : Bool) -> @types.CatalogIte
       None => ()
     }
   }
+  if (force_anime || is_anime(j)) && !genres.contains("Anime") {
+    genres.push("Anime")
+  }
   Some({
     ids: { tmdb: Some(id), imdb: @common.get_str(j, "imdb_id"), trakt: None },
     kind,

@@ -198,7 +198,9 @@ impl BrainState {
             if let Ok(mut items) = self.plugins.fetch_feed(&feed, 1).await {
                 if let Some(mut item) = items.drain(..).next() {
                     item.id = orig_id;
-                    item.kind = kind;
+                    if item.kind != MediaKind::Anime {
+                        item.kind = kind;
+                    }
                     if item.landscape_path.is_none() {
                         item.landscape_path = item.backdrop_path.clone();
                     }
@@ -280,9 +282,65 @@ impl BrainState {
 
     pub async fn resolve_streams(
         &self,
-        request: StreamResolveRequest,
+        mut request: StreamResolveRequest,
     ) -> Result<StreamResolveResponse> {
         let started = Instant::now();
+        // Scrapers (Torrentio, Comet, Torz) resolve by IMDb ID. Catalog feed items #4..20
+        // don't include IMDb IDs until details are fetched, so hydrate on demand and cache.
+        if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            if let Ok(Some(cached)) = self.db.get_catalog_item(&request.media_id).await {
+                if cached.ids.imdb.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+                    request.ids.imdb = cached.ids.imdb;
+                    if request.ids.trakt.is_none() {
+                        request.ids.trakt = cached.ids.trakt;
+                    }
+                }
+            }
+        }
+        if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            let tmdb_id = request.ids.tmdb.or_else(|| {
+                request
+                    .media_id
+                    .split_once(':')
+                    .and_then(|(_, raw)| raw.parse::<u64>().ok())
+            });
+            if let Some(tmdb_id) = tmdb_id {
+                let tmdb_kind = match request.kind {
+                    MediaKind::Movie => "movie",
+                    MediaKind::Series | MediaKind::Anime => "tv",
+                };
+                let feed = format!("details:{tmdb_kind}:{tmdb_id}");
+                if let Ok(mut items) = self.plugins.fetch_feed(&feed, 1).await {
+                    if let Some(mut detailed) = items.drain(..).next() {
+                        if detailed.ids.imdb.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+                            request.ids.imdb = detailed.ids.imdb.clone();
+                        }
+                        if request.ids.trakt.is_none() {
+                            request.ids.trakt = detailed.ids.trakt;
+                        }
+                        // Preserve existing local artwork paths while saving enriched metadata
+                        detailed.id = request.media_id.clone();
+                        if let Ok(Some(existing)) = self.db.get_catalog_item(&request.media_id).await {
+                            if existing.poster_path.is_some() {
+                                detailed.poster_path = existing.poster_path;
+                            }
+                            if existing.landscape_path.is_some() {
+                                detailed.landscape_path = existing.landscape_path;
+                            }
+                            if existing.backdrop_path.is_some() {
+                                detailed.backdrop_path = existing.backdrop_path;
+                            }
+                            if existing.clearlogo_path.is_some() {
+                                detailed.clearlogo_path = existing.clearlogo_path;
+                            }
+                            detailed.palette = existing.palette;
+                        }
+                        let _ = self.db.upsert_catalog_item(&detailed).await;
+                    }
+                }
+            }
+        }
+
         let device = match request.device_id.as_deref() {
             Some(device_id) => self
                 .db
