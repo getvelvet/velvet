@@ -30,6 +30,10 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/health", get(health))
         .route("/api/v1/pairing", get(pairing))
         .route("/api/v1/home", get(home))
+        .route("/api/v1/discovery", get(discovery))
+        .route("/api/v1/feed/{feed}", get(feed_page))
+        .route("/api/v1/series/{tmdb_id}", get(series_detail))
+        .route("/api/v1/series/{tmdb_id}/season/{season}", get(season_episodes))
         .route("/api/v1/search", get(search))
         .route("/api/v1/media/{id}", get(media_detail))
         .route("/api/v1/streams/resolve", post(resolve_stream))
@@ -79,6 +83,46 @@ async fn home(
         .await
         .map(Json)
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+}
+
+async fn discovery() -> Json<velvet_proto::DiscoveryCatalog> {
+    Json(crate::series::discovery_catalog())
+}
+
+#[derive(Debug, Deserialize)]
+struct FeedPageParams {
+    page: Option<u32>,
+}
+
+async fn feed_page(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(feed): AxumPath<String>,
+    Query(params): Query<FeedPageParams>,
+) -> Result<Json<velvet_proto::FeedPageResponse>, (StatusCode, Json<serde_json::Value>)> {
+    crate::series::fetch_feed_page(&state, &feed, params.page.unwrap_or(1))
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
+}
+
+async fn series_detail(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(tmdb_id): AxumPath<u64>,
+) -> Result<Json<velvet_proto::SeriesDetailResponse>, (StatusCode, Json<serde_json::Value>)> {
+    crate::series::fetch_series_detail(&state, tmdb_id)
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
+}
+
+async fn season_episodes(
+    State(state): State<Arc<BrainState>>,
+    AxumPath((tmdb_id, season)): AxumPath<(u64, u16)>,
+) -> Result<Json<velvet_proto::SeasonEpisodesResponse>, (StatusCode, Json<serde_json::Value>)> {
+    crate::series::fetch_season_episodes(&state, tmdb_id, season)
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
 }
 
 #[derive(Debug, Deserialize)]

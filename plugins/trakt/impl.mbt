@@ -109,8 +109,11 @@ pub fn fetch_feed(
   let (path, is_movie, anime) = match feed {
     "trending_movies" => ("/movies/trending?\{q}", true, false)
     "popular_movies" => ("/movies/popular?\{q}", true, false)
+    "boxoffice_movies" => ("/movies/boxoffice?extended=full,images", true, false)
+    "anticipated_movies" => ("/movies/anticipated?\{q}", true, false)
     "trending_tv" => ("/shows/trending?\{q}", false, false)
     "popular_tv" => ("/shows/popular?\{q}", false, false)
+    "anticipated_tv" => ("/shows/anticipated?\{q}", false, false)
     "trending_anime" => ("/shows/trending?genres=anime&\{q}", false, true)
     "popular_anime" => ("/shows/popular?genres=anime&\{q}", false, true)
     _ => return Err("trakt: unknown feed '\{feed}'")

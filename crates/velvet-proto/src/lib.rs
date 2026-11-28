@@ -103,6 +103,88 @@ pub struct HomeSnapshot {
     pub rails: Vec<HomeRail>,
 }
 
+/// Paginated feed response for infinite Browse, Genre, and Curated List walls.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedPageResponse {
+    pub feed: String,
+    pub title: String,
+    pub section: String,
+    pub page: u32,
+    pub has_more: bool,
+    pub items: Vec<MediaItem>,
+}
+
+/// A genre or curated list entry advertised by `/api/v1/discovery`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveryCategory {
+    pub id: String,      // feed key passed to `/api/v1/feed/{id}?page=1`
+    pub label: String,   // e.g. "Thriller", "Box Office Top 10", "Blockbusters"
+    pub group: String,   // "genre" | "list"
+    pub section: String, // "movies" | "tv" | "anime"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveryCatalog {
+    pub categories: Vec<DiscoveryCategory>,
+}
+
+/// Season metadata summary inside a series detail view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeasonSummary {
+    pub season_number: u16,
+    pub name: String,
+    pub overview: String,
+    pub air_date: Option<String>,
+    pub episode_count: u16,
+    pub poster_path: Option<String>,
+    pub watched_count: u16,
+    pub in_progress_episode: Option<u16>,
+}
+
+/// Individual episode with pre-sized still artwork and merged watch progress.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpisodeItem {
+    pub season: u16,
+    pub episode: u16,
+    pub title: String,
+    pub overview: String,
+    pub air_date: Option<String>,
+    pub runtime_mins: Option<u16>,
+    pub rating: Option<f32>,
+    pub still_path: Option<String>,
+    pub progress: Option<WatchProgress>,
+}
+
+/// Next episode recommendation (resume in-progress episode, or next unwatched, or S01E01).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NextUpEpisode {
+    pub season: u16,
+    pub episode: u16,
+    pub title: String,
+    pub resume_secs: f64,
+    pub is_resume: bool,
+}
+
+/// Full TV / Anime series hierarchy response returned by `GET /api/v1/series/{tmdb_id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeriesDetailResponse {
+    pub item: MediaItem,
+    pub seasons: Vec<SeasonSummary>,
+    pub active_season: u16,
+    pub episodes: Vec<EpisodeItem>,
+    pub next_up: Option<NextUpEpisode>,
+}
+
+/// Episode list for a specific season returned by `GET /api/v1/series/{tmdb_id}/season/{season}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeasonEpisodesResponse {
+    pub media_id: String,
+    pub tmdb_id: u64,
+    pub season: u16,
+    pub name: String,
+    pub episodes: Vec<EpisodeItem>,
+}
+
 /// Hardware & audio profile of a connected TV device used by the Goose stream ranker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceProfile {

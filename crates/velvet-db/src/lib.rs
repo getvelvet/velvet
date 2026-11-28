@@ -225,6 +225,32 @@ impl VelvetDb {
         }
     }
 
+    /// Returns all per-episode progress rows for a TV/Anime show by TMDb ID
+    /// (matching both `series:<id>` and `anime:<id>` so anime shows keep history).
+    pub async fn series_watch_progress(&self, tmdb_id: u64) -> Result<Vec<WatchProgress>> {
+        let series_id = format!("series:{tmdb_id}");
+        let anime_id = format!("anime:{tmdb_id}");
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                r#"
+                SELECT media_id, kind, title, season, episode, position_secs, duration_secs,
+                       percent, watched, last_played
+                FROM watch_progress
+                WHERE (media_id = ?1 OR media_id = ?2) AND season >= 0 AND episode >= 0
+                ORDER BY season ASC, episode ASC
+                "#,
+                (series_id, anime_id),
+            )
+            .await
+            .context("failed to query series watch progress")?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(row_to_progress(&row)?);
+        }
+        Ok(out)
+    }
+
     pub async fn upsert_catalog_item(&self, item: &MediaItem) -> Result<()> {
         let conn = self.conn.lock().await;
         conn

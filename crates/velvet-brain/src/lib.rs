@@ -3,6 +3,7 @@ pub mod demo;
 pub mod http;
 pub mod iroh_rpc;
 pub mod remote;
+pub mod series;
 
 use std::net::UdpSocket;
 use std::path::PathBuf;
@@ -260,6 +261,15 @@ impl BrainState {
             }
         }
         item
+    }
+
+    pub(crate) async fn cache_remote_artwork_path(
+        &self,
+        variant: ArtworkVariant,
+        url: &str,
+    ) -> Option<String> {
+        let cached = self.cache_remote_artwork(variant, Some(url)).await?;
+        Some(brain_artwork_path(cached.variant, &cached.sha256))
     }
 
     async fn cache_remote_artwork(

@@ -285,11 +285,59 @@ fn fetch_details(
 ///|
 fn feed_path(feed : String, page : UInt) -> (String, String, Bool)? {
   let p = if page == 0U { 1U } else { page }
+  match feed.strip_prefix("genre:movie:") {
+    Some(gid) if !gid.is_empty() =>
+      return Some(
+        (
+          "/discover/movie?with_genres=\{gid}&sort_by=popularity.desc&vote_count.gte=25&page=\{p}",
+          "movie", false,
+        ),
+      )
+    _ => ()
+  }
+  match feed.strip_prefix("genre:tv:") {
+    Some(gid) if !gid.is_empty() =>
+      return Some(
+        (
+          "/discover/tv?with_genres=\{gid}&sort_by=popularity.desc&vote_count.gte=25&page=\{p}",
+          "tv", false,
+        ),
+      )
+    _ => ()
+  }
+  match feed.strip_prefix("genre:anime:") {
+    Some(gid) if !gid.is_empty() =>
+      return Some(
+        (
+          "/discover/tv?with_genres=16,\{gid}&with_original_language=ja&sort_by=popularity.desc&page=\{p}",
+          "tv", true,
+        ),
+      )
+    _ => ()
+  }
   match feed {
     "trending_movies" => Some(("/trending/movie/week?page=\{p}", "movie", false))
     "popular_movies" => Some(("/movie/popular?page=\{p}", "movie", false))
+    "top_rated_movies" => Some(("/movie/top_rated?page=\{p}", "movie", false))
+    "now_playing_movies" => Some(("/movie/now_playing?page=\{p}", "movie", false))
+    "blockbusters" =>
+      Some(
+        (
+          "/discover/movie?sort_by=revenue.desc&vote_count.gte=500&page=\{p}",
+          "movie", false,
+        ),
+      )
+    "hidden_gems" =>
+      Some(
+        (
+          "/discover/movie?sort_by=vote_average.desc&vote_count.gte=250&vote_count.lte=2500&page=\{p}",
+          "movie", false,
+        ),
+      )
     "trending_tv" => Some(("/trending/tv/week?page=\{p}", "tv", false))
     "popular_tv" => Some(("/tv/popular?page=\{p}", "tv", false))
+    "top_rated_tv" => Some(("/tv/top_rated?page=\{p}", "tv", false))
+    "on_the_air_tv" => Some(("/tv/on_the_air?page=\{p}", "tv", false))
     "trending_anime" =>
       Some(
         (
