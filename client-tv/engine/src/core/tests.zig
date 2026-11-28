@@ -1353,3 +1353,70 @@ test "pairing modal parses payload, builds QR URL, refreshes, handles errors and
     app.setPlaybackState(true, false, 10.0, 100.0, "Movie", "4K");
     try std.testing.expect(!app.pairing.open);
 }
+
+test "trailer key opens framed Detail cinema trailer stage unmuted and restores caller screen" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    // 1. From content_grid -> Detail with unmuted framed trailer, Back restores Browse.
+    app.onDpad(.down); // top_tabs -> content_grid
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    drainCmds(&app);
+    app.onDpad(.trailer);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
+    try std.testing.expect(!app.trailer_muted);
+    try expectCmd(&app, "\"cmd\":\"play_trailer\"");
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // 2. From top_tabs -> Detail with unmuted framed trailer, Back restores top_tabs.
+    app.onDpad(.up);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    drainCmds(&app);
+    app.onDpad(.trailer);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try std.testing.expect(!app.trailer_muted);
+    try expectCmd(&app, "\"muted\":false");
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // 3. From Genres category_strip -> Detail, Back restores category_strip.
+    while (app.tab != .genres) app.onDpad(.right);
+    const genre_feed = try feedJson(alloc, app.pendingFeedKey(), 1, false, 0, 4, "movie");
+    defer alloc.free(genre_feed);
+    try app.setFeedJson(genre_feed, false);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    drainCmds(&app);
+    app.onDpad(.trailer);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+
+    // 4. From series_episodes -> Detail, Back returns cleanly to series_episodes.
+    app.onDpad(.up);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    while (app.tab != .popular) app.onDpad(.left);
+    try app.setHomeJson(
+        \\{"brain_name":"b","rails":[{"id":"popular","section":"tv","title":"Shows","items":[
+        \\  {"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show","overview":"o"}
+        \\]}]}
+    );
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    drainCmds(&app);
+    app.onDpad(.trailer);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try std.testing.expect(!app.trailer_muted);
+    try expectCmd(&app, "\"cmd\":\"play_trailer\"");
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
+}

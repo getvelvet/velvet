@@ -250,6 +250,7 @@ pub const AppState = struct {
     // Detail & Trailer sheet
     detail_item: ?types.MediaItem = null,
     detail_action_idx: usize = 0,
+    detail_return_mode: types.ScreenMode = .browse,
     detail_return_zone: types.FocusZone = .content_grid,
     trailer_muted: bool = true,
 
@@ -1164,6 +1165,7 @@ pub const AppState = struct {
                 self.syncFocusTargets(false);
             },
             .back, .long_select => self.openDrawer(),
+            .trailer => if (self.focusedItem()) |item| self.openDetailForTrailer(item, .browse),
             else => {},
         }
     }
@@ -1196,6 +1198,7 @@ pub const AppState = struct {
                 self.syncFocusTargets(false);
             },
             .long_select => self.openDrawer(),
+            .trailer => if (self.focusedItem()) |item| self.openDetailForTrailer(item, .browse),
             else => {},
         }
     }
@@ -1287,13 +1290,7 @@ pub const AppState = struct {
                 if (self.focusedItem()) |item| self.openDetail(item);
             },
             .trailer => {
-                if (self.focusedItem()) |item| {
-                    if (self.trailer_active) {
-                        self.stopTrailerIfActive();
-                    } else {
-                        self.emitPlayTrailer(item, false, false);
-                    }
-                }
+                if (self.focusedItem()) |item| self.openDetailForTrailer(item, .browse);
             },
             .back => {
                 if (self.trailer_active) {
@@ -1559,16 +1556,30 @@ pub const AppState = struct {
 
     // ---------------------------------------------------------------- Detail & Trailer sheet
     pub fn openDetail(self: *AppState, item: *const types.MediaItem) void {
+        self.openDetailEx(item, .browse, true);
+    }
+
+    pub fn openDetailForTrailer(self: *AppState, item: *const types.MediaItem, return_mode: types.ScreenMode) void {
+        self.openDetailEx(item, return_mode, false);
+    }
+
+    fn openDetailEx(
+        self: *AppState,
+        item: *const types.MediaItem,
+        return_mode: types.ScreenMode,
+        trailer_muted: bool,
+    ) void {
         self.stopTrailerIfActive();
         const copy = item.clone(self.allocator) catch return;
         if (self.detail_item) |*old| old.deinit(self.allocator);
         self.detail_item = copy;
-        if (self.screen_mode == .browse) self.detail_return_zone = self.focus_zone;
+        self.detail_return_mode = return_mode;
+        if (return_mode == .browse and self.screen_mode == .browse) self.detail_return_zone = self.focus_zone;
         self.screen_mode = .detail;
         self.focus_zone = .detail_actions;
         self.detail_action_idx = 0;
-        self.trailer_muted = true;
-        if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, true, true);
+        self.trailer_muted = trailer_muted;
+        if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, trailer_muted, true);
         self.syncFocusTargets(false);
     }
 
@@ -1576,6 +1587,12 @@ pub const AppState = struct {
         self.stopTrailerIfActive();
         if (self.detail_item) |*d| d.deinit(self.allocator);
         self.detail_item = null;
+        if (self.detail_return_mode == .series_detail and self.series.item != null) {
+            self.screen_mode = .series_detail;
+            self.focus_zone = .series_episodes;
+            self.syncSeriesTargets(false);
+            return;
+        }
         self.screen_mode = .browse;
         self.focus_zone = self.detail_return_zone;
         self.clampSelection();
@@ -1768,6 +1785,7 @@ pub const AppState = struct {
                 }
             },
             .back => self.closeSeries(),
+            .trailer => if (self.series.item) |item| self.openDetailForTrailer(&item, .series_detail),
             else => {},
         }
     }
@@ -1791,6 +1809,7 @@ pub const AppState = struct {
                 self.syncSeriesTargets(false);
             },
             .back => self.closeSeries(),
+            .trailer => if (self.series.item) |item| self.openDetailForTrailer(&item, .series_detail),
             else => {},
         }
     }

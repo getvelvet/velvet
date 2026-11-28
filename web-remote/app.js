@@ -46,8 +46,18 @@
     return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
   }
 
+  const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+
   function haptic(ms = 8) {
-    if (navigator.vibrate) navigator.vibrate(ms);
+    if (reducedMotion()) return;
+    if (typeof navigator.vibrate === "function") {
+      try {
+        navigator.vibrate(ms);
+        return;
+      } catch { /* fall through to iOS switch haptic */ }
+    }
+    const label = $("haptic-label");
+    if (label) label.click();
   }
 
   let toastTimer = 0;
@@ -309,6 +319,7 @@
 
   function renderDevices() {
     const container = $("devices");
+    container.dataset.count = String(devices.size);
     for (const [id, button] of deviceButtons) {
       if (!devices.has(id)) {
         button.remove();
@@ -320,6 +331,7 @@
       container.append(element("p", "devices-empty", isLive() ? "Waiting for a TV…" : "Looking for the brain…"));
       return;
     }
+    const multiTv = devices.size > 1;
     for (const device of devices.values()) {
       let button = deviceButtons.get(device.id);
       if (!button) {
@@ -327,15 +339,18 @@
         button.type = "button";
         button.setAttribute("role", "radio");
         button.append(element("span", "device-dot"), element("span", "device-name"));
-        button.addEventListener("click", () => selectDevice(device.id));
+        button.addEventListener("click", () => {
+          if (devices.size > 1) selectDevice(device.id);
+        });
         deviceButtons.set(device.id, button);
         container.append(button);
       }
       const checked = device.id === selectedId;
+      button.disabled = !multiTv;
       button.dataset.online = String(device.online);
       button.setAttribute("aria-checked", String(checked));
       button.setAttribute("aria-label", `${device.name}, ${device.online ? "online" : "offline"}`);
-      button.tabIndex = checked ? 0 : -1;
+      button.tabIndex = multiTv && checked ? 0 : -1;
       setText(button.lastElementChild, device.name);
     }
   }
@@ -629,7 +644,7 @@
       timer = setTimeout(() => {
         armed = false;
         ok.classList.add("long-fired");
-        haptic(28);
+        haptic(20);
         if (sendDpad("long_select")) toast("Opening sources on the TV");
       }, LONG_PRESS_MS);
     });
@@ -653,7 +668,12 @@
   for (const button of document.querySelectorAll("[data-dpad]")) {
     button.addEventListener("click", () => {
       haptic();
-      sendDpad(button.dataset.dpad);
+      const action = button.dataset.dpad;
+      if (action === "trailer" && activeDevice()?.nowPlaying) {
+        toast("Stop playback to watch a trailer");
+        return;
+      }
+      sendDpad(action);
     });
   }
 
@@ -688,7 +708,10 @@
 
   for (const dialog of document.querySelectorAll("dialog")) {
     dialog.addEventListener("click", (event) => {
-      if (event.target.closest("[data-close]")) dialog.close();
+      if (event.target.closest("[data-close]")) {
+        haptic();
+        dialog.close();
+      }
       // A click on the dialog element itself, above the sheet, is the backdrop.
       else if (event.target === dialog && event.clientY < dialog.getBoundingClientRect().top) dialog.close();
     });
@@ -707,7 +730,10 @@
     searchInput.focus();
     searchInput.select();
   }
-  $("open-search").addEventListener("click", openSearch);
+  $("open-search").addEventListener("click", () => {
+    haptic();
+    openSearch();
+  });
 
   function scheduleSearch(delay = SEARCH_DEBOUNCE_MS) {
     clearTimeout(searchTimer);
@@ -803,13 +829,18 @@
     scheduleSearch(0);
     searchInput.blur(); // drop the keyboard so the results are visible
   });
-  $("search-retry").addEventListener("click", () => scheduleSearch(0));
+  $("search-retry").addEventListener("click", () => {
+    haptic();
+    scheduleSearch(0);
+  });
   $("show-on-tv").addEventListener("click", () => {
+    haptic();
     if (shownQuery && send("search_text", { query: shownQuery })) toast(`Showing “${shownQuery}” on the TV`);
   });
   for (const button of $("filters").children) {
     button.tabIndex = button.getAttribute("aria-checked") === "true" ? 0 : -1;
     button.addEventListener("click", () => {
+      haptic();
       searchKind = button.dataset.kind;
       for (const other of $("filters").children) {
         other.setAttribute("aria-checked", String(other === button));
@@ -875,6 +906,7 @@
       pairCodeNode.dataset.raw = rawCode;
       setText(pairCodeNode, spacedCode);
       pairCodePanel.hidden = !rawCode;
+      $("pair-manual").open = !isLive() || !rawCode;
       setText($("iroh-id"), info.iroh_endpoint_id || "Not reported");
       fact(list, "Name", info.brain_name);
       fact(list, "LAN", info.lan_url);
@@ -883,6 +915,7 @@
     } else {
       pairCodeNode.dataset.raw = "";
       pairCodePanel.hidden = true;
+      $("pair-manual").open = true;
     }
     if (health.status === "fulfilled" && health.value && typeof health.value === "object") {
       for (const [key, value] of Object.entries(health.value)) {
@@ -898,21 +931,32 @@
     fact(list, "TVs online", online.map(label).join(", ") || "none");
   }
 
+  let pairingSubmitting = false;
+  function updatePairSubmit() {
+    const code = ($("pair-input").value || "").replace(/\D+/g, "");
+    $("pair-submit").disabled = pairingSubmitting || !/^\d{6}$/.test(code);
+  }
+  $("pair-input").addEventListener("input", updatePairSubmit);
+
   $("open-pairing").addEventListener("click", () => {
+    haptic();
     $("pair-feedback").hidden = true;
+    $("pair-manual").open = !isLive();
+    updatePairSubmit();
     openSheet($("pairing-sheet"));
     loadPairing();
   });
 
   $("pair-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    haptic();
     const input = $("pair-input");
-    const submit = $("pair-submit");
     const feedback = $("pair-feedback");
     feedback.hidden = false;
     feedback.dataset.state = "";
     setText(feedback, "Pairing...");
-    submit.disabled = true;
+    pairingSubmitting = true;
+    updatePairSubmit();
     try {
       const result = await exchangePairCode(input.value);
       if (!result.ok) {
@@ -923,11 +967,13 @@
       input.value = "";
       feedback.dataset.state = "ok";
       setText(feedback, "Paired with brain");
+      haptic(14);
       toast("Paired");
       reconnect();
       loadPairing();
     } finally {
-      submit.disabled = false;
+      pairingSubmitting = false;
+      updatePairSubmit();
     }
   });
 
@@ -952,6 +998,7 @@
 
   for (const button of document.querySelectorAll("[data-copy]")) {
     button.addEventListener("click", async () => {
+      haptic();
       toast((await copyText($(button.dataset.copy))) ? "Copied" : "Selected. Use your phone’s copy action.");
     });
   }

@@ -166,6 +166,8 @@ button {
   box-shadow: 0 0 0 1px var(--accent) inset, 0 0 18px -6px var(--accent);
 }
 .device:active { transform: scale(0.97); }
+.devices[data-count="1"] .device { cursor: default; pointer-events: none; }
+.device:disabled:active { transform: none; }
 .device-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--control-border); flex: none; }
 .device[data-online="true"] .device-dot { background: var(--online); }
 .device-name { overflow: hidden; text-overflow: ellipsis; }
@@ -552,10 +554,35 @@ button {
   transition: transform var(--press) var(--ease-out), opacity var(--press);
 }
 .pair-submit:active { transform: scale(0.96); }
-.pair-submit:disabled { opacity: 0.55; }
+.pair-submit:disabled { opacity: 0.38; cursor: default; }
+.pair-submit:disabled:active { transform: none; }
+.pair-manual-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 36px;
+  font: 600 13px/1.2 var(--font-body);
+  color: var(--accent-text);
+  cursor: pointer;
+}
+.pair-manual-summary::-webkit-details-marker { display: none; }
+.pair-manual-summary::after { content: "+"; font: 500 16px/1 var(--font-mono); color: var(--muted); }
+.pair-manual[open] .pair-manual-summary { margin-bottom: 8px; }
+.pair-manual[open] .pair-manual-summary::after { content: "−"; }
 .pair-feedback { margin-top: 8px; font-size: 13px; color: var(--muted); }
 .pair-feedback[data-state="ok"] { color: var(--online); }
 .pair-feedback[data-state="error"] { color: #e5a09a; }
+.haptic-proxy {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 0;
+  height: 0;
+  opacity: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
 .mono { font-family: var(--font-mono); font-size: 13px; }
 .wrap { overflow-wrap: anywhere; user-select: all; }
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 7px 14px; font-size: 14px; }
@@ -567,9 +594,9 @@ button {
 @media (hover: hover) and (pointer: fine) {
   .icon-button:hover, .chip-button:hover { background: var(--control); color: var(--text); }
   .sheet-head .icon-button:hover { filter: brightness(1.2); }
-  .device:hover, .search-open:hover { border-color: var(--control-border); }
-  .device[aria-checked="true"]:hover { border-color: var(--accent); }
-  .round-button:hover, .key:hover, .play-on-tv:hover, .pair-submit:hover { filter: brightness(1.08); }
+  .device:hover:not(:disabled), .search-open:hover { border-color: var(--control-border); }
+  .device[aria-checked="true"]:hover:not(:disabled) { border-color: var(--accent); }
+  .round-button:hover, .key:hover, .play-on-tv:hover, .pair-submit:hover:not(:disabled) { filter: brightness(1.08); }
   .wedge:hover { background: rgb(242 239 234 / 0.06); }
   .text-button:hover { text-decoration: underline; }
 }

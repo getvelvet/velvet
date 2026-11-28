@@ -122,6 +122,7 @@ class MainActivity :
     private var trailerKeyAt = Long.MIN_VALUE / 2
     /** A `set_trailer_muted` that may arrive while the trailer is still being looked up. */
     private var trailerMuteOverride: Boolean? = null
+    private var lastTrailerMuted = true
     private var lastInputAt = Long.MIN_VALUE / 2
 
     private var trackNote: String? = null
@@ -617,6 +618,7 @@ class MainActivity :
             }
             is EngineCommand.SetTrailerMuted -> {
                 trailerMuteOverride = command.muted
+                lastTrailerMuted = command.muted
                 playback.setTrailerMuted(command.muted)
             }
             is EngineCommand.LoadFeed -> loadFeed(command)
@@ -1153,6 +1155,7 @@ class MainActivity :
         trailerMuteOverride = null
         // Dwell previews are silent; a deliberate press of the Trailer key gets sound.
         val muted = command.muted ?: (SystemClock.elapsedRealtime() - trailerKeyAt > TRAILER_KEY_WINDOW_MS)
+        lastTrailerMuted = muted
 
         fun start(result: Result<JSONObject>) {
             if (generation != trailerGeneration) return
@@ -1241,7 +1244,10 @@ class MainActivity :
     override fun onTrailerFinished() = endTrailer()
 
     override fun onPlaybackError(mode: VelvetPlaybackController.Mode, message: String) {
-        if (mode == VelvetPlaybackController.Mode.TRAILER) endTrailer()
+        if (mode == VelvetPlaybackController.Mode.TRAILER) {
+            endTrailer()
+            if (!lastTrailerMuted) showNotice("Trailer unavailable")
+        }
         if (mode == VelvetPlaybackController.Mode.MEDIA) {
             if (tryNextAutoFallback(playGeneration)) return
             showNotice("Playback failed ($message). Hold OK for other sources.")
