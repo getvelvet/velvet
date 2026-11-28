@@ -161,7 +161,6 @@ pub const BACKDROP_COMP_FRAG_SRC = withDither(
     \\uniform sampler2D uSharpTex1;
     \\uniform float uCrossfade;
     \\uniform vec3 uAmbientRgb;
-    \\uniform vec3 uFocusRgb;
     \\uniform float uMode;     // 0 hero, 1 calm, 2 editorial
     \\uniform float uHeroFrac; // hero art height / 1080
     \\

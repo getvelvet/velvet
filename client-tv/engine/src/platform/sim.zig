@@ -2,6 +2,7 @@ const std = @import("std");
 const engine_mod = @import("engine.zig");
 const core = @import("../core/core.zig");
 const gl = @import("../render/gl.zig").c;
+const hashF = @import("../render/textures.zig").hashF;
 
 const egl = @cImport({
     @cInclude("EGL/egl.h");
@@ -358,16 +359,6 @@ fn buildTvFeedJson(allocator: std.mem.Allocator) ![]u8 {
         \\  "palette":{"focus_rgb":[200,160,110],"ambient_rgb":[36,26,16],"on_focus_rgb":[8,12,16]}}
         \\]}
     );
-}
-
-fn hashF(x: u32) f32 {
-    var v = x;
-    v ^= v >> 16;
-    v *%= 0x7feb352d;
-    v ^= v >> 15;
-    v *%= 0x846ca68b;
-    v ^= v >> 16;
-    return @as(f32, @floatFromInt(v & 0xFFFF)) / 65535.0;
 }
 
 /// Painterly procedural "film still": graded sky, hot key light, layered silhouettes, grain.

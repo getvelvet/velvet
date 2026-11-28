@@ -2,6 +2,13 @@ const std = @import("std");
 
 const DEFAULT_NDK_VERSION = "27.2.12479018";
 
+fn addFonts(b: *std.Build, module: *std.Build.Module) void {
+    module.addAnonymousImport("font_regular", .{ .root_source_file = b.path("assets/NotoSans-Regular.ttf") });
+    module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/NotoSans-Bold.ttf") });
+    module.addAnonymousImport("font_serif", .{ .root_source_file = b.path("assets/Newsreader-Regular.ttf") });
+    module.addAnonymousImport("font_display", .{ .root_source_file = b.path("assets/Newsreader-Display.ttf") });
+}
+
 fn resolveNdkSysroot(b: *std.Build) []const u8 {
     if (b.option([]const u8, "ndk-sysroot", "Path to Android NDK LLVM sysroot")) |opt| {
         return opt;
@@ -40,10 +47,7 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
-    text_tests.root_module.addAnonymousImport("font_regular", .{ .root_source_file = b.path("assets/NotoSans-Regular.ttf") });
-    text_tests.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/NotoSans-Bold.ttf") });
-    text_tests.root_module.addAnonymousImport("font_serif", .{ .root_source_file = b.path("assets/Newsreader-Regular.ttf") });
-    text_tests.root_module.addAnonymousImport("font_display", .{ .root_source_file = b.path("assets/Newsreader-Display.ttf") });
+    addFonts(b, text_tests.root_module);
     text_tests.addIncludePath(b.path("deps"));
     text_tests.addCSourceFiles(.{
         .files = &.{"deps/c_impl.c"},
@@ -63,10 +67,7 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
-    sim.root_module.addAnonymousImport("font_regular", .{ .root_source_file = b.path("assets/NotoSans-Regular.ttf") });
-    sim.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/NotoSans-Bold.ttf") });
-    sim.root_module.addAnonymousImport("font_serif", .{ .root_source_file = b.path("assets/Newsreader-Regular.ttf") });
-    sim.root_module.addAnonymousImport("font_display", .{ .root_source_file = b.path("assets/Newsreader-Display.ttf") });
+    addFonts(b, sim.root_module);
     sim.addIncludePath(b.path("deps"));
     sim.addCSourceFiles(.{
         .files = &.{ "deps/c_impl.c", "deps/stb_write_impl.c" },
@@ -154,10 +155,7 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot: []cons
         .strip = false,
         .single_threaded = true,
     });
-    lib.root_module.addAnonymousImport("font_regular", .{ .root_source_file = b.path("assets/NotoSans-Regular.ttf") });
-    lib.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/NotoSans-Bold.ttf") });
-    lib.root_module.addAnonymousImport("font_serif", .{ .root_source_file = b.path("assets/Newsreader-Regular.ttf") });
-    lib.root_module.addAnonymousImport("font_display", .{ .root_source_file = b.path("assets/Newsreader-Display.ttf") });
+    addFonts(b, lib.root_module);
 
     lib.setLibCFile(libc_file);
     lib.addIncludePath(b.path("deps"));

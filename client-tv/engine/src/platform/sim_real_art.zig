@@ -49,7 +49,6 @@ const Harness = struct {
     uploads: usize = 0,
     misses: usize = 0,
     count: usize = 0,
-    last_query_len: usize = 0,
 
     fn dpad(self: *Harness, a: core.DpadAction) void {
         self.eng.onDpad(@intFromEnum(a));

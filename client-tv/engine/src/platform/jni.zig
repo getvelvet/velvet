@@ -7,19 +7,11 @@ const jni = @cImport({
 });
 
 comptime {
-    // Ensure plain-C `velvet_*` symbols are retained in the compiled shared library as well.
+    // Ensure plain-C `velvet_*` symbols called by JNI remain exported.
     _ = engine.velvet_init;
     _ = engine.velvet_resize;
     _ = engine.velvet_frame;
     _ = engine.velvet_on_dpad;
-    _ = engine.velvet_set_home_json;
-    _ = engine.velvet_set_streams_json;
-    _ = engine.velvet_set_feed_json;
-    _ = engine.velvet_set_discovery_json;
-    _ = engine.velvet_set_series_json;
-    _ = engine.velvet_set_playback_state;
-    _ = engine.velvet_poll_command;
-    _ = engine.velvet_upload_texture_rgba;
     _ = engine.velvet_destroy;
 }
 

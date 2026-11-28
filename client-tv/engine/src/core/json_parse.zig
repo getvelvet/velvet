@@ -92,11 +92,6 @@ fn parseProgress(val: ?std.json.Value) ?types.WatchProgress {
     };
 }
 
-fn dupOpt(allocator: std.mem.Allocator, s: ?[]const u8) !?[]u8 {
-    const str = s orelse return null;
-    return try allocator.dupe(u8, str);
-}
-
 fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.MediaItem {
     // Owned fields start empty and cleanup is installed BEFORE the first allocation, so a failure on
     // any later allocation never leaks the earlier ones.
@@ -120,19 +115,19 @@ fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.
     if (obj.get("ids")) |ids_val| {
         if (ids_val == .object) {
             item.ids.tmdb = getU64(ids_val.object, "tmdb");
-            item.ids.imdb = try dupOpt(allocator, getStr(ids_val.object, "imdb"));
+            item.ids.imdb = try types.dupeOpt(allocator, getStr(ids_val.object, "imdb"));
             item.ids.trakt = getU64(ids_val.object, "trakt");
         }
     }
 
-    item.premiered = try dupOpt(allocator, getStr(obj, "premiered"));
-    item.certification = try dupOpt(allocator, getStr(obj, "certification"));
-    item.director = try dupOpt(allocator, getStr(obj, "director"));
-    item.poster_path = try dupOpt(allocator, getStr(obj, "poster_path"));
-    item.landscape_path = try dupOpt(allocator, getStr(obj, "landscape_path"));
-    item.backdrop_path = try dupOpt(allocator, getStr(obj, "backdrop_path"));
-    item.clearlogo_path = try dupOpt(allocator, getStr(obj, "clearlogo_path"));
-    item.trailer_youtube_key = try dupOpt(allocator, getStr(obj, "trailer_youtube_key"));
+    item.premiered = try types.dupeOpt(allocator, getStr(obj, "premiered"));
+    item.certification = try types.dupeOpt(allocator, getStr(obj, "certification"));
+    item.director = try types.dupeOpt(allocator, getStr(obj, "director"));
+    item.poster_path = try types.dupeOpt(allocator, getStr(obj, "poster_path"));
+    item.landscape_path = try types.dupeOpt(allocator, getStr(obj, "landscape_path"));
+    item.backdrop_path = try types.dupeOpt(allocator, getStr(obj, "backdrop_path"));
+    item.clearlogo_path = try types.dupeOpt(allocator, getStr(obj, "clearlogo_path"));
+    item.trailer_youtube_key = try types.dupeOpt(allocator, getStr(obj, "trailer_youtube_key"));
 
     if (obj.get("genres")) |gv| {
         if (gv == .array and gv.array.items.len > 0) {
@@ -247,9 +242,9 @@ fn parseStreamCandidate(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !
     cand.provider = try allocator.dupe(u8, getStr(obj, "provider") orelse "scraper");
     cand.raw_title = try allocator.dupe(u8, getStr(obj, "raw_title") orelse "Unknown Release");
 
-    cand.debrid_provider = try dupOpt(allocator, getStr(obj, "debrid_provider"));
-    cand.filename = try dupOpt(allocator, getStr(obj, "filename"));
-    cand.direct_url = try dupOpt(allocator, getStr(obj, "direct_url"));
+    cand.debrid_provider = try types.dupeOpt(allocator, getStr(obj, "debrid_provider"));
+    cand.filename = try types.dupeOpt(allocator, getStr(obj, "filename"));
+    cand.direct_url = try types.dupeOpt(allocator, getStr(obj, "direct_url"));
     return cand;
 }
 
@@ -382,8 +377,8 @@ fn parseEpisodes(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.Ep
         };
         errdefer ep.deinit(allocator);
         ep.overview = try allocator.dupe(u8, getStrRaw(o, "overview"));
-        ep.air_date = try dupOpt(allocator, getStr(o, "air_date"));
-        ep.still_path = try dupOpt(allocator, getStr(o, "still_path"));
+        ep.air_date = try types.dupeOpt(allocator, getStr(o, "air_date"));
+        ep.still_path = try types.dupeOpt(allocator, getStr(o, "still_path"));
         try list.append(ep);
     }
     return try list.toOwnedSlice();
@@ -413,7 +408,7 @@ fn parseSeasons(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.Sea
         };
         errdefer s.deinit(allocator);
         s.overview = try allocator.dupe(u8, getStrRaw(o, "overview"));
-        s.poster_path = try dupOpt(allocator, getStr(o, "poster_path"));
+        s.poster_path = try types.dupeOpt(allocator, getStr(o, "poster_path"));
         try list.append(s);
     }
     return try list.toOwnedSlice();

@@ -15,7 +15,6 @@ const FONT_DISPLAY_BYTES = @embedFile("font_display");
 pub const FONT_ID_REGULAR: u16 = 0;
 pub const FONT_ID_BOLD: u16 = 1;
 pub const FONT_ID_SERIF: u16 = 2; // Newsreader (16pt text cut <= 30px, opsz=72 display cut >= 34px)
-pub const FONT_SERIF: u16 = FONT_ID_SERIF;
 /// Internal: Newsreader static `opsz=72` display instance, auto-selected for serif text >= 34px.
 pub const FONT_ID_DISPLAY: u16 = 3;
 const FONT_COUNT: usize = 4;

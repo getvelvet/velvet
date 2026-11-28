@@ -13,6 +13,105 @@ pub const BLUR_W: i32 = 240;
 pub const BLUR_H: i32 = 135;
 const SCISSOR_STACK_MAX: usize = 32;
 
+const BlurLocs = struct {
+    virtual_res: gl.GLint = -1,
+    rect: gl.GLint = -1,
+    crossfade: gl.GLint = -1,
+    direction: gl.GLint = -1,
+};
+const BackdropLocs = struct {
+    virtual_res: gl.GLint = -1,
+    rect: gl.GLint = -1,
+    crossfade: gl.GLint = -1,
+    ambient_rgb: gl.GLint = -1,
+    mode: gl.GLint = -1,
+    hero_frac: gl.GLint = -1,
+};
+const CardLocs = struct {
+    virtual_res: gl.GLint = -1,
+    rect: gl.GLint = -1,
+    box_size: gl.GLint = -1,
+    glow_margin: gl.GLint = -1,
+    radius: gl.GLint = -1,
+    luminance: gl.GLint = -1,
+    halo: gl.GLint = -1,
+    breath: gl.GLint = -1,
+    bottom_scrim: gl.GLint = -1,
+    progress: gl.GLint = -1,
+    hairline: gl.GLint = -1,
+    focus_rgb: gl.GLint = -1,
+    bar_inset: gl.GLint = -1,
+};
+const LogoLocs = struct {
+    virtual_res: gl.GLint = -1,
+    rect: gl.GLint = -1,
+    tint: gl.GLint = -1,
+    alpha: gl.GLint = -1,
+    invert: gl.GLint = -1,
+    luma_range: gl.GLint = -1,
+};
+const GlassLocs = struct {
+    virtual_res: gl.GLint = -1,
+    rect: gl.GLint = -1,
+    tint: gl.GLint = -1,
+    alpha: gl.GLint = -1,
+};
+const HoleLocs = struct {
+    virtual_res: gl.GLint = -1,
+    rect: gl.GLint = -1,
+};
+const PieLocs = struct {
+    virtual_res: gl.GLint = -1,
+    rect: gl.GLint = -1,
+    fraction: gl.GLint = -1,
+    watched: gl.GLint = -1,
+    accent_rgb: gl.GLint = -1,
+    alpha: gl.GLint = -1,
+};
+const ScrubLocs = struct {
+    virtual_res: gl.GLint = -1,
+    rect: gl.GLint = -1,
+    size: gl.GLint = -1,
+    fraction: gl.GLint = -1,
+    focused: gl.GLint = -1,
+    accent_rgb: gl.GLint = -1,
+    alpha: gl.GLint = -1,
+    thin: gl.GLint = -1,
+};
+const IconLocs = struct {
+    virtual_res: gl.GLint = -1,
+    rect: gl.GLint = -1,
+    icon: gl.GLint = -1,
+    color: gl.GLint = -1,
+};
+const ScrimLocs = struct {
+    virtual_res: gl.GLint = -1,
+    rect: gl.GLint = -1,
+    color_a: gl.GLint = -1,
+    color_b: gl.GLint = -1,
+    horizontal: gl.GLint = -1,
+};
+const SdfRectLocs = struct {
+    virtual_res: gl.GLint = -1,
+    rect: gl.GLint = -1,
+    box_size: gl.GLint = -1,
+    glow_margin: gl.GLint = -1,
+    color_top: gl.GLint = -1,
+    color_bottom: gl.GLint = -1,
+    border_color: gl.GLint = -1,
+    border_width: gl.GLint = -1,
+    glow_color: gl.GLint = -1,
+    glow_strength: gl.GLint = -1,
+    glow_spread: gl.GLint = -1,
+    radii: gl.GLint = -1,
+    fill_frac: gl.GLint = -1,
+    fill_accent: gl.GLint = -1,
+};
+const TextLocs = struct {
+    virtual_res: gl.GLint = -1,
+    color: gl.GLint = -1,
+};
+
 pub const GlesRenderer = struct {
     allocator: std.mem.Allocator,
     viewport_w: i32 = 1920,
@@ -31,6 +130,20 @@ pub const GlesRenderer = struct {
     prog_logo: gl.GLuint = 0,
     prog_hole: gl.GLuint = 0,
     prog_glass: gl.GLuint = 0,
+
+    // Cached uniform locations (resolved once at link time)
+    loc_sdf_rect: SdfRectLocs = .{},
+    loc_blur: BlurLocs = .{},
+    loc_backdrop: BackdropLocs = .{},
+    loc_card: CardLocs = .{},
+    loc_pie: PieLocs = .{},
+    loc_scrub: ScrubLocs = .{},
+    loc_icon: IconLocs = .{},
+    loc_text: TextLocs = .{},
+    loc_scrim: ScrimLocs = .{},
+    loc_logo: LogoLocs = .{},
+    loc_hole: HoleLocs = .{},
+    loc_glass: GlassLocs = .{},
 
     // Geometry buffers
     quad_vao: gl.GLuint = 0,
@@ -83,6 +196,8 @@ pub const GlesRenderer = struct {
         self.prog_logo = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.CLEARLOGO_FRAG_SRC);
         self.prog_hole = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.VIDEO_HOLE_FRAG_SRC);
         self.prog_glass = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.GLASS_FRAG_SRC);
+
+        self.cacheUniformLocations();
 
         // Unit quad VAO/VBO
         const quad_verts = [_]f32{
@@ -408,10 +523,8 @@ pub const GlesRenderer = struct {
             gl.glUseProgram(self.prog_blur);
             gl.glBindVertexArray(self.quad_vao);
             gl.glViewport(0, 0, BLUR_W, BLUR_H);
-            setVec2(self.prog_blur, "uVirtualRes", @floatFromInt(BLUR_W), @floatFromInt(BLUR_H));
-            setVec4(self.prog_blur, "uRect", 0, 0, @floatFromInt(BLUR_W), @floatFromInt(BLUR_H));
-            setInt(self.prog_blur, "uTex0", 0);
-            setInt(self.prog_blur, "uTex1", 1);
+            setLoc2f(self.loc_blur.virtual_res, @floatFromInt(BLUR_W), @floatFromInt(BLUR_H));
+            setLoc4f(self.loc_blur.rect, 0, 0, @floatFromInt(BLUR_W), @floatFromInt(BLUR_H));
 
             // Pass 0: crossfade prev -> curr into blur_fbo[0]
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[0]);
@@ -419,10 +532,10 @@ pub const GlesRenderer = struct {
             gl.glBindTexture(gl.GL_TEXTURE_2D, prev_tex);
             gl.glActiveTexture(gl.GL_TEXTURE1);
             gl.glBindTexture(gl.GL_TEXTURE_2D, curr_tex);
-            setFloat(self.prog_blur, "uCrossfade", bg.crossfade);
-            setVec2(self.prog_blur, "uDirection", 0, 0);
+            setLoc1f(self.loc_blur.crossfade, bg.crossfade);
+            setLoc2f(self.loc_blur.direction, 0, 0);
             gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
-            setFloat(self.prog_blur, "uCrossfade", -1.0);
+            setLoc1f(self.loc_blur.crossfade, -1.0);
 
             // Two separable iterations (H, V, H, V) at 1-texel steps, ping-ponging 0 -> 1 -> 0.
             const sx = 1.0 / @as(f32, @floatFromInt(BLUR_W));
@@ -434,7 +547,7 @@ pub const GlesRenderer = struct {
                 gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[dst]);
                 gl.glActiveTexture(gl.GL_TEXTURE0);
                 gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[src]);
-                setVec2(self.prog_blur, "uDirection", d[0], d[1]);
+                setLoc2f(self.loc_blur.direction, d[0], d[1]);
                 gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
             }
 
@@ -448,22 +561,18 @@ pub const GlesRenderer = struct {
         // Composite onto main 1920x1080 canvas with cinema vignette scrim
         gl.glUseProgram(self.prog_backdrop);
         gl.glBindVertexArray(self.quad_vao);
-        setVec2(self.prog_backdrop, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
-        setVec4(self.prog_backdrop, "uRect", bb.x, bb.y, bb.width, bb.height);
+        setLoc2f(self.loc_backdrop.virtual_res, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setLoc4f(self.loc_backdrop.rect, bb.x, bb.y, bb.width, bb.height);
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[0]);
         gl.glActiveTexture(gl.GL_TEXTURE1);
         gl.glBindTexture(gl.GL_TEXTURE_2D, prev_tex);
         gl.glActiveTexture(gl.GL_TEXTURE2);
         gl.glBindTexture(gl.GL_TEXTURE_2D, curr_tex);
-        setInt(self.prog_backdrop, "uBlurTex", 0);
-        setInt(self.prog_backdrop, "uSharpTex0", 1);
-        setInt(self.prog_backdrop, "uSharpTex1", 2);
-        setFloat(self.prog_backdrop, "uCrossfade", bg.crossfade);
-        setVec3(self.prog_backdrop, "uAmbientRgb", bg.ambient_rgb.r, bg.ambient_rgb.g, bg.ambient_rgb.b);
-        setVec3(self.prog_backdrop, "uFocusRgb", bg.focus_rgb.r, bg.focus_rgb.g, bg.focus_rgb.b);
-        setFloat(self.prog_backdrop, "uMode", @floatFromInt(@intFromEnum(bg.mode)));
-        setFloat(self.prog_backdrop, "uHeroFrac", bg.hero_height / theme.VIRTUAL_HEIGHT);
+        setLoc1f(self.loc_backdrop.crossfade, bg.crossfade);
+        setLoc3f(self.loc_backdrop.ambient_rgb, bg.ambient_rgb.r, bg.ambient_rgb.g, bg.ambient_rgb.b);
+        setLoc1f(self.loc_backdrop.mode, @floatFromInt(@intFromEnum(bg.mode)));
+        setLoc1f(self.loc_backdrop.hero_frac, bg.hero_height / theme.VIRTUAL_HEIGHT);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
 
@@ -491,20 +600,19 @@ pub const GlesRenderer = struct {
         gl.glBindVertexArray(self.quad_vao);
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
-        setInt(self.prog_card, "uTex", 0);
-        setVec2(self.prog_card, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
-        setVec4(self.prog_card, "uRect", sx - glow_margin, sy - glow_margin, sw + glow_margin * 2.0, sh + glow_margin * 2.0);
-        setVec2(self.prog_card, "uBoxSize", sw, sh);
-        setFloat(self.prog_card, "uGlowMargin", glow_margin);
-        setFloat(self.prog_card, "uRadius", card.corner_radius);
-        setFloat(self.prog_card, "uLuminance", card.luminance);
-        setFloat(self.prog_card, "uHalo", card.halo);
-        setFloat(self.prog_card, "uBreath", breath);
-        setFloat(self.prog_card, "uBottomScrim", scrim);
-        setFloat(self.prog_card, "uProgress", card.progress);
-        setFloat(self.prog_card, "uHairline", if (card.hairline) 1.0 else 0.0);
-        setVec3(self.prog_card, "uFocusRgb", card.focus_rgb.r, card.focus_rgb.g, card.focus_rgb.b);
-        setFloat(self.prog_card, "uBarInset", card.bar_inset);
+        setLoc2f(self.loc_card.virtual_res, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setLoc4f(self.loc_card.rect, sx - glow_margin, sy - glow_margin, sw + glow_margin * 2.0, sh + glow_margin * 2.0);
+        setLoc2f(self.loc_card.box_size, sw, sh);
+        setLoc1f(self.loc_card.glow_margin, glow_margin);
+        setLoc1f(self.loc_card.radius, card.corner_radius);
+        setLoc1f(self.loc_card.luminance, card.luminance);
+        setLoc1f(self.loc_card.halo, card.halo);
+        setLoc1f(self.loc_card.breath, breath);
+        setLoc1f(self.loc_card.bottom_scrim, scrim);
+        setLoc1f(self.loc_card.progress, card.progress);
+        setLoc1f(self.loc_card.hairline, if (card.hairline) 1.0 else 0.0);
+        setLoc3f(self.loc_card.focus_rgb, card.focus_rgb.r, card.focus_rgb.g, card.focus_rgb.b);
+        setLoc1f(self.loc_card.bar_inset, card.bar_inset);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
 
         // Placeholder-only serif title (real posters carry their own title art — zero redundant text bars)
@@ -539,13 +647,12 @@ pub const GlesRenderer = struct {
             gl.glBindVertexArray(self.quad_vao);
             gl.glActiveTexture(gl.GL_TEXTURE0);
             gl.glBindTexture(gl.GL_TEXTURE_2D, entry.tex_id);
-            setInt(self.prog_logo, "uTex", 0);
-            setVec2(self.prog_logo, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
-            setVec4(self.prog_logo, "uRect", @floor(bb.x), @floor(dy), dw, dh);
-            setFloat(self.prog_logo, "uTint", if (cl.tint) 1.0 else 0.0);
-            setFloat(self.prog_logo, "uAlpha", cl.color[3]);
-            setFloat(self.prog_logo, "uInvert", if (entry.invert_luma) 1.0 else 0.0);
-            setVec2(self.prog_logo, "uLumaRange", entry.luma_lo, entry.luma_hi);
+            setLoc2f(self.loc_logo.virtual_res, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+            setLoc4f(self.loc_logo.rect, @floor(bb.x), @floor(dy), dw, dh);
+            setLoc1f(self.loc_logo.tint, if (cl.tint) 1.0 else 0.0);
+            setLoc1f(self.loc_logo.alpha, cl.color[3]);
+            setLoc1f(self.loc_logo.invert, if (entry.invert_luma) 1.0 else 0.0);
+            setLoc2f(self.loc_logo.luma_range, entry.luma_lo, entry.luma_hi);
             gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
             return;
         }
@@ -558,11 +665,10 @@ pub const GlesRenderer = struct {
         gl.glBindVertexArray(self.quad_vao);
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[0]);
-        setInt(self.prog_glass, "uBlurTex", 0);
-        setVec2(self.prog_glass, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
-        setVec4(self.prog_glass, "uRect", bb.x, bb.y, bb.width, bb.height);
-        setVec4(self.prog_glass, "uTint", gp.tint[0], gp.tint[1], gp.tint[2], if (self.blur_valid) gp.tint[3] else 1.0);
-        setFloat(self.prog_glass, "uAlpha", gp.alpha);
+        setLoc2f(self.loc_glass.virtual_res, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setLoc4f(self.loc_glass.rect, bb.x, bb.y, bb.width, bb.height);
+        setLoc4f(self.loc_glass.tint, gp.tint[0], gp.tint[1], gp.tint[2], if (self.blur_valid) gp.tint[3] else 1.0);
+        setLoc1f(self.loc_glass.alpha, gp.alpha);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
 
@@ -572,8 +678,8 @@ pub const GlesRenderer = struct {
         gl.glDisable(gl.GL_BLEND);
         gl.glUseProgram(self.prog_hole);
         gl.glBindVertexArray(self.quad_vao);
-        setVec2(self.prog_hole, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
-        setVec4(self.prog_hole, "uRect", bb.x, bb.y, bb.width, bb.height);
+        setLoc2f(self.loc_hole.virtual_res, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setLoc4f(self.loc_hole.rect, bb.x, bb.y, bb.width, bb.height);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
         gl.glEnable(gl.GL_BLEND);
     }
@@ -680,47 +786,47 @@ pub const GlesRenderer = struct {
     fn drawRadialPie(self: *GlesRenderer, bb: clay.Clay_BoundingBox, pie: *const custom.RadialProgress) void {
         gl.glUseProgram(self.prog_pie);
         gl.glBindVertexArray(self.quad_vao);
-        setVec2(self.prog_pie, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
-        setVec4(self.prog_pie, "uRect", bb.x, bb.y, bb.width, bb.height);
-        setFloat(self.prog_pie, "uFraction", pie.fraction);
-        setFloat(self.prog_pie, "uWatched", if (pie.watched) 1.0 else 0.0);
-        setVec3(self.prog_pie, "uAccentRgb", pie.accent_rgb.r, pie.accent_rgb.g, pie.accent_rgb.b);
-        setFloat(self.prog_pie, "uAlpha", pie.alpha);
+        setLoc2f(self.loc_pie.virtual_res, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setLoc4f(self.loc_pie.rect, bb.x, bb.y, bb.width, bb.height);
+        setLoc1f(self.loc_pie.fraction, pie.fraction);
+        setLoc1f(self.loc_pie.watched, if (pie.watched) 1.0 else 0.0);
+        setLoc3f(self.loc_pie.accent_rgb, pie.accent_rgb.r, pie.accent_rgb.g, pie.accent_rgb.b);
+        setLoc1f(self.loc_pie.alpha, pie.alpha);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
 
     fn drawScrubBar(self: *GlesRenderer, bb: clay.Clay_BoundingBox, sb: *const custom.ScrubBar) void {
         gl.glUseProgram(self.prog_scrub);
         gl.glBindVertexArray(self.quad_vao);
-        setVec2(self.prog_scrub, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
-        setVec4(self.prog_scrub, "uRect", bb.x, bb.y, bb.width, bb.height);
-        setVec2(self.prog_scrub, "uSize", bb.width, bb.height);
-        setFloat(self.prog_scrub, "uFraction", sb.fraction);
-        setFloat(self.prog_scrub, "uFocused", if (sb.focused) 1.0 else 0.0);
-        setVec3(self.prog_scrub, "uAccentRgb", sb.accent_rgb.r, sb.accent_rgb.g, sb.accent_rgb.b);
-        setFloat(self.prog_scrub, "uAlpha", sb.alpha);
-        setFloat(self.prog_scrub, "uThin", if (sb.thin) 1.0 else 0.0);
+        setLoc2f(self.loc_scrub.virtual_res, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setLoc4f(self.loc_scrub.rect, bb.x, bb.y, bb.width, bb.height);
+        setLoc2f(self.loc_scrub.size, bb.width, bb.height);
+        setLoc1f(self.loc_scrub.fraction, sb.fraction);
+        setLoc1f(self.loc_scrub.focused, if (sb.focused) 1.0 else 0.0);
+        setLoc3f(self.loc_scrub.accent_rgb, sb.accent_rgb.r, sb.accent_rgb.g, sb.accent_rgb.b);
+        setLoc1f(self.loc_scrub.alpha, sb.alpha);
+        setLoc1f(self.loc_scrub.thin, if (sb.thin) 1.0 else 0.0);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
 
     fn drawNavIcon(self: *GlesRenderer, bb: clay.Clay_BoundingBox, ni: *const custom.NavIcon) void {
         gl.glUseProgram(self.prog_icon);
         gl.glBindVertexArray(self.quad_vao);
-        setVec2(self.prog_icon, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
-        setVec4(self.prog_icon, "uRect", bb.x, bb.y, bb.width, bb.height);
-        setInt(self.prog_icon, "uIcon", @intFromEnum(ni.icon));
-        setVec4(self.prog_icon, "uColor", ni.color[0], ni.color[1], ni.color[2], ni.color[3]);
+        setLoc2f(self.loc_icon.virtual_res, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setLoc4f(self.loc_icon.rect, bb.x, bb.y, bb.width, bb.height);
+        setLoc1i(self.loc_icon.icon, @intFromEnum(ni.icon));
+        setLoc4f(self.loc_icon.color, ni.color[0], ni.color[1], ni.color[2], ni.color[3]);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
 
     fn drawScrimGradient(self: *GlesRenderer, bb: clay.Clay_BoundingBox, sg: *const custom.ScrimGradient) void {
         gl.glUseProgram(self.prog_scrim);
         gl.glBindVertexArray(self.quad_vao);
-        setVec2(self.prog_scrim, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
-        setVec4(self.prog_scrim, "uRect", bb.x, bb.y, bb.width, bb.height);
-        setVec4(self.prog_scrim, "uColorA", sg.color_top[0], sg.color_top[1], sg.color_top[2], sg.color_top[3]);
-        setVec4(self.prog_scrim, "uColorB", sg.color_bottom[0], sg.color_bottom[1], sg.color_bottom[2], sg.color_bottom[3]);
-        setFloat(self.prog_scrim, "uHorizontal", if (sg.horizontal) 1.0 else 0.0);
+        setLoc2f(self.loc_scrim.virtual_res, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setLoc4f(self.loc_scrim.rect, bb.x, bb.y, bb.width, bb.height);
+        setLoc4f(self.loc_scrim.color_a, sg.color_top[0], sg.color_top[1], sg.color_top[2], sg.color_top[3]);
+        setLoc4f(self.loc_scrim.color_b, sg.color_bottom[0], sg.color_bottom[1], sg.color_bottom[2], sg.color_bottom[3]);
+        setLoc1f(self.loc_scrim.horizontal, if (sg.horizontal) 1.0 else 0.0);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
 
@@ -745,20 +851,20 @@ pub const GlesRenderer = struct {
 
         gl.glUseProgram(self.prog_sdf_rect);
         gl.glBindVertexArray(self.quad_vao);
-        setVec2(self.prog_sdf_rect, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
-        setVec4(self.prog_sdf_rect, "uRect", x - margin, y - margin, w + margin * 2.0, h + margin * 2.0);
-        setVec2(self.prog_sdf_rect, "uBoxSize", w, h);
-        setFloat(self.prog_sdf_rect, "uGlowMargin", margin);
-        setVec4(self.prog_sdf_rect, "uColorTop", col_top[0], col_top[1], col_top[2], col_top[3]);
-        setVec4(self.prog_sdf_rect, "uColorBottom", col_bot[0], col_bot[1], col_bot[2], col_bot[3]);
-        setVec4(self.prog_sdf_rect, "uBorderColor", border_col[0], border_col[1], border_col[2], border_col[3]);
-        setFloat(self.prog_sdf_rect, "uBorderWidth", border_w);
-        setVec3(self.prog_sdf_rect, "uGlowColor", glow_col[0], glow_col[1], glow_col[2]);
-        setFloat(self.prog_sdf_rect, "uGlowStrength", glow_str);
-        setFloat(self.prog_sdf_rect, "uGlowSpread", glow_spread);
-        setVec4(self.prog_sdf_rect, "uRadii", radii.topLeft, radii.topRight, radii.bottomRight, radii.bottomLeft);
-        setFloat(self.prog_sdf_rect, "uFillFrac", fill_frac);
-        setVec4(self.prog_sdf_rect, "uFillAccent", fill_accent[0], fill_accent[1], fill_accent[2], fill_accent[3]);
+        setLoc2f(self.loc_sdf_rect.virtual_res, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setLoc4f(self.loc_sdf_rect.rect, x - margin, y - margin, w + margin * 2.0, h + margin * 2.0);
+        setLoc2f(self.loc_sdf_rect.box_size, w, h);
+        setLoc1f(self.loc_sdf_rect.glow_margin, margin);
+        setLoc4f(self.loc_sdf_rect.color_top, col_top[0], col_top[1], col_top[2], col_top[3]);
+        setLoc4f(self.loc_sdf_rect.color_bottom, col_bot[0], col_bot[1], col_bot[2], col_bot[3]);
+        setLoc4f(self.loc_sdf_rect.border_color, border_col[0], border_col[1], border_col[2], border_col[3]);
+        setLoc1f(self.loc_sdf_rect.border_width, border_w);
+        setLoc3f(self.loc_sdf_rect.glow_color, glow_col[0], glow_col[1], glow_col[2]);
+        setLoc1f(self.loc_sdf_rect.glow_strength, glow_str);
+        setLoc1f(self.loc_sdf_rect.glow_spread, glow_spread);
+        setLoc4f(self.loc_sdf_rect.radii, radii.topLeft, radii.topRight, radii.bottomRight, radii.bottomLeft);
+        setLoc1f(self.loc_sdf_rect.fill_frac, fill_frac);
+        setLoc4f(self.loc_sdf_rect.fill_accent, fill_accent[0], fill_accent[1], fill_accent[2], fill_accent[3]);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
 
@@ -788,10 +894,137 @@ pub const GlesRenderer = struct {
         );
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.text_atlas.tex_id);
-        setInt(self.prog_text, "uAtlas", 0);
-        setVec2(self.prog_text, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
-        setVec4(self.prog_text, "uColor", color[0], color[1], color[2], color[3]);
+        setLoc2f(self.loc_text.virtual_res, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setLoc4f(self.loc_text.color, color[0], color[1], color[2], color[3]);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(self.text_verts.items.len / 4));
+    }
+
+    fn cacheUniformLocations(self: *GlesRenderer) void {
+        self.loc_blur = .{
+            .virtual_res = gl.glGetUniformLocation(self.prog_blur, "uVirtualRes"),
+            .rect = gl.glGetUniformLocation(self.prog_blur, "uRect"),
+            .crossfade = gl.glGetUniformLocation(self.prog_blur, "uCrossfade"),
+            .direction = gl.glGetUniformLocation(self.prog_blur, "uDirection"),
+        };
+        gl.glUseProgram(self.prog_blur);
+        setLoc1i(gl.glGetUniformLocation(self.prog_blur, "uTex0"), 0);
+        setLoc1i(gl.glGetUniformLocation(self.prog_blur, "uTex1"), 1);
+
+        self.loc_backdrop = .{
+            .virtual_res = gl.glGetUniformLocation(self.prog_backdrop, "uVirtualRes"),
+            .rect = gl.glGetUniformLocation(self.prog_backdrop, "uRect"),
+            .crossfade = gl.glGetUniformLocation(self.prog_backdrop, "uCrossfade"),
+            .ambient_rgb = gl.glGetUniformLocation(self.prog_backdrop, "uAmbientRgb"),
+            .mode = gl.glGetUniformLocation(self.prog_backdrop, "uMode"),
+            .hero_frac = gl.glGetUniformLocation(self.prog_backdrop, "uHeroFrac"),
+        };
+        gl.glUseProgram(self.prog_backdrop);
+        setLoc1i(gl.glGetUniformLocation(self.prog_backdrop, "uBlurTex"), 0);
+        setLoc1i(gl.glGetUniformLocation(self.prog_backdrop, "uSharpTex0"), 1);
+        setLoc1i(gl.glGetUniformLocation(self.prog_backdrop, "uSharpTex1"), 2);
+
+        self.loc_card = .{
+            .virtual_res = gl.glGetUniformLocation(self.prog_card, "uVirtualRes"),
+            .rect = gl.glGetUniformLocation(self.prog_card, "uRect"),
+            .box_size = gl.glGetUniformLocation(self.prog_card, "uBoxSize"),
+            .glow_margin = gl.glGetUniformLocation(self.prog_card, "uGlowMargin"),
+            .radius = gl.glGetUniformLocation(self.prog_card, "uRadius"),
+            .luminance = gl.glGetUniformLocation(self.prog_card, "uLuminance"),
+            .halo = gl.glGetUniformLocation(self.prog_card, "uHalo"),
+            .breath = gl.glGetUniformLocation(self.prog_card, "uBreath"),
+            .bottom_scrim = gl.glGetUniformLocation(self.prog_card, "uBottomScrim"),
+            .progress = gl.glGetUniformLocation(self.prog_card, "uProgress"),
+            .hairline = gl.glGetUniformLocation(self.prog_card, "uHairline"),
+            .focus_rgb = gl.glGetUniformLocation(self.prog_card, "uFocusRgb"),
+            .bar_inset = gl.glGetUniformLocation(self.prog_card, "uBarInset"),
+        };
+        gl.glUseProgram(self.prog_card);
+        setLoc1i(gl.glGetUniformLocation(self.prog_card, "uTex"), 0);
+
+        self.loc_logo = .{
+            .virtual_res = gl.glGetUniformLocation(self.prog_logo, "uVirtualRes"),
+            .rect = gl.glGetUniformLocation(self.prog_logo, "uRect"),
+            .tint = gl.glGetUniformLocation(self.prog_logo, "uTint"),
+            .alpha = gl.glGetUniformLocation(self.prog_logo, "uAlpha"),
+            .invert = gl.glGetUniformLocation(self.prog_logo, "uInvert"),
+            .luma_range = gl.glGetUniformLocation(self.prog_logo, "uLumaRange"),
+        };
+        gl.glUseProgram(self.prog_logo);
+        setLoc1i(gl.glGetUniformLocation(self.prog_logo, "uTex"), 0);
+
+        self.loc_glass = .{
+            .virtual_res = gl.glGetUniformLocation(self.prog_glass, "uVirtualRes"),
+            .rect = gl.glGetUniformLocation(self.prog_glass, "uRect"),
+            .tint = gl.glGetUniformLocation(self.prog_glass, "uTint"),
+            .alpha = gl.glGetUniformLocation(self.prog_glass, "uAlpha"),
+        };
+        gl.glUseProgram(self.prog_glass);
+        setLoc1i(gl.glGetUniformLocation(self.prog_glass, "uBlurTex"), 0);
+
+        self.loc_hole = .{
+            .virtual_res = gl.glGetUniformLocation(self.prog_hole, "uVirtualRes"),
+            .rect = gl.glGetUniformLocation(self.prog_hole, "uRect"),
+        };
+
+        self.loc_pie = .{
+            .virtual_res = gl.glGetUniformLocation(self.prog_pie, "uVirtualRes"),
+            .rect = gl.glGetUniformLocation(self.prog_pie, "uRect"),
+            .fraction = gl.glGetUniformLocation(self.prog_pie, "uFraction"),
+            .watched = gl.glGetUniformLocation(self.prog_pie, "uWatched"),
+            .accent_rgb = gl.glGetUniformLocation(self.prog_pie, "uAccentRgb"),
+            .alpha = gl.glGetUniformLocation(self.prog_pie, "uAlpha"),
+        };
+
+        self.loc_scrub = .{
+            .virtual_res = gl.glGetUniformLocation(self.prog_scrub, "uVirtualRes"),
+            .rect = gl.glGetUniformLocation(self.prog_scrub, "uRect"),
+            .size = gl.glGetUniformLocation(self.prog_scrub, "uSize"),
+            .fraction = gl.glGetUniformLocation(self.prog_scrub, "uFraction"),
+            .focused = gl.glGetUniformLocation(self.prog_scrub, "uFocused"),
+            .accent_rgb = gl.glGetUniformLocation(self.prog_scrub, "uAccentRgb"),
+            .alpha = gl.glGetUniformLocation(self.prog_scrub, "uAlpha"),
+            .thin = gl.glGetUniformLocation(self.prog_scrub, "uThin"),
+        };
+
+        self.loc_icon = .{
+            .virtual_res = gl.glGetUniformLocation(self.prog_icon, "uVirtualRes"),
+            .rect = gl.glGetUniformLocation(self.prog_icon, "uRect"),
+            .icon = gl.glGetUniformLocation(self.prog_icon, "uIcon"),
+            .color = gl.glGetUniformLocation(self.prog_icon, "uColor"),
+        };
+
+        self.loc_scrim = .{
+            .virtual_res = gl.glGetUniformLocation(self.prog_scrim, "uVirtualRes"),
+            .rect = gl.glGetUniformLocation(self.prog_scrim, "uRect"),
+            .color_a = gl.glGetUniformLocation(self.prog_scrim, "uColorA"),
+            .color_b = gl.glGetUniformLocation(self.prog_scrim, "uColorB"),
+            .horizontal = gl.glGetUniformLocation(self.prog_scrim, "uHorizontal"),
+        };
+
+        self.loc_sdf_rect = .{
+            .virtual_res = gl.glGetUniformLocation(self.prog_sdf_rect, "uVirtualRes"),
+            .rect = gl.glGetUniformLocation(self.prog_sdf_rect, "uRect"),
+            .box_size = gl.glGetUniformLocation(self.prog_sdf_rect, "uBoxSize"),
+            .glow_margin = gl.glGetUniformLocation(self.prog_sdf_rect, "uGlowMargin"),
+            .color_top = gl.glGetUniformLocation(self.prog_sdf_rect, "uColorTop"),
+            .color_bottom = gl.glGetUniformLocation(self.prog_sdf_rect, "uColorBottom"),
+            .border_color = gl.glGetUniformLocation(self.prog_sdf_rect, "uBorderColor"),
+            .border_width = gl.glGetUniformLocation(self.prog_sdf_rect, "uBorderWidth"),
+            .glow_color = gl.glGetUniformLocation(self.prog_sdf_rect, "uGlowColor"),
+            .glow_strength = gl.glGetUniformLocation(self.prog_sdf_rect, "uGlowStrength"),
+            .glow_spread = gl.glGetUniformLocation(self.prog_sdf_rect, "uGlowSpread"),
+            .radii = gl.glGetUniformLocation(self.prog_sdf_rect, "uRadii"),
+            .fill_frac = gl.glGetUniformLocation(self.prog_sdf_rect, "uFillFrac"),
+            .fill_accent = gl.glGetUniformLocation(self.prog_sdf_rect, "uFillAccent"),
+        };
+
+        self.loc_text = .{
+            .virtual_res = gl.glGetUniformLocation(self.prog_text, "uVirtualRes"),
+            .color = gl.glGetUniformLocation(self.prog_text, "uColor"),
+        };
+        gl.glUseProgram(self.prog_text);
+        setLoc1i(gl.glGetUniformLocation(self.prog_text, "uAtlas"), 0);
+        gl.glUseProgram(0);
     }
 };
 
@@ -804,27 +1037,22 @@ fn normColor(c: clay.Clay_Color) [4]f32 {
     };
 }
 
-fn setInt(prog: gl.GLuint, name: [*:0]const u8, v: i32) void {
-    const loc = gl.glGetUniformLocation(prog, name);
+fn setLoc1i(loc: gl.GLint, v: i32) void {
     if (loc >= 0) gl.glUniform1i(loc, v);
 }
 
-fn setFloat(prog: gl.GLuint, name: [*:0]const u8, v: f32) void {
-    const loc = gl.glGetUniformLocation(prog, name);
+fn setLoc1f(loc: gl.GLint, v: f32) void {
     if (loc >= 0) gl.glUniform1f(loc, v);
 }
 
-fn setVec2(prog: gl.GLuint, name: [*:0]const u8, a: f32, b: f32) void {
-    const loc = gl.glGetUniformLocation(prog, name);
+fn setLoc2f(loc: gl.GLint, a: f32, b: f32) void {
     if (loc >= 0) gl.glUniform2f(loc, a, b);
 }
 
-fn setVec3(prog: gl.GLuint, name: [*:0]const u8, a: f32, b: f32, c: f32) void {
-    const loc = gl.glGetUniformLocation(prog, name);
+fn setLoc3f(loc: gl.GLint, a: f32, b: f32, c: f32) void {
     if (loc >= 0) gl.glUniform3f(loc, a, b, c);
 }
 
-fn setVec4(prog: gl.GLuint, name: [*:0]const u8, a: f32, b: f32, c: f32, d: f32) void {
-    const loc = gl.glGetUniformLocation(prog, name);
+fn setLoc4f(loc: gl.GLint, a: f32, b: f32, c: f32, d: f32) void {
     if (loc >= 0) gl.glUniform4f(loc, a, b, c, d);
 }

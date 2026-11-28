@@ -144,8 +144,6 @@ pub const VelvetEngine = struct {
 // Plain-C ABI Exports (`velvet_*`) for headless/non-Android embedders
 // =============================================================================
 var global_engine: ?*VelvetEngine = null;
-// 4 KB: play_stream commands carry long signed Debrid URLs.
-var c_poll_buf: [4096]u8 = undefined;
 
 pub fn getGlobal() ?*VelvetEngine {
     return global_engine;
@@ -176,73 +174,6 @@ pub export fn velvet_frame(dt_seconds: f32) callconv(.C) void {
 
 pub export fn velvet_on_dpad(action_code: i32) callconv(.C) void {
     if (global_engine) |eng| eng.onDpad(action_code);
-}
-
-pub export fn velvet_set_home_json(json: ?[*:0]const u8) callconv(.C) void {
-    const eng = global_engine orelse return;
-    const ptr = json orelse return;
-    eng.setHomeJson(std.mem.span(ptr));
-}
-
-pub export fn velvet_set_streams_json(json: ?[*:0]const u8) callconv(.C) void {
-    const eng = global_engine orelse return;
-    const ptr = json orelse return;
-    eng.setStreamsJson(std.mem.span(ptr));
-}
-
-pub export fn velvet_set_feed_json(json: ?[*:0]const u8, append: u8) callconv(.C) void {
-    const eng = global_engine orelse return;
-    const ptr = json orelse return;
-    eng.setFeedJson(std.mem.span(ptr), append != 0);
-}
-
-pub export fn velvet_set_discovery_json(json: ?[*:0]const u8) callconv(.C) void {
-    const eng = global_engine orelse return;
-    const ptr = json orelse return;
-    eng.setDiscoveryJson(std.mem.span(ptr));
-}
-
-pub export fn velvet_set_series_json(json: ?[*:0]const u8) callconv(.C) void {
-    const eng = global_engine orelse return;
-    const ptr = json orelse return;
-    eng.setSeriesJson(std.mem.span(ptr));
-}
-
-pub export fn velvet_set_playback_state(
-    playing: u8,
-    paused: u8,
-    pos_secs: f32,
-    dur_secs: f32,
-    title: ?[*:0]const u8,
-    badge: ?[*:0]const u8,
-) callconv(.C) void {
-    const eng = global_engine orelse return;
-    const t = if (title) |p| std.mem.span(p) else "";
-    const b = if (badge) |p| std.mem.span(p) else "";
-    eng.setPlaybackState(playing != 0, paused != 0, pos_secs, dur_secs, t, b);
-}
-
-pub export fn velvet_poll_command() callconv(.C) ?[*:0]const u8 {
-    const eng = global_engine orelse return null;
-    const cmd = eng.pollCommand() orelse return null;
-    defer eng.allocator.free(cmd);
-    const n = @min(cmd.len, c_poll_buf.len - 1);
-    @memcpy(c_poll_buf[0..n], cmd[0..n]);
-    c_poll_buf[n] = 0;
-    return @ptrCast(&c_poll_buf);
-}
-
-pub export fn velvet_upload_texture_rgba(
-    key: ?[*:0]const u8,
-    width: i32,
-    height: i32,
-    rgba: ?[*]const u8,
-    rgba_len: usize,
-) callconv(.C) void {
-    const eng = global_engine orelse return;
-    const kptr = key orelse return;
-    const rptr = rgba orelse return;
-    eng.uploadTextureRgba(std.mem.span(kptr), width, height, rptr[0..rgba_len]);
 }
 
 pub export fn velvet_destroy() callconv(.C) void {
