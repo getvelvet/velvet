@@ -1316,7 +1316,9 @@ test "pairing modal parses payload, builds QR URL, refreshes, handles errors and
     var qr_buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings("http://192.168.1.50:7420/remote#pair=482913", app.pairingQrUrl(&qr_buf));
 
-    // Action 0 is Refresh code; pressing select re-fetches.
+    // Default focus is Action 1 (Close) so accidental OK does not reload; left selects Action 0 (Reload).
+    try std.testing.expectEqual(@as(usize, 1), app.pairing.action_idx);
+    app.onDpad(.left);
     try std.testing.expectEqual(@as(usize, 0), app.pairing.action_idx);
     app.onDpad(.select);
     try std.testing.expect(app.pairing.loading);

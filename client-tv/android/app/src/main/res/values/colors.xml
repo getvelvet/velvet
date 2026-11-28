@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Mirrors .local-design/design/velvet/record.json -> direction.palette -->
+<!-- Projection Room v2 palette -->
 <resources>
-    <color name="velvet_canvas">#06050C</color>
-    <color name="velvet_surface">#100E17</color>
-    <color name="velvet_accent">#8B7CFF</color>
+    <color name="velvet_canvas">#0A0908</color>
+    <color name="velvet_surface">#12100E</color>
+    <color name="velvet_accent">#E9DABB</color>
 </resources>

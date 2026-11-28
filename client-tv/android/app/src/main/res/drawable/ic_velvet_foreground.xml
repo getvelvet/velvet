@@ -1,43 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path android:pathData="M54,54m-34,0a34,34 0,1 1,68 0a34,34 0,1 1,-68 0">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:centerX="54"
-                android:centerY="54"
-                android:endColor="#008B7CFF"
-                android:gradientRadius="34"
-                android:startColor="#558B7CFF"
-                android:type="radial" />
-        </aapt:attr>
-    </path>
-    <path android:pathData="M30,36L43,36L58,70L54,78L49,77Z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endColor="#5B49C9"
-                android:endX="56"
-                android:endY="78"
-                android:startColor="#A09AFF"
-                android:startX="32"
-                android:startY="36"
-                android:type="linear" />
-        </aapt:attr>
-    </path>
-    <path android:pathData="M78,36L65,36L48,74L54,78L59,77Z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endColor="#8B7CFF"
-                android:endX="52"
-                android:endY="76"
-                android:startColor="#EBE9F5"
-                android:startX="76"
-                android:startY="36"
-                android:type="linear" />
-        </aapt:attr>
-    </path>
+    <group
+        android:scaleX="0.645"
+        android:scaleY="0.645"
+        android:translateX="21.75"
+        android:translateY="23.35">
+        <path
+            android:fillColor="#F2EFEA"
+            android:pathData="M14.5,17.0L37.5,17.0C38.2,38.5 42.2,60.5 47.5,83.0L44.4,83.0C31.0,62.0 20.0,41.0 14.5,17.0Z" />
+        <path
+            android:fillColor="#E9DABB"
+            android:pathData="M72.2,17.0L85.5,17.0C80.0,41.0 69.0,62.0 55.6,83.0L52.5,83.0C60.5,60.5 68.0,38.5 72.2,17.0Z" />
+    </group>
 </vector>

@@ -205,10 +205,17 @@
     });
   }
 
+  function linkLabel(state) {
+    if (state === "live") {
+      return [...devices.values()].some((d) => d.online) ? "Connected" : "Brain online";
+    }
+    return { connecting: "Connecting…", reconnecting: "Reconnecting…" }[state];
+  }
+
   function setLinkState(state) {
     const node = $("link-state");
     node.dataset.state = state;
-    setText(node, { live: "Connected", connecting: "Connecting…", reconnecting: "Reconnecting…" }[state]);
+    setText(node, linkLabel(state));
   }
 
   // Phones drop sockets in the background; come back without waiting out the backoff.
@@ -326,11 +333,8 @@
         deviceButtons.delete(id);
       }
     }
-    container.querySelector(".devices-empty")?.remove();
-    if (devices.size === 0) {
-      container.append(element("p", "devices-empty", isLive() ? "Waiting for a TV…" : "Looking for the brain…"));
-      return;
-    }
+    container.hidden = devices.size === 0;
+    if (devices.size === 0) return;
     const multiTv = devices.size > 1;
     for (const device of devices.values()) {
       let button = deviceButtons.get(device.id);
@@ -475,7 +479,9 @@
         art.onload = () => { if (artworkFor === mediaId) art.hidden = false; };
         art.src = url;
       }
-      const accent = legibleAccent(item.palette?.focus_rgb);
+      const rawFocus = item.palette?.focus_rgb;
+      const isLegacyIris = Array.isArray(rawFocus) && rawFocus[0] === 139 && rawFocus[1] === 124 && rawFocus[2] === 255;
+      const accent = isLegacyIris ? null : legibleAccent(rawFocus);
       if (accent) app.style.setProperty("--media-accent", accent);
     };
 
@@ -534,6 +540,8 @@
   function render() {
     chooseSelection();
     app.dataset.ready = String(isLive() && Boolean(activeDevice()?.online));
+    const linkNode = $("link-state");
+    if (linkNode.dataset.state) setLinkState(linkNode.dataset.state);
     renderDevices();
     renderNowPlaying();
   }
@@ -897,25 +905,46 @@
 
     const list = $("brain-facts");
     list.replaceChildren();
-    const pairCodePanel = $("pair-code-panel");
+    const pairStatus = $("pair-status");
+    const pairShare = $("pair-share");
+    const pairManual = $("pair-manual");
     const pairCodeNode = $("pair-code");
+    const copyIroh = $("copy-iroh");
     if (pairing.status === "fulfilled") {
       const info = pairing.value || {};
       const rawCode = typeof info.pair_code === "string" ? info.pair_code.trim() : "";
       const spacedCode = /^\d{6}$/.test(rawCode) ? `${rawCode.slice(0, 3)} ${rawCode.slice(3)}` : (rawCode || "······");
       pairCodeNode.dataset.raw = rawCode;
       setText(pairCodeNode, spacedCode);
-      pairCodePanel.hidden = !rawCode;
-      $("pair-manual").open = !isLive() || !rawCode;
-      setText($("iroh-id"), info.iroh_endpoint_id || "Not reported");
+      if (rawCode) {
+        const brainName = info.brain_name || "Velvet Brain";
+        pairStatus.hidden = false;
+        setText($("pair-status-title"), authToken ? "This phone is paired" : "Connected on LAN");
+        setText($("pair-status-detail"), `${brainName} is ready on this network.`);
+        pairShare.hidden = false;
+        pairShare.open = false;
+        pairManual.open = false;
+      } else {
+        pairStatus.hidden = true;
+        pairShare.hidden = true;
+        pairShare.open = false;
+        pairManual.open = true;
+      }
+      const irohId = typeof info.iroh_endpoint_id === "string" ? info.iroh_endpoint_id.trim() : "";
+      setText($("iroh-id"), irohId || "Not reported");
+      copyIroh.hidden = !irohId;
       fact(list, "Name", info.brain_name);
       fact(list, "LAN", info.lan_url);
       fact(list, "Tailscale", info.tailscale_url);
       fact(list, "Remote", info.remote_url);
     } else {
       pairCodeNode.dataset.raw = "";
-      pairCodePanel.hidden = true;
-      $("pair-manual").open = true;
+      pairStatus.hidden = true;
+      pairShare.hidden = true;
+      pairShare.open = false;
+      pairManual.open = true;
+      setText($("iroh-id"), "Not reported");
+      copyIroh.hidden = true;
     }
     if (health.status === "fulfilled" && health.value && typeof health.value === "object") {
       for (const [key, value] of Object.entries(health.value)) {
@@ -942,10 +971,16 @@
     haptic();
     $("pair-feedback").hidden = true;
     $("pair-manual").open = !isLive();
+    $("pair-share").open = false;
+    $("brain-diagnostics").open = false;
     updatePairSubmit();
     openSheet($("pairing-sheet"));
     loadPairing();
   });
+
+  for (const summary of document.querySelectorAll("details > summary")) {
+    summary.addEventListener("click", () => haptic(6));
+  }
 
   $("pair-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1004,12 +1039,6 @@
   }
 
   /* ---------- Start ---------- */
-
-  // Brand faces load without blocking; the system stack covers offline LANs.
-  const fonts = element("link");
-  fonts.rel = "stylesheet";
-  fonts.href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap";
-  document.head.append(fonts);
 
   render();
   pairFromHash().finally(connect);

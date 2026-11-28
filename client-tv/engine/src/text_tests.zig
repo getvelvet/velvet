@@ -361,7 +361,7 @@ test "settings screen and pairing modal emit balanced layout and QR element" {
     qr_count = 0;
     scissor_depth = 0;
     var saw_spaced_code = false;
-    var saw_refresh = false;
+    var saw_reload = false;
     var qr_url_ok = false;
     while (i < ready_cmds.length) : (i += 1) {
         const c = clay.Clay_RenderCommandArray_Get(&ready_arr, i);
@@ -377,12 +377,12 @@ test "settings screen and pairing modal emit balanced layout and QR element" {
             const t = c.*.renderData.text.stringContents;
             const s = t.chars[0..@intCast(t.length)];
             if (std.mem.eql(u8, s, "482 913")) saw_spaced_code = true;
-            if (std.mem.eql(u8, s, "Refresh code")) saw_refresh = true;
+            if (std.mem.eql(u8, s, "Reload")) saw_reload = true;
         }
     }
     try std.testing.expectEqual(@as(isize, 0), scissor_depth);
     try std.testing.expectEqual(@as(usize, 1), qr_count);
     try std.testing.expect(qr_url_ok);
     try std.testing.expect(saw_spaced_code);
-    try std.testing.expect(saw_refresh);
+    try std.testing.expect(saw_reload);
 }

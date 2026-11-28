@@ -1381,7 +1381,7 @@ pub const AppState = struct {
         self.pairing.loading = true;
         self.pairing.loading_secs = 0.0;
         self.pairing.load_failed = false;
-        self.pairing.action_idx = 0;
+        self.pairing.action_idx = 1;
         self.pairing.overlay_alpha.setTarget(1.0, self.reduced_motion);
         self.focus_zone = .pairing_modal;
         self.pushCommand("{\"cmd\":\"fetch_pairing\"}");

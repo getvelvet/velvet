@@ -48,8 +48,12 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val text = TextPaint(Paint.ANTI_ALIAS_FLAG)
     private val rect = RectF()
-    private val display = Typeface.create("serif", Typeface.NORMAL)
-    private val body = Typeface.create("sans-serif", Typeface.NORMAL)
+    private val display = runCatching {
+        Typeface.createFromAsset(context.assets, "fonts/Newsreader-Display.ttf")
+    }.getOrElse { Typeface.create("serif", Typeface.NORMAL) }
+    private val body = runCatching {
+        Typeface.createFromAsset(context.assets, "fonts/NotoSans-Regular.ttf")
+    }.getOrElse { Typeface.create("sans-serif", Typeface.NORMAL) }
     private val mono = Typeface.MONOSPACE
     private val halo = RadialGradient(
         260f, 120f, 1100f,
@@ -79,8 +83,8 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
         canvas.drawRect(0f, 0f, 1920f, 1080f, fill)
         fill.shader = null
 
-        label(canvas, "VELVET", 120f, 170f, 76f, TEXT, display, tracking = 0.22f)
-        label(canvas, "Standalone shell · waiting for the TV interface engine", 122f, 222f, 26f, MUTED)
+        label(canvas, "velvet", 120f, 170f, 76f, TEXT, display, tracking = -0.022f)
+        label(canvas, "Waiting for the Velvet TV interface", 122f, 222f, 26f, MUTED)
 
         // Brain card
         card(canvas, 120f, 288f, 920f, 820f)
@@ -102,7 +106,10 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
         // Pairing card
         card(canvas, 960f, 288f, 1800f, 820f)
         label(canvas, "Pair your phone", 1008f, 356f, 30f, ACCENT_TEXT, display)
-        label(canvas, state.pairCode ?: "······", 1008f, 478f, 92f, TEXT, mono, tracking = 0.08f, maxWidth = 744f)
+        val formattedCode = state.pairCode?.let { c ->
+            if (c.length == 6) "${c.substring(0, 3)} ${c.substring(3)}" else c
+        } ?: "······"
+        label(canvas, formattedCode, 1008f, 478f, 92f, TEXT, display, tracking = 0.04f, maxWidth = 744f)
         label(canvas, "Open on your phone", 1008f, 556f, 22f, MUTED)
         label(canvas, state.remoteUrl ?: "Waiting for the brain", 1008f, 598f, 30f, TEXT, maxWidth = 744f)
         label(canvas, "Iroh endpoint", 1008f, 672f, 22f, MUTED)
@@ -113,11 +120,13 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
 
         label(canvas, state.deviceLine, 120f, 892f, 26f, TEXT, maxWidth = 1680f)
         label(canvas, "Engine: $engineReason", 120f, 938f, 22f, MUTED, maxWidth = 1680f)
-        label(
-            canvas,
-            "adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url http://HOST:7420",
-            120f, 988f, 21f, MUTED, mono, maxWidth = 1680f,
-        )
+        if (BuildConfig.DEBUG) {
+            label(
+                canvas,
+                "adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url http://HOST:7420",
+                120f, 988f, 21f, MUTED, mono, maxWidth = 1680f,
+            )
+        }
         state.lastInput?.let { label(canvas, "Remote: $it", 1800f, 170f, 24f, MUTED, align = Paint.Align.RIGHT) }
     }
 

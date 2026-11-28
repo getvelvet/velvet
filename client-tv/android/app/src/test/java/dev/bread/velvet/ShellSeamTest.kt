@@ -10,6 +10,7 @@ import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -432,6 +433,14 @@ class ShellSeamTest {
         activity.onEngineCommand("""{"cmd":"fetch_pairing"}""")
         await("pairing failure") { engine.pairings.isNotEmpty() }
         assertEquals(EnginePayloads.REQUEST_FAILED, engine.pairings.last())
+    }
+
+    @Test
+    fun neonBrandDrawablesInflateCleanly() {
+        val ctx = RuntimeEnvironment.getApplication()
+        assertNotNull(ctx.getDrawable(R.drawable.velvet_banner))
+        assertNotNull(ctx.getDrawable(R.drawable.ic_velvet_background))
+        assertNotNull(ctx.getDrawable(R.drawable.ic_velvet_foreground))
     }
 
     private companion object {

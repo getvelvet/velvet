@@ -85,9 +85,9 @@ pub const Rgb = struct {
 };
 
 pub const AdaptivePalette = struct {
-    focus_rgb: [3]u8 = .{ 139, 124, 255 }, // Velvet Iris (#8B7CFF)
-    ambient_rgb: [3]u8 = .{ 22, 18, 34 }, // Deep Obsidian Plum
-    on_focus_rgb: [3]u8 = .{ 248, 247, 252 },
+    focus_rgb: [3]u8 = .{ 233, 218, 187 }, // Quiet Champagne (#E9DABB)
+    ambient_rgb: [3]u8 = .{ 24, 19, 16 }, // Smoked Espresso
+    on_focus_rgb: [3]u8 = .{ 18, 16, 14 }, // On-Accent (#12100E)
 
     pub const default = AdaptivePalette{};
 };

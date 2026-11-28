@@ -31,9 +31,9 @@ pub struct AdaptivePalette {
 impl Default for AdaptivePalette {
     fn default() -> Self {
         Self {
-            focus_rgb: [139, 124, 255],   // Velvet Iris (#8B7CFF)
-            ambient_rgb: [22, 18, 34],    // Deep Obsidian Plum
-            on_focus_rgb: [248, 247, 252],
+            focus_rgb: [233, 218, 187],   // Quiet Champagne (#E9DABB)
+            ambient_rgb: [24, 19, 16],    // Smoked Espresso
+            on_focus_rgb: [18, 16, 14],   // On-Accent (#12100E)
         }
     }
 }
