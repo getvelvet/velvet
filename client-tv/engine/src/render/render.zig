@@ -1,6 +1,7 @@
 const std = @import("std");
 const gl = @import("gl.zig").c;
-const shaders = @import("shaders.zig");
+const core = @import("../core/core.zig");
+pub const shaders = @import("shaders.zig");
 pub const text = @import("text.zig");
 const text_mod = text;
 const textures_mod = @import("textures.zig");
@@ -133,6 +134,10 @@ fn resolveLocs(comptime T: type, prog: gl.GLuint) T {
     return locs;
 }
 
+pub fn nsToMs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+}
+
 pub const GlesRenderer = struct {
     allocator: std.mem.Allocator,
     viewport_w: i32 = 1920,
@@ -185,12 +190,24 @@ pub const GlesRenderer = struct {
     text_atlas: *text_mod.TextAtlas,
     textures: textures_mod.TextureCache,
 
+    // Cached pairing QR code texture (single GL_NEAREST RGBA8 texture)
+    qr_tex: gl.GLuint = 0,
+    qr_key_buf: [core.qr.MAX_PAYLOAD_BYTES]u8 = undefined,
+    qr_key_len: usize = 0,
+
     pub fn init(allocator: std.mem.Allocator, width: i32, height: i32) !*GlesRenderer {
         const self = try allocator.create(GlesRenderer);
         const atlas = text_mod.TextAtlas.init(allocator) catch |err| {
             allocator.destroy(self);
             return err;
         };
+        std.log.info("Velvet text atlas: inflate {d:.1} ms + GL_R8 upload {d:.1} ms ({d}/{d} rows, {d} KiB baked)", .{
+            nsToMs(atlas.inflate_ns),
+            nsToMs(atlas.upload_ns),
+            atlas.used_rows,
+            text_mod.ATLAS_H,
+            text_mod.embeddedAtlasBlob().len / 1024,
+        });
 
         // From here on `self` owns the atlas, texture cache and every GL object: one cleanup path only
         // (the old per-allocation errdefers ran *in addition to* deinit and double-freed on shader failure).
@@ -204,19 +221,29 @@ pub const GlesRenderer = struct {
         };
         errdefer self.deinitEx(true);
 
-        // Compile & link all GLES 3.0 (#version 300 es) shader programs
-        self.prog_sdf_rect = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.SDF_RECT_FRAG_SRC);
-        self.prog_blur = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.BLUR_FRAG_SRC);
-        self.prog_backdrop = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.BACKDROP_COMP_FRAG_SRC);
-        self.prog_card = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.MEDIA_CARD_FRAG_SRC);
-        self.prog_pie = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.RADIAL_PIE_FRAG_SRC);
-        self.prog_scrub = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.SCRUB_BAR_FRAG_SRC);
-        self.prog_icon = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.ICON_FRAG_SRC);
-        self.prog_text = try shaders.linkProgram(shaders.TEXT_VERT_SRC, shaders.TEXT_FRAG_SRC);
-        self.prog_scrim = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.SCRIM_FRAG_SRC);
-        self.prog_logo = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.CLEARLOGO_FRAG_SRC);
-        self.prog_hole = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.VIDEO_HOLE_FRAG_SRC);
-        self.prog_glass = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.GLASS_FRAG_SRC);
+        // Compile & link all 12 GLES 3.0 (#version 300 es) shader programs (using disk binary cache when available)
+        const sh_t0 = std.time.nanoTimestamp();
+        var pcache = shaders.ProgramCache.init(allocator);
+        defer pcache.deinit();
+        self.prog_sdf_rect = try pcache.linkQuad(shaders.SDF_RECT_FRAG_SRC);
+        self.prog_blur = try pcache.linkQuad(shaders.BLUR_FRAG_SRC);
+        self.prog_backdrop = try pcache.linkQuad(shaders.BACKDROP_COMP_FRAG_SRC);
+        self.prog_card = try pcache.linkQuad(shaders.MEDIA_CARD_FRAG_SRC);
+        self.prog_pie = try pcache.linkQuad(shaders.RADIAL_PIE_FRAG_SRC);
+        self.prog_scrub = try pcache.linkQuad(shaders.SCRUB_BAR_FRAG_SRC);
+        self.prog_icon = try pcache.linkQuad(shaders.ICON_FRAG_SRC);
+        self.prog_text = try pcache.linkText(shaders.TEXT_FRAG_SRC);
+        self.prog_scrim = try pcache.linkQuad(shaders.SCRIM_FRAG_SRC);
+        self.prog_logo = try pcache.linkQuad(shaders.CLEARLOGO_FRAG_SRC);
+        self.prog_hole = try pcache.linkQuad(shaders.VIDEO_HOLE_FRAG_SRC);
+        self.prog_glass = try pcache.linkQuad(shaders.GLASS_FRAG_SRC);
+        const sh_ns: u64 = @intCast(@max(0, std.time.nanoTimestamp() - sh_t0));
+        std.log.info("Velvet shaders: {d}/12 cached, {d} compiled in {d:.1} ms (cache_enabled={})", .{
+            pcache.hits,
+            pcache.misses,
+            nsToMs(sh_ns),
+            pcache.enabled,
+        });
 
         self.cacheUniformLocations();
 
@@ -308,6 +335,7 @@ pub const GlesRenderer = struct {
             if (self.text_vbo != 0) gl.glDeleteBuffers(1, &self.text_vbo);
             if (self.blur_fbo[0] != 0) gl.glDeleteFramebuffers(2, &self.blur_fbo);
             if (self.blur_tex[0] != 0) gl.glDeleteTextures(2, &self.blur_tex);
+            if (self.qr_tex != 0) gl.glDeleteTextures(1, &self.qr_tex);
         }
         self.textures.deinitEx(gl_valid);
         self.text_atlas.deinitEx(gl_valid);
@@ -484,6 +512,7 @@ pub const GlesRenderer = struct {
             .clearlogo_image => self.drawClearlogo(bb, &elem.payload.clearlogo_image),
             .video_hole => self.drawVideoHole(bb, &elem.payload.video_hole),
             .glass_panel => self.drawGlassPanel(bb, &elem.payload.glass_panel),
+            .qr_code => self.drawQrCode(bb, &elem.payload.qr_code),
         }
     }
 
@@ -677,6 +706,62 @@ pub const GlesRenderer = struct {
         setLoc4f(self.loc_hole.uRect, bb.x, bb.y, bb.width, bb.height);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
         gl.glEnable(gl.GL_BLEND);
+    }
+
+    fn drawQrCode(self: *GlesRenderer, bb: clay.Clay_BoundingBox, qr_elem: *const custom.QrCode) void {
+        if (qr_elem.data.len == 0 or qr_elem.alpha <= 0.01) return;
+        const cached = self.qr_tex != 0 and
+            qr_elem.data.len == self.qr_key_len and
+            std.mem.eql(u8, self.qr_key_buf[0..self.qr_key_len], qr_elem.data);
+        if (!cached) {
+            const mat = core.qr.encode(qr_elem.data) orelse return;
+            const quiet: usize = 4;
+            const dim: usize = @as(usize, mat.size) + quiet * 2;
+            var rgba: [(core.qr.MAX_SIZE + 8) * (core.qr.MAX_SIZE + 8) * 4]u8 = undefined;
+            for (0..dim) |y| {
+                for (0..dim) |x| {
+                    const in_qr = x >= quiet and y >= quiet and x < quiet + mat.size and y < quiet + mat.size;
+                    const dark = in_qr and mat.get(x - quiet, y - quiet);
+                    const off = (y * dim + x) * 4;
+                    if (dark) {
+                        rgba[off + 0] = 10;
+                        rgba[off + 1] = 9;
+                        rgba[off + 2] = 8;
+                    } else {
+                        rgba[off + 0] = 242;
+                        rgba[off + 1] = 239;
+                        rgba[off + 2] = 234;
+                    }
+                    rgba[off + 3] = 255;
+                }
+            }
+            if (self.qr_tex == 0) gl.glGenTextures(1, &self.qr_tex);
+            if (self.qr_tex == 0) return;
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.qr_tex);
+            gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
+            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, @intCast(dim), @intCast(dim), 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &rgba);
+            gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
+
+            const copy_len = @min(qr_elem.data.len, self.qr_key_buf.len);
+            @memcpy(self.qr_key_buf[0..copy_len], qr_elem.data[0..copy_len]);
+            self.qr_key_len = copy_len;
+        }
+
+        gl.glUseProgram(self.prog_logo);
+        gl.glBindVertexArray(self.quad_vao);
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.qr_tex);
+        setLoc2f(self.loc_logo.uVirtualRes, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setLoc4f(self.loc_logo.uRect, @floor(bb.x), @floor(bb.y), @floor(bb.width), @floor(bb.height));
+        setLoc1f(self.loc_logo.uTint, 0.0);
+        setLoc1f(self.loc_logo.uAlpha, qr_elem.alpha);
+        setLoc1f(self.loc_logo.uInvert, 0.0);
+        setLoc2f(self.loc_logo.uLumaRange, 0.0, 1.0);
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
 
     const MAX_WRAP_LINES: usize = 4;

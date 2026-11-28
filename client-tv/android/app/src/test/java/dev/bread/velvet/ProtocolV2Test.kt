@@ -117,13 +117,50 @@ class ProtocolV2Test {
     }
 
     @Test
-    fun theBridgeDeclaresAllThirteenContractExports() {
+    fun parsesPlaybackPlay() {
+        assertEquals(EngineCommand.PlaybackPlay, parse("""{"cmd":"playback_play"}"""))
+    }
+
+    @Test
+    fun parsesSubtitleSettingsAndSafeRect() {
+        assertEquals(
+            EngineCommand.SetSubtitleSettings(
+                CaptionStyle.OFF,
+                CaptionSize.LARGE,
+                StreamStyling.AS_AUTHORED,
+                reducedMotion = true,
+            ),
+            parse("""{"cmd":"set_subtitle_settings","style":"off","size":"large","stream_styling":"as_authored","reduced_motion":true}"""),
+        )
+        assertEquals(
+            EngineCommand.SetSubtitleSettings(
+                CaptionStyle.GLASS,
+                CaptionSize.DEFAULT,
+                StreamStyling.VELVET,
+                reducedMotion = false,
+            ),
+            parse("""{"cmd":"set_subtitle_settings","style":"unknown","size":"nope","stream_styling":"bad"}"""),
+        )
+        assertEquals(
+            EngineCommand.CaptionSafeRect(
+                CaptionSafeRect(0f, 196f, 1920f, 868f, osdVisible = true, hidden = true),
+            ),
+            parse("""{"cmd":"caption_safe_rect","left":0,"top":196,"right":1920,"bottom":868,"osd_visible":true,"hidden":true}"""),
+        )
+    }
+
+    @Test
+    fun theBridgeDeclaresAllSixteenContractExports() {
         val natives = Class.forName("dev.bread.velvet.VelvetNativeBridge", false, javaClass.classLoader)
             .declaredMethods.filter { Modifier.isNative(it.modifiers) }
             .associate { method -> method.name to method.parameterTypes.map { it.simpleName } }
-        assertEquals(13, natives.size)
+        assertEquals(16, natives.size)
+        assertEquals(listOf("String"), natives["nativeSetShaderCacheDir"])
         assertEquals(listOf("String", "boolean"), natives["nativeSetFeedJson"])
         assertEquals(listOf("String"), natives["nativeSetDiscoveryJson"])
         assertEquals(listOf("String"), natives["nativeSetSeriesJson"])
+        assertEquals(listOf("String"), natives["nativeSetPairingJson"])
+        assertEquals(EngineCommand.FetchPairing, EngineCommand.parse("""{"cmd":"fetch_pairing"}"""))
+        assertEquals(listOf("String", "String", "String"), natives["nativeSetSubtitleSettings"])
     }
 }

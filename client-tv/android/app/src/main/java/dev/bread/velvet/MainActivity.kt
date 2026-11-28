@@ -27,7 +27,6 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.media3.common.MimeTypes
 import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.SubtitleView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -50,8 +49,10 @@ class MainActivity :
     private lateinit var artwork: ArtworkLoader
     private lateinit var playback: VelvetPlaybackController
     private lateinit var root: FrameLayout
-    private lateinit var subtitles: SubtitleView
+    private lateinit var subtitles: VelvetSubtitleView
     private lateinit var notice: TextView
+
+    internal val subtitleView: VelvetSubtitleView get() = subtitles
 
     /** Where UI data goes; null while the fallback canvas is showing. Tests record it here. */
     @Volatile
@@ -76,6 +77,7 @@ class MainActivity :
         override fun removeEldestEntry(eldest: Map.Entry<String, JSONObject>) = size > MAX_BROWSED_ITEMS
     }
     private val episodeProgress = EpisodeProgress()
+    private val responses = ResponseCache(SystemClock::elapsedRealtime)
     private var discoveryLoaded = false
 
     /** The most recent resolve, which `play_stream` commands pick from. */
@@ -121,7 +123,8 @@ class MainActivity :
     private var trailerKeyAt = Long.MIN_VALUE / 2
     /** A `set_trailer_muted` that may arrive while the trailer is still being looked up. */
     private var trailerMuteOverride: Boolean? = null
-    private var lastInputAt = 0L
+    private var lastTrailerMuted = true
+    private var lastInputAt = Long.MIN_VALUE / 2
 
     private var trackNote: String? = null
     private var trackNoteUntil = 0L
@@ -238,6 +241,26 @@ class MainActivity :
 
     private fun preferences() = getSharedPreferences(PREFS, MODE_PRIVATE)
 
+    private fun loadCaptionSettings(): CaptionSettings {
+        val prefs = preferences()
+        return CaptionSettings(
+            style = CaptionStyle.fromWire(prefs.getString(PREF_SUB_STYLE, null)) ?: CaptionStyle.GLASS,
+            size = CaptionSize.fromWire(prefs.getString(PREF_SUB_SIZE, null)) ?: CaptionSize.DEFAULT,
+            streamStyling = StreamStyling.fromWire(prefs.getString(PREF_SUB_STREAM_STYLING, null))
+                ?: StreamStyling.VELVET,
+            reducedMotion = prefs.getBoolean(PREF_REDUCED_MOTION, false),
+        )
+    }
+
+    private fun saveCaptionSettings(settings: CaptionSettings) {
+        preferences().edit()
+            .putString(PREF_SUB_STYLE, settings.style.wire)
+            .putString(PREF_SUB_SIZE, settings.size.wire)
+            .putString(PREF_SUB_STREAM_STYLING, settings.streamStyling.wire)
+            .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
+            .apply()
+    }
+
     private fun applyIntentExtras(intent: Intent?) {
         val editor = preferences().edit()
         intent?.getStringExtra(EXTRA_BRAIN_URL)?.let { raw ->
@@ -298,18 +321,16 @@ class MainActivity :
         videoFrame.addView(SurfaceView(this), FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         root.addView(videoFrame, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
 
-        subtitles = SubtitleView(this)
-        subtitles.setUserDefaultStyle()
-        subtitles.setUserDefaultTextSize()
-        subtitles.setBottomPaddingFraction(0.08f)
+        subtitles = VelvetSubtitleView(this)
+        subtitles.setSettings(loadCaptionSettings())
         root.addView(subtitles, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         notice = TextView(this)
-        notice.setTextColor(Color.parseColor("#EBE9F5"))
+        notice.setTextColor(Color.parseColor("#F2EFEA"))
         notice.setTextSize(TypedValue.COMPLEX_UNIT_PX, resources.displayMetrics.heightPixels / 1080f * 24)
         notice.background = GradientDrawable().apply {
-            setColor(Color.parseColor("#F2100E17"))
-            setStroke(2, Color.parseColor("#43414C"))
+            setColor(Color.parseColor("#F2181310"))
+            setStroke(2, Color.parseColor("#38F2EFEA"))
             cornerRadius = 999f
         }
         val pad = resources.displayMetrics.heightPixels / 1080 * 20
@@ -326,6 +347,8 @@ class MainActivity :
     /** Surfaces sit right above the video; subtitles and notices stay on top of both. */
     private fun attachEngine() {
         val view = VelvetEngineView(this, this)
+        val saved = loadCaptionSettings()
+        view.setSubtitleSettings(saved.style.wire, saved.size.wire, saved.streamStyling.wire)
         engine = view
         engineView = view
         root.addView(view, 1, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -385,6 +408,7 @@ class MainActivity :
         mediaIndex.clear()
         browsedItems.clear()
         episodeProgress.clear()
+        responses.clear()
         shownSeries = null
         seriesRefreshGeneration++
         discoveryLoaded = false
@@ -394,6 +418,7 @@ class MainActivity :
         seasonGeneration++
         engine?.setDiscoveryJson(JSONObject().put("categories", JSONArray()).toString())
         engine?.setHomeJson(JSONObject().put("brain_name", "").put("rails", JSONArray()).toString())
+        engine?.setPairingJson("{}")
         updateFallback { it.copy(pairCode = null, remoteUrl = null, library = null, status = null) }
         showNotice("Brain: $next")
         if (started) connect()
@@ -451,7 +476,9 @@ class MainActivity :
 
     /** One path for the physical remote and the phone remote. */
     private fun onInput(action: DpadAction) {
-        touchOsd()
+        val fallbackOsdVisible = playback.mode == VelvetPlaybackController.Mode.MEDIA &&
+            (playback.snapshot().paused || SystemClock.elapsedRealtime() - lastInputAt < OSD_MS)
+        if (action != DpadAction.BACK) touchOsd()
         updateFallback { it.copy(lastInput = action.wire.replace('_', ' ')) }
         if (action == DpadAction.TRAILER) trailerKeyAt = SystemClock.elapsedRealtime()
         val view = engine
@@ -481,7 +508,20 @@ class MainActivity :
                     sourcesGeneration++
                     view?.sendDpad(action)
                 }
-                action == DpadAction.BACK -> stopEverything()
+                action == DpadAction.BACK && view != null -> {
+                    clearTrackNote()
+                    view.sendDpad(action)
+                }
+                action == DpadAction.BACK -> {
+                    if (fallbackOsdVisible) {
+                        lastInputAt = Long.MIN_VALUE / 2
+                        clearTrackNote()
+                        if (playback.snapshot().paused) playback.play()
+                        syncPlayback()
+                    } else {
+                        stopEverything()
+                    }
+                }
                 view != null -> view.sendDpad(action)
                 else -> fallbackPlaybackInput(action)
             }
@@ -599,18 +639,34 @@ class MainActivity :
             }
             is EngineCommand.SetTrailerMuted -> {
                 trailerMuteOverride = command.muted
+                lastTrailerMuted = command.muted
                 playback.setTrailerMuted(command.muted)
             }
             is EngineCommand.LoadFeed -> loadFeed(command)
             is EngineCommand.LoadSeries -> loadSeries(command)
             is EngineCommand.LoadSeason -> loadSeason(command)
             EngineCommand.PlaybackToggle -> playback.toggle()
+            EngineCommand.PlaybackPlay -> playback.play()
             is EngineCommand.Seek ->
                 if (command.relative) playback.seekBy(command.secs) else playback.seekTo(command.secs)
             EngineCommand.CycleAudio -> cycleAudio()
             EngineCommand.CycleSubtitle -> cycleSubtitle()
             is EngineCommand.Search -> search(command.query)
+            EngineCommand.FetchPairing -> brain.fetchPairing {
+                engine?.setPairingJson(EnginePayloads.REQUEST_FAILED)
+            }
             is EngineCommand.LoadArt -> artwork.request(ArtRequest(command.key, ArtVariant.fromPath(command.key)))
+            is EngineCommand.SetSubtitleSettings -> {
+                val updated = CaptionSettings(
+                    style = command.style,
+                    size = command.size,
+                    streamStyling = command.streamStyling,
+                    reducedMotion = command.reducedMotion,
+                )
+                saveCaptionSettings(updated)
+                subtitles.setSettings(updated)
+            }
+            is EngineCommand.CaptionSafeRect -> subtitles.setSafeRect(command.rect)
             EngineCommand.StopPlayback -> stopEverything()
             EngineCommand.Exit -> moveTaskToBack(true)
         }
@@ -618,6 +674,8 @@ class MainActivity :
 
     override fun onEngineRecreated() {
         artwork.reset(brainUrl)
+        val saved = loadCaptionSettings()
+        engine?.setSubtitleSettings(saved.style.wire, saved.size.wire, saved.streamStyling.wire)
         publishHome() // without moving a search rail to the front
         home?.let { artwork.prefetch(ArtworkPlan.forHome(it)) }
         searchResults?.let { requestSearchArt(it.second) }
@@ -671,6 +729,7 @@ class MainActivity :
     }
 
     override fun onPairing(info: JSONObject) {
+        engine?.setPairingJson(info.toString())
         updateFallback {
             it.copy(
                 pairCode = info.str("pair_code"),
@@ -726,21 +785,54 @@ class MainActivity :
 
     private fun requestSearchArt(results: JSONArray) {
         if (engine == null) return
-        // request() pushes to the front of the queue, so go backwards to load in order.
-        results.objects().take(SEARCH_ART).asReversed().forEach { item ->
+        results.objects().take(SEARCH_ART).forEach { item ->
             item.str("poster_path")?.let { artwork.request(ArtRequest(it, ArtVariant.POSTER)) }
         }
     }
 
     // ---- Feeds and series -----------------------------------------------------------------
 
+    /**
+     * Answers from [responses] at once when it can, and otherwise asks the brain. [titles]
+     * says whose progress an answer shows, or null if it is not worth keeping. A null [key]
+     * is never cached.
+     */
+    private fun cachedFetch(
+        key: String?,
+        fetch: ((Result<Pair<String, JSONObject>>) -> Unit) -> Unit,
+        titles: (JSONObject) -> Set<String>?,
+        done: (Result<Pair<String, JSONObject>>) -> Unit,
+    ) {
+        if (key == null) return fetch(done)
+        val hit = responses.get(key)
+        if (hit != null) return done(Result.success(hit to JSONObject(hit)))
+        val asked = responses.revision
+        fetch { result ->
+            // Before [done], which edits the parsed object.
+            result.onSuccess { (raw, body) -> titles(body)?.let { responses.put(key, raw, it, asked) } }
+            done(result)
+        }
+    }
+
+    /** Only an answer with something in it: an empty one should be asked for again. */
+    private fun showTitles(tmdbId: Long, body: JSONObject): Set<String>? =
+        if (body.has("item") || (body.optJSONArray("episodes")?.length() ?: 0) > 0) {
+            setOf(ResponseCache.showTag(tmdbId))
+        } else {
+            null
+        }
+
     private fun loadFeed(command: EngineCommand.LoadFeed) {
         // A new feed also orphans the old one's next page. An append never orphans a first page.
         val appendGeneration = ++feedAppendGeneration
         val replaceGeneration = if (command.append) feedGeneration else ++feedGeneration
-        brain.fetchFeed(command.feed, command.page) { result ->
-            if (replaceGeneration != feedGeneration) return@fetchFeed
-            if (command.append && appendGeneration != feedAppendGeneration) return@fetchFeed
+        cachedFetch(
+            key = ResponseCache.feedKey(command.feed).takeIf { command.page == 1 && !command.append },
+            fetch = { brain.fetchFeed(command.feed, command.page, it) },
+            titles = { feed -> ResponseCache.feedTitles(feed).takeIf { it.isNotEmpty() } },
+        ) { result ->
+            if (replaceGeneration != feedGeneration) return@cachedFetch
+            if (command.append && appendGeneration != feedAppendGeneration) return@cachedFetch
             result.onSuccess { (raw, feed) ->
                 feed.optJSONArray("items")?.objects()?.forEach(::indexBrowsed)
                 engine?.setFeedJson(raw, command.append)
@@ -758,8 +850,12 @@ class MainActivity :
         val generation = ++seriesGeneration
         seasonGeneration++ // a season still loading belongs to the previous show
         shownSeries = ShownSeries(command.tmdbId, command.mediaId, null)
-        brain.fetchSeries(command.tmdbId) { result ->
-            if (generation != seriesGeneration) return@fetchSeries
+        cachedFetch(
+            key = ResponseCache.seriesKey(command.tmdbId),
+            fetch = { brain.fetchSeries(command.tmdbId, it) },
+            titles = { showTitles(command.tmdbId, it) },
+        ) { result ->
+            if (generation != seriesGeneration) return@cachedFetch
             result.onSuccess { (raw, series) ->
                 indexSeries(command.tmdbId, command.mediaId, series)
                 shownSeries?.takeIf { it.tmdbId == command.tmdbId && it.season == null }?.let {
@@ -781,8 +877,12 @@ class MainActivity :
             shownSeries?.takeIf { it.tmdbId == command.tmdbId }?.mediaId,
             command.season,
         )
-        brain.fetchSeason(command.tmdbId, command.season) { result ->
-            if (generation != seasonGeneration) return@fetchSeason
+        cachedFetch(
+            key = ResponseCache.seasonKey(command.tmdbId, command.season),
+            fetch = { brain.fetchSeason(command.tmdbId, command.season, it) },
+            titles = { showTitles(command.tmdbId, it) },
+        ) { result ->
+            if (generation != seasonGeneration) return@cachedFetch
             result.onSuccess { (raw, season) ->
                 episodeProgress.rememberAll(command.tmdbId, season.optJSONArray("episodes"))
                 engine?.setSeriesJson(raw)
@@ -1088,6 +1188,7 @@ class MainActivity :
         trailerMuteOverride = null
         // Dwell previews are silent; a deliberate press of the Trailer key gets sound.
         val muted = command.muted ?: (SystemClock.elapsedRealtime() - trailerKeyAt > TRAILER_KEY_WINDOW_MS)
+        lastTrailerMuted = muted
 
         fun start(result: Result<JSONObject>) {
             if (generation != trailerGeneration) return
@@ -1139,6 +1240,16 @@ class MainActivity :
         syncPlayback()
     }
 
+    private fun clearTrackNote() {
+        val active = SystemClock.elapsedRealtime() < trackNoteUntil
+        trackNote = null
+        trackNoteUntil = 0L
+        if (!active) return
+        main.removeCallbacks(hideNotice)
+        hideNotice.run()
+        syncPlayback()
+    }
+
     private fun showNotice(message: String, persist: Boolean = false) {
         main.removeCallbacks(hideNotice)
         notice.text = message
@@ -1166,7 +1277,10 @@ class MainActivity :
     override fun onTrailerFinished() = endTrailer()
 
     override fun onPlaybackError(mode: VelvetPlaybackController.Mode, message: String) {
-        if (mode == VelvetPlaybackController.Mode.TRAILER) endTrailer()
+        if (mode == VelvetPlaybackController.Mode.TRAILER) {
+            endTrailer()
+            if (!lastTrailerMuted) showNotice("Trailer unavailable")
+        }
         if (mode == VelvetPlaybackController.Mode.MEDIA) {
             if (tryNextAutoFallback(playGeneration)) return
             showNotice("Playback failed ($message). Hold OK for other sources.")
@@ -1184,10 +1298,13 @@ class MainActivity :
         val report = ProgressReports.build(context, positionSecs, durationSecs, ended) ?: return
         // Replaying right away must resume from here, even before the home refresh lands.
         mediaIndex[context.mediaId]?.put("progress", report)
-        episodeProgress.remember(
-            EpisodeProgress.tmdbIdOf(context), context.season, context.episode, report,
-        )
+        val tmdbId = EpisodeProgress.tmdbIdOf(context)
+        episodeProgress.remember(tmdbId, context.season, context.episode, report)
+        // Now, and again once the brain has it: an answer fetched in between may predate it.
+        val title = ResponseCache.titleTag(context.kind, tmdbId, context.mediaId)
+        responses.invalidate(title)
         brain.postProgress(report) {
+            responses.invalidate(title)
             if (refreshAfter) {
                 brain.refreshHome()
                 refreshShownSeries(context)
@@ -1217,6 +1334,12 @@ class MainActivity :
                 VelvetPlaybackController.Mode.IDLE -> VelvetEngineView.PlaybackState(false, false, 0f, 0f, "", "")
             },
         )
+        if (!media) {
+            subtitles.setSafeRect(CaptionSafeRect.RESTING, animate = false)
+        } else if (engine == null) {
+            val osdVisible = snapshot.paused || now - lastInputAt < OSD_MS
+            subtitles.setSafeRect(if (osdVisible) CaptionSafeRect.OSD_OPEN else CaptionSafeRect.RESTING)
+        }
         if (fallback != null) {
             updateFallback {
                 val trailerOnScreen = snapshot.mode == VelvetPlaybackController.Mode.TRAILER && snapshot.videoVisible
@@ -1295,6 +1418,10 @@ class MainActivity :
         private const val PREF_BRAIN_URL = "brain_url"
         private const val PREF_AUDIO_OUTPUT = "audio_output"
         private const val PREF_DEVICE_ID = "device_id"
+        private const val PREF_SUB_STYLE = "sub_style"
+        private const val PREF_SUB_SIZE = "sub_size"
+        private const val PREF_SUB_STREAM_STYLING = "sub_stream_styling"
+        private const val PREF_REDUCED_MOTION = "reduced_motion"
 
         private const val TICK_MS = 250L
         private const val OSD_MS = 4_000L

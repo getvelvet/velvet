@@ -1025,9 +1025,12 @@ test "source picker: Back while resolving drops the late reply; playback ending 
     app.onDpad(.back);
 
     // Picker opened from the OSD, then playback stops underneath: picker closes, focus returns.
+    drainCmds(&app);
     app.setPlaybackState(true, false, 10, 100, "Constantine", "4K");
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\"");
     app.onDpad(.long_select); // OSD long-press -> Sources
     try std.testing.expect(app.source_picker.open);
+    try expectCmd(&app, "\"hidden\":true");
     try expectCmd(&app, "fetch_streams");
     app.setPlaybackState(false, false, 0, 0, "", "");
     try std.testing.expect(!app.source_picker.open);
@@ -1044,7 +1047,9 @@ test "OSD Sources resolves the title that is actually playing, not the browse fo
     // Playing S2E5 of a series started elsewhere (e.g. episode row)
     app.rememberPlayForTest("series:105248", 2, 5);
     app.setPlaybackState(true, false, 10, 100, "Cyberpunk: Edgerunners", "4K");
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\"");
     app.onDpad(.long_select);
+    try expectCmd(&app, "\"hidden\":true");
     try expectCmd(&app, "\"media_id\":\"series:105248\",\"season\":2,\"episode\":5");
 }
 
@@ -1057,4 +1062,475 @@ test "search backspace removes a whole UTF-8 codepoint" {
     app.pressSearchKey(state.KEYBOARD_GRID_KEYS + 1); // DEL
     try std.testing.expectEqualStrings("sh", app.searchQuery());
     drainCmds(&app);
+}
+
+test "playback Back dismisses visible OSD without stopping, then second Back stops playback" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    app.setPlaybackState(true, false, 120.0, 7200.0, "Constantine", "4K");
+    for (0..20) |_| app.update(0.05);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expect(app.osd_alpha.value > 0.85);
+    drainCmds(&app);
+
+    // Move to Subtitles pill, then press Back -> hides OSD, resets control to .scrub, keeps playing.
+    app.onDpad(.down);
+    app.onDpad(.right); // .stop
+    app.onDpad(.right); // .audio
+    app.onDpad(.right); // .subtitles
+    try std.testing.expectEqual(types.OsdControl.subtitles, app.playback.osd_control);
+    app.onDpad(.back);
+    try std.testing.expect(app.playback.active);
+    try std.testing.expectEqual(@as(f32, 0.0), app.osd_alpha.target);
+    try std.testing.expectEqual(@as(f32, 0.0), app.playback.osd_timer);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    try std.testing.expect(!app.isOsdVisible());
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":980,\"osd_visible\":false,\"hidden\":false");
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // Immediately pressing Back again (even before fade completes) stops playback.
+    app.onDpad(.back);
+    try expectCmd(&app, "{\"cmd\":\"stop\"}");
+    try std.testing.expect(!app.playback.active);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+}
+
+test "playback Back during auto-hide fade dismisses OSD instead of stopping" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 60.0, 3600.0, "Constantine", "4K");
+    for (0..80) |_| app.update(0.05); // 4.0s -> osd_timer hits 0, target -> 0
+    app.update(0.02); // still visibly fading out (value > 0.05)
+    try std.testing.expectEqual(@as(f32, 0.0), app.playback.osd_timer);
+    try std.testing.expectEqual(@as(f32, 0.0), app.osd_alpha.target);
+    try std.testing.expect(app.osd_alpha.value > 0.05);
+    try std.testing.expect(!app.osd_dismissed_by_back);
+    try std.testing.expect(app.isOsdVisible());
+    drainCmds(&app);
+
+    app.onDpad(.back);
+    try std.testing.expect(app.playback.active);
+    try std.testing.expect(app.osd_dismissed_by_back);
+    try std.testing.expect(!app.isOsdVisible());
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":980,\"osd_visible\":false,\"hidden\":false");
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // Second Back with nothing on screen stops playback.
+    app.onDpad(.back);
+    try expectCmd(&app, "{\"cmd\":\"stop\"}");
+    try std.testing.expect(!app.playback.active);
+}
+
+test "playback Back while paused resumes full-screen video and ignores stale pause ticks" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, true, 300.0, 7200.0, "Constantine", "4K");
+    for (0..20) |_| app.update(0.05);
+    try std.testing.expect(app.playback.paused);
+    try std.testing.expect(app.isOsdVisible());
+    drainCmds(&app);
+
+    app.onDpad(.back);
+    try std.testing.expect(app.playback.active);
+    try std.testing.expect(!app.playback.paused);
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expectEqual(@as(f32, 0.0), app.osd_alpha.target);
+    try expectCmd(&app, "{\"cmd\":\"playback_play\"}");
+
+    // Stale ticker frame reporting paused=true before shell processes playback_play is ignored.
+    app.setPlaybackState(true, true, 300.0, 7200.0, "Constantine", "4K");
+    try std.testing.expect(!app.playback.paused);
+    try std.testing.expect(!app.isOsdVisible());
+
+    // Matching ticker frame reporting paused=false completes handoff without re-waking OSD.
+    app.setPlaybackState(true, false, 301.0, 7200.0, "Constantine", "4K");
+    try std.testing.expect(!app.playback.paused);
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expect(!app.osd_resume_pending);
+
+    // A later genuine pause still wakes the OSD.
+    app.setPlaybackState(true, true, 305.0, 7200.0, "Constantine", "4K");
+    try std.testing.expect(app.playback.paused);
+    try std.testing.expect(app.isOsdVisible());
+}
+
+test "OSD explicit Stop pill navigation, execution, and stale tick guard" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    app.setPlaybackState(true, false, 400.0, 7200.0, "Constantine", "4K");
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+
+    // Down from scrub lands on Pause/Resume (not Stop); Right steps Pause -> Stop -> Audio -> Subtitles -> Sources.
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.stop, app.playback.osd_control);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.audio, app.playback.osd_control);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.subtitles, app.playback.osd_control);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.sources, app.playback.osd_control);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.sources, app.playback.osd_control);
+
+    // Navigate back to Stop and press Select.
+    app.onDpad(.left);
+    app.onDpad(.left);
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.OsdControl.stop, app.playback.osd_control);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"stop\"}");
+    try std.testing.expect(!app.playback.active);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Stale playing=true tick before shell stops is ignored.
+    app.setPlaybackState(true, false, 400.0, 7200.0, "Constantine", "4K");
+    try std.testing.expect(!app.playback.active);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Once shell reports IDLE, a new playback session enters normally.
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    app.setPlaybackState(true, false, 10.0, 7200.0, "The Sea Beast", "4K");
+    try std.testing.expect(app.playback.active);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try std.testing.expect(app.isOsdVisible());
+}
+
+test "OSD 4-second auto-hide resets osd_control to scrub so blind Select pauses instead of stopping" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 500.0, 7200.0, "Constantine", "4K");
+    app.onDpad(.down);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.stop, app.playback.osd_control);
+
+    for (0..82) |_| app.update(0.05); // > 4.0s auto-hide
+    try std.testing.expectEqual(@as(f32, 0.0), app.playback.osd_timer);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"playback_toggle\"}");
+    try std.testing.expect(app.playback.active);
+}
+
+test "source picker over video closes on Back, then next Back hides OSD, then third Back stops" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    app.setPlaybackState(true, false, 100.0, 7200.0, "Constantine", "4K");
+    for (0..20) |_| app.update(0.05);
+    app.onDpad(.long_select);
+    try std.testing.expect(app.source_picker.open);
+    drainCmds(&app);
+
+    // 1st Back: closes source picker only; playback & OSD remain active.
+    app.onDpad(.back);
+    try std.testing.expect(!app.source_picker.open);
+    try std.testing.expect(app.playback.active);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":196,\"right\":1920,\"bottom\":868,\"osd_visible\":true,\"hidden\":false");
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // 2nd Back: hides OSD; playback still active.
+    app.onDpad(.back);
+    try std.testing.expect(app.playback.active);
+    try std.testing.expect(!app.isOsdVisible());
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":980,\"osd_visible\":false,\"hidden\":false");
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // 3rd Back: stops playback.
+    app.onDpad(.back);
+    try expectCmd(&app, "{\"cmd\":\"stop\"}");
+    try std.testing.expect(!app.playback.active);
+}
+
+test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behavior" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    // Move focus to Drawer and select Settings (drawer_idx == 4).
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.FocusZone.drawer, app.focus_zone);
+    while (app.drawer_idx < 4) app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.settings, app.section);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 0), app.settings_idx);
+
+    // Row 0 invokes Phone Pairing modal and dispatches fetch_pairing.
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(app.pairing.open);
+    try std.testing.expect(app.pairing.loading);
+    try std.testing.expectEqual(types.FocusZone.pairing_modal, app.focus_zone);
+    try expectCmd(&app, "{\"cmd\":\"fetch_pairing\"}");
+
+    // Back returns focus to Settings row 0.
+    app.onDpad(.back);
+    try std.testing.expect(!app.pairing.open);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 0), app.settings_idx);
+
+    // Rows 1, 2, 3 toggle reduced_motion, instant_trailer_enabled, optical_spdif_mode.
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expect(app.reduced_motion);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expect(app.instant_trailer_enabled);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expect(!app.optical_spdif_mode);
+}
+
+test "pairing modal parses payload, builds QR URL, refreshes, handles errors and auto-closes" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    app.openPairingModal();
+    drainCmds(&app);
+
+    const payload =
+        \\{"brain_name":"Theater Brain","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://theater.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
+    ;
+    try app.setPairingJson(payload);
+    try std.testing.expect(!app.pairing.loading);
+    try std.testing.expect(!app.pairing.load_failed);
+    const info = app.pairing.info orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Theater Brain", info.brain_name);
+    try std.testing.expectEqualStrings("482913", info.pair_code);
+    try std.testing.expectEqualStrings("http://theater.ts.net:7420", info.tailscale_url.?);
+
+    var qr_buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("http://192.168.1.50:7420/remote#pair=482913", app.pairingQrUrl(&qr_buf));
+
+    // Default focus is Action 1 (Close) so accidental OK does not reload; left selects Action 0 (Reload).
+    try std.testing.expectEqual(@as(usize, 1), app.pairing.action_idx);
+    app.onDpad(.left);
+    try std.testing.expectEqual(@as(usize, 0), app.pairing.action_idx);
+    app.onDpad(.select);
+    try std.testing.expect(app.pairing.loading);
+    try expectCmd(&app, "{\"cmd\":\"fetch_pairing\"}");
+
+    // Failed fetch stops spinner, marks load_failed, and preserves prior info.
+    try std.testing.expectError(error.UnexpectedEndOfInput, app.setPairingJson(""));
+    try std.testing.expect(!app.pairing.loading);
+    try std.testing.expect(app.pairing.load_failed);
+    try std.testing.expect(app.pairing.info != null);
+
+    // Timeout stops spinning cleanly (AppState.update clamps dt to 0.1s).
+    app.onDpad(.select);
+    drainCmds(&app);
+    var t: usize = 0;
+    while (t < 125) : (t += 1) app.update(0.1);
+    try std.testing.expect(!app.pairing.loading);
+    try std.testing.expect(app.pairing.load_failed);
+
+    // Action 1 is Close; right -> select closes modal.
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 1), app.pairing.action_idx);
+    app.onDpad(.select);
+    try std.testing.expect(!app.pairing.open);
+
+    // Clearing with empty JSON drops cached pairing info.
+    try app.setPairingJson("{}");
+    try std.testing.expect(app.pairing.info == null);
+    try std.testing.expect(!app.pairing.load_failed);
+
+    // Playback auto-closes an open pairing modal.
+    app.openPairingModal();
+    drainCmds(&app);
+    app.setPlaybackState(true, false, 10.0, 100.0, "Movie", "4K");
+    try std.testing.expect(!app.pairing.open);
+}
+
+test "Settings subtitle controls cycle all 4 styles, sizes, and stream styling" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Hydrate persisted state without emitting commands
+    app.setSubtitleSettings("cinema", "large", "as_authored");
+    try std.testing.expectEqual(types.SubtitleStyle.cinema, app.subtitle_style);
+    try std.testing.expectEqual(types.SubtitleSize.large, app.subtitle_size);
+    try std.testing.expectEqual(types.StreamStyling.as_authored, app.stream_styling);
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // Reset to defaults via hydration
+    app.setSubtitleSettings("glass", "default", "velvet");
+
+    // Navigate to Settings via Drawer (Movies -> TV -> Anime -> Search -> Settings = 4 downs)
+    app.onDpad(.left);
+    try std.testing.expect(app.drawerOpen());
+    for (0..4) |_| app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.settings, app.section);
+    try std.testing.expect(!app.drawerOpen());
+    drainCmds(&app);
+
+    // Row 1 (Reduced motion) emits set_subtitle_settings with reduced_motion=true
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 1), app.settings_idx);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"set_subtitle_settings\",\"style\":\"glass\",\"size\":\"default\",\"stream_styling\":\"velvet\",\"reduced_motion\":true");
+
+    // Move to Row 4 (Subtitle style) and cycle glass -> cinema -> high_contrast -> off -> glass
+    for (0..3) |_| app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 4), app.settings_idx);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SubtitleStyle.cinema, app.subtitle_style);
+    try expectCmd(&app, "\"style\":\"cinema\"");
+
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.SubtitleStyle.high_contrast, app.subtitle_style);
+    try expectCmd(&app, "\"style\":\"high_contrast\"");
+
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SubtitleStyle.off, app.subtitle_style);
+    try expectCmd(&app, "\"style\":\"off\"");
+
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SubtitleStyle.glass, app.subtitle_style);
+    try expectCmd(&app, "\"style\":\"glass\"");
+
+    // Row 5 (Subtitle size): default -> large -> small -> default
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SubtitleSize.large, app.subtitle_size);
+    try expectCmd(&app, "\"size\":\"large\"");
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SubtitleSize.small, app.subtitle_size);
+    try expectCmd(&app, "\"size\":\"small\"");
+
+    // Row 6 (Stream styling): velvet -> as_authored -> velvet
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.StreamStyling.as_authored, app.stream_styling);
+    try expectCmd(&app, "\"stream_styling\":\"as_authored\"");
+
+    // Left still opens drawer from subtitle rows
+    app.onDpad(.left);
+    try std.testing.expect(app.drawerOpen());
+}
+
+test "caption_safe_rect emits only on state transitions across OSD, auto-hide, and Source Picker" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    // Steady idle frames emit nothing
+    for (0..5) |_| app.update(0.05);
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // Starting playback wakes OSD -> emits OSD_OPEN safe rect once
+    app.setPlaybackState(true, false, 10.0, 3600.0, "Constantine", "4K");
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":196,\"right\":1920,\"bottom\":868,\"osd_visible\":true,\"hidden\":false");
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // Steady frames while OSD visible emit zero duplicates
+    for (0..10) |_| app.update(0.05);
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // Auto-hide timer expiring returns to RESTING safe rect once
+    for (0..80) |_| app.update(0.05);
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":980,\"osd_visible\":false,\"hidden\":false");
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // Opening Source Picker emits hidden=true; closing restores OSD open rect
+    app.onDpad(.long_select);
+    try expectCmd(&app, "\"hidden\":true");
+    try expectCmd(&app, "fetch_streams");
+    app.onDpad(.back);
+    try expectCmd(&app, "\"osd_visible\":true,\"hidden\":false");
+}
+
+test "trailer key opens framed Detail cinema trailer stage unmuted and restores caller screen" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    // 1. From content_grid -> Detail with unmuted framed trailer, Back restores Browse.
+    app.onDpad(.down); // top_tabs -> content_grid
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    drainCmds(&app);
+    app.onDpad(.trailer);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
+    try std.testing.expect(!app.trailer_muted);
+    try expectCmd(&app, "\"cmd\":\"play_trailer\"");
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // 2. From top_tabs -> Detail with unmuted framed trailer, Back restores top_tabs.
+    app.onDpad(.up);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    drainCmds(&app);
+    app.onDpad(.trailer);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try std.testing.expect(!app.trailer_muted);
+    try expectCmd(&app, "\"muted\":false");
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // 3. From Genres category_strip -> Detail, Back restores category_strip.
+    while (app.tab != .genres) app.onDpad(.right);
+    const genre_feed = try feedJson(alloc, app.pendingFeedKey(), 1, false, 0, 4, "movie");
+    defer alloc.free(genre_feed);
+    try app.setFeedJson(genre_feed, false);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    drainCmds(&app);
+    app.onDpad(.trailer);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+
+    // 4. From series_episodes -> Detail, Back returns cleanly to series_episodes.
+    app.onDpad(.up);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    while (app.tab != .popular) app.onDpad(.left);
+    try app.setHomeJson(
+        \\{"brain_name":"b","rails":[{"id":"popular","section":"tv","title":"Shows","items":[
+        \\  {"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show","overview":"o"}
+        \\]}]}
+    );
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    drainCmds(&app);
+    app.onDpad(.trailer);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try std.testing.expect(!app.trailer_muted);
+    try expectCmd(&app, "\"cmd\":\"play_trailer\"");
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
 }

@@ -8,8 +8,8 @@ __     __   _            _
 
 # Velvet
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-8B7CFF.svg)](LICENSE)
-[![Brain: Rust + Turso + Wasmtime](https://img.shields.io/badge/brain-Rust%20%7C%20Turso%20%7C%20Wasmtime-100E17.svg)](docs/ARCHITECTURE.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-5C1420.svg)](LICENSE)
+[![Brain: Rust + Turso + Wasmtime](https://img.shields.io/badge/brain-Rust%20%7C%20Turso%20%7C%20Wasmtime-12100E.svg)](docs/ARCHITECTURE.md)
 [![Ranker: Goose](https://img.shields.io/badge/ranker-Goose-E89B4F.svg)](crates/velvet-ranker)
 [![Plugins: MoonBit WIT](https://img.shields.io/badge/plugins-MoonBit%20WIT-6C5CE7.svg)](wit/velvet-provider.wit)
 [![TV Client: Zig + Clay + GLES 3.2](https://img.shields.io/badge/tv%20client-Zig%20%7C%20Clay%20%7C%20GLES%203.2-F7A41D.svg)](client-tv/engine)
@@ -59,6 +59,7 @@ cd client-tv/engine && zig build test && zig build && ./zig-out/bin/velvet-sim
 
 - Always-on Linux host guide: [docs/DEPLOY-LINUX.md](docs/DEPLOY-LINUX.md)
 - System design & headless protocol: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Brand identity & surface marks: [assets/brand/BRAND.md](assets/brand/BRAND.md)
 - Sideload multi-ABI APK via ADB:
 
 ```bash

@@ -2,13 +2,6 @@ const std = @import("std");
 
 const DEFAULT_NDK_VERSION = "27.2.12479018";
 
-fn addFonts(b: *std.Build, module: *std.Build.Module) void {
-    module.addAnonymousImport("font_regular", .{ .root_source_file = b.path("assets/NotoSans-Regular.ttf") });
-    module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/NotoSans-Bold.ttf") });
-    module.addAnonymousImport("font_serif", .{ .root_source_file = b.path("assets/Newsreader-Regular.ttf") });
-    module.addAnonymousImport("font_display", .{ .root_source_file = b.path("assets/Newsreader-Display.ttf") });
-}
-
 fn resolveNdkSysroot(b: *std.Build) []const u8 {
     if (b.option([]const u8, "ndk-sysroot", "Path to Android NDK LLVM sysroot")) |opt| {
         return opt;
@@ -30,6 +23,29 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     // -------------------------------------------------------------------------
+    // 0. Build-time text atlas: `velvet-bake-atlas` rasterizes every glyph on the host and the output
+    //    (`velvet_atlas.bin`: metrics + kerning + zlib R8 bitmap) is embedded as `baked_atlas`.
+    //    Regenerated automatically whenever the fonts or the atlas code change; no .ttf ships on device.
+    // -------------------------------------------------------------------------
+    const baker = b.addExecutable(.{
+        .name = "velvet-bake-atlas",
+        .root_source_file = b.path("src/bake_atlas.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseFast,
+    });
+    addFontImports(b, baker);
+    baker.addIncludePath(b.path("deps"));
+    baker.addCSourceFiles(.{
+        .files = &.{"deps/stb_truetype_impl.c"},
+        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined" },
+    });
+    baker.linkLibC();
+    const run_baker = b.addRunArtifact(baker);
+    const baked_atlas = run_baker.addOutputFileArg("velvet_atlas.bin");
+    const bake_step = b.step("bake-atlas", "Bake the text atlas (velvet_atlas.bin) on the host");
+    bake_step.dependOn(&b.addInstallFile(baked_atlas, "velvet_atlas.bin").step);
+
+    // -------------------------------------------------------------------------
     // 1. `zig build test` — Renderer/Clay-free core unit tests
     // -------------------------------------------------------------------------
     const core_tests = b.addTest(.{
@@ -47,7 +63,7 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
-    addFonts(b, text_tests.root_module);
+    text_tests.root_module.addAnonymousImport("baked_atlas", .{ .root_source_file = baked_atlas });
     text_tests.addIncludePath(b.path("deps"));
     text_tests.addCSourceFiles(.{
         .files = &.{"deps/c_impl.c"},
@@ -67,7 +83,9 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
-    addFonts(b, sim.root_module);
+    sim.root_module.addAnonymousImport("baked_atlas", .{ .root_source_file = baked_atlas });
+    // The simulator's own synthetic Clearlogos rasterize with NotoSans Bold (host only).
+    sim.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/NotoSans-Bold.ttf") });
     sim.addIncludePath(b.path("deps"));
     sim.addCSourceFiles(.{
         .files = &.{ "deps/c_impl.c", "deps/stb_write_impl.c" },
@@ -92,7 +110,7 @@ pub fn build(b: *std.Build) void {
     // 3. `zig build android-armv7` — Fire TV AFTDCT31 (32-bit armeabi-v7a, API 28)
     // -------------------------------------------------------------------------
     const armv7_step = b.step("android-armv7", "Build Android armeabi-v7a libvelvet_engine.so");
-    addAndroidSharedLib(b, armv7_step, ndk_sysroot, .{
+    addAndroidSharedLib(b, armv7_step, ndk_sysroot, baked_atlas, .{
         .out_subdir = "android-armv7",
         .triple_dir = "arm-linux-androideabi",
         .target = b.resolveTargetQuery(.{
@@ -109,7 +127,7 @@ pub fn build(b: *std.Build) void {
     // 4. `zig build android-arm64` — Chromecast sabrina (64-bit arm64-v8a, API 28)
     // -------------------------------------------------------------------------
     const arm64_step = b.step("android-arm64", "Build Android arm64-v8a libvelvet_engine.so");
-    addAndroidSharedLib(b, arm64_step, ndk_sysroot, .{
+    addAndroidSharedLib(b, arm64_step, ndk_sysroot, baked_atlas, .{
         .out_subdir = "android-arm64",
         .triple_dir = "aarch64-linux-android",
         .target = b.resolveTargetQuery(.{
@@ -121,6 +139,13 @@ pub fn build(b: *std.Build) void {
     });
 }
 
+fn addFontImports(b: *std.Build, exe: *std.Build.Step.Compile) void {
+    exe.root_module.addAnonymousImport("font_regular", .{ .root_source_file = b.path("assets/NotoSans-Regular.ttf") });
+    exe.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/NotoSans-Bold.ttf") });
+    exe.root_module.addAnonymousImport("font_serif", .{ .root_source_file = b.path("assets/Newsreader-Regular.ttf") });
+    exe.root_module.addAnonymousImport("font_display", .{ .root_source_file = b.path("assets/Newsreader-Display.ttf") });
+}
+
 const AndroidBuildSpec = struct {
     out_subdir: []const u8,
     triple_dir: []const u8,
@@ -128,7 +153,7 @@ const AndroidBuildSpec = struct {
     optimize: std.builtin.OptimizeMode,
 };
 
-fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot: []const u8, spec: AndroidBuildSpec) void {
+fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot: []const u8, baked_atlas: std.Build.LazyPath, spec: AndroidBuildSpec) void {
     const include_dir = b.fmt("{s}/usr/include", .{ndk_sysroot});
     const sys_include_dir = b.fmt("{s}/usr/include/{s}", .{ ndk_sysroot, spec.triple_dir });
     const crt_dir = b.fmt("{s}/usr/lib/{s}/28", .{ ndk_sysroot, spec.triple_dir });
@@ -155,7 +180,7 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot: []cons
         .strip = false,
         .single_threaded = true,
     });
-    addFonts(b, lib.root_module);
+    lib.root_module.addAnonymousImport("baked_atlas", .{ .root_source_file = baked_atlas });
 
     lib.setLibCFile(libc_file);
     lib.addIncludePath(b.path("deps"));
@@ -167,7 +192,7 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot: []cons
     lib.addCSourceFiles(.{
         .files = &.{"deps/c_impl.c"},
         // CLAY_DISABLE_SIMD: Clay's NEON hash drops bytes 9-16 of the tail block on ARM64 (cache collisions).
-        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-femulated-tls", "-D__ANDROID_API__=28", "-DCLAY_DISABLE_SIMD" },
+        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-femulated-tls", "-D__ANDROID_API__=28", "-DCLAY_DISABLE_SIMD", "-DVELVET_NO_STB_TRUETYPE" },
     });
 
     lib.linkLibC();

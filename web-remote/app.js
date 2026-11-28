@@ -46,8 +46,18 @@
     return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
   }
 
+  const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+
   function haptic(ms = 8) {
-    if (navigator.vibrate) navigator.vibrate(ms);
+    if (reducedMotion()) return;
+    if (typeof navigator.vibrate === "function") {
+      try {
+        navigator.vibrate(ms);
+        return;
+      } catch { /* fall through to iOS switch haptic */ }
+    }
+    const label = $("haptic-label");
+    if (label) label.click();
   }
 
   let toastTimer = 0;
@@ -82,25 +92,42 @@
   /** Bearer token from the one-time pairing exchange; absent on open LAN brains. */
   let authToken = readPreference("velvet.token");
 
-  /** `/remote#pair=123456` exchanges the code once, then forgets it. */
-  async function pairFromHash() {
-    const params = new URLSearchParams(location.hash.replace(/^#/, ""));
-    const code = params.get("pair");
-    if (!code) return;
-    history.replaceState(null, "", location.pathname + location.search);
+  /** Exchange a 6-digit pairing code for a durable bearer token. */
+  async function exchangePairCode(rawCode) {
+    const code = String(rawCode || "").replace(/\D+/g, "");
+    if (!/^\d{6}$/.test(code)) {
+      return { ok: false, error: "Enter the 6-digit code shown on your TV." };
+    }
     try {
       const response = await fetch("/api/v1/pairing/exchange", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({ code, device_name: "Web Remote" }),
       });
-      if (!response.ok) return;
-      const body = await response.json();
-      if (typeof body.token === "string") {
-        authToken = body.token;
-        writePreference("velvet.token", authToken);
+      if (!response.ok) {
+        if (response.status === 403) return { ok: false, error: "That code is invalid or expired." };
+        if (response.status === 429) return { ok: false, error: "Too many attempts. Wait a moment and try again." };
+        return { ok: false, error: `Pairing failed (HTTP ${response.status}).` };
       }
-    } catch { /* pairing is optional; the socket reports the outcome */ }
+      const body = await response.json();
+      if (typeof body.token !== "string" || !body.token) {
+        return { ok: false, error: "Brain did not return a pairing token." };
+      }
+      authToken = body.token;
+      writePreference("velvet.token", authToken);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Could not reach brain to exchange pair code." };
+    }
+  }
+
+  /** `/remote#pair=123456` exchanges the code once, then forgets it. */
+  async function pairFromHash() {
+    const params = new URLSearchParams(location.hash.replace(/^#/, ""));
+    const code = params.get("pair");
+    if (!code) return;
+    history.replaceState(null, "", location.pathname + location.search);
+    await exchangePairCode(code);
   }
 
   function authHeaders(extra) {
@@ -124,6 +151,17 @@
   let everConnected = false;
 
   const isLive = () => socket !== null && socket.readyState === WebSocket.OPEN;
+
+  function reconnect() {
+    clearTimeout(retryTimer);
+    retryMs = 500;
+    if (socket) {
+      const previous = socket;
+      socket = null;
+      try { previous.close(); } catch { /* ignore stale socket close */ }
+    }
+    connect();
+  }
 
   function connect() {
     clearTimeout(retryTimer);
@@ -169,8 +207,24 @@
 
   function setLinkState(state) {
     const node = $("link-state");
+    const label = $("link-label");
     node.dataset.state = state;
-    setText(node, { live: "Connected", connecting: "Connecting…", reconnecting: "Reconnecting…" }[state]);
+    if (state === "live") {
+      const device = activeDevice();
+      if (device && device.online) {
+        node.dataset.tv = "online";
+        setText(label, device.name);
+      } else if (device) {
+        node.dataset.tv = "offline";
+        setText(label, `${device.name} offline`);
+      } else {
+        node.dataset.tv = "none";
+        setText(label, "Brain online");
+      }
+      return;
+    }
+    node.dataset.tv = "none";
+    setText(label, { connecting: "Connecting…", reconnecting: "Reconnecting…" }[state]);
   }
 
   // Phones drop sockets in the background; come back without waiting out the backoff.
@@ -206,7 +260,7 @@
   }
 
   function handleEvent(event) {
-    if (!event || event.type !== "device_list" || !Array.isArray(event.devices)) return;
+    if (!event || typeof event !== "object" || event.type !== "device_list" || !Array.isArray(event.devices)) return;
     const listed = new Set();
     for (const entry of event.devices) {
       if (!entry || !entry.device_id) continue;
@@ -266,17 +320,16 @@
 
   function renderDevices() {
     const container = $("devices");
+    container.dataset.count = String(devices.size);
     for (const [id, button] of deviceButtons) {
       if (!devices.has(id)) {
         button.remove();
         deviceButtons.delete(id);
       }
     }
-    container.querySelector(".devices-empty")?.remove();
-    if (devices.size === 0) {
-      container.append(element("p", "devices-empty", isLive() ? "Waiting for a TV…" : "Looking for the brain…"));
-      return;
-    }
+    container.hidden = devices.size <= 1;
+    if (devices.size <= 1) return;
+    const multiTv = devices.size > 1;
     for (const device of devices.values()) {
       let button = deviceButtons.get(device.id);
       if (!button) {
@@ -284,15 +337,18 @@
         button.type = "button";
         button.setAttribute("role", "radio");
         button.append(element("span", "device-dot"), element("span", "device-name"));
-        button.addEventListener("click", () => selectDevice(device.id));
+        button.addEventListener("click", () => {
+          if (devices.size > 1) selectDevice(device.id);
+        });
         deviceButtons.set(device.id, button);
         container.append(button);
       }
       const checked = device.id === selectedId;
+      button.disabled = !multiTv;
       button.dataset.online = String(device.online);
       button.setAttribute("aria-checked", String(checked));
       button.setAttribute("aria-label", `${device.name}, ${device.online ? "online" : "offline"}`);
-      button.tabIndex = checked ? 0 : -1;
+      button.tabIndex = multiTv && checked ? 0 : -1;
       setText(button.lastElementChild, device.name);
     }
   }
@@ -394,7 +450,7 @@
       });
       return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     };
-    const canvas = luminance([6, 5, 12]);
+    const canvas = luminance([10, 9, 8]);
     let colour = rgb.map((v) => Math.min(255, Math.max(0, v)));
     for (let i = 0; i < 20 && (luminance(colour) + 0.05) / (canvas + 0.05) < 4.5; i++) {
       colour = colour.map((v) => v + (255 - v) * 0.12);
@@ -417,7 +473,9 @@
         art.onload = () => { if (artworkFor === mediaId) art.hidden = false; };
         art.src = url;
       }
-      const accent = legibleAccent(item.palette?.focus_rgb);
+      const rawFocus = item.palette?.focus_rgb;
+      const isLegacyIris = Array.isArray(rawFocus) && rawFocus[0] === 139 && rawFocus[1] === 124 && rawFocus[2] === 255;
+      const accent = isLegacyIris ? null : legibleAccent(rawFocus);
       if (accent) app.style.setProperty("--media-accent", accent);
     };
 
@@ -476,6 +534,8 @@
   function render() {
     chooseSelection();
     app.dataset.ready = String(isLive() && Boolean(activeDevice()?.online));
+    const linkNode = $("link-state");
+    if (linkNode.dataset.state) setLinkState(linkNode.dataset.state);
     renderDevices();
     renderNowPlaying();
   }
@@ -586,7 +646,7 @@
       timer = setTimeout(() => {
         armed = false;
         ok.classList.add("long-fired");
-        haptic(28);
+        haptic(20);
         if (sendDpad("long_select")) toast("Opening sources on the TV");
       }, LONG_PRESS_MS);
     });
@@ -610,7 +670,12 @@
   for (const button of document.querySelectorAll("[data-dpad]")) {
     button.addEventListener("click", () => {
       haptic();
-      sendDpad(button.dataset.dpad);
+      const action = button.dataset.dpad;
+      if (action === "trailer" && activeDevice()?.nowPlaying) {
+        toast("Stop playback to watch a trailer");
+        return;
+      }
+      sendDpad(action);
     });
   }
 
@@ -645,7 +710,10 @@
 
   for (const dialog of document.querySelectorAll("dialog")) {
     dialog.addEventListener("click", (event) => {
-      if (event.target.closest("[data-close]")) dialog.close();
+      if (event.target.closest("[data-close]")) {
+        haptic();
+        dialog.close();
+      }
       // A click on the dialog element itself, above the sheet, is the backdrop.
       else if (event.target === dialog && event.clientY < dialog.getBoundingClientRect().top) dialog.close();
     });
@@ -664,7 +732,10 @@
     searchInput.focus();
     searchInput.select();
   }
-  $("open-search").addEventListener("click", openSearch);
+  $("open-search").addEventListener("click", () => {
+    haptic();
+    openSearch();
+  });
 
   function scheduleSearch(delay = SEARCH_DEBOUNCE_MS) {
     clearTimeout(searchTimer);
@@ -760,13 +831,18 @@
     scheduleSearch(0);
     searchInput.blur(); // drop the keyboard so the results are visible
   });
-  $("search-retry").addEventListener("click", () => scheduleSearch(0));
+  $("search-retry").addEventListener("click", () => {
+    haptic();
+    scheduleSearch(0);
+  });
   $("show-on-tv").addEventListener("click", () => {
+    haptic();
     if (shownQuery && send("search_text", { query: shownQuery })) toast(`Showing “${shownQuery}” on the TV`);
   });
   for (const button of $("filters").children) {
     button.tabIndex = button.getAttribute("aria-checked") === "true" ? 0 : -1;
     button.addEventListener("click", () => {
+      haptic();
       searchKind = button.dataset.kind;
       for (const other of $("filters").children) {
         other.setAttribute("aria-checked", String(other === button));
@@ -823,13 +899,40 @@
 
     const list = $("brain-facts");
     list.replaceChildren();
+    const pairStatus = $("pair-status");
+    const pairShare = $("pair-share");
+    const pairManual = $("pair-manual");
+    const pairCodeNode = $("pair-code");
     if (pairing.status === "fulfilled") {
       const info = pairing.value || {};
-      setText($("pair-code"), info.pair_code || "······");
+      const rawCode = typeof info.pair_code === "string" ? info.pair_code.trim() : "";
+      const spacedCode = /^\d{6}$/.test(rawCode) ? `${rawCode.slice(0, 3)} ${rawCode.slice(3)}` : (rawCode || "······");
+      pairCodeNode.dataset.raw = rawCode;
+      setText(pairCodeNode, spacedCode);
+      if (rawCode) {
+        const brainName = info.brain_name || "Velvet Brain";
+        pairStatus.hidden = false;
+        setText($("pair-status-title"), authToken ? "This phone is paired" : "Connected on LAN");
+        setText($("pair-status-detail"), `${brainName} is ready on this network.`);
+        pairShare.hidden = false;
+        pairShare.open = false;
+        pairManual.open = false;
+      } else {
+        pairStatus.hidden = true;
+        pairShare.hidden = true;
+        pairShare.open = false;
+        pairManual.open = true;
+      }
       fact(list, "Name", info.brain_name);
       fact(list, "LAN", info.lan_url);
       fact(list, "Tailscale", info.tailscale_url);
       fact(list, "Remote", info.remote_url);
+    } else {
+      pairCodeNode.dataset.raw = "";
+      pairStatus.hidden = true;
+      pairShare.hidden = true;
+      pairShare.open = false;
+      pairManual.open = true;
     }
     if (health.status === "fulfilled" && health.value && typeof health.value === "object") {
       for (const [key, value] of Object.entries(health.value)) {
@@ -845,14 +948,61 @@
     fact(list, "TVs online", online.map(label).join(", ") || "none");
   }
 
+  let pairingSubmitting = false;
+  function updatePairSubmit() {
+    const code = ($("pair-input").value || "").replace(/\D+/g, "");
+    $("pair-submit").disabled = pairingSubmitting || !/^\d{6}$/.test(code);
+  }
+  $("pair-input").addEventListener("input", updatePairSubmit);
+
   $("open-pairing").addEventListener("click", () => {
+    haptic();
+    $("pair-feedback").hidden = true;
+    $("pair-manual").open = !isLive();
+    $("pair-share").open = false;
+    $("brain-diagnostics").open = false;
+    updatePairSubmit();
     openSheet($("pairing-sheet"));
     loadPairing();
   });
 
+  for (const summary of document.querySelectorAll("details > summary")) {
+    summary.addEventListener("click", () => haptic(6));
+  }
+
+  $("pair-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    haptic();
+    const input = $("pair-input");
+    const feedback = $("pair-feedback");
+    feedback.hidden = false;
+    feedback.dataset.state = "";
+    setText(feedback, "Pairing...");
+    pairingSubmitting = true;
+    updatePairSubmit();
+    try {
+      const result = await exchangePairCode(input.value);
+      if (!result.ok) {
+        feedback.dataset.state = "error";
+        setText(feedback, result.error);
+        return;
+      }
+      input.value = "";
+      feedback.dataset.state = "ok";
+      setText(feedback, "Paired with brain");
+      haptic(14);
+      toast("Paired");
+      reconnect();
+      loadPairing();
+    } finally {
+      pairingSubmitting = false;
+      updatePairSubmit();
+    }
+  });
+
   /** The brain is plain HTTP on the LAN, where the async clipboard API is unavailable. */
   async function copyText(node) {
-    const value = node.textContent;
+    const value = node.dataset.raw || node.textContent;
     try {
       if (window.isSecureContext && navigator.clipboard) {
         await navigator.clipboard.writeText(value);
@@ -871,17 +1021,12 @@
 
   for (const button of document.querySelectorAll("[data-copy]")) {
     button.addEventListener("click", async () => {
+      haptic();
       toast((await copyText($(button.dataset.copy))) ? "Copied" : "Selected. Use your phone’s copy action.");
     });
   }
 
   /* ---------- Start ---------- */
-
-  // Brand faces load without blocking; the system stack covers offline LANs.
-  const fonts = element("link");
-  fonts.rel = "stylesheet";
-  fonts.href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@600;700&display=swap";
-  document.head.append(fonts);
 
   render();
   pairFromHash().finally(connect);

@@ -69,9 +69,9 @@ pub const Rgb = struct {
 };
 
 pub const AdaptivePalette = struct {
-    focus_rgb: [3]u8 = .{ 139, 124, 255 }, // Velvet Iris (#8B7CFF)
-    ambient_rgb: [3]u8 = .{ 22, 18, 34 }, // Deep Obsidian Plum
-    on_focus_rgb: [3]u8 = .{ 248, 247, 252 },
+    focus_rgb: [3]u8 = .{ 233, 218, 187 }, // Quiet Champagne (#E9DABB)
+    ambient_rgb: [3]u8 = .{ 24, 19, 16 }, // Smoked Espresso
+    on_focus_rgb: [3]u8 = .{ 18, 16, 14 }, // On-Accent (#12100E)
 
     pub const default = AdaptivePalette{};
 };
@@ -398,7 +398,31 @@ pub const FocusZone = enum {
     series_seasons,
     series_episodes,
     source_picker,
+    pairing_modal,
     playback_osd,
+};
+
+pub const PairingInfo = struct {
+    brain_name: []u8,
+    lan_url: []u8,
+    tailscale_url: ?[]u8 = null,
+    pair_code: []u8,
+    remote_url: []u8,
+
+    pub fn deinit(self: *PairingInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.brain_name);
+        allocator.free(self.lan_url);
+        if (self.tailscale_url) |s| allocator.free(s);
+        allocator.free(self.pair_code);
+        allocator.free(self.remote_url);
+    }
+
+    pub fn isEmpty(self: *const PairingInfo) bool {
+        return self.remote_url.len == 0 and
+            self.lan_url.len == 0 and
+            self.pair_code.len == 0 and
+            self.brain_name.len == 0;
+    }
 };
 
 pub const SearchFilter = enum(usize) {
@@ -599,11 +623,132 @@ pub const SeriesPayload = union(enum) {
 pub const OsdControl = enum(usize) {
     scrub = 0,
     play_pause = 1,
-    audio = 2,
-    subtitles = 3,
-    sources = 4,
+    stop = 2,
+    audio = 3,
+    subtitles = 4,
+    sources = 5,
 
-    pub const count: usize = 5;
+    pub const count: usize = 6;
+};
+
+pub const SubtitleStyle = enum {
+    glass,
+    cinema,
+    high_contrast,
+    off,
+
+    pub fn wire(self: SubtitleStyle) []const u8 {
+        return switch (self) {
+            .glass => "glass",
+            .cinema => "cinema",
+            .high_contrast => "high_contrast",
+            .off => "off",
+        };
+    }
+
+    pub fn label(self: SubtitleStyle) []const u8 {
+        return switch (self) {
+            .glass => "Glass",
+            .cinema => "Cinema",
+            .high_contrast => "High Contrast",
+            .off => "No background",
+        };
+    }
+
+    pub fn description(self: SubtitleStyle) []const u8 {
+        return switch (self) {
+            .glass => "Faded smoked-espresso glass plate and gentle bottom scrim.",
+            .cinema => "Bare ivory ink with soft multi-pass halo and cinema scrim.",
+            .high_contrast => "Bold warm ivory on a deep basalt plate for maximum legibility.",
+            .off => "Zero background plate or bottom scrim; crisp bare ink and shadow.",
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?SubtitleStyle {
+        if (std.mem.eql(u8, s, "glass")) return .glass;
+        if (std.mem.eql(u8, s, "cinema")) return .cinema;
+        if (std.mem.eql(u8, s, "high_contrast")) return .high_contrast;
+        if (std.mem.eql(u8, s, "off")) return .off;
+        return null;
+    }
+
+    pub fn next(self: SubtitleStyle) SubtitleStyle {
+        return switch (self) {
+            .glass => .cinema,
+            .cinema => .high_contrast,
+            .high_contrast => .off,
+            .off => .glass,
+        };
+    }
+};
+
+pub const SubtitleSize = enum {
+    small,
+    default,
+    large,
+
+    pub fn wire(self: SubtitleSize) []const u8 {
+        return switch (self) {
+            .small => "small",
+            .default => "default",
+            .large => "large",
+        };
+    }
+
+    pub fn label(self: SubtitleSize) []const u8 {
+        return switch (self) {
+            .small => "Small",
+            .default => "Default",
+            .large => "Large",
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?SubtitleSize {
+        if (std.mem.eql(u8, s, "small")) return .small;
+        if (std.mem.eql(u8, s, "default")) return .default;
+        if (std.mem.eql(u8, s, "large")) return .large;
+        return null;
+    }
+
+    pub fn next(self: SubtitleSize) SubtitleSize {
+        return switch (self) {
+            .small => .default,
+            .default => .large,
+            .large => .small,
+        };
+    }
+};
+
+pub const StreamStyling = enum {
+    velvet,
+    as_authored,
+
+    pub fn wire(self: StreamStyling) []const u8 {
+        return switch (self) {
+            .velvet => "velvet",
+            .as_authored => "as_authored",
+        };
+    }
+
+    pub fn label(self: StreamStyling) []const u8 {
+        return switch (self) {
+            .velvet => "Velvet",
+            .as_authored => "As authored",
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?StreamStyling {
+        if (std.mem.eql(u8, s, "velvet")) return .velvet;
+        if (std.mem.eql(u8, s, "as_authored")) return .as_authored;
+        return null;
+    }
+
+    pub fn next(self: StreamStyling) StreamStyling {
+        return switch (self) {
+            .velvet => .as_authored,
+            .as_authored => .velvet,
+        };
+    }
 };
 
 pub const PlaybackState = struct {

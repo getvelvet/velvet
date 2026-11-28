@@ -30,6 +30,8 @@ object VelvetNativeBridge {
         "lib$LIBRARY.so could not be loaded"
     }
 
+    /** Optional directory for GLES 3.0 compiled shader binaries (`glProgramBinary`). Call before [nativeInit]. */
+    external fun nativeSetShaderCacheDir(dirPath: String)
     external fun nativeInit(width: Int, height: Int)
 
     external fun nativeResize(width: Int, height: Int)
@@ -52,6 +54,9 @@ object VelvetNativeBridge {
     /** A `SeriesDetailResponse` or a `SeasonEpisodesResponse`. */
     external fun nativeSetSeriesJson(json: String)
 
+    /** A `PairingInfo` JSON payload, or empty string on fetch failure. */
+    external fun nativeSetPairingJson(json: String)
+
     external fun nativeSetPlaybackState(
         playing: Boolean,
         paused: Boolean,
@@ -60,6 +65,8 @@ object VelvetNativeBridge {
         title: String,
         badge: String,
     )
+
+    external fun nativeSetSubtitleSettings(style: String, size: String, streamStyling: String)
 
     /** One queued UI command as JSON, or null when the queue is empty. */
     external fun nativePollCommand(): String?

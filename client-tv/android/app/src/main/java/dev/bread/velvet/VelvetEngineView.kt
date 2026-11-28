@@ -7,6 +7,7 @@ import android.opengl.GLSurfaceView
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import java.io.File
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -30,7 +31,11 @@ interface EngineLink {
 
     fun setSeriesJson(json: String)
 
+    fun setPairingJson(json: String)
+
     fun setPlaybackState(state: VelvetEngineView.PlaybackState)
+
+    fun setSubtitleSettings(style: String, size: String, streamStyling: String) = Unit
 
     /** A trailer the engine asked for is over, and it was not the engine that stopped it. */
     fun notifyTrailerStopped()
@@ -84,8 +89,12 @@ class VelvetEngineView(
     @Volatile private var homeDirty = false
     @Volatile private var discoveryJson: String? = null
     @Volatile private var discoveryDirty = false
+    @Volatile private var pairingJson: String? = null
+    @Volatile private var pairingDirty = false
     @Volatile private var playback: PlaybackState? = null
     @Volatile private var playbackDirty = false
+    @Volatile private var subtitleSettings: Triple<String, String, String>? = null
+    @Volatile private var subtitleSettingsDirty = false
 
     // GL thread only.
     private var initialised = false
@@ -134,10 +143,26 @@ class VelvetEngineView(
         ops.add { VelvetNativeBridge.nativeSetSeriesJson(json) }
     }
 
+    override fun setPairingJson(json: String) {
+        if (json.isEmpty()) {
+            ops.add { VelvetNativeBridge.nativeSetPairingJson(json) }
+            return
+        }
+        pairingJson = json
+        pairingDirty = true
+    }
+
     override fun setPlaybackState(state: PlaybackState) {
         if (state == playback) return
         playback = state
         playbackDirty = true
+    }
+
+    override fun setSubtitleSettings(style: String, size: String, streamStyling: String) {
+        val next = Triple(style, size, streamStyling)
+        if (next == subtitleSettings) return
+        subtitleSettings = next
+        subtitleSettingsDirty = true
     }
 
     /**
@@ -201,14 +226,20 @@ class VelvetEngineView(
             initialised = false
             // No nativeDestroy first: nativeInit keeps the UI state across a lost context and
             // only rebuilds GL resources.
+            val startNanos = System.nanoTime()
+            VelvetNativeBridge.nativeSetShaderCacheDir(File(context.cacheDir, "velvet-shaders").absolutePath)
             VelvetNativeBridge.nativeInit(width, height)
+            val ms = (System.nanoTime() - startNanos) / 1_000_000
+            Log.i(TAG, "nativeInit ${width}x${height} took ${ms}ms")
             initialised = true
             freshContext = false
             lastFrameNanos = 0L
             // Home is not replayed here: a home that leads with search results would pull the
             // viewer back to Search. onEngineRecreated republishes it without that.
             discoveryDirty = discoveryJson != null
+            pairingDirty = pairingJson != null
             playbackDirty = playback != null
+            subtitleSettingsDirty = subtitleSettings != null
             if (recreated) main.post { listener.onEngineRecreated() }
         }
     }
@@ -221,6 +252,10 @@ class VelvetEngineView(
                 discoveryDirty = false
                 discoveryJson?.let { VelvetNativeBridge.nativeSetDiscoveryJson(it) }
             }
+            if (pairingDirty) {
+                pairingDirty = false
+                pairingJson?.let { VelvetNativeBridge.nativeSetPairingJson(it) }
+            }
             if (homeDirty) {
                 homeDirty = false
                 homeJson?.let { VelvetNativeBridge.nativeSetHomeJson(it) }
@@ -231,6 +266,12 @@ class VelvetEngineView(
                     VelvetNativeBridge.nativeSetPlaybackState(
                         it.playing, it.paused, it.posSecs, it.durSecs, it.title, it.badge,
                     )
+                }
+            }
+            if (subtitleSettingsDirty) {
+                subtitleSettingsDirty = false
+                subtitleSettings?.let { (style, size, styling) ->
+                    VelvetNativeBridge.nativeSetSubtitleSettings(style, size, styling)
                 }
             }
             while (true) (ops.poll() ?: break).invoke()
@@ -277,7 +318,8 @@ class VelvetEngineView(
         private const val TAG = "VelvetEngineView"
         private const val UI_WIDTH = 1920
         private const val UI_HEIGHT = 1080
-        private const val UPLOAD_BYTES_PER_FRAME = 3 * 1024 * 1024
+        /** Room for one 1280x720 backdrop and a few posters. */
+        private const val UPLOAD_BYTES_PER_FRAME = 6 * 1024 * 1024
         private const val MAX_COMMANDS_PER_FRAME = 16
     }
 }

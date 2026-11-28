@@ -249,38 +249,32 @@ impl VelvetDb {
         Ok(Some(progress))
     }
 
-    /// Attach the latest watch progress to every item using batched queries
-    /// (chunked to stay well under SQLite's bind parameter limit). Preserves
-    /// movie `season = -1` semantics, TV/Anime `series:` / `anime:` aliases,
-    /// deterministic UTC + alias-priority tie-breaking, and skips malformed rows.
-    pub async fn attach_latest_progress(&self, items: &mut [MediaItem]) -> Result<()> {
+    /// Batched [`Self::latest_media_progress`]: chunked `IN (...)` queries
+    /// preserving movie `season = -1` semantics, TV/Anime `series:` / `anime:`
+    /// aliases, deterministic UTC + alias-priority tie-breaking, and skipping
+    /// malformed rows. Keyed by requested media id; items without progress are
+    /// absent.
+    pub async fn latest_progress_for_ids(
+        &self,
+        items: &[(String, MediaKind)],
+    ) -> Result<HashMap<String, WatchProgress>> {
         if items.is_empty() {
-            return Ok(());
-        }
-        if let [item] = items {
-            if let Some(progress) = self.latest_media_progress(&item.id, item.kind).await? {
-                item.progress = Some(progress);
-            }
-            return Ok(());
+            return Ok(HashMap::new());
         }
         let mut movie_ids: Vec<String> = Vec::new();
         let mut seen_movies = std::collections::HashSet::new();
         let mut show_ids: Vec<String> = Vec::new();
         let mut seen_shows = std::collections::HashSet::new();
-        for item in items.iter() {
-            if item.kind == MediaKind::Movie {
-                if seen_movies.insert(item.id.clone()) {
-                    movie_ids.push(item.id.clone());
+        for (id, kind) in items {
+            if *kind == MediaKind::Movie {
+                if seen_movies.insert(id.clone()) {
+                    movie_ids.push(id.clone());
                 }
             } else {
-                if seen_shows.insert(item.id.clone()) {
-                    show_ids.push(item.id.clone());
+                if seen_shows.insert(id.clone()) {
+                    show_ids.push(id.clone());
                 }
-                let raw = item
-                    .id
-                    .split_once(':')
-                    .map(|(_, r)| r)
-                    .unwrap_or(&item.id);
+                let raw = id.split_once(':').map(|(_, r)| r).unwrap_or(id);
                 for alias in [format!("series:{raw}"), format!("anime:{raw}")] {
                     if seen_shows.insert(alias.clone()) {
                         show_ids.push(alias);
@@ -344,25 +338,22 @@ impl VelvetDb {
             }
         }
         if movie_rows.is_empty() && latest_by_id.is_empty() {
-            return Ok(());
+            return Ok(HashMap::new());
         }
 
-        for item in items.iter_mut() {
-            if item.kind == MediaKind::Movie {
-                if let Some(progress) = movie_rows.get(&item.id) {
-                    item.progress = Some(progress.clone());
+        let mut out = HashMap::with_capacity(items.len());
+        for (id, kind) in items {
+            if *kind == MediaKind::Movie {
+                if let Some(progress) = movie_rows.get(id) {
+                    out.insert(id.clone(), progress.clone());
                 }
             } else {
-                let raw = item
-                    .id
-                    .split_once(':')
-                    .map(|(_, r)| r)
-                    .unwrap_or(&item.id);
+                let raw = id.split_once(':').map(|(_, r)| r).unwrap_or(id);
                 let s_alias = format!("series:{raw}");
                 let a_alias = format!("anime:{raw}");
-                // Prefer newer UTC timestamp; on ties prefer exact item.id, then series:, then anime:.
+                // Prefer newer UTC timestamp; on ties prefer exact id, then series:, then anime:.
                 let mut best: Option<(usize, &WatchProgress)> = None;
-                for (pri, key) in [item.id.as_str(), s_alias.as_str(), a_alias.as_str()]
+                for (pri, key) in [id.as_str(), s_alias.as_str(), a_alias.as_str()]
                     .into_iter()
                     .enumerate()
                 {
@@ -381,9 +372,33 @@ impl VelvetDb {
                 }
                 if let Some((_, progress)) = best {
                     let mut progress = progress.clone();
-                    normalize_watched(&mut progress, Some(item.kind));
-                    item.progress = Some(progress);
+                    normalize_watched(&mut progress, Some(*kind));
+                    out.insert(id.clone(), progress);
                 }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Attach the latest watch progress to every item using batched queries.
+    pub async fn attach_latest_progress(&self, items: &mut [MediaItem]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if let [item] = items {
+            if let Some(progress) = self.latest_media_progress(&item.id, item.kind).await? {
+                item.progress = Some(progress);
+            }
+            return Ok(());
+        }
+        let keys: Vec<(String, MediaKind)> = items
+            .iter()
+            .map(|item| (item.id.clone(), item.kind))
+            .collect();
+        let progress = self.latest_progress_for_ids(&keys).await?;
+        for item in items.iter_mut() {
+            if let Some(p) = progress.get(&item.id) {
+                item.progress = Some(p.clone());
             }
         }
         Ok(())
@@ -413,11 +428,56 @@ impl VelvetDb {
         Ok(())
     }
 
+    /// Upsert a page of items under one lock and one transaction (feed pages
+    /// write 20-100 rows per request).
     pub async fn upsert_catalog_items(&self, items: &[MediaItem]) -> Result<()> {
-        for item in items {
-            self.upsert_catalog_item(item).await?;
+        if items.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let now = Utc::now().to_rfc3339();
+        let mut encoded = Vec::with_capacity(items.len());
+        for item in items {
+            encoded.push((
+                item.id.clone(),
+                item.kind.as_str().to_string(),
+                serde_json::to_string(item).context("failed to encode catalog item")?,
+            ));
+        }
+        let conn = self.conn.lock().await;
+        conn.execute("BEGIN IMMEDIATE", ())
+            .await
+            .context("failed to begin catalog upsert")?;
+        let result: Result<()> = async {
+            for (id, kind, payload) in encoded {
+                conn.execute(
+                    r#"
+                    INSERT INTO catalog_items(id, kind, payload, updated_at)
+                    VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(id) DO UPDATE SET
+                        kind = excluded.kind,
+                        payload = excluded.payload,
+                        updated_at = excluded.updated_at
+                    "#,
+                    (id, kind, payload, now.clone()),
+                )
+                .await
+                .context("failed to upsert catalog item")?;
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                conn.execute("COMMIT", ())
+                    .await
+                    .context("failed to commit catalog upsert")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn get_catalog_item(&self, id: &str) -> Result<Option<MediaItem>> {
@@ -1064,14 +1124,12 @@ fn fallback_item_for_progress(progress: &WatchProgress) -> MediaItem {
 }
 
 async fn attach_progress_to_items(db: &VelvetDb, items: Vec<MediaItem>) -> Result<Vec<MediaItem>> {
-    let mut out = Vec::with_capacity(items.len());
     let mut seen = std::collections::HashSet::new();
-    for item in items {
-        // Warm rails merge several feeds; never emit the same id twice.
-        if seen.insert(item.id.clone()) {
-            out.push(item);
-        }
-    }
+    // Warm rails merge several feeds; never emit the same id twice.
+    let mut out: Vec<MediaItem> = items
+        .into_iter()
+        .filter(|item| seen.insert(item.id.clone()))
+        .collect();
     db.attach_latest_progress(&mut out).await?;
     Ok(out)
 }
@@ -1528,6 +1586,43 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn batched_progress_matches_single_lookups_in_one_query() {
+        let (db, path) = test_db("batched-progress").await;
+        db.upsert_watch_progress(&episode_progress("series:42", MediaKind::Series, 1, 1, 100.0, true, 1))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&episode_progress("series:42", MediaKind::Series, 1, 2, 30.0, false, 4))
+            .await
+            .unwrap();
+        // Anime finished at 88.6% stored as series: must normalize to watched.
+        db.upsert_watch_progress(&episode_progress("series:77", MediaKind::Series, 1, 3, 88.6, false, 6))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&sample_progress(42.0, false)).await.unwrap();
+        // 120 items with no history: batch must still answer in one call.
+        let mut keys: Vec<(String, MediaKind)> = (0..120)
+            .map(|i| (format!("movie:{}", 900_000 + i), MediaKind::Movie))
+            .collect();
+        keys.push(("series:42".into(), MediaKind::Series));
+        keys.push(("anime:42".into(), MediaKind::Anime));
+        keys.push(("anime:77".into(), MediaKind::Anime));
+        keys.push(("movie:693134".into(), MediaKind::Movie));
+        let batch = db.latest_progress_for_ids(&keys).await.unwrap();
+        assert_eq!(batch.len(), 4);
+        for (id, kind) in &keys {
+            let single = db.latest_media_progress(id, *kind).await.unwrap();
+            let key = |p: &WatchProgress| {
+                (p.media_id.clone(), p.season, p.episode, p.watched, p.percent.to_bits(), p.last_played)
+            };
+            assert_eq!(batch.get(id).map(key), single.as_ref().map(key), "{id} batch/single mismatch");
+        }
+        assert_eq!(batch["anime:42"].episode, Some(2));
+        assert!(batch["anime:77"].watched);
+        assert!(db.latest_progress_for_ids(&[]).await.unwrap().is_empty());
         let _ = std::fs::remove_file(path);
     }
 

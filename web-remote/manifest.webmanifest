@@ -7,14 +7,32 @@
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#06050C",
-  "theme_color": "#06050C",
+  "background_color": "#0A0908",
+  "theme_color": "#0A0908",
   "icons": [
     {
-      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' fill='%23100E17'/%3E%3Cpath d='M132 164h66l82 180-24 38-26-6z' fill='%237565E0'/%3E%3Cpath d='M380 164h-66L230 358l26 24 28-6z' fill='%23B4ABFF'/%3E%3C/svg%3E",
+      "src": "/remote/icons/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/remote/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/remote/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/remote/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }

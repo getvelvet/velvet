@@ -2,10 +2,12 @@ package dev.bread.velvet
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.ThreadPoolExecutor
@@ -71,11 +73,20 @@ class ArtworkLoader(
         val screen: Int?,
         val budgeted: Boolean,
         val priority: Boolean,
-    )
+    ) {
+        /** The engine asked for it by name. */
+        val demanded: Boolean get() = screen == null && !budgeted
+    }
+
+    // What to load next lives in these two lanes, guarded by [lanes]. The executor's queue
+    // only holds one interchangeable "take the next ticket" task per ticket.
+    private val lanes = Any()
+    private val demanded = ArrayDeque<Ticket>()
+    private val planned = ArrayDeque<Ticket>()
 
     private val queue = LinkedBlockingDeque<Runnable>()
-    private val workers = ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS, queue).apply {
-        prestartAllCoreThreads() // so on-demand work can be pushed to the front of the deque
+    private val workers = ThreadPoolExecutor(WORKERS, WORKERS, 0L, TimeUnit.MILLISECONDS, queue).apply {
+        prestartAllCoreThreads() // tasks are added to the deque directly, not through execute()
     }
     private val claimed: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val queued = ConcurrentHashMap<String, Ticket>()
@@ -102,6 +113,10 @@ class ArtworkLoader(
         base = brainBase
         generation++
         queue.clear()
+        synchronized(lanes) {
+            demanded.clear()
+            planned.clear()
+        }
         queued.clear()
         claimed.clear()
         prefetchedBytes.set(0)
@@ -114,12 +129,14 @@ class ArtworkLoader(
 
     fun prefetch(plan: List<ArtRequest>) {
         val current = generation
+        val batch = mutableListOf<Ticket>()
         plan.forEachIndexed { index, request ->
             variants[request.key] = request.variant
             if (!failures.isBlocked(request.key) && claimed.add(request.key)) {
-                enqueue(Ticket(request, current, null, true, index < PRIORITY_PLAN_ENTRIES), front = false)
+                batch += Ticket(request, current, null, true, index < PRIORITY_PLAN_ENTRIES)
             }
         }
+        enqueue(batch, planned, front = false)
     }
 
     /**
@@ -132,27 +149,31 @@ class ArtworkLoader(
         val current = generation
         if (newScreen) screenGeneration++
         val screen = screenGeneration
-        // Pushed to the front one at a time, so go backwards to load in order.
-        for (index in plan.indices.reversed()) {
-            val request = plan[index]
+        val batch = mutableListOf<Ticket>()
+        plan.forEachIndexed { index, request ->
             variants[request.key] = request.variant
-            if (failures.isBlocked(request.key)) continue
+            if (failures.isBlocked(request.key)) return@forEachIndexed
             // The engine asked for it by name, so it must not start expiring with a screen.
-            val waiting = queued[request.key]
-            if (waiting != null && waiting.screen == null && !waiting.budgeted) continue
+            if (queued[request.key]?.demanded == true) return@forEachIndexed
             // Still waiting from an earlier plan: this screen takes it over.
             if (claimed.add(request.key) || queued.containsKey(request.key)) {
-                enqueue(Ticket(request, current, screen, false, index < PRIORITY_PLAN_ENTRIES), front = true)
+                batch += Ticket(request, current, screen, false, index < PRIORITY_PLAN_ENTRIES)
             }
         }
+        enqueue(batch, planned, front = true)
     }
 
-    /** The engine asked for this one now (`load_art`): jump the queue and ignore the budget. */
+    /**
+     * The engine asked for this one now (`load_art`): ahead of every plan and outside the
+     * budget. It asks in the order it draws, so these load in the order asked.
+     */
     fun request(request: ArtRequest) {
         if (failures.isBlocked(request.key)) return
+        // Asking again must not cost it its place in line.
+        if (queued[request.key]?.demanded == true) return
         val known = variants[request.key]?.let { ArtRequest(request.key, it) } ?: request
         claimed.add(known.key)
-        enqueue(Ticket(known, generation, null, false, true), front = true)
+        enqueue(listOf(Ticket(known, generation, null, false, true)), demanded, front = false)
     }
 
     fun shutdown() {
@@ -160,11 +181,19 @@ class ArtworkLoader(
         workers.shutdownNow()
     }
 
-    private fun enqueue(ticket: Ticket, front: Boolean) {
-        queued[ticket.request.key] = ticket
-        val task = Runnable { load(ticket) }
-        if (front) queue.addFirst(task) else queue.addLast(task)
+    /**
+     * Queues [tickets] as one step. Added one by one, an idle worker would start on whichever
+     * went in first, which for a batch going to the front is the last one in the plan.
+     */
+    private fun enqueue(tickets: List<Ticket>, lane: ArrayDeque<Ticket>, front: Boolean) {
+        synchronized(lanes) {
+            for (ticket in tickets) queued[ticket.request.key] = ticket
+            if (front) lane.addAll(0, tickets) else lane.addAll(tickets)
+        }
+        repeat(tickets.size) { queue.addLast(Runnable { next()?.let(::load) }) }
     }
+
+    private fun next(): Ticket? = synchronized(lanes) { demanded.removeFirstOrNull() ?: planned.removeFirstOrNull() }
 
     private fun load(ticket: Ticket) {
         val key = ticket.request.key
@@ -218,7 +247,11 @@ class ArtworkLoader(
 
     private companion object {
         const val TAG = "VelvetArtwork"
-        const val PREFETCH_BUDGET_BYTES = 48L * 1024 * 1024
+        /** One per core on the Fire TV: keep-alive downloads and decodes side by side. */
+        const val WORKERS = 4
+
+        /** Decoded bytes of home art. An HD backdrop alone is 3.5 MiB. */
+        const val PREFETCH_BUDGET_BYTES = 64L * 1024 * 1024
 
         /** Plans list the most visible art first. */
         const val PRIORITY_PLAN_ENTRIES = 8
@@ -227,9 +260,9 @@ class ArtworkLoader(
 
 private const val MAX_SOURCE_EDGE = 8192
 
-private fun decodeArt(encoded: ByteArray, maxWidth: Int): DecodedArt? {
+internal fun decodeArt(encoded: ByteArray, maxWidth: Int): DecodedArt? {
     val bitmap = decodeBitmap(encoded, maxWidth) ?: return null
-    val art = DecodedArt(bitmap.width, bitmap.height, straightRgba(bitmap))
+    val art = DecodedArt(bitmap.width, bitmap.height, rgbaBytes(bitmap))
     bitmap.recycle()
     return art
 }
@@ -251,6 +284,37 @@ private fun decodeBitmap(encoded: ByteArray, maxWidth: Int): Bitmap? {
     val scaled = Bitmap.createScaledBitmap(decoded, maxWidth, height, true)
     if (scaled !== decoded) decoded.recycle()
     return scaled
+}
+
+/**
+ * Whether `ARGB_8888` pixels sit in memory as R, G, B, A. Android documents that they do, but
+ * a desktop build of Skia (the unit tests') stores B, G, R, A, so one pixel is checked once
+ * instead of risking every poster with swapped colours.
+ */
+private val bitmapMemoryIsRgba: Boolean by lazy {
+    val probe = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+    probe.setPixel(0, 0, Color.rgb(1, 2, 3))
+    val matches = copyPixels(probe).contentEquals(byteArrayOf(1, 2, 3, -1))
+    probe.recycle()
+    Log.i("VelvetArtwork", "Opaque artwork uses ${if (matches) "the native RGBA copy" else "getPixels"}")
+    matches
+}
+
+private fun copyPixels(bitmap: Bitmap): ByteArray {
+    val out = ByteArray(bitmap.byteCount)
+    bitmap.copyPixelsToBuffer(ByteBuffer.wrap(out))
+    return out
+}
+
+/**
+ * The bitmap as straight-alpha RGBA. With no alpha, premultiplied and straight are the same,
+ * so opaque art (every JPEG) is one native copy. Anything with alpha has to be
+ * un-premultiplied pixel by pixel.
+ */
+internal fun rgbaBytes(bitmap: Bitmap, memoryIsRgba: Boolean = bitmapMemoryIsRgba): ByteArray {
+    val copyable = memoryIsRgba && !bitmap.hasAlpha() && bitmap.config == Bitmap.Config.ARGB_8888 &&
+        bitmap.rowBytes == bitmap.width * 4
+    return if (copyable) copyPixels(bitmap) else straightRgba(bitmap)
 }
 
 /** `getPixels` returns un-premultiplied ARGB, which is what straight-alpha blending needs. */

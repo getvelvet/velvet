@@ -27,7 +27,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.SubtitleView
 import java.util.Locale
 
 /**
@@ -44,7 +43,7 @@ class VelvetPlaybackController(
     private val audioOutput: AudioOutput,
     private val videoSurface: SurfaceView,
     private val videoFrame: AspectRatioFrameLayout,
-    private val subtitles: SubtitleView,
+    private val subtitles: VelvetSubtitleView,
     private val listener: Listener,
 ) {
     enum class Mode { IDLE, TRAILER, MEDIA }
@@ -259,10 +258,11 @@ class VelvetPlaybackController(
         val builder = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
         if (next == tracks.size) {
             p.trackSelectionParameters = builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
-            subtitles.setCues(emptyList())
+            subtitles.resetTrack()
             return "Subtitles off"
         }
         val (group, index) = tracks[next]
+        subtitles.resetTrack()
         p.trackSelectionParameters = builder
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
@@ -304,7 +304,7 @@ class VelvetPlaybackController(
     private fun prepare(url: String, mimeType: String?, startPositionMs: Long, muted: Boolean) {
         val p = player ?: buildPlayer().also { player = it }
         videoVisible = false
-        subtitles.setCues(emptyList())
+        subtitles.resetTrack()
         p.stop()
         p.clearMediaItems()
         // Track picks belong to the previous item.
@@ -392,7 +392,7 @@ class VelvetPlaybackController(
             stop()
             clearMediaItems()
         }
-        subtitles.setCues(emptyList())
+        subtitles.resetTrack()
         listener.onPlaybackChanged()
     }
 

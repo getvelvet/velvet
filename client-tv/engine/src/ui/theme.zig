@@ -48,7 +48,7 @@ pub const SIZE_BUTTON: u16 = 24;
 pub const SIZE_BODY: u16 = 22;
 pub const SIZE_HINT: u16 = 22; // readable couch hints at ten feet
 pub const SIZE_CLOCK: u16 = 26;
-pub const SIZE_MICRO_CAPS: u16 = 18;
+pub const SIZE_MICRO_CAPS: u16 = 20;
 pub const SIZE_OPTICAL: u16 = 20;
 
 /// Font id carrying explicit tracking in em (bit layout shared with `render/text.zig`):

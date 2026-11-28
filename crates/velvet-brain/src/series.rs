@@ -22,6 +22,23 @@ const TMDB_TTL_LIVE_SECS: u64 = 12 * 3600;
 const TMDB_TTL_SETTLED_SECS: u64 = 30 * 24 * 3600;
 /// Concurrent episode-still downloads when a season is opened cold.
 const STILL_CONCURRENCY: usize = 8;
+/// Episodes whose stills are cached before a season response is returned.
+/// The rest get their content-addressed URL immediately (fetched through on
+/// first request) and are prewarmed in the background, so a 1,500-episode
+/// season opens as fast as a 10-episode one.
+pub const EAGER_STILL_LIMIT: usize = 24;
+/// Gentler concurrency for background still prewarming.
+const BACKGROUND_STILL_CONCURRENCY: usize = 4;
+/// Materialized feed pages are served from `brain_kv` for this long; older
+/// copies are still served instantly while a background refresh runs.
+const FEED_PAGE_TTL_SECS: u64 = 30 * 60;
+const FEED_PAGE_CACHE_VERSION: &str = "feedpage:v1";
+
+#[derive(serde::Serialize, Deserialize)]
+struct CachedFeedPage {
+    has_more: bool,
+    items: Vec<MediaItem>,
+}
 
 #[derive(Debug, Deserialize)]
 struct TmdbShowSummary {
@@ -170,13 +187,30 @@ pub async fn fetch_feed_page(
             items: Vec::new(),
         });
     }
-    let raw_items = state.plugins.fetch_feed(feed, page).await?;
-    let has_more = raw_items.len() >= 15 && !is_boxoffice;
-    let raw_items = dedupe_by_id(raw_items);
-    let raw_items = fill_missing_art(state, raw_items).await;
-    let mut items = state.materialize_catalog_items(raw_items).await;
-    let _ = state.db.upsert_catalog_items(&items).await;
-    let _ = state.db.attach_latest_progress(&mut items).await;
+    let cache_key = format!("{FEED_PAGE_CACHE_VERSION}:{feed}:{page}");
+    let cached = match state.db.kv_get_with_updated_at(&cache_key).await {
+        Ok(Some((raw, updated_at))) => serde_json::from_str::<CachedFeedPage>(&raw)
+            .ok()
+            .map(|page_data| {
+                let fresh = velvet_db::is_fresh(updated_at, chrono::Utc::now(), FEED_PAGE_TTL_SECS);
+                (page_data, fresh)
+            }),
+        _ => None,
+    };
+    let CachedFeedPage { has_more, mut items } = match cached {
+        Some((page_data, fresh)) => {
+            if !fresh {
+                spawn_feed_refresh(state, feed.to_string(), page, cache_key);
+            }
+            page_data
+        }
+        None => build_feed_page(state, feed, page, is_boxoffice, &cache_key).await?,
+    };
+
+    // Progress is per-user state: never cached, attached in one batched query.
+    if let Err(err) = state.db.attach_latest_progress(&mut items).await {
+        tracing::debug!(feed, error = %err, "batched feed progress failed");
+    }
 
     Ok(FeedPageResponse {
         feed: feed.into(),
@@ -186,6 +220,48 @@ pub async fn fetch_feed_page(
         has_more,
         items,
     })
+}
+
+/// Live feed page: plugin fetch, artwork materialization, catalog upsert,
+/// then store the progress-free page in `brain_kv` for warm reads.
+async fn build_feed_page(
+    state: &Arc<BrainState>,
+    feed: &str,
+    page: u32,
+    is_boxoffice: bool,
+    cache_key: &str,
+) -> Result<CachedFeedPage> {
+    let raw_items = state.plugins.fetch_feed(feed, page).await?;
+    let has_more = raw_items.len() >= 15 && !is_boxoffice;
+    let raw_items = dedupe_by_id(raw_items);
+    let raw_items = fill_missing_art(state, raw_items).await;
+    let mut items = state.materialize_catalog_items(raw_items).await;
+    for item in &mut items {
+        item.progress = None;
+    }
+    let _ = state.db.upsert_catalog_items(&items).await;
+    let page_data = CachedFeedPage { has_more, items };
+    if !page_data.items.is_empty() {
+        if let Ok(raw) = serde_json::to_string(&page_data) {
+            let _ = state.db.kv_set(cache_key, &raw).await;
+        }
+    }
+    Ok(page_data)
+}
+
+/// Refresh a stale cached feed page off the request path (one per key).
+fn spawn_feed_refresh(state: &Arc<BrainState>, feed: String, page: u32, cache_key: String) {
+    if !state.try_begin_job(&cache_key) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let is_boxoffice = feed.eq_ignore_ascii_case("boxoffice_movies");
+        if let Err(err) = build_feed_page(&state, &feed, page, is_boxoffice, &cache_key).await {
+            tracing::debug!(feed, page, error = %err, "background feed refresh failed");
+        }
+        state.end_job(&cache_key);
+    });
 }
 
 /// Drop repeated ids (TMDb pages shift between requests; merged feeds overlap).
@@ -274,8 +350,30 @@ pub async fn fetch_series_detail(
         }
     });
 
+    // Season posters download concurrently (long-running anime list dozens).
+    let fallback_poster = item.poster_path.clone();
+    let poster_sources: Vec<Option<String>> =
+        raw_seasons.iter().map(|s| s.poster_path.clone()).collect();
+    let season_posters: Vec<Option<String>> = futures::stream::iter(poster_sources.into_iter().map(|source| {
+        let fallback = fallback_poster.clone();
+        async move {
+            match source.as_deref() {
+                Some(p) if !p.is_empty() => {
+                    let url = format!("{TMDB_IMG}/w500{p}");
+                    state
+                        .cache_remote_artwork_path(ArtworkVariant::Poster, &url)
+                        .await
+                }
+                _ => fallback,
+            }
+        }
+    }))
+    .buffered(STILL_CONCURRENCY)
+    .collect()
+    .await;
+
     let mut seasons = Vec::with_capacity(raw_seasons.len());
-    for s in raw_seasons {
+    for (s, poster_path) in raw_seasons.into_iter().zip(season_posters) {
         let snum = s.season_number as u16;
         let watched_count = all_progress
             .iter()
@@ -286,15 +384,6 @@ pub async fn fetch_series_detail(
             .filter(|p| p.season == Some(snum) && !p.watched && p.percent > 1.0 && p.percent < 95.0)
             .max_by_key(|p| p.last_played)
             .and_then(|p| p.episode);
-        let poster_path = match s.poster_path.as_deref() {
-            Some(p) if !p.is_empty() => {
-                let url = format!("{TMDB_IMG}/w500{p}");
-                state
-                    .cache_remote_artwork_path(ArtworkVariant::Poster, &url)
-                    .await
-            }
-            _ => item.poster_path.clone(),
-        };
         seasons.push(SeasonSummary {
             season_number: snum,
             name: s
@@ -382,35 +471,53 @@ async fn load_season_episodes_with_progress(
     let detail = load_season_detail(state, tmdb_id, season).await?;
     let mut progress_map = build_progress_map(all_progress);
 
-    // Download stills concurrently (bounded): a 60-episode season used to take
-    // ~12s cold when fetched one after another.
-    let still_sources: Vec<(usize, Option<String>)> = detail
+    // Cache stills for an eager window (bounded concurrency) around where
+    // the viewer is; every other episode gets its content-addressed URL now
+    // and is fetched through on demand / prewarmed in the background.
+    let still_urls: Vec<Option<String>> = detail
         .episodes
         .iter()
-        .enumerate()
-        .map(|(idx, ep)| (idx, ep.still_path.clone()))
+        .map(|ep| match ep.still_path.as_deref() {
+            Some(p) if !p.is_empty() => Some(format!("{TMDB_IMG}/w780{p}")),
+            _ => None,
+        })
         .collect();
-    let mut stills: Vec<(usize, Option<String>)> = futures::stream::iter(
-        still_sources.into_iter().map(|(idx, still)| {
-            async move {
-                let path = match still.as_deref() {
-                    Some(p) if !p.is_empty() => {
-                        let url = format!("{TMDB_IMG}/w780{p}");
-                        state
-                            .cache_remote_artwork_path(ArtworkVariant::Landscape, &url)
-                            .await
-                    }
-                    _ => None,
-                };
-                (idx, path)
-            }
-        }),
-    )
+    let episode_keys: Vec<(u16, u16)> = detail
+        .episodes
+        .iter()
+        .map(|ep| (ep.season_number.unwrap_or(season), ep.episode_number))
+        .collect();
+    let eager = eager_still_window(&episode_keys, &progress_map, EAGER_STILL_LIMIT);
+    let mut stills: Vec<Option<String>> = vec![None; still_urls.len()];
+    let eager_jobs = eager.clone().filter_map(|idx| still_urls[idx].clone().map(|url| (idx, url)));
+    let eager_paths: Vec<(usize, Option<String>)> = futures::stream::iter(eager_jobs.map(
+        |(idx, url)| async move {
+            (
+                idx,
+                state
+                    .cache_remote_artwork_path(ArtworkVariant::Landscape, &url)
+                    .await,
+            )
+        },
+    ))
     .buffer_unordered(STILL_CONCURRENCY)
     .collect()
     .await;
-    stills.sort_by_key(|(idx, _)| *idx);
-    let mut stills = stills.into_iter().map(|(_, path)| path);
+    for (idx, path) in eager_paths {
+        stills[idx] = path;
+    }
+    let mut deferred = Vec::new();
+    for (idx, url) in still_urls.iter().enumerate() {
+        if eager.contains(&idx) {
+            continue;
+        }
+        if let Some(url) = url {
+            stills[idx] = state.deferred_artwork_path(ArtworkVariant::Landscape, url);
+            deferred.push(url.clone());
+        }
+    }
+    spawn_still_prewarm(state, tmdb_id, season, deferred);
+    let mut stills = stills.into_iter();
 
     let episodes = detail
         .episodes
@@ -470,6 +577,58 @@ fn build_episode_item(
         still_path,
         progress,
     }
+}
+
+/// Indices of the episodes whose stills are cached synchronously: `limit`
+/// episodes starting a few before the first unwatched episode after the
+/// furthest watched one (so a viewer at episode 900 of 1,500 sees real
+/// stills where the list opens), else the first `limit` episodes.
+pub(crate) fn eager_still_window(
+    episodes: &[(u16, u16)],
+    progress: &HashMap<(u16, u16), WatchProgress>,
+    limit: usize,
+) -> std::ops::Range<usize> {
+    if episodes.len() <= limit {
+        return 0..episodes.len();
+    }
+    let last_touched = episodes
+        .iter()
+        .rposition(|key| progress.get(key).is_some_and(|p| p.watched || p.percent > 1.0));
+    let anchor = match last_touched {
+        Some(idx) => {
+            let in_progress = progress.get(&episodes[idx]).is_some_and(|p| !p.watched);
+            if in_progress { idx } else { idx + 1 }
+        }
+        None => 0,
+    };
+    let start = anchor.saturating_sub(4).min(episodes.len() - limit);
+    start..start + limit
+}
+
+/// Cache the deferred stills of a large season off the request path.
+fn spawn_still_prewarm(state: &Arc<BrainState>, tmdb_id: u64, season: u16, urls: Vec<String>) {
+    if urls.is_empty() {
+        return;
+    }
+    let job = format!("stills:{tmdb_id}:{season}");
+    if !state.try_begin_job(&job) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        futures::stream::iter(urls.into_iter().map(|url| {
+            let state = &state;
+            async move {
+                state
+                    .cache_remote_artwork_path(ArtworkVariant::Landscape, &url)
+                    .await
+            }
+        }))
+        .buffer_unordered(BACKGROUND_STILL_CONCURRENCY)
+        .for_each(|_| async {})
+        .await;
+        state.end_job(&job);
+    });
 }
 
 /// When the active season has been watched through (Next Up steps 1-2 find
@@ -876,6 +1035,153 @@ mod tests {
         assert_eq!(season_ttl_at(airing, today), TMDB_TTL_LIVE_SECS);
         let blank = r#"{"air_date":"2019-01-01","episodes":[{"air_date":"2019-01-01"},{"air_date":null}]}"#;
         assert_eq!(season_ttl_at(blank, today), TMDB_TTL_LIVE_SECS);
+    }
+
+    async fn test_state(name: &str, tmdb_key: Option<&str>) -> (Arc<BrainState>, std::path::PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("velvet-series-{name}-{}-{nanos}", std::process::id()));
+        let config = crate::config::BrainConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            ..Default::default()
+        };
+        let secrets = velvet_plugins::SecretConfig {
+            tmdb_api_key: tmdb_key.map(str::to_string),
+            ..Default::default()
+        };
+        (Arc::new(BrainState::new(config, secrets).await.unwrap()), dir)
+    }
+
+    fn progress_at(season: u16, episode: u16, watched: bool, percent: f32) -> WatchProgress {
+        WatchProgress {
+            media_id: "anime:9".into(),
+            kind: MediaKind::Anime,
+            title: "Mega".into(),
+            season: Some(season),
+            episode: Some(episode),
+            position_secs: 60.0,
+            duration_secs: Some(1400.0),
+            percent,
+            watched,
+            last_played: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn eager_still_window_caps_mega_seasons_and_follows_the_viewer() {
+        let keys: Vec<(u16, u16)> = (1..=1500).map(|e| (1, e)).collect();
+        let none = HashMap::new();
+        assert_eq!(eager_still_window(&keys, &none, EAGER_STILL_LIMIT), 0..24);
+        let small: Vec<(u16, u16)> = (1..=10).map(|e| (1, e)).collect();
+        assert_eq!(eager_still_window(&small, &none, EAGER_STILL_LIMIT), 0..10);
+
+        // Watched through episode 900 -> window opens just before episode 901.
+        let mut watched = HashMap::new();
+        for e in [1u16, 2, 900] {
+            watched.insert((1, e), progress_at(1, e, true, 100.0));
+        }
+        let w = eager_still_window(&keys, &watched, EAGER_STILL_LIMIT);
+        assert_eq!(w.len(), 24);
+        assert!(w.contains(&900), "index 900 = episode 901 must be eager: {w:?}");
+        assert_eq!(w.start, 896);
+
+        // In-progress episode 1200 anchors on itself; the tail clamps to the end.
+        let mut resume = HashMap::new();
+        resume.insert((1, 1200), progress_at(1, 1200, false, 40.0));
+        assert!(eager_still_window(&keys, &resume, EAGER_STILL_LIMIT).contains(&1199));
+        let mut last = HashMap::new();
+        last.insert((1, 1500), progress_at(1, 1500, false, 40.0));
+        assert_eq!(eager_still_window(&keys, &last, EAGER_STILL_LIMIT), 1476..1500);
+    }
+
+    #[tokio::test]
+    async fn mega_season_opens_fast_with_eager_cap_and_deferred_still_urls() {
+        let (state, dir) = test_state("mega", Some("test-key")).await;
+        let episodes: Vec<serde_json::Value> = (1..=1500)
+            .map(|e| serde_json::json!({
+                "season_number": 1,
+                "episode_number": e,
+                "name": format!("Episode {e}"),
+                "air_date": "1979-04-02",
+                "still_path": format!("/still-{e}.jpg"),
+            }))
+            .collect();
+        let season_json = serde_json::json!({"name": "Season 1", "air_date": "1979-04-02", "episodes": episodes});
+        state.db.kv_set("tmdb:tv:9:s:1", &season_json.to_string()).await.unwrap();
+        // Pre-cache only the eager window's stills: any network fetch would fail the timing.
+        let img = velvet_artwork::image::DynamicImage::ImageRgb8(velvet_artwork::image::RgbImage::new(64, 36));
+        for e in 1..=EAGER_STILL_LIMIT {
+            let url = format!("{TMDB_IMG}/w780/still-{e}.jpg");
+            velvet_artwork::cache_image(&state.config.data_dir, ArtworkVariant::Landscape, url.as_bytes(), &img).unwrap();
+        }
+
+        let started = std::time::Instant::now();
+        let resp = fetch_season_episodes(&state, 9, 1).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(1), "1,500-episode season took {elapsed:?}");
+        assert_eq!(resp.episodes.len(), 1500);
+        assert!(resp.episodes.iter().all(|ep| ep.still_path.is_some()), "every episode gets a still URL");
+        let expected = format!(
+            "/api/v1/artwork/landscape/{}.webp",
+            velvet_artwork::sha256_hex(format!("{TMDB_IMG}/w780/still-1500.jpg").as_bytes())
+        );
+        assert_eq!(resp.episodes[1499].still_path.as_deref(), Some(expected.as_str()));
+        // Deferred (uncached) stills are registered for fetch-through.
+        let pending = state.pending_artwork.lock().unwrap().len();
+        assert_eq!(pending, 1500 - EAGER_STILL_LIMIT);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn warm_feed_page_is_served_from_cache_with_fresh_batched_progress() {
+        let (state, dir) = test_state("feed-cache", None).await;
+        let make = |id: &str, kind: MediaKind| MediaItem {
+            id: id.into(),
+            ids: Default::default(),
+            kind,
+            title: id.into(),
+            year: None,
+            premiered: None,
+            overview: String::new(),
+            rating: None,
+            mdblist_score: None,
+            runtime_mins: None,
+            certification: None,
+            director: None,
+            genres: Vec::new(),
+            poster_path: None,
+            landscape_path: None,
+            backdrop_path: None,
+            clearlogo_path: None,
+            trailer_youtube_key: None,
+            palette: Default::default(),
+            progress: None,
+        };
+        let page = CachedFeedPage {
+            has_more: true,
+            items: vec![make("movie:1", MediaKind::Movie), make("anime:9", MediaKind::Anime)],
+        };
+        state
+            .db
+            .kv_set(&format!("{FEED_PAGE_CACHE_VERSION}:trending_anime:1"), &serde_json::to_string(&page).unwrap())
+            .await
+            .unwrap();
+        state.db.upsert_watch_progress(&progress_at(1, 3, false, 40.0)).await.unwrap();
+
+        // No catalog plugins are loaded: a live fetch would error, so this is a cache hit.
+        let started = std::time::Instant::now();
+        let resp = fetch_feed_page(&state, "trending_anime", 1).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        assert!(resp.has_more);
+        assert_eq!(resp.items.len(), 2);
+        assert!(resp.items[0].progress.is_none());
+        assert_eq!(resp.items[1].progress.as_ref().and_then(|p| p.episode), Some(3));
+        assert!(fetch_feed_page(&state, "trending_movies", 1).await.is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

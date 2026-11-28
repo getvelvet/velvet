@@ -10,6 +10,7 @@ import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -37,6 +38,7 @@ class ShellSeamTest {
         val homes = CopyOnWriteArrayList<JSONObject>()
         @Volatile var playback: VelvetEngineView.PlaybackState? = null
         @Volatile var trailerStops = 0
+        val subtitleSettings = CopyOnWriteArrayList<Triple<String, String, String>>()
 
         override fun sendDpad(action: DpadAction) {
             dpads += action
@@ -60,8 +62,18 @@ class ShellSeamTest {
             series += json
         }
 
+        val pairings = CopyOnWriteArrayList<String>()
+
+        override fun setPairingJson(json: String) {
+            pairings += json
+        }
+
         override fun setPlaybackState(state: VelvetEngineView.PlaybackState) {
             playback = state
+        }
+
+        override fun setSubtitleSettings(style: String, size: String, streamStyling: String) {
+            subtitleSettings += Triple(style, size, streamStyling)
         }
 
         override fun notifyTrailerStopped() {
@@ -78,6 +90,9 @@ class ShellSeamTest {
     private lateinit var activity: MainActivity
 
     @Volatile private var resolveReply: () -> MockResponse = { json("""{"candidates":[]}""") }
+    @Volatile private var pairingReply: () -> MockResponse = {
+        json("""{"brain_name":"Test Brain","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote","iroh_endpoint_id":"vlt123"}""")
+    }
 
     private fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)
 
@@ -90,6 +105,7 @@ class ShellSeamTest {
                 requests += "${request.method} $path" to request.body.readUtf8()
                 return when {
                     path == "/api/v1/discovery" -> json("""{"categories":[]}""")
+                    path == "/api/v1/pairing" -> pairingReply()
                     path.startsWith("/api/v1/search") -> json("[]")
                     path == "/api/v1/streams/resolve" -> resolveReply()
                     path == "/api/v1/media/series:1" -> json(
@@ -189,9 +205,57 @@ class ShellSeamTest {
         assertEquals(listOf(DpadAction.BACK), engine.dpads.toList())
         assertEquals(true, engine.playback?.playing)
 
-        // With the picker gone, Back stops the feature as usual.
+        // With the picker gone, Back is forwarded to the engine so it can dismiss the OSD first.
         remote(DpadAction.BACK)
+        settle()
+        assertEquals(listOf(DpadAction.BACK, DpadAction.BACK), engine.dpads.toList())
+        assertEquals(true, engine.playback?.playing)
+
+        // An explicit stop command from the engine stops playback.
+        command("""{"cmd":"stop"}""")
         await("stop") { engine.playback?.playing == false }
+    }
+
+    @Test
+    fun playbackPlayCommandResumesPausedPlayback() {
+        playEpisode()
+        activity.onRemoteCommand(RemoteCommand.Control(PlaybackAction.PAUSE, null))
+        await("paused") { engine.playback?.paused == true }
+
+        command("""{"cmd":"playback_play"}""")
+        await("resumed") { engine.playback?.playing == true && engine.playback?.paused == false }
+    }
+
+    @Test
+    fun fallbackPlaybackBackDismissesOsdAndResumesBeforeStopping() {
+        playEpisode()
+        activity.onRemoteCommand(RemoteCommand.Control(PlaybackAction.PAUSE, null))
+        await("paused") { engine.playback?.paused == true }
+
+        val fallback = findFallback(activity.window.decorView)
+            ?: error("fallback canvas should exist under Robolectric")
+        activity.engine = null
+
+        // 1st Back while paused & OSD visible: dismisses OSD and resumes without stopping playback.
+        remote(DpadAction.BACK)
+        await("fallback resumed with OSD hidden") {
+            fallback.state.playback?.mode == VelvetPlaybackController.Mode.MEDIA &&
+                fallback.state.playback?.paused == false &&
+                !fallback.state.osdVisible
+        }
+
+        // 2nd Back with OSD hidden: stops playback.
+        remote(DpadAction.BACK)
+        await("fallback stopped") {
+            fallback.state.playback?.mode == VelvetPlaybackController.Mode.IDLE
+        }
+    }
+
+    private fun findFallback(view: android.view.View): VelvetFallbackView? = when (view) {
+        is VelvetFallbackView -> view
+        is android.view.ViewGroup ->
+            (0 until view.childCount).firstNotNullOfOrNull { findFallback(view.getChildAt(it)) }
+        else -> null
     }
 
     @Test
@@ -355,6 +419,68 @@ class ShellSeamTest {
         activity.onEngineRecreated()
         val rails = engine.homes.single().getJSONArray("rails")
         assertEquals("popular", rails.getJSONObject(0).getString("id"))
+    }
+
+    @Test
+    fun fetchPairingCommandFetchesBrainEndpointAndForwardsJsonToEngine() {
+        engine.pairings.clear()
+        activity.onEngineCommand("""{"cmd":"fetch_pairing"}""")
+        await("pairing payload") { engine.pairings.isNotEmpty() }
+        val payload = JSONObject(engine.pairings.last())
+        assertEquals("482913", payload.getString("pair_code"))
+        assertEquals("http://192.168.1.50:7420/remote", payload.getString("remote_url"))
+    }
+
+    @Test
+    fun failedPairingFetchNotifiesEngineWithEmptyFailurePayload() {
+        engine.pairings.clear()
+        pairingReply = { MockResponse().setResponseCode(500) }
+        activity.onEngineCommand("""{"cmd":"fetch_pairing"}""")
+        await("pairing failure") { engine.pairings.isNotEmpty() }
+        assertEquals(EnginePayloads.REQUEST_FAILED, engine.pairings.last())
+    }
+
+    // ---- Subtitle settings & safe-rect ----------------------------------------------------
+
+    @Test
+    fun subtitleSettingsPersistAcrossRebuildsAndSafeRectForwardsToSubtitleView() {
+        assertEquals(CaptionStyle.GLASS, activity.subtitleView.currentSettings.style)
+
+        command("""{"cmd":"set_subtitle_settings","style":"off","size":"large","stream_styling":"as_authored","reduced_motion":true}""")
+        assertEquals(CaptionStyle.OFF, activity.subtitleView.currentSettings.style)
+        assertEquals(CaptionSize.LARGE, activity.subtitleView.currentSettings.size)
+        assertEquals(StreamStyling.AS_AUTHORED, activity.subtitleView.currentSettings.streamStyling)
+        assertEquals(true, activity.subtitleView.currentSettings.reducedMotion)
+
+        command("""{"cmd":"caption_safe_rect","left":0,"top":196,"right":1920,"bottom":868,"osd_visible":true,"hidden":false}""")
+        assertEquals(CaptionSafeRect.OSD_OPEN, activity.subtitleView.currentSafeRect)
+
+        // Hydrate engine after recreate
+        engine.subtitleSettings.clear()
+        activity.onEngineRecreated()
+        assertEquals(listOf(Triple("off", "large", "as_authored")), engine.subtitleSettings.toList())
+
+        // Fresh Activity boot restores persisted preferences
+        val rebooted = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
+        ).setup()
+        try {
+            assertEquals(CaptionStyle.OFF, rebooted.get().subtitleView.currentSettings.style)
+            assertEquals(CaptionSize.LARGE, rebooted.get().subtitleView.currentSettings.size)
+            assertEquals(StreamStyling.AS_AUTHORED, rebooted.get().subtitleView.currentSettings.streamStyling)
+        } finally {
+            runCatching { rebooted.pause().stop().destroy() }
+        }
+    }
+
+    @Test
+    fun neonBrandDrawablesInflateCleanly() {
+        val ctx = RuntimeEnvironment.getApplication()
+        assertNotNull(ctx.getDrawable(R.drawable.velvet_banner))
+        assertNotNull(ctx.getDrawable(R.drawable.ic_velvet_background))
+        assertNotNull(ctx.getDrawable(R.drawable.ic_velvet_foreground))
     }
 
     private companion object {

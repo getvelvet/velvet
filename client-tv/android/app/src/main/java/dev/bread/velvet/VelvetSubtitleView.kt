@@ -1,0 +1,664 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
+package dev.bread.velvet
+
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.os.Handler
+import android.os.Looper
+import android.text.Layout
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.text.style.MetricAffectingSpan
+import android.text.style.StyleSpan
+import android.util.AttributeSet
+import android.view.View
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.PathInterpolator
+import androidx.media3.common.text.Cue
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Projection Glass subtitle renderer on native Android Canvas.
+ *
+ * Video plays on a zero-copy hardware `SurfaceView` below this view so 4K HDR & Dolby Vision
+ * remain untouched; nothing above a `SurfaceView` can sample video pixels for real blur.
+ * Instead, this view paints lightweight smoked-espresso glass gradients, a 1px top-lit hairline,
+ * clipped outside-only shadows, HDR-safe warm ivory ink, and a dynamic bottom scrim.
+ */
+class VelvetSubtitleView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+) : View(context, attrs) {
+
+    private class VelvetTypefaceSpan(private val tf: Typeface) : MetricAffectingSpan() {
+        override fun updateDrawState(tp: TextPaint) {
+            tp.typeface = tf
+        }
+
+        override fun updateMeasureState(tp: TextPaint) {
+            tp.typeface = tf
+        }
+    }
+
+    private data class PreparedRegion(
+        val region: NormalizedRegion,
+        val layout: StaticLayout?,
+        val textWidth: Float,
+        val textHeight: Float,
+    )
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val normalizer = CaptionNormalizer()
+
+    private var settings = CaptionSettings()
+    private var rawCues: List<Cue> = emptyList()
+    private var prepared: List<PreparedRegion> = emptyList()
+
+    private var safeRect = CaptionSafeRect.RESTING
+    private var targetSafeRect = CaptionSafeRect.RESTING
+    private var scrimAlpha = 0f
+    private var contentAlpha = 1f
+
+    private var safeAnimator: ValueAnimator? = null
+    private var scrimAnimator: ValueAnimator? = null
+    private var contentAlphaAnimator: ValueAnimator? = null
+    private val hideScrimTask = Runnable { animateScrim(0f, SCRIM_FADE_OUT_MS) }
+
+    private val mediumTypeface: Typeface = loadAssetFont("fonts/NotoSans-Medium.ttf", Typeface.DEFAULT)
+    private val mediumItalicTypeface: Typeface = loadAssetFont("fonts/NotoSans-MediumItalic.ttf", Typeface.DEFAULT)
+    private val boldTypeface: Typeface = loadAssetFont("fonts/NotoSans-Bold.ttf", Typeface.DEFAULT_BOLD)
+    private val boldItalicTypeface: Typeface = loadAssetFont("fonts/NotoSans-BoldItalic.ttf", Typeface.DEFAULT_BOLD)
+
+    private val inkPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val hairPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val shadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+    private val scrimPaint = Paint()
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+    private val plateRect = RectF()
+    private val insetRect = RectF()
+    private val platePath = Path()
+    private val insetPath = Path()
+    private val bitmapDst = Rect()
+
+    private var lastScrimWidth = -1
+    private var lastScrimHeight = -1
+    private var lastScrimStyle: CaptionStyle? = null
+
+    private val pgmIvoryFilter: ColorMatrixColorFilter by lazy {
+        val sat = ColorMatrix().apply { setSaturation(0.4f) }
+        val scale = ColorMatrix(
+            floatArrayOf(
+                0.92f, 0f, 0f, 0f, 0f,
+                0f, 0.90f, 0f, 0f, 0f,
+                0f, 0f, 0.86f, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f,
+            ),
+        )
+        sat.postConcat(scale)
+        ColorMatrixColorFilter(sat)
+    }
+
+    private val layoutCache = object : LinkedHashMap<String, StaticLayout>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StaticLayout>?): Boolean = size > 32
+    }
+
+    internal val currentSettings: CaptionSettings get() = settings
+    internal val currentSafeRect: CaptionSafeRect get() = safeRect
+    internal val currentRegionsCount: Int get() = prepared.size
+    internal val currentScrimAlpha: Float get() = scrimAlpha
+
+    init {
+        isFocusable = false
+        isClickable = false
+        applyInkPaintSettings()
+    }
+
+    fun setSettings(next: CaptionSettings) {
+        if (next == settings) return
+        val renormalize = next.streamStyling != settings.streamStyling || next.style != settings.style
+        settings = next
+        layoutCache.clear()
+        applyInkPaintSettings()
+        rebuildScrimShader()
+        if (!next.style.hasScrim) {
+            mainHandler.removeCallbacks(hideScrimTask)
+            scrimAnimator?.cancel()
+            scrimAlpha = 0f
+        } else if (rawCues.isNotEmpty() && !safeRect.osdVisible && !safeRect.hidden) {
+            scrimAlpha = 1f
+        }
+        if (renormalize || rawCues.isNotEmpty()) {
+            rebuildRegions()
+        }
+        invalidate()
+    }
+
+    fun resetTrack() {
+        normalizer.resetTrack()
+        layoutCache.clear()
+        rawCues = emptyList()
+        prepared = emptyList()
+        mainHandler.removeCallbacks(hideScrimTask)
+        scrimAnimator?.cancel()
+        scrimAlpha = 0f
+        invalidate()
+    }
+
+    fun setCues(cues: List<Cue>) {
+        rawCues = cues
+        rebuildRegions()
+
+        mainHandler.removeCallbacks(hideScrimTask)
+        if (!settings.style.hasScrim) {
+            scrimAnimator?.cancel()
+            scrimAlpha = 0f
+        } else if (prepared.isNotEmpty()) {
+            animateScrim(1f, SCRIM_FADE_IN_MS)
+        } else {
+            if (isAttachedToWindow && !settings.reducedMotion) {
+                mainHandler.postDelayed(hideScrimTask, SCRIM_HOLD_MS)
+            } else {
+                scrimAnimator?.cancel()
+                scrimAlpha = 0f
+            }
+        }
+        invalidate()
+    }
+
+    fun setSafeRect(next: CaptionSafeRect, animate: Boolean = true) {
+        if (next == targetSafeRect && safeAnimator == null) return
+        val oldTarget = targetSafeRect
+        targetSafeRect = next
+
+        val layoutWidthChanged = kotlin.math.abs((next.right - next.left) - (oldTarget.right - oldTarget.left)) > 1f
+        if (layoutWidthChanged && rawCues.isNotEmpty()) {
+            rebuildRegions()
+        }
+
+        val targetAlpha = if (next.hidden) 0f else 1f
+        if (!animate || !isAttachedToWindow || settings.reducedMotion) {
+            safeAnimator?.cancel()
+            contentAlphaAnimator?.cancel()
+            safeRect = next
+            contentAlpha = targetAlpha
+            invalidate()
+            return
+        }
+
+        if (next.hidden != oldTarget.hidden || kotlin.math.abs(contentAlpha - targetAlpha) > 0.01f) {
+            contentAlphaAnimator?.cancel()
+            contentAlphaAnimator = ValueAnimator.ofFloat(contentAlpha, targetAlpha).apply {
+                duration = HIDDEN_FADE_MS
+                addUpdateListener {
+                    contentAlpha = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+        }
+
+        val liftingUp = next.bottom < safeRect.bottom
+        val start = safeRect
+        safeAnimator?.cancel()
+        safeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = if (liftingUp) LIFT_UP_MS else SETTLE_DOWN_MS
+            interpolator = if (liftingUp) LIFT_INTERPOLATOR else SETTLE_INTERPOLATOR
+            addUpdateListener { anim ->
+                val t = anim.animatedValue as Float
+                safeRect = CaptionSafeRect(
+                    left = lerp(start.left, next.left, t),
+                    top = lerp(start.top, next.top, t),
+                    right = lerp(start.right, next.right, t),
+                    bottom = lerp(start.bottom, next.bottom, t),
+                    osdVisible = next.osdVisible,
+                    hidden = next.hidden,
+                )
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw || h != oldh) {
+            layoutCache.clear()
+            applyInkPaintSettings()
+            rebuildScrimShader()
+            if (rawCues.isNotEmpty()) rebuildRegions()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        mainHandler.removeCallbacks(hideScrimTask)
+        safeAnimator?.cancel()
+        scrimAnimator?.cancel()
+        contentAlphaAnimator?.cancel()
+        safeAnimator = null
+        scrimAnimator = null
+        contentAlphaAnimator = null
+        super.onDetachedFromWindow()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (width <= 0 || height <= 0 || contentAlpha <= 0.005f) return
+        val s = scale()
+
+        // 1. Dynamic atmospheric bottom scrim (suppressed in OFF style, OSD visible, or hidden modals)
+        if (settings.style.hasScrim && scrimAlpha > 0.005f && !safeRect.osdVisible && !safeRect.hidden) {
+            val topY = if (settings.style == CaptionStyle.CINEMA) {
+                VelvetCaptionTokens.SCRIM_TOP_CINEMA * s
+            } else {
+                VelvetCaptionTokens.SCRIM_TOP_GLASS * s
+            }
+            scrimPaint.alpha = (scrimAlpha * contentAlpha * 255f).roundToInt().coerceIn(0, 255)
+            canvas.drawRect(0f, topY, width.toFloat(), height.toFloat(), scrimPaint)
+        }
+
+        if (prepared.isEmpty()) return
+
+        var topCursor = safeRect.top * s
+        var bottomCursor = safeRect.bottom * s
+        val stackGap = VelvetCaptionTokens.STACK_GAP * s
+
+        // Draw bottom-band cues bottom-up so multi-cue stacks never collide; top-band top-down.
+        for (item in prepared) {
+            val reg = item.region
+            if (reg.bitmap != null) {
+                drawBitmapCue(canvas, reg, s)
+                continue
+            }
+            val layout = item.layout ?: continue
+            val drawPlate = settings.style.hasPlate && !reg.isPositionedSign
+
+            val padH = if (drawPlate) VelvetCaptionTokens.PAD_H * s else 0f
+            val padTop = if (drawPlate) VelvetCaptionTokens.PAD_TOP * s else 0f
+            val padBot = if (drawPlate) VelvetCaptionTokens.PAD_BOTTOM * s else 0f
+
+            val plateW = item.textWidth + padH * 2f
+            val plateH = item.textHeight + padTop + padBot
+
+            val safeLeft = safeRect.left * s
+            val safeRight = safeRect.right * s
+            val safeSpan = (safeRight - safeLeft).coerceAtLeast(plateW)
+            val centerX = safeLeft + safeSpan * reg.anchorX
+            val minLeft = safeLeft + 24f * s
+            val maxLeft = max(minLeft, safeRight - 24f * s - plateW)
+            val left = (centerX - plateW * 0.5f).coerceIn(minLeft, maxLeft)
+
+            val top = when (reg.band) {
+                CaptionBand.TOP -> {
+                    val y = topCursor
+                    topCursor = y + plateH + stackGap
+                    y
+                }
+                CaptionBand.BOTTOM -> {
+                    val y = bottomCursor - plateH
+                    bottomCursor = y - stackGap
+                    y
+                }
+                CaptionBand.POSITIONED -> {
+                    val frac = reg.positionedY ?: 0.5f
+                    (height * frac - plateH * 0.5f).coerceIn(safeRect.top * s, max(safeRect.top * s, safeRect.bottom * s - plateH))
+                }
+            }
+
+            plateRect.set(left, top, left + plateW, top + plateH)
+            if (drawPlate) {
+                drawPlateChrome(canvas, plateRect, s)
+            }
+            drawCaptionText(canvas, layout, left + padH, top + padTop, reg.isPositionedSign, s)
+        }
+    }
+
+    private fun drawPlateChrome(canvas: Canvas, rect: RectF, s: Float) {
+        val radius = VelvetCaptionTokens.PLATE_RADIUS * s
+        platePath.reset()
+        platePath.addRoundRect(rect, radius, radius, Path.Direction.CW)
+
+        // Outside-only shadow so translucent espresso fill is never muddied
+        canvas.save()
+        canvas.clipOutPath(platePath)
+        shadePaint.alpha = (contentAlpha * 255f).roundToInt().coerceIn(0, 255)
+        shadePaint.setShadowLayer(28f * s, 0f, 10f * s, scaleAlpha(VelvetCaptionTokens.PLATE_SHADOW_COLOR, contentAlpha))
+        canvas.drawPath(platePath, shadePaint)
+        canvas.restore()
+
+        if (settings.style == CaptionStyle.HIGH_CONTRAST) {
+            fillPaint.shader = null
+            fillPaint.color = scaleAlpha(VelvetCaptionTokens.HC_PLATE_FILL, contentAlpha)
+        } else {
+            fillPaint.color = Color.WHITE
+            fillPaint.alpha = (contentAlpha * 255f).roundToInt().coerceIn(0, 255)
+            fillPaint.shader = LinearGradient(
+                rect.left,
+                rect.top,
+                rect.left,
+                rect.bottom,
+                VelvetCaptionTokens.PLATE_FILL_COLORS,
+                VelvetCaptionTokens.PLATE_FILL_POSITIONS,
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawPath(platePath, fillPaint)
+
+        // 1px inset gradient hairline
+        val halfStroke = 0.5f * s
+        insetRect.set(rect.left + halfStroke, rect.top + halfStroke, rect.right - halfStroke, rect.bottom - halfStroke)
+        val insetRadius = max(0f, radius - halfStroke)
+        insetPath.reset()
+        insetPath.addRoundRect(insetRect, insetRadius, insetRadius, Path.Direction.CW)
+
+        hairPaint.strokeWidth = 1f * s
+        hairPaint.alpha = (contentAlpha * 255f).roundToInt().coerceIn(0, 255)
+        val hairColors = if (settings.style == CaptionStyle.HIGH_CONTRAST) {
+            VelvetCaptionTokens.HC_HAIRLINE_COLORS
+        } else {
+            VelvetCaptionTokens.PLATE_HAIRLINE_COLORS
+        }
+        hairPaint.shader = LinearGradient(
+            insetRect.left,
+            insetRect.top,
+            insetRect.left,
+            insetRect.bottom,
+            hairColors,
+            null,
+            Shader.TileMode.CLAMP,
+        )
+        canvas.drawPath(insetPath, hairPaint)
+    }
+
+    private fun drawCaptionText(
+        canvas: Canvas,
+        layout: StaticLayout,
+        x: Float,
+        y: Float,
+        isPositionedSign: Boolean,
+        s: Float,
+    ) {
+        val baseInk = if (settings.style == CaptionStyle.HIGH_CONTRAST) {
+            VelvetCaptionTokens.INK_HIGH_CONTRAST
+        } else {
+            VelvetCaptionTokens.INK_PRIMARY
+        }
+        inkPaint.color = scaleAlpha(baseInk, contentAlpha)
+
+        canvas.save()
+        canvas.translate(x, y)
+
+        when {
+            settings.style == CaptionStyle.CINEMA || isPositionedSign -> {
+                inkPaint.setShadowLayer(18f * s, 0f, 0f, scaleAlpha(0x73000000, contentAlpha))
+                layout.draw(canvas)
+                inkPaint.setShadowLayer(6f * s, 0f, 0f, scaleAlpha(0x8C000000.toInt(), contentAlpha))
+                layout.draw(canvas)
+                inkPaint.setShadowLayer(2f * s, 0f, 1f * s, scaleAlpha(0xBF000000.toInt(), contentAlpha))
+                layout.draw(canvas)
+            }
+            settings.style == CaptionStyle.OFF -> {
+                // Zero plate, zero scrim: crisp two-pass edge separation on bare ink
+                inkPaint.setShadowLayer(8f * s, 0f, 0f, scaleAlpha(0x8C000000.toInt(), contentAlpha))
+                layout.draw(canvas)
+                inkPaint.setShadowLayer(2f * s, 0f, 1f * s, scaleAlpha(0xCC000000.toInt(), contentAlpha))
+                layout.draw(canvas)
+            }
+            settings.style == CaptionStyle.HIGH_CONTRAST -> {
+                inkPaint.clearShadowLayer()
+                layout.draw(canvas)
+            }
+            else -> { // GLASS
+                inkPaint.setShadowLayer(12f * s, 0f, 0f, scaleAlpha(0x59000000, contentAlpha))
+                layout.draw(canvas)
+                inkPaint.setShadowLayer(2f * s, 0f, 1f * s, scaleAlpha(0x8C000000.toInt(), contentAlpha))
+                layout.draw(canvas)
+            }
+        }
+
+        inkPaint.clearShadowLayer()
+        canvas.restore()
+    }
+
+    private fun drawBitmapCue(canvas: Canvas, reg: NormalizedRegion, s: Float) {
+        val bmp = reg.bitmap ?: return
+        val cue = reg.bitmapCue ?: return
+        val safeW = ((safeRect.right - safeRect.left) * s).coerceAtLeast(1f)
+        val safeH = ((safeRect.bottom - safeRect.top) * s).coerceAtLeast(1f)
+        val parentW = width.toFloat()
+        val parentH = height.toFloat()
+
+        val drawW = if (cue.size != Cue.DIMEN_UNSET) parentW * cue.size else bmp.width * s
+        val drawH = if (cue.bitmapHeight != Cue.DIMEN_UNSET) {
+            parentH * cue.bitmapHeight
+        } else {
+            drawW * (bmp.height.toFloat() / max(1, bmp.width))
+        }
+
+        val posX = if (cue.position != Cue.DIMEN_UNSET) safeRect.left * s + safeW * cue.position else safeRect.left * s + safeW * 0.5f
+        val left = when (cue.positionAnchor) {
+            Cue.ANCHOR_TYPE_START -> posX
+            Cue.ANCHOR_TYPE_END -> posX - drawW
+            else -> posX - drawW * 0.5f
+        }.coerceIn(safeRect.left * s, max(safeRect.left * s, safeRect.right * s - drawW))
+
+        val baseTop = if (cue.line != Cue.DIMEN_UNSET && cue.lineType == Cue.LINE_TYPE_FRACTION) {
+            val anchorY = parentH * cue.line
+            when (cue.lineAnchor) {
+                Cue.ANCHOR_TYPE_START -> anchorY
+                Cue.ANCHOR_TYPE_END -> anchorY - drawH
+                else -> anchorY - drawH * 0.5f
+            }
+        } else {
+            safeRect.bottom * s - drawH
+        }
+
+        // Apply safe-rect lift for bottom-band bitmaps and top clearance for top-band bitmaps
+        val top = when (reg.band) {
+            CaptionBand.BOTTOM -> (baseTop + (safeRect.bottom - CaptionSafeRect.RESTING.bottom) * s)
+                .coerceIn(safeRect.top * s, max(safeRect.top * s, safeRect.bottom * s - drawH))
+            CaptionBand.TOP -> baseTop.coerceIn(safeRect.top * s, max(safeRect.top * s, safeRect.bottom * s - drawH))
+            CaptionBand.POSITIONED -> baseTop.coerceIn(0f, max(0f, parentH - drawH))
+        }
+
+        bitmapDst.set(left.roundToInt(), top.roundToInt(), (left + drawW).roundToInt(), (top + drawH).roundToInt())
+        if (settings.streamStyling == StreamStyling.VELVET) {
+            bitmapPaint.colorFilter = pgmIvoryFilter
+            bitmapPaint.alpha = (0.94f * contentAlpha * 255f).roundToInt().coerceIn(0, 255)
+        } else {
+            bitmapPaint.colorFilter = null
+            bitmapPaint.alpha = (contentAlpha * 255f).roundToInt().coerceIn(0, 255)
+        }
+        canvas.drawBitmap(bmp, null, bitmapDst, bitmapPaint)
+    }
+
+    private fun rebuildRegions() {
+        if (width <= 0 || height <= 0) {
+            // Still normalize so unit/headless state reflects normalized regions before layout
+            prepared = normalizer.normalize(rawCues, settings).map {
+                PreparedRegion(it, null, 0f, 0f)
+            }
+            return
+        }
+        val s = scale()
+        applyInkPaintSettings()
+        val normalized = normalizer.normalize(rawCues, settings)
+        val availWidth = ((targetSafeRect.right - targetSafeRect.left) - VelvetCaptionTokens.PAD_H * 2f - 48f) * s
+        val maxTextW = min(VelvetCaptionTokens.MAX_TEXT_WIDTH * s, availWidth).coerceAtLeast(120f * s)
+
+        val result = ArrayList<PreparedRegion>(normalized.size)
+        for (reg in normalized) {
+            if (reg.bitmap != null || reg.text == null) {
+                result += PreparedRegion(reg, null, 0f, 0f)
+                continue
+            }
+            val styledText = attachTypefaceSpans(reg.text)
+            val cacheKey = "${reg.text}|${reg.leftAlignedBlock}|${settings.style.wire}|${settings.size.wire}|${maxTextW.roundToInt()}|$height"
+            val cached = layoutCache[cacheKey]
+            val layout = if (cached != null) {
+                cached
+            } else {
+                val align = if (reg.leftAlignedBlock) Layout.Alignment.ALIGN_NORMAL else Layout.Alignment.ALIGN_CENTER
+                val probe = buildStaticLayout(styledText, maxTextW.roundToInt().coerceAtLeast(1), align, s)
+                var longestLine = 0f
+                for (i in 0 until probe.lineCount) {
+                    longestLine = max(longestLine, probe.getLineWidth(i))
+                }
+                val tightW = ceil(longestLine.toDouble()).toInt().coerceIn(1, maxTextW.roundToInt().coerceAtLeast(1))
+                val finalLayout = if (tightW < probe.width - 2) {
+                    buildStaticLayout(styledText, tightW, align, s)
+                } else {
+                    probe
+                }
+                layoutCache[cacheKey] = finalLayout
+                finalLayout
+            }
+
+            var actualW = 0f
+            for (i in 0 until layout.lineCount) {
+                actualW = max(actualW, layout.getLineWidth(i))
+            }
+            result += PreparedRegion(
+                region = reg,
+                layout = layout,
+                textWidth = actualW.coerceAtMost(layout.width.toFloat()),
+                textHeight = layout.height.toFloat(),
+            )
+        }
+        prepared = result
+    }
+
+    // Layout.BREAK_STRATEGY_BALANCED (value 2, API 23+) matches LineBreaker.BREAK_STRATEGY_BALANCED
+    // (API 29+); keeping Layout.* preserves Fire OS 7 (API 28) compatibility without extra branching.
+    @SuppressLint("WrongConstant")
+    private fun buildStaticLayout(
+        text: CharSequence,
+        widthPx: Int,
+        align: Layout.Alignment,
+        s: Float,
+    ): StaticLayout {
+        val fm = inkPaint.fontMetrics
+        val naturalHeight = fm.descent - fm.ascent
+        val targetLineHeight = settings.size.effectiveLineHeightPx(settings.style) * s
+        val spacingAdd = (targetLineHeight - naturalHeight).coerceAtLeast(0f)
+
+        return StaticLayout.Builder.obtain(text, 0, text.length, inkPaint, widthPx)
+            .setAlignment(align)
+            .setBreakStrategy(Layout.BREAK_STRATEGY_BALANCED)
+            .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+            .setLineSpacing(spacingAdd, 1f)
+            .setIncludePad(false)
+            .build()
+    }
+
+    private fun attachTypefaceSpans(source: CharSequence): CharSequence {
+        val highContrast = settings.style == CaptionStyle.HIGH_CONTRAST
+        val spanned = source as? Spanned ?: return source
+        val ssb = SpannableStringBuilder(spanned)
+        for (marker in ssb.getSpans(0, ssb.length, ItalicMarkerSpan::class.java)) {
+            val start = ssb.getSpanStart(marker)
+            val end = ssb.getSpanEnd(marker)
+            val isBold = ssb.getSpans(start, end, StyleSpan::class.java).any { it.style == Typeface.BOLD }
+            val tf = if (highContrast || isBold) boldItalicTypeface else mediumItalicTypeface
+            ssb.setSpan(VelvetTypefaceSpan(tf), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            ssb.removeSpan(marker)
+        }
+        return ssb
+    }
+
+    private fun applyInkPaintSettings() {
+        val s = scale()
+        inkPaint.typeface = if (settings.style == CaptionStyle.HIGH_CONTRAST) boldTypeface else mediumTypeface
+        inkPaint.textSize = settings.size.effectiveTextPx(settings.style) * s
+        inkPaint.letterSpacing = VelvetCaptionTokens.TRACKING
+        inkPaint.color = if (settings.style == CaptionStyle.HIGH_CONTRAST) {
+            VelvetCaptionTokens.INK_HIGH_CONTRAST
+        } else {
+            VelvetCaptionTokens.INK_PRIMARY
+        }
+    }
+
+    private fun rebuildScrimShader() {
+        if (width <= 0 || height <= 0 || !settings.style.hasScrim) {
+            scrimPaint.shader = null
+            lastScrimStyle = settings.style
+            return
+        }
+        if (width == lastScrimWidth && height == lastScrimHeight && lastScrimStyle == settings.style) return
+        val s = scale()
+        val isCinema = settings.style == CaptionStyle.CINEMA
+        val topY = (if (isCinema) VelvetCaptionTokens.SCRIM_TOP_CINEMA else VelvetCaptionTokens.SCRIM_TOP_GLASS) * s
+        val colors = if (isCinema) VelvetCaptionTokens.SCRIM_CINEMA_COLORS else VelvetCaptionTokens.SCRIM_GLASS_COLORS
+        val pos = if (isCinema) VelvetCaptionTokens.SCRIM_CINEMA_POSITIONS else VelvetCaptionTokens.SCRIM_GLASS_POSITIONS
+        scrimPaint.shader = LinearGradient(0f, topY, 0f, height.toFloat(), colors, pos, Shader.TileMode.CLAMP)
+        lastScrimWidth = width
+        lastScrimHeight = height
+        lastScrimStyle = settings.style
+    }
+
+    private fun animateScrim(target: Float, durationMs: Long) {
+        if (!settings.style.hasScrim) {
+            scrimAlpha = 0f
+            return
+        }
+        if (!isAttachedToWindow || settings.reducedMotion) {
+            scrimAnimator?.cancel()
+            scrimAlpha = target
+            invalidate()
+            return
+        }
+        if (kotlin.math.abs(scrimAlpha - target) < 0.01f) return
+        scrimAnimator?.cancel()
+        scrimAnimator = ValueAnimator.ofFloat(scrimAlpha, target).apply {
+            duration = durationMs
+            addUpdateListener {
+                scrimAlpha = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    private fun scale(): Float = if (height > 0) height / 1080f else 1f
+
+    private fun scaleAlpha(argb: Int, factor: Float): Int {
+        val baseAlpha = Color.alpha(argb)
+        val nextAlpha = (baseAlpha * factor).roundToInt().coerceIn(0, 255)
+        return (argb and 0x00FFFFFF) or (nextAlpha shl 24)
+    }
+
+    private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
+    private fun loadAssetFont(assetPath: String, fallback: Typeface): Typeface =
+        runCatching { Typeface.createFromAsset(context.assets, assetPath) }.getOrDefault(fallback)
+
+    private companion object {
+        const val LIFT_UP_MS = 240L
+        const val SETTLE_DOWN_MS = 180L
+        const val SCRIM_FADE_IN_MS = 220L
+        const val SCRIM_FADE_OUT_MS = 400L
+        const val SCRIM_HOLD_MS = 1_500L
+        const val HIDDEN_FADE_MS = 140L
+
+        val LIFT_INTERPOLATOR = PathInterpolator(0.2f, 0f, 0f, 1f)
+        val SETTLE_INTERPOLATOR = AccelerateInterpolator()
+    }
+}

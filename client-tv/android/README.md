@@ -49,14 +49,14 @@ The launcher activity is exported, so any app on the TV can send these extras. T
 | D-pad | Sent to the engine | Sent to the engine |
 | OK / hold OK (500 ms) | Select / LongSelect | Sent to the engine |
 | Menu | LongSelect | LongSelect |
-| Back | Sent to the engine (cancels a pending play first) | Stops playback, unless the source picker is open |
+| Back | Sent to the engine (cancels a pending play first) | Forwarded to the engine (cancels a pending `fetch_streams` first) so it closes the source picker, dismisses the OSD / resumes playback, or emits `stop` when nothing is on screen |
 | Play/Pause | Sent to the engine as `8` | Handled by the shell |
 | Fast forward / Rewind | Ignored | Skip 15 s |
 | `INFO`, `Y`, `T` | Trailer (`9`) | Sent to the engine |
 
 Neither target remote has a trailer button, so the Trailer mappings cover CEC remotes, keyboards, the phone remote and `adb shell input keyevent KEYCODE_T`.
 
-In the fallback screen, OK reconnects. During playback, OK toggles pause, left/right skip 15 s, up cycles audio and down cycles subtitles.
+In the fallback screen, OK reconnects. During playback, OK toggles pause, left/right skip 15 s, up cycles audio, down cycles subtitles, and Back dismisses the OSD (resuming if paused) or stops playback when the OSD is already hidden.
 
 ## Engine contract
 
@@ -72,7 +72,7 @@ This is what the shell does at the JNI boundary. The C signatures alone don't pi
 | `nativeFrame` | `(F)V` |
 | `nativeOnDpad` | `(I)V` |
 | `nativeSetHomeJson`, `nativeSetStreamsJson` | `(Ljava/lang/String;)V` |
-| `nativeSetDiscoveryJson`, `nativeSetSeriesJson` | `(Ljava/lang/String;)V` |
+| `nativeSetDiscoveryJson`, `nativeSetSeriesJson`, `nativeSetPairingJson` | `(Ljava/lang/String;)V` |
 | `nativeSetFeedJson` | `(Ljava/lang/String;Z)V` |
 | `nativeSetPlaybackState` | `(ZZFFLjava/lang/String;Ljava/lang/String;)V` |
 | `nativePollCommand` | `()Ljava/lang/String;` |
@@ -155,9 +155,9 @@ The required set works as specified, with these details:
 - `set_trailer_muted` takes a required `muted` boolean. It also applies to a trailer that's still loading, if it arrives after that `play_trailer`.
 - Trailers are ignored while a feature is playing. While one is starting, or the activity is paused, they're refused with `"TRAILER_STOPPED"`.
 - For `play_stream`, the shell shows its own badge when it knows the candidate (it adds optical compatibility) and uses your `badge` otherwise.
-- Optional extras: `load_art` (`key`), `stop` and `exit`. Back is always forwarded while browsing, so send `exit` from the root screen if Back should leave the app.
+- Optional extras: `fetch_pairing`, `load_art` (`key`), `playback_play`, `stop` and `exit`. Back is always forwarded while browsing, so send `exit` from the root screen if Back should leave the app.
 
-During playback the shell takes Back. It forwards it only after you send `fetch_streams` (or the shell opens the picker itself), until the next Back or `play_stream`. The picker stays yours after a failed lookup, so Back closes it without stopping playback. If the OSD gains another modal that needs Back, this rule has to change.
+During playback the shell forwards Back to the engine (cancelling a loading `fetch_streams` first) so the engine can close the source picker, dismiss the OSD and resume if paused (`playback_play`), or emit `stop` when nothing is on screen. The picker stays yours after a failed lookup, so Back closes it without dismissing the OSD underneath or stopping playback.
 
 ## Brain assumptions
 

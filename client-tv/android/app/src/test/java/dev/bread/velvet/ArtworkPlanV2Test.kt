@@ -61,6 +61,65 @@ class ArtworkPlanV2Test {
     }
 
     @Test
+    fun variantsDecodeAtTheSizeTheyAreDrawn() {
+        assertEquals(
+            mapOf(
+                ArtVariant.POSTER to 300,
+                ArtVariant.LANDSCAPE to 640,
+                ArtVariant.BACKDROP to 1280,
+                ArtVariant.CLEARLOGO to 720,
+            ),
+            ArtVariant.entries.associateWith { it.maxWidth },
+        )
+        assertEquals(128, ArtworkPlan.MAX_PREFETCH)
+        assertEquals(64, ArtworkPlan.MAX_SCREEN_PREFETCH)
+    }
+
+    @Test
+    fun aSeriesPlanStartsWithTheShowThenSixStillsInOrderFromNextUp() {
+        fun plan(series: JSONObject) = ArtworkPlan.forSeries(series).map { it.key }
+        val series = JSONObject()
+            .put("item", title("show"))
+            .put("seasons", array(listOf(JSONObject().put("poster_path", art("poster", "season1")))))
+            .put("episodes", episodes(1, 10))
+        val head = listOf(art("backdrop", "bshow"), art("clearlogo", "cshow"))
+        assertEquals(head + (1..10).map { art("landscape", "s$it") } + art("poster", "season1"), plan(series))
+
+        series.put("next_up", JSONObject().put("season", 1).put("episode", 4))
+        assertEquals(head + (4..9).map { art("landscape", "s$it") }, plan(series).take(8))
+
+        // A missing still does not let a season poster in among the first six.
+        series.getJSONArray("episodes").getJSONObject(4).put("still_path", JSONObject.NULL)
+        assertEquals(head + listOf(4, 6, 7, 8, 9, 10).map { art("landscape", "s$it") }, plan(series).take(8))
+    }
+
+    @Test
+    fun aFeedPlanLoadsTheHeroThenBothRowsThenTheNextHeroes() {
+        val plan = ArtworkPlan.forFeedPage(JSONObject().put("items", array((0 until 20).map { title(it) })))
+        assertEquals(
+            listOf(art("backdrop", "b0"), art("clearlogo", "c0")) +
+                (0 until 12).map { art("poster", "p$it") } +
+                listOf(art("backdrop", "b1"), art("clearlogo", "c1"), art("backdrop", "b2"), art("clearlogo", "c2")),
+            plan.take(18).map { it.key },
+        )
+    }
+
+    @Test
+    fun aHomePlanLoadsTheFirstScreenRowByRowBeforeAnyOtherBackdrop() {
+        fun rail(name: String) = JSONObject()
+            .put("card_style", "poster")
+            .put("items", array((0 until 10).map { title("$name-$it") }))
+        val plan = ArtworkPlan.forHome(JSONObject().put("rails", array(listOf(rail("a"), rail("b"), rail("c")))))
+        assertEquals(
+            listOf(art("backdrop", "ba-0"), art("clearlogo", "ca-0")) +
+                (0 until 7).map { art("poster", "pa-$it") } +
+                (0 until 7).map { art("poster", "pb-$it") } +
+                listOf(art("backdrop", "ba-1"), art("clearlogo", "ca-1")),
+            plan.take(18).map { it.key },
+        )
+    }
+
+    @Test
     fun seasonLoadsOnlyItsStills() {
         val plan = ArtworkPlan.forSeason(JSONObject().put("season", 3).put("episodes", episodes(3, 4)))
         assertEquals((1..4).map { ArtRequest(art("landscape", "s$it"), ArtVariant.LANDSCAPE) }, plan)
@@ -80,7 +139,8 @@ class ArtworkPlanV2Test {
             rail("landscape", "anime")
         val plan = ArtworkPlan.forHome(JSONObject().put("rails", array(rails)))
         assertEquals(ArtworkPlan.MAX_PREFETCH, plan.size)
-        val logos = plan.take(30).map { it.key }
+        // Right behind the first screen and the heroes next to it.
+        val logos = plan.take(40).map { it.key }
         for (n in 0 until 7) assertTrue("anime logo $n", art("clearlogo", "canime-$n") in logos)
     }
 }

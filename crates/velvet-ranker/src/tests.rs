@@ -359,3 +359,42 @@ fn ranks_500_candidates_under_five_milliseconds() {
         "ranking took {elapsed:?}"
     );
 }
+
+#[test]
+fn explicit_pixel_dimensions_set_resolution_when_tags_are_missing() {
+    // Live Fire TV regression: parsed as resolution 0 (SD) before the post-pass.
+    let dune = "Dune-Part-Three_IMAX_TLR-1_3840x2160_HEVC_10bit_DTS-HD_MA_AC3_51.mkv";
+    let parsed = parse_release(dune, None);
+    assert_eq!(parsed.resolution, 2160);
+    assert_eq!(parsed.codec, "HEVC");
+    assert_eq!(parse_release("Trailer", Some(dune)).resolution, 2160);
+
+    for (label, expected) in [
+        ("Movie.2024.4096x2160.DCP.mkv", 2160),
+        ("Movie 2024 1920x1080 x264 AAC", 1080),
+        ("Movie.2024.1920X800.scope.mkv", 1080),
+        ("Movie_1280×720_AVC.mp4", 720),
+        ("Movie.2024.1280x720.WEB.mkv", 720),
+        ("Show.S01E01.720x480.DVDRip.avi", 0),
+        ("Movie.2024.x264.AAC", 0),
+        ("Movie 12345x2160 junk", 0),
+    ] {
+        assert_eq!(parse_release(label, None).resolution, expected, "{label}");
+    }
+    // Explicit tags still win over dimensions.
+    assert_eq!(parse_release("Movie.2024.1080p.3840x2160.mkv", None).resolution, 1080);
+}
+
+#[test]
+fn pixel_dimension_tier_ranks_uhd_above_sd() {
+    let device = DeviceProfile::chromecast_sabrina("test");
+    let mut candidates = vec![
+        candidate(0, "a", "Dune-Part-Three_IMAX_TLR-1_3840x2160_HEVC_10bit_DTS-HD_MA_AC3_51.mkv", None, 2 * GB),
+        candidate(1, "b", "Dune.Part.Three.Trailer.HEVC.AC3.mkv", None, 2 * GB),
+    ];
+    rank_candidates(&mut candidates, &device);
+    let uhd = candidates.iter().find(|c| c.id == "0").unwrap();
+    let sd = candidates.iter().find(|c| c.id == "1").unwrap();
+    assert_eq!(uhd.parsed.resolution, 2160);
+    assert!(uhd.score > sd.score, "uhd {} vs untagged {}", uhd.score, sd.score);
+}

@@ -1,12 +1,16 @@
 // Compiled once into the Velvet engine library (and simulator).
-// Provides the C implementations of Nic Barker's Clay v0.14 and stb_truetype.
+// Provides the C implementations of Nic Barker's Clay v0.14 and (host builds only) stb_truetype.
 
 #define CLAY_IMPLEMENTATION
 #include "clay.h"
 
+// Android builds pass -DVELVET_NO_STB_TRUETYPE: glyphs are pre-rasterized on the host at build time
+// (src/bake_atlas.zig), so the rasterizer never ships in libvelvet_engine.so.
+#ifndef VELVET_NO_STB_TRUETYPE
 #include <stddef.h>
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
+#endif
 
 // ABI-safe flat trampoline for Clay's MeasureText callback across 32-bit ARM EABI (softfp),
 // ARM64, and x86_64: avoids small-struct-return (`Clay_Dimensions`) calling-convention

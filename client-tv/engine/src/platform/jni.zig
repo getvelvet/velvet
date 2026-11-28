@@ -29,6 +29,21 @@ fn utf8Fixed(raw: []const u8, buf: []u8) []const u8 {
     return buf[0..n];
 }
 
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetShaderCacheDir(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    dir: jni.jstring,
+) callconv(.C) void {
+    if (env == null or dir == null) return;
+    withJString(env, dir, {}, struct {
+        fn call(_: void, s: []const u8) void {
+            const z = std.heap.c_allocator.dupeZ(u8, s) catch return;
+            defer std.heap.c_allocator.free(z);
+            engine.velvet_set_shader_cache_dir(z.ptr);
+        }
+    }.call);
+}
+
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeInit(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,
@@ -130,6 +145,19 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSeriesJson(
     }.call);
 }
 
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPairingJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    withJString(env, json, eng, struct {
+        fn call(e: *engine.VelvetEngine, s: []const u8) void {
+            e.setPairingJson(s);
+        }
+    }.call);
+}
+
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackState(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
@@ -157,6 +185,35 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackState(
     const t_slice = if (t_ptr != null) utf8Fixed(std.mem.span(t_ptr), &t_buf) else "";
     const b_slice = if (b_ptr != null) utf8Fixed(std.mem.span(b_ptr), &b_buf) else "";
     eng.setPlaybackState(playing != 0, paused != 0, pos_secs, dur_secs, t_slice, b_slice);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSubtitleSettings(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    style: jni.jstring,
+    size: jni.jstring,
+    stream_styling: jni.jstring,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    if (env == null) return;
+    const fns = env.*.*;
+    const get_fn = fns.GetStringUTFChars orelse return;
+    const rel_fn = fns.ReleaseStringUTFChars orelse return;
+
+    const st_ptr = if (style != null) get_fn(env, style, null) else null;
+    defer if (style != null and st_ptr != null) rel_fn(env, style, st_ptr);
+
+    const sz_ptr = if (size != null) get_fn(env, size, null) else null;
+    defer if (size != null and sz_ptr != null) rel_fn(env, size, sz_ptr);
+
+    const ss_ptr = if (stream_styling != null) get_fn(env, stream_styling, null) else null;
+    defer if (stream_styling != null and ss_ptr != null) rel_fn(env, stream_styling, ss_ptr);
+
+    eng.setSubtitleSettings(
+        if (st_ptr != null) std.mem.span(st_ptr) else "",
+        if (sz_ptr != null) std.mem.span(sz_ptr) else "",
+        if (ss_ptr != null) std.mem.span(ss_ptr) else "",
+    );
 }
 
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePollCommand(

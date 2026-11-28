@@ -120,13 +120,22 @@ sealed interface EngineCommand {
     data class LoadSeries(val tmdbId: Long, val mediaId: String?) : EngineCommand
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
     data object PlaybackToggle : EngineCommand
+    data object PlaybackPlay : EngineCommand
     data class Seek(val secs: Double, val relative: Boolean) : EngineCommand
     data object CycleAudio : EngineCommand
     data object CycleSubtitle : EngineCommand
     data class Search(val query: String) : EngineCommand
 
     // Optional extensions beyond the required set.
+    data object FetchPairing : EngineCommand
     data class LoadArt(val key: String) : EngineCommand
+    data class SetSubtitleSettings(
+        val style: CaptionStyle,
+        val size: CaptionSize,
+        val streamStyling: StreamStyling,
+        val reducedMotion: Boolean,
+    ) : EngineCommand
+    data class CaptionSafeRect(val rect: dev.bread.velvet.CaptionSafeRect) : EngineCommand
     data object StopPlayback : EngineCommand
     data object Exit : EngineCommand
 
@@ -178,6 +187,7 @@ sealed interface EngineCommand {
                     if (tmdbId == null || season == null || season < 0) null else LoadSeason(tmdbId, season)
                 }
                 "playback_toggle" -> PlaybackToggle
+                "playback_play" -> PlaybackPlay
                 "seek" -> o.doubleOrNull("secs")?.let {
                     // Absolute by default. A negative position is meaningless, so it is a skip.
                     Seek(it, o.optBoolean("relative", false) || it < 0)
@@ -186,7 +196,24 @@ sealed interface EngineCommand {
                 "cycle_subtitle" -> CycleSubtitle
                 // An empty query is meaningful: it clears the results.
                 "search" -> if (o.isNull("query")) null else Search(o.optString("query"))
+                "fetch_pairing" -> FetchPairing
                 "load_art" -> o.str("key")?.let { LoadArt(it) }
+                "set_subtitle_settings" -> SetSubtitleSettings(
+                    style = CaptionStyle.fromWire(o.str("style")) ?: CaptionStyle.GLASS,
+                    size = CaptionSize.fromWire(o.str("size")) ?: CaptionSize.DEFAULT,
+                    streamStyling = StreamStyling.fromWire(o.str("stream_styling")) ?: StreamStyling.VELVET,
+                    reducedMotion = o.optBoolean("reduced_motion", false),
+                )
+                "caption_safe_rect" -> CaptionSafeRect(
+                    dev.bread.velvet.CaptionSafeRect(
+                        left = o.doubleOrNull("left")?.toFloat() ?: 0f,
+                        top = o.doubleOrNull("top")?.toFloat() ?: 96f,
+                        right = o.doubleOrNull("right")?.toFloat() ?: 1920f,
+                        bottom = o.doubleOrNull("bottom")?.toFloat() ?: 980f,
+                        osdVisible = o.optBoolean("osd_visible", false),
+                        hidden = o.optBoolean("hidden", false),
+                    ),
+                )
                 "stop" -> StopPlayback
                 "exit" -> Exit
                 else -> null

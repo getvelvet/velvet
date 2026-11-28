@@ -27,6 +27,8 @@ pub const VelvetEngine = struct {
     const Gfx = struct { renderer: *render_mod.GlesRenderer, ui: *ui_mod.VelvetUi };
 
     fn createGfx(allocator: std.mem.Allocator, width: i32, height: i32) !Gfx {
+        var timer: ?std.time.Timer = std.time.Timer.start() catch null;
+        defer if (timer) |*t| std.log.info("Velvet GL init (atlas + shaders + Clay) {d:.1} ms", .{render_mod.nsToMs(t.read())});
         const renderer = try render_mod.GlesRenderer.init(allocator, width, height);
         errdefer renderer.deinit();
         const ui = try ui_mod.VelvetUi.init(
@@ -117,6 +119,12 @@ pub const VelvetEngine = struct {
         };
     }
 
+    pub fn setPairingJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setPairingJson(json) catch |err| {
+            std.log.warn("Velvet setPairingJson failed: {}", .{err});
+        };
+    }
+
     pub fn setPlaybackState(
         self: *VelvetEngine,
         playing: bool,
@@ -127,6 +135,15 @@ pub const VelvetEngine = struct {
         badge: []const u8,
     ) void {
         self.state.setPlaybackState(playing, paused, pos_secs, dur_secs, title, badge);
+    }
+
+    pub fn setSubtitleSettings(
+        self: *VelvetEngine,
+        style: []const u8,
+        size: []const u8,
+        stream_styling: []const u8,
+    ) void {
+        self.state.setSubtitleSettings(style, size, stream_styling);
     }
 
     pub fn pollCommand(self: *VelvetEngine) ?[]u8 {
@@ -147,6 +164,14 @@ var global_engine: ?*VelvetEngine = null;
 
 pub fn getGlobal() ?*VelvetEngine {
     return global_engine;
+}
+
+pub export fn velvet_set_shader_cache_dir(dir: ?[*:0]const u8) callconv(.C) void {
+    const ptr = dir orelse {
+        render_mod.shaders.setCacheDir("");
+        return;
+    };
+    render_mod.shaders.setCacheDir(std.mem.span(ptr));
 }
 
 pub export fn velvet_init(width: i32, height: i32) callconv(.C) i32 {

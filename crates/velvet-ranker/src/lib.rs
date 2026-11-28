@@ -70,6 +70,11 @@ impl KernelRelease {
                 &mut parsed,
             );
         }
+        if parsed.height == 0 {
+            parsed.height = pixel_dimension_height(title)
+                .or_else(|| pixel_dimension_height(filename))
+                .unwrap_or(0);
+        }
         parsed
     }
 
@@ -178,6 +183,51 @@ fn lookup_name<'a>(table: &[(u8, &'a str)], code: u8) -> Option<&'a str> {
         .iter()
         .find(|&&(value, _)| value == code)
         .map(|&(_, name)| name)
+}
+
+/// Resolution tier from explicit pixel dimensions such as `3840x2160`,
+/// `1920X1080`, `1280×720` or scope crops like `1920x800` (the kernel only
+/// knows `2160p`/`4K`/`UHD`-style tags). Width decides the tier so
+/// letterboxed encodes are not demoted.
+pub fn pixel_dimension_height(text: &str) -> Option<u16> {
+    let chars: Vec<char> = text.chars().collect();
+    let digits_at = |start: usize| -> (u32, usize) {
+        let mut value = 0u32;
+        let mut end = start;
+        while end < chars.len() && chars[end].is_ascii_digit() && end - start < 5 {
+            value = value * 10 + chars[end].to_digit(10).unwrap_or(0);
+            end += 1;
+        }
+        (value, end)
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let boundary = i == 0 || !chars[i - 1].is_ascii_digit();
+        if !(boundary && chars[i].is_ascii_digit()) {
+            i += 1;
+            continue;
+        }
+        let (width, w_end) = digits_at(i);
+        let separator = chars.get(w_end).is_some_and(|c| matches!(c, 'x' | 'X' | '×'));
+        if (3..=4).contains(&(w_end - i)) && separator {
+            let (height, h_end) = digits_at(w_end + 1);
+            let h_len = h_end - (w_end + 1);
+            let tail_ok = chars.get(h_end).is_none_or(|c| !c.is_ascii_digit());
+            if (3..=4).contains(&h_len) && tail_ok && width > height && (500..=2400).contains(&height) {
+                let tier = match width {
+                    3700..=4200 => Some(2160),
+                    1800..=2100 => Some(1080),
+                    1200..=1400 => Some(720),
+                    _ => None,
+                };
+                if tier.is_some() {
+                    return tier;
+                }
+            }
+        }
+        i = w_end.max(i + 1);
+    }
+    None
 }
 
 /// Extract playback tags from a release label and its optional media filename.
