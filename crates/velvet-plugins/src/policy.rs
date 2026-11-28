@@ -140,6 +140,10 @@ pub(crate) fn credential_injections(
             Injection::Header { name: "trakt-api-key", value: secret },
             Injection::Header { name: "trakt-api-version", value: "2".into() },
         ],
+        "premiumize" if secret.len() >= 32 => vec![Injection::Header {
+            name: "authorization",
+            value: format!("Bearer {secret}"),
+        }],
         "mdblist" | "premiumize" | "alldebrid" => vec![Injection::Query { key: "apikey", value: secret }],
         _ => vec![Injection::Header { name: "authorization", value: format!("Bearer {secret}") }],
     })

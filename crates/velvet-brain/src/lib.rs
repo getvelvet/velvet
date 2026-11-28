@@ -162,7 +162,50 @@ impl BrainState {
         if !inserted && self.db.catalog_rail_count().await? == 0 {
             demo::install_demo_catalog(&self.db, &self.config.data_dir).await?;
         }
+        // Hydrate any Continue Watching items (e.g. imported from Red Light watched.db)
+        // that don't yet have TMDb artwork/metadata in catalog_items.
+        self.hydrate_continue_watching_metadata().await;
         Ok(())
+    }
+
+    pub async fn hydrate_continue_watching_metadata(&self) {
+        let Ok(snap) = self.db.build_home_snapshot(&self.config.name).await else {
+            return;
+        };
+        let Some(cw) = snap.rails.iter().find(|r| r.id == "continue-watching") else {
+            return;
+        };
+        let missing: Vec<(String, MediaKind, u64)> = cw
+            .items
+            .iter()
+            .filter(|it| it.poster_path.is_none() && it.backdrop_path.is_none())
+            .filter_map(|it| it.ids.tmdb.map(|id| (it.id.clone(), it.kind, id)))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let mut hydrated = Vec::new();
+        for (orig_id, kind, tmdb_id) in missing {
+            let tmdb_kind = match kind {
+                MediaKind::Movie => "movie",
+                MediaKind::Series | MediaKind::Anime => "tv",
+            };
+            let feed = format!("details:{tmdb_kind}:{tmdb_id}");
+            if let Ok(mut items) = self.plugins.fetch_feed(&feed, 1).await {
+                if let Some(mut item) = items.drain(..).next() {
+                    item.id = orig_id;
+                    item.kind = kind;
+                    if item.landscape_path.is_none() {
+                        item.landscape_path = item.backdrop_path.clone();
+                    }
+                    hydrated.push(item);
+                }
+            }
+        }
+        if !hydrated.is_empty() {
+            let materialized = self.materialize_catalog_items(hydrated).await;
+            let _ = self.db.upsert_catalog_items(&materialized).await;
+        }
     }
 
     pub async fn materialize_catalog_items(&self, items: Vec<MediaItem>) -> Vec<MediaItem> {

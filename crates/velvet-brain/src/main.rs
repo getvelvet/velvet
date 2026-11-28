@@ -30,6 +30,7 @@ async fn main() -> Result<()> {
         let interval =
             std::time::Duration::from_secs(state.config.warm_interval_mins.saturating_mul(60));
         tokio::spawn(async move {
+            warm_state.hydrate_continue_watching_metadata().await;
             loop {
                 tokio::time::sleep(interval).await;
                 if let Err(err) = warm_state.refresh_warm_catalog().await {
