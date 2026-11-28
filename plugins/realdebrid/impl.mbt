@@ -136,7 +136,12 @@ pub fn resolve(
     Some(f) => f
     None => {
       discard(id)
-      return Err("real-debrid: no file matches the requested episode")
+      return Err(
+        match episode {
+          Some(_) => "real-debrid: no file matches the requested episode"
+          None => "real-debrid: no playable video file in torrent"
+        },
+      )
     }
   }
   match rd("POST", "/torrents/selectFiles/" + id, [("files", chosen.key.to_string())]) {

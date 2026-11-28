@@ -99,8 +99,11 @@ pub fn select_file(
   season : UInt?,
   episode : UInt?,
 ) -> TorrentFile? {
-  let videos = files.filter(fn(f) { is_video(f.path) })
-  let pool = if videos.is_empty() { files } else { videos }
+  // Never fall back to non-video files (.exe, .rar, .iso, .nfo, etc.) — reject fake/archive torrents.
+  let pool = files.filter(fn(f) { is_video(f.path) })
+  if pool.is_empty() {
+    return None
+  }
   let mut best : TorrentFile? = None
   match episode {
     Some(ep) => {

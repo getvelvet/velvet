@@ -106,7 +106,13 @@ pub fn resolve(
   }
   let chosen = match @common.select_file(files, file_idx, season, episode) {
     Some(f) => f
-    None => return Err("premiumize: no file matches the requested episode")
+    None =>
+      return Err(
+        match episode {
+          Some(_) => "premiumize: no file matches the requested episode"
+          None => "premiumize: no playable video file in torrent"
+        },
+      )
   }
   let entry = content[chosen.key]
   let link = @common.get_str(entry, "link").unwrap_or("")

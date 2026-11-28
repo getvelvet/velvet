@@ -69,6 +69,12 @@ class MainActivity :
     /** The most recent resolve, which `play_stream` commands pick from. */
     private var sources: Pair<PlayContext, JSONObject>? = null
 
+    /** Remaining ranked candidates to auto-try if #1 is a fake/corrupt/unplayable container. */
+    private val autoPlayFallbacks = ArrayDeque<JSONObject>()
+    private var autoPlayContext: PlayContext? = null
+    private var autoPlayStartSecs = 0.0
+    private var autoPlayFallbackGen = -1
+
     // Bumping a generation orphans the matching in-flight request.
     private var playGeneration = 0
     private var sourcesGeneration = 0
@@ -652,10 +658,26 @@ class MainActivity :
             isCurrent = { generation == playGeneration },
             done = { context, raw, response ->
                 sources = context to response
+                autoPlayFallbacks.clear()
+                autoPlayContext = null
+                autoPlayFallbackGen = -1
                 val chosen = if (streamId != null) {
                     StreamPayloads.findCandidate(response, null, streamId)
                 } else {
-                    response.optJSONObject("auto_play")
+                    val primary = response.optJSONObject("auto_play")
+                    val primaryId = primary?.str("id")
+                    val all = response.optJSONArray("candidates")?.objects().orEmpty()
+                    val seen = HashSet<String>()
+                    if (primaryId != null) seen.add(primaryId)
+                    for (cand in all) {
+                        if (autoPlayFallbacks.size >= MAX_AUTO_FALLBACKS) break
+                        val id = cand.str("id") ?: continue
+                        if (seen.add(id)) autoPlayFallbacks.addLast(cand)
+                    }
+                    autoPlayContext = context
+                    autoPlayStartSecs = context.resumeSecs()
+                    autoPlayFallbackGen = generation
+                    primary
                 }
                 if (chosen != null) {
                     playCandidate(chosen, context, generation, context.resumeSecs())
@@ -755,11 +777,22 @@ class MainActivity :
             val url = result.getOrNull()?.let { StreamPayloads.playableUrl(it) }
             if (url != null) {
                 start(url)
-            } else {
+            } else if (!tryNextAutoFallback(generation)) {
                 playPending = false
                 showNotice("Could not open that source: ${result.exceptionOrNull()?.message ?: "no playable URL"}")
             }
         }
+    }
+
+    private fun tryNextAutoFallback(generation: Int): Boolean {
+        if (generation != playGeneration || generation != autoPlayFallbackGen) return false
+        val context = autoPlayContext ?: return false
+        val next = autoPlayFallbacks.removeFirstOrNull() ?: return false
+        Log.i(TAG, "Auto-falling back to next ranked stream ${next.str("id")} for ${context.title}")
+        playPending = true
+        showNotice("Trying next source…", persist = true)
+        playCandidate(next, context, generation, autoPlayStartSecs)
+        return true
     }
 
     private fun startPlayback(session: VelvetPlaybackController.Session, startAtSecs: Double) {
@@ -854,6 +887,7 @@ class MainActivity :
 
     override fun onPlaybackError(mode: VelvetPlaybackController.Mode, message: String) {
         if (mode == VelvetPlaybackController.Mode.MEDIA) {
+            if (tryNextAutoFallback(playGeneration)) return
             showNotice("Playback failed ($message). Hold OK for other sources.")
         }
     }
@@ -980,5 +1014,6 @@ class MainActivity :
         private const val SKIP_SECS = 15.0
         private const val SCRUB_REPEAT_STRIDE = 5
         private const val SEARCH_ART = 18
+        private const val MAX_AUTO_FALLBACKS = 4
     }
 }
