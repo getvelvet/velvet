@@ -1,6 +1,25 @@
 // Stremio addon protocol helpers shared by Torrentio, Comet, and Torz.
 
 ///|
+/// Shared Stremio addon scrape flow: build the stream path, fetch JSON, and
+/// parse raw streams with consistent provider-prefixed errors.
+pub fn scrape_stremio(
+  provider : String,
+  base_url : String,
+  query : @types.ScrapeQuery,
+  require_hash~ : Bool = true,
+) -> Result[Array[@types.RawStream], String] {
+  let path = match stremio_path(query) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  match get_json("\{base_url}/stream/\{path}") {
+    Ok(body) => Ok(parse_streams(provider, body, require_hash~))
+    Err(e) => Err("\{provider}: " + e)
+  }
+}
+
+///|
 /// `movie/tt0133093.json` or `series/tt0944947:1:2.json`.
 pub fn stremio_path(q : @types.ScrapeQuery) -> Result[String, String] {
   let imdb = match q.ids.imdb {

@@ -206,35 +206,20 @@
   }
 
   function handleEvent(event) {
-    if (!event || typeof event !== "object") return;
-    if (event.type === "device_list" && Array.isArray(event.devices)) {
-      const listed = new Set();
-      for (const entry of event.devices) {
-        if (!entry || !entry.device_id) continue;
-        listed.add(entry.device_id);
-        upsert(entry.device_id, {
-          name: entry.name || "TV",
-          model: entry.model || "",
-          online: entry.online === true,
-          ...(typeof entry.screen === "string" ? { screen: entry.screen } : {}),
-          ...(entry.online === true ? nowPlayingChanges(entry.device_id, entry.now_playing) : { nowPlaying: null }),
-        });
-      }
-      for (const id of devices.keys()) if (!listed.has(id)) devices.delete(id);
-    } else if (event.type === "device_state") {
-      upsert(event.device_id, {
-        ...(event.device_name ? { name: event.device_name } : {}),
-        online: true,
-        screen: event.screen || "",
-        ...nowPlayingChanges(event.device_id, event.now_playing),
+    if (!event || event.type !== "device_list" || !Array.isArray(event.devices)) return;
+    const listed = new Set();
+    for (const entry of event.devices) {
+      if (!entry || !entry.device_id) continue;
+      listed.add(entry.device_id);
+      upsert(entry.device_id, {
+        name: entry.name || "TV",
+        model: entry.model || "",
+        online: entry.online === true,
+        ...(typeof entry.screen === "string" ? { screen: entry.screen } : {}),
+        ...(entry.online === true ? nowPlayingChanges(entry.device_id, entry.now_playing) : { nowPlaying: null }),
       });
-    } else if (event.type === "register_device" && event.profile) {
-      upsert(event.profile.device_id, {
-        name: event.profile.name || "TV", model: event.profile.model || "", online: true,
-      });
-    } else {
-      return; // commands from other remotes
     }
+    for (const id of devices.keys()) if (!listed.has(id)) devices.delete(id);
     render();
   }
 

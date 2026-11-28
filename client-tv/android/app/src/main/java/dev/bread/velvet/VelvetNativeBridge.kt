@@ -30,8 +30,6 @@ object VelvetNativeBridge {
         "lib$LIBRARY.so could not be loaded"
     }
 
-    val isAvailable: Boolean get() = loadError == null
-
     external fun nativeInit(width: Int, height: Int)
 
     external fun nativeResize(width: Int, height: Int)

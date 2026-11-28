@@ -17,12 +17,5 @@ pub fn meta() -> @types.PluginMeta {
 
 ///|
 pub fn scrape(query : @types.ScrapeQuery) -> Result[Array[@types.RawStream], String] {
-  let path = match @common.stremio_path(query) {
-    Ok(p) => p
-    Err(e) => return Err(e)
-  }
-  match @common.get_json("\{base_url}/stream/\{path}") {
-    Ok(body) => Ok(@common.parse_streams("torrentio", body))
-    Err(e) => Err("torrentio: " + e)
-  }
+  @common.scrape_stremio("torrentio", base_url, query)
 }
