@@ -8,6 +8,7 @@ use image::{
 };
 use sha2::{Digest, Sha256};
 use velvet_proto::AdaptivePalette;
+pub use velvet_proto::net::is_public_ip;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArtworkVariant {
@@ -140,20 +141,23 @@ pub fn cache_image(
 ) -> Result<CachedArtwork> {
     let hash = sha256_hex(key);
     let path = artwork_cache_path(data_dir, variant, &hash);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create artwork cache directory {}",
-                parent.display()
-            )
-        })?;
+    if let Ok((width, height)) = image::image_dimensions(&path) {
+        return Ok(CachedArtwork {
+            variant,
+            sha256: hash,
+            path,
+            width,
+            height,
+        });
     }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("artwork cache path has no parent: {}", path.display()))?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create artwork cache directory {}", parent.display()))?;
     let resized = pre_size(img, variant);
-    if !path.exists() {
-        let encoded = encode_webp(&resized)?;
-        std::fs::write(&path, encoded)
-            .with_context(|| format!("failed to write {}", path.display()))?;
-    }
+    let encoded = encode_webp(&resized)?;
+    write_atomic(parent, &path, &encoded)?;
     Ok(CachedArtwork {
         variant,
         sha256: hash,
@@ -161,6 +165,20 @@ pub fn cache_image(
         width: resized.width(),
         height: resized.height(),
     })
+}
+
+fn write_atomic(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".tmp-{}-{seq}.webp", std::process::id()));
+    std::fs::write(&tmp, bytes)
+        .with_context(|| format!("failed to write temporary artwork {}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("failed to commit {}", path.display()));
+    }
+    Ok(())
 }
 
 /// Largest encoded artwork body we will download (image-bomb / disk guard).
@@ -228,12 +246,7 @@ pub fn validate_artwork_url(raw: &str) -> Result<reqwest::Url> {
         Some(_) => return Err(anyhow!("artwork url must not use an IP literal")),
         None => return Err(anyhow!("artwork url has no host")),
     };
-    if !host.contains('.')
-        || host == "localhost"
-        || [".localhost", ".local", ".internal", ".lan", ".home.arpa", ".localdomain"]
-            .iter()
-            .any(|suffix| host.ends_with(suffix))
-    {
+    if velvet_proto::net::is_local_hostname(&host) {
         return Err(anyhow!("artwork host {host} is local"));
     }
     Ok(url)
@@ -247,16 +260,18 @@ pub async fn fetch_and_cache(
 ) -> Result<CachedArtwork> {
     let hash = sha256_hex(url.as_bytes());
     let path = artwork_cache_path(data_dir, variant, &hash);
-    if path.exists() {
-        if let Ok(img) = image::open(&path) {
-            return Ok(CachedArtwork {
-                variant,
-                sha256: hash,
-                path,
-                width: img.width(),
-                height: img.height(),
-            });
-        }
+    let probe_path = path.clone();
+    let cached_dims = tokio::task::spawn_blocking(move || image::image_dimensions(&probe_path).ok())
+        .await
+        .context("artwork cache probe task panicked")?;
+    if let Some((width, height)) = cached_dims {
+        return Ok(CachedArtwork {
+            variant,
+            sha256: hash,
+            path,
+            width,
+            height,
+        });
     }
     let parsed = validate_artwork_url(url)?;
     let bytes = download_capped(client, parsed, MAX_ARTWORK_BYTES).await?;
@@ -300,6 +315,7 @@ pub async fn download_capped(
     Ok(body)
 }
 
+/// Public-IP-only DNS resolver backed by [`velvet_proto::net::is_public_ip`].
 struct PublicOnlyResolver;
 
 impl reqwest::dns::Resolve for PublicOnlyResolver {
@@ -315,42 +331,6 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
-    }
-}
-
-/// True for globally routable unicast addresses only.
-pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_multicast()
-                || o[0] == 0
-                || o[0] >= 240
-                || (o[0] == 100 && (o[1] & 0xC0) == 64)
-                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0))
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public_ip(IpAddr::V4(v4));
-            }
-            let seg = v6.segments();
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg[0] & 0xfe00) == 0xfc00
-                || (seg[0] & 0xffc0) == 0xfe80
-                || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
-                || (seg[0] == 0x64 && seg[1] == 0xff9b)
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8))
-        }
     }
 }
 
@@ -775,6 +755,27 @@ mod tests {
         );
         assert!(cached.path.exists());
         let decoded = image::open(&cached.path).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (300, 450));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_cached_artwork_is_atomically_repaired_on_rewrite() {
+        let dir = temp_dir("corrupt-repair");
+        let hash = sha256_hex(b"corrupt-key");
+        let path = artwork_cache_path(&dir, ArtworkVariant::Poster, &hash);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"not a valid webp").unwrap();
+
+        let img = test_image([40, 120, 200], 600, 900);
+        let mut buf = Vec::new();
+        WebPEncoder::new_lossless(&mut buf)
+            .write_image(img.to_rgba8().as_raw(), 600, 900, ExtendedColorType::Rgba8)
+            .unwrap();
+
+        let repaired = cache_image_bytes(&dir, ArtworkVariant::Poster, b"corrupt-key", &buf).unwrap();
+        assert_eq!(repaired.path, path);
+        let decoded = image::open(&path).expect("corrupt cache entry should be replaced");
         assert_eq!((decoded.width(), decoded.height()), (300, 450));
         let _ = std::fs::remove_dir_all(dir);
     }

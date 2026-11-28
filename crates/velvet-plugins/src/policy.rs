@@ -26,7 +26,7 @@ pub(crate) fn authorize_url(raw: &str, allowed_hosts: &[String]) -> Result<Url, 
         }
         None => return Err("url has no host".into()),
     };
-    if is_local_name(&host) {
+    if velvet_proto::net::is_local_hostname(&host) {
         return Err(format!("local host '{host}' denied"));
     }
     if let Some(port) = url.port().filter(|p| *p != 443) {
@@ -36,14 +36,6 @@ pub(crate) fn authorize_url(raw: &str, allowed_hosts: &[String]) -> Result<Url, 
         return Err(format!("host '{host}' is not in this plugin's allowlist"));
     }
     Ok(url)
-}
-
-fn is_local_name(host: &str) -> bool {
-    !host.contains('.')
-        || host == "localhost"
-        || [".localhost", ".local", ".internal", ".lan", ".home.arpa", ".localdomain"]
-            .iter()
-            .any(|suffix| host.ends_with(suffix))
 }
 
 pub(crate) fn host_matches(pattern: &str, host: &str) -> bool {
@@ -69,8 +61,8 @@ struct SlotSpec {
     roles: &'static [&'static str],
 }
 
-const CATALOG_ROLES: &[&str] = &["catalog", "metadata"];
-const DEBRID_ROLES: &[&str] = &["debrid"];
+pub(crate) const CATALOG_ROLES: &[&str] = &["catalog", "metadata"];
+pub(crate) const DEBRID_ROLES: &[&str] = &["debrid"];
 
 const SLOTS: &[SlotSpec] = &[
     SlotSpec { name: "tmdb", domains: &["api.themoviedb.org"], roles: CATALOG_ROLES },
@@ -100,7 +92,7 @@ pub(crate) fn secret_for_slot<'a>(slot: &str, secrets: &'a SecretConfig) -> Opti
 }
 
 /// TMDb v4 read-access tokens are JWTs; v3 keys are 32 hex chars.
-pub(crate) fn looks_like_jwt(value: &str) -> bool {
+pub fn looks_like_jwt(value: &str) -> bool {
     value.starts_with("eyJ") && value.matches('.').count() == 2
 }
 

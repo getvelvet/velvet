@@ -4,12 +4,13 @@
 //! request reaches a transport, so tests can swap in a deterministic mock
 //! transport without weakening any of the checks.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use url::Url;
+use velvet_proto::net::is_public_ip;
 
 /// Maximum response body handed back to a plugin.
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -138,42 +139,30 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
     }
 }
 
-pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_multicast()
-                || o[0] == 0
-                || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT / Tailscale 100.64/10
-                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)))
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public_ip(IpAddr::V4(v4));
-            }
-            let seg = v6.segments();
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg[0] & 0xfe00) == 0xfc00 // unique local
-                || (seg[0] & 0xffc0) == 0xfe80) // link local
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn private_ranges_rejected() {
-        for ip in ["127.0.0.1", "10.1.2.3", "192.168.1.10", "172.16.0.1", "169.254.169.254", "100.100.1.1", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "0.0.0.0"] {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.1.10",
+            "172.16.0.1",
+            "169.254.169.254",
+            "100.100.1.1",
+            "192.0.0.1",
+            "240.0.0.1",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::1",
+            "2001:db8::1",
+            "0.0.0.0",
+        ] {
             assert!(!is_public_ip(ip.parse().unwrap()), "{ip} must be rejected");
         }
         for ip in ["1.1.1.1", "104.16.0.1", "2606:4700::1111"] {
