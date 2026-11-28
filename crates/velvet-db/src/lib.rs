@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use rusqlite::types::Value as SqliteValue;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 use turso::{Builder, Connection, Value as TursoValue};
 use velvet_proto::{
     CardStyle, DeviceProfile, ExternalIds, HomeRail, HomeSnapshot, MediaItem, MediaKind,
@@ -22,7 +24,7 @@ pub struct ImportStats {
 
 #[derive(Clone)]
 pub struct VelvetDb {
-    conn: Connection,
+    conn: Arc<Mutex<Connection>>,
 }
 
 impl VelvetDb {
@@ -40,7 +42,9 @@ impl VelvetDb {
         let conn = db
             .connect()
             .context("failed to connect to Turso database")?;
-        let this = Self { conn };
+        let this = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
         this.migrate().await?;
         Ok(this)
     }
@@ -53,13 +57,16 @@ impl VelvetDb {
         let conn = db
             .connect()
             .context("failed to connect to in-memory Turso database")?;
-        let this = Self { conn };
+        let this = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
         this.migrate().await?;
         Ok(this)
     }
 
     async fn migrate(&self) -> Result<()> {
-        self.conn
+        let conn = self.conn.lock().await;
+        conn
             .execute_batch(
                 r#"
                 CREATE TABLE IF NOT EXISTS watch_progress (
@@ -126,8 +133,8 @@ impl VelvetDb {
         let episode = progress.episode.map(i64::from).unwrap_or(-1);
         let kind = kind_str(progress.kind).to_string();
         let last_played = progress.last_played.to_rfc3339();
-        let inserted = self
-            .conn
+        let conn = self.conn.lock().await;
+        let inserted = conn
             .execute(
                 r#"
                 INSERT OR IGNORE INTO watch_progress (
@@ -154,8 +161,7 @@ impl VelvetDb {
             return Ok(inserted);
         }
 
-        let updated = self
-            .conn
+        let updated = conn
             .execute(
                 r#"
                 UPDATE watch_progress SET
@@ -199,8 +205,8 @@ impl VelvetDb {
     ) -> Result<Option<WatchProgress>> {
         let season_key = season.map(i64::from).unwrap_or(-1);
         let episode_key = episode.map(i64::from).unwrap_or(-1);
-        let mut rows = self
-            .conn
+        let conn = self.conn.lock().await;
+        let mut rows = conn
             .query(
                 r#"
                 SELECT media_id, kind, title, season, episode, position_secs, duration_secs,
@@ -220,7 +226,8 @@ impl VelvetDb {
     }
 
     pub async fn upsert_catalog_item(&self, item: &MediaItem) -> Result<()> {
-        self.conn
+        let conn = self.conn.lock().await;
+        conn
             .execute(
                 r#"
                 INSERT INTO catalog_items(id, kind, payload, updated_at)
@@ -250,8 +257,8 @@ impl VelvetDb {
     }
 
     pub async fn get_catalog_item(&self, id: &str) -> Result<Option<MediaItem>> {
-        let mut rows = self
-            .conn
+        let conn = self.conn.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT payload FROM catalog_items WHERE id = ?1",
                 (id.to_string(),),
@@ -268,8 +275,8 @@ impl VelvetDb {
     }
 
     pub async fn all_catalog_items(&self) -> Result<Vec<MediaItem>> {
-        let mut rows = self
-            .conn
+        let conn = self.conn.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT payload FROM catalog_items ORDER BY updated_at DESC",
                 (),
@@ -291,8 +298,9 @@ impl VelvetDb {
         limit: usize,
     ) -> Result<Vec<MediaItem>> {
         let needle = format!("%{}%", query.to_lowercase());
+        let conn = self.conn.lock().await;
         let mut rows = if let Some(kind) = kind {
-            self.conn
+            conn
                 .query(
                     r#"
                     SELECT payload FROM catalog_items
@@ -303,7 +311,7 @@ impl VelvetDb {
                 )
                 .await?
         } else {
-            self.conn
+            conn
                 .query(
                     r#"
                     SELECT payload FROM catalog_items
@@ -324,7 +332,8 @@ impl VelvetDb {
 
     pub async fn upsert_home_rail(&self, rail: &HomeRail, position: i64) -> Result<()> {
         self.upsert_catalog_items(&rail.items).await?;
-        self.conn
+        let conn = self.conn.lock().await;
+        conn
             .execute(
                 r#"
                 INSERT INTO catalog_rails(id, section, title, card_style, position, payload, updated_at)
@@ -353,8 +362,8 @@ impl VelvetDb {
     }
 
     pub async fn catalog_rail_count(&self) -> Result<u64> {
-        let mut rows = self
-            .conn
+        let conn = self.conn.lock().await;
+        let mut rows = conn
             .query("SELECT COUNT(*) FROM catalog_rails", ())
             .await
             .context("failed to count catalog rails")?;
@@ -367,7 +376,8 @@ impl VelvetDb {
     }
 
     pub async fn register_device(&self, profile: &DeviceProfile) -> Result<()> {
-        self.conn
+        let conn = self.conn.lock().await;
+        conn
             .execute(
                 r#"
                 INSERT INTO devices(device_id, payload, updated_at)
@@ -388,8 +398,8 @@ impl VelvetDb {
     }
 
     pub async fn get_device(&self, device_id: &str) -> Result<Option<DeviceProfile>> {
-        let mut rows = self
-            .conn
+        let conn = self.conn.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT payload FROM devices WHERE device_id = ?1",
                 (device_id.to_string(),),
@@ -406,8 +416,8 @@ impl VelvetDb {
     }
 
     pub async fn devices(&self) -> Result<Vec<DeviceProfile>> {
-        let mut rows = self
-            .conn
+        let conn = self.conn.lock().await;
+        let mut rows = conn
             .query("SELECT payload FROM devices ORDER BY updated_at DESC", ())
             .await
             .context("failed to list devices")?;
@@ -420,7 +430,8 @@ impl VelvetDb {
     }
 
     pub async fn cache_trailer(&self, cache_key: &str, response: &TrailerResponse) -> Result<()> {
-        self.conn
+        let conn = self.conn.lock().await;
+        conn
             .execute(
                 r#"
                 INSERT INTO trailer_cache(cache_key, payload, fetched_at)
@@ -441,8 +452,8 @@ impl VelvetDb {
     }
 
     pub async fn cached_trailer(&self, cache_key: &str) -> Result<Option<TrailerResponse>> {
-        let mut rows = self
-            .conn
+        let conn = self.conn.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT payload FROM trailer_cache WHERE cache_key = ?1",
                 (cache_key.to_string(),),
@@ -459,7 +470,8 @@ impl VelvetDb {
     }
 
     pub async fn kv_set(&self, key: &str, value: &str) -> Result<()> {
-        self.conn
+        let conn = self.conn.lock().await;
+        conn
             .execute(
                 r#"
                 INSERT INTO brain_kv(key, value, updated_at) VALUES (?1, ?2, ?3)
@@ -473,8 +485,8 @@ impl VelvetDb {
     }
 
     pub async fn kv_get(&self, key: &str) -> Result<Option<String>> {
-        let mut rows = self
-            .conn
+        let conn = self.conn.lock().await;
+        let mut rows = conn
             .query(
                 "SELECT value FROM brain_kv WHERE key = ?1",
                 (key.to_string(),),
@@ -498,21 +510,23 @@ impl VelvetDb {
             items: continue_items,
         });
 
-        let mut rows = self
-            .conn
-            .query(
-                "SELECT payload FROM catalog_rails ORDER BY position ASC, id ASC",
-                (),
-            )
-            .await
-            .context("failed to read warm catalog rails")?;
         let mut warm_rails = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let payload: String = row.get(0)?;
-            warm_rails.push(
-                serde_json::from_str::<HomeRail>(&payload)
-                    .context("catalog rail contains invalid JSON")?,
-            );
+        {
+            let conn = self.conn.lock().await;
+            let mut rows = conn
+                .query(
+                    "SELECT payload FROM catalog_rails ORDER BY position ASC, id ASC",
+                    (),
+                )
+                .await
+                .context("failed to read warm catalog rails")?;
+            while let Some(row) = rows.next().await? {
+                let payload: String = row.get(0)?;
+                warm_rails.push(
+                    serde_json::from_str::<HomeRail>(&payload)
+                        .context("catalog rail contains invalid JSON")?,
+                );
+            }
         }
 
         for section in ["movies", "tv", "anime"] {
@@ -542,8 +556,8 @@ impl VelvetDb {
     }
 
     async fn continue_watching_items(&self) -> Result<Vec<MediaItem>> {
-        let mut rows = self
-            .conn
+        let conn = self.conn.lock().await;
+        let mut rows = conn
             .query(
                 r#"
                 SELECT w.media_id, w.kind, w.title, w.season, w.episode, w.position_secs,
@@ -1223,6 +1237,28 @@ mod tests {
             "home snapshot took {:?}",
             start.elapsed()
         );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn concurrent_queries_and_writes_do_not_panic_under_load() {
+        let (db, path) = test_db("concurrent-load").await;
+        db.upsert_watch_progress(&sample_progress(45.0, false))
+            .await
+            .unwrap();
+        let mut tasks = Vec::new();
+        for i in 0..16 {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                let profile = DeviceProfile::fire_tv_aftdct31(format!("tv-{i}"));
+                db.register_device(&profile).await.unwrap();
+                let snap = db.build_home_snapshot("Concurrent Brain").await.unwrap();
+                assert!(!snap.rails.is_empty());
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
         let _ = std::fs::remove_file(path);
     }
 }
