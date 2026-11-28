@@ -10,22 +10,28 @@ pub const CustomKind = enum(u8) {
     scrub_bar,
     nav_icon,
     scrim_gradient,
+    clearlogo_image,
+    video_hole,
 };
 
 pub const IconKind = enum(u8) {
-    movies,
-    tv,
-    anime,
-    search,
-    settings,
-    play,
-    pause,
-    audio,
-    subtitles,
-    sources,
-    trailer,
-    check,
-    star,
+    movies = 0,
+    tv = 1,
+    anime = 2,
+    search = 3,
+    settings = 4,
+    play = 5,
+    pause = 6,
+    audio = 7,
+    subtitles = 8,
+    sources = 9,
+    trailer = 10,
+    check = 11,
+    star = 12,
+    menu = 13,
+    arrow_left = 14,
+    restart = 15,
+    episodes = 16,
 };
 
 pub const CustomElement = struct {
@@ -38,7 +44,15 @@ pub const CustomElement = struct {
         scrub_bar: ScrubBar,
         nav_icon: NavIcon,
         scrim_gradient: ScrimGradient,
+        clearlogo_image: ClearlogoImage,
+        video_hole: VideoHole,
     },
+};
+
+pub const BackdropMode = enum(u8) {
+    hero = 0, // Browse: full-bleed sharp art right/top, obsidian fade left & bottom
+    calm = 1, // Search / Settings / Detail: obsidian with a whisper of blurred art
+    editorial = 2, // Seasons & Episodes: warm umber left column, faint art aura
 };
 
 pub const AmbientBackdrop = struct {
@@ -49,35 +63,35 @@ pub const AmbientBackdrop = struct {
     crossfade: f32,
     ambient_rgb: core.Rgb,
     focus_rgb: core.Rgb,
-    full_bleed_hero: bool,
+    mode: BackdropMode,
     hero_height: f32,
     elapsed_secs: f32,
 };
 
 pub const MediaCard = struct {
     art_key: []const u8,
-    title: []const u8,
+    fallback_title: []const u8, // drawn in serif only while real artwork has not arrived
+    fallback_title_size: u16, // 0 = never draw fallback title
     seed: u32,
     is_landscape: bool,
     scale: f32,
     luminance: f32,
-    halo: f32,
-    focus_rgb: core.Rgb,
+    halo: f32, // 0..1 focus ring + warm lamp bloom
+    focus_rgb: core.Rgb, // placeholder-art tint only (never used for chrome)
     ambient_rgb: core.Rgb,
     corner_radius: f32,
     elapsed_secs: f32,
     reduced_motion: bool,
-    progress_percent: f32, // -1 if none
-    watched: bool,
-    season: u16,
-    episode: u16,
-    year: u16,
+    bottom_scrim: f32, // 0 = none (posters), ~0.85 for Continue Watching overlays
+    progress: f32, // <0 = none, else 0..1 slim champagne bar along the bottom edge
+    hairline: bool, // subtle 1px ivory rim when unfocused
 };
 
 pub const RadialProgress = struct {
     fraction: f32, // 0..1
     watched: bool,
     accent_rgb: core.Rgb,
+    alpha: f32,
 };
 
 pub const FocusPill = struct {
@@ -89,7 +103,7 @@ pub const FocusPill = struct {
     glow_strength: f32,
     glow_spread: f32,
     corner_radius: f32,
-    fill_fraction: f32, // 0..1 optional internal progress fill (e.g., trailer dwell bar)
+    fill_fraction: f32, // 0..1 optional internal progress fill
     fill_accent: [4]f32,
 };
 
@@ -98,6 +112,7 @@ pub const ScrubBar = struct {
     focused: bool,
     accent_rgb: core.Rgb,
     alpha: f32,
+    thin: bool, // 3px trailer scrub (no thumb)
 };
 
 pub const NavIcon = struct {
@@ -109,4 +124,20 @@ pub const ScrimGradient = struct {
     color_top: [4]f32,
     color_bottom: [4]f32,
     horizontal: bool,
+};
+
+/// Real Clearlogo texture (aspect-preserving, left-aligned fit) with Newsreader serif fallback title.
+pub const ClearlogoImage = struct {
+    key: []const u8, // clearlogo_path ("" = always fallback)
+    fallback_title: []const u8,
+    font_size: u16, // serif px for fallback
+    max_lines: u8,
+    tint: bool, // multiply into warm ivory rgb(0.95, 0.94, 0.92) using texture alpha
+    align_bottom: bool,
+    color: [4]f32,
+};
+
+/// Punches transparent alpha=0 through the UI so the native SurfaceView trailer shows inside the frame.
+pub const VideoHole = struct {
+    active: bool,
 };

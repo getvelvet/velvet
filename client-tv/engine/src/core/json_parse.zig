@@ -278,3 +278,195 @@ pub fn parseStreamResolveResponse(allocator: std.mem.Allocator, json_bytes: []co
         .candidates = try cands.toOwnedSlice(),
     };
 }
+
+fn parseItemsArray(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.MediaItem {
+    var list = std.ArrayList(types.MediaItem).init(allocator);
+    errdefer {
+        for (list.items) |*it| it.deinit(allocator);
+        list.deinit();
+    }
+    if (val) |iv| {
+        if (iv == .array) {
+            for (iv.array.items) |item_val| {
+                if (item_val != .object) continue;
+                try list.append(try parseMediaItem(allocator, item_val.object));
+            }
+        }
+    }
+    return try list.toOwnedSlice();
+}
+
+/// Parses `velvet_proto::FeedPageResponse` (infinite Browse / Genre / List walls).
+pub fn parseFeedPage(allocator: std.mem.Allocator, json_bytes: []const u8) !types.FeedPage {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidFeedPage;
+    const root = parsed.value.object;
+
+    var page = types.FeedPage{
+        .feed = try allocator.dupe(u8, getStr(root, "feed") orelse "feed"),
+        .title = &.{},
+        .section = &.{},
+        .page = if (getU64(root, "page")) |n| @intCast(@min(n, std.math.maxInt(u32))) else 1,
+        .has_more = getBool(root, "has_more"),
+    };
+    errdefer page.deinit(allocator);
+    page.title = try allocator.dupe(u8, getStr(root, "title") orelse "");
+    page.section = try allocator.dupe(u8, getStr(root, "section") orelse "movies");
+    page.items = try parseItemsArray(allocator, root.get("items"));
+    return page;
+}
+
+/// Parses `velvet_proto::DiscoveryCatalog` (Genres & curated Lists per section).
+pub fn parseDiscovery(allocator: std.mem.Allocator, json_bytes: []const u8) !types.DiscoveryCatalog {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidDiscovery;
+    const root = parsed.value.object;
+
+    var list = std.ArrayList(types.DiscoveryCategory).init(allocator);
+    errdefer {
+        for (list.items) |*c| c.deinit(allocator);
+        list.deinit();
+    }
+    if (root.get("categories")) |cv| {
+        if (cv == .array) {
+            for (cv.array.items) |elem| {
+                if (elem != .object) continue;
+                const o = elem.object;
+                const id = getStr(o, "id") orelse continue;
+                const label = getStr(o, "label") orelse id;
+                var cat = types.DiscoveryCategory{
+                    .id = try allocator.dupe(u8, id),
+                    .label = &.{},
+                    .group = &.{},
+                    .section = &.{},
+                };
+                errdefer cat.deinit(allocator);
+                cat.label = try allocator.dupe(u8, label);
+                cat.group = try allocator.dupe(u8, getStr(o, "group") orelse "genre");
+                cat.section = try allocator.dupe(u8, getStr(o, "section") orelse "movies");
+                try list.append(cat);
+            }
+        }
+    }
+    return .{ .categories = try list.toOwnedSlice() };
+}
+
+fn parseEpisodes(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.EpisodeItem {
+    var list = std.ArrayList(types.EpisodeItem).init(allocator);
+    errdefer {
+        for (list.items) |*e| e.deinit(allocator);
+        list.deinit();
+    }
+    const v = val orelse return try list.toOwnedSlice();
+    if (v != .array) return try list.toOwnedSlice();
+    for (v.array.items) |elem| {
+        if (elem != .object) continue;
+        const o = elem.object;
+        var ep = types.EpisodeItem{
+            .season = if (getU64(o, "season")) |n| @intCast(@min(n, 65535)) else 1,
+            .episode = if (getU64(o, "episode")) |n| @intCast(@min(n, 65535)) else 1,
+            .title = try allocator.dupe(u8, getStr(o, "title") orelse "Episode"),
+            .overview = &.{},
+            .runtime_mins = if (getU64(o, "runtime_mins")) |n| @intCast(@min(n, 65535)) else null,
+            .rating = if (getF64(o, "rating")) |f| @floatCast(f) else null,
+            .progress = parseProgress(o.get("progress")),
+        };
+        errdefer ep.deinit(allocator);
+        ep.overview = try allocator.dupe(u8, getStrRaw(o, "overview"));
+        ep.air_date = try dupOpt(allocator, getStr(o, "air_date"));
+        ep.still_path = try dupOpt(allocator, getStr(o, "still_path"));
+        try list.append(ep);
+    }
+    return try list.toOwnedSlice();
+}
+
+fn parseSeasons(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.SeasonSummary {
+    var list = std.ArrayList(types.SeasonSummary).init(allocator);
+    errdefer {
+        for (list.items) |*s| s.deinit(allocator);
+        list.deinit();
+    }
+    const v = val orelse return try list.toOwnedSlice();
+    if (v != .array) return try list.toOwnedSlice();
+    for (v.array.items) |elem| {
+        if (elem != .object) continue;
+        const o = elem.object;
+        const num: u16 = if (getU64(o, "season_number")) |n| @intCast(@min(n, 65535)) else 1;
+        var name_buf: [32]u8 = undefined;
+        const fallback_name = std.fmt.bufPrint(&name_buf, "Season {d}", .{num}) catch "Season";
+        var s = types.SeasonSummary{
+            .season_number = num,
+            .name = try allocator.dupe(u8, getStr(o, "name") orelse fallback_name),
+            .overview = &.{},
+            .episode_count = if (getU64(o, "episode_count")) |n| @intCast(@min(n, 65535)) else 0,
+            .watched_count = if (getU64(o, "watched_count")) |n| @intCast(@min(n, 65535)) else 0,
+            .in_progress_episode = if (getU64(o, "in_progress_episode")) |n| @intCast(@min(n, 65535)) else null,
+        };
+        errdefer s.deinit(allocator);
+        s.overview = try allocator.dupe(u8, getStrRaw(o, "overview"));
+        s.poster_path = try dupOpt(allocator, getStr(o, "poster_path"));
+        try list.append(s);
+    }
+    return try list.toOwnedSlice();
+}
+
+/// Parses EITHER `SeriesDetailResponse` (has `item`/`seasons`) OR `SeasonEpisodesResponse` (has `season` + `episodes`).
+pub fn parseSeriesPayload(allocator: std.mem.Allocator, json_bytes: []const u8) !types.SeriesPayload {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSeriesPayload;
+    const root = parsed.value.object;
+
+    const item_val = root.get("item");
+    if (item_val != null and item_val.? == .object) {
+        var item = try parseMediaItem(allocator, item_val.?.object);
+        errdefer item.deinit(allocator);
+        const seasons = try parseSeasons(allocator, root.get("seasons"));
+        errdefer {
+            for (seasons) |*s| s.deinit(allocator);
+            if (seasons.len > 0) allocator.free(seasons);
+        }
+        const episodes = try parseEpisodes(allocator, root.get("episodes"));
+        errdefer types.freeEpisodes(allocator, episodes);
+
+        var next_up: ?types.NextUpEpisode = null;
+        if (root.get("next_up")) |nv| {
+            if (nv == .object) {
+                const o = nv.object;
+                next_up = .{
+                    .season = if (getU64(o, "season")) |n| @intCast(@min(n, 65535)) else 1,
+                    .episode = if (getU64(o, "episode")) |n| @intCast(@min(n, 65535)) else 1,
+                    .title = try allocator.dupe(u8, getStr(o, "title") orelse ""),
+                    .resume_secs = getF64(o, "resume_secs") orelse 0.0,
+                    .is_resume = getBool(o, "is_resume"),
+                };
+            }
+        }
+        const active: u16 = if (getU64(root, "active_season")) |n|
+            @intCast(@min(n, 65535))
+        else if (episodes.len > 0) episodes[0].season else if (seasons.len > 0) seasons[0].season_number else 1;
+        return .{ .detail = .{
+            .item = item,
+            .seasons = seasons,
+            .active_season = active,
+            .episodes = episodes,
+            .next_up = next_up,
+        } };
+    }
+
+    if (root.get("episodes") != null) {
+        var out = types.SeasonEpisodes{
+            .media_id = try allocator.dupe(u8, getStr(root, "media_id") orelse ""),
+            .name = &.{},
+            .tmdb_id = getU64(root, "tmdb_id") orelse 0,
+            .season = if (getU64(root, "season")) |n| @intCast(@min(n, 65535)) else 1,
+        };
+        errdefer out.deinit(allocator);
+        out.name = try allocator.dupe(u8, getStr(root, "name") orelse "");
+        out.episodes = try parseEpisodes(allocator, root.get("episodes"));
+        return .{ .season = out };
+    }
+    return error.InvalidSeriesPayload;
+}

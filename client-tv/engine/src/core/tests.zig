@@ -197,6 +197,9 @@ test "D-pad spatial focus, trailer dwell, source picker, and command queue" {
     try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
     app.onDpad(.right);
     try std.testing.expectEqual(types.FilterTab.trending, app.tab);
+    const feed_cmd = app.popCommand() orelse return error.ExpectedLoadFeed;
+    defer alloc.free(feed_cmd);
+    try std.testing.expectEqualStrings("{\"cmd\":\"load_feed\",\"feed\":\"trending_movies\",\"page\":1,\"append\":false}", feed_cmd);
     app.onDpad(.down);
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     try std.testing.expect(!app.isLandscapeMode());
@@ -215,16 +218,17 @@ test "D-pad spatial focus, trailer dwell, source picker, and command queue" {
     defer alloc.free(trailer_cmd);
     try std.testing.expect(std.mem.indexOf(u8, trailer_cmd, "\"cmd\":\"play_trailer\"") != null);
 
-    // LongSelect opens Source Picker and queues stop_trailer + fetch_streams
+    // LongSelect opens the Detail sheet (stopping the dwell preview, starting the framed trailer);
+    // "Choose Source" then opens the Source Picker and queues stop_trailer + fetch_streams.
     app.onDpad(.long_select);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try expectCmd(&app, "\"cmd\":\"stop_trailer\"");
+    try expectCmd(&app, "\"rect\":[750,150,1080,608]");
+    app.onDpad(.right);
+    app.onDpad(.select);
     try std.testing.expect(app.source_picker.open);
-    const stop_cmd = app.popCommand() orelse return error.ExpectedStopTrailer;
-    defer alloc.free(stop_cmd);
-    try std.testing.expect(std.mem.indexOf(u8, stop_cmd, "\"cmd\":\"stop_trailer\"") != null);
-
-    const fetch_cmd = app.popCommand() orelse return error.ExpectedFetchStreams;
-    defer alloc.free(fetch_cmd);
-    try std.testing.expect(std.mem.indexOf(u8, fetch_cmd, "\"cmd\":\"fetch_streams\"") != null);
+    try expectCmd(&app, "\"cmd\":\"stop_trailer\"");
+    try expectCmd(&app, "\"cmd\":\"fetch_streams\"");
 
     // Feed resolved streams and select first candidate
     try app.setStreamsJson(SAMPLE_STREAMS_JSON);
@@ -234,6 +238,8 @@ test "D-pad spatial focus, trailer dwell, source picker, and command queue" {
     defer alloc.free(play_cmd);
     try std.testing.expect(std.mem.indexOf(u8, play_cmd, "\"cmd\":\"play_stream\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, play_cmd, "\"stream_id\":\"st-1\"") != null);
+    // Picker closes back onto the Detail sheet actions
+    try std.testing.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
 }
 
 test "Playback OSD wakes on input and auto-hides after 4 seconds" {
@@ -249,76 +255,488 @@ test "Playback OSD wakes on input and auto-hides after 4 seconds" {
     try std.testing.expect(app.osd_alpha.value < 0.05);
 }
 
-test "Continue Watching filters by left-rail section and poster grid scrolls on row 1+" {
-    const alloc = std.testing.allocator;
-    const MULTI_SECTION_JSON =
-        \\{
-        \\  "generated_at": "2026-11-28T05:00:00Z",
-        \\  "brain_name": "test-brain",
-        \\  "rails": [
-        \\    { "id": "continue-movies", "section": "movies", "title": "Continue Watching", "card_style": "landscape", "items": [
-        \\      { "id": "movie:1", "ids": { "tmdb": 1 }, "kind": "movie", "title": "Movie One", "genres": [] }
-        \\    ]},
-        \\    { "id": "continue-tv", "section": "tv", "title": "Continue Watching", "card_style": "landscape", "items": [
-        \\      { "id": "show:2", "ids": { "tmdb": 2 }, "kind": "show", "title": "Show Two", "genres": [] }
-        \\    ]},
-        \\    { "id": "continue-anime", "section": "anime", "title": "Continue Watching", "card_style": "landscape", "items": [] },
-        \\    { "id": "movies", "section": "movies", "title": "Movies", "card_style": "poster", "items": [
-        \\      { "id": "movie:10", "ids": { "tmdb": 10 }, "kind": "movie", "title": "M0", "genres": [] },
-        \\      { "id": "movie:11", "ids": { "tmdb": 11 }, "kind": "movie", "title": "M1", "genres": [] },
-        \\      { "id": "movie:12", "ids": { "tmdb": 12 }, "kind": "movie", "title": "M2", "genres": [] },
-        \\      { "id": "movie:13", "ids": { "tmdb": 13 }, "kind": "movie", "title": "M3", "genres": [] },
-        \\      { "id": "movie:14", "ids": { "tmdb": 14 }, "kind": "movie", "title": "M4", "genres": [] },
-        \\      { "id": "movie:15", "ids": { "tmdb": 15 }, "kind": "movie", "title": "M5", "genres": [] },
-        \\      { "id": "movie:16", "ids": { "tmdb": 16 }, "kind": "movie", "title": "M6", "genres": [] },
-        \\      { "id": "movie:17", "ids": { "tmdb": 17 }, "kind": "movie", "title": "M7", "genres": [] },
-        \\      { "id": "movie:18", "ids": { "tmdb": 18 }, "kind": "movie", "title": "M8", "genres": [] },
-        \\      { "id": "movie:19", "ids": { "tmdb": 19 }, "kind": "movie", "title": "M9", "genres": [] },
-        \\      { "id": "movie:20", "ids": { "tmdb": 20 }, "kind": "movie", "title": "M10", "genres": [] },
-        \\      { "id": "movie:21", "ids": { "tmdb": 21 }, "kind": "movie", "title": "M11", "genres": [] },
-        \\      { "id": "movie:22", "ids": { "tmdb": 22 }, "kind": "movie", "title": "M12", "genres": [] },
-        \\      { "id": "movie:23", "ids": { "tmdb": 23 }, "kind": "movie", "title": "M13", "genres": [] }
-        \\    ]}
-        \\  ]
-        \\}
-    ;
+const MULTI_SECTION_JSON =
+    \\{
+    \\  "generated_at": "2026-11-28T05:00:00Z",
+    \\  "brain_name": "test-brain",
+    \\  "rails": [
+    \\    { "id": "continue-movies", "section": "movies", "title": "Continue Watching", "card_style": "landscape", "items": [
+    \\      { "id": "movie:1", "ids": { "tmdb": 1 }, "kind": "movie", "title": "Movie One", "genres": [],
+    \\        "progress": { "position_secs": 1800, "duration_secs": 6000, "percent": 30.0, "watched": false } }
+    \\    ]},
+    \\    { "id": "continue-tv", "section": "tv", "title": "Continue Watching", "card_style": "landscape", "items": [
+    \\      { "id": "series:105248", "ids": { "tmdb": 105248 }, "kind": "series", "title": "Edgerunners", "genres": [],
+    \\        "progress": { "season": 2, "episode": 1, "position_secs": 600, "duration_secs": 1560, "percent": 38.0, "watched": false } }
+    \\    ]},
+    \\    { "id": "continue-anime", "section": "anime", "title": "Continue Watching", "card_style": "landscape", "items": [] },
+    \\    { "id": "movies", "section": "movies", "title": "Movies", "card_style": "poster", "items": [
+    \\      { "id": "movie:10", "ids": { "tmdb": 10 }, "kind": "movie", "title": "M0", "genres": [] },
+    \\      { "id": "movie:11", "ids": { "tmdb": 11 }, "kind": "movie", "title": "M1", "genres": [] },
+    \\      { "id": "movie:12", "ids": { "tmdb": 12 }, "kind": "movie", "title": "M2", "genres": [] },
+    \\      { "id": "movie:13", "ids": { "tmdb": 13 }, "kind": "movie", "title": "M3", "genres": [] },
+    \\      { "id": "movie:14", "ids": { "tmdb": 14 }, "kind": "movie", "title": "M4", "genres": [] },
+    \\      { "id": "movie:15", "ids": { "tmdb": 15 }, "kind": "movie", "title": "M5", "genres": [] },
+    \\      { "id": "movie:16", "ids": { "tmdb": 16 }, "kind": "movie", "title": "M6", "genres": [] },
+    \\      { "id": "movie:17", "ids": { "tmdb": 17 }, "kind": "movie", "title": "M7", "genres": [] },
+    \\      { "id": "movie:18", "ids": { "tmdb": 18 }, "kind": "movie", "title": "M8", "genres": [] },
+    \\      { "id": "movie:19", "ids": { "tmdb": 19 }, "kind": "movie", "title": "M9", "genres": [] },
+    \\      { "id": "movie:20", "ids": { "tmdb": 20 }, "kind": "movie", "title": "M10", "genres": [] },
+    \\      { "id": "movie:21", "ids": { "tmdb": 21 }, "kind": "movie", "title": "M11", "genres": [] },
+    \\      { "id": "movie:22", "ids": { "tmdb": 22 }, "kind": "movie", "title": "M12", "genres": [] },
+    \\      { "id": "movie:23", "ids": { "tmdb": 23 }, "kind": "movie", "title": "M13", "genres": [] }
+    \\    ]}
+    \\  ]
+    \\}
+;
 
+fn expectCmd(app: *state.AppState, needle: []const u8) !void {
+    const cmd = app.popCommand() orelse {
+        std.debug.print("expected command containing {s}, queue empty\n", .{needle});
+        return error.ExpectedCommand;
+    };
+    defer app.allocator.free(cmd);
+    if (std.mem.indexOf(u8, cmd, needle) == null) {
+        std.debug.print("expected command containing {s}, got {s}\n", .{ needle, cmd });
+        return error.UnexpectedCommand;
+    }
+}
+
+fn drainCmds(app: *state.AppState) void {
+    while (app.popCommand()) |c| app.allocator.free(c);
+}
+
+fn feedJson(alloc: std.mem.Allocator, feed: []const u8, page: u32, has_more: bool, first: usize, n: usize, kind: []const u8) ![]u8 {
+    var list = std.ArrayList(u8).init(alloc);
+    errdefer list.deinit();
+    const w = list.writer();
+    try std.fmt.format(w, "{{\"feed\":\"{s}\",\"title\":\"Feed\",\"section\":\"movies\",\"page\":{d},\"has_more\":{s},\"items\":[", .{ feed, page, if (has_more) "true" else "false" });
+    for (0..n) |i| {
+        if (i > 0) try w.writeAll(",");
+        try std.fmt.format(w, "{{\"id\":\"{s}:{d}\",\"ids\":{{\"tmdb\":{d}}},\"kind\":\"{s}\",\"title\":\"T{d}\",\"overview\":\"\"}}", .{ kind, first + i, first + i, kind, first + i });
+    }
+    try w.writeAll("]}");
+    return list.toOwnedSlice();
+}
+
+test "Continue Watching filters by drawer section and poster grid scrolls one row per step" {
+    const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);
     defer app.deinit();
     try app.setHomeJson(MULTI_SECTION_JSON);
 
-    // On Continue Watching + Movies -> shows continue-movies
     try std.testing.expectEqual(types.FilterTab.continue_watching, app.tab);
     try std.testing.expectEqualStrings("continue-movies", app.activeRail().?.id);
 
-    // Move left to nav rail, down to TV Shows -> shows continue-tv
+    // Left from column 0 opens the drawer; Down + OK picks TV Shows and restores the grid.
     app.onDpad(.left);
+    try std.testing.expectEqual(types.FocusZone.drawer, app.focus_zone);
     app.onDpad(.down);
+    app.onDpad(.select);
     try std.testing.expectEqual(types.Section.tv_shows, app.section);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     try std.testing.expectEqualStrings("continue-tv", app.activeRail().?.id);
 
-    // Move down to Anime -> shows empty continue-anime (not mixed movies/tv!)
+    // Anime has its own (empty) Continue Watching
+    app.onDpad(.left);
     app.onDpad(.down);
+    app.onDpad(.select);
     try std.testing.expectEqual(types.Section.anime, app.section);
     try std.testing.expectEqualStrings("continue-anime", app.activeRail().?.id);
     try std.testing.expectEqual(@as(usize, 0), app.activeRail().?.items.len);
 
-    // Back to Movies -> Trending poster grid (5 columns)
+    // Back to Movies -> Trending (falls back to the home rail until the feed arrives)
+    app.onDpad(.left);
     app.onDpad(.up);
     app.onDpad(.up);
-    app.onDpad(.right); // back to content grid
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.movies, app.section);
     app.onDpad(.up); // top tabs
     app.onDpad(.right); // trending
-    app.onDpad(.down); // content grid row 0
+    app.onDpad(.down); // grid row 0
+    drainCmds(&app);
+    try std.testing.expectEqualStrings("movies", app.activeRail().?.id);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.grid_scroll_y.target, 0.01);
 
-    // Row 1 scrolls immediately by 360px so row 2 is 100% visible (6 columns per row)
     app.onDpad(.down);
     try std.testing.expectEqual(@as(usize, 6), app.focused_item_idx);
-    try std.testing.expectApproxEqAbs(@as(f32, 360.0), app.grid_scroll_y.target, 0.01);
-
-    // Row 2 scrolls to 720px
+    try std.testing.expectApproxEqAbs(state.POSTER_ROW_PITCH, app.grid_scroll_y.target, 0.01);
     app.onDpad(.down);
     try std.testing.expectEqual(@as(usize, 12), app.focused_item_idx);
-    try std.testing.expectApproxEqAbs(@as(f32, 720.0), app.grid_scroll_y.target, 0.01);
+    try std.testing.expectApproxEqAbs(state.POSTER_ROW_PITCH * 2.0, app.grid_scroll_y.target, 0.01);
+}
+
+test "drawer slides 240ms in / 180ms out and Right, Back, MENU all close or open it" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+
+    try std.testing.expect(!app.drawerOpen());
+    app.onDpad(.left);
+    try std.testing.expect(app.drawerOpen());
+    try std.testing.expectEqual(@as(usize, 0), app.drawer_idx);
+    app.update(0.06);
+    app.update(0.06);
+    try std.testing.expect(app.drawerT() > 0.6 and app.drawerT() < 1.0);
+    app.update(0.06);
+    app.update(0.07);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), app.drawerT(), 0.0001);
+
+    // Right closes, focus returns to the grid, slides out within 180ms
+    app.onDpad(.right);
+    try std.testing.expect(!app.drawerOpen());
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    app.update(0.09);
+    try std.testing.expect(app.drawerT() > 0.0);
+    app.update(0.095);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.drawerT(), 0.0001);
+
+    // Left from the first tab opens it; Back closes it
+    app.onDpad(.up);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    app.onDpad(.left);
+    try std.testing.expect(app.drawerOpen());
+    app.onDpad(.back);
+    try std.testing.expect(!app.drawerOpen());
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // MENU (mapped to long_select by the shell) on the tab bar opens it
+    app.onDpad(.up);
+    app.onDpad(.long_select);
+    try std.testing.expect(app.drawerOpen());
+
+    // Reduced motion snaps
+    app.setReducedMotion(true);
+    app.onDpad(.right);
+    app.update(0.016);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.drawerT(), 0.0001);
+}
+
+test "paged feeds replace on tab switch and infinite scroll appends within 2 rows of the bottom" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+
+    app.onDpad(.up);
+    app.onDpad(.right); // trending
+    app.onDpad(.right); // popular
+    drainCmds(&app); // trending load + popular load
+    try std.testing.expectEqual(types.FilterTab.popular, app.tab);
+    try std.testing.expect(app.feed_loading);
+
+    // A stale page for another feed is ignored
+    const stale = try feedJson(alloc, "trending_movies", 1, true, 100, 6, "movie");
+    defer alloc.free(stale);
+    try app.setFeedJson(stale, false);
+    try std.testing.expect(!app.isFeedActive());
+
+    const page1 = try feedJson(alloc, "popular_movies", 1, true, 0, 18, "movie");
+    defer alloc.free(page1);
+    try app.setFeedJson(page1, false);
+    try std.testing.expect(app.isFeedActive());
+    try std.testing.expect(!app.feed_loading);
+    try std.testing.expectEqual(@as(usize, 18), app.gridCount());
+
+    app.onDpad(.down); // grid row 0 (3 rows total -> row 0 is already within 2 rows of the bottom)
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+    app.onDpad(.down); // row 1 -> triggers next page
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":2,\"append\":true}");
+    try std.testing.expect(app.feed_loading);
+    app.onDpad(.down); // already loading -> no duplicate request
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // Page 2 overlaps one id -> dedup
+    const page2 = try feedJson(alloc, "popular_movies", 2, false, 17, 7, "movie");
+    defer alloc.free(page2);
+    try app.setFeedJson(page2, true);
+    try std.testing.expectEqual(@as(usize, 24), app.gridCount());
+    try std.testing.expectEqual(@as(u32, 2), app.feed_page);
+    try std.testing.expect(!app.feed_has_more);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand()); // has_more == false
+}
+
+test "Genres and Lists use discovery categories with built-in defaults" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+
+    app.onDpad(.up);
+    for (0..3) |_| app.onDpad(.right); // genres
+    try std.testing.expectEqual(types.FilterTab.genres, app.tab);
+    drainCmds(&app);
+    try std.testing.expectEqualStrings("Thriller", app.selectedCategory(.genres).?.label);
+    try std.testing.expect(app.activeRail() == null); // awaiting feed
+
+    try app.setDiscoveryJson(
+        \\{"categories":[
+        \\ {"id":"genre:movie:27","label":"Horror","group":"genre","section":"movies"},
+        \\ {"id":"genre:movie:878","label":"Sci-Fi","group":"genre","section":"movies"},
+        \\ {"id":"boxoffice_movies","label":"Box Office Top 10","group":"list","section":"movies"},
+        \\ {"id":"genre:tv:18","label":"Drama","group":"genre","section":"tv"}
+        \\]}
+    );
+    try std.testing.expectEqual(@as(usize, 2), app.categoryCount(.genres));
+    try std.testing.expectEqual(@as(usize, 1), app.categoryCount(.lists));
+
+    app.onDpad(.down); // category strip
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    app.onDpad(.right);
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"genre:movie:878\",\"page\":1,\"append\":false}");
+
+    app.onDpad(.up);
+    app.onDpad(.right); // lists
+    try expectCmd(&app, "\"feed\":\"boxoffice_movies\"");
+}
+
+const SERIES_DETAIL_JSON =
+    \\{"item":{"id":"series:105248","ids":{"tmdb":105248},"kind":"series","title":"Cyberpunk: Edgerunners","overview":"A street kid tries to survive.","year":2022,"certification":"TV-MA","rating":8.5},
+    \\ "seasons":[
+    \\  {"season_number":1,"name":"Season 1","overview":"","air_date":"2022-09-13","episode_count":10,"poster_path":null,"watched_count":10,"in_progress_episode":null},
+    \\  {"season_number":2,"name":"Season 2","overview":"","air_date":"2026-09-13","episode_count":3,"poster_path":null,"watched_count":0,"in_progress_episode":2}
+    \\ ],
+    \\ "active_season":2,
+    \\ "episodes":[
+    \\  {"season":2,"episode":1,"title":"Ep One","overview":"o","air_date":null,"runtime_mins":26,"rating":8.8,"still_path":"/api/v1/artwork/landscape/s2e1.webp","progress":{"percent":100.0,"watched":true}},
+    \\  {"season":2,"episode":2,"title":"Ep Two","overview":"o","air_date":null,"runtime_mins":28,"rating":8.1,"still_path":null,"progress":{"percent":40.0,"watched":false}},
+    \\  {"season":2,"episode":3,"title":"Ep Three","overview":"o","air_date":null,"runtime_mins":27,"rating":null,"still_path":null,"progress":null}
+    \\ ],
+    \\ "next_up":{"season":2,"episode":2,"title":"Ep Two","resume_secs":672.0,"is_resume":true}}
+;
+
+const SEASON_ONE_JSON =
+    \\{"media_id":"series:105248","tmdb_id":105248,"season":1,"name":"Season 1","episodes":[
+    \\  {"season":1,"episode":1,"title":"Let You Down","overview":"","runtime_mins":25,"progress":{"percent":100.0,"watched":true}},
+    \\  {"season":1,"episode":2,"title":"Like A Boy","overview":"","runtime_mins":24,"progress":{"percent":100.0,"watched":true}}
+    \\]}
+;
+
+test "series detail, season switching, and episode playback commands" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+
+    // TV Shows -> Trending feed with a series item -> short OK opens Seasons & Episodes
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    app.onDpad(.up);
+    app.onDpad(.right);
+    drainCmds(&app);
+    const tv_feed = try feedJson(alloc, "trending_tv", 1, false, 105248, 1, "series");
+    defer alloc.free(tv_feed);
+    try app.setFeedJson(tv_feed, false);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
+    try expectCmd(&app, "{\"cmd\":\"load_series\",\"tmdb_id\":105248,\"media_id\":\"series:105248\"}");
+    try std.testing.expect(app.series.loading);
+
+    try app.setSeriesJson(SERIES_DETAIL_JSON);
+    try std.testing.expect(!app.series.loading);
+    try std.testing.expectEqual(@as(usize, 2), app.series.seasons.len);
+    try std.testing.expectEqual(@as(u16, 2), app.series.active_season);
+    try std.testing.expectEqual(@as(usize, 1), app.season_idx);
+    try std.testing.expectEqual(@as(usize, 1), app.episode_idx); // next_up = S2E2
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), app.episode_expand[1].value, 0.001);
+    try std.testing.expectEqualStrings("Cyberpunk: Edgerunners", app.series.item.?.title);
+
+    // Expanding row animates to the next episode
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 2), app.episode_idx);
+    for (0..20) |_| app.update(0.016);
+    try std.testing.expect(app.episode_expand[2].value > 0.95);
+    try std.testing.expect(app.episode_expand[1].value < 0.05);
+
+    // Seasons: Left -> Up -> OK loads Season 1
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.FocusZone.series_seasons, app.focus_zone);
+    app.onDpad(.up);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_season\",\"tmdb_id\":105248,\"season\":1}");
+    try std.testing.expectEqual(@as(usize, 0), app.series.episodes.len);
+    try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
+
+    try app.setSeriesJson(SEASON_ONE_JSON);
+    try std.testing.expectEqual(@as(usize, 2), app.series.episodes.len);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"series:105248\",\"season\":1,\"episode\":1}");
+
+    // Back returns to Browse with the grid focused
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expect(app.series.item == null);
+}
+
+test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watching resume" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+
+    // Continue Watching short OK resumes immediately
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"movie:1\"}");
+
+    // Long-press opens the Detail & Trailer sheet with a framed, muted auto-trailer
+    app.onDpad(.long_select);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
+    try expectCmd(&app, "{\"cmd\":\"play_trailer\",\"media_id\":\"movie:1\",\"muted\":true,\"rect\":[750,150,1080,608]}");
+
+    var abuf: [5]types.DetailAction = undefined;
+    const acts = app.detailActions(&abuf);
+    try std.testing.expectEqual(@as(usize, 4), acts.len);
+    try std.testing.expectEqual(types.DetailAction.play_from_beginning, acts[2]);
+    try std.testing.expectEqual(types.DetailAction.trailer_audio, acts[3]);
+
+    // Shell reports the trailer surface live -> stage punches through
+    app.setPlaybackState(false, false, 12.0, 138.0, "", "TRAILER");
+    try std.testing.expect(app.trailer_surface_ready);
+
+    // Down-right -> Trailer Audio toggles mute
+    app.onDpad(.down);
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 3), app.detail_action_idx);
+    app.onDpad(.select);
+    try std.testing.expect(!app.trailer_muted);
+    try expectCmd(&app, "{\"cmd\":\"set_trailer_muted\",\"muted\":false}");
+
+    // Play from Beginning stops the trailer and starts at 0.0
+    app.onDpad(.left);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"stop_trailer\"}");
+    try expectCmd(&app, "\"start_from_beginning\":true");
+    try std.testing.expect(!app.trailer_surface_ready);
+
+    // Back returns to Browse
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // TV Continue Watching: OK resumes S2E1; detail "Episodes" opens the series and Back returns to the sheet
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"series:105248\",\"season\":2,\"episode\":1}");
+    app.onDpad(.long_select);
+    drainCmds(&app);
+    const tv_acts = app.detailActions(&abuf);
+    try std.testing.expectEqual(types.DetailAction.episodes, tv_acts[3]);
+    app.detail_action_idx = 3;
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
+}
+
+test "on-screen search keyboard edits the query, emits search, and hands focus to results" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+
+    app.onDpad(.left);
+    for (0..3) |_| app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.search, app.section);
+    try std.testing.expectEqual(types.FocusZone.search_keyboard, app.focus_zone);
+
+    app.onDpad(.select); // A
+    try std.testing.expectEqualStrings("a", app.searchQuery());
+    try expectCmd(&app, "{\"cmd\":\"search\",\"query\":\"a\"}");
+    app.onDpad(.right);
+    app.onDpad(.select); // B
+    try expectCmd(&app, "{\"cmd\":\"search\",\"query\":\"ab\"}");
+
+    // Down x6 from row 0 col 1 -> action row (SPACE), Right -> DEL
+    for (0..6) |_| app.onDpad(.down);
+    try std.testing.expectEqual(state.KEYBOARD_GRID_KEYS, app.search_key_idx);
+    app.onDpad(.select); // SPACE
+    try std.testing.expectEqualStrings("ab ", app.searchQuery());
+    app.onDpad(.right);
+    app.onDpad(.select); // DEL
+    app.onDpad(.select); // DEL
+    try std.testing.expectEqualStrings("a", app.searchQuery());
+    drainCmds(&app);
+    app.onDpad(.right);
+    app.onDpad(.select); // CLEAR
+    try expectCmd(&app, "{\"cmd\":\"search\",\"query\":\"\"}");
+
+    // Results arrive as a lead "search" rail (Phone Remote typing syncs the query too)
+    try app.setHomeJson(
+        \\{"brain_name":"b","rails":[{"id":"search","section":"search","title":"Search: dune","card_style":"poster","items":[
+        \\ {"id":"movie:438631","kind":"movie","title":"Dune"},
+        \\ {"id":"series:90228","kind":"series","title":"Dune: Prophecy"}
+        \\]}]}
+    );
+    try std.testing.expectEqualStrings("dune", app.searchQuery());
+    try std.testing.expectEqual(types.FocusZone.search_keyboard, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 2), app.gridCount());
+
+    // Filter row: Down from action row, Right -> Movies filter
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.search_filters, app.focus_zone);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.SearchFilter.movies, app.search_filter);
+    try std.testing.expectEqual(@as(usize, 1), app.gridCount());
+    app.onDpad(.left);
+    app.onDpad(.up);
+
+    // Right from the rightmost key column enters the results grid; Left from col 0 returns
+    app.search_key_idx = 5;
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.FocusZone.search_results, app.focus_zone);
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 1), app.focused_item_idx);
+    app.onDpad(.select); // series -> Seasons & Episodes
+    try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.FocusZone.search_results, app.focus_zone);
+    app.onDpad(.left);
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.FocusZone.search_keyboard, app.focus_zone);
+    app.search_key_idx = 0;
+    app.onDpad(.left);
+    try std.testing.expect(app.drawerOpen());
+}
+
+test "feed, discovery and series JSON parsing" {
+    const alloc = std.testing.allocator;
+    const fj = try feedJson(alloc, "popular_tv", 3, true, 1, 2, "series");
+    defer alloc.free(fj);
+    var page = try json_parse.parseFeedPage(alloc, fj);
+    defer page.deinit(alloc);
+    try std.testing.expectEqualStrings("popular_tv", page.feed);
+    try std.testing.expectEqual(@as(u32, 3), page.page);
+    try std.testing.expect(page.has_more);
+    try std.testing.expectEqual(types.MediaKind.series, page.items[1].kind);
+
+    var detail = try json_parse.parseSeriesPayload(alloc, SERIES_DETAIL_JSON);
+    defer detail.deinit(alloc);
+    try std.testing.expect(detail == .detail);
+    try std.testing.expectEqual(@as(?u16, 2), detail.detail.seasons[1].in_progress_episode);
+    try std.testing.expect(detail.detail.episodes[0].isWatched());
+    try std.testing.expect(detail.detail.episodes[1].inProgress());
+    try std.testing.expectEqual(@as(u16, 17), detail.detail.episodes[1].remainingMins());
+    try std.testing.expect(detail.detail.next_up.?.is_resume);
+
+    var season = try json_parse.parseSeriesPayload(alloc, SEASON_ONE_JSON);
+    defer season.deinit(alloc);
+    try std.testing.expect(season == .season);
+    try std.testing.expectEqual(@as(u64, 105248), season.season.tmdb_id);
+
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("2h 53m", clock.formatRuntimeShort(173, &buf));
+    try std.testing.expectEqualStrings("2h 01m", clock.formatRuntimeShort(121, &buf));
+    try std.testing.expectEqualStrings("55m left", clock.formatLeft(55, &buf));
+    try std.testing.expectEqual(@as(u64, 105248), state.parseTrailingId("series:105248"));
 }

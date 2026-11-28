@@ -30,9 +30,7 @@ pub const TextureCache = struct {
     pub fn deinit(self: *TextureCache) void {
         var it = self.entries.iterator();
         while (it.next()) |kv| {
-            if (kv.value_ptr.tex_id != 0) {
-                gl.glDeleteTextures(1, &kv.value_ptr.tex_id);
-            }
+            if (kv.value_ptr.tex_id != 0) gl.glDeleteTextures(1, &kv.value_ptr.tex_id);
             self.allocator.free(kv.value_ptr.key);
         }
         self.entries.deinit();
@@ -56,8 +54,13 @@ pub const TextureCache = struct {
         if (rgba.len < expected) return;
 
         if (self.entries.getPtr(key)) |existing| {
-            gl.glBindTexture(gl.GL_TEXTURE_2D, existing.tex_id);
-            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, width, height, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, rgba.ptr);
+            if (existing.tex_id == 0) {
+                // Placeholder reserved by `lookupUploaded` (Clearlogos have no procedural fallback texture)
+                existing.tex_id = createGlTexture(width, height, rgba.ptr);
+            } else {
+                gl.glBindTexture(gl.GL_TEXTURE_2D, existing.tex_id);
+                gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, width, height, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, rgba.ptr);
+            }
             existing.width = width;
             existing.height = height;
             existing.last_used_frame = self.frame_counter;
@@ -83,6 +86,42 @@ pub const TextureCache = struct {
         });
     }
 
+    fn requestLoad(self: *TextureCache, key: []const u8) void {
+        if ((std.mem.startsWith(u8, key, "/") or std.mem.startsWith(u8, key, "http")) and self.pending_loads.items.len < 32) {
+            if (self.allocator.dupe(u8, key)) |dup| {
+                self.pending_loads.append(dup) catch self.allocator.free(dup);
+            } else |_| {}
+        }
+    }
+
+    /// Returns real uploaded artwork only (e.g. Clearlogos). On first miss, requests it from the host once
+    /// and reserves a zero-texture placeholder so the request is not repeated every frame.
+    pub fn lookupUploaded(self: *TextureCache, key: []const u8) ?*const CachedTexture {
+        if (key.len == 0) return null;
+        if (self.entries.getPtr(key)) |entry| {
+            entry.last_used_frame = self.frame_counter;
+            return if (entry.is_uploaded and entry.tex_id != 0) entry else null;
+        }
+        self.requestLoad(key);
+        self.evictIfFull();
+        const owned_key = self.allocator.dupe(u8, key) catch return null;
+        self.entries.put(owned_key, .{
+            .key = owned_key,
+            .tex_id = 0,
+            .width = 0,
+            .height = 0,
+            .last_used_frame = self.frame_counter,
+            .is_uploaded = false,
+        }) catch self.allocator.free(owned_key);
+        return null;
+    }
+
+    /// True when real (host-uploaded) artwork exists for `key`.
+    pub fn isUploaded(self: *const TextureCache, key: []const u8) bool {
+        if (self.entries.get(key)) |e| return e.is_uploaded and e.tex_id != 0;
+        return false;
+    }
+
     /// Looks up uploaded artwork by key; if missing, synthesizes & caches a cinema-grade procedural
     /// poster or landscape fanart texture using the item's AdaptivePalette and hash seed.
     pub fn getOrGenerate(
@@ -96,7 +135,7 @@ pub const TextureCache = struct {
         if (key.len > 0) {
             if (self.entries.getPtr(key)) |entry| {
                 entry.last_used_frame = self.frame_counter;
-                return entry.tex_id;
+                if (entry.tex_id != 0) return entry.tex_id;
             }
         }
 
@@ -107,16 +146,16 @@ pub const TextureCache = struct {
             std.fmt.bufPrint(&proc_key_buf, "proc:{x}:{s}", .{ seed, if (is_landscape) "L" else "P" }) catch "proc:default";
 
         if (self.entries.getPtr(cache_key)) |entry| {
-            entry.last_used_frame = self.frame_counter;
-            return entry.tex_id;
-        }
-
-        // Request real artwork from host when drawing a placeholder for a brain/remote path
-        // (covers both un-prefetched cards and entries evicted from the 96-texture LRU cache).
-        if (key.len > 0 and (std.mem.startsWith(u8, key, "/") or std.mem.startsWith(u8, key, "http")) and self.pending_loads.items.len < 32) {
-            if (self.allocator.dupe(u8, key)) |dup| {
-                self.pending_loads.append(dup) catch self.allocator.free(dup);
-            } else |_| {}
+            if (entry.tex_id != 0) {
+                entry.last_used_frame = self.frame_counter;
+                return entry.tex_id;
+            }
+            // Zero-texture placeholder (requested via lookupUploaded): drop it and synthesize below.
+            if (self.entries.fetchRemove(cache_key)) |removed| self.allocator.free(removed.value.key);
+        } else if (key.len > 0) {
+            // Request real artwork from host when drawing a placeholder for a brain/remote path
+            // (covers both un-prefetched cards and entries evicted from the 96-texture LRU cache).
+            self.requestLoad(key);
         }
 
         self.evictIfFull();
@@ -160,7 +199,7 @@ pub const TextureCache = struct {
         }
         if (oldest_key) |k| {
             if (self.entries.fetchRemove(k)) |removed| {
-                gl.glDeleteTextures(1, &removed.value.tex_id);
+                if (removed.value.tex_id != 0) gl.glDeleteTextures(1, &removed.value.tex_id);
                 self.allocator.free(removed.value.key);
             }
         }

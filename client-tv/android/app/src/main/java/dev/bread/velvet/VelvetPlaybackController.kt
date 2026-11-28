@@ -2,9 +2,14 @@
 
 package dev.bread.velvet
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.util.Log
+import android.view.Gravity
 import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.widget.FrameLayout
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -83,6 +88,9 @@ class VelvetPlaybackController(
     private var trailerTitle = ""
     private var videoVisible = false
 
+    /** Where a boxed trailer sits; null while the video is fullscreen. */
+    private var stageBox: PixelBox? = null
+
     // Debrid CDN traffic: no HTTP cache (these are multi-gigabyte bodies), patient reads.
     private val streamingHttp = brainHttp.newBuilder()
         .cache(null)
@@ -115,7 +123,8 @@ class VelvetPlaybackController(
         }
 
         override fun onCues(cueGroup: CueGroup) {
-            subtitles.setCues(cueGroup.cues)
+            // The subtitle layer is fullscreen, so a boxed trailer's cues would land on the UI.
+            subtitles.setCues(if (stageBox == null) cueGroup.cues else emptyList())
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -126,8 +135,18 @@ class VelvetPlaybackController(
         }
     }
 
+    init {
+        // RESIZE_MODE_FIT shrinks the frame toward its top-left; re-centre it in the box.
+        videoFrame.addOnLayoutChangeListener { view, left, top, right, bottom, _, _, _, _ ->
+            val box = stageBox ?: return@addOnLayoutChangeListener
+            view.translationX = (box.width - (right - left)) / 2f
+            view.translationY = (box.height - (bottom - top)) / 2f
+        }
+    }
+
     fun playMedia(next: Session, startPositionSecs: Double) {
         require(BrainUrls.isHttp(next.url)) { "Only http(s) streams are playable" }
+        stage(null)
         closeCurrentMedia()
         session = next
         mode = Mode.MEDIA
@@ -136,16 +155,26 @@ class VelvetPlaybackController(
     }
 
     /** Ignored while a feature is playing: a preview must never replace what is being watched. */
-    fun playTrailer(url: String, title: String, mimeType: String?, muted: Boolean) {
+    fun playTrailer(url: String, title: String, mimeType: String?, muted: Boolean, rect: TrailerRect? = null) {
         if (mode == Mode.MEDIA || !BrainUrls.isHttp(url)) return
         mode = Mode.TRAILER
         trailerTitle = title
+        stage(rect)
         prepare(url, mimeType, startPositionMs = 0, muted = muted)
         listener.onPlaybackChanged()
     }
 
     fun stopTrailer() {
+        stage(null)
         if (mode == Mode.TRAILER) close(ended = false)
+    }
+
+    fun setTrailerMuted(muted: Boolean) {
+        val p = player ?: return
+        if (mode != Mode.TRAILER) return
+        // Audible trailers take audio focus and silent ones give it back.
+        p.setAudioAttributes(movieAudio, /* handleAudioFocus = */ !muted)
+        p.volume = if (muted) 0f else 1f
     }
 
     fun stop() {
@@ -261,18 +290,32 @@ class VelvetPlaybackController(
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .build()
         // A silent preview must not take audio focus from whatever else is playing.
-        p.setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(C.USAGE_MEDIA)
-                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-                .build(),
-            /* handleAudioFocus = */ !muted,
-        )
+        p.setAudioAttributes(movieAudio, /* handleAudioFocus = */ !muted)
         p.volume = if (muted) 0f else 1f
         val item = MediaItem.Builder().setUri(url).apply { if (mimeType != null) setMimeType(mimeType) }.build()
         p.setMediaItem(item, startPositionMs)
         p.prepare()
         p.playWhenReady = true
+    }
+
+    /** Moves the video into a trailer box, or back to fullscreen for null. */
+    @SuppressLint("RtlHardcoded") // engine coordinates are physical, never mirrored
+    private fun stage(rect: TrailerRect?) {
+        val parent = videoFrame.parent as? View
+        val box = if (rect != null && parent != null) rect.toPixels(parent.width, parent.height) else null
+        if (box == stageBox) return
+        stageBox = box
+        videoFrame.translationX = 0f
+        videoFrame.translationY = 0f
+        videoFrame.layoutParams = if (box == null) {
+            FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER)
+        } else {
+            FrameLayout.LayoutParams(box.width, box.height, Gravity.TOP or Gravity.LEFT).apply {
+                leftMargin = box.left
+                topMargin = box.top
+            }
+        }
+        if (box != null) subtitles.setCues(emptyList())
     }
 
     private fun buildPlayer(): ExoPlayer {
@@ -316,6 +359,7 @@ class VelvetPlaybackController(
     }
 
     private fun close(ended: Boolean) {
+        stage(null)
         if (mode == Mode.MEDIA) closeCurrentMedia(ended)
         // Leave IDLE before stop() so the callbacks it triggers see a closed controller.
         mode = Mode.IDLE
@@ -363,6 +407,11 @@ class VelvetPlaybackController(
         code?.takeIf { it != "und" }?.let { Locale.forLanguageTag(it).displayLanguage.ifEmpty { it } }
 
     private companion object {
+        val movieAudio: AudioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
         const val TAG = "VelvetPlayback"
         const val MAX_BUFFER_BYTES = 64 * 1024 * 1024
     }

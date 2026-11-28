@@ -26,6 +26,8 @@ pub const GlesRenderer = struct {
     prog_icon: gl.GLuint = 0,
     prog_text: gl.GLuint = 0,
     prog_scrim: gl.GLuint = 0,
+    prog_logo: gl.GLuint = 0,
+    prog_hole: gl.GLuint = 0,
 
     // Geometry buffers
     quad_vao: gl.GLuint = 0,
@@ -72,6 +74,8 @@ pub const GlesRenderer = struct {
         self.prog_icon = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.ICON_FRAG_SRC);
         self.prog_text = try shaders.linkProgram(shaders.TEXT_VERT_SRC, shaders.TEXT_FRAG_SRC);
         self.prog_scrim = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.SCRIM_FRAG_SRC);
+        self.prog_logo = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.CLEARLOGO_FRAG_SRC);
+        self.prog_hole = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.VIDEO_HOLE_FRAG_SRC);
 
         // Unit quad VAO/VBO
         const quad_verts = [_]f32{
@@ -129,6 +133,7 @@ pub const GlesRenderer = struct {
             self.prog_sdf_rect, self.prog_blur, self.prog_backdrop,
             self.prog_card,     self.prog_pie,  self.prog_scrub,
             self.prog_icon,     self.prog_text, self.prog_scrim,
+            self.prog_logo,     self.prog_hole,
         };
         for (progs) |p| {
             if (p != 0) gl.glDeleteProgram(p);
@@ -171,12 +176,14 @@ pub const GlesRenderer = struct {
         if (transparent_clear) {
             gl.glClearColor(0.0, 0.0, 0.0, 0.0);
         } else {
-            gl.glClearColor(6.0 / 255.0, 5.0 / 255.0, 12.0 / 255.0, 1.0);
+            gl.glClearColor(10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0);
         }
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
 
         const len: usize = if (cmds.length > 0) @intCast(cmds.length) else 0;
         var arr = cmds;
+        var scissor_stack: [16][4]f32 = undefined;
+        var scissor_depth: usize = 0;
 
         for (0..len) |i| {
             const cmd_ptr = clay.Clay_RenderCommandArray_Get(&arr, @intCast(i));
@@ -247,17 +254,26 @@ pub const GlesRenderer = struct {
                     }
                 },
                 clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START => {
-                    const sx = @as(f32, @floatFromInt(self.viewport_w)) / theme.VIRTUAL_WIDTH;
-                    const sy = @as(f32, @floatFromInt(self.viewport_h)) / theme.VIRTUAL_HEIGHT;
-                    const gx: i32 = @intFromFloat(@floor(bb.x * sx));
-                    const gw: i32 = @intFromFloat(@ceil(bb.width * sx));
-                    const gh: i32 = @intFromFloat(@ceil(bb.height * sy));
-                    const gy: i32 = self.viewport_h - @as(i32, @intFromFloat(@ceil((bb.y + bb.height) * sy)));
-                    gl.glEnable(gl.GL_SCISSOR_TEST);
-                    gl.glScissor(@max(gx, 0), @max(gy, 0), @max(gw, 0), @max(gh, 0));
+                    // Nested clip regions intersect with the enclosing one (e.g. expanding episode rows
+                    // inside the scrolling episode list) and restore it on SCISSOR_END.
+                    var r = [4]f32{ bb.x, bb.y, bb.x + bb.width, bb.y + bb.height };
+                    if (scissor_depth > 0) {
+                        const top = scissor_stack[scissor_depth - 1];
+                        r = .{ @max(r[0], top[0]), @max(r[1], top[1]), @min(r[2], top[2]), @min(r[3], top[3]) };
+                    }
+                    if (scissor_depth < scissor_stack.len) {
+                        scissor_stack[scissor_depth] = r;
+                        scissor_depth += 1;
+                    }
+                    self.applyScissor(r);
                 },
                 clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END => {
-                    gl.glDisable(gl.GL_SCISSOR_TEST);
+                    if (scissor_depth > 0) scissor_depth -= 1;
+                    if (scissor_depth > 0) {
+                        self.applyScissor(scissor_stack[scissor_depth - 1]);
+                    } else {
+                        gl.glDisable(gl.GL_SCISSOR_TEST);
+                    }
                 },
                 clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM => {
                     const cd = cmd.renderData.custom;
@@ -270,6 +286,19 @@ pub const GlesRenderer = struct {
             }
         }
         gl.glDisable(gl.GL_SCISSOR_TEST);
+    }
+
+    fn applyScissor(self: *GlesRenderer, r: [4]f32) void {
+        const sx = @as(f32, @floatFromInt(self.viewport_w)) / theme.VIRTUAL_WIDTH;
+        const sy = @as(f32, @floatFromInt(self.viewport_h)) / theme.VIRTUAL_HEIGHT;
+        const w = @max(r[2] - r[0], 0.0);
+        const h = @max(r[3] - r[1], 0.0);
+        const gx: i32 = @intFromFloat(@floor(r[0] * sx));
+        const gw: i32 = @intFromFloat(@ceil(w * sx));
+        const gh: i32 = @intFromFloat(@ceil(h * sy));
+        const gy: i32 = self.viewport_h - @as(i32, @intFromFloat(@ceil((r[1] + h) * sy)));
+        gl.glEnable(gl.GL_SCISSOR_TEST);
+        gl.glScissor(@max(gx, 0), @max(gy, 0), @max(gw, 0), @max(gh, 0));
     }
 
     fn drawCustom(self: *GlesRenderer, bb: clay.Clay_BoundingBox, elem: *const custom.CustomElement) void {
@@ -299,6 +328,8 @@ pub const GlesRenderer = struct {
             .scrub_bar => self.drawScrubBar(bb, &elem.payload.scrub_bar),
             .nav_icon => self.drawNavIcon(bb, &elem.payload.nav_icon),
             .scrim_gradient => self.drawScrimGradient(bb, &elem.payload.scrim_gradient),
+            .clearlogo_image => self.drawClearlogo(bb, &elem.payload.clearlogo_image),
+            .video_hole => self.drawVideoHole(bb, &elem.payload.video_hole),
         }
     }
 
@@ -394,23 +425,24 @@ pub const GlesRenderer = struct {
         setFloat(self.prog_backdrop, "uCrossfade", bg.crossfade);
         setVec3(self.prog_backdrop, "uAmbientRgb", bg.ambient_rgb.r, bg.ambient_rgb.g, bg.ambient_rgb.b);
         setVec3(self.prog_backdrop, "uFocusRgb", bg.focus_rgb.r, bg.focus_rgb.g, bg.focus_rgb.b);
-        setFloat(self.prog_backdrop, "uFullBleedHero", if (bg.full_bleed_hero) 1.0 else 0.0);
+        setFloat(self.prog_backdrop, "uMode", @floatFromInt(@intFromEnum(bg.mode)));
         setFloat(self.prog_backdrop, "uHeroFrac", bg.hero_height / theme.VIRTUAL_HEIGHT);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
 
     fn drawMediaCard(self: *GlesRenderer, bb: clay.Clay_BoundingBox, card: *const custom.MediaCard) void {
         const tex = self.textures.getOrGenerate(card.art_key, card.seed, card.is_landscape, card.focus_rgb, card.ambient_rgb);
+        const has_art = self.textures.isUploaded(card.art_key);
+        const show_title = !has_art and card.fallback_title_size > 0 and card.fallback_title.len > 0;
 
-        // Center-scaled bounding box via critically-damped spring scale (1.0 -> 1.065)
+        // Center-scaled bounding box via critically-damped spring scale (1.0 -> 1.06)
         const sw = bb.width * card.scale;
         const sh = bb.height * card.scale;
         const sx = bb.x - (sw - bb.width) * 0.5;
         const sy = bb.y - (sh - bb.height) * 0.5;
-        const glow_margin: f32 = if (card.halo > 0.01) 24.0 else 2.0;
-
-        // Subtle optical halo breathing when focused (disabled in reduced motion)
-        const breath: f32 = if (card.reduced_motion) 1.0 else 0.94 + 0.06 * @sin(card.elapsed_secs * 2.2);
+        const glow_margin: f32 = if (card.halo > 0.01) 28.0 else 2.0;
+        const breath: f32 = if (card.reduced_motion) 1.0 else 0.94 + 0.06 * @sin(card.elapsed_secs * 2.0);
+        const scrim: f32 = if (show_title) @max(card.bottom_scrim, 0.62) else card.bottom_scrim;
 
         gl.glUseProgram(self.prog_card);
         gl.glBindVertexArray(self.quad_vao);
@@ -424,10 +456,164 @@ pub const GlesRenderer = struct {
         setFloat(self.prog_card, "uRadius", card.corner_radius);
         setFloat(self.prog_card, "uLuminance", card.luminance);
         setFloat(self.prog_card, "uHalo", card.halo);
-        setVec3(self.prog_card, "uFocusRgb", card.focus_rgb.r, card.focus_rgb.g, card.focus_rgb.b);
         setFloat(self.prog_card, "uBreath", breath);
-        setFloat(self.prog_card, "uIsLandscape", if (card.is_landscape) 1.0 else 0.0);
+        setFloat(self.prog_card, "uBottomScrim", scrim);
+        setFloat(self.prog_card, "uProgress", card.progress);
+        setFloat(self.prog_card, "uHairline", if (card.hairline) 1.0 else 0.0);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+
+        // Placeholder-only serif title (real posters carry their own title art — zero redundant text bars)
+        if (show_title) {
+            const pad: f32 = 18.0 * card.scale;
+            const fsize: u16 = @intFromFloat(@max(12.0, @as(f32, @floatFromInt(card.fallback_title_size)) * card.scale));
+            const alpha = std.math.clamp(0.55 + 0.45 * card.luminance, 0.0, 1.0);
+            self.drawWrappedSerif(
+                card.fallback_title,
+                sx + pad,
+                sy + pad,
+                sw - pad * 2.0,
+                sh - pad * 2.0,
+                fsize,
+                3,
+                true,
+                .{ 242.0 / 255.0, 239.0 / 255.0, 234.0 / 255.0, alpha },
+            );
+        }
+    }
+
+    /// Real Clearlogo: aspect-preserving, left-aligned fit inside `bb`; serif title fallback until it streams in.
+    fn drawClearlogo(self: *GlesRenderer, bb: clay.Clay_BoundingBox, cl: *const custom.ClearlogoImage) void {
+        if (self.textures.lookupUploaded(cl.key)) |entry| {
+            const tw: f32 = @floatFromInt(@max(entry.width, 1));
+            const th: f32 = @floatFromInt(@max(entry.height, 1));
+            const k = @min(bb.width / tw, bb.height / th);
+            const dw = tw * k;
+            const dh = th * k;
+            const dy = if (cl.align_bottom) bb.y + bb.height - dh else bb.y + (bb.height - dh) * 0.5;
+            gl.glUseProgram(self.prog_logo);
+            gl.glBindVertexArray(self.quad_vao);
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, entry.tex_id);
+            setInt(self.prog_logo, "uTex", 0);
+            setVec2(self.prog_logo, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+            setVec4(self.prog_logo, "uRect", @floor(bb.x), @floor(dy), dw, dh);
+            setFloat(self.prog_logo, "uTint", if (cl.tint) 1.0 else 0.0);
+            setFloat(self.prog_logo, "uAlpha", cl.color[3]);
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+            return;
+        }
+        self.drawWrappedSerif(cl.fallback_title, bb.x, bb.y, bb.width, bb.height, cl.font_size, cl.max_lines, cl.align_bottom, cl.color);
+    }
+
+    /// Writes alpha=0 into the rect (blending off) so the native Media3 SurfaceView shows through.
+    fn drawVideoHole(self: *GlesRenderer, bb: clay.Clay_BoundingBox, vh: *const custom.VideoHole) void {
+        if (!vh.active) return;
+        gl.glDisable(gl.GL_BLEND);
+        gl.glUseProgram(self.prog_hole);
+        gl.glBindVertexArray(self.quad_vao);
+        setVec2(self.prog_hole, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setVec4(self.prog_hole, "uRect", bb.x, bb.y, bb.width, bb.height);
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        gl.glEnable(gl.GL_BLEND);
+    }
+
+    const MAX_WRAP_LINES: usize = 4;
+
+    const WrapResult = struct { count: usize, overflow: bool, widest: f32 };
+
+    fn wrapWords(self: *GlesRenderer, str: []const u8, font_id: u16, size: u16, max_w: f32, out: [][]const u8) WrapResult {
+        var n: usize = 0;
+        var overflow = false;
+        var widest: f32 = 0.0;
+        var line_begin: usize = 0;
+        var line_end: usize = 0;
+        var it: usize = 0;
+        while (it < str.len) {
+            while (it < str.len and str[it] == ' ') it += 1;
+            if (it >= str.len) break;
+            const ws = it;
+            while (it < str.len and str[it] != ' ') it += 1;
+            const we = it;
+            if (line_end == line_begin) {
+                line_begin = ws;
+                line_end = we;
+                continue;
+            }
+            const cand_w = self.text_atlas.measureText(str[line_begin..we], font_id, size, 0).width;
+            if (cand_w <= max_w) {
+                line_end = we;
+            } else {
+                if (n >= out.len) {
+                    overflow = true;
+                    break;
+                }
+                out[n] = str[line_begin..line_end];
+                widest = @max(widest, self.text_atlas.measureText(out[n], font_id, size, 0).width);
+                n += 1;
+                line_begin = ws;
+                line_end = we;
+            }
+        }
+        if (!overflow and line_end > line_begin) {
+            if (n >= out.len) {
+                overflow = true;
+            } else {
+                out[n] = str[line_begin..line_end];
+                widest = @max(widest, self.text_atlas.measureText(out[n], font_id, size, 0).width);
+                n += 1;
+            }
+        }
+        return .{ .count = n, .overflow = overflow, .widest = widest };
+    }
+
+    /// Newsreader serif block: shrinks to fit `max_lines` within `max_w`, then bottom/top aligns inside the box.
+    fn drawWrappedSerif(
+        self: *GlesRenderer,
+        str: []const u8,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        max_h: f32,
+        font_size: u16,
+        max_lines_in: u8,
+        align_bottom: bool,
+        color: [4]f32,
+    ) void {
+        if (str.len == 0 or max_w <= 4.0) return;
+        const max_lines: usize = @max(1, @min(@as(usize, max_lines_in), MAX_WRAP_LINES));
+        var lines_buf: [MAX_WRAP_LINES][]const u8 = undefined;
+        const factors = [_]f32{ 1.0, 0.86, 0.74, 0.64 };
+        var size: u16 = font_size;
+        var res: WrapResult = .{ .count = 0, .overflow = true, .widest = 0 };
+        for (factors) |f| {
+            size = @intFromFloat(@max(12.0, @as(f32, @floatFromInt(font_size)) * f));
+            res = self.wrapWords(str, text_mod.FONT_ID_SERIF, size, max_w, lines_buf[0..max_lines]);
+            const line_h_try = @as(f32, @floatFromInt(size)) * 1.1;
+            if (!res.overflow and res.widest <= max_w + 0.5 and line_h_try * @as(f32, @floatFromInt(res.count)) <= max_h + 1.0) break;
+        }
+        if (res.count == 0) return;
+        const line_h = @as(f32, @floatFromInt(size)) * 1.1;
+        const total_h = line_h * @as(f32, @floatFromInt(res.count));
+        var ty = if (align_bottom) y + max_h - total_h else y;
+        for (lines_buf[0..res.count], 0..) |line, li| {
+            var draw_line = line;
+            var ell_buf: [192]u8 = undefined;
+            if (res.overflow and li + 1 == res.count) {
+                // Truncate the last visible line with an ellipsis
+                var end = @min(line.len, 180);
+                while (end > 0) {
+                    while (end > 0 and end < line.len and (line[end] & 0xC0) == 0x80) end -= 1;
+                    const cand = std.fmt.bufPrint(&ell_buf, "{s}\u{2026}", .{std.mem.trimRight(u8, line[0..end], " ")}) catch break;
+                    if (self.text_atlas.measureText(cand, text_mod.FONT_ID_SERIF, size, 0).width <= max_w) {
+                        draw_line = cand;
+                        break;
+                    }
+                    end -= 1;
+                }
+            }
+            self.drawText(draw_line, x, ty, line_h, text_mod.FONT_ID_SERIF, size, 0, color);
+            ty += line_h;
+        }
     }
 
     fn drawRadialPie(self: *GlesRenderer, bb: clay.Clay_BoundingBox, pie: *const custom.RadialProgress) void {
@@ -438,6 +624,7 @@ pub const GlesRenderer = struct {
         setFloat(self.prog_pie, "uFraction", pie.fraction);
         setFloat(self.prog_pie, "uWatched", if (pie.watched) 1.0 else 0.0);
         setVec3(self.prog_pie, "uAccentRgb", pie.accent_rgb.r, pie.accent_rgb.g, pie.accent_rgb.b);
+        setFloat(self.prog_pie, "uAlpha", pie.alpha);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
 
@@ -451,6 +638,7 @@ pub const GlesRenderer = struct {
         setFloat(self.prog_scrub, "uFocused", if (sb.focused) 1.0 else 0.0);
         setVec3(self.prog_scrub, "uAccentRgb", sb.accent_rgb.r, sb.accent_rgb.g, sb.accent_rgb.b);
         setFloat(self.prog_scrub, "uAlpha", sb.alpha);
+        setFloat(self.prog_scrub, "uThin", if (sb.thin) 1.0 else 0.0);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
 

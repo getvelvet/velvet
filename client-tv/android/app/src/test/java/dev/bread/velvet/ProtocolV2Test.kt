@@ -1,0 +1,129 @@
+package dev.bread.velvet
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+import java.lang.reflect.Modifier
+
+class ProtocolV2Test {
+    private fun parse(json: String) = EngineCommand.parse(json)
+
+    @Test
+    fun parsesLoadFeed() {
+        assertEquals(
+            EngineCommand.LoadFeed("popular_movies", 1, false),
+            parse("""{"cmd":"load_feed","feed":"popular_movies","page":1,"append":false}"""),
+        )
+        assertEquals(
+            EngineCommand.LoadFeed("genre:movie:53", 3, true),
+            parse("""{"cmd":"load_feed","feed":"genre:movie:53","page":3,"append":true}"""),
+        )
+        assertEquals(EngineCommand.LoadFeed("x", 1, false), parse("""{"cmd":"load_feed","feed":"x"}"""))
+        assertEquals(EngineCommand.LoadFeed("x", 1, false), parse("""{"cmd":"load_feed","feed":"x","page":0}"""))
+        assertNull(parse("""{"cmd":"load_feed","page":1}"""))
+    }
+
+    @Test
+    fun parsesLoadSeriesAndSeason() {
+        assertEquals(
+            EngineCommand.LoadSeries(105248, "series:105248"),
+            parse("""{"cmd":"load_series","tmdb_id":105248,"media_id":"series:105248"}"""),
+        )
+        assertEquals(EngineCommand.LoadSeries(7, null), parse("""{"cmd":"load_series","tmdb_id":7}"""))
+        assertNull(parse("""{"cmd":"load_series","media_id":"series:7"}"""))
+        assertNull(parse("""{"cmd":"load_series","tmdb_id":0}"""))
+        assertEquals(EngineCommand.LoadSeason(105248, 2), parse("""{"cmd":"load_season","tmdb_id":105248,"season":2}"""))
+        assertEquals(EngineCommand.LoadSeason(105248, 0), parse("""{"cmd":"load_season","tmdb_id":105248,"season":0}"""))
+        assertNull(parse("""{"cmd":"load_season","tmdb_id":105248}"""))
+        assertNull(parse("""{"cmd":"load_season","season":2}"""))
+        assertNull(parse("""{"cmd":"load_season","tmdb_id":105248,"season":-1}"""))
+    }
+
+    @Test
+    fun parsesTrailerMuteAndNeedsAnExplicitValue() {
+        assertEquals(EngineCommand.SetTrailerMuted(false), parse("""{"cmd":"set_trailer_muted","muted":false}"""))
+        assertEquals(EngineCommand.SetTrailerMuted(true), parse("""{"cmd":"set_trailer_muted","muted":true}"""))
+        assertNull(parse("""{"cmd":"set_trailer_muted"}"""))
+        assertNull(parse("""{"cmd":"set_trailer_muted","muted":null}"""))
+    }
+
+    @Test
+    fun parsesTrailerRectAndFallsBackToFullscreen() {
+        assertEquals(
+            EngineCommand.PlayTrailer(null, "movie:561", true, TrailerRect(750f, 150f, 1080f, 608f)),
+            parse("""{"cmd":"play_trailer","media_id":"movie:561","muted":true,"rect":[750,150,1080,608]}"""),
+        )
+        for (bad in listOf("[1,2,3]", "[1,2,3,4,5]", "[0,0,0,10]", "[0,0,10,-1]", """[0,0,"a",10]""", "null", "7")) {
+            val command = parse("""{"cmd":"play_trailer","media_id":"movie:1","rect":$bad}""")
+            assertEquals(bad, EngineCommand.PlayTrailer(null, "movie:1", null, null), command)
+        }
+    }
+
+    @Test
+    fun parsesStartFromBeginning() {
+        assertEquals(
+            EngineCommand.PlayMedia("series:5", 2, 3, true),
+            parse("""{"cmd":"play_media","media_id":"series:5","season":2,"episode":3,"start_from_beginning":true}"""),
+        )
+        assertEquals(
+            EngineCommand.PlayMedia("movie:1", null, null, false),
+            parse("""{"cmd":"play_media","media_id":"movie:1","start_from_beginning":false}"""),
+        )
+    }
+
+    @Test
+    fun trailerRectScalesToTheRealPanelAndStaysOnIt() {
+        val rect = TrailerRect(750f, 150f, 1080f, 608f)
+        assertEquals(PixelBox(750, 150, 1080, 608), rect.toPixels(1920, 1080))
+        assertEquals(PixelBox(1500, 300, 2160, 1216), rect.toPixels(3840, 2160))
+        assertEquals(PixelBox(500, 100, 720, 405), rect.toPixels(1280, 720))
+        assertEquals(PixelBox(1820, 0, 100, 50), TrailerRect(1820f, -50f, 500f, 100f).toPixels(1920, 1080))
+        assertNull(TrailerRect(2000f, 0f, 100f, 100f).toPixels(1920, 1080))
+        assertNull("not laid out yet", rect.toPixels(0, 0))
+    }
+
+    @Test
+    fun anyPartWatchedEpisodeResumesNotJustTheLatestOne() {
+        // The show's own progress points at E7, the viewer picks E4 from the episode list.
+        val item = JSONObject(
+            """{"id":"series:5","kind":"series","title":"S","ids":{"tmdb":5},
+               "progress":{"season":1,"episode":7,"position_secs":600,"watched":false}}""",
+        )
+        val progress = EpisodeProgress()
+        progress.rememberAll(
+            5,
+            JSONObject(
+                """{"episodes":[{"season":1,"episode":3,"progress":null},
+                   {"season":1,"episode":4,"progress":{"season":1,"episode":4,"position_secs":321,
+                    "watched":false,"last_played":"2026-11-01T10:00:00.123456789Z"}}]}""",
+            ).getJSONArray("episodes"),
+        )
+        val picked = progress.apply(PlayContext.of("series:5", item, 1, 4))
+        assertEquals(321.0, picked.resumeSecs(), 0.0)
+        assertEquals("the shared item is untouched", 7, item.getJSONObject("progress").getInt("episode"))
+        assertEquals(600.0, progress.apply(PlayContext.of("series:5", item, 1, 7)).resumeSecs(), 0.0)
+        assertEquals(0.0, progress.apply(PlayContext.of("series:5", item, 1, 3)).resumeSecs(), 0.0)
+        assertEquals("works before the item is indexed", 321.0,
+            progress.apply(PlayContext.of("series:5", null, 1, 4)).resumeSecs(), 0.0)
+
+        // An older answer from the brain must not undo a newer local report.
+        progress.remember(5, 1, 4, JSONObject("""{"season":1,"episode":4,"position_secs":900,"last_played":"2026-11-02T10:00:00Z"}"""))
+        progress.remember(5, 1, 4, JSONObject("""{"season":1,"episode":4,"position_secs":321,"last_played":"2026-11-01T10:00:00Z"}"""))
+        assertEquals(900.0, progress.apply(PlayContext.of("series:5", item, 1, 4)).resumeSecs(), 0.0)
+
+        progress.clear()
+        assertEquals(0.0, progress.apply(PlayContext.of("series:5", item, 1, 4)).resumeSecs(), 0.0)
+    }
+
+    @Test
+    fun theBridgeDeclaresAllThirteenContractExports() {
+        val natives = Class.forName("dev.bread.velvet.VelvetNativeBridge", false, javaClass.classLoader)
+            .declaredMethods.filter { Modifier.isNative(it.modifiers) }
+            .associate { method -> method.name to method.parameterTypes.map { it.simpleName } }
+        assertEquals(13, natives.size)
+        assertEquals(listOf("String", "boolean"), natives["nativeSetFeedJson"])
+        assertEquals(listOf("String"), natives["nativeSetDiscoveryJson"])
+        assertEquals(listOf("String"), natives["nativeSetSeriesJson"])
+    }
+}

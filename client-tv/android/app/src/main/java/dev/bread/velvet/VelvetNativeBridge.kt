@@ -45,6 +45,15 @@ object VelvetNativeBridge {
 
     external fun nativeSetStreamsJson(json: String)
 
+    /** A `FeedPageResponse`. `append` adds a later page; otherwise the feed rail is replaced. */
+    external fun nativeSetFeedJson(json: String, append: Boolean)
+
+    /** A `DiscoveryCatalog`. */
+    external fun nativeSetDiscoveryJson(json: String)
+
+    /** A `SeriesDetailResponse` or a `SeasonEpisodesResponse`. */
+    external fun nativeSetSeriesJson(json: String)
+
     external fun nativeSetPlaybackState(
         playing: Boolean,
         paused: Boolean,

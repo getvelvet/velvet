@@ -126,3 +126,21 @@ pub fn formatFileSize(bytes: u64, buf: []u8) []const u8 {
     const mb = fbytes / (1024.0 * 1024.0);
     return std.fmt.bufPrint(buf, "{d:.0} MB", .{mb}) catch "0 MB";
 }
+
+/// Formats runtime compactly as "2h 53m", "2h" or "52m" (Studio Sol metadata line).
+pub fn formatRuntimeShort(mins: u16, buf: []u8) []const u8 {
+    const h = mins / 60;
+    const m = mins % 60;
+    if (h == 0) return std.fmt.bufPrint(buf, "{d}m", .{m}) catch "0m";
+    if (m == 0) return std.fmt.bufPrint(buf, "{d}h", .{h}) catch "1h";
+    return std.fmt.bufPrint(buf, "{d}h {d:0>2}m", .{ h, m }) catch "1h";
+}
+
+/// Formats remaining minutes as "55m left" or "1h 30m left".
+pub fn formatLeft(mins: u16, buf: []u8) []const u8 {
+    const h = mins / 60;
+    const m = mins % 60;
+    if (h == 0) return std.fmt.bufPrint(buf, "{d}m left", .{m}) catch "";
+    if (m == 0) return std.fmt.bufPrint(buf, "{d}h left", .{h}) catch "";
+    return std.fmt.bufPrint(buf, "{d}h {d}m left", .{ h, m }) catch "";
+}

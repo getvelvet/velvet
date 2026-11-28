@@ -28,6 +28,7 @@ pub fn build(b: *std.Build) void {
     });
     sim.root_module.addAnonymousImport("font_regular", .{ .root_source_file = b.path("assets/NotoSans-Regular.ttf") });
     sim.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/NotoSans-Bold.ttf") });
+    sim.root_module.addAnonymousImport("font_serif", .{ .root_source_file = b.path("assets/Newsreader-Regular.ttf") });
     sim.addIncludePath(b.path("deps"));
     sim.addCSourceFiles(.{
         .files = &.{ "deps/c_impl.c", "deps/stb_write_impl.c" },
@@ -113,6 +114,7 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, spec: AndroidBuildS
     });
     lib.root_module.addAnonymousImport("font_regular", .{ .root_source_file = b.path("assets/NotoSans-Regular.ttf") });
     lib.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/NotoSans-Bold.ttf") });
+    lib.root_module.addAnonymousImport("font_serif", .{ .root_source_file = b.path("assets/Newsreader-Regular.ttf") });
 
     lib.setLibCFile(libc_file);
     lib.addIncludePath(b.path("deps"));

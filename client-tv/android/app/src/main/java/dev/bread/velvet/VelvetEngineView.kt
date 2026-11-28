@@ -54,6 +54,8 @@ class VelvetEngineView(
     // Sticky state: only the latest value matters, and it is replayed after a context loss.
     @Volatile private var homeJson: String? = null
     @Volatile private var homeDirty = false
+    @Volatile private var discoveryJson: String? = null
+    @Volatile private var discoveryDirty = false
     @Volatile private var playback: PlaybackState? = null
     @Volatile private var playbackDirty = false
 
@@ -87,6 +89,21 @@ class VelvetEngineView(
 
     fun setStreamsJson(json: String) {
         ops.add { VelvetNativeBridge.nativeSetStreamsJson(json) }
+    }
+
+    /** Queued, not sticky: every page matters and must arrive in order. */
+    fun setFeedJson(json: String, append: Boolean) {
+        ops.add { VelvetNativeBridge.nativeSetFeedJson(json, append) }
+    }
+
+    /** Sticky, so it is replayed after a context loss. */
+    fun setDiscoveryJson(json: String) {
+        discoveryJson = json
+        discoveryDirty = true
+    }
+
+    fun setSeriesJson(json: String) {
+        ops.add { VelvetNativeBridge.nativeSetSeriesJson(json) }
     }
 
     fun setPlaybackState(state: PlaybackState) {
@@ -136,6 +153,7 @@ class VelvetEngineView(
             initialised = true
             freshContext = false
             lastFrameNanos = 0L
+            discoveryDirty = discoveryJson != null
             homeDirty = homeJson != null
             playbackDirty = playback != null
             if (recreated) main.post { listener.onEngineRecreated() }
@@ -145,6 +163,11 @@ class VelvetEngineView(
     override fun onDrawFrame(gl: GL10?) {
         if (failed || !initialised) return
         guard("frame") {
+            // Before home and the queued feed pages, which belong to its categories.
+            if (discoveryDirty) {
+                discoveryDirty = false
+                discoveryJson?.let { VelvetNativeBridge.nativeSetDiscoveryJson(it) }
+            }
             if (homeDirty) {
                 homeDirty = false
                 homeJson?.let { VelvetNativeBridge.nativeSetHomeJson(it) }

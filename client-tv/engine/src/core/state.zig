@@ -5,10 +5,88 @@ const clock = @import("clock.zig");
 const json_parse = @import("json_parse.zig");
 
 pub const MAX_CARD_ANIM: usize = 64;
-pub const FOCUS_SCALE_TARGET: f32 = 1.065;
-pub const UNFOCUSED_DIM: f32 = 0.72;
+pub const MAX_EPISODE_ANIM: usize = 64;
+pub const FOCUS_SCALE_TARGET: f32 = 1.06;
+pub const UNFOCUSED_DIM: f32 = 0.58;
+pub const OUT_OF_GRID_DIM: f32 = 0.86;
 pub const TRAILER_DWELL_THRESHOLD_SECS: f32 = 1.8;
 pub const OSD_AUTO_HIDE_SECS: f32 = 4.0;
+
+// ---------------------------------------------------------------------------------
+// Layout constants shared by core (scroll targets) and ui (geometry) — 1920x1080 space.
+// ---------------------------------------------------------------------------------
+pub const POSTER_W: f32 = 256.0;
+pub const POSTER_H: f32 = 384.0;
+pub const POSTER_ROW_PITCH: f32 = 424.0; // 384 + 40 gap
+pub const LANDSCAPE_W: f32 = 552.0;
+pub const LANDSCAPE_H: f32 = 310.0;
+pub const LANDSCAPE_ROW_PITCH: f32 = 354.0; // 310 + 44 gap
+pub const SEARCH_POSTER_W: f32 = 240.0;
+pub const SEARCH_POSTER_H: f32 = 360.0;
+pub const SEARCH_ROW_PITCH: f32 = 400.0;
+pub const EPISODE_ROW_COMPACT: f32 = 124.0;
+pub const EPISODE_ROW_EXPANDED: f32 = 236.0;
+pub const EPISODE_ROW_GAP: f32 = 12.0;
+pub const SEASON_ROW_H: f32 = 84.0;
+pub const SOURCE_ROW_PITCH: f32 = 98.0; // 86px row + 12px gap
+
+/// Right-hand 16:9 cinema trailer stage on the Detail sheet (x, y, w, h in 1920x1080 virtual coords).
+pub const TRAILER_STAGE_RECT = [4]f32{ 750.0, 150.0, 1080.0, 608.0 };
+
+/// On-screen keyboard: 6x6 grid + SPACE / DEL / CLEAR action row.
+pub const KEYBOARD_KEYS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+pub const KEYBOARD_COLS: usize = 6;
+pub const KEYBOARD_GRID_KEYS: usize = 36;
+pub const KEYBOARD_ACTIONS = [_][]const u8{ "SPACE", "DEL", "CLEAR" };
+pub const KEYBOARD_TOTAL_KEYS: usize = KEYBOARD_GRID_KEYS + KEYBOARD_ACTIONS.len;
+pub const SEARCH_COLS: usize = 4;
+
+pub const SETTINGS_COUNT: usize = 3;
+
+pub const CategoryRef = struct {
+    id: []const u8,
+    label: []const u8,
+};
+
+const BuiltinCategory = struct { id: []const u8, label: []const u8, group: []const u8, section: []const u8 };
+
+/// Sensible defaults mirroring `velvet-brain::series::discovery_catalog()` until `nativeSetDiscoveryJson` arrives.
+const BUILTIN_CATEGORIES = [_]BuiltinCategory{
+    .{ .id = "trending_movies", .label = "Trending Now", .group = "list", .section = "movies" },
+    .{ .id = "boxoffice_movies", .label = "Box Office Top 10", .group = "list", .section = "movies" },
+    .{ .id = "blockbusters", .label = "All-Time Blockbusters", .group = "list", .section = "movies" },
+    .{ .id = "top_rated_movies", .label = "Top Rated Classics", .group = "list", .section = "movies" },
+    .{ .id = "now_playing_movies", .label = "In Theaters Now", .group = "list", .section = "movies" },
+    .{ .id = "hidden_gems", .label = "Hidden Gems", .group = "list", .section = "movies" },
+    .{ .id = "genre:movie:53", .label = "Thriller", .group = "genre", .section = "movies" },
+    .{ .id = "genre:movie:27", .label = "Horror", .group = "genre", .section = "movies" },
+    .{ .id = "genre:movie:878", .label = "Sci-Fi", .group = "genre", .section = "movies" },
+    .{ .id = "genre:movie:28", .label = "Action", .group = "genre", .section = "movies" },
+    .{ .id = "genre:movie:35", .label = "Comedy", .group = "genre", .section = "movies" },
+    .{ .id = "genre:movie:18", .label = "Drama", .group = "genre", .section = "movies" },
+    .{ .id = "genre:movie:9648", .label = "Mystery", .group = "genre", .section = "movies" },
+    .{ .id = "genre:movie:80", .label = "Crime", .group = "genre", .section = "movies" },
+    .{ .id = "genre:movie:14", .label = "Fantasy", .group = "genre", .section = "movies" },
+    .{ .id = "genre:movie:16", .label = "Animation", .group = "genre", .section = "movies" },
+    .{ .id = "genre:movie:99", .label = "Documentary", .group = "genre", .section = "movies" },
+    .{ .id = "trending_tv", .label = "Trending Shows", .group = "list", .section = "tv" },
+    .{ .id = "top_rated_tv", .label = "Top Rated Shows", .group = "list", .section = "tv" },
+    .{ .id = "on_the_air_tv", .label = "On The Air", .group = "list", .section = "tv" },
+    .{ .id = "anticipated_tv", .label = "Most Anticipated", .group = "list", .section = "tv" },
+    .{ .id = "genre:tv:10765", .label = "Sci-Fi & Fantasy", .group = "genre", .section = "tv" },
+    .{ .id = "genre:tv:10759", .label = "Action & Adventure", .group = "genre", .section = "tv" },
+    .{ .id = "genre:tv:9648", .label = "Mystery", .group = "genre", .section = "tv" },
+    .{ .id = "genre:tv:80", .label = "Crime", .group = "genre", .section = "tv" },
+    .{ .id = "genre:tv:18", .label = "Drama", .group = "genre", .section = "tv" },
+    .{ .id = "genre:tv:35", .label = "Comedy", .group = "genre", .section = "tv" },
+    .{ .id = "trending_anime", .label = "Trending Anime", .group = "list", .section = "anime" },
+    .{ .id = "popular_anime", .label = "All-Time Popular", .group = "list", .section = "anime" },
+    .{ .id = "genre:anime:10759", .label = "Shonen & Action", .group = "genre", .section = "anime" },
+    .{ .id = "genre:anime:10765", .label = "Sci-Fi & Fantasy", .group = "genre", .section = "anime" },
+    .{ .id = "genre:anime:9648", .label = "Mystery & Thriller", .group = "genre", .section = "anime" },
+    .{ .id = "genre:anime:35", .label = "Comedy & Slice of Life", .group = "genre", .section = "anime" },
+    .{ .id = "genre:anime:18", .label = "Drama", .group = "genre", .section = "anime" },
+};
 
 pub const SourcePickerState = struct {
     open: bool = false,
@@ -20,6 +98,7 @@ pub const SourcePickerState = struct {
     media_id_len: usize = 0,
     title_buf: [160]u8 = undefined,
     title_len: usize = 0,
+    return_zone: types.FocusZone = .content_grid,
     response: ?types.StreamResolveResponse = null,
 
     pub fn mediaId(self: *const SourcePickerState) []const u8 {
@@ -34,7 +113,7 @@ pub const SourcePickerState = struct {
         const mn = @min(media_id.len, self.media_id_buf.len);
         @memcpy(self.media_id_buf[0..mn], media_id[0..mn]);
         self.media_id_len = mn;
-        const tn = @min(title_str.len, self.title_buf.len);
+        const tn = utf8Floor(title_str, self.title_buf.len);
         @memcpy(self.title_buf[0..tn], title_str[0..tn]);
         self.title_len = tn;
     }
@@ -47,8 +126,54 @@ pub const SourcePickerState = struct {
 
 pub const CardAnim = struct {
     scale: motion.Spring = motion.Spring.init(1.0),
-    luminance: motion.SmoothFloat = motion.SmoothFloat.init(UNFOCUSED_DIM, 0.18),
+    luminance: motion.SmoothFloat = motion.SmoothFloat.init(1.0, 0.18),
     halo: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.22),
+};
+
+/// Owned Seasons & Episodes data for the active series screen.
+pub const SeriesState = struct {
+    item: ?types.MediaItem = null,
+    seasons: []types.SeasonSummary = &.{},
+    episodes: []types.EpisodeItem = &.{},
+    next_up: ?types.NextUpEpisode = null,
+    active_season: u16 = 1,
+    loading: bool = false,
+    tmdb_id: u64 = 0,
+    media_id_buf: [96]u8 = undefined,
+    media_id_len: usize = 0,
+
+    pub fn mediaId(self: *const SeriesState) []const u8 {
+        return self.media_id_buf[0..self.media_id_len];
+    }
+
+    fn setMediaId(self: *SeriesState, s: []const u8) void {
+        const n = @min(s.len, self.media_id_buf.len);
+        @memcpy(self.media_id_buf[0..n], s[0..n]);
+        self.media_id_len = n;
+    }
+
+    pub fn clear(self: *SeriesState, allocator: std.mem.Allocator) void {
+        if (self.item) |*it| it.deinit(allocator);
+        self.item = null;
+        for (self.seasons) |*s| s.deinit(allocator);
+        if (self.seasons.len > 0) allocator.free(self.seasons);
+        self.seasons = &.{};
+        types.freeEpisodes(allocator, self.episodes);
+        self.episodes = &.{};
+        if (self.next_up) |*n| n.deinit(allocator);
+        self.next_up = null;
+        self.active_season = 1;
+        self.loading = false;
+        self.tmdb_id = 0;
+        self.media_id_len = 0;
+    }
+
+    pub fn activeSeasonIndex(self: *const SeriesState) usize {
+        for (self.seasons, 0..) |s, i| {
+            if (s.season_number == self.active_season) return i;
+        }
+        return 0;
+    }
 };
 
 /// Renderer-agnostic, Clay-agnostic TV client state machine.
@@ -56,13 +181,49 @@ pub const AppState = struct {
     allocator: std.mem.Allocator,
 
     // Navigation & sections
+    screen_mode: types.ScreenMode = .browse,
     section: types.Section = .movies,
     tab: types.FilterTab = .continue_watching,
     focus_zone: types.FocusZone = .content_grid,
     focused_item_idx: usize = 0,
 
+    // Collapsible left drawer (240ms in / 180ms out)
+    drawer: motion.Tween = motion.Tween.init(0.24, 0.18),
+    drawer_idx: usize = 0,
+
     // Data from Velvet Brain
     home: ?types.HomeSnapshot = null,
+    feed: ?types.HomeRail = null, // active paginated feed (id = feed key)
+    feed_page: u32 = 0,
+    feed_has_more: bool = false,
+    feed_loading: bool = false,
+    discovery: ?types.DiscoveryCatalog = null,
+    genre_idx: usize = 0,
+    list_idx: usize = 0,
+
+    // Detail & Trailer sheet
+    detail_item: ?types.MediaItem = null,
+    detail_action_idx: usize = 0,
+    detail_return_zone: types.FocusZone = .content_grid,
+    trailer_muted: bool = true,
+
+    // Seasons & Episodes
+    series: SeriesState = .{},
+    season_idx: usize = 0,
+    episode_idx: usize = 0,
+    series_return_mode: types.ScreenMode = .browse,
+    series_return_zone: types.FocusZone = .content_grid,
+    episode_expand: [MAX_EPISODE_ANIM]motion.SmoothFloat = [_]motion.SmoothFloat{motion.SmoothFloat.init(0.0, 0.22)} ** MAX_EPISODE_ANIM,
+    episode_scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.22),
+
+    // On-screen search
+    search_query_buf: [128]u8 = undefined,
+    search_query_len: usize = 0,
+    search_key_idx: usize = 0,
+    search_filter: types.SearchFilter = .all,
+
+    // Settings
+    settings_idx: usize = 0,
 
     // Motion & physics
     reduced_motion: bool = false,
@@ -78,10 +239,10 @@ pub const AppState = struct {
     prev_backdrop_seed: u32 = 0,
     curr_backdrop_seed: u32 = 0,
 
-    // Wall clock ("Ends at: HH:MM")
+    // Wall clock ("Ends at HH:MM")
     clock: clock.WallClock = .{},
 
-    // Instant Trailer dwell state
+    // Trailer state (dwell preview in Browse, framed stage on Detail sheet)
     trailer_dwell_secs: f32 = 0.0,
     trailer_active: bool = false,
     trailer_surface_ready: bool = false,
@@ -93,6 +254,7 @@ pub const AppState = struct {
     // Transparent Playback OSD
     playback: types.PlaybackState = .{},
     osd_alpha: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
+    playback_return_zone: types.FocusZone = .content_grid,
 
     // Settings toggles (auto-trailer dwell disabled by default; Trailer key still triggers on demand)
     optical_spdif_mode: bool = true,
@@ -113,6 +275,13 @@ pub const AppState = struct {
     pub fn deinit(self: *AppState) void {
         if (self.home) |*h| h.deinit(self.allocator);
         self.home = null;
+        if (self.feed) |*f| f.deinit(self.allocator);
+        self.feed = null;
+        if (self.discovery) |*d| d.deinit(self.allocator);
+        self.discovery = null;
+        if (self.detail_item) |*d| d.deinit(self.allocator);
+        self.detail_item = null;
+        self.series.clear(self.allocator);
         self.source_picker.deinit(self.allocator);
         for (self.commands.items) |cmd| self.allocator.free(cmd);
         self.commands.deinit();
@@ -123,21 +292,152 @@ pub const AppState = struct {
         self.syncFocusTargets(enabled);
     }
 
+    // =============================================================================
+    // Inbound data
+    // =============================================================================
+
     pub fn setHomeJson(self: *AppState, json_bytes: []const u8) !void {
         const next = try json_parse.parseHomeSnapshot(self.allocator, json_bytes);
         if (self.home) |*old| old.deinit(self.allocator);
         self.home = next;
 
-        // If search rail was injected at index 0, focus search section automatically.
+        // A lead "search" rail means fresh results (typed on-screen or from the Phone Remote).
         if (self.home) |*h| {
             if (h.rails.len > 0 and std.mem.eql(u8, h.rails[0].id, "search")) {
-                self.section = .search;
-                self.focus_zone = .content_grid;
-                self.focused_item_idx = 0;
+                const rail_title = h.rails[0].title;
+                const prefix = "Search: ";
+                if (std.mem.startsWith(u8, rail_title, prefix)) {
+                    const remote_q = std.mem.trim(u8, rail_title[prefix.len..], " ");
+                    const local_q = std.mem.trim(u8, self.searchQuery(), " ");
+                    if (!std.mem.eql(u8, remote_q, local_q)) self.setSearchQueryRaw(remote_q);
+                }
+                if (self.screen_mode == .browse and !self.playback.active and !self.source_picker.open and self.section != .search) {
+                    self.section = .search;
+                    self.drawer.set(false, self.reduced_motion);
+                    self.focus_zone = .search_keyboard;
+                    self.focused_item_idx = 0;
+                }
             }
         }
         self.clampSelection();
         self.syncFocusTargets(false);
+    }
+
+    /// `velvet_proto::FeedPageResponse` — replaces (append=false) or extends (append=true) the active feed.
+    pub fn setFeedJson(self: *AppState, json_bytes: []const u8, append: bool) !void {
+        var page = try json_parse.parseFeedPage(self.allocator, json_bytes);
+        var page_owned = true;
+        defer if (page_owned) page.deinit(self.allocator);
+
+        var want_buf: [96]u8 = undefined;
+        const want = self.desiredFeedKey(&want_buf);
+        if (want.len == 0 or !std.mem.eql(u8, page.feed, want)) return; // stale page for another tab/section
+
+        if (append) {
+            const feed: *types.HomeRail = if (self.feed) |*f| f else return;
+            if (!std.mem.eql(u8, feed.id, page.feed)) return;
+            var fresh: usize = 0;
+            for (page.items, 0..) |*it, i| {
+                if (!railContains(feed.items, it.id) and !railContains(page.items[0..i], it.id)) fresh += 1;
+            }
+            if (fresh > 0) {
+                const old_len = feed.items.len;
+                const grown = if (old_len == 0)
+                    try self.allocator.alloc(types.MediaItem, fresh)
+                else
+                    try self.allocator.realloc(feed.items, old_len + fresh);
+                var w = old_len;
+                for (page.items) |*it| {
+                    if (railContains(grown[0..w], it.id)) {
+                        it.deinit(self.allocator);
+                    } else {
+                        grown[w] = it.*;
+                        w += 1;
+                    }
+                }
+                feed.items = grown;
+            } else {
+                for (page.items) |*it| it.deinit(self.allocator);
+            }
+            // Items moved/freed individually: release only the container slices.
+            if (page.items.len > 0) self.allocator.free(page.items);
+            page.items = &.{};
+            self.feed_page = @max(self.feed_page, page.page);
+            self.feed_has_more = page.has_more;
+            self.feed_loading = false;
+            return;
+        }
+
+        if (self.feed) |*old| old.deinit(self.allocator);
+        self.feed = .{
+            .id = page.feed,
+            .section = page.section,
+            .title = page.title,
+            .card_style = .poster,
+            .items = page.items,
+        };
+        page_owned = false;
+        self.feed_page = page.page;
+        self.feed_has_more = page.has_more;
+        self.feed_loading = false;
+        self.clampSelection();
+        self.syncFocusTargets(false);
+    }
+
+    pub fn setDiscoveryJson(self: *AppState, json_bytes: []const u8) !void {
+        const cat = try json_parse.parseDiscovery(self.allocator, json_bytes);
+        if (self.discovery) |*old| old.deinit(self.allocator);
+        self.discovery = cat;
+        self.genre_idx = @min(self.genre_idx, self.categoryCount(.genres) -| 1);
+        self.list_idx = @min(self.list_idx, self.categoryCount(.lists) -| 1);
+    }
+
+    /// Accepts EITHER `SeriesDetailResponse` or `SeasonEpisodesResponse`.
+    pub fn setSeriesJson(self: *AppState, json_bytes: []const u8) !void {
+        var payload = try json_parse.parseSeriesPayload(self.allocator, json_bytes);
+        switch (payload) {
+            .detail => |*d| {
+                if (!self.seriesMatches(d.item.id, d.item.ids.tmdb orelse 0)) {
+                    payload.deinit(self.allocator);
+                    return;
+                }
+                const tmdb = d.item.ids.tmdb orelse self.series.tmdb_id;
+                const keep_id_buf = self.series.media_id_buf;
+                const keep_id_len = self.series.media_id_len;
+                self.series.clear(self.allocator);
+                self.series.item = d.item;
+                self.series.seasons = d.seasons;
+                self.series.episodes = d.episodes;
+                self.series.next_up = d.next_up;
+                self.series.active_season = d.active_season;
+                self.series.tmdb_id = tmdb;
+                if (keep_id_len > 0) {
+                    self.series.media_id_buf = keep_id_buf;
+                    self.series.media_id_len = keep_id_len;
+                } else {
+                    self.series.setMediaId(d.item.id);
+                }
+                self.season_idx = self.series.activeSeasonIndex();
+                self.episode_idx = self.pickInitialEpisode();
+                self.syncSeriesTargets(true);
+            },
+            .season => |*s| {
+                const matches = (s.tmdb_id != 0 and s.tmdb_id == self.series.tmdb_id) or
+                    (s.media_id.len > 0 and std.mem.eql(u8, s.media_id, self.series.mediaId()));
+                if (!matches or s.season != self.series.active_season) {
+                    payload.deinit(self.allocator);
+                    return;
+                }
+                types.freeEpisodes(self.allocator, self.series.episodes);
+                self.series.episodes = s.episodes;
+                s.episodes = &.{};
+                self.series.loading = false;
+                self.allocator.free(s.media_id);
+                self.allocator.free(s.name);
+                self.episode_idx = self.pickInitialEpisode();
+                self.syncSeriesTargets(true);
+            },
+        }
     }
 
     pub fn setStreamsJson(self: *AppState, json_bytes: []const u8) !void {
@@ -145,6 +445,9 @@ pub const AppState = struct {
         if (self.source_picker.response) |*old| old.deinit(self.allocator);
         self.source_picker.response = resp;
         self.source_picker.loading = false;
+        if (!self.source_picker.open) {
+            self.source_picker.return_zone = self.focus_zone;
+        }
         self.source_picker.open = true;
         self.source_picker.selected_idx = 0;
         self.source_picker.scroll_y.snap(0.0);
@@ -173,6 +476,11 @@ pub const AppState = struct {
         if (playing) {
             self.trailer_surface_ready = false;
             self.trailer_active = false;
+            if (!was_active) {
+                if (self.focus_zone != .playback_osd and self.focus_zone != .source_picker) {
+                    self.playback_return_zone = self.focus_zone;
+                }
+            }
             if (!was_active or paused != was_paused) {
                 self.wakeOsd();
             }
@@ -181,17 +489,16 @@ pub const AppState = struct {
             }
         } else {
             const is_trailer_live = std.mem.eql(u8, badge, "TRAILER");
-            self.trailer_surface_ready = is_trailer_live;
-            if (is_trailer_live) {
-                self.trailer_active = true;
-            } else if (badge.len == 0) {
-                self.trailer_active = false;
+            // Only trust a live trailer surface we actually asked for (late callbacks after stop_trailer are ignored).
+            self.trailer_surface_ready = is_trailer_live and self.trailer_active;
+            if (badge.len == 0 and !is_trailer_live) {
+                self.trailer_surface_ready = false;
             }
             if (was_active) {
                 self.playback.osd_timer = 0.0;
                 self.osd_alpha.setTarget(0.0, self.reduced_motion);
                 if (!self.source_picker.open) {
-                    self.focus_zone = .content_grid;
+                    self.focus_zone = self.playback_return_zone;
                 }
             }
         }
@@ -202,22 +509,116 @@ pub const AppState = struct {
         self.osd_alpha.setTarget(1.0, self.reduced_motion);
     }
 
+    // =============================================================================
+    // Queries used by UI
+    // =============================================================================
+
+    pub fn drawerOpen(self: *const AppState) bool {
+        return self.drawer.open;
+    }
+
+    pub fn drawerT(self: *const AppState) f32 {
+        return self.drawer.eased();
+    }
+
+    pub fn searchQuery(self: *const AppState) []const u8 {
+        return self.search_query_buf[0..self.search_query_len];
+    }
+
+    fn setSearchQueryRaw(self: *AppState, q: []const u8) void {
+        const n = utf8Floor(q, self.search_query_buf.len);
+        @memcpy(self.search_query_buf[0..n], q[0..n]);
+        self.search_query_len = n;
+    }
+
+    /// Writes the feed key the current (section, tab, category) wants into `buf`; "" for Continue Watching.
+    pub fn desiredFeedKey(self: *const AppState, buf: []u8) []const u8 {
+        if (!self.section.isBrowsable()) return "";
+        const sec = self.section.railSectionKey();
+        return switch (self.tab) {
+            .continue_watching => "",
+            .trending => std.fmt.bufPrint(buf, "trending_{s}", .{sec}) catch "",
+            .popular => std.fmt.bufPrint(buf, "popular_{s}", .{sec}) catch "",
+            .genres, .lists => blk: {
+                const cat = self.selectedCategory(self.tab) orelse break :blk "";
+                const n = @min(cat.id.len, buf.len);
+                @memcpy(buf[0..n], cat.id[0..n]);
+                break :blk buf[0..n];
+            },
+        };
+    }
+
+    fn groupKey(tab: types.FilterTab) []const u8 {
+        return if (tab == .lists) "list" else "genre";
+    }
+
+    pub fn categoryCount(self: *const AppState, tab: types.FilterTab) usize {
+        var n: usize = 0;
+        var i: usize = 0;
+        while (self.categoryAtRaw(tab, i)) |_| : (i += 1) n += 1;
+        return n;
+    }
+
+    pub fn categoryAt(self: *const AppState, tab: types.FilterTab, idx: usize) ?CategoryRef {
+        return self.categoryAtRaw(tab, idx);
+    }
+
+    fn categoryAtRaw(self: *const AppState, tab: types.FilterTab, idx: usize) ?CategoryRef {
+        const sec = self.section.railSectionKey();
+        const group = groupKey(tab);
+        var seen: usize = 0;
+        if (self.discovery) |*d| {
+            if (d.categories.len > 0) {
+                for (d.categories) |c| {
+                    if (!std.mem.eql(u8, c.section, sec) or !std.mem.eql(u8, c.group, group)) continue;
+                    if (seen == idx) return .{ .id = c.id, .label = c.label };
+                    seen += 1;
+                }
+                return null;
+            }
+        }
+        for (BUILTIN_CATEGORIES) |c| {
+            if (!std.mem.eql(u8, c.section, sec) or !std.mem.eql(u8, c.group, group)) continue;
+            if (seen == idx) return .{ .id = c.id, .label = c.label };
+            seen += 1;
+        }
+        return null;
+    }
+
+    pub fn categoryIndex(self: *const AppState, tab: types.FilterTab) usize {
+        return if (tab == .lists) self.list_idx else self.genre_idx;
+    }
+
+    pub fn selectedCategory(self: *const AppState, tab: types.FilterTab) ?CategoryRef {
+        return self.categoryAt(tab, self.categoryIndex(tab));
+    }
+
     /// Returns the active rail for the current (section, tab) selection.
     pub fn activeRail(self: *const AppState) ?*const types.HomeRail {
-        const home = &(self.home orelse return null);
-        if (home.rails.len == 0) return null;
-
+        if (self.section == .settings) return null;
         if (self.section == .search) {
+            const home = &(self.home orelse return null);
             for (home.rails) |*r| {
                 if (std.mem.eql(u8, r.section, "search") or std.mem.eql(u8, r.id, "search")) return r;
             }
-            return &home.rails[0];
+            return null;
         }
 
+        if (self.tab != .continue_watching) {
+            var key_buf: [96]u8 = undefined;
+            const want = self.desiredFeedKey(&key_buf);
+            if (self.feed) |*f| {
+                if (want.len > 0 and std.mem.eql(u8, f.id, want)) return f;
+            }
+            if (self.tab.hasCategoryStrip()) return null; // awaiting the genre/list feed
+        }
+
+        const home = &(self.home orelse return null);
+        if (home.rails.len == 0) return null;
         const sec_key = self.section.railSectionKey();
         const want_landscape = (self.tab == .continue_watching);
 
-        // Pass 1: exact section + tab match (so Movies / TV Shows / Anime each have their own Continue Watching!)
+        // Pass 1: exact section + tab match (Movies / TV Shows / Anime each have their own Continue Watching)
         for (home.rails) |*r| {
             if (!std.mem.eql(u8, r.section, sec_key)) continue;
             if (want_landscape and (r.card_style == .landscape or std.mem.indexOf(u8, r.id, "continue") != null)) {
@@ -233,7 +634,7 @@ pub const AppState = struct {
             }
         }
 
-        // Pass 2: if Continue Watching was requested and brain only supplied a legacy single "continue" rail
+        // Pass 2: legacy single "continue" rail
         if (want_landscape) {
             for (home.rails) |*r| {
                 if (std.mem.eql(u8, r.section, "continue") or std.mem.eql(u8, r.section, "all")) return r;
@@ -241,39 +642,112 @@ pub const AppState = struct {
             return null;
         }
 
-        // Pass 3: section match (any poster rail for this section, e.g. Popular falling back to section warm rail)
+        // Pass 3: any poster rail for this section
         for (home.rails) |*r| {
             if (std.mem.eql(u8, r.section, sec_key) and r.card_style == .poster) return r;
         }
-
-        // Pass 4: first poster rail if browsing, else rail 0
+        // Pass 4: first non-search poster rail
         for (home.rails) |*r| {
-            if (r.card_style == .poster) return r;
+            if (r.card_style == .poster and !std.mem.eql(u8, r.id, "search")) return r;
         }
-        return &home.rails[0];
+        return null;
+    }
+
+    pub fn isFeedActive(self: *const AppState) bool {
+        const rail = self.activeRail() orelse return false;
+        if (self.feed) |*f| return rail == f;
+        return false;
     }
 
     pub fn isLandscapeMode(self: *const AppState) bool {
-        if (self.section == .settings) return false;
+        if (!self.section.isBrowsable()) return false;
         if (self.tab == .continue_watching) {
-            if (self.activeRail()) |r| {
-                return r.card_style == .landscape;
-            }
+            if (self.activeRail()) |r| return r.card_style == .landscape or std.mem.indexOf(u8, r.id, "continue") != null;
             return true;
         }
         return false;
     }
 
     pub fn gridColumns(self: *const AppState) usize {
+        if (self.section == .search) return SEARCH_COLS;
         if (self.isLandscapeMode()) return 3;
         return 6;
     }
 
-    pub fn focusedItem(self: *const AppState) ?*const types.MediaItem {
+    /// Number of items in the current grid (Search applies the kind filter).
+    pub fn gridCount(self: *const AppState) usize {
+        const rail = self.activeRail() orelse return 0;
+        if (self.section != .search or self.search_filter == .all) return rail.items.len;
+        var n: usize = 0;
+        for (rail.items) |*it| {
+            if (self.search_filter.matches(it.kind)) n += 1;
+        }
+        return n;
+    }
+
+    pub fn gridItem(self: *const AppState, idx: usize) ?*const types.MediaItem {
         const rail = self.activeRail() orelse return null;
-        if (rail.items.len == 0) return null;
-        const idx = @min(self.focused_item_idx, rail.items.len - 1);
-        return &rail.items[idx];
+        if (self.section != .search or self.search_filter == .all) {
+            if (idx >= rail.items.len) return null;
+            return &rail.items[idx];
+        }
+        var n: usize = 0;
+        for (rail.items) |*it| {
+            if (!self.search_filter.matches(it.kind)) continue;
+            if (n == idx) return it;
+            n += 1;
+        }
+        return null;
+    }
+
+    pub fn focusedItem(self: *const AppState) ?*const types.MediaItem {
+        const count = self.gridCount();
+        if (count == 0) return null;
+        return self.gridItem(@min(self.focused_item_idx, count - 1));
+    }
+
+    /// The item whose artwork/metadata currently owns the hero / backdrop.
+    pub fn heroItem(self: *const AppState) ?*const types.MediaItem {
+        switch (self.screen_mode) {
+            .detail => if (self.detail_item) |*d| return d,
+            .series_detail => if (self.series.item) |*s| return s,
+            .browse => {},
+        }
+        if (self.section == .settings) return null;
+        return self.focusedItem();
+    }
+
+    /// Item the OSD "Sources" / long-press acts on outside the grid.
+    pub fn contextItem(self: *const AppState) ?*const types.MediaItem {
+        if (self.screen_mode == .detail) {
+            if (self.detail_item) |*d| return d;
+        }
+        if (self.screen_mode == .series_detail) {
+            if (self.series.item) |*s| return s;
+        }
+        return self.focusedItem();
+    }
+
+    pub fn detailActions(self: *const AppState, out: *[5]types.DetailAction) []const types.DetailAction {
+        const item: *const types.MediaItem = if (self.detail_item) |*d| d else return out[0..0];
+        var n: usize = 0;
+        out[n] = .play;
+        n += 1;
+        out[n] = .choose_source;
+        n += 1;
+        if (item.hasResume()) {
+            out[n] = .play_from_beginning;
+            n += 1;
+        }
+        if (item.isEpisodic()) {
+            out[n] = .episodes;
+            n += 1;
+        }
+        if (item.hasTrailer()) {
+            out[n] = .trailer_audio;
+            n += 1;
+        }
+        return out[0..n];
     }
 
     pub fn prevBackdropKey(self: *const AppState) []const u8 {
@@ -298,137 +772,230 @@ pub const AppState = struct {
         return self.commands.orderedRemove(0);
     }
 
+    // =============================================================================
+    // D-pad dispatch
+    // =============================================================================
+
     pub fn onDpad(self: *AppState, action: types.DpadAction) void {
         if (action == .home) {
-            self.stopTrailerIfActive();
-            self.closeSourcePicker();
-            if (self.playback.active) {
-                self.pushCommand("{\"cmd\":\"stop\"}");
-                self.playback.active = false;
-            }
-            self.section = .movies;
-            self.tab = .continue_watching;
-            self.focus_zone = .content_grid;
-            self.focused_item_idx = 0;
-            self.syncFocusTargets(false);
+            self.goHome();
             return;
         }
-
         if (self.source_picker.open) {
             self.handleSourcePickerDpad(action);
             return;
         }
-
         if (self.playback.active) {
             self.handlePlaybackOsdDpad(action);
             return;
         }
-
+        if (self.drawer.open) {
+            self.handleDrawerDpad(action);
+            return;
+        }
         switch (self.focus_zone) {
-            .left_rail => self.handleLeftRailDpad(action),
+            .drawer => self.handleDrawerDpad(action),
             .top_tabs => self.handleTopTabsDpad(action),
-            .content_grid => self.handleContentGridDpad(action),
+            .category_strip => self.handleCategoryStripDpad(action),
+            .content_grid => {
+                if (self.section == .settings) self.handleSettingsDpad(action) else self.handleContentGridDpad(action);
+            },
+            .search_keyboard => self.handleSearchKeyboardDpad(action),
+            .search_filters => self.handleSearchFiltersDpad(action),
+            .search_results => self.handleContentGridDpad(action),
+            .detail_actions => self.handleDetailDpad(action),
+            .series_seasons => self.handleSeasonsDpad(action),
+            .series_episodes => self.handleEpisodesDpad(action),
             .source_picker => self.handleSourcePickerDpad(action),
             .playback_osd => self.handlePlaybackOsdDpad(action),
         }
     }
 
-    fn handleLeftRailDpad(self: *AppState, action: types.DpadAction) void {
-        const cur = @intFromEnum(self.section);
+    fn goHome(self: *AppState) void {
+        self.stopTrailerIfActive();
+        self.closeSourcePicker();
+        if (self.playback.active) {
+            self.pushCommand("{\"cmd\":\"stop\"}");
+            self.playback.active = false;
+            self.osd_alpha.setTarget(0.0, self.reduced_motion);
+        }
+        if (self.detail_item) |*d| d.deinit(self.allocator);
+        self.detail_item = null;
+        self.series.clear(self.allocator);
+        self.screen_mode = .browse;
+        self.drawer.set(false, self.reduced_motion);
+        self.section = .movies;
+        self.tab = .continue_watching;
+        self.focus_zone = .content_grid;
+        self.focused_item_idx = 0;
+        self.syncFocusTargets(false);
+    }
+
+    // ---------------------------------------------------------------- Drawer
+    pub fn openDrawer(self: *AppState) void {
+        if (self.screen_mode != .browse) return;
+        self.stopTrailerIfActive();
+        self.drawer.set(true, self.reduced_motion);
+        self.drawer_idx = @intFromEnum(self.section);
+        self.focus_zone = .drawer;
+        self.syncFocusTargets(false);
+    }
+
+    pub fn closeDrawer(self: *AppState) void {
+        self.drawer.set(false, self.reduced_motion);
+        self.focus_zone = self.sectionHomeZone();
+        self.clampSelection();
+        self.syncFocusTargets(false);
+    }
+
+    fn sectionHomeZone(self: *const AppState) types.FocusZone {
+        return if (self.section == .search) .search_keyboard else .content_grid;
+    }
+
+    fn handleDrawerDpad(self: *AppState, action: types.DpadAction) void {
         switch (action) {
             .up => {
-                if (cur > 0) {
-                    self.section = @enumFromInt(cur - 1);
-                    self.onSectionChanged();
-                }
+                if (self.drawer_idx > 0) self.drawer_idx -= 1;
             },
             .down => {
-                if (cur + 1 < types.Section.count) {
-                    self.section = @enumFromInt(cur + 1);
-                    self.onSectionChanged();
-                }
+                if (self.drawer_idx + 1 < types.Section.count) self.drawer_idx += 1;
             },
-            .right, .select => {
-                if (self.section == .settings) {
-                    if (action == .select) {
-                        self.reduced_motion = !self.reduced_motion;
-                        self.syncFocusTargets(self.reduced_motion);
-                    }
-                    return;
-                }
-                self.focus_zone = .content_grid;
-                self.clampSelection();
-                self.syncFocusTargets(false);
+            .select => {
+                const next: types.Section = @enumFromInt(self.drawer_idx);
+                if (next != self.section) self.changeSection(next);
+                self.closeDrawer();
             },
-            .back => {
-                self.pushCommand("{\"cmd\":\"exit\"}");
-            },
+            .right, .back, .long_select => self.closeDrawer(),
             else => {},
         }
+    }
+
+    fn changeSection(self: *AppState, next: types.Section) void {
+        self.stopTrailerIfActive();
+        self.section = next;
+        self.focused_item_idx = 0;
+        self.genre_idx = 0;
+        self.list_idx = 0;
+        self.settings_idx = 0;
+        self.grid_scroll_y.setTarget(0.0, self.reduced_motion);
+        if (next.isBrowsable() and self.tab != .continue_watching) self.requestFeed(1, false);
+        self.clampSelection();
+        self.syncFocusTargets(false);
+    }
+
+    // ---------------------------------------------------------------- Tabs & category strip
+    fn setTab(self: *AppState, t: types.FilterTab) void {
+        if (t == self.tab) return;
+        self.stopTrailerIfActive();
+        self.tab = t;
+        self.focused_item_idx = 0;
+        self.grid_scroll_y.setTarget(0.0, self.reduced_motion);
+        if (t != .continue_watching) {
+            var key_buf: [96]u8 = undefined;
+            const want = self.desiredFeedKey(&key_buf);
+            const cached = if (self.feed) |*f| std.mem.eql(u8, f.id, want) else false;
+            if (!cached) self.requestFeed(1, false);
+        }
+        self.syncFocusTargets(false);
     }
 
     fn handleTopTabsDpad(self: *AppState, action: types.DpadAction) void {
         const cur = @intFromEnum(self.tab);
         switch (action) {
             .left => {
-                if (cur > 0) {
-                    self.tab = @enumFromInt(cur - 1);
-                    self.focused_item_idx = 0;
-                    self.grid_scroll_y.setTarget(0.0, self.reduced_motion);
-                    self.syncFocusTargets(false);
+                if (cur > 0) self.setTab(@enumFromInt(cur - 1)) else self.openDrawer();
+            },
+            .right => {
+                if (cur + 1 < types.FilterTab.count) self.setTab(@enumFromInt(cur + 1));
+            },
+            .down, .select => {
+                if (self.tab.hasCategoryStrip()) {
+                    self.focus_zone = .category_strip;
                 } else {
-                    self.focus_zone = .left_rail;
-                    self.syncFocusTargets(false);
+                    self.focus_zone = .content_grid;
+                    self.clampSelection();
+                }
+                self.syncFocusTargets(false);
+            },
+            .back, .long_select => self.openDrawer(),
+            else => {},
+        }
+    }
+
+    fn handleCategoryStripDpad(self: *AppState, action: types.DpadAction) void {
+        const count = self.categoryCount(self.tab);
+        const idx_ptr: *usize = if (self.tab == .lists) &self.list_idx else &self.genre_idx;
+        switch (action) {
+            .left => {
+                if (idx_ptr.* > 0) {
+                    idx_ptr.* -= 1;
+                    self.onCategoryChanged();
+                } else {
+                    self.openDrawer();
                 }
             },
             .right => {
-                if (cur + 1 < types.FilterTab.count) {
-                    self.tab = @enumFromInt(cur + 1);
-                    self.focused_item_idx = 0;
-                    self.grid_scroll_y.setTarget(0.0, self.reduced_motion);
-                    self.syncFocusTargets(false);
+                if (idx_ptr.* + 1 < count) {
+                    idx_ptr.* += 1;
+                    self.onCategoryChanged();
                 }
+            },
+            .up, .back => {
+                self.focus_zone = .top_tabs;
+                self.syncFocusTargets(false);
             },
             .down, .select => {
                 self.focus_zone = .content_grid;
                 self.clampSelection();
                 self.syncFocusTargets(false);
             },
-            .back => {
-                self.focus_zone = .left_rail;
-                self.syncFocusTargets(false);
-            },
+            .long_select => self.openDrawer(),
             else => {},
         }
     }
 
+    fn onCategoryChanged(self: *AppState) void {
+        self.focused_item_idx = 0;
+        self.grid_scroll_y.setTarget(0.0, self.reduced_motion);
+        self.requestFeed(1, false);
+        self.syncFocusTargets(false);
+    }
+
+    // ---------------------------------------------------------------- Grid (Browse & Search results)
     fn handleContentGridDpad(self: *AppState, action: types.DpadAction) void {
-        const rail = self.activeRail();
-        const count = if (rail) |r| r.items.len else 0;
+        const count = self.gridCount();
         const cols = self.gridColumns();
+        const in_search = (self.section == .search);
 
         switch (action) {
             .left => {
                 if (count == 0 or (self.focused_item_idx % cols) == 0) {
-                    self.focus_zone = .left_rail;
                     self.stopTrailerIfActive();
+                    if (in_search) {
+                        self.focus_zone = .search_keyboard;
+                        self.syncFocusTargets(false);
+                    } else {
+                        self.openDrawer();
+                    }
                 } else {
                     self.focused_item_idx -= 1;
                     self.onFocusedCardMoved();
+                    self.syncFocusTargets(false);
                 }
-                self.syncFocusTargets(false);
             },
             .right => {
                 if (count > 0 and self.focused_item_idx + 1 < count and ((self.focused_item_idx + 1) % cols) != 0) {
                     self.focused_item_idx += 1;
                     self.onFocusedCardMoved();
                     self.syncFocusTargets(false);
+                    self.maybeLoadMore();
                 }
             },
             .up => {
                 if (self.focused_item_idx < cols) {
-                    self.focus_zone = .top_tabs;
+                    if (in_search) return;
                     self.stopTrailerIfActive();
+                    self.focus_zone = if (self.tab.hasCategoryStrip()) .category_strip else .top_tabs;
                 } else {
                     self.focused_item_idx -= cols;
                     self.onFocusedCardMoved();
@@ -443,39 +1010,50 @@ pub const AppState = struct {
                         self.onFocusedCardMoved();
                         self.syncFocusTargets(false);
                     } else if ((self.focused_item_idx / cols) < ((count - 1) / cols)) {
-                        // Snap to last item on final partial row
                         self.focused_item_idx = count - 1;
                         self.onFocusedCardMoved();
                         self.syncFocusTargets(false);
                     }
+                    self.maybeLoadMore();
                 }
             },
-            .select, .play_pause => {
+            .select => {
                 if (self.focusedItem()) |item| {
                     self.stopTrailerIfActive();
-                    self.emitPlayMedia(item);
+                    const from_cw = !in_search and self.tab == .continue_watching;
+                    if (from_cw or !item.isEpisodic()) {
+                        self.emitPlayMedia(item, false);
+                    } else {
+                        self.openSeries(item, .browse);
+                    }
+                }
+            },
+            .play_pause => {
+                if (self.focusedItem()) |item| {
+                    self.stopTrailerIfActive();
+                    self.emitPlayMedia(item, false);
                 }
             },
             .long_select => {
-                if (self.focusedItem()) |item| {
-                    self.stopTrailerIfActive();
-                    self.openSourcePickerFor(item);
-                }
+                if (self.focusedItem()) |item| self.openDetail(item);
             },
             .trailer => {
                 if (self.focusedItem()) |item| {
                     if (self.trailer_active) {
                         self.stopTrailerIfActive();
                     } else {
-                        self.emitPlayTrailer(item, false);
+                        self.emitPlayTrailer(item, false, false);
                     }
                 }
             },
             .back => {
                 if (self.trailer_active) {
                     self.stopTrailerIfActive();
+                } else if (in_search) {
+                    self.focus_zone = .search_keyboard;
+                    self.syncFocusTargets(false);
                 } else {
-                    self.focus_zone = .left_rail;
+                    self.focus_zone = .top_tabs;
                     self.syncFocusTargets(false);
                 }
             },
@@ -483,6 +1061,414 @@ pub const AppState = struct {
         }
     }
 
+    /// Seamless infinite scroll: request the next page when focus is within 2 rows of the bottom.
+    fn maybeLoadMore(self: *AppState) void {
+        if (!self.isFeedActive()) return;
+        if (!self.feed_has_more or self.feed_loading) return;
+        const count = self.gridCount();
+        if (count == 0) return;
+        const cols = self.gridColumns();
+        const rows = (count + cols - 1) / cols;
+        const row = self.focused_item_idx / cols;
+        if (rows - 1 - @min(row, rows - 1) <= 2) {
+            self.requestFeed(self.feed_page + 1, true);
+        }
+    }
+
+    fn requestFeed(self: *AppState, page: u32, append: bool) void {
+        var key_buf: [96]u8 = undefined;
+        const key = self.desiredFeedKey(&key_buf);
+        if (key.len == 0) return;
+        var buf: [256]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"load_feed\",\"feed\":") catch return;
+        std.json.encodeJsonString(key, .{}, w) catch return;
+        std.fmt.format(w, ",\"page\":{d},\"append\":{s}}}", .{ page, if (append) "true" else "false" }) catch return;
+        self.pushCommand(fbs.getWritten());
+        self.feed_loading = true;
+    }
+
+    // ---------------------------------------------------------------- Settings
+    fn handleSettingsDpad(self: *AppState, action: types.DpadAction) void {
+        switch (action) {
+            .up => {
+                if (self.settings_idx > 0) self.settings_idx -= 1;
+            },
+            .down => {
+                if (self.settings_idx + 1 < SETTINGS_COUNT) self.settings_idx += 1;
+            },
+            .select => switch (self.settings_idx) {
+                0 => self.setReducedMotion(!self.reduced_motion),
+                1 => self.instant_trailer_enabled = !self.instant_trailer_enabled,
+                else => self.optical_spdif_mode = !self.optical_spdif_mode,
+            },
+            .left, .back, .long_select => self.openDrawer(),
+            else => {},
+        }
+    }
+
+    // ---------------------------------------------------------------- Search
+    fn handleSearchKeyboardDpad(self: *AppState, action: types.DpadAction) void {
+        const idx = self.search_key_idx;
+        const on_grid = idx < KEYBOARD_GRID_KEYS;
+        const row = idx / KEYBOARD_COLS;
+        const col = idx % KEYBOARD_COLS;
+        const act = idx -| KEYBOARD_GRID_KEYS;
+        switch (action) {
+            .up => {
+                if (on_grid) {
+                    if (row > 0) self.search_key_idx -= KEYBOARD_COLS;
+                } else {
+                    self.search_key_idx = KEYBOARD_GRID_KEYS - KEYBOARD_COLS + act * 2;
+                }
+            },
+            .down => {
+                if (on_grid) {
+                    if (row + 1 < KEYBOARD_GRID_KEYS / KEYBOARD_COLS) {
+                        self.search_key_idx += KEYBOARD_COLS;
+                    } else {
+                        self.search_key_idx = KEYBOARD_GRID_KEYS + col / 2;
+                    }
+                } else {
+                    self.focus_zone = .search_filters;
+                }
+            },
+            .left => {
+                if (on_grid) {
+                    if (col > 0) self.search_key_idx -= 1 else self.openDrawer();
+                } else {
+                    if (act > 0) self.search_key_idx -= 1 else self.openDrawer();
+                }
+            },
+            .right => {
+                const at_edge = if (on_grid) col + 1 == KEYBOARD_COLS else act + 1 == KEYBOARD_ACTIONS.len;
+                if (!at_edge) {
+                    self.search_key_idx += 1;
+                } else {
+                    self.enterSearchResults();
+                }
+            },
+            .select => self.pressSearchKey(idx),
+            .back, .long_select => self.openDrawer(),
+            else => {},
+        }
+    }
+
+    fn enterSearchResults(self: *AppState) void {
+        if (self.gridCount() == 0) return;
+        self.focus_zone = .search_results;
+        self.clampSelection();
+        self.syncFocusTargets(false);
+    }
+
+    pub fn pressSearchKey(self: *AppState, idx: usize) void {
+        if (idx < KEYBOARD_GRID_KEYS) {
+            if (self.search_query_len < self.search_query_buf.len) {
+                const ch = KEYBOARD_KEYS[idx];
+                self.search_query_buf[self.search_query_len] = std.ascii.toLower(ch);
+                self.search_query_len += 1;
+            }
+        } else switch (idx - KEYBOARD_GRID_KEYS) {
+            0 => {
+                if (self.search_query_len > 0 and self.search_query_len < self.search_query_buf.len and
+                    self.search_query_buf[self.search_query_len - 1] != ' ')
+                {
+                    self.search_query_buf[self.search_query_len] = ' ';
+                    self.search_query_len += 1;
+                }
+            },
+            1 => {
+                if (self.search_query_len > 0) {
+                    var n = self.search_query_len - 1;
+                    while (n > 0 and (self.search_query_buf[n] & 0xC0) == 0x80) n -= 1;
+                    self.search_query_len = n;
+                }
+            },
+            else => self.search_query_len = 0,
+        }
+        self.focused_item_idx = 0;
+        self.emitSearch();
+    }
+
+    fn emitSearch(self: *AppState) void {
+        var buf: [320]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"search\",\"query\":") catch return;
+        std.json.encodeJsonString(self.searchQuery(), .{}, w) catch return;
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
+    }
+
+    fn handleSearchFiltersDpad(self: *AppState, action: types.DpadAction) void {
+        const cur = @intFromEnum(self.search_filter);
+        switch (action) {
+            .left => {
+                if (cur > 0) {
+                    self.search_filter = @enumFromInt(cur - 1);
+                    self.focused_item_idx = 0;
+                    self.syncFocusTargets(false);
+                } else {
+                    self.openDrawer();
+                }
+            },
+            .right => {
+                if (cur + 1 < types.SearchFilter.count) {
+                    self.search_filter = @enumFromInt(cur + 1);
+                    self.focused_item_idx = 0;
+                    self.syncFocusTargets(false);
+                } else {
+                    self.enterSearchResults();
+                }
+            },
+            .up, .back => self.focus_zone = .search_keyboard,
+            .select => self.enterSearchResults(),
+            else => {},
+        }
+    }
+
+    // ---------------------------------------------------------------- Detail & Trailer sheet
+    pub fn openDetail(self: *AppState, item: *const types.MediaItem) void {
+        self.stopTrailerIfActive();
+        const copy = item.clone(self.allocator) catch return;
+        if (self.detail_item) |*old| old.deinit(self.allocator);
+        self.detail_item = copy;
+        if (self.screen_mode == .browse) self.detail_return_zone = self.focus_zone;
+        self.screen_mode = .detail;
+        self.focus_zone = .detail_actions;
+        self.detail_action_idx = 0;
+        self.trailer_muted = true;
+        if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, true, true);
+        self.syncFocusTargets(false);
+    }
+
+    pub fn closeDetail(self: *AppState) void {
+        self.stopTrailerIfActive();
+        if (self.detail_item) |*d| d.deinit(self.allocator);
+        self.detail_item = null;
+        self.screen_mode = .browse;
+        self.focus_zone = self.detail_return_zone;
+        self.clampSelection();
+        self.syncFocusTargets(false);
+    }
+
+    fn handleDetailDpad(self: *AppState, action: types.DpadAction) void {
+        var abuf: [5]types.DetailAction = undefined;
+        const actions = self.detailActions(&abuf);
+        if (actions.len == 0) {
+            if (action == .back) self.closeDetail();
+            return;
+        }
+        const idx = @min(self.detail_action_idx, actions.len - 1);
+        switch (action) {
+            .left => {
+                if (idx % 2 == 1) self.detail_action_idx = idx - 1;
+            },
+            .right => {
+                if (idx % 2 == 0 and idx + 1 < actions.len) self.detail_action_idx = idx + 1;
+            },
+            .up => {
+                if (idx >= 2) self.detail_action_idx = idx - 2;
+            },
+            .down => {
+                if (idx + 2 < actions.len) {
+                    self.detail_action_idx = idx + 2;
+                } else if (idx / 2 < (actions.len - 1) / 2) {
+                    // Last row has a single button: drop straight down into it.
+                    self.detail_action_idx = actions.len - 1;
+                }
+            },
+            .select => self.runDetailAction(actions[idx]),
+            .play_pause => self.runDetailAction(.play),
+            .trailer => self.runDetailAction(.trailer_audio),
+            .back => self.closeDetail(),
+            else => {},
+        }
+    }
+
+    fn runDetailAction(self: *AppState, act: types.DetailAction) void {
+        const item: *const types.MediaItem = if (self.detail_item) |*d| d else return;
+        switch (act) {
+            .play => {
+                self.stopTrailerIfActive();
+                self.emitPlayMedia(item, false);
+            },
+            .play_from_beginning => {
+                self.stopTrailerIfActive();
+                self.emitPlayMedia(item, true);
+            },
+            .choose_source => {
+                self.stopTrailerIfActive();
+                self.openSourcePickerFor(item);
+            },
+            .episodes => {
+                self.stopTrailerIfActive();
+                self.openSeries(item, .detail);
+            },
+            .trailer_audio => {
+                if (!item.hasTrailer()) return;
+                self.trailer_muted = !self.trailer_muted;
+                if (self.trailer_active) {
+                    var buf: [64]u8 = undefined;
+                    const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"set_trailer_muted\",\"muted\":{s}}}", .{if (self.trailer_muted) "true" else "false"}) catch return;
+                    self.pushCommand(cmd);
+                } else {
+                    self.emitPlayTrailer(item, self.trailer_muted, true);
+                }
+            },
+        }
+    }
+
+    // ---------------------------------------------------------------- Seasons & Episodes
+    pub fn openSeries(self: *AppState, item: *const types.MediaItem, return_mode: types.ScreenMode) void {
+        self.stopTrailerIfActive();
+        const copy = item.clone(self.allocator) catch return;
+        self.series.clear(self.allocator);
+        self.series.item = copy;
+        self.series.tmdb_id = item.ids.tmdb orelse parseTrailingId(item.id);
+        self.series.setMediaId(item.id);
+        self.series.loading = true;
+        self.series_return_mode = return_mode;
+        if (return_mode == .browse) self.series_return_zone = self.focus_zone;
+        self.screen_mode = .series_detail;
+        self.focus_zone = .series_episodes;
+        self.season_idx = 0;
+        self.episode_idx = 0;
+        self.syncSeriesTargets(true);
+
+        var buf: [256]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        std.fmt.format(w, "{{\"cmd\":\"load_series\",\"tmdb_id\":{d},\"media_id\":", .{self.series.tmdb_id}) catch return;
+        std.json.encodeJsonString(item.id, .{}, w) catch return;
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
+    }
+
+    pub fn closeSeries(self: *AppState) void {
+        self.series.clear(self.allocator);
+        if (self.series_return_mode == .detail and self.detail_item != null) {
+            self.screen_mode = .detail;
+            self.focus_zone = .detail_actions;
+            if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, self.trailer_muted, true);
+        } else {
+            self.screen_mode = .browse;
+            self.focus_zone = self.series_return_zone;
+        }
+        self.clampSelection();
+        self.syncFocusTargets(false);
+    }
+
+    fn seriesMatches(self: *const AppState, media_id: []const u8, tmdb: u64) bool {
+        if (self.screen_mode != .series_detail) return false;
+        if (self.series.media_id_len == 0 and self.series.tmdb_id == 0) return true;
+        if (tmdb != 0 and tmdb == self.series.tmdb_id) return true;
+        return std.mem.eql(u8, media_id, self.series.mediaId());
+    }
+
+    fn pickInitialEpisode(self: *const AppState) usize {
+        const eps = self.series.episodes;
+        if (eps.len == 0) return 0;
+        if (self.series.next_up) |n| {
+            if (n.season == self.series.active_season) {
+                for (eps, 0..) |e, i| if (e.episode == n.episode) return i;
+            }
+        }
+        for (eps, 0..) |*e, i| if (e.inProgress()) return i;
+        for (eps, 0..) |*e, i| if (!e.isWatched()) return i;
+        return 0;
+    }
+
+    pub fn focusedEpisode(self: *const AppState) ?*const types.EpisodeItem {
+        if (self.series.episodes.len == 0) return null;
+        return &self.series.episodes[@min(self.episode_idx, self.series.episodes.len - 1)];
+    }
+
+    fn handleEpisodesDpad(self: *AppState, action: types.DpadAction) void {
+        const n = self.series.episodes.len;
+        switch (action) {
+            .up => {
+                if (self.episode_idx > 0) {
+                    self.episode_idx -= 1;
+                    self.syncSeriesTargets(false);
+                }
+            },
+            .down => {
+                if (self.episode_idx + 1 < n) {
+                    self.episode_idx += 1;
+                    self.syncSeriesTargets(false);
+                }
+            },
+            .left => {
+                if (self.series.seasons.len > 0) {
+                    self.focus_zone = .series_seasons;
+                    self.season_idx = self.series.activeSeasonIndex();
+                }
+            },
+            .select, .play_pause => {
+                if (self.focusedEpisode()) |ep| self.emitPlayEpisode(ep);
+            },
+            .long_select => {
+                if (self.focusedEpisode()) |ep| {
+                    const show = if (self.series.item) |*it| it.title else "";
+                    var tbuf: [160]u8 = undefined;
+                    const title = std.fmt.bufPrint(&tbuf, "{s} · S{d} E{d}", .{ show, ep.season, ep.episode }) catch show;
+                    self.openSourcePicker(self.series.mediaId(), title, ep.season, ep.episode);
+                }
+            },
+            .back => self.closeSeries(),
+            else => {},
+        }
+    }
+
+    fn handleSeasonsDpad(self: *AppState, action: types.DpadAction) void {
+        const n = self.series.seasons.len;
+        switch (action) {
+            .up => {
+                if (self.season_idx > 0) self.season_idx -= 1;
+            },
+            .down => {
+                if (self.season_idx + 1 < n) self.season_idx += 1;
+            },
+            .select, .right => {
+                if (n > 0) {
+                    const want = self.series.seasons[@min(self.season_idx, n - 1)].season_number;
+                    if (want != self.series.active_season) self.selectSeason(want);
+                }
+                self.focus_zone = .series_episodes;
+                self.syncSeriesTargets(false);
+            },
+            .back => self.closeSeries(),
+            else => {},
+        }
+    }
+
+    fn selectSeason(self: *AppState, season: u16) void {
+        self.series.active_season = season;
+        types.freeEpisodes(self.allocator, self.series.episodes);
+        self.series.episodes = &.{};
+        self.series.loading = true;
+        self.episode_idx = 0;
+        self.syncSeriesTargets(true);
+        var buf: [128]u8 = undefined;
+        const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"load_season\",\"tmdb_id\":{d},\"season\":{d}}}", .{ self.series.tmdb_id, season }) catch return;
+        self.pushCommand(cmd);
+    }
+
+    fn syncSeriesTargets(self: *AppState, snap: bool) void {
+        const s = snap or self.reduced_motion;
+        for (0..MAX_EPISODE_ANIM) |i| {
+            const target: f32 = if (i == self.episode_idx % MAX_EPISODE_ANIM and self.series.episodes.len > 0) 1.0 else 0.0;
+            if (s) self.episode_expand[i].snap(target) else self.episode_expand[i].setTarget(target, false);
+        }
+        const pitch = EPISODE_ROW_COMPACT + EPISODE_ROW_GAP;
+        const target_scroll: f32 = if (self.episode_idx >= 2) @as(f32, @floatFromInt(self.episode_idx - 1)) * pitch else 0.0;
+        if (s) self.episode_scroll_y.snap(target_scroll) else self.episode_scroll_y.setTarget(target_scroll, false);
+        self.syncBackdrop(snap);
+    }
+
+    // ---------------------------------------------------------------- Source picker
     fn handleSourcePickerDpad(self: *AppState, action: types.DpadAction) void {
         const count = if (self.source_picker.response) |r| r.candidates.len else 0;
         switch (action) {
@@ -507,9 +1493,7 @@ pub const AppState = struct {
                     }
                 }
             },
-            .back => {
-                self.closeSourcePicker();
-            },
+            .back => self.closeSourcePicker(),
             else => {},
         }
     }
@@ -542,78 +1526,88 @@ pub const AppState = struct {
                 }
             },
             .down => {
-                if (self.playback.osd_control == .scrub) {
-                    self.playback.osd_control = .play_pause;
-                }
+                if (self.playback.osd_control == .scrub) self.playback.osd_control = .play_pause;
             },
             .up => {
-                if (self.playback.osd_control != .scrub) {
-                    self.playback.osd_control = .scrub;
-                }
+                if (self.playback.osd_control != .scrub) self.playback.osd_control = .scrub;
             },
-            .select => {
-                switch (self.playback.osd_control) {
-                    .scrub, .play_pause => {
-                        self.playback.paused = !self.playback.paused;
-                        self.pushCommand("{\"cmd\":\"playback_toggle\"}");
-                    },
-                    .audio => self.pushCommand("{\"cmd\":\"cycle_audio\"}"),
-                    .subtitles => self.pushCommand("{\"cmd\":\"cycle_subtitle\"}"),
-                    .sources => {
-                        if (self.focusedItem()) |item| {
-                            self.openSourcePickerFor(item);
-                        }
-                    },
-                }
+            .select => switch (self.playback.osd_control) {
+                .scrub, .play_pause => {
+                    self.playback.paused = !self.playback.paused;
+                    self.pushCommand("{\"cmd\":\"playback_toggle\"}");
+                },
+                .audio => self.pushCommand("{\"cmd\":\"cycle_audio\"}"),
+                .subtitles => self.pushCommand("{\"cmd\":\"cycle_subtitle\"}"),
+                .sources => {
+                    if (self.contextItem()) |item| self.openSourcePickerFor(item);
+                },
             },
             .long_select => {
-                if (self.focusedItem()) |item| {
-                    self.openSourcePickerFor(item);
-                }
+                if (self.contextItem()) |item| self.openSourcePickerFor(item);
             },
             .back => {
                 self.pushCommand("{\"cmd\":\"stop\"}");
                 self.playback.active = false;
-                self.focus_zone = .content_grid;
+                self.osd_alpha.setTarget(0.0, self.reduced_motion);
+                self.focus_zone = self.playback_return_zone;
             },
             else => {},
         }
     }
 
     pub fn openSourcePickerFor(self: *AppState, item: *const types.MediaItem) void {
+        var season: ?u16 = null;
+        var episode: ?u16 = null;
+        if (item.progress) |p| {
+            season = p.season;
+            episode = p.episode;
+        }
+        self.openSourcePicker(item.id, item.title, season, episode);
+    }
+
+    pub fn openSourcePicker(self: *AppState, media_id: []const u8, title: []const u8, season: ?u16, episode: ?u16) void {
+        if (!self.source_picker.open) self.source_picker.return_zone = self.focus_zone;
         self.source_picker.open = true;
         self.source_picker.loading = true;
         self.source_picker.selected_idx = 0;
-        self.source_picker.setTargetMedia(item.id, item.title);
+        self.source_picker.scroll_y.snap(0.0);
+        if (self.source_picker.response) |*old| old.deinit(self.allocator);
+        self.source_picker.response = null;
+        self.source_picker.setTargetMedia(media_id, title);
         self.source_picker.overlay_alpha.setTarget(1.0, self.reduced_motion);
         self.focus_zone = .source_picker;
-        self.emitFetchStreams(item);
+
+        var buf: [512]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"fetch_streams\",\"media_id\":") catch return;
+        std.json.encodeJsonString(media_id, .{}, w) catch return;
+        if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
+        if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
     }
 
     pub fn closeSourcePicker(self: *AppState) void {
+        const was_open = self.source_picker.open;
         self.source_picker.open = false;
         self.source_picker.loading = false;
         self.source_picker.overlay_alpha.setTarget(0.0, self.reduced_motion);
-        self.focus_zone = if (self.playback.active) .playback_osd else .content_grid;
+        if (self.playback.active) {
+            self.focus_zone = .playback_osd;
+        } else if (was_open) {
+            self.focus_zone = self.source_picker.return_zone;
+        }
     }
 
     fn updateSourcePickerScroll(self: *AppState) void {
         const visible_rows: usize = 5;
-        const row_pitch: f32 = 98.0; // 86px row + 12px childGap
         if (self.source_picker.selected_idx >= visible_rows) {
-            const scroll = @as(f32, @floatFromInt(self.source_picker.selected_idx - visible_rows + 1)) * row_pitch;
+            const scroll = @as(f32, @floatFromInt(self.source_picker.selected_idx - visible_rows + 1)) * SOURCE_ROW_PITCH;
             self.source_picker.scroll_y.setTarget(scroll, self.reduced_motion);
         } else {
             self.source_picker.scroll_y.setTarget(0.0, self.reduced_motion);
         }
-    }
-
-    fn onSectionChanged(self: *AppState) void {
-        self.stopTrailerIfActive();
-        self.focused_item_idx = 0;
-        self.grid_scroll_y.setTarget(0.0, self.reduced_motion);
-        self.clampSelection();
-        self.syncFocusTargets(false);
     }
 
     fn onFocusedCardMoved(self: *AppState) void {
@@ -633,70 +1627,66 @@ pub const AppState = struct {
     }
 
     fn clampSelection(self: *AppState) void {
-        const rail = self.activeRail() orelse {
+        const count = self.gridCount();
+        if (count == 0) {
             self.focused_item_idx = 0;
-            return;
-        };
-        if (rail.items.len == 0) {
-            self.focused_item_idx = 0;
-        } else if (self.focused_item_idx >= rail.items.len) {
-            self.focused_item_idx = rail.items.len - 1;
+        } else if (self.focused_item_idx >= count) {
+            self.focused_item_idx = count - 1;
         }
     }
 
+    pub fn cardSlot(idx: usize) usize {
+        return idx % MAX_CARD_ANIM;
+    }
+
     fn syncFocusTargets(self: *AppState, snap: bool) void {
-        const in_grid = (self.focus_zone == .content_grid);
-        const rail = self.activeRail();
-        const count = if (rail) |r| @min(r.items.len, MAX_CARD_ANIM) else 0;
+        const in_grid = (self.focus_zone == .content_grid and self.section.isBrowsable()) or
+            self.focus_zone == .search_results;
+        const count = self.gridCount();
+        const focus_slot = cardSlot(self.focused_item_idx);
+        const s = snap or self.reduced_motion;
 
         for (0..MAX_CARD_ANIM) |i| {
-            const is_focused = in_grid and i == self.focused_item_idx and i < count;
+            const is_focused = in_grid and count > 0 and i == focus_slot;
             const target_scale: f32 = if (is_focused) FOCUS_SCALE_TARGET else 1.0;
-            const target_lum: f32 = if (is_focused or !in_grid) 1.0 else UNFOCUSED_DIM;
+            const target_lum: f32 = if (is_focused) 1.0 else if (in_grid) UNFOCUSED_DIM else OUT_OF_GRID_DIM;
             const target_halo: f32 = if (is_focused) 1.0 else 0.0;
-
-            self.card_anims[i].scale.setTarget(target_scale, snap or self.reduced_motion);
-            self.card_anims[i].luminance.setTarget(target_lum, snap or self.reduced_motion);
-            self.card_anims[i].halo.setTarget(target_halo, snap or self.reduced_motion);
+            self.card_anims[i].scale.setTarget(target_scale, s);
+            self.card_anims[i].luminance.setTarget(target_lum, s);
+            self.card_anims[i].halo.setTarget(target_halo, s);
         }
 
-        // Update scroll target so the focused row is ALWAYS 100% framed (never half-clipped at the bottom!).
-        // - Browse poster grid: only 1 full 334px row fits cleanly below the Hero stage (pitch = 334 + 26 = 360px),
-        //   so every row >= 1 scrolls straight to the top of the grid with full halo clearance!
-        // - Continue Watching landscape wall: 2 full 272px rows fit cleanly (pitch = 272 + 28 = 300px),
-        //   so rows 0..1 stay anchored at 0 and row >= 2 scrolls by (row - 1) * 300px.
+        // Scroll so the focused row is always fully framed (one row visible under the hero,
+        // the next row peeking below so the wall reads as infinite).
         if (count > 0) {
             const cols = self.gridColumns();
             const row = self.focused_item_idx / cols;
-            const target_scroll: f32 = if (self.isLandscapeMode())
-                (if (row >= 2) @as(f32, @floatFromInt(row - 1)) * 300.0 else 0.0)
+            const target_scroll: f32 = if (self.section == .search)
+                (if (row >= 1) @as(f32, @floatFromInt(row - 1)) * SEARCH_ROW_PITCH else 0.0)
+            else if (self.isLandscapeMode())
+                @as(f32, @floatFromInt(row)) * LANDSCAPE_ROW_PITCH
             else
-                @as(f32, @floatFromInt(row)) * 360.0;
-            self.grid_scroll_y.setTarget(target_scroll, snap or self.reduced_motion);
+                @as(f32, @floatFromInt(row)) * POSTER_ROW_PITCH;
+            self.grid_scroll_y.setTarget(target_scroll, s);
         } else {
-            self.grid_scroll_y.setTarget(0.0, snap or self.reduced_motion);
+            self.grid_scroll_y.setTarget(0.0, s);
         }
+        self.syncBackdrop(snap);
+    }
 
-        // AdaptivePalette + ambient backdrop crossfade
-        if (self.focusedItem()) |item| {
-            if (snap) {
-                self.palette.snap(item.palette);
-            } else {
-                self.palette.setTarget(item.palette);
-            }
+    fn syncBackdrop(self: *AppState, snap: bool) void {
+        if (self.heroItem()) |item| {
+            if (snap) self.palette.snap(item.palette) else self.palette.setTarget(item.palette);
             const next_key = item.backdrop_path orelse item.landscape_path orelse item.poster_path orelse item.id;
             const next_seed = hashSeed(item.id);
             if (!std.mem.eql(u8, next_key, self.currBackdropKey()) or next_seed != self.curr_backdrop_seed) {
-                // Shift current -> previous for smooth GPU crossfade
                 @memcpy(self.prev_backdrop_key_buf[0..self.curr_backdrop_key_len], self.curr_backdrop_key_buf[0..self.curr_backdrop_key_len]);
                 self.prev_backdrop_key_len = self.curr_backdrop_key_len;
                 self.prev_backdrop_seed = self.curr_backdrop_seed;
-
                 const n = @min(next_key.len, self.curr_backdrop_key_buf.len);
                 @memcpy(self.curr_backdrop_key_buf[0..n], next_key[0..n]);
                 self.curr_backdrop_key_len = n;
                 self.curr_backdrop_seed = next_seed;
-
                 if (snap) {
                     self.backdrop_crossfade.snap(1.0);
                 } else {
@@ -705,11 +1695,7 @@ pub const AppState = struct {
                 }
             }
         } else {
-            if (snap) {
-                self.palette.snap(types.AdaptivePalette.default);
-            } else {
-                self.palette.setTarget(types.AdaptivePalette.default);
-            }
+            if (snap) self.palette.snap(types.AdaptivePalette.default) else self.palette.setTarget(types.AdaptivePalette.default);
         }
     }
 
@@ -718,14 +1704,15 @@ pub const AppState = struct {
         self.elapsed_secs += dt;
         self.clock.advance(dt);
 
-        // Step focus springs & card dimming
         for (&self.card_anims) |*ca| {
             ca.scale.step(dt, self.reduced_motion);
             ca.luminance.step(dt, self.reduced_motion);
             ca.halo.step(dt, self.reduced_motion);
         }
+        for (&self.episode_expand) |*e| e.step(dt, self.reduced_motion);
+        self.episode_scroll_y.step(dt, self.reduced_motion);
+        self.drawer.step(dt, self.reduced_motion);
 
-        // Step adaptive palette, scroll, backdrop crossfade, modal & OSD fades
         self.palette.step(dt, self.reduced_motion);
         self.grid_scroll_y.step(dt, self.reduced_motion);
         self.backdrop_crossfade.step(dt, self.reduced_motion);
@@ -733,11 +1720,14 @@ pub const AppState = struct {
         self.source_picker.overlay_alpha.step(dt, self.reduced_motion);
         self.osd_alpha.step(dt, self.reduced_motion);
 
-        // Instant Trailer dwell timer (in Browse / FlixInfo mode when focused on a card)
+        // Instant Trailer dwell timer (Browse poster wall only)
         if (self.instant_trailer_enabled and
+            self.screen_mode == .browse and
+            !self.drawer.open and
             !self.playback.active and
             !self.source_picker.open and
             self.focus_zone == .content_grid and
+            self.section.isBrowsable() and
             !self.isLandscapeMode())
         {
             if (self.focusedItem()) |item| {
@@ -745,7 +1735,7 @@ pub const AppState = struct {
                     self.trailer_dwell_secs += dt;
                     if (self.trailer_dwell_secs >= TRAILER_DWELL_THRESHOLD_SECS) {
                         self.trailer_requested_for_focus = true;
-                        self.emitPlayTrailer(item, true);
+                        self.emitPlayTrailer(item, true, false);
                     }
                 }
             }
@@ -770,30 +1760,33 @@ pub const AppState = struct {
         return std.math.clamp(self.trailer_dwell_secs / TRAILER_DWELL_THRESHOLD_SECS, 0.0, 1.0);
     }
 
-    fn emitPlayMedia(self: *AppState, item: *const types.MediaItem) void {
+    // =============================================================================
+    // Outbound commands
+    // =============================================================================
+
+    fn emitPlayMedia(self: *AppState, item: *const types.MediaItem, from_beginning: bool) void {
+        var season: ?u16 = null;
+        var episode: ?u16 = null;
+        if (item.progress) |p| {
+            season = p.season;
+            episode = p.episode;
+        }
+        self.emitPlayMediaRaw(item.id, season, episode, from_beginning);
+    }
+
+    fn emitPlayEpisode(self: *AppState, ep: *const types.EpisodeItem) void {
+        self.emitPlayMediaRaw(self.series.mediaId(), ep.season, ep.episode, false);
+    }
+
+    fn emitPlayMediaRaw(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16, from_beginning: bool) void {
         var buf: [512]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
         const w = fbs.writer();
         w.writeAll("{\"cmd\":\"play_media\",\"media_id\":") catch return;
-        std.json.encodeJsonString(item.id, .{}, w) catch return;
-        if (item.progress) |p| {
-            if (p.season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
-            if (p.episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
-        }
-        w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
-    }
-
-    fn emitFetchStreams(self: *AppState, item: *const types.MediaItem) void {
-        var buf: [512]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
-        w.writeAll("{\"cmd\":\"fetch_streams\",\"media_id\":") catch return;
-        std.json.encodeJsonString(item.id, .{}, w) catch return;
-        if (item.progress) |p| {
-            if (p.season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
-            if (p.episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
-        }
+        std.json.encodeJsonString(media_id, .{}, w) catch return;
+        if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
+        if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        if (from_beginning) w.writeAll(",\"start_from_beginning\":true") catch return;
         w.writeAll("}") catch return;
         self.pushCommand(fbs.getWritten());
     }
@@ -816,17 +1809,49 @@ pub const AppState = struct {
         self.pushCommand(fbs.getWritten());
     }
 
-    fn emitPlayTrailer(self: *AppState, item: *const types.MediaItem, muted: bool) void {
+    /// `framed == true` targets the Detail sheet's 16:9 cinema stage (`rect` in 1920x1080 virtual coords).
+    fn emitPlayTrailer(self: *AppState, item: *const types.MediaItem, muted: bool, framed: bool) void {
         self.trailer_active = true;
         var buf: [512]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
         const w = fbs.writer();
         w.writeAll("{\"cmd\":\"play_trailer\",\"media_id\":") catch return;
         std.json.encodeJsonString(item.id, .{}, w) catch return;
-        std.fmt.format(w, ",\"muted\":{s}}}", .{if (muted) "true" else "false"}) catch return;
+        std.fmt.format(w, ",\"muted\":{s}", .{if (muted) "true" else "false"}) catch return;
+        if (framed) {
+            const r = TRAILER_STAGE_RECT;
+            std.fmt.format(w, ",\"rect\":[{d},{d},{d},{d}]", .{
+                @as(i32, @intFromFloat(r[0])), @as(i32, @intFromFloat(r[1])),
+                @as(i32, @intFromFloat(r[2])), @as(i32, @intFromFloat(r[3])),
+            }) catch return;
+        }
+        w.writeAll("}") catch return;
         self.pushCommand(fbs.getWritten());
     }
 };
+
+fn railContains(items: []const types.MediaItem, id: []const u8) bool {
+    for (items) |*it| {
+        if (std.mem.eql(u8, it.id, id)) return true;
+    }
+    return false;
+}
+
+/// Extracts the trailing numeric id from keys like "series:105248" (0 if none).
+pub fn parseTrailingId(s: []const u8) u64 {
+    var i = s.len;
+    while (i > 0 and std.ascii.isDigit(s[i - 1])) i -= 1;
+    if (i == s.len) return 0;
+    return std.fmt.parseInt(u64, s[i..], 10) catch 0;
+}
+
+/// Largest prefix length <= max that ends on a UTF-8 boundary.
+pub fn utf8Floor(s: []const u8, max: usize) usize {
+    if (s.len <= max) return s.len;
+    var n = max;
+    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return n;
+}
 
 pub fn formatStreamBadge(cand: *const types.StreamCandidate, buf: []u8) []const u8 {
     const res: []const u8 = switch (cand.parsed.resolution) {

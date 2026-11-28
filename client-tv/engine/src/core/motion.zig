@@ -159,3 +159,43 @@ pub const AnimatedPalette = struct {
         self.on_focus.step(dt, reduced_motion);
     }
 };
+
+/// Fixed-duration open/close tween (e.g. drawer: 240ms in, 180ms out) with cubic ease-out.
+/// `progress` is linear in time; `eased()` maps it so reversing mid-flight stays continuous.
+pub const Tween = struct {
+    progress: f32 = 0.0,
+    open: bool = false,
+    in_secs: f32 = 0.24,
+    out_secs: f32 = 0.18,
+
+    pub fn init(in_secs: f32, out_secs: f32) Tween {
+        return .{ .in_secs = in_secs, .out_secs = out_secs };
+    }
+
+    pub fn set(self: *Tween, open: bool, reduced_motion: bool) void {
+        self.open = open;
+        if (reduced_motion) self.progress = if (open) 1.0 else 0.0;
+    }
+
+    pub fn step(self: *Tween, dt: f32, reduced_motion: bool) void {
+        const clamped = std.math.clamp(dt, 0.0, 0.1);
+        if (reduced_motion) {
+            self.progress = if (self.open) 1.0 else 0.0;
+            return;
+        }
+        if (self.open) {
+            self.progress = @min(1.0, self.progress + clamped / @max(self.in_secs, 0.001));
+        } else {
+            self.progress = @max(0.0, self.progress - clamped / @max(self.out_secs, 0.001));
+        }
+    }
+
+    pub fn eased(self: *const Tween) f32 {
+        const inv = 1.0 - std.math.clamp(self.progress, 0.0, 1.0);
+        return 1.0 - inv * inv * inv;
+    }
+
+    pub fn isSettled(self: *const Tween) bool {
+        return (self.open and self.progress >= 1.0) or (!self.open and self.progress <= 0.0);
+    }
+};

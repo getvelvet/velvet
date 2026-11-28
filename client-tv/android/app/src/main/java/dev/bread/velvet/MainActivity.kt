@@ -66,8 +66,18 @@ class MainActivity :
     private var searchResults: Pair<String, JSONArray>? = null
     private val mediaIndex = HashMap<String, JSONObject>()
 
+    /** Titles from feeds and series screens. A home refresh rebuilds the index, not these. */
+    private val browsedItems = object : LinkedHashMap<String, JSONObject>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: Map.Entry<String, JSONObject>) = size > MAX_BROWSED_ITEMS
+    }
+    private val episodeProgress = EpisodeProgress()
+    private var discoveryLoaded = false
+
     /** The most recent resolve, which `play_stream` commands pick from. */
     private var sources: Pair<PlayContext, JSONObject>? = null
+
+    /** [sources] answered a "play from the beginning", so a pick from it starts at zero too. */
+    private var sourcesFromBeginning = false
 
     /** Remaining ranked candidates to auto-try if #1 is a fake/corrupt/unplayable container. */
     private val autoPlayFallbacks = ArrayDeque<JSONObject>()
@@ -80,12 +90,19 @@ class MainActivity :
     private var sourcesGeneration = 0
     private var trailerGeneration = 0
     private var searchGeneration = 0
+    // These outlive cancelPending(): pressing play must not strand a screen that is loading.
+    private var feedGeneration = 0
+    private var feedAppendGeneration = 0
+    private var seriesGeneration = 0
+    private var seasonGeneration = 0
     private var playPending = false
 
     /** The engine is showing a source picker over the video, so Back belongs to it. */
     private var sourcePickerOpen = false
     private var backPressSeen = false
     private var trailerKeyAt = Long.MIN_VALUE / 2
+    /** A `set_trailer_muted` that may arrive while the trailer is still being looked up. */
+    private var trailerMuteOverride: Boolean? = null
     private var lastInputAt = 0L
 
     private var trackNote: String? = null
@@ -315,6 +332,17 @@ class MainActivity :
         }
         updateFallback { it.copy(brainUrl = brainUrl) }
         brain.start(brainUrl)
+        loadDiscovery()
+    }
+
+    private fun loadDiscovery() {
+        brain.fetchDiscovery { result ->
+            result.onSuccess { (raw, catalog) ->
+                if (catalog.optJSONArray("categories") == null) return@onSuccess
+                discoveryLoaded = true
+                engine?.setDiscoveryJson(raw)
+            }.onFailure { Log.w(TAG, "Discovery unavailable: ${it.message}") }
+        }
     }
 
     private fun switchBrain(next: String) {
@@ -327,6 +355,14 @@ class MainActivity :
         searchResults = null
         sources = null
         mediaIndex.clear()
+        browsedItems.clear()
+        episodeProgress.clear()
+        discoveryLoaded = false
+        feedGeneration++
+        feedAppendGeneration++
+        seriesGeneration++
+        seasonGeneration++
+        engine?.setDiscoveryJson(JSONObject().put("categories", JSONArray()).toString())
         engine?.setHomeJson(JSONObject().put("brain_name", "").put("rails", JSONArray()).toString())
         updateFallback { it.copy(pairCode = null, remoteUrl = null, irohId = null, library = null, status = null) }
         showNotice("Brain: $next")
@@ -477,7 +513,9 @@ class MainActivity :
             return
         }
         when (command) {
-            is EngineCommand.PlayMedia -> playMedia(command.mediaId, command.season, command.episode, null)
+            is EngineCommand.PlayMedia -> playMedia(
+                command.mediaId, command.season, command.episode, null, command.startFromBeginning,
+            )
             is EngineCommand.FetchStreams -> fetchStreams(command)
             is EngineCommand.PlayStream -> playStream(command)
             is EngineCommand.PlayTrailer -> playTrailer(command)
@@ -485,6 +523,13 @@ class MainActivity :
                 trailerGeneration++
                 playback.stopTrailer()
             }
+            is EngineCommand.SetTrailerMuted -> {
+                trailerMuteOverride = command.muted
+                playback.setTrailerMuted(command.muted)
+            }
+            is EngineCommand.LoadFeed -> loadFeed(command)
+            is EngineCommand.LoadSeries -> loadSeries(command)
+            is EngineCommand.LoadSeason -> loadSeason(command)
             EngineCommand.PlaybackToggle -> playback.toggle()
             is EngineCommand.Seek ->
                 if (command.relative) playback.seekBy(command.secs) else playback.seekTo(command.secs)
@@ -519,11 +564,13 @@ class MainActivity :
         val items = rails.flatMap { it.optJSONArray("items")?.objects().orEmpty() }
         // Continue Watching comes first and carries progress; later duplicates must not erase it.
         mediaIndex.clear()
-        for (item in items + searchResults?.second?.objects().orEmpty()) {
+        for (item in items + searchResults?.second?.objects().orEmpty() + browsedItems.values) {
             val id = item.str("id") ?: continue
             val known = mediaIndex[id]
             if (known == null || (known.isNull("progress") && !item.isNull("progress"))) mediaIndex[id] = item
         }
+        // The brain was unreachable when connect() asked.
+        if (!cached && !discoveryLoaded) loadDiscovery()
         publishHome()
         if (engine != null) artwork.prefetch(ArtworkPlan.forHome(home))
         updateFallback {
@@ -610,6 +657,58 @@ class MainActivity :
         }
     }
 
+    // ---- Feeds and series -----------------------------------------------------------------
+
+    private fun loadFeed(command: EngineCommand.LoadFeed) {
+        // A new feed also orphans the old one's next page. An append never orphans a first page.
+        val appendGeneration = ++feedAppendGeneration
+        val replaceGeneration = if (command.append) feedGeneration else ++feedGeneration
+        brain.fetchFeed(command.feed, command.page) { result ->
+            if (replaceGeneration != feedGeneration) return@fetchFeed
+            if (command.append && appendGeneration != feedAppendGeneration) return@fetchFeed
+            result.onSuccess { (raw, feed) ->
+                feed.optJSONArray("items")?.objects()?.forEach(::indexBrowsed)
+                engine?.setFeedJson(raw, command.append)
+                if (engine != null) artwork.prefetchNext(ArtworkPlan.forFeedPage(feed))
+            }.onFailure { showNotice("Could not load titles: ${it.message}") }
+        }
+    }
+
+    private fun loadSeries(command: EngineCommand.LoadSeries) {
+        val generation = ++seriesGeneration
+        seasonGeneration++ // a season still loading belongs to the previous show
+        brain.fetchSeries(command.tmdbId) { result ->
+            if (generation != seriesGeneration) return@fetchSeries
+            result.onSuccess { (raw, series) ->
+                series.optJSONObject("item")?.let(::indexBrowsed)
+                episodeProgress.rememberAll(command.tmdbId, series.optJSONArray("episodes"))
+                engine?.setSeriesJson(raw)
+                if (engine != null) artwork.prefetchNext(ArtworkPlan.forSeries(series))
+            }.onFailure { showNotice("Could not load episodes: ${it.message}") }
+        }
+    }
+
+    private fun loadSeason(command: EngineCommand.LoadSeason) {
+        val generation = ++seasonGeneration
+        brain.fetchSeason(command.tmdbId, command.season) { result ->
+            if (generation != seasonGeneration) return@fetchSeason
+            result.onSuccess { (raw, season) ->
+                episodeProgress.rememberAll(command.tmdbId, season.optJSONArray("episodes"))
+                engine?.setSeriesJson(raw)
+                if (engine != null) artwork.prefetchNext(ArtworkPlan.forSeason(season))
+            }.onFailure { showNotice("Could not load season ${command.season}: ${it.message}") }
+        }
+    }
+
+    /** Newer than what is indexed, but a response without progress must not erase it. */
+    private fun indexBrowsed(item: JSONObject) {
+        val id = item.str("id") ?: return
+        val known = mediaIndex[id]?.optJSONObject("progress")
+        if (known != null && item.isNull("progress")) item.put("progress", known)
+        mediaIndex[id] = item
+        browsedItems[id] = item
+    }
+
     // ---- Resolve and play -----------------------------------------------------------------
 
     private fun withMedia(mediaId: String, then: (JSONObject?) -> Unit) {
@@ -637,7 +736,7 @@ class MainActivity :
     ) {
         withMedia(mediaId) { item ->
             if (!isCurrent()) return@withMedia
-            val context = PlayContext.of(mediaId, item, season, episode)
+            val context = episodeProgress.apply(PlayContext.of(mediaId, item, season, episode))
             brain.resolveStreams(context.resolveRequest(profile.deviceId)) { result ->
                 if (!isCurrent()) return@resolveStreams
                 result.mapCatching { it to JSONObject(it) }
@@ -647,7 +746,13 @@ class MainActivity :
         }
     }
 
-    private fun playMedia(mediaId: String, season: Int?, episode: Int?, streamId: String?) {
+    private fun playMedia(
+        mediaId: String,
+        season: Int?,
+        episode: Int?,
+        streamId: String?,
+        startFromBeginning: Boolean = false,
+    ) {
         cancelPending()
         val generation = playGeneration
         playback.stopTrailer()
@@ -657,7 +762,9 @@ class MainActivity :
             mediaId, season, episode,
             isCurrent = { generation == playGeneration },
             done = { context, raw, response ->
+                val startSecs = if (startFromBeginning) 0.0 else context.resumeSecs()
                 sources = context to response
+                sourcesFromBeginning = startFromBeginning
                 autoPlayFallbacks.clear()
                 autoPlayContext = null
                 autoPlayFallbackGen = -1
@@ -675,12 +782,12 @@ class MainActivity :
                         if (seen.add(id)) autoPlayFallbacks.addLast(cand)
                     }
                     autoPlayContext = context
-                    autoPlayStartSecs = context.resumeSecs()
+                    autoPlayStartSecs = startSecs
                     autoPlayFallbackGen = generation
                     primary
                 }
                 if (chosen != null) {
-                    playCandidate(chosen, context, generation, context.resumeSecs())
+                    playCandidate(chosen, context, generation, startSecs)
                 } else {
                     playPending = false
                     if (response.optJSONArray("candidates")?.length() ?: 0 > 0) {
@@ -711,6 +818,7 @@ class MainActivity :
             isCurrent = { generation == sourcesGeneration },
             done = { context, raw, response ->
                 sources = context to response
+                sourcesFromBeginning = false
                 engine?.setStreamsJson(StreamPayloads.prepareForEngine(raw))
             },
             failed = {
@@ -732,7 +840,11 @@ class MainActivity :
         val current = playback.session?.context
         val switching = context != null && current != null && current.mediaId == context.mediaId &&
             current.season == context.season && current.episode == context.episode
-        val startAt = if (switching) playback.snapshot().positionSecs else context?.resumeSecs() ?: 0.0
+        val startAt = when {
+            switching -> playback.snapshot().positionSecs
+            candidate != null && sourcesFromBeginning -> 0.0
+            else -> context?.resumeSecs() ?: 0.0
+        }
 
         if (candidate != null && context != null) {
             playPending = true
@@ -809,6 +921,7 @@ class MainActivity :
     private fun playTrailer(command: EngineCommand.PlayTrailer) {
         if (playback.mode == VelvetPlaybackController.Mode.MEDIA || playPending) return
         val generation = ++trailerGeneration
+        trailerMuteOverride = null
         // Dwell previews are silent; a deliberate press of the Trailer key gets sound.
         val muted = command.muted ?: (SystemClock.elapsedRealtime() - trailerKeyAt > TRAILER_KEY_WINDOW_MS)
 
@@ -823,14 +936,15 @@ class MainActivity :
             val hls = trailer.str("mime_type")?.contains("mpegurl", ignoreCase = true) == true
             playback.playTrailer(
                 url, trailer.str("title") ?: "Trailer",
-                if (hls) MimeTypes.APPLICATION_M3U8 else null, muted,
+                if (hls) MimeTypes.APPLICATION_M3U8 else null,
+                trailerMuteOverride ?: muted, command.rect,
             )
         }
 
         val direct = command.url?.let { BrainUrls.resolve(brainUrl, it) }
         when {
             direct != null && "/api/v1/trailer/" in direct -> brain.fetchTrailerAt(direct, ::start)
-            direct != null -> playback.playTrailer(direct, "Trailer", null, muted)
+            direct != null -> playback.playTrailer(direct, "Trailer", null, muted, command.rect)
             else -> command.mediaId?.let { id ->
                 withMedia(id) { item ->
                     if (generation != trailerGeneration) return@withMedia
@@ -903,6 +1017,9 @@ class MainActivity :
         val report = ProgressReports.build(context, positionSecs, durationSecs, ended) ?: return
         // Replaying right away must resume from here, even before the home refresh lands.
         mediaIndex[context.mediaId]?.put("progress", report)
+        episodeProgress.remember(
+            EpisodeProgress.tmdbIdOf(context), context.season, context.episode, report,
+        )
         brain.postProgress(report) { if (refreshAfter) brain.refreshHome() }
     }
 
@@ -1015,5 +1132,6 @@ class MainActivity :
         private const val SCRUB_REPEAT_STRIDE = 5
         private const val SEARCH_ART = 18
         private const val MAX_AUTO_FALLBACKS = 4
+        private const val MAX_BROWSED_ITEMS = 600
     }
 }

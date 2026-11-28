@@ -15,335 +15,137 @@ const stbiw = @cImport({
 const SIM_W: i32 = 1920;
 const SIM_H: i32 = 1080;
 
+const stbtt = @cImport({
+    @cInclude("stddef.h");
+    @cInclude("stb_truetype.h");
+});
+
+const FONT_BOLD_BYTES = @embedFile("font_bold");
+
+// -----------------------------------------------------------------------------
+// v2 fixtures
+// -----------------------------------------------------------------------------
 const SIM_HOME_JSON =
     \\{
     \\  "generated_at": "2026-11-28T02:27:00Z",
-    \\  "brain_name": "Velvet Brain",
+    \\  "brain_name": "Velvet Brain · linux-host",
     \\  "rails": [
-    \\    {
-    \\      "id": "continue_watching",
-    \\      "section": "continue",
-    \\      "title": "Continue Watching",
-    \\      "card_style": "landscape",
-    \\      "items": [
-    \\        {
-    \\          "id": "movie:9001",
-    \\          "ids": { "tmdb": 9001 },
-    \\          "kind": "movie",
-    \\          "title": "Constantine",
-    \\          "year": 2005,
-    \\          "premiered": "02/18/2005",
-    \\          "overview": "Supernatural exorcist John Constantine helps a skeptical detective uncover a dark demonic conspiracy beneath Los Angeles.",
-    \\          "rating": 7.6,
-    \\          "runtime_mins": 121,
-    \\          "certification": "R",
-    \\          "genres": ["Fantasy", "Thriller"],
-    \\          "palette": { "focus_rgb": [238, 154, 76], "ambient_rgb": [48, 22, 12], "on_focus_rgb": [12, 10, 16] },
-    \\          "progress": { "media_id": "movie:9001", "kind": "movie", "title": "Constantine", "position_secs": 3100, "duration_secs": 7260, "percent": 42.7, "watched": false, "last_played": "2026-11-28T01:00:00Z" }
-    \\        },
-    \\        {
-    \\          "id": "movie:9002",
-    \\          "ids": { "tmdb": 9002 },
-    \\          "kind": "movie",
-    \\          "title": "The Sea Beast",
-    \\          "year": 2022,
-    \\          "overview": "When a young girl stows away on the ship of a legendary sea monster hunter, they launch an epic journey into uncharted waters.",
-    \\          "rating": 7.5,
-    \\          "runtime_mins": 115,
-    \\          "certification": "PG",
-    \\          "genres": ["Animation", "Adventure"],
-    \\          "palette": { "focus_rgb": [86, 198, 228], "ambient_rgb": [14, 34, 48], "on_focus_rgb": [8, 12, 18] },
-    \\          "progress": { "media_id": "movie:9002", "kind": "movie", "title": "The Sea Beast", "position_secs": 4700, "duration_secs": 6900, "percent": 68.1, "watched": false, "last_played": "2026-11-28T01:10:00Z" }
-    \\        },
-    \\        {
-    \\          "id": "series:9003",
-    \\          "ids": { "tmdb": 9003 },
-    \\          "kind": "series",
-    \\          "title": "Severance",
-    \\          "year": 2025,
-    \\          "overview": "Mark leads a team of office workers whose memories have been surgically divided between their work and personal lives.",
-    \\          "rating": 8.7,
-    \\          "runtime_mins": 54,
-    \\          "certification": "TV-MA",
-    \\          "genres": ["Sci-Fi", "Mystery"],
-    \\          "palette": { "focus_rgb": [108, 224, 182], "ambient_rgb": [12, 38, 34], "on_focus_rgb": [8, 16, 14] },
-    \\          "progress": { "media_id": "series:9003", "kind": "series", "title": "Severance", "season": 2, "episode": 4, "position_secs": 1180, "duration_secs": 3240, "percent": 36.4, "watched": false, "last_played": "2026-11-28T00:50:00Z" }
-    \\        },
-    \\        {
-    \\          "id": "movie:9004",
-    \\          "ids": { "tmdb": 9004 },
-    \\          "kind": "movie",
-    \\          "title": "Multiverse of Madness",
-    \\          "year": 2022,
-    \\          "overview": "Doctor Strange traverses mind-bending alternate realities of the Multiverse to confront a mysterious new adversary.",
-    \\          "rating": 7.1,
-    \\          "runtime_mins": 126,
-    \\          "certification": "PG-13",
-    \\          "genres": ["Fantasy", "Action"],
-    \\          "palette": { "focus_rgb": [226, 86, 114], "ambient_rgb": [46, 14, 24], "on_focus_rgb": [248, 247, 252] },
-    \\          "progress": { "media_id": "movie:9004", "kind": "movie", "title": "Multiverse of Madness", "position_secs": 5400, "duration_secs": 7560, "percent": 71.4, "watched": false, "last_played": "2026-11-27T23:20:00Z" }
-    \\        },
-    \\        {
-    \\          "id": "anime:9005",
-    \\          "ids": { "tmdb": 9005 },
-    \\          "kind": "anime",
-    \\          "title": "Godzilla: Planet of Monsters",
-    \\          "year": 2024,
-    \\          "overview": "After twenty thousand years in deep space, humanity returns to reclaim an Earth ruled by colossal kaiju.",
-    \\          "rating": 7.8,
-    \\          "runtime_mins": 89,
-    \\          "certification": "TV-14",
-    \\          "genres": ["Anime", "Sci-Fi"],
-    \\          "palette": { "focus_rgb": [142, 134, 255], "ambient_rgb": [22, 20, 48], "on_focus_rgb": [248, 247, 252] },
-    \\          "progress": { "media_id": "anime:9005", "kind": "anime", "title": "Godzilla: Planet of Monsters", "position_secs": 1820, "duration_secs": 5340, "percent": 34.1, "watched": false, "last_played": "2026-11-27T22:15:00Z" }
-    \\        },
-    \\        {
-    \\          "id": "movie:9006",
-    \\          "ids": { "tmdb": 9006 },
-    \\          "kind": "movie",
-    \\          "title": "The War of the Rohirrim",
-    \\          "year": 2024,
-    \\          "overview": "A sudden attack by Wulf forces Helm Hammerhand and his people to make a daring last stand in the ancient stronghold of the Hornburg.",
-    \\          "rating": 7.9,
-    \\          "runtime_mins": 134,
-    \\          "certification": "PG-13",
-    \\          "genres": ["Animation", "Fantasy"],
-    \\          "palette": { "focus_rgb": [232, 198, 114], "ambient_rgb": [42, 34, 16], "on_focus_rgb": [14, 12, 8] },
-    \\          "progress": { "media_id": "movie:9006", "kind": "movie", "title": "The War of the Rohirrim", "position_secs": 2010, "duration_secs": 8040, "percent": 25.0, "watched": false, "last_played": "2026-11-27T21:10:00Z" }
-    \\        },
-    \\        {
-    \\          "id": "series:9007",
-    \\          "ids": { "tmdb": 9007 },
-    \\          "kind": "series",
-    \\          "title": "Silo",
-    \\          "year": 2025,
-    \\          "overview": "In a ruined and toxic future, thousands live in a giant silo deep underground governed by strict regulations.",
-    \\          "rating": 8.2,
-    \\          "runtime_mins": 56,
-    \\          "certification": "TV-MA",
-    \\          "genres": ["Sci-Fi", "Drama"],
-    \\          "palette": { "focus_rgb": [122, 184, 242], "ambient_rgb": [16, 28, 44], "on_focus_rgb": [10, 14, 20] },
-    \\          "progress": { "media_id": "series:9007", "kind": "series", "title": "Silo", "season": 2, "episode": 8, "position_secs": 2180, "duration_secs": 3360, "percent": 64.8, "watched": false, "last_played": "2026-11-27T20:10:00Z" }
-    \\        },
-    \\        {
-    \\          "id": "anime:9008",
-    \\          "ids": { "tmdb": 9008 },
-    \\          "kind": "anime",
-    \\          "title": "Frieren: Beyond Journey's End",
-    \\          "year": 2024,
-    \\          "overview": "After a ten-year quest to defeat the Demon King, elven mage Frieren begins a quiet new journey to understand humanity.",
-    \\          "rating": 9.1,
-    \\          "runtime_mins": 24,
-    \\          "certification": "TV-14",
-    \\          "genres": ["Anime", "Fantasy"],
-    \\          "palette": { "focus_rgb": [192, 134, 255], "ambient_rgb": [32, 18, 46], "on_focus_rgb": [248, 247, 252] },
-    \\          "progress": { "media_id": "anime:9008", "kind": "anime", "title": "Frieren", "season": 1, "episode": 19, "position_secs": 720, "duration_secs": 1440, "percent": 50.0, "watched": false, "last_played": "2026-11-27T19:40:00Z" }
-    \\        },
-    \\        {
-    \\          "id": "movie:9009",
-    \\          "ids": { "tmdb": 9009 },
-    \\          "kind": "movie",
-    \\          "title": "Blade Runner 2049",
-    \\          "year": 2017,
-    \\          "overview": "Young Blade Runner K's discovery of a long-buried secret leads him to track down former Blade Runner Rick Deckard.",
-    \\          "rating": 8.0,
-    \\          "runtime_mins": 164,
-    \\          "certification": "R",
-    \\          "genres": ["Sci-Fi", "Neo-Noir"],
-    \\          "palette": { "focus_rgb": [244, 146, 82], "ambient_rgb": [48, 24, 14], "on_focus_rgb": [14, 10, 8] },
-    \\          "progress": { "media_id": "movie:9009", "kind": "movie", "title": "Blade Runner 2049", "position_secs": 7800, "duration_secs": 9840, "percent": 79.2, "watched": false, "last_played": "2026-11-27T18:10:00Z" }
-    \\        }
-    \\      ]
-    \\    },
-    \\    {
-    \\      "id": "movies_trending",
-    \\      "section": "movies",
-    \\      "title": "Movies  ·  Trending Now",
-    \\      "card_style": "poster",
-    \\      "items": [
-    \\        {
-    \\          "id": "movie:1001",
-    \\          "ids": { "tmdb": 1001 },
-    \\          "kind": "movie",
-    \\          "title": "You Can See Everything",
-    \\          "year": 2026,
-    \\          "premiered": "10/16/2026",
-    \\          "overview": "Thirty-four days before she is sent to prison, notorious Silicon Valley founder Elizabeth Holmes invites a skeptical documentary film crew to shadow her final weeks of freedom.",
-    \\          "rating": 8.4,
-    \\          "runtime_mins": 175,
-    \\          "certification": "R",
-    \\          "director": "Nathan Fielder",
-    \\          "genres": ["Documentary"],
-    \\          "trailer_youtube_key": "velvet_tr_1001",
-    \\          "palette": { "focus_rgb": [238, 162, 78], "ambient_rgb": [46, 26, 12], "on_focus_rgb": [12, 10, 14] }
-    \\        },
-    \\        {
-    \\          "id": "movie:1002",
-    \\          "ids": { "tmdb": 1002 },
-    \\          "kind": "movie",
-    \\          "title": "The Odyssey",
-    \\          "year": 2026,
-    \\          "premiered": "07/17/2026",
-    \\          "overview": "After the fall of Troy, Odysseus embarks on a perilous ten-year voyage across mythic seas, facing sirens, cyclopes, and the wrath of Poseidon to return to Ithaca.",
-    \\          "rating": 8.8,
-    \\          "runtime_mins": 164,
-    \\          "certification": "PG-13",
-    \\          "director": "Christopher Nolan",
-    \\          "genres": ["Epic", "Adventure"],
-    \\          "trailer_youtube_key": "velvet_tr_1002",
-    \\          "palette": { "focus_rgb": [228, 86, 106], "ambient_rgb": [48, 14, 22], "on_focus_rgb": [248, 247, 252] },
-    \\          "progress": { "media_id": "movie:1002", "kind": "movie", "title": "The Odyssey", "position_secs": 9840, "duration_secs": 9840, "percent": 100.0, "watched": true, "last_played": "2026-11-26T20:00:00Z" }
-    \\        },
-    \\        {
-    \\          "id": "movie:1003",
-    \\          "ids": { "tmdb": 1003 },
-    \\          "kind": "movie",
-    \\          "title": "Heart of the Beast",
-    \\          "year": 2026,
-    \\          "premiered": "09/25/2026",
-    \\          "overview": "Stranded deep in the Alaskan wilderness after a catastrophic plane crash, a former Army Special Forces soldier and his retired combat dog fight to survive.",
-    \\          "rating": 7.9,
-    \\          "runtime_mins": 124,
-    \\          "certification": "R",
-    \\          "genres": ["Thriller", "Survival"],
-    \\          "trailer_youtube_key": "velvet_tr_1003",
-    \\          "palette": { "focus_rgb": [78, 206, 232], "ambient_rgb": [12, 34, 46], "on_focus_rgb": [8, 14, 20] }
-    \\        },
-    \\        {
-    \\          "id": "movie:1004",
-    \\          "ids": { "tmdb": 1004 },
-    \\          "kind": "movie",
-    \\          "title": "Wicker",
-    \\          "year": 2026,
-    \\          "premiered": "11/06/2026",
-    \\          "overview": "On a windswept coastal isle, an enigmatic artisan weaves a husband from reeds and seawater, awakening an eerie folklore that grips the entire fishing village.",
-    \\          "rating": 8.1,
-    \\          "runtime_mins": 118,
-    \\          "certification": "R",
-    \\          "genres": ["Drama", "Fantasy"],
-    \\          "trailer_youtube_key": "velvet_tr_1004",
-    \\          "palette": { "focus_rgb": [152, 134, 255], "ambient_rgb": [24, 20, 48], "on_focus_rgb": [248, 247, 252] }
-    \\        },
-    \\        {
-    \\          "id": "movie:1005",
-    \\          "ids": { "tmdb": 1005 },
-    \\          "kind": "movie",
-    \\          "title": "Guarding Stars",
-    \\          "year": 2026,
-    \\          "premiered": "11/13/2026",
-    \\          "overview": "An elite close-protection agent assigned to a reclusive observatory astronomer discovers a signal hidden in winter star charts.",
-    \\          "rating": 7.5,
-    \\          "runtime_mins": 112,
-    \\          "certification": "PG-13",
-    \\          "genres": ["Mystery", "Drama"],
-    \\          "palette": { "focus_rgb": [112, 224, 178], "ambient_rgb": [14, 38, 32], "on_focus_rgb": [8, 16, 14] }
-    \\        },
-    \\        {
-    \\          "id": "movie:1006",
-    \\          "ids": { "tmdb": 1006 },
-    \\          "kind": "movie",
-    \\          "title": "Spider-Man: Brand New Day",
-    \\          "year": 2026,
-    \\          "premiered": "07/31/2026",
-    \\          "overview": "Starting over in a New York City that no longer remembers Peter Parker, Spider-Man confronts a street-level syndicate armed with stolen alien tech.",
-    \\          "rating": 8.6,
-    \\          "runtime_mins": 146,
-    \\          "certification": "PG-13",
-    \\          "genres": ["Action", "Sci-Fi"],
-    \\          "palette": { "focus_rgb": [242, 96, 86], "ambient_rgb": [50, 14, 16], "on_focus_rgb": [248, 247, 252] },
-    \\          "progress": { "media_id": "movie:1006", "kind": "movie", "title": "Spider-Man", "position_secs": 3100, "duration_secs": 8760, "percent": 35.4, "watched": false, "last_played": "2026-11-25T20:00:00Z" }
-    \\        },
-    \\        {
-    \\          "id": "movie:1007",
-    \\          "ids": { "tmdb": 1007 },
-    \\          "kind": "movie",
-    \\          "title": "Dune: Messiah",
-    \\          "year": 2026,
-    \\          "premiered": "12/18/2026",
-    \\          "overview": "Twelve years after ascending the Golden Lion Throne, Paul Atreides faces a conspiracy among the Great Houses and the Bene Gesserit on Arrakis.",
-    \\          "rating": 9.0,
-    \\          "runtime_mins": 168,
-    \\          "certification": "PG-13",
-    \\          "genres": ["Sci-Fi", "Epic"],
-    \\          "palette": { "focus_rgb": [244, 184, 88], "ambient_rgb": [52, 32, 12], "on_focus_rgb": [14, 10, 6] }
-    \\        },
-    \\        {
-    \\          "id": "movie:1008",
-    \\          "ids": { "tmdb": 1008 },
-    \\          "kind": "movie",
-    \\          "title": "Resident Evil: Zero Hour",
-    \\          "year": 2026,
-    \\          "premiered": "09/18/2026",
-    \\          "overview": "A tactical rescue unit investigates an isolated mountain railway where an Umbrella bio-containment breach has begun.",
-    \\          "rating": 7.7,
-    \\          "runtime_mins": 114,
-    \\          "certification": "R",
-    \\          "genres": ["Horror", "Action"],
-    \\          "palette": { "focus_rgb": [214, 78, 128], "ambient_rgb": [40, 12, 24], "on_focus_rgb": [248, 247, 252] },
-    \\          "progress": { "media_id": "movie:1008", "kind": "movie", "title": "Resident Evil", "position_secs": 6840, "duration_secs": 6840, "percent": 100.0, "watched": true, "last_played": "2026-11-24T20:00:00Z" }
-    \\        },
-    \\        {
-    \\          "id": "movie:1009",
-    \\          "ids": { "tmdb": 1009 },
-    \\          "kind": "movie",
-    \\          "title": "Sunrise on the Reaping",
-    \\          "year": 2026,
-    \\          "premiered": "11/20/2026",
-    \\          "overview": "On the morning of the fiftieth Hunger Games, District 12 braces for twice as many tributes in the Second Quarter Quell.",
-    \\          "rating": 8.3,
-    \\          "runtime_mins": 152,
-    \\          "certification": "PG-13",
-    \\          "genres": ["Sci-Fi", "Thriller"],
-    \\          "palette": { "focus_rgb": [168, 122, 255], "ambient_rgb": [28, 18, 52], "on_focus_rgb": [248, 247, 252] }
-    \\        },
-    \\        {
-    \\          "id": "movie:1010",
-    \\          "ids": { "tmdb": 1010 },
-    \\          "kind": "movie",
-    \\          "title": "The Social Reckoning",
-    \\          "year": 2026,
-    \\          "premiered": "10/09/2026",
-    \\          "overview": "Inside a sprawling whistleblower investigation that exposes how algorithmic engagement reshaped global elections.",
-    \\          "rating": 8.0,
-    \\          "runtime_mins": 129,
-    \\          "certification": "R",
-    \\          "genres": ["Drama", "Biography"],
-    \\          "palette": { "focus_rgb": [92, 178, 248], "ambient_rgb": [14, 28, 48], "on_focus_rgb": [10, 14, 22] }
-    \\        },
-    \\        {
-    \\          "id": "movie:1011",
-    \\          "ids": { "tmdb": 1011 },
-    \\          "kind": "movie",
-    \\          "title": "Blade Runner: 2099",
-    \\          "year": 2026,
-    \\          "premiered": "10/30/2026",
-    \\          "overview": "In a neon-drenched Los Angeles on the brink of ecological collapse, a fugitive replicant tracks a vanished architect.",
-    \\          "rating": 8.7,
-    \\          "runtime_mins": 156,
-    \\          "certification": "R",
-    \\          "genres": ["Sci-Fi", "Neo-Noir"],
-    \\          "palette": { "focus_rgb": [246, 138, 72], "ambient_rgb": [48, 22, 14], "on_focus_rgb": [14, 10, 8] }
-    \\        },
-    \\        {
-    \\          "id": "movie:1012",
-    \\          "ids": { "tmdb": 1012 },
-    \\          "kind": "movie",
-    \\          "title": "Nocturne in Violet",
-    \\          "year": 2026,
-    \\          "premiered": "11/24/2026",
-    \\          "overview": "A concert pianist losing her hearing discovers an acoustic resonance chamber beneath a historic Vienna opera house.",
-    \\          "rating": 8.2,
-    \\          "runtime_mins": 116,
-    \\          "certification": "PG-13",
-    \\          "genres": ["Music", "Drama"],
-    \\          "palette": { "focus_rgb": [196, 118, 255], "ambient_rgb": [36, 16, 48], "on_focus_rgb": [248, 247, 252] }
-    \\        }
-    \\      ]
-    \\    }
+    \\    { "id": "continue-movies", "section": "movies", "title": "Continue Watching", "card_style": "landscape", "items": [
+    \\      { "id": "movie:9001", "ids": { "tmdb": 9001 }, "kind": "movie", "title": "Constantine", "year": 2005,
+    \\        "overview": "An occult detective and a policewoman uncover a war between angels and demons beneath Los Angeles.",
+    \\        "rating": 7.6, "runtime_mins": 121, "certification": "R", "genres": ["Fantasy", "Action", "Horror"], "director": "Francis Lawrence",
+    \\        "backdrop_path": "/sim/backdrop/constantine", "landscape_path": "/sim/backdrop/constantine", "clearlogo_path": "/sim/logo/constantine",
+    \\        "trailer_youtube_key": "abc",
+    \\        "palette": { "focus_rgb": [226, 128, 58], "ambient_rgb": [52, 22, 10], "on_focus_rgb": [12, 10, 16] },
+    \\        "progress": { "position_secs": 1846, "duration_secs": 7260, "percent": 25.4, "watched": false } },
+    \\      { "id": "movie:9002", "ids": { "tmdb": 9002 }, "kind": "movie", "title": "The Sea Beast", "year": 2022,
+    \\        "overview": "A young stowaway and a legendary hunter chart a course into uncharted waters.",
+    \\        "runtime_mins": 115, "certification": "PG", "genres": ["Animation", "Adventure"],
+    \\        "landscape_path": "/sim/backdrop/seabeast",
+    \\        "palette": { "focus_rgb": [72, 168, 204], "ambient_rgb": [12, 32, 42], "on_focus_rgb": [8, 12, 16] },
+    \\        "progress": { "position_secs": 4500, "duration_secs": 6900, "percent": 65.2, "watched": false } },
+    \\      { "id": "movie:9003", "ids": { "tmdb": 9003 }, "kind": "movie", "title": "Salt Road", "year": 2026,
+    \\        "overview": "Two sisters drive a failing truck across the salt flats to deliver one last cargo.",
+    \\        "runtime_mins": 104, "certification": "PG-13", "genres": ["Drama"],
+    \\        "landscape_path": "/sim/backdrop/saltroad",
+    \\        "palette": { "focus_rgb": [214, 196, 160], "ambient_rgb": [40, 34, 26], "on_focus_rgb": [8, 12, 16] },
+    \\        "progress": { "position_secs": 900, "duration_secs": 6240, "percent": 14.0, "watched": false } },
+    \\      { "id": "movie:9004", "ids": { "tmdb": 9004 }, "kind": "movie", "title": "Winter Atlas", "year": 2025,
+    \\        "overview": "A cartographer maps a frozen archipelago that keeps rearranging itself.",
+    \\        "runtime_mins": 132, "certification": "PG-13", "genres": ["Mystery"],
+    \\        "palette": { "focus_rgb": [150, 170, 196], "ambient_rgb": [18, 24, 34], "on_focus_rgb": [8, 12, 16] },
+    \\        "progress": { "position_secs": 5000, "duration_secs": 7900, "percent": 63.0, "watched": false } }
+    \\    ]},
+    \\    { "id": "continue-tv", "section": "tv", "title": "Continue Watching", "card_style": "landscape", "items": [
+    \\      { "id": "series:77001", "ids": { "tmdb": 77001 }, "kind": "series", "title": "The Glass Coast", "year": 2024,
+    \\        "overview": "A lighthouse keeper's daughter returns to a coastal town where the tide hides a decades-old secret.",
+    \\        "rating": 8.5, "certification": "TV-MA", "genres": ["Mystery", "Drama"], "clearlogo_path": "/sim/logo/glasscoast",
+    \\        "backdrop_path": "/sim/backdrop/glasscoast", "landscape_path": "/sim/backdrop/glasscoast",
+    \\        "palette": { "focus_rgb": [96, 150, 168], "ambient_rgb": [14, 26, 30], "on_focus_rgb": [8, 12, 16] },
+    \\        "progress": { "season": 1, "episode": 6, "position_secs": 1200, "duration_secs": 2880, "percent": 41.0, "watched": false } }
+    \\    ]},
+    \\    { "id": "continue-anime", "section": "anime", "title": "Continue Watching", "card_style": "landscape", "items": [] }
     \\  ]
     \\}
 ;
 
+const FeedSpec = struct { title: []const u8, year: u16, cert: []const u8, mins: u16, rgb: [3]u8, amb: [3]u8 };
+
+const MOVIE_FEED = [_]FeedSpec{
+    .{ .title = "The Odyssey", .year = 2026, .cert = "R", .mins = 173, .rgb = .{ 224, 120, 52 }, .amb = .{ 56, 22, 10 } },
+    .{ .title = "Glass Harbor", .year = 2026, .cert = "PG-13", .mins = 118, .rgb = .{ 92, 140, 168 }, .amb = .{ 14, 24, 32 } },
+    .{ .title = "Midnight Cartographer", .year = 2025, .cert = "PG-13", .mins = 126, .rgb = .{ 120, 104, 168 }, .amb = .{ 22, 18, 36 } },
+    .{ .title = "The Last Lighthouse", .year = 2026, .cert = "PG", .mins = 101, .rgb = .{ 206, 170, 96 }, .amb = .{ 38, 30, 14 } },
+    .{ .title = "Ember & Ash", .year = 2026, .cert = "R", .mins = 134, .rgb = .{ 196, 72, 48 }, .amb = .{ 44, 14, 10 } },
+    .{ .title = "Paper Moons", .year = 2024, .cert = "PG-13", .mins = 109, .rgb = .{ 212, 196, 170 }, .amb = .{ 36, 32, 26 } },
+    .{ .title = "The Quiet Engine", .year = 2026, .cert = "R", .mins = 141, .rgb = .{ 120, 150, 120 }, .amb = .{ 18, 26, 18 } },
+    .{ .title = "Northern Verse", .year = 2025, .cert = "PG-13", .mins = 117, .rgb = .{ 110, 160, 190 }, .amb = .{ 12, 22, 32 } },
+    .{ .title = "Copper Sky", .year = 2026, .cert = "PG-13", .mins = 122, .rgb = .{ 200, 120, 70 }, .amb = .{ 40, 20, 12 } },
+    .{ .title = "Hollow Bell", .year = 2026, .cert = "R", .mins = 98, .rgb = .{ 150, 140, 120 }, .amb = .{ 26, 24, 20 } },
+    .{ .title = "Low Tide Hotel", .year = 2025, .cert = "R", .mins = 112, .rgb = .{ 90, 150, 150 }, .amb = .{ 12, 28, 28 } },
+    .{ .title = "The Orchard Line", .year = 2026, .cert = "PG", .mins = 104, .rgb = .{ 170, 180, 100 }, .amb = .{ 26, 30, 14 } },
+    .{ .title = "Signal Fire", .year = 2026, .cert = "PG-13", .mins = 128, .rgb = .{ 220, 110, 60 }, .amb = .{ 46, 18, 10 } },
+    .{ .title = "Small Hours", .year = 2024, .cert = "R", .mins = 95, .rgb = .{ 130, 120, 160 }, .amb = .{ 20, 18, 30 } },
+    .{ .title = "Marigold", .year = 2026, .cert = "PG", .mins = 99, .rgb = .{ 226, 170, 70 }, .amb = .{ 40, 28, 10 } },
+    .{ .title = "Iron Garden", .year = 2025, .cert = "PG-13", .mins = 137, .rgb = .{ 140, 150, 150 }, .amb = .{ 22, 24, 26 } },
+    .{ .title = "Afterglow", .year = 2026, .cert = "PG-13", .mins = 111, .rgb = .{ 210, 140, 120 }, .amb = .{ 40, 22, 20 } },
+    .{ .title = "The Ninth Wave", .year = 2026, .cert = "PG-13", .mins = 146, .rgb = .{ 80, 120, 170 }, .amb = .{ 10, 18, 34 } },
+};
+
+const SIM_DISCOVERY_JSON =
+    \\{"categories":[
+    \\ {"id":"genre:movie:53","label":"Thriller","group":"genre","section":"movies"},
+    \\ {"id":"genre:movie:27","label":"Horror","group":"genre","section":"movies"},
+    \\ {"id":"genre:movie:878","label":"Sci-Fi","group":"genre","section":"movies"},
+    \\ {"id":"genre:movie:28","label":"Action","group":"genre","section":"movies"},
+    \\ {"id":"genre:movie:35","label":"Comedy","group":"genre","section":"movies"},
+    \\ {"id":"genre:movie:18","label":"Drama","group":"genre","section":"movies"},
+    \\ {"id":"genre:movie:9648","label":"Mystery","group":"genre","section":"movies"},
+    \\ {"id":"genre:movie:80","label":"Crime","group":"genre","section":"movies"},
+    \\ {"id":"genre:movie:14","label":"Fantasy","group":"genre","section":"movies"},
+    \\ {"id":"genre:movie:16","label":"Animation","group":"genre","section":"movies"},
+    \\ {"id":"boxoffice_movies","label":"Box Office Top 10","group":"list","section":"movies"},
+    \\ {"id":"blockbusters","label":"All-Time Blockbusters","group":"list","section":"movies"},
+    \\ {"id":"top_rated_movies","label":"Top Rated Classics","group":"list","section":"movies"},
+    \\ {"id":"now_playing_movies","label":"In Theaters Now","group":"list","section":"movies"}
+    \\]}
+;
+
+const SIM_SERIES_JSON =
+    \\{"item":{"id":"series:77001","ids":{"tmdb":77001},"kind":"series","title":"The Glass Coast","year":2024,"certification":"TV-MA","rating":8.5,
+    \\  "overview":"A lighthouse keeper's daughter returns to the coastal town she fled, where every low tide uncovers another piece of the night her mother vanished.",
+    \\  "clearlogo_path":"/sim/logo/glasscoast","backdrop_path":"/sim/backdrop/glasscoast",
+    \\  "palette":{"focus_rgb":[96,150,168],"ambient_rgb":[14,26,30],"on_focus_rgb":[8,12,16]}},
+    \\ "seasons":[
+    \\  {"season_number":1,"name":"Season 1","overview":"","air_date":"2024-03-01","episode_count":8,"poster_path":null,"watched_count":5,"in_progress_episode":6},
+    \\  {"season_number":2,"name":"Season 2","overview":"","air_date":"2026-03-01","episode_count":6,"poster_path":null,"watched_count":0,"in_progress_episode":null}
+    \\ ],
+    \\ "active_season":1,
+    \\ "episodes":[
+    \\  {"season":1,"episode":1,"title":"Slack Water","overview":"Mara returns home for a funeral and finds the lighthouse lamp burning.","runtime_mins":52,"still_path":"/sim/still/1","progress":{"percent":100.0,"watched":true}},
+    \\  {"season":1,"episode":2,"title":"The Keeper's Log","overview":"An old logbook names a boat that never existed.","runtime_mins":48,"still_path":"/sim/still/2","progress":{"percent":100.0,"watched":true}},
+    \\  {"season":1,"episode":3,"title":"Spring Tide","overview":"The harbor floods and a sealed room opens.","runtime_mins":47,"still_path":"/sim/still/3","progress":{"percent":100.0,"watched":true}},
+    \\  {"season":1,"episode":4,"title":"Foghorn","overview":"Someone is signalling from the reef at night.","runtime_mins":50,"still_path":"/sim/still/4","progress":{"percent":100.0,"watched":true}},
+    \\  {"season":1,"episode":5,"title":"Undertow","overview":"Mara confronts the harbormaster about the night of the storm.","runtime_mins":49,"still_path":"/sim/still/5","progress":{"percent":100.0,"watched":true}},
+    \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"A diver brings up a locked tin box from the wreck, and the town's careful silence finally starts to crack under the weight of what is inside.","runtime_mins":51,"still_path":"/sim/still/6","progress":{"percent":41.0,"watched":false}},
+    \\  {"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","runtime_mins":53,"still_path":"/sim/still/7","progress":null},
+    \\  {"season":1,"episode":8,"title":"High Water Mark","overview":"The tide turns.","runtime_mins":58,"still_path":"/sim/still/8","progress":null}
+    \\ ],
+    \\ "next_up":{"season":1,"episode":6,"title":"What the Water Keeps","resume_secs":1250.0,"is_resume":true}}
+;
+
+const SIM_SEARCH_HOME_JSON =
+    \\{"brain_name":"Velvet Brain · linux-host","rails":[{"id":"search","section":"search","title":"Search: sa","card_style":"poster","items":[
+    \\ {"id":"movie:9003","kind":"movie","title":"Salt Road","year":2026,"palette":{"focus_rgb":[214,196,160],"ambient_rgb":[40,34,26]}},
+    \\ {"id":"movie:501","kind":"movie","title":"Saffron Dunes","year":2025,"palette":{"focus_rgb":[220,150,70],"ambient_rgb":[44,26,10]}},
+    \\ {"id":"series:502","kind":"series","title":"Salt & Silver","year":2023,"palette":{"focus_rgb":[150,170,180],"ambient_rgb":[20,26,30]}},
+    \\ {"id":"movie:503","kind":"movie","title":"Sanctuary Line","year":2026,"palette":{"focus_rgb":[120,140,110],"ambient_rgb":[18,24,16]}},
+    \\ {"id":"anime:504","kind":"anime","title":"Sakura Signal","year":2024,"palette":{"focus_rgb":[210,140,160],"ambient_rgb":[40,20,26]}},
+    \\ {"id":"movie:505","kind":"movie","title":"Sand Castles","year":2022,"palette":{"focus_rgb":[200,170,120],"ambient_rgb":[36,30,20]}},
+    \\ {"id":"series:506","kind":"series","title":"Saturn Station","year":2026,"palette":{"focus_rgb":[110,120,170],"ambient_rgb":[16,18,32]}},
+    \\ {"id":"movie:507","kind":"movie","title":"Savage Garden","year":2025,"palette":{"focus_rgb":[150,170,90],"ambient_rgb":[24,30,12]}}
+    \\]}]}
+;
 const SIM_STREAMS_JSON =
     \\{
     \\  "elapsed_ms": 284,
@@ -514,12 +316,189 @@ const EglHeadless = struct {
         _ = egl.eglTerminate(self.display);
     }
 };
+fn resolveMediaDir(allocator: std.mem.Allocator) ![]u8 {
+    // Support invoking from either repo root or client-tv/engine
+    if (std.fs.cwd().access(".local-design", .{})) |_| {
+        try std.fs.cwd().makePath(".local-design/design/velvet/media");
+        return try allocator.dupe(u8, ".local-design/design/velvet/media");
+    } else |_| {}
+    try std.fs.cwd().makePath("../../.local-design/design/velvet/media");
+    return try allocator.dupe(u8, "../../.local-design/design/velvet/media");
+}
 
+fn buildMovieFeedJson(allocator: std.mem.Allocator, feed: []const u8, title: []const u8, first: usize, n: usize) ![]u8 {
+    var list = std.ArrayList(u8).init(allocator);
+    errdefer list.deinit();
+    const w = list.writer();
+    try std.fmt.format(w, "{{\"feed\":\"{s}\",\"title\":\"{s}\",\"section\":\"movies\",\"page\":1,\"has_more\":true,\"items\":[", .{ feed, title });
+    for (0..n) |k| {
+        const i = (first + k) % MOVIE_FEED.len;
+        const sp = MOVIE_FEED[i];
+        if (k > 0) try w.writeAll(",");
+        try std.fmt.format(w,
+            \\{{"id":"movie:{d}","ids":{{"tmdb":{d}}},"kind":"movie","title":"{s}","year":{d},"certification":"{s}","runtime_mins":{d},
+            \\"overview":"After the war, a weary captain fights his way home across seas ruled by gods and monsters.",
+            \\"genres":["Adventure","Drama"],"backdrop_path":"/sim/backdrop/feed{d}","trailer_youtube_key":"k{d}",
+            \\"clearlogo_path":"/sim/logo/feed{d}",
+            \\"palette":{{"focus_rgb":[{d},{d},{d}],"ambient_rgb":[{d},{d},{d}],"on_focus_rgb":[8,8,8]}}}}
+        , .{ 1000 + i, 1000 + i, sp.title, sp.year, sp.cert, sp.mins, i, i, i, sp.rgb[0], sp.rgb[1], sp.rgb[2], sp.amb[0], sp.amb[1], sp.amb[2] });
+    }
+    try w.writeAll("]}");
+    return list.toOwnedSlice();
+}
+
+fn buildTvFeedJson(allocator: std.mem.Allocator) ![]u8 {
+    return allocator.dupe(u8,
+        \\{"feed":"trending_tv","title":"Trending Shows","section":"tv","page":1,"has_more":false,"items":[
+        \\ {"id":"series:77001","ids":{"tmdb":77001},"kind":"series","title":"The Glass Coast","year":2024,"certification":"TV-MA","rating":8.5,
+        \\  "overview":"A lighthouse keeper's daughter returns to a coastal town where the tide hides a decades-old secret.",
+        \\  "clearlogo_path":"/sim/logo/glasscoast","backdrop_path":"/sim/backdrop/glasscoast",
+        \\  "palette":{"focus_rgb":[96,150,168],"ambient_rgb":[14,26,30],"on_focus_rgb":[8,12,16]}},
+        \\ {"id":"series:77002","ids":{"tmdb":77002},"kind":"series","title":"Paper Kingdoms","year":2025,"certification":"TV-14","rating":7.9,"overview":"",
+        \\  "palette":{"focus_rgb":[200,160,110],"ambient_rgb":[36,26,16],"on_focus_rgb":[8,12,16]}}
+        \\]}
+    );
+}
+
+fn hashF(x: u32) f32 {
+    var v = x;
+    v ^= v >> 16;
+    v *%= 0x7feb352d;
+    v ^= v >> 15;
+    v *%= 0x846ca68b;
+    v ^= v >> 16;
+    return @as(f32, @floatFromInt(v & 0xFFFF)) / 65535.0;
+}
+
+/// Painterly procedural "film still": graded sky, hot key light, layered silhouettes, grain.
+fn paintStill(out: []u8, w: usize, h: usize, seed: u32, focus: [3]u8, ambient: [3]u8) void {
+    const fr = @as(f32, @floatFromInt(focus[0])) / 255.0;
+    const fg = @as(f32, @floatFromInt(focus[1])) / 255.0;
+    const fb = @as(f32, @floatFromInt(focus[2])) / 255.0;
+    const ar = @as(f32, @floatFromInt(ambient[0])) / 255.0;
+    const ag = @as(f32, @floatFromInt(ambient[1])) / 255.0;
+    const ab = @as(f32, @floatFromInt(ambient[2])) / 255.0;
+    const sx = 0.55 + 0.25 * hashF(seed +% 3);
+    const sy = 0.30 + 0.15 * hashF(seed +% 7);
+    const fw: f32 = @floatFromInt(w);
+    const fh: f32 = @floatFromInt(h);
+    const ph = hashF(seed +% 13) * 6.28;
+    for (0..h) |yi| {
+        const v = (@as(f32, @floatFromInt(yi)) + 0.5) / fh;
+        for (0..w) |xi| {
+            const u = (@as(f32, @floatFromInt(xi)) + 0.5) / fw;
+            const dx = (u - sx) * (fw / fh);
+            const dy = v - sy;
+            const d = @sqrt(dx * dx + dy * dy);
+            const key = @exp(-d * 3.2) * 0.95 + @exp(-d * 11.0) * 0.6;
+            var r = ar * (1.3 - v * 0.6) + fr * key;
+            var g = ag * (1.3 - v * 0.6) + fg * key * 0.92;
+            var b = ab * (1.3 - v * 0.6) + fb * key * 0.85;
+            const ridge = 0.62 + 0.06 * @sin(u * 5.0 + ph) + 0.03 * @sin(u * 13.0 + ph * 2.0);
+            if (v > ridge) {
+                r *= 0.32;
+                g *= 0.30;
+                b *= 0.30;
+            }
+            const ridge2 = 0.78 + 0.04 * @cos(u * 7.0 + ph);
+            if (v > ridge2) {
+                r *= 0.5;
+                g *= 0.5;
+                b *= 0.5;
+            }
+            const grain = (hashF(@truncate((yi *% 73856093) ^ (xi *% 19349663) ^ @as(usize, seed))) - 0.5) * 0.03;
+            const off = (yi * w + xi) * 4;
+            out[off + 0] = @intFromFloat(std.math.clamp((r / (1.0 + r * 0.5) + grain) * 255.0, 0.0, 255.0));
+            out[off + 1] = @intFromFloat(std.math.clamp((g / (1.0 + g * 0.5) + grain) * 255.0, 0.0, 255.0));
+            out[off + 2] = @intFromFloat(std.math.clamp((b / (1.0 + b * 0.5) + grain) * 255.0, 0.0, 255.0));
+            out[off + 3] = 255;
+        }
+    }
+}
+
+fn uploadStill(allocator: std.mem.Allocator, eng: *engine_mod.VelvetEngine, key: []const u8, seed: u32, focus: [3]u8, ambient: [3]u8) !void {
+    const w: usize = 480;
+    const h: usize = 270;
+    const buf = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(buf);
+    paintStill(buf, w, h, seed, focus, ambient);
+    eng.uploadTextureRgba(key, @intCast(w), @intCast(h), buf);
+}
+
+/// Rasterizes a spaced uppercase wordmark into a white straight-alpha RGBA "Clearlogo" texture.
+fn uploadLogo(allocator: std.mem.Allocator, eng: *engine_mod.VelvetEngine, key: []const u8, label: []const u8, px: f32, spacing: f32) !void {
+    var info: stbtt.stbtt_fontinfo = undefined;
+    if (stbtt.stbtt_InitFont(&info, FONT_BOLD_BYTES.ptr, 0) == 0) return error.FontInitFailed;
+    const scale = stbtt.stbtt_ScaleForPixelHeight(&info, px);
+    var asc: c_int = 0;
+    var desc: c_int = 0;
+    var lg: c_int = 0;
+    stbtt.stbtt_GetFontVMetrics(&info, &asc, &desc, &lg);
+    var width: f32 = 0;
+    for (label) |ch| {
+        var adv: c_int = 0;
+        var lsb: c_int = 0;
+        stbtt.stbtt_GetCodepointHMetrics(&info, ch, &adv, &lsb);
+        width += @as(f32, @floatFromInt(adv)) * scale + spacing;
+    }
+    const pad: usize = 8;
+    const w: usize = @as(usize, @intFromFloat(@ceil(width))) + pad * 2;
+    const h: usize = @as(usize, @intFromFloat(@ceil(@as(f32, @floatFromInt(asc - desc)) * scale))) + pad * 2;
+    const alpha = try allocator.alloc(u8, w * h);
+    defer allocator.free(alpha);
+    @memset(alpha, 0);
+    const baseline: f32 = @as(f32, @floatFromInt(asc)) * scale + @as(f32, @floatFromInt(pad));
+    var pen: f32 = @floatFromInt(pad);
+    const glyph = try allocator.alloc(u8, 512 * 512);
+    defer allocator.free(glyph);
+    for (label) |ch| {
+        var x0: c_int = 0;
+        var y0: c_int = 0;
+        var x1: c_int = 0;
+        var y1: c_int = 0;
+        stbtt.stbtt_GetCodepointBitmapBox(&info, ch, scale, scale, &x0, &y0, &x1, &y1);
+        const gw: usize = @intCast(@max(0, x1 - x0));
+        const gh: usize = @intCast(@max(0, y1 - y0));
+        if (gw > 0 and gh > 0 and gw <= 512 and gh <= 512) {
+            stbtt.stbtt_MakeCodepointBitmap(&info, glyph.ptr, @intCast(gw), @intCast(gh), @intCast(gw), scale, scale, ch);
+            const ox: i32 = @as(i32, @intFromFloat(pen)) + x0;
+            const oy: i32 = @as(i32, @intFromFloat(baseline)) + y0;
+            for (0..gh) |gy| {
+                for (0..gw) |gx| {
+                    const tx = ox + @as(i32, @intCast(gx));
+                    const ty = oy + @as(i32, @intCast(gy));
+                    if (tx < 0 or ty < 0 or tx >= w or ty >= h) continue;
+                    const di = @as(usize, @intCast(ty)) * w + @as(usize, @intCast(tx));
+                    alpha[di] = @max(alpha[di], glyph[gy * gw + gx]);
+                }
+            }
+        }
+        var adv: c_int = 0;
+        var lsb: c_int = 0;
+        stbtt.stbtt_GetCodepointHMetrics(&info, ch, &adv, &lsb);
+        pen += @as(f32, @floatFromInt(adv)) * scale + spacing;
+    }
+    const rgba = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(rgba);
+    for (0..w * h) |i| {
+        rgba[i * 4 + 0] = 250;
+        rgba[i * 4 + 1] = 246;
+        rgba[i * 4 + 2] = 238;
+        rgba[i * 4 + 3] = alpha[i];
+    }
+    eng.uploadTextureRgba(key, @intCast(w), @intCast(h), rgba);
+}
+
+const Composite = enum { none, cinema_still };
+
+/// Reads back the FBO; `cinema_still` composites the engine's RGBA over a simulated SurfaceView frame
+/// wherever alpha < 1 (verifying zero-copy punch-through), after asserting alpha at `probe`.
 fn capturePng(
     allocator: std.mem.Allocator,
     fbo: gl.GLuint,
     out_path: []const u8,
-    composite_over_cinema_still: bool,
+    mode: Composite,
+    probe: ?[2]usize,
 ) !void {
     gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
     const total = @as(usize, @intCast(SIM_W)) * @as(usize, @intCast(SIM_H)) * 4;
@@ -537,24 +516,24 @@ fn capturePng(
         @memcpy(flipped[y * row_bytes .. (y + 1) * row_bytes], raw[src_y * row_bytes .. (src_y + 1) * row_bytes]);
     }
 
-    if (composite_over_cinema_still) {
-        // Verify zero-copy transparent center alpha before compositing!
-        const center_off = (540 * @as(usize, @intCast(SIM_W)) + 960) * 4;
-        const center_alpha = flipped[center_off + 3];
-        std.debug.print("  [velvet-sim] Playback OSD center pixel alpha = {d} (expected 0 for zero-copy SurfaceView)\n", .{center_alpha});
-        if (center_alpha != 0) return error.PlaybackOsdNotTransparent;
+    if (probe) |pt| {
+        const off = (pt[1] * @as(usize, @intCast(SIM_W)) + pt[0]) * 4;
+        std.debug.print("  [velvet-sim] alpha at ({d},{d}) = {d} (expected 0 for SurfaceView punch-through)\n", .{ pt[0], pt[1], flipped[off + 3] });
+        if (flipped[off + 3] != 0) return error.VideoHoleNotTransparent;
+    }
 
-        // Composite engine's transparent OSD RGBA over a simulated 4K Dolby Vision cinema still
+    if (mode == .cinema_still) {
         const fw: f32 = @floatFromInt(SIM_W);
         const fh: f32 = @floatFromInt(SIM_H);
         for (0..@intCast(SIM_H)) |yi| {
             const v = @as(f32, @floatFromInt(yi)) / fh;
             for (0..@intCast(SIM_W)) |xi| {
+                const off = (yi * @as(usize, @intCast(SIM_W)) + xi) * 4;
+                if (flipped[off + 3] == 255) continue;
                 const u = @as(f32, @floatFromInt(xi)) / fw;
-                // Simulated warm desert dusk anamorphic cinema frame (2.39:1 letterboxed)
                 var bg_r: f32 = 0.015;
                 var bg_g: f32 = 0.014;
-                var bg_b: f32 = 0.022;
+                var bg_b: f32 = 0.012;
                 if (v > 0.11 and v < 0.89) {
                     const dx = (u - 0.64) * 1.77;
                     const dy = v - 0.44;
@@ -563,33 +542,27 @@ fn capturePng(
                     const horizon = @exp(-@abs(v - 0.56) * 8.0) * 0.35;
                     bg_r = 0.08 + sun * 0.92 + horizon * 0.68;
                     bg_g = 0.06 + sun * 0.52 + horizon * 0.34;
-                    bg_b = 0.11 + sun * 0.24 + (1.0 - v) * 0.14;
-                    // Distant dune silhouettes
+                    bg_b = 0.07 + sun * 0.24 + (1.0 - v) * 0.10;
                     const dune = 0.60 + 0.045 * @sin(u * 6.2) + 0.02 * @cos(u * 14.0);
                     if (v > dune) {
                         bg_r *= 0.30;
                         bg_g *= 0.26;
                         bg_b *= 0.30;
                     }
-                    // Subtle filmic tone curve
                     bg_r = bg_r / (1.0 + bg_r * 0.55);
                     bg_g = bg_g / (1.0 + bg_g * 0.55);
                     bg_b = bg_b / (1.0 + bg_b * 0.55);
                 }
-
-                const off = (yi * @as(usize, @intCast(SIM_W)) + xi) * 4;
                 const a = @as(f32, @floatFromInt(flipped[off + 3])) / 255.0;
-                const fg_r = @as(f32, @floatFromInt(flipped[off + 0])) / 255.0;
-                const fg_g = @as(f32, @floatFromInt(flipped[off + 1])) / 255.0;
-                const fg_b = @as(f32, @floatFromInt(flipped[off + 2])) / 255.0;
-
-                const out_r = fg_r * a + bg_r * (1.0 - a);
-                const out_g = fg_g * a + bg_g * (1.0 - a);
-                const out_b = fg_b * a + bg_b * (1.0 - a);
-
-                flipped[off + 0] = @intFromFloat(std.math.clamp(out_r * 255.0, 0.0, 255.0));
-                flipped[off + 1] = @intFromFloat(std.math.clamp(out_g * 255.0, 0.0, 255.0));
-                flipped[off + 2] = @intFromFloat(std.math.clamp(out_b * 255.0, 0.0, 255.0));
+                for (0..3) |ci| {
+                    const fgc = @as(f32, @floatFromInt(flipped[off + ci])) / 255.0;
+                    const bgc = switch (ci) {
+                        0 => bg_r,
+                        1 => bg_g,
+                        else => bg_b,
+                    };
+                    flipped[off + ci] = @intFromFloat(std.math.clamp((fgc * a + bgc * (1.0 - a)) * 255.0, 0.0, 255.0));
+                }
                 flipped[off + 3] = 255;
             }
         }
@@ -601,15 +574,30 @@ fn capturePng(
     if (ok == 0) return error.PngWriteFailed;
 }
 
-fn resolveMediaDir(allocator: std.mem.Allocator) ![]u8 {
-    // Support invoking from either repo root or client-tv/engine
-    if (std.fs.cwd().access(".local-design", .{})) |_| {
-        try std.fs.cwd().makePath(".local-design/design/velvet/media");
-        return try allocator.dupe(u8, ".local-design/design/velvet/media");
-    } else |_| {}
-    try std.fs.cwd().makePath("../../.local-design/design/velvet/media");
-    return try allocator.dupe(u8, "../../.local-design/design/velvet/media");
-}
+const Sim = struct {
+    allocator: std.mem.Allocator,
+    eng: *engine_mod.VelvetEngine,
+    fbo: gl.GLuint,
+    media_dir: []const u8,
+    count: usize = 0,
+
+    fn dpad(self: *Sim, a: core.DpadAction) void {
+        self.eng.onDpad(@intFromEnum(a));
+    }
+
+    fn settle(self: *Sim, frames: usize) void {
+        for (0..frames) |_| self.eng.frame(1.0 / 60.0);
+        while (self.eng.pollCommand()) |c| self.allocator.free(c);
+    }
+
+    fn shot(self: *Sim, name: []const u8, mode: Composite, probe: ?[2]usize) !void {
+        const p = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.media_dir, name });
+        defer self.allocator.free(p);
+        try capturePng(self.allocator, self.fbo, p, mode, probe);
+        self.count += 1;
+        std.debug.print("[velvet-sim] Wrote {s}\n", .{p});
+    }
+};
 
 pub fn main() !void {
     const allocator = std.heap.c_allocator;
@@ -621,104 +609,140 @@ pub fn main() !void {
 
     const renderer_str = gl.glGetString(gl.GL_RENDERER);
     if (renderer_str != null) {
-        std.debug.print("[velvet-sim] Headless EGL + GLES 3.2 ready: {s}\n", .{std.mem.span(renderer_str)});
+        std.debug.print("[velvet-sim] Headless EGL + GLES ready: {s}\n", .{std.mem.span(renderer_str)});
     }
 
     const eng = try engine_mod.VelvetEngine.init(allocator, SIM_W, SIM_H);
     defer eng.deinit();
+    std.debug.print("[velvet-sim] Text atlas rows used: {d}/1024, dropped glyphs: {d}\n", .{ eng.renderer.text_atlas.used_rows, eng.renderer.text_atlas.overflow_glyphs });
 
-    // Deterministic living-room wall clock (2:27 AM -> 175m movie ends at 5:22 AM)
-    eng.state.clock.setFixed(2, 27);
+    var sim = Sim{ .allocator = allocator, .eng = eng, .fbo = headless.fbo, .media_dir = media_dir };
+
+    // Deterministic living-room clock (8:42 PM)
+    eng.state.clock.setFixed(20, 42);
+
+    // Simulated brain artwork: painterly backdrops/stills + rasterized Clearlogos
+    for (MOVIE_FEED, 0..) |sp, i| {
+        const key = try std.fmt.allocPrint(allocator, "/sim/backdrop/feed{d}", .{i});
+        defer allocator.free(key);
+        try uploadStill(allocator, eng, key, @intCast(i * 7919 + 17), sp.rgb, sp.amb);
+    }
+    try uploadStill(allocator, eng, "/sim/backdrop/constantine", 4242, .{ 226, 128, 58 }, .{ 52, 22, 10 });
+    try uploadStill(allocator, eng, "/sim/backdrop/seabeast", 777, .{ 72, 168, 204 }, .{ 12, 32, 42 });
+    try uploadStill(allocator, eng, "/sim/backdrop/saltroad", 31337, .{ 214, 196, 160 }, .{ 40, 34, 26 });
+    try uploadStill(allocator, eng, "/sim/backdrop/glasscoast", 9090, .{ 96, 150, 168 }, .{ 14, 26, 30 });
+    for (1..9) |ep| {
+        const key = try std.fmt.allocPrint(allocator, "/sim/still/{d}", .{ep});
+        defer allocator.free(key);
+        try uploadStill(allocator, eng, key, @intCast(ep * 104729), .{ 96 + @as(u8, @intCast(ep * 12)), 150, 168 - @as(u8, @intCast(ep * 8)) }, .{ 14, 26, 30 });
+    }
+    try uploadLogo(allocator, eng, "/sim/logo/feed0", "THE ODYSSEY", 132, 22);
+    try uploadLogo(allocator, eng, "/sim/logo/constantine", "CONSTANTINE", 120, 16);
+    try uploadLogo(allocator, eng, "/sim/logo/glasscoast", "THE GLASS COAST", 110, 14);
+
     eng.setHomeJson(SIM_HOME_JSON);
+    eng.setDiscoveryJson(SIM_DISCOVERY_JSON);
+    sim.settle(30);
 
-    // 1. Capture `home-continue.png` (Continue Watching 3-col 16:9 landscape wall)
-    for (0..30) |_| eng.frame(1.0 / 60.0);
-    {
-        const p = try std.fmt.allocPrint(allocator, "{s}/home-continue.png", .{media_dir});
-        defer allocator.free(p);
-        try capturePng(allocator, headless.fbo, p, false);
-        std.debug.print("[velvet-sim] Wrote {s}\n", .{p});
-    }
+    // 1. Continue Watching (3-col 16:9 wall)
+    try sim.shot("v2-continue.png", .none, null);
 
-    // 2. Navigate to Browse / FlixInfo mode (`Movies -> Trending`) & capture `home-movies-focus.png`
-    eng.onDpad(@intFromEnum(core.DpadAction.up)); // focus top_tabs
-    eng.onDpad(@intFromEnum(core.DpadAction.right)); // Trending
-    eng.onDpad(@intFromEnum(core.DpadAction.down)); // enter 6-col poster grid on "You Can See Everything"
-    for (0..36) |_| eng.frame(1.0 / 60.0); // settle spring + 0.6s trailer dwell bar fill
-    {
-        const p = try std.fmt.allocPrint(allocator, "{s}/home-movies-focus.png", .{media_dir});
-        defer allocator.free(p);
-        try capturePng(allocator, headless.fbo, p, false);
-        std.debug.print("[velvet-sim] Wrote {s}\n", .{p});
-    }
+    // 2. Browse: Movies -> Trending feed (6-col infinite poster wall)
+    sim.dpad(.up);
+    sim.dpad(.right);
+    const trending = try buildMovieFeedJson(allocator, "trending_movies", "Trending Now", 0, 18);
+    defer allocator.free(trending);
+    eng.setFeedJson(trending, false);
+    sim.dpad(.down);
+    sim.settle(40);
+    try sim.shot("v2-browse.png", .none, null);
 
-    // 3. Motion sequence (`motion-focus-00.png` .. `motion-focus-15.png`):
-    //    - 00..05: Spring focus + warm-amber -> crimson-ruby adaptive glow crossfade (Right to "The Odyssey")
-    //    - 06..11: Mid-flight D-pad interruption -> Right to cool cyan-sapphire "Heart of the Beast"
-    //    - 12..15: Reduced-motion mode snap (Right to violet "Wicker" -> instant scale snap + 80ms fade)
-    eng.onDpad(@intFromEnum(core.DpadAction.right)); // -> card 1 (crimson-ruby)
-    for (0..6) |fi| {
-        eng.frame(1.0 / 30.0);
-        const p = try std.fmt.allocPrint(allocator, "{s}/motion-focus-{d:0>2}.png", .{ media_dir, fi });
-        defer allocator.free(p);
-        try capturePng(allocator, headless.fbo, p, false);
-    }
+    // 3. Drawer slid open over Browse (Left from column 0)
+    sim.dpad(.left);
+    sim.settle(24);
+    try sim.shot("v2-drawer.png", .none, null);
+    sim.dpad(.right);
+    sim.settle(16);
 
-    // Interrupt mid-motion! Move right immediately to card 2 (cyan-sapphire)
-    eng.onDpad(@intFromEnum(core.DpadAction.right));
-    for (6..12) |fi| {
-        eng.frame(1.0 / 30.0);
-        const p = try std.fmt.allocPrint(allocator, "{s}/motion-focus-{d:0>2}.png", .{ media_dir, fi });
-        defer allocator.free(p);
-        try capturePng(allocator, headless.fbo, p, false);
-    }
+    // 4. Genres tab with inline category strip
+    sim.dpad(.up);
+    sim.dpad(.right);
+    sim.dpad(.right);
+    sim.dpad(.down); // strip
+    sim.dpad(.right);
+    sim.dpad(.right); // Sci-Fi
+    const genre = try buildMovieFeedJson(allocator, "genre:movie:878", "Sci-Fi", 5, 12);
+    defer allocator.free(genre);
+    eng.setFeedJson(genre, false);
+    sim.settle(30);
+    try sim.shot("v2-genres.png", .none, null);
 
-    // Enable reduced motion & move right to card 3 (violet) -> instant focus scale snap
-    eng.state.setReducedMotion(true);
-    eng.onDpad(@intFromEnum(core.DpadAction.right));
-    for (12..16) |fi| {
-        eng.frame(1.0 / 30.0);
-        const p = try std.fmt.allocPrint(allocator, "{s}/motion-focus-{d:0>2}.png", .{ media_dir, fi });
-        defer allocator.free(p);
-        try capturePng(allocator, headless.fbo, p, false);
-    }
-    eng.state.setReducedMotion(false);
-    std.debug.print("[velvet-sim] Wrote motion-focus-00.png .. motion-focus-15.png\n", .{});
+    // 5. Seasons & Episodes: TV Shows -> Trending -> OK on a series
+    sim.dpad(.long_select); // drawer from strip (MENU)
+    sim.dpad(.down);
+    sim.dpad(.select); // TV Shows
+    while (eng.state.focus_zone != .top_tabs) sim.dpad(.up); // grid -> strip -> tabs
+    while (eng.state.tab != .trending) sim.dpad(.left);
+    const tvfeed = try buildTvFeedJson(allocator);
+    defer allocator.free(tvfeed);
+    eng.setFeedJson(tvfeed, false);
+    sim.dpad(.down);
+    sim.dpad(.select);
+    eng.setSeriesJson(SIM_SERIES_JSON);
+    sim.settle(40);
+    try sim.shot("v2-episodes.png", .none, null);
+    sim.dpad(.back);
+    sim.settle(10);
 
-    // Return focus to card 0 ("You Can See Everything") for Source Picker capture
-    eng.onDpad(@intFromEnum(core.DpadAction.left));
-    eng.onDpad(@intFromEnum(core.DpadAction.left));
-    eng.onDpad(@intFromEnum(core.DpadAction.left));
-    for (0..25) |_| eng.frame(1.0 / 60.0);
+    // 6. Detail & Auto-Trailer sheet: Movies -> Continue Watching -> long-press Constantine
+    sim.dpad(.left);
+    while (eng.state.focus_zone != .drawer) sim.dpad(.left);
+    sim.dpad(.up);
+    sim.dpad(.select); // Movies
+    while (eng.state.focus_zone != .top_tabs) sim.dpad(.up);
+    while (eng.state.tab != .continue_watching) sim.dpad(.left);
+    sim.dpad(.down);
+    sim.settle(10);
+    sim.dpad(.long_select);
+    sim.settle(20);
+    try sim.shot("v2-detail-loading.png", .none, null);
+    // Shell reports the framed trailer surface live (1:37 / 2:18)
+    eng.setPlaybackState(false, false, 97.0, 138.0, "", "TRAILER");
+    sim.settle(10);
+    const stage = core.state.TRAILER_STAGE_RECT;
+    const stage_center = [2]usize{ @intFromFloat(stage[0] + stage[2] * 0.5), @intFromFloat(stage[1] + stage[3] * 0.5) };
+    try sim.shot("v2-detail-trailer.png", .cinema_still, stage_center);
 
-    // 4. Open Source Picker (`LongSelect`) + feed Goose-ranked streams -> `source-picker.png`
-    eng.onDpad(@intFromEnum(core.DpadAction.long_select));
+    // 7. Source Picker (Choose Source)
+    sim.dpad(.right);
+    sim.dpad(.select);
     eng.setStreamsJson(SIM_STREAMS_JSON);
-    for (0..25) |_| eng.frame(1.0 / 60.0);
-    {
-        const p = try std.fmt.allocPrint(allocator, "{s}/source-picker.png", .{media_dir});
-        defer allocator.free(p);
-        try capturePng(allocator, headless.fbo, p, false);
-        std.debug.print("[velvet-sim] Wrote {s}\n", .{p});
-    }
+    sim.settle(25);
+    try sim.shot("v2-source-picker.png", .none, null);
 
-    // 5. Select stream & enter Transparent Playback OSD -> `playback-osd.png`
-    eng.onDpad(@intFromEnum(core.DpadAction.select));
-    eng.setPlaybackState(
-        true,
-        false,
-        3420.0, // 57:00 elapsed
-        9840.0, // 2:44:00 total
-        "The Odyssey",
-        "4K · DV · HDR10 · HEVC · AC-3 5.1 · OPTICAL NATIVE",
-    );
-    for (0..20) |_| eng.frame(1.0 / 60.0);
-    {
-        const p = try std.fmt.allocPrint(allocator, "{s}/playback-osd.png", .{media_dir});
-        defer allocator.free(p);
-        try capturePng(allocator, headless.fbo, p, true);
-        std.debug.print("[velvet-sim] Wrote {s}\n", .{p});
-    }
+    // 8. Transparent Playback OSD
+    sim.dpad(.select);
+    eng.setPlaybackState(true, false, 3420.0, 7260.0, "Constantine", "4K  ·  Dolby Vision  ·  HEVC  ·  AC-3 5.1  ·  Optical native");
+    sim.settle(20);
+    try sim.shot("v2-playback-osd.png", .cinema_still, .{ 960, 540 });
+    eng.setPlaybackState(false, false, 0, 0, "", "");
+    sim.settle(10);
+    sim.dpad(.back); // close detail sheet
+    sim.settle(10);
 
-    std.debug.print("[velvet-sim] All 20 visual captures rendered successfully!\n", .{});
+    // 9. On-screen Search (drawer -> Search, type "SA", results arrive)
+    sim.dpad(.left);
+    while (eng.state.focus_zone != .drawer) sim.dpad(.left);
+    while (eng.state.drawer_idx < 3) sim.dpad(.down);
+    sim.dpad(.select);
+    for (0..3) |_| sim.dpad(.down); // S (row 3, col 0)
+    sim.dpad(.select);
+    for (0..3) |_| sim.dpad(.up); // A
+    sim.dpad(.select);
+    eng.setHomeJson(SIM_SEARCH_HOME_JSON);
+    sim.dpad(.right); // B (focus ring visible on keyboard)
+    sim.settle(30);
+    try sim.shot("v2-search.png", .none, null);
+
+    std.debug.print("[velvet-sim] All {d} v2 captures rendered successfully!\n", .{sim.count});
 }

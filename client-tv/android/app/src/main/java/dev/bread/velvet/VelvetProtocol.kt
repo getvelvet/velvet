@@ -4,7 +4,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
+import java.time.format.DateTimeParseException
 import java.time.temporal.ChronoUnit
+import kotlin.math.roundToInt
 
 // Pure wire-format helpers (no Android types, so they run in JVM unit tests).
 // Canonical structs: crates/velvet-proto/src/lib.rs.
@@ -23,6 +25,8 @@ fun JSONObject.doubleOrNull(name: String): Double? {
     if (isNull(name)) return null
     return optDouble(name).takeIf { !it.isNaN() && !it.isInfinite() }
 }
+
+fun JSONObject.longOrNull(name: String): Long? = doubleOrNull(name)?.toLong()
 
 fun JSONArray.objects(): List<JSONObject> = (0 until length()).mapNotNull { optJSONObject(it) }
 
@@ -51,9 +55,46 @@ enum class DpadAction(val code: Int, val wire: String) {
     }
 }
 
+/** A box in whole pixels, relative to the video's parent view. */
+data class PixelBox(val left: Int, val top: Int, val width: Int, val height: Int)
+
+/** Where a trailer plays, in the engine's 1920x1080 virtual coordinates. */
+data class TrailerRect(val x: Float, val y: Float, val w: Float, val h: Float) {
+    /** Scales onto a parent of this size, clipped to it. Null when nothing would be visible. */
+    fun toPixels(parentWidth: Int, parentHeight: Int): PixelBox? {
+        if (parentWidth <= 0 || parentHeight <= 0) return null
+        fun scale(value: Float, virtual: Float, actual: Int) =
+            (value.coerceIn(0f, virtual) * actual / virtual).roundToInt()
+        val left = scale(x, VIRTUAL_WIDTH, parentWidth)
+        val top = scale(y, VIRTUAL_HEIGHT, parentHeight)
+        val width = scale(x + w, VIRTUAL_WIDTH, parentWidth) - left
+        val height = scale(y + h, VIRTUAL_HEIGHT, parentHeight) - top
+        return if (width > 0 && height > 0) PixelBox(left, top, width, height) else null
+    }
+
+    companion object {
+        const val VIRTUAL_WIDTH = 1920f
+        const val VIRTUAL_HEIGHT = 1080f
+
+        /** `[x, y, w, h]`; anything else is null, which means fullscreen. */
+        fun parse(array: JSONArray?): TrailerRect? {
+            if (array == null || array.length() != 4) return null
+            val v = FloatArray(4) { array.optDouble(it).toFloat() }
+            if (v.any { !it.isFinite() } || v[2] <= 0f || v[3] <= 0f) return null
+            return TrailerRect(v[0], v[1], v[2], v[3])
+        }
+    }
+}
+
 /** Commands the Zig UI returns from `nativePollCommand()`. */
 sealed interface EngineCommand {
-    data class PlayMedia(val mediaId: String, val season: Int?, val episode: Int?) : EngineCommand
+    data class PlayMedia(
+        val mediaId: String,
+        val season: Int?,
+        val episode: Int?,
+        val startFromBeginning: Boolean = false,
+    ) : EngineCommand
+
     data class FetchStreams(val mediaId: String, val season: Int?, val episode: Int?) : EngineCommand
     data class PlayStream(
         val url: String,
@@ -62,9 +103,22 @@ sealed interface EngineCommand {
         val streamId: String?,
     ) : EngineCommand
 
-    /** `muted == null` lets the shell decide: muted on dwell, audible after the Trailer key. */
-    data class PlayTrailer(val url: String?, val mediaId: String?, val muted: Boolean?) : EngineCommand
+    /**
+     * `muted == null` lets the shell decide: muted on dwell, audible after the Trailer key.
+     * `rect == null` plays fullscreen.
+     */
+    data class PlayTrailer(
+        val url: String?,
+        val mediaId: String?,
+        val muted: Boolean?,
+        val rect: TrailerRect? = null,
+    ) : EngineCommand
+
     data object StopTrailer : EngineCommand
+    data class SetTrailerMuted(val muted: Boolean) : EngineCommand
+    data class LoadFeed(val feed: String, val page: Int, val append: Boolean) : EngineCommand
+    data class LoadSeries(val tmdbId: Long, val mediaId: String?) : EngineCommand
+    data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
     data object PlaybackToggle : EngineCommand
     data class Seek(val secs: Double, val relative: Boolean) : EngineCommand
     data object CycleAudio : EngineCommand
@@ -82,7 +136,9 @@ sealed interface EngineCommand {
             val season = o.intOrNull("season")
             val episode = o.intOrNull("episode")
             return when (o.str("cmd")) {
-                "play_media" -> o.str("media_id")?.let { PlayMedia(it, season, episode) }
+                "play_media" -> o.str("media_id")?.let {
+                    PlayMedia(it, season, episode, o.optBoolean("start_from_beginning", false))
+                }
                 "fetch_streams" -> o.str("media_id")?.let { FetchStreams(it, season, episode) }
                 "play_stream" -> {
                     val url = o.str("url")
@@ -99,10 +155,28 @@ sealed interface EngineCommand {
                     if (url == null && mediaId == null) {
                         null
                     } else {
-                        PlayTrailer(url, mediaId, if (o.isNull("muted")) null else o.optBoolean("muted"))
+                        PlayTrailer(
+                            url,
+                            mediaId,
+                            if (o.isNull("muted")) null else o.optBoolean("muted"),
+                            TrailerRect.parse(o.optJSONArray("rect")),
+                        )
                     }
                 }
                 "stop_trailer" -> StopTrailer
+                // No sensible default: guessing could blast audio out of a silent preview.
+                "set_trailer_muted" -> (o.opt("muted") as? Boolean)?.let { SetTrailerMuted(it) }
+                "load_feed" -> o.str("feed")?.let {
+                    LoadFeed(it, (o.intOrNull("page") ?: 1).coerceAtLeast(1), o.optBoolean("append", false))
+                }
+                "load_series" -> o.longOrNull("tmdb_id")?.takeIf { it > 0 }?.let {
+                    LoadSeries(it, o.str("media_id"))
+                }
+                "load_season" -> {
+                    val tmdbId = o.longOrNull("tmdb_id")?.takeIf { it > 0 }
+                    // Season 0 is the specials.
+                    if (tmdbId == null || season == null || season < 0) null else LoadSeason(tmdbId, season)
+                }
                 "playback_toggle" -> PlaybackToggle
                 "seek" -> o.doubleOrNull("secs")?.let {
                     // Absolute by default. A negative position is meaningless, so it is a skip.
@@ -354,6 +428,58 @@ data class PlayContext(
                 item = item,
             )
         }
+    }
+}
+
+/**
+ * Per-episode progress from series and season responses. A `MediaItem` only carries the show's
+ * latest episode, so resuming any other part-watched episode needs this. Main thread only.
+ */
+class EpisodeProgress {
+    private val byEpisode = HashMap<Triple<Long, Int, Int>, JSONObject>()
+
+    /** Takes a `SeriesDetailResponse.episodes` or `SeasonEpisodesResponse.episodes` array. */
+    fun rememberAll(tmdbId: Long, episodes: JSONArray?) {
+        for (episode in episodes?.objects().orEmpty()) {
+            val progress = episode.optJSONObject("progress") ?: continue
+            remember(tmdbId, episode.intOrNull("season"), episode.intOrNull("episode"), progress)
+        }
+    }
+
+    /** A report this TV just made may be newer than what the brain has answered with. */
+    fun remember(tmdbId: Long?, season: Int?, episode: Int?, progress: JSONObject) {
+        if (tmdbId == null || season == null || episode == null) return
+        val key = Triple(tmdbId, season, episode)
+        val known = byEpisode[key]
+        if (known == null || !playedAt(progress).isBefore(playedAt(known))) byEpisode[key] = progress
+    }
+
+    /** The context with this episode's own progress, so [PlayContext.resumeSecs] can see it. */
+    fun apply(context: PlayContext): PlayContext {
+        if (context.kind == "movie") return context
+        val tmdbId = tmdbIdOf(context) ?: return context
+        val season = context.season ?: return context
+        val episode = context.episode ?: return context
+        val known = byEpisode[Triple(tmdbId, season, episode)] ?: return context
+        val current = context.item?.optJSONObject("progress")?.takeIf {
+            it.intOrNull("season") == season && it.intOrNull("episode") == episode
+        }
+        if (current != null && playedAt(current).isAfter(playedAt(known))) return context
+        val item = context.item?.let { JSONObject(it.toString()) } ?: JSONObject()
+        return context.copy(item = item.put("progress", known))
+    }
+
+    fun clear() = byEpisode.clear()
+
+    private fun playedAt(progress: JSONObject): Instant = try {
+        progress.str("last_played")?.let { Instant.parse(it) } ?: Instant.EPOCH
+    } catch (_: DateTimeParseException) {
+        Instant.EPOCH
+    }
+
+    companion object {
+        fun tmdbIdOf(context: PlayContext): Long? =
+            context.item?.optJSONObject("ids")?.longOrNull("tmdb") ?: MediaRef.parse(context.mediaId).tmdbId
     }
 }
 

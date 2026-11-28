@@ -6,6 +6,7 @@ import android.util.Log
 import okhttp3.Cache
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -211,6 +212,32 @@ class VelvetBrainClient(
         }
     }
 
+    // Each of these returns the raw JSON for the engine along with the parsed object.
+
+    /** `DiscoveryCatalog`. */
+    fun fetchDiscovery(onResult: (Result<Pair<String, JSONObject>>) -> Unit) {
+        getObject(http, apiUrl("discovery"), onResult)
+    }
+
+    /** `FeedPageResponse`. The brain fans out to plugins, so these get the patient client. */
+    fun fetchFeed(feed: String, page: Int, onResult: (Result<Pair<String, JSONObject>>) -> Unit) {
+        // A dot segment would climb out of /feed/.
+        if (feed == "." || feed == "..") return onResult(Result.failure(IOException("Bad feed id")))
+        // Path-segment encoding leaves the ":" in "genre:movie:53" alone.
+        val url = apiUrl("feed", feed)?.newBuilder()?.addQueryParameter("page", page.toString())?.build()
+        getObject(slow, url, onResult)
+    }
+
+    /** `SeriesDetailResponse`. */
+    fun fetchSeries(tmdbId: Long, onResult: (Result<Pair<String, JSONObject>>) -> Unit) {
+        getObject(slow, apiUrl("series", tmdbId.toString()), onResult)
+    }
+
+    /** `SeasonEpisodesResponse`. */
+    fun fetchSeason(tmdbId: Long, season: Int, onResult: (Result<Pair<String, JSONObject>>) -> Unit) {
+        getObject(slow, apiUrl("series", tmdbId.toString(), "season", season.toString()), onResult)
+    }
+
     /** Returns the raw `StreamResolveResponse` JSON. */
     fun resolveStreams(request: JSONObject, done: (Result<String>) -> Unit) {
         post(slow, "/api/v1/streams/resolve", request, done)
@@ -234,6 +261,19 @@ class VelvetBrainClient(
         post(http, "/api/v1/progress", progress) { result ->
             result.onSuccess { done() }
                 .onFailure { Log.w(TAG, "Progress upsert failed: ${it.message}") }
+        }
+    }
+
+    private fun apiUrl(vararg segments: String): HttpUrl? {
+        val builder = "$baseUrl/api/v1".toHttpUrlOrNull()?.newBuilder() ?: return null
+        segments.forEach { builder.addPathSegment(it) }
+        return builder.build()
+    }
+
+    private fun getObject(client: OkHttpClient, url: HttpUrl?, done: (Result<Pair<String, JSONObject>>) -> Unit) {
+        if (url == null) return done(Result.failure(IOException("Bad brain URL")))
+        execute(client, Request.Builder().url(url).build()) { result ->
+            done(result.mapCatching { it to JSONObject(it) })
         }
     }
 

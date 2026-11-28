@@ -13,7 +13,7 @@ export JAVA_HOME=$(mise where java@temurin-17.0.21+9)
 export ANDROID_HOME=$HOME/Android/Sdk
 cd client-tv/android
 ./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
-./gradlew testDebugUnitTest    # protocol, input, device profiles, standalone boot
+./gradlew testDebugUnitTest    # protocol, artwork, input, device profiles, boot and shell flows
 ```
 
 `assembleRelease` builds a minified APK, but it's unsigned since there's no signing config yet.
@@ -64,6 +64,8 @@ This is what the shell does at the JNI boundary. The C signatures alone don't pi
 | `nativeFrame` | `(F)V` |
 | `nativeOnDpad` | `(I)V` |
 | `nativeSetHomeJson`, `nativeSetStreamsJson` | `(Ljava/lang/String;)V` |
+| `nativeSetDiscoveryJson`, `nativeSetSeriesJson` | `(Ljava/lang/String;)V` |
+| `nativeSetFeedJson` | `(Ljava/lang/String;Z)V` |
 | `nativeSetPlaybackState` | `(ZZFFLjava/lang/String;Ljava/lang/String;)V` |
 | `nativePollCommand` | `()Ljava/lang/String;` |
 | `nativeUploadTextureRgba` | `(Ljava/lang/String;II[B)V` |
@@ -74,7 +76,7 @@ JNI strings are *modified* UTF-8. Emoji and other characters outside the BMP arr
 ### Threads and lifecycle
 
 - Every call happens on the one GL thread with the context current.
-- If the EGL context is lost, the shell calls `nativeDestroy`, `nativeInit`, replays the latest home JSON and playback state, then uploads artwork again. It doesn't replay streams JSON.
+- If the EGL context is lost, the shell calls `nativeDestroy`, `nativeInit`, replays the latest discovery JSON, home JSON and playback state, then uploads artwork again. It doesn't replay streams, feed or series JSON.
 - Each frame the shell calls `nativeFrame` (`dt` is clamped to 0.1 s), then polls commands until `null`, up to 16.
 - The surface is `RGBA8888` with 16-bit depth and composites **premultiplied** alpha. Clear to `(0,0,0,0)` wherever video should show through. The engine owns clearing.
 - On panels wider than 1920 px, the surface is fixed at 1920×1080.
@@ -85,7 +87,7 @@ JNI strings are *modified* UTF-8. Emoji and other characters outside the BMP arr
 - The key is the **exact string** from `poster_path`, `landscape_path`, `backdrop_path` or `clearlogo_path`.
 - Pixels are tightly packed RGBA8, top row first, with **straight** (non-premultiplied) alpha.
 - Maximum widths: poster 300, landscape 480, backdrop 960, clearlogo 500.
-- The shell prefetches the most visible art, up to 80 textures and 48 MB of RGBA, at about 3 MB of uploads per frame. For anything else, send `{"cmd":"load_art","key":"<path>"}`. That includes art your cache has evicted: the shell can't see evictions.
+- The shell prefetches the most visible Home art, up to 80 textures and 48 MB of RGBA, at about 3 MB of uploads per frame. Each feed page, series or season adds up to 48 more, ahead of anything still queued and outside the 48 MB budget. For anything else, send `{"cmd":"load_art","key":"<path>"}`. That includes art your cache has evicted: the shell can't see evictions.
 - A key can be uploaded more than once. Replace the old texture.
 - The 48 MB prefetch is GPU memory on top of the app's own. The `<50 MB` idle target hasn't been measured on a device, so treat this budget as the first thing to tune.
 
@@ -95,6 +97,20 @@ JNI strings are *modified* UTF-8. Emoji and other characters outside the BMP arr
 - Search results arrive through the same call, as an extra poster rail with `id` and `section` both `"search"`. It's **first** only when the results are new, so that's your cue to move focus there. On later home refreshes it goes last. Home clears it, and so does `{"cmd":"search","query":""}`.
 - `nativeSetStreamsJson` gets a `StreamResolveResponse`. A candidate with no `direct_url` gets a `velvet-stream:<id>` placeholder, so echo `direct_url` back as `play_stream.url` and the shell does the rest. `stream_id` works too.
 - The shell also sends streams JSON without being asked when `play_media` finds candidates but nothing to auto-play.
+
+### Discovery, feeds and series
+
+All three calls get the brain's response unchanged.
+
+| Call | JSON | When |
+| --- | --- | --- |
+| `nativeSetDiscoveryJson` | `DiscoveryCatalog` | On connect, retried on the next live Home if that failed. Switching brains sends `{"categories":[]}` first |
+| `nativeSetFeedJson(json, append)` | `FeedPageResponse` | Answers `load_feed`, echoing its `append` |
+| `nativeSetSeriesJson` | `SeriesDetailResponse` or `SeasonEpisodesResponse` | Answers `load_series` or `load_season` |
+
+- A `load_feed` with `append: false` drops every feed request still in flight. A newer append drops an older one, but never a first page.
+- A newer `load_series` drops older series and season requests. A newer `load_season` drops older seasons.
+- **Nothing is sent when a request fails** (the shell shows a notice), or when it's dropped or the app stops mid-request. Don't let a loading state block the viewer from asking again.
 
 ### Playback state
 
@@ -113,9 +129,13 @@ Position and duration are only filled in for features.
 
 The required set works as specified, with these details:
 
-- `play_media` and `fetch_streams` accept optional `season` and `episode`. Without them, a series resumes its saved episode or starts at S1 E1.
+- `play_media` and `fetch_streams` accept optional `season` and `episode`. Without them, a series resumes its saved episode or starts at S1 E1. Once a series or season has loaded, each of its episodes resumes from its own progress.
+- `play_media` with `"start_from_beginning": true` starts at 0, including auto-fallbacks and a pick from the source picker that opens when nothing can auto-play.
+- `load_feed` takes `feed`, `page` (default 1) and `append` (default false). `load_series` takes `tmdb_id` and an optional `media_id`. `load_season` takes `tmdb_id` and `season` (0 is the specials).
 - `seek.secs` is an **absolute** position. Send `"relative": true` for a skip. A negative value is always treated as relative.
 - `play_trailer` takes `url` (a stream, or a `/api/v1/trailer/...` endpoint) or `media_id`. An optional `muted` wins; otherwise it's muted unless the Trailer key was pressed in the last 4 s.
+- `play_trailer` also takes `rect`, `[x, y, w, h]` in 1920×1080 coordinates. The video is letterboxed and centred in that box, without subtitles. A missing or invalid `rect` means fullscreen. `stop_trailer`, `play_media`, and the trailer ending or failing all restore fullscreen.
+- `set_trailer_muted` takes a required `muted` boolean. It also applies to a trailer that's still loading, if it arrives after that `play_trailer`.
 - Trailers are ignored while a feature is playing.
 - For `play_stream`, the shell shows its own badge when it knows the candidate (it adds optical compatibility) and uses your `badge` otherwise.
 - Optional extras: `load_art` (`key`), `stop` and `exit`. Back is always forwarded while browsing, so send `exit` from the root screen if Back should leave the app.

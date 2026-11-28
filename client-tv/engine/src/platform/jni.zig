@@ -13,6 +13,9 @@ comptime {
     _ = engine.velvet_on_dpad;
     _ = engine.velvet_set_home_json;
     _ = engine.velvet_set_streams_json;
+    _ = engine.velvet_set_feed_json;
+    _ = engine.velvet_set_discovery_json;
+    _ = engine.velvet_set_series_json;
     _ = engine.velvet_set_playback_state;
     _ = engine.velvet_poll_command;
     _ = engine.velvet_upload_texture_rgba;
@@ -85,6 +88,47 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetStreamsJson(
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
             e.setStreamsJson(s);
+        }
+    }.call);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetFeedJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+    append: jni.jboolean,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    const Ctx = struct { e: *engine.VelvetEngine, append: bool };
+    withJString(env, json, Ctx{ .e = eng, .append = append != 0 }, struct {
+        fn call(ctx: Ctx, s: []const u8) void {
+            ctx.e.setFeedJson(s, ctx.append);
+        }
+    }.call);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetDiscoveryJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    withJString(env, json, eng, struct {
+        fn call(e: *engine.VelvetEngine, s: []const u8) void {
+            e.setDiscoveryJson(s);
+        }
+    }.call);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSeriesJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    withJString(env, json, eng, struct {
+        fn call(e: *engine.VelvetEngine, s: []const u8) void {
+            e.setSeriesJson(s);
         }
     }.call);
 }

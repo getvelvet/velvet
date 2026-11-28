@@ -46,6 +46,19 @@ class ArtworkLoader(
         }
     }
 
+    /**
+     * Art for the feed or series the viewer is opening now: ahead of the queued home art, in
+     * plan order. It skips the home budget, which is usually spent by then; the plan's size
+     * and the engine's texture cache bound it.
+     */
+    fun prefetchNext(plan: List<ArtRequest>) {
+        val current = generation
+        // Pushed to the front one at a time, so go backwards to load in order.
+        for (request in plan.asReversed()) {
+            if (claimed.add(request.key)) queue.addFirst(Runnable { load(request, current, false) })
+        }
+    }
+
     /** The engine asked for this one now (`load_art`): jump the queue and ignore the budget. */
     fun request(request: ArtRequest) {
         val current = generation

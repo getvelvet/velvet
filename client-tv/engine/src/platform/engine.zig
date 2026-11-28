@@ -83,6 +83,24 @@ pub const VelvetEngine = struct {
         };
     }
 
+    pub fn setFeedJson(self: *VelvetEngine, json: []const u8, append: bool) void {
+        self.state.setFeedJson(json, append) catch |err| {
+            std.log.warn("Velvet setFeedJson failed: {}", .{err});
+        };
+    }
+
+    pub fn setDiscoveryJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setDiscoveryJson(json) catch |err| {
+            std.log.warn("Velvet setDiscoveryJson failed: {}", .{err});
+        };
+    }
+
+    pub fn setSeriesJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setSeriesJson(json) catch |err| {
+            std.log.warn("Velvet setSeriesJson failed: {}", .{err});
+        };
+    }
+
     pub fn setPlaybackState(
         self: *VelvetEngine,
         playing: bool,
@@ -147,6 +165,24 @@ pub export fn velvet_set_streams_json(json: ?[*:0]const u8) callconv(.C) void {
     const eng = global_engine orelse return;
     const ptr = json orelse return;
     eng.setStreamsJson(std.mem.span(ptr));
+}
+
+pub export fn velvet_set_feed_json(json: ?[*:0]const u8, append: u8) callconv(.C) void {
+    const eng = global_engine orelse return;
+    const ptr = json orelse return;
+    eng.setFeedJson(std.mem.span(ptr), append != 0);
+}
+
+pub export fn velvet_set_discovery_json(json: ?[*:0]const u8) callconv(.C) void {
+    const eng = global_engine orelse return;
+    const ptr = json orelse return;
+    eng.setDiscoveryJson(std.mem.span(ptr));
+}
+
+pub export fn velvet_set_series_json(json: ?[*:0]const u8) callconv(.C) void {
+    const eng = global_engine orelse return;
+    const ptr = json orelse return;
+    eng.setSeriesJson(std.mem.span(ptr));
 }
 
 pub export fn velvet_set_playback_state(
