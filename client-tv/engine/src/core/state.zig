@@ -49,7 +49,7 @@ pub const KEYBOARD_ACTIONS = [_][]const u8{ "SPACE", "DEL", "CLEAR" };
 pub const KEYBOARD_TOTAL_KEYS: usize = KEYBOARD_GRID_KEYS + KEYBOARD_ACTIONS.len;
 pub const SEARCH_COLS: usize = 5;
 
-pub const SETTINGS_COUNT: usize = 3;
+pub const SETTINGS_COUNT: usize = 6;
 
 pub const CategoryRef = struct {
     id: []const u8,
@@ -296,6 +296,10 @@ pub const AppState = struct {
     // Settings toggles (auto-trailer dwell disabled by default; Trailer key still triggers on demand)
     optical_spdif_mode: bool = true,
     instant_trailer_enabled: bool = false,
+    subtitle_style: types.SubtitleStyle = .glass,
+    subtitle_size: types.SubtitleSize = .default,
+    stream_styling: types.StreamStyling = .velvet,
+    last_caption_safe_state: u8 = 0,
 
     // Outgoing JSON command queue for Kotlin/Platform host
     commands: std.ArrayList([]u8),
@@ -327,6 +331,59 @@ pub const AppState = struct {
     pub fn setReducedMotion(self: *AppState, enabled: bool) void {
         self.reduced_motion = enabled;
         self.syncFocusTargets(enabled);
+    }
+
+    pub fn setSubtitleSettings(self: *AppState, style: []const u8, size: []const u8, stream_styling: []const u8) void {
+        if (types.SubtitleStyle.fromWire(style)) |st| self.subtitle_style = st;
+        if (types.SubtitleSize.fromWire(size)) |sz| self.subtitle_size = sz;
+        if (types.StreamStyling.fromWire(stream_styling)) |sm| self.stream_styling = sm;
+    }
+
+    fn emitSubtitleSettings(self: *AppState) void {
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "{{\"cmd\":\"set_subtitle_settings\",\"style\":\"{s}\",\"size\":\"{s}\",\"stream_styling\":\"{s}\",\"reduced_motion\":{s}}}",
+            .{
+                self.subtitle_style.wire(),
+                self.subtitle_size.wire(),
+                self.stream_styling.wire(),
+                if (self.reduced_motion) "true" else "false",
+            },
+        ) catch return;
+        self.pushCommand(msg);
+    }
+
+    fn syncCaptionSafeRect(self: *AppState) void {
+        const modal = self.source_picker.open or self.drawer.open;
+        const osd = self.isOsdVisible();
+        const code: u8 = if (!self.playback.active)
+            0
+        else if (modal)
+            2
+        else if (osd)
+            1
+        else
+            0;
+        if (code == self.last_caption_safe_state) return;
+        self.last_caption_safe_state = code;
+
+        const top: i32 = if (code == 0) 96 else 196;
+        const bottom: i32 = if (code == 0) 980 else 868;
+        const osd_visible = code != 0;
+        const hidden = code == 2;
+        var buf: [192]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "{{\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":{d},\"right\":1920,\"bottom\":{d},\"osd_visible\":{s},\"hidden\":{s}}}",
+            .{
+                top,
+                bottom,
+                if (osd_visible) "true" else "false",
+                if (hidden) "true" else "false",
+            },
+        ) catch return;
+        self.pushCommand(msg);
     }
 
     // =============================================================================
@@ -557,6 +614,7 @@ pub const AppState = struct {
         self.source_picker.scroll_y.snap(0.0);
         self.source_picker.overlay_alpha.setTarget(1.0, self.reduced_motion);
         self.focus_zone = .source_picker;
+        self.syncCaptionSafeRect();
     }
 
     pub fn setPlaybackState(
@@ -644,6 +702,7 @@ pub const AppState = struct {
                 self.focus_zone = self.playback_return_zone;
             }
         }
+        self.syncCaptionSafeRect();
     }
 
     /// True while the playback overlay is on screen (awake, paused, or still visibly fading from
@@ -674,6 +733,7 @@ pub const AppState = struct {
             self.osd_resume_pending_secs = 0.0;
             self.pushCommand("{\"cmd\":\"playback_play\"}");
         }
+        self.syncCaptionSafeRect();
     }
 
     fn stopPlayback(self: *AppState) void {
@@ -689,6 +749,7 @@ pub const AppState = struct {
         self.playback_stop_pending_secs = 0.0;
         self.osd_alpha.setTarget(0.0, self.reduced_motion);
         self.focus_zone = self.playback_return_zone;
+        self.syncCaptionSafeRect();
     }
 
     // =============================================================================
@@ -1021,6 +1082,7 @@ pub const AppState = struct {
         self.focus_zone = .content_grid;
         self.focused_item_idx = 0;
         self.syncFocusTargets(false);
+        self.syncCaptionSafeRect();
     }
 
     // ---------------------------------------------------------------- Drawer
@@ -1031,6 +1093,7 @@ pub const AppState = struct {
         self.drawer_idx = @intFromEnum(self.section);
         self.focus_zone = .drawer;
         self.syncFocusTargets(false);
+        self.syncCaptionSafeRect();
     }
 
     pub fn closeDrawer(self: *AppState) void {
@@ -1038,6 +1101,7 @@ pub const AppState = struct {
         self.focus_zone = self.sectionHomeZone();
         self.clampSelection();
         self.syncFocusTargets(false);
+        self.syncCaptionSafeRect();
     }
 
     fn sectionHomeZone(self: *const AppState) types.FocusZone {
@@ -1313,10 +1377,40 @@ pub const AppState = struct {
             .down => {
                 if (self.settings_idx + 1 < SETTINGS_COUNT) self.settings_idx += 1;
             },
+            .right => switch (self.settings_idx) {
+                3 => {
+                    self.subtitle_style = self.subtitle_style.next();
+                    self.emitSubtitleSettings();
+                },
+                4 => {
+                    self.subtitle_size = self.subtitle_size.next();
+                    self.emitSubtitleSettings();
+                },
+                5 => {
+                    self.stream_styling = self.stream_styling.next();
+                    self.emitSubtitleSettings();
+                },
+                else => {},
+            },
             .select => switch (self.settings_idx) {
-                0 => self.setReducedMotion(!self.reduced_motion),
+                0 => {
+                    self.setReducedMotion(!self.reduced_motion);
+                    self.emitSubtitleSettings();
+                },
                 1 => self.instant_trailer_enabled = !self.instant_trailer_enabled,
-                else => self.optical_spdif_mode = !self.optical_spdif_mode,
+                2 => self.optical_spdif_mode = !self.optical_spdif_mode,
+                3 => {
+                    self.subtitle_style = self.subtitle_style.next();
+                    self.emitSubtitleSettings();
+                },
+                4 => {
+                    self.subtitle_size = self.subtitle_size.next();
+                    self.emitSubtitleSettings();
+                },
+                else => {
+                    self.stream_styling = self.stream_styling.next();
+                    self.emitSubtitleSettings();
+                },
             },
             .left, .back, .long_select => self.openDrawer(),
             else => {},
@@ -1807,6 +1901,7 @@ pub const AppState = struct {
             .long_select => self.openSourcePickerForPlayback(),
             else => {},
         }
+        self.syncCaptionSafeRect();
     }
 
     pub fn lastPlayMediaId(self: *const AppState) []const u8 {
@@ -1854,6 +1949,7 @@ pub const AppState = struct {
         self.source_picker.setTargetMedia(media_id, title);
         self.source_picker.overlay_alpha.setTarget(1.0, self.reduced_motion);
         self.focus_zone = .source_picker;
+        self.syncCaptionSafeRect();
 
         var buf: [512]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
@@ -1882,6 +1978,7 @@ pub const AppState = struct {
             if (z == .playback_osd or z == .source_picker) z = self.sectionHomeZone();
             self.focus_zone = z;
         }
+        self.syncCaptionSafeRect();
     }
 
     fn updateSourcePickerScroll(self: *AppState) void {
@@ -2090,6 +2187,7 @@ pub const AppState = struct {
                 self.osd_alpha.setTarget(1.0, self.reduced_motion);
             }
         }
+        self.syncCaptionSafeRect();
     }
 
     pub fn trailerDwellProgress(self: *const AppState) f32 {

@@ -33,6 +33,8 @@ interface EngineLink {
 
     fun setPlaybackState(state: VelvetEngineView.PlaybackState)
 
+    fun setSubtitleSettings(style: String, size: String, streamStyling: String) = Unit
+
     /** A trailer the engine asked for is over, and it was not the engine that stopped it. */
     fun notifyTrailerStopped()
 
@@ -87,6 +89,8 @@ class VelvetEngineView(
     @Volatile private var discoveryDirty = false
     @Volatile private var playback: PlaybackState? = null
     @Volatile private var playbackDirty = false
+    @Volatile private var subtitleSettings: Triple<String, String, String>? = null
+    @Volatile private var subtitleSettingsDirty = false
 
     // GL thread only.
     private var initialised = false
@@ -139,6 +143,13 @@ class VelvetEngineView(
         if (state == playback) return
         playback = state
         playbackDirty = true
+    }
+
+    override fun setSubtitleSettings(style: String, size: String, streamStyling: String) {
+        val next = Triple(style, size, streamStyling)
+        if (next == subtitleSettings) return
+        subtitleSettings = next
+        subtitleSettingsDirty = true
     }
 
     /**
@@ -214,6 +225,7 @@ class VelvetEngineView(
             // viewer back to Search. onEngineRecreated republishes it without that.
             discoveryDirty = discoveryJson != null
             playbackDirty = playback != null
+            subtitleSettingsDirty = subtitleSettings != null
             if (recreated) main.post { listener.onEngineRecreated() }
         }
     }
@@ -236,6 +248,12 @@ class VelvetEngineView(
                     VelvetNativeBridge.nativeSetPlaybackState(
                         it.playing, it.paused, it.posSecs, it.durSecs, it.title, it.badge,
                     )
+                }
+            }
+            if (subtitleSettingsDirty) {
+                subtitleSettingsDirty = false
+                subtitleSettings?.let { (style, size, styling) ->
+                    VelvetNativeBridge.nativeSetSubtitleSettings(style, size, styling)
                 }
             }
             while (true) (ops.poll() ?: break).invoke()

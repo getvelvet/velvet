@@ -19,6 +19,7 @@ comptime {
     _ = engine.velvet_set_discovery_json;
     _ = engine.velvet_set_series_json;
     _ = engine.velvet_set_playback_state;
+    _ = engine.velvet_set_subtitle_settings;
     _ = engine.velvet_poll_command;
     _ = engine.velvet_upload_texture_rgba;
     _ = engine.velvet_destroy;
@@ -190,6 +191,35 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackState(
     const t_slice = if (t_ptr != null) utf8Fixed(std.mem.span(t_ptr), &t_buf) else "";
     const b_slice = if (b_ptr != null) utf8Fixed(std.mem.span(b_ptr), &b_buf) else "";
     eng.setPlaybackState(playing != 0, paused != 0, pos_secs, dur_secs, t_slice, b_slice);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSubtitleSettings(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    style: jni.jstring,
+    size: jni.jstring,
+    stream_styling: jni.jstring,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    if (env == null) return;
+    const fns = env.*.*;
+    const get_fn = fns.GetStringUTFChars orelse return;
+    const rel_fn = fns.ReleaseStringUTFChars orelse return;
+
+    const st_ptr = if (style != null) get_fn(env, style, null) else null;
+    defer if (style != null and st_ptr != null) rel_fn(env, style, st_ptr);
+
+    const sz_ptr = if (size != null) get_fn(env, size, null) else null;
+    defer if (size != null and sz_ptr != null) rel_fn(env, size, sz_ptr);
+
+    const ss_ptr = if (stream_styling != null) get_fn(env, stream_styling, null) else null;
+    defer if (stream_styling != null and ss_ptr != null) rel_fn(env, stream_styling, ss_ptr);
+
+    eng.setSubtitleSettings(
+        if (st_ptr != null) std.mem.span(st_ptr) else "",
+        if (sz_ptr != null) std.mem.span(sz_ptr) else "",
+        if (ss_ptr != null) std.mem.span(ss_ptr) else "",
+    );
 }
 
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePollCommand(

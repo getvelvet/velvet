@@ -131,6 +131,15 @@ pub const VelvetEngine = struct {
         self.state.setPlaybackState(playing, paused, pos_secs, dur_secs, title, badge);
     }
 
+    pub fn setSubtitleSettings(
+        self: *VelvetEngine,
+        style: []const u8,
+        size: []const u8,
+        stream_styling: []const u8,
+    ) void {
+        self.state.setSubtitleSettings(style, size, stream_styling);
+    }
+
     pub fn pollCommand(self: *VelvetEngine) ?[]u8 {
         return self.state.popCommand();
     }
@@ -230,6 +239,18 @@ pub export fn velvet_set_playback_state(
     const t = if (title) |p| std.mem.span(p) else "";
     const b = if (badge) |p| std.mem.span(p) else "";
     eng.setPlaybackState(playing != 0, paused != 0, pos_secs, dur_secs, t, b);
+}
+
+pub export fn velvet_set_subtitle_settings(
+    style: ?[*:0]const u8,
+    size: ?[*:0]const u8,
+    stream_styling: ?[*:0]const u8,
+) callconv(.C) void {
+    const eng = global_engine orelse return;
+    const st = if (style) |p| std.mem.span(p) else "";
+    const sz = if (size) |p| std.mem.span(p) else "";
+    const ss = if (stream_styling) |p| std.mem.span(p) else "";
+    eng.setSubtitleSettings(st, sz, ss);
 }
 
 pub export fn velvet_poll_command() callconv(.C) ?[*:0]const u8 {
