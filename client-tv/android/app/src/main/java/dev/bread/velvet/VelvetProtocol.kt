@@ -129,6 +129,13 @@ sealed interface EngineCommand {
     // Optional extensions beyond the required set.
     data object FetchPairing : EngineCommand
     data class LoadArt(val key: String) : EngineCommand
+    data class SetSubtitleSettings(
+        val style: CaptionStyle,
+        val size: CaptionSize,
+        val streamStyling: StreamStyling,
+        val reducedMotion: Boolean,
+    ) : EngineCommand
+    data class CaptionSafeRect(val rect: dev.bread.velvet.CaptionSafeRect) : EngineCommand
     data object StopPlayback : EngineCommand
     data object Exit : EngineCommand
 
@@ -191,6 +198,22 @@ sealed interface EngineCommand {
                 "search" -> if (o.isNull("query")) null else Search(o.optString("query"))
                 "fetch_pairing" -> FetchPairing
                 "load_art" -> o.str("key")?.let { LoadArt(it) }
+                "set_subtitle_settings" -> SetSubtitleSettings(
+                    style = CaptionStyle.fromWire(o.str("style")) ?: CaptionStyle.GLASS,
+                    size = CaptionSize.fromWire(o.str("size")) ?: CaptionSize.DEFAULT,
+                    streamStyling = StreamStyling.fromWire(o.str("stream_styling")) ?: StreamStyling.VELVET,
+                    reducedMotion = o.optBoolean("reduced_motion", false),
+                )
+                "caption_safe_rect" -> CaptionSafeRect(
+                    dev.bread.velvet.CaptionSafeRect(
+                        left = o.doubleOrNull("left")?.toFloat() ?: 0f,
+                        top = o.doubleOrNull("top")?.toFloat() ?: 96f,
+                        right = o.doubleOrNull("right")?.toFloat() ?: 1920f,
+                        bottom = o.doubleOrNull("bottom")?.toFloat() ?: 980f,
+                        osdVisible = o.optBoolean("osd_visible", false),
+                        hidden = o.optBoolean("hidden", false),
+                    ),
+                )
                 "stop" -> StopPlayback
                 "exit" -> Exit
                 else -> null

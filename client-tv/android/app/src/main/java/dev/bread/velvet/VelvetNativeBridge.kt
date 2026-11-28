@@ -69,6 +69,8 @@ object VelvetNativeBridge {
         badge: String,
     )
 
+    external fun nativeSetSubtitleSettings(style: String, size: String, streamStyling: String)
+
     /** One queued UI command as JSON, or null when the queue is empty. */
     external fun nativePollCommand(): String?
 

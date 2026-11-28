@@ -5,6 +5,7 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Deep obsidian velvet ground with restrained oxblood theatrical warmth -->
     <path android:pathData="M0,0h108v108h-108z">
         <aapt:attr name="android:fillColor">
             <gradient
@@ -12,10 +13,41 @@
                 android:centerY="84.24"
                 android:gradientRadius="84.24"
                 android:type="radial">
-                <item android:color="#FF4A111B" android:offset="0.0" />
-                <item android:color="#FF22080D" android:offset="0.46" />
-                <item android:color="#FF0B0908" android:offset="0.88" />
-                <item android:color="#FF080706" android:offset="1.0" />
+                <item android:offset="0.0" android:color="#FF4E121D" />
+                <item android:offset="0.45" android:color="#FF22080D" />
+                <item android:offset="0.85" android:color="#FF0B0908" />
+                <item android:offset="1.0" android:color="#FF080706" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Subtle vertical drapery shadow folds -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="108"
+                android:endY="54"
+                android:startX="0"
+                android:startY="54"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#57000000" />
+                <item android:offset="0.22" android:color="#1F6B1927" />
+                <item android:offset="0.50" android:color="#2E000000" />
+                <item android:offset="0.78" android:color="#1F6B1927" />
+                <item android:offset="1.0" android:color="#57000000" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Subtle overhead projection lamp cone illuminating the parted curtain -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="21.6"
+                android:gradientRadius="62.64"
+                android:type="radial">
+                <item android:offset="0.0" android:color="#24E9DABB" />
+                <item android:offset="0.55" android:color="#08E9DABB" />
+                <item android:offset="1.0" android:color="#000A0908" />
             </gradient>
         </aapt:attr>
     </path>

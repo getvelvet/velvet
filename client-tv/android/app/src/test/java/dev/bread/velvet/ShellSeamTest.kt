@@ -38,6 +38,7 @@ class ShellSeamTest {
         val homes = CopyOnWriteArrayList<JSONObject>()
         @Volatile var playback: VelvetEngineView.PlaybackState? = null
         @Volatile var trailerStops = 0
+        val subtitleSettings = CopyOnWriteArrayList<Triple<String, String, String>>()
 
         override fun sendDpad(action: DpadAction) {
             dpads += action
@@ -69,6 +70,10 @@ class ShellSeamTest {
 
         override fun setPlaybackState(state: VelvetEngineView.PlaybackState) {
             playback = state
+        }
+
+        override fun setSubtitleSettings(style: String, size: String, streamStyling: String) {
+            subtitleSettings += Triple(style, size, streamStyling)
         }
 
         override fun notifyTrailerStopped() {
@@ -433,6 +438,41 @@ class ShellSeamTest {
         activity.onEngineCommand("""{"cmd":"fetch_pairing"}""")
         await("pairing failure") { engine.pairings.isNotEmpty() }
         assertEquals(EnginePayloads.REQUEST_FAILED, engine.pairings.last())
+    }
+
+    // ---- Subtitle settings & safe-rect ----------------------------------------------------
+
+    @Test
+    fun subtitleSettingsPersistAcrossRebuildsAndSafeRectForwardsToSubtitleView() {
+        assertEquals(CaptionStyle.GLASS, activity.subtitleView.currentSettings.style)
+
+        command("""{"cmd":"set_subtitle_settings","style":"off","size":"large","stream_styling":"as_authored","reduced_motion":true}""")
+        assertEquals(CaptionStyle.OFF, activity.subtitleView.currentSettings.style)
+        assertEquals(CaptionSize.LARGE, activity.subtitleView.currentSettings.size)
+        assertEquals(StreamStyling.AS_AUTHORED, activity.subtitleView.currentSettings.streamStyling)
+        assertEquals(true, activity.subtitleView.currentSettings.reducedMotion)
+
+        command("""{"cmd":"caption_safe_rect","left":0,"top":196,"right":1920,"bottom":868,"osd_visible":true,"hidden":false}""")
+        assertEquals(CaptionSafeRect.OSD_OPEN, activity.subtitleView.currentSafeRect)
+
+        // Hydrate engine after recreate
+        engine.subtitleSettings.clear()
+        activity.onEngineRecreated()
+        assertEquals(listOf(Triple("off", "large", "as_authored")), engine.subtitleSettings.toList())
+
+        // Fresh Activity boot restores persisted preferences
+        val rebooted = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
+        ).setup()
+        try {
+            assertEquals(CaptionStyle.OFF, rebooted.get().subtitleView.currentSettings.style)
+            assertEquals(CaptionSize.LARGE, rebooted.get().subtitleView.currentSettings.size)
+            assertEquals(StreamStyling.AS_AUTHORED, rebooted.get().subtitleView.currentSettings.streamStyling)
+        } finally {
+            runCatching { rebooted.pause().stop().destroy() }
+        }
     }
 
     @Test

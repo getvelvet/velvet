@@ -1177,51 +1177,64 @@ pub const VelvetUi = struct {
     // -------------------------------------------------------------------------
     fn buildSettingsScreen(self: *VelvetUi, app: *const core.AppState) void {
         const focused_zone = app.focus_zone == .content_grid and !app.drawerOpen();
-        openAbs(PAD_X, 150, 820, 760, 10, clay.CLAY_TOP_TO_BOTTOM, 12);
-        text("Settings", theme.FONT_SERIF, 56, theme.COLOR_INK, 68);
-        space(1, 24);
-        const labels = [_][]const u8{
+        openAbs(PAD_X, 140, 820, 840, 10, clay.CLAY_TOP_TO_BOTTOM, 8);
+        text("Settings", theme.FONT_SERIF, 52, theme.COLOR_INK, 62);
+        space(1, 10);
+
+        const playback_labels = [_][]const u8{
             "Phone Remote & Pairing",
             "Reduced motion",
             "Instant trailer previews",
             "Audio output",
         };
-        const values = [_][]const u8{
+        const playback_values = [_][]const u8{
             "Open pairing",
             if (app.reduced_motion) "On" else "Off",
             if (app.instant_trailer_enabled) "On" else "Off",
             if (app.optical_spdif_mode) "Optical S/PDIF" else "HDMI passthrough",
         };
-        for (labels, 0..) |label, i| {
-            const focused = focused_zone and app.settings_idx == i;
-            open(.{
-                .layout = .{
-                    .sizing = fixed(820, 84),
-                    .padding = .{ .left = 28, .right = 28 },
-                    .childGap = 16,
-                    .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
-                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                },
-                .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.COLOR_PLATE,
-                .cornerRadius = clay_wrap.cornerRadius(14),
-                .custom = .{ .customData = if (focused) self.lamp(14, 22, 0.08, 1.0) else null },
-            });
-            if (i == 0) {
-                self.icon(.phone, 24, if (focused) theme.N_ACCENT else theme.N_STONE);
-            }
-            text(label, theme.FONT_REGULAR, theme.SIZE_NAV, theme.COLOR_INK, 36);
-            growX();
-            text(values[i], if (i == 0 and focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE, 34);
-            close();
+        for (playback_labels, 0..) |label, i| {
+            self.settingsRow(
+                label,
+                playback_values[i],
+                if (i == 0) .phone else null,
+                focused_zone and app.settings_idx == i,
+            );
         }
-        space(1, 20);
+
+        space(1, 10);
+        text("SUBTITLES", theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, theme.COLOR_PEWTER, 24);
+        space(1, 2);
+
+        const subtitle_labels = [_][]const u8{
+            "Subtitle style",
+            "Subtitle size",
+            "Stream styling",
+        };
+        const subtitle_values = [_][]const u8{
+            app.subtitle_style.label(),
+            app.subtitle_size.label(),
+            app.stream_styling.label(),
+        };
+        for (subtitle_labels, 0..) |label, i| {
+            self.settingsRow(
+                label,
+                subtitle_values[i],
+                null,
+                focused_zone and app.settings_idx == i + 4,
+            );
+        }
+
+        space(1, 8);
+        text(app.subtitle_style.description(), theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_STONE, 26);
+        space(1, 6);
         const home_brain = if (app.home) |*h| h.brain_name else "Velvet Brain";
         const active_brain = if (app.pairing.info) |*p| (if (p.brain_name.len > 0) p.brain_name else home_brain) else home_brain;
         const footer_line = if (app.home != null) self.fmt("{s}  ·  Connected", .{active_brain}) else active_brain;
         text(footer_line, theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
         close();
 
-        // Right-hand Velvet Companion card aligned with Row 0 (y = 266)
+        // Right-hand Velvet Companion card aligned with Row 0 (y = 228)
         const card_w: f32 = 852.0;
         open(.{
             .layout = .{
@@ -1236,7 +1249,7 @@ pub const VelvetUi = struct {
                 .color = theme.COLOR_DIVIDER,
                 .width = clay_wrap.borderAll(1),
             },
-            .floating = rootFloat(980, 266, 10),
+            .floating = rootFloat(980, 228, 10),
         });
         open(.{ .layout = .{
             .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(44) },
@@ -1269,7 +1282,41 @@ pub const VelvetUi = struct {
         text("No app install needed  ·  Works on iPhone & Android", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
         close();
 
-        self.buildHints("Menu", if (app.settings_idx == 0) "Open pairing" else "Toggle", "", 10);
+        const ok_hint = if (app.settings_idx == 0)
+            "Open pairing"
+        else if (app.settings_idx >= 4)
+            "Cycle"
+        else
+            "Toggle";
+        self.buildHints("Menu", ok_hint, "", 10);
+    }
+
+    fn settingsRow(self: *VelvetUi, label: []const u8, value: []const u8, ic: ?custom.IconKind, focused: bool) void {
+        open(.{
+            .layout = .{
+                .sizing = fixed(820, 66),
+                .padding = .{ .left = 28, .right = 28 },
+                .childGap = 16,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.COLOR_PLATE,
+            .cornerRadius = clay_wrap.cornerRadius(14),
+            .custom = .{ .customData = if (focused) self.lamp(14, 22, 0.08, 1.0) else null },
+        });
+        if (ic) |kind| {
+            self.icon(kind, 24, if (focused) theme.N_ACCENT else theme.N_STONE);
+        }
+        text(label, theme.FONT_REGULAR, theme.SIZE_NAV, theme.COLOR_INK, 36);
+        growX();
+        text(
+            value,
+            if (ic != null and focused) theme.FONT_BOLD else theme.FONT_REGULAR,
+            theme.SIZE_BUTTON,
+            if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE,
+            34,
+        );
+        close();
     }
 
     // =========================================================================
