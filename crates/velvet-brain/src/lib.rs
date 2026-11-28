@@ -1,7 +1,6 @@
 pub mod config;
 pub mod demo;
 pub mod http;
-pub mod iroh_rpc;
 pub mod remote;
 pub mod series;
 pub mod trailer;
@@ -36,7 +35,6 @@ pub struct BrainState {
     /// Public-IP-only client with per-hop redirect validation for artwork.
     pub artwork_http: reqwest::Client,
     pub started: Instant,
-    pub iroh_endpoint_id: RwLock<Option<String>>,
     pair_code: RwLock<String>,
     pairing_attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     catalog_lock: tokio::sync::Mutex<()>,
@@ -49,7 +47,6 @@ pub const PAIRING_ATTEMPTS_PER_MINUTE: usize = 5;
 pub enum PairingError {
     RateLimited,
     InvalidCode,
-    InvalidPeer,
     Storage(String),
 }
 
@@ -58,7 +55,6 @@ impl std::fmt::Display for PairingError {
         match self {
             Self::RateLimited => write!(f, "too many pairing attempts; wait a minute"),
             Self::InvalidCode => write!(f, "invalid pairing code"),
-            Self::InvalidPeer => write!(f, "invalid iroh node id"),
             Self::Storage(err) => write!(f, "failed to store enrollment: {err}"),
         }
     }
@@ -97,7 +93,6 @@ impl BrainState {
             http,
             artwork_http,
             started: Instant::now(),
-            iroh_endpoint_id: RwLock::new(None),
             pair_code: RwLock::new(pair_code),
             pairing_attempts: Mutex::new(HashMap::new()),
             catalog_lock: tokio::sync::Mutex::new(()),
@@ -108,15 +103,7 @@ impl BrainState {
         for profile in self.db.devices().await.unwrap_or_default() {
             self.hub.register_disconnected_device(profile);
         }
-        if let Some(path) = &self.config.import_redlight {
-            let stats = self.db.import_redlight_watched_db(path).await?;
-            tracing::info!(?stats, path = %path.display(), "imported Red Light watched.db");
-        }
         Ok(())
-    }
-
-    pub fn set_iroh_endpoint_id(&self, endpoint_id: String) {
-        *self.iroh_endpoint_id.write().unwrap() = Some(endpoint_id);
     }
 
     pub fn pairing_info(&self) -> PairingInfo {
@@ -127,12 +114,6 @@ impl BrainState {
             .unwrap_or_else(|| infer_lan_url(&self.config.bind_addr));
         PairingInfo {
             brain_name: self.config.name.clone(),
-            iroh_endpoint_id: self
-                .iroh_endpoint_id
-                .read()
-                .unwrap()
-                .clone()
-                .unwrap_or_default(),
             remote_url: format!("{}/remote", lan_url.trim_end_matches('/')),
             lan_url,
             tailscale_url: self.config.tailscale_url.clone(),
@@ -148,7 +129,6 @@ impl BrainState {
         client_ip: IpAddr,
         code: &str,
         device_name: &str,
-        iroh_node_id: Option<&str>,
     ) -> Result<String, PairingError> {
         if !self.note_pairing_attempt(client_ip, Instant::now()) {
             return Err(PairingError::RateLimited);
@@ -157,19 +137,11 @@ impl BrainState {
         if !constant_time_eq(code.trim().as_bytes(), expected.as_bytes()) {
             return Err(PairingError::InvalidCode);
         }
-        let iroh_node_id = match iroh_node_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => Some(
-                raw.parse::<iroh::PublicKey>()
-                    .map_err(|_| PairingError::InvalidPeer)?
-                    .to_string(),
-            ),
-            None => None,
-        };
         let token = generate_device_token();
         let name: String = device_name.trim().chars().take(64).collect();
         let name = if name.is_empty() { "Velvet device".to_string() } else { name };
         self.db
-            .enroll_device(&sha256_hex(token.as_bytes()), &name, iroh_node_id.as_deref())
+            .enroll_device(&sha256_hex(token.as_bytes()), &name)
             .await
             .map_err(|err| PairingError::Storage(err.to_string()))?;
         let next = generate_pair_code();
@@ -263,7 +235,7 @@ impl BrainState {
         if !inserted && self.db.catalog_rail_count().await? == 0 {
             demo::install_demo_catalog(&self.db, &self.config.data_dir).await?;
         }
-        // Hydrate any Continue Watching items (e.g. imported from Red Light watched.db)
+        // Hydrate any Continue Watching items (e.g. imported via `/api/v1/progress/batch`)
         // that don't yet have TMDb artwork/metadata in catalog_items.
         self.hydrate_continue_watching_metadata().await;
         Ok(())
@@ -745,15 +717,13 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// 256 random bits from the OS CSPRNG (via iroh's ed25519 key generator), hex.
+/// 256 random bits derived from OS CSPRNG bytes via `uuid::Uuid::new_v4`, hex.
 fn generate_device_token() -> String {
-    let bytes = iroh::SecretKey::generate().to_bytes();
-    let mut out = String::with_capacity(64);
-    for byte in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02x}");
+    let mut entropy = [0u8; 48];
+    for chunk in entropy.as_chunks_mut::<16>().0 {
+        *chunk = *uuid::Uuid::new_v4().as_bytes();
     }
-    out
+    sha256_hex(&entropy)
 }
 
 fn brain_artwork_path(variant: ArtworkVariant, sha256: &str) -> String {
@@ -962,7 +932,6 @@ mod tests {
         let config = BrainConfig {
             data_dir: dir.clone(),
             plugins_dir: dir.join("plugins"),
-            enable_iroh_quic: false,
             ..Default::default()
         };
 

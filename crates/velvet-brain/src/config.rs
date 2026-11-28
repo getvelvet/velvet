@@ -12,26 +12,16 @@ pub struct BrainConfig {
     pub data_dir: PathBuf,
     pub plugins_dir: PathBuf,
     pub enable_web_remote: bool,
-    pub enable_iroh_quic: bool,
     pub lan_url: Option<String>,
     pub tailscale_url: Option<String>,
     pub web_remote_dir: PathBuf,
     pub warm_interval_mins: u64,
     pub prewarm_artwork: bool,
     pub secrets_path: PathBuf,
-    pub import_redlight: Option<PathBuf>,
     /// Enforce `Authorization: Bearer <token>` (from the pairing exchange) on
     /// every API/WS route except health and pairing. Off by default so
     /// existing Fire TV / LAN web-remote setups keep working.
     pub require_auth: bool,
-    /// Iroh node ids allowed to call the RPC in addition to enrolled peers.
-    pub iroh_allowed_peers: Vec<String>,
-    /// Explicit escape hatch: accept any Iroh peer. Never the default.
-    pub iroh_allow_any_peer: bool,
-    /// Gate for `POST /api/v1/import/redlight` (`VELVET_ENABLE_LOCAL_IMPORT=1`).
-    pub enable_local_import: bool,
-    /// Only files beneath this directory may be imported over HTTP.
-    pub import_dir: PathBuf,
 }
 
 impl Default for BrainConfig {
@@ -42,37 +32,15 @@ impl Default for BrainConfig {
             data_dir: PathBuf::from("./data"),
             plugins_dir: PathBuf::from("./plugins/dist"),
             enable_web_remote: true,
-            // Opt-in: an iroh endpoint is reachable from the internet via relays.
-            enable_iroh_quic: false,
             lan_url: None,
             tailscale_url: None,
             web_remote_dir: PathBuf::from("./web-remote"),
             warm_interval_mins: 30,
             prewarm_artwork: true,
             secrets_path: PathBuf::from("./secrets.toml"),
-            import_redlight: None,
             require_auth: false,
-            iroh_allowed_peers: Vec::new(),
-            iroh_allow_any_peer: false,
-            enable_local_import: false,
-            import_dir: default_import_dir(),
         }
     }
-}
-
-fn default_import_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".local/share/velvet/imports")
-}
-
-fn split_list(raw: &str) -> Vec<String> {
-    raw.split([',', ' ', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -88,8 +56,6 @@ pub struct CliOptions {
     pub data_dir: Option<PathBuf>,
     pub plugins_dir: Option<PathBuf>,
     pub no_web_remote: bool,
-    pub no_iroh: bool,
-    pub import_redlight: Option<PathBuf>,
 }
 
 pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions> {
@@ -108,15 +74,8 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions> {
                 out.plugins_dir = Some(PathBuf::from(required_value(&mut args, "--plugins-dir")?))
             }
             "--no-web-remote" => out.no_web_remote = true,
-            "--no-iroh" => out.no_iroh = true,
-            "--import-redlight" => {
-                out.import_redlight = Some(PathBuf::from(required_value(
-                    &mut args,
-                    "--import-redlight",
-                )?))
-            }
             "--help" | "-h" => bail!(
-                "usage: velvet-brain [--config PATH] [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--no-web-remote] [--no-iroh] [--import-redlight PATH]"
+                "usage: velvet-brain [--config PATH] [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--no-web-remote]"
             ),
             other if other.starts_with("--") => bail!("unknown velvet-brain flag {other}"),
             other => bail!("unexpected positional argument {other}"),
@@ -160,12 +119,6 @@ pub fn load(cli: &CliOptions) -> Result<LoadedConfig> {
     }
     if cli.no_web_remote {
         brain.enable_web_remote = false;
-    }
-    if cli.no_iroh {
-        brain.enable_iroh_quic = false;
-    }
-    if let Some(path) = &cli.import_redlight {
-        brain.import_redlight = Some(path.clone());
     }
 
     let mut secrets = SecretConfig::default();
@@ -211,26 +164,6 @@ struct FileConfig {
     secrets: SecretsPathSection,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum StringOrVec {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl StringOrVec {
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            Self::One(raw) => split_list(&raw),
-            Self::Many(list) => list
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-        }
-    }
-}
-
 #[derive(Debug, Default, Deserialize)]
 struct BrainSection {
     name: Option<String>,
@@ -238,13 +171,7 @@ struct BrainSection {
     data_dir: Option<PathBuf>,
     plugins_dir: Option<PathBuf>,
     enable_web_remote: Option<bool>,
-    enable_iroh_quic: Option<bool>,
-    iroh_enabled: Option<bool>,
-    iroh_allowed_peers: Option<StringOrVec>,
-    iroh_allow_any_peer: Option<bool>,
     require_auth: Option<bool>,
-    enable_local_import: Option<bool>,
-    import_dir: Option<PathBuf>,
     lan_url: Option<String>,
     tailscale_url: Option<String>,
     web_remote_dir: Option<PathBuf>,
@@ -299,26 +226,8 @@ fn apply_brain_file(config: &mut BrainConfig, file: FileConfig) -> Result<()> {
     if let Some(v) = b.enable_web_remote {
         config.enable_web_remote = v;
     }
-    if let Some(v) = b.enable_iroh_quic {
-        config.enable_iroh_quic = v;
-    }
-    if let Some(v) = b.iroh_enabled {
-        config.enable_iroh_quic = v;
-    }
-    if let Some(v) = b.iroh_allowed_peers {
-        config.iroh_allowed_peers = v.into_vec();
-    }
-    if let Some(v) = b.iroh_allow_any_peer {
-        config.iroh_allow_any_peer = v;
-    }
     if let Some(v) = b.require_auth {
         config.require_auth = v;
-    }
-    if let Some(v) = b.enable_local_import {
-        config.enable_local_import = v;
-    }
-    if let Some(v) = b.import_dir {
-        config.import_dir = v;
     }
     if let Some(v) = b.lan_url {
         config.lan_url = non_empty(v);
@@ -408,26 +317,8 @@ fn apply_brain_env(config: &mut BrainConfig) -> Result<()> {
     if let Some(v) = env_bool("VELVET_ENABLE_WEB_REMOTE") {
         config.enable_web_remote = v;
     }
-    if let Some(v) = env_bool("VELVET_ENABLE_IROH_QUIC") {
-        config.enable_iroh_quic = v;
-    }
-    if let Some(v) = env_bool("VELVET_IROH_ENABLED") {
-        config.enable_iroh_quic = v;
-    }
-    if let Some(v) = env_string("VELVET_IROH_ALLOWED_PEERS") {
-        config.iroh_allowed_peers = split_list(&v);
-    }
-    if let Some(v) = env_bool("VELVET_IROH_ALLOW_ANY_PEER") {
-        config.iroh_allow_any_peer = v;
-    }
     if let Some(v) = env_bool("VELVET_REQUIRE_AUTH") {
         config.require_auth = v;
-    }
-    if let Some(v) = env_bool("VELVET_ENABLE_LOCAL_IMPORT") {
-        config.enable_local_import = v;
-    }
-    if let Some(v) = env_string("VELVET_IMPORT_DIR") {
-        config.import_dir = PathBuf::from(v);
     }
     if let Some(v) = env_string("VELVET_LAN_URL") {
         config.lan_url = Some(v);
@@ -448,9 +339,6 @@ fn apply_brain_env(config: &mut BrainConfig) -> Result<()> {
     }
     if let Some(v) = env_bool("VELVET_PREWARM_ARTWORK") {
         config.prewarm_artwork = v;
-    }
-    if let Some(v) = env_string("VELVET_IMPORT_REDLIGHT") {
-        config.import_redlight = Some(PathBuf::from(v));
     }
     Ok(())
 }
@@ -473,8 +361,8 @@ fn apply_secret_env(secrets: &mut SecretConfig) {
     }
 }
 
-/// Warn about and repair group/world-readable secret files (secrets.toml,
-/// the iroh key) to mode 0600. No-op off Unix.
+/// Warn about and repair group/world-readable secret files (`secrets.toml`)
+/// to mode 0600. No-op off Unix.
 pub fn ensure_private_file(path: &Path) {
     #[cfg(unix)]
     {
@@ -527,19 +415,11 @@ mod tests {
             "--plugins-dir".into(),
             "/tmp/plugins".into(),
             "--no-web-remote".into(),
-            "--no-iroh".into(),
-            "--import-redlight".into(),
-            "/tmp/watched.db".into(),
         ])
         .unwrap();
         assert_eq!(cli.config_path.as_deref(), Some(Path::new("custom.toml")));
         assert_eq!(cli.bind_addr.as_deref(), Some("127.0.0.1:9999"));
         assert!(cli.no_web_remote);
-        assert!(cli.no_iroh);
-        assert_eq!(
-            cli.import_redlight.as_deref(),
-            Some(Path::new("/tmp/watched.db"))
-        );
     }
 
     #[test]
@@ -558,7 +438,6 @@ bind_addr = "127.0.0.1:17420"
 data_dir = "{}"
 plugins_dir = "./plugins-test"
 enable_web_remote = true
-enable_iroh_quic = false
 lan_url = "http://example.test:17420"
 
 [catalog]
@@ -591,7 +470,6 @@ torz = "torz-test"
         let loaded = load(&cli).unwrap();
         assert_eq!(loaded.brain.name, "Test Brain");
         assert_eq!(loaded.brain.bind_addr, "127.0.0.1:17420");
-        assert!(!loaded.brain.enable_iroh_quic);
         assert_eq!(loaded.brain.warm_interval_mins, 12);
         assert_eq!(loaded.secrets.tmdb_api_key.as_deref(), Some("tmdb-test"));
         assert_eq!(
@@ -617,28 +495,12 @@ torz = "torz-test"
     #[test]
     fn secure_defaults_and_toggles() {
         let config = BrainConfig::default();
-        assert!(!config.enable_iroh_quic, "iroh must be opt-in");
         assert!(!config.require_auth);
-        assert!(!config.enable_local_import);
-        assert!(!config.iroh_allow_any_peer);
-        assert!(config.import_dir.ends_with(".local/share/velvet/imports"));
 
-        let parsed: FileConfig = toml::from_str(
-            "[brain]\niroh_enabled = true\nrequire_auth = true\niroh_allowed_peers = \"a, b\"\n",
-        )
-        .unwrap();
+        let parsed: FileConfig = toml::from_str("[brain]\nrequire_auth = true\n").unwrap();
         let mut config = BrainConfig::default();
         apply_brain_file(&mut config, parsed).unwrap();
-        assert!(config.enable_iroh_quic && config.require_auth);
-        assert_eq!(config.iroh_allowed_peers, ["a", "b"]);
-
-        let array_parsed: FileConfig = toml::from_str(
-            "[brain]\niroh_allowed_peers = [\"peer1\", \"peer2\"]\n",
-        )
-        .unwrap();
-        let mut config2 = BrainConfig::default();
-        apply_brain_file(&mut config2, array_parsed).unwrap();
-        assert_eq!(config2.iroh_allowed_peers, ["peer1", "peer2"]);
+        assert!(config.require_auth);
 
         let sec_parsed: SecretsFile = toml::from_str(
             "[secrets]\ntmdb_api_key = 'single-quoted-ok'\n[secrets.extra_slots]\ncomet = 'c'\n",

@@ -3,24 +3,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use rusqlite::types::Value as SqliteValue;
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Utc};
+#[cfg(test)]
+use chrono::TimeZone;
 use tokio::sync::Mutex;
 use turso::{Builder, Connection, Value as TursoValue};
 use velvet_proto::{
     CardStyle, DeviceProfile, ExternalIds, HomeRail, HomeSnapshot, MediaItem, MediaKind,
     TrailerResponse, WatchProgress,
 };
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ImportStats {
-    pub watched_rows: u64,
-    pub progress_rows: u64,
-    pub merged_rows: u64,
-    pub upserted_rows: u64,
-    pub skipped_rows: u64,
-}
 
 const PROGRESS_COLS: &str = "media_id, kind, title, season, episode, position_secs, duration_secs, percent, watched, last_played";
 const BATCH_CHUNK_SIZE: usize = 250;
@@ -113,7 +104,6 @@ impl VelvetDb {
                 CREATE TABLE IF NOT EXISTS enrolled_devices (
                     token_hash TEXT PRIMARY KEY,
                     device_name TEXT NOT NULL,
-                    iroh_node_id TEXT,
                     created_at TEXT NOT NULL
                 );
                 "#,
@@ -124,72 +114,40 @@ impl VelvetDb {
     }
 
     pub async fn upsert_watch_progress(&self, progress: &WatchProgress) -> Result<u64> {
-        let season = progress.season.map(i64::from).unwrap_or(-1);
-        let episode = progress.episode.map(i64::from).unwrap_or(-1);
-        let kind = progress.kind.as_str().to_string();
-        let last_played = progress.last_played.to_rfc3339();
         let conn = self.conn.lock().await;
-        let inserted = conn
-            .execute(
-                r#"
-                INSERT OR IGNORE INTO watch_progress (
-                    media_id, kind, title, season, episode, position_secs, duration_secs,
-                    percent, watched, last_played
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                "#,
-                (
-                    progress.media_id.clone(),
-                    kind.clone(),
-                    progress.title.clone(),
-                    season,
-                    episode,
-                    progress.position_secs,
-                    progress.duration_secs,
-                    f64::from(progress.percent),
-                    if progress.watched { 1i64 } else { 0i64 },
-                    last_played.clone(),
-                ),
-            )
-            .await
-            .context("failed to insert watch progress")?;
-        if inserted != 0 {
-            return Ok(inserted);
-        }
+        upsert_watch_progress_conn(&conn, progress).await
+    }
 
-        let updated = conn
-            .execute(
-                r#"
-                UPDATE watch_progress SET
-                    kind = ?2,
-                    title = ?3,
-                    position_secs = ?6,
-                    duration_secs = ?7,
-                    percent = ?8,
-                    watched = ?9,
-                    last_played = ?10
-                WHERE media_id = ?1 AND season = ?4 AND episode = ?5
-                  AND last_played <= ?10
-                  AND (
-                    kind != ?2 OR title != ?3 OR position_secs != ?6 OR
-                    duration_secs IS NOT ?7 OR percent != ?8 OR watched != ?9 OR last_played != ?10
-                  )
-                "#,
-                (
-                    progress.media_id.clone(),
-                    kind,
-                    progress.title.clone(),
-                    season,
-                    episode,
-                    progress.position_secs,
-                    progress.duration_secs,
-                    f64::from(progress.percent),
-                    if progress.watched { 1i64 } else { 0i64 },
-                    last_played,
-                ),
-            )
+    /// Atomically upsert a batch of watch progress entries inside a single
+    /// write transaction, returning how many rows were inserted or updated.
+    pub async fn upsert_watch_progress_batch(&self, items: &[WatchProgress]) -> Result<u64> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().await;
+        conn.execute("BEGIN IMMEDIATE", ())
             .await
-            .context("failed to update watch progress")?;
-        Ok(updated)
+            .context("failed to begin watch progress batch transaction")?;
+        let result: Result<u64> = async {
+            let mut changed = 0u64;
+            for progress in items {
+                changed += upsert_watch_progress_conn(&conn, progress).await?;
+            }
+            Ok(changed)
+        }
+        .await;
+        match result {
+            Ok(changed) => {
+                conn.execute("COMMIT", ())
+                    .await
+                    .context("failed to commit watch progress batch transaction")?;
+                Ok(changed)
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn watch_progress(
@@ -774,25 +732,18 @@ impl VelvetDb {
 
     /// Store a device enrolled through the one-time pairing exchange. Only the
     /// SHA-256 of the bearer token is persisted.
-    pub async fn enroll_device(
-        &self,
-        token_hash: &str,
-        device_name: &str,
-        iroh_node_id: Option<&str>,
-    ) -> Result<()> {
+    pub async fn enroll_device(&self, token_hash: &str, device_name: &str) -> Result<()> {
         let conn = self.conn.lock().await;
         conn.execute(
             r#"
-            INSERT INTO enrolled_devices(token_hash, device_name, iroh_node_id, created_at)
-            VALUES (?1, ?2, ?3, ?4)
+            INSERT INTO enrolled_devices(token_hash, device_name, created_at)
+            VALUES (?1, ?2, ?3)
             ON CONFLICT(token_hash) DO UPDATE SET
-                device_name = excluded.device_name,
-                iroh_node_id = excluded.iroh_node_id
+                device_name = excluded.device_name
             "#,
             (
                 token_hash.to_string(),
                 device_name.to_string(),
-                iroh_node_id.map(str::to_string),
                 Utc::now().to_rfc3339(),
             ),
         )
@@ -811,24 +762,6 @@ impl VelvetDb {
             .await
             .context("failed to look up enrolled device")?;
         Ok(rows.next().await?.is_some())
-    }
-
-    pub async fn enrolled_iroh_peers(&self) -> Result<Vec<String>> {
-        let conn = self.conn.lock().await;
-        let mut rows = conn
-            .query(
-                "SELECT iroh_node_id FROM enrolled_devices WHERE iroh_node_id IS NOT NULL",
-                (),
-            )
-            .await
-            .context("failed to list enrolled iroh peers")?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            if let Some(id) = nullable_text(row.get_value(0)?) {
-                out.push(id);
-            }
-        }
-        Ok(out)
     }
 
     pub async fn kv_set(&self, key: &str, value: &str) -> Result<()> {
@@ -987,280 +920,74 @@ impl VelvetDb {
         }
         Ok(out)
     }
-
-    pub async fn import_redlight_watched_db(&self, sqlite_path: &Path) -> Result<ImportStats> {
-        // rusqlite is blocking: read and merge the source DB off the async runtime.
-        let path = sqlite_path.to_path_buf();
-        let (mut stats, merged) = tokio::task::spawn_blocking(move || read_redlight_rows(&path))
-            .await
-            .context("Red Light import task panicked")??;
-        stats.merged_rows = merged.len() as u64;
-        for progress in merged.into_values() {
-            stats.upserted_rows += self.upsert_watch_progress(&progress).await?;
-        }
-        Ok(stats)
-    }
 }
 
-fn read_redlight_rows(
-    sqlite_path: &Path,
-) -> Result<(ImportStats, HashMap<ProgressKey, WatchProgress>)> {
-    if !sqlite_path.exists() {
-        return Err(anyhow!(
-            "Red Light watched.db does not exist: {}",
-            sqlite_path.display()
-        ));
-    }
-    let source = rusqlite::Connection::open_with_flags(
-        sqlite_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| {
-        format!(
-            "failed to open Red Light database {}",
-            sqlite_path.display()
-        )
-    })?;
-
-    let mut stats = ImportStats::default();
-    let mut merged: HashMap<ProgressKey, WatchProgress> = HashMap::new();
-
-    {
-        let mut stmt = source.prepare(
-            "SELECT db_type, media_id, season, episode, last_played, title FROM watched",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, SqliteValue>(0)?,
-                row.get::<_, SqliteValue>(1)?,
-                row.get::<_, SqliteValue>(2)?,
-                row.get::<_, SqliteValue>(3)?,
-                row.get::<_, SqliteValue>(4)?,
-                row.get::<_, SqliteValue>(5)?,
-            ))
-        })?;
-        for row in rows {
-            let (db_type, media_id, season, episode, last_played, title) = row?;
-            stats.watched_rows += 1;
-            match redlight_progress(
-                &db_type,
-                &media_id,
-                &season,
-                &episode,
-                &last_played,
-                &title,
-                100.0,
-                0.0,
-                true,
-            ) {
-                Ok(progress) => merge_progress(&mut merged, progress),
-                Err(err) => {
-                    stats.skipped_rows += 1;
-                    tracing::warn!(error = %err, "skipping invalid Red Light watched row");
-                }
-            }
-        }
-    }
-
-    {
-        let mut stmt = source.prepare(
-            "SELECT db_type, media_id, season, episode, resume_point, curr_time, last_played, title FROM progress",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, SqliteValue>(0)?,
-                row.get::<_, SqliteValue>(1)?,
-                row.get::<_, SqliteValue>(2)?,
-                row.get::<_, SqliteValue>(3)?,
-                row.get::<_, SqliteValue>(4)?,
-                row.get::<_, SqliteValue>(5)?,
-                row.get::<_, SqliteValue>(6)?,
-                row.get::<_, SqliteValue>(7)?,
-            ))
-        })?;
-        for row in rows {
-            let (
-                db_type,
-                media_id,
+async fn upsert_watch_progress_conn(conn: &Connection, progress: &WatchProgress) -> Result<u64> {
+    let season = progress.season.map(i64::from).unwrap_or(-1);
+    let episode = progress.episode.map(i64::from).unwrap_or(-1);
+    let kind = progress.kind.as_str().to_string();
+    let last_played = progress.last_played.to_rfc3339();
+    let inserted = conn
+        .execute(
+            r#"
+            INSERT OR IGNORE INTO watch_progress (
+                media_id, kind, title, season, episode, position_secs, duration_secs,
+                percent, watched, last_played
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "#,
+            (
+                progress.media_id.clone(),
+                kind.clone(),
+                progress.title.clone(),
                 season,
                 episode,
-                resume_point,
-                curr_time,
+                progress.position_secs,
+                progress.duration_secs,
+                f64::from(progress.percent),
+                if progress.watched { 1i64 } else { 0i64 },
+                last_played.clone(),
+            ),
+        )
+        .await
+        .context("failed to insert watch progress")?;
+    if inserted != 0 {
+        return Ok(inserted);
+    }
+
+    let updated = conn
+        .execute(
+            r#"
+            UPDATE watch_progress SET
+                kind = ?2,
+                title = ?3,
+                position_secs = ?6,
+                duration_secs = ?7,
+                percent = ?8,
+                watched = ?9,
+                last_played = ?10
+            WHERE media_id = ?1 AND season = ?4 AND episode = ?5
+              AND last_played <= ?10
+              AND (
+                kind != ?2 OR title != ?3 OR position_secs != ?6 OR
+                duration_secs IS NOT ?7 OR percent != ?8 OR watched != ?9 OR last_played != ?10
+              )
+            "#,
+            (
+                progress.media_id.clone(),
+                kind,
+                progress.title.clone(),
+                season,
+                episode,
+                progress.position_secs,
+                progress.duration_secs,
+                f64::from(progress.percent),
+                if progress.watched { 1i64 } else { 0i64 },
                 last_played,
-                title,
-            ) = row?;
-            stats.progress_rows += 1;
-            let percent = sqlite_number(&resume_point)
-                .map(normalize_percent)
-                .unwrap_or(0.0);
-            let position = sqlite_number(&curr_time).unwrap_or(0.0);
-            match redlight_progress(
-                &db_type,
-                &media_id,
-                &season,
-                &episode,
-                &last_played,
-                &title,
-                percent,
-                position,
-                percent >= 95.0,
-            ) {
-                Ok(progress) => merge_progress(&mut merged, progress),
-                Err(err) => {
-                    stats.skipped_rows += 1;
-                    tracing::warn!(error = %err, "skipping invalid Red Light progress row");
-                }
-            }
-        }
-    }
-
-    Ok((stats, merged))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ProgressKey {
-    media_id: String,
-    season: Option<u16>,
-    episode: Option<u16>,
-}
-
-fn merge_progress(map: &mut HashMap<ProgressKey, WatchProgress>, progress: WatchProgress) {
-    let key = ProgressKey {
-        media_id: progress.media_id.clone(),
-        season: progress.season,
-        episode: progress.episode,
-    };
-    match map.get(&key) {
-        Some(existing)
-            if existing.watched
-                && !progress.watched
-                && existing.last_played >= progress.last_played => {}
-        Some(existing) if existing.last_played > progress.last_played => {}
-        _ => {
-            map.insert(key, progress);
-        }
-    }
-}
-
-fn redlight_progress(
-    db_type: &SqliteValue,
-    media_id: &SqliteValue,
-    season: &SqliteValue,
-    episode: &SqliteValue,
-    last_played: &SqliteValue,
-    title: &SqliteValue,
-    percent: f64,
-    position_secs: f64,
-    watched: bool,
-) -> Result<WatchProgress> {
-    let db_type = sqlite_text(db_type).ok_or_else(|| anyhow!("missing db_type"))?;
-    let raw_media_id = sqlite_text(media_id).ok_or_else(|| anyhow!("missing media_id"))?;
-    if raw_media_id.trim().is_empty() {
-        return Err(anyhow!("empty media_id"));
-    }
-    let kind = match db_type.as_str() {
-        "movie" => MediaKind::Movie,
-        "episode" | "tvshow" => MediaKind::Series,
-        other => return Err(anyhow!("unsupported Red Light db_type {other:?}")),
-    };
-    let canonical_media_id = canonical_media_id(kind, &raw_media_id);
-    let title = sqlite_text(title)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| raw_media_id.clone());
-    let season = sqlite_integerish(season).and_then(|n| u16::try_from(n).ok());
-    let episode = sqlite_integerish(episode).and_then(|n| u16::try_from(n).ok());
-    let (season, episode) = match kind {
-        MediaKind::Movie => (None, None),
-        _ => (season, episode),
-    };
-    let last_played =
-        parse_redlight_datetime(sqlite_text(last_played).as_deref().unwrap_or_default());
-    Ok(WatchProgress {
-        media_id: canonical_media_id,
-        kind,
-        title,
-        season,
-        episode,
-        position_secs,
-        duration_secs: None,
-        percent: percent.clamp(0.0, 100.0) as f32,
-        watched,
-        last_played,
-    })
-}
-
-fn canonical_media_id(kind: MediaKind, raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.contains(':') {
-        return trimmed.to_string();
-    }
-    let prefix = match kind {
-        MediaKind::Movie => "movie",
-        MediaKind::Series | MediaKind::Anime => "series",
-    };
-    format!("{prefix}:{trimmed}")
-}
-
-fn normalize_percent(value: f64) -> f64 {
-    if (0.0..=1.0).contains(&value) && value != 0.0 {
-        value * 100.0
-    } else {
-        value
-    }
-}
-
-fn sqlite_text(value: &SqliteValue) -> Option<String> {
-    match value {
-        SqliteValue::Text(s) => Some(s.clone()),
-        SqliteValue::Integer(i) => Some(i.to_string()),
-        SqliteValue::Real(f) => Some(f.to_string()),
-        SqliteValue::Null | SqliteValue::Blob(_) => None,
-    }
-}
-
-fn sqlite_number(value: &SqliteValue) -> Option<f64> {
-    match value {
-        SqliteValue::Integer(i) => Some(*i as f64),
-        SqliteValue::Real(f) => Some(*f),
-        SqliteValue::Text(s) if !s.trim().is_empty() => s.trim().parse::<f64>().ok(),
-        _ => None,
-    }
-}
-
-fn sqlite_integerish(value: &SqliteValue) -> Option<i64> {
-    match value {
-        SqliteValue::Integer(i) if *i >= 0 => Some(*i),
-        SqliteValue::Real(f) if *f >= 0.0 => Some(f.round() as i64),
-        SqliteValue::Text(s) if !s.trim().is_empty() => {
-            s.trim().parse::<i64>().ok().filter(|n| *n >= 0)
-        }
-        _ => None,
-    }
-}
-
-fn parse_redlight_datetime(raw: &str) -> DateTime<Utc> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return DateTime::<Utc>::UNIX_EPOCH;
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return dt.with_timezone(&Utc);
-    }
-    for format in [
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S%.f",
-    ] {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, format) {
-            return Utc.from_utc_datetime(&naive);
-        }
-    }
-    if let Ok(ts) = trimmed.parse::<i64>() {
-        if let Some(dt) = Utc.timestamp_opt(ts, 0).single() {
-            return dt;
-        }
-    }
-    DateTime::<Utc>::UNIX_EPOCH
+            ),
+        )
+        .await
+        .context("failed to update watch progress")?;
+    Ok(updated)
 }
 
 fn row_to_progress(row: &turso::Row) -> Result<WatchProgress> {
@@ -1572,92 +1299,41 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    fn create_redlight_fixture(path: &Path) {
-        let conn = rusqlite::Connection::open(path).unwrap();
-        conn.execute_batch(
-            r#"
-            CREATE TABLE watched (
-                db_type text,
-                media_id text,
-                season integer,
-                episode integer,
-                last_played text,
-                title text
-            );
-            CREATE TABLE progress (
-                db_type text,
-                media_id text,
-                season integer,
-                episode integer,
-                resume_point text,
-                curr_time text,
-                last_played text,
-                resume_id integer,
-                title text
-            );
-            INSERT INTO watched VALUES
-                ('movie', '693134', '', '', '2025-02-03 04:05:06', 'Dune: Part Two'),
-                ('episode', '83867', 1, 12, '2025-02-04 04:05:06', 'Andor');
-            INSERT INTO progress VALUES
-                ('episode', '83867', 1, 3, '42.5', '1530', '2025-02-05 04:05:06', 17, 'Andor'),
-                ('tvshow', '95396', '', '', '0.51', '1224', '2025-02-06 04:05:06', 18, 'Severance'),
-                ('movie', '414906', '', '', '97.0', '9000', '2025-02-07 04:05:06', 19, 'The Batman');
-            "#,
-        )
-        .unwrap();
-    }
-
     #[tokio::test]
-    async fn redlight_importer_merges_exact_schema_idempotently() {
-        let redlight_path = temp_path("redlight-watched.db");
-        create_redlight_fixture(&redlight_path);
-        let (db, db_path) = test_db("import").await;
+    async fn upsert_watch_progress_batch_is_transactional_and_idempotent() {
+        let (db, db_path) = test_db("batch-upsert").await;
+        assert_eq!(db.upsert_watch_progress_batch(&[]).await.unwrap(), 0);
 
-        let stats = db.import_redlight_watched_db(&redlight_path).await.unwrap();
-        assert_eq!(stats.watched_rows, 2);
-        assert_eq!(stats.progress_rows, 3);
-        assert_eq!(stats.merged_rows, 5);
-        assert_eq!(stats.upserted_rows, 5);
-        assert_eq!(stats.skipped_rows, 0);
+        let batch = vec![
+            WatchProgress {
+                media_id: "movie:693134".into(),
+                kind: MediaKind::Movie,
+                title: "Dune: Part Two".into(),
+                season: None,
+                episode: None,
+                position_secs: 0.0,
+                duration_secs: None,
+                percent: 100.0,
+                watched: true,
+                last_played: Utc.with_ymd_and_hms(2025, 2, 3, 4, 5, 6).unwrap(),
+            },
+            episode_progress("series:83867", MediaKind::Series, 1, 3, 42.5, false, 5),
+        ];
 
-        let movie = db
-            .watch_progress("movie:693134", None, None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(movie.kind, MediaKind::Movie);
-        assert!(movie.watched);
-        assert_eq!(movie.percent, 100.0);
+        assert_eq!(db.upsert_watch_progress_batch(&batch).await.unwrap(), 2);
+        assert_eq!(db.upsert_watch_progress_batch(&batch).await.unwrap(), 0);
 
-        let episode = db
+        // Older timestamp is ignored; newer timestamp updates.
+        let older = episode_progress("series:83867", MediaKind::Series, 1, 3, 10.0, false, 2);
+        let newer = episode_progress("series:83867", MediaKind::Series, 1, 3, 75.0, false, 9);
+        assert_eq!(db.upsert_watch_progress_batch(&[older, newer]).await.unwrap(), 1);
+        let saved = db
             .watch_progress("series:83867", Some(1), Some(3))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(episode.kind, MediaKind::Series);
-        assert_eq!(episode.position_secs, 1530.0);
-        assert_eq!(episode.percent, 42.5);
-        assert!(!episode.watched);
+        assert_eq!(saved.percent, 75.0);
 
-        let show = db
-            .watch_progress("series:95396", None, None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(show.percent, 51.0);
-
-        let batman = db
-            .watch_progress("movie:414906", None, None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(batman.watched);
-
-        let second = db.import_redlight_watched_db(&redlight_path).await.unwrap();
-        assert_eq!(second.merged_rows, 5);
-        assert_eq!(second.upserted_rows, 0);
-
-        let _ = std::fs::remove_file(redlight_path);
         let _ = std::fs::remove_file(db_path);
     }
 
@@ -1888,9 +1564,8 @@ mod tests {
         assert!(Utc::now().signed_duration_since(fetched_at).num_seconds() < 60);
 
         assert!(!db.is_token_enrolled("hash").await.unwrap());
-        db.enroll_device("hash", "Living Room", Some("node123")).await.unwrap();
+        db.enroll_device("hash", "Living Room").await.unwrap();
         assert!(db.is_token_enrolled("hash").await.unwrap());
-        assert_eq!(db.enrolled_iroh_peers().await.unwrap(), ["node123"]);
         let _ = std::fs::remove_file(path);
     }
 

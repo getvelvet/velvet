@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Component as PathComponent;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{
@@ -19,7 +19,6 @@ use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use velvet_artwork::{ArtworkVariant, artwork_cache_path, ensure_valid_hash_filename};
-use velvet_db::ImportStats;
 use velvet_plugins::ResolvedPlayback;
 use velvet_proto::{
     DeviceProfile, MediaItem, MediaKind, RemoteEvent, StreamCandidate, StreamResolveRequest,
@@ -65,9 +64,9 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/streams/play", post(play_stream))
         .route("/api/v1/trailer/{kind}/{tmdb_id}", get(trailer))
         .route("/api/v1/progress", post(progress))
+        .route("/api/v1/progress/batch", post(progress_batch))
         .route("/api/v1/devices/register", post(register_device))
         .route("/api/v1/artwork/{variant}/{filename}", get(artwork))
-        .route("/api/v1/import/redlight", post(import_redlight))
         .route("/ws/remote", get(remote_ws))
         .route("/remote", get(remote_index))
         .route("/remote/{*path}", get(remote_static))
@@ -205,7 +204,6 @@ async fn health(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
         "plugins": plugins,
         "plugin_count": plugins.len(),
         "ranker": velvet_ranker::kernel_engine_name(),
-        "iroh_endpoint_id": state.iroh_endpoint_id.read().unwrap().clone(),
     }))
 }
 
@@ -235,8 +233,6 @@ struct PairingExchangeRequest {
     code: String,
     #[serde(default)]
     device_name: Option<String>,
-    #[serde(default)]
-    iroh_node_id: Option<String>,
 }
 
 async fn pairing_exchange(
@@ -250,7 +246,6 @@ async fn pairing_exchange(
             ip,
             &request.code,
             request.device_name.as_deref().unwrap_or_default(),
-            request.iroh_node_id.as_deref(),
         )
         .await
     {
@@ -490,6 +485,61 @@ async fn progress(
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
 }
 
+/// Largest progress batch accepted in a single HTTP request.
+const MAX_PROGRESS_BATCH: usize = 5_000;
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ProgressBatchRequest {
+    List(Vec<WatchProgress>),
+    Wrapped { items: Vec<WatchProgress> },
+}
+
+async fn progress_batch(
+    State(state): State<Arc<BrainState>>,
+    Json(payload): Json<ProgressBatchRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut items = match payload {
+        ProgressBatchRequest::List(items) | ProgressBatchRequest::Wrapped { items } => items,
+    };
+    if items.len() > MAX_PROGRESS_BATCH {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("progress batch exceeds {MAX_PROGRESS_BATCH} items"),
+        ));
+    }
+    for (idx, item) in items.iter_mut().enumerate() {
+        item.media_id = item.media_id.trim().to_string();
+        if item.media_id.is_empty() {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                format!("progress item at index {idx} has empty media_id"),
+            ));
+        }
+        item.percent = item.percent.clamp(0.0, 100.0);
+        if item.percent >= 95.0 {
+            item.watched = true;
+        }
+    }
+    let received = items.len();
+    let upserted = state
+        .db
+        .upsert_watch_progress_batch(&items)
+        .await
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    if upserted > 0 && state.secrets.tmdb_api_key.is_some() {
+        let hydrate_state = state.clone();
+        tokio::spawn(async move {
+            hydrate_state.hydrate_continue_watching_metadata().await;
+        });
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "received": received,
+        "upserted": upserted,
+    })))
+}
+
 async fn register_device(
     State(state): State<Arc<BrainState>>,
     Json(profile): Json<DeviceProfile>,
@@ -521,59 +571,6 @@ async fn artwork(
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
         .body(Body::from(bytes))
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
-}
-
-#[derive(Debug, Deserialize)]
-struct RedLightImportRequest {
-    path: String,
-}
-
-/// Largest Red Light database accepted over HTTP.
-const MAX_IMPORT_BYTES: u64 = 50 * 1024 * 1024;
-
-async fn import_redlight(
-    State(state): State<Arc<BrainState>>,
-    Json(request): Json<RedLightImportRequest>,
-) -> Result<Json<ImportStats>, ApiError> {
-    if !state.config.enable_local_import {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "local import is disabled; set VELVET_ENABLE_LOCAL_IMPORT=1 to enable it",
-        ));
-    }
-    let path = validate_import_path(&state.config.import_dir, std::path::Path::new(&request.path))
-        .map_err(|err| api_error(StatusCode::BAD_REQUEST, err))?;
-    state
-        .db
-        .import_redlight_watched_db(&path)
-        .await
-        .map(Json)
-        .map_err(|err| api_error(StatusCode::BAD_REQUEST, err))
-}
-
-/// Canonicalize and require a regular file <= 50 MiB beneath `allowed_dir`
-/// (symlinks resolved first, so they cannot escape it).
-fn validate_import_path(
-    allowed_dir: &std::path::Path,
-    requested: &std::path::Path,
-) -> Result<std::path::PathBuf> {
-    let root = allowed_dir
-        .canonicalize()
-        .with_context(|| format!("import directory {} is unavailable", allowed_dir.display()))?;
-    let target = requested
-        .canonicalize()
-        .map_err(|_| anyhow!("import file does not exist"))?;
-    if !target.starts_with(&root) {
-        return Err(anyhow!("import file must be inside {}", root.display()));
-    }
-    let meta = std::fs::metadata(&target).context("import file is unreadable")?;
-    if !meta.is_file() {
-        return Err(anyhow!("import path is not a regular file"));
-    }
-    if meta.len() > MAX_IMPORT_BYTES {
-        return Err(anyhow!("import file exceeds {MAX_IMPORT_BYTES} bytes"));
-    }
-    Ok(target)
 }
 
 async fn remote_ws(
@@ -733,7 +730,6 @@ mod tests {
             bind_addr: "127.0.0.1:0".into(),
             data_dir: dir.clone(),
             plugins_dir: dir.join("plugins"),
-            enable_iroh_quic: false,
             ..Default::default()
         };
         tweak(&mut config);
@@ -991,17 +987,74 @@ mod tests {
             .unwrap();
         assert_eq!(trailer["youtube_key"], "dQw4w9WgXcQ");
 
-        let bad_import = client
-            .post(format!("{base}/api/v1/import/redlight"))
-            .json(&json!({"path": dir.join("missing.db")}))
+        let batch_items = vec![
+            WatchProgress {
+                media_id: "movie:414906".into(),
+                kind: MediaKind::Movie,
+                title: "The Batman".into(),
+                season: None,
+                episode: None,
+                position_secs: 9000.0,
+                duration_secs: None,
+                percent: 97.0,
+                watched: true,
+                last_played: Utc::now(),
+            },
+            WatchProgress {
+                media_id: "series:83867".into(),
+                kind: MediaKind::Series,
+                title: "Andor".into(),
+                season: Some(1),
+                episode: Some(3),
+                position_secs: 1530.0,
+                duration_secs: None,
+                percent: 42.5,
+                watched: false,
+                last_played: Utc::now(),
+            },
+        ];
+        let batch_first: serde_json::Value = client
+            .post(format!("{base}/api/v1/progress/batch"))
+            .json(&json!({ "items": batch_items }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(batch_first["ok"], true);
+        assert_eq!(batch_first["received"], 2);
+        assert_eq!(batch_first["upserted"], 2);
+
+        let batch_replay: serde_json::Value = client
+            .post(format!("{base}/api/v1/progress/batch"))
+            .json(&batch_items)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(batch_replay["upserted"], 0);
+
+        let bad_batch = client
+            .post(format!("{base}/api/v1/progress/batch"))
+            .json(&json!([{
+                "media_id": "   ",
+                "kind": "movie",
+                "title": "Empty",
+                "season": null,
+                "episode": null,
+                "position_secs": 0.0,
+                "duration_secs": null,
+                "percent": 10.0,
+                "watched": false,
+                "last_played": Utc::now()
+            }]))
             .send()
             .await
             .unwrap();
-        assert_eq!(
-            bad_import.status(),
-            StatusCode::FORBIDDEN,
-            "Red Light import must be disabled by default"
-        );
+        assert_eq!(bad_batch.status(), StatusCode::BAD_REQUEST);
 
         let remote = client.get(format!("{base}/remote")).send().await.unwrap();
         assert_eq!(remote.status(), StatusCode::OK);
@@ -1130,38 +1183,6 @@ mod tests {
             limited |= r.status() == StatusCode::TOO_MANY_REQUESTS;
         }
         assert!(limited, "pairing attempts must be rate limited");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn redlight_import_enabled_is_confined_to_import_dir() {
-        let import_root = std::env::temp_dir().join(format!("velvet-import-root-{}", std::process::id()));
-        std::fs::create_dir_all(&import_root).unwrap();
-        let root = import_root.clone();
-        let (base, _state, dir) = test_server_with(move |c| {
-            c.enable_local_import = true;
-            c.import_dir = root;
-        })
-        .await;
-        let outside = dir.join("outside.db");
-        std::fs::write(&outside, b"not sqlite").unwrap();
-        let client = reqwest::Client::new();
-        let resp = client
-            .post(format!("{base}/api/v1/import/redlight"))
-            .json(&json!({"path": outside}))
-            .send().await.unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert!(resp.text().await.unwrap().contains("must be inside"));
-
-        #[cfg(unix)]
-        {
-            let link = import_root.join("escape.db");
-            let _ = std::fs::remove_file(&link);
-            std::os::unix::fs::symlink(&outside, &link).unwrap();
-            assert!(validate_import_path(&import_root, &link).is_err(), "symlink escape must be rejected");
-        }
-        assert!(validate_import_path(&import_root, &import_root).is_err(), "directories are rejected");
-        let _ = std::fs::remove_dir_all(import_root);
         let _ = std::fs::remove_dir_all(dir);
     }
 

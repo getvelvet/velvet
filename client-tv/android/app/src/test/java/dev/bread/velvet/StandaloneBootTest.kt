@@ -174,7 +174,6 @@ class StandaloneBootTest {
             {"id":"movie:42","ids":{"tmdb":42,"imdb":null,"trakt":null},"kind":"movie",
              "title":"A Very Long Film Title","year":2026,"overview":"","genres":[],"progress":null}]}]}"""
         const val PAIRING = """{"brain_name":"Test Brain",
-          "iroh_endpoint_id":"b5f1c0de9a7e4d2c8f3a6b1e0d9c8b7a6f5e4d3c2b1a09f8e7d6c5b4a3928170",
           "lan_url":"http://192.168.1.50:7420","tailscale_url":null,"pair_code":"K7QX-42",
           "remote_url":"http://192.168.1.50:7420/remote"}"""
         const val RESOLVE = """{"elapsed_ms":300,"candidates":[],"auto_play":

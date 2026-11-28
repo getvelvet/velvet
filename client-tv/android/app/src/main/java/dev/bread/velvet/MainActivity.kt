@@ -394,7 +394,7 @@ class MainActivity :
         seasonGeneration++
         engine?.setDiscoveryJson(JSONObject().put("categories", JSONArray()).toString())
         engine?.setHomeJson(JSONObject().put("brain_name", "").put("rails", JSONArray()).toString())
-        updateFallback { it.copy(pairCode = null, remoteUrl = null, irohId = null, library = null, status = null) }
+        updateFallback { it.copy(pairCode = null, remoteUrl = null, library = null, status = null) }
         showNotice("Brain: $next")
         if (started) connect()
     }
@@ -675,7 +675,6 @@ class MainActivity :
             it.copy(
                 pairCode = info.str("pair_code"),
                 remoteUrl = info.str("remote_url"),
-                irohId = info.str("iroh_endpoint_id"),
             )
         }
     }

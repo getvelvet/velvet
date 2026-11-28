@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use velvet_brain::config;
-use velvet_brain::iroh_rpc::IrohService;
 use velvet_brain::{BrainState, http};
 
 #[tokio::main]
@@ -40,30 +39,11 @@ async fn main() -> Result<()> {
         });
     }
 
-    let iroh = if state.config.enable_iroh_quic {
-        match IrohService::start(state.clone()).await {
-            Ok(service) => {
-                tracing::info!(endpoint_id = %service.endpoint_id(), "iroh QUIC endpoint listening");
-                Some(service)
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "iroh QUIC disabled after bind failure");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     let listener = tokio::net::TcpListener::bind(&state.config.bind_addr).await?;
     tracing::info!(
         bind = %state.config.bind_addr,
         lan_url = %state.pairing_info().lan_url,
         "velvet brain listening"
     );
-    let result = http::serve(listener, state).await;
-    if let Some(iroh) = iroh {
-        let _ = iroh.shutdown().await;
-    }
-    result
+    http::serve(listener, state).await
 }

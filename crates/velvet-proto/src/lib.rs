@@ -415,7 +415,6 @@ pub struct TrailerResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairingInfo {
     pub brain_name: String,
-    pub iroh_endpoint_id: String,
     pub lan_url: String,
     pub tailscale_url: Option<String>,
     pub pair_code: String,

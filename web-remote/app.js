@@ -826,7 +826,6 @@
     if (pairing.status === "fulfilled") {
       const info = pairing.value || {};
       setText($("pair-code"), info.pair_code || "······");
-      setText($("iroh-id"), info.iroh_endpoint_id || "Not reported");
       fact(list, "Name", info.brain_name);
       fact(list, "LAN", info.lan_url);
       fact(list, "Tailscale", info.tailscale_url);
