@@ -1,0 +1,141 @@
+package dev.bread.velvet
+
+/** Visual treatment for Velvet subtitles and closed captions. */
+enum class CaptionStyle(
+    val wire: String,
+    val label: String,
+    val hasPlate: Boolean,
+    val hasScrim: Boolean,
+) {
+    GLASS("glass", "Glass", hasPlate = true, hasScrim = true),
+    CINEMA("cinema", "Cinema", hasPlate = false, hasScrim = true),
+    HIGH_CONTRAST("high_contrast", "High Contrast", hasPlate = true, hasScrim = true),
+    OFF("off", "No background", hasPlate = false, hasScrim = false);
+
+    companion object {
+        fun fromWire(value: String?): CaptionStyle? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+/** 10-foot caption size scale in 1920x1080 virtual coordinates. */
+enum class CaptionSize(
+    val wire: String,
+    val label: String,
+    val pxAt1080: Float,
+    val lineHeightAt1080: Float,
+) {
+    SMALL("small", "Small", 40f, 52f),
+    DEFAULT("default", "Default", 46f, 60f),
+    LARGE("large", "Large", 54f, 70f);
+
+    fun effectiveTextPx(style: CaptionStyle): Float =
+        if (style == CaptionStyle.HIGH_CONTRAST) pxAt1080 + 4f else pxAt1080
+
+    fun effectiveLineHeightPx(style: CaptionStyle): Float =
+        if (style == CaptionStyle.HIGH_CONTRAST) lineHeightAt1080 + 4f else lineHeightAt1080
+
+    companion object {
+        fun fromWire(value: String?): CaptionSize? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+/** Whether Velvet strips gaudy embedded stream paint or honors authored colors/positions. */
+enum class StreamStyling(val wire: String, val label: String) {
+    VELVET("velvet", "Velvet"),
+    AS_AUTHORED("as_authored", "As authored");
+
+    companion object {
+        fun fromWire(value: String?): StreamStyling? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+data class CaptionSettings(
+    val style: CaptionStyle = CaptionStyle.GLASS,
+    val size: CaptionSize = CaptionSize.DEFAULT,
+    val streamStyling: StreamStyling = StreamStyling.VELVET,
+    val reducedMotion: Boolean = false,
+)
+
+/**
+ * Region in 1920x1080 UI coordinates where captions may sit without colliding with
+ * the playback OSD or modal overlays.
+ */
+data class CaptionSafeRect(
+    val left: Float = 0f,
+    val top: Float = 96f,
+    val right: Float = 1920f,
+    val bottom: Float = 980f,
+    val osdVisible: Boolean = false,
+    val hidden: Boolean = false,
+) {
+    companion object {
+        val RESTING = CaptionSafeRect(0f, 96f, 1920f, 980f, osdVisible = false, hidden = false)
+        val OSD_OPEN = CaptionSafeRect(0f, 196f, 1920f, 868f, osdVisible = true, hidden = false)
+    }
+}
+
+/** Projection Room x Monolith tokens for Opus Projection Glass captions (1920x1080 space). */
+object VelvetCaptionTokens {
+    val INK_PRIMARY: Int = 0xFFECE6DC.toInt()
+    val INK_HIGH_CONTRAST: Int = 0xFFF2EFEA.toInt()
+    val INK_ITALIC: Int = 0xFFDCD6CC.toInt()
+    val INK_SFX: Int = 0xFFBDB6AB.toInt()
+    val INK_SPEAKER: Int = 0xFFE9DABB.toInt()
+
+    val SPEAKER_PALETTE: IntArray = intArrayOf(
+        0xFFECE6DC.toInt(),
+        0xFFE9DABB.toInt(),
+        0xFFC9D3D6.toInt(),
+    )
+
+    // Plate fill: top-lit espresso gradient (alpha 0.50 -> 0.58 -> 0.66)
+    val PLATE_FILL_COLORS: IntArray = intArrayOf(
+        0x80221E1B.toInt(),
+        0x9414110F.toInt(),
+        0xA80E0C0A.toInt(),
+    )
+    val PLATE_FILL_POSITIONS: FloatArray = floatArrayOf(0f, 0.40f, 1f)
+
+    // Hairline border: warm ivory alpha 0.18 -> 0.04
+    val PLATE_HAIRLINE_COLORS: IntArray = intArrayOf(
+        0x2EF2EFEA.toInt(),
+        0x0AF2EFEA.toInt(),
+    )
+
+    // High Contrast basalt plate (alpha 0.86) and stronger hairline (0.22 -> 0.10)
+    val HC_PLATE_FILL: Int = 0xDB0A0908.toInt()
+    val HC_HAIRLINE_COLORS: IntArray = intArrayOf(
+        0x38F2EFEA.toInt(),
+        0x1AF2EFEA.toInt(),
+    )
+
+    // Dynamic atmospheric bottom scrims (canvas #0A0908)
+    val SCRIM_GLASS_COLORS: IntArray = intArrayOf(
+        0x000A0908,
+        0x140A0908,
+        0x330A0908,
+        0x470A0908,
+    )
+    val SCRIM_GLASS_POSITIONS: FloatArray = floatArrayOf(0f, 0.35f, 0.70f, 1f)
+
+    val SCRIM_CINEMA_COLORS: IntArray = intArrayOf(
+        0x000A0908,
+        0x240A0908,
+        0x520A0908,
+        0x6B0A0908,
+    )
+    val SCRIM_CINEMA_POSITIONS: FloatArray = floatArrayOf(0f, 0.35f, 0.70f, 1f)
+
+    const val PLATE_SHADOW_COLOR: Int = 0x4D000000
+    const val PLATE_RADIUS: Float = 16f
+    const val PAD_TOP: Float = 13f
+    const val PAD_H: Float = 30f
+    const val PAD_BOTTOM: Float = 15f
+    const val MAX_TEXT_WIDTH: Float = 1180f
+    const val TRACKING: Float = 0.01f
+    const val SCRIM_TOP_GLASS: Float = 700f
+    const val SCRIM_TOP_CINEMA: Float = 660f
+    const val STACK_GAP: Float = 12f
+    const val SFX_SCALE: Float = 42f / 46f
+    const val SPEAKER_SCALE: Float = 38f / 46f
+}

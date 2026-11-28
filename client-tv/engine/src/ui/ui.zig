@@ -1174,38 +1174,68 @@ pub const VelvetUi = struct {
     // -------------------------------------------------------------------------
     fn buildSettingsScreen(self: *VelvetUi, app: *const core.AppState) void {
         const focused_zone = app.focus_zone == .content_grid and !app.drawerOpen();
-        openAbs(PAD_X, 150, 860, 760, 10, clay.CLAY_TOP_TO_BOTTOM, 12);
-        text("Settings", theme.FONT_SERIF, 56, theme.COLOR_INK, 68);
-        space(1, 24);
-        const labels = [_][]const u8{ "Reduced motion", "Instant trailer previews", "Audio output" };
-        const values = [_][]const u8{
+        openAbs(PAD_X, 140, 880, 820, 10, clay.CLAY_TOP_TO_BOTTOM, 10);
+        text("Settings", theme.FONT_SERIF, 52, theme.COLOR_INK, 62);
+        space(1, 14);
+
+        const playback_labels = [_][]const u8{
+            "Reduced motion",
+            "Instant trailer previews",
+            "Audio output",
+        };
+        const playback_values = [_][]const u8{
             if (app.reduced_motion) "On" else "Off",
             if (app.instant_trailer_enabled) "On" else "Off",
             if (app.optical_spdif_mode) "Optical S/PDIF" else "HDMI passthrough",
         };
-        for (labels, 0..) |label, i| {
-            const focused = focused_zone and app.settings_idx == i;
-            open(.{
-                .layout = .{
-                    .sizing = fixed(860, 84),
-                    .padding = .{ .left = 28, .right = 28 },
-                    .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
-                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                },
-                .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.COLOR_PLATE,
-                .cornerRadius = clay_wrap.cornerRadius(14),
-                .custom = .{ .customData = if (focused) self.lamp(14, 22, 0.08, 1.0) else null },
-            });
-            text(label, theme.FONT_REGULAR, theme.SIZE_NAV, theme.COLOR_INK, 36);
-            growX();
-            text(values[i], theme.FONT_REGULAR, theme.SIZE_BUTTON, if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE, 34);
-            close();
+        for (playback_labels, 0..) |label, i| {
+            self.settingsRow(label, playback_values[i], focused_zone and app.settings_idx == i);
         }
-        space(1, 24);
+
+        space(1, 14);
+        text("SUBTITLES", theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, theme.COLOR_PEWTER, 24);
+        space(1, 4);
+
+        const subtitle_labels = [_][]const u8{
+            "Subtitle style",
+            "Subtitle size",
+            "Stream styling",
+        };
+        const subtitle_values = [_][]const u8{
+            app.subtitle_style.label(),
+            app.subtitle_size.label(),
+            app.stream_styling.label(),
+        };
+        for (subtitle_labels, 0..) |label, i| {
+            self.settingsRow(label, subtitle_values[i], focused_zone and app.settings_idx == i + 3);
+        }
+
+        space(1, 10);
+        text(app.subtitle_style.description(), theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_STONE, 26);
+        space(1, 10);
         const brain = if (app.home) |*h| h.brain_name else "Velvet Brain";
         text(self.fmt("{s}  ·  OpenGL ES 3  ·  1920×1080 UI", .{brain}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
         close();
-        self.buildHints("Menu", "Toggle", "", 10);
+        const ok_hint = if (app.settings_idx >= 3) "Cycle" else "Toggle";
+        self.buildHints("Menu", ok_hint, "", 10);
+    }
+
+    fn settingsRow(self: *VelvetUi, label: []const u8, value: []const u8, focused: bool) void {
+        open(.{
+            .layout = .{
+                .sizing = fixed(880, 70),
+                .padding = .{ .left = 28, .right = 28 },
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.COLOR_PLATE,
+            .cornerRadius = clay_wrap.cornerRadius(14),
+            .custom = .{ .customData = if (focused) self.lamp(14, 22, 0.08, 1.0) else null },
+        });
+        text(label, theme.FONT_REGULAR, theme.SIZE_NAV, theme.COLOR_INK, 36);
+        growX();
+        text(value, theme.FONT_REGULAR, theme.SIZE_BUTTON, if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE, 34);
+        close();
     }
 
     // =========================================================================
