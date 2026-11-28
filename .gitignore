@@ -1,0 +1,33 @@
+# Build artifacts
+/target/
+**/target/
+client-tv/engine/zig-out/
+client-tv/engine/.zig-cache/
+client-tv/android/.gradle/
+client-tv/android/build/
+client-tv/android/app/build/
+client-tv/android/local.properties
+plugins/**/_build/
+plugins/**/target/
+*.component.wasm
+*.wasm.tmp
+
+# Local runtime & secrets — NEVER commit credentials or user databases
+secrets.toml
+.env
+*.local.toml
+velvet.db
+velvet.db-*
+*.db-shm
+*.db-wal
+data/
+cache/
+
+# Design engine scratch captures (referenced via .local-design/design/velvet/media when needed)
+.local-design/design/*/media/*.mp4
+.local-design/design/*/*.lock
+
+# OS / Editor
+.DS_Store
+*.swp
+*~

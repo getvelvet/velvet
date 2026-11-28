@@ -1,0 +1,15 @@
+[package]
+name = "velvet-artwork"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+image.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+velvet-proto = { path = "../velvet-proto" }

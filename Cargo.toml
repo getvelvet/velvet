@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/velvet-proto",
+    "crates/velvet-ranker",
+    "crates/velvet-db",
+    "crates/velvet-artwork",
+    "crates/velvet-plugins",
+    "crates/velvet-brain",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["BREAD <0xBreadguy>"]
+
+[workspace.dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws", "macros"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+iroh = "1.5"
+postcard = { version = "1", features = ["alloc"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "http2"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+turso = "0.8"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+wasmtime = { version = "51", features = ["component-model", "async"] }

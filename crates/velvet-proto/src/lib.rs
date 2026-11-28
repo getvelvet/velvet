@@ -1,0 +1,335 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Canonical media type across Velvet brain, plugins, TV client, and web remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Movie,
+    Series,
+    Anime,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalIds {
+    pub tmdb: Option<u64>,
+    pub imdb: Option<String>,
+    pub trakt: Option<u64>,
+}
+
+/// RGB accent + surface tint extracted from a poster/fanart by `velvet-artwork`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdaptivePalette {
+    /// Hex color like "#E89B4F" for focused card border + glow + metadata labels.
+    pub focus_rgb: [u8; 3],
+    /// Deep moody ambient tint for background vignette blend.
+    pub ambient_rgb: [u8; 3],
+    /// High-contrast foreground text color on accent badges.
+    pub on_focus_rgb: [u8; 3],
+}
+
+impl Default for AdaptivePalette {
+    fn default() -> Self {
+        Self {
+            focus_rgb: [139, 124, 255],   // Velvet Iris (#8B7CFF)
+            ambient_rgb: [22, 18, 34],    // Deep Obsidian Plum
+            on_focus_rgb: [248, 247, 252],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaItem {
+    pub id: String, // e.g. "movie:474350" or "series:94404"
+    pub ids: ExternalIds,
+    pub kind: MediaKind,
+    pub title: String,
+    pub year: Option<u16>,
+    pub premiered: Option<String>,
+    pub overview: String,
+    pub rating: Option<f32>,
+    pub mdblist_score: Option<u8>,
+    pub runtime_mins: Option<u16>,
+    pub certification: Option<String>,
+    pub director: Option<String>,
+    pub genres: Vec<String>,
+    /// Brain-served pre-sized WebP artwork paths (relative to brain base URL).
+    pub poster_path: Option<String>,
+    pub landscape_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub clearlogo_path: Option<String>,
+    pub trailer_youtube_key: Option<String>,
+    pub palette: AdaptivePalette,
+    /// Optional watch progress for Continue Watching / watched badge.
+    pub progress: Option<WatchProgress>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchProgress {
+    pub media_id: String,
+    pub kind: MediaKind,
+    pub title: String,
+    pub season: Option<u16>,
+    pub episode: Option<u16>,
+    pub position_secs: f64,
+    pub duration_secs: Option<f64>,
+    /// 0.0..=100.0 percentage
+    pub percent: f32,
+    pub watched: bool,
+    pub last_played: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HomeRail {
+    pub id: String,
+    pub section: String, // "movies" | "tv" | "anime"
+    pub title: String,
+    /// "poster" (2:3 vertical) or "landscape" (16:9 Continue Watching with Clearlogo)
+    pub card_style: CardStyle,
+    pub items: Vec<MediaItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardStyle {
+    Poster,
+    Landscape,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HomeSnapshot {
+    pub generated_at: DateTime<Utc>,
+    pub brain_name: String,
+    pub rails: Vec<HomeRail>,
+}
+
+/// Hardware & audio profile of a connected TV device used by the Goose stream ranker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceProfile {
+    pub device_id: String,
+    pub name: String,
+    pub model: String, // e.g. "AFTDCT31", "sabrina"
+    pub max_width: u16,
+    pub max_height: u16,
+    pub supports_hevc: bool,
+    pub supports_av1: bool,
+    pub supports_dolby_vision: bool,
+    pub supports_hdr10: bool,
+    pub audio_output: AudioOutputProfile,
+    /// Preferred max bitrate in Mbps (e.g. 60 for Wi-Fi 5GHz living room)
+    pub max_bitrate_mbps: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioOutputProfile {
+    /// Fire TV optical SPDIF -> soundbar: AC-3 5.1 / DTS / Stereo PCM only.
+    /// Penalizes TrueHD-only & DD+-only streams that force lossy TV transcode/downmix.
+    OpticalSpdif,
+    /// HDMI eARC / AVR passthrough: TrueHD Atmos / DTS-HD MA / DD+ all native.
+    HdmiEarc,
+    /// TV internal speakers or stereo soundbar: clean stereo/AAC/AC-3 preferred.
+    StereoPcm,
+}
+
+impl DeviceProfile {
+    pub fn fire_tv_aftdct31(device_id: impl Into<String>) -> Self {
+        Self {
+            device_id: device_id.into(),
+            name: "Living Room Fire TV".into(),
+            model: "AFTDCT31".into(),
+            max_width: 3840,
+            max_height: 2160,
+            supports_hevc: true,
+            supports_av1: true,
+            supports_dolby_vision: true,
+            supports_hdr10: true,
+            audio_output: AudioOutputProfile::OpticalSpdif,
+            max_bitrate_mbps: 65,
+        }
+    }
+
+    pub fn chromecast_sabrina(device_id: impl Into<String>) -> Self {
+        Self {
+            device_id: device_id.into(),
+            name: "Chromecast (sabrina)".into(),
+            model: "sabrina".into(),
+            max_width: 3840,
+            max_height: 2160,
+            supports_hevc: true,
+            supports_av1: false,
+            supports_dolby_vision: true,
+            supports_hdr10: true,
+            audio_output: AudioOutputProfile::OpticalSpdif,
+            max_bitrate_mbps: 65,
+        }
+    }
+}
+
+/// Candidate stream returned by MoonBit scraper plugins before/after Goose ranking.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamCandidate {
+    pub id: String,
+    pub provider: String,
+    pub debrid_provider: Option<String>,
+    pub raw_title: String,
+    pub filename: Option<String>,
+    pub info_hash: Option<String>,
+    pub file_idx: Option<u32>,
+    pub direct_url: Option<String>,
+    pub size_bytes: u64,
+    pub seeders: u32,
+    pub cached: bool,
+    pub parsed: ParsedRelease,
+    pub score: i32,
+    pub optical_badge: OpticalAudioBadge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpticalAudioBadge {
+    /// Native AC-3 5.1 / DTS / PCM — zero downmix penalty on optical SPDIF.
+    OpticalNative,
+    /// DD+ / EAC3 — plays cleanly via TV decode/downmix, slight penalty on optical.
+    OpticalDownmix,
+    /// TrueHD / DTS-HD only — heavy downmix/transcode overhead on optical SPDIF.
+    OpticalHeavy,
+    /// Unknown audio codec.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParsedRelease {
+    pub resolution: u16, // 2160, 1080, 720, 480
+    pub codec: String,   // "HEVC", "AV1", "AVC", "UNKNOWN"
+    pub hdr: String,     // "DV", "DV+HDR10", "HDR10+", "HDR10", "HLG", "SDR"
+    pub audio: String,   // "AC3", "DTS", "EAC3", "TRUEHD", "AAC", "PCM", "UNKNOWN"
+    pub channels: String, // "5.1", "7.1", "2.0", ""
+    pub is_remux: bool,
+    pub is_webdl: bool,
+    pub is_cam: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamResolveRequest {
+    pub media_id: String,
+    pub ids: ExternalIds,
+    pub kind: MediaKind,
+    pub title: String,
+    pub year: Option<u16>,
+    pub season: Option<u16>,
+    pub episode: Option<u16>,
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamResolveResponse {
+    pub elapsed_ms: u64,
+    pub auto_play: Option<StreamCandidate>,
+    pub candidates: Vec<StreamCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrailerResponse {
+    pub youtube_key: String,
+    pub stream_url: Option<String>,
+    pub mime_type: Option<String>,
+    pub width: Option<u16>,
+    pub height: Option<u16>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingInfo {
+    pub brain_name: String,
+    pub iroh_endpoint_id: String,
+    pub lan_url: String,
+    pub tailscale_url: Option<String>,
+    pub pair_code: String,
+    pub remote_url: String,
+}
+
+/// Real-time commands sent between the lightweight web remote, brain, and TV clients.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RemoteEvent {
+    RegisterDevice {
+        profile: DeviceProfile,
+    },
+    Dpad {
+        target_device_id: String,
+        action: DpadAction,
+    },
+    PlayMedia {
+        target_device_id: String,
+        media_id: String,
+        season: Option<u16>,
+        episode: Option<u16>,
+        stream_id: Option<String>,
+    },
+    PlaybackControl {
+        target_device_id: String,
+        action: PlaybackAction,
+        seek_secs: Option<f64>,
+    },
+    SearchText {
+        target_device_id: String,
+        query: String,
+    },
+    DeviceState {
+        device_id: String,
+        device_name: String,
+        screen: String,
+        now_playing: Option<NowPlayingState>,
+    },
+    DeviceList {
+        devices: Vec<ConnectedDeviceSummary>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DpadAction {
+    Up,
+    Down,
+    Left,
+    Right,
+    Select,
+    LongSelect,
+    Back,
+    Home,
+    PlayPause,
+    Trailer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackAction {
+    Play,
+    Pause,
+    Toggle,
+    Seek,
+    Stop,
+    AudioTrackNext,
+    SubtitleTrackNext,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NowPlayingState {
+    pub media_id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub paused: bool,
+    pub stream_badge: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectedDeviceSummary {
+    pub device_id: String,
+    pub name: String,
+    pub model: String,
+    pub online: bool,
+    pub now_playing: Option<NowPlayingState>,
+}

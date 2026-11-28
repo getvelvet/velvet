@@ -1,0 +1,25 @@
+# Velvet Brain Configuration Example
+# Copy to `velvet.toml` (and keep API keys in `secrets.toml` with chmod 600).
+
+[brain]
+name = "Velvet Brain"
+bind_addr = "0.0.0.0:7420"
+data_dir = "./data"
+plugins_dir = "./plugins/dist"
+enable_web_remote = true
+enable_iroh_quic = true
+# Optional explicit LAN / Tailscale base URLs advertised in pairing payloads
+# lan_url = "http://192.168.1.50:7420"
+# tailscale_url = "http://my-brain.tailnet.ts.net:7420"
+
+[catalog]
+# Background refresh interval for warm Home rails (minutes)
+warm_interval_mins = 30
+# Pre-size posters/backdrops into WebP + extract adaptive focus RGB
+prewarm_artwork = true
+
+[secrets]
+# Keep actual tokens in secrets.toml (gitignored) or VELVET_* env vars:
+# VELVET_TMDB_API_KEY, VELVET_TRAKT_CLIENT_ID, VELVET_MDBLIST_API_KEY,
+# VELVET_PREMIUMIZE_API_KEY, VELVET_REALDEBRID_API_KEY
+path = "./secrets.toml"
