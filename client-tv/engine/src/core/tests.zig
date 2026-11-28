@@ -740,3 +740,321 @@ test "feed, discovery and series JSON parsing" {
     try std.testing.expectEqualStrings("55m left", clock.formatLeft(55, &buf));
     try std.testing.expectEqual(@as(u64, 105248), state.parseTrailingId("series:105248"));
 }
+
+// =============================================================================
+// Round 2 hardening regressions
+// =============================================================================
+
+/// Movies -> Trending with an `n`-item feed loaded; focus in the grid.
+fn appWithTrending(alloc: std.mem.Allocator, n: usize) !state.AppState {
+    var app = state.AppState.init(alloc);
+    errdefer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    app.onDpad(.up); // tabs
+    app.onDpad(.right); // Trending -> load_feed
+    drainCmds(&app);
+    const feed = try feedJson(alloc, "trending_movies", 1, true, 100, n, "movie");
+    defer alloc.free(feed);
+    try app.setFeedJson(feed, false);
+    app.onDpad(.down);
+    return app;
+}
+
+test "grid scroll snaps and clamps when a deep-scrolled wall is replaced by a shorter dataset" {
+    const alloc = std.testing.allocator;
+    var app = try appWithTrending(alloc, 60);
+    defer app.deinit();
+    // Deep scroll: 8 rows down
+    for (0..8) |_| app.onDpad(.down);
+    for (0..120) |_| app.update(1.0 / 60.0);
+    try std.testing.expect(app.grid_scroll_y.value > state.POSTER_ROW_PITCH * 5.0);
+
+    // Switch to Popular, whose reply is a 4-item (single row) wall.
+    app.onDpad(.back); // grid -> tabs
+    app.onDpad(.right); // Popular -> load_feed
+    drainCmds(&app);
+    const short = try feedJson(alloc, "popular_movies", 1, false, 500, 4, "movie");
+    defer alloc.free(short);
+    try app.setFeedJson(short, false);
+    // Scroll is snapped (not animating from 3000px) and inside the new grid's range.
+    try std.testing.expect(app.grid_scroll_y.value <= app.gridMaxScroll());
+    try std.testing.expectEqual(@as(f32, 0.0), app.grid_scroll_y.value);
+    app.update(1.0 / 60.0);
+    try std.testing.expect(app.grid_scroll_y.value <= app.gridMaxScroll());
+}
+
+test "TRAILER_STOPPED / trailer end clears trailer_active and trailer_surface_ready" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+    app.onDpad(.long_select); // Detail on Constantine -> play_trailer
+    try std.testing.expect(app.trailer_active);
+    app.setPlaybackState(false, false, 10, 120, "", "TRAILER");
+    try std.testing.expect(app.trailer_surface_ready);
+    app.setPlaybackState(false, false, 0, 0, "", "TRAILER_STOPPED");
+    try std.testing.expect(!app.trailer_active);
+    try std.testing.expect(!app.trailer_surface_ready);
+
+    // A live trailer that simply ends (shell goes IDLE: empty badge) also releases the stage.
+    app.onDpad(.back);
+    app.onDpad(.long_select);
+    app.setPlaybackState(false, false, 10, 120, "", "TRAILER");
+    app.setPlaybackState(false, false, 0, 0, "", "");
+    try std.testing.expect(!app.trailer_active);
+
+    // A trailer that never goes live stops showing "Loading trailer…" after the deadline.
+    app.onDpad(.back);
+    app.onDpad(.long_select);
+    try std.testing.expect(app.trailer_active);
+    for (0..@as(usize, @intFromFloat(state.REQUEST_TIMEOUT_SECS * 10.0)) + 2) |_| app.update(0.1);
+    try std.testing.expect(!app.trailer_active);
+}
+
+test "play_stream carries a signed Debrid URL longer than 1 KB untruncated" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+    const url = try alloc.alloc(u8, 3000);
+    defer alloc.free(url);
+    @memset(url, 'a');
+    @memcpy(url[0..8], "https://");
+    const body = try std.fmt.allocPrint(alloc,
+        \\{{"elapsed_ms":1,"candidates":[{{"id":"s1","provider":"p","raw_title":"r","direct_url":"{s}","parsed":{{"resolution":2160}}}}]}}
+    , .{url});
+    defer alloc.free(body);
+    app.openSourcePicker("movie:9001", "Constantine", null, null);
+    drainCmds(&app);
+    try app.setStreamsJson(body);
+    app.onDpad(.select);
+    const cmd = app.popCommand().?;
+    defer alloc.free(cmd);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, url) != null);
+    try std.testing.expect(std.mem.endsWith(u8, cmd, "}"));
+}
+
+test "JSON numbers that are huge, negative or fractional never trap" {
+    const alloc = std.testing.allocator;
+    const json =
+        \\{"brain_name":"b","rails":[{"id":"r","section":"movies","title":"t","card_style":"poster","items":[
+        \\ {"id":"movie:1","title":"Big","year":1e300,"runtime_mins":4.2e12,"mdblist_score":-3.5,"rating":7.5,
+        \\  "ids":{"tmdb":1.8446744073709552e19,"trakt":-1},
+        \\  "palette":{"focus_rgb":[1e9,-20,127.6],"ambient_rgb":[0,0,0]},
+        \\  "progress":{"season":7e40,"episode":2.0,"percent":50,"position_secs":1e308}}
+        \\]}]}
+    ;
+    var home = try json_parse.parseHomeSnapshot(alloc, json);
+    defer home.deinit(alloc);
+    const it = home.rails[0].items[0];
+    try std.testing.expectEqual(@as(u16, 9999), it.year.?);
+    try std.testing.expectEqual(@as(u16, 65535), it.runtime_mins.?);
+    try std.testing.expect(it.mdblist_score == null);
+    try std.testing.expectEqual(std.math.maxInt(u64), it.ids.tmdb.?);
+    try std.testing.expectEqual(@as(u8, 255), it.palette.focus_rgb[0]);
+    try std.testing.expectEqual(@as(u8, 0), it.palette.focus_rgb[1]);
+    try std.testing.expectEqual(@as(u16, 65535), it.progress.?.season.?);
+
+    const streams =
+        \\{"elapsed_ms":2e30,"candidates":[{"id":"s","score":1e20,"seeders":9e18,"size_bytes":-1}]}
+    ;
+    var resp = try json_parse.parseStreamResolveResponse(alloc, streams);
+    defer resp.deinit(alloc);
+    try std.testing.expectEqual(std.math.maxInt(i32), resp.candidates[0].score);
+    try std.testing.expectEqual(std.math.maxInt(u32), resp.candidates[0].seeders);
+
+    try std.testing.expectEqual(@as(?u16, null), types.floatToIntClamped(u16, std.math.nan(f64)));
+    try std.testing.expectEqual(@as(?i32, std.math.minInt(i32)), types.floatToIntClamped(i32, -1e30));
+    var buf: [24]u8 = undefined;
+    try std.testing.expectEqualStrings("1111111:06:40", clock.formatDurationSecs(1e30, &buf));
+    var pb = types.PlaybackState{ .pos_secs = 0, .dur_secs = 3.0e38 };
+    try std.testing.expectEqual(@as(u16, 65535), pb.remainingMins());
+}
+
+test "parsers never leak or double-free under any single allocation failure" {
+    const home_json =
+        \\{"brain_name":"b","rails":[{"id":"r","section":"movies","title":"t","card_style":"poster","items":[
+        \\ {"id":"movie:1","title":"A","overview":"o","genres":["x","y"],"poster_path":"/p","ids":{"imdb":"tt1"}},
+        \\ {"id":"movie:2","title":"B","overview":"o2","clearlogo_path":"/c"}]},
+        \\ {"id":"r2","section":"tv","title":"t2","items":[{"id":"series:3","title":"C"}]}]}
+    ;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: std.mem.Allocator, j: []const u8) !void {
+            var h = try json_parse.parseHomeSnapshot(a, j);
+            h.deinit(a);
+        }
+    }.run, .{home_json});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: std.mem.Allocator, j: []const u8) !void {
+            var r = try json_parse.parseStreamResolveResponse(a, j);
+            r.deinit(a);
+        }
+    }.run, .{SAMPLE_STREAMS_JSON});
+}
+
+test "commands are pure-ASCII JSON: emoji and 4-byte characters escape as UTF-16 surrogate pairs" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.pushCommand("{\"cmd\":\"play_stream\",\"title\":\"Amélie 🎬 Shōgun\"}");
+    const cmd = app.popCommand().?;
+    defer alloc.free(cmd);
+    for (cmd) |b| try std.testing.expect(b < 0x80);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "\\ud83c\\udfac") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "Am\\u00e9lie") != null);
+    // Round-trips through a JSON parser back to the original text.
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, cmd, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("Amélie 🎬 Shōgun", parsed.value.object.get("title").?.string);
+
+    // Inbound JNI Modified UTF-8 (CESU-8 surrogates, C0 80 NUL) normalises to standard UTF-8.
+    const cesu = "{\"t\":\"\xED\xA0\xBC\xED\xBE\xAC x\xC0\x80y\"}";
+    const fixed = (try state.modifiedUtf8ToUtf8(alloc, cesu)).?;
+    defer alloc.free(fixed);
+    try std.testing.expectEqualStrings("{\"t\":\"🎬 x y\"}", fixed);
+    try std.testing.expect((try state.modifiedUtf8ToUtf8(alloc, "plain ascii é")) == null);
+
+    // Playback titles truncate on a codepoint boundary.
+    var pb = types.PlaybackState{};
+    var long_title: [200]u8 = undefined;
+    @memset(long_title[0..158], 'a');
+    @memcpy(long_title[158..162], "🎬");
+    pb.setTitle(long_title[0..162]);
+    try std.testing.expectEqual(@as(usize, 158), pb.title().len);
+}
+
+test "episode expansion tracks absolute rows beyond 64 (no aliasing for long seasons)" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select); // TV Shows
+    app.onDpad(.up);
+    app.onDpad(.right); // Trending
+    drainCmds(&app);
+    const tv_feed = try feedJson(alloc, "trending_tv", 1, false, 37854, 1, "series");
+    defer alloc.free(tv_feed);
+    try app.setFeedJson(tv_feed, false);
+    app.onDpad(.down);
+    app.onDpad(.select); // open series
+    drainCmds(&app);
+
+    var list = std.ArrayList(u8).init(alloc);
+    defer list.deinit();
+    const w = list.writer();
+    try w.writeAll("{\"item\":{\"id\":\"series:37854\",\"ids\":{\"tmdb\":37854},\"kind\":\"series\",\"title\":\"One Piece\"},\"seasons\":[{\"season_number\":1,\"episode_count\":70}],\"active_season\":1,\"episodes\":[");
+    for (0..70) |i| {
+        if (i > 0) try w.writeAll(",");
+        try std.fmt.format(w, "{{\"season\":1,\"episode\":{d},\"title\":\"E{d}\"}}", .{ i + 1, i + 1 });
+    }
+    try w.writeAll("]}");
+    try app.setSeriesJson(list.items);
+    try std.testing.expectEqual(@as(usize, 0), app.episode_idx);
+    for (0..64) |_| app.onDpad(.down);
+    for (0..90) |_| app.update(1.0 / 60.0);
+    try std.testing.expectEqual(@as(usize, 64), app.episode_idx);
+    try std.testing.expect(app.episodeExpand(64) > 0.99);
+    try std.testing.expectEqual(@as(f32, 0.0), app.episodeExpand(0)); // same slot, different row
+    try std.testing.expect(app.episodeExpand(63) < 0.01);
+}
+
+test "dropped feed / series replies never deadlock paging or the episode pane" {
+    const alloc = std.testing.allocator;
+    var app = try appWithTrending(alloc, 12);
+    defer app.deinit();
+    // Page 2 request goes out, then the network drops it.
+    app.onDpad(.down);
+    try expectCmd(&app, "\"page\":2");
+    try std.testing.expect(app.feed_loading);
+    for (0..@as(usize, @intFromFloat(state.REQUEST_TIMEOUT_SECS * 10.0)) + 2) |_| app.update(0.1);
+    try std.testing.expect(!app.feed_loading);
+    // The next move retries the same page.
+    app.onDpad(.up);
+    app.onDpad(.down);
+    try expectCmd(&app, "\"page\":2");
+
+    // An error / empty body also releases the flag immediately.
+    try std.testing.expectError(error.UnexpectedEndOfInput, app.setFeedJson("", true));
+    try std.testing.expect(!app.feed_loading);
+
+    // Series: load_series dropped -> timeout -> failed state -> OK retries.
+    var app2 = state.AppState.init(alloc);
+    defer app2.deinit();
+    try app2.setHomeJson(MULTI_SECTION_JSON);
+    app2.onDpad(.left);
+    app2.onDpad(.down);
+    app2.onDpad(.select);
+    app2.onDpad(.up);
+    app2.onDpad(.right);
+    drainCmds(&app2);
+    const tv_feed = try feedJson(alloc, "trending_tv", 1, false, 105248, 1, "series");
+    defer alloc.free(tv_feed);
+    try app2.setFeedJson(tv_feed, false);
+    app2.onDpad(.down);
+    app2.onDpad(.select);
+    try expectCmd(&app2, "load_series");
+    try std.testing.expect(app2.series.loading);
+    for (0..@as(usize, @intFromFloat(state.REQUEST_TIMEOUT_SECS * 10.0)) + 2) |_| app2.update(0.1);
+    try std.testing.expect(!app2.series.loading);
+    try std.testing.expect(app2.series.load_failed);
+    app2.onDpad(.select);
+    try expectCmd(&app2, "load_series");
+    try std.testing.expect(app2.series.loading);
+}
+
+test "source picker: Back while resolving drops the late reply; playback ending closes it" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+    const before = app.focus_zone;
+    app.openSourcePicker("movie:9001", "Constantine", null, null);
+    try std.testing.expect(app.source_picker.loading);
+    app.onDpad(.back);
+    try std.testing.expect(!app.source_picker.open);
+    try std.testing.expect(!app.source_picker.loading);
+    try app.setStreamsJson(SAMPLE_STREAMS_JSON); // late reply for the dismissed request
+    try std.testing.expect(!app.source_picker.open);
+    try std.testing.expectEqual(before, app.focus_zone);
+
+    // An unsolicited "choose a source" reply (autoplay found no pick) still opens the picker.
+    try app.setStreamsJson(SAMPLE_STREAMS_JSON);
+    try std.testing.expect(app.source_picker.open);
+    app.onDpad(.back);
+
+    // Picker opened from the OSD, then playback stops underneath: picker closes, focus returns.
+    app.setPlaybackState(true, false, 10, 100, "Constantine", "4K");
+    app.onDpad(.long_select); // OSD long-press -> Sources
+    try std.testing.expect(app.source_picker.open);
+    try expectCmd(&app, "fetch_streams");
+    app.setPlaybackState(false, false, 0, 0, "", "");
+    try std.testing.expect(!app.source_picker.open);
+    try std.testing.expect(app.focus_zone != .playback_osd and app.focus_zone != .source_picker);
+}
+
+test "OSD Sources resolves the title that is actually playing, not the browse focus" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+    app.onDpad(.right); // focus The Sea Beast
+    drainCmds(&app);
+    // Playing S2E5 of a series started elsewhere (e.g. episode row)
+    app.rememberPlayForTest("series:105248", 2, 5);
+    app.setPlaybackState(true, false, 10, 100, "Cyberpunk: Edgerunners", "4K");
+    app.onDpad(.long_select);
+    try expectCmd(&app, "\"media_id\":\"series:105248\",\"season\":2,\"episode\":5");
+}
+
+test "search backspace removes a whole UTF-8 codepoint" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson("{\"brain_name\":\"b\",\"rails\":[{\"id\":\"search\",\"section\":\"search\",\"title\":\"Search: shō\",\"items\":[]}]}");
+    try std.testing.expectEqualStrings("shō", app.searchQuery());
+    app.pressSearchKey(state.KEYBOARD_GRID_KEYS + 1); // DEL
+    try std.testing.expectEqualStrings("sh", app.searchQuery());
+    drainCmds(&app);
+}

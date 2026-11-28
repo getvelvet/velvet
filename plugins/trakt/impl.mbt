@@ -45,6 +45,12 @@ fn first_image(j : Json, key : String) -> String? {
 }
 
 ///|
+/// Android's BitmapFactory cannot decode SVG.
+fn is_svg(u : String) -> Bool {
+  u.to_lower().has_suffix(".svg")
+}
+
+///|
 fn parse_media(m : Json, is_movie : Bool, force_anime : Bool) -> @types.CatalogItem? {
   let title = match @common.get_str(m, "title") {
     Some(t) => t
@@ -80,7 +86,11 @@ fn parse_media(m : Json, is_movie : Bool, force_anime : Bool) -> @types.CatalogI
     genres: genres.map(@common.title_case),
     poster_url: first_image(m, "poster"),
     backdrop_url: first_image(m, "fanart"),
-    clearlogo_url: first_image(m, "clearart"),
+    // `images.logo` is the title wordmark (`clearart` is character art).
+    clearlogo_url: match first_image(m, "logo") {
+      Some(u) => if is_svg(u) { None } else { Some(u) }
+      None => None
+    },
     trailer_youtube_key: @common.youtube_key(@common.get_str(m, "trailer")),
   })
 }

@@ -268,11 +268,66 @@ object BrainUrls {
 data class MediaRef(val kind: String, val tmdbId: Long?) {
     companion object {
         fun parse(mediaId: String): MediaRef {
-            val parts = mediaId.split(':')
+            val parts = MediaIds.normalize(mediaId).split(':')
             val kind = parts.first().takeIf { it == "movie" || it == "series" || it == "anime" } ?: "movie"
             return MediaRef(kind, parts.getOrNull(1)?.toLongOrNull())
         }
     }
+}
+
+/** One show can arrive as `series:<tmdb>`, `anime:<tmdb>` or TMDb's own `tv:<tmdb>`. */
+object MediaIds {
+    private val SERIES_PREFIXES = listOf("series:", "anime:", "tv:")
+
+    /** `tv:<id>` is what the catalog calls `series:<id>`. Anything else is unchanged. */
+    fun normalize(mediaId: String): String =
+        if (mediaId.startsWith("tv:")) "series:" + mediaId.removePrefix("tv:") else mediaId
+
+    fun lookup(index: Map<String, JSONObject>, mediaId: String): JSONObject? =
+        index[mediaId] ?: index[normalize(mediaId)]
+
+    /**
+     * The show again under the id the engine asked for, when the brain answered with another
+     * one. The engine keeps using its own id, so that is what has to be findable. Null when
+     * no alias is needed.
+     */
+    fun seriesAlias(requestedId: String?, item: JSONObject): JSONObject? {
+        if (requestedId == null || requestedId == item.str("id")) return null
+        if (SERIES_PREFIXES.none { requestedId.startsWith(it) }) return null
+        val alias = JSONObject(item.toString()).put("id", requestedId)
+        // The brain may describe an anime as a plain series.
+        if (requestedId.startsWith("anime:")) alias.put("kind", "anime")
+        return alias
+    }
+}
+
+/**
+ * Replies the shell writes itself. A failed request still has to be answered, or the engine
+ * waits on its loading state. Shapes follow `client-tv/engine/src/core/json_parse.zig`.
+ */
+object EnginePayloads {
+    /**
+     * The answer to a failed `load_feed`, `load_series` or `load_season`. It deliberately
+     * does not parse, which is what puts the engine in its failed, retryable state. An empty
+     * page or season would parse as a real, empty result.
+     */
+    const val REQUEST_FAILED = ""
+
+    fun noStreams(mediaId: String): String = JSONObject()
+        .put("media_id", mediaId)
+        .put("elapsed_ms", 0)
+        .put("candidates", JSONArray())
+        .toString()
+
+    /**
+     * A `SeriesDetailResponse` showing [season]'s episodes. It has to be one message: after
+     * a detail for another season, the engine ignores a separate reply for this one.
+     */
+    fun detailShowingSeason(detail: JSONObject, season: Int, seasonResponse: JSONObject): String =
+        JSONObject(detail.toString())
+            .put("active_season", season)
+            .put("episodes", seasonResponse.optJSONArray("episodes") ?: JSONArray())
+            .toString()
 }
 
 object StreamPayloads {

@@ -3,6 +3,11 @@ const gl = @import("gl.zig").c;
 const core = @import("../core/core.zig");
 
 pub const MAX_TEXTURES: usize = 96;
+/// Max texture edge accepted from the host (GLES 3.0 guarantees 2048; TV GPUs report 4096+).
+pub const MAX_TEXTURE_EDGE: i32 = 4096;
+/// A visible art miss that has not been satisfied re-requests after this many frames (~6 s at 60 fps).
+pub const RETRY_FRAMES: u64 = 360;
+const PENDING_QUEUE_CAP: usize = 32;
 
 pub const CachedTexture = struct {
     key: []u8,
@@ -11,13 +16,108 @@ pub const CachedTexture = struct {
     height: i32,
     last_used_frame: u64,
     is_uploaded: bool, // true = real brain artwork, false = procedural cinema fallback
+    /// Content revision; bumps whenever new pixels land in `tex_id` (blur cache invalidation).
+    revision: u32 = 0,
+    /// Frame at which real art was last requested from the host (0 = not requested yet).
+    request_frame: u64 = 0,
+    // Clearlogo analysis (computed at upload over the cropped alpha bounding box)
+    invert_luma: bool = false,
+    luma_lo: f32 = 0.0,
+    luma_hi: f32 = 1.0,
 };
+
+pub const TexRef = struct { tex_id: gl.GLuint, revision: u32 };
+
+pub fn isClearlogoKey(key: []const u8) bool {
+    return std.mem.indexOf(u8, key, "/clearlogo/") != null or std.mem.indexOf(u8, key, "/logo/") != null;
+}
+
+/// Overflow-safe RGBA byte count for host-supplied dimensions (null when invalid or oversized).
+pub fn rgbaByteCount(width: i32, height: i32) ?usize {
+    if (width <= 0 or height <= 0 or width > MAX_TEXTURE_EDGE or height > MAX_TEXTURE_EDGE) return null;
+    const px = std.math.mul(usize, @intCast(width), @intCast(height)) catch return null;
+    return std.math.mul(usize, px, 4) catch null;
+}
+
+pub const LogoAnalysis = struct {
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    invert: bool,
+    luma_lo: f32,
+    luma_hi: f32,
+};
+
+/// Tight alpha bounding box (alpha > 12) plus luminance statistics of the opaque logo pixels.
+/// Dark wordmarks (alpha-weighted mean luma < 0.35) get `invert` so they glow ivory on obsidian.
+pub fn analyzeLogo(rgba: []const u8, w: usize, h: usize) ?LogoAnalysis {
+    var min_x: usize = w;
+    var min_y: usize = h;
+    var max_x: usize = 0;
+    var max_y: usize = 0;
+    var hist = [_]u32{0} ** 64;
+    var luma_sum: f64 = 0.0;
+    var weight_sum: f64 = 0.0;
+    var count: u32 = 0;
+    for (0..h) |y| {
+        const row = rgba[y * w * 4 .. (y + 1) * w * 4];
+        for (0..w) |x| {
+            const a = row[x * 4 + 3];
+            if (a <= 12) continue;
+            if (x < min_x) min_x = x;
+            if (x > max_x) max_x = x;
+            if (y < min_y) min_y = y;
+            if (y > max_y) max_y = y;
+            const l = (0.2126 * @as(f32, @floatFromInt(row[x * 4])) + 0.7152 * @as(f32, @floatFromInt(row[x * 4 + 1])) + 0.0722 * @as(f32, @floatFromInt(row[x * 4 + 2]))) / 255.0;
+            const wgt = @as(f64, @floatFromInt(a)) / 255.0;
+            luma_sum += l * wgt;
+            weight_sum += wgt;
+            if (a > 128) {
+                hist[@min(63, @as(usize, @intFromFloat(l * 63.999)))] += 1;
+                count += 1;
+            }
+        }
+    }
+    if (max_x < min_x or max_y < min_y) return null;
+    const mean: f32 = if (weight_sum > 0.0) @floatCast(luma_sum / weight_sum) else 1.0;
+    // 5th / 95th percentile of opaque luminance (robust against anti-aliased edges)
+    var lo: f32 = 0.0;
+    var hi: f32 = 1.0;
+    if (count > 0) {
+        const lo_n = count / 20;
+        const hi_n = count - count / 20;
+        var acc: u32 = 0;
+        var lo_set = false;
+        for (hist, 0..) |n, i| {
+            acc += n;
+            if (!lo_set and acc > lo_n) {
+                lo = @as(f32, @floatFromInt(i)) / 63.0;
+                lo_set = true;
+            }
+            if (acc >= hi_n) {
+                hi = @as(f32, @floatFromInt(i)) / 63.0;
+                break;
+            }
+        }
+    }
+    return .{
+        .x0 = min_x,
+        .y0 = min_y,
+        .w = max_x - min_x + 1,
+        .h = max_y - min_y + 1,
+        .invert = mean < 0.35,
+        .luma_lo = lo,
+        .luma_hi = @max(hi, lo),
+    };
+}
 
 pub const TextureCache = struct {
     allocator: std.mem.Allocator,
     entries: std.StringHashMap(CachedTexture),
     pending_loads: std.ArrayList([]u8),
     frame_counter: u64 = 1,
+    revision_counter: u32 = 1,
 
     pub fn init(allocator: std.mem.Allocator) TextureCache {
         return .{
@@ -27,15 +127,20 @@ pub const TextureCache = struct {
         };
     }
 
-    pub fn deinit(self: *TextureCache) void {
+    /// `gl_valid == false` skips GL deletes (EGL context already lost/replaced).
+    pub fn deinitEx(self: *TextureCache, gl_valid: bool) void {
         var it = self.entries.iterator();
         while (it.next()) |kv| {
-            if (kv.value_ptr.tex_id != 0) gl.glDeleteTextures(1, &kv.value_ptr.tex_id);
+            if (gl_valid and kv.value_ptr.tex_id != 0) gl.glDeleteTextures(1, &kv.value_ptr.tex_id);
             self.allocator.free(kv.value_ptr.key);
         }
         self.entries.deinit();
         for (self.pending_loads.items) |k| self.allocator.free(k);
         self.pending_loads.deinit();
+    }
+
+    pub fn deinit(self: *TextureCache) void {
+        self.deinitEx(true);
     }
 
     pub fn popPendingLoad(self: *TextureCache) ?[]u8 {
@@ -47,62 +152,124 @@ pub const TextureCache = struct {
         self.frame_counter += 1;
     }
 
+    fn nextRevision(self: *TextureCache) u32 {
+        self.revision_counter +%= 1;
+        if (self.revision_counter == 0) self.revision_counter = 1;
+        return self.revision_counter;
+    }
+
     /// Uploads straight-alpha RGBA artwork (top row first) keyed by artwork path.
+    /// Clearlogos are cropped to their alpha bounding box and analysed for luminance-preserving tinting.
     pub fn uploadRgba(self: *TextureCache, key: []const u8, width: i32, height: i32, rgba: []const u8) !void {
-        if (width <= 0 or height <= 0) return;
-        const expected: usize = @intCast(width * height * 4);
-        if (rgba.len < expected) return;
+        const expected = rgbaByteCount(width, height) orelse return error.InvalidTextureSize;
+        if (rgba.len < expected) return error.TextureDataTooShort;
+        if (key.len == 0) return error.EmptyTextureKey;
 
-        if (self.entries.getPtr(key)) |existing| {
-            if (existing.tex_id == 0) {
-                // Placeholder reserved by `lookupUploaded` (Clearlogos have no procedural fallback texture)
-                existing.tex_id = createGlTexture(width, height, rgba.ptr);
-            } else {
-                gl.glBindTexture(gl.GL_TEXTURE_2D, existing.tex_id);
-                gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, width, height, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, rgba.ptr);
+        var sub_x: usize = 0;
+        var sub_y: usize = 0;
+        var up_w: usize = @intCast(width);
+        var up_h: usize = @intCast(height);
+        var logo: ?LogoAnalysis = null;
+        if (isClearlogoKey(key)) {
+            logo = analyzeLogo(rgba[0..expected], up_w, up_h);
+            if (logo) |l| {
+                sub_x = l.x0;
+                sub_y = l.y0;
+                up_w = l.w;
+                up_h = l.h;
             }
-            existing.width = width;
-            existing.height = height;
-            existing.last_used_frame = self.frame_counter;
-            existing.is_uploaded = true;
-            return;
         }
 
-        self.evictIfFull();
-
-        const tid = createGlTexture(width, height, rgba.ptr);
-        const owned_key = try self.allocator.dupe(u8, key);
-        errdefer {
-            gl.glDeleteTextures(1, &tid);
-            self.allocator.free(owned_key);
+        // Reserve ownership (key + map slot) BEFORE creating any GL object so no failure path leaks it.
+        const existing = self.entries.getPtr(key);
+        var owned_key: ?[]u8 = null;
+        if (existing == null) {
+            self.evictIfFull();
+            owned_key = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(owned_key.?);
+            try self.entries.ensureUnusedCapacity(1);
         }
-        try self.entries.put(owned_key, .{
-            .key = owned_key,
-            .tex_id = tid,
-            .width = width,
-            .height = height,
-            .last_used_frame = self.frame_counter,
-            .is_uploaded = true,
-        });
+
+        var tid: gl.GLuint = if (existing) |e| e.tex_id else 0;
+        if (tid == 0) gl.glGenTextures(1, &tid);
+        if (tid == 0) {
+            if (owned_key) |k| self.allocator.free(k);
+            return error.GlTextureCreateFailed;
+        }
+        while (gl.glGetError() != gl.GL_NO_ERROR) {}
+        uploadSubImage(tid, rgba.ptr, @intCast(width), sub_x, sub_y, up_w, up_h, true);
+        if (gl.glGetError() != gl.GL_NO_ERROR) {
+            // GL rejected the image: never record it as uploaded.
+            if (existing == null) {
+                gl.glDeleteTextures(1, &tid);
+                if (owned_key) |k| self.allocator.free(k);
+            }
+            return error.GlTexImageFailed;
+        }
+
+        const rev = self.nextRevision();
+        const entry: *CachedTexture = if (existing) |e| e else blk: {
+            self.entries.putAssumeCapacity(owned_key.?, .{
+                .key = owned_key.?,
+                .tex_id = tid,
+                .width = 0,
+                .height = 0,
+                .last_used_frame = self.frame_counter,
+                .is_uploaded = true,
+            });
+            break :blk self.entries.getPtr(owned_key.?).?;
+        };
+        entry.tex_id = tid;
+        entry.width = @intCast(up_w);
+        entry.height = @intCast(up_h);
+        entry.last_used_frame = self.frame_counter;
+        entry.is_uploaded = true;
+        entry.revision = rev;
+        entry.request_frame = 0;
+        if (logo) |l| {
+            entry.invert_luma = l.invert;
+            entry.luma_lo = l.luma_lo;
+            entry.luma_hi = l.luma_hi;
+        }
     }
 
-    fn requestLoad(self: *TextureCache, key: []const u8) void {
-        if ((std.mem.startsWith(u8, key, "/") or std.mem.startsWith(u8, key, "http")) and self.pending_loads.items.len < 32) {
-            if (self.allocator.dupe(u8, key)) |dup| {
-                self.pending_loads.append(dup) catch self.allocator.free(dup);
-            } else |_| {}
+    fn alreadyQueued(self: *const TextureCache, key: []const u8) bool {
+        for (self.pending_loads.items) |k| {
+            if (std.mem.eql(u8, k, key)) return true;
         }
+        return false;
     }
 
-    /// Returns real uploaded artwork only (e.g. Clearlogos). On first miss, requests it from the host once
-    /// and reserves a zero-texture placeholder so the request is not repeated every frame.
+    /// Queues a host request; returns true only when the request is (or already was) enqueued.
+    fn requestLoad(self: *TextureCache, key: []const u8) bool {
+        if (!(std.mem.startsWith(u8, key, "/") or std.mem.startsWith(u8, key, "http"))) return false;
+        if (self.alreadyQueued(key)) return true;
+        if (self.pending_loads.items.len >= PENDING_QUEUE_CAP) return false;
+        const dup = self.allocator.dupe(u8, key) catch return false;
+        self.pending_loads.append(dup) catch {
+            self.allocator.free(dup);
+            return false;
+        };
+        return true;
+    }
+
+    /// Re-requests a visible, still-missing artwork after a backoff (or immediately if never enqueued).
+    fn maybeRetry(self: *TextureCache, entry: *CachedTexture) void {
+        if (entry.is_uploaded) return;
+        if (entry.request_frame != 0 and self.frame_counter -% entry.request_frame < RETRY_FRAMES) return;
+        if (self.requestLoad(entry.key)) entry.request_frame = self.frame_counter;
+    }
+
+    /// Returns real uploaded artwork only (e.g. Clearlogos). On a miss it requests the art from the host
+    /// and reserves a zero-texture placeholder; visible misses retry with backoff instead of sticking.
     pub fn lookupUploaded(self: *TextureCache, key: []const u8) ?*const CachedTexture {
         if (key.len == 0) return null;
         if (self.entries.getPtr(key)) |entry| {
             entry.last_used_frame = self.frame_counter;
-            return if (entry.is_uploaded and entry.tex_id != 0) entry else null;
+            if (entry.is_uploaded and entry.tex_id != 0) return entry;
+            self.maybeRetry(entry);
+            return null;
         }
-        self.requestLoad(key);
         self.evictIfFull();
         const owned_key = self.allocator.dupe(u8, key) catch return null;
         self.entries.put(owned_key, .{
@@ -112,7 +279,11 @@ pub const TextureCache = struct {
             .height = 0,
             .last_used_frame = self.frame_counter,
             .is_uploaded = false,
-        }) catch self.allocator.free(owned_key);
+        }) catch {
+            self.allocator.free(owned_key);
+            return null;
+        };
+        if (self.entries.getPtr(key)) |entry| self.maybeRetry(entry);
         return null;
     }
 
@@ -122,8 +293,6 @@ pub const TextureCache = struct {
         return false;
     }
 
-    /// Looks up uploaded artwork by key; if missing, synthesizes & caches a cinema-grade procedural
-    /// poster or landscape fanart texture using the item's AdaptivePalette and hash seed.
     pub fn getOrGenerate(
         self: *TextureCache,
         key: []const u8,
@@ -132,13 +301,19 @@ pub const TextureCache = struct {
         focus_rgb: core.Rgb,
         ambient_rgb: core.Rgb,
     ) gl.GLuint {
-        if (key.len > 0) {
-            if (self.entries.getPtr(key)) |entry| {
-                entry.last_used_frame = self.frame_counter;
-                if (entry.tex_id != 0) return entry.tex_id;
-            }
-        }
+        return self.getOrGenerateRef(key, seed, is_landscape, focus_rgb, ambient_rgb).tex_id;
+    }
 
+    /// Looks up uploaded artwork by key; if missing, synthesizes & caches a tiny procedural placeholder
+    /// (requesting the real art, retried with backoff) and returns it with its content revision.
+    pub fn getOrGenerateRef(
+        self: *TextureCache,
+        key: []const u8,
+        seed: u32,
+        is_landscape: bool,
+        focus_rgb: core.Rgb,
+        ambient_rgb: core.Rgb,
+    ) TexRef {
         var proc_key_buf: [192]u8 = undefined;
         const cache_key = if (key.len > 0)
             key
@@ -146,44 +321,56 @@ pub const TextureCache = struct {
             std.fmt.bufPrint(&proc_key_buf, "proc:{x}:{s}", .{ seed, if (is_landscape) "L" else "P" }) catch "proc:default";
 
         if (self.entries.getPtr(cache_key)) |entry| {
+            entry.last_used_frame = self.frame_counter;
             if (entry.tex_id != 0) {
-                entry.last_used_frame = self.frame_counter;
-                return entry.tex_id;
+                if (key.len > 0) self.maybeRetry(entry);
+                return .{ .tex_id = entry.tex_id, .revision = entry.revision };
             }
-            // Zero-texture placeholder (requested via lookupUploaded): drop it and synthesize below.
-            if (self.entries.fetchRemove(cache_key)) |removed| self.allocator.free(removed.value.key);
-        } else if (key.len > 0) {
-            // Request real artwork from host when drawing a placeholder for a brain/remote path
-            // (covers both un-prefetched cards and entries evicted from the 96-texture LRU cache).
-            self.requestLoad(key);
         }
 
-        self.evictIfFull();
-
-        // Keep fallback synthesis tiny (24x14 / 16x24 = ~384 pixels) so uncached tiles
-        // NEVER stall the 16ms GL render thread on 32-bit ARM Cortex-A55 TVs.
-        // Hardware GL_LINEAR + GPU Gaussian blur turns this into a silky placeholder
-        // in <0.05ms while real WebP artwork streams in asynchronously from the brain!
+        // Keep fallback synthesis tiny (24x14 / 16x24) so uncached tiles never stall the GL thread.
         const w: usize = if (is_landscape) 24 else 16;
         const h: usize = if (is_landscape) 14 else 24;
         var pixels_buf: [24 * 24 * 4]u8 = undefined;
         const pixels = pixels_buf[0 .. w * h * 4];
-
         generateFastCinemaGradient(pixels, w, h, seed, focus_rgb, ambient_rgb);
 
-        const tid = createGlTexture(@intCast(w), @intCast(h), pixels.ptr);
-        const owned_key = self.allocator.dupe(u8, cache_key) catch return tid;
-        self.entries.put(owned_key, .{
+        // Zero-texture placeholder (reserved by lookupUploaded): fill it in place.
+        if (self.entries.getPtr(cache_key)) |entry| {
+            var tid: gl.GLuint = 0;
+            gl.glGenTextures(1, &tid);
+            uploadSubImage(tid, pixels.ptr, w, 0, 0, w, h, false);
+            entry.tex_id = tid;
+            entry.width = @intCast(w);
+            entry.height = @intCast(h);
+            entry.revision = self.nextRevision();
+            if (key.len > 0) self.maybeRetry(entry);
+            return .{ .tex_id = tid, .revision = entry.revision };
+        }
+
+        self.evictIfFull();
+        const owned_key = self.allocator.dupe(u8, cache_key) catch return .{ .tex_id = 0, .revision = 0 };
+        self.entries.ensureUnusedCapacity(1) catch {
+            self.allocator.free(owned_key);
+            return .{ .tex_id = 0, .revision = 0 };
+        };
+        var tid: gl.GLuint = 0;
+        gl.glGenTextures(1, &tid);
+        uploadSubImage(tid, pixels.ptr, w, 0, 0, w, h, false);
+        const rev = self.nextRevision();
+        self.entries.putAssumeCapacity(owned_key, .{
             .key = owned_key,
             .tex_id = tid,
             .width = @intCast(w),
             .height = @intCast(h),
             .last_used_frame = self.frame_counter,
             .is_uploaded = false,
-        }) catch {
-            self.allocator.free(owned_key);
-        };
-        return tid;
+            .revision = rev,
+        });
+        if (key.len > 0) {
+            if (self.entries.getPtr(owned_key)) |entry| self.maybeRetry(entry);
+        }
+        return .{ .tex_id = tid, .revision = rev };
     }
 
     fn evictIfFull(self: *TextureCache) void {
@@ -192,6 +379,8 @@ pub const TextureCache = struct {
         var oldest_frame: u64 = std.math.maxInt(u64);
         var it = self.entries.iterator();
         while (it.next()) |kv| {
+            // Never evict something drawn this frame (keeps a stationary wall resident).
+            if (kv.value_ptr.last_used_frame >= self.frame_counter) continue;
             if (kv.value_ptr.last_used_frame < oldest_frame) {
                 oldest_frame = kv.value_ptr.last_used_frame;
                 oldest_key = kv.key_ptr.*;
@@ -206,16 +395,28 @@ pub const TextureCache = struct {
     }
 };
 
-fn createGlTexture(w: i32, h: i32, ptr: [*]const u8) gl.GLuint {
-    var tid: gl.GLuint = 0;
-    gl.glGenTextures(1, &tid);
+/// Uploads a (sub-)rectangle of a top-row-first RGBA image. Real art gets a full mip chain
+/// (trilinear minification: no shimmer on 2x-minified posters or large Clearlogos).
+fn uploadSubImage(tid: gl.GLuint, ptr: [*]const u8, row_len: usize, x0: usize, y0: usize, w: usize, h: usize, mipmaps: bool) void {
     gl.glBindTexture(gl.GL_TEXTURE_2D, tid);
-    gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, w, h, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, ptr);
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
+    gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
+    gl.glPixelStorei(gl.GL_UNPACK_ROW_LENGTH, @intCast(row_len));
+    gl.glPixelStorei(gl.GL_UNPACK_SKIP_PIXELS, @intCast(x0));
+    gl.glPixelStorei(gl.GL_UNPACK_SKIP_ROWS, @intCast(y0));
+    gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, @intCast(w), @intCast(h), 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, ptr);
+    gl.glPixelStorei(gl.GL_UNPACK_ROW_LENGTH, 0);
+    gl.glPixelStorei(gl.GL_UNPACK_SKIP_PIXELS, 0);
+    gl.glPixelStorei(gl.GL_UNPACK_SKIP_ROWS, 0);
+    gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
+    if (mipmaps) {
+        gl.glGenerateMipmap(gl.GL_TEXTURE_2D);
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR);
+    } else {
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
+    }
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
-    return tid;
 }
 
 fn hashF(x: u32) f32 {

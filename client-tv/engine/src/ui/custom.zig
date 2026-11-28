@@ -12,6 +12,7 @@ pub const CustomKind = enum(u8) {
     scrim_gradient,
     clearlogo_image,
     video_hole,
+    glass_panel,
 };
 
 pub const IconKind = enum(u8) {
@@ -32,6 +33,8 @@ pub const IconKind = enum(u8) {
     arrow_left = 14,
     restart = 15,
     episodes = 16,
+    speaker = 17,
+    speaker_muted = 18,
 };
 
 pub const CustomElement = struct {
@@ -46,6 +49,7 @@ pub const CustomElement = struct {
         scrim_gradient: ScrimGradient,
         clearlogo_image: ClearlogoImage,
         video_hole: VideoHole,
+        glass_panel: GlassPanel,
     },
 };
 
@@ -85,7 +89,11 @@ pub const MediaCard = struct {
     bottom_scrim: f32, // 0 = none (posters), ~0.85 for Continue Watching overlays
     progress: f32, // <0 = none, else 0..1 slim champagne bar along the bottom edge
     hairline: bool, // subtle 1px ivory rim when unfocused
+    anchor: ScaleAnchor = .center, // focus-scale origin (edge columns grow inward)
+    bar_inset: f32 = 14.0, // progress pill side inset (px)
 };
+
+pub const ScaleAnchor = enum(u8) { left, center, right };
 
 pub const RadialProgress = struct {
     fraction: f32, // 0..1
@@ -135,6 +143,12 @@ pub const ClearlogoImage = struct {
     tint: bool, // multiply into warm ivory rgb(0.95, 0.94, 0.92) using texture alpha
     align_bottom: bool,
     color: [4]f32,
+};
+
+/// Smoked-espresso glass panel sampling the cached backdrop blur (drawer).
+pub const GlassPanel = struct {
+    tint: [4]f32, // rgb + mix amount toward the tint
+    alpha: f32,
 };
 
 /// Punches transparent alpha=0 through the UI so the native SurfaceView trailer shows inside the frame.

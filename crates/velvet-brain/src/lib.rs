@@ -5,9 +5,10 @@ pub mod iroh_rpc;
 pub mod remote;
 pub mod series;
 
-use std::net::UdpSocket;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -16,6 +17,7 @@ use futures::StreamExt;
 use remote::RemoteHub;
 use velvet_artwork::{
     ArtworkVariant, CachedArtwork, extract_adaptive_palette_from_path, fetch_and_cache,
+    public_artwork_client, sha256_hex,
 };
 use velvet_db::VelvetDb;
 use velvet_plugins::{PluginHost, SecretConfig};
@@ -31,10 +33,35 @@ pub struct BrainState {
     pub plugins: PluginHost,
     pub hub: RemoteHub,
     pub http: reqwest::Client,
+    /// Public-IP-only client with per-hop redirect validation for artwork.
+    pub artwork_http: reqwest::Client,
     pub started: Instant,
     pub iroh_endpoint_id: RwLock<Option<String>>,
-    pair_code: String,
+    pair_code: RwLock<String>,
+    pairing_attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     catalog_lock: tokio::sync::Mutex<()>,
+}
+
+/// Pairing exchange attempts allowed per client IP per minute.
+pub const PAIRING_ATTEMPTS_PER_MINUTE: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairingError {
+    RateLimited,
+    InvalidCode,
+    InvalidPeer,
+    Storage(String),
+}
+
+impl std::fmt::Display for PairingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RateLimited => write!(f, "too many pairing attempts; wait a minute"),
+            Self::InvalidCode => write!(f, "invalid pairing code"),
+            Self::InvalidPeer => write!(f, "invalid iroh node id"),
+            Self::Storage(err) => write!(f, "failed to store enrollment: {err}"),
+        }
+    }
 }
 
 impl BrainState {
@@ -60,6 +87,7 @@ impl BrainState {
             .user_agent(concat!("velvet-brain/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("failed to build HTTP client")?;
+        let artwork_http = public_artwork_client()?;
         Ok(Self {
             config,
             secrets,
@@ -67,9 +95,11 @@ impl BrainState {
             plugins,
             hub: RemoteHub::default(),
             http,
+            artwork_http,
             started: Instant::now(),
             iroh_endpoint_id: RwLock::new(None),
-            pair_code,
+            pair_code: RwLock::new(pair_code),
+            pairing_attempts: Mutex::new(HashMap::new()),
             catalog_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -106,8 +136,78 @@ impl BrainState {
             remote_url: format!("{}/remote", lan_url.trim_end_matches('/')),
             lan_url,
             tailscale_url: self.config.tailscale_url.clone(),
-            pair_code: self.pair_code.clone(),
+            pair_code: self.pair_code.read().unwrap().clone(),
         }
+    }
+
+    /// One-time pairing exchange: validates the active code (rate limited per
+    /// IP), issues a random 256-bit bearer token, stores only its SHA-256, and
+    /// rotates the code so it cannot be replayed.
+    pub async fn exchange_pairing(
+        &self,
+        client_ip: IpAddr,
+        code: &str,
+        device_name: &str,
+        iroh_node_id: Option<&str>,
+    ) -> Result<String, PairingError> {
+        if !self.note_pairing_attempt(client_ip, Instant::now()) {
+            return Err(PairingError::RateLimited);
+        }
+        let expected = self.pair_code.read().unwrap().clone();
+        if !constant_time_eq(code.trim().as_bytes(), expected.as_bytes()) {
+            return Err(PairingError::InvalidCode);
+        }
+        let iroh_node_id = match iroh_node_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(
+                raw.parse::<iroh::PublicKey>()
+                    .map_err(|_| PairingError::InvalidPeer)?
+                    .to_string(),
+            ),
+            None => None,
+        };
+        let token = generate_device_token();
+        let name: String = device_name.trim().chars().take(64).collect();
+        let name = if name.is_empty() { "Velvet device".to_string() } else { name };
+        self.db
+            .enroll_device(&sha256_hex(token.as_bytes()), &name, iroh_node_id.as_deref())
+            .await
+            .map_err(|err| PairingError::Storage(err.to_string()))?;
+        let next = generate_pair_code();
+        let _ = self.db.kv_set("pair_code", &next).await;
+        *self.pair_code.write().unwrap() = next;
+        Ok(token)
+    }
+
+    /// Sliding one-minute window per IP. Returns false once the budget is spent.
+    fn note_pairing_attempt(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut attempts = self.pairing_attempts.lock().unwrap();
+        if attempts.len() > 4096 {
+            attempts.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60)));
+        }
+        let queue = attempts.entry(ip).or_default();
+        while queue
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+        {
+            queue.pop_front();
+        }
+        if queue.len() >= PAIRING_ATTEMPTS_PER_MINUTE {
+            return false;
+        }
+        queue.push_back(now);
+        true
+    }
+
+    /// True when `token` was issued by the pairing exchange.
+    pub async fn token_authorized(&self, token: &str) -> bool {
+        let token = token.trim();
+        if token.len() < 32 || token.len() > 256 {
+            return false;
+        }
+        self.db
+            .is_token_enrolled(&sha256_hex(token.as_bytes()))
+            .await
+            .unwrap_or(false)
     }
 
     pub async fn home_snapshot(&self) -> Result<HomeSnapshot> {
@@ -281,7 +381,7 @@ impl BrainState {
         if !is_safe_remote_artwork_url(url) {
             return None;
         }
-        match fetch_and_cache(&self.http, &self.config.data_dir, variant, url).await {
+        match fetch_and_cache(&self.artwork_http, &self.config.data_dir, variant, url).await {
             Ok(cached) => Some(cached),
             Err(err) => {
                 tracing::debug!(variant = variant.as_str(), url, error = %err, "artwork prewarm failed");
@@ -298,55 +398,19 @@ impl BrainState {
         // Scrapers (Torrentio, Comet, Torz) resolve by IMDb ID. Catalog feed items #4..20
         // don't include IMDb IDs until details are fetched, so hydrate on demand and cache.
         if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty() {
-            if let Ok(Some(cached)) = self.db.get_catalog_item(&request.media_id).await {
-                if cached.ids.imdb.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
-                    request.ids.imdb = cached.ids.imdb;
-                    if request.ids.trakt.is_none() {
-                        request.ids.trakt = cached.ids.trakt;
-                    }
+            let tmdb_hint = request.ids.tmdb;
+            if let Some(item) = self
+                .hydrate_media_item(&request.media_id, request.kind, tmdb_hint)
+                .await
+            {
+                if non_blank(item.ids.imdb.as_deref()) {
+                    request.ids.imdb = item.ids.imdb.clone();
                 }
-            }
-        }
-        if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty() {
-            let tmdb_id = request.ids.tmdb.or_else(|| {
-                request
-                    .media_id
-                    .split_once(':')
-                    .and_then(|(_, raw)| raw.parse::<u64>().ok())
-            });
-            if let Some(tmdb_id) = tmdb_id {
-                let tmdb_kind = match request.kind {
-                    MediaKind::Movie => "movie",
-                    MediaKind::Series | MediaKind::Anime => "tv",
-                };
-                let feed = format!("details:{tmdb_kind}:{tmdb_id}");
-                if let Ok(mut items) = self.plugins.fetch_feed(&feed, 1).await {
-                    if let Some(mut detailed) = items.drain(..).next() {
-                        if detailed.ids.imdb.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
-                            request.ids.imdb = detailed.ids.imdb.clone();
-                        }
-                        if request.ids.trakt.is_none() {
-                            request.ids.trakt = detailed.ids.trakt;
-                        }
-                        // Preserve existing local artwork paths while saving enriched metadata
-                        detailed.id = request.media_id.clone();
-                        if let Ok(Some(existing)) = self.db.get_catalog_item(&request.media_id).await {
-                            if existing.poster_path.is_some() {
-                                detailed.poster_path = existing.poster_path;
-                            }
-                            if existing.landscape_path.is_some() {
-                                detailed.landscape_path = existing.landscape_path;
-                            }
-                            if existing.backdrop_path.is_some() {
-                                detailed.backdrop_path = existing.backdrop_path;
-                            }
-                            if existing.clearlogo_path.is_some() {
-                                detailed.clearlogo_path = existing.clearlogo_path;
-                            }
-                            detailed.palette = existing.palette;
-                        }
-                        let _ = self.db.upsert_catalog_item(&detailed).await;
-                    }
+                if request.ids.trakt.is_none() {
+                    request.ids.trakt = item.ids.trakt;
+                }
+                if request.year.is_none() {
+                    request.year = item.year;
                 }
             }
         }
@@ -384,12 +448,84 @@ impl BrainState {
             }
         }
         velvet_ranker::rank_candidates(&mut candidates, &device);
-        let auto_play = candidates.first().cloned();
+        let candidates = refine_ranked_candidates(
+            candidates,
+            request.kind,
+            &request.title,
+            request.year,
+        );
+        // Only auto-play a top pick that is instantly cached and scored positive
+        // (never a CAM-only or penalized release).
+        let auto_play = candidates
+            .first()
+            .filter(|c| c.cached && c.score > 0)
+            .cloned();
         Ok(StreamResolveResponse {
             elapsed_ms: started.elapsed().as_millis() as u64,
             auto_play,
             candidates,
         })
+    }
+
+    /// The one metadata-hydration path shared by stream resolve, series detail
+    /// and `GET /api/v1/media/{id}`: when the cached item lacks an IMDb id,
+    /// clearlogo, runtime, certification or trailer key, fetch TMDb details,
+    /// merge them over the cached item (keeping already-cached local artwork
+    /// and palette), cache the artwork, and persist. Re-hydration of an item
+    /// whose upstream genuinely lacks a field is throttled to once per day.
+    pub async fn hydrate_media_item(
+        &self,
+        media_id: &str,
+        kind: MediaKind,
+        tmdb_hint: Option<u64>,
+    ) -> Option<MediaItem> {
+        let cached = self.db.get_catalog_item(media_id).await.ok().flatten();
+        if let Some(item) = &cached {
+            if !needs_hydration(item) {
+                return cached;
+            }
+        }
+        let marker = format!("hydrated:{media_id}");
+        if cached.is_some() {
+            if let Ok(velvet_db::KvFreshness::Fresh(_)) =
+                self.db.kv_get_fresh(&marker, 24 * 3600).await
+            {
+                return cached;
+            }
+        }
+        let tmdb_id = tmdb_hint
+            .or_else(|| cached.as_ref().and_then(|c| c.ids.tmdb))
+            .or_else(|| {
+                media_id
+                    .split_once(':')
+                    .and_then(|(_, raw)| raw.parse::<u64>().ok())
+            });
+        let Some(tmdb_id) = tmdb_id else {
+            return cached;
+        };
+        let tmdb_kind = match kind {
+            MediaKind::Movie => "movie",
+            MediaKind::Series | MediaKind::Anime => "tv",
+        };
+        let feed = format!("details:{tmdb_kind}:{tmdb_id}");
+        let detailed = match self.plugins.fetch_feed(&feed, 1).await {
+            Ok(mut items) => items.drain(..).next(),
+            Err(err) => {
+                tracing::debug!(media_id, error = %err, "metadata hydration failed");
+                None
+            }
+        };
+        let Some(detailed) = detailed else {
+            return cached;
+        };
+        let merged = merge_hydrated(cached, detailed, media_id, kind);
+        let merged = self
+            .materialize_catalog_items(vec![merged])
+            .await
+            .pop()?;
+        let _ = self.db.upsert_catalog_item(&merged).await;
+        let _ = self.db.kv_set(&marker, "1").await;
+        Some(merged)
     }
 
     pub async fn upsert_progress(&self, progress: WatchProgress) -> Result<()> {
@@ -406,6 +542,182 @@ impl BrainState {
             || self.secrets.realdebrid_api_key.is_some()
             || !self.secrets.extra_slots.is_empty()
     }
+}
+
+fn non_blank(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|s| !s.is_empty())
+}
+
+fn needs_hydration(item: &MediaItem) -> bool {
+    !non_blank(item.ids.imdb.as_deref())
+        || item.clearlogo_path.is_none()
+        || item.poster_path.is_none()
+        || item.runtime_mins.is_none()
+        || item.certification.is_none()
+        || item.trailer_youtube_key.is_none()
+}
+
+fn is_local_artwork(path: Option<&str>) -> bool {
+    path.is_some_and(|p| p.starts_with("/api/v1/artwork/"))
+}
+
+/// Merge freshly fetched TMDb details over a cached item: details win for
+/// metadata, cached brain-local artwork wins over remote URLs, and the id /
+/// anime kind of the requested item are preserved.
+fn merge_hydrated(
+    cached: Option<MediaItem>,
+    mut detailed: MediaItem,
+    media_id: &str,
+    kind: MediaKind,
+) -> MediaItem {
+    detailed.id = media_id.to_string();
+    let requested_anime = kind == MediaKind::Anime || media_id.starts_with("anime:");
+    if requested_anime {
+        detailed.kind = MediaKind::Anime;
+    } else if detailed.kind != MediaKind::Anime {
+        detailed.kind = kind;
+    }
+    if detailed.landscape_path.is_none() {
+        detailed.landscape_path = detailed.backdrop_path.clone();
+    }
+    let Some(existing) = cached else {
+        return detailed;
+    };
+    if existing.kind == MediaKind::Anime {
+        detailed.kind = MediaKind::Anime;
+    }
+    let keep = |old: Option<String>, new: Option<String>| -> Option<String> {
+        if is_local_artwork(old.as_deref()) || new.is_none() {
+            old.or(new)
+        } else {
+            new
+        }
+    };
+    detailed.poster_path = keep(existing.poster_path, detailed.poster_path);
+    detailed.landscape_path = keep(existing.landscape_path, detailed.landscape_path);
+    detailed.backdrop_path = keep(existing.backdrop_path, detailed.backdrop_path);
+    detailed.clearlogo_path = keep(existing.clearlogo_path, detailed.clearlogo_path);
+    if existing.palette != AdaptivePalette::default() {
+        detailed.palette = existing.palette;
+    }
+    detailed.ids.imdb = detailed.ids.imdb.filter(|s| !s.trim().is_empty()).or(existing.ids.imdb);
+    detailed.ids.trakt = detailed.ids.trakt.or(existing.ids.trakt);
+    detailed.runtime_mins = detailed.runtime_mins.or(existing.runtime_mins);
+    detailed.certification = detailed.certification.or(existing.certification);
+    detailed.trailer_youtube_key = detailed.trailer_youtube_key.or(existing.trailer_youtube_key);
+    detailed.year = detailed.year.or(existing.year);
+    if detailed.genres.is_empty() {
+        detailed.genres = existing.genres;
+    }
+    if detailed.overview.trim().is_empty() {
+        detailed.overview = existing.overview;
+    }
+    detailed
+}
+
+/// Penalty applied to AVI/XviD/DivX releases (legacy codecs, poor TV support).
+const LEGACY_CONTAINER_PENALTY: i32 = 2_000;
+
+/// Post-rank cleanup: drop movie candidates whose release text names a
+/// different film (title tokens / year ±1), demote AVI/XviD releases, and
+/// re-sort. Falls back to the unfiltered list if filtering would empty it.
+pub fn refine_ranked_candidates(
+    candidates: Vec<StreamCandidate>,
+    kind: MediaKind,
+    title: &str,
+    year: Option<u16>,
+) -> Vec<StreamCandidate> {
+    let mut out: Vec<StreamCandidate> = if kind == MediaKind::Movie {
+        let filtered: Vec<StreamCandidate> = candidates
+            .iter()
+            .filter(|c| movie_candidate_matches(title, year, &c.raw_title, c.filename.as_deref()))
+            .cloned()
+            .collect();
+        if filtered.is_empty() { candidates } else { filtered }
+    } else {
+        candidates
+    };
+    for candidate in &mut out {
+        if is_legacy_release(&candidate.raw_title, candidate.filename.as_deref()) {
+            candidate.score = candidate.score.saturating_sub(LEGACY_CONTAINER_PENALTY);
+        }
+    }
+    out.sort_by_key(|c| std::cmp::Reverse(c.score));
+    out
+}
+
+fn is_legacy_release(raw_title: &str, filename: Option<&str>) -> bool {
+    let text = format!("{raw_title} {}", filename.unwrap_or_default()).to_ascii_lowercase();
+    let first_line_avi = raw_title
+        .lines()
+        .next()
+        .is_some_and(|l| l.trim().to_ascii_lowercase().ends_with(".avi"));
+    filename.is_some_and(|f| f.to_ascii_lowercase().ends_with(".avi"))
+        || first_line_avi
+        || text.contains(".avi\n")
+        || release_tokens(&text).any(|t| t == "xvid" || t == "divx")
+}
+
+fn release_tokens(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_lowercase())
+}
+
+const TITLE_STOPWORDS: &[&str] = &["the", "a", "an", "of", "and", "&", "in", "on", "at", "to"];
+
+/// True when the candidate's release text contains the movie's significant
+/// title tokens (one may be missing for titles of 4+ words) and, if it names
+/// any plausible year, one within ±1 of the movie's year.
+pub fn movie_candidate_matches(
+    title: &str,
+    year: Option<u16>,
+    raw_title: &str,
+    filename: Option<&str>,
+) -> bool {
+    let wanted: Vec<String> = release_tokens(title)
+        .filter(|t| !TITLE_STOPWORDS.contains(&t.as_str()))
+        .collect();
+    let text = format!("{raw_title}\n{}", filename.unwrap_or_default());
+    let have: std::collections::HashSet<String> = release_tokens(&text).collect();
+    if !wanted.is_empty() {
+        let missing = wanted.iter().filter(|t| !have.contains(*t)).count();
+        let allowed_missing = if wanted.len() >= 4 { 1 } else { 0 };
+        if missing > allowed_missing {
+            return false;
+        }
+    }
+    if let Some(year) = year {
+        let years: Vec<u16> = have
+            .iter()
+            .filter(|t| t.len() == 4)
+            .filter_map(|t| t.parse::<u16>().ok())
+            .filter(|y| (1900..=2100).contains(y))
+            .filter(|y| !wanted.iter().any(|w| w == &y.to_string()))
+            .collect();
+        if !years.is_empty() && !years.iter().any(|y| y.abs_diff(year) <= 1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// 256 random bits from the OS CSPRNG (via iroh's ed25519 key generator), hex.
+fn generate_device_token() -> String {
+    let bytes = iroh::SecretKey::generate().to_bytes();
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 fn brain_artwork_path(variant: ArtworkVariant, sha256: &str) -> String {
@@ -488,4 +800,143 @@ pub fn kind_from_str(raw: &str) -> Option<MediaKind> {
 
 pub fn default_candidates() -> Vec<StreamCandidate> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velvet_proto::{ExternalIds, OpticalAudioBadge, ParsedRelease};
+
+    fn candidate(raw_title: &str, filename: Option<&str>, score: i32, cached: bool) -> StreamCandidate {
+        StreamCandidate {
+            id: raw_title.into(),
+            provider: "test".into(),
+            debrid_provider: None,
+            raw_title: raw_title.into(),
+            filename: filename.map(str::to_string),
+            info_hash: None,
+            file_idx: None,
+            direct_url: None,
+            size_bytes: 0,
+            seeders: 0,
+            cached,
+            parsed: ParsedRelease::default(),
+            score,
+            optical_badge: OpticalAudioBadge::Unknown,
+        }
+    }
+
+    #[test]
+    fn movie_filter_rejects_mis_indexed_films_and_wrong_years() {
+        assert!(movie_candidate_matches("Ebenezer", Some(2025), "Ebenezer.2025.1080p.WEB-DL.x264\n👤 12 💾 2 GB", None));
+        assert!(!movie_candidate_matches(
+            "Ebenezer",
+            Some(2025),
+            "Der Medicus 2 (2025) [720p] [BRRip] [XviD]",
+            Some("Der.Medicus.2.2025.avi")
+        ));
+        assert!(!movie_candidate_matches("The Matrix", Some(1999), "The.Matrix.Resurrections.2021.2160p", None));
+        assert!(movie_candidate_matches("The Matrix", Some(1999), "Матрица / The Matrix [1999 WEB-DL 2160p]", None));
+        // Year off by one (festival vs release) is fine; no year in the name is fine.
+        assert!(movie_candidate_matches("Dune: Part Two", Some(2024), "Dune.Part.Two.2023.2160p", None));
+        assert!(movie_candidate_matches("Dune: Part Two", Some(2024), "Dune Part Two 2160p REMUX", None));
+        // Titles containing a year token do not confuse the year check.
+        assert!(movie_candidate_matches("2001: A Space Odyssey", Some(1968), "2001.A.Space.Odyssey.1968.2160p", None));
+    }
+
+    #[test]
+    fn refine_demotes_avi_and_auto_play_requires_cached_positive_top() {
+        let ranked = vec![
+            candidate("Ebenezer 2025 720p XviD", Some("Ebenezer.2025.avi"), 1500, true),
+            candidate("Der Medicus 2 (2025) [720p] [XviD]", Some("Der.Medicus.2.avi"), 1341, true),
+            candidate("Ebenezer.2025.1080p.WEB-DL", Some("Ebenezer.2025.1080p.mkv"), 900, true),
+        ];
+        let out = refine_ranked_candidates(ranked, MediaKind::Movie, "Ebenezer", Some(2025));
+        let titles: Vec<&str> = out.iter().map(|c| c.raw_title.as_str()).collect();
+        assert_eq!(titles, ["Ebenezer.2025.1080p.WEB-DL", "Ebenezer 2025 720p XviD"]);
+        assert!(out[1].score < 0);
+
+        let cam_only = refine_ranked_candidates(
+            vec![candidate("Ebenezer 2025 CAM", None, -50, true)],
+            MediaKind::Movie,
+            "Ebenezer",
+            Some(2025),
+        );
+        assert!(cam_only.first().filter(|c| c.cached && c.score > 0).is_none());
+        // Filtering never empties the list.
+        let unrelated = refine_ranked_candidates(
+            vec![candidate("Something Else 1990", None, 10, false)],
+            MediaKind::Movie,
+            "Ebenezer",
+            Some(2025),
+        );
+        assert_eq!(unrelated.len(), 1);
+        // Episodes are not title-filtered.
+        let episodes = refine_ranked_candidates(
+            vec![candidate("[SubsPlease] Dandadan - 06 (1080p).mkv", None, 10, true)],
+            MediaKind::Anime,
+            "Daemons",
+            Some(2024),
+        );
+        assert_eq!(episodes.len(), 1);
+    }
+
+    fn item(id: &str, kind: MediaKind) -> MediaItem {
+        MediaItem {
+            id: id.into(),
+            ids: ExternalIds { tmdb: Some(1), imdb: None, trakt: None },
+            kind,
+            title: "Show".into(),
+            year: Some(2020),
+            premiered: None,
+            overview: "cached overview".into(),
+            rating: None,
+            mdblist_score: None,
+            runtime_mins: None,
+            certification: None,
+            director: None,
+            genres: vec!["Animation".into()],
+            poster_path: None,
+            landscape_path: None,
+            backdrop_path: None,
+            clearlogo_path: None,
+            trailer_youtube_key: None,
+            palette: AdaptivePalette::default(),
+            progress: None,
+        }
+    }
+
+    #[test]
+    fn hydration_merge_keeps_local_art_and_anime_kind() {
+        let mut cached = item("anime:1", MediaKind::Anime);
+        cached.poster_path = Some("/api/v1/artwork/poster/abc.webp".into());
+        let mut detailed = item("series:1", MediaKind::Series);
+        detailed.ids.imdb = Some("tt123".into());
+        detailed.poster_path = Some("https://image.tmdb.org/p.jpg".into());
+        detailed.clearlogo_path = Some("https://image.tmdb.org/logo.png".into());
+        detailed.backdrop_path = Some("https://image.tmdb.org/b.jpg".into());
+        detailed.runtime_mins = Some(24);
+        detailed.overview = String::new();
+        let merged = merge_hydrated(Some(cached), detailed, "anime:1", MediaKind::Anime);
+        assert_eq!(merged.id, "anime:1");
+        assert_eq!(merged.kind, MediaKind::Anime);
+        assert_eq!(merged.poster_path.as_deref(), Some("/api/v1/artwork/poster/abc.webp"));
+        assert_eq!(merged.clearlogo_path.as_deref(), Some("https://image.tmdb.org/logo.png"));
+        assert_eq!(merged.landscape_path.as_deref(), Some("https://image.tmdb.org/b.jpg"));
+        assert_eq!(merged.ids.imdb.as_deref(), Some("tt123"));
+        assert_eq!(merged.runtime_mins, Some(24));
+        assert_eq!(merged.overview, "cached overview");
+        assert!(needs_hydration(&item("movie:2", MediaKind::Movie)));
+    }
+
+    #[test]
+    fn token_and_code_helpers() {
+        let a = generate_device_token();
+        let b = generate_device_token();
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
+        assert!(constant_time_eq(b"123456", b"123456"));
+        assert!(!constant_time_eq(b"123456", b"123457"));
+        assert!(!constant_time_eq(b"12345", b"123456"));
+    }
 }

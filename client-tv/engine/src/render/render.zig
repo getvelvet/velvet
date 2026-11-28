@@ -8,8 +8,10 @@ const clay = @import("../ui/clay_c.zig").c;
 const custom = @import("../ui/custom.zig");
 const theme = @import("../ui/theme.zig");
 
-const BLUR_W: i32 = 480;
-const BLUR_H: i32 = 270;
+// Linear-light blur at 240x135 (two separable iterations at 1-texel steps: wide, ghost-free bokeh).
+pub const BLUR_W: i32 = 240;
+pub const BLUR_H: i32 = 135;
+const SCISSOR_STACK_MAX: usize = 32;
 
 pub const GlesRenderer = struct {
     allocator: std.mem.Allocator,
@@ -28,6 +30,7 @@ pub const GlesRenderer = struct {
     prog_scrim: gl.GLuint = 0,
     prog_logo: gl.GLuint = 0,
     prog_hole: gl.GLuint = 0,
+    prog_glass: gl.GLuint = 0,
 
     // Geometry buffers
     quad_vao: gl.GLuint = 0,
@@ -39,9 +42,10 @@ pub const GlesRenderer = struct {
     // Dual-pass GPU Gaussian blur ping-pong FBOs + dirty cache
     blur_fbo: [2]gl.GLuint = .{ 0, 0 },
     blur_tex: [2]gl.GLuint = .{ 0, 0 },
-    last_blur_prev_tex: gl.GLuint = 0,
-    last_blur_curr_tex: gl.GLuint = 0,
+    last_blur_prev: textures_mod.TexRef = .{ .tex_id = 0, .revision = 0 },
+    last_blur_curr: textures_mod.TexRef = .{ .tex_id = 0, .revision = 0 },
     last_blur_crossfade: f32 = -1.0,
+    blur_valid: bool = false,
 
     // Font atlas & RGBA texture cache
     text_atlas: *text_mod.TextAtlas,
@@ -49,11 +53,13 @@ pub const GlesRenderer = struct {
 
     pub fn init(allocator: std.mem.Allocator, width: i32, height: i32) !*GlesRenderer {
         const self = try allocator.create(GlesRenderer);
-        errdefer allocator.destroy(self);
+        const atlas = text_mod.TextAtlas.init(allocator) catch |err| {
+            allocator.destroy(self);
+            return err;
+        };
 
-        const atlas = try text_mod.TextAtlas.init(allocator);
-        errdefer atlas.deinit();
-
+        // From here on `self` owns the atlas, texture cache and every GL object: one cleanup path only
+        // (the old per-allocation errdefers ran *in addition to* deinit and double-freed on shader failure).
         self.* = .{
             .allocator = allocator,
             .viewport_w = @max(width, 1),
@@ -62,7 +68,7 @@ pub const GlesRenderer = struct {
             .text_atlas = atlas,
             .textures = textures_mod.TextureCache.init(allocator),
         };
-        errdefer self.deinit();
+        errdefer self.deinitEx(true);
 
         // Compile & link all GLES 3.0 (#version 300 es) shader programs
         self.prog_sdf_rect = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.SDF_RECT_FRAG_SRC);
@@ -76,6 +82,7 @@ pub const GlesRenderer = struct {
         self.prog_scrim = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.SCRIM_FRAG_SRC);
         self.prog_logo = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.CLEARLOGO_FRAG_SRC);
         self.prog_hole = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.VIDEO_HOLE_FRAG_SRC);
+        self.prog_glass = try shaders.linkProgram(shaders.QUAD_VERT_SRC, shaders.GLASS_FRAG_SRC);
 
         // Unit quad VAO/VBO
         const quad_verts = [_]f32{
@@ -108,7 +115,7 @@ pub const GlesRenderer = struct {
         );
         gl.glBindVertexArray(0);
 
-        // Dual-pass blur ping-pong FBOs (480x270)
+        // Dual-pass blur ping-pong FBOs (240x135)
         var saved_fbo: gl.GLint = 0;
         gl.glGetIntegerv(gl.GL_FRAMEBUFFER_BINDING, &saved_fbo);
         gl.glGenFramebuffers(2, &self.blur_fbo);
@@ -122,31 +129,52 @@ pub const GlesRenderer = struct {
             gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[i]);
             gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.blur_tex[i], 0);
+            if (gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) != gl.GL_FRAMEBUFFER_COMPLETE) {
+                gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, @intCast(saved_fbo));
+                return error.BlurFramebufferIncomplete;
+            }
+            // Start from obsidian so the glass drawer never samples garbage before the first backdrop.
+            gl.glClearColor(10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0);
+            gl.glClear(gl.GL_COLOR_BUFFER_BIT);
         }
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, @intCast(saved_fbo));
 
         return self;
     }
 
-    pub fn deinit(self: *GlesRenderer) void {
-        const progs = [_]gl.GLuint{
-            self.prog_sdf_rect, self.prog_blur, self.prog_backdrop,
-            self.prog_card,     self.prog_pie,  self.prog_scrub,
-            self.prog_icon,     self.prog_text, self.prog_scrim,
-            self.prog_logo,     self.prog_hole,
-        };
-        for (progs) |p| {
-            if (p != 0) gl.glDeleteProgram(p);
-        }
-        if (self.quad_vao != 0) gl.glDeleteVertexArrays(1, &self.quad_vao);
-        if (self.quad_vbo != 0) gl.glDeleteBuffers(1, &self.quad_vbo);
-        if (self.text_vao != 0) gl.glDeleteVertexArrays(1, &self.text_vao);
-        if (self.text_vbo != 0) gl.glDeleteBuffers(1, &self.text_vbo);
-        if (self.blur_fbo[0] != 0) gl.glDeleteFramebuffers(2, &self.blur_fbo);
-        if (self.blur_tex[0] != 0) gl.glDeleteTextures(2, &self.blur_tex);
+    /// True while this renderer's GL objects still exist in the current context. After Android EGL
+    /// context loss (sleep/wake, HDR mode switch) a fresh context is current and our names are gone.
+    pub fn glContextValid(self: *const GlesRenderer) bool {
+        if (self.prog_text == 0) return false;
+        return gl.glIsProgram(self.prog_text) == gl.GL_TRUE;
+    }
 
-        self.textures.deinit();
-        self.text_atlas.deinit();
+    pub fn deinit(self: *GlesRenderer) void {
+        self.deinitEx(self.glContextValid());
+    }
+
+    /// `gl_valid == false` frees CPU memory only: never call glDelete* into a lost/replaced context
+    /// (stale names could alias objects that belong to the new context).
+    pub fn deinitEx(self: *GlesRenderer, gl_valid: bool) void {
+        if (gl_valid) {
+            const progs = [_]gl.GLuint{
+                self.prog_sdf_rect, self.prog_blur, self.prog_backdrop,
+                self.prog_card,     self.prog_pie,  self.prog_scrub,
+                self.prog_icon,     self.prog_text, self.prog_scrim,
+                self.prog_logo,     self.prog_hole, self.prog_glass,
+            };
+            for (progs) |p| {
+                if (p != 0) gl.glDeleteProgram(p);
+            }
+            if (self.quad_vao != 0) gl.glDeleteVertexArrays(1, &self.quad_vao);
+            if (self.quad_vbo != 0) gl.glDeleteBuffers(1, &self.quad_vbo);
+            if (self.text_vao != 0) gl.glDeleteVertexArrays(1, &self.text_vao);
+            if (self.text_vbo != 0) gl.glDeleteBuffers(1, &self.text_vbo);
+            if (self.blur_fbo[0] != 0) gl.glDeleteFramebuffers(2, &self.blur_fbo);
+            if (self.blur_tex[0] != 0) gl.glDeleteTextures(2, &self.blur_tex);
+        }
+        self.textures.deinitEx(gl_valid);
+        self.text_atlas.deinitEx(gl_valid);
         self.text_verts.deinit();
         self.allocator.destroy(self);
     }
@@ -182,8 +210,11 @@ pub const GlesRenderer = struct {
 
         const len: usize = if (cmds.length > 0) @intCast(cmds.length) else 0;
         var arr = cmds;
-        var scissor_stack: [16][4]f32 = undefined;
+        // Balanced scissor stack: Clay now always pairs START/END; depth beyond the stack is counted
+        // (not pushed) so an excess END can never pop a valid parent clip.
+        var scissor_stack: [SCISSOR_STACK_MAX][4]f32 = undefined;
         var scissor_depth: usize = 0;
+        var scissor_excess: usize = 0;
 
         for (0..len) |i| {
             const cmd_ptr = clay.Clay_RenderCommandArray_Get(&arr, @intCast(i));
@@ -264,10 +295,17 @@ pub const GlesRenderer = struct {
                     if (scissor_depth < scissor_stack.len) {
                         scissor_stack[scissor_depth] = r;
                         scissor_depth += 1;
+                    } else {
+                        scissor_excess += 1;
                     }
                     self.applyScissor(r);
                 },
                 clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END => {
+                    if (scissor_excess > 0) {
+                        scissor_excess -= 1;
+                        if (scissor_depth > 0) self.applyScissor(scissor_stack[scissor_depth - 1]);
+                        continue;
+                    }
                     if (scissor_depth > 0) scissor_depth -= 1;
                     if (scissor_depth > 0) {
                         self.applyScissor(scissor_stack[scissor_depth - 1]);
@@ -289,16 +327,21 @@ pub const GlesRenderer = struct {
     }
 
     fn applyScissor(self: *GlesRenderer, r: [4]f32) void {
-        const sx = @as(f32, @floatFromInt(self.viewport_w)) / theme.VIRTUAL_WIDTH;
-        const sy = @as(f32, @floatFromInt(self.viewport_h)) / theme.VIRTUAL_HEIGHT;
-        const w = @max(r[2] - r[0], 0.0);
-        const h = @max(r[3] - r[1], 0.0);
-        const gx: i32 = @intFromFloat(@floor(r[0] * sx));
-        const gw: i32 = @intFromFloat(@ceil(w * sx));
-        const gh: i32 = @intFromFloat(@ceil(h * sy));
-        const gy: i32 = self.viewport_h - @as(i32, @intFromFloat(@ceil((r[1] + h) * sy)));
+        const vw: f32 = @floatFromInt(self.viewport_w);
+        const vh: f32 = @floatFromInt(self.viewport_h);
+        const sx = vw / theme.VIRTUAL_WIDTH;
+        const sy = vh / theme.VIRTUAL_HEIGHT;
+        // Convert and clamp BOTH endpoints (clamping only the origin used to grow partly-offscreen clips).
+        const x0 = std.math.clamp(@floor(r[0] * sx), 0.0, vw);
+        const x1 = std.math.clamp(@ceil(r[2] * sx), 0.0, vw);
+        const top = std.math.clamp(@floor(r[1] * sy), 0.0, vh);
+        const bottom = std.math.clamp(@ceil(r[3] * sy), 0.0, vh);
+        const gx: i32 = @intFromFloat(x0);
+        const gw: i32 = @intFromFloat(@max(x1 - x0, 0.0));
+        const gh: i32 = @intFromFloat(@max(bottom - top, 0.0));
+        const gy: i32 = @intFromFloat(vh - bottom);
         gl.glEnable(gl.GL_SCISSOR_TEST);
-        gl.glScissor(@max(gx, 0), @max(gy, 0), @max(gw, 0), @max(gh, 0));
+        gl.glScissor(gx, gy, gw, gh);
     }
 
     fn drawCustom(self: *GlesRenderer, bb: clay.Clay_BoundingBox, elem: *const custom.CustomElement) void {
@@ -330,24 +373,31 @@ pub const GlesRenderer = struct {
             .scrim_gradient => self.drawScrimGradient(bb, &elem.payload.scrim_gradient),
             .clearlogo_image => self.drawClearlogo(bb, &elem.payload.clearlogo_image),
             .video_hole => self.drawVideoHole(bb, &elem.payload.video_hole),
+            .glass_panel => self.drawGlassPanel(bb, &elem.payload.glass_panel),
         }
     }
 
     fn drawAmbientBackdrop(self: *GlesRenderer, bb: clay.Clay_BoundingBox, bg: *const custom.AmbientBackdrop) void {
-        const curr_tex = self.textures.getOrGenerate(bg.curr_key, bg.curr_seed, true, bg.focus_rgb, bg.ambient_rgb);
-        const prev_tex = if (bg.prev_key.len > 0 or bg.prev_seed != 0)
-            self.textures.getOrGenerate(bg.prev_key, bg.prev_seed, true, bg.focus_rgb, bg.ambient_rgb)
+        const curr = self.textures.getOrGenerateRef(bg.curr_key, bg.curr_seed, true, bg.focus_rgb, bg.ambient_rgb);
+        const prev = if (bg.prev_key.len > 0 or bg.prev_seed != 0)
+            self.textures.getOrGenerateRef(bg.prev_key, bg.prev_seed, true, bg.focus_rgb, bg.ambient_rgb)
         else
-            curr_tex;
+            curr;
+        const curr_tex = curr.tex_id;
+        const prev_tex = prev.tex_id;
 
-        const blur_dirty = (prev_tex != self.last_blur_prev_tex) or
-            (curr_tex != self.last_blur_curr_tex) or
+        // Keyed on content revision as well as texture id: real art that lands in a placeholder's
+        // texture (same id) must regenerate the blur.
+        const blur_dirty = !self.blur_valid or
+            prev.tex_id != self.last_blur_prev.tex_id or prev.revision != self.last_blur_prev.revision or
+            curr.tex_id != self.last_blur_curr.tex_id or curr.revision != self.last_blur_curr.revision or
             (@abs(bg.crossfade - self.last_blur_crossfade) > 0.004);
 
         if (blur_dirty) {
-            self.last_blur_prev_tex = prev_tex;
-            self.last_blur_curr_tex = curr_tex;
+            self.last_blur_prev = prev;
+            self.last_blur_curr = curr;
             self.last_blur_crossfade = bg.crossfade;
+            self.blur_valid = true;
 
             var saved_fbo: gl.GLint = 0;
             gl.glGetIntegerv(gl.GL_FRAMEBUFFER_BINDING, &saved_fbo);
@@ -372,34 +422,21 @@ pub const GlesRenderer = struct {
             setFloat(self.prog_blur, "uCrossfade", bg.crossfade);
             setVec2(self.prog_blur, "uDirection", 0, 0);
             gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
-
-            // Pass 1: Horizontal Gaussian blur blur_fbo[0] -> blur_fbo[1]
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[1]);
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[0]);
             setFloat(self.prog_blur, "uCrossfade", -1.0);
-            setVec2(self.prog_blur, "uDirection", 2.4 / @as(f32, @floatFromInt(BLUR_W)), 0.0);
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
 
-            // Pass 2: Vertical Gaussian blur blur_fbo[1] -> blur_fbo[0]
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[0]);
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[1]);
-            setVec2(self.prog_blur, "uDirection", 0.0, 2.4 / @as(f32, @floatFromInt(BLUR_H)));
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
-
-            // Pass 3: Second subtle horizontal+vertical polish pass for ultra-creamy cinema bokeh
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[1]);
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[0]);
-            setVec2(self.prog_blur, "uDirection", 3.6 / @as(f32, @floatFromInt(BLUR_W)), 0.0);
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
-
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[0]);
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[1]);
-            setVec2(self.prog_blur, "uDirection", 0.0, 3.6 / @as(f32, @floatFromInt(BLUR_H)));
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+            // Two separable iterations (H, V, H, V) at 1-texel steps, ping-ponging 0 -> 1 -> 0.
+            const sx = 1.0 / @as(f32, @floatFromInt(BLUR_W));
+            const sy = 1.0 / @as(f32, @floatFromInt(BLUR_H));
+            const dirs = [_][2]f32{ .{ sx, 0 }, .{ 0, sy }, .{ sx, 0 }, .{ 0, sy } };
+            for (dirs, 0..) |d, pass| {
+                const src = pass % 2; // 0,1,0,1
+                const dst = 1 - src;
+                gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[dst]);
+                gl.glActiveTexture(gl.GL_TEXTURE0);
+                gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[src]);
+                setVec2(self.prog_blur, "uDirection", d[0], d[1]);
+                gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+            }
 
             // Restore main framebuffer, viewport, blending & scissor
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, @intCast(saved_fbo));
@@ -435,10 +472,16 @@ pub const GlesRenderer = struct {
         const has_art = self.textures.isUploaded(card.art_key);
         const show_title = !has_art and card.fallback_title_size > 0 and card.fallback_title.len > 0;
 
-        // Center-scaled bounding box via critically-damped spring scale (1.0 -> 1.06)
+        // Spring scale anchored to the wall's edges: the first column grows rightward from its left edge,
+        // the last column leftward from its right edge, so focus never breaks the 88px margin.
         const sw = bb.width * card.scale;
         const sh = bb.height * card.scale;
-        const sx = bb.x - (sw - bb.width) * 0.5;
+        const ax: f32 = switch (card.anchor) {
+            .left => 0.0,
+            .right => 1.0,
+            .center => 0.5,
+        };
+        const sx = bb.x - (sw - bb.width) * ax;
         const sy = bb.y - (sh - bb.height) * 0.5;
         const glow_margin: f32 = if (card.halo > 0.01) 28.0 else 2.0;
         const breath: f32 = if (card.reduced_motion) 1.0 else 0.94 + 0.06 * @sin(card.elapsed_secs * 2.0);
@@ -460,6 +503,8 @@ pub const GlesRenderer = struct {
         setFloat(self.prog_card, "uBottomScrim", scrim);
         setFloat(self.prog_card, "uProgress", card.progress);
         setFloat(self.prog_card, "uHairline", if (card.hairline) 1.0 else 0.0);
+        setVec3(self.prog_card, "uFocusRgb", card.focus_rgb.r, card.focus_rgb.g, card.focus_rgb.b);
+        setFloat(self.prog_card, "uBarInset", card.bar_inset);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
 
         // Placeholder-only serif title (real posters carry their own title art — zero redundant text bars)
@@ -499,10 +544,26 @@ pub const GlesRenderer = struct {
             setVec4(self.prog_logo, "uRect", @floor(bb.x), @floor(dy), dw, dh);
             setFloat(self.prog_logo, "uTint", if (cl.tint) 1.0 else 0.0);
             setFloat(self.prog_logo, "uAlpha", cl.color[3]);
+            setFloat(self.prog_logo, "uInvert", if (entry.invert_luma) 1.0 else 0.0);
+            setVec2(self.prog_logo, "uLumaRange", entry.luma_lo, entry.luma_hi);
             gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
             return;
         }
         self.drawWrappedSerif(cl.fallback_title, bb.x, bb.y, bb.width, bb.height, cl.font_size, cl.max_lines, cl.align_bottom, cl.color);
+    }
+
+    /// Smoked-espresso glass: the cached backdrop blur behind the panel, tinted toward espresso.
+    fn drawGlassPanel(self: *GlesRenderer, bb: clay.Clay_BoundingBox, gp: *const custom.GlassPanel) void {
+        gl.glUseProgram(self.prog_glass);
+        gl.glBindVertexArray(self.quad_vao);
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[0]);
+        setInt(self.prog_glass, "uBlurTex", 0);
+        setVec2(self.prog_glass, "uVirtualRes", theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        setVec4(self.prog_glass, "uRect", bb.x, bb.y, bb.width, bb.height);
+        setVec4(self.prog_glass, "uTint", gp.tint[0], gp.tint[1], gp.tint[2], if (self.blur_valid) gp.tint[3] else 1.0);
+        setFloat(self.prog_glass, "uAlpha", gp.alpha);
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
 
     /// Writes alpha=0 into the rect (blending off) so the native Media3 SurfaceView shows through.

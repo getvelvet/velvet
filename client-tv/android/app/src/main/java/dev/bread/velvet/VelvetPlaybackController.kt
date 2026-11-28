@@ -20,7 +20,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
-import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -28,9 +28,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.SubtitleView
-import okhttp3.OkHttpClient
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 /**
  * Owns the single Media3 player behind the full-bleed video `SurfaceView`. The decoder
@@ -41,7 +39,8 @@ import java.util.concurrent.TimeUnit
  */
 class VelvetPlaybackController(
     private val context: Context,
-    brainHttp: OkHttpClient,
+    /** The configured brain, which is the one local host the player may open. */
+    private val brainUrl: () -> String,
     private val audioOutput: AudioOutput,
     private val videoSurface: SurfaceView,
     private val videoFrame: AspectRatioFrameLayout,
@@ -77,6 +76,9 @@ class VelvetPlaybackController(
         fun onMediaClosing(session: Session, positionSecs: Double, durationSecs: Double, ended: Boolean)
 
         fun onPlaybackError(mode: Mode, message: String)
+
+        /** A trailer played to its end. Errors arrive through [onPlaybackError]. */
+        fun onTrailerFinished()
     }
 
     var mode = Mode.IDLE
@@ -92,18 +94,21 @@ class VelvetPlaybackController(
     private var stageBox: PixelBox? = null
 
     // Debrid CDN traffic: no HTTP cache (these are multi-gigabyte bodies), patient reads.
-    private val streamingHttp = brainHttp.newBuilder()
-        .cache(null)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
+    // Cross-protocol redirects stay off, so an HTTPS source cannot bounce to plain HTTP.
+    private val streamingHttp = DefaultHttpDataSource.Factory()
+        .setAllowCrossProtocolRedirects(false)
+        .setConnectTimeoutMs(CONNECT_TIMEOUT_MS)
+        .setReadTimeoutMs(READ_TIMEOUT_MS)
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_ENDED) {
                 when (mode) {
                     Mode.MEDIA -> close(ended = true)
-                    Mode.TRAILER -> close(ended = false)
+                    Mode.TRAILER -> {
+                        close(ended = false)
+                        listener.onTrailerFinished()
+                    }
                     Mode.IDLE -> Unit
                 }
             }
@@ -144,24 +149,42 @@ class VelvetPlaybackController(
         }
     }
 
-    fun playMedia(next: Session, startPositionSecs: Double) {
-        require(BrainUrls.isHttp(next.url)) { "Only http(s) streams are playable" }
+    /** False, with nothing changed, when [PlaybackUrlGuard] refuses the URL. */
+    fun playMedia(next: Session, startPositionSecs: Double): Boolean {
+        val url = allowedUrl(next.url) ?: return false
         stage(null)
         closeCurrentMedia()
         session = next
         mode = Mode.MEDIA
-        prepare(next.url, mimeType = null, (startPositionSecs * 1000).toLong(), muted = false)
+        prepare(url, mimeType = null, (startPositionSecs * 1000).toLong(), muted = false)
         listener.onPlaybackChanged()
+        return true
     }
 
-    /** Ignored while a feature is playing: a preview must never replace what is being watched. */
-    fun playTrailer(url: String, title: String, mimeType: String?, muted: Boolean, rect: TrailerRect? = null) {
-        if (mode == Mode.MEDIA || !BrainUrls.isHttp(url)) return
+    /**
+     * Ignored while a feature is playing: a preview must never replace what is being watched.
+     * False when nothing was started.
+     */
+    fun playTrailer(
+        url: String,
+        title: String,
+        mimeType: String?,
+        muted: Boolean,
+        rect: TrailerRect? = null,
+    ): Boolean {
+        if (mode == Mode.MEDIA) return false
+        val allowed = allowedUrl(url) ?: return false
         mode = Mode.TRAILER
         trailerTitle = title
         stage(rect)
-        prepare(url, mimeType, startPositionMs = 0, muted = muted)
+        prepare(allowed, mimeType, startPositionMs = 0, muted = muted)
         listener.onPlaybackChanged()
+        return true
+    }
+
+    private fun allowedUrl(url: String): String? = PlaybackUrlGuard.sanitize(url, brainUrl()).also {
+        // The URL itself can carry debrid tokens, so it is not logged.
+        if (it == null) Log.w(TAG, "Refused to play a non-http or local-network URL")
     }
 
     fun stopTrailer() {
@@ -341,7 +364,7 @@ class VelvetPlaybackController(
             .setLoadControl(loadControl)
             .setMediaSourceFactory(
                 DefaultMediaSourceFactory(context)
-                    .setDataSourceFactory(OkHttpDataSource.Factory(streamingHttp)),
+                    .setDataSourceFactory(streamingHttp),
             )
             .setHandleAudioBecomingNoisy(true)
             .build()
@@ -413,6 +436,8 @@ class VelvetPlaybackController(
             .build()
 
         const val TAG = "VelvetPlayback"
+        const val CONNECT_TIMEOUT_MS = 15_000
+        const val READ_TIMEOUT_MS = 30_000
         const val MAX_BUFFER_BYTES = 64 * 1024 * 1024
     }
 }

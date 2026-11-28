@@ -72,7 +72,7 @@ dependencies {
     val media3 = "1.4.1" // newest line that still builds against compileSdk 34
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
-    implementation("androidx.media3:media3-datasource-okhttp:$media3")
+    implementation("androidx.media3:media3-datasource:$media3") // DefaultHttpDataSource
     implementation("androidx.media3:media3-ui:$media3") // AspectRatioFrameLayout + SubtitleView
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 

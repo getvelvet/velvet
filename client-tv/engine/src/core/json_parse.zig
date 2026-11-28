@@ -17,11 +17,13 @@ fn getStrRaw(obj: std.json.ObjectMap, key: []const u8) []const u8 {
     };
 }
 
+/// Non-finite / out-of-range JSON numbers never reach `@intFromFloat` (it would trap or be UB).
 fn getU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
     const val = obj.get(key) orelse return null;
     return switch (val) {
         .integer => |n| if (n >= 0) @intCast(n) else null,
-        .float => |f| if (f >= 0) @intFromFloat(f) else null,
+        .float => |f| if (f >= 0) types.floatToIntClamped(u64, f) else null,
+        .number_string => |ns| std.fmt.parseInt(u64, ns, 10) catch null,
         else => null,
     };
 }
@@ -30,7 +32,7 @@ fn getI32(obj: std.json.ObjectMap, key: []const u8) ?i32 {
     const val = obj.get(key) orelse return null;
     return switch (val) {
         .integer => |n| @intCast(std.math.clamp(n, std.math.minInt(i32), std.math.maxInt(i32))),
-        .float => |f| @intFromFloat(f),
+        .float => |f| types.floatToIntClamped(i32, f),
         else => null,
     };
 }
@@ -38,7 +40,7 @@ fn getI32(obj: std.json.ObjectMap, key: []const u8) ?i32 {
 fn getF64(obj: std.json.ObjectMap, key: []const u8) ?f64 {
     const val = obj.get(key) orelse return null;
     return switch (val) {
-        .float => |f| f,
+        .float => |f| if (std.math.isFinite(f)) f else null,
         .integer => |n| @floatFromInt(n),
         else => null,
     };
@@ -59,7 +61,7 @@ fn parseRgbTriplet(val: ?std.json.Value, fallback: [3]u8) [3]u8 {
     for (0..3) |i| {
         out[i] = switch (v.array.items[i]) {
             .integer => |n| @intCast(std.math.clamp(n, 0, 255)),
-            .float => |f| @intFromFloat(std.math.clamp(f, 0.0, 255.0)),
+            .float => |f| types.floatToIntClamped(u8, f) orelse fallback[i],
             else => fallback[i],
         };
     }
@@ -96,12 +98,14 @@ fn dupOpt(allocator: std.mem.Allocator, s: ?[]const u8) !?[]u8 {
 }
 
 fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.MediaItem {
+    // Owned fields start empty and cleanup is installed BEFORE the first allocation, so a failure on
+    // any later allocation never leaks the earlier ones.
     var item = types.MediaItem{
-        .id = try allocator.dupe(u8, getStr(obj, "id") orelse "unknown"),
+        .id = &.{},
         .kind = types.MediaKind.fromStr(getStr(obj, "kind") orelse "movie"),
-        .title = try allocator.dupe(u8, getStr(obj, "title") orelse "Untitled"),
+        .title = &.{},
         .year = if (getU64(obj, "year")) |n| @intCast(@min(n, 9999)) else null,
-        .overview = try allocator.dupe(u8, getStrRaw(obj, "overview")),
+        .overview = &.{},
         .rating = if (getF64(obj, "rating")) |f| @floatCast(f) else null,
         .mdblist_score = if (getU64(obj, "mdblist_score")) |n| @intCast(@min(n, 100)) else null,
         .runtime_mins = if (getU64(obj, "runtime_mins")) |n| @intCast(@min(n, 65535)) else null,
@@ -109,6 +113,9 @@ fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.
         .progress = parseProgress(obj.get("progress")),
     };
     errdefer item.deinit(allocator);
+    item.id = try allocator.dupe(u8, getStr(obj, "id") orelse "unknown");
+    item.title = try allocator.dupe(u8, getStr(obj, "title") orelse "Untitled");
+    item.overview = try allocator.dupe(u8, getStrRaw(obj, "overview"));
 
     if (obj.get("ids")) |ids_val| {
         if (ids_val == .object) {
@@ -136,7 +143,8 @@ fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.
             }
             for (gv.array.items) |elem| {
                 if (elem == .string and elem.string.len > 0) {
-                    try list.append(try allocator.dupe(u8, elem.string));
+                    try list.ensureUnusedCapacity(1);
+                    list.appendAssumeCapacity(try allocator.dupe(u8, elem.string));
                 }
             }
             item.genres = try list.toOwnedSlice();
@@ -168,13 +176,17 @@ pub fn parseHomeSnapshot(allocator: std.mem.Allocator, json_bytes: []const u8) !
             for (rv.array.items) |rail_val| {
                 if (rail_val != .object) continue;
                 const ro = rail_val.object;
+                try rails_list.ensureUnusedCapacity(1);
                 var rail = types.HomeRail{
-                    .id = try allocator.dupe(u8, getStr(ro, "id") orelse "rail"),
-                    .section = try allocator.dupe(u8, getStr(ro, "section") orelse "movies"),
-                    .title = try allocator.dupe(u8, getStr(ro, "title") orelse "Browse"),
+                    .id = &.{},
+                    .section = &.{},
+                    .title = &.{},
                     .card_style = types.CardStyle.fromStr(getStr(ro, "card_style") orelse "poster"),
                 };
                 errdefer rail.deinit(allocator);
+                rail.id = try allocator.dupe(u8, getStr(ro, "id") orelse "rail");
+                rail.section = try allocator.dupe(u8, getStr(ro, "section") orelse "movies");
+                rail.title = try allocator.dupe(u8, getStr(ro, "title") orelse "Browse");
 
                 var items_list = std.ArrayList(types.MediaItem).init(allocator);
                 errdefer {
@@ -186,12 +198,14 @@ pub fn parseHomeSnapshot(allocator: std.mem.Allocator, json_bytes: []const u8) !
                     if (iv == .array) {
                         for (iv.array.items) |item_val| {
                             if (item_val != .object) continue;
-                            try items_list.append(try parseMediaItem(allocator, item_val.object));
+                            // Reserve first so a failed append can never orphan a parsed item.
+                            try items_list.ensureUnusedCapacity(1);
+                            items_list.appendAssumeCapacity(try parseMediaItem(allocator, item_val.object));
                         }
                     }
                 }
                 rail.items = try items_list.toOwnedSlice();
-                try rails_list.append(rail);
+                rails_list.appendAssumeCapacity(rail);
             }
         }
     }
@@ -203,44 +217,35 @@ pub fn parseHomeSnapshot(allocator: std.mem.Allocator, json_bytes: []const u8) !
 }
 
 fn parseStreamCandidate(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.StreamCandidate {
-    var parsed_rel = types.ParsedRelease{
-        .codec = try allocator.dupe(u8, "HEVC"),
-        .hdr = try allocator.dupe(u8, "SDR"),
-        .audio = try allocator.dupe(u8, "AC3"),
-        .channels = try allocator.dupe(u8, ""),
-    };
-    errdefer parsed_rel.deinit(allocator);
-
-    if (obj.get("parsed")) |pv| {
-        if (pv == .object) {
-            const po = pv.object;
-            parsed_rel.resolution = if (getU64(po, "resolution")) |n| @intCast(@min(n, 8192)) else 0;
-            allocator.free(parsed_rel.codec);
-            parsed_rel.codec = try allocator.dupe(u8, getStr(po, "codec") orelse "UNKNOWN");
-            allocator.free(parsed_rel.hdr);
-            parsed_rel.hdr = try allocator.dupe(u8, getStr(po, "hdr") orelse "SDR");
-            allocator.free(parsed_rel.audio);
-            parsed_rel.audio = try allocator.dupe(u8, getStr(po, "audio") orelse "UNKNOWN");
-            allocator.free(parsed_rel.channels);
-            parsed_rel.channels = try allocator.dupe(u8, getStrRaw(po, "channels"));
-            parsed_rel.is_remux = getBool(po, "is_remux");
-            parsed_rel.is_webdl = getBool(po, "is_webdl");
-            parsed_rel.is_cam = getBool(po, "is_cam");
-        }
-    }
-
+    // Pick each parsed-release string once (payload or default) and allocate it exactly once:
+    // the old free-then-dupe sequence double-freed when the dupe failed.
+    const po: ?std.json.ObjectMap = if (obj.get("parsed")) |pv| (if (pv == .object) pv.object else null) else null;
     var cand = types.StreamCandidate{
-        .id = try allocator.dupe(u8, getStr(obj, "id") orelse "stream"),
-        .provider = try allocator.dupe(u8, getStr(obj, "provider") orelse "scraper"),
-        .raw_title = try allocator.dupe(u8, getStr(obj, "raw_title") orelse "Unknown Release"),
+        .id = &.{},
+        .provider = &.{},
+        .raw_title = &.{},
         .size_bytes = getU64(obj, "size_bytes") orelse 0,
         .seeders = if (getU64(obj, "seeders")) |n| @intCast(@min(n, std.math.maxInt(u32))) else 0,
         .cached = getBool(obj, "cached"),
-        .parsed = parsed_rel,
+        .parsed = .{ .codec = &.{}, .hdr = &.{}, .audio = &.{}, .channels = &.{} },
         .score = getI32(obj, "score") orelse 0,
         .optical_badge = types.OpticalAudioBadge.fromStr(getStr(obj, "optical_badge") orelse "unknown"),
     };
     errdefer cand.deinit(allocator);
+
+    if (po) |o| {
+        cand.parsed.resolution = if (getU64(o, "resolution")) |n| @intCast(@min(n, 8192)) else 0;
+        cand.parsed.is_remux = getBool(o, "is_remux");
+        cand.parsed.is_webdl = getBool(o, "is_webdl");
+        cand.parsed.is_cam = getBool(o, "is_cam");
+    }
+    cand.parsed.codec = try allocator.dupe(u8, if (po) |o| getStr(o, "codec") orelse "UNKNOWN" else "HEVC");
+    cand.parsed.hdr = try allocator.dupe(u8, if (po) |o| getStr(o, "hdr") orelse "SDR" else "SDR");
+    cand.parsed.audio = try allocator.dupe(u8, if (po) |o| getStr(o, "audio") orelse "UNKNOWN" else "AC3");
+    cand.parsed.channels = try allocator.dupe(u8, if (po) |o| getStrRaw(o, "channels") else "");
+    cand.id = try allocator.dupe(u8, getStr(obj, "id") orelse "stream");
+    cand.provider = try allocator.dupe(u8, getStr(obj, "provider") orelse "scraper");
+    cand.raw_title = try allocator.dupe(u8, getStr(obj, "raw_title") orelse "Unknown Release");
 
     cand.debrid_provider = try dupOpt(allocator, getStr(obj, "debrid_provider"));
     cand.filename = try dupOpt(allocator, getStr(obj, "filename"));
@@ -268,7 +273,8 @@ pub fn parseStreamResolveResponse(allocator: std.mem.Allocator, json_bytes: []co
             for (cv.array.items) |elem| {
                 if (cands.items.len >= max_cands) break;
                 if (elem != .object) continue;
-                try cands.append(try parseStreamCandidate(allocator, elem.object));
+                try cands.ensureUnusedCapacity(1);
+                cands.appendAssumeCapacity(try parseStreamCandidate(allocator, elem.object));
             }
         }
     }
@@ -289,7 +295,8 @@ fn parseItemsArray(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.
         if (iv == .array) {
             for (iv.array.items) |item_val| {
                 if (item_val != .object) continue;
-                try list.append(try parseMediaItem(allocator, item_val.object));
+                try list.ensureUnusedCapacity(1);
+                list.appendAssumeCapacity(try parseMediaItem(allocator, item_val.object));
             }
         }
     }

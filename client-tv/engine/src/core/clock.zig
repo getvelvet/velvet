@@ -106,7 +106,7 @@ pub fn formatRuntime(mins: u16, buf: []u8) []const u8 {
 
 /// Formats playback seconds as "1:12:04" or "42:18".
 pub fn formatDurationSecs(secs_f: f32, buf: []u8) []const u8 {
-    const secs: u32 = if (secs_f <= 0.0) 0 else @intFromFloat(secs_f);
+    const secs: u32 = if (!(secs_f > 0.0)) 0 else if (secs_f >= 4.0e9) 4_000_000_000 else @intFromFloat(secs_f);
     const h = secs / 3600;
     const m = (secs % 3600) / 60;
     const s = secs % 60;

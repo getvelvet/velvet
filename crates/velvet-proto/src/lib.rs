@@ -414,4 +414,7 @@ pub struct ConnectedDeviceSummary {
     pub model: String,
     pub online: bool,
     pub now_playing: Option<NowPlayingState>,
+    /// Last screen the TV reported via `device_state` (e.g. "home", "detail").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<String>,
 }

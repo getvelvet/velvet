@@ -121,6 +121,13 @@ impl VelvetDb {
                     value TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS enrolled_devices (
+                    token_hash TEXT PRIMARY KEY,
+                    device_name TEXT NOT NULL,
+                    iroh_node_id TEXT,
+                    created_at TEXT NOT NULL
+                );
                 "#,
             )
             .await
@@ -249,6 +256,50 @@ impl VelvetDb {
             out.push(row_to_progress(&row)?);
         }
         Ok(out)
+    }
+
+    /// Latest progress for any media kind. Movies use their single
+    /// `season = -1` row; TV/Anime return the most recently played episode row
+    /// across both the `series:<id>` and `anime:<id>` spellings (the old
+    /// `watch_progress(id, None, None)` lookup always returned `None` for shows).
+    pub async fn latest_media_progress(
+        &self,
+        media_id: &str,
+        kind: MediaKind,
+    ) -> Result<Option<WatchProgress>> {
+        if kind == MediaKind::Movie {
+            return self.watch_progress(media_id, None, None).await;
+        }
+        let raw = media_id
+            .split_once(':')
+            .map(|(_, raw)| raw)
+            .unwrap_or(media_id)
+            .to_string();
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                r#"
+                SELECT media_id, kind, title, season, episode, position_secs, duration_secs,
+                       percent, watched, last_played
+                FROM watch_progress
+                WHERE media_id = ?1 OR media_id = ?2 OR media_id = ?3
+                ORDER BY last_played DESC
+                LIMIT 1
+                "#,
+                (
+                    media_id.to_string(),
+                    format!("series:{raw}"),
+                    format!("anime:{raw}"),
+                ),
+            )
+            .await
+            .context("failed to query latest media progress")?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let mut progress = row_to_progress(&row)?;
+        normalize_watched(&mut progress, Some(kind));
+        Ok(Some(progress))
     }
 
     pub async fn upsert_catalog_item(&self, item: &MediaItem) -> Result<()> {
@@ -478,10 +529,22 @@ impl VelvetDb {
     }
 
     pub async fn cached_trailer(&self, cache_key: &str) -> Result<Option<TrailerResponse>> {
+        Ok(self
+            .cached_trailer_entry(cache_key)
+            .await?
+            .map(|(response, _)| response))
+    }
+
+    /// Cached trailer plus the time it was fetched, so callers can apply TTLs
+    /// (YouTube `expire=` stream URLs, short-lived failure entries).
+    pub async fn cached_trailer_entry(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<(TrailerResponse, DateTime<Utc>)>> {
         let conn = self.conn.lock().await;
         let mut rows = conn
             .query(
-                "SELECT payload FROM trailer_cache WHERE cache_key = ?1",
+                "SELECT payload, fetched_at FROM trailer_cache WHERE cache_key = ?1",
                 (cache_key.to_string(),),
             )
             .await
@@ -490,9 +553,89 @@ impl VelvetDb {
             return Ok(None);
         };
         let payload: String = row.get(0)?;
-        serde_json::from_str(&payload)
-            .with_context(|| format!("trailer cache {cache_key} contains invalid JSON"))
-            .map(Some)
+        let fetched_at: String = row.get(1)?;
+        let response = serde_json::from_str(&payload)
+            .with_context(|| format!("trailer cache {cache_key} contains invalid JSON"))?;
+        let fetched_at = parse_timestamp(&fetched_at);
+        Ok(Some((response, fetched_at)))
+    }
+
+    /// Like [`VelvetDb::kv_get`] but classifies the entry by its `updated_at`
+    /// age so callers can refresh stale copies yet still fall back to them.
+    pub async fn kv_get_fresh(&self, key: &str, max_age_secs: u64) -> Result<KvFreshness> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT value, updated_at FROM brain_kv WHERE key = ?1",
+                (key.to_string(),),
+            )
+            .await
+            .context("failed to read brain key/value entry")?;
+        let Some(row) = rows.next().await? else {
+            return Ok(KvFreshness::Missing);
+        };
+        let value: String = row.get(0)?;
+        let updated_at = parse_timestamp(&row.get::<String>(1)?);
+        Ok(classify_freshness(value, updated_at, Utc::now(), max_age_secs))
+    }
+
+    /// Store a device enrolled through the one-time pairing exchange. Only the
+    /// SHA-256 of the bearer token is persisted.
+    pub async fn enroll_device(
+        &self,
+        token_hash: &str,
+        device_name: &str,
+        iroh_node_id: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            r#"
+            INSERT INTO enrolled_devices(token_hash, device_name, iroh_node_id, created_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(token_hash) DO UPDATE SET
+                device_name = excluded.device_name,
+                iroh_node_id = excluded.iroh_node_id
+            "#,
+            (
+                token_hash.to_string(),
+                device_name.to_string(),
+                iroh_node_id.map(str::to_string),
+                Utc::now().to_rfc3339(),
+            ),
+        )
+        .await
+        .context("failed to enroll device")?;
+        Ok(())
+    }
+
+    pub async fn is_token_enrolled(&self, token_hash: &str) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT 1 FROM enrolled_devices WHERE token_hash = ?1",
+                (token_hash.to_string(),),
+            )
+            .await
+            .context("failed to look up enrolled device")?;
+        Ok(rows.next().await?.is_some())
+    }
+
+    pub async fn enrolled_iroh_peers(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT iroh_node_id FROM enrolled_devices WHERE iroh_node_id IS NOT NULL",
+                (),
+            )
+            .await
+            .context("failed to list enrolled iroh peers")?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            if let Some(id) = nullable_text(row.get_value(0)?) {
+                out.push(id);
+            }
+        }
+        Ok(out)
     }
 
     pub async fn kv_set(&self, key: &str, value: &str) -> Result<()> {
@@ -534,24 +677,15 @@ impl VelvetDb {
             .filter(|it| it.kind == MediaKind::Movie)
             .cloned()
             .collect();
+        // Anime lives only in `continue-anime`; `continue-tv` stays live-action.
         let cw_tv: Vec<MediaItem> = continue_items
             .iter()
-            .filter(|it| {
-                it.kind == MediaKind::Series
-                    || (it.kind == MediaKind::Anime
-                        && it
-                            .progress
-                            .as_ref()
-                            .is_some_and(|p| p.kind == MediaKind::Series || p.season.is_some()))
-            })
+            .filter(|it| it.kind == MediaKind::Series && !item_is_anime(it))
             .cloned()
             .collect();
         let cw_anime: Vec<MediaItem> = continue_items
             .iter()
-            .filter(|it| {
-                it.kind == MediaKind::Anime
-                    || it.genres.iter().any(|g| g.eq_ignore_ascii_case("anime"))
-            })
+            .filter(|it| it.kind != MediaKind::Movie && item_is_anime(it))
             .cloned()
             .collect();
 
@@ -632,8 +766,12 @@ impl VelvetDb {
                 FROM watch_progress w
                 LEFT JOIN catalog_items c ON c.id = w.media_id
                 WHERE w.watched = 0 AND w.percent > 1.0 AND w.percent < 95.0
+                  AND NOT EXISTS (
+                    SELECT 1 FROM watch_progress w2
+                    WHERE w2.media_id = w.media_id AND w2.last_played > w.last_played
+                  )
                 ORDER BY w.last_played DESC
-                LIMIT 24
+                LIMIT 48
                 "#,
                 (),
             )
@@ -642,7 +780,7 @@ impl VelvetDb {
         let mut out = Vec::new();
         let mut seen_media = std::collections::HashSet::new();
         while let Some(row) = rows.next().await? {
-            let progress = row_to_progress_prefix(&row)?;
+            let mut progress = row_to_progress_prefix(&row)?;
             if !seen_media.insert(progress.media_id.clone()) {
                 continue;
             }
@@ -654,130 +792,155 @@ impl VelvetDb {
             } else {
                 fallback_item_for_progress(&progress)
             };
+            // End credits / next-episode previews: treat as finished (anime 88%,
+            // everything else 90%) so completed titles drop out of the rail.
+            let hint = if item_is_anime(&item) {
+                MediaKind::Anime
+            } else {
+                item.kind
+            };
+            normalize_watched(&mut progress, Some(hint));
+            if progress.watched {
+                continue;
+            }
             item.progress = Some(progress);
             out.push(item);
+            if out.len() >= 24 {
+                break;
+            }
         }
         Ok(out)
     }
 
     pub async fn import_redlight_watched_db(&self, sqlite_path: &Path) -> Result<ImportStats> {
-        if !sqlite_path.exists() {
-            return Err(anyhow!(
-                "Red Light watched.db does not exist: {}",
-                sqlite_path.display()
-            ));
-        }
-        let source = rusqlite::Connection::open_with_flags(
-            sqlite_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| {
-            format!(
-                "failed to open Red Light database {}",
-                sqlite_path.display()
-            )
-        })?;
-
-        let mut stats = ImportStats::default();
-        let mut merged: HashMap<ProgressKey, WatchProgress> = HashMap::new();
-
-        {
-            let mut stmt = source.prepare(
-                "SELECT db_type, media_id, season, episode, last_played, title FROM watched",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, SqliteValue>(0)?,
-                    row.get::<_, SqliteValue>(1)?,
-                    row.get::<_, SqliteValue>(2)?,
-                    row.get::<_, SqliteValue>(3)?,
-                    row.get::<_, SqliteValue>(4)?,
-                    row.get::<_, SqliteValue>(5)?,
-                ))
-            })?;
-            for row in rows {
-                let (db_type, media_id, season, episode, last_played, title) = row?;
-                stats.watched_rows += 1;
-                match redlight_progress(
-                    &db_type,
-                    &media_id,
-                    &season,
-                    &episode,
-                    &last_played,
-                    &title,
-                    100.0,
-                    0.0,
-                    true,
-                ) {
-                    Ok(progress) => merge_progress(&mut merged, progress),
-                    Err(err) => {
-                        stats.skipped_rows += 1;
-                        tracing::warn!(error = %err, "skipping invalid Red Light watched row");
-                    }
-                }
-            }
-        }
-
-        {
-            let mut stmt = source.prepare(
-                "SELECT db_type, media_id, season, episode, resume_point, curr_time, last_played, resume_id, title FROM progress",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, SqliteValue>(0)?,
-                    row.get::<_, SqliteValue>(1)?,
-                    row.get::<_, SqliteValue>(2)?,
-                    row.get::<_, SqliteValue>(3)?,
-                    row.get::<_, SqliteValue>(4)?,
-                    row.get::<_, SqliteValue>(5)?,
-                    row.get::<_, SqliteValue>(6)?,
-                    row.get::<_, SqliteValue>(7)?,
-                    row.get::<_, SqliteValue>(8)?,
-                ))
-            })?;
-            for row in rows {
-                let (
-                    db_type,
-                    media_id,
-                    season,
-                    episode,
-                    resume_point,
-                    curr_time,
-                    last_played,
-                    _resume_id,
-                    title,
-                ) = row?;
-                stats.progress_rows += 1;
-                let percent = sqlite_number(&resume_point)
-                    .map(normalize_percent)
-                    .unwrap_or(0.0);
-                let position = sqlite_number(&curr_time).unwrap_or(0.0);
-                match redlight_progress(
-                    &db_type,
-                    &media_id,
-                    &season,
-                    &episode,
-                    &last_played,
-                    &title,
-                    percent,
-                    position,
-                    percent >= 95.0,
-                ) {
-                    Ok(progress) => merge_progress(&mut merged, progress),
-                    Err(err) => {
-                        stats.skipped_rows += 1;
-                        tracing::warn!(error = %err, "skipping invalid Red Light progress row");
-                    }
-                }
-            }
-        }
-
+        // rusqlite is blocking: read and merge the source DB off the async runtime.
+        let path = sqlite_path.to_path_buf();
+        let (mut stats, merged) = tokio::task::spawn_blocking(move || read_redlight_rows(&path))
+            .await
+            .context("Red Light import task panicked")??;
         stats.merged_rows = merged.len() as u64;
         for progress in merged.into_values() {
             stats.upserted_rows += self.upsert_watch_progress(&progress).await?;
         }
         Ok(stats)
     }
+}
+
+fn read_redlight_rows(
+    sqlite_path: &Path,
+) -> Result<(ImportStats, HashMap<ProgressKey, WatchProgress>)> {
+    if !sqlite_path.exists() {
+        return Err(anyhow!(
+            "Red Light watched.db does not exist: {}",
+            sqlite_path.display()
+        ));
+    }
+    let source = rusqlite::Connection::open_with_flags(
+        sqlite_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| {
+        format!(
+            "failed to open Red Light database {}",
+            sqlite_path.display()
+        )
+    })?;
+
+    let mut stats = ImportStats::default();
+    let mut merged: HashMap<ProgressKey, WatchProgress> = HashMap::new();
+
+    {
+        let mut stmt = source.prepare(
+            "SELECT db_type, media_id, season, episode, last_played, title FROM watched",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, SqliteValue>(0)?,
+                row.get::<_, SqliteValue>(1)?,
+                row.get::<_, SqliteValue>(2)?,
+                row.get::<_, SqliteValue>(3)?,
+                row.get::<_, SqliteValue>(4)?,
+                row.get::<_, SqliteValue>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (db_type, media_id, season, episode, last_played, title) = row?;
+            stats.watched_rows += 1;
+            match redlight_progress(
+                &db_type,
+                &media_id,
+                &season,
+                &episode,
+                &last_played,
+                &title,
+                100.0,
+                0.0,
+                true,
+            ) {
+                Ok(progress) => merge_progress(&mut merged, progress),
+                Err(err) => {
+                    stats.skipped_rows += 1;
+                    tracing::warn!(error = %err, "skipping invalid Red Light watched row");
+                }
+            }
+        }
+    }
+
+    {
+        let mut stmt = source.prepare(
+            "SELECT db_type, media_id, season, episode, resume_point, curr_time, last_played, resume_id, title FROM progress",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, SqliteValue>(0)?,
+                row.get::<_, SqliteValue>(1)?,
+                row.get::<_, SqliteValue>(2)?,
+                row.get::<_, SqliteValue>(3)?,
+                row.get::<_, SqliteValue>(4)?,
+                row.get::<_, SqliteValue>(5)?,
+                row.get::<_, SqliteValue>(6)?,
+                row.get::<_, SqliteValue>(7)?,
+                row.get::<_, SqliteValue>(8)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                db_type,
+                media_id,
+                season,
+                episode,
+                resume_point,
+                curr_time,
+                last_played,
+                _resume_id,
+                title,
+            ) = row?;
+            stats.progress_rows += 1;
+            let percent = sqlite_number(&resume_point)
+                .map(normalize_percent)
+                .unwrap_or(0.0);
+            let position = sqlite_number(&curr_time).unwrap_or(0.0);
+            match redlight_progress(
+                &db_type,
+                &media_id,
+                &season,
+                &episode,
+                &last_played,
+                &title,
+                percent,
+                position,
+                percent >= 95.0,
+            ) {
+                Ok(progress) => merge_progress(&mut merged, progress),
+                Err(err) => {
+                    stats.skipped_rows += 1;
+                    tracing::warn!(error = %err, "skipping invalid Red Light progress row");
+                }
+            }
+        }
+    }
+
+    Ok((stats, merged))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -927,6 +1090,12 @@ fn parse_redlight_datetime(raw: &str) -> DateTime<Utc> {
 }
 
 fn row_to_progress(row: &turso::Row) -> Result<WatchProgress> {
+    let mut progress = raw_row_to_progress(row)?;
+    normalize_watched(&mut progress, None);
+    Ok(progress)
+}
+
+fn raw_row_to_progress(row: &turso::Row) -> Result<WatchProgress> {
     Ok(WatchProgress {
         media_id: row.get(0)?,
         kind: parse_kind(&row.get::<String>(1)?)?,
@@ -997,13 +1166,89 @@ fn fallback_item_for_progress(progress: &WatchProgress) -> MediaItem {
 
 async fn attach_progress_to_items(db: &VelvetDb, items: Vec<MediaItem>) -> Result<Vec<MediaItem>> {
     let mut out = Vec::with_capacity(items.len());
+    let mut seen = std::collections::HashSet::new();
     for mut item in items {
-        if let Some(progress) = db.watch_progress(&item.id, None, None).await? {
+        // Warm rails merge several feeds; never emit the same id twice.
+        if !seen.insert(item.id.clone()) {
+            continue;
+        }
+        if let Some(progress) = db.latest_media_progress(&item.id, item.kind).await? {
             item.progress = Some(progress);
         }
         out.push(item);
     }
     Ok(out)
+}
+
+/// Result of [`VelvetDb::kv_get_fresh`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KvFreshness {
+    Fresh(String),
+    Stale(String),
+    Missing,
+}
+
+impl KvFreshness {
+    pub fn value(&self) -> Option<&str> {
+        match self {
+            Self::Fresh(v) | Self::Stale(v) => Some(v),
+            Self::Missing => None,
+        }
+    }
+}
+
+fn classify_freshness(
+    value: String,
+    updated_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    max_age_secs: u64,
+) -> KvFreshness {
+    let age = now.signed_duration_since(updated_at).num_seconds();
+    if age >= 0 && (age as u64) < max_age_secs {
+        KvFreshness::Fresh(value)
+    } else {
+        KvFreshness::Stale(value)
+    }
+}
+
+/// Unparseable timestamps are treated as ancient so the entry counts as stale.
+fn parse_timestamp(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+}
+
+/// Percent at which a title counts as watched: anime episodes end with
+/// credits plus a next-episode preview, so 88%; everything else 90%.
+pub fn watched_threshold(kind: MediaKind) -> f32 {
+    match kind {
+        MediaKind::Anime => 88.0,
+        MediaKind::Movie | MediaKind::Series => 90.0,
+    }
+}
+
+/// Mark `progress` watched when it crossed the completion threshold. The
+/// `kind_hint` (e.g. the catalog item's kind) wins over the progress row's
+/// own kind, since imported anime rows are often stored as `series`.
+pub fn normalize_watched(progress: &mut WatchProgress, kind_hint: Option<MediaKind>) {
+    let kind = if progress.media_id.starts_with("anime:") {
+        MediaKind::Anime
+    } else {
+        kind_hint.unwrap_or(progress.kind)
+    };
+    if !progress.watched && progress.percent >= watched_threshold(kind) {
+        progress.watched = true;
+    }
+}
+
+fn item_is_anime(item: &MediaItem) -> bool {
+    item.kind == MediaKind::Anime
+        || item.id.starts_with("anime:")
+        || item.genres.iter().any(|g| g.eq_ignore_ascii_case("anime"))
+        || item
+            .progress
+            .as_ref()
+            .is_some_and(|p| p.kind == MediaKind::Anime || p.media_id.starts_with("anime:"))
 }
 
 fn empty_warm_rail(section: &str) -> HomeRail {
@@ -1331,6 +1576,174 @@ mod tests {
         for task in tasks {
             task.await.unwrap();
         }
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn episode_progress(
+        media_id: &str,
+        kind: MediaKind,
+        season: u16,
+        episode: u16,
+        percent: f32,
+        watched: bool,
+        day: u32,
+    ) -> WatchProgress {
+        WatchProgress {
+            media_id: media_id.into(),
+            kind,
+            title: "Show".into(),
+            season: Some(season),
+            episode: Some(episode),
+            position_secs: 600.0,
+            duration_secs: Some(1440.0),
+            percent,
+            watched,
+            last_played: Utc.with_ymd_and_hms(2026, 10, day, 12, 0, 0).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn continue_watching_skips_stale_rows_superseded_by_newer_episodes() {
+        let (db, path) = test_db("cw-stale").await;
+        // Edgerunners-style history: S2E1 abandoned at 60%, then later episodes watched.
+        db.upsert_watch_progress(&episode_progress("series:105248", MediaKind::Series, 2, 1, 60.0, false, 1))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&episode_progress("series:105248", MediaKind::Series, 1, 10, 100.0, true, 20))
+            .await
+            .unwrap();
+        // A different show whose newest row is genuinely in progress stays.
+        db.upsert_watch_progress(&episode_progress("series:1", MediaKind::Series, 1, 1, 100.0, true, 2))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&episode_progress("series:1", MediaKind::Series, 1, 2, 40.0, false, 3))
+            .await
+            .unwrap();
+        let snapshot = db.build_home_snapshot("Test").await.unwrap();
+        let tv = snapshot.rails.iter().find(|r| r.id == "continue-tv").unwrap();
+        let ids: Vec<&str> = tv.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["series:1"]);
+        assert_eq!(tv.items[0].progress.as_ref().unwrap().episode, Some(2));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn anime_counts_as_watched_at_88_percent_and_stays_out_of_continue_tv() {
+        let (db, path) = test_db("cw-anime").await;
+        db.upsert_watch_progress(&episode_progress("anime:260463", MediaKind::Anime, 1, 3, 88.6, false, 5))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&episode_progress("anime:30", MediaKind::Anime, 1, 4, 60.0, false, 6))
+            .await
+            .unwrap();
+        // Live-action at 89% is still in progress (90% threshold).
+        db.upsert_watch_progress(&episode_progress("series:7", MediaKind::Series, 1, 1, 89.0, false, 7))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&episode_progress("series:8", MediaKind::Series, 1, 1, 91.0, false, 8))
+            .await
+            .unwrap();
+        let snapshot = db.build_home_snapshot("Test").await.unwrap();
+        let rail = |id: &str| -> Vec<String> {
+            snapshot
+                .rails
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .items
+                .iter()
+                .map(|i| i.id.clone())
+                .collect()
+        };
+        assert_eq!(rail("continue-anime"), ["anime:30"]);
+        assert_eq!(rail("continue-tv"), ["series:7"]);
+
+        let done = db
+            .watch_progress("anime:260463", Some(1), Some(3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(done.watched, "anime episode at 88.6% must count as watched");
+        let mut imported = episode_progress("series:9", MediaKind::Series, 1, 1, 88.5, false, 9);
+        normalize_watched(&mut imported, None);
+        assert!(!imported.watched);
+        normalize_watched(&mut imported, Some(MediaKind::Anime));
+        assert!(imported.watched);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn latest_media_progress_is_series_aware() {
+        let (db, path) = test_db("latest-progress").await;
+        db.upsert_watch_progress(&episode_progress("series:42", MediaKind::Series, 1, 1, 100.0, true, 1))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&episode_progress("series:42", MediaKind::Series, 1, 2, 30.0, false, 4))
+            .await
+            .unwrap();
+        assert!(db.watch_progress("series:42", None, None).await.unwrap().is_none());
+        let latest = db
+            .latest_media_progress("series:42", MediaKind::Series)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((latest.season, latest.episode), (Some(1), Some(2)));
+        // An anime-kind catalog id still finds history stored under series:<id>.
+        let via_anime = db
+            .latest_media_progress("anime:42", MediaKind::Anime)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(via_anime.episode, Some(2));
+        db.upsert_watch_progress(&sample_progress(42.0, false)).await.unwrap();
+        assert!(db
+            .latest_media_progress("movie:693134", MediaKind::Movie)
+            .await
+            .unwrap()
+            .is_some());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn kv_get_fresh_classifies_by_age() {
+        let (db, path) = test_db("kv-fresh").await;
+        assert_eq!(db.kv_get_fresh("missing", 60).await.unwrap(), KvFreshness::Missing);
+        db.kv_set("k", "v").await.unwrap();
+        assert_eq!(db.kv_get_fresh("k", 3600).await.unwrap(), KvFreshness::Fresh("v".into()));
+        assert_eq!(db.kv_get_fresh("k", 0).await.unwrap(), KvFreshness::Stale("v".into()));
+        let now = Utc::now();
+        let old = now - chrono::Duration::hours(13);
+        assert_eq!(
+            classify_freshness("x".into(), old, now, 12 * 3600),
+            KvFreshness::Stale("x".into())
+        );
+        assert_eq!(
+            classify_freshness("x".into(), old, now, 30 * 24 * 3600).value(),
+            Some("x")
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn trailer_entry_and_enrollment_round_trip() {
+        let (db, path) = test_db("trailer-enroll").await;
+        let trailer = TrailerResponse {
+            youtube_key: "abc".into(),
+            stream_url: None,
+            mime_type: None,
+            width: None,
+            height: None,
+            title: None,
+        };
+        db.cache_trailer("movie:1", &trailer).await.unwrap();
+        let (cached, fetched_at) = db.cached_trailer_entry("movie:1").await.unwrap().unwrap();
+        assert_eq!(cached.youtube_key, "abc");
+        assert!(Utc::now().signed_duration_since(fetched_at).num_seconds() < 60);
+
+        assert!(!db.is_token_enrolled("hash").await.unwrap());
+        db.enroll_device("hash", "Living Room", Some("node123")).await.unwrap();
+        assert!(db.is_token_enrolled("hash").await.unwrap());
+        assert_eq!(db.enrolled_iroh_peers().await.unwrap(), ["node123"]);
         let _ = std::fs::remove_file(path);
     }
 }

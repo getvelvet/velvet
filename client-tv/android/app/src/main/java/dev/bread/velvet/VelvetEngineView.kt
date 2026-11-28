@@ -14,6 +14,32 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
 /**
+ * What the shell sends the engine. [VelvetEngineView] is the real one; tests record it.
+ * Every method is safe to call from the main thread.
+ */
+interface EngineLink {
+    fun sendDpad(action: DpadAction)
+
+    fun setHomeJson(json: String)
+
+    fun setStreamsJson(json: String)
+
+    fun setFeedJson(json: String, append: Boolean)
+
+    fun setDiscoveryJson(json: String)
+
+    fun setSeriesJson(json: String)
+
+    fun setPlaybackState(state: VelvetEngineView.PlaybackState)
+
+    /** A trailer the engine asked for is over, and it was not the engine that stopped it. */
+    fun notifyTrailerStopped()
+
+    /** Thread-safe. Returns the keys of pending uploads dropped to make room. */
+    fun uploadTexture(key: String, art: DecodedArt, priority: Boolean): List<String>
+}
+
+/**
  * Translucent GLES 3 surface hosting the engine UI above the video `SurfaceView`.
  *
  * Every public method is safe to call from the main thread: work is queued and run inside
@@ -24,13 +50,16 @@ import javax.microedition.khronos.opengles.GL10
 class VelvetEngineView(
     context: Context,
     private val listener: Listener,
-) : GLSurfaceView(context), GLSurfaceView.Renderer {
+) : GLSurfaceView(context), GLSurfaceView.Renderer, EngineLink {
 
     /** All callbacks arrive on the main thread. */
     interface Listener {
         fun onEngineCommand(json: String)
 
-        /** The EGL context was rebuilt, so every uploaded texture is gone. */
+        /**
+         * The EGL context was rebuilt. The engine keeps its UI state, but every uploaded
+         * texture is gone.
+         */
         fun onEngineRecreated()
 
         fun onEngineFailed(reason: String)
@@ -45,11 +74,10 @@ class VelvetEngineView(
         val badge: String,
     )
 
-    private class Texture(val key: String, val width: Int, val height: Int, val rgba: ByteArray)
-
     private val main = Handler(Looper.getMainLooper())
     private val ops = ConcurrentLinkedQueue<() -> Unit>()
-    private val textures = ConcurrentLinkedQueue<Texture>()
+    private val textures = PendingTextureQueue()
+    @Volatile private var destroyed = false
 
     // Sticky state: only the latest value matters, and it is replayed after a context loss.
     @Volatile private var homeJson: String? = null
@@ -78,47 +106,63 @@ class VelvetEngineView(
         isFocusable = false // the Activity owns the remote
     }
 
-    fun sendDpad(action: DpadAction) {
+    override fun sendDpad(action: DpadAction) {
         ops.add { VelvetNativeBridge.nativeOnDpad(action.code) }
     }
 
-    fun setHomeJson(json: String) {
+    override fun setHomeJson(json: String) {
         homeJson = json
         homeDirty = true
     }
 
-    fun setStreamsJson(json: String) {
+    override fun setStreamsJson(json: String) {
         ops.add { VelvetNativeBridge.nativeSetStreamsJson(json) }
     }
 
     /** Queued, not sticky: every page matters and must arrive in order. */
-    fun setFeedJson(json: String, append: Boolean) {
+    override fun setFeedJson(json: String, append: Boolean) {
         ops.add { VelvetNativeBridge.nativeSetFeedJson(json, append) }
     }
 
     /** Sticky, so it is replayed after a context loss. */
-    fun setDiscoveryJson(json: String) {
+    override fun setDiscoveryJson(json: String) {
         discoveryJson = json
         discoveryDirty = true
     }
 
-    fun setSeriesJson(json: String) {
+    override fun setSeriesJson(json: String) {
         ops.add { VelvetNativeBridge.nativeSetSeriesJson(json) }
     }
 
-    fun setPlaybackState(state: PlaybackState) {
+    override fun setPlaybackState(state: PlaybackState) {
         if (state == playback) return
         playback = state
         playbackDirty = true
     }
 
-    /** Thread-safe; called from the artwork decoder threads. */
-    fun uploadTexture(key: String, width: Int, height: Int, rgba: ByteArray) {
-        textures.add(Texture(key, width, height, rgba))
+    /**
+     * Queued rather than sticky: the next idle state would overwrite a sticky one before the
+     * GL thread saw it. If a feature has started by the time this runs, that already ended
+     * the trailer, and sending "not playing" now would close the feature's OSD.
+     */
+    override fun notifyTrailerStopped() {
+        ops.add {
+            if (playback?.playing != true) {
+                VelvetNativeBridge.nativeSetPlaybackState(false, false, 0f, 0f, "", TRAILER_STOPPED_BADGE)
+            }
+        }
+    }
+
+    /** Called from the artwork decoder threads. */
+    override fun uploadTexture(key: String, art: DecodedArt, priority: Boolean): List<String> {
+        if (destroyed) return emptyList()
+        return textures.offer(PendingTexture(key, art.width, art.height, art.rgba, priority))
     }
 
     /** Releases the engine on its own thread. Call before the view goes away. */
     fun destroyEngine() {
+        if (destroyed) return
+        destroyed = true
         val done = CountDownLatch(1)
         queueEvent {
             if (initialised) {
@@ -127,10 +171,13 @@ class VelvetEngineView(
             }
             done.countDown()
         }
-        try {
-            done.await(500, TimeUnit.MILLISECONDS)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+        // Detaching ends the GL thread, so waiting then would only stall the main thread.
+        if (isAttachedToWindow) {
+            try {
+                done.await(500, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
         textures.clear()
         ops.clear()
@@ -138,30 +185,36 @@ class VelvetEngineView(
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         freshContext = true
+        // After a lost context, pending uploads are stale: the shell re-requests its art.
+        // Before the first init they are simply early, and still wanted.
+        if (initialised) textures.clear()
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        if (destroyed) return
         guard("nativeInit/nativeResize") {
             if (!freshContext && initialised) {
                 VelvetNativeBridge.nativeResize(width, height)
                 return@guard
             }
             val recreated = initialised
-            if (recreated) VelvetNativeBridge.nativeDestroy()
             initialised = false
+            // No nativeDestroy first: nativeInit keeps the UI state across a lost context and
+            // only rebuilds GL resources.
             VelvetNativeBridge.nativeInit(width, height)
             initialised = true
             freshContext = false
             lastFrameNanos = 0L
+            // Home is not replayed here: a home that leads with search results would pull the
+            // viewer back to Search. onEngineRecreated republishes it without that.
             discoveryDirty = discoveryJson != null
-            homeDirty = homeJson != null
             playbackDirty = playback != null
             if (recreated) main.post { listener.onEngineRecreated() }
         }
     }
 
     override fun onDrawFrame(gl: GL10?) {
-        if (failed || !initialised) return
+        if (failed || destroyed || !initialised) return
         guard("frame") {
             // Before home and the queued feed pages, which belong to its categories.
             if (discoveryDirty) {
@@ -218,11 +271,13 @@ class VelvetEngineView(
         }
     }
 
-    private companion object {
-        const val TAG = "VelvetEngineView"
-        const val UI_WIDTH = 1920
-        const val UI_HEIGHT = 1080
-        const val UPLOAD_BYTES_PER_FRAME = 3 * 1024 * 1024
-        const val MAX_COMMANDS_PER_FRAME = 16
+    companion object {
+        const val TRAILER_STOPPED_BADGE = "TRAILER_STOPPED"
+
+        private const val TAG = "VelvetEngineView"
+        private const val UI_WIDTH = 1920
+        private const val UI_HEIGHT = 1080
+        private const val UPLOAD_BYTES_PER_FRAME = 3 * 1024 * 1024
+        private const val MAX_COMMANDS_PER_FRAME = 16
     }
 }

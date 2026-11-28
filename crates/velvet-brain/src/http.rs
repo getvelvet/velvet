@@ -1,3 +1,4 @@
+use std::net::{IpAddr, SocketAddr};
 use std::path::Component as PathComponent;
 use std::sync::Arc;
 use std::time::Duration;
@@ -5,15 +6,18 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade as WsUpgrade};
-use axum::http::{StatusCode, header};
+use axum::extract::{
+    ConnectInfo, Path as AxumPath, Query, Request, State, WebSocketUpgrade as WsUpgrade,
+};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use velvet_artwork::{ArtworkVariant, artwork_cache_path, ensure_valid_hash_filename};
 use velvet_db::ImportStats;
@@ -26,9 +30,25 @@ use velvet_proto::{
 use crate::{BrainState, kind_from_str};
 
 pub fn create_router(state: Arc<BrainState>) -> Router {
+    let extra_origins: Arc<Vec<String>> = Arc::new(
+        [state.config.lan_url.as_deref(), state.config.tailscale_url.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(origin_of)
+            .collect(),
+    );
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
+            origin
+                .to_str()
+                .is_ok_and(|o| is_trusted_origin(o, &extra_origins))
+        }))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
     Router::new()
         .route("/health", get(health))
         .route("/api/v1/pairing", get(pairing))
+        .route("/api/v1/pairing/exchange", post(pairing_exchange))
         .route("/api/v1/home", get(home))
         .route("/api/v1/discovery", get(discovery))
         .route("/api/v1/feed/{feed}", get(feed_page))
@@ -46,9 +66,125 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/ws/remote", get(remote_ws))
         .route("/remote", get(remote_index))
         .route("/remote/{*path}", get(remote_static))
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// `scheme://host[:port]` of a configured URL, for the CORS/WS allowlist.
+fn origin_of(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    let origin = url.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
+}
+
+/// Browser origins allowed to call the API / open the remote WebSocket:
+/// loopback, RFC1918 LAN, Tailscale CGNAT (100.64/10), plus the configured
+/// `lan_url` / `tailscale_url` origins. Everything else (e.g. a malicious
+/// public site running in a LAN browser) is refused.
+pub fn is_trusted_origin(origin: &str, extra: &[String]) -> bool {
+    let origin = origin.trim();
+    if extra.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
+        return true;
+    }
+    let Ok(url) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(v4)) => is_trusted_ip(IpAddr::V4(v4)),
+        Some(url::Host::Ipv6(v6)) => is_trusted_ip(IpAddr::V6(v6)),
+        None => false,
+    }
+}
+
+fn is_trusted_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || o[0] == 10
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| is_trusted_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// WebSocket origin check: native TV/CLI clients send no `Origin`; browsers
+/// must come from a trusted origin.
+fn ws_origin_allowed(headers: &HeaderMap, extra: &[String]) -> bool {
+    match headers.get(header::ORIGIN) {
+        None => true,
+        Some(value) => value.to_str().is_ok_and(|o| is_trusted_origin(o, extra)),
+    }
+}
+
+fn configured_origins(state: &BrainState) -> Vec<String> {
+    [state.config.lan_url.as_deref(), state.config.tailscale_url.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(origin_of)
+        .collect()
+}
+
+/// Routes reachable without a bearer token when `require_auth` is on. The
+/// remote shell and content-addressed artwork carry no private data (image
+/// loaders on the TV cannot attach headers); `/api/v1/pairing` redacts the
+/// code for unauthenticated non-loopback callers.
+fn auth_exempt(path: &str) -> bool {
+    path == "/health"
+        || path == "/api/v1/pairing"
+        || path == "/api/v1/pairing/exchange"
+        || path == "/remote"
+        || path.starts_with("/remote/")
+        || path.starts_with("/api/v1/artwork/")
+}
+
+fn bearer_token(request: &Request) -> Option<String> {
+    if let Some(value) = request.headers().get(header::AUTHORIZATION) {
+        let value = value.to_str().ok()?;
+        let (scheme, token) = value.split_once(' ')?;
+        return scheme
+            .eq_ignore_ascii_case("bearer")
+            .then(|| token.trim().to_string());
+    }
+    // Browsers cannot set headers on WebSocket upgrades: allow `?token=`.
+    if request.uri().path() == "/ws/remote" {
+        return request.uri().query().and_then(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .find(|(k, _)| k == "token")
+                .map(|(_, v)| v.into_owned())
+        });
+    }
+    None
+}
+
+async fn require_auth(State(state): State<Arc<BrainState>>, request: Request, next: Next) -> Response {
+    if !state.config.require_auth
+        || request.method() == Method::OPTIONS
+        || auth_exempt(request.uri().path())
+    {
+        return next.run(request).await;
+    }
+    match bearer_token(&request) {
+        Some(token) if state.token_authorized(&token).await => next.run(request).await,
+        _ => api_error(StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response(),
+    }
+}
+
+fn peer_ip(connect: Option<&Extension<ConnectInfo<SocketAddr>>>) -> Option<IpAddr> {
+    connect.map(|Extension(ConnectInfo(addr))| addr.ip())
 }
 
 fn api_error(
@@ -71,8 +207,66 @@ async fn health(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
     }))
 }
 
-async fn pairing(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
-    Json(state.pairing_info())
+async fn pairing(
+    State(state): State<Arc<BrainState>>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let mut info = state.pairing_info();
+    if state.config.require_auth {
+        // With auth enforced the code is the enrollment secret: only show it
+        // to the brain host itself or to an already-enrolled client.
+        let loopback = peer_ip(connect.as_ref()).is_some_and(|ip| ip.is_loopback());
+        let authed = match headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split_once(' '))
+        {
+            Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") => {
+                state.token_authorized(token).await
+            }
+            _ => false,
+        };
+        if !loopback && !authed {
+            info.pair_code = String::new();
+        }
+    }
+    Json(info)
+}
+
+#[derive(Debug, Deserialize)]
+struct PairingExchangeRequest {
+    code: String,
+    #[serde(default)]
+    device_name: Option<String>,
+    #[serde(default)]
+    iroh_node_id: Option<String>,
+}
+
+async fn pairing_exchange(
+    State(state): State<Arc<BrainState>>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(request): Json<PairingExchangeRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ip = peer_ip(connect.as_ref()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+    match state
+        .exchange_pairing(
+            ip,
+            &request.code,
+            request.device_name.as_deref().unwrap_or_default(),
+            request.iroh_node_id.as_deref(),
+        )
+        .await
+    {
+        Ok(token) => Ok(Json(json!({ "token": token, "token_type": "Bearer" }))),
+        Err(err @ crate::PairingError::RateLimited) => {
+            Err(api_error(StatusCode::TOO_MANY_REQUESTS, err))
+        }
+        Err(err @ crate::PairingError::Storage(_)) => {
+            Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+        }
+        Err(err) => Err(api_error(StatusCode::FORBIDDEN, err)),
+    }
 }
 
 async fn home(
@@ -143,20 +337,31 @@ async fn search(
         .ok()
         .unwrap_or_default();
     if !plugin_results.is_empty() {
-        let plugin_results = state.materialize_catalog_items(plugin_results).await;
+        let plugin_results =
+            crate::series::dedupe_by_id(state.materialize_catalog_items(plugin_results).await);
         let _ = state.db.upsert_catalog_items(&plugin_results).await;
-        return Ok(Json(plugin_results));
+        return Ok(Json(attach_latest_progress(&state, plugin_results).await));
     }
     state
         .ensure_warm_catalog()
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
-    state
+    let local = state
         .db
         .search_catalog(&params.q, kind, 32)
         .await
-        .map(Json)
-        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    Ok(Json(attach_latest_progress(&state, local).await))
+}
+
+/// Series-aware progress for every item (TV/Anime use the latest episode row).
+async fn attach_latest_progress(state: &Arc<BrainState>, mut items: Vec<MediaItem>) -> Vec<MediaItem> {
+    for item in &mut items {
+        if let Ok(Some(progress)) = state.db.latest_media_progress(&item.id, item.kind).await {
+            item.progress = Some(progress);
+        }
+    }
+    items
 }
 
 async fn media_detail(
@@ -167,40 +372,26 @@ async fn media_detail(
         .ensure_warm_catalog()
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
-    let mut item = match state
-        .db
-        .get_catalog_item(&id)
-        .await
-        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
-    {
+    let kind = id
+        .split_once(':')
+        .and_then(|(prefix, _)| kind_from_str(prefix));
+    let hydrated = match kind {
+        Some(kind) => state.hydrate_media_item(&id, kind, None).await,
+        None => None,
+    };
+    let mut item = match hydrated {
         Some(item) => item,
-        None => fetch_plugin_detail(&state, &id)
+        None => state
+            .db
+            .get_catalog_item(&id)
             .await
+            .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
             .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("media {id} not found")))?,
     };
-    if let Ok(Some(progress)) = state.db.watch_progress(&item.id, None, None).await {
+    if let Ok(Some(progress)) = state.db.latest_media_progress(&item.id, item.kind).await {
         item.progress = Some(progress);
     }
     Ok(Json(item))
-}
-
-async fn fetch_plugin_detail(state: &Arc<BrainState>, media_id: &str) -> Option<MediaItem> {
-    let (kind, external_id) = media_id.split_once(':')?;
-    let detail_kind = match kind {
-        "movie" => "movie",
-        "series" | "anime" => "tv",
-        _ => return None,
-    };
-    if external_id.trim().is_empty() {
-        return None;
-    }
-    let feed = format!("details:{detail_kind}:{external_id}");
-    let mut items = state.plugins.fetch_feed(&feed, 1).await.ok()?;
-    let item = items.drain(..).next()?;
-    let mut items = state.materialize_catalog_items(vec![item]).await;
-    let item = items.pop()?;
-    let _ = state.db.upsert_catalog_item(&item).await;
-    Some(item)
 }
 
 async fn resolve_stream(
@@ -359,24 +550,74 @@ struct RedLightImportRequest {
     path: String,
 }
 
+/// Largest Red Light database accepted over HTTP.
+const MAX_IMPORT_BYTES: u64 = 50 * 1024 * 1024;
+
 async fn import_redlight(
     State(state): State<Arc<BrainState>>,
     Json(request): Json<RedLightImportRequest>,
 ) -> Result<Json<ImportStats>, (StatusCode, Json<serde_json::Value>)> {
+    if !state.config.enable_local_import {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "local import is disabled; set VELVET_ENABLE_LOCAL_IMPORT=1 to enable it",
+        ));
+    }
+    let path = validate_import_path(&state.config.import_dir, std::path::Path::new(&request.path))
+        .map_err(|err| api_error(StatusCode::BAD_REQUEST, err))?;
     state
         .db
-        .import_redlight_watched_db(std::path::Path::new(&request.path))
+        .import_redlight_watched_db(&path)
         .await
         .map(Json)
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, err))
 }
 
-async fn remote_ws(State(state): State<Arc<BrainState>>, ws: WsUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| remote_socket(socket, state))
+/// Canonicalize and require a regular file <= 50 MiB beneath `allowed_dir`
+/// (symlinks resolved first, so they cannot escape it).
+fn validate_import_path(
+    allowed_dir: &std::path::Path,
+    requested: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    let root = allowed_dir
+        .canonicalize()
+        .with_context(|| format!("import directory {} is unavailable", allowed_dir.display()))?;
+    let target = requested
+        .canonicalize()
+        .map_err(|_| anyhow!("import file does not exist"))?;
+    if !target.starts_with(&root) {
+        return Err(anyhow!("import file must be inside {}", root.display()));
+    }
+    let meta = std::fs::metadata(&target).context("import file is unreadable")?;
+    if !meta.is_file() {
+        return Err(anyhow!("import path is not a regular file"));
+    }
+    if meta.len() > MAX_IMPORT_BYTES {
+        return Err(anyhow!("import file exceeds {MAX_IMPORT_BYTES} bytes"));
+    }
+    Ok(target)
+}
+
+async fn remote_ws(
+    State(state): State<Arc<BrainState>>,
+    headers: HeaderMap,
+    ws: WsUpgrade,
+) -> Response {
+    if !ws_origin_allowed(&headers, &configured_origins(&state)) {
+        return api_error(StatusCode::FORBIDDEN, "untrusted WebSocket origin").into_response();
+    }
+    if state.hub.connection_count() >= crate::remote::MAX_CONNECTIONS {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "too many remote connections")
+            .into_response();
+    }
+    ws.max_message_size(64 * 1024)
+        .on_upgrade(move |socket| remote_socket(socket, state))
 }
 
 async fn remote_socket(socket: WebSocket, state: Arc<BrainState>) {
-    let (connection_id, mut outgoing) = state.hub.connect();
+    let Some((connection_id, mut outgoing)) = state.hub.connect() else {
+        return;
+    };
     let (mut sender, mut receiver) = socket.split();
     let writer = tokio::spawn(async move {
         while let Some(text) = outgoing.recv().await {
@@ -429,7 +670,17 @@ async fn serve_remote_file(state: Arc<BrainState>, path: &str) -> Response {
             _ => return remote_fallback("The requested remote asset is not available."),
         }
     }
-    let file = state.config.web_remote_dir.join(&safe);
+    // Resolve symlinks and require the real target to stay under the root.
+    let contained = async {
+        let root = tokio::fs::canonicalize(&state.config.web_remote_dir).await.ok()?;
+        let target = tokio::fs::canonicalize(root.join(&safe)).await.ok()?;
+        target.starts_with(&root).then_some(target)
+    };
+    let Some(file) = contained.await else {
+        return remote_fallback(
+            "The web remote files are not installed. Build or copy web-remote/ next to the brain to enable the zero-install remote.",
+        );
+    };
     match tokio::fs::read(&file).await {
         Ok(bytes) => Response::builder()
             .status(StatusCode::OK)
@@ -467,49 +718,125 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
     }
 }
 
+/// Bump when the cached trailer shape/selection changes so entries produced
+/// by older logic (e.g. video-only AV1 itag 401) are never served again.
+const TRAILER_CACHE_VERSION: &str = "v2";
+/// Cached YouTube stream URLs are considered dead this long before `expire`.
+const TRAILER_EXPIRY_MARGIN_SECS: i64 = 15 * 60;
+/// Successful trailer entries are refreshed at least this often.
+const TRAILER_SUCCESS_TTL_SECS: i64 = 3 * 3600;
+/// Failed lookups (age-restricted, transient YouTube errors) retry after this.
+const TRAILER_FAILURE_TTL_SECS: i64 = 30 * 60;
+const YT_DLP_TIMEOUT: Duration = Duration::from_secs(15);
+/// TMDb trailer/teaser keys tried before giving up.
+const MAX_TRAILER_KEYS: usize = 4;
+
 async fn resolve_trailer(
     state: &Arc<BrainState>,
     kind: &str,
     tmdb_id: u64,
 ) -> Result<TrailerResponse> {
-    let cache_key = format!("{kind}:{tmdb_id}");
-    if let Some(cached) = state.db.cached_trailer(&cache_key).await? {
-        return Ok(cached);
+    let cache_key = format!("{TRAILER_CACHE_VERSION}:{kind}:{tmdb_id}");
+    if let Some((cached, fetched_at)) = state.db.cached_trailer_entry(&cache_key).await? {
+        if trailer_cache_valid(&cached, fetched_at, chrono::Utc::now()) {
+            return Ok(cached);
+        }
     }
-    let youtube_key = if let Some(key) = fetch_tmdb_youtube_key(state, kind, tmdb_id)
+    let mut keys = fetch_tmdb_youtube_keys(state, kind, tmdb_id)
+        .await
+        .unwrap_or_default();
+    if keys.is_empty() {
+        if let Some(key) = search_youtube_key(state, kind, tmdb_id).await? {
+            keys.push(key);
+        }
+    }
+    let first_key = keys
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow!("no trailer found for {kind} TMDb id {tmdb_id}"))?;
+
+    // yt-dlp first (≈2s); age-restricted or broken keys fall through to the
+    // next TMDb trailer/teaser key.
+    let mut resolved = None;
+    for key in &keys {
+        match resolve_with_yt_dlp(key).await {
+            Ok(response) => {
+                resolved = Some(response);
+                break;
+            }
+            Err(err) => tracing::debug!(key, error = %err, "yt-dlp trailer resolve failed"),
+        }
+    }
+    // Piped/Invidious only as a bounded last resort.
+    if resolved.is_none() {
+        resolved = tokio::time::timeout(
+            Duration::from_secs(10),
+            resolve_youtube_stream_fallback(state, &first_key),
+        )
         .await
         .ok()
-        .flatten()
-    {
-        key
-    } else {
-        search_youtube_key(state, kind, tmdb_id)
-            .await?
-            .ok_or_else(|| anyhow!("no trailer found for {kind} TMDb id {tmdb_id}"))?
-    };
-    let mut response =
-        resolve_youtube_stream(state, &youtube_key)
-            .await
-            .unwrap_or(TrailerResponse {
-                youtube_key: youtube_key.clone(),
-                stream_url: None,
-                mime_type: None,
-                width: None,
-                height: None,
-                title: None,
-            });
-    response.youtube_key = youtube_key;
+        .and_then(Result::ok);
+    }
+    let response = resolved.unwrap_or(TrailerResponse {
+        youtube_key: first_key,
+        stream_url: None,
+        mime_type: None,
+        width: None,
+        height: None,
+        title: None,
+    });
     state.db.cache_trailer(&cache_key, &response).await?;
     Ok(response)
 }
 
-async fn fetch_tmdb_youtube_key(
+/// Cache policy: a stream URL is valid until 15 min before its YouTube
+/// `expire` (query `expire=` or path `/expire/<secs>/`) and for at most 3h;
+/// a failed lookup (`stream_url: None`) is retried after 30 min.
+pub fn trailer_cache_valid(
+    cached: &TrailerResponse,
+    fetched_at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let age = now.signed_duration_since(fetched_at).num_seconds();
+    if age < 0 {
+        return false;
+    }
+    match cached.stream_url.as_deref() {
+        Some(url) => {
+            if age >= TRAILER_SUCCESS_TTL_SECS {
+                return false;
+            }
+            match youtube_expiry(url) {
+                Some(expire) => now.timestamp() + TRAILER_EXPIRY_MARGIN_SECS < expire,
+                None => true,
+            }
+        }
+        None => age < TRAILER_FAILURE_TTL_SECS,
+    }
+}
+
+/// Unix expiry of a googlevideo URL, from `?expire=` or `/expire/<secs>/`.
+fn youtube_expiry(raw: &str) -> Option<i64> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    if let Some((_, v)) = url.query_pairs().find(|(k, _)| k == "expire") {
+        return v.parse().ok();
+    }
+    let mut segments = url.path_segments()?;
+    while let Some(seg) = segments.next() {
+        if seg == "expire" {
+            return segments.next()?.parse().ok();
+        }
+    }
+    None
+}
+
+async fn fetch_tmdb_youtube_keys(
     state: &Arc<BrainState>,
     kind: &str,
     tmdb_id: u64,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
     let Some(api_key) = state.secrets.tmdb_api_key.as_deref() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let tmdb_kind = if kind == "movie" { "movie" } else { "tv" };
     let url =
@@ -518,17 +845,29 @@ async fn fetch_tmdb_youtube_key(
         .http
         .get(url)
         .send()
-        .await?
-        .error_for_status()?
+        .await
+        .map_err(|err| anyhow!("TMDb videos request failed: {}", err.without_url()))?
+        .error_for_status()
+        .map_err(|err| anyhow!("TMDb videos request failed: {}", err.without_url()))?
         .json()
-        .await?;
-    Ok(extract_tmdb_youtube_key(&value))
+        .await
+        .map_err(|err| anyhow!("TMDb videos response invalid: {}", err.without_url()))?;
+    Ok(extract_tmdb_youtube_keys(&value))
 }
 
+#[cfg(test)]
 fn extract_tmdb_youtube_key(value: &serde_json::Value) -> Option<String> {
-    let results = value.get("results")?.as_array()?;
-    let mut fallback = None;
-    for video in results {
+    extract_tmdb_youtube_keys(value).into_iter().next()
+}
+
+/// YouTube keys ordered by preference: official trailers, trailers, official
+/// teasers, teasers, then anything else; deduped and capped.
+fn extract_tmdb_youtube_keys(value: &serde_json::Value) -> Vec<String> {
+    let Some(results) = value.get("results").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(u8, usize, String)> = Vec::new();
+    for (index, video) in results.iter().enumerate() {
         if video.get("site").and_then(|v| v.as_str()) != Some("YouTube") {
             continue;
         }
@@ -536,15 +875,30 @@ fn extract_tmdb_youtube_key(value: &serde_json::Value) -> Option<String> {
             .get("key")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        if key.is_empty() {
+        if key.is_empty() || key.len() > 32 {
             continue;
         }
-        if video.get("type").and_then(|v| v.as_str()) == Some("Trailer") {
-            return Some(key.to_string());
-        }
-        fallback.get_or_insert_with(|| key.to_string());
+        let official = video.get("official").and_then(|v| v.as_bool()) == Some(true);
+        let rank = match (video.get("type").and_then(|v| v.as_str()), official) {
+            (Some("Trailer"), true) => 0,
+            (Some("Trailer"), false) => 1,
+            (Some("Teaser"), true) => 2,
+            (Some("Teaser"), false) => 3,
+            _ => 4,
+        };
+        ranked.push((rank, index, key.to_string()));
     }
-    fallback
+    ranked.sort();
+    let mut out: Vec<String> = Vec::new();
+    for (_, _, key) in ranked {
+        if !out.contains(&key) {
+            out.push(key);
+        }
+        if out.len() >= MAX_TRAILER_KEYS {
+            break;
+        }
+    }
+    out
 }
 
 async fn fetch_json(state: &Arc<BrainState>, url: &str) -> Result<serde_json::Value> {
@@ -609,7 +963,7 @@ async fn search_youtube_key(
     Ok(None)
 }
 
-async fn resolve_youtube_stream(
+async fn resolve_youtube_stream_fallback(
     state: &Arc<BrainState>,
     youtube_key: &str,
 ) -> Result<TrailerResponse> {
@@ -632,33 +986,199 @@ async fn resolve_youtube_stream(
             }
         }
     }
-    resolve_with_yt_dlp(youtube_key).await
+    Err(anyhow!("no Piped/Invidious stream with audio for {youtube_key}"))
+}
+
+fn valid_youtube_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 32
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 async fn resolve_with_yt_dlp(youtube_key: &str) -> Result<TrailerResponse> {
+    if !valid_youtube_key(youtube_key) {
+        return Err(anyhow!("invalid YouTube key"));
+    }
     let watch_url = format!("https://www.youtube.com/watch?v={youtube_key}");
     let command = tokio::process::Command::new("yt-dlp")
-        .args(["-g", &watch_url])
+        .args(["--no-playlist", "--no-warnings", "-j", "--", &watch_url])
+        .kill_on_drop(true)
         .output();
-    let output = tokio::time::timeout(Duration::from_secs(8), command)
+    let output = tokio::time::timeout(YT_DLP_TIMEOUT, command)
         .await
         .map_err(|_| anyhow!("yt-dlp timed out"))?
         .map_err(|err| anyhow!("yt-dlp unavailable: {err}"))?;
     if !output.status.success() {
         return Err(anyhow!("yt-dlp failed for {youtube_key}"));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stream_url = stdout
-        .lines()
-        .find(|line| line.starts_with("http"))
-        .map(str::to_string);
+    let info: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("yt-dlp returned invalid JSON")?;
+    let pick = select_trailer_format(&info)
+        .ok_or_else(|| anyhow!("no playable audio+video format for {youtube_key}"))?;
     Ok(TrailerResponse {
         youtube_key: youtube_key.into(),
-        stream_url,
-        mime_type: Some("video/mp4".into()),
-        width: None,
-        height: None,
-        title: None,
+        stream_url: Some(pick.url),
+        mime_type: Some(pick.mime.into()),
+        width: pick.width,
+        height: pick.height,
+        title: info.get("title").and_then(|v| v.as_str()).map(str::to_string),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct TrailerPick {
+    url: String,
+    mime: &'static str,
+    width: Option<u16>,
+    height: Option<u16>,
+}
+
+const HLS_MIME: &str = "application/x-mpegURL";
+
+fn codec_present(format: &serde_json::Value, key: &str) -> bool {
+    format
+        .get(key)
+        .and_then(|v| v.as_str())
+        .is_some_and(|c| !c.is_empty() && c != "none")
+}
+
+/// True when a `yt-dlp -j` format entry carries audio. YouTube's HLS audio
+/// renditions (itags 233/234) omit `acodec` and instead set `audio_ext: "mp4"`
+/// and `resolution: "audio only"`.
+fn has_audio_track(format: &serde_json::Value) -> bool {
+    codec_present(format, "acodec")
+        || format
+            .get("audio_ext")
+            .and_then(|v| v.as_str())
+            .is_some_and(|e| !e.is_empty() && e != "none")
+        || format
+            .get("resolution")
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| r.eq_ignore_ascii_case("audio only"))
+}
+
+fn is_av1(format: &serde_json::Value) -> bool {
+    format
+        .get("vcodec")
+        .and_then(|v| v.as_str())
+        .is_some_and(|c| c.starts_with("av01"))
+}
+
+fn is_hls(format: &serde_json::Value) -> bool {
+    format
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .is_some_and(|p| p.starts_with("m3u8"))
+        || format
+            .get("url")
+            .and_then(|v| v.as_str())
+            .is_some_and(|u| u.contains(".m3u8") || u.contains("/hls_playlist/") || u.contains("/hls_variant/"))
+}
+
+fn dim(format: &serde_json::Value, key: &str) -> Option<u16> {
+    format
+        .get(key)
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u16::try_from(v).ok())
+}
+
+/// Pick a trailer stream from `yt-dlp -j` output that always has audio and
+/// avoids AV1 (no hardware decode on Chromecast `sabrina`):
+/// 1. an HLS master manifest that carries both non-AV1 video variants and an
+///    audio rendition (YouTube's HLS variants are video-only individually,
+///    with audio in separate groups the master references), or a muxed HLS
+///    variant — returned as `application/x-mpegURL`;
+/// 2. else the highest progressive format with both audio and video (e.g.
+///    itag 18 H.264+AAC) as `video/mp4`.
+///
+/// Never returns a video-only stream, and never labels HLS as MP4.
+fn select_trailer_format(info: &serde_json::Value) -> Option<TrailerPick> {
+    let formats: Vec<&serde_json::Value> = info
+        .get("formats")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+
+    // 1a. HLS master manifests with video + audio renditions.
+    let mut best_master: Option<(u16, TrailerPick)> = None;
+    let mut manifests: Vec<&str> = formats
+        .iter()
+        .filter(|f| is_hls(f))
+        .filter_map(|f| f.get("manifest_url").and_then(|v| v.as_str()))
+        .collect();
+    manifests.sort();
+    manifests.dedup();
+    for manifest in manifests {
+        let members: Vec<&&serde_json::Value> = formats
+            .iter()
+            .filter(|f| f.get("manifest_url").and_then(|v| v.as_str()) == Some(manifest))
+            .collect();
+        let has_audio = members.iter().any(|f| has_audio_track(f));
+        let best_video = members
+            .iter()
+            .filter(|f| codec_present(f, "vcodec") && !is_av1(f))
+            .max_by_key(|f| dim(f, "height").unwrap_or(0));
+        if let (true, Some(video)) = (has_audio, best_video) {
+            let height = dim(video, "height").unwrap_or(0);
+            if best_master.as_ref().is_none_or(|(h, _)| height > *h) {
+                best_master = Some((
+                    height,
+                    TrailerPick {
+                        url: manifest.to_string(),
+                        mime: HLS_MIME,
+                        width: dim(video, "width"),
+                        height: dim(video, "height"),
+                    },
+                ));
+            }
+        }
+    }
+    if let Some((_, pick)) = best_master {
+        return Some(pick);
+    }
+
+    // 1b. Muxed HLS variants (audio + video in one playlist).
+    if let Some(f) = formats
+        .iter()
+        .filter(|f| is_hls(f) && codec_present(f, "vcodec") && codec_present(f, "acodec") && !is_av1(f))
+        .max_by_key(|f| dim(f, "height").unwrap_or(0))
+    {
+        if let Some(url) = f
+            .get("manifest_url")
+            .or_else(|| f.get("url"))
+            .and_then(|v| v.as_str())
+        {
+            return Some(TrailerPick {
+                url: url.to_string(),
+                mime: HLS_MIME,
+                width: dim(f, "width"),
+                height: dim(f, "height"),
+            });
+        }
+    }
+
+    // 2. Progressive audio+video (itag 18 and friends).
+    let f = formats
+        .iter()
+        .filter(|f| !is_hls(f))
+        .filter(|f| codec_present(f, "vcodec") && codec_present(f, "acodec") && !is_av1(f))
+        .filter(|f| {
+            f.get("url")
+                .and_then(|v| v.as_str())
+                .is_some_and(|u| u.starts_with("https://"))
+        })
+        .max_by_key(|f| (dim(f, "height").unwrap_or(0), f.get("ext").and_then(|v| v.as_str()) == Some("mp4")))?;
+    let mime = match f.get("ext").and_then(|v| v.as_str()) {
+        Some("webm") => "video/webm",
+        _ => "video/mp4",
+    };
+    Some(TrailerPick {
+        url: f.get("url")?.as_str()?.to_string(),
+        mime,
+        width: dim(f, "width"),
+        height: dim(f, "height"),
     })
 }
 
@@ -679,7 +1199,7 @@ fn parse_stream_response(youtube_key: &str, value: &serde_json::Value) -> Option
             .or_else(|| stream.get("mime_type"))
             .or_else(|| stream.get("type"))
             .and_then(|v| v.as_str())
-            .map(str::to_string),
+            .map(|m| m.split(';').next().unwrap_or(m).trim().to_string()),
         width: stream
             .get("width")
             .and_then(|v| v.as_u64())
@@ -692,18 +1212,37 @@ fn parse_stream_response(youtube_key: &str, value: &serde_json::Value) -> Option
     })
 }
 
+/// Best Piped/Invidious stream that is explicitly audio+video (never
+/// `videoOnly`), not AV1, and not an HLS URL mislabelled as MP4.
 fn find_stream_object(value: &serde_json::Value) -> Option<serde_json::Value> {
     let mut streams = Vec::new();
     collect_stream_objects(value, &mut streams);
-    streams.sort_by_key(|stream| {
-        let width = stream.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
-        let progressive = stream
-            .get("videoOnly")
-            .and_then(|v| v.as_bool())
-            .map(|video_only| !video_only)
-            .unwrap_or(true);
-        (progressive, width)
+    streams.retain(|stream| {
+        // Piped marks muxed streams `videoOnly: false`; Invidious
+        // `formatStreams` name the audio codec in their mime type.
+        let explicit_av = stream.get("videoOnly").and_then(|v| v.as_bool()) == Some(false);
+        let mime = stream
+            .get("mimeType")
+            .or_else(|| stream.get("mime_type"))
+            .or_else(|| stream.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let audio_in_mime = ["mp4a", "opus", "vorbis", "ac-3", "ec-3"]
+            .iter()
+            .any(|codec| mime.contains(codec));
+        let url = stream.get("url").and_then(|v| v.as_str()).unwrap_or_default();
+        let codec = stream
+            .get("codec")
+            .or_else(|| stream.get("encoding"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        (explicit_av || audio_in_mime)
+            && !codec.starts_with("av01")
+            && !mime.contains("av01")
+            && !url.contains(".m3u8")
     });
+    streams.sort_by_key(|stream| stream.get("width").and_then(|v| v.as_u64()).unwrap_or(0));
     streams.pop()
 }
 
@@ -771,9 +1310,12 @@ fn url_encode(input: &str) -> String {
 }
 
 pub async fn serve(listener: tokio::net::TcpListener, state: Arc<BrainState>) -> Result<()> {
-    axum::serve(listener, create_router(state))
-        .await
-        .context("HTTP server failed")
+    axum::serve(
+        listener,
+        create_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .context("HTTP server failed")
 }
 
 #[cfg(test)]
@@ -786,6 +1328,12 @@ mod tests {
     use velvet_proto::{MediaKind, WatchProgress};
 
     async fn test_server() -> (String, Arc<BrainState>, std::path::PathBuf) {
+        test_server_with(|_| {}).await
+    }
+
+    async fn test_server_with(
+        tweak: impl FnOnce(&mut BrainConfig),
+    ) -> (String, Arc<BrainState>, std::path::PathBuf) {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -794,13 +1342,14 @@ mod tests {
             "velvet-brain-http-test-{}-{nanos}",
             std::process::id()
         ));
-        let config = BrainConfig {
+        let mut config = BrainConfig {
             bind_addr: "127.0.0.1:0".into(),
             data_dir: dir.clone(),
             plugins_dir: dir.join("plugins"),
             enable_iroh_quic: false,
             ..Default::default()
         };
+        tweak(&mut config);
         let state = Arc::new(
             BrainState::new(config, SecretConfig::default())
                 .await
@@ -1039,7 +1588,7 @@ mod tests {
         };
         state
             .db
-            .cache_trailer("movie:693134", &cached)
+            .cache_trailer(&format!("{TRAILER_CACHE_VERSION}:movie:693134"), &cached)
             .await
             .unwrap();
         let trailer: serde_json::Value = client
@@ -1058,7 +1607,11 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(bad_import.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_import.status(),
+            StatusCode::FORBIDDEN,
+            "Red Light import must be disabled by default"
+        );
 
         let remote = client.get(format!("{base}/remote")).send().await.unwrap();
         assert_eq!(remote.status(), StatusCode::OK);
@@ -1087,5 +1640,325 @@ mod tests {
             Some("https://example.test/high.mp4")
         );
         assert_eq!(parsed.width, Some(1920));
+    }
+
+    fn yt_format(id: &str, protocol: &str, vcodec: &str, acodec: &str, height: u64, manifest: Option<&str>, url: &str, ext: &str) -> serde_json::Value {
+        let mut f = json!({
+            "format_id": id, "protocol": protocol, "vcodec": vcodec, "acodec": acodec,
+            "height": height, "width": height * 16 / 9, "url": url, "ext": ext,
+        });
+        if let Some(m) = manifest {
+            f["manifest_url"] = json!(m);
+        }
+        f
+    }
+
+    #[test]
+    fn yt_dlp_selection_prefers_hls_master_with_audio_and_rejects_video_only_av1() {
+        let master = "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1795905855/id/x/file/index.m3u8";
+        let info = json!({"title": "Trailer", "formats": [
+            yt_format("233", "m3u8_native", "none", "mp4a.40.5", 0, Some(master), "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/233/index.m3u8", "mp4"),
+            yt_format("270", "m3u8_native", "avc1.640028", "none", 1080, Some(master), "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/270/index.m3u8", "mp4"),
+            yt_format("616", "m3u8_native", "vp09.00.40.08", "none", 1080, Some(master), "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/616/index.m3u8", "mp4"),
+            yt_format("401", "https", "av01.0.12M.08", "none", 2160, None, "https://rr.googlevideo.com/videoplayback?itag=401", "mp4"),
+            yt_format("18", "https", "avc1.42001E", "mp4a.40.2", 360, None, "https://rr.googlevideo.com/videoplayback?itag=18", "mp4"),
+        ]});
+        let pick = select_trailer_format(&info).unwrap();
+        assert_eq!(pick.url, master);
+        assert_eq!(pick.mime, "application/x-mpegURL");
+        assert_eq!(pick.height, Some(1080));
+
+        // Real YouTube yt-dlp shape: HLS audio renditions (233/234) omit `acodec`
+        // and carry `audio_ext: "mp4"` + `resolution: "audio only"`.
+        let real_yt = json!({"formats": [
+            {
+                "format_id": "234",
+                "protocol": "m3u8_native",
+                "vcodec": "none",
+                "audio_ext": "mp4",
+                "video_ext": "none",
+                "resolution": "audio only",
+                "manifest_url": master,
+                "url": "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8"
+            },
+            yt_format("270", "m3u8_native", "avc1.640028", "none", 1080, Some(master), "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/270/index.m3u8", "mp4"),
+        ]});
+        let pick2 = select_trailer_format(&real_yt).unwrap();
+        assert_eq!(pick2.url, master);
+        assert_eq!(pick2.mime, "application/x-mpegURL");
+    }
+
+    #[test]
+    fn yt_dlp_selection_falls_back_to_progressive_av_and_never_video_only() {
+        // HLS present but video-only with no audio rendition: not acceptable.
+        let master = "https://manifest.googlevideo.com/api/manifest/hls_variant/m.m3u8";
+        let info = json!({"formats": [
+            yt_format("616", "m3u8_native", "vp09.00.40.08", "none", 1080, Some(master), "https://x/616.m3u8", "mp4"),
+            yt_format("401", "https", "av01.0.12M.08", "none", 2160, None, "https://rr.googlevideo.com/videoplayback?itag=401", "mp4"),
+            yt_format("399", "https", "av01.0.08M.08", "mp4a.40.2", 1080, None, "https://rr.googlevideo.com/videoplayback?itag=399", "mp4"),
+            yt_format("137", "https", "avc1.640028", "none", 1080, None, "https://rr.googlevideo.com/videoplayback?itag=137", "mp4"),
+            yt_format("18", "https", "avc1.42001E", "mp4a.40.2", 360, None, "https://rr.googlevideo.com/videoplayback?itag=18", "mp4"),
+        ]});
+        let pick = select_trailer_format(&info).unwrap();
+        assert!(pick.url.ends_with("itag=18"), "{pick:?}");
+        assert_eq!(pick.mime, "video/mp4");
+
+        // Muxed HLS variant: returned as HLS, never as MP4.
+        let muxed = json!({"formats": [
+            yt_format("96", "m3u8_native", "avc1.640028", "mp4a.40.2", 1080, None, "https://x/96/index.m3u8", "mp4"),
+        ]});
+        let pick = select_trailer_format(&muxed).unwrap();
+        assert_eq!(pick.mime, "application/x-mpegURL");
+        assert!(pick.url.contains(".m3u8"));
+
+        // Only video-only / AV1 formats: nothing playable with audio.
+        let none = json!({"formats": [
+            yt_format("401", "https", "av01.0.12M.08", "none", 2160, None, "https://rr/401", "mp4"),
+            yt_format("137", "https", "avc1.640028", "none", 1080, None, "https://rr/137", "mp4"),
+        ]});
+        assert!(select_trailer_format(&none).is_none());
+    }
+
+    #[test]
+    fn piped_fallback_skips_video_only_and_hls_mislabelled_as_mp4() {
+        let piped = json!({"videoStreams": [
+            {"url":"https://example.test/av1.mp4","mimeType":"video/mp4","codec":"av01.0.08M.08","width":3840,"videoOnly":false},
+            {"url":"https://example.test/vo.mp4","mimeType":"video/mp4","width":1920,"videoOnly":true},
+            {"url":"https://example.test/x.m3u8","mimeType":"video/mp4","width":1920,"videoOnly":false},
+            {"url":"https://example.test/ok.mp4","mimeType":"video/mp4","width":640,"videoOnly":false}
+        ]});
+        let parsed = parse_stream_response("abc123def45", &piped).unwrap();
+        assert_eq!(parsed.stream_url.as_deref(), Some("https://example.test/ok.mp4"));
+        let invidious = json!({
+            "adaptiveFormats": [{"url":"https://example.test/adaptive.mp4","type":"video/mp4; codecs=\"avc1.640028\"","width":1920}],
+            "formatStreams": [{"url":"https://example.test/muxed.mp4","type":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","width":640}]
+        });
+        let parsed = parse_stream_response("abc123def45", &invidious).unwrap();
+        assert_eq!(parsed.stream_url.as_deref(), Some("https://example.test/muxed.mp4"));
+        assert_eq!(parsed.mime_type.as_deref(), Some("video/mp4"));
+    }
+
+    #[test]
+    fn tmdb_trailer_keys_are_ordered_with_alternates() {
+        let tmdb = json!({"results":[
+            {"site":"YouTube","type":"Teaser","key":"teaser00001","official":true},
+            {"site":"Vimeo","type":"Trailer","key":"vimeo"},
+            {"site":"YouTube","type":"Trailer","key":"unofficial1","official":false},
+            {"site":"YouTube","type":"Trailer","key":"NYFJqJGvUHE","official":true},
+            {"site":"YouTube","type":"Featurette","key":"featurette1"},
+            {"site":"YouTube","type":"Trailer","key":"NYFJqJGvUHE","official":true}
+        ]});
+        assert_eq!(
+            extract_tmdb_youtube_keys(&tmdb),
+            ["NYFJqJGvUHE", "unofficial1", "teaser00001", "featurette1"]
+        );
+        assert!(valid_youtube_key("NYFJqJGvUHE"));
+        assert!(!valid_youtube_key("--exec=rm"));
+    }
+
+    #[test]
+    fn trailer_cache_ttl_honours_expiry_age_and_failures() {
+        let now = Utc::now();
+        let expire_in = |secs: i64| (now.timestamp() + secs).to_string();
+        let ok = |url: String| TrailerResponse {
+            youtube_key: "k".into(),
+            stream_url: Some(url),
+            mime_type: Some("video/mp4".into()),
+            width: None,
+            height: None,
+            title: None,
+        };
+        let fresh = now - chrono::Duration::minutes(5);
+        assert!(trailer_cache_valid(&ok(format!("https://rr.googlevideo.com/videoplayback?expire={}&itag=18", expire_in(7200))), fresh, now));
+        // Inside the 15-minute safety margin: expired.
+        assert!(!trailer_cache_valid(&ok(format!("https://rr.googlevideo.com/videoplayback?expire={}", expire_in(600))), fresh, now));
+        // Path-style expiry on HLS manifests.
+        assert!(!trailer_cache_valid(&ok(format!("https://manifest.googlevideo.com/api/manifest/hls_variant/expire/{}/id/x", expire_in(300))), fresh, now));
+        assert!(trailer_cache_valid(&ok(format!("https://manifest.googlevideo.com/api/manifest/hls_variant/expire/{}/id/x", expire_in(9000))), fresh, now));
+        // Older than 3h regardless of expiry.
+        let old = now - chrono::Duration::hours(4);
+        assert!(!trailer_cache_valid(&ok(format!("https://rr.googlevideo.com/videoplayback?expire={}", expire_in(20000))), old, now));
+        // Failures retry after 30 minutes.
+        let failed = TrailerResponse { stream_url: None, ..ok(String::new()) };
+        assert!(trailer_cache_valid(&failed, now - chrono::Duration::minutes(10), now));
+        assert!(!trailer_cache_valid(&failed, now - chrono::Duration::minutes(31), now));
+    }
+
+    #[test]
+    fn origin_allowlist_accepts_lan_tailscale_loopback_only() {
+        let extra = vec!["https://brain.tail1234.ts.net".to_string()];
+        for ok in [
+            "http://localhost:7420", "http://127.0.0.1:7420", "http://[::1]:7420",
+            "http://192.168.1.50:7420", "http://10.0.0.5", "http://172.20.1.1:8080",
+            "http://100.101.102.103:7420", "https://brain.tail1234.ts.net",
+        ] {
+            assert!(is_trusted_origin(ok, &extra), "{ok} should be trusted");
+        }
+        for bad in [
+            "https://evil.com", "http://172.32.0.1", "http://100.128.0.1", "http://8.8.8.8",
+            "null", "file://", "http://192.168.1.1.evil.com", "https://localhost.evil.com",
+        ] {
+            assert!(!is_trusted_origin(bad, &extra), "{bad} must be rejected");
+        }
+        let mut headers = HeaderMap::new();
+        assert!(ws_origin_allowed(&headers, &[]), "native clients send no Origin");
+        headers.insert(header::ORIGIN, HeaderValue::from_static("https://evil.com"));
+        assert!(!ws_origin_allowed(&headers, &[]));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://192.168.1.50:7420"));
+        assert!(ws_origin_allowed(&headers, &[]));
+    }
+
+    #[tokio::test]
+    async fn cors_and_websocket_reject_untrusted_origins() {
+        let (base, _state, dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let preflight = |origin: &'static str| {
+            client
+                .request(reqwest::Method::OPTIONS, format!("{base}/api/v1/home"))
+                .header("Origin", origin)
+                .header("Access-Control-Request-Method", "GET")
+                .send()
+        };
+        let evil = preflight("https://evil.com").await.unwrap();
+        assert!(evil.headers().get("access-control-allow-origin").is_none());
+        let lan = preflight("http://192.168.1.20:7420").await.unwrap();
+        assert_eq!(
+            lan.headers().get("access-control-allow-origin").unwrap(),
+            "http://192.168.1.20:7420"
+        );
+        let ws = |origin: Option<&'static str>| {
+            let mut req = client
+                .get(format!("{base}/ws/remote"))
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==");
+            if let Some(origin) = origin {
+                req = req.header("Origin", origin);
+            }
+            req.send()
+        };
+        assert_eq!(ws(Some("https://evil.com")).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(ws(None).await.unwrap().status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            ws(Some("http://localhost:7420")).await.unwrap().status(),
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pairing_exchange_issues_tokens_and_require_auth_enforces_them() {
+        let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let client = reqwest::Client::new();
+        assert_eq!(client.get(format!("{base}/health")).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            client.get(format!("{base}/api/v1/home")).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Loopback callers (the brain host) can read the code to pair.
+        let pairing: serde_json::Value = client
+            .get(format!("{base}/api/v1/pairing"))
+            .send().await.unwrap().json().await.unwrap();
+        let code = pairing["pair_code"].as_str().unwrap().to_string();
+        assert_eq!(code.len(), 6);
+
+        let wrong = client
+            .post(format!("{base}/api/v1/pairing/exchange"))
+            .json(&json!({"code": "000000x", "device_name": "TV"}))
+            .send().await.unwrap();
+        assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+
+        let issued: serde_json::Value = client
+            .post(format!("{base}/api/v1/pairing/exchange"))
+            .json(&json!({"code": code, "device_name": "Living Room"}))
+            .send().await.unwrap().json().await.unwrap();
+        let token = issued["token"].as_str().unwrap().to_string();
+        assert_eq!(token.len(), 64, "256-bit hex token");
+
+        let home = client
+            .get(format!("{base}/api/v1/home"))
+            .bearer_auth(&token)
+            .send().await.unwrap();
+        assert_eq!(home.status(), StatusCode::OK);
+        assert_eq!(
+            client.get(format!("{base}/api/v1/home")).bearer_auth("f".repeat(64)).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // The code is one-time: it rotated after the exchange.
+        let replay = client
+            .post(format!("{base}/api/v1/pairing/exchange"))
+            .json(&json!({"code": code}))
+            .send().await.unwrap();
+        assert_ne!(replay.status(), StatusCode::OK);
+        assert_ne!(state.pairing_info().pair_code, code);
+
+        // Per-IP rate limit: 5 attempts per minute (3 used above).
+        let mut limited = false;
+        for _ in 0..4 {
+            let r = client
+                .post(format!("{base}/api/v1/pairing/exchange"))
+                .json(&json!({"code": "bad"}))
+                .send().await.unwrap();
+            limited |= r.status() == StatusCode::TOO_MANY_REQUESTS;
+        }
+        assert!(limited, "pairing attempts must be rate limited");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn redlight_import_enabled_is_confined_to_import_dir() {
+        let import_root = std::env::temp_dir().join(format!("velvet-import-root-{}", std::process::id()));
+        std::fs::create_dir_all(&import_root).unwrap();
+        let root = import_root.clone();
+        let (base, _state, dir) = test_server_with(move |c| {
+            c.enable_local_import = true;
+            c.import_dir = root;
+        })
+        .await;
+        let outside = dir.join("outside.db");
+        std::fs::write(&outside, b"not sqlite").unwrap();
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/api/v1/import/redlight"))
+            .json(&json!({"path": outside}))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(resp.text().await.unwrap().contains("must be inside"));
+
+        #[cfg(unix)]
+        {
+            let link = import_root.join("escape.db");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(validate_import_path(&import_root, &link).is_err(), "symlink escape must be rejected");
+        }
+        assert!(validate_import_path(&import_root, &import_root).is_err(), "directories are rejected");
+        let _ = std::fs::remove_dir_all(import_root);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_static_rejects_symlinks_outside_root() {
+        let remote_dir = std::env::temp_dir().join(format!("velvet-remote-root-{}", std::process::id()));
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        std::fs::write(remote_dir.join("app.js"), "console.log('ok')").unwrap();
+        let secret = std::env::temp_dir().join(format!("velvet-remote-secret-{}", std::process::id()));
+        std::fs::write(&secret, "TOP-SECRET").unwrap();
+        let link = remote_dir.join("leak.txt");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let root = remote_dir.clone();
+        let (base, _state, dir) = test_server_with(move |c| c.web_remote_dir = root).await;
+        let client = reqwest::Client::new();
+        let ok = client.get(format!("{base}/remote/app.js")).send().await.unwrap();
+        assert_eq!(ok.text().await.unwrap(), "console.log('ok')");
+        let leak = client.get(format!("{base}/remote/leak.txt")).send().await.unwrap();
+        assert!(!leak.text().await.unwrap().contains("TOP-SECRET"));
+        let _ = std::fs::remove_file(secret);
+        let _ = std::fs::remove_dir_all(remote_dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

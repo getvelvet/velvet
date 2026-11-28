@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use iroh::endpoint::presets;
@@ -7,6 +9,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, SecretKey};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 use velvet_proto::{
     HomeSnapshot, PairingInfo, StreamResolveRequest, StreamResolveResponse, WatchProgress,
 };
@@ -17,6 +20,12 @@ pub const VELVET_ALPN: &[u8] = b"velvet/1";
 pub const CODEC_JSON: u8 = b'J';
 pub const CODEC_POSTCARD: u8 = b'P';
 const MAX_RPC_FRAME: usize = 1024 * 1024;
+/// Concurrent RPC streams across all peers.
+pub const MAX_GLOBAL_STREAMS: usize = 32;
+/// Concurrent RPC streams per peer.
+pub const MAX_PEER_STREAMS: usize = 8;
+/// Deadline for each frame read/write on an RPC stream.
+pub const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,7 +68,14 @@ impl IrohService {
             .await
             .map_err(|err| anyhow!("failed to bind iroh endpoint: {err}"))?;
         state.set_iroh_endpoint_id(endpoint.id().to_string());
-        let protocol = VelvetProtocol { state };
+        if state.config.iroh_allow_any_peer {
+            tracing::warn!("iroh_allow_any_peer is set: ANY iroh peer may call the brain RPC");
+        }
+        let protocol = VelvetProtocol {
+            state,
+            global_streams: Arc::new(Semaphore::new(MAX_GLOBAL_STREAMS)),
+            peer_streams: Arc::new(Mutex::new(HashMap::new())),
+        };
         let router = Router::builder(endpoint.clone())
             .accept(VELVET_ALPN, protocol)
             .spawn();
@@ -89,6 +105,7 @@ fn load_or_create_secret_key(path: &Path) -> Result<SecretKey> {
         std::fs::create_dir_all(parent)?;
     }
     if path.exists() {
+        crate::config::ensure_private_file(path);
         let bytes =
             std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
         let bytes: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
@@ -100,19 +117,58 @@ fn load_or_create_secret_key(path: &Path) -> Result<SecretKey> {
         return Ok(SecretKey::from_bytes(&bytes));
     }
     let key = SecretKey::generate();
-    std::fs::write(path, key.to_bytes())
-        .with_context(|| format!("failed to write {}", path.display()))?;
+    // Create atomically with 0600 so the key is never briefly world-readable.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("failed to create {}", path.display()))?;
+    std::io::Write::write_all(&mut file, &key.to_bytes())
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    file.sync_all().ok();
     Ok(key)
 }
 
 #[derive(Clone)]
 struct VelvetProtocol {
     state: Arc<BrainState>,
+    global_streams: Arc<Semaphore>,
+    peer_streams: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+}
+
+impl VelvetProtocol {
+    fn peer_semaphore(&self, peer: &str) -> Arc<Semaphore> {
+        let mut map = self.peer_streams.lock().unwrap();
+        // Forget idle peers so the map cannot grow without bound.
+        if map.len() > 256 {
+            map.retain(|_, sem| sem.available_permits() < MAX_PEER_STREAMS);
+        }
+        map.entry(peer.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_PEER_STREAMS)))
+            .clone()
+    }
+}
+
+/// A peer may use the RPC only if explicitly allowed (config), enrolled via
+/// the pairing exchange, or the operator set `iroh_allow_any_peer`.
+pub async fn iroh_peer_authorized(state: &BrainState, peer: &str) -> bool {
+    if state.config.iroh_allow_any_peer {
+        return true;
+    }
+    if state.config.iroh_allowed_peers.iter().any(|p| p == peer) {
+        return true;
+    }
+    state
+        .db
+        .enrolled_iroh_peers()
+        .await
+        .map(|peers| peers.iter().any(|p| p == peer))
+        .unwrap_or(false)
 }
 
 impl std::fmt::Debug for VelvetProtocol {
@@ -123,15 +179,31 @@ impl std::fmt::Debug for VelvetProtocol {
 
 impl ProtocolHandler for VelvetProtocol {
     async fn accept(&self, connection: iroh::endpoint::Connection) -> Result<(), AcceptError> {
+        let peer = connection.remote_id().to_string();
+        if !iroh_peer_authorized(&self.state, &peer).await {
+            tracing::warn!(%peer, "rejecting unenrolled iroh peer");
+            connection.close(403u32.into(), b"unauthorized");
+            return Ok(());
+        }
+        let peer_streams = self.peer_semaphore(&peer);
         loop {
             let stream = connection.accept_bi().await;
-            let (send, recv) = match stream {
+            let (mut send, recv) = match stream {
                 Ok(stream) => stream,
                 Err(_) => return Ok(()),
+            };
+            let (Ok(global), Ok(per_peer)) = (
+                self.global_streams.clone().try_acquire_owned(),
+                peer_streams.clone().try_acquire_owned(),
+            ) else {
+                tracing::debug!(%peer, "iroh stream limit reached; refusing stream");
+                let _ = send.reset(1u32.into());
+                continue;
             };
             let state = self.state.clone();
             let connection = connection.clone();
             tokio::spawn(async move {
+                let _permits = (global, per_peer);
                 if let Err(err) = handle_rpc_stream(state, send, recv).await {
                     tracing::debug!(error = %err, "iroh RPC stream ended with error");
                     connection.close(1u32.into(), b"rpc-error");
@@ -148,9 +220,10 @@ async fn handle_rpc_stream(
 ) -> Result<()> {
     loop {
         let mut header = [0u8; 5];
-        match recv.read_exact(&mut header).await {
-            Ok(_) => {}
-            Err(_) => return Ok(()),
+        match tokio::time::timeout(STREAM_IO_TIMEOUT, recv.read_exact(&mut header)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return Ok(()),
+            Err(_) => return Err(anyhow!("iroh RPC stream idle for {STREAM_IO_TIMEOUT:?}")),
         }
         let codec = header[0];
         let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
@@ -161,11 +234,15 @@ async fn handle_rpc_stream(
             return Err(anyhow!("unsupported iroh RPC codec byte {codec}"));
         }
         let mut payload = vec![0u8; len];
-        recv.read_exact(&mut payload).await?;
+        tokio::time::timeout(STREAM_IO_TIMEOUT, recv.read_exact(&mut payload))
+            .await
+            .map_err(|_| anyhow!("iroh RPC frame read timed out"))??;
         let request = decode_request(codec, &payload)?;
         let response = process_request(&state, request).await;
         let encoded = encode_response(codec, &response)?;
-        write_frame(&mut send, codec, &encoded).await?;
+        tokio::time::timeout(STREAM_IO_TIMEOUT, write_frame(&mut send, codec, &encoded))
+            .await
+            .map_err(|_| anyhow!("iroh RPC frame write timed out"))??;
     }
 }
 
@@ -364,6 +441,11 @@ mod tests {
             .await
             .unwrap();
         let client = Endpoint::bind(presets::Minimal).await.unwrap();
+        state
+            .db
+            .enroll_device("test-token-hash", "test client", Some(&client.id().to_string()))
+            .await
+            .unwrap();
         let conn = client
             .connect(service.endpoint().addr(), VELVET_ALPN)
             .await
@@ -384,6 +466,50 @@ mod tests {
         conn.close(0u32.into(), b"done");
         client.close().await;
         service.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn unenrolled_iroh_peer_is_rejected() {
+        let (state, dir) = test_state("reject").await;
+        let service = IrohService::start_with_preset(state.clone(), presets::Minimal)
+            .await
+            .unwrap();
+        let client = Endpoint::bind(presets::Minimal).await.unwrap();
+        assert!(!iroh_peer_authorized(&state, &client.id().to_string()).await);
+        let outcome = async {
+            let conn = client.connect(service.endpoint().addr(), VELVET_ALPN).await?;
+            let (mut send, mut recv) = conn.open_bi().await?;
+            let payload = encode_request(CODEC_JSON, &BrainRpcRequest::Pairing)?;
+            write_frame(&mut send, CODEC_JSON, &payload).await?;
+            send.finish()?;
+            read_frame(&mut recv).await
+        };
+        let result = tokio::time::timeout(Duration::from_secs(10), outcome).await;
+        assert!(
+            !matches!(result, Ok(Ok(_))),
+            "an unenrolled peer must never receive an RPC response"
+        );
+        client.close().await;
+        service.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_key_is_created_0600_and_repaired_on_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("velvet-iroh-key-{}", std::process::id()));
+        let path = dir.join("iroh.key");
+        let _ = std::fs::remove_file(&path);
+        let key = load_or_create_secret_key(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let again = load_or_create_secret_key(&path).unwrap();
+        assert_eq!(key.to_bytes(), again.to_bytes());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

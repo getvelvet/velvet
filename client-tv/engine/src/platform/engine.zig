@@ -14,23 +14,39 @@ pub const VelvetEngine = struct {
         const self = try allocator.create(VelvetEngine);
         errdefer allocator.destroy(self);
 
+        const gfx = try createGfx(allocator, width, height);
+        self.* = .{
+            .allocator = allocator,
+            .state = core.AppState.init(allocator),
+            .renderer = gfx.renderer,
+            .ui = gfx.ui,
+        };
+        return self;
+    }
+
+    const Gfx = struct { renderer: *render_mod.GlesRenderer, ui: *ui_mod.VelvetUi };
+
+    fn createGfx(allocator: std.mem.Allocator, width: i32, height: i32) !Gfx {
         const renderer = try render_mod.GlesRenderer.init(allocator, width, height);
         errdefer renderer.deinit();
-
         const ui = try ui_mod.VelvetUi.init(
             allocator,
             render_mod.text.TextAtlas.measureCallback,
             renderer.text_atlas,
         );
-        errdefer ui.deinit();
+        return .{ .renderer = renderer, .ui = ui };
+    }
 
-        self.* = .{
-            .allocator = allocator,
-            .state = core.AppState.init(allocator),
-            .renderer = renderer,
-            .ui = ui,
-        };
-        return self;
+    /// Android EGL context loss / sleep-wake / HDR switch: rebuild Clay + GL resources for the new
+    /// context while preserving all app state (screen, focus, feeds, series). GL names from the lost
+    /// context are never deleted (they may alias objects of the new context). Textures re-stream
+    /// through `load_art` as cards draw.
+    pub fn recreateGl(self: *VelvetEngine, width: i32, height: i32) !void {
+        self.ui.deinit();
+        self.renderer.deinitEx(false);
+        const gfx = try createGfx(self.allocator, width, height);
+        self.renderer = gfx.renderer;
+        self.ui = gfx.ui;
     }
 
     pub fn deinit(self: *VelvetEngine) void {
@@ -52,7 +68,7 @@ pub const VelvetEngine = struct {
         // Forward any missing/evicted artwork texture requests to the platform shell
         while (self.renderer.textures.popPendingLoad()) |art_key| {
             defer self.allocator.free(art_key);
-            var buf: [512]u8 = undefined;
+            var buf: [1024]u8 = undefined;
             var fbs = std.io.fixedBufferStream(&buf);
             const w = fbs.writer();
             if (w.writeAll("{\"cmd\":\"load_art\",\"key\":")) |_| {
@@ -128,7 +144,8 @@ pub const VelvetEngine = struct {
 // Plain-C ABI Exports (`velvet_*`) for headless/non-Android embedders
 // =============================================================================
 var global_engine: ?*VelvetEngine = null;
-var c_poll_buf: [2048]u8 = undefined;
+// 4 KB: play_stream commands carry long signed Debrid URLs.
+var c_poll_buf: [4096]u8 = undefined;
 
 pub fn getGlobal() ?*VelvetEngine {
     return global_engine;
@@ -136,8 +153,14 @@ pub fn getGlobal() ?*VelvetEngine {
 
 pub export fn velvet_init(width: i32, height: i32) callconv(.C) i32 {
     if (global_engine) |eng| {
-        eng.deinit();
-        global_engine = null;
+        // Re-init on a live engine = new EGL context: keep app state, rebuild GL + Clay only.
+        eng.recreateGl(width, height) catch {
+            eng.state.deinit();
+            eng.allocator.destroy(eng);
+            global_engine = null;
+            return -1;
+        };
+        return 0;
     }
     global_engine = VelvetEngine.init(std.heap.c_allocator, width, height) catch return -1;
     return 0;

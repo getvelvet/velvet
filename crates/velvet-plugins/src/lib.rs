@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use velvet_proto::{
     AdaptivePalette, ExternalIds, MediaItem, MediaKind, OpticalAudioBadge, ParsedRelease, StreamCandidate,
@@ -46,6 +47,19 @@ const MAX_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FETCHES_PER_CALL: u32 = 64;
 const MAX_REQUEST_BODY: usize = 1024 * 1024;
 const MAX_PLUGIN_MEMORY: usize = 128 * 1024 * 1024;
+/// Largest `.component.wasm` file the host will compile.
+pub const MAX_PLUGIN_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum number of plugins loaded from the plugin directory.
+pub const MAX_PLUGINS: usize = 32;
+/// Concurrent Cranelift compilations during load.
+const COMPILE_CONCURRENCY: usize = 4;
+/// Concurrent guest calls across all plugins.
+pub const MAX_CONCURRENT_GUEST_CALLS: usize = 16;
+/// Guest-returned lists (feed/search/stream results) are truncated to this.
+pub const MAX_GUEST_LIST_ITEMS: usize = 500;
+/// Guest-returned strings are truncated to this many bytes.
+pub const MAX_GUEST_STRING_BYTES: usize = 32 * 1024;
+const MAX_TABLE_ELEMENTS: usize = 10_000;
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -115,7 +129,7 @@ impl PluginState {
             .map(|h| (h.name, h.value))
             .collect();
         if let Some(slot) = req.auth_slot.as_deref() {
-            let injections = policy::credential_injections(slot, &url, &self.roles, &self.ctx.secrets)?;
+            let injections = policy::credential_injections(slot, &method, &url, &self.roles, &self.ctx.secrets)?;
             policy::apply_injections(&mut url, &mut headers, injections);
         }
         let timeout = match req.timeout_ms {
@@ -189,6 +203,7 @@ struct Inner {
     ctx: Arc<HostContext>,
     plugins: Vec<Arc<LoadedPlugin>>,
     ticker_stop: Arc<AtomicBool>,
+    call_permits: Arc<Semaphore>,
 }
 
 impl Drop for Inner {
@@ -204,12 +219,7 @@ impl Inner {
             roles,
             allowed_hosts,
             ctx: self.ctx.clone(),
-            limits: StoreLimitsBuilder::new()
-                .memory_size(MAX_PLUGIN_MEMORY)
-                .instances(16)
-                .tables(32)
-                .memories(4)
-                .build(),
+            limits: plugin_store_limits(),
             fetches: 0,
         };
         let mut store = Store::new(&self.engine, state);
@@ -230,13 +240,31 @@ impl Inner {
     }
 }
 
-/// Run `fut` with a deadline, flattening timeout + plugin errors into one string.
+/// One linear memory per store makes `MAX_PLUGIN_MEMORY` a true total cap.
+fn plugin_store_limits() -> StoreLimits {
+    StoreLimitsBuilder::new()
+        .memory_size(MAX_PLUGIN_MEMORY)
+        .memories(1)
+        .instances(16)
+        .tables(32)
+        .table_elements(MAX_TABLE_ELEMENTS)
+        .build()
+}
+
+/// Run `fut` with a deadline, flattening timeout + plugin errors into one
+/// string. The guest-call permit is acquired inside the deadline so a queued
+/// call cannot wait forever.
 async fn with_timeout<T>(
+    permits: &Semaphore,
     plugin_id: &str,
     limit: Duration,
     fut: impl Future<Output = wasmtime::Result<Result<T, String>>>,
 ) -> Result<T, String> {
-    match tokio::time::timeout(limit, fut).await {
+    let guarded = async {
+        let _permit = permits.acquire().await.map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        fut.await
+    };
+    match tokio::time::timeout(limit, guarded).await {
         Ok(Ok(Ok(v))) => Ok(v),
         Ok(Ok(Err(e))) => Err(format!("{plugin_id}: {e}")),
         Ok(Err(trap)) => Err(format!("{plugin_id}: trapped: {trap:#}")),
@@ -292,7 +320,13 @@ impl PluginHost {
         wit_types::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
             .map_err(|e| anyhow!("link types: {e:#}"))?;
 
-        let mut inner = Inner { engine: engine.clone(), ctx, plugins: Vec::new(), ticker_stop };
+        let mut inner = Inner {
+            engine: engine.clone(),
+            ctx,
+            plugins: Vec::new(),
+            ticker_stop,
+            call_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_GUEST_CALLS)),
+        };
 
         let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
             Ok(rd) => rd
@@ -305,13 +339,23 @@ impl PluginHost {
             }
         };
         paths.sort();
+        let paths = select_plugin_paths(paths);
 
-        // Compile in parallel on the blocking pool (Cranelift is CPU-bound).
+        // Compile in parallel on the blocking pool (Cranelift is CPU-bound),
+        // bounded so a plugin dir full of components cannot pin every core.
+        let compile_permits = Arc::new(Semaphore::new(COMPILE_CONCURRENCY));
         let mut compiles = JoinSet::new();
         for (idx, path) in paths.into_iter().enumerate() {
             let engine = engine.clone();
-            compiles.spawn_blocking(move || {
-                let res = Component::from_file(&engine, &path).map_err(|e| anyhow!("{e:#}"));
+            let permits = compile_permits.clone();
+            compiles.spawn(async move {
+                let _permit = permits.acquire_owned().await.ok();
+                let blocking_path = path.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    Component::from_file(&engine, &blocking_path).map_err(|e| anyhow!("{e:#}"))
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow!("compile task panicked: {e}")));
                 (idx, path, res)
             });
         }
@@ -404,12 +448,12 @@ impl PluginHost {
     async fn call_feed(&self, plugin: &LoadedPlugin, feed: &str, page: u32) -> Result<Vec<MediaItem>, String> {
         let PluginKind::Catalog(pre) = &plugin.kind else { return Err("not a catalog plugin".into()) };
         let mut store = self.inner.plugin_store(plugin);
-        let items = with_timeout(&plugin.info.id, CATALOG_TIMEOUT, async {
+        let items = with_timeout(&self.inner.call_permits, &plugin.info.id, CATALOG_TIMEOUT, async {
             let inst = pre.instantiate_async(&mut store).await?;
             inst.velvet_provider_catalog_provider().call_fetch_feed(&mut store, feed, page).await
         })
         .await?;
-        Ok(items.into_iter().map(media_item_from_wit).collect())
+        Ok(items.into_iter().take(MAX_GUEST_LIST_ITEMS).map(media_item_from_wit).collect())
     }
 
     /// Search every configured catalog plugin in parallel; TMDb results first,
@@ -427,7 +471,7 @@ impl PluginHost {
             set.spawn(async move {
                 let PluginKind::Catalog(pre) = &plugin.kind else { unreachable!() };
                 let mut store = inner.plugin_store(&plugin);
-                let res = with_timeout(&plugin.info.id, CATALOG_TIMEOUT, async {
+                let res = with_timeout(&inner.call_permits, &plugin.info.id, CATALOG_TIMEOUT, async {
                     let inst = pre.instantiate_async(&mut store).await?;
                     inst.velvet_provider_catalog_provider().call_search(&mut store, &query, wit_kind).await
                 })
@@ -439,7 +483,10 @@ impl PluginHost {
         let mut errors = Vec::new();
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok((order, Ok(items))) => results.push((order, items)),
+                Ok((order, Ok(mut items))) => {
+                    items.truncate(MAX_GUEST_LIST_ITEMS);
+                    results.push((order, items))
+                }
                 Ok((_, Err(e))) => errors.push(e),
                 Err(e) => errors.push(format!("search task failed: {e}")),
             }
@@ -493,7 +540,7 @@ impl PluginHost {
                 let PluginKind::Scraper(pre) = &plugin.kind else { unreachable!() };
                 let mut store = inner.plugin_store(&plugin);
                 let started = std::time::Instant::now();
-                let res = with_timeout(&plugin.info.id, SCRAPE_TIMEOUT, async {
+                let res = with_timeout(&inner.call_permits, &plugin.info.id, SCRAPE_TIMEOUT, async {
                     let inst = pre.instantiate_async(&mut store).await?;
                     inst.velvet_provider_scraper_provider().call_scrape(&mut store, &query).await
                 })
@@ -505,7 +552,10 @@ impl PluginHost {
         let mut batches = Vec::new();
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok((order, id, Ok(streams))) => batches.push((order, id, streams)),
+                Ok((order, id, Ok(mut streams))) => {
+                    streams.truncate(MAX_GUEST_LIST_ITEMS);
+                    batches.push((order, id, streams))
+                }
                 Ok((_, id, Err(e))) => tracing::warn!(plugin = %id, error = %e, "scraper failed"),
                 Err(e) => tracing::warn!(error = %e, "scraper task failed"),
             }
@@ -566,7 +616,7 @@ impl PluginHost {
             set.spawn(async move {
                 let PluginKind::Debrid(pre) = &plugin.kind else { unreachable!() };
                 let mut store = inner.plugin_store(&plugin);
-                let res = with_timeout(&plugin.info.id, CACHE_CHECK_TIMEOUT, async {
+                let res = with_timeout(&inner.call_permits, &plugin.info.id, CACHE_CHECK_TIMEOUT, async {
                     let inst = pre.instantiate_async(&mut store).await?;
                     inst.velvet_provider_debrid_provider().call_check_cache(&mut store, &hashes).await
                 })
@@ -630,7 +680,7 @@ impl PluginHost {
         for plugin in candidates {
             let PluginKind::Debrid(pre) = &plugin.kind else { continue };
             let mut store = self.inner.plugin_store(&plugin);
-            let res = with_timeout(&plugin.info.id, RESOLVE_TIMEOUT, async {
+            let res = with_timeout(&self.inner.call_permits, &plugin.info.id, RESOLVE_TIMEOUT, async {
                 let inst = pre.instantiate_async(&mut store).await?;
                 inst.velvet_provider_debrid_provider()
                     .call_resolve(&mut store, &hash, file_idx, season, episode)
@@ -639,11 +689,20 @@ impl PluginHost {
             .await;
             match res {
                 Ok(stream) if stream.direct_url.starts_with("https://") || stream.direct_url.starts_with("http://") => {
+                    if stream.direct_url.len() > MAX_GUEST_STRING_BYTES {
+                        errors.push(format!("{}: direct url too long", plugin.info.id));
+                        continue;
+                    }
                     return Ok(ResolvedPlayback {
                         direct_url: stream.direct_url,
-                        filename: stream.filename,
+                        filename: cap_opt_str(stream.filename),
                         size_bytes: stream.size_bytes,
-                        headers: stream.headers,
+                        headers: stream
+                            .headers
+                            .into_iter()
+                            .take(32)
+                            .map(|(k, v)| (cap_str(k), cap_str(v)))
+                            .collect(),
                     });
                 }
                 Ok(stream) => errors.push(format!("{}: invalid direct url '{}'", plugin.info.id, stream.direct_url)),
@@ -785,25 +844,27 @@ fn media_id(kind: MediaKind, ids: &ExternalIds) -> String {
 fn media_item_from_wit(item: wit_types::CatalogItem) -> MediaItem {
     let kind = media_kind_from_wit(item.kind);
     let ids = ExternalIds { tmdb: item.ids.tmdb, imdb: item.ids.imdb, trakt: item.ids.trakt };
+    let ids = ExternalIds { tmdb: ids.tmdb, imdb: cap_opt_str(ids.imdb), trakt: ids.trakt };
+    let backdrop = cap_url(item.backdrop_url);
     MediaItem {
         id: media_id(kind, &ids),
         ids,
         kind,
-        title: item.title,
+        title: cap_str(item.title),
         year: item.year,
         premiered: None,
-        overview: item.overview,
+        overview: cap_str(item.overview),
         rating: item.rating,
         mdblist_score: None,
         runtime_mins: item.runtime_mins,
-        certification: item.certification,
+        certification: cap_opt_str(item.certification),
         director: None,
-        genres: item.genres,
-        poster_path: item.poster_url,
-        landscape_path: item.backdrop_url.clone(),
-        backdrop_path: item.backdrop_url,
-        clearlogo_path: item.clearlogo_url,
-        trailer_youtube_key: item.trailer_youtube_key,
+        genres: item.genres.into_iter().take(32).map(cap_str).collect(),
+        poster_path: cap_url(item.poster_url),
+        landscape_path: backdrop.clone(),
+        backdrop_path: backdrop,
+        clearlogo_path: cap_url(item.clearlogo_url),
+        trailer_youtube_key: cap_opt_str(item.trailer_youtube_key),
         palette: AdaptivePalette::default(),
         progress: None,
     }
@@ -827,7 +888,7 @@ fn is_valid_info_hash(h: &str) -> bool {
 
 fn stream_candidate_from_wit(plugin_id: &str, raw: wit_types::RawStream) -> Option<StreamCandidate> {
     let info_hash = raw.info_hash.map(|h| h.trim().to_ascii_lowercase()).filter(|h| is_valid_info_hash(h));
-    let direct_url = raw.direct_url.filter(|u| u.starts_with("https://"));
+    let direct_url = raw.direct_url.filter(|u| u.starts_with("https://") && u.len() <= MAX_GUEST_STRING_BYTES);
     if info_hash.is_none() && direct_url.is_none() {
         return None;
     }
@@ -840,8 +901,8 @@ fn stream_candidate_from_wit(plugin_id: &str, raw: wit_types::RawStream) -> Opti
         id,
         provider: plugin_id.to_string(),
         debrid_provider: None,
-        raw_title: raw.title,
-        filename: raw.filename,
+        raw_title: cap_str(raw.title),
+        filename: cap_opt_str(raw.filename),
         info_hash,
         file_idx: raw.file_idx,
         direct_url,
@@ -852,6 +913,45 @@ fn stream_candidate_from_wit(plugin_id: &str, raw: wit_types::RawStream) -> Opti
         score: 0,
         optical_badge: OpticalAudioBadge::Unknown,
     })
+}
+
+/// Plugin directory entries above the size cap are skipped and the list is
+/// truncated to [`MAX_PLUGINS`].
+fn select_plugin_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for path in paths {
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_PLUGIN_FILE_BYTES => out.push(path),
+            Ok(meta) => tracing::warn!(path = %path.display(), bytes = meta.len(), "plugin exceeds size cap or is not a file; skipping"),
+            Err(e) => tracing::warn!(path = %path.display(), error = %e, "plugin unreadable; skipping"),
+        }
+        if out.len() >= MAX_PLUGINS {
+            tracing::warn!(max = MAX_PLUGINS, "plugin count cap reached; ignoring remaining plugins");
+            break;
+        }
+    }
+    out
+}
+
+/// Truncate a guest string to [`MAX_GUEST_STRING_BYTES`] on a char boundary.
+fn cap_str(mut s: String) -> String {
+    if s.len() > MAX_GUEST_STRING_BYTES {
+        let mut cut = MAX_GUEST_STRING_BYTES;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+    }
+    s
+}
+
+fn cap_opt_str(s: Option<String>) -> Option<String> {
+    s.map(cap_str)
+}
+
+/// URLs are dropped (not truncated) when oversized: a cut URL is just broken.
+fn cap_url(s: Option<String>) -> Option<String> {
+    s.filter(|u| u.len() <= MAX_GUEST_STRING_BYTES)
 }
 
 fn fnv1a(s: &str) -> u64 {
@@ -875,5 +975,60 @@ mod tests {
         assert_eq!(media_id(MediaKind::Movie, &ids), "movie:603");
         let ids = ExternalIds { tmdb: None, imdb: Some("tt0944947".into()), trakt: Some(1) };
         assert_eq!(media_id(MediaKind::Series, &ids), "series:tt0944947");
+    }
+
+    #[test]
+    fn guest_strings_and_paths_are_capped() {
+        let long = "é".repeat(MAX_GUEST_STRING_BYTES);
+        let capped = cap_str(long);
+        assert!(capped.len() <= MAX_GUEST_STRING_BYTES);
+        assert!(capped.chars().all(|c| c == 'é'));
+        assert_eq!(cap_str("short".into()), "short");
+        assert!(cap_url(Some("x".repeat(MAX_GUEST_STRING_BYTES + 1))).is_none());
+
+        let dir = std::env::temp_dir().join(format!("velvet-plugin-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..(MAX_PLUGINS + 3) {
+            let p = dir.join(format!("p{i:02}.component.wasm"));
+            std::fs::write(&p, b"\0asm").unwrap();
+            paths.push(p);
+        }
+        let big = dir.join("big.component.wasm");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_PLUGIN_FILE_BYTES + 1).unwrap();
+        let mut all = vec![big.clone()];
+        all.extend(paths);
+        let selected = select_plugin_paths(all);
+        assert_eq!(selected.len(), MAX_PLUGINS);
+        assert!(!selected.contains(&big));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn store_limits_cap_memories_and_tables() {
+        let mut config = Config::new();
+        config.wasm_component_model(true);
+        let engine = Engine::new(&config).unwrap();
+        let mut store = Store::new(&engine, plugin_store_limits());
+        store.limiter(|l| l);
+        // Two memories in one module exceed `memories(1)`.
+        let two = wasmtime::Module::new(&engine, "(module (memory 1) (memory 1))");
+        if let Ok(module) = two {
+            assert!(wasmtime::Instance::new(&mut store, &module, &[]).is_err());
+        }
+        let mut store = Store::new(&engine, plugin_store_limits());
+        store.limiter(|l| l);
+        let huge_table = wasmtime::Module::new(&engine, "(module (table 20000 funcref))").unwrap();
+        assert!(wasmtime::Instance::new(&mut store, &huge_table, &[]).is_err());
+        let mut store = Store::new(&engine, plugin_store_limits());
+        store.limiter(|l| l);
+        // 129 MiB initial memory (2064 pages) exceeds the 128 MiB cap.
+        let big_mem = wasmtime::Module::new(&engine, "(module (memory 2064))").unwrap();
+        assert!(wasmtime::Instance::new(&mut store, &big_mem, &[]).is_err());
+        let mut store = Store::new(&engine, plugin_store_limits());
+        store.limiter(|l| l);
+        let ok = wasmtime::Module::new(&engine, "(module (memory 1) (table 10 funcref))").unwrap();
+        assert!(wasmtime::Instance::new(&mut store, &ok, &[]).is_ok());
     }
 }

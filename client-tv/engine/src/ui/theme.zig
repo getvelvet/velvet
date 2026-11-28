@@ -28,6 +28,7 @@ pub const COLOR_HAIRLINE = rgba(242, 239, 234, 24);
 pub const COLOR_ACCENT = rgba(233, 218, 187, 255); // #E9DABB quiet champagne
 pub const COLOR_LAMP = rgba(233, 218, 187, 46); // 0.18 warm lamp bloom
 pub const COLOR_ON_ACCENT = rgba(18, 16, 14, 255);
+pub const N_CANVAS = [4]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 };
 pub const COLOR_TRANSPARENT = rgba(0, 0, 0, 0);
 
 // Normalized [4]f32 variants for custom payloads
@@ -40,7 +41,7 @@ pub const RGB_ACCENT = [3]f32{ 233.0 / 255.0, 218.0 / 255.0, 187.0 / 255.0 };
 // 10-foot type scale (px at 1920x1080)
 pub const SIZE_WORDMARK: u16 = 44;
 pub const SIZE_HERO_SERIF: u16 = 72;
-pub const SIZE_DRAWER_MAJOR: u16 = 42;
+pub const SIZE_DRAWER_MAJOR: u16 = 44;
 pub const SIZE_DRAWER_MINOR: u16 = 30;
 pub const SIZE_SEASON: u16 = 40;
 pub const SIZE_EPISODE_TITLE: u16 = 34;
@@ -52,8 +53,19 @@ pub const SIZE_METADATA: u16 = 25;
 pub const SIZE_SYNOPSIS: u16 = 23;
 pub const SIZE_BUTTON: u16 = 24;
 pub const SIZE_BODY: u16 = 22;
-pub const SIZE_HINT: u16 = 20;
+pub const SIZE_HINT: u16 = 22; // readable couch hints at ten feet
 pub const SIZE_CLOCK: u16 = 26;
+pub const SIZE_MICRO_CAPS: u16 = 18;
+pub const SIZE_OPTICAL: u16 = 20;
+
+/// Font id carrying explicit tracking in em (bit layout shared with `render/text.zig`):
+/// bits 0..5 base font, bit 6 explicit-tracking flag, bits 8..15 signed quarter pixels.
+pub fn tracked(base: u16, size: u16, em: f32) u16 {
+    const q_f = std.math.clamp(@round(em * @as(f32, @floatFromInt(size)) * 4.0), -128.0, 127.0);
+    const q: i8 = @intFromFloat(q_f);
+    const qb: u8 = @bitCast(q);
+    return (base & 0x3F) | 0x40 | (@as(u16, qb) << 8);
+}
 
 pub fn rgba(r: f32, g: f32, b: f32, a: f32) clay.Clay_Color {
     return .{ .r = r, .g = g, .b = b, .a = a };

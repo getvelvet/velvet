@@ -51,16 +51,14 @@ impl ReqwestTransport {
             .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(3))
             .dns_resolver(Arc::new(PublicOnlyResolver))
+            // Never leak the (possibly key-bearing) URL in a Referer header.
+            .referer(false)
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                let same_host = attempt
+                let allowed = attempt
                     .previous()
                     .first()
-                    .is_some_and(|first| first.host_str() == attempt.url().host_str());
-                if attempt.previous().len() > 3 || attempt.url().scheme() != "https" || !same_host {
-                    attempt.stop()
-                } else {
-                    attempt.follow()
-                }
+                    .is_some_and(|first| redirect_hop_allowed(first, attempt.url(), attempt.previous().len()));
+                if allowed { attempt.follow() } else { attempt.stop() }
             }))
             .build()?;
         Ok(Self { client })
@@ -97,6 +95,29 @@ impl HttpTransport for ReqwestTransport {
             Ok(OutboundResponse { status, headers, body })
         })
     }
+}
+
+/// Maximum redirect hops followed for a plugin request.
+pub(crate) const MAX_REDIRECT_HOPS: usize = 3;
+
+/// A redirect is followed only within the hop budget and only when the next
+/// hop has the *same origin* as the authorized request: scheme, normalized
+/// host and effective port all match (so `https://api.x` → `https://api.x:8443`
+/// or → `http://api.x` stops), and it carries no userinfo. Because credentials
+/// are only ever attached to the original authorized origin, stopping on any
+/// mismatch means `Authorization`/key headers never travel cross-origin.
+pub(crate) fn redirect_hop_allowed(original: &Url, next: &Url, previous_hops: usize) -> bool {
+    if previous_hops > MAX_REDIRECT_HOPS {
+        return false;
+    }
+    if next.scheme() != "https" || !next.username().is_empty() || next.password().is_some() {
+        return false;
+    }
+    let host = |u: &Url| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+    original.scheme() == next.scheme()
+        && host(original).is_some()
+        && host(original) == host(next)
+        && original.port_or_known_default() == next.port_or_known_default()
 }
 
 struct PublicOnlyResolver;
@@ -158,5 +179,24 @@ mod tests {
         for ip in ["1.1.1.1", "104.16.0.1", "2606:4700::1111"] {
             assert!(is_public_ip(ip.parse().unwrap()), "{ip} should be allowed");
         }
+    }
+
+    #[test]
+    fn redirects_require_same_scheme_host_and_port() {
+        let orig = Url::parse("https://api.real-debrid.com/rest/1.0/torrents/info/1").unwrap();
+        let ok = Url::parse("https://API.real-debrid.com./rest/1.0/torrents/info/2").unwrap();
+        let ok_port = Url::parse("https://api.real-debrid.com:443/x").unwrap();
+        assert!(redirect_hop_allowed(&orig, &ok, 1));
+        assert!(redirect_hop_allowed(&orig, &ok_port, 1));
+        for bad in [
+            "https://api.real-debrid.com:8443/x",
+            "http://api.real-debrid.com/x",
+            "https://evil.example.com/x",
+            "https://user:pw@api.real-debrid.com/x",
+            "https://real-debrid.com/x",
+        ] {
+            assert!(!redirect_hop_allowed(&orig, &Url::parse(bad).unwrap(), 1), "{bad} must stop");
+        }
+        assert!(!redirect_hop_allowed(&orig, &ok, MAX_REDIRECT_HOPS + 1));
     }
 }

@@ -128,7 +128,7 @@ pub fn cache_image_bytes(
     key: &[u8],
     bytes: &[u8],
 ) -> Result<CachedArtwork> {
-    let img = image::load_from_memory(bytes).context("failed to decode source artwork")?;
+    let img = decode_limited(bytes)?;
     cache_image(data_dir, variant, key, &img)
 }
 
@@ -163,6 +163,82 @@ pub fn cache_image(
     })
 }
 
+/// Largest encoded artwork body we will download (image-bomb / disk guard).
+pub const MAX_ARTWORK_BYTES: usize = 10 * 1024 * 1024;
+/// Largest decoded dimension accepted from upstream artwork.
+pub const MAX_ARTWORK_DIMENSION: u32 = 4096;
+/// Decoder allocation ceiling.
+pub const MAX_ARTWORK_ALLOC: u64 = 64 * 1024 * 1024;
+const MAX_ARTWORK_REDIRECTS: usize = 3;
+
+/// Decode untrusted image bytes with explicit dimension + allocation limits.
+pub fn decode_limited(bytes: &[u8]) -> Result<DynamicImage> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ARTWORK_DIMENSION);
+    limits.max_image_height = Some(MAX_ARTWORK_DIMENSION);
+    limits.max_alloc = Some(MAX_ARTWORK_ALLOC);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .context("failed to sniff source artwork format")?;
+    reader.limits(limits);
+    reader.decode().context("failed to decode source artwork")
+}
+
+/// HTTP client for artwork prewarming: public-IP-only DNS answers (no
+/// loopback / RFC1918 / link-local / metadata / CGNAT / multicast /
+/// IPv4-mapped tricks) and a redirect policy that re-validates every hop.
+pub fn public_artwork_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("velvet-artwork/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(10))
+        .dns_resolver(std::sync::Arc::new(PublicOnlyResolver))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if redirect_allowed(attempt.url(), attempt.previous().len()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()
+        .context("failed to build artwork HTTP client")
+}
+
+/// A redirect hop is followed only while under the hop limit and only to a
+/// URL that passes [`validate_artwork_url`].
+pub fn redirect_allowed(next: &reqwest::Url, previous_hops: usize) -> bool {
+    previous_hops <= MAX_ARTWORK_REDIRECTS && validate_artwork_url(next.as_str()).is_ok()
+}
+
+/// Artwork URLs must be `https`, on the default port, carry no userinfo, and
+/// name a public DNS hostname (no IP literals or local suffixes).
+pub fn validate_artwork_url(raw: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).context("invalid artwork url")?;
+    if url.scheme() != "https" {
+        return Err(anyhow!("artwork url must use https"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(anyhow!("artwork url must not carry credentials"));
+    }
+    if url.port().is_some_and(|port| port != 443) {
+        return Err(anyhow!("artwork url must use port 443"));
+    }
+    let host = match url.host() {
+        Some(url::Host::Domain(domain)) => domain.trim_end_matches('.').to_ascii_lowercase(),
+        Some(_) => return Err(anyhow!("artwork url must not use an IP literal")),
+        None => return Err(anyhow!("artwork url has no host")),
+    };
+    if !host.contains('.')
+        || host == "localhost"
+        || [".localhost", ".local", ".internal", ".lan", ".home.arpa", ".localdomain"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+    {
+        return Err(anyhow!("artwork host {host} is local"));
+    }
+    Ok(url)
+}
+
 pub async fn fetch_and_cache(
     client: &reqwest::Client,
     data_dir: &Path,
@@ -182,17 +258,100 @@ pub async fn fetch_and_cache(
             });
         }
     }
-    let bytes = client
+    let parsed = validate_artwork_url(url)?;
+    let bytes = download_capped(client, parsed, MAX_ARTWORK_BYTES).await?;
+    let data_dir = data_dir.to_path_buf();
+    let key = url.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || cache_image_bytes(&data_dir, variant, &key, &bytes))
+        .await
+        .context("artwork decode task panicked")?
+}
+
+/// GET `url`, streaming the body and aborting as soon as it exceeds `cap`.
+pub async fn download_capped(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    cap: usize,
+) -> Result<Vec<u8>> {
+    let mut response = client
         .get(url)
         .send()
         .await
-        .with_context(|| format!("failed to fetch artwork {url}"))?
+        .map_err(|err| anyhow!("failed to fetch artwork: {}", err.without_url()))?
         .error_for_status()
-        .with_context(|| format!("artwork fetch returned an error status for {url}"))?
-        .bytes()
+        .map_err(|err| anyhow!("artwork fetch returned an error status: {}", err.without_url()))?;
+    if response
+        .content_length()
+        .is_some_and(|len| len > cap as u64)
+    {
+        return Err(anyhow!("artwork body exceeds {cap} bytes"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .context("failed to read artwork response body")?;
-    cache_image_bytes(data_dir, variant, url.as_bytes(), &bytes)
+        .map_err(|err| anyhow!("failed to read artwork body: {}", err.without_url()))?
+    {
+        if body.len() + chunk.len() > cap {
+            return Err(anyhow!("artwork body exceeds {cap} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|addr| is_public_ip(addr.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("{host} resolved only to non-public addresses").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// True for globally routable unicast addresses only.
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
+                || (seg[0] == 0x64 && seg[1] == 0xff9b)
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8))
+        }
+    }
 }
 
 pub fn write_demo_artwork_set(
@@ -677,6 +836,114 @@ mod tests {
             assert!(decoded.width() <= variant.target_size().0);
             assert!(decoded.height() <= variant.target_size().1);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn artwork_url_validation_blocks_ssrf_targets() {
+        assert!(validate_artwork_url("https://image.tmdb.org/t/p/w500/x.jpg").is_ok());
+        assert!(validate_artwork_url("https://image.tmdb.org:443/t/p/w500/x.jpg").is_ok());
+        for bad in [
+            "http://image.tmdb.org/x.jpg",
+            "https://169.254.169.254/latest/meta-data",
+            "https://127.0.0.1/x.png",
+            "https://[::1]/x.png",
+            "https://localhost/x.png",
+            "https://nas.local/x.png",
+            "https://image.tmdb.org:8443/x.jpg",
+            "https://user:pw@image.tmdb.org/x.jpg",
+            "https://intranet/x.jpg",
+            "file:///etc/passwd",
+        ] {
+            assert!(validate_artwork_url(bad).is_err(), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn redirects_revalidate_every_hop_and_cap_hops() {
+        let good = reqwest::Url::parse("https://cdn.example.com/a.jpg").unwrap();
+        let downgrade = reqwest::Url::parse("http://cdn.example.com/a.jpg").unwrap();
+        let metadata = reqwest::Url::parse("https://169.254.169.254/").unwrap();
+        assert!(redirect_allowed(&good, 1));
+        assert!(redirect_allowed(&good, 3));
+        assert!(!redirect_allowed(&good, 4), "more than 3 redirect hops must stop");
+        assert!(!redirect_allowed(&downgrade, 1));
+        assert!(!redirect_allowed(&metadata, 1));
+    }
+
+    #[test]
+    fn public_ip_filter_rejects_private_and_mapped_ranges() {
+        for ip in [
+            "127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.1.1", "169.254.169.254",
+            "100.64.0.1", "100.127.255.1", "224.0.0.1", "0.0.0.0", "::1", "fe80::1",
+            "fd12::1", "::ffff:10.0.0.1", "::ffff:169.254.169.254",
+        ] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip} must be rejected");
+        }
+        for ip in ["1.1.1.1", "151.101.1.1", "2606:4700::1111"] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip} should be allowed");
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_oversized_dimensions() {
+        let img = DynamicImage::ImageRgb8(RgbImage::new(MAX_ARTWORK_DIMENSION + 1, 2));
+        let mut buf = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode_limited(&buf).is_err());
+        let ok = DynamicImage::ImageRgb8(RgbImage::new(64, 64));
+        let mut buf = Vec::new();
+        ok.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(decode_limited(&buf).unwrap().width(), 64);
+    }
+
+    async fn serve_body_once(body: Vec<u8>, advertise_length: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            let head = if advertise_length {
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+            } else {
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string()
+            };
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&body).await;
+            let _ = sock.shutdown().await;
+        });
+        format!("http://{addr}/art.png")
+    }
+
+    #[tokio::test]
+    async fn download_cap_aborts_large_bodies_with_or_without_length() {
+        let client = reqwest::Client::new();
+        for advertise in [true, false] {
+            let url = serve_body_once(vec![7u8; 4096], advertise).await;
+            let err = download_capped(&client, reqwest::Url::parse(&url).unwrap(), 1024)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("exceeds"), "{err}");
+        }
+        let url = serve_body_once(vec![1u8; 512], true).await;
+        let ok = download_capped(&client, reqwest::Url::parse(&url).unwrap(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(ok.len(), 512);
+    }
+
+    #[tokio::test]
+    async fn fetch_and_cache_refuses_unsafe_urls_before_any_request() {
+        let dir = temp_dir("ssrf");
+        let client = public_artwork_client().unwrap();
+        let err = fetch_and_cache(&client, &dir, ArtworkVariant::Poster, "https://127.0.0.1/x.png")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("IP literal"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

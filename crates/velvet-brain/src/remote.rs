@@ -3,6 +3,13 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+
+/// Per-connection outbound queue depth; a client that falls this far behind
+/// is evicted instead of growing memory without bound.
+pub const CONNECTION_QUEUE: usize = 64;
+/// Maximum simultaneous WebSocket clients.
+pub const MAX_CONNECTIONS: usize = 32;
 use uuid::Uuid;
 use velvet_proto::{ConnectedDeviceSummary, DeviceProfile, RemoteEvent};
 
@@ -18,7 +25,7 @@ struct HubInner {
 }
 
 struct ConnectionEntry {
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::Sender<String>,
     device_id: Option<String>,
 }
 
@@ -29,19 +36,30 @@ struct DeviceEntry {
 }
 
 impl RemoteHub {
-    pub fn connect(&self) -> (Uuid, mpsc::UnboundedReceiver<String>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    /// Register a new client, or `None` when [`MAX_CONNECTIONS`] are open.
+    pub fn connect(&self) -> Option<(Uuid, mpsc::Receiver<String>)> {
+        let (tx, rx) = mpsc::channel(CONNECTION_QUEUE);
         let id = Uuid::new_v4();
-        self.inner.lock().unwrap().connections.insert(
-            id,
-            ConnectionEntry {
-                tx,
-                device_id: None,
-            },
-        );
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.connections.len() >= MAX_CONNECTIONS {
+                return None;
+            }
+            inner.connections.insert(
+                id,
+                ConnectionEntry {
+                    tx,
+                    device_id: None,
+                },
+            );
+        }
         let snapshot = self.device_list_message();
         self.send_to_connection(id, snapshot);
-        (id, rx)
+        Some((id, rx))
+    }
+
+    pub fn connection_count(&self) -> usize {
+        self.inner.lock().unwrap().connections.len()
     }
 
     pub fn disconnect(&self, connection_id: Uuid) {
@@ -72,7 +90,7 @@ impl RemoteHub {
             RemoteEvent::DeviceState {
                 device_id,
                 device_name,
-                screen: _,
+                screen,
                 now_playing,
             } => {
                 {
@@ -88,12 +106,14 @@ impl RemoteHub {
                                     model: "unknown".into(),
                                     online: true,
                                     now_playing: None,
+                                    screen: None,
                                 },
                                 connection_id: Some(source),
                             });
                     entry.summary.name = device_name;
                     entry.summary.online = true;
                     entry.summary.now_playing = now_playing;
+                    entry.summary.screen = Some(screen).filter(|s| !s.is_empty());
                     entry.connection_id = Some(source);
                 }
                 self.broadcast_device_list();
@@ -135,6 +155,7 @@ impl RemoteHub {
                         model: profile.model.clone(),
                         online: true,
                         now_playing: None,
+                        screen: None,
                     },
                     connection_id: Some(connection_id),
                 },
@@ -159,6 +180,7 @@ impl RemoteHub {
                     model: profile.model.clone(),
                     online: false,
                     now_playing: None,
+                    screen: None,
                 },
                 connection_id: None,
             });
@@ -180,12 +202,25 @@ impl RemoteHub {
             .lock()
             .unwrap()
             .connections
-            .values()
-            .map(|connection| connection.tx.clone())
+            .iter()
+            .map(|(id, connection)| (*id, connection.tx.clone()))
             .collect::<Vec<_>>();
-        for tx in senders {
-            let _ = tx.send(message.clone());
+        let mut slow = Vec::new();
+        for (id, tx) in senders {
+            if let Err(TrySendError::Full(_)) = tx.try_send(message.clone()) {
+                slow.push(id);
+            }
         }
+        for id in slow {
+            self.evict(id);
+        }
+    }
+
+    /// Drop a client whose queue is full. Dropping its sender ends the
+    /// socket's writer task, which closes the WebSocket.
+    fn evict(&self, connection_id: Uuid) {
+        tracing::warn!(%connection_id, "evicting slow remote client (outbound queue full)");
+        self.disconnect(connection_id);
     }
 
     pub fn broadcast_progress(&self, progress: &velvet_proto::WatchProgress) {
@@ -222,7 +257,9 @@ impl RemoteHub {
             .get(&connection_id)
             .map(|connection| connection.tx.clone());
         if let Some(tx) = tx {
-            let _ = tx.send(message);
+            if let Err(TrySendError::Full(_)) = tx.try_send(message) {
+                self.evict(connection_id);
+            }
         }
     }
 }
@@ -253,8 +290,8 @@ mod tests {
     #[tokio::test]
     async fn routes_targeted_remote_events_to_registered_tv() {
         let hub = RemoteHub::default();
-        let (tv_id, mut tv_rx) = hub.connect();
-        let (_remote_id, mut remote_rx) = hub.connect();
+        let (tv_id, mut tv_rx) = hub.connect().unwrap();
+        let (_remote_id, mut remote_rx) = hub.connect().unwrap();
         let profile = DeviceProfile::fire_tv_aftdct31("tv-1");
         hub.handle_event(tv_id, RemoteEvent::RegisterDevice { profile });
 
@@ -297,8 +334,8 @@ mod tests {
     #[tokio::test]
     async fn device_disconnect_broadcasts_offline_device_list() {
         let hub = RemoteHub::default();
-        let (tv_conn, _tv_rx) = hub.connect();
-        let (_remote_conn, mut remote_rx) = hub.connect();
+        let (tv_conn, _tv_rx) = hub.connect().unwrap();
+        let (_remote_conn, mut remote_rx) = hub.connect().unwrap();
         hub.handle_event(
             tv_conn,
             RemoteEvent::RegisterDevice {
@@ -310,5 +347,41 @@ mod tests {
         let message = remote_rx.recv().await.unwrap();
         assert!(message.contains("sabrina-1"));
         assert!(message.contains("\"online\":false"));
+    }
+
+    #[tokio::test]
+    async fn slow_clients_are_evicted_and_connections_are_capped() {
+        let hub = RemoteHub::default();
+        let (slow_id, _slow_rx) = hub.connect().unwrap();
+        // Never drain: the queue fills and the next send evicts the client.
+        for i in 0..(CONNECTION_QUEUE + 2) {
+            hub.broadcast_raw(format!("msg-{i}"));
+        }
+        assert_eq!(hub.connection_count(), 0, "slow client {slow_id} must be evicted");
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            held.push(hub.connect().expect("under the cap"));
+        }
+        assert!(hub.connect().is_none(), "connection cap must reject client #33");
+        hub.disconnect(held.pop().unwrap().0);
+        assert!(hub.connect().is_some());
+    }
+
+    #[tokio::test]
+    async fn device_state_screen_is_tracked_in_summary() {
+        let hub = RemoteHub::default();
+        let (tv, _rx) = hub.connect().unwrap();
+        hub.handle_event(
+            tv,
+            RemoteEvent::DeviceState {
+                device_id: "tv-9".into(),
+                device_name: "Den".into(),
+                screen: "detail".into(),
+                now_playing: None,
+            },
+        );
+        let device = hub.devices().into_iter().find(|d| d.device_id == "tv-9").unwrap();
+        assert_eq!(device.screen.as_deref(), Some("detail"));
     }
 }

@@ -300,13 +300,17 @@ class VelvetBrainClient(
             override fun onResponse(call: Call, response: Response) {
                 val result = try {
                     response.use {
-                        val text = it.body?.string().orEmpty()
                         if (it.isSuccessful) {
-                            Result.success(text)
+                            val body = it.body
+                            Result.success(
+                                if (body == null) "" else BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES),
+                            )
                         } else {
                             Result.failure(IOException("HTTP ${it.code} ${request.url.encodedPath}"))
                         }
                     }
+                } catch (e: ResponseTooLargeException) {
+                    Result.failure(e) // it answered, so the brain is reachable
                 } catch (e: IOException) {
                     return onFailure(call, e)
                 }

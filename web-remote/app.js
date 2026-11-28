@@ -77,11 +77,41 @@
     }
   }
 
+  /* ---------- Optional pairing (brains started with VELVET_REQUIRE_AUTH=1) ---------- */
+
+  /** Bearer token from the one-time pairing exchange; absent on open LAN brains. */
+  let authToken = readPreference("velvet.token");
+
+  /** `/remote#pair=123456` exchanges the code once, then forgets it. */
+  async function pairFromHash() {
+    const params = new URLSearchParams(location.hash.replace(/^#/, ""));
+    const code = params.get("pair");
+    if (!code) return;
+    history.replaceState(null, "", location.pathname + location.search);
+    try {
+      const response = await fetch("/api/v1/pairing/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ code, device_name: "Web Remote" }),
+      });
+      if (!response.ok) return;
+      const body = await response.json();
+      if (typeof body.token === "string") {
+        authToken = body.token;
+        writePreference("velvet.token", authToken);
+      }
+    } catch { /* pairing is optional; the socket reports the outcome */ }
+  }
+
+  function authHeaders(extra) {
+    return authToken ? { ...extra, Authorization: `Bearer ${authToken}` } : extra;
+  }
+
   async function getJson(path, signal) {
     const timeout = AbortSignal.timeout ? AbortSignal.timeout(12000) : null;
     const signals = [signal, timeout].filter(Boolean);
     const combined = signals.length > 1 && AbortSignal.any ? AbortSignal.any(signals) : signals[0];
-    const response = await fetch(path, { signal: combined, headers: { Accept: "application/json" } });
+    const response = await fetch(path, { signal: combined, headers: authHeaders({ Accept: "application/json" }) });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     return response.json();
   }
@@ -101,7 +131,8 @@
     setLinkState(everConnected ? "reconnecting" : "connecting");
 
     const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-    const next = new WebSocket(`${scheme}//${location.host}/ws/remote`);
+    const query = authToken ? `?token=${encodeURIComponent(authToken)}` : "";
+    const next = new WebSocket(`${scheme}//${location.host}/ws/remote${query}`);
     socket = next;
 
     next.addEventListener("open", () => {
@@ -185,6 +216,7 @@
           name: entry.name || "TV",
           model: entry.model || "",
           online: entry.online === true,
+          ...(typeof entry.screen === "string" ? { screen: entry.screen } : {}),
           ...(entry.online === true ? nowPlayingChanges(entry.device_id, entry.now_playing) : { nowPlaying: null }),
         });
       }
@@ -868,5 +900,5 @@
   document.head.append(fonts);
 
   render();
-  connect();
+  pairFromHash().finally(connect);
 })();

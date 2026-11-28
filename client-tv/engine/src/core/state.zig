@@ -7,7 +7,11 @@ const json_parse = @import("json_parse.zig");
 pub const MAX_CARD_ANIM: usize = 64;
 pub const MAX_EPISODE_ANIM: usize = 64;
 pub const FOCUS_SCALE_TARGET: f32 = 1.06;
-pub const UNFOCUSED_DIM: f32 = 0.58;
+pub const FOCUS_SCALE_LANDSCAPE: f32 = 1.035;
+/// Unfocused posters breathe at 80% (screening-gallery wall; the ring + bloom carry focus).
+pub const UNFOCUSED_DIM: f32 = 0.80;
+/// Feed / series / season / trailer requests that never answer are released after this long.
+pub const REQUEST_TIMEOUT_SECS: f32 = 12.0;
 pub const OUT_OF_GRID_DIM: f32 = 0.86;
 pub const TRAILER_DWELL_THRESHOLD_SECS: f32 = 1.8;
 pub const OSD_AUTO_HIDE_SECS: f32 = 4.0;
@@ -21,12 +25,14 @@ pub const POSTER_ROW_PITCH: f32 = 424.0; // 384 + 40 gap
 pub const LANDSCAPE_W: f32 = 552.0;
 pub const LANDSCAPE_H: f32 = 310.0;
 pub const LANDSCAPE_ROW_PITCH: f32 = 354.0; // 310 + 44 gap
-pub const SEARCH_POSTER_W: f32 = 240.0;
-pub const SEARCH_POSTER_H: f32 = 360.0;
-pub const SEARCH_ROW_PITCH: f32 = 400.0;
+// Search: five balanced columns filling 628..1832 (216 * 5 + 31 * 4 = 1204).
+pub const SEARCH_POSTER_W: f32 = 216.0;
+pub const SEARCH_POSTER_H: f32 = 324.0;
+pub const SEARCH_GAP_X: f32 = 31.0;
+pub const SEARCH_ROW_PITCH: f32 = 364.0;
 pub const EPISODE_ROW_COMPACT: f32 = 124.0;
 pub const EPISODE_ROW_EXPANDED: f32 = 236.0;
-pub const EPISODE_ROW_GAP: f32 = 12.0;
+pub const EPISODE_ROW_GAP: f32 = 22.0;
 pub const SEASON_ROW_H: f32 = 84.0;
 pub const SOURCE_ROW_PITCH: f32 = 98.0; // 86px row + 12px gap
 
@@ -39,7 +45,7 @@ pub const KEYBOARD_COLS: usize = 6;
 pub const KEYBOARD_GRID_KEYS: usize = 36;
 pub const KEYBOARD_ACTIONS = [_][]const u8{ "SPACE", "DEL", "CLEAR" };
 pub const KEYBOARD_TOTAL_KEYS: usize = KEYBOARD_GRID_KEYS + KEYBOARD_ACTIONS.len;
-pub const SEARCH_COLS: usize = 4;
+pub const SEARCH_COLS: usize = 5;
 
 pub const SETTINGS_COUNT: usize = 3;
 
@@ -100,6 +106,11 @@ pub const SourcePickerState = struct {
     title_len: usize = 0,
     return_zone: types.FocusZone = .content_grid,
     response: ?types.StreamResolveResponse = null,
+    /// The viewer backed out while a resolve was still pending: its late reply must not reopen the picker.
+    dismissed_pending: bool = false,
+    // Target of the pending/visible picker (used to play the chosen stream and for OSD context)
+    season: ?u16 = null,
+    episode: ?u16 = null,
 
     pub fn mediaId(self: *const SourcePickerState) []const u8 {
         return self.media_id_buf[0..self.media_id_len];
@@ -138,6 +149,9 @@ pub const SeriesState = struct {
     next_up: ?types.NextUpEpisode = null,
     active_season: u16 = 1,
     loading: bool = false,
+    /// The last series/season request failed or timed out (distinct from a successful empty season).
+    load_failed: bool = false,
+    loading_secs: f32 = 0.0,
     tmdb_id: u64 = 0,
     media_id_buf: [96]u8 = undefined,
     media_id_len: usize = 0,
@@ -164,6 +178,8 @@ pub const SeriesState = struct {
         self.next_up = null;
         self.active_season = 1;
         self.loading = false;
+        self.load_failed = false;
+        self.loading_secs = 0.0;
         self.tmdb_id = 0;
         self.media_id_len = 0;
     }
@@ -197,6 +213,11 @@ pub const AppState = struct {
     feed_page: u32 = 0,
     feed_has_more: bool = false,
     feed_loading: bool = false,
+    feed_loading_secs: f32 = 0.0,
+    /// Key of the feed request in flight (a reply for it clears `feed_loading` even if the tab moved on).
+    pending_feed_key_buf: [96]u8 = undefined,
+    pending_feed_key_len: usize = 0,
+    feed_failed: bool = false,
     discovery: ?types.DiscoveryCatalog = null,
     genre_idx: usize = 0,
     list_idx: usize = 0,
@@ -214,6 +235,8 @@ pub const AppState = struct {
     series_return_mode: types.ScreenMode = .browse,
     series_return_zone: types.FocusZone = .content_grid,
     episode_expand: [MAX_EPISODE_ANIM]motion.SmoothFloat = [_]motion.SmoothFloat{motion.SmoothFloat.init(0.0, 0.22)} ** MAX_EPISODE_ANIM,
+    /// Absolute episode row owning each expansion slot (slots are idx % 64; untagged rows read as collapsed).
+    episode_expand_tag: [MAX_EPISODE_ANIM]usize = [_]usize{std.math.maxInt(usize)} ** MAX_EPISODE_ANIM,
     episode_scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.22),
 
     // On-screen search
@@ -247,6 +270,8 @@ pub const AppState = struct {
     trailer_active: bool = false,
     trailer_surface_ready: bool = false,
     trailer_requested_for_focus: bool = false,
+    /// Seconds since play_trailer was sent without the surface going live (startup deadline).
+    trailer_wait_secs: f32 = 0.0,
 
     // Source Picker modal overlay
     source_picker: SourcePickerState = .{},
@@ -255,6 +280,11 @@ pub const AppState = struct {
     playback: types.PlaybackState = .{},
     osd_alpha: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
     playback_return_zone: types.FocusZone = .content_grid,
+    /// What the engine last asked the shell to play (OSD "Sources" resolves for THIS, not the browse focus).
+    last_play_media_buf: [96]u8 = undefined,
+    last_play_media_len: usize = 0,
+    last_play_season: ?u16 = null,
+    last_play_episode: ?u16 = null,
 
     // Settings toggles (auto-trailer dwell disabled by default; Trailer key still triggers on demand)
     optical_spdif_mode: bool = true,
@@ -306,12 +336,18 @@ pub const AppState = struct {
             if (h.rails.len > 0 and std.mem.eql(u8, h.rails[0].id, "search")) {
                 const rail_title = h.rails[0].title;
                 const prefix = "Search: ";
+                var from_remote = false;
                 if (std.mem.startsWith(u8, rail_title, prefix)) {
                     const remote_q = std.mem.trim(u8, rail_title[prefix.len..], " ");
                     const local_q = std.mem.trim(u8, self.searchQuery(), " ");
-                    if (!std.mem.eql(u8, remote_q, local_q)) self.setSearchQueryRaw(remote_q);
+                    if (!std.mem.eql(u8, remote_q, local_q)) {
+                        self.setSearchQueryRaw(remote_q);
+                        from_remote = true;
+                    }
                 }
-                if (self.screen_mode == .browse and !self.playback.active and !self.source_picker.open and self.section != .search) {
+                // Only a phone-typed query navigates; a late reply to our own on-screen query must not
+                // drag the viewer back to Search after they left it.
+                if (from_remote and self.screen_mode == .browse and !self.playback.active and !self.source_picker.open and self.section != .search) {
                     self.section = .search;
                     self.drawer.set(false, self.reduced_motion);
                     self.focus_zone = .search_keyboard;
@@ -321,17 +357,54 @@ pub const AppState = struct {
         }
         self.clampSelection();
         self.syncFocusTargets(false);
+        if (self.section == .search) {
+            // Results replaced: snap scroll to the new grid, and leave an emptied results grid.
+            if (self.focus_zone == .search_results and self.gridCount() == 0) self.focus_zone = .search_keyboard;
+            self.snapGridScroll();
+        }
+    }
+
+    pub fn pendingFeedKey(self: *const AppState) []const u8 {
+        return self.pending_feed_key_buf[0..self.pending_feed_key_len];
+    }
+
+    /// True while a page request for the feed the viewer is looking at is still in flight.
+    pub fn feedPendingForCurrent(self: *const AppState) bool {
+        if (!self.feed_loading) return false;
+        var want_buf: [96]u8 = undefined;
+        const want = self.desiredFeedKey(&want_buf);
+        return want.len > 0 and std.mem.eql(u8, want, self.pendingFeedKey());
+    }
+
+    /// Shell reported (or timed out) a failed feed request: release paging so the next move can retry.
+    pub fn onFeedFailed(self: *AppState) void {
+        self.feed_loading = false;
+        self.feed_loading_secs = 0.0;
+        self.pending_feed_key_len = 0;
+        self.feed_failed = true;
     }
 
     /// `velvet_proto::FeedPageResponse` — replaces (append=false) or extends (append=true) the active feed.
     pub fn setFeedJson(self: *AppState, json_bytes: []const u8, append: bool) !void {
-        var page = try json_parse.parseFeedPage(self.allocator, json_bytes);
+        var page = json_parse.parseFeedPage(self.allocator, json_bytes) catch |err| {
+            // Empty / error body: never leave paging deadlocked behind `feed_loading`.
+            self.onFeedFailed();
+            return err;
+        };
         var page_owned = true;
         defer if (page_owned) page.deinit(self.allocator);
+
+        // Any reply for the request in flight completes it, even if the viewer has moved to another tab.
+        if (self.feed_loading and std.mem.eql(u8, page.feed, self.pendingFeedKey())) {
+            self.feed_loading = false;
+            self.feed_loading_secs = 0.0;
+            self.pending_feed_key_len = 0;
+        }
 
         var want_buf: [96]u8 = undefined;
         const want = self.desiredFeedKey(&want_buf);
         if (want.len == 0 or !std.mem.eql(u8, page.feed, want)) return; // stale page for another tab/section
+        self.feed_failed = false;
 
         if (append) {
             const feed: *types.HomeRail = if (self.feed) |*f| f else return;
@@ -382,6 +455,7 @@ pub const AppState = struct {
         self.feed_loading = false;
         self.clampSelection();
         self.syncFocusTargets(false);
+        self.snapGridScroll(); // dataset replaced: never animate from a deep scroll into a short grid
     }
 
     pub fn setDiscoveryJson(self: *AppState, json_bytes: []const u8) !void {
@@ -394,7 +468,10 @@ pub const AppState = struct {
 
     /// Accepts EITHER `SeriesDetailResponse` or `SeasonEpisodesResponse`.
     pub fn setSeriesJson(self: *AppState, json_bytes: []const u8) !void {
-        var payload = try json_parse.parseSeriesPayload(self.allocator, json_bytes);
+        var payload = json_parse.parseSeriesPayload(self.allocator, json_bytes) catch |err| {
+            self.onSeriesFailed();
+            return err;
+        };
         switch (payload) {
             .detail => |*d| {
                 if (!self.seriesMatches(d.item.id, d.item.ids.tmdb orelse 0)) {
@@ -432,6 +509,8 @@ pub const AppState = struct {
                 self.series.episodes = s.episodes;
                 s.episodes = &.{};
                 self.series.loading = false;
+                self.series.load_failed = false;
+                self.series.loading_secs = 0.0;
                 self.allocator.free(s.media_id);
                 self.allocator.free(s.name);
                 self.episode_idx = self.pickInitialEpisode();
@@ -440,8 +519,26 @@ pub const AppState = struct {
         }
     }
 
+    /// Series/season request failed or timed out: show a retryable state instead of "Loading…" forever.
+    pub fn onSeriesFailed(self: *AppState) void {
+        if (!self.series.loading) return;
+        self.series.loading = false;
+        self.series.load_failed = true;
+        self.series.loading_secs = 0.0;
+    }
+
     pub fn setStreamsJson(self: *AppState, json_bytes: []const u8) !void {
-        const resp = try json_parse.parseStreamResolveResponse(self.allocator, json_bytes);
+        var resp = json_parse.parseStreamResolveResponse(self.allocator, json_bytes) catch |err| {
+            self.source_picker.loading = false;
+            return err;
+        };
+        // The viewer dismissed this request (Back while resolving): drop the late reply.
+        if (self.source_picker.dismissed_pending and !self.source_picker.open) {
+            self.source_picker.dismissed_pending = false;
+            resp.deinit(self.allocator);
+            return;
+        }
+        self.source_picker.dismissed_pending = false;
         if (self.source_picker.response) |*old| old.deinit(self.allocator);
         self.source_picker.response = resp;
         self.source_picker.loading = false;
@@ -466,10 +563,11 @@ pub const AppState = struct {
     ) void {
         const was_active = self.playback.active;
         const was_paused = self.playback.paused;
+        const was_trailer_live = self.trailer_surface_ready;
         self.playback.active = playing;
         self.playback.paused = paused;
-        self.playback.pos_secs = @max(0.0, pos_secs);
-        self.playback.dur_secs = @max(0.0, dur_secs);
+        self.playback.pos_secs = types.sanitizeSecs(pos_secs);
+        self.playback.dur_secs = types.sanitizeSecs(dur_secs);
         self.playback.setTitle(title);
         self.playback.setBadge(badge);
 
@@ -489,17 +587,27 @@ pub const AppState = struct {
             }
         } else {
             const is_trailer_live = std.mem.eql(u8, badge, "TRAILER");
-            // Only trust a live trailer surface we actually asked for (late callbacks after stop_trailer are ignored).
-            self.trailer_surface_ready = is_trailer_live and self.trailer_active;
-            if (badge.len == 0 and !is_trailer_live) {
+            const is_terminal = std.mem.eql(u8, badge, "TRAILER_STOPPED") or
+                std.mem.eql(u8, badge, "TRAILER_FAILED") or
+                std.mem.eql(u8, badge, "TRAILER_ENDED");
+            if (is_terminal or (badge.len == 0 and was_trailer_live)) {
+                // Trailer failed, finished or was stopped: restore the static still cleanly.
+                self.trailer_active = false;
                 self.trailer_surface_ready = false;
+                self.trailer_wait_secs = 0.0;
+            } else {
+                // Only trust a live trailer surface we actually asked for (late callbacks after stop_trailer are ignored).
+                self.trailer_surface_ready = is_trailer_live and self.trailer_active;
+                if (self.trailer_surface_ready) self.trailer_wait_secs = 0.0;
             }
             if (was_active) {
                 self.playback.osd_timer = 0.0;
                 self.osd_alpha.setTarget(0.0, self.reduced_motion);
-                if (!self.source_picker.open) {
-                    self.focus_zone = self.playback_return_zone;
+                if (self.source_picker.open) {
+                    // Playback stopped underneath the picker: close it and return to the screen below.
+                    self.closeSourcePicker();
                 }
+                self.focus_zone = self.playback_return_zone;
             }
         }
     }
@@ -759,8 +867,10 @@ pub const AppState = struct {
     }
 
     /// Enqueues a JSON command string for the platform host (`nativePollCommand`).
+    /// Commands are stored as pure-ASCII JSON (non-ASCII escaped as \uXXXX / surrogate pairs) so the
+    /// JNI `NewStringUTF` (Modified UTF-8) can never abort on emoji or 4-byte characters in titles.
     pub fn pushCommand(self: *AppState, json_str: []const u8) void {
-        const copy = self.allocator.dupe(u8, json_str) catch return;
+        const copy = escapeJsonNonAscii(self.allocator, json_str) catch return;
         self.commands.append(copy) catch {
             self.allocator.free(copy);
         };
@@ -877,10 +987,10 @@ pub const AppState = struct {
         self.genre_idx = 0;
         self.list_idx = 0;
         self.settings_idx = 0;
-        self.grid_scroll_y.setTarget(0.0, self.reduced_motion);
         if (next.isBrowsable() and self.tab != .continue_watching) self.requestFeed(1, false);
         self.clampSelection();
         self.syncFocusTargets(false);
+        self.snapGridScroll();
     }
 
     // ---------------------------------------------------------------- Tabs & category strip
@@ -889,7 +999,6 @@ pub const AppState = struct {
         self.stopTrailerIfActive();
         self.tab = t;
         self.focused_item_idx = 0;
-        self.grid_scroll_y.setTarget(0.0, self.reduced_motion);
         if (t != .continue_watching) {
             var key_buf: [96]u8 = undefined;
             const want = self.desiredFeedKey(&key_buf);
@@ -897,6 +1006,7 @@ pub const AppState = struct {
             if (!cached) self.requestFeed(1, false);
         }
         self.syncFocusTargets(false);
+        self.snapGridScroll();
     }
 
     fn handleTopTabsDpad(self: *AppState, action: types.DpadAction) void {
@@ -956,9 +1066,9 @@ pub const AppState = struct {
 
     fn onCategoryChanged(self: *AppState) void {
         self.focused_item_idx = 0;
-        self.grid_scroll_y.setTarget(0.0, self.reduced_motion);
         self.requestFeed(1, false);
         self.syncFocusTargets(false);
+        self.snapGridScroll();
     }
 
     // ---------------------------------------------------------------- Grid (Browse & Search results)
@@ -1003,7 +1113,10 @@ pub const AppState = struct {
                 self.syncFocusTargets(false);
             },
             .down => {
-                if (count > 0) {
+                if (count == 0) {
+                    self.maybeLoadMore();
+                    self.retryFeedIfMissing();
+                } else {
                     const next_row = self.focused_item_idx + cols;
                     if (next_row < count) {
                         self.focused_item_idx = next_row;
@@ -1064,15 +1177,30 @@ pub const AppState = struct {
     /// Seamless infinite scroll: request the next page when focus is within 2 rows of the bottom.
     fn maybeLoadMore(self: *AppState) void {
         if (!self.isFeedActive()) return;
-        if (!self.feed_has_more or self.feed_loading) return;
+        if (!self.feed_has_more or self.feedPendingForCurrent()) return;
         const count = self.gridCount();
-        if (count == 0) return;
+        if (count == 0) {
+            // An empty first page that still reports has_more must not halt pagination.
+            self.requestFeed(self.feed_page + 1, true);
+            return;
+        }
         const cols = self.gridColumns();
         const rows = (count + cols - 1) / cols;
         const row = self.focused_item_idx / cols;
         if (rows - 1 - @min(row, rows - 1) <= 2) {
             self.requestFeed(self.feed_page + 1, true);
         }
+    }
+
+    /// The current genre/list/trending feed never arrived (failed or timed out): ask again.
+    fn retryFeedIfMissing(self: *AppState) void {
+        if (self.tab == .continue_watching or !self.section.isBrowsable()) return;
+        if (self.feedPendingForCurrent()) return;
+        var key_buf: [96]u8 = undefined;
+        const want = self.desiredFeedKey(&key_buf);
+        if (want.len == 0) return;
+        const cached = if (self.feed) |*f| std.mem.eql(u8, f.id, want) else false;
+        if (!cached) self.requestFeed(1, false);
     }
 
     fn requestFeed(self: *AppState, page: u32, append: bool) void {
@@ -1087,6 +1215,11 @@ pub const AppState = struct {
         std.fmt.format(w, ",\"page\":{d},\"append\":{s}}}", .{ page, if (append) "true" else "false" }) catch return;
         self.pushCommand(fbs.getWritten());
         self.feed_loading = true;
+        self.feed_loading_secs = 0.0;
+        self.feed_failed = false;
+        const n = @min(key.len, self.pending_feed_key_buf.len);
+        @memcpy(self.pending_feed_key_buf[0..n], key[0..n]);
+        self.pending_feed_key_len = n;
     }
 
     // ---------------------------------------------------------------- Settings
@@ -1209,6 +1342,7 @@ pub const AppState = struct {
                     self.search_filter = @enumFromInt(cur - 1);
                     self.focused_item_idx = 0;
                     self.syncFocusTargets(false);
+                    self.snapGridScroll();
                 } else {
                     self.openDrawer();
                 }
@@ -1218,6 +1352,7 @@ pub const AppState = struct {
                     self.search_filter = @enumFromInt(cur + 1);
                     self.focused_item_idx = 0;
                     self.syncFocusTargets(false);
+                    self.snapGridScroll();
                 } else {
                     self.enterSearchResults();
                 }
@@ -1329,6 +1464,7 @@ pub const AppState = struct {
         self.series.tmdb_id = item.ids.tmdb orelse parseTrailingId(item.id);
         self.series.setMediaId(item.id);
         self.series.loading = true;
+        self.series.loading_secs = 0.0;
         self.series_return_mode = return_mode;
         if (return_mode == .browse) self.series_return_zone = self.focus_zone;
         self.screen_mode = .series_detail;
@@ -1336,14 +1472,30 @@ pub const AppState = struct {
         self.season_idx = 0;
         self.episode_idx = 0;
         self.syncSeriesTargets(true);
+        self.emitLoadSeries();
+    }
 
+    fn emitLoadSeries(self: *AppState) void {
         var buf: [256]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
         const w = fbs.writer();
         std.fmt.format(w, "{{\"cmd\":\"load_series\",\"tmdb_id\":{d},\"media_id\":", .{self.series.tmdb_id}) catch return;
-        std.json.encodeJsonString(item.id, .{}, w) catch return;
+        std.json.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
         w.writeAll("}") catch return;
         self.pushCommand(fbs.getWritten());
+        self.series.loading = true;
+        self.series.load_failed = false;
+        self.series.loading_secs = 0.0;
+    }
+
+    /// Re-asks for whatever the episode pane is missing (series detail or the active season).
+    fn retrySeriesLoad(self: *AppState) void {
+        if (self.series.loading) return;
+        if (self.series.seasons.len == 0) {
+            self.emitLoadSeries();
+        } else {
+            self.selectSeason(self.series.active_season);
+        }
     }
 
     pub fn closeSeries(self: *AppState) void {
@@ -1407,7 +1559,11 @@ pub const AppState = struct {
                 }
             },
             .select, .play_pause => {
-                if (self.focusedEpisode()) |ep| self.emitPlayEpisode(ep);
+                if (self.focusedEpisode()) |ep| {
+                    self.emitPlayEpisode(ep);
+                } else if (self.series.load_failed) {
+                    self.retrySeriesLoad();
+                }
             },
             .long_select => {
                 if (self.focusedEpisode()) |ep| {
@@ -1434,7 +1590,8 @@ pub const AppState = struct {
             .select, .right => {
                 if (n > 0) {
                     const want = self.series.seasons[@min(self.season_idx, n - 1)].season_number;
-                    if (want != self.series.active_season) self.selectSeason(want);
+                    // Reselecting a season whose load failed retries it.
+                    if (want != self.series.active_season or (self.series.episodes.len == 0 and !self.series.loading)) self.selectSeason(want);
                 }
                 self.focus_zone = .series_episodes;
                 self.syncSeriesTargets(false);
@@ -1449,6 +1606,8 @@ pub const AppState = struct {
         types.freeEpisodes(self.allocator, self.series.episodes);
         self.series.episodes = &.{};
         self.series.loading = true;
+        self.series.load_failed = false;
+        self.series.loading_secs = 0.0;
         self.episode_idx = 0;
         self.syncSeriesTargets(true);
         var buf: [128]u8 = undefined;
@@ -1456,10 +1615,24 @@ pub const AppState = struct {
         self.pushCommand(cmd);
     }
 
+    /// Expansion (0..1) of absolute episode row `idx`; slots alias every 64 rows, so a slot only counts
+    /// for the row that currently owns it (One Piece: row 64 never expands row 0).
+    pub fn episodeExpand(self: *const AppState, idx: usize) f32 {
+        const slot = idx % MAX_EPISODE_ANIM;
+        if (self.episode_expand_tag[slot] != idx) return 0.0;
+        return self.episode_expand[slot].value;
+    }
+
     fn syncSeriesTargets(self: *AppState, snap: bool) void {
         const s = snap or self.reduced_motion;
+        const focus_slot = self.episode_idx % MAX_EPISODE_ANIM;
+        if (self.series.episodes.len > 0 and self.episode_expand_tag[focus_slot] != self.episode_idx) {
+            // Re-tag the slot for the newly focused row, starting collapsed so it springs open cleanly.
+            self.episode_expand_tag[focus_slot] = self.episode_idx;
+            self.episode_expand[focus_slot].snap(0.0);
+        }
         for (0..MAX_EPISODE_ANIM) |i| {
-            const target: f32 = if (i == self.episode_idx % MAX_EPISODE_ANIM and self.series.episodes.len > 0) 1.0 else 0.0;
+            const target: f32 = if (i == focus_slot and self.series.episodes.len > 0) 1.0 else 0.0;
             if (s) self.episode_expand[i].snap(target) else self.episode_expand[i].setTarget(target, false);
         }
         const pitch = EPISODE_ROW_COMPACT + EPISODE_ROW_GAP;
@@ -1538,13 +1711,9 @@ pub const AppState = struct {
                 },
                 .audio => self.pushCommand("{\"cmd\":\"cycle_audio\"}"),
                 .subtitles => self.pushCommand("{\"cmd\":\"cycle_subtitle\"}"),
-                .sources => {
-                    if (self.contextItem()) |item| self.openSourcePickerFor(item);
-                },
+                .sources => self.openSourcePickerForPlayback(),
             },
-            .long_select => {
-                if (self.contextItem()) |item| self.openSourcePickerFor(item);
-            },
+            .long_select => self.openSourcePickerForPlayback(),
             .back => {
                 self.pushCommand("{\"cmd\":\"stop\"}");
                 self.playback.active = false;
@@ -1553,6 +1722,27 @@ pub const AppState = struct {
             },
             else => {},
         }
+    }
+
+    pub fn lastPlayMediaId(self: *const AppState) []const u8 {
+        return self.last_play_media_buf[0..self.last_play_media_len];
+    }
+
+    /// OSD "Sources": resolve for the session that is actually playing (title/episode started from the
+    /// phone or a different season than the browse focus), falling back to the context item.
+    fn openSourcePickerForPlayback(self: *AppState) void {
+        if (self.last_play_media_len > 0) {
+            const title = if (self.playback.title().len > 0) self.playback.title() else self.lastPlayMediaId();
+            var tbuf: [160]u8 = undefined;
+            const t = tbuf[0..types.utf8FloorLen(title, tbuf.len)];
+            @memcpy(t, title[0..t.len]);
+            var mbuf: [96]u8 = undefined;
+            const m = mbuf[0..self.last_play_media_len];
+            @memcpy(m, self.lastPlayMediaId());
+            self.openSourcePicker(m, t, self.last_play_season, self.last_play_episode);
+            return;
+        }
+        if (self.contextItem()) |item| self.openSourcePickerFor(item);
     }
 
     pub fn openSourcePickerFor(self: *AppState, item: *const types.MediaItem) void {
@@ -1569,6 +1759,9 @@ pub const AppState = struct {
         if (!self.source_picker.open) self.source_picker.return_zone = self.focus_zone;
         self.source_picker.open = true;
         self.source_picker.loading = true;
+        self.source_picker.dismissed_pending = false;
+        self.source_picker.season = season;
+        self.source_picker.episode = episode;
         self.source_picker.selected_idx = 0;
         self.source_picker.scroll_y.snap(0.0);
         if (self.source_picker.response) |*old| old.deinit(self.allocator);
@@ -1590,13 +1783,19 @@ pub const AppState = struct {
 
     pub fn closeSourcePicker(self: *AppState) void {
         const was_open = self.source_picker.open;
+        // Back while still resolving: remember to drop the late reply instead of reopening.
+        if (was_open and self.source_picker.loading) self.source_picker.dismissed_pending = true;
         self.source_picker.open = false;
         self.source_picker.loading = false;
         self.source_picker.overlay_alpha.setTarget(0.0, self.reduced_motion);
         if (self.playback.active) {
             self.focus_zone = .playback_osd;
         } else if (was_open) {
-            self.focus_zone = self.source_picker.return_zone;
+            var z = self.source_picker.return_zone;
+            // Opened from the OSD but playback has since ended: never strand focus on an invisible OSD.
+            if (z == .playback_osd or z == .source_picker) z = self.playback_return_zone;
+            if (z == .playback_osd or z == .source_picker) z = self.sectionHomeZone();
+            self.focus_zone = z;
         }
     }
 
@@ -1645,10 +1844,11 @@ pub const AppState = struct {
         const count = self.gridCount();
         const focus_slot = cardSlot(self.focused_item_idx);
         const s = snap or self.reduced_motion;
+        const landscape = self.isLandscapeMode();
 
         for (0..MAX_CARD_ANIM) |i| {
             const is_focused = in_grid and count > 0 and i == focus_slot;
-            const target_scale: f32 = if (is_focused) FOCUS_SCALE_TARGET else 1.0;
+            const target_scale: f32 = if (!is_focused) 1.0 else if (landscape) FOCUS_SCALE_LANDSCAPE else FOCUS_SCALE_TARGET;
             const target_lum: f32 = if (is_focused) 1.0 else if (in_grid) UNFOCUSED_DIM else OUT_OF_GRID_DIM;
             const target_halo: f32 = if (is_focused) 1.0 else 0.0;
             self.card_anims[i].scale.setTarget(target_scale, s);
@@ -1658,20 +1858,39 @@ pub const AppState = struct {
 
         // Scroll so the focused row is always fully framed (one row visible under the hero,
         // the next row peeking below so the wall reads as infinite).
-        if (count > 0) {
-            const cols = self.gridColumns();
-            const row = self.focused_item_idx / cols;
-            const target_scroll: f32 = if (self.section == .search)
-                (if (row >= 1) @as(f32, @floatFromInt(row - 1)) * SEARCH_ROW_PITCH else 0.0)
-            else if (self.isLandscapeMode())
-                @as(f32, @floatFromInt(row)) * LANDSCAPE_ROW_PITCH
-            else
-                @as(f32, @floatFromInt(row)) * POSTER_ROW_PITCH;
-            self.grid_scroll_y.setTarget(target_scroll, s);
-        } else {
-            self.grid_scroll_y.setTarget(0.0, s);
-        }
+        self.grid_scroll_y.setTarget(self.gridScrollTarget(), s);
         self.syncBackdrop(snap);
+    }
+
+    pub fn gridRowPitch(self: *const AppState) f32 {
+        if (self.section == .search) return SEARCH_ROW_PITCH;
+        if (self.isLandscapeMode()) return LANDSCAPE_ROW_PITCH;
+        return POSTER_ROW_PITCH;
+    }
+
+    /// Scroll that frames the focused row (one row under the hero, the next peeking below).
+    pub fn gridScrollTarget(self: *const AppState) f32 {
+        const count = self.gridCount();
+        if (count == 0) return 0.0;
+        const cols = self.gridColumns();
+        const row = @min(self.focused_item_idx, count - 1) / cols;
+        const pitch = self.gridRowPitch();
+        if (self.section == .search) return if (row >= 1) @as(f32, @floatFromInt(row - 1)) * pitch else 0.0;
+        return @as(f32, @floatFromInt(row)) * pitch;
+    }
+
+    /// Largest scroll offset that still shows a row of the current grid.
+    pub fn gridMaxScroll(self: *const AppState) f32 {
+        const count = self.gridCount();
+        if (count == 0) return 0.0;
+        const rows = (count + self.gridColumns() - 1) / self.gridColumns();
+        return @as(f32, @floatFromInt(rows - 1)) * self.gridRowPitch();
+    }
+
+    /// Dataset / tab / screen swap: jump straight to the new target (no stale deep scroll animating
+    /// over a shorter grid).
+    pub fn snapGridScroll(self: *AppState) void {
+        self.grid_scroll_y.snap(self.gridScrollTarget());
     }
 
     fn syncBackdrop(self: *AppState, snap: bool) void {
@@ -1719,6 +1938,23 @@ pub const AppState = struct {
         self.source_picker.scroll_y.step(dt, self.reduced_motion);
         self.source_picker.overlay_alpha.step(dt, self.reduced_motion);
         self.osd_alpha.step(dt, self.reduced_motion);
+
+        // Request deadlines: dropped network replies never deadlock paging, seasons or the trailer stage.
+        if (self.feed_loading) {
+            self.feed_loading_secs += dt;
+            if (self.feed_loading_secs >= REQUEST_TIMEOUT_SECS) self.onFeedFailed();
+        }
+        if (self.series.loading) {
+            self.series.loading_secs += dt;
+            if (self.series.loading_secs >= REQUEST_TIMEOUT_SECS) self.onSeriesFailed();
+        }
+        if (self.trailer_active and !self.trailer_surface_ready) {
+            self.trailer_wait_secs += dt;
+            if (self.trailer_wait_secs >= REQUEST_TIMEOUT_SECS) {
+                self.trailer_active = false;
+                self.trailer_wait_secs = 0.0;
+            }
+        }
 
         // Instant Trailer dwell timer (Browse poster wall only)
         if (self.instant_trailer_enabled and
@@ -1778,7 +2014,24 @@ pub const AppState = struct {
         self.emitPlayMediaRaw(self.series.mediaId(), ep.season, ep.episode, false);
     }
 
+    fn rememberPlay(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16) void {
+        if (media_id.len == 0) return;
+        const n = @min(media_id.len, self.last_play_media_buf.len);
+        std.mem.copyForwards(u8, self.last_play_media_buf[0..n], media_id[0..n]);
+        self.last_play_media_len = n;
+        self.last_play_season = season;
+        self.last_play_episode = episode;
+    }
+
+    /// Test hook: record a play started outside the browse grid (phone remote, episode row).
+    pub fn rememberPlayForTest(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16) void {
+        self.rememberPlay(media_id, season, episode);
+    }
+
     fn emitPlayMediaRaw(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16, from_beginning: bool) void {
+        // Starting playback may trigger an unsolicited "choose a source" picker if no stream auto-plays.
+        self.source_picker.dismissed_pending = false;
+        self.rememberPlay(media_id, season, episode);
         var buf: [512]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
         const w = fbs.writer();
@@ -1792,7 +2045,9 @@ pub const AppState = struct {
     }
 
     fn emitPlayStream(self: *AppState, cand: *const types.StreamCandidate) void {
-        var buf: [1024]u8 = undefined;
+        self.rememberPlay(self.source_picker.mediaId(), self.source_picker.season, self.source_picker.episode);
+        // 4 KB: signed Debrid URLs routinely exceed 1 KB and must never truncate.
+        var buf: [4096]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
         const w = fbs.writer();
         w.writeAll("{\"cmd\":\"play_stream\",\"stream_id\":") catch return;
@@ -1812,6 +2067,7 @@ pub const AppState = struct {
     /// `framed == true` targets the Detail sheet's 16:9 cinema stage (`rect` in 1920x1080 virtual coords).
     fn emitPlayTrailer(self: *AppState, item: *const types.MediaItem, muted: bool, framed: bool) void {
         self.trailer_active = true;
+        self.trailer_wait_secs = 0.0;
         var buf: [512]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
         const w = fbs.writer();
@@ -1876,4 +2132,105 @@ pub fn hashSeed(s: []const u8) u32 {
         h *%= 16777619;
     }
     return h;
+}
+
+/// Re-encodes JSON text as pure ASCII: every non-ASCII codepoint becomes `\uXXXX` (UTF-16 surrogate
+/// pairs above U+FFFF); invalid UTF-8 becomes `�`. Safe for JNI `NewStringUTF` (Modified UTF-8),
+/// which aborts the process on 4-byte sequences. Only valid for JSON whose non-ASCII lives in strings.
+pub fn escapeJsonNonAscii(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+    var ascii = true;
+    for (src) |b| {
+        if (b >= 0x80) {
+            ascii = false;
+            break;
+        }
+    }
+    if (ascii) return allocator.dupe(u8, src);
+
+    var out = try std.ArrayList(u8).initCapacity(allocator, src.len + 32);
+    errdefer out.deinit();
+    const w = out.writer();
+    var i: usize = 0;
+    while (i < src.len) {
+        const b = src[i];
+        if (b < 0x80) {
+            try out.append(b);
+            i += 1;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(b) catch {
+            try w.writeAll("\\ufffd");
+            i += 1;
+            continue;
+        };
+        if (i + n > src.len) {
+            try w.writeAll("\\ufffd");
+            i += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(src[i .. i + n]) catch {
+            try w.writeAll("\\ufffd");
+            i += 1;
+            continue;
+        };
+        if (cp <= 0xFFFF) {
+            try std.fmt.format(w, "\\u{x:0>4}", .{@as(u16, @intCast(cp))});
+        } else {
+            const v = cp - 0x10000;
+            const hi: u16 = @intCast(0xD800 + (v >> 10));
+            const lo: u16 = @intCast(0xDC00 + (v & 0x3FF));
+            try std.fmt.format(w, "\\u{x:0>4}\\u{x:0>4}", .{ hi, lo });
+        }
+        i += n;
+    }
+    return out.toOwnedSlice();
+}
+
+/// Converts JNI Modified UTF-8 (`GetStringUTFChars`: supplementary characters as CESU-8 surrogate
+/// pairs, NUL as C0 80) to standard UTF-8 so std.json accepts emoji in titles/overviews.
+/// Returns null when the input needs no conversion (the common, allocation-free path).
+pub fn modifiedUtf8ToUtf8(allocator: std.mem.Allocator, src: []const u8) !?[]u8 {
+    var needs = false;
+    for (src) |b| {
+        if (b == 0xED or b == 0xC0) {
+            needs = true;
+            break;
+        }
+    }
+    if (!needs) return null;
+    var out = try std.ArrayList(u8).initCapacity(allocator, src.len);
+    errdefer out.deinit();
+    var i: usize = 0;
+    while (i < src.len) {
+        const b = src[i];
+        if (b == 0xC0 and i + 1 < src.len and src[i + 1] == 0x80) {
+            try out.append(' '); // embedded NUL: never valid raw inside JSON
+            i += 2;
+            continue;
+        }
+        if (b == 0xED and i + 2 < src.len and (src[i + 1] & 0xF0) == 0xA0) {
+            // High surrogate; expect a low surrogate right after.
+            if (i + 5 < src.len and src[i + 3] == 0xED and (src[i + 4] & 0xF0) == 0xB0) {
+                const hi: u21 = 0xD000 | (@as(u21, src[i + 1] & 0x3F) << 6) | (src[i + 2] & 0x3F);
+                const lo: u21 = 0xD000 | (@as(u21, src[i + 4] & 0x3F) << 6) | (src[i + 5] & 0x3F);
+                const cp: u21 = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                var enc: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(cp, &enc) catch 0;
+                try out.appendSlice(enc[0..n]);
+                i += 6;
+                continue;
+            }
+            try out.appendSlice("\xEF\xBF\xBD");
+            i += 3;
+            continue;
+        }
+        if (b == 0xED and i + 2 < src.len and (src[i + 1] & 0xF0) == 0xB0) {
+            try out.appendSlice("\xEF\xBF\xBD"); // lone low surrogate
+            i += 3;
+            continue;
+        }
+        try out.append(b);
+        i += 1;
+    }
+    return try out.toOwnedSlice();
 }

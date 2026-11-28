@@ -11,5 +11,6 @@ image.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+url.workspace = true
 tracing.workspace = true
 velvet-proto = { path = "../velvet-proto" }

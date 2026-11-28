@@ -25,11 +25,23 @@ pub const QUAD_VERT_SRC =
     \\}
 ;
 
-/// 1. SDF Rounded Rectangle + Vertical Gradient + Inset Border + Soft Optical Focus Halo + Optional Fill Bar
-pub const SDF_RECT_FRAG_SRC =
-    \\#version 300 es
-    \\precision highp float;
+
+/// Interleaved gradient noise dither (+-1 LSB) — kills 8-bit banding on obsidian ramps — and a static
+/// warm film grain hash for atmospheric surfaces. Spliced into fragment shaders after the precision line.
+pub const DITHER_GLSL =
+    \\float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+    \\float grainHash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+    \\vec3 dither8(vec3 c) { return c + (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0); }
     \\
+;
+
+fn withDither(comptime body: []const u8) []const u8 {
+    const head = "#version 300 es\nprecision highp float;\n";
+    return head ++ DITHER_GLSL ++ body;
+}
+
+/// 1. SDF Rounded Rectangle + Vertical Gradient + Inset Border + Soft Optical Focus Halo + Optional Fill Bar
+pub const SDF_RECT_FRAG_SRC = withDither(
     \\in vec2 vUv;
     \\in vec2 vLocalPx;
     \\
@@ -95,11 +107,16 @@ pub const SDF_RECT_FRAG_SRC =
     \\    }
     \\
     \\    if (col.a < 0.002) discard;
+    \\    // Dither scaled by coverage so translucent glass/plates also land within +-1 LSB of the final pixel
+    \\    col.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(col.a, 0.25);
     \\    fragColor = col;
     \\}
-;
+);
 
-/// 2A. Offscreen 9-tap Separable Gaussian Blur + Crossfade Pass
+/// 2A. Offscreen 9-tap separable Gaussian blur + crossfade pass (240x135 FBO).
+/// Every pass samples at (u, 1 - v): FBO rows are bottom-up, so this keeps the "v = 0 is the image top"
+/// convention of uploaded art on every pass (the old odd pass count left the blur upside down).
+/// Taps are accumulated in linear light (square on read, sqrt on write) so blurs never darken.
 pub const BLUR_FRAG_SRC =
     \\#version 300 es
     \\precision highp float;
@@ -109,33 +126,34 @@ pub const BLUR_FRAG_SRC =
     \\uniform sampler2D uTex0;
     \\uniform sampler2D uTex1;
     \\uniform float uCrossfade; // >= 0: blend uTex0 -> uTex1 (pass 0); < 0: pure blur uTex0
-    \\uniform vec2 uDirection;  // (stepX, 0) or (0, stepY)
+    \\uniform vec2 uDirection;  // (stepX, 0) or (0, stepY) in uv units
     \\
     \\out vec4 fragColor;
     \\
+    \\vec3 lin(vec3 c) { return c * c; }
+    \\
     \\void main() {
+    \\    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
     \\    if (uCrossfade >= 0.0) {
-    \\        vec4 a = texture(uTex0, vUv);
-    \\        vec4 b = texture(uTex1, vUv);
-    \\        fragColor = mix(a, b, clamp(uCrossfade, 0.0, 1.0));
+    \\        vec3 a = lin(texture(uTex0, uv).rgb);
+    \\        vec3 b = lin(texture(uTex1, uv).rgb);
+    \\        fragColor = vec4(sqrt(mix(a, b, clamp(uCrossfade, 0.0, 1.0))), 1.0);
     \\        return;
     \\    }
-    \\    vec4 acc = texture(uTex0, vUv) * 0.2270270270;
-    \\    acc += texture(uTex0, vUv + uDirection * 1.3846153846) * 0.3162162162;
-    \\    acc += texture(uTex0, vUv - uDirection * 1.3846153846) * 0.3162162162;
-    \\    acc += texture(uTex0, vUv + uDirection * 3.2307692308) * 0.0702702703;
-    \\    acc += texture(uTex0, vUv - uDirection * 3.2307692308) * 0.0702702703;
-    \\    fragColor = acc;
+    \\    vec3 acc = lin(texture(uTex0, uv).rgb) * 0.2270270270;
+    \\    acc += lin(texture(uTex0, uv + uDirection * 1.3846153846).rgb) * 0.3162162162;
+    \\    acc += lin(texture(uTex0, uv - uDirection * 1.3846153846).rgb) * 0.3162162162;
+    \\    acc += lin(texture(uTex0, uv + uDirection * 3.2307692308).rgb) * 0.0702702703;
+    \\    acc += lin(texture(uTex0, uv - uDirection * 3.2307692308).rgb) * 0.0702702703;
+    \\    fragColor = vec4(sqrt(acc), 1.0);
     \\}
 ;
 
 /// 2B. Ambient Backdrop Composite — Projection Room warm obsidian (#0A0908) with
-/// mode 0: Studio Sol full-bleed hero art (right/top) fading cleanly to obsidian left & bottom,
-/// mode 1: calm obsidian with a whisper of blurred art, mode 2: Fable editorial umber left column.
-pub const BACKDROP_COMP_FRAG_SRC =
-    \\#version 300 es
-    \\precision highp float;
-    \\
+/// mode 0: full-bleed hero art (right/top) on clean obsidian ground behind the title column,
+/// mode 1: calm obsidian with a whisper of blurred art, mode 2: editorial umber left column.
+/// The item's ambient palette lifts the floor by at most ~8% (desaturated), the mineral floor stays dominant.
+pub const BACKDROP_COMP_FRAG_SRC = withDither(
     \\in vec2 vUv;
     \\
     \\uniform sampler2D uBlurTex;
@@ -154,40 +172,44 @@ pub const BACKDROP_COMP_FRAG_SRC =
     \\
     \\void main() {
     \\    vec3 blurred = texture(uBlurTex, vUv).rgb;
-    \\    vec3 col = CANVAS;
+    \\    // Ambient tint: heavily damped + desaturated toward warm grey, capped at ~8% lift over the floor.
+    \\    float ambL = dot(uAmbientRgb, vec3(0.2126, 0.7152, 0.0722));
+    \\    vec3 amb = mix(vec3(ambL), uAmbientRgb, 0.45) * vec3(1.0, 0.96, 0.90);
+    \\    vec3 floorCol = CANVAS + amb * 0.08;
+    \\    vec3 col = floorCol;
     \\    if (uMode < 0.5) {
-    \\        vec3 sharp = mix(texture(uSharpTex0, vUv).rgb, texture(uSharpTex1, vUv).rgb, clamp(uCrossfade, 0.0, 1.0));
-    \\        vec3 art = mix(blurred, sharp, 0.82);
-    \\        float xMask = smoothstep(0.20, 0.66, vUv.x);
-    \\        float yMask = 1.0 - smoothstep(uHeroFrac * 0.58, uHeroFrac * 1.04, vUv.y);
+    \\        vec3 sharp = mix(texture(uSharpTex0, vUv, -0.5).rgb, texture(uSharpTex1, vUv, -0.5).rgb, clamp(uCrossfade, 0.0, 1.0));
+    \\        vec3 art = mix(blurred, sharp, 0.95);
+    \\        // Title & synopsis column (x < ~770px) sits on clean obsidian; art holds through the tab bar.
+    \\        float xMask = smoothstep(0.40, 0.66, vUv.x);
+    \\        float yMask = 1.0 - smoothstep(uHeroFrac * 0.70, uHeroFrac * 1.06, vUv.y);
     \\        float vis = xMask * yMask;
-    \\        col = mix(CANVAS, art * 0.94, vis * 0.96);
+    \\        col = mix(floorCol, art * 0.95, vis * 0.97);
     \\        // Soft top vignette so the wordmark & clock always sit on calm ground
-    \\        col = mix(col, CANVAS, (1.0 - smoothstep(0.0, 0.14, vUv.y)) * 0.45);
+    \\        col = mix(col, floorCol, (1.0 - smoothstep(0.0, 0.14, vUv.y)) * 0.45);
     \\        // Faint ambient spill under the hero keeps the poster wall from feeling pasted on
-    \\        col += blurred * (1.0 - yMask) * 0.045;
+    \\        col += blurred * (1.0 - yMask) * 0.035 * smoothstep(0.15, 0.75, vUv.x);
     \\    } else if (uMode < 1.5) {
     \\        float aura = exp(-length((vUv - vec2(0.80, 0.18)) * vec2(1.25, 1.0)) * 2.6);
-    \\        col = mix(CANVAS, blurred * 0.55 + CANVAS * 0.45, aura * 0.28);
+    \\        col = mix(floorCol, blurred * 0.55 + floorCol * 0.45, aura * 0.28);
     \\    } else {
     \\        float left = 1.0 - smoothstep(0.30, 0.40, vUv.x);
     \\        vec3 umber = vec3(26.0, 22.0, 19.0) / 255.0;
-    \\        col = mix(CANVAS, umber, left * (0.55 + 0.45 * (1.0 - vUv.y)));
+    \\        col = mix(floorCol, umber, left * (0.55 + 0.45 * (1.0 - vUv.y)));
     \\        float aura = exp(-length((vUv - vec2(0.16, 0.12)) * vec2(1.3, 1.0)) * 2.4);
     \\        col = mix(col, blurred * 0.6 + col * 0.4, aura * 0.22);
     \\    }
     \\    // Single quiet warm lamp bloom (top-left, behind the title)
     \\    col += LAMP * exp(-length((vUv - vec2(0.10, 0.16)) * vec2(1.7, 1.0)) * 3.6) * 0.035;
-    \\    fragColor = vec4(col, 1.0);
+    \\    // Static warm film grain (+-1.2 LSB) + IGN dither: zero banding on 8-bit panels
+    \\    col += (grainHash(gl_FragCoord.xy) - 0.5) * (2.4 / 255.0) * vec3(1.0, 0.96, 0.9);
+    \\    fragColor = vec4(dither8(col), 1.0);
     \\}
-;
+);
 
 /// 3. Textured Rounded Media Card — luminance dimming, crisp 2px champagne focus ring (4px gap),
-/// soft warm lamp bloom, optional Continue Watching bottom scrim + slim 4px progress bar.
-pub const MEDIA_CARD_FRAG_SRC =
-    \\#version 300 es
-    \\precision highp float;
-    \\
+/// warm lamp bloom tinted toward the title's palette, optional Continue Watching scrim + inset progress pill.
+pub const MEDIA_CARD_FRAG_SRC = withDither(
     \\in vec2 vUv;
     \\in vec2 vLocalPx;
     \\
@@ -195,12 +217,14 @@ pub const MEDIA_CARD_FRAG_SRC =
     \\uniform vec2 uBoxSize;
     \\uniform float uGlowMargin;
     \\uniform float uRadius;
-    \\uniform float uLuminance;   // 0.58 unfocused -> 1.0 focused
+    \\uniform float uLuminance;   // 0.80 unfocused -> 1.0 focused
     \\uniform float uHalo;        // 0..1 focus ring + bloom
     \\uniform float uBreath;
-    \\uniform float uBottomScrim; // 0 posters, ~0.85 landscape overlays
+    \\uniform float uBottomScrim; // 0 posters, ~0.78 landscape overlays
     \\uniform float uProgress;    // < 0 none
     \\uniform float uHairline;
+    \\uniform vec3 uFocusRgb;     // item palette (bloom tint only)
+    \\uniform float uBarInset;    // progress pill side inset (px)
     \\
     \\out vec4 fragColor;
     \\
@@ -221,19 +245,27 @@ pub const MEDIA_CARD_FRAG_SRC =
     \\    float aa = 1.0;
     \\    float cardMask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
     \\
-    \\    vec2 cardUv = clamp((vLocalPx - vec2(uGlowMargin)) / max(uBoxSize, vec2(1.0)), 0.0, 1.0);
-    \\    vec3 rgb = texture(uTex, cardUv).rgb * uLuminance;
+    \\    vec2 local = vLocalPx - vec2(uGlowMargin);
+    \\    vec2 cardUv = clamp(local / max(uBoxSize, vec2(1.0)), 0.0, 1.0);
+    \\    vec3 rgb = texture(uTex, cardUv, -0.5).rgb * uLuminance;
     \\
     \\    if (uBottomScrim > 0.001) {
-    \\        float s = smoothstep(0.38, 1.0, cardUv.y);
+    \\        float s = smoothstep(0.34, 1.0, cardUv.y);
+    \\        s = pow(s, 1.35);
     \\        rgb = mix(rgb, CANVAS, s * uBottomScrim);
     \\    }
     \\
-    \\    // Slim 4px progress bar flush with the bottom edge (clipped by the rounded corners)
-    \\    float localY = vLocalPx.y - uGlowMargin;
-    \\    if (uProgress >= 0.0 && localY > uBoxSize.y - 4.0) {
-    \\        vec3 track = mix(rgb, INK, 0.22);
-    \\        rgb = (cardUv.x <= clamp(uProgress, 0.0, 1.0)) ? ACCENT : track;
+    \\    // Inset 3px progress pill, 14px above the bottom edge, rounded caps (never touches the focus ring)
+    \\    if (uProgress >= 0.0) {
+    \\        float barW = max(uBoxSize.x - uBarInset * 2.0, 8.0);
+    \\        vec2 bc = vec2(uBarInset + barW * 0.5, uBoxSize.y - 14.0 - 1.5);
+    \\        float db = sdRound(local - bc, vec2(barW * 0.5, 1.5), 1.5);
+    \\        float barMask = 1.0 - smoothstep(-0.6, 0.6, db);
+    \\        float fillX = uBarInset + barW * clamp(uProgress, 0.0, 1.0);
+    \\        float filled = 1.0 - smoothstep(fillX - 0.6, fillX + 0.6, local.x);
+    \\        vec3 track = mix(rgb * 0.35, INK, 0.16);
+    \\        vec3 barCol = mix(track, ACCENT, filled);
+    \\        rgb = mix(rgb, barCol, barMask * mix(0.82, 1.0, filled));
     \\    }
     \\
     \\    vec4 col = vec4(rgb, cardMask);
@@ -247,18 +279,24 @@ pub const MEDIA_CARD_FRAG_SRC =
     \\    if (uHalo > 0.01) {
     \\        // Crisp 2px champagne ring sitting 4px outside the artwork
     \\        float ring = smoothstep(3.5, 4.3, d) * (1.0 - smoothstep(5.7, 6.5, d));
-    \\        // Warm lamp bloom beyond the ring
+    \\        // Warm lamp bloom beyond the ring, drifting from champagne into the title's own palette
     \\        float bloom = exp(-max(d - 6.0, 0.0) / (uGlowMargin * 0.32)) * (1.0 - smoothstep(uGlowMargin * 0.6, uGlowMargin * 1.0, d)) * step(6.0, d);
+    \\        vec3 warm = mix(vec3(0.80, 0.62, 0.38), uFocusRgb, 0.5);
+    \\        vec3 bloomCol = mix(ACCENT, warm, smoothstep(6.0, 20.0, d));
     \\        float outside = 1.0 - cardMask;
-    \\        float ga = (ring * 0.98 + bloom * 0.20 * uBreath) * uHalo * outside;
-    \\        vec3 outRgb = (col.rgb * col.a + ACCENT * ga) / max(col.a + ga, 0.0001);
+    \\        float ra = ring * 0.98 * uHalo * outside;
+    \\        float ba = bloom * 0.22 * uBreath * uHalo * outside * (1.0 - ring);
+    \\        float ga = ra + ba;
+    \\        vec3 glowRgb = (ACCENT * ra + bloomCol * ba) / max(ga, 0.0001);
+    \\        vec3 outRgb = (col.rgb * col.a + glowRgb * ga) / max(col.a + ga, 0.0001);
     \\        col = vec4(outRgb, clamp(col.a + ga, 0.0, 1.0));
     \\    }
     \\
     \\    if (col.a < 0.002) discard;
+    \\    col.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(col.a, 0.25);
     \\    fragColor = col;
     \\}
-;
+);
 
 /// 4. Quiet circular watched check / in-progress ring (Fable episodes & seasons)
 pub const RADIAL_PIE_FRAG_SRC =
@@ -295,7 +333,9 @@ pub const RADIAL_PIE_FRAG_SRC =
     \\        float d1 = sdSegment(p, vec2(-0.36, 0.02), vec2(-0.10, 0.28));
     \\        float d2 = sdSegment(p, vec2(-0.10, 0.28), vec2(0.38, -0.24));
     \\        float ck = 1.0 - smoothstep(0.075 - aa * 0.6, 0.075 + aa * 0.6, min(d1, d2));
-    \\        a = max(max(ring * 0.62, ck * 0.92), disc * 0.08);
+    \\        float rimW = 0.045;
+    \\        float rim = 1.0 - smoothstep(rimW - aa, rimW + aa, abs(r - 0.86));
+    \\        a = max(max(rim * 0.32, ck * 0.95), disc * 0.14);
     \\    } else {
     \\        float angle = atan(p.x, -p.y);
     \\        float normA = fract(angle / 6.28318530718);
@@ -350,7 +390,10 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\    }
     \\    if (uThin < 0.5) {
     \\        float dThumb = length(vLocalPx - vec2(padX + fillW, cy));
-    \\        float thumbMask = (1.0 - smoothstep(9.2, 10.8, dThumb)) * uFocused;
+    \\        float halo = (1.0 - smoothstep(10.0, 18.5, dThumb)) * 0.42 * uFocused;
+    \\        float thumbMask = (1.0 - smoothstep(8.8, 10.4, dThumb)) * uFocused;
+    \\        col.rgb = mix(col.rgb, uAccentRgb, halo);
+    \\        col.a = max(col.a, halo);
     \\        col.rgb = mix(col.rgb, INK, thumbMask);
     \\        col.a = max(col.a, thumbMask);
     \\    }
@@ -386,7 +429,6 @@ pub const ICON_FRAG_SRC =
     \\void main() {
     \\    vec2 p = vUv * 2.0 - 1.0; // -1..1
     \\    float d = 1.0;
-    \\    float aa = 0.09;
     \\
     \\    if (uIcon == 0) {
     \\        // Movies: film clapper rectangle with top bar
@@ -482,6 +524,23 @@ pub const ICON_FRAG_SRC =
     \\        float r2 = sdSeg(p, vec2(-0.22, 0.0), vec2(0.72, 0.0)) - 0.07;
     \\        float r3 = sdSeg(p, vec2(-0.22, 0.48), vec2(0.72, 0.48)) - 0.07;
     \\        d = min(min(l1, min(l2, l3)), min(r1, min(r2, r3)));
+    \\    } else if (uIcon == 17 || uIcon == 18) {
+    \\        // Speaker cone (17: sound on with two arcs, 18: muted with a crisp X)
+    \\        float body = sdBox(p - vec2(-0.52, 0.0), vec2(0.14, 0.22), 0.04);
+    \\        vec2 q = p - vec2(-0.40, 0.0);
+    \\        float cone = max(max(-q.x, q.x - 0.36), abs(q.y) - (0.22 + q.x * 1.05));
+    \\        d = min(body, cone);
+    \\        if (uIcon == 17) {
+    \\            float ang = abs(atan(p.y, p.x - 0.02));
+    \\            float a1 = abs(length(p - vec2(0.02, 0.0)) - 0.36) - 0.065;
+    \\            float a2 = abs(length(p - vec2(0.02, 0.0)) - 0.62) - 0.065;
+    \\            float arcs = max(min(a1, a2), ang - 0.78);
+    \\            d = min(d, arcs);
+    \\        } else {
+    \\            float x1 = sdSeg(p, vec2(0.22, -0.26), vec2(0.70, 0.26)) - 0.07;
+    \\            float x2 = sdSeg(p, vec2(0.22, 0.26), vec2(0.70, -0.26)) - 0.07;
+    \\            d = min(d, min(x1, x2));
+    \\        }
     \\    } else if (uIcon == 12) {
     \\        // Crisp 5-point rating star SDF
     \\        vec2 q = vec2(abs(p.x), -p.y);
@@ -502,6 +561,8 @@ pub const ICON_FRAG_SRC =
     \\        d = min(l1, min(l2, l3));
     \\    }
     \\
+    \\    // Screen-space anti-aliasing: crisp ~1px edge at any icon size
+    \\    float aa = max(fwidth(d), 1e-4) * 0.75;
     \\    float m = 1.0 - smoothstep(-aa, aa, d);
     \\    if (m * uColor.a < 0.002) discard;
     \\    fragColor = vec4(uColor.rgb, uColor.a * m);
@@ -549,10 +610,7 @@ pub const TEXT_FRAG_SRC =
 ;
 
 /// 8. Linear Scrim Gradient Shader (Top/Bottom transparent HUD fade)
-pub const SCRIM_FRAG_SRC =
-    \\#version 300 es
-    \\precision highp float;
-    \\
+pub const SCRIM_FRAG_SRC = withDither(
     \\in vec2 vUv;
     \\
     \\uniform vec4 uColorA;
@@ -565,11 +623,14 @@ pub const SCRIM_FRAG_SRC =
     \\    float t = (uHorizontal > 0.5) ? vUv.x : vUv.y;
     \\    vec4 c = mix(uColorA, uColorB, smoothstep(0.0, 1.0, t));
     \\    if (c.a < 0.002) discard;
+    \\    c.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(c.a, 0.25);
     \\    fragColor = c;
     \\}
-;
+);
 
-/// 9. Clearlogo texture: aspect-fit quad, optional warm-ivory tint multiplying texture alpha
+/// 9. Clearlogo: aspect-fit (alpha-bbox cropped at upload), mipmapped. Tint maps the logo's own
+/// luminance (normalised to its 5th..95th percentile) into warm ivory, preserving internal chrome,
+/// knock-outs and depth; dark studio wordmarks are inverted so they glow instead of vanishing.
 pub const CLEARLOGO_FRAG_SRC =
     \\#version 300 es
     \\precision highp float;
@@ -579,17 +640,52 @@ pub const CLEARLOGO_FRAG_SRC =
     \\uniform sampler2D uTex;
     \\uniform float uTint;
     \\uniform float uAlpha;
+    \\uniform float uInvert;
+    \\uniform vec2 uLumaRange; // lo, hi
     \\
     \\out vec4 fragColor;
     \\
+    \\const vec3 IVORY = vec3(0.949, 0.937, 0.918);
+    \\
     \\void main() {
-    \\    vec4 t = texture(uTex, vUv);
-    \\    vec3 rgb = (uTint > 0.5) ? vec3(0.95, 0.94, 0.92) : t.rgb;
+    \\    vec4 t = texture(uTex, vUv, -0.5);
+    \\    vec3 rgb = t.rgb;
+    \\    if (uTint > 0.5) {
+    \\        float l = dot(t.rgb, vec3(0.2126, 0.7152, 0.0722));
+    \\        float span = uLumaRange.y - uLumaRange.x;
+    \\        float n = span > 0.08 ? clamp((l - uLumaRange.x) / span, 0.0, 1.0) : 1.0;
+    \\        n = mix(n, 1.0 - n, uInvert * step(0.08, span));
+    \\        rgb = IVORY * mix(0.52, 1.0, smoothstep(0.0, 0.85, n));
+    \\    }
     \\    float a = t.a * uAlpha;
     \\    if (a < 0.003) discard;
     \\    fragColor = vec4(rgb, a);
     \\}
 ;
+
+/// 11. Smoked-espresso glass panel: samples the cached backdrop blur behind it, tinted toward espresso.
+pub const GLASS_FRAG_SRC = withDither(
+    \\in vec2 vUv;
+    \\in vec2 vLocalPx;
+    \\
+    \\uniform sampler2D uBlurTex;
+    \\uniform vec4 uRect;
+    \\uniform vec2 uVirtualRes;
+    \\uniform vec4 uTint;  // rgb + mix amount toward tint
+    \\uniform float uAlpha;
+    \\
+    \\out vec4 fragColor;
+    \\
+    \\void main() {
+    \\    vec2 screenUv = (uRect.xy + vLocalPx) / uVirtualRes;
+    \\    vec3 behind = texture(uBlurTex, screenUv).rgb;
+    \\    vec3 col = mix(behind, uTint.rgb, uTint.a);
+    \\    // Faint top sheen so the glass reads as a material, not a slab
+    \\    col += vec3(0.020, 0.017, 0.013) * (1.0 - smoothstep(0.0, 0.35, vUv.y));
+    \\    col += (grainHash(gl_FragCoord.xy) - 0.5) * (1.6 / 255.0);
+    \\    fragColor = vec4(dither8(col), uAlpha);
+    \\}
+);
 
 /// 10. Video hole: writes transparent black (alpha = 0) with blending disabled
 pub const VIDEO_HOLE_FRAG_SRC =

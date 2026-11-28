@@ -13,7 +13,7 @@ export JAVA_HOME=$(mise where java@temurin-17.0.21+9)
 export ANDROID_HOME=$HOME/Android/Sdk
 cd client-tv/android
 ./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
-./gradlew testDebugUnitTest    # protocol, artwork, input, device profiles, boot and shell flows
+./gradlew testDebugUnitTest    # protocol, artwork, input, device profiles, network limits, boot and shell flows
 ```
 
 `assembleRelease` builds a minified APK, but it's unsigned since there's no signing config yet.
@@ -28,11 +28,19 @@ The standalone boot test runs the real activity under Robolectric at API 28 agai
 adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url http://<host>:7420
 ```
 
-The URL is remembered, and it works while the app is already running. The build default is `http://127.0.0.1:7420`, which pairs with `adb reverse tcp:7420 tcp:7420`. Override it with `-PvelvetBrainUrl=...`.
+The URL is remembered, and it works while the app is already running. **Only debug builds accept `brain_url`.** A release build ignores it, so set its brain at build time. The build default is `http://127.0.0.1:7420`, which pairs with `adb reverse tcp:7420 tcp:7420`. Override it with `-PvelvetBrainUrl=...`.
 
 Audio output comes from the device preset: both target devices default to optical SPDIF, and unknown hardware gets stereo PCM. If a TV is wired differently, pass `--es audio_output hdmi_earc` (or `optical_spdif`, `stereo_pcm`, or `auto` to go back to the preset).
 
-The launcher activity is exported, so any app on the TV can send these extras. Only `http` and `https` brain URLs are accepted.
+The launcher activity is exported, so any app on the TV can send these extras. That's why release builds ignore `brain_url`; `audio_output` works in both. Only `http` and `https` brain URLs are accepted.
+
+## Network limits
+
+- Brain JSON responses are capped at 4 MiB and artwork downloads at 12 MiB.
+- The player only opens `http(s)` stream and trailer URLs. Loopback, link-local, `0.0.0.0` and private addresses (RFC1918 and IPv6 unique-local) are refused, as are `localhost` names and unusual IPv4 spellings. The configured brain's host is the exception, compared as written, so a brain reached by name doesn't exempt its IP.
+- Media3 doesn't follow cross-protocol redirects.
+- The check doesn't cover DNS names that resolve to private addresses, same-protocol redirects, or the URLs inside an HLS playlist.
+- Artwork that can't be decoded, or keeps returning an HTTP error, is given up on after three tries (`.svg` and oversized files immediately). It's remembered until the brain changes or the app restarts.
 
 ## Remote keys
 
@@ -76,7 +84,7 @@ JNI strings are *modified* UTF-8. Emoji and other characters outside the BMP arr
 ### Threads and lifecycle
 
 - Every call happens on the one GL thread with the context current.
-- If the EGL context is lost, the shell calls `nativeDestroy`, `nativeInit`, replays the latest discovery JSON, home JSON and playback state, then uploads artwork again. It doesn't replay streams, feed or series JSON.
+- If the EGL context is lost, the shell calls `nativeInit` again **without** `nativeDestroy`. The engine must keep its UI state, rebuild its GL resources and clear its texture cache. The shell drops pending uploads, replays discovery JSON and playback state, republishes Home with any search rail last (so focus doesn't jump to Search), then uploads artwork again.
 - Each frame the shell calls `nativeFrame` (`dt` is clamped to 0.1 s), then polls commands until `null`, up to 16.
 - The surface is `RGBA8888` with 16-bit depth and composites **premultiplied** alpha. Clear to `(0,0,0,0)` wherever video should show through. The engine owns clearing.
 - On panels wider than 1920 px, the surface is fixed at 1920×1080.
@@ -86,15 +94,19 @@ JNI strings are *modified* UTF-8. Emoji and other characters outside the BMP arr
 
 - The key is the **exact string** from `poster_path`, `landscape_path`, `backdrop_path` or `clearlogo_path`.
 - Pixels are tightly packed RGBA8, top row first, with **straight** (non-premultiplied) alpha.
-- Maximum widths: poster 300, landscape 480, backdrop 960, clearlogo 500.
+- Maximum widths: poster 300, landscape 480, backdrop 640, clearlogo 500.
 - The shell prefetches the most visible Home art, up to 80 textures and 48 MB of RGBA, at about 3 MB of uploads per frame. Each feed page, series or season adds up to 48 more, ahead of anything still queued and outside the 48 MB budget. For anything else, send `{"cmd":"load_art","key":"<path>"}`. That includes art your cache has evicted: the shell can't see evictions.
 - A key can be uploaded more than once. Replace the old texture.
+- At most 24 decoded textures wait for upload. Past that, the oldest low-priority one is dropped and can be requested again.
+- Opening another feed, series or season cancels the previous screen's queued art. Appending a page doesn't.
 - The 48 MB prefetch is GPU memory on top of the app's own. The `<50 MB` idle target hasn't been measured on a device, so treat this budget as the first thing to tune.
 
 ### Home, search and sources
 
 - `nativeSetHomeJson` gets a raw `HomeSnapshot`.
 - Search results arrive through the same call, as an extra poster rail with `id` and `section` both `"search"`. It's **first** only when the results are new, so that's your cue to move focus there. On later home refreshes it goes last. Home clears it, and so does `{"cmd":"search","query":""}`.
+- Every `fetch_streams` you don't cancel gets an answer. If the lookup fails or finds nothing, it's `{"media_id":…,"elapsed_ms":0,"candidates":[]}`. Back while it's loading is forwarded to you and the late answer is dropped. If something else cancels the lookup (Home or a phone-remote play), the shell sends you Back to close the picker. If it's cancelled because playback is being stopped, no Back is sent: close a picker over video yourself when playback stops.
+- While a feature plays, the shell resolves sources for **that** title and episode, whatever `fetch_streams` names.
 - `nativeSetStreamsJson` gets a `StreamResolveResponse`. A candidate with no `direct_url` gets a `velvet-stream:<id>` placeholder, so echo `direct_url` back as `play_stream.url` and the shell does the rest. `stream_id` works too.
 - The shell also sends streams JSON without being asked when `play_media` finds candidates but nothing to auto-play.
 
@@ -110,7 +122,9 @@ All three calls get the brain's response unchanged.
 
 - A `load_feed` with `append: false` drops every feed request still in flight. A newer append drops an older one, but never a first page.
 - A newer `load_series` drops older series and season requests. A newer `load_season` drops older seasons.
-- **Nothing is sent when a request fails** (the shell shows a notice), or when it's dropped or the app stops mid-request. Don't let a loading state block the viewer from asking again.
+- **A failed `load_feed`, `load_series` or `load_season` is still answered, with an empty string.** Treat a payload that doesn't parse as that request failing: clear the loading state and let the viewer retry. Don't treat it as an empty result.
+- Nothing is sent when a request is superseded or the app stops mid-request. Don't let a loading state block the viewer from asking again.
+- After an episode of the series on screen stops, the shell sends a fresh `SeriesDetailResponse` unasked. If the viewer is on another season, `active_season` and `episodes` are replaced with that season's. If the refresh fails, nothing is sent.
 
 ### Playback state
 
@@ -119,11 +133,14 @@ All three calls get the brain's response unchanged.
 | Feature playing or paused | `true` (`paused` says which) | Stream badge, or a track name for 3 s after cycling |
 | Trailer loading | `false` | `""` |
 | Trailer's first frame is on screen | `false` | `"TRAILER"` |
-| Idle, or the trailer ended or failed | `false` | `""` |
+| Idle | `false` | `""` |
+| A requested trailer is over, and you didn't stop it | `false` | `"TRAILER_STOPPED"` |
 
 Wait for `"TRAILER"` before making the hero transparent, which avoids flashing a black or stale video surface.
 
-Position and duration are only filled in for features.
+`"TRAILER_STOPPED"` is sent once when a trailer can't be found, is refused, fails, ends, or the shell stops it (for example when the activity pauses). Clear your trailer state on it. It isn't sent for your own `stop_trailer`, or while a feature is playing. The ordinary idle state may arrive before or after it.
+
+Position and duration are filled in for features and trailers.
 
 ### Commands
 
@@ -136,11 +153,11 @@ The required set works as specified, with these details:
 - `play_trailer` takes `url` (a stream, or a `/api/v1/trailer/...` endpoint) or `media_id`. An optional `muted` wins; otherwise it's muted unless the Trailer key was pressed in the last 4 s.
 - `play_trailer` also takes `rect`, `[x, y, w, h]` in 1920×1080 coordinates. The video is letterboxed and centred in that box, without subtitles. A missing or invalid `rect` means fullscreen. `stop_trailer`, `play_media`, and the trailer ending or failing all restore fullscreen.
 - `set_trailer_muted` takes a required `muted` boolean. It also applies to a trailer that's still loading, if it arrives after that `play_trailer`.
-- Trailers are ignored while a feature is playing.
+- Trailers are ignored while a feature is playing. While one is starting, or the activity is paused, they're refused with `"TRAILER_STOPPED"`.
 - For `play_stream`, the shell shows its own badge when it knows the candidate (it adds optical compatibility) and uses your `badge` otherwise.
 - Optional extras: `load_art` (`key`), `stop` and `exit`. Back is always forwarded while browsing, so send `exit` from the root screen if Back should leave the app.
 
-During playback the shell takes Back. It forwards it only after you send `fetch_streams` (or the shell opens the picker itself), until the next Back or `play_stream`. If the OSD gains another modal that needs Back, this rule has to change.
+During playback the shell takes Back. It forwards it only after you send `fetch_streams` (or the shell opens the picker itself), until the next Back or `play_stream`. The picker stays yours after a failed lookup, so Back closes it without stopping playback. If the OSD gains another modal that needs Back, this rule has to change.
 
 ## Brain assumptions
 

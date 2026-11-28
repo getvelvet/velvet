@@ -19,6 +19,18 @@ pub struct BrainConfig {
     pub prewarm_artwork: bool,
     pub secrets_path: PathBuf,
     pub import_redlight: Option<PathBuf>,
+    /// Enforce `Authorization: Bearer <token>` (from the pairing exchange) on
+    /// every API/WS route except health and pairing. Off by default so
+    /// existing Fire TV / LAN web-remote setups keep working.
+    pub require_auth: bool,
+    /// Iroh node ids allowed to call the RPC in addition to enrolled peers.
+    pub iroh_allowed_peers: Vec<String>,
+    /// Explicit escape hatch: accept any Iroh peer. Never the default.
+    pub iroh_allow_any_peer: bool,
+    /// Gate for `POST /api/v1/import/redlight` (`VELVET_ENABLE_LOCAL_IMPORT=1`).
+    pub enable_local_import: bool,
+    /// Only files beneath this directory may be imported over HTTP.
+    pub import_dir: PathBuf,
 }
 
 impl Default for BrainConfig {
@@ -29,7 +41,8 @@ impl Default for BrainConfig {
             data_dir: PathBuf::from("./data"),
             plugins_dir: PathBuf::from("./plugins/dist"),
             enable_web_remote: true,
-            enable_iroh_quic: true,
+            // Opt-in: an iroh endpoint is reachable from the internet via relays.
+            enable_iroh_quic: false,
             lan_url: None,
             tailscale_url: None,
             web_remote_dir: PathBuf::from("./web-remote"),
@@ -37,8 +50,28 @@ impl Default for BrainConfig {
             prewarm_artwork: true,
             secrets_path: PathBuf::from("./secrets.toml"),
             import_redlight: None,
+            require_auth: false,
+            iroh_allowed_peers: Vec::new(),
+            iroh_allow_any_peer: false,
+            enable_local_import: false,
+            import_dir: default_import_dir(),
         }
     }
+}
+
+fn default_import_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local/share/velvet/imports")
+}
+
+fn split_list(raw: &str) -> Vec<String> {
+    raw.split([',', ' ', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +169,7 @@ pub fn load(cli: &CliOptions) -> Result<LoadedConfig> {
 
     let mut secrets = SecretConfig::default();
     if brain.secrets_path.exists() {
+        ensure_private_file(&brain.secrets_path);
         let text = std::fs::read_to_string(&brain.secrets_path)
             .with_context(|| format!("failed to read {}", brain.secrets_path.display()))?;
         let values = parse_simple_toml(&text)
@@ -289,6 +323,24 @@ fn apply_brain_values(
     if let Some(v) = bool_value(values, "brain", "enable_iroh_quic") {
         config.enable_iroh_quic = v;
     }
+    if let Some(v) = bool_value(values, "brain", "iroh_enabled") {
+        config.enable_iroh_quic = v;
+    }
+    if let Some(v) = string_value(values, "brain", "iroh_allowed_peers") {
+        config.iroh_allowed_peers = split_list(&v);
+    }
+    if let Some(v) = bool_value(values, "brain", "iroh_allow_any_peer") {
+        config.iroh_allow_any_peer = v;
+    }
+    if let Some(v) = bool_value(values, "brain", "require_auth") {
+        config.require_auth = v;
+    }
+    if let Some(v) = bool_value(values, "brain", "enable_local_import") {
+        config.enable_local_import = v;
+    }
+    if let Some(v) = string_value(values, "brain", "import_dir") {
+        config.import_dir = PathBuf::from(v);
+    }
     if let Some(v) = string_value(values, "brain", "lan_url") {
         config.lan_url = non_empty(v);
     }
@@ -373,6 +425,24 @@ fn apply_brain_env(config: &mut BrainConfig) -> Result<()> {
     if let Some(v) = env_bool("VELVET_ENABLE_IROH_QUIC") {
         config.enable_iroh_quic = v;
     }
+    if let Some(v) = env_bool("VELVET_IROH_ENABLED") {
+        config.enable_iroh_quic = v;
+    }
+    if let Some(v) = env_string("VELVET_IROH_ALLOWED_PEERS") {
+        config.iroh_allowed_peers = split_list(&v);
+    }
+    if let Some(v) = env_bool("VELVET_IROH_ALLOW_ANY_PEER") {
+        config.iroh_allow_any_peer = v;
+    }
+    if let Some(v) = env_bool("VELVET_REQUIRE_AUTH") {
+        config.require_auth = v;
+    }
+    if let Some(v) = env_bool("VELVET_ENABLE_LOCAL_IMPORT") {
+        config.enable_local_import = v;
+    }
+    if let Some(v) = env_string("VELVET_IMPORT_DIR") {
+        config.import_dir = PathBuf::from(v);
+    }
     if let Some(v) = env_string("VELVET_LAN_URL") {
         config.lan_url = Some(v);
     }
@@ -415,6 +485,32 @@ fn apply_secret_env(secrets: &mut SecretConfig) {
     if let Some(v) = env_string("VELVET_REALDEBRID_API_KEY") {
         secrets.realdebrid_api_key = Some(v);
     }
+}
+
+/// Warn about and repair group/world-readable secret files (secrets.toml,
+/// the iroh key) to mode 0600. No-op off Unix.
+pub fn ensure_private_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode();
+            if mode & 0o077 != 0 {
+                tracing::warn!(
+                    path = %path.display(),
+                    mode = format!("{:o}", mode & 0o777),
+                    "secret file is group/world accessible; repairing to 0600"
+                );
+                if let Err(err) =
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                {
+                    tracing::warn!(path = %path.display(), error = %err, "failed to repair secret file permissions");
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 pub fn config_file_path(cli: &CliOptions) -> &Path {
@@ -539,5 +635,37 @@ torz = "torz-test"
             string_value(&values, "brain", "name").as_deref(),
             Some("A \"quoted\" brain")
         );
+    }
+
+    #[test]
+    fn secure_defaults_and_toggles() {
+        let config = BrainConfig::default();
+        assert!(!config.enable_iroh_quic, "iroh must be opt-in");
+        assert!(!config.require_auth);
+        assert!(!config.enable_local_import);
+        assert!(!config.iroh_allow_any_peer);
+        assert!(config.import_dir.ends_with(".local/share/velvet/imports"));
+
+        let values = parse_simple_toml(
+            "[brain]\niroh_enabled = true\nrequire_auth = true\niroh_allowed_peers = \"a, b\"\n",
+        )
+        .unwrap();
+        let mut config = BrainConfig::default();
+        apply_brain_values(&mut config, &values).unwrap();
+        assert!(config.enable_iroh_quic && config.require_auth);
+        assert_eq!(config.iroh_allowed_peers, ["a", "b"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_permissions_are_repaired() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("perm");
+        std::fs::write(&path, "x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        ensure_private_file(&path);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_file(path);
     }
 }

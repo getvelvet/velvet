@@ -645,13 +645,13 @@ pub const PlaybackState = struct {
     }
 
     pub fn setTitle(self: *PlaybackState, s: []const u8) void {
-        const n = @min(s.len, self.title_buf.len);
+        const n = utf8FloorLen(s, self.title_buf.len);
         @memcpy(self.title_buf[0..n], s[0..n]);
         self.title_len = n;
     }
 
     pub fn setBadge(self: *PlaybackState, s: []const u8) void {
-        const n = @min(s.len, self.badge_buf.len);
+        const n = utf8FloorLen(s, self.badge_buf.len);
         @memcpy(self.badge_buf[0..n], s[0..n]);
         self.badge_len = n;
     }
@@ -664,6 +664,33 @@ pub const PlaybackState = struct {
     pub fn remainingMins(self: *const PlaybackState) u16 {
         if (self.dur_secs <= self.pos_secs) return 0;
         const rem_secs = self.dur_secs - self.pos_secs;
-        return @intFromFloat(@ceil(rem_secs / 60.0));
+        return floatToIntClamped(u16, @ceil(rem_secs / 60.0)) orelse 0;
     }
 };
+
+/// Largest prefix length <= max that ends on a UTF-8 boundary (never splits a codepoint).
+pub fn utf8FloorLen(s: []const u8, max: usize) usize {
+    if (s.len <= max) return s.len;
+    var n = max;
+    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return n;
+}
+
+/// Safe float -> integer conversion: null for NaN/Inf, otherwise clamped into `T`'s range
+/// (exclusive upper bound handled by clamping to maxInt) so `@intFromFloat` can never trap.
+pub fn floatToIntClamped(comptime T: type, f: anytype) ?T {
+    const F = @TypeOf(f);
+    const v: f64 = if (F == comptime_float) f else @floatCast(f);
+    if (std.math.isNan(v) or std.math.isInf(v)) return null;
+    const lo: f64 = @floatFromInt(std.math.minInt(T));
+    const hi: f64 = @floatFromInt(std.math.maxInt(T));
+    if (v <= lo) return std.math.minInt(T);
+    if (v >= hi) return std.math.maxInt(T);
+    return @intFromFloat(v);
+}
+
+/// Bounds a playback time in seconds: non-finite -> 0, clamped to [0, ~115 days].
+pub fn sanitizeSecs(v: f32) f32 {
+    if (std.math.isNan(v) or std.math.isInf(v)) return 0.0;
+    return std.math.clamp(v, 0.0, 1.0e7);
+}

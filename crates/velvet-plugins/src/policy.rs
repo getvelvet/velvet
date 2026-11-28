@@ -109,6 +109,7 @@ pub(crate) fn looks_like_jwt(value: &str) -> bool {
 /// other than the slot's own domains, and slots outside the plugin's role.
 pub(crate) fn credential_injections(
     slot: &str,
+    method: &str,
     url: &Url,
     roles: &[String],
     secrets: &SecretConfig,
@@ -127,6 +128,7 @@ pub(crate) fn credential_injections(
             spec.roles, roles
         ));
     }
+    credential_route_allowed(slot, method, url.path())?;
     let secret = secret_for_slot(slot, secrets)
         .ok_or_else(|| format!("credential for auth slot '{slot}' is not configured"))?
         .to_string();
@@ -147,6 +149,64 @@ pub(crate) fn credential_injections(
         "mdblist" | "premiumize" | "alldebrid" => vec![Injection::Query { key: "apikey", value: secret }],
         _ => vec![Injection::Header { name: "authorization", value: format!("Bearer {secret}") }],
     })
+}
+
+/// Per-provider method + path-prefix allowlist for *credentialed* requests,
+/// so a compromised plugin holding a slot cannot reach account-management or
+/// deletion endpoints beyond what the stock plugin needs. A prefix ending in
+/// `/` matches any sub-path; otherwise the path must equal the prefix or
+/// continue with `/`.
+const CREDENTIAL_ROUTES: &[(&str, &[(&str, &[&str])])] = &[
+    ("tmdb", &[("GET", &["/3/"])]),
+    ("trakt", &[("GET", &["/"]), ("POST", &["/"])]),
+    ("mdblist", &[("GET", &["/"])]),
+    (
+        "premiumize",
+        &[
+            ("GET", &["/api/cache/check", "/api/transfer/directdl", "/api/item/details"]),
+            ("POST", &["/api/cache/check", "/api/transfer/directdl", "/api/item/details"]),
+        ],
+    ),
+    (
+        "realdebrid",
+        &[
+            ("GET", &["/rest/1.0/torrents/", "/rest/1.0/unrestrict/link", "/rest/1.0/user"]),
+            ("POST", &["/rest/1.0/torrents/", "/rest/1.0/unrestrict/link", "/rest/1.0/user"]),
+            // The stock plugin cleans up the torrent it just added on failure.
+            ("DELETE", &["/rest/1.0/torrents/delete/"]),
+        ],
+    ),
+    ("torbox", &[("GET", &["/v1/api/"]), ("POST", &["/v1/api/"])]),
+    ("alldebrid", &[("GET", &["/v4/"]), ("POST", &["/v4/"])]),
+];
+
+pub(crate) fn credential_route_allowed(slot: &str, method: &str, path: &str) -> Result<(), String> {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || path.contains('\\') {
+        return Err(format!("auth slot '{slot}' denied: encoded path separators are not permitted"));
+    }
+    let routes = CREDENTIAL_ROUTES
+        .iter()
+        .find(|(name, _)| *name == slot)
+        .map(|(_, routes)| *routes)
+        .ok_or_else(|| format!("auth slot '{slot}' has no permitted routes"))?;
+    let method = method.to_ascii_uppercase();
+    let allowed = routes.iter().any(|(m, prefixes)| {
+        *m == method
+            && prefixes.iter().any(|prefix| {
+                if prefix.ends_with('/') {
+                    path.starts_with(prefix)
+                } else {
+                    path == *prefix
+                        || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+                }
+            })
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!("auth slot '{slot}' does not permit {method} {path}"))
+    }
 }
 
 /// Apply injections to the outbound URL/headers, replacing any same-named
@@ -301,15 +361,15 @@ mod tests {
         let other = Url::parse("https://evil.example.com/").unwrap();
         let rd = Url::parse("https://api.real-debrid.com/rest/1.0/user").unwrap();
         assert_eq!(
-            credential_injections("tmdb", &tmdb, &catalog, &s).unwrap(),
+            credential_injections("tmdb", "GET", &tmdb, &catalog, &s).unwrap(),
             vec![Injection::Query { key: "api_key", value: "tmdbkey0123456789".into() }]
         );
-        assert!(credential_injections("tmdb", &other, &catalog, &s).is_err());
-        assert!(credential_injections("tmdb", &tmdb, &debrid, &s).is_err());
-        assert!(credential_injections("realdebrid", &rd, &catalog, &s).is_err());
-        assert!(credential_injections("nope", &tmdb, &catalog, &s).is_err());
+        assert!(credential_injections("tmdb", "GET", &other, &catalog, &s).is_err());
+        assert!(credential_injections("tmdb", "GET", &tmdb, &debrid, &s).is_err());
+        assert!(credential_injections("realdebrid", "GET", &rd, &catalog, &s).is_err());
+        assert!(credential_injections("nope", "GET", &tmdb, &catalog, &s).is_err());
         let unconfigured = SecretConfig::default();
-        assert!(credential_injections("tmdb", &tmdb, &catalog, &unconfigured).is_err());
+        assert!(credential_injections("tmdb", "GET", &tmdb, &catalog, &unconfigured).is_err());
     }
 
     #[test]
@@ -319,15 +379,15 @@ mod tests {
         let catalog = vec!["catalog".to_string()];
         let tmdb = Url::parse("https://api.themoviedb.org/3/movie/1").unwrap();
         assert!(matches!(
-            &credential_injections("tmdb", &tmdb, &catalog, &s).unwrap()[0],
+            &credential_injections("tmdb", "GET", &tmdb, &catalog, &s).unwrap()[0],
             Injection::Header { name: "authorization", value } if value.starts_with("Bearer eyJ")
         ));
         let trakt = Url::parse("https://api.trakt.tv/movies/trending").unwrap();
-        let inj = credential_injections("trakt", &trakt, &catalog, &s).unwrap();
+        let inj = credential_injections("trakt", "GET", &trakt, &catalog, &s).unwrap();
         assert!(inj.contains(&Injection::Header { name: "trakt-api-key", value: "traktclient42".into() }));
         assert!(inj.contains(&Injection::Header { name: "trakt-api-version", value: "2".into() }));
         let mdb = Url::parse("https://mdblist.com/api/").unwrap();
-        assert!(credential_injections("mdblist", &mdb, &catalog, &s).is_ok());
+        assert!(credential_injections("mdblist", "GET", &mdb, &catalog, &s).is_ok());
     }
 
     #[test]
@@ -353,5 +413,40 @@ mod tests {
         let needles = redaction_needles(&s);
         let out = redact_str("echo abc def/123 and abc+def%2F123 end", &needles);
         assert_eq!(out, "echo [redacted] and [redacted] end");
+    }
+
+    #[test]
+    fn credentialed_routes_are_method_and_path_scoped() {
+        for (slot, method, path) in [
+            ("tmdb", "GET", "/3/movie/603"),
+            ("trakt", "GET", "/movies/trending"),
+            ("premiumize", "GET", "/api/cache/check"),
+            ("premiumize", "POST", "/api/transfer/directdl"),
+            ("realdebrid", "GET", "/rest/1.0/torrents/instantAvailability/abc"),
+            ("realdebrid", "POST", "/rest/1.0/torrents/addMagnet"),
+            ("realdebrid", "POST", "/rest/1.0/unrestrict/link"),
+            ("realdebrid", "DELETE", "/rest/1.0/torrents/delete/XYZ"),
+            ("realdebrid", "GET", "/rest/1.0/user"),
+        ] {
+            assert!(credential_route_allowed(slot, method, path).is_ok(), "{slot} {method} {path}");
+        }
+        for (slot, method, path) in [
+            ("tmdb", "POST", "/3/movie/603/rating"),
+            ("tmdb", "GET", "/4/account"),
+            ("premiumize", "GET", "/api/account/info"),
+            ("premiumize", "POST", "/api/item/delete"),
+            ("premiumize", "GET", "/api/cache/checkout"),
+            ("realdebrid", "DELETE", "/rest/1.0/downloads/delete/1"),
+            ("realdebrid", "POST", "/rest/1.0/settings/update"),
+            ("realdebrid", "GET", "/rest/1.0/userx"),
+            ("realdebrid", "GET", "/rest/1.0/torrents/%2e%2e/settings"),
+            ("vault", "GET", "/"),
+        ] {
+            assert!(credential_route_allowed(slot, method, path).is_err(), "{slot} {method} {path} must be denied");
+        }
+        let s = secrets();
+        let catalog = vec!["catalog".to_string()];
+        let rate = Url::parse("https://api.themoviedb.org/3/movie/1/rating").unwrap();
+        assert!(credential_injections("tmdb", "POST", &rate, &catalog, &s).is_err());
     }
 }

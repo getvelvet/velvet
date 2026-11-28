@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
+# Install (and launch) the Velvet TV APK over ADB.
+#
+# Usage: ./scripts/sideload-tv.sh [apk] [adb-serial ...]
+# Env:   VELVET_TV_HOST  TV address (host or host:port) to `adb connect` when no
+#                        serial is given, e.g. VELVET_TV_HOST=<tv-ip>:5555
+#        BRAIN_URL       optional brain URL passed to the app on launch
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APK="${1:-$ROOT/client-tv/android/app/build/outputs/apk/debug/app-debug.apk}"
 BRAIN_URL="${BRAIN_URL:-}"
+TV_HOST="${VELVET_TV_HOST:-}"
 TARGETS=("${@:2}")
 
 if [ ! -f "$APK" ]; then
@@ -11,12 +18,23 @@ if [ ! -f "$APK" ]; then
   exit 1
 fi
 
+if [ ${#TARGETS[@]} -eq 0 ] && [ -n "$TV_HOST" ]; then
+  case "$TV_HOST" in
+    *:*) ;;
+    *) TV_HOST="$TV_HOST:5555" ;;
+  esac
+  echo "==> Connecting to $TV_HOST ..."
+  adb connect "$TV_HOST" >/dev/null
+  TARGETS=("$TV_HOST")
+fi
+
 if [ ${#TARGETS[@]} -eq 0 ]; then
   mapfile -t TARGETS < <(adb devices | awk 'NR>1 && $2=="device" {print $1}')
 fi
 
 if [ ${#TARGETS[@]} -eq 0 ]; then
-  echo "No ADB devices connected. Example: ./scripts/sideload-tv.sh <apk> 192.168.1.51:5555" >&2
+  echo "No ADB devices connected. Example: VELVET_TV_HOST=<tv-ip>:5555 ./scripts/sideload-tv.sh" >&2
+  echo "   or: ./scripts/sideload-tv.sh <apk> <tv-ip>:5555" >&2
   exit 1
 fi
 

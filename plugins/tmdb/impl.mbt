@@ -192,6 +192,12 @@ fn pick_logo(details : Json) -> String? {
   let mut any : String? = None
   for l in logos {
     let fp = @common.get_str(l, "file_path")
+    // Android's BitmapFactory cannot decode SVG: PNG/WebP logos only.
+    match fp {
+      Some(path) if path.to_lower().has_suffix(".svg") => continue
+      None => continue
+      _ => ()
+    }
     if @common.get_str(l, "iso_639_1") == Some("en") {
       return image("w500", fp)
     }

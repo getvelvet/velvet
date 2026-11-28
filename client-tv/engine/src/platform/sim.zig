@@ -12,8 +12,8 @@ const stbiw = @cImport({
     @cInclude("stb_image_write.h");
 });
 
-const SIM_W: i32 = 1920;
-const SIM_H: i32 = 1080;
+pub const SIM_W: i32 = 1920;
+pub const SIM_H: i32 = 1080;
 
 const stbtt = @cImport({
     @cInclude("stddef.h");
@@ -219,14 +219,14 @@ const SIM_STREAMS_JSON =
     \\}
 ;
 
-const EglHeadless = struct {
+pub const EglHeadless = struct {
     display: egl.EGLDisplay,
     context: egl.EGLContext,
     surface: egl.EGLSurface,
     fbo: gl.GLuint,
     color_tex: gl.GLuint,
 
-    fn init() !EglHeadless {
+    pub fn init() !EglHeadless {
         var display = egl.eglGetPlatformDisplay(egl.EGL_PLATFORM_SURFACELESS_MESA, egl.EGL_DEFAULT_DISPLAY, null);
         if (display == egl.EGL_NO_DISPLAY) {
             display = egl.eglGetDisplay(egl.EGL_DEFAULT_DISPLAY);
@@ -307,7 +307,7 @@ const EglHeadless = struct {
         };
     }
 
-    fn deinit(self: *EglHeadless) void {
+    pub fn deinit(self: *EglHeadless) void {
         gl.glDeleteFramebuffers(1, &self.fbo);
         gl.glDeleteTextures(1, &self.color_tex);
         _ = egl.eglMakeCurrent(self.display, egl.EGL_NO_SURFACE, egl.EGL_NO_SURFACE, egl.EGL_NO_CONTEXT);
@@ -489,11 +489,19 @@ fn uploadLogo(allocator: std.mem.Allocator, eng: *engine_mod.VelvetEngine, key: 
     eng.uploadTextureRgba(key, @intCast(w), @intCast(h), rgba);
 }
 
-const Composite = enum { none, cinema_still };
+/// Background shown wherever the engine leaves alpha < 1 (the native SurfaceView on device).
+pub const ImageBg = struct {
+    pixels: []const u8, // RGBA, top row first
+    w: usize,
+    h: usize,
+    rect: [4]f32, // x, y, w, h in 1920x1080 (cover-fit)
+};
+
+pub const Composite = union(enum) { none, cinema_still, image: ImageBg };
 
 /// Reads back the FBO; `cinema_still` composites the engine's RGBA over a simulated SurfaceView frame
 /// wherever alpha < 1 (verifying zero-copy punch-through), after asserting alpha at `probe`.
-fn capturePng(
+pub fn capturePng(
     allocator: std.mem.Allocator,
     fbo: gl.GLuint,
     out_path: []const u8,
@@ -520,6 +528,38 @@ fn capturePng(
         const off = (pt[1] * @as(usize, @intCast(SIM_W)) + pt[0]) * 4;
         std.debug.print("  [velvet-sim] alpha at ({d},{d}) = {d} (expected 0 for SurfaceView punch-through)\n", .{ pt[0], pt[1], flipped[off + 3] });
         if (flipped[off + 3] != 0) return error.VideoHoleNotTransparent;
+    }
+
+    if (mode == .image) {
+        const bg = mode.image;
+        for (0..@intCast(SIM_H)) |yi| {
+            for (0..@intCast(SIM_W)) |xi| {
+                const off = (yi * @as(usize, @intCast(SIM_W)) + xi) * 4;
+                if (flipped[off + 3] == 255) continue;
+                var bgc = [3]f32{ 0.0, 0.0, 0.0 };
+                const fx = @as(f32, @floatFromInt(xi)) + 0.5;
+                const fy = @as(f32, @floatFromInt(yi)) + 0.5;
+                if (fx >= bg.rect[0] and fx < bg.rect[0] + bg.rect[2] and fy >= bg.rect[1] and fy < bg.rect[1] + bg.rect[3]) {
+                    // cover-fit sample
+                    const iw: f32 = @floatFromInt(bg.w);
+                    const ih: f32 = @floatFromInt(bg.h);
+                    const k = @max(bg.rect[2] / iw, bg.rect[3] / ih);
+                    const ox = (bg.rect[2] - iw * k) * 0.5;
+                    const oy = (bg.rect[3] - ih * k) * 0.5;
+                    const sx: usize = @intFromFloat(std.math.clamp((fx - bg.rect[0] - ox) / k, 0.0, iw - 1.0));
+                    const sy: usize = @intFromFloat(std.math.clamp((fy - bg.rect[1] - oy) / k, 0.0, ih - 1.0));
+                    const so = (sy * bg.w + sx) * 4;
+                    for (0..3) |ci| bgc[ci] = @as(f32, @floatFromInt(bg.pixels[so + ci])) / 255.0;
+                }
+                const a = @as(f32, @floatFromInt(flipped[off + 3])) / 255.0;
+                for (0..3) |ci| {
+                    // Framebuffer RGB is already premultiplied by alpha (SRC_ALPHA blending onto a 0,0,0,0 clear).
+                    const fgc = @as(f32, @floatFromInt(flipped[off + ci])) / 255.0;
+                    flipped[off + ci] = @intFromFloat(std.math.clamp((fgc + bgc[ci] * (1.0 - a)) * 255.0, 0.0, 255.0));
+                }
+                flipped[off + 3] = 255;
+            }
+        }
     }
 
     if (mode == .cinema_still) {
@@ -561,7 +601,8 @@ fn capturePng(
                         1 => bg_g,
                         else => bg_b,
                     };
-                    flipped[off + ci] = @intFromFloat(std.math.clamp((fgc * a + bgc * (1.0 - a)) * 255.0, 0.0, 255.0));
+                    // Premultiplied framebuffer RGB: fg + bg * (1 - a) (no double alpha).
+                    flipped[off + ci] = @intFromFloat(std.math.clamp((fgc + bgc * (1.0 - a)) * 255.0, 0.0, 255.0));
                 }
                 flipped[off + 3] = 255;
             }
@@ -604,6 +645,18 @@ pub fn main() !void {
     const media_dir = try resolveMediaDir(allocator);
     defer allocator.free(media_dir);
 
+    const args = try std.process.argsAlloc(allocator);
+    defer std.process.argsFree(allocator, args);
+    var real_art_dir: ?[]const u8 = null;
+    var ai: usize = 1;
+    while (ai < args.len) : (ai += 1) {
+        if (std.mem.eql(u8, args[ai], "--real-art") and ai + 1 < args.len) {
+            real_art_dir = args[ai + 1];
+            ai += 1;
+        }
+    }
+    if (real_art_dir) |dir| return @import("sim_real_art.zig").run(allocator, dir, media_dir);
+
     var headless = try EglHeadless.init();
     defer headless.deinit();
 
@@ -614,7 +667,7 @@ pub fn main() !void {
 
     const eng = try engine_mod.VelvetEngine.init(allocator, SIM_W, SIM_H);
     defer eng.deinit();
-    std.debug.print("[velvet-sim] Text atlas rows used: {d}/1024, dropped glyphs: {d}\n", .{ eng.renderer.text_atlas.used_rows, eng.renderer.text_atlas.overflow_glyphs });
+    std.debug.print("[velvet-sim] Text atlas rows used: {d}/2048, dropped glyphs: {d}\n", .{ eng.renderer.text_atlas.used_rows, eng.renderer.text_atlas.overflow_glyphs });
 
     var sim = Sim{ .allocator = allocator, .eng = eng, .fbo = headless.fbo, .media_dir = media_dir };
 

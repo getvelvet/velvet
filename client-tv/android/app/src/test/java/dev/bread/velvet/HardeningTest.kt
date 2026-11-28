@@ -1,0 +1,300 @@
+package dev.bread.velvet
+
+import android.os.Looper
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/** Response limits, the playback URL guard, artwork failure handling and id aliases. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [28])
+class HardeningTest {
+    private val server = MockWebServer()
+    private val paths = CopyOnWriteArrayList<String>()
+
+    @Volatile private var reply: (String) -> MockResponse = { MockResponse().setBody("not an image") }
+
+    @Before
+    fun start() {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                paths += request.path.orEmpty()
+                return reply(request.path.orEmpty())
+            }
+        }
+        server.start()
+    }
+
+    @After
+    fun stop() {
+        runCatching { server.shutdown() }
+    }
+
+    private fun base() = server.url("/").toString().trimEnd('/')
+
+    private fun payload(size: Long) = Buffer().apply { write(ByteArray(size.toInt()) { 'a'.code.toByte() }) }
+
+    private fun readBounded(limit: Long): ByteArray =
+        OkHttpClient().newCall(Request.Builder().url(server.url("/body")).build()).execute().use {
+            BoundedBody.bytes(it.body!!, limit)
+        }
+
+    // ---- Bounded bodies -------------------------------------------------------------------
+
+    @Test
+    fun theBoundedReaderAllowsTheLimitAndRejectsOneByteMore() {
+        reply = { MockResponse().setBody("12345678") }
+        assertArrayEquals("12345678".toByteArray(), readBounded(8))
+
+        // Declared length, then no declared length at all.
+        for (response in listOf(MockResponse().setBody("123456789"), MockResponse().setChunkedBody("123456789", 2))) {
+            reply = { response }
+            val error = assertThrows(ResponseTooLargeException::class.java) { readBounded(8) }
+            assertEquals("Response exceeded size limit", error.message)
+        }
+    }
+
+    @Test
+    fun theBrainClientRefusesAnOversizedJsonResponse() {
+        reply = { path ->
+            if (path.startsWith("/api/v1/media/")) {
+                MockResponse().setChunkedBody(payload(BoundedBody.MAX_JSON_BYTES + 1), 64 * 1024)
+            } else {
+                MockResponse().setResponseCode(404)
+            }
+        }
+        val app = RuntimeEnvironment.getApplication()
+        val profile = DeviceProfiles.resolve("m", "d", "tv-1", { CodecSupport(false, false, false, false) }, null)
+        val client = VelvetBrainClient(
+            app.cacheDir, app.filesDir, profile,
+            object : VelvetBrainClient.Listener {
+                override fun onHome(json: String, home: JSONObject, cached: Boolean) = Unit
+                override fun onStatus(status: VelvetBrainClient.Status) = Unit
+                override fun onPairing(info: JSONObject) = Unit
+                override fun onRemoteCommand(command: RemoteCommand) = Unit
+                override fun onRemoteConnected() = Unit
+            },
+        )
+        client.start(base())
+        var result: Result<JSONObject>? = null
+        client.fetchMedia("movie:1") { result = it }
+        await { result != null }
+        client.shutdown()
+        assertEquals("Response exceeded size limit", result!!.exceptionOrNull()?.message)
+    }
+
+    // ---- Playback URL guard ---------------------------------------------------------------
+
+    @Test
+    fun localAndPrivateMediaUrlsAreRefused() {
+        val brain = "http://brain.tailnet.example:7420"
+        val refused = listOf(
+            "http://127.0.0.1/a.mkv", "http://127.9.9.9:8080/a", "http://localhost/a", "http://LOCALHOST./a",
+            "http://tv.localhost/a", "http://[::1]/a", "http://[::]/a", "http://0.0.0.0/a",
+            "http://169.254.169.254/latest/meta-data", "http://[fe80::1]/a",
+            "http://192.168.1.1/a", "http://10.0.0.5/a", "http://172.16.0.1/a", "https://172.31.255.255/a",
+            "http://[fd00::1]/a", "http://[::ffff:192.168.1.1]/a", "http://[::ffff:7f00:1]/a",
+            "http://[64:ff9b::a9fe:a9fe]/a",
+            // Other spellings of the same addresses.
+            "http://2130706433/a", "http://127.1/a", "http://0x7f.0.0.1/a", "http://0177.0.0.1/a",
+            "http://%31%32%37.0.0.1/a",
+            "file:///sdcard/a.mkv", "rtsp://example.com/a", "http://",
+        )
+        for (url in refused) assertNull(url, PlaybackUrlGuard.sanitize(url, brain))
+    }
+
+    @Test
+    fun publicCdnUrlsPassUnchanged() {
+        val brain = "http://192.168.1.50:7420"
+        val allowed = listOf(
+            "https://real-debrid.example/d/ABC123/Movie.2024.2160p.mkv?token=a%2Fb&exp=1",
+            "http://cdn.example.com/hls/master.m3u8",
+            "https://172.32.0.1/a", "https://172.15.0.1/a", "https://192.169.0.1/a", "https://8.8.8.8/a",
+            "https://[2606:4700:4700::1111]/a",
+            "https://10.example.com/a", "https://127.0.0.1.example.com/a",
+        )
+        for (url in allowed) assertEquals(url, PlaybackUrlGuard.sanitize(url, brain))
+    }
+
+    @Test
+    fun onlyTheConfiguredBrainHostMayBeLocal() {
+        for (host in listOf("192.168.1.1", "127.0.0.1", "10.0.0.2", "localhost", "[fd00::7]")) {
+            val url = "http://$host:9000/stream/1"
+            assertEquals(url, PlaybackUrlGuard.sanitize(url, "http://$host:7420"))
+        }
+        // The exemption is for that host alone.
+        assertNull(PlaybackUrlGuard.sanitize("http://192.168.1.1/a", "http://192.168.1.2:7420"))
+        assertNull(PlaybackUrlGuard.sanitize("http://localhost/a", "http://127.0.0.1:7420"))
+        assertNull(PlaybackUrlGuard.sanitize("http://169.254.169.254/a", "http://192.168.1.1:7420"))
+    }
+
+    /** java.net and OkHttp read different hosts out of this; the player gets the checked one. */
+    @Test
+    fun theReturnedUrlCannotBeReadAsAnotherHost() {
+        val sneaky = "http://public.example.com\\@127.0.0.1/a"
+        val safe = PlaybackUrlGuard.sanitize(sneaky, "http://brain.example:7420")!!
+        assertEquals("public.example.com", java.net.URL(safe).host)
+    }
+
+    // ---- Artwork --------------------------------------------------------------------------
+
+    private class Sink {
+        val keys = CopyOnWriteArrayList<String>()
+    }
+
+    private fun loader(sink: Sink = Sink(), decoder: (ByteArray, Int) -> DecodedArt?) =
+        ArtworkLoader(OkHttpClient(), decoder) { key, _, _ -> sink.keys += key }.apply { reset(base()) }
+
+    private fun ArtworkLoader.drain() {
+        await { isIdle }
+        Thread.sleep(30)
+        await { isIdle }
+    }
+
+    @Test
+    fun anUndecodableImageStopsBeingDownloaded() {
+        val loader = loader { _, _ -> null }
+        val broken = ArtRequest("/art/broken.webp", ArtVariant.POSTER)
+        repeat(10) {
+            loader.request(broken)
+            loader.drain()
+        }
+        loader.prefetch(listOf(broken))
+        loader.prefetchNext(listOf(broken))
+        loader.drain()
+        assertEquals(ArtworkFailures.DEFAULT_ATTEMPTS, paths.size)
+
+        // A lost GL context keeps what was learned; another brain starts over.
+        loader.reset(base())
+        loader.request(broken)
+        loader.drain()
+        assertEquals(ArtworkFailures.DEFAULT_ATTEMPTS, paths.size)
+
+        loader.reset(base() + "/other")
+        loader.request(broken)
+        loader.drain()
+        assertEquals(ArtworkFailures.DEFAULT_ATTEMPTS + 1, paths.size)
+        loader.shutdown()
+    }
+
+    @Test
+    fun svgIsNeverFetchedAndOversizedArtIsNeverRetriedOrDecoded() {
+        var decodes = 0
+        val loader = loader { _, _ ->
+            decodes++
+            null
+        }
+        loader.request(ArtRequest("${base()}/t/p/w500/logo.SVG?v=1", ArtVariant.CLEARLOGO))
+        loader.drain()
+        assertEquals(0, paths.size)
+
+        reply = { MockResponse().setBody(payload(BoundedBody.MAX_ARTWORK_BYTES + 1)) }
+        repeat(3) {
+            loader.request(ArtRequest("/art/huge.webp", ArtVariant.BACKDROP))
+            loader.drain()
+        }
+        assertEquals(1, paths.size)
+        assertEquals(0, decodes)
+        loader.shutdown()
+    }
+
+    @Test
+    fun aNewScreenCancelsQueuedArtButKeepsWhatItShares() {
+        val started = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val sink = Sink()
+        val loader = loader(sink) { _, _ ->
+            started.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            DecodedArt(1, 1, ByteArray(4))
+        }
+        fun art(name: String) = ArtRequest("/art/$name", ArtVariant.POSTER)
+
+        // Occupy both workers first, so everything below is still queued when screens change.
+        listOf("busy1", "busy2").forEach { loader.request(art(it)) }
+        check(started.await(10, TimeUnit.SECONDS))
+        loader.request(art("asked"))
+        loader.prefetchNext(listOf("a1", "a2", "shared", "asked").map(::art))
+        loader.prefetchNext(listOf("b1", "shared").map(::art))
+        // The next page of the same screen cancels nothing.
+        loader.prefetchNext(listOf(art("b2")), newScreen = false)
+        release.countDown()
+        loader.drain()
+
+        assertEquals(
+            listOf("/art/asked", "/art/b1", "/art/b2", "/art/busy1", "/art/busy2", "/art/shared"),
+            paths.sorted(),
+        )
+        assertEquals(6, sink.keys.size)
+        loader.shutdown()
+    }
+
+    @Test
+    fun theTextureQueueDropsTheOldestNonPriorityEntryFirst() {
+        val queue = PendingTextureQueue(capacity = 3)
+        fun offer(key: String, priority: Boolean = false) =
+            queue.offer(PendingTexture(key, 1, 1, ByteArray(4), priority))
+
+        offer("hero", priority = true)
+        offer("old")
+        offer("newer")
+        assertEquals(listOf("old"), offer("newest"))
+        assertEquals(emptyList<String>(), offer("newest")) // replaces itself
+        assertEquals(listOf("newer"), offer("focused", priority = true))
+        assertEquals(listOf("hero", "newest", "focused"), generateSequence { queue.poll() }.map { it.key }.toList())
+
+        repeat(100) { offer("burst-$it", priority = true) }
+        assertEquals(3, queue.size)
+    }
+
+    // ---- Ids ------------------------------------------------------------------------------
+
+    @Test
+    fun animeAndTvIdsNameTheSameShowAsSeries() {
+        assertEquals(MediaRef("series", 105248), MediaRef.parse("tv:105248"))
+        assertEquals(MediaRef("anime", 105248), MediaRef.parse("anime:105248"))
+
+        val item = JSONObject("""{"id":"series:105248","kind":"series","title":"The Show","ids":{"tmdb":105248}}""")
+        val alias = MediaIds.seriesAlias("anime:105248", item)!!
+        assertEquals("anime:105248", alias.getString("id"))
+        assertEquals("anime", alias.getString("kind"))
+        assertEquals("The Show", alias.getString("title"))
+        assertEquals("series:105248", item.getString("id")) // the original is untouched
+
+        assertEquals("series", MediaIds.seriesAlias("tv:105248", item)!!.getString("kind"))
+        assertNull(MediaIds.seriesAlias("series:105248", item))
+        assertNull(MediaIds.seriesAlias(null, item))
+        assertNull(MediaIds.seriesAlias("movie:105248", item))
+
+        assertEquals(item, MediaIds.lookup(mapOf("series:105248" to item), "tv:105248"))
+    }
+
+    private fun await(condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 15_000
+        while (!condition()) {
+            check(System.currentTimeMillis() < deadline) { "Timed out; saw $paths" }
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(10)
+        }
+    }
+}

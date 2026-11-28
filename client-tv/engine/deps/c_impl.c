@@ -22,8 +22,9 @@ typedef void (*VelvetMeasureTextFlatFn)(
     float *out_h
 );
 
+// The function pointer is static code (never freed). The per-UI bridge pointer travels in Clay's per-context
+// `measureTextUserData`, so a destroyed Clay context/UI can never leave a dangling global behind.
 static VelvetMeasureTextFlatFn g_velvet_measure_fn = NULL;
-static void *g_velvet_measure_ud = NULL;
 
 static Clay_Dimensions velvet_clay_measure_trampoline(
     Clay_StringSlice text,
@@ -31,8 +32,7 @@ static Clay_Dimensions velvet_clay_measure_trampoline(
     void *userData
 ) {
     Clay_Dimensions dims = { 0.0f, 20.0f };
-    (void)userData;
-    if (g_velvet_measure_fn != NULL) {
+    if (g_velvet_measure_fn != NULL && userData != NULL) {
         uint16_t fid = config ? config->fontId : 0;
         uint16_t fsz = config ? config->fontSize : 20;
         uint16_t lsp = config ? config->letterSpacing : 0;
@@ -42,7 +42,7 @@ static Clay_Dimensions velvet_clay_measure_trampoline(
             fid,
             fsz,
             lsp,
-            g_velvet_measure_ud,
+            userData,
             &dims.width,
             &dims.height
         );
@@ -50,8 +50,15 @@ static Clay_Dimensions velvet_clay_measure_trampoline(
     return dims;
 }
 
+// Must be called with the target Clay context current.
 void velvet_clay_set_measure_text_flat(VelvetMeasureTextFlatFn fn, void *user_data) {
     g_velvet_measure_fn = fn;
-    g_velvet_measure_ud = user_data;
-    Clay_SetMeasureTextFunction(velvet_clay_measure_trampoline, NULL);
+    Clay_SetMeasureTextFunction(velvet_clay_measure_trampoline, user_data);
+}
+
+// Detaches the current Clay context (if it is `ctx`) before its arena is freed.
+void velvet_clay_release_context(void *ctx) {
+    if (ctx != NULL && Clay_GetCurrentContext() == (Clay_Context *)ctx) {
+        Clay_SetCurrentContext(NULL);
+    }
 }

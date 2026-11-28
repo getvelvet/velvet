@@ -1,5 +1,6 @@
 const std = @import("std");
 const engine = @import("engine.zig");
+const core_state = @import("../core/state.zig");
 
 const jni = @cImport({
     @cInclude("jni.h");
@@ -29,7 +30,20 @@ fn withJString(env: [*c]jni.JNIEnv, jstr: jni.jstring, ctx: anytype, comptime fu
     const rel_fn = fns.ReleaseStringUTFChars orelse return;
     const chars = get_fn(env, jstr, null) orelse return;
     defer rel_fn(env, jstr, chars);
-    func(ctx, std.mem.span(chars));
+    const raw = std.mem.span(chars);
+    // Modified UTF-8 (CESU-8 surrogate pairs for emoji, C0 80 for NUL) -> standard UTF-8.
+    const fixed = core_state.modifiedUtf8ToUtf8(std.heap.c_allocator, raw) catch null;
+    defer if (fixed) |f| std.heap.c_allocator.free(f);
+    func(ctx, if (fixed) |f| f else raw);
+}
+
+/// Same conversion for small fixed strings (playback title/badge, texture keys).
+fn utf8Fixed(raw: []const u8, buf: []u8) []const u8 {
+    const fixed = (core_state.modifiedUtf8ToUtf8(std.heap.c_allocator, raw) catch return raw) orelse return raw;
+    defer std.heap.c_allocator.free(fixed);
+    const n = core_state.utf8Floor(fixed, buf.len);
+    @memcpy(buf[0..n], fixed[0..n]);
+    return buf[0..n];
 }
 
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeInit(
@@ -155,8 +169,10 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackState(
     const b_ptr = if (badge != null) get_fn(env, badge, null) else null;
     defer if (badge != null and b_ptr != null) rel_fn(env, badge, b_ptr);
 
-    const t_slice = if (t_ptr != null) std.mem.span(t_ptr) else "";
-    const b_slice = if (b_ptr != null) std.mem.span(b_ptr) else "";
+    var t_buf: [512]u8 = undefined;
+    var b_buf: [512]u8 = undefined;
+    const t_slice = if (t_ptr != null) utf8Fixed(std.mem.span(t_ptr), &t_buf) else "";
+    const b_slice = if (b_ptr != null) utf8Fixed(std.mem.span(b_ptr), &b_buf) else "";
     eng.setPlaybackState(playing != 0, paused != 0, pos_secs, dur_secs, t_slice, b_slice);
 }
 
@@ -169,6 +185,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePollCommand(
     const cmd = eng.pollCommand() orelse return null;
     defer eng.allocator.free(cmd);
 
+    // Commands are pure-ASCII JSON (non-ASCII escaped at enqueue), always valid Modified UTF-8.
     const zcmd = eng.allocator.dupeZ(u8, cmd) catch return null;
     defer eng.allocator.free(zcmd);
 
