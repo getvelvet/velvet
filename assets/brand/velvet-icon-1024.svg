@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Deep obsidian velvet ground with restrained oxblood theatrical warmth -->
+    <radialGradient id="velvetBg" cx="50%" cy="76%" r="78%" fx="50%" fy="82%">
+      <stop offset="0%" stop-color="#4E121D"/>
+      <stop offset="44%" stop-color="#22080D"/>
+      <stop offset="82%" stop-color="#0D0A09"/>
+      <stop offset="100%" stop-color="#080706"/>
+    </radialGradient>
+    <!-- Subtle overhead projection lamp cone illuminating the parted curtain -->
+    <radialGradient id="lampBloom" cx="50%" cy="20%" r="58%">
+      <stop offset="0%" stop-color="#E9DABB" stop-opacity="0.14"/>
+      <stop offset="55%" stop-color="#E9DABB" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#0A0908" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Subtle vertical drapery shadow folds in background -->
+    <linearGradient id="drapeSheen" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.34"/>
+      <stop offset="22%" stop-color="#6B1927" stop-opacity="0.12"/>
+      <stop offset="50%" stop-color="#000000" stop-opacity="0.18"/>
+      <stop offset="78%" stop-color="#6B1927" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.34"/>
+    </linearGradient>
+    <!-- Tactile warm ivory gradient on primary fold -->
+    <linearGradient id="ivoryFold" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#FAF7F2"/>
+      <stop offset="58%" stop-color="#F2EFEA"/>
+      <stop offset="100%" stop-color="#DCD5C9"/>
+    </linearGradient>
+    <!-- Champagne gilt light-catching fold -->
+    <linearGradient id="champagneFold" x1="80%" y1="0%" x2="20%" y2="100%">
+      <stop offset="0%" stop-color="#F5E9D0"/>
+      <stop offset="52%" stop-color="#E9DABB"/>
+      <stop offset="100%" stop-color="#C6AC7D"/>
+    </linearGradient>
+    <filter id="markDrop" x="-45%" y="-45%" width="190%" height="190%">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#000000" flood-opacity="0.58"/>
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#velvetBg)"/>
+  <rect width="1024" height="1024" fill="url(#drapeSheen)"/>
+  <rect width="1024" height="1024" fill="url(#lampBloom)"/>
+  <!-- Quiet central aperture hair-beam -->
+  <linearGradient id="apertureSlit" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#E9DABB" stop-opacity="0"/>
+    <stop offset="50%" stop-color="#E9DABB" stop-opacity="0.22"/>
+    <stop offset="100%" stop-color="#E9DABB" stop-opacity="0"/>
+  </linearGradient>
+  <rect x="510.8" y="210" width="2.4" height="600" fill="url(#apertureSlit)"/>
+  <g transform="translate(189.50,205.50) scale(6.45000)" filter="url(#markDrop)"><path d="M 14.5 17.0 L 37.5 17.0 C 38.2 38.5, 42.2 60.5, 47.5 83.0 L 44.4 83.0 C 31.0 62.0, 20.0 41.0, 14.5 17.0 Z" fill="url(#ivoryFold)"/><path d="M 72.2 17.0 L 85.5 17.0 C 80.0 41.0, 69.0 62.0, 55.6 83.0 L 52.5 83.0 C 60.5 60.5, 68.0 38.5, 72.2 17.0 Z" fill="url(#champagneFold)"/></g>
+</svg>
