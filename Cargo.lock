@@ -5784,12 +5784,10 @@ name = "velvet-artwork"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytes",
  "image",
  "reqwest 0.12.28",
  "sha2 0.10.9",
  "tokio",
- "tracing",
  "url",
  "velvet-proto",
 ]
@@ -5800,8 +5798,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
- "bytes",
  "chrono",
  "futures",
  "iroh",
@@ -5810,6 +5806,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml",
  "tower-http",
  "tracing",
  "tracing-subscriber",
@@ -5846,7 +5843,6 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
@@ -5860,8 +5856,6 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "serde",
- "serde_json",
- "uuid",
 ]
 
 [[package]]

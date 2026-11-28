@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
 use velvet_plugins::SecretConfig;
 
 #[derive(Debug, Clone)]
@@ -140,9 +141,9 @@ pub fn load(cli: &CliOptions) -> Result<LoadedConfig> {
     if config_path.exists() {
         let text = std::fs::read_to_string(&config_path)
             .with_context(|| format!("failed to read {}", config_path.display()))?;
-        let values = parse_simple_toml(&text)
+        let parsed: FileConfig = toml::from_str(&text)
             .with_context(|| format!("invalid {}", config_path.display()))?;
-        apply_brain_values(&mut brain, &values)?;
+        apply_brain_file(&mut brain, parsed)?;
     } else if explicit_config {
         bail!("config file does not exist: {}", config_path.display());
     }
@@ -172,221 +173,187 @@ pub fn load(cli: &CliOptions) -> Result<LoadedConfig> {
         ensure_private_file(&brain.secrets_path);
         let text = std::fs::read_to_string(&brain.secrets_path)
             .with_context(|| format!("failed to read {}", brain.secrets_path.display()))?;
-        let values = parse_simple_toml(&text)
+        let parsed: SecretsFile = toml::from_str(&text)
             .with_context(|| format!("invalid {}", brain.secrets_path.display()))?;
-        apply_secret_values(&mut secrets, &values)?;
+        apply_secrets_file(&mut secrets, parsed);
     }
     apply_secret_env(&mut secrets);
 
     Ok(LoadedConfig { brain, secrets })
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum TomlValue {
-    String(String),
-    Integer(i64),
-    Boolean(bool),
+#[derive(Debug, Default, Deserialize)]
+struct FileConfig {
+    #[serde(default)]
+    brain: BrainSection,
+    #[serde(default)]
+    catalog: CatalogSection,
+    #[serde(default)]
+    secrets: SecretsPathSection,
 }
 
-fn parse_simple_toml(input: &str) -> Result<HashMap<(String, String), TomlValue>> {
-    let mut section = String::new();
-    let mut out = HashMap::new();
-    for (line_index, raw_line) in input.lines().enumerate() {
-        let line = strip_comment(raw_line).trim().to_string();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') {
-            if !line.ends_with(']') || line.starts_with("[[") {
-                bail!("line {}: malformed section header", line_index + 1);
-            }
-            section = line.trim_matches(['[', ']']).trim().to_string();
-            if section.is_empty() {
-                bail!("line {}: empty section header", line_index + 1);
-            }
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            bail!("line {}: expected key = value", line_index + 1);
-        };
-        let key = key.trim();
-        if key.is_empty() {
-            bail!("line {}: empty key", line_index + 1);
-        }
-        let value =
-            parse_value(value.trim()).map_err(|err| anyhow!("line {}: {err}", line_index + 1))?;
-        out.insert((section.clone(), key.to_string()), value);
-    }
-    Ok(out)
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StringOrVec {
+    One(String),
+    Many(Vec<String>),
 }
 
-fn strip_comment(line: &str) -> String {
-    let mut out = String::new();
-    let mut in_string = false;
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            continue;
+impl StringOrVec {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(raw) => split_list(&raw),
+            Self::Many(list) => list
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
         }
-        if in_string && ch == '\\' {
-            out.push(ch);
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_string = !in_string;
-            out.push(ch);
-            continue;
-        }
-        if ch == '#' && !in_string {
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn parse_value(raw: &str) -> Result<TomlValue> {
-    if raw.starts_with('"') {
-        if !raw.ends_with('"') || raw.len() < 2 {
-            bail!("unterminated string");
-        }
-        let value: String =
-            serde_json::from_str(raw).map_err(|_| anyhow!("invalid string escape"))?;
-        return Ok(TomlValue::String(value));
-    }
-    match raw {
-        "true" => return Ok(TomlValue::Boolean(true)),
-        "false" => return Ok(TomlValue::Boolean(false)),
-        _ => {}
-    }
-    if let Ok(value) = raw.replace('_', "").parse::<i64>() {
-        return Ok(TomlValue::Integer(value));
-    }
-    bail!("unsupported value {raw:?}; supported values are strings, booleans, and integers")
-}
-
-fn string_value(
-    values: &HashMap<(String, String), TomlValue>,
-    section: &str,
-    key: &str,
-) -> Option<String> {
-    match values.get(&(section.into(), key.into())) {
-        Some(TomlValue::String(value)) => Some(value.clone()),
-        _ => None,
     }
 }
 
-fn bool_value(
-    values: &HashMap<(String, String), TomlValue>,
-    section: &str,
-    key: &str,
-) -> Option<bool> {
-    match values.get(&(section.into(), key.into())) {
-        Some(TomlValue::Boolean(value)) => Some(*value),
-        _ => None,
-    }
+#[derive(Debug, Default, Deserialize)]
+struct BrainSection {
+    name: Option<String>,
+    bind_addr: Option<String>,
+    data_dir: Option<PathBuf>,
+    plugins_dir: Option<PathBuf>,
+    enable_web_remote: Option<bool>,
+    enable_iroh_quic: Option<bool>,
+    iroh_enabled: Option<bool>,
+    iroh_allowed_peers: Option<StringOrVec>,
+    iroh_allow_any_peer: Option<bool>,
+    require_auth: Option<bool>,
+    enable_local_import: Option<bool>,
+    import_dir: Option<PathBuf>,
+    lan_url: Option<String>,
+    tailscale_url: Option<String>,
+    web_remote_dir: Option<PathBuf>,
 }
 
-fn integer_value(
-    values: &HashMap<(String, String), TomlValue>,
-    section: &str,
-    key: &str,
-) -> Option<i64> {
-    match values.get(&(section.into(), key.into())) {
-        Some(TomlValue::Integer(value)) => Some(*value),
-        _ => None,
-    }
+#[derive(Debug, Default, Deserialize)]
+struct CatalogSection {
+    warm_interval_mins: Option<i64>,
+    prewarm_artwork: Option<bool>,
 }
 
-fn apply_brain_values(
-    config: &mut BrainConfig,
-    values: &HashMap<(String, String), TomlValue>,
-) -> Result<()> {
-    if let Some(v) = string_value(values, "brain", "name") {
+#[derive(Debug, Default, Deserialize)]
+struct SecretsPathSection {
+    path: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SecretKeySection {
+    tmdb_api_key: Option<String>,
+    trakt_client_id: Option<String>,
+    mdblist_api_key: Option<String>,
+    premiumize_api_key: Option<String>,
+    realdebrid_api_key: Option<String>,
+    #[serde(default)]
+    extra_slots: HashMap<String, String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SecretsFile {
+    #[serde(default)]
+    api_keys: SecretKeySection,
+    #[serde(default)]
+    secrets: SecretKeySection,
+    #[serde(flatten)]
+    root: SecretKeySection,
+}
+
+fn apply_brain_file(config: &mut BrainConfig, file: FileConfig) -> Result<()> {
+    let b = file.brain;
+    if let Some(v) = b.name {
         config.name = v;
     }
-    if let Some(v) = string_value(values, "brain", "bind_addr") {
+    if let Some(v) = b.bind_addr {
         config.bind_addr = v;
     }
-    if let Some(v) = string_value(values, "brain", "data_dir") {
-        config.data_dir = PathBuf::from(v);
+    if let Some(v) = b.data_dir {
+        config.data_dir = v;
     }
-    if let Some(v) = string_value(values, "brain", "plugins_dir") {
-        config.plugins_dir = PathBuf::from(v);
+    if let Some(v) = b.plugins_dir {
+        config.plugins_dir = v;
     }
-    if let Some(v) = bool_value(values, "brain", "enable_web_remote") {
+    if let Some(v) = b.enable_web_remote {
         config.enable_web_remote = v;
     }
-    if let Some(v) = bool_value(values, "brain", "enable_iroh_quic") {
+    if let Some(v) = b.enable_iroh_quic {
         config.enable_iroh_quic = v;
     }
-    if let Some(v) = bool_value(values, "brain", "iroh_enabled") {
+    if let Some(v) = b.iroh_enabled {
         config.enable_iroh_quic = v;
     }
-    if let Some(v) = string_value(values, "brain", "iroh_allowed_peers") {
-        config.iroh_allowed_peers = split_list(&v);
+    if let Some(v) = b.iroh_allowed_peers {
+        config.iroh_allowed_peers = v.into_vec();
     }
-    if let Some(v) = bool_value(values, "brain", "iroh_allow_any_peer") {
+    if let Some(v) = b.iroh_allow_any_peer {
         config.iroh_allow_any_peer = v;
     }
-    if let Some(v) = bool_value(values, "brain", "require_auth") {
+    if let Some(v) = b.require_auth {
         config.require_auth = v;
     }
-    if let Some(v) = bool_value(values, "brain", "enable_local_import") {
+    if let Some(v) = b.enable_local_import {
         config.enable_local_import = v;
     }
-    if let Some(v) = string_value(values, "brain", "import_dir") {
-        config.import_dir = PathBuf::from(v);
+    if let Some(v) = b.import_dir {
+        config.import_dir = v;
     }
-    if let Some(v) = string_value(values, "brain", "lan_url") {
+    if let Some(v) = b.lan_url {
         config.lan_url = non_empty(v);
     }
-    if let Some(v) = string_value(values, "brain", "tailscale_url") {
+    if let Some(v) = b.tailscale_url {
         config.tailscale_url = non_empty(v);
     }
-    if let Some(v) = string_value(values, "brain", "web_remote_dir") {
-        config.web_remote_dir = PathBuf::from(v);
+    if let Some(v) = b.web_remote_dir {
+        config.web_remote_dir = v;
     }
-    if let Some(v) = integer_value(values, "catalog", "warm_interval_mins") {
+    if let Some(v) = file.catalog.warm_interval_mins {
         config.warm_interval_mins =
             u64::try_from(v).map_err(|_| anyhow!("catalog.warm_interval_mins must be positive"))?;
     }
-    if let Some(v) = bool_value(values, "catalog", "prewarm_artwork") {
+    if let Some(v) = file.catalog.prewarm_artwork {
         config.prewarm_artwork = v;
     }
-    if let Some(v) = string_value(values, "secrets", "path") {
-        config.secrets_path = PathBuf::from(v);
+    if let Some(v) = file.secrets.path {
+        config.secrets_path = v;
     }
     Ok(())
 }
 
-fn apply_secret_values(
-    secrets: &mut SecretConfig,
-    values: &HashMap<(String, String), TomlValue>,
-) -> Result<()> {
-    secrets.tmdb_api_key = secret_string(values, "tmdb_api_key");
-    secrets.trakt_client_id = secret_string(values, "trakt_client_id");
-    secrets.mdblist_api_key = secret_string(values, "mdblist_api_key");
-    secrets.premiumize_api_key = secret_string(values, "premiumize_api_key");
-    secrets.realdebrid_api_key = secret_string(values, "realdebrid_api_key");
-    for ((section, key), value) in values {
-        if section == "secrets.extra_slots" || section == "extra_slots" {
-            if let TomlValue::String(secret) = value {
-                secrets.extra_slots.insert(key.clone(), secret.clone());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn secret_string(values: &HashMap<(String, String), TomlValue>, key: &str) -> Option<String> {
-    string_value(values, "api_keys", key)
-        .or_else(|| string_value(values, "secrets", key))
-        .or_else(|| string_value(values, "", key))
-        .and_then(non_empty)
+fn apply_secrets_file(secrets: &mut SecretConfig, file: SecretsFile) {
+    let pick = |a: Option<String>, b: Option<String>, c: Option<String>| {
+        a.or(b).or(c).and_then(non_empty)
+    };
+    secrets.tmdb_api_key = pick(
+        file.api_keys.tmdb_api_key,
+        file.secrets.tmdb_api_key,
+        file.root.tmdb_api_key,
+    );
+    secrets.trakt_client_id = pick(
+        file.api_keys.trakt_client_id,
+        file.secrets.trakt_client_id,
+        file.root.trakt_client_id,
+    );
+    secrets.mdblist_api_key = pick(
+        file.api_keys.mdblist_api_key,
+        file.secrets.mdblist_api_key,
+        file.root.mdblist_api_key,
+    );
+    secrets.premiumize_api_key = pick(
+        file.api_keys.premiumize_api_key,
+        file.secrets.premiumize_api_key,
+        file.root.premiumize_api_key,
+    );
+    secrets.realdebrid_api_key = pick(
+        file.api_keys.realdebrid_api_key,
+        file.secrets.realdebrid_api_key,
+        file.root.realdebrid_api_key,
+    );
+    secrets.extra_slots.extend(file.root.extra_slots);
+    secrets.extra_slots.extend(file.secrets.extra_slots);
 }
 
 fn non_empty(value: String) -> Option<String> {
@@ -513,12 +480,6 @@ pub fn ensure_private_file(path: &Path) {
     let _ = path;
 }
 
-pub fn config_file_path(cli: &CliOptions) -> &Path {
-    cli.config_path
-        .as_deref()
-        .unwrap_or_else(|| Path::new("velvet.toml"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,14 +588,11 @@ torz = "torz-test"
 
     #[test]
     fn comments_and_escapes_are_handled() {
-        let values = parse_simple_toml(
+        let parsed: FileConfig = toml::from_str(
             "[brain]\nname = \"A \\\"quoted\\\" brain\" # comment\nbind_addr=\"x\"\n",
         )
         .unwrap();
-        assert_eq!(
-            string_value(&values, "brain", "name").as_deref(),
-            Some("A \"quoted\" brain")
-        );
+        assert_eq!(parsed.brain.name.as_deref(), Some("A \"quoted\" brain"));
     }
 
     #[test]
@@ -646,14 +604,31 @@ torz = "torz-test"
         assert!(!config.iroh_allow_any_peer);
         assert!(config.import_dir.ends_with(".local/share/velvet/imports"));
 
-        let values = parse_simple_toml(
+        let parsed: FileConfig = toml::from_str(
             "[brain]\niroh_enabled = true\nrequire_auth = true\niroh_allowed_peers = \"a, b\"\n",
         )
         .unwrap();
         let mut config = BrainConfig::default();
-        apply_brain_values(&mut config, &values).unwrap();
+        apply_brain_file(&mut config, parsed).unwrap();
         assert!(config.enable_iroh_quic && config.require_auth);
         assert_eq!(config.iroh_allowed_peers, ["a", "b"]);
+
+        let array_parsed: FileConfig = toml::from_str(
+            "[brain]\niroh_allowed_peers = [\"peer1\", \"peer2\"]\n",
+        )
+        .unwrap();
+        let mut config2 = BrainConfig::default();
+        apply_brain_file(&mut config2, array_parsed).unwrap();
+        assert_eq!(config2.iroh_allowed_peers, ["peer1", "peer2"]);
+
+        let sec_parsed: SecretsFile = toml::from_str(
+            "[secrets]\ntmdb_api_key = 'single-quoted-ok'\n[secrets.extra_slots]\ncomet = 'c'\n",
+        )
+        .unwrap();
+        let mut sec = SecretConfig::default();
+        apply_secrets_file(&mut sec, sec_parsed);
+        assert_eq!(sec.tmdb_api_key.as_deref(), Some("single-quoted-ok"));
+        assert_eq!(sec.extra_slots.get("comet").map(String::as_str), Some("c"));
     }
 
     #[cfg(unix)]

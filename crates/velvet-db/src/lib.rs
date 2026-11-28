@@ -22,6 +22,9 @@ pub struct ImportStats {
     pub skipped_rows: u64,
 }
 
+const PROGRESS_COLS: &str = "media_id, kind, title, season, episode, position_secs, duration_secs, percent, watched, last_played";
+const BATCH_CHUNK_SIZE: usize = 250;
+
 #[derive(Clone)]
 pub struct VelvetDb {
     conn: Arc<Mutex<Connection>>,
@@ -42,21 +45,6 @@ impl VelvetDb {
         let conn = db
             .connect()
             .context("failed to connect to Turso database")?;
-        let this = Self {
-            conn: Arc::new(Mutex::new(conn)),
-        };
-        this.migrate().await?;
-        Ok(this)
-    }
-
-    pub async fn open_memory() -> Result<Self> {
-        let db = Builder::new_local(":memory:")
-            .build()
-            .await
-            .context("failed to open in-memory Turso database")?;
-        let conn = db
-            .connect()
-            .context("failed to connect to in-memory Turso database")?;
         let this = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
@@ -138,7 +126,7 @@ impl VelvetDb {
     pub async fn upsert_watch_progress(&self, progress: &WatchProgress) -> Result<u64> {
         let season = progress.season.map(i64::from).unwrap_or(-1);
         let episode = progress.episode.map(i64::from).unwrap_or(-1);
-        let kind = kind_str(progress.kind).to_string();
+        let kind = progress.kind.as_str().to_string();
         let last_played = progress.last_played.to_rfc3339();
         let conn = self.conn.lock().await;
         let inserted = conn
@@ -213,16 +201,11 @@ impl VelvetDb {
         let season_key = season.map(i64::from).unwrap_or(-1);
         let episode_key = episode.map(i64::from).unwrap_or(-1);
         let conn = self.conn.lock().await;
+        let sql = format!(
+            "SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id = ?1 AND season = ?2 AND episode = ?3"
+        );
         let mut rows = conn
-            .query(
-                r#"
-                SELECT media_id, kind, title, season, episode, position_secs, duration_secs,
-                       percent, watched, last_played
-                FROM watch_progress
-                WHERE media_id = ?1 AND season = ?2 AND episode = ?3
-                "#,
-                (media_id.to_string(), season_key, episode_key),
-            )
+            .query(&sql, (media_id.to_string(), season_key, episode_key))
             .await
             .context("failed to query watch progress")?;
         if let Some(row) = rows.next().await? {
@@ -238,17 +221,11 @@ impl VelvetDb {
         let series_id = format!("series:{tmdb_id}");
         let anime_id = format!("anime:{tmdb_id}");
         let conn = self.conn.lock().await;
+        let sql = format!(
+            "SELECT {PROGRESS_COLS} FROM watch_progress WHERE (media_id = ?1 OR media_id = ?2) AND season >= 0 AND episode >= 0 ORDER BY season ASC, episode ASC"
+        );
         let mut rows = conn
-            .query(
-                r#"
-                SELECT media_id, kind, title, season, episode, position_secs, duration_secs,
-                       percent, watched, last_played
-                FROM watch_progress
-                WHERE (media_id = ?1 OR media_id = ?2) AND season >= 0 AND episode >= 0
-                ORDER BY season ASC, episode ASC
-                "#,
-                (series_id, anime_id),
-            )
+            .query(&sql, (series_id, anime_id))
             .await
             .context("failed to query series watch progress")?;
         let mut out = Vec::new();
@@ -276,16 +253,12 @@ impl VelvetDb {
             .unwrap_or(media_id)
             .to_string();
         let conn = self.conn.lock().await;
+        let sql = format!(
+            "SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id = ?1 OR media_id = ?2 OR media_id = ?3 ORDER BY last_played DESC LIMIT 1"
+        );
         let mut rows = conn
             .query(
-                r#"
-                SELECT media_id, kind, title, season, episode, position_secs, duration_secs,
-                       percent, watched, last_played
-                FROM watch_progress
-                WHERE media_id = ?1 OR media_id = ?2 OR media_id = ?3
-                ORDER BY last_played DESC
-                LIMIT 1
-                "#,
+                &sql,
                 (
                     media_id.to_string(),
                     format!("series:{raw}"),
@@ -302,6 +275,105 @@ impl VelvetDb {
         Ok(Some(progress))
     }
 
+    /// Attach the latest watch progress to every item in a single batched query
+    /// (chunked to stay well under SQLite's bind parameter limit). Preserves
+    /// movie `season = -1` semantics and TV/Anime `series:` / `anime:` aliases.
+    pub async fn attach_latest_progress(&self, items: &mut [MediaItem]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if let [item] = items {
+            if let Some(progress) = self.latest_media_progress(&item.id, item.kind).await? {
+                item.progress = Some(progress);
+            }
+            return Ok(());
+        }
+        let mut lookup_ids: Vec<String> = Vec::with_capacity(items.len() * 2);
+        let mut seen_ids = std::collections::HashSet::with_capacity(items.len() * 2);
+        for item in items.iter() {
+            if seen_ids.insert(item.id.clone()) {
+                lookup_ids.push(item.id.clone());
+            }
+            if item.kind != MediaKind::Movie {
+                let raw = item
+                    .id
+                    .split_once(':')
+                    .map(|(_, r)| r)
+                    .unwrap_or(&item.id);
+                for alias in [format!("series:{raw}"), format!("anime:{raw}")] {
+                    if seen_ids.insert(alias.clone()) {
+                        lookup_ids.push(alias);
+                    }
+                }
+            }
+        }
+
+        let mut movie_rows: HashMap<String, WatchProgress> = HashMap::new();
+        let mut latest_by_id: HashMap<String, WatchProgress> = HashMap::new();
+        {
+            let conn = self.conn.lock().await;
+            for chunk in lookup_ids.chunks(BATCH_CHUNK_SIZE) {
+                let sql = if chunk.len() == 1 {
+                    format!("SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id = ?1")
+                } else {
+                    let placeholders = (1..=chunk.len())
+                        .map(|i| format!("?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id IN ({placeholders})"
+                    )
+                };
+                let params: Vec<TursoValue> =
+                    chunk.iter().cloned().map(TursoValue::Text).collect();
+                let mut rows = conn
+                    .query(&sql, params)
+                    .await
+                    .context("failed to batch query watch progress")?;
+                while let Some(row) = rows.next().await? {
+                    let progress = row_to_progress(&row)?;
+                    if progress.season.is_none() && progress.episode.is_none() {
+                        movie_rows.insert(progress.media_id.clone(), progress.clone());
+                    }
+                    match latest_by_id.get(&progress.media_id) {
+                        Some(existing) if existing.last_played >= progress.last_played => {}
+                        _ => {
+                            latest_by_id.insert(progress.media_id.clone(), progress);
+                        }
+                    }
+                }
+            }
+        }
+        if movie_rows.is_empty() && latest_by_id.is_empty() {
+            return Ok(());
+        }
+
+        for item in items.iter_mut() {
+            if item.kind == MediaKind::Movie {
+                if let Some(progress) = movie_rows.get(&item.id) {
+                    item.progress = Some(progress.clone());
+                }
+            } else {
+                let raw = item
+                    .id
+                    .split_once(':')
+                    .map(|(_, r)| r)
+                    .unwrap_or(&item.id);
+                let s_alias = format!("series:{raw}");
+                let a_alias = format!("anime:{raw}");
+                let best = [item.id.as_str(), s_alias.as_str(), a_alias.as_str()]
+                    .into_iter()
+                    .filter_map(|id| latest_by_id.get(id))
+                    .max_by_key(|p| p.last_played);
+                if let Some(mut progress) = best.cloned() {
+                    normalize_watched(&mut progress, Some(item.kind));
+                    item.progress = Some(progress);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn upsert_catalog_item(&self, item: &MediaItem) -> Result<()> {
         let conn = self.conn.lock().await;
         conn
@@ -316,7 +388,7 @@ impl VelvetDb {
                 "#,
                 (
                     item.id.clone(),
-                    kind_str(item.kind).to_string(),
+                    item.kind.as_str().to_string(),
                     serde_json::to_string(item).context("failed to encode catalog item")?,
                     Utc::now().to_rfc3339(),
                 ),
@@ -351,23 +423,6 @@ impl VelvetDb {
             .map(Some)
     }
 
-    pub async fn all_catalog_items(&self) -> Result<Vec<MediaItem>> {
-        let conn = self.conn.lock().await;
-        let mut rows = conn
-            .query(
-                "SELECT payload FROM catalog_items ORDER BY updated_at DESC",
-                (),
-            )
-            .await
-            .context("failed to list catalog items")?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let payload: String = row.get(0)?;
-            out.push(serde_json::from_str(&payload).context("catalog item contains invalid JSON")?);
-        }
-        Ok(out)
-    }
-
     pub async fn search_catalog(
         &self,
         query: &str,
@@ -384,7 +439,7 @@ impl VelvetDb {
                     WHERE lower(json_extract(payload, '$.title')) LIKE ?1 AND kind = ?2
                     ORDER BY updated_at DESC LIMIT ?3
                     "#,
-                    (needle, kind_str(kind).to_string(), limit as i64),
+                    (needle, kind.as_str().to_string(), limit as i64),
                 )
                 .await?
         } else {
@@ -436,6 +491,13 @@ impl VelvetDb {
             .await
             .context("failed to upsert catalog rail")?;
         Ok(())
+    }
+
+    pub async fn delete_catalog_rail(&self, id: &str) -> Result<u64> {
+        let conn = self.conn.lock().await;
+        conn.execute("DELETE FROM catalog_rails WHERE id = ?1", (id.to_string(),))
+            .await
+            .context("failed to delete catalog rail")
     }
 
     pub async fn catalog_rail_count(&self) -> Result<u64> {
@@ -528,6 +590,7 @@ impl VelvetDb {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn cached_trailer(&self, cache_key: &str) -> Result<Option<TrailerResponse>> {
         Ok(self
             .cached_trailer_entry(cache_key)
@@ -560,9 +623,11 @@ impl VelvetDb {
         Ok(Some((response, fetched_at)))
     }
 
-    /// Like [`VelvetDb::kv_get`] but classifies the entry by its `updated_at`
-    /// age so callers can refresh stale copies yet still fall back to them.
-    pub async fn kv_get_fresh(&self, key: &str, max_age_secs: u64) -> Result<KvFreshness> {
+    /// Read a `brain_kv` entry along with its `updated_at` timestamp in one query.
+    pub async fn kv_get_with_updated_at(
+        &self,
+        key: &str,
+    ) -> Result<Option<(String, DateTime<Utc>)>> {
         let conn = self.conn.lock().await;
         let mut rows = conn
             .query(
@@ -572,10 +637,19 @@ impl VelvetDb {
             .await
             .context("failed to read brain key/value entry")?;
         let Some(row) = rows.next().await? else {
-            return Ok(KvFreshness::Missing);
+            return Ok(None);
         };
         let value: String = row.get(0)?;
         let updated_at = parse_timestamp(&row.get::<String>(1)?);
+        Ok(Some((value, updated_at)))
+    }
+
+    /// Like [`VelvetDb::kv_get`] but classifies the entry by its `updated_at`
+    /// age so callers can refresh stale copies yet still fall back to them.
+    pub async fn kv_get_fresh(&self, key: &str, max_age_secs: u64) -> Result<KvFreshness> {
+        let Some((value, updated_at)) = self.kv_get_with_updated_at(key).await? else {
+            return Ok(KvFreshness::Missing);
+        };
         Ok(classify_freshness(value, updated_at, Utc::now(), max_age_secs))
     }
 
@@ -731,19 +805,16 @@ impl VelvetDb {
         }
 
         for section in ["movies", "tv", "anime"] {
-            if let Some(mut section_rails) = warm_rails
-                .iter()
-                .filter(|rail| rail.section == section)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .reduce(|mut a, b| {
-                    a.items.extend(b.items);
-                    a
-                })
-            {
-                section_rails.items = attach_progress_to_items(self, section_rails.items).await?;
-                rails.push(section_rails);
+            let mut merged: Option<HomeRail> = None;
+            for rail in warm_rails.iter().filter(|r| r.section == section) {
+                match &mut merged {
+                    Some(acc) => acc.items.extend(rail.items.iter().cloned()),
+                    None => merged = Some(rail.clone()),
+                }
+            }
+            if let Some(mut section_rail) = merged {
+                section_rail.items = attach_progress_to_items(self, section_rail.items).await?;
+                rails.push(section_rail);
             } else {
                 rails.push(empty_warm_rail(section));
             }
@@ -756,7 +827,7 @@ impl VelvetDb {
         })
     }
 
-    async fn continue_watching_items(&self) -> Result<Vec<MediaItem>> {
+    pub async fn continue_watching_items(&self) -> Result<Vec<MediaItem>> {
         let conn = self.conn.lock().await;
         let mut rows = conn
             .query(
@@ -780,7 +851,7 @@ impl VelvetDb {
         let mut out = Vec::new();
         let mut seen_media = std::collections::HashSet::new();
         while let Some(row) = rows.next().await? {
-            let mut progress = row_to_progress_prefix(&row)?;
+            let mut progress = row_to_progress(&row)?;
             if !seen_media.insert(progress.media_id.clone()) {
                 continue;
             }
@@ -888,7 +959,7 @@ fn read_redlight_rows(
 
     {
         let mut stmt = source.prepare(
-            "SELECT db_type, media_id, season, episode, resume_point, curr_time, last_played, resume_id, title FROM progress",
+            "SELECT db_type, media_id, season, episode, resume_point, curr_time, last_played, title FROM progress",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -900,7 +971,6 @@ fn read_redlight_rows(
                 row.get::<_, SqliteValue>(5)?,
                 row.get::<_, SqliteValue>(6)?,
                 row.get::<_, SqliteValue>(7)?,
-                row.get::<_, SqliteValue>(8)?,
             ))
         })?;
         for row in rows {
@@ -912,7 +982,6 @@ fn read_redlight_rows(
                 resume_point,
                 curr_time,
                 last_played,
-                _resume_id,
                 title,
             ) = row?;
             stats.progress_rows += 1;
@@ -1096,9 +1165,11 @@ fn row_to_progress(row: &turso::Row) -> Result<WatchProgress> {
 }
 
 fn raw_row_to_progress(row: &turso::Row) -> Result<WatchProgress> {
+    let raw_kind = row.get::<String>(1)?;
     Ok(WatchProgress {
         media_id: row.get(0)?,
-        kind: parse_kind(&row.get::<String>(1)?)?,
+        kind: MediaKind::parse(&raw_kind)
+            .ok_or_else(|| anyhow!("unknown media kind {raw_kind:?}"))?,
         title: row.get(2)?,
         season: non_negative_u16(row.get::<i64>(3)?),
         episode: non_negative_u16(row.get::<i64>(4)?),
@@ -1110,10 +1181,6 @@ fn raw_row_to_progress(row: &turso::Row) -> Result<WatchProgress> {
             .map(|dt| dt.with_timezone(&Utc))
             .context("invalid watch progress timestamp")?,
     })
-}
-
-fn row_to_progress_prefix(row: &turso::Row) -> Result<WatchProgress> {
-    row_to_progress(row)
 }
 
 fn non_negative_u16(value: i64) -> Option<u16> {
@@ -1167,16 +1234,13 @@ fn fallback_item_for_progress(progress: &WatchProgress) -> MediaItem {
 async fn attach_progress_to_items(db: &VelvetDb, items: Vec<MediaItem>) -> Result<Vec<MediaItem>> {
     let mut out = Vec::with_capacity(items.len());
     let mut seen = std::collections::HashSet::new();
-    for mut item in items {
+    for item in items {
         // Warm rails merge several feeds; never emit the same id twice.
-        if !seen.insert(item.id.clone()) {
-            continue;
+        if seen.insert(item.id.clone()) {
+            out.push(item);
         }
-        if let Some(progress) = db.latest_media_progress(&item.id, item.kind).await? {
-            item.progress = Some(progress);
-        }
-        out.push(item);
     }
+    db.attach_latest_progress(&mut out).await?;
     Ok(out)
 }
 
@@ -1197,14 +1261,18 @@ impl KvFreshness {
     }
 }
 
+pub fn is_fresh(updated_at: DateTime<Utc>, now: DateTime<Utc>, max_age_secs: u64) -> bool {
+    let age = now.signed_duration_since(updated_at).num_seconds();
+    age >= 0 && (age as u64) < max_age_secs
+}
+
 fn classify_freshness(
     value: String,
     updated_at: DateTime<Utc>,
     now: DateTime<Utc>,
     max_age_secs: u64,
 ) -> KvFreshness {
-    let age = now.signed_duration_since(updated_at).num_seconds();
-    if age >= 0 && (age as u64) < max_age_secs {
+    if is_fresh(updated_at, now, max_age_secs) {
         KvFreshness::Fresh(value)
     } else {
         KvFreshness::Stale(value)
@@ -1263,23 +1331,6 @@ fn empty_warm_rail(section: &str) -> HomeRail {
         title: title.into(),
         card_style: CardStyle::Poster,
         items: Vec::new(),
-    }
-}
-
-fn kind_str(kind: MediaKind) -> &'static str {
-    match kind {
-        MediaKind::Movie => "movie",
-        MediaKind::Series => "series",
-        MediaKind::Anime => "anime",
-    }
-}
-
-fn parse_kind(raw: &str) -> Result<MediaKind> {
-    match raw {
-        "movie" => Ok(MediaKind::Movie),
-        "series" => Ok(MediaKind::Series),
-        "anime" => Ok(MediaKind::Anime),
-        other => Err(anyhow!("unknown media kind {other:?}")),
     }
 }
 
@@ -1744,6 +1795,79 @@ mod tests {
         db.enroll_device("hash", "Living Room", Some("node123")).await.unwrap();
         assert!(db.is_token_enrolled("hash").await.unwrap());
         assert_eq!(db.enrolled_iroh_peers().await.unwrap(), ["node123"]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn attach_latest_progress_batches_movies_series_and_anime_aliases() {
+        let (db, path) = test_db("batch-progress").await;
+        let mut empty: Vec<MediaItem> = Vec::new();
+        db.attach_latest_progress(&mut empty).await.unwrap();
+
+        db.upsert_watch_progress(&sample_progress(42.0, false))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&episode_progress(
+            "series:42",
+            MediaKind::Series,
+            1,
+            1,
+            100.0,
+            true,
+            1,
+        ))
+        .await
+        .unwrap();
+        db.upsert_watch_progress(&episode_progress(
+            "series:42",
+            MediaKind::Series,
+            1,
+            2,
+            88.5,
+            false,
+            5,
+        ))
+        .await
+        .unwrap();
+
+        let make = |id: &str, kind: MediaKind| MediaItem {
+            id: id.into(),
+            ids: ExternalIds::default(),
+            kind,
+            title: id.into(),
+            year: None,
+            premiered: None,
+            overview: String::new(),
+            rating: None,
+            mdblist_score: None,
+            runtime_mins: None,
+            certification: None,
+            director: None,
+            genres: Vec::new(),
+            poster_path: None,
+            landscape_path: None,
+            backdrop_path: None,
+            clearlogo_path: None,
+            trailer_youtube_key: None,
+            palette: AdaptivePalette::default(),
+            progress: None,
+        };
+        let mut items = vec![
+            make("movie:693134", MediaKind::Movie),
+            make("series:42", MediaKind::Series),
+            make("anime:42", MediaKind::Anime),
+            make("movie:missing", MediaKind::Movie),
+        ];
+        db.attach_latest_progress(&mut items).await.unwrap();
+        assert_eq!(items[0].progress.as_ref().unwrap().percent, 42.0);
+        assert_eq!(items[1].progress.as_ref().unwrap().episode, Some(2));
+        assert!(!items[1].progress.as_ref().unwrap().watched);
+        assert_eq!(items[2].progress.as_ref().unwrap().episode, Some(2));
+        assert!(
+            items[2].progress.as_ref().unwrap().watched,
+            "anime 88.5% normalizes to watched even when stored under series:42"
+        );
+        assert!(items[3].progress.is_none());
         let _ = std::fs::remove_file(path);
     }
 }

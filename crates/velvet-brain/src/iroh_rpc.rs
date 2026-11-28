@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow};
 use iroh::endpoint::presets;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, SecretKey};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
@@ -275,40 +276,36 @@ pub async fn process_request(
     }
 }
 
-pub fn encode_request(codec: u8, request: &BrainRpcRequest) -> Result<Vec<u8>> {
+pub fn encode_payload<T: Serialize>(codec: u8, value: &T) -> Result<Vec<u8>> {
     match codec {
-        CODEC_JSON => serde_json::to_vec(request).context("failed to encode JSON RPC request"),
-        CODEC_POSTCARD => {
-            postcard::to_allocvec(request).context("failed to encode postcard RPC request")
-        }
+        CODEC_JSON => serde_json::to_vec(value).context("failed to encode JSON RPC frame"),
+        CODEC_POSTCARD => postcard::to_allocvec(value).context("failed to encode postcard RPC frame"),
         _ => Err(anyhow!("unsupported codec")),
     }
+}
+
+pub fn decode_payload<T: DeserializeOwned>(codec: u8, bytes: &[u8]) -> Result<T> {
+    match codec {
+        CODEC_JSON => serde_json::from_slice(bytes).context("invalid JSON RPC frame"),
+        CODEC_POSTCARD => postcard::from_bytes(bytes).context("invalid postcard RPC frame"),
+        _ => Err(anyhow!("unsupported codec")),
+    }
+}
+
+pub fn encode_request(codec: u8, request: &BrainRpcRequest) -> Result<Vec<u8>> {
+    encode_payload(codec, request)
 }
 
 pub fn decode_request(codec: u8, bytes: &[u8]) -> Result<BrainRpcRequest> {
-    match codec {
-        CODEC_JSON => serde_json::from_slice(bytes).context("invalid JSON RPC request"),
-        CODEC_POSTCARD => postcard::from_bytes(bytes).context("invalid postcard RPC request"),
-        _ => Err(anyhow!("unsupported codec")),
-    }
+    decode_payload(codec, bytes)
 }
 
 pub fn encode_response(codec: u8, response: &BrainRpcResponse) -> Result<Vec<u8>> {
-    match codec {
-        CODEC_JSON => serde_json::to_vec(response).context("failed to encode JSON RPC response"),
-        CODEC_POSTCARD => {
-            postcard::to_allocvec(response).context("failed to encode postcard RPC response")
-        }
-        _ => Err(anyhow!("unsupported codec")),
-    }
+    encode_payload(codec, response)
 }
 
 pub fn decode_response(codec: u8, bytes: &[u8]) -> Result<BrainRpcResponse> {
-    match codec {
-        CODEC_JSON => serde_json::from_slice(bytes).context("invalid JSON RPC response"),
-        CODEC_POSTCARD => postcard::from_bytes(bytes).context("invalid postcard RPC response"),
-        _ => Err(anyhow!("unsupported codec")),
-    }
+    decode_payload(codec, bytes)
 }
 
 pub async fn write_frame<W>(writer: &mut W, codec: u8, payload: &[u8]) -> Result<()>
