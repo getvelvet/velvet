@@ -663,12 +663,12 @@ pub fn extract_adaptive_palette(img: &DynamicImage) -> AdaptivePalette {
                 ]
             })
         })
-        .unwrap_or([139, 124, 255]);
+        .unwrap_or([233, 218, 187]);
 
     let (mut hue, mut saturation, lightness) = rgb_to_hsl(dominant[0], dominant[1], dominant[2]);
     if saturation < 0.18 {
-        hue = 248.0;
-        saturation = 0.72;
+        hue = 40.0;
+        saturation = 0.48;
     } else {
         saturation = saturation.clamp(0.46, 0.9);
     }
@@ -676,24 +676,24 @@ pub fn extract_adaptive_palette(img: &DynamicImage) -> AdaptivePalette {
     let mut focus_lightness = lightness.clamp(0.5, 0.72);
     let mut focus_rgb = hsl_to_rgb(hue, saturation, focus_lightness);
     for _ in 0..80 {
-        if contrast_ratio(focus_rgb, [6, 5, 12]) >= 4.5 {
+        if contrast_ratio(focus_rgb, [10, 9, 8]) >= 4.5 {
             break;
         }
         focus_lightness = (focus_lightness + 0.008).min(1.0);
         focus_rgb = hsl_to_rgb(hue, saturation, focus_lightness);
     }
-    if contrast_ratio(focus_rgb, [6, 5, 12]) < 4.5 {
+    if contrast_ratio(focus_rgb, [10, 9, 8]) < 4.5 {
         focus_rgb = hsl_to_rgb(hue, saturation * 0.35, 0.88);
     }
 
     let ambient_saturation = (saturation * 0.46).clamp(0.16, 0.42);
     let ambient_rgb = hsl_to_rgb(hue, ambient_saturation, 0.095);
-    let white_contrast = contrast_ratio([248, 247, 252], focus_rgb);
-    let black_contrast = contrast_ratio([6, 5, 12], focus_rgb);
+    let white_contrast = contrast_ratio([242, 239, 234], focus_rgb);
+    let black_contrast = contrast_ratio([18, 16, 14], focus_rgb);
     let on_focus_rgb = if white_contrast >= black_contrast {
-        [248, 247, 252]
+        [242, 239, 234]
     } else {
-        [6, 5, 12]
+        [18, 16, 14]
     };
 
     AdaptivePalette {
@@ -1010,10 +1010,10 @@ mod tests {
             let img = test_image(color, 96, 96);
             let palette = extract_adaptive_palette(&img);
             assert!(
-                contrast_ratio(palette.focus_rgb, [6, 5, 12]) >= 4.5,
+                contrast_ratio(palette.focus_rgb, [10, 9, 8]) >= 4.5,
                 "color {color:?} produced {:?} with contrast {}",
                 palette.focus_rgb,
-                contrast_ratio(palette.focus_rgb, [6, 5, 12])
+                contrast_ratio(palette.focus_rgb, [10, 9, 8])
             );
             assert!(contrast_ratio(palette.on_focus_rgb, palette.focus_rgb) >= 3.0);
             assert!(palette.ambient_rgb.iter().all(|v| *v < 90));
@@ -1028,7 +1028,7 @@ mod tests {
                 let px = if x > 45 && x < 100 && y > 35 && y < 105 {
                     image::Rgb([235, 80, 24])
                 } else {
-                    image::Rgb([8, 7, 12])
+                    image::Rgb([10, 9, 8])
                 };
                 img.put_pixel(x, y, px);
             }
@@ -1036,7 +1036,7 @@ mod tests {
         let palette = extract_adaptive_palette(&DynamicImage::ImageRgb8(img));
         assert!(palette.focus_rgb[0] > palette.focus_rgb[1]);
         assert!(palette.focus_rgb[0] > palette.focus_rgb[2]);
-        assert!(contrast_ratio(palette.focus_rgb, [6, 5, 12]) >= 4.5);
+        assert!(contrast_ratio(palette.focus_rgb, [10, 9, 8]) >= 4.5);
     }
 
     #[test]

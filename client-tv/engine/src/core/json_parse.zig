@@ -477,3 +477,27 @@ pub fn parseSeriesPayload(allocator: std.mem.Allocator, json_bytes: []const u8) 
     }
     return error.InvalidSeriesPayload;
 }
+
+/// Parses `velvet_proto::PairingInfo` JSON.
+pub fn parsePairingInfo(allocator: std.mem.Allocator, json_bytes: []const u8) !types.PairingInfo {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidPairingInfo;
+    const root = parsed.value.object;
+
+    var info = types.PairingInfo{
+        .brain_name = &.{},
+        .iroh_endpoint_id = &.{},
+        .lan_url = &.{},
+        .pair_code = &.{},
+        .remote_url = &.{},
+    };
+    errdefer info.deinit(allocator);
+    info.brain_name = try allocator.dupe(u8, getStrRaw(root, "brain_name"));
+    info.iroh_endpoint_id = try allocator.dupe(u8, getStrRaw(root, "iroh_endpoint_id"));
+    info.lan_url = try allocator.dupe(u8, getStrRaw(root, "lan_url"));
+    info.tailscale_url = try dupOpt(allocator, getStr(root, "tailscale_url"));
+    info.pair_code = try allocator.dupe(u8, getStrRaw(root, "pair_code"));
+    info.remote_url = try allocator.dupe(u8, getStrRaw(root, "remote_url"));
+    return info;
+}

@@ -85,9 +85,9 @@ pub const Rgb = struct {
 };
 
 pub const AdaptivePalette = struct {
-    focus_rgb: [3]u8 = .{ 139, 124, 255 }, // Velvet Iris (#8B7CFF)
-    ambient_rgb: [3]u8 = .{ 22, 18, 34 }, // Deep Obsidian Plum
-    on_focus_rgb: [3]u8 = .{ 248, 247, 252 },
+    focus_rgb: [3]u8 = .{ 233, 218, 187 }, // Quiet Champagne (#E9DABB)
+    ambient_rgb: [3]u8 = .{ 24, 19, 16 }, // Smoked Espresso
+    on_focus_rgb: [3]u8 = .{ 18, 16, 14 }, // On-Accent (#12100E)
 
     pub const default = AdaptivePalette{};
 };
@@ -414,7 +414,34 @@ pub const FocusZone = enum {
     series_seasons,
     series_episodes,
     source_picker,
+    pairing_modal,
     playback_osd,
+};
+
+pub const PairingInfo = struct {
+    brain_name: []u8,
+    iroh_endpoint_id: []u8,
+    lan_url: []u8,
+    tailscale_url: ?[]u8 = null,
+    pair_code: []u8,
+    remote_url: []u8,
+
+    pub fn deinit(self: *PairingInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.brain_name);
+        allocator.free(self.iroh_endpoint_id);
+        allocator.free(self.lan_url);
+        if (self.tailscale_url) |s| allocator.free(s);
+        allocator.free(self.pair_code);
+        allocator.free(self.remote_url);
+    }
+
+    pub fn isEmpty(self: *const PairingInfo) bool {
+        return self.remote_url.len == 0 and
+            self.lan_url.len == 0 and
+            self.pair_code.len == 0 and
+            self.iroh_endpoint_id.len == 0 and
+            self.brain_name.len == 0;
+    }
 };
 
 pub const SearchFilter = enum(usize) {

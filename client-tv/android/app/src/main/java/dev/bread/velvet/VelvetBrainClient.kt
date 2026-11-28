@@ -183,9 +183,11 @@ class VelvetBrainClient(
 
     // ---- REST ---------------------------------------------------------------------------
 
-    fun fetchPairing() {
+    fun fetchPairing(onFailure: ((Throwable) -> Unit)? = null) {
         getText("/api/v1/pairing") { result ->
-            result.mapCatching { JSONObject(it) }.onSuccess { listener.onPairing(it) }
+            result.mapCatching { JSONObject(it) }
+                .onSuccess { listener.onPairing(it) }
+                .onFailure { onFailure?.invoke(it) }
         }
     }
 

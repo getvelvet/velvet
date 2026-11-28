@@ -119,6 +119,12 @@ pub const VelvetEngine = struct {
         };
     }
 
+    pub fn setPairingJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setPairingJson(json) catch |err| {
+            std.log.warn("Velvet setPairingJson failed: {}", .{err});
+        };
+    }
+
     pub fn setPlaybackState(
         self: *VelvetEngine,
         playing: bool,
@@ -225,6 +231,12 @@ pub export fn velvet_set_series_json(json: ?[*:0]const u8) callconv(.C) void {
     const eng = global_engine orelse return;
     const ptr = json orelse return;
     eng.setSeriesJson(std.mem.span(ptr));
+}
+
+pub export fn velvet_set_pairing_json(json: ?[*:0]const u8) callconv(.C) void {
+    const eng = global_engine orelse return;
+    const ptr = json orelse return;
+    eng.setPairingJson(std.mem.span(ptr));
 }
 
 pub export fn velvet_set_playback_state(

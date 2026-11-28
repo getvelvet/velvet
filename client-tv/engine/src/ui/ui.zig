@@ -443,6 +443,9 @@ pub const VelvetUi = struct {
         if (app.source_picker.open or app.source_picker.overlay_alpha.value > 0.02) {
             self.buildSourcePickerModal(app);
         }
+        if (app.pairing.open or app.pairing.overlay_alpha.value > 0.02) {
+            self.buildPairingModal(app);
+        }
 
         close(); // VelvetRoot
         return clay.Clay_EndLayout();
@@ -1170,31 +1173,38 @@ pub const VelvetUi = struct {
     }
 
     // -------------------------------------------------------------------------
-    // Settings
+    // Settings + Velvet Companion brand panel
     // -------------------------------------------------------------------------
     fn buildSettingsScreen(self: *VelvetUi, app: *const core.AppState) void {
         const focused_zone = app.focus_zone == .content_grid and !app.drawerOpen();
-        openAbs(PAD_X, 140, 880, 820, 10, clay.CLAY_TOP_TO_BOTTOM, 10);
+        openAbs(PAD_X, 140, 820, 840, 10, clay.CLAY_TOP_TO_BOTTOM, 8);
         text("Settings", theme.FONT_SERIF, 52, theme.COLOR_INK, 62);
-        space(1, 14);
+        space(1, 10);
 
         const playback_labels = [_][]const u8{
+            "Phone Remote & Pairing",
             "Reduced motion",
             "Instant trailer previews",
             "Audio output",
         };
         const playback_values = [_][]const u8{
+            "Open pairing",
             if (app.reduced_motion) "On" else "Off",
             if (app.instant_trailer_enabled) "On" else "Off",
             if (app.optical_spdif_mode) "Optical S/PDIF" else "HDMI passthrough",
         };
         for (playback_labels, 0..) |label, i| {
-            self.settingsRow(label, playback_values[i], focused_zone and app.settings_idx == i);
+            self.settingsRow(
+                label,
+                playback_values[i],
+                if (i == 0) .phone else null,
+                focused_zone and app.settings_idx == i,
+            );
         }
 
-        space(1, 14);
+        space(1, 10);
         text("SUBTITLES", theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, theme.COLOR_PEWTER, 24);
-        space(1, 4);
+        space(1, 2);
 
         const subtitle_labels = [_][]const u8{
             "Subtitle style",
@@ -1207,24 +1217,86 @@ pub const VelvetUi = struct {
             app.stream_styling.label(),
         };
         for (subtitle_labels, 0..) |label, i| {
-            self.settingsRow(label, subtitle_values[i], focused_zone and app.settings_idx == i + 3);
+            self.settingsRow(
+                label,
+                subtitle_values[i],
+                null,
+                focused_zone and app.settings_idx == i + 4,
+            );
         }
 
-        space(1, 10);
+        space(1, 8);
         text(app.subtitle_style.description(), theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_STONE, 26);
-        space(1, 10);
-        const brain = if (app.home) |*h| h.brain_name else "Velvet Brain";
-        text(self.fmt("{s}  ·  OpenGL ES 3  ·  1920×1080 UI", .{brain}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+        space(1, 6);
+        const home_brain = if (app.home) |*h| h.brain_name else "Velvet Brain";
+        const active_brain = if (app.pairing.info) |*p| (if (p.brain_name.len > 0) p.brain_name else home_brain) else home_brain;
+        const footer_line = if (app.home != null) self.fmt("{s}  ·  Connected", .{active_brain}) else active_brain;
+        text(footer_line, theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
         close();
-        const ok_hint = if (app.settings_idx >= 3) "Cycle" else "Toggle";
+
+        // Right-hand Velvet Companion card aligned with Row 0 (y = 228)
+        const card_w: f32 = 852.0;
+        open(.{
+            .layout = .{
+                .sizing = fixed(card_w, 372),
+                .padding = .{ .left = 40, .right = 40, .top = 32, .bottom = 30 },
+                .childGap = 0,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .backgroundColor = theme.rgba(24, 19, 16, 224),
+            .cornerRadius = clay_wrap.cornerRadius(18),
+            .border = .{
+                .color = theme.COLOR_DIVIDER,
+                .width = clay_wrap.borderAll(1),
+            },
+            .floating = rootFloat(980, 228, 10),
+        });
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(44) },
+            .childGap = 16,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        text("Phone Remote", theme.FONT_SERIF, 34, theme.COLOR_INK, 44);
+        growX();
+        microCaps("COMPANION REMOTE", theme.COLOR_ACCENT);
+        close();
+        space(1, 16);
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } }, .backgroundColor = theme.COLOR_DIVIDER });
+        close();
+        space(1, 20);
+        textWrap("Use your phone as a living-room remote — browse, type searches fast, scrub playback, and cast titles straight to this TV.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 32);
+        space(1, 22);
+        if (app.pairing.info) |*p| {
+            const url_line = self.fitText(p.remote_url, theme.FONT_REGULAR, theme.SIZE_BODY, 20, card_w - 80.0);
+            text(url_line.s, theme.FONT_REGULAR, url_line.size, theme.COLOR_INK, 30);
+            space(1, 6);
+            const tail = if (p.tailscale_url != null) "  ·  LAN & Tailscale" else "  ·  LAN ready";
+            text(self.fmt("{s}{s}", .{ active_brain, tail }), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 28);
+        } else {
+            text("Connect over Wi-Fi or Tailscale", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_INK, 30);
+            space(1, 6);
+            text(self.fmt("{s}  ·  LAN & Tailscale ready", .{active_brain}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 28);
+        }
+        growY();
+        text("No app install needed  ·  Works on iPhone & Android", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+        close();
+
+        const ok_hint = if (app.settings_idx == 0)
+            "Open pairing"
+        else if (app.settings_idx >= 4)
+            "Cycle"
+        else
+            "Toggle";
         self.buildHints("Menu", ok_hint, "", 10);
     }
 
-    fn settingsRow(self: *VelvetUi, label: []const u8, value: []const u8, focused: bool) void {
+    fn settingsRow(self: *VelvetUi, label: []const u8, value: []const u8, ic: ?custom.IconKind, focused: bool) void {
         open(.{
             .layout = .{
-                .sizing = fixed(880, 70),
+                .sizing = fixed(820, 66),
                 .padding = .{ .left = 28, .right = 28 },
+                .childGap = 16,
                 .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             },
@@ -1232,9 +1304,207 @@ pub const VelvetUi = struct {
             .cornerRadius = clay_wrap.cornerRadius(14),
             .custom = .{ .customData = if (focused) self.lamp(14, 22, 0.08, 1.0) else null },
         });
+        if (ic) |kind| {
+            self.icon(kind, 24, if (focused) theme.N_ACCENT else theme.N_STONE);
+        }
         text(label, theme.FONT_REGULAR, theme.SIZE_NAV, theme.COLOR_INK, 36);
         growX();
-        text(value, theme.FONT_REGULAR, theme.SIZE_BUTTON, if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE, 34);
+        text(
+            value,
+            if (ic != null and focused) theme.FONT_BOLD else theme.FONT_REGULAR,
+            theme.SIZE_BUTTON,
+            if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE,
+            34,
+        );
+        close();
+    }
+
+    // =========================================================================
+    // PHONE PAIRING MODAL (QR code + 6-digit pair code + LAN/Tailscale URL)
+    // =========================================================================
+    fn buildPairingModal(self: *VelvetUi, app: *const core.AppState) void {
+        const a = app.pairing.overlay_alpha.value;
+        open(.{
+            .layout = .{
+                .sizing = fixed(theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT),
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+            .backgroundColor = theme.rgba(10, 9, 8, 214.0 * a),
+            .floating = rootFloat(0, 0, 60),
+        });
+        open(.{
+            .layout = .{
+                .sizing = fixed(1340, 720),
+                .padding = .{ .left = 42, .right = 42, .top = 32, .bottom = 28 },
+                .childGap = 20,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .backgroundColor = theme.rgba(24, 19, 16, 245.0 * a),
+            .cornerRadius = clay_wrap.cornerRadius(20),
+            .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 36.0 * a), .width = clay_wrap.borderAll(1) },
+        });
+
+        // Header
+        const info = if (app.pairing.info) |*p| p else null;
+        const home_brain = if (app.home) |*h| h.brain_name else "Velvet Brain";
+        const brain_name = if (info) |p| (if (p.brain_name.len > 0) p.brain_name else home_brain) else home_brain;
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() }, .childGap = 16, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() }, .childGap = 4, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
+        text("Phone Pairing", theme.FONT_SERIF, theme.SIZE_SEASON, theme.fade(theme.COLOR_INK, a), 50);
+        text("Scan with your phone camera, or open the link and enter this code", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, a), 30);
+        close();
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() }, .childGap = 4, .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT }, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
+        text(brain_name, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_INK, a), 30);
+        if (info) |p| {
+            const net_label: []const u8 = if (p.tailscale_url != null) "LAN  ·  Tailscale" else "LAN";
+            text(net_label, theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 26);
+        } else if (app.pairing.load_failed) {
+            text("Brain unreachable", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 26);
+        } else {
+            text("Connecting…", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, a), 26);
+        }
+        close();
+        close();
+
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } }, .backgroundColor = theme.fade(theme.COLOR_DIVIDER, a) });
+        close();
+
+        // Body: QR pedestal (left) + pairing credentials & actions (right)
+        var qr_buf: [256]u8 = undefined;
+        const qr_url = app.pairingQrUrl(&qr_buf);
+
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingGrow() },
+            .padding = .{ .top = 10, .bottom = 6 },
+            .childGap = 48,
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+
+        // Left: QR pedestal (6px corner clearance around the 4-module quiet zone in render.zig)
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingFixed(396), .height = clay_wrap.sizingGrow() },
+            .childGap = 14,
+            .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+        } });
+        open(.{
+            .layout = .{
+                .sizing = fixed(368, 368),
+                .childGap = 14,
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .backgroundColor = if (qr_url.len > 0) theme.fade(theme.COLOR_INK, a) else theme.rgba(28, 24, 21, 220.0 * a),
+            .cornerRadius = clay_wrap.cornerRadius(18),
+            .border = .{
+                .color = if (qr_url.len > 0) theme.COLOR_TRANSPARENT else theme.fade(theme.COLOR_DIVIDER, a),
+                .width = clay_wrap.borderAll(if (qr_url.len > 0) 0 else 1),
+            },
+        });
+        if (qr_url.len > 0) {
+            self.customBox(356, 356, .{ .kind = .qr_code, .payload = .{ .qr_code = .{
+                .data = self.dupeStr(qr_url),
+                .alpha = a,
+            } } });
+        } else {
+            self.icon(.phone, 56, .{ theme.N_STONE[0], theme.N_STONE[1], theme.N_STONE[2], a });
+            const placeholder: []const u8 = if (app.pairing.load_failed) "Pairing unavailable" else "Waiting for brain…";
+            text(placeholder, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, a), 30);
+        }
+        close();
+        if (qr_url.len == 0) {
+            text("Check brain connection and refresh", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+        }
+        close();
+
+        // Right: Pair code, remote URL, Tailscale detail, action row
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingGrow() },
+            .padding = .{ .top = 12, .bottom = 10 },
+            .childGap = 0,
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+        } });
+        microCaps("PAIR CODE", theme.fade(theme.COLOR_ACCENT, a));
+        space(1, 6);
+        if (info) |p| {
+            if (p.pair_code.len == 6) {
+                text(self.fmt("{s} {s}", .{ p.pair_code[0..3], p.pair_code[3..6] }), theme.tracked(theme.FONT_SERIF, theme.SIZE_HERO_SERIF, 0.04), theme.SIZE_HERO_SERIF, theme.fade(theme.COLOR_INK, a), 82);
+            } else if (p.pair_code.len > 0) {
+                text(p.pair_code, theme.tracked(theme.FONT_SERIF, theme.SIZE_HERO_SERIF, 0.04), theme.SIZE_HERO_SERIF, theme.fade(theme.COLOR_INK, a), 82);
+            } else {
+                text("Protected on brain", theme.FONT_SERIF, 40, theme.fade(theme.COLOR_STONE, a), 50);
+                space(1, 4);
+                text("Read the active pair code on the brain host.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, a), 26);
+            }
+        } else if (app.pairing.load_failed) {
+            text("Couldn’t reach brain", theme.FONT_SERIF, 40, theme.fade(theme.COLOR_STONE, a), 50);
+        } else {
+            text("Fetching code…", theme.FONT_SERIF, 40, theme.fade(theme.COLOR_STONE, a), 50);
+        }
+
+        space(1, 24);
+        microCaps("OPEN ON YOUR PHONE", theme.fade(theme.COLOR_PEWTER, a));
+        space(1, 6);
+        if (info) |p| {
+            const url_fit = self.fitText(if (p.remote_url.len > 0) p.remote_url else p.lan_url, theme.FONT_REGULAR, theme.SIZE_NAV, 20, 800.0);
+            text(url_fit.s, theme.FONT_REGULAR, url_fit.size, theme.fade(theme.COLOR_INK, a), 36);
+            if (p.tailscale_url) |ts| {
+                space(1, 18);
+                microCaps("TAILSCALE", theme.fade(theme.COLOR_PEWTER, a));
+                space(1, 4);
+                const ts_remote = self.fmt("{s}/remote", .{std.mem.trimRight(u8, ts, "/")});
+                const ts_fit = self.fitText(ts_remote, theme.FONT_REGULAR, theme.SIZE_BODY, 20, 800.0);
+                text(ts_fit.s, theme.FONT_REGULAR, ts_fit.size, theme.fade(theme.COLOR_STONE, a), 30);
+            }
+        } else {
+            text("–", theme.FONT_REGULAR, theme.SIZE_NAV, theme.fade(theme.COLOR_STONE, a), 36);
+        }
+
+        growY();
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(64) }, .childGap = 14, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
+        self.modalActionButton(if (app.pairing.loading) "Reloading…" else "Reload", .restart, app.pairing.action_idx == 0, 200, a);
+        self.modalActionButton("Close", .arrow_left, app.pairing.action_idx == 1, 180, a);
+        close();
+        close();
+
+        close(); // body row
+
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
+        text("Left / Right  Choose   ·   OK  Select   ·   Back  Return to Settings", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, a), 28);
+        close();
+        close();
+        close();
+    }
+
+    fn modalActionButton(self: *VelvetUi, label: []const u8, ic: custom.IconKind, focused: bool, width: f32, a: f32) void {
+        const glow: ?*anyopaque = if (focused) self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
+            .fill_top = .{ 0.965, 0.953, 0.937, a },
+            .fill_bottom = .{ 0.925, 0.910, 0.886, a },
+            .border_color = .{ 0, 0, 0, 0 },
+            .border_width = 0.0,
+            .glow_color = theme.RGB_ACCENT,
+            .glow_strength = 0.10 * a,
+            .glow_spread = 14.0,
+            .corner_radius = 12.0,
+            .fill_fraction = 0.0,
+            .fill_accent = .{ 0, 0, 0, 0 },
+        } } }) else null;
+        open(.{
+            .layout = .{
+                .sizing = fixed(width, 64),
+                .padding = .{ .left = 20, .right = 20 },
+                .childGap = 12,
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.rgba(242, 239, 234, 20.0 * a),
+            .cornerRadius = clay_wrap.cornerRadius(12),
+            .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else theme.withAlpha(theme.COLOR_INK, 44.0 * a), .width = clay_wrap.borderAll(1) },
+            .custom = .{ .customData = glow },
+        });
+        const fg = if (focused) theme.fade(theme.COLOR_ON_ACCENT, a) else theme.fade(theme.COLOR_INK, a);
+        self.icon(ic, if (ic == .restart) 24 else 20, theme.norm(fg));
+        text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, fg, 34);
         close();
     }
 

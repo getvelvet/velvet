@@ -18,6 +18,7 @@ comptime {
     _ = engine.velvet_set_feed_json;
     _ = engine.velvet_set_discovery_json;
     _ = engine.velvet_set_series_json;
+    _ = engine.velvet_set_pairing_json;
     _ = engine.velvet_set_playback_state;
     _ = engine.velvet_set_subtitle_settings;
     _ = engine.velvet_poll_command;
@@ -160,6 +161,19 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSeriesJson(
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
             e.setSeriesJson(s);
+        }
+    }.call);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPairingJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    withJString(env, json, eng, struct {
+        fn call(e: *engine.VelvetEngine, s: []const u8) void {
+            e.setPairingJson(s);
         }
     }.call);
 }

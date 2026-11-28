@@ -31,6 +31,8 @@ interface EngineLink {
 
     fun setSeriesJson(json: String)
 
+    fun setPairingJson(json: String)
+
     fun setPlaybackState(state: VelvetEngineView.PlaybackState)
 
     fun setSubtitleSettings(style: String, size: String, streamStyling: String) = Unit
@@ -87,6 +89,8 @@ class VelvetEngineView(
     @Volatile private var homeDirty = false
     @Volatile private var discoveryJson: String? = null
     @Volatile private var discoveryDirty = false
+    @Volatile private var pairingJson: String? = null
+    @Volatile private var pairingDirty = false
     @Volatile private var playback: PlaybackState? = null
     @Volatile private var playbackDirty = false
     @Volatile private var subtitleSettings: Triple<String, String, String>? = null
@@ -137,6 +141,15 @@ class VelvetEngineView(
 
     override fun setSeriesJson(json: String) {
         ops.add { VelvetNativeBridge.nativeSetSeriesJson(json) }
+    }
+
+    override fun setPairingJson(json: String) {
+        if (json.isEmpty()) {
+            ops.add { VelvetNativeBridge.nativeSetPairingJson(json) }
+            return
+        }
+        pairingJson = json
+        pairingDirty = true
     }
 
     override fun setPlaybackState(state: PlaybackState) {
@@ -224,6 +237,7 @@ class VelvetEngineView(
             // Home is not replayed here: a home that leads with search results would pull the
             // viewer back to Search. onEngineRecreated republishes it without that.
             discoveryDirty = discoveryJson != null
+            pairingDirty = pairingJson != null
             playbackDirty = playback != null
             subtitleSettingsDirty = subtitleSettings != null
             if (recreated) main.post { listener.onEngineRecreated() }
@@ -237,6 +251,10 @@ class VelvetEngineView(
             if (discoveryDirty) {
                 discoveryDirty = false
                 discoveryJson?.let { VelvetNativeBridge.nativeSetDiscoveryJson(it) }
+            }
+            if (pairingDirty) {
+                pairingDirty = false
+                pairingJson?.let { VelvetNativeBridge.nativeSetPairingJson(it) }
             }
             if (homeDirty) {
                 homeDirty = false

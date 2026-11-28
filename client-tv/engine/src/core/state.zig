@@ -49,7 +49,30 @@ pub const KEYBOARD_ACTIONS = [_][]const u8{ "SPACE", "DEL", "CLEAR" };
 pub const KEYBOARD_TOTAL_KEYS: usize = KEYBOARD_GRID_KEYS + KEYBOARD_ACTIONS.len;
 pub const SEARCH_COLS: usize = 5;
 
-pub const SETTINGS_COUNT: usize = 6;
+pub const SETTINGS_COUNT: usize = 7;
+
+pub const PairingAction = enum(usize) {
+    refresh = 0,
+    close = 1,
+
+    pub const count: usize = 2;
+};
+
+pub const PairingModalState = struct {
+    open: bool = false,
+    loading: bool = false,
+    loading_secs: f32 = 0.0,
+    load_failed: bool = false,
+    action_idx: usize = 0,
+    overlay_alpha: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.22),
+    return_zone: types.FocusZone = .content_grid,
+    info: ?types.PairingInfo = null,
+
+    pub fn deinit(self: *PairingModalState, allocator: std.mem.Allocator) void {
+        if (self.info) |*i| i.deinit(allocator);
+        self.info = null;
+    }
+};
 
 pub const CategoryRef = struct {
     id: []const u8,
@@ -227,6 +250,7 @@ pub const AppState = struct {
     // Detail & Trailer sheet
     detail_item: ?types.MediaItem = null,
     detail_action_idx: usize = 0,
+    detail_return_mode: types.ScreenMode = .browse,
     detail_return_zone: types.FocusZone = .content_grid,
     trailer_muted: bool = true,
 
@@ -278,6 +302,9 @@ pub const AppState = struct {
     // Source Picker modal overlay
     source_picker: SourcePickerState = .{},
 
+    // Phone Pairing modal overlay
+    pairing: PairingModalState = .{},
+
     // Transparent Playback OSD
     playback: types.PlaybackState = .{},
     osd_alpha: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
@@ -324,6 +351,7 @@ pub const AppState = struct {
         self.detail_item = null;
         self.series.clear(self.allocator);
         self.source_picker.deinit(self.allocator);
+        self.pairing.deinit(self.allocator);
         for (self.commands.items) |cmd| self.allocator.free(cmd);
         self.commands.deinit();
     }
@@ -355,7 +383,7 @@ pub const AppState = struct {
     }
 
     fn syncCaptionSafeRect(self: *AppState) void {
-        const modal = self.source_picker.open or self.drawer.open;
+        const modal = self.source_picker.open or self.drawer.open or self.pairing.open;
         const osd = self.isOsdVisible();
         const code: u8 = if (!self.playback.active)
             0
@@ -412,6 +440,7 @@ pub const AppState = struct {
                 // Only a phone-typed query navigates; a late reply to our own on-screen query must not
                 // drag the viewer back to Search after they left it.
                 if (from_remote and self.screen_mode == .browse and !self.playback.active and !self.source_picker.open and self.section != .search) {
+                    if (self.pairing.open) self.closePairingModal();
                     self.section = .search;
                     self.drawer.set(false, self.reduced_motion);
                     self.focus_zone = .search_keyboard;
@@ -617,6 +646,25 @@ pub const AppState = struct {
         self.syncCaptionSafeRect();
     }
 
+    pub fn setPairingJson(self: *AppState, json_bytes: []const u8) !void {
+        var parsed = json_parse.parsePairingInfo(self.allocator, json_bytes) catch |err| {
+            self.pairing.loading = false;
+            self.pairing.loading_secs = 0.0;
+            self.pairing.load_failed = true;
+            return err;
+        };
+        if (self.pairing.info) |*old| old.deinit(self.allocator);
+        if (parsed.isEmpty()) {
+            parsed.deinit(self.allocator);
+            self.pairing.info = null;
+        } else {
+            self.pairing.info = parsed;
+        }
+        self.pairing.loading = false;
+        self.pairing.loading_secs = 0.0;
+        self.pairing.load_failed = false;
+    }
+
     pub fn setPlaybackState(
         self: *AppState,
         playing: bool,
@@ -658,6 +706,7 @@ pub const AppState = struct {
         if (playing) {
             self.trailer_surface_ready = false;
             self.trailer_active = false;
+            if (self.pairing.open) self.closePairingModal();
             if (!was_active) {
                 self.playback.osd_control = .scrub;
                 self.osd_dismissed_by_back = false;
@@ -1030,6 +1079,10 @@ pub const AppState = struct {
             self.handleSourcePickerDpad(action);
             return;
         }
+        if (self.pairing.open) {
+            self.handlePairingModalDpad(action);
+            return;
+        }
         if (self.playback.active) {
             self.handlePlaybackOsdDpad(action);
             return;
@@ -1052,6 +1105,7 @@ pub const AppState = struct {
             .series_seasons => self.handleSeasonsDpad(action),
             .series_episodes => self.handleEpisodesDpad(action),
             .source_picker => self.handleSourcePickerDpad(action),
+            .pairing_modal => self.handlePairingModalDpad(action),
             .playback_osd => self.handlePlaybackOsdDpad(action),
         }
     }
@@ -1059,6 +1113,7 @@ pub const AppState = struct {
     fn goHome(self: *AppState) void {
         self.stopTrailerIfActive();
         self.closeSourcePicker();
+        self.closePairingModal();
         if (self.playback.active) {
             self.pushCommand("{\"cmd\":\"stop\"}");
             self.playback.active = false;
@@ -1174,6 +1229,7 @@ pub const AppState = struct {
                 self.syncFocusTargets(false);
             },
             .back, .long_select => self.openDrawer(),
+            .trailer => if (self.focusedItem()) |item| self.openDetailForTrailer(item, .browse),
             else => {},
         }
     }
@@ -1206,6 +1262,7 @@ pub const AppState = struct {
                 self.syncFocusTargets(false);
             },
             .long_select => self.openDrawer(),
+            .trailer => if (self.focusedItem()) |item| self.openDetailForTrailer(item, .browse),
             else => {},
         }
     }
@@ -1297,13 +1354,7 @@ pub const AppState = struct {
                 if (self.focusedItem()) |item| self.openDetail(item);
             },
             .trailer => {
-                if (self.focusedItem()) |item| {
-                    if (self.trailer_active) {
-                        self.stopTrailerIfActive();
-                    } else {
-                        self.emitPlayTrailer(item, false, false);
-                    }
-                }
+                if (self.focusedItem()) |item| self.openDetailForTrailer(item, .browse);
             },
             .back => {
                 if (self.trailer_active) {
@@ -1378,32 +1429,33 @@ pub const AppState = struct {
                 if (self.settings_idx + 1 < SETTINGS_COUNT) self.settings_idx += 1;
             },
             .right => switch (self.settings_idx) {
-                3 => {
+                4 => {
                     self.subtitle_style = self.subtitle_style.next();
                     self.emitSubtitleSettings();
                 },
-                4 => {
+                5 => {
                     self.subtitle_size = self.subtitle_size.next();
                     self.emitSubtitleSettings();
                 },
-                5 => {
+                6 => {
                     self.stream_styling = self.stream_styling.next();
                     self.emitSubtitleSettings();
                 },
                 else => {},
             },
             .select => switch (self.settings_idx) {
-                0 => {
+                0 => self.openPairingModal(),
+                1 => {
                     self.setReducedMotion(!self.reduced_motion);
                     self.emitSubtitleSettings();
                 },
-                1 => self.instant_trailer_enabled = !self.instant_trailer_enabled,
-                2 => self.optical_spdif_mode = !self.optical_spdif_mode,
-                3 => {
+                2 => self.instant_trailer_enabled = !self.instant_trailer_enabled,
+                3 => self.optical_spdif_mode = !self.optical_spdif_mode,
+                4 => {
                     self.subtitle_style = self.subtitle_style.next();
                     self.emitSubtitleSettings();
                 },
-                4 => {
+                5 => {
                     self.subtitle_size = self.subtitle_size.next();
                     self.emitSubtitleSettings();
                 },
@@ -1413,6 +1465,65 @@ pub const AppState = struct {
                 },
             },
             .left, .back, .long_select => self.openDrawer(),
+            else => {},
+        }
+    }
+
+    pub fn openPairingModal(self: *AppState) void {
+        if (!self.pairing.open) self.pairing.return_zone = self.focus_zone;
+        self.pairing.open = true;
+        self.pairing.loading = true;
+        self.pairing.loading_secs = 0.0;
+        self.pairing.load_failed = false;
+        self.pairing.action_idx = 1;
+        self.pairing.overlay_alpha.setTarget(1.0, self.reduced_motion);
+        self.focus_zone = .pairing_modal;
+        self.pushCommand("{\"cmd\":\"fetch_pairing\"}");
+        self.syncCaptionSafeRect();
+    }
+
+    pub fn closePairingModal(self: *AppState) void {
+        const was_open = self.pairing.open;
+        self.pairing.open = false;
+        self.pairing.loading = false;
+        self.pairing.loading_secs = 0.0;
+        self.pairing.overlay_alpha.setTarget(0.0, self.reduced_motion);
+        if (was_open) {
+            var z = self.pairing.return_zone;
+            if (z == .pairing_modal or z == .source_picker or z == .playback_osd) z = self.sectionHomeZone();
+            self.focus_zone = z;
+        }
+        self.syncCaptionSafeRect();
+    }
+
+    /// Formats `{remote_url}#pair={pair_code}` (or `remote_url` if no pair code is present) into `buf`.
+    pub fn pairingQrUrl(self: *const AppState, buf: []u8) []const u8 {
+        const info = if (self.pairing.info) |*i| i else return "";
+        if (info.remote_url.len == 0) return "";
+        if (info.pair_code.len > 0) {
+            return std.fmt.bufPrint(buf, "{s}#pair={s}", .{ info.remote_url, info.pair_code }) catch info.remote_url;
+        }
+        return info.remote_url;
+    }
+
+    fn handlePairingModalDpad(self: *AppState, action: types.DpadAction) void {
+        switch (action) {
+            .left => {
+                if (self.pairing.action_idx > 0) self.pairing.action_idx -= 1;
+            },
+            .right => {
+                if (self.pairing.action_idx + 1 < PairingAction.count) self.pairing.action_idx += 1;
+            },
+            .select => switch (@as(PairingAction, @enumFromInt(@min(self.pairing.action_idx, PairingAction.count - 1)))) {
+                .refresh => {
+                    self.pairing.loading = true;
+                    self.pairing.loading_secs = 0.0;
+                    self.pairing.load_failed = false;
+                    self.pushCommand("{\"cmd\":\"fetch_pairing\"}");
+                },
+                .close => self.closePairingModal(),
+            },
+            .back => self.closePairingModal(),
             else => {},
         }
     }
@@ -1541,16 +1652,30 @@ pub const AppState = struct {
 
     // ---------------------------------------------------------------- Detail & Trailer sheet
     pub fn openDetail(self: *AppState, item: *const types.MediaItem) void {
+        self.openDetailEx(item, .browse, true);
+    }
+
+    pub fn openDetailForTrailer(self: *AppState, item: *const types.MediaItem, return_mode: types.ScreenMode) void {
+        self.openDetailEx(item, return_mode, false);
+    }
+
+    fn openDetailEx(
+        self: *AppState,
+        item: *const types.MediaItem,
+        return_mode: types.ScreenMode,
+        trailer_muted: bool,
+    ) void {
         self.stopTrailerIfActive();
         const copy = item.clone(self.allocator) catch return;
         if (self.detail_item) |*old| old.deinit(self.allocator);
         self.detail_item = copy;
-        if (self.screen_mode == .browse) self.detail_return_zone = self.focus_zone;
+        self.detail_return_mode = return_mode;
+        if (return_mode == .browse and self.screen_mode == .browse) self.detail_return_zone = self.focus_zone;
         self.screen_mode = .detail;
         self.focus_zone = .detail_actions;
         self.detail_action_idx = 0;
-        self.trailer_muted = true;
-        if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, true, true);
+        self.trailer_muted = trailer_muted;
+        if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, trailer_muted, true);
         self.syncFocusTargets(false);
     }
 
@@ -1558,6 +1683,12 @@ pub const AppState = struct {
         self.stopTrailerIfActive();
         if (self.detail_item) |*d| d.deinit(self.allocator);
         self.detail_item = null;
+        if (self.detail_return_mode == .series_detail and self.series.item != null) {
+            self.screen_mode = .series_detail;
+            self.focus_zone = .series_episodes;
+            self.syncSeriesTargets(false);
+            return;
+        }
         self.screen_mode = .browse;
         self.focus_zone = self.detail_return_zone;
         self.clampSelection();
@@ -1750,6 +1881,7 @@ pub const AppState = struct {
                 }
             },
             .back => self.closeSeries(),
+            .trailer => if (self.series.item) |item| self.openDetailForTrailer(&item, .series_detail),
             else => {},
         }
     }
@@ -1773,6 +1905,7 @@ pub const AppState = struct {
                 self.syncSeriesTargets(false);
             },
             .back => self.closeSeries(),
+            .trailer => if (self.series.item) |item| self.openDetailForTrailer(&item, .series_detail),
             else => {},
         }
     }
@@ -2119,9 +2252,10 @@ pub const AppState = struct {
         self.backdrop_crossfade.step(dt, self.reduced_motion);
         self.source_picker.scroll_y.step(dt, self.reduced_motion);
         self.source_picker.overlay_alpha.step(dt, self.reduced_motion);
+        self.pairing.overlay_alpha.step(dt, self.reduced_motion);
         self.osd_alpha.step(dt, self.reduced_motion);
 
-        // Request deadlines: dropped network replies never deadlock paging, seasons or the trailer stage.
+        // Request deadlines: dropped network replies never deadlock paging, seasons, pairing or the trailer stage.
         if (self.feed_loading) {
             self.feed_loading_secs += dt;
             if (self.feed_loading_secs >= REQUEST_TIMEOUT_SECS) self.onFeedFailed();
@@ -2129,6 +2263,14 @@ pub const AppState = struct {
         if (self.series.loading) {
             self.series.loading_secs += dt;
             if (self.series.loading_secs >= REQUEST_TIMEOUT_SECS) self.onSeriesFailed();
+        }
+        if (self.pairing.loading) {
+            self.pairing.loading_secs += dt;
+            if (self.pairing.loading_secs >= REQUEST_TIMEOUT_SECS) {
+                self.pairing.loading = false;
+                self.pairing.loading_secs = 0.0;
+                self.pairing.load_failed = true;
+            }
         }
         if (self.trailer_active and !self.trailer_surface_ready) {
             self.trailer_wait_secs += dt;

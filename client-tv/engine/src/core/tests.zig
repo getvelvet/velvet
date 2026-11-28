@@ -1263,6 +1263,110 @@ test "source picker over video closes on Back, then next Back hides OSD, then th
     try std.testing.expect(!app.playback.active);
 }
 
+test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behavior" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    // Move focus to Drawer and select Settings (drawer_idx == 4).
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.FocusZone.drawer, app.focus_zone);
+    while (app.drawer_idx < 4) app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.settings, app.section);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 0), app.settings_idx);
+
+    // Row 0 invokes Phone Pairing modal and dispatches fetch_pairing.
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(app.pairing.open);
+    try std.testing.expect(app.pairing.loading);
+    try std.testing.expectEqual(types.FocusZone.pairing_modal, app.focus_zone);
+    try expectCmd(&app, "{\"cmd\":\"fetch_pairing\"}");
+
+    // Back returns focus to Settings row 0.
+    app.onDpad(.back);
+    try std.testing.expect(!app.pairing.open);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 0), app.settings_idx);
+
+    // Rows 1, 2, 3 toggle reduced_motion, instant_trailer_enabled, optical_spdif_mode.
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expect(app.reduced_motion);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expect(app.instant_trailer_enabled);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expect(!app.optical_spdif_mode);
+}
+
+test "pairing modal parses payload, builds QR URL, refreshes, handles errors and auto-closes" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    app.openPairingModal();
+    drainCmds(&app);
+
+    const payload =
+        \\{"brain_name":"Theater Brain","iroh_endpoint_id":"vlt123456","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://theater.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
+    ;
+    try app.setPairingJson(payload);
+    try std.testing.expect(!app.pairing.loading);
+    try std.testing.expect(!app.pairing.load_failed);
+    const info = app.pairing.info orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Theater Brain", info.brain_name);
+    try std.testing.expectEqualStrings("482913", info.pair_code);
+    try std.testing.expectEqualStrings("http://theater.ts.net:7420", info.tailscale_url.?);
+
+    var qr_buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("http://192.168.1.50:7420/remote#pair=482913", app.pairingQrUrl(&qr_buf));
+
+    // Default focus is Action 1 (Close) so accidental OK does not reload; left selects Action 0 (Reload).
+    try std.testing.expectEqual(@as(usize, 1), app.pairing.action_idx);
+    app.onDpad(.left);
+    try std.testing.expectEqual(@as(usize, 0), app.pairing.action_idx);
+    app.onDpad(.select);
+    try std.testing.expect(app.pairing.loading);
+    try expectCmd(&app, "{\"cmd\":\"fetch_pairing\"}");
+
+    // Failed fetch stops spinner, marks load_failed, and preserves prior info.
+    try std.testing.expectError(error.UnexpectedEndOfInput, app.setPairingJson(""));
+    try std.testing.expect(!app.pairing.loading);
+    try std.testing.expect(app.pairing.load_failed);
+    try std.testing.expect(app.pairing.info != null);
+
+    // Timeout stops spinning cleanly (AppState.update clamps dt to 0.1s).
+    app.onDpad(.select);
+    drainCmds(&app);
+    var t: usize = 0;
+    while (t < 125) : (t += 1) app.update(0.1);
+    try std.testing.expect(!app.pairing.loading);
+    try std.testing.expect(app.pairing.load_failed);
+
+    // Action 1 is Close; right -> select closes modal.
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 1), app.pairing.action_idx);
+    app.onDpad(.select);
+    try std.testing.expect(!app.pairing.open);
+
+    // Clearing with empty JSON drops cached pairing info.
+    try app.setPairingJson("{}");
+    try std.testing.expect(app.pairing.info == null);
+    try std.testing.expect(!app.pairing.load_failed);
+
+    // Playback auto-closes an open pairing modal.
+    app.openPairingModal();
+    drainCmds(&app);
+    app.setPlaybackState(true, false, 10.0, 100.0, "Movie", "4K");
+    try std.testing.expect(!app.pairing.open);
+}
+
 test "Settings subtitle controls cycle all 4 styles, sizes, and stream styling" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);
@@ -1287,13 +1391,15 @@ test "Settings subtitle controls cycle all 4 styles, sizes, and stream styling" 
     try std.testing.expect(!app.drawerOpen());
     drainCmds(&app);
 
-    // Row 0 (Reduced motion) emits set_subtitle_settings with reduced_motion=true
+    // Row 1 (Reduced motion) emits set_subtitle_settings with reduced_motion=true
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 1), app.settings_idx);
     app.onDpad(.select);
     try expectCmd(&app, "\"cmd\":\"set_subtitle_settings\",\"style\":\"glass\",\"size\":\"default\",\"stream_styling\":\"velvet\",\"reduced_motion\":true");
 
-    // Move to Row 3 (Subtitle style) and cycle glass -> cinema -> high_contrast -> off -> glass
+    // Move to Row 4 (Subtitle style) and cycle glass -> cinema -> high_contrast -> off -> glass
     for (0..3) |_| app.onDpad(.down);
-    try std.testing.expectEqual(@as(usize, 3), app.settings_idx);
+    try std.testing.expectEqual(@as(usize, 4), app.settings_idx);
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleStyle.cinema, app.subtitle_style);
     try expectCmd(&app, "\"style\":\"cinema\"");
@@ -1310,7 +1416,7 @@ test "Settings subtitle controls cycle all 4 styles, sizes, and stream styling" 
     try std.testing.expectEqual(types.SubtitleStyle.glass, app.subtitle_style);
     try expectCmd(&app, "\"style\":\"glass\"");
 
-    // Row 4 (Subtitle size): default -> large -> small -> default
+    // Row 5 (Subtitle size): default -> large -> small -> default
     app.onDpad(.down);
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleSize.large, app.subtitle_size);
@@ -1319,7 +1425,7 @@ test "Settings subtitle controls cycle all 4 styles, sizes, and stream styling" 
     try std.testing.expectEqual(types.SubtitleSize.small, app.subtitle_size);
     try expectCmd(&app, "\"size\":\"small\"");
 
-    // Row 5 (Stream styling): velvet -> as_authored -> velvet
+    // Row 6 (Stream styling): velvet -> as_authored -> velvet
     app.onDpad(.down);
     app.onDpad(.select);
     try std.testing.expectEqual(types.StreamStyling.as_authored, app.stream_styling);
@@ -1360,4 +1466,71 @@ test "caption_safe_rect emits only on state transitions across OSD, auto-hide, a
     try expectCmd(&app, "fetch_streams");
     app.onDpad(.back);
     try expectCmd(&app, "\"osd_visible\":true,\"hidden\":false");
+}
+
+test "trailer key opens framed Detail cinema trailer stage unmuted and restores caller screen" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    // 1. From content_grid -> Detail with unmuted framed trailer, Back restores Browse.
+    app.onDpad(.down); // top_tabs -> content_grid
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    drainCmds(&app);
+    app.onDpad(.trailer);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
+    try std.testing.expect(!app.trailer_muted);
+    try expectCmd(&app, "\"cmd\":\"play_trailer\"");
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // 2. From top_tabs -> Detail with unmuted framed trailer, Back restores top_tabs.
+    app.onDpad(.up);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    drainCmds(&app);
+    app.onDpad(.trailer);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try std.testing.expect(!app.trailer_muted);
+    try expectCmd(&app, "\"muted\":false");
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // 3. From Genres category_strip -> Detail, Back restores category_strip.
+    while (app.tab != .genres) app.onDpad(.right);
+    const genre_feed = try feedJson(alloc, app.pendingFeedKey(), 1, false, 0, 4, "movie");
+    defer alloc.free(genre_feed);
+    try app.setFeedJson(genre_feed, false);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    drainCmds(&app);
+    app.onDpad(.trailer);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+
+    // 4. From series_episodes -> Detail, Back returns cleanly to series_episodes.
+    app.onDpad(.up);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    while (app.tab != .popular) app.onDpad(.left);
+    try app.setHomeJson(
+        \\{"brain_name":"b","rails":[{"id":"popular","section":"tv","title":"Shows","items":[
+        \\  {"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show","overview":"o"}
+        \\]}]}
+    );
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    drainCmds(&app);
+    app.onDpad(.trailer);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try std.testing.expect(!app.trailer_muted);
+    try expectCmd(&app, "\"cmd\":\"play_trailer\"");
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
 }

@@ -127,6 +127,7 @@ sealed interface EngineCommand {
     data class Search(val query: String) : EngineCommand
 
     // Optional extensions beyond the required set.
+    data object FetchPairing : EngineCommand
     data class LoadArt(val key: String) : EngineCommand
     data class SetSubtitleSettings(
         val style: CaptionStyle,
@@ -195,6 +196,7 @@ sealed interface EngineCommand {
                 "cycle_subtitle" -> CycleSubtitle
                 // An empty query is meaningful: it clears the results.
                 "search" -> if (o.isNull("query")) null else Search(o.optString("query"))
+                "fetch_pairing" -> FetchPairing
                 "load_art" -> o.str("key")?.let { LoadArt(it) }
                 "set_subtitle_settings" -> SetSubtitleSettings(
                     style = CaptionStyle.fromWire(o.str("style")) ?: CaptionStyle.GLASS,

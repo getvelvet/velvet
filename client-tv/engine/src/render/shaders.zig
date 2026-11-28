@@ -556,6 +556,12 @@ pub const ICON_FRAG_SRC =
     \\    } else if (uIcon == 19) {
     \\        // Stop: rounded square optically balanced with Play/Pause
     \\        d = sdBox(p, vec2(0.52, 0.52), 0.14);
+    \\    } else if (uIcon == 20) {
+    \\        // Phone: sleek rounded chassis outline + top speaker notch + bottom indicator pill
+    \\        float frame = abs(sdBox(p, vec2(0.50, 0.78), 0.15)) - 0.09;
+    \\        float speaker = sdSeg(p, vec2(-0.14, -0.54), vec2(0.14, -0.54)) - 0.045;
+    \\        float homeBar = sdSeg(p, vec2(-0.18, 0.54), vec2(0.18, 0.54)) - 0.06;
+    \\        d = min(frame, min(speaker, homeBar));
     \\    } else {
     \\        // Sources: 3 stacked horizontal layers
     \\        float l1 = sdBox(p - vec2(0.0, -0.46), vec2(0.68, 0.12), 0.06);
