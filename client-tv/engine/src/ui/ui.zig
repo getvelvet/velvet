@@ -570,8 +570,36 @@ pub const VelvetUi = struct {
         accent_clay: clay.Clay_Color,
         focus_rgb: core.Rgb,
     ) void {
-        const rail = app.activeRail() orelse return;
-        const items = rail.items;
+        const rail = app.activeRail();
+        const items: []const core.MediaItem = if (rail) |r| r.items else &.{};
+        if (items.len == 0) {
+            clay_wrap.openElement(.{
+                .id = clay_wrap.id("CwEmptyState"),
+                .layout = .{
+                    .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingGrow() },
+                    .padding = .{ .left = 36, .right = 36, .top = 120, .bottom = 40 },
+                    .childGap = 12,
+                    .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+                },
+            });
+            const empty_title = self.fmt("No {s} in progress yet", .{app.section.label()});
+            clay_wrap.text(empty_title, .{
+                .textColor = theme.COLOR_TEXT,
+                .fontId = theme.FONT_BOLD,
+                .fontSize = 30,
+                .lineHeight = 38,
+                .wrapMode = clay.CLAY_TEXT_WRAP_NONE,
+            });
+            clay_wrap.text("Move up to Trending or Popular to start something new.", .{
+                .textColor = theme.COLOR_TEXT_MUTED,
+                .fontId = theme.FONT_REGULAR,
+                .fontSize = 20,
+                .lineHeight = 26,
+                .wrapMode = clay.CLAY_TEXT_WRAP_NONE,
+            });
+            clay_wrap.closeElement();
+            return;
+        }
 
         // Scrollable clipped card grid area (generous 28px padding so focused 1.065x spring + halo never clips)
         clay_wrap.openElement(.{
@@ -916,55 +944,59 @@ pub const VelvetUi = struct {
             self.staticBadge("4K DV · HDR10", theme.COLOR_SURFACE_ALT, theme.COLOR_TEXT, theme.COLOR_DIVIDER, 100);
             self.staticBadge("OPTICAL NATIVE", theme.COLOR_OPTICAL_NATIVE_BG, theme.COLOR_OPTICAL_NATIVE_FG, theme.COLOR_OPTICAL_NATIVE_FG, 101);
             if (item.rating) |rat| {
-                // Rating badge with crisp SDF 5-point star (zero font missing-glyph tofu!)
-                clay_wrap.openElement(.{
-                    .id = clay_wrap.id("HeroRatingBadge"),
-                    .layout = .{
-                        .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(34.0) },
-                        .padding = clay_wrap.paddingXY(14, 0),
-                        .childGap = 7,
-                        .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
-                        .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                    },
-                    .backgroundColor = theme.rgba(30, 26, 42, 230),
-                    .cornerRadius = clay_wrap.cornerRadius(17.0),
-                    .border = .{ .color = theme.withAlpha(accent_clay, 140), .width = clay_wrap.borderAll(1) },
-                });
-                const star_payload = self.allocCustom(.{
-                    .kind = .nav_icon,
-                    .payload = .{
-                        .nav_icon = .{
-                            .icon = .star,
-                            .color = .{ accent_clay.r / 255.0, accent_clay.g / 255.0, accent_clay.b / 255.0, 1.0 },
+                if (rat > 0.05) {
+                    // Rating badge with crisp SDF 5-point star (zero font missing-glyph tofu!)
+                    clay_wrap.openElement(.{
+                        .id = clay_wrap.id("HeroRatingBadge"),
+                        .layout = .{
+                            .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(34.0) },
+                            .padding = clay_wrap.paddingXY(14, 0),
+                            .childGap = 7,
+                            .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+                            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                         },
-                    },
-                });
-                clay_wrap.openElement(.{
-                    .id = clay_wrap.id("HeroRatingStar"),
-                    .layout = .{ .sizing = .{ .width = clay_wrap.sizingFixed(15.0), .height = clay_wrap.sizingFixed(15.0) } },
-                    .custom = .{ .customData = star_payload },
-                });
-                clay_wrap.closeElement();
+                        .backgroundColor = theme.rgba(30, 26, 42, 230),
+                        .cornerRadius = clay_wrap.cornerRadius(17.0),
+                        .border = .{ .color = theme.withAlpha(accent_clay, 140), .width = clay_wrap.borderAll(1) },
+                    });
+                    const star_payload = self.allocCustom(.{
+                        .kind = .nav_icon,
+                        .payload = .{
+                            .nav_icon = .{
+                                .icon = .star,
+                                .color = .{ accent_clay.r / 255.0, accent_clay.g / 255.0, accent_clay.b / 255.0, 1.0 },
+                            },
+                        },
+                    });
+                    clay_wrap.openElement(.{
+                        .id = clay_wrap.id("HeroRatingStar"),
+                        .layout = .{ .sizing = .{ .width = clay_wrap.sizingFixed(15.0), .height = clay_wrap.sizingFixed(15.0) } },
+                        .custom = .{ .customData = star_payload },
+                    });
+                    clay_wrap.closeElement();
 
-                const rat_txt = self.fmt("{d:.1}", .{rat});
-                clay_wrap.text(rat_txt, .{
-                    .textColor = accent_clay,
-                    .fontId = theme.FONT_BOLD,
-                    .fontSize = theme.SIZE_BADGE,
-                    .lineHeight = 19,
-                    .wrapMode = clay.CLAY_TEXT_WRAP_NONE,
-                });
-                clay_wrap.closeElement();
+                    const rat_txt = self.fmt("{d:.1}", .{rat});
+                    clay_wrap.text(rat_txt, .{
+                        .textColor = accent_clay,
+                        .fontId = theme.FONT_BOLD,
+                        .fontSize = theme.SIZE_BADGE,
+                        .lineHeight = 19,
+                        .wrapMode = clay.CLAY_TEXT_WRAP_NONE,
+                    });
+                    clay_wrap.closeElement();
+                }
             }
 
-            // Instant Trailer dwell pill
+            // Playback / Trailer hint pill
             const dwell = app.trailerDwellProgress();
             const trailer_label = if (app.trailer_active)
                 "Trailer Preview Active  ·  T Audio"
             else if (dwell > 0.05)
                 "Instant Trailer Preview..."
+            else if (app.instant_trailer_enabled)
+                "Instant Trailer  ·  Hold OK Sources"
             else
-                "Instant Trailer  ·  Hold OK Sources";
+                "OK Play  ·  Hold OK Sources";
 
             const trailer_payload = self.allocCustom(.{
                 .kind = .focus_pill,

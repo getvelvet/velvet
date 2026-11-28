@@ -256,10 +256,25 @@ mod tests {
         let db = VelvetDb::open(dir.join("velvet.db")).await.unwrap();
         install_demo_catalog(&db, &dir).await.unwrap();
         let snapshot = db.build_home_snapshot("test").await.unwrap();
-        assert_eq!(snapshot.rails[1].items.len(), 3);
-        assert_eq!(snapshot.rails[2].items.len(), 3);
-        assert_eq!(snapshot.rails[3].items.len(), 3);
-        assert!(snapshot.rails[1].items[0].poster_path.is_some());
+        let movies = snapshot
+            .rails
+            .iter()
+            .find(|r| r.section == "movies" && !r.id.starts_with("continue-"))
+            .unwrap();
+        let tv = snapshot
+            .rails
+            .iter()
+            .find(|r| r.section == "tv" && !r.id.starts_with("continue-"))
+            .unwrap();
+        let anime = snapshot
+            .rails
+            .iter()
+            .find(|r| r.section == "anime" && !r.id.starts_with("continue-"))
+            .unwrap();
+        assert_eq!(movies.items.len(), 3);
+        assert_eq!(tv.items.len(), 3);
+        assert_eq!(anime.items.len(), 3);
+        assert!(movies.items[0].poster_path.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

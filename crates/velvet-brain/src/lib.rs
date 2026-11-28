@@ -172,15 +172,19 @@ impl BrainState {
         let Ok(snap) = self.db.build_home_snapshot(&self.config.name).await else {
             return;
         };
-        let Some(cw) = snap.rails.iter().find(|r| r.id == "continue-watching") else {
-            return;
-        };
-        let missing: Vec<(String, MediaKind, u64)> = cw
-            .items
-            .iter()
-            .filter(|it| it.poster_path.is_none() && it.backdrop_path.is_none())
-            .filter_map(|it| it.ids.tmdb.map(|id| (it.id.clone(), it.kind, id)))
-            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut missing: Vec<(String, MediaKind, u64)> = Vec::new();
+        for rail in snap.rails.iter().filter(|r| r.id.starts_with("continue-")) {
+            for it in &rail.items {
+                if it.poster_path.is_none() && it.backdrop_path.is_none() {
+                    if let Some(tmdb_id) = it.ids.tmdb {
+                        if seen.insert(it.id.clone()) {
+                            missing.push((it.id.clone(), it.kind, tmdb_id));
+                        }
+                    }
+                }
+            }
+        }
         if missing.is_empty() {
             return;
         }

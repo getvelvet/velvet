@@ -34,9 +34,12 @@ pub const GlesRenderer = struct {
     text_vbo: gl.GLuint = 0,
     text_verts: std.ArrayList(f32),
 
-    // Dual-pass GPU Gaussian blur ping-pong FBOs
+    // Dual-pass GPU Gaussian blur ping-pong FBOs + dirty cache
     blur_fbo: [2]gl.GLuint = .{ 0, 0 },
     blur_tex: [2]gl.GLuint = .{ 0, 0 },
+    last_blur_prev_tex: gl.GLuint = 0,
+    last_blur_curr_tex: gl.GLuint = 0,
+    last_blur_crossfade: f32 = -1.0,
 
     // Font atlas & RGBA texture cache
     text_atlas: *text_mod.TextAtlas,
@@ -306,63 +309,73 @@ pub const GlesRenderer = struct {
         else
             curr_tex;
 
-        var saved_fbo: gl.GLint = 0;
-        gl.glGetIntegerv(gl.GL_FRAMEBUFFER_BINDING, &saved_fbo);
-        const scissor_was_on = gl.glIsEnabled(gl.GL_SCISSOR_TEST) != 0;
-        if (scissor_was_on) gl.glDisable(gl.GL_SCISSOR_TEST);
-        gl.glDisable(gl.GL_BLEND);
+        const blur_dirty = (prev_tex != self.last_blur_prev_tex) or
+            (curr_tex != self.last_blur_curr_tex) or
+            (@abs(bg.crossfade - self.last_blur_crossfade) > 0.004);
 
-        gl.glUseProgram(self.prog_blur);
-        gl.glBindVertexArray(self.quad_vao);
-        gl.glViewport(0, 0, BLUR_W, BLUR_H);
-        setVec2(self.prog_blur, "uVirtualRes", @floatFromInt(BLUR_W), @floatFromInt(BLUR_H));
-        setVec4(self.prog_blur, "uRect", 0, 0, @floatFromInt(BLUR_W), @floatFromInt(BLUR_H));
-        setInt(self.prog_blur, "uTex0", 0);
-        setInt(self.prog_blur, "uTex1", 1);
+        if (blur_dirty) {
+            self.last_blur_prev_tex = prev_tex;
+            self.last_blur_curr_tex = curr_tex;
+            self.last_blur_crossfade = bg.crossfade;
 
-        // Pass 0: crossfade prev -> curr into blur_fbo[0]
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[0]);
-        gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, prev_tex);
-        gl.glActiveTexture(gl.GL_TEXTURE1);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, curr_tex);
-        setFloat(self.prog_blur, "uCrossfade", bg.crossfade);
-        setVec2(self.prog_blur, "uDirection", 0, 0);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+            var saved_fbo: gl.GLint = 0;
+            gl.glGetIntegerv(gl.GL_FRAMEBUFFER_BINDING, &saved_fbo);
+            const scissor_was_on = gl.glIsEnabled(gl.GL_SCISSOR_TEST) != 0;
+            if (scissor_was_on) gl.glDisable(gl.GL_SCISSOR_TEST);
+            gl.glDisable(gl.GL_BLEND);
 
-        // Pass 1: Horizontal Gaussian blur blur_fbo[0] -> blur_fbo[1]
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[1]);
-        gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[0]);
-        setFloat(self.prog_blur, "uCrossfade", -1.0);
-        setVec2(self.prog_blur, "uDirection", 2.4 / @as(f32, @floatFromInt(BLUR_W)), 0.0);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+            gl.glUseProgram(self.prog_blur);
+            gl.glBindVertexArray(self.quad_vao);
+            gl.glViewport(0, 0, BLUR_W, BLUR_H);
+            setVec2(self.prog_blur, "uVirtualRes", @floatFromInt(BLUR_W), @floatFromInt(BLUR_H));
+            setVec4(self.prog_blur, "uRect", 0, 0, @floatFromInt(BLUR_W), @floatFromInt(BLUR_H));
+            setInt(self.prog_blur, "uTex0", 0);
+            setInt(self.prog_blur, "uTex1", 1);
 
-        // Pass 2: Vertical Gaussian blur blur_fbo[1] -> blur_fbo[0]
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[0]);
-        gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[1]);
-        setVec2(self.prog_blur, "uDirection", 0.0, 2.4 / @as(f32, @floatFromInt(BLUR_H)));
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+            // Pass 0: crossfade prev -> curr into blur_fbo[0]
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[0]);
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, prev_tex);
+            gl.glActiveTexture(gl.GL_TEXTURE1);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, curr_tex);
+            setFloat(self.prog_blur, "uCrossfade", bg.crossfade);
+            setVec2(self.prog_blur, "uDirection", 0, 0);
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
 
-        // Pass 3: Second subtle horizontal+vertical polish pass for ultra-creamy cinema bokeh
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[1]);
-        gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[0]);
-        setVec2(self.prog_blur, "uDirection", 3.6 / @as(f32, @floatFromInt(BLUR_W)), 0.0);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+            // Pass 1: Horizontal Gaussian blur blur_fbo[0] -> blur_fbo[1]
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[1]);
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[0]);
+            setFloat(self.prog_blur, "uCrossfade", -1.0);
+            setVec2(self.prog_blur, "uDirection", 2.4 / @as(f32, @floatFromInt(BLUR_W)), 0.0);
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
 
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[0]);
-        gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[1]);
-        setVec2(self.prog_blur, "uDirection", 0.0, 3.6 / @as(f32, @floatFromInt(BLUR_H)));
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+            // Pass 2: Vertical Gaussian blur blur_fbo[1] -> blur_fbo[0]
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[0]);
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[1]);
+            setVec2(self.prog_blur, "uDirection", 0.0, 2.4 / @as(f32, @floatFromInt(BLUR_H)));
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
 
-        // Restore main framebuffer, viewport, blending & scissor
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, @intCast(saved_fbo));
-        gl.glViewport(0, 0, self.viewport_w, self.viewport_h);
-        gl.glEnable(gl.GL_BLEND);
-        if (scissor_was_on) gl.glEnable(gl.GL_SCISSOR_TEST);
+            // Pass 3: Second subtle horizontal+vertical polish pass for ultra-creamy cinema bokeh
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[1]);
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[0]);
+            setVec2(self.prog_blur, "uDirection", 3.6 / @as(f32, @floatFromInt(BLUR_W)), 0.0);
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[0]);
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[1]);
+            setVec2(self.prog_blur, "uDirection", 0.0, 3.6 / @as(f32, @floatFromInt(BLUR_H)));
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+
+            // Restore main framebuffer, viewport, blending & scissor
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, @intCast(saved_fbo));
+            gl.glViewport(0, 0, self.viewport_w, self.viewport_h);
+            gl.glEnable(gl.GL_BLEND);
+            if (scissor_was_on) gl.glEnable(gl.GL_SCISSOR_TEST);
+        }
 
         // Composite onto main 1920x1080 canvas with cinema vignette scrim
         gl.glUseProgram(self.prog_backdrop);

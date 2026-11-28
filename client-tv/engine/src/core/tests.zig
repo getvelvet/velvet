@@ -201,7 +201,14 @@ test "D-pad spatial focus, trailer dwell, source picker, and command queue" {
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     try std.testing.expect(!app.isLandscapeMode());
 
-    // Dwell 2.0s to trigger Instant Trailer
+    // By default, auto-dwell trailers are OFF so rapid tile browsing stays instant
+    try std.testing.expect(!app.instant_trailer_enabled);
+    for (0..40) |_| app.update(0.05);
+    try std.testing.expect(!app.trailer_active);
+
+    // When opt-in instant trailers are enabled, dwelling 2.0s triggers play_trailer
+    app.instant_trailer_enabled = true;
+    app.trailer_dwell_secs = 0.0;
     for (0..40) |_| app.update(0.05);
     try std.testing.expect(app.trailer_active);
     const trailer_cmd = app.popCommand() orelse return error.ExpectedTrailerCommand;
@@ -240,4 +247,78 @@ test "Playback OSD wakes on input and auto-hides after 4 seconds" {
 
     for (0..80) |_| app.update(0.05); // +4.0s -> auto-hide triggered & faded
     try std.testing.expect(app.osd_alpha.value < 0.05);
+}
+
+test "Continue Watching filters by left-rail section and poster grid scrolls on row 1+" {
+    const alloc = std.testing.allocator;
+    const MULTI_SECTION_JSON =
+        \\{
+        \\  "generated_at": "2026-11-28T05:00:00Z",
+        \\  "brain_name": "test-brain",
+        \\  "rails": [
+        \\    { "id": "continue-movies", "section": "movies", "title": "Continue Watching", "card_style": "landscape", "items": [
+        \\      { "id": "movie:1", "ids": { "tmdb": 1 }, "kind": "movie", "title": "Movie One", "genres": [] }
+        \\    ]},
+        \\    { "id": "continue-tv", "section": "tv", "title": "Continue Watching", "card_style": "landscape", "items": [
+        \\      { "id": "show:2", "ids": { "tmdb": 2 }, "kind": "show", "title": "Show Two", "genres": [] }
+        \\    ]},
+        \\    { "id": "continue-anime", "section": "anime", "title": "Continue Watching", "card_style": "landscape", "items": [] },
+        \\    { "id": "movies", "section": "movies", "title": "Movies", "card_style": "poster", "items": [
+        \\      { "id": "movie:10", "ids": { "tmdb": 10 }, "kind": "movie", "title": "M0", "genres": [] },
+        \\      { "id": "movie:11", "ids": { "tmdb": 11 }, "kind": "movie", "title": "M1", "genres": [] },
+        \\      { "id": "movie:12", "ids": { "tmdb": 12 }, "kind": "movie", "title": "M2", "genres": [] },
+        \\      { "id": "movie:13", "ids": { "tmdb": 13 }, "kind": "movie", "title": "M3", "genres": [] },
+        \\      { "id": "movie:14", "ids": { "tmdb": 14 }, "kind": "movie", "title": "M4", "genres": [] },
+        \\      { "id": "movie:15", "ids": { "tmdb": 15 }, "kind": "movie", "title": "M5", "genres": [] },
+        \\      { "id": "movie:16", "ids": { "tmdb": 16 }, "kind": "movie", "title": "M6", "genres": [] },
+        \\      { "id": "movie:17", "ids": { "tmdb": 17 }, "kind": "movie", "title": "M7", "genres": [] },
+        \\      { "id": "movie:18", "ids": { "tmdb": 18 }, "kind": "movie", "title": "M8", "genres": [] },
+        \\      { "id": "movie:19", "ids": { "tmdb": 19 }, "kind": "movie", "title": "M9", "genres": [] },
+        \\      { "id": "movie:20", "ids": { "tmdb": 20 }, "kind": "movie", "title": "M10", "genres": [] },
+        \\      { "id": "movie:21", "ids": { "tmdb": 21 }, "kind": "movie", "title": "M11", "genres": [] },
+        \\      { "id": "movie:22", "ids": { "tmdb": 22 }, "kind": "movie", "title": "M12", "genres": [] },
+        \\      { "id": "movie:23", "ids": { "tmdb": 23 }, "kind": "movie", "title": "M13", "genres": [] }
+        \\    ]}
+        \\  ]
+        \\}
+    ;
+
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+
+    // On Continue Watching + Movies -> shows continue-movies
+    try std.testing.expectEqual(types.FilterTab.continue_watching, app.tab);
+    try std.testing.expectEqualStrings("continue-movies", app.activeRail().?.id);
+
+    // Move left to nav rail, down to TV Shows -> shows continue-tv
+    app.onDpad(.left);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.Section.tv_shows, app.section);
+    try std.testing.expectEqualStrings("continue-tv", app.activeRail().?.id);
+
+    // Move down to Anime -> shows empty continue-anime (not mixed movies/tv!)
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.Section.anime, app.section);
+    try std.testing.expectEqualStrings("continue-anime", app.activeRail().?.id);
+    try std.testing.expectEqual(@as(usize, 0), app.activeRail().?.items.len);
+
+    // Back to Movies -> Trending poster grid (5 columns)
+    app.onDpad(.up);
+    app.onDpad(.up);
+    app.onDpad(.right); // back to content grid
+    app.onDpad(.up); // top tabs
+    app.onDpad(.right); // trending
+    app.onDpad(.down); // content grid row 0
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.grid_scroll_y.target, 0.01);
+
+    // Row 1 scrolls immediately by 360px so row 2 is 100% visible (6 columns per row)
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 6), app.focused_item_idx);
+    try std.testing.expectApproxEqAbs(@as(f32, 360.0), app.grid_scroll_y.target, 0.01);
+
+    // Row 2 scrolls to 720px
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 12), app.focused_item_idx);
+    try std.testing.expectApproxEqAbs(@as(f32, 720.0), app.grid_scroll_y.target, 0.01);
 }

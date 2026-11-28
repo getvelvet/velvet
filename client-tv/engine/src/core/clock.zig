@@ -1,10 +1,16 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+const c_time = if (builtin.link_libc) @cImport({
+    @cInclude("time.h");
+}) else struct {};
 
 pub const WallClock = struct {
     hour: u8 = 21, // 0..23
     minute: u8 = 15, // 0..59
     override_enabled: bool = false,
     accum_secs: f32 = 0.0,
+    sync_accum_secs: f32 = 10.0,
 
     pub fn setFixed(self: *WallClock, hour: u8, minute: u8) void {
         self.hour = hour % 24;
@@ -24,7 +30,20 @@ pub const WallClock = struct {
             }
             return;
         }
-        // Use UTC/epoch fallback cleanly without platform libc timezone surprises
+        // Only query local wall clock once per second instead of every 60fps frame
+        self.sync_accum_secs += dt;
+        if (self.sync_accum_secs < 1.0) return;
+        self.sync_accum_secs = 0.0;
+
+        if (comptime builtin.link_libc) {
+            var now: c_time.time_t = c_time.time(null);
+            var tm_local: c_time.struct_tm = undefined;
+            if (c_time.localtime_r(&now, &tm_local) != null) {
+                self.hour = @intCast(@mod(tm_local.tm_hour, 24));
+                self.minute = @intCast(@mod(tm_local.tm_min, 60));
+                return;
+            }
+        }
         const ts = std.time.timestamp();
         if (ts > 0) {
             const secs_today: u64 = @intCast(@mod(ts, 86400));

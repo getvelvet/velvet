@@ -6,7 +6,7 @@ import org.json.JSONObject
 enum class ArtVariant(val field: String, val maxWidth: Int) {
     POSTER("poster_path", 300),
     LANDSCAPE("landscape_path", 480),
-    BACKDROP("backdrop_path", 960),
+    BACKDROP("backdrop_path", 640),
     CLEARLOGO("clearlogo_path", 500);
 
     companion object {

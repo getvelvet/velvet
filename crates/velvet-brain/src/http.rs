@@ -806,9 +806,17 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert!(home["rails"].as_array().unwrap().len() >= 4);
-        assert!(home["rails"][1]["items"].as_array().unwrap().len() >= 3);
-        let poster = home["rails"][1]["items"][0]["poster_path"]
+        let rails = home["rails"].as_array().unwrap();
+        assert!(rails.len() >= 6);
+        let movies = rails
+            .iter()
+            .find(|r| {
+                r["section"] == "movies"
+                    && !r["id"].as_str().unwrap_or_default().starts_with("continue-")
+            })
+            .unwrap();
+        assert!(movies["items"].as_array().unwrap().len() >= 3);
+        let poster = movies["items"][0]["poster_path"]
             .as_str()
             .unwrap()
             .to_string();

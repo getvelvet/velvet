@@ -502,12 +502,48 @@ impl VelvetDb {
     pub async fn build_home_snapshot(&self, brain_name: &str) -> Result<HomeSnapshot> {
         let mut rails = Vec::new();
         let continue_items = self.continue_watching_items().await?;
+
+        let cw_movies: Vec<MediaItem> = continue_items
+            .iter()
+            .filter(|it| it.kind == MediaKind::Movie)
+            .cloned()
+            .collect();
+        let cw_tv: Vec<MediaItem> = continue_items
+            .iter()
+            .filter(|it| it.kind == MediaKind::Series)
+            .cloned()
+            .collect();
+        let cw_anime: Vec<MediaItem> = continue_items
+            .iter()
+            .filter(|it| {
+                it.kind == MediaKind::Anime
+                    || it.genres.iter().any(|g| {
+                        g.eq_ignore_ascii_case("anime") || g.eq_ignore_ascii_case("animation")
+                    })
+            })
+            .cloned()
+            .collect();
+
         rails.push(HomeRail {
-            id: "continue-watching".into(),
-            section: "continue".into(),
+            id: "continue-movies".into(),
+            section: "movies".into(),
             title: "Continue Watching".into(),
             card_style: CardStyle::Landscape,
-            items: continue_items,
+            items: cw_movies,
+        });
+        rails.push(HomeRail {
+            id: "continue-tv".into(),
+            section: "tv".into(),
+            title: "Continue Watching".into(),
+            card_style: CardStyle::Landscape,
+            items: cw_tv,
+        });
+        rails.push(HomeRail {
+            id: "continue-anime".into(),
+            section: "anime".into(),
+            title: "Continue Watching".into(),
+            card_style: CardStyle::Landscape,
+            items: cw_anime,
         });
 
         let mut warm_rails = Vec::new();
@@ -573,8 +609,12 @@ impl VelvetDb {
             .await
             .context("failed to read continue watching rows")?;
         let mut out = Vec::new();
+        let mut seen_media = std::collections::HashSet::new();
         while let Some(row) = rows.next().await? {
             let progress = row_to_progress_prefix(&row)?;
+            if !seen_media.insert(progress.media_id.clone()) {
+                continue;
+            }
             let payload = nullable_text(row.get_value(10)?);
             let mut item = if let Some(payload) = payload {
                 serde_json::from_str::<MediaItem>(&payload).with_context(|| {
@@ -1218,14 +1258,15 @@ mod tests {
         db.upsert_home_rail(&rail, 0).await.unwrap();
 
         let snapshot = db.build_home_snapshot("Test Brain").await.unwrap();
-        assert_eq!(snapshot.rails.len(), 4);
-        assert_eq!(snapshot.rails[0].title, "Continue Watching");
+        assert_eq!(snapshot.rails.len(), 6);
+        assert_eq!(snapshot.rails[0].id, "continue-movies");
         assert_eq!(snapshot.rails[0].card_style, CardStyle::Landscape);
         assert_eq!(snapshot.rails[0].items.len(), 1);
         assert_eq!(snapshot.rails[0].items[0].id, "movie:693134");
-        assert_eq!(snapshot.rails[1].items.len(), 1);
-        assert_eq!(snapshot.rails[2].title, "TV Shows");
-        assert_eq!(snapshot.rails[3].title, "Anime");
+        assert_eq!(snapshot.rails[3].section, "movies");
+        assert_eq!(snapshot.rails[3].items.len(), 1);
+        assert_eq!(snapshot.rails[4].title, "TV Shows");
+        assert_eq!(snapshot.rails[5].title, "Anime");
 
         for _ in 0..3 {
             let _ = db.build_home_snapshot("Test Brain").await.unwrap();

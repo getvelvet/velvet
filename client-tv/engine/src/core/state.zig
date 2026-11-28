@@ -94,9 +94,9 @@ pub const AppState = struct {
     playback: types.PlaybackState = .{},
     osd_alpha: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
 
-    // Settings toggles
+    // Settings toggles (auto-trailer dwell disabled by default; Trailer key still triggers on demand)
     optical_spdif_mode: bool = true,
-    instant_trailer_enabled: bool = true,
+    instant_trailer_enabled: bool = false,
 
     // Outgoing JSON command queue for Kotlin/Platform host
     commands: std.ArrayList([]u8),
@@ -217,35 +217,38 @@ pub const AppState = struct {
         const sec_key = self.section.railSectionKey();
         const want_landscape = (self.tab == .continue_watching);
 
-        // Pass 1: exact section + tab match
+        // Pass 1: exact section + tab match (so Movies / TV Shows / Anime each have their own Continue Watching!)
         for (home.rails) |*r| {
-            const sec_match = std.mem.eql(u8, r.section, sec_key) or
-                (want_landscape and (std.mem.eql(u8, r.section, "continue") or std.mem.eql(u8, r.section, "all")));
-            if (!sec_match) continue;
+            if (!std.mem.eql(u8, r.section, sec_key)) continue;
             if (want_landscape and (r.card_style == .landscape or std.mem.indexOf(u8, r.id, "continue") != null)) {
                 return r;
             }
-            if (self.tab == .trending and std.mem.indexOf(u8, r.id, "trending") != null) return r;
-            if (self.tab == .popular and std.mem.indexOf(u8, r.id, "popular") != null) return r;
-        }
-
-        // Pass 2: style match (e.g. global Continue Watching rail across sections)
-        if (want_landscape) {
-            for (home.rails) |*r| {
-                if (r.card_style == .landscape) return r;
+            if (self.tab == .trending and r.card_style == .poster and
+                (std.mem.indexOf(u8, r.id, "trending") != null or std.mem.indexOf(u8, r.id, "warm") != null))
+            {
+                return r;
+            }
+            if (self.tab == .popular and r.card_style == .poster and std.mem.indexOf(u8, r.id, "popular") != null) {
+                return r;
             }
         }
 
-        // Pass 3: section match (any poster rail for this section)
+        // Pass 2: if Continue Watching was requested and brain only supplied a legacy single "continue" rail
+        if (want_landscape) {
+            for (home.rails) |*r| {
+                if (std.mem.eql(u8, r.section, "continue") or std.mem.eql(u8, r.section, "all")) return r;
+            }
+            return null;
+        }
+
+        // Pass 3: section match (any poster rail for this section, e.g. Popular falling back to section warm rail)
         for (home.rails) |*r| {
-            if (std.mem.eql(u8, r.section, sec_key)) return r;
+            if (std.mem.eql(u8, r.section, sec_key) and r.card_style == .poster) return r;
         }
 
         // Pass 4: first poster rail if browsing, else rail 0
-        if (!want_landscape) {
-            for (home.rails) |*r| {
-                if (r.card_style == .poster) return r;
-            }
+        for (home.rails) |*r| {
+            if (r.card_style == .poster) return r;
         }
         return &home.rails[0];
     }
@@ -657,13 +660,21 @@ pub const AppState = struct {
             self.card_anims[i].halo.setTarget(target_halo, snap or self.reduced_motion);
         }
 
-        // Update scroll target so focused row stays framed nicely
+        // Update scroll target so the focused row is ALWAYS 100% framed (never half-clipped at the bottom!).
+        // - Browse poster grid: only 1 full 334px row fits cleanly below the Hero stage (pitch = 334 + 26 = 360px),
+        //   so every row >= 1 scrolls straight to the top of the grid with full halo clearance!
+        // - Continue Watching landscape wall: 2 full 272px rows fit cleanly (pitch = 272 + 28 = 300px),
+        //   so rows 0..1 stay anchored at 0 and row >= 2 scrolls by (row - 1) * 300px.
         if (count > 0) {
             const cols = self.gridColumns();
             const row = self.focused_item_idx / cols;
-            const row_pitch: f32 = if (self.isLandscapeMode()) 288.0 else 334.0;
-            const target_scroll: f32 = if (row >= 1) @as(f32, @floatFromInt(row - 1)) * row_pitch else 0.0;
+            const target_scroll: f32 = if (self.isLandscapeMode())
+                (if (row >= 2) @as(f32, @floatFromInt(row - 1)) * 300.0 else 0.0)
+            else
+                @as(f32, @floatFromInt(row)) * 360.0;
             self.grid_scroll_y.setTarget(target_scroll, snap or self.reduced_motion);
+        } else {
+            self.grid_scroll_y.setTarget(0.0, snap or self.reduced_motion);
         }
 
         // AdaptivePalette + ambient backdrop crossfade
