@@ -19,7 +19,10 @@ use serde::Deserialize;
 use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
-use velvet_artwork::{ArtworkVariant, artwork_cache_path, ensure_valid_hash_filename};
+use velvet_artwork::{
+    ArtworkVariant, artwork_cache_path, ensure_valid_hash_filename, is_legacy_artwork,
+    sniff_content_type, upgrade_legacy_artwork,
+};
 use velvet_db::ImportStats;
 use velvet_plugins::ResolvedPlayback;
 use velvet_proto::{
@@ -61,13 +64,17 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/trailer/{kind}/{tmdb_id}", get(trailer))
         .route("/api/v1/progress", post(progress))
         .route("/api/v1/devices/register", post(register_device))
-        .route("/api/v1/artwork/{variant}/{filename}", get(artwork))
         .route("/api/v1/import/redlight", post(import_redlight))
         .route("/ws/remote", get(remote_ws))
         .route("/remote", get(remote_index))
         .route("/remote/{*path}", get(remote_static))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .layer(cors)
+        // Public, content-addressed and auth-exempt: mounted outside the CORS
+        // layer so responses carry no `Vary: origin, ...` header and every
+        // client (OkHttp, Coil, browsers) caches one immutable copy per URL.
+        // Same-origin and cross-origin <img> loads never need CORS.
+        .route("/api/v1/artwork/{variant}/{filename}", get(artwork))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -356,10 +363,8 @@ async fn search(
 
 /// Series-aware progress for every item (TV/Anime use the latest episode row).
 async fn attach_latest_progress(state: &Arc<BrainState>, mut items: Vec<MediaItem>) -> Vec<MediaItem> {
-    for item in &mut items {
-        if let Ok(Some(progress)) = state.db.latest_media_progress(&item.id, item.kind).await {
-            item.progress = Some(progress);
-        }
+    if let Err(err) = state.db.attach_latest_progress(&mut items).await {
+        tracing::debug!(error = %err, "batched progress lookup failed");
     }
     items
 }
@@ -534,12 +539,20 @@ async fn artwork(
     let hash = ensure_valid_hash_filename(&filename)
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, err))?;
     let path = artwork_cache_path(&state.config.data_dir, variant, hash);
+    if !path.exists() {
+        // Deferred episode stills are fetched through on first request.
+        state.fetch_pending_artwork(variant, hash).await;
+    } else if is_legacy_artwork(&path, variant) {
+        // Pre-JPEG lossless opaque file: transcode once in place (same URL).
+        let legacy = path.clone();
+        let _ = tokio::task::spawn_blocking(move || upgrade_legacy_artwork(&legacy, variant)).await;
+    }
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|_| api_error(StatusCode::NOT_FOUND, "artwork not found"))?;
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "image/webp")
+        .header(header::CONTENT_TYPE, sniff_content_type(&bytes))
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
         .body(Body::from(bytes))
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
@@ -1575,8 +1588,27 @@ mod tests {
         );
         assert_eq!(
             artwork_response.headers()[header::CONTENT_TYPE],
-            "image/webp"
+            "image/jpeg",
+            "opaque artwork is JPEG q84 behind the stable .webp URL"
         );
+        assert!(
+            artwork_response.headers().get(header::VARY).is_none(),
+            "artwork must not Vary on Origin (keeps OkHttp/Coil caching simple)"
+        );
+        let browser_artwork = client
+            .get(format!("{base}{poster}"))
+            .header("Origin", "http://192.168.1.20:7420")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(browser_artwork.status(), StatusCode::OK);
+        assert!(browser_artwork.headers().get(header::VARY).is_none());
+        let artwork_bytes = artwork_response.bytes().await.unwrap();
+        assert_eq!(&artwork_bytes[..2], &[0xFF, 0xD8]);
+        if let Some(logo) = movies["items"][0]["clearlogo_path"].as_str() {
+            let logo_response = client.get(format!("{base}{logo}")).send().await.unwrap();
+            assert_eq!(logo_response.headers()[header::CONTENT_TYPE], "image/webp");
+        }
 
         let cached = TrailerResponse {
             youtube_key: "dQw4w9WgXcQ".into(),

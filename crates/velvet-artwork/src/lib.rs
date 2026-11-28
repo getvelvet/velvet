@@ -2,11 +2,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{
     DynamicImage, ExtendedColorType, ImageEncoder, RgbImage, RgbaImage, imageops::FilterType,
 };
 use sha2::{Digest, Sha256};
+/// Re-exported so dependents can build images for tests without their own dep.
+pub use image;
 use velvet_proto::AdaptivePalette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,10 +45,19 @@ impl ArtworkVariant {
             Self::Poster => (300, 450),
             Self::Landscape => (640, 360),
             Self::Backdrop => (1280, 720),
-            Self::Clearlogo => (520, 200),
+            Self::Clearlogo => (720, 240),
         }
     }
+
+    /// Clearlogos need alpha; every other variant is a full-bleed opaque frame.
+    pub fn is_opaque(self) -> bool {
+        !matches!(self, Self::Clearlogo)
+    }
 }
+
+/// JPEG quality for opaque artwork: visually clean on a 1080p TV while ~10x
+/// smaller than lossless WebP, and decoded by Android's libjpeg-turbo.
+pub const OPAQUE_JPEG_QUALITY: u8 = 84;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedArtwork {
@@ -108,6 +120,97 @@ pub fn pre_size(img: &DynamicImage, variant: ArtworkVariant) -> DynamicImage {
     }
 }
 
+/// Encode a pre-sized variant for the cache: baseline JPEG (q84) for opaque
+/// variants, lossless WebP (alpha) for clearlogos. The cache filename stays
+/// `{sha256}.webp` either way; serve with [`sniff_content_type`].
+pub fn encode_artwork(img: &DynamicImage, variant: ArtworkVariant) -> Result<Vec<u8>> {
+    if variant.is_opaque() {
+        encode_jpeg(img, OPAQUE_JPEG_QUALITY)
+    } else {
+        encode_webp(img)
+    }
+}
+
+pub fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
+    let rgb = img.to_rgb8();
+    let mut out = Vec::with_capacity((rgb.width() * rgb.height() / 8) as usize);
+    JpegEncoder::new_with_quality(&mut out, quality)
+        .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
+        .context("failed to encode JPEG")?;
+    Ok(out)
+}
+
+/// MIME type from magic bytes (cached files all end in `.webp`).
+pub fn sniff_content_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        "image/png"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Header-only dimensions of a cached file (format sniffed from content, not
+/// the `.webp` extension). No pixel decode.
+pub fn cached_dimensions(path: &Path) -> Result<(u32, u32)> {
+    image::ImageReader::open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?
+        .with_guessed_format()
+        .context("failed to sniff cached artwork format")?
+        .into_dimensions()
+        .with_context(|| format!("failed to read dimensions of {}", path.display()))
+}
+
+/// Full decode of a cached file, format sniffed from content.
+pub fn open_cached(path: &Path) -> Result<DynamicImage> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    decode_limited(&bytes)
+}
+
+fn read_magic(path: &Path) -> Option<[u8; 12]> {
+    use std::io::Read;
+    let mut magic = [0u8; 12];
+    std::fs::File::open(path).ok()?.read_exact(&mut magic).ok()?;
+    Some(magic)
+}
+
+/// True when an opaque variant is still stored in the pre-JPEG lossless
+/// format and should be transcoded once by [`upgrade_legacy_artwork`].
+pub fn is_legacy_artwork(path: &Path, variant: ArtworkVariant) -> bool {
+    variant.is_opaque()
+        && read_magic(path).is_some_and(|magic| sniff_content_type(&magic) != "image/jpeg")
+}
+
+/// One-time transcode of a legacy lossless opaque file to JPEG q84 in place
+/// (atomic rename, same filename/URL). Returns the new dimensions, or `None`
+/// when nothing needed doing.
+pub fn upgrade_legacy_artwork(path: &Path, variant: ArtworkVariant) -> Result<Option<(u32, u32)>> {
+    if !is_legacy_artwork(path, variant) {
+        return Ok(None);
+    }
+    let img = open_cached(path)?;
+    let encoded = encode_jpeg(&img, OPAQUE_JPEG_QUALITY)?;
+    write_atomic(path, &encoded)?;
+    Ok(Some((img.width(), img.height())))
+}
+
+/// Write via a unique temp file + rename so concurrent readers never see a
+/// partial image.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    std::fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow!("failed to move artwork into {}: {err}", path.display())
+    })
+}
+
 pub fn encode_webp(img: &DynamicImage) -> Result<Vec<u8>> {
     let rgba = img.to_rgba8();
     let mut out = Vec::new();
@@ -149,10 +252,9 @@ pub fn cache_image(
         })?;
     }
     let resized = pre_size(img, variant);
-    if !path.exists() {
-        let encoded = encode_webp(&resized)?;
-        std::fs::write(&path, encoded)
-            .with_context(|| format!("failed to write {}", path.display()))?;
+    if !path.exists() || is_legacy_artwork(&path, variant) {
+        let encoded = encode_artwork(&resized, variant)?;
+        write_atomic(&path, &encoded)?;
     }
     Ok(CachedArtwork {
         variant,
@@ -248,13 +350,25 @@ pub async fn fetch_and_cache(
     let hash = sha256_hex(url.as_bytes());
     let path = artwork_cache_path(data_dir, variant, &hash);
     if path.exists() {
-        if let Ok(img) = image::open(&path) {
+        // Header-only read on the hot path; legacy lossless opaque files get a
+        // one-time local transcode (no network). Unreadable files re-fetch.
+        let dims = if is_legacy_artwork(&path, variant) {
+            let legacy = path.clone();
+            tokio::task::spawn_blocking(move || upgrade_legacy_artwork(&legacy, variant))
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .flatten()
+        } else {
+            cached_dimensions(&path).ok()
+        };
+        if let Some((width, height)) = dims {
             return Ok(CachedArtwork {
                 variant,
                 sha256: hash,
                 path,
-                width: img.width(),
-                height: img.height(),
+                width,
+                height,
             });
         }
     }
@@ -395,8 +509,8 @@ fn write_one_demo(
         hue,
         variant == ArtworkVariant::Clearlogo,
     );
-    let encoded = encode_webp(&img)?;
-    std::fs::write(path, encoded)?;
+    let encoded = encode_artwork(&img, variant)?;
+    write_atomic(&path, &encoded)?;
     Ok(hash)
 }
 
@@ -485,7 +599,7 @@ fn paint_demo_image(
 }
 
 pub fn extract_adaptive_palette_from_path(path: &Path) -> Result<AdaptivePalette> {
-    let img = image::open(path)
+    let img = open_cached(path)
         .with_context(|| format!("failed to decode cached artwork {}", path.display()))?;
     Ok(extract_adaptive_palette(&img))
 }
@@ -753,13 +867,15 @@ mod tests {
 
         let wide = test_image([30, 30, 180], 1200, 300);
         let logo = pre_size(&wide, ArtworkVariant::Clearlogo);
-        assert!(logo.width() <= 520);
-        assert!(logo.height() <= 200);
+        assert_eq!(ArtworkVariant::Clearlogo.target_size(), (720, 240));
+        assert!(logo.width() <= 720);
+        assert!(logo.height() <= 240);
+        assert_eq!(logo.width(), 720, "wide logos fill the 720px hero box 1:1");
         assert!((logo.width() as f32 / logo.height() as f32 - 4.0).abs() < 0.05);
     }
 
     #[test]
-    fn cache_writes_valid_webp_at_expected_hash_path() {
+    fn cache_writes_jpeg_under_stable_webp_hash_filename() {
         let dir = temp_dir("cache");
         let img = test_image([180, 30, 20], 600, 900);
         let mut buf = Vec::new();
@@ -774,8 +890,111 @@ mod tests {
             Some(expected_filename.as_str())
         );
         assert!(cached.path.exists());
-        let decoded = image::open(&cached.path).unwrap();
+        let bytes = std::fs::read(&cached.path).unwrap();
+        assert_eq!(sniff_content_type(&bytes), "image/jpeg");
+        let decoded = open_cached(&cached.path).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (300, 450));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Photo-like content (gradients + texture + edges) so encoder sizes are
+    /// representative rather than flat-color best cases.
+    fn photo_like(width: u32, height: u32) -> DynamicImage {
+        let mut img = RgbImage::new(width, height);
+        let mut noise = 0x2545_f491u32;
+        for y in 0..height {
+            for x in 0..width {
+                noise ^= noise << 13;
+                noise ^= noise >> 17;
+                noise ^= noise << 5;
+                let grain = (noise % 23) as f32 - 11.0;
+                let fx = x as f32 / width as f32;
+                let fy = y as f32 / height as f32;
+                let wave = ((fx * 18.0).sin() * (fy * 11.0).cos()) * 40.0;
+                let edge = if ((x / 37) + (y / 53)) % 5 == 0 { 50.0 } else { 0.0 };
+                let px = |base: f32| (base + wave + edge + grain).clamp(0.0, 255.0) as u8;
+                img.put_pixel(x, y, image::Rgb([px(40.0 + fx * 160.0), px(30.0 + fy * 120.0), px(90.0)]));
+            }
+        }
+        DynamicImage::ImageRgb8(img)
+    }
+
+    #[test]
+    fn opaque_variants_encode_jpeg_q84_and_clearlogo_keeps_lossless_alpha_webp() {
+        let source = photo_like(1600, 900);
+        for variant in [ArtworkVariant::Poster, ArtworkVariant::Landscape, ArtworkVariant::Backdrop] {
+            let sized = pre_size(&source, variant);
+            let jpeg = encode_artwork(&sized, variant).unwrap();
+            let webp = encode_webp(&sized).unwrap();
+            assert_eq!(sniff_content_type(&jpeg), "image/jpeg", "{variant:?}");
+            assert!(
+                jpeg.len() * 3 < webp.len(),
+                "{variant:?}: jpeg {} vs lossless webp {}",
+                jpeg.len(),
+                webp.len()
+            );
+            let back = decode_limited(&jpeg).unwrap();
+            assert_eq!((back.width(), back.height()), variant.target_size());
+        }
+
+        let mut logo = RgbaImage::new(600, 200);
+        for (x, _, px) in logo.enumerate_pixels_mut() {
+            *px = if x % 3 == 0 { image::Rgba([250, 250, 250, 255]) } else { image::Rgba([0, 0, 0, 0]) };
+        }
+        let encoded = encode_artwork(&DynamicImage::ImageRgba8(logo), ArtworkVariant::Clearlogo).unwrap();
+        assert_eq!(sniff_content_type(&encoded), "image/webp");
+        let back = decode_limited(&encoded).unwrap().to_rgba8();
+        assert_eq!(back.get_pixel(1, 0).0[3], 0, "clearlogo transparency survives");
+        assert_eq!(back.get_pixel(0, 0).0, [250, 250, 250, 255], "clearlogo is lossless");
+    }
+
+    #[test]
+    fn sniff_content_type_reads_magic_bytes() {
+        assert_eq!(sniff_content_type(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
+        assert_eq!(sniff_content_type(b"RIFF\x10\x00\x00\x00WEBPVP8L"), "image/webp");
+        assert_eq!(sniff_content_type(b"\x89PNG\r\n\x1a\n...."), "image/png");
+        assert_eq!(sniff_content_type(b"RIFF\x10\x00\x00\x00WAVE"), "application/octet-stream");
+        assert_eq!(sniff_content_type(b""), "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn fetch_and_cache_hit_reads_header_only_and_upgrades_legacy_webp_once() {
+        let dir = temp_dir("hit");
+        let client = public_artwork_client().unwrap();
+        let url = "https://image.tmdb.org/t/p/original/velvet-test-hit.jpg";
+        // Warm JPEG hit: served from the header, no network (host never resolves in tests).
+        let cached = cache_image(&dir, ArtworkVariant::Backdrop, url.as_bytes(), &photo_like(1600, 900)).unwrap();
+        let started = std::time::Instant::now();
+        for _ in 0..50 {
+            let hit = fetch_and_cache(&client, &dir, ArtworkVariant::Backdrop, url).await.unwrap();
+            assert_eq!((hit.width, hit.height), (1280, 720));
+            assert_eq!(hit.path, cached.path);
+        }
+        let per_hit = started.elapsed() / 50;
+        assert!(per_hit < std::time::Duration::from_millis(5), "cache hit took {per_hit:?}");
+
+        // Legacy lossless WebP backdrop at the same path: transcoded to JPEG in place.
+        let legacy = pre_size(&photo_like(1600, 900), ArtworkVariant::Backdrop);
+        let legacy_bytes = encode_webp(&legacy).unwrap();
+        std::fs::write(&cached.path, &legacy_bytes).unwrap();
+        assert!(is_legacy_artwork(&cached.path, ArtworkVariant::Backdrop));
+        let hit = fetch_and_cache(&client, &dir, ArtworkVariant::Backdrop, url).await.unwrap();
+        assert_eq!((hit.width, hit.height), (1280, 720));
+        let upgraded = std::fs::read(&cached.path).unwrap();
+        assert_eq!(sniff_content_type(&upgraded), "image/jpeg");
+        assert!(upgraded.len() * 3 < legacy_bytes.len());
+        assert!(!is_legacy_artwork(&cached.path, ArtworkVariant::Backdrop));
+        // Clearlogos are never "legacy": WebP is their final format.
+        std::fs::write(&cached.path, &legacy_bytes).unwrap();
+        assert!(!is_legacy_artwork(&cached.path, ArtworkVariant::Clearlogo));
+
+        // Corrupt cached file falls through to a (validated) re-fetch.
+        let bad_url = "https://127.0.0.1/corrupt.png";
+        let bad_path = artwork_cache_path(&dir, ArtworkVariant::Poster, &sha256_hex(bad_url.as_bytes()));
+        std::fs::create_dir_all(bad_path.parent().unwrap()).unwrap();
+        std::fs::write(&bad_path, [0xFF, 0xD8, 0x00]).unwrap();
+        let err = fetch_and_cache(&client, &dir, ArtworkVariant::Poster, bad_url).await.unwrap_err();
+        assert!(err.to_string().contains("IP literal"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -832,7 +1051,10 @@ mod tests {
         ] {
             let path = artwork_cache_path(&dir, variant, &hash);
             assert!(path.exists(), "missing {}", path.display());
-            let decoded = image::open(path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let expected = if variant.is_opaque() { "image/jpeg" } else { "image/webp" };
+            assert_eq!(sniff_content_type(&bytes), expected, "{variant:?}");
+            let decoded = open_cached(&path).unwrap();
             assert!(decoded.width() <= variant.target_size().0);
             assert!(decoded.height() <= variant.target_size().1);
         }

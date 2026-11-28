@@ -153,6 +153,76 @@ class ShellV2Test {
     }
 
     @Test
+    fun revisitsAreAnsweredFromMemoryUntilProgressOrTheBrainChanges() {
+        val controller = boot()
+        val activity = controller.get()
+        await("discovery") { saw("GET /api/v1/discovery") }
+        val feeds = mutableListOf<String>()
+        val series = mutableListOf<String>()
+        activity.engine = object : EngineLink {
+            override fun sendDpad(action: DpadAction) = Unit
+            override fun setHomeJson(json: String) = Unit
+            override fun setStreamsJson(json: String) = Unit
+            override fun setFeedJson(json: String, append: Boolean) {
+                feeds += json
+            }
+            override fun setDiscoveryJson(json: String) = Unit
+            override fun setSeriesJson(json: String) {
+                series += json
+            }
+            override fun setPlaybackState(state: VelvetEngineView.PlaybackState) = Unit
+            override fun notifyTrailerStopped() = Unit
+            override fun uploadTexture(key: String, art: DecodedArt, priority: Boolean) = emptyList<String>()
+        }
+        fun fetches(path: String) = requests.count { it.first == "GET $path" }
+        fun feed(id: String, page: Int = 1) =
+            activity.onEngineCommand("""{"cmd":"load_feed","feed":"$id","page":$page,"append":${page > 1}}""")
+        fun show() = activity.onEngineCommand("""{"cmd":"load_series","tmdb_id":105248}""")
+
+        feed("fast")
+        await("first feed") { feeds.size == 1 }
+        show()
+        await("first series") { series.size == 1 }
+
+        // Both again: answered at once, without the brain.
+        feed("fast")
+        show()
+        assertEquals(2, feeds.size)
+        assertEquals(feeds[0], feeds[1])
+        assertEquals(2, series.size)
+        assertEquals(series[0], series[1])
+        settle()
+        assertEquals(1, fetches("/api/v1/feed/fast?page=1"))
+        assertEquals(1, fetches("/api/v1/series/105248"))
+
+        // Later pages always go to the brain.
+        repeat(2) {
+            feed("fast", page = 2)
+            await("page two") { fetches("/api/v1/feed/fast?page=2") == it + 1 && feeds.size == it + 3 }
+        }
+
+        // Progress on the show forgets the show, and nothing else.
+        val context = PlayContext("series:105248", "series", "The Show", 1, 1, null)
+        activity.onMediaClosing(
+            VelvetPlaybackController.Session("https://cdn.example/a.mkv", "The Show", "", context),
+            600.0, 1200.0, ended = false,
+        )
+        settle()
+        show()
+        await("series after progress") { fetches("/api/v1/series/105248") == 2 }
+        settle()
+        feed("fast")
+        settle()
+        assertEquals(1, fetches("/api/v1/feed/fast?page=1"))
+
+        // Another brain starts empty.
+        controller.newIntent(Intent().putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/other").toString()))
+        feed("fast")
+        await("feed from the new brain") { saw("GET /other/api/v1/feed/fast?page=1") }
+        controller.pause().stop().destroy()
+    }
+
+    @Test
     fun aBoxedTrailerGoesBackToFullscreenForStopAndForPlay() {
         val controller = boot()
         val activity = controller.get()

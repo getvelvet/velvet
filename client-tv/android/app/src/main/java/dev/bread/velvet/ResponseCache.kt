@@ -1,0 +1,84 @@
+package dev.bread.velvet
+
+import org.json.JSONObject
+
+/**
+ * The brain's recent answers for first feed pages and series screens, so switching back to one
+ * is instant. It holds raw JSON only, because the shell edits what it parses. Least recently
+ * used out first, and nothing is served once it is [ttlMs] old. Main thread only.
+ */
+class ResponseCache(
+    private val now: () -> Long,
+    private val capacity: Int = DEFAULT_CAPACITY,
+    private val ttlMs: Long = DEFAULT_TTL_MS,
+) {
+    private class Entry(val json: String, val titles: Set<String>, val storedAt: Long)
+
+    private val entries = object : LinkedHashMap<String, Entry>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: Map.Entry<String, Entry>) = size > capacity
+    }
+
+    /** Changes whenever something is invalidated. Read it before asking the brain. */
+    var revision = 0L
+        private set
+
+    fun get(key: String): String? {
+        val entry = entries[key] ?: return null
+        if (now() - entry.storedAt >= ttlMs) {
+            entries.remove(key)
+            return null
+        }
+        return entry.json
+    }
+
+    /**
+     * [titles] are the [titleTag]s whose progress the answer shows. An answer to a question
+     * asked before an invalidation may predate it, so it is not kept.
+     */
+    fun put(key: String, json: String, titles: Set<String>, askedAtRevision: Long) {
+        if (askedAtRevision == revision) entries[key] = Entry(json, titles, now())
+    }
+
+    /** A title's progress changed: forget every answer that shows it. */
+    fun invalidate(title: String) {
+        revision++
+        entries.values.removeAll { title in it.titles }
+    }
+
+    fun clear() {
+        revision++
+        entries.clear()
+    }
+
+    companion object {
+        const val DEFAULT_CAPACITY = 20
+        const val DEFAULT_TTL_MS = 90_000L
+
+        fun feedKey(feed: String) = "feed:$feed"
+
+        fun seriesKey(tmdbId: Long) = "series:$tmdbId"
+
+        fun seasonKey(tmdbId: Long, season: Int) = "season:$tmdbId:$season"
+
+        /** Movies and shows number separately on TMDb; `series`, `anime` and `tv` are one. */
+        fun titleTag(kind: String, tmdbId: Long?, mediaId: String): String = when {
+            tmdbId == null -> MediaIds.normalize(mediaId)
+            kind == "movie" -> "movie:$tmdbId"
+            else -> showTag(tmdbId)
+        }
+
+        fun showTag(tmdbId: Long) = "show:$tmdbId"
+
+        /** The tags for a feed page's items. */
+        fun feedTitles(feed: JSONObject): Set<String> =
+            feed.optJSONArray("items")?.objects().orEmpty().mapNotNullTo(HashSet()) { item ->
+                val id = item.str("id") ?: return@mapNotNullTo null
+                val ref = MediaRef.parse(id)
+                titleTag(
+                    item.str("kind") ?: ref.kind,
+                    item.optJSONObject("ids")?.longOrNull("tmdb") ?: ref.tmdbId,
+                    id,
+                )
+            }
+    }
+}

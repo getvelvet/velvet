@@ -76,6 +76,7 @@ class MainActivity :
         override fun removeEldestEntry(eldest: Map.Entry<String, JSONObject>) = size > MAX_BROWSED_ITEMS
     }
     private val episodeProgress = EpisodeProgress()
+    private val responses = ResponseCache(SystemClock::elapsedRealtime)
     private var discoveryLoaded = false
 
     /** The most recent resolve, which `play_stream` commands pick from. */
@@ -385,6 +386,7 @@ class MainActivity :
         mediaIndex.clear()
         browsedItems.clear()
         episodeProgress.clear()
+        responses.clear()
         shownSeries = null
         seriesRefreshGeneration++
         discoveryLoaded = false
@@ -727,21 +729,54 @@ class MainActivity :
 
     private fun requestSearchArt(results: JSONArray) {
         if (engine == null) return
-        // request() pushes to the front of the queue, so go backwards to load in order.
-        results.objects().take(SEARCH_ART).asReversed().forEach { item ->
+        results.objects().take(SEARCH_ART).forEach { item ->
             item.str("poster_path")?.let { artwork.request(ArtRequest(it, ArtVariant.POSTER)) }
         }
     }
 
     // ---- Feeds and series -----------------------------------------------------------------
 
+    /**
+     * Answers from [responses] at once when it can, and otherwise asks the brain. [titles]
+     * says whose progress an answer shows, or null if it is not worth keeping. A null [key]
+     * is never cached.
+     */
+    private fun cachedFetch(
+        key: String?,
+        fetch: ((Result<Pair<String, JSONObject>>) -> Unit) -> Unit,
+        titles: (JSONObject) -> Set<String>?,
+        done: (Result<Pair<String, JSONObject>>) -> Unit,
+    ) {
+        if (key == null) return fetch(done)
+        val hit = responses.get(key)
+        if (hit != null) return done(Result.success(hit to JSONObject(hit)))
+        val asked = responses.revision
+        fetch { result ->
+            // Before [done], which edits the parsed object.
+            result.onSuccess { (raw, body) -> titles(body)?.let { responses.put(key, raw, it, asked) } }
+            done(result)
+        }
+    }
+
+    /** Only an answer with something in it: an empty one should be asked for again. */
+    private fun showTitles(tmdbId: Long, body: JSONObject): Set<String>? =
+        if (body.has("item") || (body.optJSONArray("episodes")?.length() ?: 0) > 0) {
+            setOf(ResponseCache.showTag(tmdbId))
+        } else {
+            null
+        }
+
     private fun loadFeed(command: EngineCommand.LoadFeed) {
         // A new feed also orphans the old one's next page. An append never orphans a first page.
         val appendGeneration = ++feedAppendGeneration
         val replaceGeneration = if (command.append) feedGeneration else ++feedGeneration
-        brain.fetchFeed(command.feed, command.page) { result ->
-            if (replaceGeneration != feedGeneration) return@fetchFeed
-            if (command.append && appendGeneration != feedAppendGeneration) return@fetchFeed
+        cachedFetch(
+            key = ResponseCache.feedKey(command.feed).takeIf { command.page == 1 && !command.append },
+            fetch = { brain.fetchFeed(command.feed, command.page, it) },
+            titles = { feed -> ResponseCache.feedTitles(feed).takeIf { it.isNotEmpty() } },
+        ) { result ->
+            if (replaceGeneration != feedGeneration) return@cachedFetch
+            if (command.append && appendGeneration != feedAppendGeneration) return@cachedFetch
             result.onSuccess { (raw, feed) ->
                 feed.optJSONArray("items")?.objects()?.forEach(::indexBrowsed)
                 engine?.setFeedJson(raw, command.append)
@@ -759,8 +794,12 @@ class MainActivity :
         val generation = ++seriesGeneration
         seasonGeneration++ // a season still loading belongs to the previous show
         shownSeries = ShownSeries(command.tmdbId, command.mediaId, null)
-        brain.fetchSeries(command.tmdbId) { result ->
-            if (generation != seriesGeneration) return@fetchSeries
+        cachedFetch(
+            key = ResponseCache.seriesKey(command.tmdbId),
+            fetch = { brain.fetchSeries(command.tmdbId, it) },
+            titles = { showTitles(command.tmdbId, it) },
+        ) { result ->
+            if (generation != seriesGeneration) return@cachedFetch
             result.onSuccess { (raw, series) ->
                 indexSeries(command.tmdbId, command.mediaId, series)
                 shownSeries?.takeIf { it.tmdbId == command.tmdbId && it.season == null }?.let {
@@ -782,8 +821,12 @@ class MainActivity :
             shownSeries?.takeIf { it.tmdbId == command.tmdbId }?.mediaId,
             command.season,
         )
-        brain.fetchSeason(command.tmdbId, command.season) { result ->
-            if (generation != seasonGeneration) return@fetchSeason
+        cachedFetch(
+            key = ResponseCache.seasonKey(command.tmdbId, command.season),
+            fetch = { brain.fetchSeason(command.tmdbId, command.season, it) },
+            titles = { showTitles(command.tmdbId, it) },
+        ) { result ->
+            if (generation != seasonGeneration) return@cachedFetch
             result.onSuccess { (raw, season) ->
                 episodeProgress.rememberAll(command.tmdbId, season.optJSONArray("episodes"))
                 engine?.setSeriesJson(raw)
@@ -1185,10 +1228,13 @@ class MainActivity :
         val report = ProgressReports.build(context, positionSecs, durationSecs, ended) ?: return
         // Replaying right away must resume from here, even before the home refresh lands.
         mediaIndex[context.mediaId]?.put("progress", report)
-        episodeProgress.remember(
-            EpisodeProgress.tmdbIdOf(context), context.season, context.episode, report,
-        )
+        val tmdbId = EpisodeProgress.tmdbIdOf(context)
+        episodeProgress.remember(tmdbId, context.season, context.episode, report)
+        // Now, and again once the brain has it: an answer fetched in between may predate it.
+        val title = ResponseCache.titleTag(context.kind, tmdbId, context.mediaId)
+        responses.invalidate(title)
         brain.postProgress(report) {
+            responses.invalidate(title)
             if (refreshAfter) {
                 brain.refreshHome()
                 refreshShownSeries(context)

@@ -13,6 +13,10 @@ pub const BLUR_W: i32 = 240;
 pub const BLUR_H: i32 = 135;
 const SCISSOR_STACK_MAX: usize = 32;
 
+pub fn nsToMs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+}
+
 pub const GlesRenderer = struct {
     allocator: std.mem.Allocator,
     viewport_w: i32 = 1920,
@@ -57,6 +61,13 @@ pub const GlesRenderer = struct {
             allocator.destroy(self);
             return err;
         };
+        std.log.info("Velvet text atlas: inflate {d:.1} ms + GL_R8 upload {d:.1} ms ({d}/{d} rows, {d} KiB baked)", .{
+            nsToMs(atlas.inflate_ns),
+            nsToMs(atlas.upload_ns),
+            atlas.used_rows,
+            text_mod.ATLAS_H,
+            text_mod.embeddedAtlasBlob().len / 1024,
+        });
 
         // From here on `self` owns the atlas, texture cache and every GL object: one cleanup path only
         // (the old per-allocation errdefers ran *in addition to* deinit and double-freed on shader failure).

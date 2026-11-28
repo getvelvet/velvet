@@ -176,3 +176,116 @@ test "UI tracking encoder (theme.tracked) matches the atlas decoder bit layout" 
     const neg = text.decodeFont(theme.tracked(theme.FONT_SERIF, 72, -0.02));
     try std.testing.expectEqual(@as(f32, -1.5), neg.tracking_px.?);
 }
+
+test "baked atlas blob inflates to glyph ink exactly where the UVs point" {
+    const parsed = try text.parseAtlasBlob(text.embeddedAtlasBlob());
+    const bitmap = try text.inflateAtlasBitmap(std.testing.allocator, parsed);
+    defer std.testing.allocator.free(bitmap);
+    const a = try atlas();
+    defer a.deinit();
+
+    // Every visible glyph of every face has ink inside its rect (catches metric/bitmap drift).
+    for (&a.faces) |*face| {
+        for (face.glyphs) |g| {
+            if (g.w == 0 or g.h == 0) continue;
+            const x0: usize = @intFromFloat(@round(g.u0 * text.ATLAS_W));
+            const y0: usize = @intFromFloat(@round(g.v0 * text.ATLAS_H));
+            const w: usize = @intFromFloat(g.w);
+            const h: usize = @intFromFloat(g.h);
+            try std.testing.expect(y0 + h <= a.used_rows);
+            var ink: u32 = 0;
+            for (y0..y0 + h) |y| {
+                for (bitmap[y * text.ATLAS_W + x0 ..][0..w]) |p| ink += p;
+            }
+            try std.testing.expect(ink > 0);
+        }
+    }
+    // Rows past `used_rows` are zero-filled at runtime.
+    for (bitmap[a.used_rows * text.ATLAS_W ..]) |p| try std.testing.expectEqual(@as(u8, 0), p);
+}
+
+test "corrupt or truncated atlas blobs are rejected, never half-loaded" {
+    const blob = text.embeddedAtlasBlob();
+    try std.testing.expectError(error.BadTextAtlas, text.TextAtlas.initFromBlob(std.testing.allocator, blob[0 .. blob.len - 1], false));
+    try std.testing.expectError(error.BadTextAtlas, text.TextAtlas.initFromBlob(std.testing.allocator, blob[0..16], false));
+
+    const bad = try std.testing.allocator.dupe(u8, blob);
+    defer std.testing.allocator.free(bad);
+    bad[0] = 'X';
+    try std.testing.expectError(error.BadTextAtlas, text.parseAtlasBlob(bad));
+    bad[0] = 'V';
+    bad[bad.len - 8] ^= 0xFF; // flip bits inside the zlib stream: inflate must fail cleanly
+    const parsed = try text.parseAtlasBlob(bad);
+    if (text.inflateAtlasBitmap(std.testing.allocator, parsed)) |bm| {
+        std.testing.allocator.free(bm);
+        return error.TestExpectedError;
+    } else |_| {}
+}
+
+const custom_mod = @import("ui/custom.zig");
+
+const SeriesScan = struct { bottom_scrims: usize = 0, overview_ellipsis: bool = false, overview_has_tail: bool = false };
+
+fn scanSeries(cmds: clay.Clay_RenderCommandArray) SeriesScan {
+    var arr = cmds;
+    var out = SeriesScan{};
+    var i: i32 = 0;
+    while (i < cmds.length) : (i += 1) {
+        const c = clay.Clay_RenderCommandArray_Get(&arr, i);
+        const bb = c.*.boundingBox;
+        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const el: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData orelse continue));
+            // Episode-list bottom fade: right column, from EP_LIST_BOTTOM - 64 down.
+            if (el.kind == .scrim_gradient and bb.x > 650 and bb.y >= 900) out.bottom_scrims += 1;
+        } else if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_TEXT and bb.x < 700) {
+            const t = c.*.renderData.text.stringContents;
+            const s = t.chars[0..@intCast(t.length)];
+            if (std.mem.endsWith(u8, s, "…")) out.overview_ellipsis = true;
+            if (std.mem.indexOf(u8, s, "THE-END") != null) out.overview_has_tail = true;
+        }
+    }
+    return out;
+}
+
+test "series screen: long synopsis ends on an ellipsis and the bottom fade waits for episodes" {
+    const alloc = std.testing.allocator;
+    const a = try atlas();
+    defer a.deinit();
+    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
+    defer ui.deinit();
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+
+    const long_overview = "Nick, a bartender who dropped out of law school, shares a Los Angeles loft with a former cop, " ++
+        "a womanizing trust-fund kid and a model, until an offbeat teacher answers their roommate ad after a breakup " ++
+        "and turns the apartment upside down with her songs, her friends, her questionable cooking, endless board games " ++
+        "and a decade of increasingly complicated romances that none of them saw coming THE-END";
+    var item = core.types.MediaItem{
+        .id = @constCast("series:1100"),
+        .ids = .{ .tmdb = 1100 },
+        .kind = .series,
+        .title = @constCast("New Girl"),
+        .overview = @constCast(long_overview),
+    };
+    app.openSeries(&item, .browse);
+    try std.testing.expectEqual(core.types.ScreenMode.series_detail, app.screen_mode);
+    try std.testing.expect(app.series.loading and app.series.episodes.len == 0);
+
+    const loading = scanSeries(ui.layout(&app));
+    try std.testing.expect(loading.overview_ellipsis);
+    try std.testing.expect(!loading.overview_has_tail);
+    try std.testing.expectEqual(@as(usize, 0), loading.bottom_scrims); // "Loading episodes…" has no fade box
+
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:1100","ids":{"tmdb":1100},"kind":"series","title":"New Girl","overview":"Short.","year":2011},
+        \\ "seasons":[{"season_number":1,"name":"Season 1","overview":"","air_date":null,"episode_count":2,"poster_path":null,"watched_count":0,"in_progress_episode":null}],
+        \\ "active_season":1,
+        \\ "episodes":[
+        \\  {"season":1,"episode":1,"title":"Pilot","overview":"o","air_date":null,"runtime_mins":22,"rating":null,"still_path":null,"progress":null},
+        \\  {"season":1,"episode":2,"title":"Kryptonite","overview":"o","air_date":null,"runtime_mins":22,"rating":null,"still_path":null,"progress":null}
+        \\ ],
+        \\ "next_up":null}
+    );
+    try std.testing.expectEqual(@as(usize, 2), app.series.episodes.len);
+    try std.testing.expectEqual(@as(usize, 2), scanSeries(ui.layout(&app)).bottom_scrims);
+}

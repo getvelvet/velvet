@@ -201,7 +201,10 @@ class VelvetEngineView(
             initialised = false
             // No nativeDestroy first: nativeInit keeps the UI state across a lost context and
             // only rebuilds GL resources.
+            val startNanos = System.nanoTime()
             VelvetNativeBridge.nativeInit(width, height)
+            val ms = (System.nanoTime() - startNanos) / 1_000_000
+            Log.i(TAG, "nativeInit ${width}x${height} took ${ms}ms")
             initialised = true
             freshContext = false
             lastFrameNanos = 0L
@@ -277,7 +280,8 @@ class VelvetEngineView(
         private const val TAG = "VelvetEngineView"
         private const val UI_WIDTH = 1920
         private const val UI_HEIGHT = 1080
-        private const val UPLOAD_BYTES_PER_FRAME = 3 * 1024 * 1024
+        /** Room for one 1280x720 backdrop and a few posters. */
+        private const val UPLOAD_BYTES_PER_FRAME = 6 * 1024 * 1024
         private const val MAX_COMMANDS_PER_FRAME = 16
     }
 }

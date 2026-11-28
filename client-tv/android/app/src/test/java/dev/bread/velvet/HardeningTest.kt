@@ -220,7 +220,7 @@ class HardeningTest {
 
     @Test
     fun aNewScreenCancelsQueuedArtButKeepsWhatItShares() {
-        val started = CountDownLatch(2)
+        val started = CountDownLatch(4)
         val release = CountDownLatch(1)
         val sink = Sink()
         val loader = loader(sink) { _, _ ->
@@ -230,8 +230,9 @@ class HardeningTest {
         }
         fun art(name: String) = ArtRequest("/art/$name", ArtVariant.POSTER)
 
-        // Occupy both workers first, so everything below is still queued when screens change.
-        listOf("busy1", "busy2").forEach { loader.request(art(it)) }
+        // Occupy every worker first, so everything below is still queued when screens change.
+        val busy = listOf("busy1", "busy2", "busy3", "busy4")
+        busy.forEach { loader.request(art(it)) }
         check(started.await(10, TimeUnit.SECONDS))
         loader.request(art("asked"))
         loader.prefetchNext(listOf("a1", "a2", "shared", "asked").map(::art))
@@ -242,10 +243,10 @@ class HardeningTest {
         loader.drain()
 
         assertEquals(
-            listOf("/art/asked", "/art/b1", "/art/b2", "/art/busy1", "/art/busy2", "/art/shared"),
+            (listOf("asked", "b1", "b2", "shared") + busy).map { "/art/$it" }.sorted(),
             paths.sorted(),
         )
-        assertEquals(6, sink.keys.size)
+        assertEquals(8, sink.keys.size)
         loader.shutdown()
     }
 
@@ -261,7 +262,7 @@ class HardeningTest {
         assertEquals(listOf("old"), offer("newest"))
         assertEquals(emptyList<String>(), offer("newest")) // replaces itself
         assertEquals(listOf("newer"), offer("focused", priority = true))
-        assertEquals(listOf("hero", "newest", "focused"), generateSequence { queue.poll() }.map { it.key }.toList())
+        assertEquals(listOf("hero", "focused", "newest"), generateSequence { queue.poll() }.map { it.key }.toList())
 
         repeat(100) { offer("burst-$it", priority = true) }
         assertEquals(3, queue.size)

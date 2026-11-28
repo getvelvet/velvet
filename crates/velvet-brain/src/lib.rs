@@ -5,7 +5,7 @@ pub mod iroh_rpc;
 pub mod remote;
 pub mod series;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::{Mutex, RwLock};
@@ -40,7 +40,20 @@ pub struct BrainState {
     pair_code: RwLock<String>,
     pairing_attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     catalog_lock: tokio::sync::Mutex<()>,
+    /// Adaptive palettes by cached artwork key: warm feeds never re-decode
+    /// a poster just to recompute its palette.
+    palette_cache: Mutex<HashMap<String, AdaptivePalette>>,
+    /// Brain artwork URLs handed out before their file was cached (deferred
+    /// episode stills): `variant/sha256` -> upstream URL, fetched through on
+    /// first request by the artwork route.
+    pending_artwork: Mutex<HashMap<String, String>>,
+    /// Keys of background jobs in flight (feed refreshes, still prewarms) so
+    /// repeated requests never stack duplicate work.
+    background_jobs: Mutex<HashSet<String>>,
 }
+
+/// Bound for the in-memory palette / pending-artwork maps (cleared when full).
+const MEMO_CAPACITY: usize = 16_384;
 
 /// Pairing exchange attempts allowed per client IP per minute.
 pub const PAIRING_ATTEMPTS_PER_MINUTE: usize = 5;
@@ -101,6 +114,9 @@ impl BrainState {
             pair_code: RwLock::new(pair_code),
             pairing_attempts: Mutex::new(HashMap::new()),
             catalog_lock: tokio::sync::Mutex::new(()),
+            palette_cache: Mutex::new(HashMap::new()),
+            pending_artwork: Mutex::new(HashMap::new()),
+            background_jobs: Mutex::new(HashSet::new()),
         })
     }
 
@@ -356,11 +372,63 @@ impl BrainState {
         }
 
         if let Some(palette_source) = poster.as_ref().or(backdrop.as_ref()).or(landscape.as_ref()) {
-            if let Some(palette) = extract_palette_async(palette_source).await {
+            if let Some(palette) = self.palette_for(palette_source).await {
                 item.palette = palette;
             }
         }
         item
+    }
+
+    /// Memoized adaptive palette for a cached artwork file.
+    async fn palette_for(&self, cached: &CachedArtwork) -> Option<AdaptivePalette> {
+        let key = format!("{}/{}", cached.variant.as_str(), cached.sha256);
+        if let Some(palette) = self.palette_cache.lock().unwrap().get(&key) {
+            return Some(*palette);
+        }
+        let palette = extract_palette_async(cached).await?;
+        let mut memo = self.palette_cache.lock().unwrap();
+        if memo.len() >= MEMO_CAPACITY {
+            memo.clear();
+        }
+        memo.insert(key, palette);
+        Some(palette)
+    }
+
+    /// Claim a background job key; `false` when the same job is already running.
+    pub(crate) fn try_begin_job(&self, key: &str) -> bool {
+        self.background_jobs.lock().unwrap().insert(key.to_string())
+    }
+
+    pub(crate) fn end_job(&self, key: &str) {
+        self.background_jobs.lock().unwrap().remove(key);
+    }
+
+    /// Brain artwork path for `url` without downloading it: returns the
+    /// content-addressed path immediately (cached or not) and remembers the
+    /// source so the artwork route can fetch it through on first request.
+    pub(crate) fn deferred_artwork_path(&self, variant: ArtworkVariant, url: &str) -> Option<String> {
+        if !is_safe_remote_artwork_url(url) {
+            return None;
+        }
+        let sha = sha256_hex(url.as_bytes());
+        let path = velvet_artwork::artwork_cache_path(&self.config.data_dir, variant, &sha);
+        if !path.exists() {
+            let mut pending = self.pending_artwork.lock().unwrap();
+            if pending.len() >= MEMO_CAPACITY {
+                pending.clear();
+            }
+            pending.insert(format!("{}/{sha}", variant.as_str()), url.to_string());
+        }
+        Some(brain_artwork_path(variant, &sha))
+    }
+
+    /// Fetch-through for a deferred artwork path that has not been cached yet.
+    pub async fn fetch_pending_artwork(&self, variant: ArtworkVariant, sha256: &str) -> Option<CachedArtwork> {
+        let key = format!("{}/{sha256}", variant.as_str());
+        let url = self.pending_artwork.lock().unwrap().get(&key).cloned()?;
+        let cached = self.cache_remote_artwork(variant, Some(&url)).await?;
+        self.pending_artwork.lock().unwrap().remove(&key);
+        Some(cached)
     }
 
     pub(crate) async fn cache_remote_artwork_path(

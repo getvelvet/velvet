@@ -85,7 +85,10 @@ const STRIP_Y: f32 = 500.0;
 const GRID_TOP_PLAIN: f32 = 512.0; // first poster row top (no category strip)
 const GRID_TOP_STRIP: f32 = 592.0;
 const GRID_BOTTOM: f32 = 992.0;
-const GRID_PAD: f32 = 48.0; // room for 1.06x spring + 2px ring + lamp bloom
+const GRID_PAD: f32 = 48.0; // horizontal room for 1.06x spring + 2px ring + lamp bloom
+// Vertical top clip pad MUST stay strictly smaller than every grid row_gap (40px) so a scrolled-off
+// previous row tucks 100% cleanly above the clip edge with zero bottom-sliver peeking above Row 2+.
+const GRID_PAD_TOP: f32 = 28.0;
 const EDGE_PULL_X: f32 = 36.0; // outside the overscan-risk zone
 const HINTS_Y: f32 = 1004.0;
 const POSTER_GAP_X: f32 = (CONTENT_W - S.POSTER_W * 6.0) / 5.0;
@@ -808,12 +811,12 @@ pub const VelvetUi = struct {
         const scroll = std.math.clamp(scroll_in, 0.0, max_scroll);
         open(.{
             .layout = .{
-                .sizing = fixed(w + GRID_PAD * 2.0, bottom - (top - GRID_PAD)),
-                .padding = .{ .left = @intFromFloat(GRID_PAD), .right = @intFromFloat(GRID_PAD), .top = @intFromFloat(GRID_PAD) },
+                .sizing = fixed(w + GRID_PAD * 2.0, bottom - (top - GRID_PAD_TOP)),
+                .padding = .{ .left = @intFromFloat(GRID_PAD), .right = @intFromFloat(GRID_PAD), .top = @intFromFloat(GRID_PAD_TOP) },
                 .childGap = @intFromFloat(row_gap),
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             },
-            .floating = rootFloat(x - GRID_PAD, top - GRID_PAD, 10),
+            .floating = rootFloat(x - GRID_PAD, top - GRID_PAD_TOP, 10),
             .clip = .{ .horizontal = true, .vertical = true, .childOffset = .{ .x = 0, .y = -scroll } },
         });
         var first_row: usize = @intFromFloat(@max(0.0, @floor(scroll / pitch) - 1.0));
@@ -1471,8 +1474,9 @@ pub const VelvetUi = struct {
             }
             close();
             space(1, 18);
-            open(.{ .layout = .{ .sizing = fixed(SERIES_LEFT_W, 144) }, .clip = .{ .vertical = true } });
-            textWrap(item.overview, theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.COLOR_BODY, 36);
+            // Long show synopses end on a word with `…` (5 lines) instead of being guillotined by the clip.
+            open(.{ .layout = .{ .sizing = fixed(SERIES_LEFT_W, 5 * 33) }, .clip = .{ .vertical = true } });
+            textWrap(self.clampLines(item.overview, theme.FONT_REGULAR, theme.SIZE_BODY, SERIES_LEFT_W, 5), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 33);
             close();
             close();
         }
@@ -1577,9 +1581,12 @@ pub const VelvetUi = struct {
             }
         }
         close();
-        // Seamless obsidian fade over the list's bottom edge extending cleanly to screen bottom (above list z=10, behind hints z=12)
-        self.scrim(EP_LIST_X - 24, EP_LIST_BOTTOM - 64, theme.VIRTUAL_WIDTH - (EP_LIST_X - 24), 65, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 0.0 }, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 1.0 }, false, 11);
-        self.scrim(EP_LIST_X - 24, EP_LIST_BOTTOM, theme.VIRTUAL_WIDTH - (EP_LIST_X - 24), theme.VIRTUAL_HEIGHT - EP_LIST_BOTTOM, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 1.0 }, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 1.0 }, false, 11);
+        // Seamless obsidian fade over the list's bottom edge extending cleanly to screen bottom (above list z=10, behind hints z=12).
+        // Only with rows to fade: over "Loading episodes…" it would read as a stray darker rectangle.
+        if (series.episodes.len > 0) {
+            self.scrim(EP_LIST_X - 24, EP_LIST_BOTTOM - 64, theme.VIRTUAL_WIDTH - (EP_LIST_X - 24), 65, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 0.0 }, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 1.0 }, false, 11);
+            self.scrim(EP_LIST_X - 24, EP_LIST_BOTTOM, theme.VIRTUAL_WIDTH - (EP_LIST_X - 24), theme.VIRTUAL_HEIGHT - EP_LIST_BOTTOM, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 1.0 }, .{ CANVAS_N[0], CANVAS_N[1], CANVAS_N[2], 1.0 }, false, 11);
+        }
 
         self.buildHints(self.fmt("Back to {s}", .{app.section.label()}), "Play", "Hold OK for sources", 10);
     }
