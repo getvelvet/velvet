@@ -265,34 +265,49 @@ pub(crate) fn redaction_needles(secrets: &SecretConfig) -> Vec<Vec<u8>> {
 
 pub(crate) const REDACTED: &[u8] = b"[redacted]";
 
-pub(crate) fn redact_bytes(data: &[u8], needles: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = data.to_vec();
+/// Replace every occurrence of each needle (in order, longest first) with
+/// [`REDACTED`]. Zero-copy when no needle occurs: the input buffer is handed
+/// back untouched, so the common case (no secret echoed) costs one SIMD
+/// substring scan per needle and no allocation.
+pub(crate) fn redact_owned(mut data: Vec<u8>, needles: &[Vec<u8>]) -> Vec<u8> {
     for needle in needles {
-        if needle.is_empty() || out.len() < needle.len() {
+        if needle.is_empty() || data.len() < needle.len() {
             continue;
         }
-        let mut result = Vec::with_capacity(out.len());
-        let mut i = 0;
-        let mut changed = false;
-        while i < out.len() {
-            if out.len() - i >= needle.len() && &out[i..i + needle.len()] == needle.as_slice() {
-                result.extend_from_slice(REDACTED);
-                i += needle.len();
-                changed = true;
-            } else {
-                result.push(out[i]);
-                i += 1;
+        let finder = memchr::memmem::Finder::new(needle);
+        let Some(first) = finder.find(&data) else { continue };
+        let mut out = Vec::with_capacity(data.len());
+        let mut pos = 0;
+        let mut at = first;
+        loop {
+            out.extend_from_slice(&data[pos..at]);
+            out.extend_from_slice(REDACTED);
+            pos = at + needle.len();
+            match finder.find(&data[pos..]) {
+                Some(next) => at = pos + next,
+                None => break,
             }
         }
-        if changed {
-            out = result;
-        }
+        out.extend_from_slice(&data[pos..]);
+        data = out;
     }
-    out
+    data
+}
+
+/// [`redact_owned`] for strings: returns the input `String` itself (no copy)
+/// when nothing matched.
+pub(crate) fn redact_string(s: String, needles: &[Vec<u8>]) -> String {
+    if !needles.iter().any(|n| !n.is_empty() && memchr::memmem::find(s.as_bytes(), n).is_some()) {
+        return s;
+    }
+    match String::from_utf8(redact_owned(s.into_bytes(), needles)) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
 }
 
 pub(crate) fn redact_str(s: &str, needles: &[Vec<u8>]) -> String {
-    String::from_utf8_lossy(&redact_bytes(s.as_bytes(), needles)).into_owned()
+    redact_string(s.to_string(), needles)
 }
 
 #[cfg(test)]
@@ -397,6 +412,24 @@ mod tests {
         let pairs: Vec<_> = url.query_pairs().into_owned().collect();
         assert_eq!(pairs, vec![("items[]".into(), "a".into()), ("apikey".into(), "real".into())]);
         assert_eq!(headers, vec![("authorization".to_string(), "Bearer real".to_string())]);
+    }
+
+    #[test]
+    fn redaction_is_zero_copy_when_no_secret_matches() {
+        let needles = redaction_needles(&secrets());
+        let body = b"{\"results\":[1,2,3],\"note\":\"nothing secret here\"}".repeat(200);
+        let ptr = body.as_ptr();
+        let out = redact_owned(body, &needles);
+        assert_eq!(out.as_ptr(), ptr, "unmatched body must be returned without copying");
+        let header = String::from("application/json");
+        let hptr = header.as_ptr();
+        let out = redact_string(header, &needles);
+        assert_eq!((out.as_str(), out.as_ptr()), ("application/json", hptr));
+        // Matches are still replaced (repeated, adjacent, at both ends).
+        let out = redact_owned(b"rd-secretxrd-secretrd-secret".to_vec(), &needles);
+        assert_eq!(out, b"[redacted]x[redacted][redacted]");
+        assert_eq!(redact_str("tmdbkey0123456789", &needles), "[redacted]");
+        assert!(redact_owned(Vec::new(), &needles).is_empty());
     }
 
     #[test]

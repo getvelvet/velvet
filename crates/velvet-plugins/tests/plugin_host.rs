@@ -515,6 +515,79 @@ async fn stalled_upstream_and_runaway_guest_never_stall_the_fan_out() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn precompiled_cwasm_cache_survives_restart_and_rebuilds_corrupt_artifacts() {
+    let staged = staged!("dist" / "torrentio", "dist" / "comet", "dist" / "torz");
+    let cache = staged.0.join("compile-cache");
+    let mock = scraper_mock(0);
+    let cold_started = Instant::now();
+    let cold = PluginHost::load_with_options(&staged.0, secrets(), Arc::new(mock.clone()), Some(cache.clone()))
+        .await
+        .unwrap();
+    let cold_elapsed = cold_started.elapsed();
+    let baseline = cold.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    assert!(!baseline.is_empty());
+    drop(cold);
+
+    let artifacts = || -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "cwasm"))
+            .collect();
+        v.sort();
+        v
+    };
+    let first = artifacts();
+    assert_eq!(first.len(), 3, "one artifact per component: {first:?}");
+
+    // Warm restart: deserializes the artifacts, no Cranelift.
+    let warm_started = Instant::now();
+    let warm = PluginHost::load_with_options(&staged.0, secrets(), Arc::new(mock.clone()), Some(cache.clone()))
+        .await
+        .unwrap();
+    let warm_elapsed = warm_started.elapsed();
+    eprintln!("cold load {cold_elapsed:?} vs warm (precompiled) load {warm_elapsed:?}");
+    assert_eq!(artifacts(), first, "warm load reuses the same artifacts");
+    let again = warm.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    assert_eq!(again.len(), baseline.len());
+    drop(warm);
+
+    // A corrupt artifact plus a stale orphan: rebuilt / pruned transparently.
+    std::fs::write(&first[0], b"definitely not a cwasm").unwrap();
+    let orphan = cache.join("deadbeef-0000.cwasm");
+    std::fs::write(&orphan, b"stale").unwrap();
+    let repaired = PluginHost::load_with_options(&staged.0, secrets(), Arc::new(mock.clone()), Some(cache.clone()))
+        .await
+        .unwrap();
+    assert_eq!(repaired.loaded_plugins().len(), 3);
+    assert_eq!(artifacts(), first);
+    assert!(!orphan.exists(), "unused artifacts are pruned");
+    assert!(std::fs::read(&first[0]).unwrap().len() > 1024, "corrupt artifact rebuilt");
+    let after = repaired.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    assert_eq!(after.len(), baseline.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pooled_instances_handle_concurrent_fan_outs_beyond_the_call_permits() {
+    let staged = staged!("dist" / "torrentio", "dist" / "comet", "dist" / "torz");
+    let mock = scraper_mock(5);
+    let host = Arc::new(load(&staged, secrets(), &mock).await);
+    let expected = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await.len();
+    assert!(expected > 0);
+    // 24 concurrent fan-outs x 3 scrapers = 72 guest calls through 16 permits.
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..24 {
+        let host = host.clone();
+        set.spawn(async move {
+            host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await.len()
+        });
+    }
+    while let Some(n) = set.join_next().await {
+        assert_eq!(n.unwrap(), expected, "every concurrent fan-out returns the full merged set");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn series_scrape_uses_episode_path() {
     let staged = staged!("dist" / "torrentio");
     let mock = MockTransport::new(|_| Reply::json(json!({"streams": []})));
