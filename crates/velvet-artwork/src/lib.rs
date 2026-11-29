@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow};
 use image::codecs::jpeg::JpegEncoder;
@@ -172,19 +173,88 @@ pub fn open_cached(path: &Path) -> Result<DynamicImage> {
     decode_limited(&bytes)
 }
 
-fn read_magic(path: &Path) -> Option<[u8; 12]> {
-    use std::io::Read;
+/// What a single open of a cached artwork file found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachedProbe {
+    /// Final-format file with an intact container; header dimensions.
+    Valid(u32, u32),
+    /// Opaque variant still stored as lossless WebP/PNG (pre-JPEG cache).
+    Legacy,
+    /// Missing, truncated, or not an image.
+    Invalid,
+}
+
+/// One open of a cached artwork file: magic sniff, legacy check, container
+/// integrity (JPEG EOI / RIFF size / PNG IEND), and header-only dimensions.
+pub fn inspect_cached_artwork(path: &Path, variant: ArtworkVariant) -> CachedProbe {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else { return CachedProbe::Invalid };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else { return CachedProbe::Invalid };
+    if file_len < 12 {
+        return CachedProbe::Invalid;
+    }
     let mut magic = [0u8; 12];
-    std::fs::File::open(path).ok()?.read_exact(&mut magic).ok()?;
-    Some(magic)
+    if file.read_exact(&mut magic).is_err() {
+        return CachedProbe::Invalid;
+    }
+    let kind = sniff_content_type(&magic);
+    if variant.is_opaque() && matches!(kind, "image/webp" | "image/png") {
+        return CachedProbe::Legacy;
+    }
+    let intact = match kind {
+        "image/jpeg" => {
+            // Require JPEG EOI (0xFF 0xD9) at EOF (ignoring any trailing NUL pad).
+            let tail_len = file_len.min(16) as usize;
+            let mut tail = [0u8; 16];
+            file.seek(SeekFrom::End(-(tail_len as i64))).is_ok()
+                && file.read_exact(&mut tail[..tail_len]).is_ok()
+                && tail[..tail_len]
+                    .iter()
+                    .rposition(|&b| b != 0)
+                    .is_some_and(|end| tail[..=end].ends_with(&[0xFF, 0xD9]))
+        }
+        "image/webp" => {
+            // RIFF container header: bytes 4..8 are LE payload size; total file
+            // size must be at least 8 + riff_size (catches truncated WebPs).
+            let riff_size = u64::from(u32::from_le_bytes([magic[4], magic[5], magic[6], magic[7]]));
+            riff_size >= 4 && file_len >= 8 + riff_size
+        }
+        "image/png" => {
+            const IEND: [u8; 12] = [0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+            let mut tail = [0u8; 12];
+            file.seek(SeekFrom::End(-12)).is_ok() && file.read_exact(&mut tail).is_ok() && tail == IEND
+        }
+        _ => false,
+    };
+    if !intact || file.seek(SeekFrom::Start(0)).is_err() {
+        return CachedProbe::Invalid;
+    }
+    let dims = image::ImageReader::new(BufReader::with_capacity(4096, file))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok());
+    match dims {
+        Some((w, h)) => CachedProbe::Valid(w, h),
+        None => CachedProbe::Invalid,
+    }
 }
 
 /// True when an opaque variant is still stored in the pre-JPEG lossless
 /// format and should be transcoded once by [`upgrade_legacy_artwork`].
 pub fn is_legacy_artwork(path: &Path, variant: ArtworkVariant) -> bool {
-    variant.is_opaque()
-        && read_magic(path)
-            .is_some_and(|magic| matches!(sniff_content_type(&magic), "image/webp" | "image/png"))
+    variant.is_opaque() && read_magic(path).is_some_and(|magic| is_legacy_bytes(&magic, variant))
+}
+
+/// [`is_legacy_artwork`] for bytes already in memory.
+pub fn is_legacy_bytes(bytes: &[u8], variant: ArtworkVariant) -> bool {
+    variant.is_opaque() && matches!(sniff_content_type(bytes), "image/webp" | "image/png")
+}
+
+fn read_magic(path: &Path) -> Option<[u8; 12]> {
+    use std::io::Read;
+    let mut magic = [0u8; 12];
+    std::fs::File::open(path).ok()?.read_exact(&mut magic).ok()?;
+    Some(magic)
 }
 
 /// One-time transcode of a legacy lossless opaque file to JPEG q84 in place
@@ -194,10 +264,141 @@ pub fn upgrade_legacy_artwork(path: &Path, variant: ArtworkVariant) -> Result<Op
     if !is_legacy_artwork(path, variant) {
         return Ok(None);
     }
-    let img = open_cached(path)?;
+    let bytes = std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    upgrade_legacy_bytes(path, variant, &bytes).map(|out| out.map(|(dims, _)| dims))
+}
+
+/// Transcode legacy bytes (already read from `path`) to JPEG q84 and replace
+/// the file atomically. Returns the new dimensions and JPEG bytes, or `None`
+/// when `bytes` are not legacy.
+pub fn upgrade_legacy_bytes(
+    path: &Path,
+    variant: ArtworkVariant,
+    bytes: &[u8],
+) -> Result<Option<((u32, u32), Vec<u8>)>> {
+    if !is_legacy_bytes(bytes, variant) {
+        return Ok(None);
+    }
+    let img = decode_limited(bytes)?;
     let encoded = encode_jpeg(&img, OPAQUE_JPEG_QUALITY)?;
     write_atomic(path, &encoded)?;
-    Ok(Some((img.width(), img.height())))
+    let dims = (img.width(), img.height());
+    remember_cached(path, dims);
+    Ok(Some((dims, encoded)))
+}
+
+// ---------------------------------------------------------------------------
+// Verified-artwork memo: warm `fetch_and_cache` hits and deferred-path checks
+// answer from memory without any stat()/open().
+// ---------------------------------------------------------------------------
+
+const VERIFIED_MEMO_CAPACITY: usize = 32_768;
+
+fn verified_memo() -> &'static Mutex<HashMap<u64, (u32, u32)>> {
+    static MEMO: OnceLock<Mutex<HashMap<u64, (u32, u32)>>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Compact memo key: 64 bits of SHA-256 over the full cache path (paths
+/// embed the data dir, variant and content hash).
+fn memo_key(path: &Path) -> u64 {
+    let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    u64::from_le_bytes(digest[..8].try_into().unwrap_or_default())
+}
+
+/// Dimensions of a cached file this process already verified (or wrote).
+pub fn known_cached(path: &Path) -> Option<(u32, u32)> {
+    verified_memo().lock().unwrap_or_else(|e| e.into_inner()).get(&memo_key(path)).copied()
+}
+
+fn remember_cached(path: &Path, dims: (u32, u32)) {
+    let mut memo = verified_memo().lock().unwrap_or_else(|e| e.into_inner());
+    if memo.len() >= VERIFIED_MEMO_CAPACITY {
+        memo.clear();
+    }
+    memo.insert(memo_key(path), dims);
+}
+
+/// Drop a memo entry, e.g. when the artwork route finds the file missing
+/// (someone cleared the cache dir) so the next prewarm re-downloads it.
+pub fn forget_cached(path: &Path) {
+    verified_memo().lock().unwrap_or_else(|e| e.into_inner()).remove(&memo_key(path));
+}
+
+/// Outcome of [`sweep_legacy_artwork`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LegacySweepStats {
+    pub scanned: u64,
+    pub converted: u64,
+    pub failed: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+}
+
+/// Transcode every legacy lossless opaque file under
+/// `artwork/{poster,landscape,backdrop}` to JPEG q84 in place (temp file +
+/// atomic rename; `clearlogo` is never touched). Runs on `workers` plain
+/// threads, sleeping `pause` after each conversion so a live brain is not
+/// starved, and stops early when `cancelled()` returns true.
+pub fn sweep_legacy_artwork(
+    data_dir: &Path,
+    workers: usize,
+    pause: std::time::Duration,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> LegacySweepStats {
+    let mut queue = Vec::new();
+    for variant in [ArtworkVariant::Poster, ArtworkVariant::Landscape, ArtworkVariant::Backdrop] {
+        let dir = data_dir.join("artwork").join(variant.as_str());
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name.ends_with(".webp") && !name.starts_with('.') && entry.file_type().is_ok_and(|t| t.is_file()) {
+                queue.push((variant, path));
+            }
+        }
+    }
+    let queue = Mutex::new(queue);
+    let stats = Mutex::new(LegacySweepStats::default());
+    std::thread::scope(|scope| {
+        for _ in 0..workers.max(1) {
+            scope.spawn(|| {
+                loop {
+                    if cancelled() {
+                        return;
+                    }
+                    let Some((variant, path)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+                        return;
+                    };
+                    let outcome = if is_legacy_artwork(&path, variant) {
+                        let before = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        Some(
+                            std::fs::read(&path)
+                                .map_err(anyhow::Error::from)
+                                .and_then(|bytes| upgrade_legacy_bytes(&path, variant, &bytes))
+                                .map(|out| (before, out.map_or(before, |(_, jpeg)| jpeg.len() as u64))),
+                        )
+                    } else {
+                        None
+                    };
+                    let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+                    st.scanned += 1;
+                    match outcome {
+                        Some(Ok((before, after))) => {
+                            st.converted += 1;
+                            st.bytes_before += before;
+                            st.bytes_after += after;
+                        }
+                        Some(Err(_)) => st.failed += 1,
+                        None => continue,
+                    }
+                    drop(st);
+                    std::thread::sleep(pause);
+                }
+            });
+        }
+    });
+    stats.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn encode_webp(img: &DynamicImage) -> Result<Vec<u8>> {
@@ -227,56 +428,13 @@ pub fn cache_image_bytes(
 /// Fast O(1) integrity + header-dimension probe for a cached artwork file
 /// stored under `.webp` (actual format is JPEG q84 for opaque variants or
 /// lossless WebP for clearlogos). Rejects garbage and truncated files without
-/// performing a full pixel decode.
+/// performing a full pixel decode. Legacy files count as valid here.
+#[cfg(test)]
 fn probe_cached_artwork(path: &Path) -> Option<(u32, u32)> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
-    if file_len < 12 {
-        return None;
+    match inspect_cached_artwork(path, ArtworkVariant::Clearlogo) {
+        CachedProbe::Valid(w, h) => Some((w, h)),
+        _ => None,
     }
-    let mut magic = [0u8; 12];
-    file.read_exact(&mut magic).ok()?;
-    match sniff_content_type(&magic) {
-        "image/jpeg" => {
-            // Require JPEG EOI (0xFF 0xD9) at EOF (ignoring any trailing NUL pad).
-            let tail_len = file_len.min(16) as usize;
-            file.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
-            let mut tail = [0u8; 16];
-            file.read_exact(&mut tail[..tail_len]).ok()?;
-            let trimmed = tail[..tail_len]
-                .iter()
-                .rposition(|&b| b != 0)
-                .map(|end| &tail[..=end])
-                .unwrap_or(&[]);
-            if !trimmed.ends_with(&[0xFF, 0xD9]) {
-                return None;
-            }
-        }
-        "image/webp" => {
-            // RIFF container header: bytes 4..8 are LE payload size; total file
-            // size must be at least 8 + riff_size (catches truncated WebPs).
-            let riff_size = u64::from(u32::from_le_bytes([
-                magic[4], magic[5], magic[6], magic[7],
-            ]));
-            if riff_size < 4 || file_len < 8 + riff_size {
-                return None;
-            }
-        }
-        "image/png" => {
-            const IEND: [u8; 12] = [
-                0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
-            ];
-            file.seek(SeekFrom::End(-12)).ok()?;
-            let mut tail = [0u8; 12];
-            file.read_exact(&mut tail).ok()?;
-            if tail != IEND {
-                return None;
-            }
-        }
-        _ => return None,
-    }
-    cached_dimensions(path).ok()
 }
 
 pub fn cache_image(
@@ -287,9 +445,8 @@ pub fn cache_image(
 ) -> Result<CachedArtwork> {
     let hash = sha256_hex(key);
     let path = artwork_cache_path(data_dir, variant, &hash);
-    if !is_legacy_artwork(&path, variant)
-        && let Some((width, height)) = probe_cached_artwork(&path)
-    {
+    if let CachedProbe::Valid(width, height) = inspect_cached_artwork(&path, variant) {
+        remember_cached(&path, (width, height));
         return Ok(CachedArtwork {
             variant,
             sha256: hash,
@@ -306,6 +463,7 @@ pub fn cache_image(
     let resized = pre_size(img, variant);
     let encoded = encode_artwork(&resized, variant)?;
     write_atomic(&path, &encoded)?;
+    remember_cached(&path, (resized.width(), resized.height()));
     Ok(CachedArtwork {
         variant,
         sha256: hash,
@@ -430,19 +588,22 @@ pub async fn fetch_and_cache(
 ) -> Result<CachedArtwork> {
     let hash = sha256_hex(url.as_bytes());
     let path = artwork_cache_path(data_dir, variant, &hash);
-    if path.exists() {
-        // Header + container integrity check on the hot path (no full pixel
-        // decode); legacy lossless opaque files get a one-time local transcode.
-        // Corrupt or truncated files fall through to re-fetch.
+    // Already verified by this process: zero syscalls.
+    if let Some((width, height)) = known_cached(&path) {
+        return Ok(CachedArtwork { variant, sha256: hash, path, width, height });
+    }
+    {
+        // One open: header + container integrity (no full pixel decode);
+        // legacy lossless opaque files get a one-time local transcode.
+        // Missing, corrupt or truncated files fall through to re-fetch.
         let probe_path = path.clone();
-        let dims = tokio::task::spawn_blocking(move || {
-            if is_legacy_artwork(&probe_path, variant) {
-                upgrade_legacy_artwork(&probe_path, variant)
-                    .ok()
-                    .flatten()
-            } else {
-                probe_cached_artwork(&probe_path)
+        let dims = tokio::task::spawn_blocking(move || match inspect_cached_artwork(&probe_path, variant) {
+            CachedProbe::Valid(w, h) => {
+                remember_cached(&probe_path, (w, h));
+                Some((w, h))
             }
+            CachedProbe::Legacy => upgrade_legacy_artwork(&probe_path, variant).ok().flatten(),
+            CachedProbe::Invalid => None,
         })
         .await
         .context("artwork cache probe task panicked")?;
@@ -654,9 +815,24 @@ pub fn extract_adaptive_palette_from_path(path: &Path) -> Result<AdaptivePalette
 }
 
 pub fn extract_adaptive_palette(img: &DynamicImage) -> AdaptivePalette {
-    let rgba = img.to_rgba8();
-    let width = rgba.width();
-    let height = rgba.height();
+    // Opaque artwork decodes to RGB8 (JPEG): sample it directly instead of
+    // copying the whole frame into a new RGBA buffer.
+    match img {
+        DynamicImage::ImageRgb8(rgb) => {
+            palette_from_pixels(rgb.width(), rgb.height(), |x, y| {
+                let p = rgb.get_pixel(x, y).0;
+                [p[0], p[1], p[2], 255]
+            })
+        }
+        DynamicImage::ImageRgba8(rgba) => palette_from_pixels(rgba.width(), rgba.height(), |x, y| rgba.get_pixel(x, y).0),
+        other => {
+            let rgba = other.to_rgba8();
+            palette_from_pixels(rgba.width(), rgba.height(), |x, y| rgba.get_pixel(x, y).0)
+        }
+    }
+}
+
+fn palette_from_pixels(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> AdaptivePalette {
     if width == 0 || height == 0 {
         return AdaptivePalette::default();
     }
@@ -669,7 +845,7 @@ pub fn extract_adaptive_palette(img: &DynamicImage) -> AdaptivePalette {
 
     for y in (0..height).step_by(step as usize) {
         for x in (0..width).step_by(step as usize) {
-            let px = rgba.get_pixel(x, y).0;
+            let px = pixel(x, y);
             if px[3] < 128 {
                 continue;
             }
@@ -1026,6 +1202,9 @@ mod tests {
         let legacy = pre_size(&photo_like(1600, 900), ArtworkVariant::Backdrop);
         let legacy_bytes = encode_webp(&legacy).unwrap();
         std::fs::write(&cached.path, &legacy_bytes).unwrap();
+        // Legacy files only pre-date the process (an earlier brain version), so
+        // they are never in the verified memo: model a fresh start.
+        forget_cached(&cached.path);
         assert!(is_legacy_artwork(&cached.path, ArtworkVariant::Backdrop));
         let hit = fetch_and_cache(&client, &dir, ArtworkVariant::Backdrop, url).await.unwrap();
         assert_eq!((hit.width, hit.height), (1280, 720));
@@ -1045,6 +1224,99 @@ mod tests {
         let err = fetch_and_cache(&client, &dir, ArtworkVariant::Poster, bad_url).await.unwrap_err();
         assert!(err.to_string().contains("IP literal"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn single_open_probe_classifies_valid_legacy_and_invalid_files() {
+        let dir = temp_dir("inspect");
+        let jpeg = cache_image(&dir, ArtworkVariant::Poster, b"inspect-poster", &photo_like(600, 900)).unwrap();
+        assert_eq!(inspect_cached_artwork(&jpeg.path, ArtworkVariant::Poster), CachedProbe::Valid(300, 450));
+        let logo = cache_image(&dir, ArtworkVariant::Clearlogo, b"inspect-logo", &photo_like(600, 200)).unwrap();
+        assert_eq!(
+            inspect_cached_artwork(&logo.path, ArtworkVariant::Clearlogo),
+            CachedProbe::Valid(logo.width, logo.height)
+        );
+        // The same lossless WebP stored for an opaque variant is legacy.
+        assert_eq!(inspect_cached_artwork(&logo.path, ArtworkVariant::Backdrop), CachedProbe::Legacy);
+        let bytes = std::fs::read(&jpeg.path).unwrap();
+        std::fs::write(&jpeg.path, &bytes[..bytes.len() - 40]).unwrap();
+        assert_eq!(inspect_cached_artwork(&jpeg.path, ArtworkVariant::Poster), CachedProbe::Invalid);
+        assert_eq!(inspect_cached_artwork(&dir.join("missing.webp"), ArtworkVariant::Poster), CachedProbe::Invalid);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn warm_fetch_and_cache_hits_answer_from_memory_without_touching_disk() {
+        let dir = temp_dir("memo");
+        let client = public_artwork_client().unwrap();
+        let url = "https://image.tmdb.org/t/p/w500/velvet-memo.jpg";
+        let cached = cache_image(&dir, ArtworkVariant::Poster, url.as_bytes(), &photo_like(600, 900)).unwrap();
+        assert_eq!(known_cached(&cached.path), Some((300, 450)));
+        // Remove the file behind the memo's back: a warm hit must not notice
+        // (it performs no stat/open at all).
+        std::fs::remove_file(&cached.path).unwrap();
+        let hit = fetch_and_cache(&client, &dir, ArtworkVariant::Poster, url).await.unwrap();
+        assert_eq!((hit.width, hit.height), (300, 450));
+        // Once forgotten (the artwork route does this on a 404), it re-validates.
+        forget_cached(&cached.path);
+        assert!(known_cached(&cached.path).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_sweep_converts_opaque_lossless_files_and_never_touches_clearlogos() {
+        let dir = temp_dir("sweep");
+        let frame = |v: ArtworkVariant| pre_size(&photo_like(1400, 900), v);
+        let mut legacy_paths = Vec::new();
+        for (i, variant) in [ArtworkVariant::Poster, ArtworkVariant::Landscape, ArtworkVariant::Backdrop].into_iter().enumerate() {
+            let path = artwork_cache_path(&dir, variant, &sha256_hex(format!("legacy-{i}").as_bytes()));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, encode_webp(&frame(variant)).unwrap()).unwrap();
+            legacy_paths.push((variant, path));
+        }
+        let png = artwork_cache_path(&dir, ArtworkVariant::Poster, &sha256_hex(b"legacy-png"));
+        frame(ArtworkVariant::Poster).save_with_format(&png, image::ImageFormat::Png).unwrap();
+        legacy_paths.push((ArtworkVariant::Poster, png));
+        let jpeg = cache_image(&dir, ArtworkVariant::Poster, b"already-jpeg", &photo_like(600, 900)).unwrap();
+        let jpeg_before = std::fs::read(&jpeg.path).unwrap();
+        let logo = artwork_cache_path(&dir, ArtworkVariant::Clearlogo, &sha256_hex(b"logo"));
+        std::fs::create_dir_all(logo.parent().unwrap()).unwrap();
+        let logo_bytes = encode_webp(&frame(ArtworkVariant::Clearlogo)).unwrap();
+        std::fs::write(&logo, &logo_bytes).unwrap();
+
+        let stats = sweep_legacy_artwork(&dir, 2, std::time::Duration::ZERO, &|| false);
+        assert_eq!(stats.converted, 4, "{stats:?}");
+        assert_eq!(stats.failed, 0);
+        assert_eq!(stats.scanned, 5, "clearlogo dir is not scanned: {stats:?}");
+        assert!(stats.bytes_after * 3 < stats.bytes_before, "{stats:?}");
+        for (variant, path) in &legacy_paths {
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(sniff_content_type(&bytes), "image/jpeg", "{variant:?}");
+            assert_eq!(inspect_cached_artwork(path, *variant), CachedProbe::Valid(variant.target_size().0, variant.target_size().1));
+        }
+        assert_eq!(std::fs::read(&jpeg.path).unwrap(), jpeg_before, "JPEGs are left alone");
+        assert_eq!(std::fs::read(&logo).unwrap(), logo_bytes, "clearlogos are never transcoded");
+        for variant in ["poster", "landscape", "backdrop"] {
+            let leftovers: Vec<_> = std::fs::read_dir(dir.join("artwork").join(variant))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+                .collect();
+            assert!(leftovers.is_empty(), "temp files left behind in {variant}");
+        }
+        // Second pass is a no-op; a cancelled sweep does nothing.
+        assert_eq!(sweep_legacy_artwork(&dir, 2, std::time::Duration::ZERO, &|| false).converted, 0);
+        assert_eq!(sweep_legacy_artwork(&dir, 2, std::time::Duration::ZERO, &|| true).scanned, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn palette_from_rgb8_matches_rgba_path() {
+        let img = photo_like(320, 480);
+        let rgba = DynamicImage::ImageRgba8(img.to_rgba8());
+        assert_eq!(extract_adaptive_palette(&img), extract_adaptive_palette(&rgba));
+        let luma = DynamicImage::ImageLuma8(img.to_luma8());
+        assert_eq!(extract_adaptive_palette(&luma), extract_adaptive_palette(&DynamicImage::ImageRgba8(luma.to_rgba8())));
     }
 
     #[test]

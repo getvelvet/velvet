@@ -378,6 +378,9 @@ fn explicit_pixel_dimensions_set_resolution_when_tags_are_missing() {
         ("Show.S01E01.720x480.DVDRip.avi", 0),
         ("Movie.2024.x264.AAC", 0),
         ("Movie 12345x2160 junk", 0),
+        ("Фильм ☃ 1920×1080 русский", 1080),
+        ("Матрица 3840×2160", 2160),
+        ("1280×7200 ×× x", 0),
     ] {
         assert_eq!(parse_release(label, None).resolution, expected, "{label}");
     }
