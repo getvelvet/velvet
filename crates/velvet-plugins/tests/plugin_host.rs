@@ -2,8 +2,9 @@
 //! plugins (built by `./plugins/build.sh`) into Wasmtime and drive them
 //! through a deterministic mock HTTP transport.
 //!
-//! If `plugins/dist/` has not been built the tests print a notice and skip;
-//! set `VELVET_REQUIRE_PLUGINS=1` (CI / release) to turn that into a failure.
+//! Missing components FAIL by default so CI/local runs can never report a
+//! silent false green. Set `VELVET_SKIP_PLUGINS=1` to explicitly opt out on a
+//! checkout where `./plugins/build.sh` has not been run yet.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,7 +36,8 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap()
 }
 
-/// Locate a built component, or skip (or fail when VELVET_REQUIRE_PLUGINS=1).
+/// Locate a built component. Fails by default when missing unless
+/// `VELVET_SKIP_PLUGINS=1` is explicitly set (and `VELVET_REQUIRE_PLUGINS` is unset).
 fn component(dir: &str, name: &str) -> Option<PathBuf> {
     let root = std::env::var_os("VELVET_PLUGIN_FIXTURES")
         .map(PathBuf::from)
@@ -44,11 +46,20 @@ fn component(dir: &str, name: &str) -> Option<PathBuf> {
     if path.exists() {
         return Some(path);
     }
-    if std::env::var_os("VELVET_REQUIRE_PLUGINS").is_some() {
-        panic!("{} missing — run ./plugins/build.sh", path.display());
+    let skip = std::env::var("VELVET_SKIP_PLUGINS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if skip && std::env::var_os("VELVET_REQUIRE_PLUGINS").is_none() {
+        eprintln!(
+            "SKIP (VELVET_SKIP_PLUGINS=1): {} missing — run ./plugins/build.sh to exercise the real MoonBit components",
+            path.display()
+        );
+        return None;
     }
-    eprintln!("SKIP: {} missing — run ./plugins/build.sh to exercise the real MoonBit components", path.display());
-    None
+    panic!(
+        "{} missing — run ./plugins/build.sh (or set VELVET_SKIP_PLUGINS=1 to explicitly skip component tests)",
+        path.display()
+    );
 }
 
 /// Copy the named components into a private temp dir so each test only
