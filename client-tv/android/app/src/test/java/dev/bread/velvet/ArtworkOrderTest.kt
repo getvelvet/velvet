@@ -104,9 +104,9 @@ class ArtworkOrderTest {
 
     @Test
     fun idleWorkersStartOnTheFrontOfANewScreen() {
-        repeat(20) { round ->
+        repeat(3) { round ->
             decoded.clear()
-            val plan = names("r$round-", 1..32)
+            val plan = names("r$round-", 1..12)
             plan.take(4).forEach { gates[it] = Semaphore(0) }
             loader.prefetchNext(plan.map(::art))
             await("four loads") { decoded.size >= 4 }

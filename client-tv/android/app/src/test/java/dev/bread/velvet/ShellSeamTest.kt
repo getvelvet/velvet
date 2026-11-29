@@ -166,15 +166,15 @@ class ShellSeamTest {
         while (!condition()) {
             check(System.currentTimeMillis() < deadline) { "Timed out waiting for $what; saw ${requests.map { it.first }}" }
             shadowOf(Looper.getMainLooper()).idle()
-            Thread.sleep(20)
+            Thread.sleep(5)
         }
         shadowOf(Looper.getMainLooper()).idle()
     }
 
     private fun settle() {
-        repeat(25) {
+        repeat(12) {
             shadowOf(Looper.getMainLooper()).idle()
-            Thread.sleep(20)
+            Thread.sleep(10)
         }
     }
 
@@ -282,7 +282,7 @@ class ShellSeamTest {
 
     @Test
     fun backWhileSourcesLoadMeansTheLateAnswerIsDropped() {
-        resolveReply = { json("""{"candidates":[{"id":"a"}]}""").setHeadersDelay(300, TimeUnit.MILLISECONDS) }
+        resolveReply = { json("""{"candidates":[{"id":"a"}]}""").setHeadersDelay(80, TimeUnit.MILLISECONDS) }
         command("""{"cmd":"fetch_streams","media_id":"movie:7"}""")
         await("resolve") { saw("POST /api/v1/streams/resolve") }
         remote(DpadAction.BACK)
@@ -293,7 +293,7 @@ class ShellSeamTest {
 
     @Test
     fun anythingElseThatCancelsASourceLookupClosesThePickerFirst() {
-        resolveReply = { json("""{"candidates":[]}""").setHeadersDelay(300, TimeUnit.MILLISECONDS) }
+        resolveReply = { json("""{"candidates":[]}""").setHeadersDelay(80, TimeUnit.MILLISECONDS) }
         command("""{"cmd":"fetch_streams","media_id":"movie:7"}""")
         await("resolve") { saw("POST /api/v1/streams/resolve") }
         remote(DpadAction.HOME)
@@ -305,7 +305,7 @@ class ShellSeamTest {
     @Test
     fun stoppingPlaybackUnderALoadingPickerSendsNoExtraBack() {
         playEpisode()
-        resolveReply = { json("""{"candidates":[]}""").setHeadersDelay(300, TimeUnit.MILLISECONDS) }
+        resolveReply = { json("""{"candidates":[]}""").setHeadersDelay(80, TimeUnit.MILLISECONDS) }
         command("""{"cmd":"fetch_streams","media_id":"series:1"}""")
         await("resolve") { saw("POST /api/v1/streams/resolve") }
         activity.onRemoteCommand(RemoteCommand.Control(PlaybackAction.STOP, null))

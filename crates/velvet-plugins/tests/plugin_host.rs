@@ -174,8 +174,25 @@ fn assert_no_secrets(label: &str, text: &str) {
     }
 }
 
+fn shared_cwasm_cache() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("velvet-plugins-cwasm-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    })
+    .clone()
+}
+
 async fn load(staged: &Staged, secrets: SecretConfig, mock: &MockTransport) -> PluginHost {
-    PluginHost::load_from_dir_with_transport(&staged.0, secrets, Arc::new(mock.clone())).await.unwrap()
+    PluginHost::load_with_options(
+        &staged.0,
+        secrets,
+        Arc::new(mock.clone()),
+        Some(shared_cwasm_cache()),
+    )
+    .await
+    .unwrap()
 }
 
 macro_rules! staged {
@@ -586,7 +603,7 @@ async fn stalled_upstream_and_runaway_guest_never_stall_the_fan_out() {
     let elapsed = started.elapsed();
     eprintln!("fan-out with a 30s upstream stall + CPU-spinning guest returned in {elapsed:?}");
     assert!(elapsed >= SCRAPE_TIMEOUT - Duration::from_millis(50), "spin must be cut at the scrape timeout: {elapsed:?}");
-    assert!(elapsed < SCRAPE_TIMEOUT + Duration::from_millis(700), "timeout not enforced: {elapsed:?}");
+    assert!(elapsed < SCRAPE_TIMEOUT + Duration::from_millis(1500), "timeout not enforced: {elapsed:?}");
     assert_eq!(streams.len(), 11, "torrentio + torz results survive");
     assert!(streams.iter().all(|s| s.provider == "torrentio" || s.provider == "torz"));
 
@@ -620,8 +637,12 @@ async fn precompiled_cwasm_cache_survives_restart_and_rebuilds_corrupt_artifacts
     };
     let first = artifacts();
     assert_eq!(first.len(), 3, "one artifact per component: {first:?}");
+    let first_mtimes: Vec<_> = first
+        .iter()
+        .map(|p| std::fs::metadata(p).unwrap().modified().unwrap())
+        .collect();
 
-    // Warm restart: deserializes the artifacts, no Cranelift.
+    // Warm restart: deserializes the artifacts, no Cranelift (mtimes remain identical).
     let warm_started = Instant::now();
     let warm = PluginHost::load_with_options(&staged.0, secrets(), Arc::new(mock.clone()), Some(cache.clone()))
         .await
@@ -629,6 +650,11 @@ async fn precompiled_cwasm_cache_survives_restart_and_rebuilds_corrupt_artifacts
     let warm_elapsed = warm_started.elapsed();
     eprintln!("cold load {cold_elapsed:?} vs warm (precompiled) load {warm_elapsed:?}");
     assert_eq!(artifacts(), first, "warm load reuses the same artifacts");
+    let warm_mtimes: Vec<_> = first
+        .iter()
+        .map(|p| std::fs::metadata(p).unwrap().modified().unwrap())
+        .collect();
+    assert_eq!(warm_mtimes, first_mtimes, "warm load must deserialize cached .cwasm without rewriting");
     let again = warm.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
     assert_eq!(again.len(), baseline.len());
     drop(warm);

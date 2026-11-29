@@ -75,7 +75,6 @@ pub fn build(b: *std.Build) void {
         .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
     });
     text_tests.linkLibC();
-    text_tests.linkSystemLibrary("GLESv2");
     const run_text_tests = b.addRunArtifact(text_tests);
     test_step.dependOn(&run_text_tests.step);
 
