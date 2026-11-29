@@ -23,7 +23,9 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -89,6 +91,12 @@ class VelvetPlaybackController(
     private var trailerTitle = ""
     private var videoVisible = false
 
+    /** Codecs, size, drops and the last failure of the feature, for `device_state`. */
+    private val telemetry = PlaybackTelemetryTracker(audioOutput.wire)
+
+    /** The current feature has reached READY once, so it counts as playing cleanly. */
+    private var mediaReady = false
+
     /** Where a boxed trailer sits; null while the video is fullscreen. */
     private var stageBox: PixelBox? = null
 
@@ -101,6 +109,11 @@ class VelvetPlaybackController(
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_READY && mode == Mode.MEDIA && !mediaReady) {
+                mediaReady = true
+                telemetry.onPlayingCleanly()
+                logMediaState("playback_started")
+            }
             if (playbackState == Player.STATE_ENDED) {
                 when (mode) {
                     Mode.MEDIA -> close(ended = true)
@@ -119,6 +132,7 @@ class VelvetPlaybackController(
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             if (videoSize.width == 0 || videoSize.height == 0) return
             videoFrame.setAspectRatio(videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height)
+            if (mode == Mode.MEDIA) telemetry.onVideoSize(videoSize.width, videoSize.height)
         }
 
         override fun onRenderedFirstFrame() {
@@ -134,8 +148,36 @@ class VelvetPlaybackController(
         override fun onPlayerError(error: PlaybackException) {
             Log.w(TAG, "Playback error ${error.errorCodeName}", error)
             val failedMode = mode
+            // A trailer failing says nothing about the feature, so only features are kept.
+            if (failedMode == Mode.MEDIA) {
+                telemetry.onError(PlaybackErrors.describe(error.errorCodeName, error.message, error.cause?.message))
+                logMediaState("playback_error", "error_code" to error.errorCodeName)
+            }
             close(ended = false)
             listener.onPlaybackError(failedMode, error.errorCodeName)
+        }
+    }
+
+    /** Decoder-side facts the player listener does not carry. Features only. */
+    private val analyticsListener = object : AnalyticsListener {
+        override fun onVideoInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime,
+            format: Format,
+            decoderReuseEvaluation: DecoderReuseEvaluation?,
+        ) {
+            if (mode == Mode.MEDIA) telemetry.onVideoFormat(format.sampleMimeType, format.width, format.height)
+        }
+
+        override fun onAudioInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime,
+            format: Format,
+            decoderReuseEvaluation: DecoderReuseEvaluation?,
+        ) {
+            if (mode == Mode.MEDIA) telemetry.onAudioFormat(format.sampleMimeType)
+        }
+
+        override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) {
+            if (mode == Mode.MEDIA) telemetry.onDroppedFrames(droppedFrames)
         }
     }
 
@@ -155,6 +197,8 @@ class VelvetPlaybackController(
         closeCurrentMedia()
         session = next
         mode = Mode.MEDIA
+        mediaReady = false
+        telemetry.startItem()
         prepare(url, mimeType = null, (startPositionSecs * 1000).toLong(), muted = false)
         listener.onPlaybackChanged()
         return true
@@ -271,6 +315,12 @@ class VelvetPlaybackController(
         return "Subtitles: ${format.label ?: languageName(format.language) ?: "Track ${next + 1}"}"
     }
 
+    /**
+     * What the feature is decoding, plus the last feature failure. The same instance comes
+     * back until something changes. Main thread only.
+     */
+    fun currentTelemetry(): PlaybackTelemetry = telemetry.current()
+
     fun snapshot(): Snapshot {
         val p = player
         val active = mode != Mode.IDLE && p != null
@@ -296,6 +346,7 @@ class VelvetPlaybackController(
         stop()
         player?.run {
             removeListener(playerListener)
+            removeAnalyticsListener(analyticsListener)
             release()
         }
         player = null
@@ -370,6 +421,7 @@ class VelvetPlaybackController(
             .build()
             .also {
                 it.addListener(playerListener)
+                it.addAnalyticsListener(analyticsListener)
                 it.setVideoSurfaceView(videoSurface)
             }
     }
@@ -383,7 +435,11 @@ class VelvetPlaybackController(
 
     private fun close(ended: Boolean) {
         stage(null)
-        if (mode == Mode.MEDIA) closeCurrentMedia(ended)
+        if (mode == Mode.MEDIA) {
+            closeCurrentMedia(ended)
+            telemetry.endItem()
+            mediaReady = false
+        }
         // Leave IDLE before stop() so the callbacks it triggers see a closed controller.
         mode = Mode.IDLE
         videoVisible = false
@@ -394,6 +450,23 @@ class VelvetPlaybackController(
         }
         subtitles.resetTrack()
         listener.onPlaybackChanged()
+    }
+
+    /** A `VelvetState` line about the feature. Never the URL: it can carry debrid tokens. */
+    private fun logMediaState(event: String, vararg extra: Pair<String, Any?>) {
+        val t = telemetry.current()
+        VelvetStateLog.emit(
+            event,
+            "media_id" to session?.context?.mediaId,
+            "title" to session?.title,
+            "video_codec" to t.videoCodec,
+            "audio_codec" to t.audioCodec,
+            "audio_output" to t.audioOutput,
+            "width" to t.width,
+            "height" to t.height,
+            "last_error" to t.lastError,
+            *extra,
+        )
     }
 
     private fun supportedTracks(tracks: Tracks, type: Int): List<Pair<Tracks.Group, Int>> =

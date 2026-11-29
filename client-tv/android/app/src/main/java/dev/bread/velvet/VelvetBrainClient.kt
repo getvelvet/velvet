@@ -65,6 +65,14 @@ class VelvetBrainClient(
 
     private val socketClient = http.newBuilder().pingInterval(20, TimeUnit.SECONDS).build()
 
+    /** For brains found on the LAN: uncached and quick to give up, as most guesses are cheap. */
+    private val probeClient = http.newBuilder()
+        .cache(null)
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
+        .callTimeout(5, TimeUnit.SECONDS)
+        .build()
+
     var baseUrl: String = ""
         private set
     private var epoch = 0
@@ -333,6 +341,36 @@ class VelvetBrainClient(
         })
     }
 
+    /**
+     * Whether a brain answers `GET /health` at [base] (auth-exempt on the brain), on the main
+     * thread. It deliberately sits outside [epoch] and never touches this client's status:
+     * [base] is a candidate, not the brain in use.
+     */
+    fun probeHealth(base: String, done: (Boolean) -> Unit) {
+        val url = BrainUrls.resolve(base, "/health")?.takeIf { BrainUrls.isHttp(it) }
+        if (url == null) {
+            main.post { done(false) }
+            return
+        }
+        probeClient.newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                main.post { done(false) }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val healthy = try {
+                    response.use {
+                        val body = it.body?.takeIf { _ -> it.isSuccessful }?.let { b -> BoundedBody.text(b, MAX_HEALTH_BYTES) }
+                        HealthReplies.isHealthy(it.isSuccessful, body)
+                    }
+                } catch (_: IOException) {
+                    false
+                }
+                main.post { done(healthy) }
+            }
+        })
+    }
+
     // ---- /ws/remote ---------------------------------------------------------------------
 
     /** Sends a `RemoteEvent`; dropped silently while disconnected. */
@@ -377,17 +415,21 @@ class VelvetBrainClient(
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) =
-                    onMain(webSocket) { socketDropped("closed ($code)") }
+                    onMain(webSocket) { socketDropped("closed ($code)", hostAnswered = true) }
 
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
-                    onMain(webSocket) { socketDropped(t.message ?: t.javaClass.simpleName) }
+                // No response at all means the host itself is gone (refused, reset, timed
+                // out). An HTTP answer, even a 404 or 401, means it is up, just not upgrading.
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = onMain(webSocket) {
+                    socketDropped(t.message ?: t.javaClass.simpleName, hostAnswered = response != null)
+                }
             },
         )
     }
 
-    private fun socketDropped(reason: String) {
+    private fun socketDropped(reason: String, hostAnswered: Boolean) {
         socket = null
         socketOpen = false
+        reachable = hostAnswered
         lastError = reason
         publishStatus()
         if (running) main.postDelayed(retrySocket, socketRetry.next())
@@ -399,6 +441,7 @@ class VelvetBrainClient(
 
     private companion object {
         const val TAG = "VelvetBrain"
+        const val MAX_HEALTH_BYTES = 64L * 1024
         val JSON = "application/json; charset=utf-8".toMediaType()
     }
 }

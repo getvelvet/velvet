@@ -3,9 +3,16 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Zero-touch brain discovery: NsdManager browses _velvet._tcp, and the multicast lock
+         lets mDNS replies through the Wi-Fi filter while (and only while) a scan runs. -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <!-- The Wi-Fi permissions above would otherwise imply Wi-Fi is required, hiding the app
+         from Ethernet-only TVs. Without Wi-Fi the multicast lock is simply skipped. -->
+    <uses-feature android:name="android.hardware.wifi" android:required="false" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
 
     <!-- usesCleartextTraffic: the brain is plain HTTP/WS on the LAN or inside Tailscale. -->

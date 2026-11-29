@@ -3,6 +3,7 @@
 package dev.bread.velvet
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -53,6 +54,7 @@ class MainActivity :
     private lateinit var notice: TextView
 
     internal val subtitleView: VelvetSubtitleView get() = subtitles
+    internal val playbackMode: VelvetPlaybackController.Mode get() = playback.mode
 
     /** Where UI data goes; null while the fallback canvas is showing. Tests record it here. */
     @Volatile
@@ -66,6 +68,48 @@ class MainActivity :
     private var brainUrl = ""
     private var artworkBase = ""
     private var started = false
+
+    // ---- LAN brain discovery (see BrainDiscovery) ----
+    private var brainSource = BrainSource.DEFAULT
+
+    /** The saved brain's advertised name; rediscovery prefers a brain that still has it. */
+    private var brainName: String? = null
+
+    /** Created on first use, so a TV with an explicit brain never touches NsdManager. */
+    private var brainDiscovery: BrainDiscovery? = null
+
+    /** The current brain has answered since [connect]. */
+    private var brainReachable = false
+
+    /** The current brain has failed to answer since [connect], and has not answered since. */
+    private var brainFailed = false
+    private var lookingNoticeShown = false
+
+    /** Bumped by [stopBrainDiscovery]; orphans `/health` probes still in flight. */
+    private var discoveryGeneration = 0
+
+    /** A verified brain not adopted yet, in case the current one still answers. */
+    private var heldBrain: DiscoveredBrain? = null
+
+    /** A brain chosen while a feature was playing, adopted once it stops. */
+    private var deferredBrain: DiscoveredBrain? = null
+    private var rescanPending = false
+    private var rescanDelayMs = RESCAN_MIN_MS
+
+    /** Shown once the adopted brain actually answers. */
+    private var announceOnConnect: String? = null
+
+    private val rescan = Runnable {
+        rescanPending = false
+        startBrainDiscovery()
+    }
+
+    private val discoveryListener = object : BrainDiscovery.Listener {
+        override fun onBrainDiscovered(brain: DiscoveredBrain) = onLanBrain(brain)
+
+        override fun onScanFinished(outcome: BrainDiscovery.ScanOutcome, brainsFound: Int) =
+            onLanScanFinished(outcome, brainsFound)
+    }
 
     private var homeText: String? = null
     private var home: JSONObject? = null
@@ -157,8 +201,10 @@ class MainActivity :
         super.onCreate(savedInstanceState)
         applyIntentExtras(intent)
         profile = buildProfile()
-        brainUrl = preferences().getString(PREF_BRAIN_URL, null)
-            ?: BrainUrls.normalize(BuildConfig.DEFAULT_BRAIN_URL).orEmpty()
+        val choice = readBrainChoice()
+        brainUrl = choice.url
+        brainSource = choice.source
+        brainName = choice.name
 
         brain = VelvetBrainClient(cacheDir, filesDir, profile, this)
         artwork = ArtworkLoader(brain.http) { key, art, priority ->
@@ -173,7 +219,7 @@ class MainActivity :
         val loadError = VelvetNativeBridge.loadError
         if (loadError == null) attachEngine() else attachFallback(loadError)
         setContentView(root)
-        Log.i(TAG, "Velvet ${profile.model} audio=${profile.audioOutput.wire} brain=$brainUrl")
+        Log.i(TAG, "Velvet ${profile.model} audio=${profile.audioOutput.wire} brain=$brainUrl (${brainSource.wire})")
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -185,13 +231,22 @@ class MainActivity :
             recreate()
             return
         }
-        val next = preferences().getString(PREF_BRAIN_URL, null) ?: return
-        if (next != brainUrl) switchBrain(next)
+        val choice = readBrainChoice()
+        brainSource = choice.source
+        brainName = choice.name
+        // An explicit brain always wins over whatever discovery is doing.
+        if (!brainSource.mayDiscover) stopBrainDiscovery()
+        if (choice.url != brainUrl) {
+            switchBrain(choice.url)
+        } else if (brainFailed) {
+            startBrainDiscovery() // `brain_url auto` on a brain that is not answering
+        }
     }
 
     override fun onStart() {
         super.onStart()
         started = true
+        rescanDelayMs = RESCAN_MIN_MS
         connect()
         main.post(ticker)
     }
@@ -214,6 +269,7 @@ class MainActivity :
 
     override fun onStop() {
         started = false
+        stopBrainDiscovery() // never scan, or hold the multicast lock, from the background
         cancelForStop()
         // Release before stopping the client so the final progress report goes out.
         playback.release()
@@ -224,6 +280,9 @@ class MainActivity :
     }
 
     override fun onDestroy() {
+        stopBrainDiscovery()
+        brainDiscovery?.shutdown()
+        brainDiscovery = null
         main.removeCallbacksAndMessages(null)
         engineView?.destroyEngine()
         engine = null
@@ -267,8 +326,19 @@ class MainActivity :
             // The activity is exported: in a release build, honouring this would let any app
             // on the TV repoint it at a brain of its choosing, for good.
             if (BuildConfig.DEBUG) {
+                if (raw.trim().equals(BRAIN_URL_AUTO, ignoreCase = true)) {
+                    // Back to zero-touch: the build default, then whatever the LAN advertises.
+                    editor.remove(PREF_BRAIN_URL).remove(PREF_BRAIN_SOURCE).remove(PREF_BRAIN_NAME)
+                    return@let
+                }
                 val url = BrainUrls.normalize(raw)
-                if (url == null) Log.w(TAG, "Ignoring invalid brain_url extra") else editor.putString(PREF_BRAIN_URL, url)
+                if (url == null) {
+                    Log.w(TAG, "Ignoring invalid brain_url extra")
+                } else {
+                    editor.putString(PREF_BRAIN_URL, url)
+                        .putString(PREF_BRAIN_SOURCE, BrainSource.EXPLICIT.wire)
+                        .remove(PREF_BRAIN_NAME)
+                }
             } else {
                 Log.w(TAG, "Ignoring brain_url extra in a release build")
             }
@@ -282,6 +352,18 @@ class MainActivity :
             }
         }
         editor.apply()
+    }
+
+    private data class BrainChoice(val url: String, val source: BrainSource, val name: String?)
+
+    private fun readBrainChoice(): BrainChoice {
+        val prefs = preferences()
+        val saved = prefs.getString(PREF_BRAIN_URL, null)
+        return BrainChoice(
+            url = saved ?: BrainUrls.normalize(defaultBrainUrl()).orEmpty(),
+            source = BrainSource.of(saved, prefs.getString(PREF_BRAIN_SOURCE, null)),
+            name = prefs.getString(PREF_BRAIN_NAME, null),
+        )
     }
 
     private fun buildProfile(): VelvetDeviceProfile {
@@ -383,8 +465,14 @@ class MainActivity :
             artwork.reset(brainUrl)
         }
         updateFallback { it.copy(brainUrl = brainUrl) }
+        brainReachable = false
+        brainFailed = false
+        lookingNoticeShown = false
         brain.start(brainUrl)
         loadDiscovery()
+        // A TV that was never pointed anywhere starts looking at once; the brain it is
+        // trying may still answer first, and then the scan just stops.
+        if (brainSource == BrainSource.DEFAULT) startBrainDiscovery()
     }
 
     private fun loadDiscovery() {
@@ -397,7 +485,7 @@ class MainActivity :
         }
     }
 
-    private fun switchBrain(next: String) {
+    private fun switchBrain(next: String, notice: String? = "Brain: $next") {
         stopEverything()
         brainUrl = next
         // Nothing from the old brain may survive into the new one.
@@ -420,8 +508,132 @@ class MainActivity :
         engine?.setHomeJson(JSONObject().put("brain_name", "").put("rails", JSONArray()).toString())
         engine?.setPairingJson("{}")
         updateFallback { it.copy(pairCode = null, remoteUrl = null, library = null, status = null) }
-        showNotice("Brain: $next")
+        brainReachable = false
+        brainFailed = false
+        notice?.let { showNotice(it) }
         if (started) connect()
+    }
+
+    // ---- LAN brain discovery -------------------------------------------------------------
+
+    private fun startBrainDiscovery() {
+        if (!started || !brainSource.mayDiscover || brainReachable || rescanPending) return
+        val finder = brainDiscovery ?: discoveryFactory(this, discoveryListener).also { brainDiscovery = it }
+        if (finder.isScanning) return
+        if (finder.start()) {
+            VelvetStateLog.emit("discovery_started", "brain_url" to brainUrl, "source" to brainSource.wire)
+        }
+    }
+
+    /** Stops scanning, forgets held brains and orphans probes. Safe to call at any time. */
+    private fun stopBrainDiscovery() {
+        main.removeCallbacks(rescan)
+        rescanPending = false
+        discoveryGeneration++
+        heldBrain = null
+        deferredBrain = null
+        brainDiscovery?.stop()
+    }
+
+    private fun onLanBrain(found: DiscoveredBrain) {
+        VelvetStateLog.emit(
+            "brain_discovered",
+            "name" to found.name, "url" to found.url, "host" to found.host, "port" to found.port,
+            "auth_required" to found.authRequired, "version" to found.version,
+        )
+        if (found.url == brainUrl) return // the one already being tried; its retries will reach it
+        val generation = discoveryGeneration
+        // Only a brain that really answers may replace the configured one.
+        brain.probeHealth(found.url) { healthy ->
+            if (generation != discoveryGeneration || !started) return@probeHealth
+            VelvetStateLog.emit("brain_probe", "name" to found.name, "url" to found.url, "healthy" to healthy)
+            if (healthy) onBrainVerified(found)
+        }
+    }
+
+    private fun onBrainVerified(found: DiscoveredBrain) {
+        if (brainReachable) {
+            stopBrainDiscovery() // the configured brain answered meanwhile
+            return
+        }
+        val preferred = isPreferred(found)
+        if (preferred && brainFailed) {
+            adoptBrain(found)
+        } else if (heldBrain?.let(::isPreferred) != true && (preferred || heldBrain == null)) {
+            // Wait for the configured brain to fail, or the scan to end, before switching.
+            heldBrain = found
+        }
+    }
+
+    /** Rediscovering a saved brain, only a brain with its name is taken without waiting. */
+    private fun isPreferred(found: DiscoveredBrain): Boolean = brainName == null || found.name == brainName
+
+    private fun onLanScanFinished(outcome: BrainDiscovery.ScanOutcome, brainsFound: Int) {
+        VelvetStateLog.emit("discovery_finished", "outcome" to outcome.wire, "brains_found" to brainsFound)
+        val held = heldBrain
+        if (held != null && brainFailed && !brainReachable) {
+            adoptBrain(held) // nothing better turned up
+            return
+        }
+        if (!started || !brainSource.mayDiscover || brainReachable) return
+        rescanPending = true
+        main.postDelayed(rescan, rescanDelayMs)
+        rescanDelayMs = (rescanDelayMs * 2).coerceAtMost(RESCAN_MAX_MS)
+    }
+
+    private fun adoptBrain(found: DiscoveredBrain) {
+        // Switching brains stops playback. A feature streaming straight from its CDN can
+        // outlive the brain going away, so it finishes first.
+        if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            deferredBrain = found
+            return
+        }
+        stopBrainDiscovery()
+        preferences().edit()
+            .putString(PREF_BRAIN_URL, found.url)
+            .putString(PREF_BRAIN_SOURCE, BrainSource.DISCOVERED.wire)
+            .putString(PREF_BRAIN_NAME, found.name)
+            .apply()
+        brainSource = BrainSource.DISCOVERED
+        brainName = found.name
+        announceOnConnect = found.name
+        VelvetStateLog.emit(
+            "brain_adopted", "name" to found.name, "url" to found.url, "auth_required" to found.authRequired,
+        )
+        switchBrain(found.url, notice = null)
+    }
+
+    private fun onBrainReachable() {
+        if (brainReachable) return
+        brainReachable = true
+        brainFailed = false
+        rescanDelayMs = RESCAN_MIN_MS
+        stopBrainDiscovery()
+        VelvetStateLog.emit("brain_connected", "url" to brainUrl, "name" to brainName, "source" to brainSource.wire)
+        announceOnConnect?.let {
+            announceOnConnect = null
+            showNotice(connectedNotice(it))
+        }
+    }
+
+    private fun connectedNotice(name: String) =
+        if (name.contains("velvet", ignoreCase = true)) "Connected to $name" else "Connected to Velvet Brain “$name”"
+
+    private fun onBrainUnreachable() {
+        brainReachable = false
+        brainFailed = true
+        if (!started || !brainSource.mayDiscover) return
+        heldBrain?.let { held ->
+            if (isPreferred(held)) {
+                adoptBrain(held)
+                return
+            }
+        }
+        if (!lookingNoticeShown && brainSource == BrainSource.DEFAULT) {
+            lookingNoticeShown = true
+            showNotice("Looking for a Velvet Brain on your network…")
+        }
+        startBrainDiscovery()
     }
 
     // ---- Remote input ---------------------------------------------------------------------
@@ -726,6 +938,10 @@ class MainActivity :
 
     override fun onStatus(status: VelvetBrainClient.Status) {
         updateFallback { it.copy(status = status) }
+        when {
+            status.reachable -> onBrainReachable()
+            status.error != null -> onBrainUnreachable()
+        }
     }
 
     override fun onPairing(info: JSONObject) {
@@ -1352,6 +1568,14 @@ class MainActivity :
             }
         }
 
+        // A brain chosen while a feature played is taken once it stops, if still needed.
+        if (!media) {
+            deferredBrain?.let {
+                deferredBrain = null
+                if (started && brainFailed && !brainReachable) adoptBrain(it)
+            }
+        }
+
         if (media && !snapshot.paused) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
@@ -1379,8 +1603,11 @@ class MainActivity :
             searchResults != null -> "search"
             else -> "browse"
         }
-        // Changes go out at once; otherwise a 1 s position tick or an idle heartbeat.
-        val key = "$screen|${snapshot.paused}|${snapshot.title}|$badge|${snapshot.durationSecs.toInt()}"
+        // While a feature plays, and afterwards for as long as its failure is the latest news.
+        val telemetry = playback.currentTelemetry().takeIf { media || it.lastError != null }
+        // Changes go out at once; otherwise a 1 s position tick or an idle heartbeat. The
+        // telemetry key buckets dropped frames, so a rising counter rides the tick instead.
+        val key = DeviceStates.changeKey(screen, snapshot.paused, snapshot.title, badge, snapshot.durationSecs, telemetry)
         val interval = if (media && !snapshot.paused) 1_000L else 10_000L
         if (key == lastDeviceStateKey && now - lastDeviceStateAt < interval) return
         lastDeviceStateKey = key
@@ -1388,34 +1615,36 @@ class MainActivity :
 
         val context = snapshot.session?.context
         val nowPlaying = if (media) {
-            JSONObject()
-                .put("media_id", context?.mediaId.orEmpty())
-                .put("title", snapshot.title)
-                .put("subtitle", context?.subtitle ?: JSONObject.NULL)
-                .put("position_secs", snapshot.positionSecs)
-                .put("duration_secs", snapshot.durationSecs)
-                .put("paused", snapshot.paused)
-                .put("stream_badge", badge)
+            DeviceStates.nowPlaying(
+                context?.mediaId.orEmpty(), snapshot.title, context?.subtitle,
+                snapshot.positionSecs, snapshot.durationSecs, snapshot.paused, badge,
+            )
         } else {
-            JSONObject.NULL
+            null
         }
-        brain.sendEvent(
-            JSONObject()
-                .put("type", "device_state")
-                .put("device_id", profile.deviceId)
-                .put("device_name", profile.name)
-                .put("screen", screen)
-                .put("now_playing", nowPlaying),
-        )
+        brain.sendEvent(DeviceStates.build(profile.deviceId, profile.name, screen, nowPlaying, telemetry))
     }
 
     companion object {
         const val EXTRA_BRAIN_URL = "brain_url"
         const val EXTRA_AUDIO_OUTPUT = "audio_output"
 
+        /** `--es brain_url auto` (debug builds): forget the saved brain and discover one. */
+        const val BRAIN_URL_AUTO = "auto"
+
+        internal const val PREFS = "velvet"
+        internal const val PREF_BRAIN_URL = "brain_url"
+        internal const val PREF_BRAIN_SOURCE = "brain_source"
+        internal const val PREF_BRAIN_NAME = "brain_name"
+
+        /** Builds the LAN browser. Tests swap in a fake platform; production uses NsdManager. */
+        internal var discoveryFactory: (Context, BrainDiscovery.Listener) -> BrainDiscovery =
+            { context, listener -> BrainDiscovery.forAndroid(context, listener) }
+
+        /** The unconfigured brain URL. Tests point it somewhere that is certainly closed. */
+        internal var defaultBrainUrl: () -> String = { BuildConfig.DEFAULT_BRAIN_URL }
+
         private const val TAG = "VelvetMain"
-        private const val PREFS = "velvet"
-        private const val PREF_BRAIN_URL = "brain_url"
         private const val PREF_AUDIO_OUTPUT = "audio_output"
         private const val PREF_DEVICE_ID = "device_id"
         private const val PREF_SUB_STYLE = "sub_style"
@@ -1433,6 +1662,8 @@ class MainActivity :
         private const val SEARCH_ART = 18
         private const val MAX_AUTO_FALLBACKS = 4
         private const val MAX_BROWSED_ITEMS = 600
+        private const val RESCAN_MIN_MS = 15_000L
+        private const val RESCAN_MAX_MS = 120_000L
         private const val BLOCKED_SOURCE = "That source points to a blocked address"
     }
 }
