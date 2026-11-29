@@ -1,0 +1,325 @@
+---
+name: velvet-setup
+description: Install, configure, verify, and repair Velvet (self-hosted velvet-brain streaming server + Android TV / Fire TV client) for a user end to end, without ever handling their API keys. Use when the user asks to install, set up, upgrade, troubleshoot, or connect a TV to Velvet or velvet-brain.
+---
+
+# Velvet setup playbook
+
+You are setting up **Velvet** for a user: a headless brain (`velvet-brain`) that runs on an always-on
+machine on their network, plus a TV app that finds the brain automatically. You're done when:
+
+1. `velvet-brain` runs as a background service (systemd, launchd, or Docker) and survives reboots.
+2. `doctor` reports at least **one catalog** and **one debrid** provider with status `ok`.
+3. At least one TV shows up in the device list.
+4. A test resolve returns ranked, playable candidates.
+
+Reference for every command, JSON shape, MCP tool, and error format: [`docs/AGENT-SETUP.md`](https://github.com/0xBreadguy/velvet/blob/master/docs/AGENT-SETUP.md)
+(also at `docs/AGENT-SETUP.md` in a checkout).
+Repo: https://github.com/0xBreadguy/velvet
+
+---
+
+## Step 0 — The Golden Secret Rule
+
+> **Never ask the user to paste a Real-Debrid, Premiumize, TorBox, AllDebrid, TMDb, Trakt, MDBList,
+> or any other credential into the chat.** Not "just this once", not "redacted", not in a file you
+> then read.
+
+Credentials reach the brain through exactly two channels, both of which keep them out of your context:
+
+| Provider kind | Channel | Command |
+| --- | --- | --- |
+| OAuth device code (`realdebrid`, `trakt`) | User approves on the provider's site with a short code | `velvet-brain auth <provider> --json` |
+| API key (`tmdb`, `premiumize`, `torbox`, `alldebrid`, `mdblist`) | User pastes into the brain's own web page | `velvet-brain setup-url --json` → `/remote#setup?token=…` |
+
+Also:
+
+- Never `cat`, `grep`, print, copy, or upload `secrets.toml`. `doctor` tells you everything you need
+  (configured / ok / invalid) without values.
+- Never put keys in command-line arguments, environment variables, compose files, or shell history on
+  the user's behalf.
+- If the user pastes a key anyway: don't repeat it, don't use it. Tell them it's now in the chat
+  transcript, suggest rotating it at the provider, and hand them a setup URL for the new one.
+
+## Ground rules
+
+- **Use `--json` everywhere** and parse the output. Don't scrape human text.
+- **Everything is idempotent.** `init`, `doctor`, `service install`, and `docker compose up` are safe
+  to re-run. Never delete `config/`, `data/`, `velvet.toml`, or `secrets.toml` to "start fresh".
+- **Ask before** installing system packages, using `sudo`, creating services, opening firewall ports,
+  or installing an app on a TV. Explain what and why in one sentence.
+- **Prebuilt beats source.** Install a release binary or the Docker image. Build from source only if
+  the user explicitly wants a development setup.
+- If the user's agent host supports MCP, registering `velvet-brain mcp` gives you typed tools for
+  steps 3–6 (`velvet_doctor`, `velvet_start_device_auth`, `velvet_test_resolve`, …). See
+  [docs/AGENT-SETUP.md § MCP server](https://github.com/0xBreadguy/velvet/blob/master/docs/AGENT-SETUP.md#mcp-server). The CLI path below works everywhere.
+
+---
+
+## Step 1 — Inspect the host and install
+
+```bash
+uname -sm                              # OS + arch
+command -v docker && docker info --format '{{.ServerVersion}}' 2>/dev/null
+command -v velvet-brain && velvet-brain doctor --json 2>/dev/null | head -c 400
+```
+
+If `velvet-brain` is already installed and healthy, skip to Step 3 (it's an upgrade or repair).
+
+Pick **one** install path:
+
+| Host | Recommended path | Why |
+| --- | --- | --- |
+| Linux x86_64 / arm64 with Docker running | **Docker Compose** (host networking) | Isolated, one-command upgrades, mDNS works |
+| Linux x86_64 / arm64 without Docker | **Prebuilt binary** + systemd user service | Small, no daemon |
+| macOS Apple silicon | **Prebuilt binary** + launchd | Docker Desktop can't pass mDNS to the LAN, so TVs wouldn't auto-discover |
+| Windows | Docker Desktop with `ports: ["7420:7420"]`, or the Linux binary inside WSL2 | No native build; TVs need the brain URL entered once |
+| Intel Mac, 32-bit ARM | Build from source (ask first) | No prebuilt binary |
+
+### 1a. Prebuilt binary (Linux / macOS)
+
+```bash
+case "$(uname -sm)" in
+  "Linux x86_64")  target=x86_64-unknown-linux-gnu ;;
+  "Linux aarch64") target=aarch64-unknown-linux-gnu ;;
+  "Darwin arm64")  target=aarch64-apple-darwin ;;
+  *) echo "no prebuilt binary for $(uname -sm)"; exit 1 ;;
+esac
+base=https://github.com/0xBreadguy/velvet/releases/latest/download
+tmp="$(mktemp -d)" && cd "$tmp"
+curl -fsSLO "$base/velvet-brain-$target.tar.gz"
+curl -fsSLO "$base/SHA256SUMS.txt"
+grep " velvet-brain-$target.tar.gz\$" SHA256SUMS.txt | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+tar xzf "velvet-brain-$target.tar.gz"
+mkdir -p ~/.local/bin ~/.local/share/velvet/plugins ~/.config/velvet
+install -m 0755 "velvet-brain-$target/velvet-brain" ~/.local/bin/velvet-brain
+ln -sf velvet-brain ~/.local/bin/velvet
+cp "velvet-brain-$target"/plugins/*.component.wasm ~/.local/share/velvet/plugins/
+cp "velvet-brain-$target/velvet.example.toml" ~/.local/share/velvet/
+```
+
+Make sure `~/.local/bin` is on `PATH` (add it to the shell profile if not). Linux binaries need
+glibc ≥ 2.36 (Debian 12, Ubuntu 22.10+, Raspberry Pi OS bookworm, Fedora 37+); on older systems use Docker.
+
+### 1b. Docker Compose (Linux)
+
+```bash
+git clone --depth 1 https://github.com/0xBreadguy/velvet.git ~/velvet   # or just download docker-compose.yml
+cd ~/velvet
+mkdir -p config data                      # create them yourself so they're owned by you, not root
+VELVET_UID=$(id -u) VELVET_GID=$(id -g) docker compose up -d
+docker compose ps                         # wait for "healthy"
+```
+
+The container scaffolds `config/velvet.toml` + `config/secrets.toml` (mode `0600`) on first start.
+
+### Command prefix for the rest of this playbook
+
+Below, `velvet …` means:
+
+| Install | Use |
+| --- | --- |
+| Binary | `velvet-brain … --config ~/.config/velvet/velvet.toml` |
+| Docker | `docker compose exec velvet velvet …` (run from the compose directory) |
+
+---
+
+## Step 2 — Initialize and start the background service
+
+### Binary
+
+```bash
+velvet-brain init --config ~/.config/velvet/velvet.toml --json
+velvet-brain config set brain.plugins_dir "$HOME/.local/share/velvet/plugins" --config ~/.config/velvet/velvet.toml --json
+velvet-brain config set brain.data_dir    "$HOME/.local/share/velvet/data"    --config ~/.config/velvet/velvet.toml --json
+velvet-brain service install --print-only --config ~/.config/velvet/velvet.toml   # show the user what will be installed
+velvet-brain service install --config ~/.config/velvet/velvet.toml                # systemd (Linux) or launchd (macOS), auto-detected
+```
+
+`init` reports the detected LAN and Tailscale URLs. On Linux, keep the user service alive after
+logout with `loginctl enable-linger "$USER"` (ask first; some distros need `sudo`).
+
+### Docker
+
+Already running from Step 1b. `init` ran automatically; re-run it any time with
+`docker compose exec velvet velvet init --json`.
+
+### Check
+
+```bash
+curl -fsS http://127.0.0.1:7420/health
+```
+
+If it fails: Linux `journalctl --user -u velvet-brain -n 50`; macOS: the log path shown by
+`service install --print-only`; Docker `docker compose logs --tail 50 velvet`.
+
+---
+
+## Step 3 — Doctor, then providers (secret-safe)
+
+```bash
+velvet doctor --json --probe
+```
+
+Read these fields (full schema in the reference):
+
+- `needs_setup` — `true` until the essentials are configured.
+- `slots[]` — `{ slot, configured, status }`, where `status` is `missing | unchecked | ok | invalid | unreachable`.
+- `plugins[]` — loaded provider plugins. An empty list means `brain.plugins_dir` is wrong; fix that first.
+- `next_steps[]` — what the brain itself suggests doing next. Prefer it over guessing.
+
+**Ready** = at least one catalog slot (`tmdb`, `trakt`, `mdblist`) **and** at least one debrid slot
+(`realdebrid`, `premiumize`, `torbox`, `alldebrid`) with `status: "ok"`. TMDb is the recommended catalog
+(artwork, search, trailers). Ask the user which debrid service they pay for; don't assume.
+
+### OAuth device code: Real-Debrid, Trakt
+
+```bash
+velvet auth realdebrid --json
+```
+
+The command prints a `verification_url` and `user_code`, then keeps polling until the user approves.
+Relay both to the user ("Open https://real-debrid.com/device and enter `ABCD1234`") and leave the
+command running. On success the brain writes `secrets.toml` (`0600`) and hot-reloads. The token never
+passes through you.
+
+If your host can't keep a long-running command open, use MCP `velvet_start_device_auth` /
+`velvet_poll_device_auth`, or the HTTP pair `POST /api/v1/setup/auth/{provider}/start` →
+`POST /api/v1/setup/auth/{provider}/poll` with the returned `session_id`, respecting `interval_secs`.
+
+### API keys: TMDb, Premiumize, TorBox, AllDebrid, MDBList
+
+```bash
+velvet setup-url --json
+```
+
+Give the user the returned `setup_url` (it looks like `http://<lan-ip>:7420/remote#setup?token=…` and
+expires in 15 minutes). They open it on a phone or laptop on the same network, paste keys into the
+brain's own page, and the brain validates and stores them. Each slot's `docs_url` in
+`GET /api/v1/setup/status` says where the user gets that key.
+
+### Wait for ready
+
+Poll `velvet doctor --json` every 10 seconds (up to ~15 minutes). If the setup token expired, mint a new
+URL. If a slot comes back `invalid`, tell the user which one and send a fresh setup URL. If it's
+`unreachable`, it's a network or provider outage, not a bad key.
+
+---
+
+## Step 4 — Connect TVs
+
+The TV app discovers the brain over mDNS (`_velvet._tcp.local.`) on the same LAN, with no Google
+services needed. Your job is just getting the APK onto the TV.
+
+**Option A — sideload over ADB (you do it).** Needs `adb` on the host (`android-tools` /
+`android-platform-tools`) and ADB debugging on the TV:
+
+- Fire TV: Settings → My Fire TV → About → select the device name 7× → Developer options → **ADB debugging** on.
+- Google TV / Android TV: Settings → System → About → select *Android TV OS build* 7× → Developer options → **USB debugging** (and *Network debugging* if shown) on.
+
+```bash
+curl -fsSLO https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk
+velvet-brain tv discover --json                                   # finds TVs on the LAN
+velvet-brain tv sideload 192.168.1.40 --apk ./velvet-tv.apk --json   # user taps "Allow" on the TV the first time
+```
+
+Run `tv` commands from a host with `adb`. The Docker image doesn't ship it, so Docker users can grab the
+binary from Step 1a just for this, or use `adb connect <tv-ip>:5555 && adb install -r velvet-tv.apk`.
+
+**Option B — no ADB (the user does it).** Fire TV: install **Downloader** from the Appstore, enable
+*Install unknown apps* for it, and enter:
+
+```
+https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk
+```
+
+Google TV works the same way with Downloader or *Send Files to TV*.
+
+Then the user opens Velvet on the TV. It should find the brain within a few seconds. Confirm:
+
+```bash
+curl -fsS http://127.0.0.1:7420/api/v1/devices      # or MCP velvet_list_devices
+```
+
+If the TV doesn't appear (mDNS blocked), point it at the brain once:
+`adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url http://<brain-lan-ip>:7420`.
+The app remembers it.
+
+---
+
+## Step 5 — Optional: history import and audio tuning
+
+**Watch history** from Kodi (Red Light `watched.db`) or a Velvet JSON export. Always dry-run first:
+
+```bash
+velvet import redlight /path/to/watched.db --dry-run --json
+velvet import redlight /path/to/watched.db --json
+```
+
+With Docker, the file has to be visible inside the container. Copy it into `./data/` first and pass
+`/data/watched.db`.
+
+**Audio profile.** Ask how the TV's sound is wired, then check what the TV reports:
+
+```bash
+curl -fsS http://127.0.0.1:7420/api/v1/diagnostics | jq '.devices[] | {device_id, name, profile: .profile.audio_output, telemetry}'
+```
+
+| User's setup | Profile (`audio_output`) | Ranking effect |
+| --- | --- | --- |
+| Soundbar on **optical / TOSLINK** (common on Fire TV sticks into older bars) | `optical_spdif` (`OpticalSpdif`) | Prefers AC-3 / DTS / PCM; penalizes TrueHD and DD+-only releases that go silent or downmix |
+| AVR / soundbar on **HDMI eARC/ARC** | `hdmi_earc` (`HdmiEarc`) | TrueHD Atmos, DTS-HD MA, DD+ all native |
+| TV speakers / stereo | `stereo_pcm` (`StereoPcm`) | Clean stereo / AAC / AC-3 |
+
+Telemetry hints: `last_error` mentioning an audio decoder, or `audio_codec` = `eac3`/`truehd` with no sound
+on an optical setup → `optical_spdif`. Apply with MCP `velvet_set_device_audio_profile`, or:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:7420/api/v1/devices/<device_id>/profile \
+  -H 'content-type: application/json' -d '{"audio_output":"optical_spdif"}'
+```
+
+---
+
+## Step 6 — End-to-end verification
+
+Prefer MCP `velvet_test_resolve`. Otherwise run a resolve directly. It scrapes and ranks without starting
+playback:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:7420/api/v1/streams/resolve -H 'content-type: application/json' -d '{
+  "media_id": "tmdb:603", "ids": {"tmdb": 603, "imdb": "tt0133093", "trakt": null},
+  "kind": "movie", "title": "The Matrix", "year": 1999, "season": null, "episode": null, "device_id": null
+}' | jq '{elapsed_ms, candidates: (.candidates | length), auto_play: .auto_play.title}'
+curl -fsS http://127.0.0.1:7420/api/v1/diagnostics | jq '{needs_setup, slots, recent_resolves: .recent_resolves[:1]}'
+```
+
+**Pass:** `candidates > 0`, `auto_play` is set, `needs_setup` is `false`, and the newest
+`recent_resolves` entry has no `error`. Pass a real `device_id` to rank for that TV's codecs and audio path.
+
+Finish with a short report: install path, service manager, brain URL(s) (LAN + Tailscale), providers
+configured (names and status only), TVs connected, audio profiles, and how to open the phone remote
+(`http://<brain-lan-ip>:7420/remote`).
+
+---
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| TV/phone can't reach the brain | Host firewall | `sudo ufw allow 7420/tcp && sudo ufw allow 5353/udp` (or `firewall-cmd --add-port=7420/tcp --add-service=mdns --permanent && firewall-cmd --reload`). macOS: allow `velvet-brain` in System Settings → Network → Firewall |
+| TV never auto-discovers, but the URL works | mDNS blocked: guest Wi-Fi, AP/client isolation, mesh or VLAN split, Docker Desktop | Put TV and brain on the same main SSID/VLAN, use host networking (Linux Docker), or set the brain URL once on the TV (Step 4) |
+| Video plays, **no audio** on an optical soundbar | DD+/TrueHD over S/PDIF | Set the device to `optical_spdif` (Step 5) |
+| Remote access away from home | Not exposed beyond the LAN (good) | Install Tailscale on the brain host, `velvet config set brain.tailscale_url http://<host>.<tailnet>.ts.net:7420 --json`, consider `brain.require_auth true`, and open `/remote` over the tailnet. Never port-forward 7420 to the internet |
+| `doctor` shows `plugins: []` | `brain.plugins_dir` points at the wrong place | Binary: `~/.local/share/velvet/plugins`. Docker: built in at `/usr/share/velvet/plugins` |
+| Slot `invalid` after paste | Wrong or revoked key | Fresh `setup-url`; ask the user to re-copy from the provider's account page |
+| Slot `unreachable` | Provider outage or DNS/egress blocked | Retry later; check `curl -I https://api.themoviedb.org` from the host |
+| Device code expired | User took longer than `expires_in_secs` | Re-run `velvet auth <provider> --json` |
+| Container exits with code 73 | `./config` or `./data` not writable by the container user | `sudo chown -R $(id -u):$(id -g) config data`, then `VELVET_UID=$(id -u) VELVET_GID=$(id -g) docker compose up -d` |
+| `address already in use` on 7420 | Another brain or app holds the port | `ss -ltnp \| grep 7420` (Linux) / `lsof -i :7420` (macOS); stop the duplicate |
+| APK install fails "signatures do not match" | Earlier build signed with a different key | Uninstall Velvet on the TV first, then install again (watch history lives on the brain, so nothing is lost) |
+
+**Upgrades:** Docker `docker compose pull && docker compose up -d`. Binary: repeat Step 1a, then
+restart the service (`systemctl --user restart velvet-brain` on Linux; on macOS
+`launchctl kickstart -k gui/$(id -u)/<label>` with the label `service install --print-only` reports).
+Config and data are untouched by upgrades. Finish with `velvet doctor --json`.

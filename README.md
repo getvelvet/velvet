@@ -29,14 +29,67 @@ It does **not** transcode video. 4K HDR and Dolby Vision streams flow straight f
 
 ## Getting started
 
-### 1. Copy example config
+You need one always-on machine for the brain: a Linux box, a Raspberry Pi 4/5, a NAS that runs Docker, or a Mac. You also need the TVs you want to watch on. The brain does the heavy lifting, and the TV app finds it on your network by itself.
+
+### Install with an AI agent
+
+Paste this into Claude Code, Codex, Nanocode, Gemini CLI, OpenCode, or Cursor on the machine that'll run the brain:
+
+```text
+Set up Velvet on this machine by following https://github.com/0xBreadguy/velvet/blob/master/skills/velvet-setup/SKILL.md
+```
+
+The [setup skill](skills/velvet-setup/SKILL.md) picks Docker or a prebuilt binary for your OS, starts the brain as a background service, walks you through provider sign-in, puts the app on your TVs, and runs an end-to-end test. Your API keys never go through the agent. Real-Debrid and Trakt use a device code you approve on their site. Everything else goes into a one-time setup page served by your own brain.
+
+Want the agent to keep the skill around? Copy `skills/velvet-setup/` into `~/.claude/skills/` (Claude Code) or `~/.codex/skills/` (Codex). Agent and MCP reference: [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
+
+### Docker
+
+```bash
+git clone https://github.com/0xBreadguy/velvet.git && cd velvet
+mkdir -p config data                                   # create these yourself so you own them
+docker compose up -d                                   # multi-arch image from ghcr.io (or builds locally)
+docker compose exec velvet velvet doctor               # what's configured, what's missing, what to do next
+docker compose exec velvet velvet setup-url            # open the link to add your provider keys
+```
+
+The compose file uses host networking so TVs can auto-discover the brain over mDNS. On Docker Desktop (macOS/Windows), swap that for the commented `ports:` mapping. Config lives in `./config`, the database and artwork cache in `./data`.
+
+### Prebuilt binary
+
+Grab the tarball for your platform from [Releases](https://github.com/0xBreadguy/velvet/releases/latest): Linux x86_64, Linux arm64 (glibc 2.36+), or macOS Apple silicon. Each one ships `velvet-brain`, the provider plugins, and `SHA256SUMS.txt`. Put `velvet-brain` on your `PATH` and the plugins somewhere stable. The [skill's install step](skills/velvet-setup/SKILL.md#1a-prebuilt-binary-linux--macos) has the exact copy-paste, checksum check included.
+
+```bash
+cfg=~/.config/velvet/velvet.toml
+velvet-brain init --config $cfg                                      # scaffolds velvet.toml + secrets.toml (0600)
+velvet-brain config set brain.plugins_dir "$HOME/.local/share/velvet/plugins" --config $cfg
+velvet-brain service install --config $cfg                           # systemd on Linux, launchd on macOS
+```
+
+### Then, by hand
+
+Add `--config ~/.config/velvet/velvet.toml` for a binary install, or prefix with `docker compose exec velvet velvet` instead of `velvet-brain` for Docker.
+
+```bash
+velvet-brain doctor --probe          # health, provider status, next steps (never prints secrets)
+velvet-brain auth realdebrid         # device-code sign-in (same for trakt)
+velvet-brain setup-url               # one-time /remote#setup link for TMDb, Premiumize, TorBox, AllDebrid, MDBList
+```
+
+- **TVs:** install [`velvet-tv.apk`](https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk). On Fire TV, the Downloader app can fetch that URL directly. Or let the brain sideload it over ADB with `velvet-brain tv discover` and `velvet-brain tv sideload <tv-ip>`. Open the app and it finds the brain on its own.
+- **Phone remote:** `http://<brain-lan-ip>:7420/remote` (works over Tailscale too).
+- **Kodi history:** `velvet-brain import redlight /path/to/watched.db --dry-run`, then drop `--dry-run`.
+
+### Build from source (contributors)
+
+#### 1. Copy example config
 
 ```bash
 cp velvet.example.toml velvet.toml
 # Put your API keys in secrets.toml (chmod 600, gitignored) or VELVET_* env vars
 ```
 
-### 2. Build the whole stack
+#### 2. Build the whole stack
 
 ```bash
 ./scripts/build-all.sh
@@ -55,8 +108,11 @@ cargo test --workspace
 cd client-tv/engine && zig build test && zig build && ./zig-out/bin/velvet-sim
 ```
 
-### 3. Deploy the brain & sideload onto TVs
+Building the image yourself: `docker build -t velvet-brain .` (see the build arguments at the top of the [Dockerfile](Dockerfile)). Tagging `v*` runs [`.github/workflows/release.yml`](.github/workflows/release.yml), which publishes the binaries, the APK, and the `ghcr.io` image.
 
+#### 3. Deploy the brain & sideload onto TVs
+
+- Agent setup, CLI, MCP & API reference: [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md)
 - Always-on Linux host guide: [docs/DEPLOY-LINUX.md](docs/DEPLOY-LINUX.md)
 - System design & headless protocol: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Brand identity & surface marks: [assets/brand/BRAND.md](assets/brand/BRAND.md)
