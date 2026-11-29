@@ -246,10 +246,10 @@ is for and which HTTP contract its result mirrors.
 | `velvet_get_setup_url` | Browser handoff for API keys | none | `SetupTokenResponse`: `setup_url`, `expires_in_secs` |
 | `velvet_list_devices` | Connected TVs and remotes | none | `ConnectedDeviceSummary[]` with `profile` and `telemetry` |
 | `velvet_set_device_audio_profile` | Tune ranking for the audio path | `device_id`, `audio_output` (`optical_spdif`/`hdmi_earc`/`stereo_pcm`) | Updated `DeviceProfile` |
-| `velvet_test_resolve` | End-to-end scrape + debrid cache check + rank, no playback | title and/or ids, `kind`, optional `season`/`episode`/`device_id` | `StreamResolveResponse` summary: `elapsed_ms`, candidate counts, `auto_play` |
+| `velvet_test_resolve` | End-to-end scrape + debrid cache check + rank, no playback | `media_id`, `title`, `kind`, optional `tmdb_id`/`imdb_id`/`year`/`season`/`episode`/`device_id` | `StreamResolveResponse` summary: `elapsed_ms`, candidate counts, `auto_play`, top 10 ranked candidates |
 | `velvet_search` | Find a title | `query`, optional `kind` | `MediaItem[]` |
-| `velvet_play_on_tv` | Resolve and start playback on a TV | `device_id` + media identity | Playback acknowledgement |
-| `velvet_import_history` | History migration | `format` (`redlight`/`json`), `path`, `dry_run` | Parsed / imported / skipped counts |
+| `velvet_play_on_tv` | Send `play_media` to a TV over `/ws/remote` | `device_id`, `media_id`, optional `season`/`episode`/`stream_id` | Dispatch receipt (`sent`; delivery has no TV acknowledgement) |
+| `velvet_import_history` | Canonical JSON history migration (for Kodi Red Light SQLite, use `velvet-brain import redlight`) | `entries` or `path` (canonical JSON, ≤ 50 MiB), optional `dry_run` | Parsed / imported / skipped counts |
 
 `velvet_play_on_tv` starts playback on someone's TV. Call it only when the user asked for that.
 

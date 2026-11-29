@@ -32,6 +32,7 @@ Commands:
   service install           Install a per-user background service
   tv discover|sideload      Find TVs or install the Velvet APK
   import redlight|json      Import watch history
+  mcp                       Run the stdio MCP server for AI agents
 
 Options:
   --config PATH             Config file (default: ./velvet.toml)
@@ -66,6 +67,11 @@ pub enum Command {
         brain_url: Option<Url>,
     },
     Import(import::Options),
+    Mcp {
+        brain: Option<Url>,
+        token: Option<String>,
+        setup_token: Option<String>,
+    },
     Help(&'static str),
     Version,
 }
@@ -138,6 +144,12 @@ const SPECS: &[Spec] = &[
         usage: "import <redlight|json> PATH [--brain URL] [--dry-run] [--batch-size N] [--dump-json PATH] [--token TOKEN]\n       Use - for JSON input on stdin. VELVET_TOKEN can supply a bearer token.",
         options: &["--brain", "--batch-size", "--dump-json", "--token"],
         flags: &["--dry-run"],
+    },
+    Spec {
+        name: "mcp",
+        usage: "mcp [--brain URL] [--token TOKEN] [--setup-token TOKEN]",
+        options: &["--brain", "--token", "--setup-token"],
+        flags: &[],
     },
 ];
 
@@ -301,6 +313,11 @@ impl Invocation {
                         token: options.remove("--token"),
                     })
                 }
+                ("mcp", []) => Command::Mcp {
+                    brain: take_url(&mut options, "--brain")?,
+                    token: options.remove("--token"),
+                    setup_token: options.remove("--setup-token"),
+                },
                 _ => bail!(
                     "usage: velvet-brain {} [--config PATH] [--json]",
                     spec.usage
@@ -347,6 +364,36 @@ impl Invocation {
                 brain_url,
             } => tv::sideload(host, apk, brain_url).await?,
             Command::Import(options) => import::run(&cli, options).await?,
+            Command::Mcp {
+                brain,
+                token,
+                setup_token,
+            } => {
+                let mut config = velvet_mcp::McpConfig::from_env();
+                if let Some(url) = brain {
+                    config.brain_url = url.to_string();
+                } else if std::env::var("VELVET_BRAIN_URL")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .is_none()
+                    && let Ok(loaded) = crate::config::load(&cli)
+                {
+                    config.brain_url = local_url(&loaded.brain).to_string();
+                }
+                if let Some(token) = token {
+                    config.bearer_token = Some(token);
+                } else if config.bearer_token.is_none()
+                    && let Ok(token) = std::env::var("VELVET_TOKEN")
+                    && !token.trim().is_empty()
+                {
+                    config.bearer_token = Some(token);
+                }
+                if let Some(setup_token) = setup_token {
+                    config.setup_token = Some(setup_token);
+                }
+                velvet_mcp::run_stdio(config).await?;
+                return Ok(0);
+            }
             Command::Help(usage) => {
                 return print(
                     json,

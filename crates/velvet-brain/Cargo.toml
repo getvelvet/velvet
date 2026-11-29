@@ -27,6 +27,7 @@ url.workspace = true
 uuid.workspace = true
 velvet-artwork = { path = "../velvet-artwork" }
 velvet-db = { path = "../velvet-db" }
+velvet-mcp = { path = "../velvet-mcp" }
 velvet-plugins = { path = "../velvet-plugins" }
 velvet-proto = { path = "../velvet-proto" }
 velvet-ranker = { path = "../velvet-ranker" }

@@ -780,3 +780,77 @@ async fn auth_offline_uses_local_preflight_and_keeps_detached_sessions_on_the_br
     );
     assert!(!dir.path("secrets.toml").exists());
 }
+
+#[tokio::test]
+async fn mcp_subcommand_roundtrips_against_live_brain() {
+    let dir = Scratch::new();
+    let mut cfg = velvet_brain::config::BrainConfig::default();
+    cfg.data_dir = dir.path("data");
+    cfg.plugins_dir = dir.path("plugins");
+    cfg.secrets_path = dir.path("secrets.toml");
+    cfg.bind_addr = "127.0.0.1:0".into();
+    let state = Arc::new(
+        velvet_brain::BrainState::new(cfg, Default::default())
+            .await
+            .unwrap(),
+    );
+    state.initialize().await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    state.note_bound_addr(addr);
+    let brain_url = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        let _ = velvet_brain::http::serve(listener, state).await;
+    });
+
+    let mut child = dir
+        .command(&["mcp", "--brain", &brain_url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    for req in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"velvet_doctor","arguments":{"probe":false}}}),
+    ] {
+        stdin
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    stdin.flush().await.unwrap();
+    drop(stdin);
+
+    let init: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(init["id"], 1);
+    assert_eq!(init["result"]["serverInfo"]["name"], "velvet-mcp");
+
+    let list: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(list["id"], 2);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+
+    let doctor: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(doctor["id"], 3);
+    assert_eq!(doctor["result"]["isError"], false);
+    assert_eq!(doctor["result"]["structuredContent"]["needs_setup"], true);
+    assert!(
+        !doctor["result"]["structuredContent"]["next_steps"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("mcp process did not exit on EOF")
+        .unwrap();
+    assert!(status.success());
+    server.abort();
+}
