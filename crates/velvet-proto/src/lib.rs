@@ -277,7 +277,7 @@ pub struct SeasonEpisodesResponse {
 }
 
 /// Hardware & audio profile of a connected TV device used by the Goose stream ranker.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceProfile {
     pub device_id: String,
     pub name: String,
@@ -424,6 +424,8 @@ pub struct PairingInfo {
 /// Real-time commands sent between the lightweight web remote, brain, and TV clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// Keep the public telemetry field directly usable without an allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum RemoteEvent {
     RegisterDevice {
         profile: DeviceProfile,
@@ -453,6 +455,8 @@ pub enum RemoteEvent {
         device_name: String,
         screen: String,
         now_playing: Option<NowPlayingState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telemetry: Option<DeviceTelemetry>,
     },
     DeviceList {
         devices: Vec<ConnectedDeviceSummary>,
@@ -486,7 +490,7 @@ pub enum PlaybackAction {
     SubtitleTrackNext,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NowPlayingState {
     pub media_id: String,
     pub title: String,
@@ -497,7 +501,7 @@ pub struct NowPlayingState {
     pub stream_badge: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConnectedDeviceSummary {
     pub device_id: String,
     pub name: String,
@@ -507,4 +511,213 @@ pub struct ConnectedDeviceSummary {
     /// Last screen the TV reported via `device_state` (e.g. "home", "detail").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<DeviceTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<DeviceProfile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceTelemetry {
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_output: Option<String>,
+    pub width: Option<u16>,
+    pub height: Option<u16>,
+    #[serde(default)]
+    pub dropped_frames: u64,
+    pub last_error: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiErrorBody {
+    pub code: String,
+    pub error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderSlotStatus {
+    pub slot: String,
+    pub configured: bool,
+    pub label: String,
+    pub role: String,
+    pub status: ProviderStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderStatus {
+    Missing,
+    Unchecked,
+    Ok,
+    Invalid,
+    Unreachable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolveTrace {
+    pub timestamp: DateTime<Utc>,
+    pub media_id: String,
+    pub title: String,
+    pub device_id: Option<String>,
+    pub elapsed_ms: u64,
+    pub candidate_count: usize,
+    pub cached_count: usize,
+    pub selected_title: Option<String>,
+    pub selected_score: Option<i32>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsReport {
+    pub version: String,
+    pub brain_name: String,
+    pub uptime_secs: u64,
+    pub lan_url: String,
+    pub tailscale_url: Option<String>,
+    pub require_auth: bool,
+    pub needs_setup: bool,
+    pub ranker: String,
+    pub plugins: Vec<DiagnosticPlugin>,
+    pub slots: Vec<ProviderSlotStatus>,
+    pub devices: Vec<ConnectedDeviceSummary>,
+    pub recent_resolves: Vec<ResolveTrace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticPlugin {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupSlotInfo {
+    pub slot: String,
+    pub label: String,
+    pub role: String,
+    pub auth_mode: String,
+    pub docs_url: String,
+    pub configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupStatusResponse {
+    pub needs_setup: bool,
+    pub require_auth: bool,
+    pub slots: Vec<SetupSlotInfo>,
+}
+
+fn default_persist() -> bool {
+    true
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct SetupSecretUpdateRequest {
+    pub slot: String,
+    /// Absent means no value was supplied. Explicit null clears the slot.
+    #[serde(
+        default,
+        alias = "secret",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_secret"
+    )]
+    pub value: Option<Option<String>>,
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default)]
+    pub validate: bool,
+    #[serde(default = "default_persist")]
+    pub persist: bool,
+}
+
+fn present_secret<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupSecretUpdateResponse {
+    pub slot: String,
+    pub configured: bool,
+    pub persisted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validated: Option<bool>,
+    pub needs_setup: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct SetupValidateRequest {
+    pub slot: String,
+    /// Omit this to check the current credential.
+    #[serde(alias = "secret")]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupValidateResponse {
+    pub slot: String,
+    pub valid: bool,
+    pub status: ProviderStatus,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct DeviceAuthStartRequest {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceAuthStartResponse {
+    pub session_id: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_in_secs: u64,
+    pub interval_secs: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct DeviceAuthPollRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceAuthStatus {
+    Pending,
+    Authorized,
+    Expired,
+    Denied,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceAuthPollResponse {
+    pub status: DeviceAuthStatus,
+    pub retry_after_secs: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SetupTokenResponse {
+    pub token: String,
+    pub expires_in_secs: u64,
+    pub setup_url: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeviceProfilePatchRequest {
+    pub name: Option<String>,
+    pub model: Option<String>,
+    pub max_width: Option<u16>,
+    pub max_height: Option<u16>,
+    pub supports_hevc: Option<bool>,
+    pub supports_av1: Option<bool>,
+    pub supports_dolby_vision: Option<bool>,
+    pub supports_hdr10: Option<bool>,
+    pub audio_output: Option<AudioOutputProfile>,
+    pub max_bitrate_mbps: Option<u16>,
 }

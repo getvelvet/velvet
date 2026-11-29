@@ -2,6 +2,7 @@ package dev.bread.velvet
 
 import android.os.Handler
 import android.os.Looper
+import android.util.AtomicFile
 import android.util.Log
 import okhttp3.Cache
 import okhttp3.Call
@@ -32,15 +33,39 @@ import java.util.concurrent.TimeUnit
 class VelvetBrainClient(
     cacheDir: File,
     private val stateDir: File,
-    private val profile: VelvetDeviceProfile,
+    @Volatile private var profile: VelvetDeviceProfile,
     private val listener: Listener,
 ) {
+    /** Worker-thread-parsed catalog response along with its precomputed artwork plan. */
+    data class ParsedPayload(
+        val raw: String,
+        val json: JSONObject,
+        val artPlan: List<ArtRequest> = emptyList(),
+        val titleTags: Set<String>? = null,
+    )
+
+    /** Worker-thread-parsed stream resolve response with pre-prepared engine JSON. */
+    data class ResolvedStreams(
+        val raw: String,
+        val json: JSONObject,
+        val engineJson: String,
+    )
+
     interface Listener {
         fun onHome(json: String, home: JSONObject, cached: Boolean)
+
+        /** Optional overload carrying an [ArtworkPlan] built off the main thread. */
+        fun onHome(json: String, home: JSONObject, artPlan: List<ArtRequest>, cached: Boolean) {
+            onHome(json, home, cached)
+        }
 
         fun onStatus(status: Status)
 
         fun onPairing(info: JSONObject)
+
+        fun onEnrollmentRequired(fingerprint: String) {}
+
+        fun onBrainVerified() {}
 
         fun onRemoteCommand(command: RemoteCommand)
 
@@ -60,10 +85,31 @@ class VelvetBrainClient(
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
 
-    /** Stream resolution fans out to several scrapers, so it gets longer to answer. */
-    private val slow = http.newBuilder().readTimeout(45, TimeUnit.SECONDS).build()
+    /** Private API calls stay on the verified Brain and keep credentials out of the HTTP cache. */
+    private val api = http.newBuilder()
+        .cache(null)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
 
-    private val socketClient = http.newBuilder().pingInterval(20, TimeUnit.SECONDS).build()
+    /** Stream resolution fans out to several scrapers, so it gets longer to answer. */
+    private val slow = api.newBuilder().readTimeout(45, TimeUnit.SECONDS).build()
+
+    private val socketClient = api.newBuilder().pingInterval(20, TimeUnit.SECONDS).build()
+
+    /**
+     * For brains found on the LAN: uncached and quick to give up, as most guesses are cheap.
+     * Redirects aren't followed, so the candidate address has to answer `/health` itself
+     * instead of pointing at some other server that does.
+     */
+    private val probeClient = http.newBuilder()
+        .cache(null)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
+        .callTimeout(5, TimeUnit.SECONDS)
+        .build()
 
     var baseUrl: String = ""
         private set
@@ -79,7 +125,15 @@ class VelvetBrainClient(
     private var liveHomeShown = false
 
     private val retryHome = Runnable { refreshHome() }
-    private val retrySocket = Runnable { openSocket() }
+    private val retrySocket = Runnable { prepareSession() }
+    private val trustFile = AtomicFile(File(stateDir, "brain-trust.json"))
+    private var verified = false
+    private var bearer: String? = null
+    private var enrollment: BrainIdentity.Proof? = null
+    private var allowRepin = false
+
+    private data class Trust(val fingerprint: String, val token: String?)
+    private class HttpFailure(val status: Int, path: String) : IOException("HTTP $status $path")
 
     private class Backoff {
         private var delayMs = 1_000L
@@ -89,19 +143,24 @@ class VelvetBrainClient(
         }
     }
 
-    fun start(brainUrl: String) {
+    /**
+     * Connects to [brainUrl]. The first Brain this TV verifies is pinned by its P-256 key, and
+     * any other key is refused. [allowRepin] is the one exception: an operator deliberately
+     * retargeted the TV over ADB ([ProvisioningReceiver]), so the next Brain to prove its
+     * identity replaces the pin (and any bearer bound to the old one). It lasts until a Brain
+     * verifies; discovery and launch extras never set it.
+     */
+    fun start(brainUrl: String, allowRepin: Boolean = false) {
         stop()
         baseUrl = brainUrl
+        this.allowRepin = allowRepin
         running = true
         homeRetry = Backoff()
         socketRetry = Backoff()
         liveHomeShown = false
         publishStatus()
         loadCachedHome()
-        refreshHome()
-        fetchPairing()
-        registerDevice()
-        openSocket()
+        prepareSession()
     }
 
     /** Stops listening. In-flight POSTs (the final progress report) still complete. */
@@ -115,6 +174,9 @@ class VelvetBrainClient(
         socketOpen = false
         reachable = false
         lastError = null
+        verified = false
+        bearer = null
+        enrollment = null
     }
 
     fun shutdown() {
@@ -122,20 +184,182 @@ class VelvetBrainClient(
         disk.shutdown()
     }
 
+    private fun verifyIdentity(done: (Result<BrainIdentity.Proof>) -> Unit) {
+        val nonce = BrainIdentity.nonce()
+        val body = JSONObject().put("nonce", BrainIdentity.encodeHex(nonce))
+        // Silent: the host answering is not yet "the Brain is reachable". Status changes only once
+        // the proof is accepted (registration) or refused (sessionFailed), so LAN discovery never
+        // sees a wrong-key host flicker to reachable and back.
+        controlPost("/api/v1/identity/challenge", body, null, publish = false) { result ->
+            done(result.mapCatching { BrainIdentity.verify(nonce, JSONObject(it)) })
+        }
+    }
+
+    private fun prepareSession() {
+        if (!running) return
+        verifyIdentity { result ->
+            result.onFailure { sessionFailed(it) }.onSuccess { proof ->
+                val expected = epoch
+                val repin = allowRepin
+                disk.execute {
+                    val trust = runCatching {
+                        val saved = readTrust()
+                        val kept = when {
+                            saved == null -> null
+                            saved.fingerprint == proof.fingerprint -> saved
+                            repin -> null // operator retargeted this TV; the old pin and bearer go
+                            else -> throw IllegalArgumentException(
+                                "Brain identity changed. Check the configured Brain address.",
+                            )
+                        }
+                        if (kept == null && !proof.requireAuth) {
+                            writeTrust(Trust(proof.fingerprint, null))
+                        }
+                        kept
+                    }
+                    main.post {
+                        if (expected != epoch) return@post
+                        trust.onFailure { sessionFailed(it) }.onSuccess {
+                            checkRegistration(proof, it?.token)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun checkRegistration(proof: BrainIdentity.Proof, token: String?) {
+        if (proof.requireAuth && token == null) {
+            requestEnrollment(proof)
+            return
+        }
+        controlPost("/api/v1/devices/register", profile.toJson(), token, publish = false) { result ->
+            result.onSuccess {
+                bearer = token
+                verified = true
+                enrollment = null
+                allowRepin = false
+                reachable = true
+                lastError = null
+                publishStatus()
+                listener.onBrainVerified()
+                refreshHome()
+                fetchPairing()
+                openSocket()
+            }.onFailure {
+                if (it is HttpFailure && it.status == 401) {
+                    requestEnrollment(proof)
+                } else {
+                    sessionFailed(it)
+                }
+            }
+        }
+    }
+
+    private fun requestEnrollment(proof: BrainIdentity.Proof) {
+        enrollment = proof
+        reachable = true // the pinned (or first) Brain answered; it just wants this TV enrolled
+        lastError = "TV enrollment required"
+        publishStatus()
+        listener.onEnrollmentRequired(proof.fingerprint)
+    }
+
+    fun enroll(code: String, done: (Result<Unit>) -> Unit) {
+        val pending = enrollment
+            ?: return done(Result.failure(IOException("Brain enrollment is unavailable")))
+        if (!code.matches(Regex("[0-9]{8}"))) {
+            return done(Result.failure(IOException("Enter the eight-digit TV pairing code")))
+        }
+        // Check the pin again before sending the code, including after the dialog has been idle.
+        verifyIdentity { result ->
+            val proof = result.getOrElse { return@verifyIdentity done(Result.failure(it)) }
+            if (proof.fingerprint != pending.fingerprint) {
+                return@verifyIdentity done(Result.failure(IOException("Brain identity changed")))
+            }
+            val body = JSONObject()
+                .put("code", code)
+                .put("role", "tv")
+                .put("device_id", profile.deviceId)
+                .put("device_name", profile.name)
+            controlPost("/api/v1/pairing/exchange", body, null) { exchange ->
+                val token = exchange.mapCatching {
+                    JSONObject(it).getString("token").also { token ->
+                        require(token.matches(Regex("[0-9a-f]{64}"))) { "Invalid TV credential" }
+                    }
+                }.getOrElse {
+                    val message = when ((it as? HttpFailure)?.status) {
+                        403 -> "That code was rejected. Read the current TV pairing code on the Brain host."
+                        409 -> "This TV ID is already enrolled. Clear Velvet’s app storage to enroll with a new ID."
+                        429 -> "Too many pairing attempts. Wait a minute and try again."
+                        else -> null
+                    }
+                    return@controlPost done(Result.failure(if (message == null) it else IOException(message)))
+                }
+                val expected = epoch
+                disk.execute {
+                    val saved = runCatching { writeTrust(Trust(proof.fingerprint, token)) }
+                    main.post {
+                        if (expected != epoch) return@post
+                        done(saved)
+                        if (saved.isSuccess) checkRegistration(proof, token)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun readTrust(): Trust? {
+        val bytes = try {
+            trustFile.readFully()
+        } catch (e: java.io.FileNotFoundException) {
+            if (!trustFile.baseFile.exists()) return null
+            throw e
+        }
+        val json = JSONObject(bytes.toString(Charsets.UTF_8))
+        return Trust(json.getString("fingerprint"), json.optString("token").ifEmpty { null })
+    }
+
+    private fun writeTrust(trust: Trust) {
+        val json = JSONObject().put("fingerprint", trust.fingerprint).put("token", trust.token)
+        val writer = trustFile.startWrite()
+        try {
+            writer.write(json.toString().toByteArray(Charsets.UTF_8))
+            trustFile.finishWrite(writer)
+        } catch (e: IOException) {
+            trustFile.failWrite(writer)
+            throw e
+        }
+    }
+
+    private fun sessionFailed(error: Throwable) {
+        reachable = false
+        lastError = error.message ?: "Brain verification failed"
+        publishStatus()
+        main.postDelayed(retrySocket, socketRetry.next())
+    }
+
     // ---- Home ---------------------------------------------------------------------------
 
     fun refreshHome() {
-        if (!running) return
+        if (!verified) return
         main.removeCallbacks(retryHome)
         val generation = ++homeGeneration
-        getText("/api/v1/home") { result ->
-            if (generation != homeGeneration) return@getText // a newer refresh superseded this
-            result.mapCatching { it to JSONObject(it) }
-                .onSuccess { (text, home) ->
+        val url = BrainUrls.resolve(baseUrl, "/api/v1/home") ?: return
+        execute(
+            api,
+            Request.Builder().url(url).build(),
+            parse = { text ->
+                val home = JSONObject(text)
+                ParsedPayload(text, home, ArtworkPlan.forHome(home))
+            },
+        ) { result ->
+            if (generation != homeGeneration) return@execute // a newer refresh superseded this
+            result
+                .onSuccess { payload ->
                     homeRetry.reset()
                     liveHomeShown = true
-                    listener.onHome(text, home, false)
-                    saveCachedHome(text)
+                    listener.onHome(payload.raw, payload.json, payload.artPlan, false)
+                    saveCachedHome(payload.raw)
                 }
                 .onFailure { main.postDelayed(retryHome, homeRetry.next()) }
         }
@@ -159,10 +383,11 @@ class VelvetBrainClient(
             } catch (_: JSONException) {
                 return@execute
             }
+            val artPlan = ArtworkPlan.forHome(home)
             main.post {
                 // Never overwrite a live snapshot that beat the disk read.
                 if (expected == epoch && !liveHomeShown) {
-                    listener.onHome(text, home, true)
+                    listener.onHome(text, home, artPlan, true)
                 }
             }
         }
@@ -184,16 +409,41 @@ class VelvetBrainClient(
     // ---- REST ---------------------------------------------------------------------------
 
     fun fetchPairing(onFailure: ((Throwable) -> Unit)? = null) {
-        getText("/api/v1/pairing") { result ->
-            result.mapCatching { JSONObject(it) }
+        val url = BrainUrls.resolve(baseUrl, "/api/v1/pairing")
+            ?: return onFailure?.invoke(IOException("Bad brain URL")) ?: Unit
+        execute(api, Request.Builder().url(url).build(), parse = ::JSONObject) { result ->
+            result
                 .onSuccess { listener.onPairing(it) }
                 .onFailure { onFailure?.invoke(it) }
         }
     }
 
-    fun registerDevice() {
-        post(http, "/api/v1/devices/register", profile.toJson()) { result ->
+    /** Re-registers the active profile on the verified Brain, carrying the enrolled TV bearer if any. */
+    private fun registerDevice() {
+        if (!verified) return
+        controlPost("/api/v1/devices/register", profile.toJson(), bearer) { result ->
             result.onFailure { Log.w(TAG, "Device registration failed: ${it.message}") }
+        }
+    }
+
+    /** Updates the active TV profile (e.g. Audio output change) and re-registers with Brain immediately. */
+    fun updateProfile(next: VelvetDeviceProfile) {
+        profile = next
+        if (!running) return
+        registerDevice()
+        if (socketOpen) {
+            socket?.send(
+                JSONObject().put("type", "register_device").put("profile", profile.toJson()).toString(),
+            )
+        }
+    }
+
+    /** Evicts HTTP/artwork disk cache and cached home snapshots without affecting Brain watch progress. */
+    fun clearCaches() {
+        disk.execute {
+            runCatching { http.cache?.evictAll() }
+            stateDir.listFiles { file -> file.name.startsWith("home-") && file.name.endsWith(".json") }
+                ?.forEach { runCatching { it.delete() } }
         }
     }
 
@@ -201,66 +451,109 @@ class VelvetBrainClient(
         val url = "$baseUrl/api/v1/search".toHttpUrlOrNull()
             ?.newBuilder()?.addQueryParameter("q", query)?.build()
             ?: return done(Result.failure(IOException("Bad brain URL")))
-        execute(http, Request.Builder().url(url).build()) { result ->
-            done(result.mapCatching { JSONArray(it) })
-        }
+        execute(api, Request.Builder().url(url).build(), parse = ::JSONArray, done = done)
     }
 
     fun fetchMedia(mediaId: String, done: (Result<JSONObject>) -> Unit) {
         val url = "$baseUrl/api/v1/media".toHttpUrlOrNull()?.newBuilder()?.addPathSegment(mediaId)?.build()
             ?: return done(Result.failure(IOException("Bad brain URL")))
-        execute(http, Request.Builder().url(url).build()) { result ->
-            done(result.mapCatching { JSONObject(it) })
-        }
+        execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, done = done)
     }
 
-    // Each of these returns the raw JSON for the engine along with the parsed object.
+    // Each of these parses on OkHttp's worker thread and returns raw JSON, parsed object, and art plan.
 
     /** `DiscoveryCatalog`. */
     fun fetchDiscovery(onResult: (Result<Pair<String, JSONObject>>) -> Unit) {
-        getObject(http, apiUrl("discovery"), onResult)
+        getObject(api, apiUrl("discovery"), onResult)
     }
 
     /** `FeedPageResponse`. The brain fans out to plugins, so these get the patient client. */
-    fun fetchFeed(feed: String, page: Int, onResult: (Result<Pair<String, JSONObject>>) -> Unit) {
+    fun fetchFeed(feed: String, page: Int, onResult: (Result<ParsedPayload>) -> Unit) {
         // A dot segment would climb out of /feed/.
         if (feed == "." || feed == "..") return onResult(Result.failure(IOException("Bad feed id")))
         // Path-segment encoding leaves the ":" in "genre:movie:53" alone.
         val url = apiUrl("feed", feed)?.newBuilder()?.addQueryParameter("page", page.toString())?.build()
-        getObject(slow, url, onResult)
+            ?: return onResult(Result.failure(IOException("Bad brain URL")))
+        execute(
+            slow,
+            Request.Builder().url(url).build(),
+            parse = { raw ->
+                val json = JSONObject(raw)
+                ParsedPayload(
+                    raw = raw,
+                    json = json,
+                    artPlan = ArtworkPlan.forFeedPage(json),
+                    titleTags = ResponseCache.feedTitles(json).takeIf { it.isNotEmpty() },
+                )
+            },
+            done = onResult,
+        )
     }
 
     /** `SeriesDetailResponse`. */
-    fun fetchSeries(tmdbId: Long, onResult: (Result<Pair<String, JSONObject>>) -> Unit) {
-        getObject(slow, apiUrl("series", tmdbId.toString()), onResult)
+    fun fetchSeries(tmdbId: Long, onResult: (Result<ParsedPayload>) -> Unit) {
+        val url = apiUrl("series", tmdbId.toString())
+            ?: return onResult(Result.failure(IOException("Bad brain URL")))
+        execute(
+            slow,
+            Request.Builder().url(url).build(),
+            parse = { raw ->
+                val json = JSONObject(raw)
+                ParsedPayload(raw = raw, json = json, artPlan = ArtworkPlan.forSeries(json))
+            },
+            done = onResult,
+        )
     }
 
     /** `SeasonEpisodesResponse`. */
-    fun fetchSeason(tmdbId: Long, season: Int, onResult: (Result<Pair<String, JSONObject>>) -> Unit) {
-        getObject(slow, apiUrl("series", tmdbId.toString(), "season", season.toString()), onResult)
+    fun fetchSeason(tmdbId: Long, season: Int, onResult: (Result<ParsedPayload>) -> Unit) {
+        val url = apiUrl("series", tmdbId.toString(), "season", season.toString())
+            ?: return onResult(Result.failure(IOException("Bad brain URL")))
+        execute(
+            slow,
+            Request.Builder().url(url).build(),
+            parse = { raw ->
+                val json = JSONObject(raw)
+                ParsedPayload(raw = raw, json = json, artPlan = ArtworkPlan.forSeason(json))
+            },
+            done = onResult,
+        )
     }
 
-    /** Returns the raw `StreamResolveResponse` JSON. */
-    fun resolveStreams(request: JSONObject, done: (Result<String>) -> Unit) {
-        post(slow, "/api/v1/streams/resolve", request, done)
+    /** Parses `StreamResolveResponse` and prepares the trimmed engine JSON off the main thread. */
+    fun resolveStreams(request: JSONObject, done: (Result<ResolvedStreams>) -> Unit) {
+        post(
+            slow,
+            "/api/v1/streams/resolve",
+            request,
+            parse = { raw ->
+                val json = JSONObject(raw)
+                val empty = (json.optJSONArray("candidates")?.length() ?: 0) == 0
+                val engineJson = if (empty) "" else StreamPayloads.prepareForEngine(json)
+                ResolvedStreams(raw, json, engineJson)
+            },
+            done = done,
+        )
     }
 
     fun playStream(request: JSONObject, done: (Result<JSONObject>) -> Unit) {
-        post(slow, "/api/v1/streams/play", request) { result -> done(result.mapCatching { JSONObject(it) }) }
+        post(slow, "/api/v1/streams/play", request, parse = ::JSONObject, done = done)
     }
 
     fun fetchTrailer(ref: MediaRef, done: (Result<JSONObject>) -> Unit) {
         val tmdb = ref.tmdbId ?: return done(Result.failure(IOException("No TMDb id")))
-        getText("/api/v1/trailer/${ref.kind}/$tmdb") { result -> done(result.mapCatching { JSONObject(it) }) }
+        val url = BrainUrls.resolve(baseUrl, "/api/v1/trailer/${ref.kind}/$tmdb")
+            ?: return done(Result.failure(IOException("Bad brain URL")))
+        execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, done = done)
     }
 
     /** For a `play_trailer` command that carries the trailer endpoint rather than a stream. */
     fun fetchTrailerAt(url: String, done: (Result<JSONObject>) -> Unit) {
-        execute(http, Request.Builder().url(url).build()) { result -> done(result.mapCatching { JSONObject(it) }) }
+        execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, done = done)
     }
 
     fun postProgress(progress: JSONObject, done: () -> Unit = {}) {
-        post(http, "/api/v1/progress", progress) { result ->
+        post(api, "/api/v1/progress", progress, parse = { it }) { result ->
             result.onSuccess { done() }
                 .onFailure { Log.w(TAG, "Progress upsert failed: ${it.message}") }
         }
@@ -274,42 +567,87 @@ class VelvetBrainClient(
 
     private fun getObject(client: OkHttpClient, url: HttpUrl?, done: (Result<Pair<String, JSONObject>>) -> Unit) {
         if (url == null) return done(Result.failure(IOException("Bad brain URL")))
-        execute(client, Request.Builder().url(url).build()) { result ->
-            done(result.mapCatching { it to JSONObject(it) })
-        }
+        execute(client, Request.Builder().url(url).build(), parse = { it to JSONObject(it) }, done = done)
     }
 
-    private fun getText(path: String, done: (Result<String>) -> Unit) {
-        val url = BrainUrls.resolve(baseUrl, path) ?: return done(Result.failure(IOException("Bad brain URL")))
-        execute(http, Request.Builder().url(url).build(), done)
-    }
-
-    private fun post(client: OkHttpClient, path: String, body: JSONObject, done: (Result<String>) -> Unit) {
+    private fun <T> post(
+        client: OkHttpClient,
+        path: String,
+        body: JSONObject,
+        parse: (String) -> T,
+        done: (Result<T>) -> Unit,
+    ) {
         val url = BrainUrls.resolve(baseUrl, path) ?: return done(Result.failure(IOException("Bad brain URL")))
         val request = Request.Builder().url(url).post(body.toString().toRequestBody(JSON)).build()
-        execute(client, request, done)
+        execute(client, request, parse, done)
     }
 
-    private fun execute(client: OkHttpClient, request: Request, done: (Result<String>) -> Unit) {
-        val expected = epoch
-        // Only requests aimed at the brain say anything about whether it is reachable.
+    private fun controlPost(
+        path: String,
+        body: JSONObject,
+        token: String?,
+        publish: Boolean = true,
+        done: (Result<String>) -> Unit,
+    ) {
+        val url = BrainUrls.resolve(baseUrl, path) ?: return done(Result.failure(IOException("Bad Brain URL")))
+        val request = Request.Builder().url(url).post(body.toString().toRequestBody(JSON))
+        if (token != null) request.header("Authorization", "Bearer $token")
+        executeRequest(api, request.build(), publish, { it }, done)
+    }
+
+    /** Brain API call: gated on verification, carries the enrolled bearer to the Brain only. */
+    private fun <T> execute(
+        client: OkHttpClient,
+        request: Request,
+        parse: (String) -> T,
+        done: (Result<T>) -> Unit,
+    ) {
+        if (!verified) return done(Result.failure(IOException("Waiting for Brain verification")))
         val toBrain = request.url.toString().startsWith("$baseUrl/")
+        val token = bearer
+        val authenticated = if (toBrain && token != null) {
+            request.newBuilder().header("Authorization", "Bearer $token").build()
+        } else {
+            request
+        }
+        executeRequest(client, authenticated, toBrain, parse, done)
+    }
+
+    /**
+     * Runs [request] and parses the bounded body with [parse] on OkHttp's worker thread (JSON
+     * and artwork plans stay off the main thread). [toBrain] lets the outcome update status.
+     */
+    private fun <T> executeRequest(
+        client: OkHttpClient,
+        request: Request,
+        toBrain: Boolean,
+        parse: (String) -> T,
+        done: (Result<T>) -> Unit,
+    ) {
+        val expected = epoch
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 finish(Result.failure(e), networkError = e.message ?: e.javaClass.simpleName)
             }
 
             override fun onResponse(call: Call, response: Response) {
-                val result = try {
-                    response.use {
+                val result: Result<T> = try {
+                    val text = response.use {
                         if (it.isSuccessful) {
                             val body = it.body
-                            Result.success(
-                                if (body == null) "" else BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES),
-                            )
+                            if (body == null) "" else BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES)
                         } else {
-                            Result.failure(IOException("HTTP ${it.code} ${request.url.encodedPath}"))
+                            return finish(
+                                Result.failure(HttpFailure(it.code, request.url.encodedPath)),
+                                networkError = null,
+                            )
                         }
+                    }
+                    // Parse JSON and compute artwork plans on OkHttp's worker thread before posting to main.
+                    try {
+                        Result.success(parse(text))
+                    } catch (e: Exception) {
+                        Result.failure(e) // malformed JSON: the brain answered, the payload is bad
                     }
                 } catch (e: ResponseTooLargeException) {
                     Result.failure(e) // it answered, so the brain is reachable
@@ -319,7 +657,7 @@ class VelvetBrainClient(
                 finish(result, networkError = null)
             }
 
-            private fun finish(result: Result<String>, networkError: String?) {
+            private fun finish(result: Result<T>, networkError: String?) {
                 main.post {
                     if (expected != epoch) return@post
                     if (toBrain) {
@@ -333,6 +671,37 @@ class VelvetBrainClient(
         })
     }
 
+    /**
+     * Asks [base] for `GET /health` (auth-exempt on the brain) and hands the main thread its
+     * [HealthReply], or null unless it said exactly `"status": "ok"` (see [HealthReplies]).
+     * It deliberately sits outside [epoch] and never touches this client's status: [base] is
+     * a candidate, not the brain in use.
+     */
+    fun probeHealth(base: String, done: (HealthReply?) -> Unit) {
+        val url = BrainUrls.resolve(base, "/health")?.takeIf { BrainUrls.isHttp(it) }
+        if (url == null) {
+            main.post { done(null) }
+            return
+        }
+        probeClient.newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                main.post { done(null) }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val reply = try {
+                    response.use {
+                        val body = it.body?.takeIf { _ -> it.isSuccessful }?.let { b -> BoundedBody.text(b, MAX_HEALTH_BYTES) }
+                        HealthReplies.parse(it.isSuccessful, body)
+                    }
+                } catch (_: IOException) {
+                    null
+                }
+                main.post { done(reply) }
+            }
+        })
+    }
+
     // ---- /ws/remote ---------------------------------------------------------------------
 
     /** Sends a `RemoteEvent`; dropped silently while disconnected. */
@@ -341,12 +710,14 @@ class VelvetBrainClient(
     }
 
     private fun openSocket() {
-        if (!running) return
+        if (!verified) return
         main.removeCallbacks(retrySocket)
         val url = BrainUrls.resolve(baseUrl, "/ws/remote") ?: return
         val expected = epoch
+        val request = Request.Builder().url(url)
+        bearer?.let { request.header("Authorization", "Bearer $it") }
         socket = socketClient.newWebSocket(
-            Request.Builder().url(url).build(),
+            request.build(),
             object : WebSocketListener() {
                 private fun onMain(webSocket: WebSocket, block: () -> Unit) {
                     main.post { if (expected == epoch && socket === webSocket) block() }
@@ -361,15 +732,13 @@ class VelvetBrainClient(
                         JSONObject().put("type", "register_device").put("profile", profile.toJson()).toString(),
                     )
                     publishStatus()
-                    // Anything may have changed while we were away.
-                    refreshHome()
-                    fetchPairing()
-                    registerDevice()
                     listener.onRemoteConnected()
                 }
 
-                override fun onMessage(webSocket: WebSocket, text: String) = onMain(webSocket) {
-                    RemoteCommand.parse(text, profile.deviceId)?.let { listener.onRemoteCommand(it) }
+                // Parsed on OkHttp's reader thread; only the dispatch hops to main.
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val command = RemoteCommand.parse(text, profile.deviceId) ?: return
+                    onMain(webSocket) { listener.onRemoteCommand(command) }
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -377,17 +746,24 @@ class VelvetBrainClient(
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) =
-                    onMain(webSocket) { socketDropped("closed ($code)") }
+                    onMain(webSocket) { socketDropped("closed ($code)", hostAnswered = true) }
 
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
-                    onMain(webSocket) { socketDropped(t.message ?: t.javaClass.simpleName) }
+                // No response at all means the host itself is gone (refused, reset, timed
+                // out). An HTTP answer, even a 404 or 401, means it is up, just not upgrading.
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = onMain(webSocket) {
+                    socketDropped(t.message ?: t.javaClass.simpleName, hostAnswered = response != null)
+                }
             },
         )
     }
 
-    private fun socketDropped(reason: String) {
+    private fun socketDropped(reason: String, hostAnswered: Boolean) {
         socket = null
         socketOpen = false
+        reachable = hostAnswered
+        verified = false
+        bearer = null
+        main.removeCallbacks(retryHome)
         lastError = reason
         publishStatus()
         if (running) main.postDelayed(retrySocket, socketRetry.next())
@@ -399,6 +775,7 @@ class VelvetBrainClient(
 
     private companion object {
         const val TAG = "VelvetBrain"
+        const val MAX_HEALTH_BYTES = 64L * 1024
         val JSON = "application/json; charset=utf-8".toMediaType()
     }
 }

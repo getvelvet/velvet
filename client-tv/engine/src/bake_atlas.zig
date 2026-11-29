@@ -20,13 +20,14 @@ const FONT_BLOBS = [text.FONT_COUNT][]const u8{
 
 const ATLAS_W = text.ATLAS_W;
 const ATLAS_H = text.ATLAS_H;
+const lz4 = @import("atlas_lz4.zig");
 const KERN_N = text.KERN_N;
 const GLYPHS_PER_FACE = text.GLYPHS_PER_FACE;
 
 const Baked = struct {
     faces: [text.BAKED_SPECS.len]text.BakedFace,
     kern: [text.FONT_COUNT][KERN_N * KERN_N]i16,
-    bitmap: []u8, // ATLAS_W * ATLAS_H
+    bitmap: []u8,
     used_rows: usize,
     overflow_glyphs: usize,
     missing_glyphs: usize,
@@ -136,12 +137,13 @@ fn bake(allocator: std.mem.Allocator) !*Baked {
         pen_x += r.w + 1;
         row_h = @max(row_h, r.h);
     }
-    out.used_rows = @min(pen_y + row_h, ATLAS_H);
+    out.used_rows = @min(pen_y + row_h, ATLAS_H - 1);
 
-    out.bitmap = try allocator.alloc(u8, ATLAS_W * ATLAS_H);
+    const atlas_height = std.mem.alignForward(usize, out.used_rows + 1, 8);
+    out.bitmap = try allocator.alloc(u8, ATLAS_W * atlas_height);
     @memset(out.bitmap, 0);
     const aw: f32 = @floatFromInt(ATLAS_W);
-    const ah: f32 = @floatFromInt(ATLAS_H);
+    const ah: f32 = @floatFromInt(atlas_height);
     for (rects.items) |r| {
         const face = &out.faces[r.face];
         const g = &face.glyphs[r.gi];
@@ -174,15 +176,13 @@ pub fn main() !void {
     const baked = try bake(arena);
     if (baked.overflow_glyphs > 0) std.debug.print("velvet-bake-atlas: warning: {d} glyphs overflowed the atlas (routed to fallback)\n", .{baked.overflow_glyphs});
 
-    const used_bytes = baked.bitmap[0 .. ATLAS_W * baked.used_rows];
-    var compressed = std.ArrayList(u8).init(arena);
-    var src = std.io.fixedBufferStream(used_bytes);
-    try std.compress.zlib.compress(src.reader(), compressed.writer(), .{ .level = .best });
+    var compressed = try lz4.compress(arena, baked.bitmap);
+    defer compressed.deinit();
 
     var blob = std.ArrayList(u8).init(arena);
     try text.writeAtlasPrefix(blob.writer(), .{
         .atlas_w = ATLAS_W,
-        .atlas_h = ATLAS_H,
+        .atlas_h = @intCast(baked.bitmap.len / ATLAS_W),
         .used_rows = @intCast(baked.used_rows),
         .overflow_glyphs = @intCast(baked.overflow_glyphs),
         .missing_glyphs = @intCast(baked.missing_glyphs),

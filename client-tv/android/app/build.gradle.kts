@@ -4,7 +4,8 @@ plugins {
 }
 
 // Override at build time with -PvelvetBrainUrl=http://host:7420. The default works with
-// `adb reverse tcp:7420 tcp:7420`; at runtime `--es brain_url ...` wins and is remembered.
+// `adb reverse tcp:7420 tcp:7420`. At runtime a provisioned brain_url wins and is remembered
+// (ProvisioningReceiver over ADB; debug builds also take `--es brain_url` on launch).
 val defaultBrainUrl: String =
     (project.findProperty("velvetBrainUrl") as String?) ?: "http://127.0.0.1:7420"
 
@@ -29,6 +30,8 @@ android {
 
     buildTypes {
         release {
+            // Sideloadable TV release build signed with the local debug keystore.
+            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -72,7 +75,8 @@ dependencies {
     val media3 = "1.4.1" // newest line that still builds against compileSdk 34
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
-    implementation("androidx.media3:media3-datasource:$media3") // DefaultHttpDataSource
+    // OkHttpDataSource: the player's HTTP goes through PlaybackHttp's DNS and redirect guards.
+    implementation("androidx.media3:media3-datasource-okhttp:$media3")
     implementation("androidx.media3:media3-ui:$media3") // AspectRatioFrameLayout + SubtitleView
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 

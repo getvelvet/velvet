@@ -9,6 +9,8 @@ pub const AppState = state.AppState;
 pub const DpadAction = types.DpadAction;
 pub const Section = types.Section;
 pub const FilterTab = types.FilterTab;
+pub const SettingsTab = types.SettingsTab;
+pub const SettingsRowId = types.SettingsRowId;
 pub const FocusZone = types.FocusZone;
 pub const MediaItem = types.MediaItem;
 pub const HomeRail = types.HomeRail;
@@ -17,6 +19,7 @@ pub const PairingInfo = types.PairingInfo;
 pub const StreamCandidate = types.StreamCandidate;
 pub const StreamResolveResponse = types.StreamResolveResponse;
 pub const OpticalAudioBadge = types.OpticalAudioBadge;
+pub const NavSound = types.NavSound;
 pub const AdaptivePalette = types.AdaptivePalette;
 pub const Rgb = types.Rgb;
 

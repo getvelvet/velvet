@@ -49,6 +49,7 @@ class BrandResourcesTest {
         assertEquals(0xFFE9DABB.toInt(), context.getColor(R.color.velvet_accent))
         assertEquals(0xFFF2EFEA.toInt(), context.getColor(R.color.velvet_ivory))
         assertEquals(0xFF5C1420.toInt(), context.getColor(R.color.velvet_oxblood))
-        assertEquals(0xFF22080D.toInt(), context.getColor(R.color.velvet_oxblood_deep))
+        assertEquals(0xFF4E121D.toInt(), context.getColor(R.color.velvet_oxblood_deep))
+        assertEquals(0xFF22080D.toInt(), context.getColor(R.color.velvet_oxblood_shadow))
     }
 }

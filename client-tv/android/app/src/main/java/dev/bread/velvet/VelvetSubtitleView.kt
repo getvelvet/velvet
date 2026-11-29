@@ -2,6 +2,8 @@
 
 package dev.bread.velvet
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
@@ -10,6 +12,7 @@ import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
@@ -30,7 +33,6 @@ import android.view.View
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.PathInterpolator
 import androidx.media3.common.text.Cue
-import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -43,7 +45,7 @@ import kotlin.math.roundToInt
  * Instead, this view paints lightweight smoked-espresso glass gradients, a 1px top-lit hairline,
  * clipped outside-only shadows, HDR-safe warm ivory ink, and a dynamic bottom scrim.
  */
-class VelvetSubtitleView @JvmOverloads constructor(
+open class VelvetSubtitleView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
 ) : View(context, attrs) {
@@ -58,11 +60,18 @@ class VelvetSubtitleView @JvmOverloads constructor(
         }
     }
 
+    private data class CachedLayout(
+        val layout: StaticLayout,
+        val textWidth: Float,
+        val layoutOffsetX: Float,
+    )
+
     private data class PreparedRegion(
         val region: NormalizedRegion,
         val layout: StaticLayout?,
         val textWidth: Float,
         val textHeight: Float,
+        val layoutOffsetX: Float,
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -71,8 +80,16 @@ class VelvetSubtitleView @JvmOverloads constructor(
     private var settings = CaptionSettings()
     private var rawCues: List<Cue> = emptyList()
     private var prepared: List<PreparedRegion> = emptyList()
+    private var inkPaintDirty = true
 
-    private var safeRect = CaptionSafeRect.RESTING
+    // Mutable scalars avoid allocating CaptionSafeRect on every animation frame.
+    private var safeLeft = CaptionSafeRect.RESTING.left
+    private var safeTop = CaptionSafeRect.RESTING.top
+    private var safeRight = CaptionSafeRect.RESTING.right
+    private var safeBottom = CaptionSafeRect.RESTING.bottom
+    private var safeOsdVisible = CaptionSafeRect.RESTING.osdVisible
+    private var safeHidden = CaptionSafeRect.RESTING.hidden
+
     private var targetSafeRect = CaptionSafeRect.RESTING
     private var scrimAlpha = 0f
     private var contentAlpha = 1f
@@ -82,10 +99,11 @@ class VelvetSubtitleView @JvmOverloads constructor(
     private var contentAlphaAnimator: ValueAnimator? = null
     private val hideScrimTask = Runnable { animateScrim(0f, SCRIM_FADE_OUT_MS) }
 
-    private val mediumTypeface: Typeface = loadAssetFont("fonts/NotoSans-Medium.ttf", Typeface.DEFAULT)
-    private val mediumItalicTypeface: Typeface = loadAssetFont("fonts/NotoSans-MediumItalic.ttf", Typeface.DEFAULT)
-    private val boldTypeface: Typeface = loadAssetFont("fonts/NotoSans-Bold.ttf", Typeface.DEFAULT_BOLD)
-    private val boldItalicTypeface: Typeface = loadAssetFont("fonts/NotoSans-BoldItalic.ttf", Typeface.DEFAULT_BOLD)
+    // Lazy-loaded on first subtitle cue so cold launch pays zero TTF parsing on the UI thread.
+    private val mediumTypeface: Typeface by lazy { loadAssetFont("fonts/NotoSans-Medium.ttf", Typeface.DEFAULT) }
+    private val mediumItalicTypeface: Typeface by lazy { loadAssetFont("fonts/NotoSans-MediumItalic.ttf", Typeface.DEFAULT) }
+    private val boldTypeface: Typeface by lazy { loadAssetFont("fonts/NotoSans-Bold.ttf", Typeface.DEFAULT_BOLD) }
+    private val boldItalicTypeface: Typeface by lazy { loadAssetFont("fonts/NotoSans-BoldItalic.ttf", Typeface.DEFAULT_BOLD) }
 
     private val inkPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -93,6 +111,34 @@ class VelvetSubtitleView @JvmOverloads constructor(
     private val shadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
     private val scrimPaint = Paint()
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+    // Unit-height reusable shaders scaled per plate via [shaderMatrix] for zero-alloc onDraw().
+    private val shaderMatrix = Matrix()
+    // Rebuilt only when "Plate opacity" changes, so onDraw() stays allocation-free.
+    private var glassPlateFillShader: LinearGradient? = null
+    private var glassPlateFillOpacity = Float.NaN
+    private val glassHairlineShader: LinearGradient by lazy {
+        LinearGradient(
+            0f,
+            0f,
+            0f,
+            1f,
+            VelvetCaptionTokens.PLATE_HAIRLINE_COLORS,
+            null,
+            Shader.TileMode.CLAMP,
+        )
+    }
+    private val hcHairlineShader: LinearGradient by lazy {
+        LinearGradient(
+            0f,
+            0f,
+            0f,
+            1f,
+            VelvetCaptionTokens.HC_HAIRLINE_COLORS,
+            null,
+            Shader.TileMode.CLAMP,
+        )
+    }
 
     private val plateRect = RectF()
     private val insetRect = RectF()
@@ -118,39 +164,45 @@ class VelvetSubtitleView @JvmOverloads constructor(
         ColorMatrixColorFilter(sat)
     }
 
-    private val layoutCache = object : LinkedHashMap<String, StaticLayout>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StaticLayout>?): Boolean = size > 32
+    private val layoutCache = object : LinkedHashMap<String, CachedLayout>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedLayout>?): Boolean = size > 32
     }
 
     internal val currentSettings: CaptionSettings get() = settings
-    internal val currentSafeRect: CaptionSafeRect get() = safeRect
+    internal val currentSafeRect: CaptionSafeRect
+        get() = CaptionSafeRect(safeLeft, safeTop, safeRight, safeBottom, safeOsdVisible, safeHidden)
     internal val currentRegionsCount: Int get() = prepared.size
     internal val currentScrimAlpha: Float get() = scrimAlpha
+    internal val hasActiveSafeAnimator: Boolean get() = safeAnimator != null
 
     init {
         isFocusable = false
         isClickable = false
-        applyInkPaintSettings()
     }
 
     fun setSettings(next: CaptionSettings) {
         if (next == settings) return
-        val renormalize = next.streamStyling != settings.streamStyling || next.style != settings.style
+        val positionChanged = next.position != settings.position
         settings = next
+        inkPaintDirty = true
         layoutCache.clear()
-        applyInkPaintSettings()
         rebuildScrimShader()
+        if (positionChanged && !targetSafeRect.osdVisible && !targetSafeRect.hidden) {
+            setSafeRect(CaptionSafeRect.restingFor(next.position), animate = false)
+        }
         if (!next.style.hasScrim) {
             mainHandler.removeCallbacks(hideScrimTask)
-            scrimAnimator?.cancel()
+            cancelScrimAnimator()
             scrimAlpha = 0f
-        } else if (rawCues.isNotEmpty() && !safeRect.osdVisible && !safeRect.hidden) {
+        } else if (rawCues.isNotEmpty() && !safeOsdVisible && !safeHidden) {
             scrimAlpha = 1f
         }
-        if (renormalize || rawCues.isNotEmpty()) {
+        if (rawCues.isNotEmpty()) {
             rebuildRegions()
+            invalidate()
+        } else if (scrimAlpha > 0f) {
+            invalidate()
         }
-        invalidate()
     }
 
     fun resetTrack() {
@@ -159,7 +211,7 @@ class VelvetSubtitleView @JvmOverloads constructor(
         rawCues = emptyList()
         prepared = emptyList()
         mainHandler.removeCallbacks(hideScrimTask)
-        scrimAnimator?.cancel()
+        cancelScrimAnimator()
         scrimAlpha = 0f
         invalidate()
     }
@@ -170,7 +222,7 @@ class VelvetSubtitleView @JvmOverloads constructor(
 
         mainHandler.removeCallbacks(hideScrimTask)
         if (!settings.style.hasScrim) {
-            scrimAnimator?.cancel()
+            cancelScrimAnimator()
             scrimAlpha = 0f
         } else if (prepared.isNotEmpty()) {
             animateScrim(1f, SCRIM_FADE_IN_MS)
@@ -178,7 +230,7 @@ class VelvetSubtitleView @JvmOverloads constructor(
             if (isAttachedToWindow && !settings.reducedMotion) {
                 mainHandler.postDelayed(hideScrimTask, SCRIM_HOLD_MS)
             } else {
-                scrimAnimator?.cancel()
+                cancelScrimAnimator()
                 scrimAlpha = 0f
             }
         }
@@ -186,7 +238,7 @@ class VelvetSubtitleView @JvmOverloads constructor(
     }
 
     fun setSafeRect(next: CaptionSafeRect, animate: Boolean = true) {
-        if (next == targetSafeRect && safeAnimator == null) return
+        if (next == targetSafeRect && safeAnimator == null && contentAlphaAnimator == null) return
         val oldTarget = targetSafeRect
         targetSafeRect = next
 
@@ -197,53 +249,99 @@ class VelvetSubtitleView @JvmOverloads constructor(
 
         val targetAlpha = if (next.hidden) 0f else 1f
         if (!animate || !isAttachedToWindow || settings.reducedMotion) {
-            safeAnimator?.cancel()
-            contentAlphaAnimator?.cancel()
-            safeRect = next
+            cancelSafeAnimator()
+            cancelContentAlphaAnimator()
+            applySafeRect(next)
             contentAlpha = targetAlpha
             invalidate()
             return
         }
 
         if (next.hidden != oldTarget.hidden || kotlin.math.abs(contentAlpha - targetAlpha) > 0.01f) {
-            contentAlphaAnimator?.cancel()
+            cancelContentAlphaAnimator()
             contentAlphaAnimator = ValueAnimator.ofFloat(contentAlpha, targetAlpha).apply {
                 duration = HIDDEN_FADE_MS
                 addUpdateListener {
                     contentAlpha = it.animatedValue as Float
                     invalidate()
                 }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (contentAlphaAnimator === animation) contentAlphaAnimator = null
+                    }
+
+                    override fun onAnimationCancel(animation: Animator) {
+                        if (contentAlphaAnimator === animation) contentAlphaAnimator = null
+                    }
+                })
                 start()
             }
         }
 
-        val liftingUp = next.bottom < safeRect.bottom
-        val start = safeRect
-        safeAnimator?.cancel()
+        val liftingUp = next.bottom < safeBottom
+        val startLeft = safeLeft
+        val startTop = safeTop
+        val startRight = safeRight
+        val startBottom = safeBottom
+        cancelSafeAnimator()
         safeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = if (liftingUp) LIFT_UP_MS else SETTLE_DOWN_MS
             interpolator = if (liftingUp) LIFT_INTERPOLATOR else SETTLE_INTERPOLATOR
             addUpdateListener { anim ->
                 val t = anim.animatedValue as Float
-                safeRect = CaptionSafeRect(
-                    left = lerp(start.left, next.left, t),
-                    top = lerp(start.top, next.top, t),
-                    right = lerp(start.right, next.right, t),
-                    bottom = lerp(start.bottom, next.bottom, t),
-                    osdVisible = next.osdVisible,
-                    hidden = next.hidden,
-                )
+                safeLeft = lerp(startLeft, next.left, t)
+                safeTop = lerp(startTop, next.top, t)
+                safeRight = lerp(startRight, next.right, t)
+                safeBottom = lerp(startBottom, next.bottom, t)
+                safeOsdVisible = next.osdVisible
+                safeHidden = next.hidden
                 invalidate()
             }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (safeAnimator === animation) safeAnimator = null
+                }
+
+                override fun onAnimationCancel(animation: Animator) {
+                    if (safeAnimator === animation) safeAnimator = null
+                }
+            })
             start()
         }
+    }
+
+    private fun applySafeRect(rect: CaptionSafeRect) {
+        safeLeft = rect.left
+        safeTop = rect.top
+        safeRight = rect.right
+        safeBottom = rect.bottom
+        safeOsdVisible = rect.osdVisible
+        safeHidden = rect.hidden
+    }
+
+    private fun cancelSafeAnimator() {
+        val anim = safeAnimator ?: return
+        safeAnimator = null
+        anim.cancel()
+    }
+
+    private fun cancelScrimAnimator() {
+        val anim = scrimAnimator ?: return
+        scrimAnimator = null
+        anim.cancel()
+    }
+
+    private fun cancelContentAlphaAnimator() {
+        val anim = contentAlphaAnimator ?: return
+        contentAlphaAnimator = null
+        anim.cancel()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w != oldw || h != oldh) {
+            inkPaintDirty = true
             layoutCache.clear()
-            applyInkPaintSettings()
             rebuildScrimShader()
             if (rawCues.isNotEmpty()) rebuildRegions()
         }
@@ -251,12 +349,9 @@ class VelvetSubtitleView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         mainHandler.removeCallbacks(hideScrimTask)
-        safeAnimator?.cancel()
-        scrimAnimator?.cancel()
-        contentAlphaAnimator?.cancel()
-        safeAnimator = null
-        scrimAnimator = null
-        contentAlphaAnimator = null
+        cancelSafeAnimator()
+        cancelScrimAnimator()
+        cancelContentAlphaAnimator()
         super.onDetachedFromWindow()
     }
 
@@ -265,7 +360,7 @@ class VelvetSubtitleView @JvmOverloads constructor(
         val s = scale()
 
         // 1. Dynamic atmospheric bottom scrim (suppressed in OFF style, OSD visible, or hidden modals)
-        if (settings.style.hasScrim && scrimAlpha > 0.005f && !safeRect.osdVisible && !safeRect.hidden) {
+        if (settings.style.hasScrim && scrimAlpha > 0.005f && !safeOsdVisible && !safeHidden) {
             val topY = if (settings.style == CaptionStyle.CINEMA) {
                 VelvetCaptionTokens.SCRIM_TOP_CINEMA * s
             } else {
@@ -276,9 +371,10 @@ class VelvetSubtitleView @JvmOverloads constructor(
         }
 
         if (prepared.isEmpty()) return
+        ensureInkPaintSettings()
 
-        var topCursor = safeRect.top * s
-        var bottomCursor = safeRect.bottom * s
+        var topCursor = safeTop * s
+        var bottomCursor = safeBottom * s
         val stackGap = VelvetCaptionTokens.STACK_GAP * s
 
         // Draw bottom-band cues bottom-up so multi-cue stacks never collide; top-band top-down.
@@ -298,12 +394,12 @@ class VelvetSubtitleView @JvmOverloads constructor(
             val plateW = item.textWidth + padH * 2f
             val plateH = item.textHeight + padTop + padBot
 
-            val safeLeft = safeRect.left * s
-            val safeRight = safeRect.right * s
-            val safeSpan = (safeRight - safeLeft).coerceAtLeast(plateW)
-            val centerX = safeLeft + safeSpan * reg.anchorX
-            val minLeft = safeLeft + 24f * s
-            val maxLeft = max(minLeft, safeRight - 24f * s - plateW)
+            val curSafeLeft = safeLeft * s
+            val curSafeRight = safeRight * s
+            val safeSpan = (curSafeRight - curSafeLeft).coerceAtLeast(plateW)
+            val centerX = curSafeLeft + safeSpan * reg.anchorX
+            val minLeft = curSafeLeft + 24f * s
+            val maxLeft = max(minLeft, curSafeRight - 24f * s - plateW)
             val left = (centerX - plateW * 0.5f).coerceIn(minLeft, maxLeft)
 
             val top = when (reg.band) {
@@ -319,7 +415,7 @@ class VelvetSubtitleView @JvmOverloads constructor(
                 }
                 CaptionBand.POSITIONED -> {
                     val frac = reg.positionedY ?: 0.5f
-                    (height * frac - plateH * 0.5f).coerceIn(safeRect.top * s, max(safeRect.top * s, safeRect.bottom * s - plateH))
+                    (height * frac - plateH * 0.5f).coerceIn(safeTop * s, max(safeTop * s, safeBottom * s - plateH))
                 }
             }
 
@@ -327,7 +423,7 @@ class VelvetSubtitleView @JvmOverloads constructor(
             if (drawPlate) {
                 drawPlateChrome(canvas, plateRect, s)
             }
-            drawCaptionText(canvas, layout, left + padH, top + padTop, reg.isPositionedSign, s)
+            drawCaptionText(canvas, layout, left + padH - item.layoutOffsetX, top + padTop, reg.isPositionedSign, s)
         }
     }
 
@@ -348,17 +444,14 @@ class VelvetSubtitleView @JvmOverloads constructor(
             fillPaint.shader = null
             fillPaint.color = scaleAlpha(VelvetCaptionTokens.HC_PLATE_FILL, contentAlpha)
         } else {
+            val fillH = (rect.bottom - rect.top).coerceAtLeast(1f)
+            shaderMatrix.setScale(1f, fillH)
+            shaderMatrix.postTranslate(0f, rect.top)
+            val plateFill = plateFillShader()
+            plateFill.setLocalMatrix(shaderMatrix)
             fillPaint.color = Color.WHITE
             fillPaint.alpha = (contentAlpha * 255f).roundToInt().coerceIn(0, 255)
-            fillPaint.shader = LinearGradient(
-                rect.left,
-                rect.top,
-                rect.left,
-                rect.bottom,
-                VelvetCaptionTokens.PLATE_FILL_COLORS,
-                VelvetCaptionTokens.PLATE_FILL_POSITIONS,
-                Shader.TileMode.CLAMP,
-            )
+            fillPaint.shader = plateFill
         }
         canvas.drawPath(platePath, fillPaint)
 
@@ -371,20 +464,12 @@ class VelvetSubtitleView @JvmOverloads constructor(
 
         hairPaint.strokeWidth = 1f * s
         hairPaint.alpha = (contentAlpha * 255f).roundToInt().coerceIn(0, 255)
-        val hairColors = if (settings.style == CaptionStyle.HIGH_CONTRAST) {
-            VelvetCaptionTokens.HC_HAIRLINE_COLORS
-        } else {
-            VelvetCaptionTokens.PLATE_HAIRLINE_COLORS
-        }
-        hairPaint.shader = LinearGradient(
-            insetRect.left,
-            insetRect.top,
-            insetRect.left,
-            insetRect.bottom,
-            hairColors,
-            null,
-            Shader.TileMode.CLAMP,
-        )
+        val hairH = (insetRect.bottom - insetRect.top).coerceAtLeast(1f)
+        shaderMatrix.setScale(1f, hairH)
+        shaderMatrix.postTranslate(0f, insetRect.top)
+        val hairShader = if (settings.style == CaptionStyle.HIGH_CONTRAST) hcHairlineShader else glassHairlineShader
+        hairShader.setLocalMatrix(shaderMatrix)
+        hairPaint.shader = hairShader
         canvas.drawPath(insetPath, hairPaint)
     }
 
@@ -441,8 +526,7 @@ class VelvetSubtitleView @JvmOverloads constructor(
     private fun drawBitmapCue(canvas: Canvas, reg: NormalizedRegion, s: Float) {
         val bmp = reg.bitmap ?: return
         val cue = reg.bitmapCue ?: return
-        val safeW = ((safeRect.right - safeRect.left) * s).coerceAtLeast(1f)
-        val safeH = ((safeRect.bottom - safeRect.top) * s).coerceAtLeast(1f)
+        val safeW = ((safeRight - safeLeft) * s).coerceAtLeast(1f)
         val parentW = width.toFloat()
         val parentH = height.toFloat()
 
@@ -453,12 +537,12 @@ class VelvetSubtitleView @JvmOverloads constructor(
             drawW * (bmp.height.toFloat() / max(1, bmp.width))
         }
 
-        val posX = if (cue.position != Cue.DIMEN_UNSET) safeRect.left * s + safeW * cue.position else safeRect.left * s + safeW * 0.5f
+        val posX = if (cue.position != Cue.DIMEN_UNSET) safeLeft * s + safeW * cue.position else safeLeft * s + safeW * 0.5f
         val left = when (cue.positionAnchor) {
             Cue.ANCHOR_TYPE_START -> posX
             Cue.ANCHOR_TYPE_END -> posX - drawW
             else -> posX - drawW * 0.5f
-        }.coerceIn(safeRect.left * s, max(safeRect.left * s, safeRect.right * s - drawW))
+        }.coerceIn(safeLeft * s, max(safeLeft * s, safeRight * s - drawW))
 
         val baseTop = if (cue.line != Cue.DIMEN_UNSET && cue.lineType == Cue.LINE_TYPE_FRACTION) {
             val anchorY = parentH * cue.line
@@ -468,14 +552,14 @@ class VelvetSubtitleView @JvmOverloads constructor(
                 else -> anchorY - drawH * 0.5f
             }
         } else {
-            safeRect.bottom * s - drawH
+            safeBottom * s - drawH
         }
 
         // Apply safe-rect lift for bottom-band bitmaps and top clearance for top-band bitmaps
         val top = when (reg.band) {
-            CaptionBand.BOTTOM -> (baseTop + (safeRect.bottom - CaptionSafeRect.RESTING.bottom) * s)
-                .coerceIn(safeRect.top * s, max(safeRect.top * s, safeRect.bottom * s - drawH))
-            CaptionBand.TOP -> baseTop.coerceIn(safeRect.top * s, max(safeRect.top * s, safeRect.bottom * s - drawH))
+            CaptionBand.BOTTOM -> (baseTop + (safeBottom - CaptionSafeRect.RESTING.bottom) * s)
+                .coerceIn(safeTop * s, max(safeTop * s, safeBottom * s - drawH))
+            CaptionBand.TOP -> baseTop.coerceIn(safeTop * s, max(safeTop * s, safeBottom * s - drawH))
             CaptionBand.POSITIONED -> baseTop.coerceIn(0f, max(0f, parentH - drawH))
         }
 
@@ -491,56 +575,55 @@ class VelvetSubtitleView @JvmOverloads constructor(
     }
 
     private fun rebuildRegions() {
+        if (rawCues.isEmpty()) {
+            prepared = emptyList()
+            return
+        }
         if (width <= 0 || height <= 0) {
             // Still normalize so unit/headless state reflects normalized regions before layout
             prepared = normalizer.normalize(rawCues, settings).map {
-                PreparedRegion(it, null, 0f, 0f)
+                PreparedRegion(it, null, 0f, 0f, 0f)
             }
             return
         }
         val s = scale()
-        applyInkPaintSettings()
+        ensureInkPaintSettings()
         val normalized = normalizer.normalize(rawCues, settings)
         val availWidth = ((targetSafeRect.right - targetSafeRect.left) - VelvetCaptionTokens.PAD_H * 2f - 48f) * s
         val maxTextW = min(VelvetCaptionTokens.MAX_TEXT_WIDTH * s, availWidth).coerceAtLeast(120f * s)
+        val maxWInt = maxTextW.roundToInt().coerceAtLeast(1)
 
         val result = ArrayList<PreparedRegion>(normalized.size)
         for (reg in normalized) {
             if (reg.bitmap != null || reg.text == null) {
-                result += PreparedRegion(reg, null, 0f, 0f)
+                result += PreparedRegion(reg, null, 0f, 0f, 0f)
                 continue
             }
-            val styledText = attachTypefaceSpans(reg.text)
-            val cacheKey = "${reg.text}|${reg.leftAlignedBlock}|${settings.style.wire}|${settings.size.wire}|${maxTextW.roundToInt()}|$height"
-            val cached = layoutCache[cacheKey]
-            val layout = if (cached != null) {
-                cached
-            } else {
+            val cacheKey = "${reg.text}|${reg.leftAlignedBlock}|${settings.style.wire}|${settings.size.wire}|$maxWInt|$height"
+            val entry = layoutCache[cacheKey] ?: run {
+                val styledText = attachTypefaceSpans(reg.text)
                 val align = if (reg.leftAlignedBlock) Layout.Alignment.ALIGN_NORMAL else Layout.Alignment.ALIGN_CENTER
-                val probe = buildStaticLayout(styledText, maxTextW.roundToInt().coerceAtLeast(1), align, s)
+                // Single balanced layout pass: shift by minLineLeft during draw instead of rebuilding.
+                val built = buildStaticLayout(styledText, maxWInt, align, s)
                 var longestLine = 0f
-                for (i in 0 until probe.lineCount) {
-                    longestLine = max(longestLine, probe.getLineWidth(i))
+                var minLeft = if (built.lineCount > 0) Float.MAX_VALUE else 0f
+                for (i in 0 until built.lineCount) {
+                    longestLine = max(longestLine, built.getLineWidth(i))
+                    minLeft = min(minLeft, built.getLineLeft(i))
                 }
-                val tightW = ceil(longestLine.toDouble()).toInt().coerceIn(1, maxTextW.roundToInt().coerceAtLeast(1))
-                val finalLayout = if (tightW < probe.width - 2) {
-                    buildStaticLayout(styledText, tightW, align, s)
-                } else {
-                    probe
-                }
-                layoutCache[cacheKey] = finalLayout
-                finalLayout
+                CachedLayout(
+                    layout = built,
+                    textWidth = longestLine.coerceAtMost(built.width.toFloat()),
+                    layoutOffsetX = minLeft,
+                ).also { layoutCache[cacheKey] = it }
             }
 
-            var actualW = 0f
-            for (i in 0 until layout.lineCount) {
-                actualW = max(actualW, layout.getLineWidth(i))
-            }
             result += PreparedRegion(
                 region = reg,
-                layout = layout,
-                textWidth = actualW.coerceAtMost(layout.width.toFloat()),
-                textHeight = layout.height.toFloat(),
+                layout = entry.layout,
+                textWidth = entry.textWidth,
+                textHeight = entry.layout.height.toFloat(),
+                layoutOffsetX = entry.layoutOffsetX,
             )
         }
         prepared = result
@@ -570,12 +653,15 @@ class VelvetSubtitleView @JvmOverloads constructor(
     }
 
     private fun attachTypefaceSpans(source: CharSequence): CharSequence {
-        val highContrast = settings.style == CaptionStyle.HIGH_CONTRAST
         val spanned = source as? Spanned ?: return source
+        val markers = spanned.getSpans(0, spanned.length, ItalicMarkerSpan::class.java)
+        if (markers.isEmpty()) return source
+        val highContrast = settings.style == CaptionStyle.HIGH_CONTRAST
         val ssb = SpannableStringBuilder(spanned)
-        for (marker in ssb.getSpans(0, ssb.length, ItalicMarkerSpan::class.java)) {
+        for (marker in markers) {
             val start = ssb.getSpanStart(marker)
             val end = ssb.getSpanEnd(marker)
+            if (start < 0 || end < 0) continue
             val isBold = ssb.getSpans(start, end, StyleSpan::class.java).any { it.style == Typeface.BOLD }
             val tf = if (highContrast || isBold) boldItalicTypeface else mediumItalicTypeface
             ssb.setSpan(VelvetTypefaceSpan(tf), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -584,7 +670,9 @@ class VelvetSubtitleView @JvmOverloads constructor(
         return ssb
     }
 
-    private fun applyInkPaintSettings() {
+    private fun ensureInkPaintSettings() {
+        if (!inkPaintDirty) return
+        inkPaintDirty = false
         val s = scale()
         inkPaint.typeface = if (settings.style == CaptionStyle.HIGH_CONTRAST) boldTypeface else mediumTypeface
         inkPaint.textSize = settings.size.effectiveTextPx(settings.style) * s
@@ -620,19 +708,28 @@ class VelvetSubtitleView @JvmOverloads constructor(
             return
         }
         if (!isAttachedToWindow || settings.reducedMotion) {
-            scrimAnimator?.cancel()
+            cancelScrimAnimator()
             scrimAlpha = target
             invalidate()
             return
         }
         if (kotlin.math.abs(scrimAlpha - target) < 0.01f) return
-        scrimAnimator?.cancel()
+        cancelScrimAnimator()
         scrimAnimator = ValueAnimator.ofFloat(scrimAlpha, target).apply {
             duration = durationMs
             addUpdateListener {
                 scrimAlpha = it.animatedValue as Float
                 invalidate()
             }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (scrimAnimator === animation) scrimAnimator = null
+                }
+
+                override fun onAnimationCancel(animation: Animator) {
+                    if (scrimAnimator === animation) scrimAnimator = null
+                }
+            })
             start()
         }
     }
@@ -642,6 +739,33 @@ class VelvetSubtitleView @JvmOverloads constructor(
     private fun scaleAlpha(argb: Int, factor: Float): Int {
         val baseAlpha = Color.alpha(argb)
         val nextAlpha = (baseAlpha * factor).roundToInt().coerceIn(0, 255)
+        return (argb and 0x00FFFFFF) or (nextAlpha shl 24)
+    }
+
+    /** Unit-height plate fill at the current plate opacity; see [glassPlateFillShader]. */
+    private fun plateFillShader(): LinearGradient {
+        val opacityScale = settings.opacity.alphaScale
+        glassPlateFillShader?.let { if (glassPlateFillOpacity == opacityScale) return it }
+        val colors = IntArray(VelvetCaptionTokens.PLATE_FILL_COLORS.size) { idx ->
+            scaleAlphaClamped(VelvetCaptionTokens.PLATE_FILL_COLORS[idx], opacityScale, 236)
+        }
+        return LinearGradient(
+            0f,
+            0f,
+            0f,
+            1f,
+            colors,
+            VelvetCaptionTokens.PLATE_FILL_POSITIONS,
+            Shader.TileMode.CLAMP,
+        ).also {
+            glassPlateFillShader = it
+            glassPlateFillOpacity = opacityScale
+        }
+    }
+
+    private fun scaleAlphaClamped(argb: Int, factor: Float, maxAlpha: Int): Int {
+        val baseAlpha = Color.alpha(argb)
+        val nextAlpha = (baseAlpha * factor).roundToInt().coerceIn(0, maxAlpha)
         return (argb and 0x00FFFFFF) or (nextAlpha shl 24)
     }
 

@@ -2,6 +2,7 @@ package dev.bread.velvet
 
 import android.content.Intent
 import android.os.Looper
+import android.view.ViewGroup
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -39,6 +40,7 @@ class ShellSeamTest {
         @Volatile var playback: VelvetEngineView.PlaybackState? = null
         @Volatile var trailerStops = 0
         val subtitleSettings = CopyOnWriteArrayList<Triple<String, String, String>>()
+        val navSounds = CopyOnWriteArrayList<String>()
 
         override fun sendDpad(action: DpadAction) {
             dpads += action
@@ -76,6 +78,16 @@ class ShellSeamTest {
             subtitleSettings += Triple(style, size, streamStyling)
         }
 
+        val settingsJsons = CopyOnWriteArrayList<JSONObject>()
+
+        override fun setNavSound(sound: String) {
+            navSounds += sound
+        }
+
+        override fun setSettingsJson(json: String) {
+            settingsJsons += JSONObject(json)
+        }
+
         override fun notifyTrailerStopped() {
             trailerStops++
         }
@@ -84,6 +96,7 @@ class ShellSeamTest {
     }
 
     private val server = MockWebServer()
+    private val identity = TestBrainIdentity()
     private val requests = CopyOnWriteArrayList<Pair<String, String>>()
     private val engine = RecordingEngine()
     private lateinit var controller: ActivityController<MainActivity>
@@ -101,10 +114,14 @@ class ShellSeamTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
-                if (path == "/ws/remote") return MockResponse().setResponseCode(404)
+                if (path == "/ws/remote") return websocketResponse()
+                if (path == "/api/v1/identity/challenge") {
+                    return identity.challenge(request.body.readUtf8(), requireAuth = false)
+                }
                 requests += "${request.method} $path" to request.body.readUtf8()
                 return when {
                     path == "/api/v1/discovery" -> json("""{"categories":[]}""")
+                    path == "/api/v1/home" -> json(HOME)
                     path == "/api/v1/pairing" -> pairingReply()
                     path.startsWith("/api/v1/search") -> json("[]")
                     path == "/api/v1/streams/resolve" -> resolveReply()
@@ -129,7 +146,12 @@ class ShellSeamTest {
                 .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
         ).setup()
         activity = controller.get()
-        await("discovery") { saw("GET /api/v1/discovery") }
+        val root = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ViewGroup
+        await("verified Brain boot") {
+            val fallback = (0 until root.childCount)
+                .firstNotNullOfOrNull { root.getChildAt(it) as? VelvetFallbackView }
+            saw("GET /api/v1/discovery") && fallback?.state?.library != null && fallback.state.pairCode != null
+        }
         activity.engine = engine
     }
 
@@ -473,6 +495,106 @@ class ShellSeamTest {
         } finally {
             runCatching { rebooted.pause().stop().destroy() }
         }
+    }
+
+    @Test
+    fun navSoundDefaultsToVelvetFeltPersistsAcrossRebuildsAndForwardsCues() {
+        assertEquals(NavSound.VELVET_FELT, activity.currentNavSound)
+
+        val played = CopyOnWriteArrayList<NavSound>()
+        activity.navSounds?.release()
+        activity.navSounds = object : NavSoundSink {
+            override fun play(sound: NavSound) {
+                played += sound
+            }
+
+            override fun release() = Unit
+        }
+
+        activity.onNavSound(NavSound.VELVET_FELT)
+        assertEquals(listOf(NavSound.VELVET_FELT), played.toList())
+
+        command("""{"cmd":"set_nav_sound","sound":"champagne_pluck"}""")
+        assertEquals(NavSound.CHAMPAGNE_PLUCK, activity.currentNavSound)
+
+        // Hydrate engine after EGL recreate
+        engine.navSounds.clear()
+        activity.onEngineRecreated()
+        assertEquals(listOf("champagne_pluck"), engine.navSounds.toList())
+
+        // Fresh Activity boot restores persisted nav sound
+        val rebooted = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
+        ).setup()
+        try {
+            assertEquals(NavSound.CHAMPAGNE_PLUCK, rebooted.get().currentNavSound)
+        } finally {
+            runCatching { rebooted.pause().stop().destroy() }
+        }
+    }
+
+    @Test
+    fun playbackSettingsSyncAudioProfileToBrainPersistAcrossRestartsAndResetCleanly() {
+        requests.clear()
+        engine.settingsJsons.clear()
+
+        // Changing audio_output updates profile, re-registers with Brain, and persists all playback toggles.
+        command(
+            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"reduced_motion":true}""",
+        )
+        assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
+        assertEquals(AudioLanguagePref.ORIGINAL, activity.currentPlaybackSettings.audioLang)
+        assertEquals(SeekStep.S30, activity.currentPlaybackSettings.seekStep)
+        assertEquals(true, activity.currentPlaybackSettings.instantTrailer)
+        assertEquals(true, activity.currentPlaybackSettings.reducedMotion)
+        assertEquals(true, activity.subtitleView.currentSettings.reducedMotion)
+
+        await("device re-register") {
+            requests.any { (path, body) ->
+                path == "POST /api/v1/devices/register" && body.contains("\"hdmi_earc\"")
+            }
+        }
+        val hydrated = engine.settingsJsons.last()
+        assertEquals("hdmi_earc", hydrated.getString("audio_output"))
+        assertEquals("hdmi_earc", hydrated.getString("resolved_audio_output"))
+        assertEquals(true, hydrated.getBoolean("reduced_motion"))
+        assertEquals(true, hydrated.getBoolean("instant_trailer"))
+        assertEquals(30, hydrated.getInt("seek_step_secs"))
+
+        // EGL recreate replays full settings JSON including reduced_motion & instant_trailer.
+        engine.settingsJsons.clear()
+        activity.onEngineRecreated()
+        assertEquals(true, engine.settingsJsons.last().getBoolean("reduced_motion"))
+        assertEquals(true, engine.settingsJsons.last().getBoolean("instant_trailer"))
+
+        // Cold restart restores persisted audio_output, seek_step, instant_trailer, reduced_motion.
+        val rebooted = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
+        ).setup()
+        try {
+            val prefs = rebooted.get().currentPlaybackSettings
+            assertEquals(AudioOutputSetting.HDMI_EARC, prefs.audioOutput)
+            assertEquals(AudioLanguagePref.ORIGINAL, prefs.audioLang)
+            assertEquals(SeekStep.S30, prefs.seekStep)
+            assertEquals(true, prefs.instantTrailer)
+            assertEquals(true, prefs.reducedMotion)
+        } finally {
+            runCatching { rebooted.pause().stop().destroy() }
+        }
+
+        // Reset restores all defaults cleanly.
+        command("""{"cmd":"reset_settings"}""")
+        assertEquals(AudioOutputSetting.AUTO, activity.currentPlaybackSettings.audioOutput)
+        assertEquals(AudioLanguagePref.DEVICE_DEFAULT, activity.currentPlaybackSettings.audioLang)
+        assertEquals(SeekStep.S15, activity.currentPlaybackSettings.seekStep)
+        assertEquals(false, activity.currentPlaybackSettings.instantTrailer)
+        assertEquals(false, activity.currentPlaybackSettings.reducedMotion)
+        assertEquals(NavSound.VELVET_FELT, activity.currentNavSound)
+        assertEquals(CaptionStyle.GLASS, activity.subtitleView.currentSettings.style)
     }
 
     @Test

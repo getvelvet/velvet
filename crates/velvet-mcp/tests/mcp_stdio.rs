@@ -1,0 +1,521 @@
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{
+        Query, State,
+        ws::{Message, WebSocketUpgrade},
+    },
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use velvet_mcp::{McpConfig, McpServer};
+
+fn device() -> Value {
+    json!({"device_id":"tv","name":"Den","model":"Fire","online":true,"now_playing":null,"telemetry":{"audio_codec":"ac3"}})
+}
+fn progress() -> Value {
+    json!({"media_id":"movie:1","title":"One","kind":"movie","season":null,"position_secs":10,"percent":1,"watched":false,"last_played":"2026-01-01T00:00:00Z"})
+}
+type Log = Arc<Mutex<Vec<Value>>>;
+fn authenticated(headers: &HeaderMap) -> bool {
+    headers.get("authorization").and_then(|h| h.to_str().ok()) == Some("Bearer example")
+        && headers
+            .get("x-velvet-setup-token")
+            .and_then(|h| h.to_str().ok())
+            == Some("setup")
+        && headers
+            .get("x-velvet-admin-token")
+            .and_then(|h| h.to_str().ok())
+            == Some("admin")
+}
+fn denied() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"code":"unauthorized","error":"Pair first","hint":"Pair the client"})),
+    )
+        .into_response()
+}
+/// Phone bearers trade for a single-use WebSocket ticket (not logged).
+async fn ws_ticket(headers: HeaderMap) -> Response {
+    if !authenticated(&headers) {
+        return denied();
+    }
+    Json(json!({"ticket":"one-time","expires_in":30})).into_response()
+}
+async fn ws(
+    State(log): State<Log>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    // Like the Brain: a ticket, and never a bearer header on the upgrade.
+    if query.get("ticket").map(String::as_str) != Some("one-time")
+        || headers.contains_key("authorization")
+    {
+        return denied();
+    }
+    ws.on_upgrade(move |mut socket| async move {
+        socket
+            .send(Message::Text(
+                json!({"type":"device_list","devices":[device()]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        if let Some(Ok(Message::Text(text))) = socket.recv().await {
+            log.lock()
+                .unwrap()
+                .push(serde_json::from_str(&text).unwrap());
+        }
+    })
+}
+async fn http(
+    State(log): State<Log>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authenticated(&headers) {
+        return denied();
+    }
+    let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    log.lock()
+        .unwrap()
+        .push(json!({"uri":uri.to_string(),"body":payload}));
+    let res = match (method.as_str(), uri.path()) {
+        ("GET", "/api/v1/diagnostics") => {
+            json!({"slots":[{"slot":"tmdb","status":"ok","role":"catalog","configured":true},{"slot":"realdebrid","status":"missing","role":"debrid","configured":false}],"needs_setup":true,"devices":[]})
+        }
+        ("POST", "/api/v1/setup/auth/trakt/start") => {
+            json!({"session_id":"session","verification_url":"https://example.invalid","user_code":"code","expires_in_secs":200,"interval_secs":2,"access_token":"PRIVATE"})
+        }
+        ("POST", "/api/v1/setup/auth/trakt/poll") => {
+            json!({"status":"pending","retry_after_secs":2})
+        }
+        ("POST", "/api/v1/setup/token") => {
+            json!({"token":"PRIVATE","setup_url":"http://localhost/remote#setup?token=short","expires_in_secs":900})
+        }
+        ("GET", "/api/v1/devices") => json!([device()]),
+        ("POST", "/api/v1/devices/tv/profile") => {
+            json!(velvet_proto::DeviceProfile::fire_tv_aftdct31("tv"))
+        }
+        ("POST", "/api/v1/streams/resolve") => {
+            let request: velvet_proto::StreamResolveRequest =
+                serde_json::from_value(payload).unwrap();
+            assert_eq!(request.ids.tmdb, Some(1));
+            let candidates:Vec<_>=(0..12).map(|i|json!({"id":i.to_string(),"provider":"scraper","raw_title":"One","direct_url":"PRIVATE","size_bytes":23,"seeders":2,"cached":i%2==0,"parsed":velvet_proto::ParsedRelease::default(),"score":100-i,"optical_badge":"optical_native"})).collect();
+            json!({"candidates":candidates,"auto_play":candidates[0],"elapsed_ms":20})
+        }
+        ("GET", "/api/v1/search") => json!([]),
+        ("POST", "/api/v1/progress/batch") if payload[0]["media_id"] == "fail-batch" => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"code":"unavailable","error":"DB unavailable","hint":"Retry later"})),
+            )
+                .into_response();
+        }
+        ("POST", "/api/v1/progress/batch") => {
+            json!({"ok":true,"received":payload.as_array().unwrap().len(),"upserted":payload.as_array().unwrap().len()})
+        }
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    Json(res).into_response()
+}
+async fn brain() -> (String, Log) {
+    let log = Log::default();
+    let app = Router::new()
+        .route("/ws/remote", get(ws))
+        .route("/api/v1/ws/ticket", post(ws_ticket))
+        .fallback(http)
+        .with_state(log.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, log)
+}
+fn server(url: &str) -> McpServer {
+    McpServer::new(McpConfig {
+        brain_url: url.into(),
+        bearer_token: Some("example".into()),
+        setup_token: Some("setup".into()),
+        admin_token: Some("admin".into()),
+        ..Default::default()
+    })
+    .unwrap()
+}
+async fn rpc(server: &McpServer, method: &str, params: Value) -> Value {
+    let line = json!({"jsonrpc":"2.0","id":"request","method":method,"params":params}).to_string();
+    let raw = server.handle_json_line(&line).await.unwrap();
+    let res: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(res["id"], "request");
+    res
+}
+async fn call(s: &McpServer, name: &str, args: Value) -> Value {
+    rpc(
+        s,
+        "tools/call",
+        json!({"name":format!("velvet_{name}"),"arguments":args}),
+    )
+    .await
+}
+fn cases() -> Vec<(&'static str, Value)> {
+    vec![
+        ("doctor", json!({"probe":true})),
+        (
+            "start_device_auth",
+            json!({"provider":"trakt","client_id":"client"}),
+        ),
+        (
+            "poll_device_auth",
+            json!({"provider":"trakt","session_id":"session"}),
+        ),
+        ("get_setup_url", json!({})),
+        ("list_devices", json!({})),
+        (
+            "set_device_audio_profile",
+            json!({"device_id":"tv","audio_output":"hdmi_earc","max_bitrate_mbps":60}),
+        ),
+        (
+            "test_resolve",
+            json!({"media_id":"movie:1","kind":"movie","title":"One","tmdb_id":1}),
+        ),
+        ("search", json!({"query":"A&B + Ä","kind":"movie"})),
+        (
+            "play_on_tv",
+            json!({"device_id":"tv","media_id":"movie:1","episode":2}),
+        ),
+        ("import_history", json!({"entries":vec![progress();501]})),
+    ]
+}
+#[tokio::test]
+async fn all_tools_use_the_brain_wire_contract() {
+    let (url, log) = brain().await;
+    let s = server(&url);
+    let list = rpc(&s, "tools/list", json!({})).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let names: BTreeSet<_> = tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(tools.len(), 10);
+    assert_eq!(
+        names,
+        cases().iter().map(|(n, _)| format!("velvet_{n}")).collect()
+    );
+    for t in tools {
+        assert_eq!(t["inputSchema"]["type"], "object");
+        assert_eq!(t["inputSchema"]["additionalProperties"], false);
+        assert!(t["inputSchema"]["required"].is_array());
+        for hint in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            assert!(t["annotations"][hint].is_boolean());
+        }
+    }
+    for (name, args) in cases() {
+        let r = call(&s, name, args).await;
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert!(!r.to_string().contains("PRIVATE"));
+        let value = &r["result"]["structuredContent"];
+        match name {
+            "doctor" => assert!(
+                value["next_steps"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("velvet_start_device_auth")
+            ),
+            "start_device_auth" => assert_eq!(value["session_id"], "session"),
+            "poll_device_auth" => assert_eq!(value["retry_after_secs"], 2),
+            "get_setup_url" => assert!(value.get("token").is_none()),
+            "list_devices" => assert_eq!(value["items"][0]["telemetry"]["audio_codec"], "ac3"),
+            "set_device_audio_profile" => assert_eq!(value["device_id"], "tv"),
+            "test_resolve" => {
+                assert_eq!(value["candidate_count"], 12);
+                assert_eq!(value["cached_count"], 6);
+                assert_eq!(value["candidates"].as_array().unwrap().len(), 10);
+                assert_eq!(value["auto_play"]["score"], 100);
+                assert_eq!(value["candidates"][1]["optical_badge"], "optical_native");
+            }
+            "search" => assert_eq!(value["items"], json!([])),
+            "play_on_tv" => assert_eq!(value["status"], "sent"),
+            "import_history" => assert_eq!(
+                value,
+                &json!({"parsed":501,"imported":501,"skipped":0,"dry_run":false})
+            ),
+            _ => unreachable!(),
+        }
+    }
+    let events = log.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["uri"] == "/api/v1/diagnostics?probe=1")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["uri"] == "/api/v1/search?q=A%26B+%2B+%C3%84&kind=movie")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["body"] == json!({"client_id":"client"}))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["body"] == json!({"session_id":"session"}))
+    );
+    assert!(
+        events.iter().any(
+            |e| e["body"]["audio_output"] == "hdmi_earc" && e["body"]["max_bitrate_mbps"] == 60
+        )
+    );
+    assert!(events.iter().any(|e|e==&json!({"type":"play_media","target_device_id":"tv","media_id":"movie:1","episode":2,"season":null,"stream_id":null})));
+    assert!(
+        events
+            .iter()
+            .any(|e| e["uri"] == "/api/v1/diagnostics?probe=1")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["uri"] == "/api/v1/search?q=A%26B+%2B+%C3%84&kind=movie")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["body"] == json!({"client_id":"client"}))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["body"] == json!({"session_id":"session"}))
+    );
+    let batches: Vec<_> = events
+        .iter()
+        .filter(|e| e["uri"] == "/api/v1/progress/batch")
+        .map(|e| e["body"].as_array().unwrap().len())
+        .collect();
+    assert_eq!(batches, [500, 1]);
+}
+#[tokio::test]
+async fn errors_and_invalid_inputs_for_every_tool() {
+    let (url, log) = brain().await;
+    let s = McpServer::new(McpConfig {
+        brain_url: url,
+        ..Default::default()
+    })
+    .unwrap();
+    for (name, mut args) in cases() {
+        let r = call(&s, name, args.clone()).await;
+        assert_eq!(r["result"]["isError"], true, "{name}: {r}");
+        let err = &r["result"]["structuredContent"];
+        assert_eq!(err["code"], "unauthorized", "{name}");
+        assert_eq!(err["error"], "Pair first");
+        assert_eq!(err["hint"], "Pair the client");
+        args["api_key"] = json!("PRIVATE");
+        let r = call(&s, name, args).await;
+        assert_eq!(r["error"]["code"], -32602);
+        assert!(!r.to_string().contains("PRIVATE"));
+    }
+    for (name, args) in [
+        ("search", json!({})),
+        ("start_device_auth", json!({"provider":"other"})),
+        ("doctor", json!({"probe":"yes"})),
+        ("import_history", json!({"entries":[],"path":"file"})),
+        (
+            "play_on_tv",
+            json!({"media_id":"a","device_id":"b","episode":70000}),
+        ),
+    ] {
+        assert_eq!(call(&s, name, args).await["error"]["code"], -32602);
+    }
+    assert!(log.lock().unwrap().is_empty());
+}
+#[tokio::test]
+async fn history_files_and_dry_runs() {
+    let (url, log) = brain().await;
+    let s = server(&url);
+    let path = format!("mcp-history-{}.json", std::process::id());
+    let file = std::fs::File::create_new(&path).unwrap();
+    serde_json::to_writer(&file, &json!({"items":[progress()]})).unwrap();
+    let r = call(&s, "import_history", json!({"path":path,"dry_run":true})).await;
+    assert_eq!(
+        r["result"]["structuredContent"],
+        json!({"parsed":1,"skipped":0,"imported":0,"dry_run":true})
+    );
+    file.set_len(51 * 1024 * 1024).unwrap();
+    let r = call(&s, "import_history", json!({"path":path})).await;
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        r["result"]["structuredContent"]["code"],
+        "history_too_large"
+    );
+    let r = call(&s, "import_history", json!({"path":"../Cargo.toml"})).await;
+    assert_eq!(
+        r["result"]["structuredContent"]["code"],
+        "invalid_history_path"
+    );
+    let mut invalid = progress();
+    invalid["last_played"] = json!("yesterday");
+    let r = call(
+        &s,
+        "import_history",
+        json!({"entries":[progress(),invalid]}),
+    )
+    .await;
+    assert_eq!(r["result"]["structuredContent"]["code"], "invalid_history");
+    assert!(log.lock().unwrap().is_empty());
+}
+#[tokio::test]
+async fn standalone_mcp_reads_credentials_from_env_and_rejects_secret_flags() {
+    let (url, _) = brain().await;
+    let binary = env!("CARGO_BIN_EXE_velvet-mcp");
+    for flag in ["--token", "--setup-token"] {
+        let output = tokio::process::Command::new(binary)
+            .args([flag, "sentinel"])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("sentinel"));
+    }
+    let mut process = tokio::process::Command::new(binary)
+        .env("VELVET_BRAIN_URL", url)
+        .env_remove("VELVET_BEARER_TOKEN")
+        .env("VELVET_TOKEN", "example")
+        .env("VELVET_SETUP_TOKEN", "setup")
+        .env("VELVET_ADMIN_TOKEN", "admin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = process.stdin.take().unwrap();
+    stdin.write_all(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"velvet_doctor","arguments":{}}}"#)
+        .await.unwrap();
+    stdin.write_all(b"\n").await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(5), process.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["result"]["isError"], false, "{result}");
+}
+
+#[tokio::test]
+async fn stdio_flushes_frames_and_recovers_through_eof() {
+    let mut process = tokio::process::Command::new(env!("CARGO_BIN_EXE_velvet-mcp"))
+        .env("VELVET_BRAIN_URL", "invalid")
+        .args(["--brain", "http://127.0.0.1:7420"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = process.stdin.take().unwrap();
+    let mut lines = BufReader::new(process.stdout.take().unwrap()).lines();
+    async fn receive(
+        lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    ) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    input.write_all(b"oops\n").await.unwrap();
+    assert_eq!(receive(&mut lines).await["error"]["code"], -32700);
+    let init = json!({"id":1,"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}});
+    input
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    let r = receive(&mut lines).await;
+    assert_eq!(r["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(r["result"]["serverInfo"]["name"], "velvet-mcp");
+    for method in ["notifications/initialized", "notifications/cancelled"] {
+        let n = json!({"jsonrpc":"2.0","method":method});
+        input.write_all(format!("{n}\n").as_bytes()).await.unwrap();
+    }
+    input
+        .write_all(b"{\"id\":2,\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        receive(&mut lines).await,
+        json!({"jsonrpc":"2.0","id":2,"result":{}})
+    );
+    input
+        .write_all(&vec![b' '; 8 * 1024 * 1024 + 10])
+        .await
+        .unwrap();
+    input
+        .write_all(b"\n{\"id\":3,\"jsonrpc\":\"2.0\",\"method\":\"bogus\"}\n")
+        .await
+        .unwrap();
+    assert_eq!(receive(&mut lines).await["error"]["code"], -32600);
+    assert_eq!(receive(&mut lines).await["error"]["code"], -32601);
+    drop(input);
+    assert!(process.wait().await.unwrap().success());
+    assert!(lines.next_line().await.unwrap().is_none());
+}
+#[tokio::test]
+async fn versions_notifications_and_bad_envelopes() {
+    let s = server("http://127.0.0.1:7420");
+    for version in ["2024-11-05", "2030-01-01"] {
+        let r=rpc(&s,"initialize",json!({"protocolVersion":version,"capabilities":{},"clientInfo":{"name":"agent","version":"1"}})).await;
+        assert_eq!(r["result"]["protocolVersion"], "2024-11-05");
+    }
+    for msg in ["42", "[]", "{}", "{\"method\":\"ping\"}"] {
+        let r: Value = serde_json::from_str(&s.handle_json_line(msg).await.unwrap()).unwrap();
+        assert_eq!(r["error"]["code"], -32600);
+    }
+    assert!(
+        s.handle_json_line(
+            r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"velvet_get_setup_url"}}"#
+        )
+        .await
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn offline_tv_and_partial_import_report_confirmed_state() {
+    let (url, log) = brain().await;
+    let s = server(&url);
+    let r = call(
+        &s,
+        "play_on_tv",
+        json!({"device_id":"absent","media_id":"movie:1"}),
+    )
+    .await;
+    assert_eq!(r["result"]["structuredContent"]["code"], "device_offline");
+    let mut entries = vec![progress(); 501];
+    entries[500]["media_id"] = json!("fail-batch");
+    let r = call(&s, "import_history", json!({"entries":entries})).await;
+    let error = &r["result"]["structuredContent"];
+    assert_eq!(error["code"], "unavailable");
+    assert_eq!(error["confirmed_imported"], 500);
+    assert_eq!(error["batch_start"], 500);
+    assert_eq!(log.lock().unwrap().len(), 2);
+}

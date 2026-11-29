@@ -86,7 +86,10 @@ impl HttpTransport for ReqwestTransport {
                 .iter()
                 .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string())))
                 .collect();
-            let mut body = Vec::new();
+            // Size the buffer once from Content-Length (capped) instead of
+            // re-growing it chunk by chunk.
+            let hint = resp.content_length().map_or(0, |n| n.min(MAX_RESPONSE_BYTES as u64) as usize);
+            let mut body = Vec::with_capacity(hint);
             while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
                 if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
                     return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));

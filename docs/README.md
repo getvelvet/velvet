@@ -1,0 +1,24 @@
+# Velvet Documentation
+
+Everything deeper than the top-level [README](../README.md) lives here, organized by subsystem so you can jump straight to what you're working on.
+
+## Core system
+
+- **[Architecture & Interface Contract](ARCHITECTURE.md)** — Split-brain layout, `:7420` HTTP and WebSocket API, headless-first module boundaries, security model, and v2 visual direction.
+- **[Provider Plugins](PLUGINS.md)** — Wasmtime 51 Component Model host, the 7 shipped MoonBit plugins, capability-gated `auth-slot` injection, and authoring guide (pairs with [`plugins/README.md`](../plugins/README.md) and [`wit/velvet-provider.wit`](../wit/velvet-provider.wit)).
+- **[Goose Ranker Kernel](../crates/velvet-ranker/goose/BUILD.md)** — Zero-allocation C release parser and optical/HDR/codec scorer embedded in `crates/velvet-ranker`.
+
+## TV client & companion remote
+
+- **[TV Client & Zig Engine](TV-CLIENT.md)** — Surface layering, build-time pre-baked font atlas, GLES 3.0 compiled shader binary cache, headless EGL simulator, and Android cross-compilation.
+- **[Android TV / Fire TV Shell & JNI Contract](../client-tv/android/README.md)** — Zero-GMS Kotlin + Media3 host, exact JNI symbol/command contract, texture prefetch budgets, remote keys, network guards, and hardware verification checklist.
+- **[Projection Glass Subtitles](SUBTITLES.md)** — Native Canvas subtitle renderer, Settings appearance controls (`Glass`, `Cinema`, `High Contrast`, `No background`), `CaptionNormalizer`, and playback OSD safe-rect coordination.
+- **[Phone Pairing & Web Remote](REMOTE-AND-PAIRING.md)** — Pure-Zig QR modal and 6-digit pair code in TV Settings, the self-hosted `/remote` PWA, haptics, and optional `require_auth` Bearer token exchange.
+
+## Operations & brand
+
+- **[Agent Setup, CLI & MCP Reference](AGENT-SETUP.md)** — `velvet-brain` setup subcommands (`init`, `doctor`, `auth`, `setup-url`, `config`, `service`, `tv`, `import`), `velvet-brain mcp` stdio tools, and the setup/diagnostics HTTP contract.
+- **[Deploying `velvet-brain` on Linux](DEPLOY-LINUX.md)** — Build/sync script, `velvet.toml` & `secrets.toml`, systemd user service with lingering, and TV sideloading.
+- **[Watch History Import](HISTORY-IMPORT.md)** — Generic `POST /api/v1/progress/batch` endpoint and zero-dependency [`scripts/import_history.py`](../scripts/import_history.py) CLI (`redlight` SQLite and canonical `json`).
+- **[Brand Language](BRAND-LANGUAGE.md)** — Canonical tokens, typography, materials, motion, surface playbooks, and voice across TV, subtitles, launcher, Web Remote, and release surfaces.
+- **[Brand Identity — The Parted Curtain](../assets/brand/BRAND.md)** — Strict either/or mark rules, palette split, Newsreader optical kerning, and SVG asset inventory.

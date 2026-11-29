@@ -309,22 +309,24 @@ pub const EglHeadless = struct {
     }
 
     pub fn deinit(self: *EglHeadless) void {
+        self.release(true);
+    }
+
+    fn release(self: *EglHeadless, terminate_display: bool) void {
         gl.glDeleteFramebuffers(1, &self.fbo);
         gl.glDeleteTextures(1, &self.color_tex);
         _ = egl.eglMakeCurrent(self.display, egl.EGL_NO_SURFACE, egl.EGL_NO_SURFACE, egl.EGL_NO_CONTEXT);
         _ = egl.eglDestroyContext(self.display, self.context);
         if (self.surface != egl.EGL_NO_SURFACE) _ = egl.eglDestroySurface(self.display, self.surface);
-        _ = egl.eglTerminate(self.display);
+        if (terminate_display) _ = egl.eglTerminate(self.display);
     }
 };
 fn resolveMediaDir(allocator: std.mem.Allocator) ![]u8 {
     // Support invoking from either repo root or client-tv/engine
     if (std.fs.cwd().access(".local-design", .{})) |_| {
-        try std.fs.cwd().makePath(".local-design/design/velvet/media");
-        return try allocator.dupe(u8, ".local-design/design/velvet/media");
+        return allocator.dupe(u8, ".local-design/design/velvet/media");
     } else |_| {}
-    try std.fs.cwd().makePath("../../.local-design/design/velvet/media");
-    return try allocator.dupe(u8, "../../.local-design/design/velvet/media");
+    return allocator.dupe(u8, "../../.local-design/design/velvet/media");
 }
 
 fn buildMovieFeedJson(allocator: std.mem.Allocator, feed: []const u8, title: []const u8, first: usize, n: usize) ![]u8 {
@@ -612,14 +614,117 @@ const Sim = struct {
     fbo: gl.GLuint,
     media_dir: []const u8,
     count: usize = 0,
+    peak_elements: usize = 0,
 
     fn dpad(self: *Sim, a: core.DpadAction) void {
         self.eng.onDpad(@intFromEnum(a));
     }
 
     fn settle(self: *Sim, frames: usize) void {
-        for (0..frames) |_| self.eng.frame(1.0 / 60.0);
+        for (0..frames) |_| {
+            self.eng.frame(1.0 / 60.0);
+            self.peak_elements = @max(self.peak_elements, self.eng.ui.elementCount());
+        }
         while (self.eng.pollCommand()) |c| self.allocator.free(c);
+    }
+
+    fn checkSettingsFrameStatus(self: *Sim) !void {
+        self.eng.state.deinit();
+        self.eng.state = core.AppState.init(self.allocator);
+        self.eng.state.section = .settings;
+        self.eng.state.settings_tab = .system;
+        self.eng.state.focus_zone = .content_grid;
+        self.settle(1);
+        if (self.eng.frame_status & 1 != 0) return error.SettingsDidNotIdle;
+
+        self.eng.setNavSound("projection_click");
+        if (self.eng.frame_status & 1 == 0) return error.NavSoundDidNotMarkDirty;
+        self.settle(1);
+        self.eng.setSettingsJson("{\"nav_sound\":\"velvet_felt\"}");
+        if (self.eng.frame_status & 1 == 0) return error.SettingsJsonDidNotMarkDirty;
+        self.settle(1);
+
+        self.dpad(.down); // Reset settings
+        self.settle(1);
+        self.dpad(.select);
+        if (self.eng.frame_status & 1 == 0 or !self.eng.state.settings_reset_armed)
+            return error.ResetArmingDidNotMarkDirty;
+        self.settle(1);
+        self.dpad(.back); // Settings tabs
+        self.dpad(.left); // Remote & Brain
+        self.dpad(.left); // Subtitles
+        if (self.eng.frame_status & 1 == 0 or self.eng.state.settings_tab != .subtitles)
+            return error.SettingsTabDidNotMarkDirty;
+        self.dpad(.down);
+        self.settle(1);
+
+        // The current rows fit at 1080p. Seed an offset to exercise animated scrolling
+        // back to the top on a focus change, and drive frames solely through the status bit.
+        self.eng.state.settings_scroll_y.snap(32.0);
+        self.dpad(.down);
+        self.settle(1);
+        if (self.eng.state.settings_scroll_y.isSettled() or self.eng.frame_status & 1 == 0)
+            return error.SettingsScrollDidNotAnimate;
+        for (0..120) |_| {
+            if (self.eng.frame_status & 1 == 0) break;
+            self.settle(1);
+        }
+        if (self.eng.frame_status & 1 != 0 or !self.eng.state.settings_scroll_y.isSettled())
+            return error.SettingsScrollDidNotSettle;
+        std.debug.print("[velvet-sim] Settings hydration, tab focus, reset arming and scroll honored frame status\n", .{});
+    }
+
+    fn checkFrameStatusAndLayout(self: *Sim) !void {
+        var candidates = std.ArrayList(u8).init(self.allocator);
+        defer candidates.deinit();
+        const writer = candidates.writer();
+        try writer.writeAll("{\"elapsed_ms\":10,\"candidates\":[");
+        for (0..36) |i| {
+            if (i > 0) try writer.writeByte(',');
+            try writer.print("{{\"id\":\"stream-{d}\",\"provider\":\"torrentio\",\"raw_title\":\"4K Dolby Vision example source\",\"direct_url\":\"velvet-stream:{d}\",\"cached\":true}}", .{ i, i });
+        }
+        try writer.writeAll("]}");
+        try self.eng.state.setStreamsJson(candidates.items);
+        self.settle(30);
+        for (0..35) |_| {
+            self.dpad(.down);
+            self.settle(1);
+        }
+        self.settle(40);
+        if (self.eng.state.source_picker.selected_idx != 35) return error.SourcePickerScrollFailed;
+        if (self.peak_elements >= 768) return error.ClayHeadroomTooSmall;
+        std.debug.print("[velvet-sim] Clay peak: {d}/1536 elements across captures and 36-source scroll\n", .{self.peak_elements});
+
+        self.eng.state.deinit();
+        self.eng.state = core.AppState.init(self.allocator);
+        self.eng.state.section = .settings;
+        self.eng.state.reduced_motion = true;
+        self.eng.setPlaybackState(true, false, 1, 100, "Stress test", "4K");
+        self.settle(1);
+        if (self.eng.frame_status & 1 == 0) return error.MissingOsdTimerStatus;
+        self.eng.state.playback.osd_timer = 0;
+        self.eng.state.osd_alpha.snap(0);
+        self.eng.state.pushCommand("{}");
+        self.eng.frame(1.0 / 60.0);
+        if (self.eng.frame_status != 6 or self.eng.renderer.draws != 0) return error.MissingTransparentIdleStatus;
+        var pixel: [4]u8 = undefined;
+        gl.glReadPixels(0, 0, 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &pixel);
+        if (pixel[3] != 0) return error.TransparentIdleDidNotClear;
+        var found_command = false;
+        while (self.eng.pollCommand()) |command| {
+            defer self.allocator.free(command);
+            found_command = found_command or std.mem.eql(u8, command, "{}");
+        }
+        if (!found_command) return error.MissingCommand;
+        gl.glClearColor(0, 0, 0, 1);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+        self.eng.frame(1.0 / 60.0);
+        gl.glReadPixels(0, 0, 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &pixel);
+        if (self.eng.frame_status != 4 or pixel[3] != 255) return error.TransparentIdleRenderedAgain;
+        self.eng.setPlaybackState(false, false, 0, 0, "", "");
+        self.settle(1);
+        if (self.eng.frame_status & 4 != 0) return error.TransparentIdleDidNotExit;
+        std.debug.print("[velvet-sim] Hidden playback cleared once and resumed drawing on exit\n", .{});
     }
 
     fn shot(self: *Sim, name: []const u8, mode: Composite, probe: ?[2]usize) !void {
@@ -627,25 +732,33 @@ const Sim = struct {
         defer self.allocator.free(p);
         try capturePng(self.allocator, self.fbo, p, mode, probe);
         self.count += 1;
-        std.debug.print("[velvet-sim] Wrote {s}\n", .{p});
+        std.debug.print("[velvet-sim] Wrote {s} ({d} Clay elements, {d} draws, {d} text batches)\n", .{ p, self.eng.ui.elementCount(), self.eng.renderer.draws, self.eng.renderer.text_draws });
     }
 };
 
 pub fn main() !void {
     const allocator = std.heap.c_allocator;
-    const media_dir = try resolveMediaDir(allocator);
-    defer allocator.free(media_dir);
-
     const args = try std.process.argsAlloc(allocator);
     defer std.process.argsFree(allocator, args);
     var real_art_dir: ?[]const u8 = null;
+    var preload_atlas = false;
+    var output_dir: ?[]const u8 = null;
     var ai: usize = 1;
     while (ai < args.len) : (ai += 1) {
         if (std.mem.eql(u8, args[ai], "--real-art") and ai + 1 < args.len) {
             real_art_dir = args[ai + 1];
             ai += 1;
+        } else if (std.mem.eql(u8, args[ai], "--preload-atlas")) {
+            preload_atlas = true;
+        } else if (std.mem.eql(u8, args[ai], "--output-dir")) {
+            if (ai + 1 >= args.len) return error.MissingOutputDirectory;
+            output_dir = args[ai + 1];
+            ai += 1;
         }
     }
+    const media_dir = if (output_dir) |dir| try allocator.dupe(u8, dir) else try resolveMediaDir(allocator);
+    defer allocator.free(media_dir);
+    try std.fs.cwd().makePath(media_dir);
     if (real_art_dir) |dir| return @import("sim_real_art.zig").run(allocator, dir, media_dir);
 
     var headless = try EglHeadless.init();
@@ -656,9 +769,23 @@ pub fn main() !void {
         std.debug.print("[velvet-sim] Headless EGL + GLES ready: {s}\n", .{std.mem.span(renderer_str)});
     }
 
+    if (preload_atlas) {
+        const atlas_mod = @import("../render/text.zig");
+        const thread = try std.Thread.spawn(.{}, struct {
+            fn preload() void {
+                atlas_mod.preloadAtlas() catch @panic("atlas preload failed");
+            }
+        }.preload, .{});
+        defer thread.join();
+        try atlas_mod.preloadAtlas();
+    }
     const eng = try engine_mod.VelvetEngine.init(allocator, SIM_W, SIM_H);
-    defer eng.deinit();
-    std.debug.print("[velvet-sim] Text atlas rows used: {d}/2048, dropped glyphs: {d}\n", .{ eng.renderer.text_atlas.used_rows, eng.renderer.text_atlas.overflow_glyphs });
+    var engine_needs_cleanup = true;
+    defer if (engine_needs_cleanup) eng.deinit();
+    if (preload_atlas and eng.renderer.text_atlas.inflate_ns != 0) return error.PreloadedAtlasNotConsumed;
+    std.debug.print("[velvet-sim] Text atlas rows used: {d}/{d}, dropped glyphs: {d}\n", .{ eng.renderer.text_atlas.used_rows, eng.renderer.text_atlas.height, eng.renderer.text_atlas.overflow_glyphs });
+
+    if (eng.renderer.text_atlas.overflow_glyphs != 0) return error.AtlasDroppedGlyphs;
 
     var sim = Sim{ .allocator = allocator, .eng = eng, .fbo = headless.fbo, .media_dir = media_dir };
 
@@ -788,21 +915,70 @@ pub fn main() !void {
     sim.settle(30);
     try sim.shot("v2-search.png", .none, null);
 
-    // 10. Settings screen + Phone Pairing modal with real QR code
+    // 10. Settings screens (Playback & Audio, Subtitles live preview, Remote & Brain, System) + Phone Pairing modal
     while (eng.state.focus_zone != .drawer) sim.dpad(.left);
     while (eng.state.drawer_idx < 4) sim.dpad(.down);
-    sim.dpad(.select); // Settings focused at row 0 (Phone Remote & Pairing)
+    sim.dpad(.select); // Settings -> Playback & Audio tab, Row 0 (Audio output)
     const SIM_PAIRING_JSON =
         \\{"brain_name":"Velvet Home Theater","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://velvet-brain.tailnet-9c2a.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
     ;
+    const SIM_SETTINGS_JSON =
+        \\{"audio_output":"auto","resolved_audio_output":"optical_spdif","audio_lang":"device_default","nav_sound":"velvet_felt","seek_step_secs":15,"instant_trailer":false,"reduced_motion":false,"sub_default":"on","sub_lang":"en","sub_style":"glass","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","device_id":"aftdct31-9f2a1c44","max_resolution":"4K","max_bitrate_mbps":65,"codecs":"HEVC · AV1 · DV · HDR10","app_version":"0.1.0"}
+    ;
     eng.setPairingJson(SIM_PAIRING_JSON);
+    eng.setSettingsJson(SIM_SETTINGS_JSON);
     sim.settle(25);
     try sim.shot("v2-settings.png", .none, null);
+
+    // Subtitles tab with live Projection Glass preview (focus on Subtitle style)
+    sim.dpad(.up); // settings_tabs
+    sim.dpad(.right); // Subtitles
+    sim.dpad(.down); // row 0 (Default subtitles)
+    sim.dpad(.down); // row 1 (Preferred language, tucked)
+    sim.dpad(.down); // row 2 (Subtitle style)
+    sim.settle(25);
+    try sim.shot("v2-settings-subtitles.png", .none, null);
+
+    // Remote & Brain tab (Phone Remote companion card) + Phone Pairing modal with real QR code
+    sim.dpad(.back); // settings_tabs
+    sim.dpad(.right); // Remote & Brain
+    sim.dpad(.down); // row 0 (Phone Remote & Pairing)
+    sim.settle(25);
+    try sim.shot("v2-settings-remote.png", .none, null);
 
     sim.dpad(.select); // opens Phone Pairing modal
     eng.setPairingJson(SIM_PAIRING_JSON);
     sim.settle(30);
     try sim.shot("v2-pairing.png", .none, null);
+
+    // System tab (Device & Build telemetry + Clear cache / Reset)
+    sim.dpad(.back); // close pairing modal
+    sim.dpad(.back); // settings_tabs
+    sim.dpad(.right); // System
+    sim.dpad(.down); // row 0 (Clear local cache)
+    sim.settle(25);
+    try sim.shot("v2-settings-system.png", .none, null);
+
+    std.debug.print("[velvet-sim] Clay peak across capture frames: {d} elements\n", .{sim.peak_elements});
+    try sim.checkSettingsFrameStatus();
+    try sim.checkFrameStatusAndLayout();
+    const ui = eng.ui;
+    const atlas = eng.renderer.text_atlas;
+    const bitmap = atlas.bitmap.?.ptr;
+    // Replace the context while keeping the engine and all CPU-side layout resources.
+    var replacement = try EglHeadless.init();
+    defer {
+        replacement.release(false);
+        _ = egl.eglMakeCurrent(headless.display, headless.surface, headless.surface, headless.context);
+    }
+    try eng.recreateGl(SIM_W, SIM_H);
+    engine_needs_cleanup = false;
+    defer eng.deinit();
+    if (eng.ui != ui or eng.renderer.text_atlas != atlas or atlas.bitmap.?.ptr != bitmap or atlas.inflate_ns != 0)
+        return error.RecreatedCpuResources;
+    sim.settle(1);
+    if (eng.renderer.draws == 0 or gl.glGetError() != gl.GL_NO_ERROR) return error.RecreatedGlResourcesInvalid;
+    std.debug.print("[velvet-sim] Context recreation retained Clay and the decoded atlas\n", .{});
 
     std.debug.print("[velvet-sim] All {d} v2 captures rendered successfully!\n", .{sim.count});
 }

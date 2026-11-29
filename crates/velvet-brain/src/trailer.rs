@@ -33,10 +33,10 @@ pub async fn resolve_trailer(
 ) -> Result<TrailerResponse> {
     let kind_str = kind.as_str();
     let cache_key = format!("{TRAILER_CACHE_VERSION}:{kind_str}:{tmdb_id}");
-    if let Some((cached, fetched_at)) = state.db.cached_trailer_entry(&cache_key).await? {
-        if trailer_cache_valid(&cached, fetched_at, chrono::Utc::now()) {
-            return Ok(cached);
-        }
+    if let Some((cached, fetched_at)) = state.db.cached_trailer_entry(&cache_key).await?
+        && trailer_cache_valid(&cached, fetched_at, chrono::Utc::now())
+    {
+        return Ok(cached);
     }
 
     // Check if the catalog item already has a hydrated YouTube trailer key; if
@@ -69,10 +69,10 @@ pub async fn resolve_trailer(
     let mut keys = fetch_tmdb_youtube_keys(state, kind, tmdb_id)
         .await
         .unwrap_or_default();
-    if keys.is_empty() {
-        if let Some(key) = search_youtube_key(state, kind, tmdb_id).await? {
-            keys.push(key);
-        }
+    if keys.is_empty()
+        && let Some(key) = search_youtube_key(state, kind, tmdb_id).await?
+    {
+        keys.push(key);
     }
 
     // Prefer TMDb / search's top key for fallback; fall back to the failed
@@ -169,7 +169,7 @@ async fn fetch_tmdb_youtube_keys(
     kind: MediaKind,
     tmdb_id: u64,
 ) -> Result<Vec<String>> {
-    if state.secrets.tmdb_api_key.is_none() {
+    if !state.has_secret("tmdb") {
         return Ok(Vec::new());
     }
     let path = format!("/{}/{tmdb_id}/videos", kind.tmdb_path());
@@ -259,10 +259,10 @@ async fn search_youtube_key(
                 .map(|base| format!("{base}/api/v1/search?q={encoded}&type=video")),
         );
     for url in urls {
-        if let Ok(value) = fetch_json(state, &url).await {
-            if let Some(key) = extract_video_key_recursive(&value) {
-                return Ok(Some(key));
-            }
+        if let Ok(value) = fetch_json(state, &url).await
+            && let Some(key) = extract_video_key_recursive(&value)
+        {
+            return Ok(Some(key));
         }
     }
     Ok(None)
@@ -281,10 +281,10 @@ async fn resolve_youtube_stream_fallback(
                 .map(|base| format!("{base}/api/v1/videos/{youtube_key}")),
         );
     for url in urls {
-        if let Ok(value) = fetch_json(state, &url).await {
-            if let Some(response) = parse_stream_response(youtube_key, &value) {
-                return Ok(response);
-            }
+        if let Ok(value) = fetch_json(state, &url).await
+            && let Some(response) = parse_stream_response(youtube_key, &value)
+        {
+            return Ok(response);
         }
     }
     Err(anyhow!("no Piped/Invidious stream with audio for {youtube_key}"))
@@ -443,19 +443,17 @@ fn select_trailer_format(info: &serde_json::Value) -> Option<TrailerPick> {
         .iter()
         .filter(|f| is_hls(f) && codec_present(f, "vcodec") && codec_present(f, "acodec") && !is_av1(f))
         .max_by_key(|f| dim(f, "height").unwrap_or(0))
-    {
-        if let Some(url) = f
+        && let Some(url) = f
             .get("manifest_url")
             .or_else(|| f.get("url"))
             .and_then(|v| v.as_str())
-        {
-            return Some(TrailerPick {
-                url: url.to_string(),
-                mime: HLS_MIME,
-                width: dim(f, "width"),
-                height: dim(f, "height"),
-            });
-        }
+    {
+        return Some(TrailerPick {
+            url: url.to_string(),
+            mime: HLS_MIME,
+            width: dim(f, "width"),
+            height: dim(f, "height"),
+        });
     }
 
     // 2. Progressive audio+video (itag 18 and friends).
@@ -530,30 +528,29 @@ fn find_best_stream<'a>(
 ) {
     match value {
         serde_json::Value::Object(map) => {
-            if let (Some(url), Some(mime)) = (
-                map.get("url").and_then(|v| v.as_str()),
-                stream_mime(map),
-            ) {
-                if url.starts_with("http") && mime.starts_with("video/") {
-                    let explicit_av = map.get("videoOnly").and_then(|v| v.as_bool()) == Some(false);
-                    let mime_lower = mime.to_ascii_lowercase();
-                    let audio_in_mime = ["mp4a", "opus", "vorbis", "ac-3", "ec-3"]
-                        .iter()
-                        .any(|codec| mime_lower.contains(codec));
-                    let codec = map
-                        .get("codec")
-                        .or_else(|| map.get("encoding"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default();
-                    if (explicit_av || audio_in_mime)
-                        && !codec.starts_with("av01")
-                        && !mime_lower.contains("av01")
-                        && !url.contains(".m3u8")
-                    {
-                        let width = map.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
-                        if best.as_ref().is_none_or(|(w, _)| width >= *w) {
-                            *best = Some((width, map));
-                        }
+            if let (Some(url), Some(mime)) =
+                (map.get("url").and_then(|v| v.as_str()), stream_mime(map))
+                && url.starts_with("http")
+                && mime.starts_with("video/")
+            {
+                let explicit_av = map.get("videoOnly").and_then(|v| v.as_bool()) == Some(false);
+                let mime_lower = mime.to_ascii_lowercase();
+                let audio_in_mime = ["mp4a", "opus", "vorbis", "ac-3", "ec-3"]
+                    .iter()
+                    .any(|codec| mime_lower.contains(codec));
+                let codec = map
+                    .get("codec")
+                    .or_else(|| map.get("encoding"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                if (explicit_av || audio_in_mime)
+                    && !codec.starts_with("av01")
+                    && !mime_lower.contains("av01")
+                    && !url.contains(".m3u8")
+                {
+                    let width = map.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if best.as_ref().is_none_or(|(w, _)| width >= *w) {
+                        *best = Some((width, map));
                     }
                 }
             }
@@ -574,16 +571,16 @@ fn extract_video_key_recursive(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::Object(map) => {
             for key_name in ["videoId", "video_id", "id"] {
-                if let Some(id) = map.get(key_name).and_then(|v| v.as_str()) {
-                    if id.len() == 11 {
-                        return Some(id.to_string());
-                    }
-                }
-            }
-            if let Some(url) = map.get("url").and_then(|v| v.as_str()) {
-                if let Some(id) = url.split("watch?v=").nth(1).and_then(|rest| rest.get(..11)) {
+                if let Some(id) = map.get(key_name).and_then(|v| v.as_str())
+                    && id.len() == 11
+                {
                     return Some(id.to_string());
                 }
+            }
+            if let Some(url) = map.get("url").and_then(|v| v.as_str())
+                && let Some(id) = url.split("watch?v=").nth(1).and_then(|rest| rest.get(..11))
+            {
+                return Some(id.to_string());
             }
             map.values().find_map(extract_video_key_recursive)
         }
@@ -620,6 +617,7 @@ mod tests {
         assert_eq!(parsed.width, Some(1920));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn yt_format(
         id: &str,
         protocol: &str,

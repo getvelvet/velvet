@@ -190,29 +190,38 @@ fn lookup_name<'a>(table: &[(u8, &'a str)], code: u8) -> Option<&'a str> {
 /// knows `2160p`/`4K`/`UHD`-style tags). Width decides the tier so
 /// letterboxed encodes are not demoted.
 pub fn pixel_dimension_height(text: &str) -> Option<u16> {
-    let chars: Vec<char> = text.chars().collect();
+    // Byte scan (digits and `x`/`X` are ASCII; `×` is the 2-byte U+00D7), no
+    // per-call `Vec<char>` allocation.
+    let bytes = text.as_bytes();
     let digits_at = |start: usize| -> (u32, usize) {
         let mut value = 0u32;
         let mut end = start;
-        while end < chars.len() && chars[end].is_ascii_digit() && end - start < 5 {
-            value = value * 10 + chars[end].to_digit(10).unwrap_or(0);
+        while end < bytes.len() && bytes[end].is_ascii_digit() && end - start < 5 {
+            value = value * 10 + u32::from(bytes[end] - b'0');
             end += 1;
         }
         (value, end)
     };
+    let separator_len = |at: usize| -> usize {
+        match bytes.get(at) {
+            Some(b'x' | b'X') => 1,
+            Some(0xC3) if bytes.get(at + 1) == Some(&0x97) => 2,
+            _ => 0,
+        }
+    };
     let mut i = 0;
-    while i < chars.len() {
-        let boundary = i == 0 || !chars[i - 1].is_ascii_digit();
-        if !(boundary && chars[i].is_ascii_digit()) {
+    while i < bytes.len() {
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_digit();
+        if !(boundary && bytes[i].is_ascii_digit()) {
             i += 1;
             continue;
         }
         let (width, w_end) = digits_at(i);
-        let separator = chars.get(w_end).is_some_and(|c| matches!(c, 'x' | 'X' | '×'));
-        if (3..=4).contains(&(w_end - i)) && separator {
-            let (height, h_end) = digits_at(w_end + 1);
-            let h_len = h_end - (w_end + 1);
-            let tail_ok = chars.get(h_end).is_none_or(|c| !c.is_ascii_digit());
+        let sep = separator_len(w_end);
+        if (3..=4).contains(&(w_end - i)) && sep > 0 {
+            let (height, h_end) = digits_at(w_end + sep);
+            let h_len = h_end - (w_end + sep);
+            let tail_ok = bytes.get(h_end).is_none_or(|c| !c.is_ascii_digit());
             if (3..=4).contains(&h_len) && tail_ok && width > height && (500..=2400).contains(&height) {
                 let tier = match width {
                     3700..=4200 => Some(2160),

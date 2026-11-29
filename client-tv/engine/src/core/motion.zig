@@ -24,6 +24,7 @@ pub const Spring = struct {
 
     /// Semi-implicit Euler sub-stepped to <= 1/120s for rock-solid stability at any frame rate.
     pub fn step(self: *Spring, dt: f32, reduced_motion: bool) void {
+        if (self.value == self.target and self.velocity == 0.0) return;
         if (reduced_motion) {
             self.value = self.target;
             self.velocity = 0.0;
@@ -48,7 +49,7 @@ pub const Spring = struct {
     }
 
     pub fn isSettled(self: *const Spring) bool {
-        return @abs(self.target - self.value) < 0.001 and @abs(self.velocity) < 0.002;
+        return self.value == self.target and self.velocity == 0.0;
     }
 };
 
@@ -82,7 +83,12 @@ pub const SmoothFloat = struct {
         self.stepWithDuration(dt, self.duration_secs);
     }
 
+    pub fn isSettled(self: *const SmoothFloat) bool {
+        return self.value == self.target;
+    }
+
     fn stepWithDuration(self: *SmoothFloat, dt: f32, dur: f32) void {
+        if (self.isSettled()) return;
         const clamped_dt = std.math.clamp(dt, 0.0, 0.1);
         if (dur <= 0.001 or clamped_dt <= 0.0) {
             self.value = self.target;
@@ -102,6 +108,7 @@ pub const SmoothRgb = struct {
     current: types.Rgb,
     target: types.Rgb,
     duration_secs: f32 = 0.28,
+    settle_distance: f32 = 0.0,
 
     pub fn init(rgb: [3]u8, duration_secs: f32) SmoothRgb {
         const c = types.Rgb.fromU8(rgb);
@@ -109,7 +116,11 @@ pub const SmoothRgb = struct {
     }
 
     pub fn setTarget(self: *SmoothRgb, rgb: [3]u8) void {
-        self.target = types.Rgb.fromU8(rgb);
+        const target = types.Rgb.fromU8(rgb);
+        if (distance(self.target, target) == 0.0) return;
+        self.target = target;
+        // A relative threshold keeps small palette changes from snapping earlier in the ease.
+        self.settle_distance = @max(distance(self.current, target) * 0.0005, 8.0 * std.math.floatEps(f32));
     }
 
     pub fn snap(self: *SmoothRgb, rgb: [3]u8) void {
@@ -118,12 +129,22 @@ pub const SmoothRgb = struct {
         self.target = c;
     }
 
+    pub fn isSettled(self: *const SmoothRgb) bool {
+        return distance(self.current, self.target) == 0.0;
+    }
+
     pub fn step(self: *SmoothRgb, dt: f32, reduced_motion: bool) void {
+        if (self.isSettled()) return;
         const clamped_dt = std.math.clamp(dt, 0.0, 0.1);
         if (clamped_dt <= 0.0) return;
         const dur: f32 = if (reduced_motion) 0.08 else self.duration_secs;
         const alpha = 1.0 - @exp(-4.2 * clamped_dt / @max(dur, 0.01));
         self.current = types.Rgb.lerp(self.current, self.target, alpha);
+        if (distance(self.current, self.target) <= self.settle_distance) self.current = self.target;
+    }
+
+    fn distance(a: types.Rgb, b: types.Rgb) f32 {
+        return @max(@abs(a.r - b.r), @abs(a.g - b.g), @abs(a.b - b.b));
     }
 };
 

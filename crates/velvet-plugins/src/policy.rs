@@ -54,32 +54,83 @@ pub(crate) enum Injection {
     Header { name: &'static str, value: String },
 }
 
-struct SlotSpec {
-    name: &'static str,
+pub struct SlotSpec {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub role: &'static str,
+    pub auth_mode: &'static str,
+    pub docs_url: &'static str,
     domains: &'static [&'static str],
-    /// The plugin must hold at least one of these (world-derived) roles.
-    roles: &'static [&'static str],
 }
 
-pub(crate) const CATALOG_ROLES: &[&str] = &["catalog", "metadata"];
 pub(crate) const DEBRID_ROLES: &[&str] = &["debrid"];
+pub(crate) const CATALOG_ROLES: &[&str] = &["catalog", "metadata"];
 
-const SLOTS: &[SlotSpec] = &[
-    SlotSpec { name: "tmdb", domains: &["api.themoviedb.org"], roles: CATALOG_ROLES },
-    SlotSpec { name: "trakt", domains: &["api.trakt.tv"], roles: CATALOG_ROLES },
-    SlotSpec { name: "mdblist", domains: &["api.mdblist.com", "mdblist.com"], roles: CATALOG_ROLES },
-    SlotSpec { name: "premiumize", domains: &["www.premiumize.me"], roles: DEBRID_ROLES },
-    SlotSpec { name: "realdebrid", domains: &["api.real-debrid.com"], roles: DEBRID_ROLES },
-    SlotSpec { name: "torbox", domains: &["api.torbox.app"], roles: DEBRID_ROLES },
-    SlotSpec { name: "alldebrid", domains: &["api.alldebrid.com"], roles: DEBRID_ROLES },
+pub const KNOWN_SLOTS: &[SlotSpec] = &[
+    SlotSpec {
+        name: "tmdb",
+        label: "TMDb",
+        role: "catalog",
+        auth_mode: "api_key",
+        docs_url: "https://developer.themoviedb.org/docs/getting-started",
+        domains: &["api.themoviedb.org"],
+    },
+    SlotSpec {
+        name: "trakt",
+        label: "Trakt",
+        role: "catalog",
+        auth_mode: "oauth_device",
+        docs_url: "https://trakt.tv/oauth/applications",
+        domains: &["api.trakt.tv"],
+    },
+    SlotSpec {
+        name: "mdblist",
+        label: "MDBList",
+        role: "catalog",
+        auth_mode: "api_key",
+        docs_url: "https://mdblist.com/preferences/",
+        domains: &["api.mdblist.com", "mdblist.com"],
+    },
+    SlotSpec {
+        name: "realdebrid",
+        label: "Real-Debrid",
+        role: "debrid",
+        auth_mode: "oauth_device",
+        docs_url: "https://real-debrid.com/apitoken",
+        domains: &["api.real-debrid.com"],
+    },
+    SlotSpec {
+        name: "premiumize",
+        label: "Premiumize",
+        role: "debrid",
+        auth_mode: "api_key",
+        docs_url: "https://www.premiumize.me/account",
+        domains: &["www.premiumize.me"],
+    },
+    SlotSpec {
+        name: "torbox",
+        label: "TorBox",
+        role: "debrid",
+        auth_mode: "api_key",
+        docs_url: "https://torbox.app/settings",
+        domains: &["api.torbox.app"],
+    },
+    SlotSpec {
+        name: "alldebrid",
+        label: "AllDebrid",
+        role: "debrid",
+        auth_mode: "api_key",
+        docs_url: "https://alldebrid.com/apikeys/",
+        domains: &["api.alldebrid.com"],
+    },
 ];
 
 /// True when `name` is a host-known credential slot.
-pub(crate) fn is_known_slot(name: &str) -> bool {
-    SLOTS.iter().any(|s| s.name == name)
+pub fn is_known_slot(name: &str) -> bool {
+    KNOWN_SLOTS.iter().any(|s| s.name == name)
 }
 
-pub(crate) fn secret_for_slot<'a>(slot: &str, secrets: &'a SecretConfig) -> Option<&'a str> {
+pub fn secret_for_slot<'a>(slot: &str, secrets: &'a SecretConfig) -> Option<&'a str> {
     let value = match slot {
         "tmdb" => secrets.tmdb_api_key.as_deref(),
         "trakt" => secrets.trakt_client_id.as_deref(),
@@ -106,7 +157,7 @@ pub(crate) fn credential_injections(
     roles: &[String],
     secrets: &SecretConfig,
 ) -> Result<Vec<Injection>, String> {
-    let spec = SLOTS
+    let spec = KNOWN_SLOTS
         .iter()
         .find(|s| s.name == slot)
         .ok_or_else(|| format!("unknown auth slot '{slot}'"))?;
@@ -114,10 +165,15 @@ pub(crate) fn credential_injections(
     if !spec.domains.iter().any(|d| *d == host) {
         return Err(format!("auth slot '{slot}' is not permitted for host '{host}'"));
     }
-    if !roles.iter().any(|r| spec.roles.contains(&r.as_str())) {
+    let allowed_roles = if spec.role == "catalog" {
+        CATALOG_ROLES
+    } else {
+        DEBRID_ROLES
+    };
+    if !roles.iter().any(|r| allowed_roles.contains(&r.as_str())) {
         return Err(format!(
             "auth slot '{slot}' requires one of roles {:?}; plugin has {:?}",
-            spec.roles, roles
+            allowed_roles, roles
         ));
     }
     credential_route_allowed(slot, method, url.path())?;
@@ -129,11 +185,30 @@ pub(crate) fn credential_injections(
             name: "authorization",
             value: format!("Bearer {secret}"),
         }],
-        "tmdb" => vec![Injection::Query { key: "api_key", value: secret }],
-        "trakt" => vec![
-            Injection::Header { name: "trakt-api-key", value: secret },
-            Injection::Header { name: "trakt-api-version", value: "2".into() },
-        ],
+        "tmdb" => vec![Injection::Query {
+            key: "api_key",
+            value: secret,
+        }],
+        "trakt" => {
+            let mut headers = vec![
+                Injection::Header {
+                    name: "trakt-api-key",
+                    value: secret,
+                },
+                Injection::Header {
+                    name: "trakt-api-version",
+                    value: "2".into(),
+                },
+            ];
+            // Trakt still requires the application ID when using an OAuth token.
+            if let Some(token) = secret_for_slot("trakt_access_token", secrets) {
+                headers.push(Injection::Header {
+                    name: "authorization",
+                    value: format!("Bearer {token}"),
+                });
+            }
+            headers
+        }
         "premiumize" if secret.len() >= 32 => vec![Injection::Header {
             name: "authorization",
             value: format!("Bearer {secret}"),
@@ -148,7 +223,9 @@ pub(crate) fn credential_injections(
 /// deletion endpoints beyond what the stock plugin needs. A prefix ending in
 /// `/` matches any sub-path; otherwise the path must equal the prefix or
 /// continue with `/`.
-const CREDENTIAL_ROUTES: &[(&str, &[(&str, &[&str])])] = &[
+type MethodRoutes = (&'static str, &'static [&'static str]);
+
+const CREDENTIAL_ROUTES: &[(&str, &[MethodRoutes])] = &[
     ("tmdb", &[("GET", &["/3/"])]),
     ("trakt", &[("GET", &["/"]), ("POST", &["/"])]),
     ("mdblist", &[("GET", &["/"])]),
@@ -265,34 +342,49 @@ pub(crate) fn redaction_needles(secrets: &SecretConfig) -> Vec<Vec<u8>> {
 
 pub(crate) const REDACTED: &[u8] = b"[redacted]";
 
-pub(crate) fn redact_bytes(data: &[u8], needles: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = data.to_vec();
+/// Replace every occurrence of each needle (in order, longest first) with
+/// [`REDACTED`]. Zero-copy when no needle occurs: the input buffer is handed
+/// back untouched, so the common case (no secret echoed) costs one SIMD
+/// substring scan per needle and no allocation.
+pub(crate) fn redact_owned(mut data: Vec<u8>, needles: &[Vec<u8>]) -> Vec<u8> {
     for needle in needles {
-        if needle.is_empty() || out.len() < needle.len() {
+        if needle.is_empty() || data.len() < needle.len() {
             continue;
         }
-        let mut result = Vec::with_capacity(out.len());
-        let mut i = 0;
-        let mut changed = false;
-        while i < out.len() {
-            if out.len() - i >= needle.len() && &out[i..i + needle.len()] == needle.as_slice() {
-                result.extend_from_slice(REDACTED);
-                i += needle.len();
-                changed = true;
-            } else {
-                result.push(out[i]);
-                i += 1;
+        let finder = memchr::memmem::Finder::new(needle);
+        let Some(first) = finder.find(&data) else { continue };
+        let mut out = Vec::with_capacity(data.len());
+        let mut pos = 0;
+        let mut at = first;
+        loop {
+            out.extend_from_slice(&data[pos..at]);
+            out.extend_from_slice(REDACTED);
+            pos = at + needle.len();
+            match finder.find(&data[pos..]) {
+                Some(next) => at = pos + next,
+                None => break,
             }
         }
-        if changed {
-            out = result;
-        }
+        out.extend_from_slice(&data[pos..]);
+        data = out;
     }
-    out
+    data
+}
+
+/// [`redact_owned`] for strings: returns the input `String` itself (no copy)
+/// when nothing matched.
+pub(crate) fn redact_string(s: String, needles: &[Vec<u8>]) -> String {
+    if !needles.iter().any(|n| !n.is_empty() && memchr::memmem::find(s.as_bytes(), n).is_some()) {
+        return s;
+    }
+    match String::from_utf8(redact_owned(s.into_bytes(), needles)) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
 }
 
 pub(crate) fn redact_str(s: &str, needles: &[Vec<u8>]) -> String {
-    String::from_utf8_lossy(&redact_bytes(s.as_bytes(), needles)).into_owned()
+    redact_string(s.to_string(), needles)
 }
 
 #[cfg(test)]
@@ -397,6 +489,24 @@ mod tests {
         let pairs: Vec<_> = url.query_pairs().into_owned().collect();
         assert_eq!(pairs, vec![("items[]".into(), "a".into()), ("apikey".into(), "real".into())]);
         assert_eq!(headers, vec![("authorization".to_string(), "Bearer real".to_string())]);
+    }
+
+    #[test]
+    fn redaction_is_zero_copy_when_no_secret_matches() {
+        let needles = redaction_needles(&secrets());
+        let body = b"{\"results\":[1,2,3],\"note\":\"nothing secret here\"}".repeat(200);
+        let ptr = body.as_ptr();
+        let out = redact_owned(body, &needles);
+        assert_eq!(out.as_ptr(), ptr, "unmatched body must be returned without copying");
+        let header = String::from("application/json");
+        let hptr = header.as_ptr();
+        let out = redact_string(header, &needles);
+        assert_eq!((out.as_str(), out.as_ptr()), ("application/json", hptr));
+        // Matches are still replaced (repeated, adjacent, at both ends).
+        let out = redact_owned(b"rd-secretxrd-secretrd-secret".to_vec(), &needles);
+        assert_eq!(out, b"[redacted]x[redacted][redacted]");
+        assert_eq!(redact_str("tmdbkey0123456789", &needles), "[redacted]");
+        assert!(redact_owned(Vec::new(), &needles).is_empty());
     }
 
     #[test]

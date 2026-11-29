@@ -2,6 +2,8 @@
 
 Approved brand system for **Velvet** (`brand/velvet-identity-neon` `c355cc8`), extending the v2 **"Projection Room x Monolith"** UI into a complete surface-level identity.
 
+> This file is the approved identity record and asset inventory. The full cross-surface rules (palette scoping, type scale, materials, motion, surface playbooks and voice) live in [**docs/BRAND-LANGUAGE.md**](../../docs/BRAND-LANGUAGE.md).
+
 ## 1. Core Rule: Strict Either / Or (Netflix / Criterion Standard)
 
 **Never** combine the Parted Curtain `V` symbol and the `velvet` wordmark in the same lockup, and **never** substitute the Parted Curtain `V` for the initial `v` in `velvet`.
@@ -25,6 +27,9 @@ Approved brand system for **Velvet** (`brand/velvet-identity-neon` `c355cc8`), e
 ## 2. Palette Split
 
 ### In-App TV & Remote UI Chrome (Unchanged)
+
+This includes the Web Remote and the brain fallback page. Their only ambient light is a faint Quiet Champagne lamp spill, never oxblood.
+
 | Token | Hex | Role |
 | :--- | :--- | :--- |
 | Mineral Obsidian | `#0A0908` | Primary canvas & OLED ground |
@@ -45,19 +50,19 @@ Approved brand system for **Velvet** (`brand/velvet-identity-neon` `c355cc8`), e
 - **Display Wordmark:** `Newsreader-Display` (lowercase `velvet`), outlined as font-independent SVG paths across master brand assets.
   - Base tracking: `-0.022em`
   - Pair overrides: `v-e -0.048em`, `e-l -0.012em`, `l-v -0.026em`, `e-t -0.016em`
-- **UI & Companion Body:** `Noto Sans` (`400` / `700` on TV engine, `Inter` / system sans on Web Remote).
+- **UI & Companion Body:** `Noto Sans` (`400` / `700`) on the TV engine; `Inter` on the Web Remote, bundled as `web-remote/fonts/inter-variable.woff2`, with Noto Sans as the glyph fallback.
 
 ## 4. Asset Inventory & Production Wiring
 
 | Asset (`assets/brand/`) | Purpose & Dimensions | Production Wiring |
 | :--- | :--- | :--- |
-| `velvet-icon-1024.svg` | `1024x1024` master app icon | `assets/icon.svg` |
+| `velvet-icon-1024.svg` | `1024x1024` master app icon (mark inside the maskable safe circle) | `assets/icon.svg`, `web-remote/icons/icon.svg`, and the rendered `icon-192/512.png`, `icon-maskable-512.png`, `apple-touch-icon.png` |
 | `velvet-icon-adaptive-bg.svg` | `108x108` Android adaptive background layer | `client-tv/android/.../res/drawable/ic_velvet_background.xml` |
 | `velvet-icon-adaptive-fg.svg` | `108x108` Android adaptive foreground (`66dp` safe zone) | `client-tv/android/.../res/drawable/ic_velvet_foreground.xml` |
 | `velvet-icon-mono.svg` | `108x108` monochrome adaptive layer (API 33+) | `client-tv/android/.../res/drawable/ic_velvet_monochrome.xml` |
 | `velvet-tv-banner.svg` | `1280x720` (`16:9`) Leanback launcher banner | `client-tv/android/.../res/drawable/velvet_banner.xml` |
 | `velvet-favicon-32.svg` | `32x32` optically bolded micro-cut favicon | `web-remote/index.html` (`<link rel="icon">`) |
-| `velvet-mark-color.svg` | `100x100` transparent two-tone `V` symbol | Source for `web-remote/manifest.webmanifest` maskable icon |
+| `velvet-mark-color.svg` | `100x100` transparent two-tone `V` symbol | Transparent lockups and badges. The `V` geometry is shared with the app icon master |
 | `velvet-mark-mono-light.svg` | `100x100` single-color ivory `V` symbol | Light-on-dark lockups & badges |
 | `velvet-mark-mono-dark.svg` | `100x100` single-color obsidian `V` symbol | Dark-on-light lockups & print |
 | `velvet-wordmark-dark.svg` | Outlined ivory `velvet` wordmark (dark ground) | Wide dark-ground lockups |

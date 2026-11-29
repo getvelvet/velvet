@@ -1,9 +1,19 @@
 package dev.bread.velvet
 
+import okhttp3.Call
+import okhttp3.Dns
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
 import okhttp3.ResponseBody
 import java.io.IOException
 import java.net.InetAddress
+import java.net.ProtocolException
+import java.net.Proxy
+import java.util.concurrent.TimeUnit
 
 // Limits on what the network is allowed to do to this TV (no Android types).
 
@@ -29,11 +39,70 @@ object BoundedBody {
 }
 
 /**
+ * Mirrors `velvet_proto::net::is_public_ip`: true only for globally routable unicast addresses.
+ * On IPv6 it is slightly stricter (old site-local, discard-only and benchmarking ranges too).
+ */
+object PublicIp {
+    fun isPublic(address: InetAddress): Boolean = isPublic(address.address)
+
+    /** [bytes] is a raw 4- or 16-byte address. Anything else is not public. */
+    fun isPublic(bytes: ByteArray): Boolean {
+        val b = IntArray(bytes.size) { bytes[it].toInt() and 0xff }
+        return when (b.size) {
+            4 -> isPublicV4(b[0], b[1], b[2])
+            16 -> isPublicV6(b)
+            else -> false
+        }
+    }
+
+    private fun isPublicV4(a: Int, b: Int, c: Int): Boolean = !(
+        a == 0 || // "this network", including 0.0.0.0
+            a == 10 || // RFC1918
+            (a == 100 && b in 64..127) || // CGNAT, which Tailscale uses for tailnet addresses
+            a == 127 || // loopback
+            (a == 169 && b == 254) || // link-local, including cloud metadata
+            (a == 172 && b in 16..31) || // RFC1918
+            (a == 192 && b == 0 && (c == 0 || c == 2)) || // IETF protocol assignments, TEST-NET-1
+            (a == 192 && b == 168) || // RFC1918
+            (a == 198 && (b == 18 || b == 19)) || // benchmarking
+            (a == 198 && b == 51 && c == 100) || // TEST-NET-2
+            (a == 203 && b == 0 && c == 113) || // TEST-NET-3
+            a >= 224 // multicast, reserved and broadcast
+        )
+
+    private fun isPublicV6(b: IntArray): Boolean {
+        fun prefix(vararg bytes: Int) = bytes.indices.all { b[it] == bytes[it] }
+        // ::ffff:a.b.c.d. A resolver can return one as an Inet6Address, unconverted.
+        if (prefix(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff)) return isPublicV4(b[12], b[13], b[14])
+        return !(
+            prefix(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) || // ::, ::1 and the old IPv4-compatible ::/96
+                prefix(0, 0x64, 0xff, 0x9b) || // NAT64, well-known and local-use (64:ff9b::/32)
+                prefix(0x01, 0, 0, 0, 0, 0, 0, 0) || // discard-only (100::/64)
+                prefix(0x20, 0x01, 0x00, 0x02, 0, 0) || // benchmarking (2001:2::/48)
+                prefix(0x20, 0x01, 0x0d, 0xb8) || // documentation (2001:db8::/32)
+                (b[0] and 0xfe) == 0xfc || // unique local (fc00::/7), including Tailscale's fd7a:115c:a1e0::/48
+                (b[0] == 0xfe && b[1] >= 0x80) || // link-local (fe80::/10) and old site-local (fec0::/10)
+                b[0] == 0xff // multicast
+            )
+    }
+}
+
+/** Scheme, host and effective port: what a URL has to match to count as the brain. */
+data class HttpOrigin(val scheme: String, val host: String, val port: Int) {
+    companion object {
+        fun of(url: HttpUrl) = HttpOrigin(url.scheme, url.host, url.port)
+
+        fun parse(url: String): HttpOrigin? = url.toHttpUrlOrNull()?.let(::of)
+    }
+}
+
+/**
  * Stream and trailer URLs come from scrapers and third-party APIs, so they must not be able
- * to point the player at this TV or its LAN. The configured brain's host is the exception.
+ * to point the player at this TV, its LAN or the tailnet. The configured brain's exact origin
+ * (scheme, host and port) is the one exception.
  *
- * This checks the URL as written. It does not resolve names, and Media3 follows same-protocol
- * redirects itself without coming back here.
+ * [sanitize] checks a URL as written. [PlaybackHttp] applies the same rule to every request
+ * the player sends, including each redirect hop, and checks what each name resolves to.
  */
 object PlaybackUrlGuard {
     /**
@@ -44,15 +113,29 @@ object PlaybackUrlGuard {
     fun sanitize(url: String, brainUrl: String): String? {
         if (!BrainUrls.isHttp(url)) return null
         val parsed = url.toHttpUrlOrNull() ?: return null
-        val brainHost = brainUrl.toHttpUrlOrNull()?.host
-        return parsed.toString().takeIf { parsed.host == brainHost || !isLocalHost(parsed.host) }
+        return parsed.toString().takeIf { allows(parsed, HttpOrigin.parse(brainUrl)) }
+    }
+
+    /**
+     * True when [url] may be requested as written. A name must still resolve to public
+     * addresses only, which [PublicOnlyDns] checks.
+     */
+    fun allows(url: HttpUrl, brain: HttpOrigin?): Boolean {
+        if (brain != null) {
+            if (HttpOrigin.of(url) == brain) return true
+            // The brain's host is trusted at the brain's scheme and port only. Its name also
+            // skips the DNS check, so nothing else may reach the network under that name.
+            if (url.host.trimEnd('.') == brain.host.trimEnd('.')) return false
+        }
+        return !isLocalHost(url.host)
     }
 
     /** [host] is an `HttpUrl.host`: lower case, and IPv6 without brackets. */
     private fun isLocalHost(host: String): Boolean {
         val name = host.trimEnd('.')
-        if (name == "localhost" || name.endsWith(".localhost") || name == "localhost.localdomain") return true
         if (':' in name) return isLocalIpv6(name)
+        // Single-label names and private suffixes, as in `velvet_proto::net::is_local_hostname`.
+        if ('.' !in name || name == "localhost" || LOCAL_SUFFIXES.any { name.endsWith(it) }) return true
         // Only a name ending in a number can be an IPv4 address.
         if (!NUMERIC_LABEL.matches(name.substringAfterLast('.'))) return false
         // Resolvers also accept "127.1", "2130706433" and octal or hex parts. Nothing
@@ -62,30 +145,155 @@ object PlaybackUrlGuard {
             part.toIntOrNull()?.takeIf { it in 0..255 && it.toString() == part }
         }
         if (parts.size != 4 || octets.size != 4) return true
-        return isLocalIpv4(octets[0], octets[1])
+        return !PublicIp.isPublic(ByteArray(4) { octets[it].toByte() })
     }
 
-    private fun isLocalIpv4(a: Int, b: Int): Boolean =
-        a == 0 || a == 127 || a == 10 ||
-            (a == 169 && b == 254) ||
-            (a == 192 && b == 168) ||
-            (a == 172 && b in 16..31)
-
-    private fun isLocalIpv6(literal: String): Boolean {
-        val bytes = try {
-            InetAddress.getByName(literal).address // a literal, so there is no DNS lookup
-        } catch (_: IOException) {
-            return true
-        }
-        val b = IntArray(bytes.size) { bytes[it].toInt() and 0xff }
-        if (b.size == 4) return isLocalIpv4(b[0], b[1]) // an IPv4-mapped literal
-        val zeroUpTo96 = (0 until 12).all { b[it] == 0 }
-        val nat64 = b[0] == 0 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && (4 until 12).all { b[it] == 0 }
-        // These carry an IPv4 address in the last four bytes. `::` and `::1` land here too.
-        if (zeroUpTo96 || nat64) return isLocalIpv4(b[12], b[13])
-        return (b[0] == 0xfe && b[1] >= 0x80) || // link-local and site-local
-            (b[0] and 0xfe) == 0xfc // unique local
+    private fun isLocalIpv6(literal: String): Boolean = try {
+        !PublicIp.isPublic(InetAddress.getByName(literal)) // a literal, so there is no DNS lookup
+    } catch (_: IOException) {
+        true
     }
 
+    private val LOCAL_SUFFIXES = listOf(".localhost", ".local", ".internal", ".lan", ".home.arpa", ".localdomain")
     private val NUMERIC_LABEL = Regex("[0-9]+|0x[0-9a-f]*")
+}
+
+/** A playback request, redirect hop or DNS answer that [PlaybackHttp] refused. */
+class BlockedDestinationException(message: String) : IOException(message)
+
+/**
+ * The player's HTTP stack. Every request the player sends passes through here: the stream,
+ * each HLS playlist, key and segment, and each redirect hop. OkHttp's own redirect following is
+ * off; [GuardedRedirects] follows up to [MAX_REDIRECTS] and checks each hop before sending it.
+ * Names resolve through [PublicOnlyDns], which OkHttp calls right before connecting.
+ */
+object PlaybackHttp {
+    const val MAX_REDIRECTS = 5
+    private const val CONNECT_TIMEOUT_MS = 15_000L
+    private const val READ_TIMEOUT_MS = 30_000L
+
+    /** Debrid CDN traffic: no HTTP cache (these are multi-gigabyte bodies), patient reads. */
+    fun baseClient(): OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .readTimeout(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .build()
+
+    /**
+     * Calls guarded against [brainUrl]'s current value. [resolver] and [isPublic] are seams for
+     * tests, which can't serve a real public address.
+     */
+    fun callFactory(
+        brainUrl: () -> String,
+        base: OkHttpClient = baseClient(),
+        resolver: Dns = Dns.SYSTEM,
+        isPublic: (InetAddress) -> Boolean = PublicIp::isPublic,
+    ): Call.Factory = object : Call.Factory {
+        // One client per brain origin, so a call's hop checks and its DNS exemption always
+        // agree on which origin is the brain, even if the brain changes mid-call.
+        @Volatile private var current: Pair<HttpOrigin?, OkHttpClient>? = null
+
+        override fun newCall(request: Request): Call {
+            val brain = HttpOrigin.parse(brainUrl())
+            val client = current?.takeIf { it.first == brain }?.second
+                ?: client(brain, base, resolver, isPublic).also { current = brain to it }
+            return client.newCall(request)
+        }
+    }
+
+    private fun client(
+        brain: HttpOrigin?,
+        base: OkHttpClient,
+        resolver: Dns,
+        isPublic: (InetAddress) -> Boolean,
+    ): OkHttpClient = base.newBuilder()
+        // A proxy would resolve names itself, out of PublicOnlyDns's reach.
+        .proxy(Proxy.NO_PROXY)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .dns(PublicOnlyDns(resolver, exemptHost = brain?.host, isPublic))
+        .apply { interceptors().add(0, GuardedRedirects(brain)) }
+        .build()
+}
+
+/**
+ * Resolves a name, and refuses the whole answer if any address in it is not public. OkHttp
+ * connects only to addresses this returns, and asks right before connecting, so a name can't
+ * pass a check and then rebind to somewhere private. OkHttp doesn't call this for IP
+ * literals; [GuardedRedirects] checks those itself.
+ *
+ * [exemptHost] is the brain's host. [GuardedRedirects] only lets that name through at the
+ * brain's exact origin.
+ */
+internal class PublicOnlyDns(
+    private val resolver: Dns,
+    private val exemptHost: String?,
+    private val isPublic: (InetAddress) -> Boolean = PublicIp::isPublic,
+) : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+        val addresses = resolver.lookup(hostname)
+        if (hostname == exemptHost) return addresses
+        if (!addresses.all(isPublic)) throw BlockedDestinationException("$hostname resolves to a non-public address")
+        return addresses
+    }
+}
+
+/**
+ * Follows redirects in OkHttp's place, checking every hop before it is sent. A hop must keep
+ * its scheme (so HTTPS can't fall back to HTTP), go somewhere [PlaybackUrlGuard] allows, and
+ * may only reach the brain's origin from the brain's origin. The first request is checked too,
+ * which covers the URLs inside HLS playlists.
+ */
+internal class GuardedRedirects(
+    private val brain: HttpOrigin?,
+    private val maxRedirects: Int = PlaybackHttp.MAX_REDIRECTS,
+) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        var request = chain.request()
+        if (!PlaybackUrlGuard.allows(request.url, brain)) {
+            throw BlockedDestinationException("Refused to open ${request.url.host}")
+        }
+        var redirects = 0
+        while (true) {
+            val response = chain.proceed(request)
+            val next = followUp(response) ?: return response
+            response.close()
+            if (++redirects > maxRedirects) throw ProtocolException("More than $maxRedirects redirects")
+            request = next
+        }
+    }
+
+    /** The next hop, already checked, or null when [response] is not a redirect. */
+    private fun followUp(response: Response): Request? {
+        if (response.code !in REDIRECT_CODES) return null
+        val location = response.header("Location") ?: return null
+        val from = response.request
+        val to = from.url.resolve(location) ?: throw refuse(response, "a redirect to a non-http URL")
+        when {
+            to.scheme != from.url.scheme -> throw refuse(response, "a cross-protocol redirect")
+            HttpOrigin.of(to) == brain && HttpOrigin.of(from.url) != brain ->
+                throw refuse(response, "a redirect into the brain")
+            !PlaybackUrlGuard.allows(to, brain) -> throw refuse(response, "a redirect to ${to.host}")
+        }
+
+        val builder = from.newBuilder().url(to)
+        // As browsers do: 307 and 308 repeat the request, the rest turn it into a GET.
+        if (from.method != "GET" && from.method != "HEAD" && response.code != 307 && response.code != 308) {
+            builder.method("GET", null)
+                .removeHeader("Transfer-Encoding")
+                .removeHeader("Content-Length")
+                .removeHeader("Content-Type")
+        }
+        // Credentials stay with the origin they were sent to.
+        if (HttpOrigin.of(to) != HttpOrigin.of(from.url)) builder.removeHeader("Authorization")
+        return builder.build()
+    }
+
+    private fun refuse(response: Response, what: String): BlockedDestinationException {
+        response.close()
+        return BlockedDestinationException("Refused $what")
+    }
+
+    private companion object {
+        val REDIRECT_CODES = setOf(300, 301, 302, 303, 307, 308)
+    }
 }

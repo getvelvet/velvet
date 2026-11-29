@@ -4,14 +4,40 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use uuid::Uuid;
+use velvet_proto::{ConnectedDeviceSummary, DeviceProfile, DeviceTelemetry, RemoteEvent};
 
 /// Per-connection outbound queue depth; a client that falls this far behind
 /// is evicted instead of growing memory without bound.
 pub const CONNECTION_QUEUE: usize = 64;
 /// Maximum simultaneous WebSocket clients.
 pub const MAX_CONNECTIONS: usize = 32;
-use uuid::Uuid;
-use velvet_proto::{ConnectedDeviceSummary, DeviceProfile, RemoteEvent};
+pub const MAX_DEVICES: usize = 128;
+
+pub(crate) fn valid_device_field(value: &str) -> bool {
+    value.len() <= 128 && !value.trim().is_empty() && !value.chars().any(char::is_control)
+}
+
+pub(crate) fn valid_device_profile(profile: &DeviceProfile) -> bool {
+    [&profile.device_id, &profile.name, &profile.model]
+        .into_iter()
+        .all(|value| valid_device_field(value))
+}
+
+fn clamp_opt_string(value: &mut Option<String>, max_bytes: usize) {
+    if let Some(text) = value.as_mut()
+        && text.len() > max_bytes
+    {
+        text.truncate(text.floor_char_boundary(max_bytes));
+    }
+}
+
+fn clamp_telemetry(telemetry: &mut DeviceTelemetry) {
+    clamp_opt_string(&mut telemetry.video_codec, 128);
+    clamp_opt_string(&mut telemetry.audio_codec, 128);
+    clamp_opt_string(&mut telemetry.audio_output, 64);
+    clamp_opt_string(&mut telemetry.last_error, 512);
+}
 
 #[derive(Clone, Default)]
 pub struct RemoteHub {
@@ -69,13 +95,12 @@ impl RemoteHub {
                 .connections
                 .remove(&connection_id)
                 .and_then(|entry| entry.device_id);
-            if let Some(device_id) = &device_id {
-                if let Some(device) = inner.devices.get_mut(device_id) {
-                    if device.connection_id == Some(connection_id) {
-                        device.connection_id = None;
-                        device.summary.online = false;
-                    }
-                }
+            if let Some(device_id) = &device_id
+                && let Some(device) = inner.devices.get_mut(device_id)
+                && device.connection_id == Some(connection_id)
+            {
+                device.connection_id = None;
+                device.summary.online = false;
             }
             device_id
         };
@@ -86,37 +111,48 @@ impl RemoteHub {
 
     pub fn handle_event(&self, source: Uuid, event: RemoteEvent) {
         match event {
-            RemoteEvent::RegisterDevice { profile } => self.register_device(source, profile),
+            RemoteEvent::RegisterDevice { profile } => {
+                self.register_device(source, profile);
+            }
             RemoteEvent::DeviceState {
                 device_id,
                 device_name,
                 screen,
                 now_playing,
+                telemetry,
             } => {
-                {
+                let changed = {
                     let mut inner = self.inner.lock().unwrap();
-                    let entry =
-                        inner
-                            .devices
-                            .entry(device_id.clone())
-                            .or_insert_with(|| DeviceEntry {
-                                summary: ConnectedDeviceSummary {
-                                    device_id: device_id.clone(),
-                                    name: device_name.clone(),
-                                    model: "unknown".into(),
-                                    online: true,
-                                    now_playing: None,
-                                    screen: None,
-                                },
-                                connection_id: Some(source),
-                            });
-                    entry.summary.name = device_name;
+                    if !valid_device_field(&device_name) {
+                        return;
+                    }
+                    // State is accepted only from the connection that registered
+                    // this device ID; it never creates or claims a route.
+                    let Some(entry) = inner.devices.get_mut(&device_id) else {
+                        return;
+                    };
+                    if entry.connection_id != Some(source) {
+                        return;
+                    }
+                    let before = entry.summary.clone();
+                    if entry.summary.profile.is_none() {
+                        entry.summary.name = device_name;
+                    }
+                    if let Some(mut telemetry) = telemetry {
+                        clamp_telemetry(&mut telemetry);
+                        telemetry.updated_at.get_or_insert_with(chrono::Utc::now);
+                        entry.summary.telemetry = Some(telemetry);
+                    }
                     entry.summary.online = true;
                     entry.summary.now_playing = now_playing;
                     entry.summary.screen = Some(screen).filter(|s| !s.is_empty());
-                    entry.connection_id = Some(source);
+                    // TVs report state on every screen change and playback
+                    // tick; only fan out a device list when it changed.
+                    before != entry.summary
+                };
+                if changed {
+                    self.broadcast_device_list();
                 }
-                self.broadcast_device_list();
             }
             RemoteEvent::DeviceList { .. } => {
                 self.send_to_connection(source, self.device_list_message());
@@ -140,69 +176,106 @@ impl RemoteHub {
         }
     }
 
-    pub fn register_device(&self, connection_id: Uuid, profile: DeviceProfile) {
+    pub fn can_claim_device(&self, connection_id: Uuid, device_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .can_claim_device(connection_id, device_id)
+    }
+
+    pub(crate) fn can_add_device(&self, device_id: &str) -> bool {
+        self.inner.lock().unwrap().can_add_device(device_id)
+    }
+
+    pub(crate) fn device_is_online(&self, device_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .devices
+            .get(device_id)
+            .is_some_and(|device| device.connection_id.is_some())
+    }
+
+    pub fn register_device(&self, connection_id: Uuid, profile: DeviceProfile) -> bool {
         {
             let mut inner = self.inner.lock().unwrap();
-            if let Some(connection) = inner.connections.get_mut(&connection_id) {
-                connection.device_id = Some(profile.device_id.clone());
+            if !valid_device_profile(&profile)
+                || !claim_device(&mut inner, connection_id, &profile.device_id)
+            {
+                return false;
             }
-            inner.devices.insert(
-                profile.device_id.clone(),
-                DeviceEntry {
-                    summary: ConnectedDeviceSummary {
-                        device_id: profile.device_id.clone(),
-                        name: profile.name.clone(),
-                        model: profile.model.clone(),
-                        online: true,
-                        now_playing: None,
-                        screen: None,
-                    },
-                    connection_id: Some(connection_id),
-                },
-            );
+            let entry = upsert_profile(&mut inner, profile);
+            entry.summary.online = true;
+            entry.connection_id = Some(connection_id);
         }
         self.broadcast_device_list();
+        true
     }
 
-    pub fn register_disconnected_device(&self, profile: DeviceProfile) {
-        let mut inner = self.inner.lock().unwrap();
-        inner
-            .devices
-            .entry(profile.device_id.clone())
-            .and_modify(|entry| {
-                entry.summary.name = profile.name.clone();
-                entry.summary.model = profile.model.clone();
+    /// Drop any live route for a TV ID that was just enrolled, so only its
+    /// device-bound bearer can register it again.
+    pub(crate) fn reserve_device(&self, device_id: &str) {
+        let changed = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.devices.get_mut(device_id).is_some_and(|device| {
+                device.summary.online = false;
+                device.summary.now_playing = None;
+                device.summary.screen = None;
+                device.connection_id.take().is_some()
             })
-            .or_insert_with(|| DeviceEntry {
-                summary: ConnectedDeviceSummary {
-                    device_id: profile.device_id.clone(),
-                    name: profile.name.clone(),
-                    model: profile.model.clone(),
-                    online: false,
-                    now_playing: None,
-                    screen: None,
-                },
-                connection_id: None,
-            });
+        };
+        if changed {
+            self.broadcast_device_list();
+        }
     }
 
-    pub fn devices(&self) -> Vec<ConnectedDeviceSummary> {
-        self.inner
+    pub fn register_disconnected_device(&self, profile: DeviceProfile) -> bool {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if !valid_device_profile(&profile) || !inner.can_add_device(&profile.device_id) {
+                return false;
+            }
+            upsert_profile(&mut inner, profile);
+        }
+        self.broadcast_device_list();
+        true
+    }
+
+    pub fn list_devices(&self) -> Vec<ConnectedDeviceSummary> {
+        let mut devices: Vec<_> = self
+            .inner
             .lock()
             .unwrap()
             .devices
             .values()
             .map(|entry| entry.summary.clone())
-            .collect()
+            .collect();
+        devices.sort_unstable_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+        devices
+    }
+
+    pub fn devices(&self) -> Vec<ConnectedDeviceSummary> {
+        self.list_devices()
     }
 
     pub fn broadcast_raw(&self, message: String) {
+        self.broadcast_where(message, |_| true);
+    }
+
+    /// Send `message` to every connection matching `filter`, evicting any
+    /// client whose queue is full.
+    fn broadcast_where(&self, message: String, filter: impl Fn(&ConnectionEntry) -> bool) {
         let senders = self
             .inner
             .lock()
             .unwrap()
             .connections
             .iter()
+            .filter(|(_, connection)| filter(connection))
             .map(|(id, connection)| (*id, connection.tx.clone()))
             .collect::<Vec<_>>();
         let mut slow = Vec::new();
@@ -223,29 +296,31 @@ impl RemoteHub {
         self.disconnect(connection_id);
     }
 
+    /// Progress updates go to registered devices (TVs) only: the phone
+    /// remote never registers a device and ignores everything but
+    /// `device_list`.
     pub fn broadcast_progress(&self, progress: &velvet_proto::WatchProgress) {
-        self.broadcast_raw(
+        self.broadcast_where(
             json!({
                 "type": "watch_progress",
                 "progress": progress,
             })
             .to_string(),
+            |connection| connection.device_id.is_some(),
         );
     }
 
     fn broadcast_device_list(&self) {
-        self.broadcast_raw(self.device_list_message());
+        if self.connection_count() != 0 {
+            self.broadcast_raw(self.device_list_message());
+        }
     }
 
     fn device_list_message(&self) -> String {
-        let mut devices = self.devices();
-        devices.sort_by(|a, b| {
-            a.name
-                .cmp(&b.name)
-                .then_with(|| a.device_id.cmp(&b.device_id))
-        });
-        serde_json::to_string(&RemoteEvent::DeviceList { devices })
-            .unwrap_or_else(|_| "{\"type\":\"device_list\",\"devices\":[]}".into())
+        serde_json::to_string(&RemoteEvent::DeviceList {
+            devices: self.list_devices(),
+        })
+        .unwrap_or_else(|_| "{\"type\":\"device_list\",\"devices\":[]}".into())
     }
 
     fn send_to_connection(&self, connection_id: Uuid, message: String) {
@@ -256,12 +331,71 @@ impl RemoteHub {
             .connections
             .get(&connection_id)
             .map(|connection| connection.tx.clone());
-        if let Some(tx) = tx {
-            if let Err(TrySendError::Full(_)) = tx.try_send(message) {
-                self.evict(connection_id);
-            }
+        if let Some(tx) = tx
+            && let Err(TrySendError::Full(_)) = tx.try_send(message)
+        {
+            self.evict(connection_id);
         }
     }
+}
+
+impl HubInner {
+    fn can_add_device(&self, device_id: &str) -> bool {
+        self.devices.len() < MAX_DEVICES || self.devices.contains_key(device_id)
+    }
+
+    fn can_claim_device(&self, connection_id: Uuid, device_id: &str) -> bool {
+        valid_device_field(device_id)
+            && self.can_add_device(device_id)
+            && self
+                .connections
+                .get(&connection_id)
+                .is_some_and(|connection| {
+                    connection
+                        .device_id
+                        .as_deref()
+                        .is_none_or(|id| id == device_id)
+                })
+            && self
+                .devices
+                .get(device_id)
+                .and_then(|device| device.connection_id)
+                .is_none_or(|owner| owner == connection_id)
+    }
+}
+
+fn claim_device(inner: &mut HubInner, connection_id: Uuid, device_id: &str) -> bool {
+    if !inner.can_claim_device(connection_id, device_id) {
+        return false;
+    }
+    let connection = inner.connections.get_mut(&connection_id).unwrap();
+    connection
+        .device_id
+        .get_or_insert_with(|| device_id.to_owned());
+    true
+}
+
+fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEntry {
+    let entry = inner
+        .devices
+        .entry(profile.device_id.clone())
+        .or_insert_with(|| DeviceEntry {
+            summary: ConnectedDeviceSummary {
+                device_id: profile.device_id.clone(),
+                name: String::new(),
+                model: String::new(),
+                online: false,
+                now_playing: None,
+                screen: None,
+                telemetry: None,
+                profile: None,
+            },
+            connection_id: None,
+        });
+    entry.summary.name.clone_from(&profile.name);
+    entry.summary.model.clone_from(&profile.model);
+    entry.summary.profile = Some(profile);
+    entry
 }
 
 fn target_device_id(event: &RemoteEvent) -> Option<&str> {
@@ -286,6 +420,64 @@ fn target_device_id(event: &RemoteEvent) -> Option<&str> {
 mod tests {
     use super::*;
     use velvet_proto::{DeviceProfile, DpadAction};
+
+    #[tokio::test]
+    async fn two_connections_cannot_claim_the_same_live_device() {
+        let hub = RemoteHub::default();
+        let (owner, mut owner_rx) = hub.connect().unwrap();
+        let (other, mut other_rx) = hub.connect().unwrap();
+        let profile = DeviceProfile::fire_tv_aftdct31("tv");
+        assert!(hub.register_device(owner, profile.clone()));
+        assert!(!hub.can_claim_device(other, "tv"));
+        assert!(!hub.register_device(other, profile.clone()));
+        assert!(!hub.register_device(owner, DeviceProfile::fire_tv_aftdct31("another-tv")));
+        while owner_rx.try_recv().is_ok() {}
+        while other_rx.try_recv().is_ok() {}
+
+        hub.handle_event(
+            other,
+            RemoteEvent::Dpad {
+                target_device_id: "tv".into(),
+                action: DpadAction::Select,
+            },
+        );
+        assert!(owner_rx.try_recv().unwrap().contains("\"type\":\"dpad\""));
+        assert!(other_rx.try_recv().is_err());
+
+        hub.disconnect(owner);
+        assert!(hub.register_device(other, profile));
+    }
+
+    #[test]
+    fn device_limit_covers_offline_profiles_and_telemetry_only_claims() {
+        let hub = RemoteHub::default();
+        for index in 0..MAX_DEVICES {
+            assert!(
+                hub.register_disconnected_device(DeviceProfile::fire_tv_aftdct31(
+                    index.to_string()
+                ))
+            );
+        }
+        let (connection, _receiver) = hub.connect().unwrap();
+        assert!(!hub.register_device(connection, DeviceProfile::fire_tv_aftdct31("overflow")));
+        hub.handle_event(
+            connection,
+            RemoteEvent::DeviceState {
+                device_id: "overflow".into(),
+                device_name: "TV".into(),
+                screen: "home".into(),
+                now_playing: None,
+                telemetry: None,
+            },
+        );
+        assert_eq!(hub.devices().len(), MAX_DEVICES);
+        assert!(hub.register_device(connection, DeviceProfile::fire_tv_aftdct31("0")));
+        assert!(
+            hub.devices()
+                .iter()
+                .any(|device| device.device_id == "0" && device.online)
+        );
+    }
 
     #[tokio::test]
     async fn routes_targeted_remote_events_to_registered_tv() {
@@ -369,9 +561,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn progress_goes_to_tvs_only_and_unchanged_device_state_is_not_rebroadcast() {
+        let hub = RemoteHub::default();
+        let (tv, mut tv_rx) = hub.connect().unwrap();
+        let (_phone, mut phone_rx) = hub.connect().unwrap();
+        hub.handle_event(tv, RemoteEvent::RegisterDevice { profile: DeviceProfile::fire_tv_aftdct31("tv-1") });
+        while tv_rx.try_recv().is_ok() {}
+        while phone_rx.try_recv().is_ok() {}
+
+        let progress = velvet_proto::WatchProgress {
+            media_id: "movie:1".into(),
+            kind: velvet_proto::MediaKind::Movie,
+            title: "M".into(),
+            season: None,
+            episode: None,
+            position_secs: 10.0,
+            duration_secs: None,
+            percent: 5.0,
+            watched: false,
+            last_played: chrono::Utc::now(),
+        };
+        hub.broadcast_progress(&progress);
+        assert!(tv_rx.try_recv().unwrap().contains("watch_progress"));
+        assert!(phone_rx.try_recv().is_err(), "web remote must not receive progress");
+
+        let state = || RemoteEvent::DeviceState {
+            device_id: "tv-1".into(),
+            device_name: "Living Room".into(),
+            screen: "home".into(),
+            now_playing: None,
+            telemetry: None,
+        };
+        hub.handle_event(tv, state());
+        assert!(phone_rx.try_recv().unwrap().contains("device_list"));
+        hub.handle_event(tv, state());
+        assert!(phone_rx.try_recv().is_err(), "identical device state must not rebroadcast");
+        hub.handle_event(
+            tv,
+            RemoteEvent::DeviceState {
+                device_id: "tv-1".into(),
+                device_name: "Living Room".into(),
+                screen: "detail".into(),
+                now_playing: None,
+                telemetry: None,
+            },
+        );
+        assert!(phone_rx.try_recv().unwrap().contains("\"detail\""));
+    }
+
+    #[tokio::test]
     async fn device_state_screen_is_tracked_in_summary() {
         let hub = RemoteHub::default();
         let (tv, _rx) = hub.connect().unwrap();
+        hub.register_device(tv, DeviceProfile::chromecast_sabrina("tv-9"));
         hub.handle_event(
             tv,
             RemoteEvent::DeviceState {
@@ -379,6 +621,7 @@ mod tests {
                 device_name: "Den".into(),
                 screen: "detail".into(),
                 now_playing: None,
+                telemetry: None,
             },
         );
         let device = hub.devices().into_iter().find(|d| d.device_id == "tv-9").unwrap();

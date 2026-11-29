@@ -13,15 +13,15 @@ const theme = @import("../ui/theme.zig");
 pub const BLUR_W: i32 = 240;
 pub const BLUR_H: i32 = 135;
 const SCISSOR_STACK_MAX: usize = 32;
+const TEXT_RING_SLOTS: usize = 3;
+const TEXT_VBO_INIT_BYTES: usize = 64 * 1024;
 
 const BlurLocs = struct {
-    uVirtualRes: gl.GLint = -1,
     uRect: gl.GLint = -1,
     uCrossfade: gl.GLint = -1,
     uDirection: gl.GLint = -1,
 };
 const BackdropLocs = struct {
-    uVirtualRes: gl.GLint = -1,
     uRect: gl.GLint = -1,
     uCrossfade: gl.GLint = -1,
     uAmbientRgb: gl.GLint = -1,
@@ -29,7 +29,6 @@ const BackdropLocs = struct {
     uHeroFrac: gl.GLint = -1,
 };
 const CardLocs = struct {
-    uVirtualRes: gl.GLint = -1,
     uRect: gl.GLint = -1,
     uBoxSize: gl.GLint = -1,
     uGlowMargin: gl.GLint = -1,
@@ -44,7 +43,6 @@ const CardLocs = struct {
     uBarInset: gl.GLint = -1,
 };
 const LogoLocs = struct {
-    uVirtualRes: gl.GLint = -1,
     uRect: gl.GLint = -1,
     uTint: gl.GLint = -1,
     uAlpha: gl.GLint = -1,
@@ -52,17 +50,14 @@ const LogoLocs = struct {
     uLumaRange: gl.GLint = -1,
 };
 const GlassLocs = struct {
-    uVirtualRes: gl.GLint = -1,
     uRect: gl.GLint = -1,
     uTint: gl.GLint = -1,
     uAlpha: gl.GLint = -1,
 };
 const HoleLocs = struct {
-    uVirtualRes: gl.GLint = -1,
     uRect: gl.GLint = -1,
 };
 const PieLocs = struct {
-    uVirtualRes: gl.GLint = -1,
     uRect: gl.GLint = -1,
     uFraction: gl.GLint = -1,
     uWatched: gl.GLint = -1,
@@ -70,7 +65,6 @@ const PieLocs = struct {
     uAlpha: gl.GLint = -1,
 };
 const ScrubLocs = struct {
-    uVirtualRes: gl.GLint = -1,
     uRect: gl.GLint = -1,
     uSize: gl.GLint = -1,
     uFraction: gl.GLint = -1,
@@ -80,20 +74,17 @@ const ScrubLocs = struct {
     uThin: gl.GLint = -1,
 };
 const IconLocs = struct {
-    uVirtualRes: gl.GLint = -1,
     uRect: gl.GLint = -1,
     uIcon: gl.GLint = -1,
     uColor: gl.GLint = -1,
 };
 const ScrimLocs = struct {
-    uVirtualRes: gl.GLint = -1,
     uRect: gl.GLint = -1,
     uColorA: gl.GLint = -1,
     uColorB: gl.GLint = -1,
     uHorizontal: gl.GLint = -1,
 };
 const SdfRectLocs = struct {
-    uVirtualRes: gl.GLint = -1,
     uRect: gl.GLint = -1,
     uBoxSize: gl.GLint = -1,
     uGlowMargin: gl.GLint = -1,
@@ -108,11 +99,6 @@ const SdfRectLocs = struct {
     uFillFrac: gl.GLint = -1,
     uFillAccent: gl.GLint = -1,
 };
-const TextLocs = struct {
-    uVirtualRes: gl.GLint = -1,
-    uColor: gl.GLint = -1,
-};
-
 const SdfStyle = struct {
     col_top: [4]f32 = .{ 0, 0, 0, 0 },
     col_bot: [4]f32 = .{ 0, 0, 0, 0 },
@@ -165,18 +151,33 @@ pub const GlesRenderer = struct {
     loc_pie: PieLocs = .{},
     loc_scrub: ScrubLocs = .{},
     loc_icon: IconLocs = .{},
-    loc_text: TextLocs = .{},
     loc_scrim: ScrimLocs = .{},
     loc_logo: LogoLocs = .{},
     loc_hole: HoleLocs = .{},
     loc_glass: GlassLocs = .{},
 
-    // Geometry buffers
+    // Geometry buffers (triple-buffered append-only ring VBO for text batches to avoid Mali glBufferSubData stalls)
     quad_vao: gl.GLuint = 0,
     quad_vbo: gl.GLuint = 0,
-    text_vao: gl.GLuint = 0,
-    text_vbo: gl.GLuint = 0,
-    text_verts: std.ArrayList(f32),
+    text_vaos: [TEXT_RING_SLOTS]gl.GLuint = .{0} ** TEXT_RING_SLOTS,
+    text_vbos: [TEXT_RING_SLOTS]gl.GLuint = .{0} ** TEXT_RING_SLOTS,
+    text_vbo_caps: [TEXT_RING_SLOTS]usize = .{TEXT_VBO_INIT_BYTES} ** TEXT_RING_SLOTS,
+    text_ring_idx: usize = 0,
+    text_vbo_cursor_verts: usize = 0,
+    text_verts: std.ArrayList(text.ColoredVertex),
+
+    bound_program: gl.GLuint = 0,
+    bound_vao: gl.GLuint = 0,
+    bound_tex: [4]?gl.GLuint = .{null} ** 4,
+    active_unit: usize = 0,
+    texture_revision: u32 = 0,
+    blend_enabled: bool = false,
+    scissor_enabled: bool = false,
+    scissor_rect: ?[4]i32 = null,
+    main_fbo: gl.GLuint = 0,
+    draws: usize = 0,
+    text_draws: usize = 0,
+    animated_halo: bool = false,
 
     // Dual-pass GPU Gaussian blur ping-pong FBOs + dirty cache
     blur_fbo: [2]gl.GLuint = .{ 0, 0 },
@@ -188,6 +189,7 @@ pub const GlesRenderer = struct {
 
     // Font atlas & RGBA texture cache
     text_atlas: *text_mod.TextAtlas,
+    owns_atlas: bool,
     textures: textures_mod.TextureCache,
 
     // Cached pairing QR code texture (single GL_NEAREST RGBA8 texture)
@@ -196,16 +198,24 @@ pub const GlesRenderer = struct {
     qr_key_len: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, width: i32, height: i32) !*GlesRenderer {
+        return initWithAtlas(allocator, width, height, null);
+    }
+
+    pub fn initWithAtlas(allocator: std.mem.Allocator, width: i32, height: i32, retained: ?*text.TextAtlas) !*GlesRenderer {
         const self = try allocator.create(GlesRenderer);
-        const atlas = text_mod.TextAtlas.init(allocator) catch |err| {
+        const atlas = retained orelse text_mod.TextAtlas.init(allocator) catch |err| {
             allocator.destroy(self);
             return err;
         };
+        if (retained != null) {
+            atlas.inflate_ns = 0;
+            atlas.uploadGl();
+        }
         std.log.info("Velvet text atlas: inflate {d:.1} ms + GL_R8 upload {d:.1} ms ({d}/{d} rows, {d} KiB baked)", .{
             nsToMs(atlas.inflate_ns),
             nsToMs(atlas.upload_ns),
             atlas.used_rows,
-            text_mod.ATLAS_H,
+            atlas.height,
             text_mod.embeddedAtlasBlob().len / 1024,
         });
 
@@ -215,11 +225,18 @@ pub const GlesRenderer = struct {
             .allocator = allocator,
             .viewport_w = @max(width, 1),
             .viewport_h = @max(height, 1),
-            .text_verts = std.ArrayList(f32).init(allocator),
+            .text_verts = std.ArrayList(text.ColoredVertex).init(allocator),
             .text_atlas = atlas,
+            .owns_atlas = retained == null,
             .textures = textures_mod.TextureCache.init(allocator),
         };
-        errdefer self.deinitEx(true);
+        errdefer {
+            if (retained != null and atlas.tex_id != 0) {
+                gl.glDeleteTextures(1, &atlas.tex_id);
+                atlas.tex_id = 0;
+            }
+            self.deinitEx(true);
+        }
 
         // Compile & link all 12 GLES 3.0 (#version 300 es) shader programs (using disk binary cache when available)
         const sh_t0 = std.time.nanoTimestamp();
@@ -260,27 +277,35 @@ pub const GlesRenderer = struct {
         gl.glEnableVertexAttribArray(0);
         gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, 2 * @sizeOf(f32), null);
 
-        // Dynamic text batch VAO/VBO (interleaved x, y, u, v)
-        gl.glGenVertexArrays(1, &self.text_vao);
-        gl.glGenBuffers(1, &self.text_vbo);
-        gl.glBindVertexArray(self.text_vao);
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.text_vbo);
-        gl.glEnableVertexAttribArray(0);
-        gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, 4 * @sizeOf(f32), null);
-        gl.glEnableVertexAttribArray(1);
-        gl.glVertexAttribPointer(
-            1,
-            2,
-            gl.GL_FLOAT,
-            gl.GL_FALSE,
-            4 * @sizeOf(f32),
-            @ptrFromInt(2 * @sizeOf(f32)),
-        );
+        // Persistent triple-buffered append-only dynamic text ring buffers (flat RGBA color per glyph vertex).
+        gl.glGenVertexArrays(TEXT_RING_SLOTS, &self.text_vaos);
+        gl.glGenBuffers(TEXT_RING_SLOTS, &self.text_vbos);
+        const stride = @sizeOf(text.ColoredVertex);
+        for (0..TEXT_RING_SLOTS) |slot| {
+            gl.glBindVertexArray(self.text_vaos[slot]);
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.text_vbos[slot]);
+            gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(self.text_vbo_caps[slot]), null, gl.GL_STREAM_DRAW);
+            gl.glEnableVertexAttribArray(0);
+            gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, null);
+            gl.glEnableVertexAttribArray(1);
+            gl.glVertexAttribPointer(1, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(@offsetOf(text.ColoredVertex, "uv")));
+            gl.glEnableVertexAttribArray(2);
+            gl.glVertexAttribPointer(2, 4, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(@offsetOf(text.ColoredVertex, "color")));
+        }
         gl.glBindVertexArray(0);
 
-        // Dual-pass blur ping-pong FBOs (240x135)
+        // The shell leaves its render target bound before initializing the engine.
         var saved_fbo: gl.GLint = 0;
-        gl.glGetIntegerv(gl.GL_FRAMEBUFFER_BINDING, &saved_fbo);
+        gl.glGetIntegerv(gl.GL_DRAW_FRAMEBUFFER_BINDING, &saved_fbo);
+        self.main_fbo = @bitCast(saved_fbo);
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glDisable(gl.GL_DEPTH_TEST);
+        gl.glDisable(gl.GL_CULL_FACE);
+        gl.glDisable(gl.GL_SCISSOR_TEST);
+        gl.glDisable(gl.GL_BLEND);
+        gl.glBlendFuncSeparate(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA, gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
+
+        // Dual-pass blur ping-pong FBOs (240x135)
         gl.glGenFramebuffers(2, &self.blur_fbo);
         gl.glGenTextures(2, &self.blur_tex);
         for (0..2) |i| {
@@ -331,14 +356,14 @@ pub const GlesRenderer = struct {
             }
             if (self.quad_vao != 0) gl.glDeleteVertexArrays(1, &self.quad_vao);
             if (self.quad_vbo != 0) gl.glDeleteBuffers(1, &self.quad_vbo);
-            if (self.text_vao != 0) gl.glDeleteVertexArrays(1, &self.text_vao);
-            if (self.text_vbo != 0) gl.glDeleteBuffers(1, &self.text_vbo);
+            if (self.text_vaos[0] != 0) gl.glDeleteVertexArrays(TEXT_RING_SLOTS, &self.text_vaos);
+            if (self.text_vbos[0] != 0) gl.glDeleteBuffers(TEXT_RING_SLOTS, &self.text_vbos);
             if (self.blur_fbo[0] != 0) gl.glDeleteFramebuffers(2, &self.blur_fbo);
             if (self.blur_tex[0] != 0) gl.glDeleteTextures(2, &self.blur_tex);
             if (self.qr_tex != 0) gl.glDeleteTextures(1, &self.qr_tex);
         }
         self.textures.deinitEx(gl_valid);
-        self.text_atlas.deinitEx(gl_valid);
+        if (self.owns_atlas) self.text_atlas.deinitEx(gl_valid);
         self.text_verts.deinit();
         self.allocator.destroy(self);
     }
@@ -352,18 +377,59 @@ pub const GlesRenderer = struct {
         try self.textures.uploadRgba(key, width, height, rgba);
     }
 
-    /// Consumes a Clay_RenderCommandArray and draws the entire frame in GLES 3.2.
-    /// When `transparent_clear` is true (Playback OSD mode), clears to alpha 0.0 so the
-    /// native Android SurfaceView 4K Dolby Vision video shines through untouched!
-    pub fn render(self: *GlesRenderer, cmds: clay.Clay_RenderCommandArray, transparent_clear: bool) void {
-        self.textures.nextFrame();
+    fn useProgram(self: *GlesRenderer, program: gl.GLuint) void {
+        if (self.bound_program == program) return;
+        gl.glUseProgram(program);
+        self.bound_program = program;
+    }
 
+    fn bindVao(self: *GlesRenderer, vao: gl.GLuint) void {
+        if (self.bound_vao == vao) return;
+        gl.glBindVertexArray(vao);
+        self.bound_vao = vao;
+    }
+
+    fn bindTexture(self: *GlesRenderer, unit: usize, tex: gl.GLuint) void {
+        // Cache uploads may bind a texture on the active unit or delete a binding.
+        if (self.texture_revision != self.textures.revision_counter) {
+            self.bound_tex = .{null} ** 4;
+            self.texture_revision = self.textures.revision_counter;
+        }
+        if (self.bound_tex[unit] == tex) return;
+        self.activateTexture(unit);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
+        self.bound_tex[unit] = tex;
+    }
+
+    fn activateTexture(self: *GlesRenderer, unit: usize) void {
+        if (self.active_unit == unit) return;
+        gl.glActiveTexture(@as(gl.GLenum, gl.GL_TEXTURE0) + @as(gl.GLenum, @intCast(unit)));
+        self.active_unit = unit;
+    }
+
+    fn setBlend(self: *GlesRenderer, enabled: bool) void {
+        if (self.blend_enabled == enabled) return;
+        if (enabled) gl.glEnable(gl.GL_BLEND) else gl.glDisable(gl.GL_BLEND);
+        self.blend_enabled = enabled;
+    }
+
+    fn setScissor(self: *GlesRenderer, enabled: bool) void {
+        if (self.scissor_enabled == enabled) return;
+        if (enabled) gl.glEnable(gl.GL_SCISSOR_TEST) else gl.glDisable(gl.GL_SCISSOR_TEST);
+        self.scissor_enabled = enabled;
+    }
+
+    fn drawTriangles(self: *GlesRenderer, count: gl.GLsizei) void {
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, count);
+        self.draws += 1;
+    }
+
+    pub fn clear(self: *GlesRenderer, transparent_clear: bool) void {
+        self.draws = 0;
+        self.text_draws = 0;
+        self.animated_halo = false;
         gl.glViewport(0, 0, self.viewport_w, self.viewport_h);
-        gl.glDisable(gl.GL_DEPTH_TEST);
-        gl.glDisable(gl.GL_CULL_FACE);
-        gl.glDisable(gl.GL_SCISSOR_TEST);
-        gl.glEnable(gl.GL_BLEND);
-        gl.glBlendFuncSeparate(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA, gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
+        self.setScissor(false);
 
         if (transparent_clear) {
             gl.glClearColor(0.0, 0.0, 0.0, 0.0);
@@ -371,6 +437,15 @@ pub const GlesRenderer = struct {
             gl.glClearColor(10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0);
         }
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+    }
+
+    /// Consumes Clay commands in paint order. Text is flushed before a state or layer boundary.
+    pub fn render(self: *GlesRenderer, cmds: clay.Clay_RenderCommandArray, transparent_clear: bool) void {
+        self.text_ring_idx = (self.text_ring_idx + 1) % TEXT_RING_SLOTS;
+        self.text_vbo_cursor_verts = 0;
+        self.textures.nextFrame();
+        self.clear(transparent_clear);
+        self.setBlend(true);
 
         const len: usize = if (cmds.length > 0) @intCast(cmds.length) else 0;
         var arr = cmds;
@@ -391,6 +466,7 @@ pub const GlesRenderer = struct {
                     const rd = cmd.renderData.rectangle;
                     const col = normColor(rd.backgroundColor);
                     if (col[3] > 0.002) {
+                        self.flushText();
                         self.drawSdfRect(bb, .{
                             .col_top = col,
                             .col_bot = col,
@@ -401,7 +477,8 @@ pub const GlesRenderer = struct {
                 clay.CLAY_RENDER_COMMAND_TYPE_BORDER => {
                     const bd = cmd.renderData.border;
                     const bw: f32 = @floatFromInt(@max(bd.width.left, @max(bd.width.top, @max(bd.width.right, bd.width.bottom))));
-                    if (bw > 0.0) {
+                    if (bw > 0.0 and bd.color.a / 255.0 > 0.001) {
+                        self.flushText();
                         self.drawSdfRect(bb, .{
                             .border_col = normColor(bd.color),
                             .border_w = bw,
@@ -427,6 +504,7 @@ pub const GlesRenderer = struct {
                     }
                 },
                 clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START => {
+                    self.flushText();
                     // Nested clip regions intersect with the enclosing one (e.g. expanding episode rows
                     // inside the scrolling episode list) and restore it on SCISSOR_END.
                     var r = [4]f32{ bb.x, bb.y, bb.x + bb.width, bb.y + bb.height };
@@ -443,6 +521,7 @@ pub const GlesRenderer = struct {
                     self.applyScissor(r);
                 },
                 clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END => {
+                    self.flushText();
                     if (scissor_excess > 0) {
                         scissor_excess -= 1;
                         if (scissor_depth > 0) self.applyScissor(scissor_stack[scissor_depth - 1]);
@@ -452,12 +531,13 @@ pub const GlesRenderer = struct {
                     if (scissor_depth > 0) {
                         self.applyScissor(scissor_stack[scissor_depth - 1]);
                     } else {
-                        gl.glDisable(gl.GL_SCISSOR_TEST);
+                        self.setScissor(false);
                     }
                 },
                 clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM => {
                     const cd = cmd.renderData.custom;
                     if (cd.customData) |raw_ptr| {
+                        self.flushText();
                         const elem: *const custom.CustomElement = @ptrCast(@alignCast(raw_ptr));
                         self.drawCustom(bb, elem);
                     }
@@ -465,7 +545,8 @@ pub const GlesRenderer = struct {
                 else => {},
             }
         }
-        gl.glDisable(gl.GL_SCISSOR_TEST);
+        self.flushText();
+        self.setScissor(false);
     }
 
     fn applyScissor(self: *GlesRenderer, r: [4]f32) void {
@@ -482,8 +563,12 @@ pub const GlesRenderer = struct {
         const gw: i32 = @intFromFloat(@max(x1 - x0, 0.0));
         const gh: i32 = @intFromFloat(@max(bottom - top, 0.0));
         const gy: i32 = @intFromFloat(vh - bottom);
-        gl.glEnable(gl.GL_SCISSOR_TEST);
-        gl.glScissor(gx, gy, gw, gh);
+        self.setScissor(true);
+        const rect = [4]i32{ gx, gy, gw, gh };
+        if (self.scissor_rect == null or !std.mem.eql(i32, &self.scissor_rect.?, &rect)) {
+            gl.glScissor(gx, gy, gw, gh);
+            self.scissor_rect = rect;
+        }
     }
 
     fn drawCustom(self: *GlesRenderer, bb: clay.Clay_BoundingBox, elem: *const custom.CustomElement) void {
@@ -538,27 +623,21 @@ pub const GlesRenderer = struct {
             self.last_blur_crossfade = bg.crossfade;
             self.blur_valid = true;
 
-            var saved_fbo: gl.GLint = 0;
-            gl.glGetIntegerv(gl.GL_FRAMEBUFFER_BINDING, &saved_fbo);
-            const scissor_was_on = gl.glIsEnabled(gl.GL_SCISSOR_TEST) != 0;
-            if (scissor_was_on) gl.glDisable(gl.GL_SCISSOR_TEST);
-            gl.glDisable(gl.GL_BLEND);
+            const scissor_was_on = self.scissor_enabled;
+            self.setScissor(false);
+            self.setBlend(false);
 
-            gl.glUseProgram(self.prog_blur);
-            gl.glBindVertexArray(self.quad_vao);
+            self.useProgram(self.prog_blur);
+            self.bindVao(self.quad_vao);
             gl.glViewport(0, 0, BLUR_W, BLUR_H);
-            setLoc2f(self.loc_blur.uVirtualRes, @floatFromInt(BLUR_W), @floatFromInt(BLUR_H));
-            setLoc4f(self.loc_blur.uRect, 0, 0, @floatFromInt(BLUR_W), @floatFromInt(BLUR_H));
 
             // Pass 0: crossfade prev -> curr into blur_fbo[0]
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[0]);
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, prev_tex);
-            gl.glActiveTexture(gl.GL_TEXTURE1);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, curr_tex);
+            bindBlurTarget(self.blur_fbo[0]);
+            self.bindTexture(0, prev_tex);
+            self.bindTexture(1, curr_tex);
             setLoc1f(self.loc_blur.uCrossfade, bg.crossfade);
             setLoc2f(self.loc_blur.uDirection, 0, 0);
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+            self.drawTriangles(6);
             setLoc1f(self.loc_blur.uCrossfade, -1.0);
 
             // Two separable iterations (H, V, H, V) at 1-texel steps, ping-ponging 0 -> 1 -> 0.
@@ -568,43 +647,37 @@ pub const GlesRenderer = struct {
             for (dirs, 0..) |d, pass| {
                 const src = pass % 2; // 0,1,0,1
                 const dst = 1 - src;
-                gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.blur_fbo[dst]);
-                gl.glActiveTexture(gl.GL_TEXTURE0);
-                gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[src]);
+                bindBlurTarget(self.blur_fbo[dst]);
+                self.bindTexture(0, self.blur_tex[src]);
                 setLoc2f(self.loc_blur.uDirection, d[0], d[1]);
-                gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+                self.drawTriangles(6);
             }
 
             // Restore main framebuffer, viewport, blending & scissor
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, @intCast(saved_fbo));
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.main_fbo);
             gl.glViewport(0, 0, self.viewport_w, self.viewport_h);
-            gl.glEnable(gl.GL_BLEND);
-            if (scissor_was_on) gl.glEnable(gl.GL_SCISSOR_TEST);
+            self.setBlend(true);
+            self.setScissor(scissor_was_on);
         }
 
+        self.setBlend(false);
+        defer self.setBlend(true);
+
         // Composite onto main 1920x1080 canvas with cinema vignette scrim
-        gl.glUseProgram(self.prog_backdrop);
-        gl.glBindVertexArray(self.quad_vao);
-        setLoc2f(self.loc_backdrop.uVirtualRes, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        self.useProgram(self.prog_backdrop);
+        self.bindVao(self.quad_vao);
         setLoc4f(self.loc_backdrop.uRect, bb.x, bb.y, bb.width, bb.height);
-        gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[0]);
-        gl.glActiveTexture(gl.GL_TEXTURE1);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, prev_tex);
-        gl.glActiveTexture(gl.GL_TEXTURE2);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, curr_tex);
+        self.bindTexture(0, self.blur_tex[0]);
+        self.bindTexture(1, prev_tex);
+        self.bindTexture(2, curr_tex);
         setLoc1f(self.loc_backdrop.uCrossfade, bg.crossfade);
         setLoc3f(self.loc_backdrop.uAmbientRgb, bg.ambient_rgb.r, bg.ambient_rgb.g, bg.ambient_rgb.b);
         setLoc1f(self.loc_backdrop.uMode, @floatFromInt(@intFromEnum(bg.mode)));
         setLoc1f(self.loc_backdrop.uHeroFrac, bg.hero_height / theme.VIRTUAL_HEIGHT);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        self.drawTriangles(6);
     }
 
     fn drawMediaCard(self: *GlesRenderer, bb: clay.Clay_BoundingBox, card: *const custom.MediaCard) void {
-        const tex = self.textures.getOrGenerate(card.art_key, card.seed, card.is_landscape, card.focus_rgb, card.ambient_rgb);
-        const has_art = self.textures.isUploaded(card.art_key);
-        const show_title = !has_art and card.fallback_title_size > 0 and card.fallback_title.len > 0;
-
         // Spring scale anchored to the wall's edges: the first column grows rightward from its left edge,
         // the last column leftward from its right edge, so focus never breaks the 88px margin.
         const sw = bb.width * card.scale;
@@ -617,14 +690,28 @@ pub const GlesRenderer = struct {
         const sx = bb.x - (sw - bb.width) * ax;
         const sy = bb.y - (sh - bb.height) * 0.5;
         const glow_margin: f32 = if (card.halo > 0.01) 28.0 else 2.0;
+        if (self.scissor_enabled) {
+            const rect = self.scissor_rect.?;
+            const sx_px = @as(f32, @floatFromInt(self.viewport_w)) / theme.VIRTUAL_WIDTH;
+            const sy_px = @as(f32, @floatFromInt(self.viewport_h)) / theme.VIRTUAL_HEIGHT;
+            const left: f32 = @floatFromInt(rect[0]);
+            const right: f32 = @floatFromInt(rect[0] + rect[2]);
+            const top: f32 = @floatFromInt(self.viewport_h - rect[1] - rect[3]);
+            const bottom: f32 = @floatFromInt(self.viewport_h - rect[1]);
+            if ((sx + sw + glow_margin) * sx_px <= left or (sx - glow_margin) * sx_px >= right or
+                (sy + sh + glow_margin) * sy_px <= top or (sy - glow_margin) * sy_px >= bottom or
+                rect[2] == 0 or rect[3] == 0) return;
+        }
+        if (!card.reduced_motion and card.halo > 0.01) self.animated_halo = true;
+        const tex = self.textures.getOrGenerateRef(card.art_key, card.seed, card.is_landscape, card.focus_rgb, card.ambient_rgb);
+        const show_title = !tex.is_uploaded and card.fallback_title_size > 0 and card.fallback_title.len > 0;
+
         const breath: f32 = if (card.reduced_motion) 1.0 else 0.94 + 0.06 * @sin(card.elapsed_secs * 2.0);
         const scrim: f32 = if (show_title) @max(card.bottom_scrim, 0.62) else card.bottom_scrim;
 
-        gl.glUseProgram(self.prog_card);
-        gl.glBindVertexArray(self.quad_vao);
-        gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
-        setLoc2f(self.loc_card.uVirtualRes, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        self.useProgram(self.prog_card);
+        self.bindVao(self.quad_vao);
+        self.bindTexture(0, tex.tex_id);
         setLoc4f(self.loc_card.uRect, sx - glow_margin, sy - glow_margin, sw + glow_margin * 2.0, sh + glow_margin * 2.0);
         setLoc2f(self.loc_card.uBoxSize, sw, sh);
         setLoc1f(self.loc_card.uGlowMargin, glow_margin);
@@ -637,7 +724,7 @@ pub const GlesRenderer = struct {
         setLoc1f(self.loc_card.uHairline, if (card.hairline) 1.0 else 0.0);
         setLoc3f(self.loc_card.uFocusRgb, card.focus_rgb.r, card.focus_rgb.g, card.focus_rgb.b);
         setLoc1f(self.loc_card.uBarInset, card.bar_inset);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        self.drawTriangles(6);
 
         // Placeholder-only serif title (real posters carry their own title art — zero redundant text bars)
         if (show_title) {
@@ -667,17 +754,15 @@ pub const GlesRenderer = struct {
             const dw = tw * k;
             const dh = th * k;
             const dy = if (cl.align_bottom) bb.y + bb.height - dh else bb.y + (bb.height - dh) * 0.5;
-            gl.glUseProgram(self.prog_logo);
-            gl.glBindVertexArray(self.quad_vao);
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, entry.tex_id);
-            setLoc2f(self.loc_logo.uVirtualRes, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+            self.useProgram(self.prog_logo);
+            self.bindVao(self.quad_vao);
+            self.bindTexture(0, entry.tex_id);
             setLoc4f(self.loc_logo.uRect, @floor(bb.x), @floor(dy), dw, dh);
             setLoc1f(self.loc_logo.uTint, if (cl.tint) 1.0 else 0.0);
             setLoc1f(self.loc_logo.uAlpha, cl.color[3]);
             setLoc1f(self.loc_logo.uInvert, if (entry.invert_luma) 1.0 else 0.0);
             setLoc2f(self.loc_logo.uLumaRange, entry.luma_lo, entry.luma_hi);
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+            self.drawTriangles(6);
             return;
         }
         self.drawWrappedSerif(cl.fallback_title, bb.x, bb.y, bb.width, bb.height, cl.font_size, cl.max_lines, cl.align_bottom, cl.color);
@@ -685,27 +770,24 @@ pub const GlesRenderer = struct {
 
     /// Smoked-espresso glass: the cached backdrop blur behind the panel, tinted toward espresso.
     fn drawGlassPanel(self: *GlesRenderer, bb: clay.Clay_BoundingBox, gp: *const custom.GlassPanel) void {
-        gl.glUseProgram(self.prog_glass);
-        gl.glBindVertexArray(self.quad_vao);
-        gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.blur_tex[0]);
-        setLoc2f(self.loc_glass.uVirtualRes, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        self.useProgram(self.prog_glass);
+        self.bindVao(self.quad_vao);
+        self.bindTexture(0, self.blur_tex[0]);
         setLoc4f(self.loc_glass.uRect, bb.x, bb.y, bb.width, bb.height);
         setLoc4f(self.loc_glass.uTint, gp.tint[0], gp.tint[1], gp.tint[2], if (self.blur_valid) gp.tint[3] else 1.0);
         setLoc1f(self.loc_glass.uAlpha, gp.alpha);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        self.drawTriangles(6);
     }
 
     /// Writes alpha=0 into the rect (blending off) so the native Media3 SurfaceView shows through.
     fn drawVideoHole(self: *GlesRenderer, bb: clay.Clay_BoundingBox, vh: *const custom.VideoHole) void {
         if (!vh.active) return;
-        gl.glDisable(gl.GL_BLEND);
-        gl.glUseProgram(self.prog_hole);
-        gl.glBindVertexArray(self.quad_vao);
-        setLoc2f(self.loc_hole.uVirtualRes, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        self.setBlend(false);
+        self.useProgram(self.prog_hole);
+        self.bindVao(self.quad_vao);
         setLoc4f(self.loc_hole.uRect, bb.x, bb.y, bb.width, bb.height);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
-        gl.glEnable(gl.GL_BLEND);
+        self.drawTriangles(6);
+        self.setBlend(true);
     }
 
     fn drawQrCode(self: *GlesRenderer, bb: clay.Clay_BoundingBox, qr_elem: *const custom.QrCode) void {
@@ -737,7 +819,8 @@ pub const GlesRenderer = struct {
             }
             if (self.qr_tex == 0) gl.glGenTextures(1, &self.qr_tex);
             if (self.qr_tex == 0) return;
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.qr_tex);
+            self.activateTexture(0);
+            self.bindTexture(0, self.qr_tex);
             gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
             gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, @intCast(dim), @intCast(dim), 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &rgba);
             gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
@@ -751,17 +834,15 @@ pub const GlesRenderer = struct {
             self.qr_key_len = copy_len;
         }
 
-        gl.glUseProgram(self.prog_logo);
-        gl.glBindVertexArray(self.quad_vao);
-        gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.qr_tex);
-        setLoc2f(self.loc_logo.uVirtualRes, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        self.useProgram(self.prog_logo);
+        self.bindVao(self.quad_vao);
+        self.bindTexture(0, self.qr_tex);
         setLoc4f(self.loc_logo.uRect, @floor(bb.x), @floor(bb.y), @floor(bb.width), @floor(bb.height));
         setLoc1f(self.loc_logo.uTint, 0.0);
         setLoc1f(self.loc_logo.uAlpha, qr_elem.alpha);
         setLoc1f(self.loc_logo.uInvert, 0.0);
         setLoc2f(self.loc_logo.uLumaRange, 0.0, 1.0);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        self.drawTriangles(6);
     }
 
     const MAX_WRAP_LINES: usize = 4;
@@ -864,21 +945,19 @@ pub const GlesRenderer = struct {
     }
 
     fn drawRadialPie(self: *GlesRenderer, bb: clay.Clay_BoundingBox, pie: *const custom.RadialProgress) void {
-        gl.glUseProgram(self.prog_pie);
-        gl.glBindVertexArray(self.quad_vao);
-        setLoc2f(self.loc_pie.uVirtualRes, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        self.useProgram(self.prog_pie);
+        self.bindVao(self.quad_vao);
         setLoc4f(self.loc_pie.uRect, bb.x, bb.y, bb.width, bb.height);
         setLoc1f(self.loc_pie.uFraction, pie.fraction);
         setLoc1f(self.loc_pie.uWatched, if (pie.watched) 1.0 else 0.0);
         setLoc3f(self.loc_pie.uAccentRgb, pie.accent_rgb.r, pie.accent_rgb.g, pie.accent_rgb.b);
         setLoc1f(self.loc_pie.uAlpha, pie.alpha);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        self.drawTriangles(6);
     }
 
     fn drawScrubBar(self: *GlesRenderer, bb: clay.Clay_BoundingBox, sb: *const custom.ScrubBar) void {
-        gl.glUseProgram(self.prog_scrub);
-        gl.glBindVertexArray(self.quad_vao);
-        setLoc2f(self.loc_scrub.uVirtualRes, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        self.useProgram(self.prog_scrub);
+        self.bindVao(self.quad_vao);
         setLoc4f(self.loc_scrub.uRect, bb.x, bb.y, bb.width, bb.height);
         setLoc2f(self.loc_scrub.uSize, bb.width, bb.height);
         setLoc1f(self.loc_scrub.uFraction, sb.fraction);
@@ -886,36 +965,33 @@ pub const GlesRenderer = struct {
         setLoc3f(self.loc_scrub.uAccentRgb, sb.accent_rgb.r, sb.accent_rgb.g, sb.accent_rgb.b);
         setLoc1f(self.loc_scrub.uAlpha, sb.alpha);
         setLoc1f(self.loc_scrub.uThin, if (sb.thin) 1.0 else 0.0);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        self.drawTriangles(6);
     }
 
     fn drawNavIcon(self: *GlesRenderer, bb: clay.Clay_BoundingBox, ni: *const custom.NavIcon) void {
-        gl.glUseProgram(self.prog_icon);
-        gl.glBindVertexArray(self.quad_vao);
-        setLoc2f(self.loc_icon.uVirtualRes, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        self.useProgram(self.prog_icon);
+        self.bindVao(self.quad_vao);
         setLoc4f(self.loc_icon.uRect, bb.x, bb.y, bb.width, bb.height);
         setLoc1i(self.loc_icon.uIcon, @intFromEnum(ni.icon));
         setLoc4f(self.loc_icon.uColor, ni.color[0], ni.color[1], ni.color[2], ni.color[3]);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        self.drawTriangles(6);
     }
 
     fn drawScrimGradient(self: *GlesRenderer, bb: clay.Clay_BoundingBox, sg: *const custom.ScrimGradient) void {
-        gl.glUseProgram(self.prog_scrim);
-        gl.glBindVertexArray(self.quad_vao);
-        setLoc2f(self.loc_scrim.uVirtualRes, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        self.useProgram(self.prog_scrim);
+        self.bindVao(self.quad_vao);
         setLoc4f(self.loc_scrim.uRect, bb.x, bb.y, bb.width, bb.height);
         setLoc4f(self.loc_scrim.uColorA, sg.color_top[0], sg.color_top[1], sg.color_top[2], sg.color_top[3]);
         setLoc4f(self.loc_scrim.uColorB, sg.color_bottom[0], sg.color_bottom[1], sg.color_bottom[2], sg.color_bottom[3]);
         setLoc1f(self.loc_scrim.uHorizontal, if (sg.horizontal) 1.0 else 0.0);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        self.drawTriangles(6);
     }
 
     fn drawSdfRect(self: *GlesRenderer, bb: clay.Clay_BoundingBox, s: SdfStyle) void {
         const margin: f32 = if (s.glow_str > 0.001) @max(s.glow_spread, 4.0) else 1.5;
 
-        gl.glUseProgram(self.prog_sdf_rect);
-        gl.glBindVertexArray(self.quad_vao);
-        setLoc2f(self.loc_sdf_rect.uVirtualRes, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        self.useProgram(self.prog_sdf_rect);
+        self.bindVao(self.quad_vao);
         setLoc4f(self.loc_sdf_rect.uRect, bb.x - margin, bb.y - margin, bb.width + margin * 2.0, bb.height + margin * 2.0);
         setLoc2f(self.loc_sdf_rect.uBoxSize, bb.width, bb.height);
         setLoc1f(self.loc_sdf_rect.uGlowMargin, margin);
@@ -929,7 +1005,7 @@ pub const GlesRenderer = struct {
         setLoc4f(self.loc_sdf_rect.uRadii, s.radii.topLeft, s.radii.topRight, s.radii.bottomRight, s.radii.bottomLeft);
         setLoc1f(self.loc_sdf_rect.uFillFrac, s.fill_frac);
         setLoc4f(self.loc_sdf_rect.uFillAccent, s.fill_accent[0], s.fill_accent[1], s.fill_accent[2], s.fill_accent[3]);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        self.drawTriangles(6);
     }
 
     fn drawText(
@@ -943,24 +1019,45 @@ pub const GlesRenderer = struct {
         letter_spacing: u16,
         color: [4]f32,
     ) void {
-        self.text_verts.clearRetainingCapacity();
-        self.text_atlas.appendQuads(&self.text_verts, str, x, y, box_h, font_id, font_size, letter_spacing);
-        if (self.text_verts.items.len == 0) return;
+        self.text_atlas.appendColoredQuads(&self.text_verts, str, x, y, box_h, font_id, font_size, letter_spacing, color);
+    }
 
-        gl.glUseProgram(self.prog_text);
-        gl.glBindVertexArray(self.text_vao);
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.text_vbo);
-        gl.glBufferData(
-            gl.GL_ARRAY_BUFFER,
-            @intCast(self.text_verts.items.len * @sizeOf(f32)),
-            self.text_verts.items.ptr,
-            gl.GL_STREAM_DRAW,
-        );
-        gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.text_atlas.tex_id);
-        setLoc2f(self.loc_text.uVirtualRes, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
-        setLoc4f(self.loc_text.uColor, color[0], color[1], color[2], color[3]);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(self.text_verts.items.len / 4));
+    fn flushText(self: *GlesRenderer) void {
+        if (self.text_verts.items.len == 0) return;
+        defer self.text_verts.clearRetainingCapacity();
+        const slot = self.text_ring_idx;
+        const vert_size = @sizeOf(text.ColoredVertex);
+        const vert_count = self.text_verts.items.len;
+        const bytes = std.mem.sliceAsBytes(self.text_verts.items);
+        self.useProgram(self.prog_text);
+        self.bindVao(self.text_vaos[slot]);
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.text_vbos[slot]);
+
+        const offset_bytes = self.text_vbo_cursor_verts * vert_size;
+        if (offset_bytes + bytes.len > self.text_vbo_caps[slot]) {
+            const needed = offset_bytes + bytes.len;
+            self.text_vbo_caps[slot] = std.math.ceilPowerOfTwo(usize, needed) catch needed;
+            // Orphan and grow this ring slot; earlier draws in this frame keep the old storage alive.
+            gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(self.text_vbo_caps[slot]), null, gl.GL_STREAM_DRAW);
+            self.text_vbo_cursor_verts = 0;
+        } else if (self.text_vbo_cursor_verts == 0) {
+            // Discard previous cycle's contents once per frame so unsynchronized range maps never alias in-flight GPU reads.
+            gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(self.text_vbo_caps[slot]), null, gl.GL_STREAM_DRAW);
+        }
+        const write_offset = self.text_vbo_cursor_verts * vert_size;
+        const map_flags: gl.GLbitfield = gl.GL_MAP_WRITE_BIT | gl.GL_MAP_UNSYNCHRONIZED_BIT;
+        if (gl.glMapBufferRange(gl.GL_ARRAY_BUFFER, @intCast(write_offset), @intCast(bytes.len), map_flags)) |mapped| {
+            const dst: [*]u8 = @ptrCast(mapped);
+            @memcpy(dst[0..bytes.len], bytes);
+            _ = gl.glUnmapBuffer(gl.GL_ARRAY_BUFFER);
+        } else {
+            gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(write_offset), @intCast(bytes.len), bytes.ptr);
+        }
+        self.bindTexture(0, self.text_atlas.tex_id);
+        gl.glDrawArrays(gl.GL_TRIANGLES, @intCast(self.text_vbo_cursor_verts), @intCast(vert_count));
+        self.draws += 1;
+        self.text_draws += 1;
+        self.text_vbo_cursor_verts += vert_count;
     }
 
     fn cacheUniformLocations(self: *GlesRenderer) void {
@@ -975,10 +1072,19 @@ pub const GlesRenderer = struct {
         self.loc_icon = resolveLocs(IconLocs, self.prog_icon);
         self.loc_scrim = resolveLocs(ScrimLocs, self.prog_scrim);
         self.loc_sdf_rect = resolveLocs(SdfRectLocs, self.prog_sdf_rect);
-        self.loc_text = resolveLocs(TextLocs, self.prog_text);
+        for ([_]gl.GLuint{
+            self.prog_sdf_rect, self.prog_backdrop, self.prog_card,  self.prog_pie,
+            self.prog_scrub,    self.prog_icon,     self.prog_text,  self.prog_scrim,
+            self.prog_logo,     self.prog_hole,     self.prog_glass,
+        }) |program| {
+            gl.glUseProgram(program);
+            setLoc2f(gl.glGetUniformLocation(program, "uVirtualRes"), theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);
+        }
 
         // Bind constant sampler units once on link.
         gl.glUseProgram(self.prog_blur);
+        setLoc2f(gl.glGetUniformLocation(self.prog_blur, "uVirtualRes"), BLUR_W, BLUR_H);
+        setLoc4f(self.loc_blur.uRect, 0, 0, BLUR_W, BLUR_H);
         setLoc1i(gl.glGetUniformLocation(self.prog_blur, "uTex0"), 0);
         setLoc1i(gl.glGetUniformLocation(self.prog_blur, "uTex1"), 1);
         gl.glUseProgram(self.prog_backdrop);
@@ -996,6 +1102,14 @@ pub const GlesRenderer = struct {
         gl.glUseProgram(0);
     }
 };
+
+fn bindBlurTarget(fbo: gl.GLuint) void {
+    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
+    if (@hasDecl(gl, "glInvalidateFramebuffer")) {
+        const attachment: gl.GLenum = gl.GL_COLOR_ATTACHMENT0;
+        gl.glInvalidateFramebuffer(gl.GL_FRAMEBUFFER, 1, &attachment);
+    }
+}
 
 fn normColor(c: clay.Clay_Color) [4]f32 {
     return .{

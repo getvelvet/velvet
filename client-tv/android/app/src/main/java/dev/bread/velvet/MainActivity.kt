@@ -3,7 +3,10 @@
 package dev.bread.velvet
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaCodecList
@@ -13,6 +16,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.InputFilter
+import android.text.InputType
 import android.util.Log
 import android.util.TypedValue
 import android.view.Display
@@ -23,12 +28,14 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.media3.common.MimeTypes
 import androidx.media3.ui.AspectRatioFrameLayout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 /**
@@ -46,6 +53,7 @@ class MainActivity :
 
     private lateinit var profile: VelvetDeviceProfile
     private lateinit var brain: VelvetBrainClient
+    private var enrollmentDialog: AlertDialog? = null
     private lateinit var artwork: ArtworkLoader
     private lateinit var playback: VelvetPlaybackController
     private lateinit var root: FrameLayout
@@ -53,6 +61,19 @@ class MainActivity :
     private lateinit var notice: TextView
 
     internal val subtitleView: VelvetSubtitleView get() = subtitles
+    internal val playbackMode: VelvetPlaybackController.Mode get() = playback.mode
+
+    /** Low-latency UI tile-navigation sound player; tests may replace it to observe cues. */
+    internal var navSounds: NavSoundSink? = null
+
+    internal val currentNavSound: NavSound get() = loadNavSound()
+
+    internal val currentPlaybackSettings: PlaybackSettings get() = loadPlaybackSettings()
+
+    internal val currentProfile: VelvetDeviceProfile get() = profile
+
+    private var lastBrainStatus: VelvetBrainClient.Status? = null
+    private var seekStepSecs: Double = SeekStep.DEFAULT.secs.toDouble()
 
     /** Where UI data goes; null while the fallback canvas is showing. Tests record it here. */
     @Volatile
@@ -66,6 +87,63 @@ class MainActivity :
     private var brainUrl = ""
     private var artworkBase = ""
     private var started = false
+
+    // ---- LAN brain discovery (see BrainDiscovery) ----
+    private var brainSource = BrainSource.DEFAULT
+
+    /** The saved brain's advertised name; rediscovery prefers a brain that still has it. */
+    private var brainName: String? = null
+    private var brainId: String? = null
+
+    /** Created on first use, so a TV with an explicit brain never touches NsdManager. */
+    private var brainDiscovery: BrainDiscovery? = null
+
+    /** The current brain has answered since [connect]. */
+    private var brainReachable = false
+
+    /** The current brain has failed to answer since [connect], and has not answered since. */
+    private var brainFailed = false
+    private var lookingNoticeShown = false
+
+    /** Bumped by [stopBrainDiscovery]; orphans `/health` probes still in flight. */
+    private var discoveryGeneration = 0
+
+    /** A verified brain not adopted yet, in case the current one still answers. */
+    private var heldBrain: DiscoveredBrain? = null
+
+    /** A brain chosen while a feature was playing, adopted once it stops. */
+    private var deferredBrain: DiscoveredBrain? = null
+    private var rescanPending = false
+    private var rescanDelayMs = RESCAN_MIN_MS
+
+    /** Shown once the adopted brain actually answers. */
+    private var announceOnConnect: String? = null
+
+    /** The [PREF_PROVISION_SEQ] this activity has caught up with. */
+    private var seenProvisionSeq = 0L
+
+    /** A [recreate] is on its way; nothing else needs re-reading until it arrives. */
+    private var recreating = false
+
+    /**
+     * Hears [ProvisioningReceiver] commit while the activity is started. It's a field because
+     * SharedPreferences only holds its listeners weakly.
+     */
+    private val provisionListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == PREF_PROVISION_SEQ) catchUpWithProvisioning()
+    }
+
+    private val rescan = Runnable {
+        rescanPending = false
+        startBrainDiscovery()
+    }
+
+    private val discoveryListener = object : BrainDiscovery.Listener {
+        override fun onBrainDiscovered(brain: DiscoveredBrain) = onLanBrain(brain)
+
+        override fun onScanFinished(outcome: BrainDiscovery.ScanOutcome, brainsFound: Int) =
+            onLanScanFinished(outcome, brainsFound)
+    }
 
     private var homeText: String? = null
     private var home: JSONObject? = null
@@ -132,6 +210,13 @@ class MainActivity :
     private var wasPaused = false
     private var lastDeviceStateKey = ""
     private var lastDeviceStateAt = 0L
+    private var engineOsdVisible = false
+    private var lastPushedMediaKey = ""
+    private var captionSettings = CaptionSettings()
+    private var bootStartMs = 0L
+    private var firstStartLogged = false
+    private var firstCachedHomeLogged = false
+    private var firstLiveHomeLogged = false
 
     private val select by lazy {
         SelectPressTracker(
@@ -145,7 +230,6 @@ class MainActivity :
     private val ticker = object : Runnable {
         override fun run() {
             syncPlayback()
-            main.postDelayed(this, TICK_MS)
         }
     }
 
@@ -154,44 +238,73 @@ class MainActivity :
     // ---- Lifecycle ------------------------------------------------------------------------
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        bootStartMs = SystemClock.elapsedRealtime()
+        Log.i(BOOT_TAG, "onCreate start")
         super.onCreate(savedInstanceState)
-        applyIntentExtras(intent)
+
+        // Load native engine early and overlap atlas inflation on a background thread with view/EGL setup.
+        val loadError = VelvetNativeBridge.loadError
+        Log.i(BOOT_TAG, "after loadLibrary +${SystemClock.elapsedRealtime() - bootStartMs}ms ok=${loadError == null}")
+        if (loadError == null) VelvetNativeBridge.preloadAtlasAsync()
+
+        // A recreate or restore hands back the original launch intent; its extras were
+        // applied the first time, and re-applying them would undo anything provisioned since.
+        if (savedInstanceState == null) applyIntentExtras(intent)
+        seenProvisionSeq = provisionSeq()
         profile = buildProfile()
-        brainUrl = preferences().getString(PREF_BRAIN_URL, null)
-            ?: BrainUrls.normalize(BuildConfig.DEFAULT_BRAIN_URL).orEmpty()
+        val choice = readBrainChoice()
+        brainUrl = choice.url
+        brainSource = choice.source
+        brainName = choice.name
+        brainId = choice.id
+        captionSettings = loadCaptionSettings()
 
         brain = VelvetBrainClient(cacheDir, filesDir, profile, this)
         artwork = ArtworkLoader(brain.http) { key, art, priority ->
-            engine?.uploadTexture(key, art, priority)?.forEach { artwork.forget(it) }
+            engine?.uploadTexture(key, art, priority)?.forEach { artwork.forget(it) } ?: art.release()
         }
-        val videoFrame = buildViews()
+        val videoFrame = buildViews(captionSettings)
         val videoSurface = videoFrame.getChildAt(0) as SurfaceView
+        val playbackPrefs = loadPlaybackSettings()
+        val captionPrefs = captionSettings
+        seekStepSecs = playbackPrefs.seekStep.secs.toDouble()
         playback = VelvetPlaybackController(
             this, { brainUrl }, profile.audioOutput, videoSurface, videoFrame, subtitles, this,
-        )
+        ).also {
+            it.updateTrackPreferences(
+                audioOutput = profile.audioOutput,
+                audioLang = playbackPrefs.audioLang,
+                subtitleDefaultMode = captionPrefs.defaultMode,
+                subtitleLang = captionPrefs.language,
+            )
+        }
+        navSounds = SoundPoolNavSoundPlayer(this)
 
-        val loadError = VelvetNativeBridge.loadError
-        if (loadError == null) attachEngine() else attachFallback(loadError)
+        if (loadError == null) attachEngine(captionSettings) else attachFallback(loadError)
         setContentView(root)
-        Log.i(TAG, "Velvet ${profile.model} audio=${profile.audioOutput.wire} brain=$brainUrl")
+        Log.i(BOOT_TAG, "after views +${SystemClock.elapsedRealtime() - bootStartMs}ms")
+        Log.i(TAG, "Velvet ${profile.model} audio=${profile.audioOutput.wire} brain=$brainUrl (${brainSource.wire})")
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val previousAudio = profile.audioOutput
         applyIntentExtras(intent)
-        if (buildProfile().audioOutput != previousAudio) {
-            recreate()
-            return
-        }
-        val next = preferences().getString(PREF_BRAIN_URL, null) ?: return
-        if (next != brainUrl) switchBrain(next)
+        syncSavedSettings()
     }
 
     override fun onStart() {
         super.onStart()
+        if (!firstStartLogged) {
+            firstStartLogged = true
+            Log.i(BOOT_TAG, "onStart +${SystemClock.elapsedRealtime() - bootStartMs}ms")
+        }
+        preferences().registerOnSharedPreferenceChangeListener(provisionListener)
+        // Provisioned while stopped. Before `started`, so a brain switch here doesn't connect
+        // twice: connect() below picks up the new brain.
+        catchUpWithProvisioning()
         started = true
+        rescanDelayMs = RESCAN_MIN_MS
         connect()
         main.post(ticker)
     }
@@ -214,6 +327,9 @@ class MainActivity :
 
     override fun onStop() {
         started = false
+        enrollmentDialog?.dismiss()
+        preferences().unregisterOnSharedPreferenceChangeListener(provisionListener)
+        stopBrainDiscovery() // never scan, or hold the multicast lock, from the background
         cancelForStop()
         // Release before stopping the client so the final progress report goes out.
         playback.release()
@@ -224,9 +340,14 @@ class MainActivity :
     }
 
     override fun onDestroy() {
+        stopBrainDiscovery()
+        brainDiscovery?.shutdown()
+        brainDiscovery = null
         main.removeCallbacksAndMessages(null)
         engineView?.destroyEngine()
         engine = null
+        navSounds?.release()
+        navSounds = null
         artwork.shutdown()
         brain.shutdown()
         super.onDestroy()
@@ -249,39 +370,198 @@ class MainActivity :
             streamStyling = StreamStyling.fromWire(prefs.getString(PREF_SUB_STREAM_STYLING, null))
                 ?: StreamStyling.VELVET,
             reducedMotion = prefs.getBoolean(PREF_REDUCED_MOTION, false),
+            defaultMode = SubtitleDefaultMode.fromWire(prefs.getString(PREF_SUB_DEFAULT, null))
+                ?: SubtitleDefaultMode.ON,
+            language = SubtitleLanguagePref.fromWire(prefs.getString(PREF_SUB_LANG, null))
+                ?: SubtitleLanguagePref.DEVICE_DEFAULT,
+            opacity = CaptionOpacity.fromWire(prefs.getString(PREF_SUB_OPACITY, null))
+                ?: CaptionOpacity.DEFAULT,
+            position = CaptionPosition.fromWire(prefs.getString(PREF_SUB_POSITION, null))
+                ?: CaptionPosition.DEFAULT,
+            speakerSfxStyling = prefs.getBoolean(PREF_SUB_SPEAKER_SFX, true),
         )
     }
 
+    /** Persists [settings] and makes them the in-memory source of truth ([captionSettings]). */
     private fun saveCaptionSettings(settings: CaptionSettings) {
+        captionSettings = settings
         preferences().edit()
             .putString(PREF_SUB_STYLE, settings.style.wire)
             .putString(PREF_SUB_SIZE, settings.size.wire)
             .putString(PREF_SUB_STREAM_STYLING, settings.streamStyling.wire)
             .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
+            .putString(PREF_SUB_DEFAULT, settings.defaultMode.wire)
+            .putString(PREF_SUB_LANG, settings.language.wire)
+            .putString(PREF_SUB_OPACITY, settings.opacity.wire)
+            .putString(PREF_SUB_POSITION, settings.position.wire)
+            .putBoolean(PREF_SUB_SPEAKER_SFX, settings.speakerSfxStyling)
             .apply()
     }
 
-    private fun applyIntentExtras(intent: Intent?) {
+    private fun loadPlaybackSettings(): PlaybackSettings {
+        val prefs = preferences()
+        return PlaybackSettings(
+            audioOutput = AudioOutputSetting.fromWire(prefs.getString(PREF_AUDIO_OUTPUT, null))
+                ?: AudioOutputSetting.AUTO,
+            audioLang = AudioLanguagePref.fromWire(prefs.getString(PREF_AUDIO_LANG, null))
+                ?: AudioLanguagePref.DEVICE_DEFAULT,
+            seekStep = SeekStep.fromSecs(prefs.getInt(PREF_SEEK_STEP, SeekStep.DEFAULT.secs))
+                ?: SeekStep.DEFAULT,
+            instantTrailer = prefs.getBoolean(PREF_INSTANT_TRAILER, false),
+            reducedMotion = prefs.getBoolean(PREF_REDUCED_MOTION, false),
+        )
+    }
+
+    private fun savePlaybackSettings(settings: PlaybackSettings) {
         val editor = preferences().edit()
-        intent?.getStringExtra(EXTRA_BRAIN_URL)?.let { raw ->
-            // The activity is exported: in a release build, honouring this would let any app
-            // on the TV repoint it at a brain of its choosing, for good.
-            if (BuildConfig.DEBUG) {
-                val url = BrainUrls.normalize(raw)
-                if (url == null) Log.w(TAG, "Ignoring invalid brain_url extra") else editor.putString(PREF_BRAIN_URL, url)
-            } else {
-                Log.w(TAG, "Ignoring brain_url extra in a release build")
-            }
-        }
-        intent?.getStringExtra(EXTRA_AUDIO_OUTPUT)?.let { raw ->
-            // "auto" (or anything unknown) goes back to the device preset.
-            if (AudioOutput.fromWire(raw) == null) {
-                editor.remove(PREF_AUDIO_OUTPUT)
-            } else {
-                editor.putString(PREF_AUDIO_OUTPUT, raw)
-            }
+            .putString(PREF_AUDIO_LANG, settings.audioLang.wire)
+            .putInt(PREF_SEEK_STEP, settings.seekStep.secs)
+            .putBoolean(PREF_INSTANT_TRAILER, settings.instantTrailer)
+            .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
+        val audioOverride = settings.audioOutput.toOverrideWire()
+        if (audioOverride == null) {
+            editor.remove(PREF_AUDIO_OUTPUT)
+        } else {
+            editor.putString(PREF_AUDIO_OUTPUT, audioOverride)
         }
         editor.apply()
+    }
+
+    private fun loadNavSound(): NavSound =
+        NavSound.fromWire(preferences().getString(PREF_NAV_SOUND, null)) ?: NavSound.DEFAULT
+
+    private fun saveNavSound(sound: NavSound) {
+        preferences().edit().putString(PREF_NAV_SOUND, sound.wire).apply()
+    }
+
+    private fun buildSettingsJson(): String {
+        val pb = loadPlaybackSettings()
+        val sub = captionSettings
+        val nav = loadNavSound()
+        val status = lastBrainStatus
+        val codecs = buildList {
+            if (profile.supportsHevc) add("HEVC")
+            if (profile.supportsAv1) add("AV1")
+            if (profile.supportsDolbyVision) add("DV")
+            if (profile.supportsHdr10) add("HDR10")
+        }.joinToString(" · ").ifEmpty { "H.264" }
+        val maxRes = if (profile.maxHeight >= 2160) "4K" else "${profile.maxHeight}p"
+        return JSONObject()
+            .put("audio_output", pb.audioOutput.wire)
+            .put("resolved_audio_output", profile.audioOutput.wire)
+            .put("audio_lang", pb.audioLang.wire)
+            .put("nav_sound", nav.wire)
+            .put("seek_step_secs", pb.seekStep.secs)
+            .put("instant_trailer", pb.instantTrailer)
+            .put("reduced_motion", pb.reducedMotion)
+            .put("sub_default", sub.defaultMode.wire)
+            .put("sub_lang", sub.language.wire)
+            .put("sub_style", sub.style.wire)
+            .put("sub_opacity", sub.opacity.wire)
+            .put("sub_size", sub.size.wire)
+            .put("sub_position", sub.position.wire)
+            .put("sub_stream_styling", sub.streamStyling.wire)
+            .put("sub_speaker_sfx", sub.speakerSfxStyling)
+            .put("brain_url", brainUrl)
+            .apply {
+                if (status != null) {
+                    put("brain_reachable", status.reachable)
+                    put("brain_socket_open", status.socketOpen)
+                    put("brain_error", status.error.orEmpty())
+                }
+            }
+            .put("device_name", profile.name)
+            .put("device_model", profile.model)
+            .put("device_id", profile.deviceId)
+            .put("max_resolution", maxRes)
+            .put("max_bitrate_mbps", profile.maxBitrateMbps)
+            .put("codecs", codecs)
+            .put("app_version", BuildConfig.VERSION_NAME)
+            .toString()
+    }
+
+    private fun syncSettingsToEngine(target: EngineLink? = engine) {
+        val saved = captionSettings
+        target?.setSubtitleSettings(saved.style.wire, saved.size.wire, saved.streamStyling.wire)
+        target?.setNavSound(loadNavSound().wire)
+        target?.setSettingsJson(buildSettingsJson())
+    }
+
+    /**
+     * `--es brain_url` / `--es audio_output` on the launch intent, for debug builds only. The
+     * activity is exported, so any app on the TV could send them; a release build ignores
+     * every extra that would change a setting and is provisioned over ADB through
+     * [ProvisioningReceiver] instead.
+     */
+    private fun applyIntentExtras(intent: Intent?) {
+        intent ?: return
+        val parsed = Provisioning.parse(intent)
+        if (parsed is Provisioning.Parsed.Invalid && parsed.error == Provisioning.NOTHING_TO_PROVISION) return
+        if (!launchExtrasAllowed()) {
+            Log.w(TAG, "Ignoring launch extras in a release build; provision over ADB with ${ProvisioningReceiver.ACTION_PROVISION}")
+            val keys = (parsed as? Provisioning.Parsed.Valid)?.request?.keys
+            VelvetStateLog.emit("launch_extras_ignored", "extras" to keys?.let { JSONArray(it) })
+            return
+        }
+        when (parsed) {
+            is Provisioning.Parsed.Invalid -> Log.w(TAG, "Ignoring launch extras: ${parsed.message}")
+            // The caller re-reads preferences straight after, so an in-memory apply is enough.
+            is Provisioning.Parsed.Valid -> Provisioning.save(preferences(), parsed.request, durable = false)
+        }
+    }
+
+    private fun provisionSeq(): Long = preferences().getLong(PREF_PROVISION_SEQ, 0L)
+
+    /** Applies whatever [ProvisioningReceiver] saved since this activity last looked. */
+    private fun catchUpWithProvisioning() {
+        val seq = provisionSeq()
+        if (seq == seenProvisionSeq) return
+        seenProvisionSeq = seq
+        syncSavedSettings()
+    }
+
+    /**
+     * Re-reads the saved brain and audio output after launch extras or provisioning changed
+     * them. A different audio output rebuilds the activity, since the player is set up for one.
+     */
+    private fun syncSavedSettings() {
+        if (recreating) return
+        if (buildProfile().audioOutput != profile.audioOutput) {
+            recreating = true
+            recreate()
+            return
+        }
+        val choice = readBrainChoice()
+        brainSource = choice.source
+        brainName = choice.name
+        brainId = choice.id
+        // An explicit brain always wins over whatever discovery is doing.
+        if (!brainSource.mayDiscover) stopBrainDiscovery()
+        if (choice.url != brainUrl) {
+            switchBrain(choice.url)
+        } else if (started && preferences().getBoolean(PREF_BRAIN_REPIN, false)) {
+            connect() // ADB re-provisioned the same address: retry it with the pin released
+        } else if (brainFailed) {
+            startBrainDiscovery() // `brain_url auto` on a brain that is not answering
+        }
+    }
+
+    private data class BrainChoice(
+        val url: String,
+        val source: BrainSource,
+        val name: String?,
+        val id: String?,
+    )
+
+    private fun readBrainChoice(): BrainChoice {
+        val prefs = preferences()
+        val saved = prefs.getString(PREF_BRAIN_URL, null)
+        return BrainChoice(
+            url = saved ?: BrainUrls.normalize(defaultBrainUrl()).orEmpty(),
+            source = BrainSource.of(saved, prefs.getString(PREF_BRAIN_SOURCE, null)),
+            name = prefs.getString(PREF_BRAIN_NAME, null),
+            id = prefs.getString(PREF_BRAIN_ID, null),
+        )
     }
 
     private fun buildProfile(): VelvetDeviceProfile {
@@ -314,15 +594,18 @@ class MainActivity :
         )
     }
 
-    private fun buildViews(): AspectRatioFrameLayout {
+    private fun buildViews(initialCaptions: CaptionSettings): AspectRatioFrameLayout {
         root = FrameLayout(this)
         val videoFrame = AspectRatioFrameLayout(this)
         videoFrame.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-        videoFrame.addView(SurfaceView(this), FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        // Keep the video SurfaceView GONE while idle so SurfaceFlinger only composites one surface.
+        val videoSurface = SurfaceView(this).apply { visibility = View.GONE }
+        videoFrame.addView(videoSurface, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         root.addView(videoFrame, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
 
         subtitles = VelvetSubtitleView(this)
-        subtitles.setSettings(loadCaptionSettings())
+        subtitles.setSettings(initialCaptions)
+        subtitles.setSafeRect(CaptionSafeRect.restingFor(initialCaptions.position), animate = false)
         root.addView(subtitles, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         notice = TextView(this)
@@ -345,10 +628,9 @@ class MainActivity :
     }
 
     /** Surfaces sit right above the video; subtitles and notices stay on top of both. */
-    private fun attachEngine() {
+    private fun attachEngine(initialCaptions: CaptionSettings) {
         val view = VelvetEngineView(this, this)
-        val saved = loadCaptionSettings()
-        view.setSubtitleSettings(saved.style.wire, saved.size.wire, saved.streamStyling.wire)
+        syncSettingsToEngine(view)
         engine = view
         engineView = view
         root.addView(view, 1, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -365,8 +647,9 @@ class MainActivity :
     }
 
     private fun updateFallback(change: (VelvetFallbackView.State) -> VelvetFallbackView.State) {
+        val view = fallback ?: return
         fallbackState = change(fallbackState)
-        fallback?.state = fallbackState
+        view.state = fallbackState
     }
 
     private fun hideSystemBars() {
@@ -383,8 +666,14 @@ class MainActivity :
             artwork.reset(brainUrl)
         }
         updateFallback { it.copy(brainUrl = brainUrl) }
-        brain.start(brainUrl)
-        loadDiscovery()
+        brainReachable = false
+        brainFailed = false
+        lookingNoticeShown = false
+        brain.start(brainUrl, allowRepin = preferences().getBoolean(PREF_BRAIN_REPIN, false))
+        // Discovery waits for onBrainVerified(): the API is closed until the P-256 identity checks out.
+        // A TV that was never pointed anywhere starts looking at once; the brain it is
+        // trying may still answer first, and then the scan just stops.
+        if (brainSource == BrainSource.DEFAULT) startBrainDiscovery()
     }
 
     private fun loadDiscovery() {
@@ -397,7 +686,8 @@ class MainActivity :
         }
     }
 
-    private fun switchBrain(next: String) {
+    private fun switchBrain(next: String, notice: String? = "Brain: $next") {
+        enrollmentDialog?.dismiss()
         stopEverything()
         brainUrl = next
         // Nothing from the old brain may survive into the new one.
@@ -419,9 +709,158 @@ class MainActivity :
         engine?.setDiscoveryJson(JSONObject().put("categories", JSONArray()).toString())
         engine?.setHomeJson(JSONObject().put("brain_name", "").put("rails", JSONArray()).toString())
         engine?.setPairingJson("{}")
+        lastBrainStatus = null
+        syncSettingsToEngine()
         updateFallback { it.copy(pairCode = null, remoteUrl = null, library = null, status = null) }
-        showNotice("Brain: $next")
+        brainReachable = false
+        brainFailed = false
+        notice?.let { showNotice(it) }
         if (started) connect()
+    }
+
+    // ---- LAN brain discovery -------------------------------------------------------------
+
+    private fun startBrainDiscovery() {
+        if (!started || !brainSource.mayDiscover || brainReachable || rescanPending) return
+        val finder = brainDiscovery ?: discoveryFactory(this, discoveryListener).also { brainDiscovery = it }
+        if (finder.isScanning) return
+        if (finder.start()) {
+            VelvetStateLog.emit("discovery_started", "brain_url" to brainUrl, "source" to brainSource.wire)
+        }
+    }
+
+    /** Stops scanning, forgets held brains and orphans probes. Safe to call at any time. */
+    private fun stopBrainDiscovery() {
+        main.removeCallbacks(rescan)
+        rescanPending = false
+        discoveryGeneration++
+        heldBrain = null
+        deferredBrain = null
+        brainDiscovery?.stop()
+    }
+
+    private fun onLanBrain(found: DiscoveredBrain) {
+        VelvetStateLog.emit(
+            "brain_discovered",
+            "name" to found.name, "id" to found.id, "url" to found.url, "host" to found.host,
+            "port" to found.port, "auth_required" to found.authRequired, "version" to found.version,
+        )
+        if (found.authRequired) {
+            // Zero-touch LAN adoption never switches to an auth-required brain: enrolling needs a
+            // human to check the P-256 fingerprint and type the Brain host's TV code. Point the TV
+            // at it explicitly (Settings, provisioning or a stable hostname) to enroll instead.
+            VelvetStateLog.emit("brain_skipped_auth_required", "name" to found.name, "url" to found.url)
+            return
+        }
+        if (found.url == brainUrl) return // the one already being tried; its retries will reach it
+        val generation = discoveryGeneration
+        // Only a brain that really answers, as the brain it advertised, may replace the configured one.
+        brain.probeHealth(found.url) { reply ->
+            if (generation != discoveryGeneration || !started) return@probeHealth
+            val verified = reply?.let { HealthReplies.verify(found, it) }
+            VelvetStateLog.emit(
+                "brain_probe",
+                "name" to found.name, "url" to found.url, "healthy" to (verified != null),
+                "brain_id" to reply?.brainId,
+                "reason" to when {
+                    reply == null -> "unhealthy"
+                    verified == null -> "brain_id_mismatch"
+                    else -> null
+                },
+            )
+            if (verified != null) onDiscoveredBrainVerified(verified)
+        }
+    }
+
+    private fun onDiscoveredBrainVerified(found: DiscoveredBrain) {
+        if (brainReachable) {
+            stopBrainDiscovery() // the configured brain answered meanwhile
+            return
+        }
+        val preferred = isPreferred(found)
+        if (preferred && brainFailed) {
+            adoptBrain(found)
+        } else if (heldBrain?.let(::isPreferred) != true && (preferred || heldBrain == null)) {
+            // Wait for the configured brain to fail, or the scan to end, before switching.
+            heldBrain = found
+        }
+    }
+
+    /** Rediscovering a saved brain, pin on stable brain ID when known, else advertised name. */
+    private fun isPreferred(found: DiscoveredBrain): Boolean = when {
+        brainId != null -> found.id == brainId
+        brainName != null -> found.name == brainName
+        else -> true
+    }
+
+    private fun onLanScanFinished(outcome: BrainDiscovery.ScanOutcome, brainsFound: Int) {
+        VelvetStateLog.emit("discovery_finished", "outcome" to outcome.wire, "brains_found" to brainsFound)
+        val held = heldBrain
+        if (held != null && brainFailed && !brainReachable) {
+            adoptBrain(held) // nothing better turned up
+            return
+        }
+        if (!started || !brainSource.mayDiscover || brainReachable) return
+        rescanPending = true
+        main.postDelayed(rescan, rescanDelayMs)
+        rescanDelayMs = (rescanDelayMs * 2).coerceAtMost(RESCAN_MAX_MS)
+    }
+
+    private fun adoptBrain(found: DiscoveredBrain) {
+        // Switching brains stops playback. A feature streaming straight from its CDN can
+        // outlive the brain going away, so it finishes first.
+        if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            deferredBrain = found
+            return
+        }
+        stopBrainDiscovery()
+        val editor = preferences().edit()
+            .putString(PREF_BRAIN_URL, found.url)
+            .putString(PREF_BRAIN_SOURCE, BrainSource.DISCOVERED.wire)
+            .putString(PREF_BRAIN_NAME, found.name)
+        if (found.id != null) editor.putString(PREF_BRAIN_ID, found.id) else editor.remove(PREF_BRAIN_ID)
+        editor.apply()
+        brainSource = BrainSource.DISCOVERED
+        brainName = found.name
+        brainId = found.id
+        announceOnConnect = found.name
+        VelvetStateLog.emit(
+            "brain_adopted", "name" to found.name, "url" to found.url, "auth_required" to found.authRequired,
+        )
+        switchBrain(found.url, notice = null)
+    }
+
+    private fun onBrainReachable() {
+        if (brainReachable) return
+        brainReachable = true
+        brainFailed = false
+        rescanDelayMs = RESCAN_MIN_MS
+        stopBrainDiscovery()
+        VelvetStateLog.emit("brain_connected", "url" to brainUrl, "name" to brainName, "source" to brainSource.wire)
+        announceOnConnect?.let {
+            announceOnConnect = null
+            showNotice(connectedNotice(it))
+        }
+    }
+
+    private fun connectedNotice(name: String) =
+        if (name.contains("velvet", ignoreCase = true)) "Connected to $name" else "Connected to Velvet Brain “$name”"
+
+    private fun onBrainUnreachable() {
+        brainReachable = false
+        brainFailed = true
+        if (!started || !brainSource.mayDiscover) return
+        heldBrain?.let { held ->
+            if (isPreferred(held)) {
+                adoptBrain(held)
+                return
+            }
+        }
+        if (!lookingNoticeShown && brainSource == BrainSource.DEFAULT) {
+            lookingNoticeShown = true
+            showNotice("Looking for a Velvet Brain on your network…")
+        }
+        startBrainDiscovery()
     }
 
     // ---- Remote input ---------------------------------------------------------------------
@@ -468,8 +907,8 @@ class MainActivity :
             }
             RemoteKey.STOP -> if (firstDown) stopEverything()
             // Holding scrubs, but not at the raw key-repeat rate.
-            RemoteKey.FAST_FORWARD -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(SKIP_SECS)
-            RemoteKey.REWIND -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(-SKIP_SECS)
+            RemoteKey.FAST_FORWARD -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(seekStepSecs)
+            RemoteKey.REWIND -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(-seekStepSecs)
         }
         return true
     }
@@ -522,7 +961,10 @@ class MainActivity :
                         stopEverything()
                     }
                 }
-                view != null -> view.sendDpad(action)
+                view != null -> {
+                    if (action != DpadAction.BACK) syncPlayback()
+                    view.sendDpad(action)
+                }
                 else -> fallbackPlaybackInput(action)
             }
             return
@@ -548,8 +990,8 @@ class MainActivity :
     private fun fallbackPlaybackInput(action: DpadAction) {
         when (action) {
             DpadAction.SELECT -> playback.toggle()
-            DpadAction.LEFT -> playback.seekBy(-SKIP_SECS)
-            DpadAction.RIGHT -> playback.seekBy(SKIP_SECS)
+            DpadAction.LEFT -> playback.seekBy(-seekStepSecs)
+            DpadAction.RIGHT -> playback.seekBy(seekStepSecs)
             DpadAction.UP -> cycleAudio()
             DpadAction.DOWN -> cycleSubtitle()
             else -> Unit
@@ -662,20 +1104,114 @@ class MainActivity :
                     size = command.size,
                     streamStyling = command.streamStyling,
                     reducedMotion = command.reducedMotion,
+                    defaultMode = command.defaultMode,
+                    language = command.language,
+                    opacity = command.opacity,
+                    position = command.position,
+                    speakerSfxStyling = command.speakerSfxStyling,
                 )
                 saveCaptionSettings(updated)
                 subtitles.setSettings(updated)
+                playback.updateTrackPreferences(
+                    subtitleDefaultMode = updated.defaultMode,
+                    subtitleLang = updated.language,
+                )
+                syncSettingsToEngine()
             }
-            is EngineCommand.CaptionSafeRect -> subtitles.setSafeRect(command.rect)
+            is EngineCommand.SetPlaybackSettings -> applyPlaybackSettings(
+                PlaybackSettings(
+                    audioOutput = command.audioOutput,
+                    audioLang = command.audioLang,
+                    seekStep = command.seekStep,
+                    instantTrailer = command.instantTrailer,
+                    reducedMotion = command.reducedMotion,
+                ),
+            )
+            is EngineCommand.SetNavSound -> {
+                saveNavSound(command.sound)
+                syncSettingsToEngine()
+            }
+            EngineCommand.ReconnectBrain -> {
+                showNotice("Reconnecting to Velvet Brain…")
+                connect()
+            }
+            EngineCommand.RefreshHome -> {
+                responses.clear()
+                discoveryLoaded = false
+                brain.refreshHome()
+                loadDiscovery()
+                showNotice("Refreshing library…")
+            }
+            EngineCommand.ClearCache -> clearLocalCache()
+            EngineCommand.ResetSettings -> resetAllSettings()
+            is EngineCommand.CaptionSafeRect -> {
+                val wasOsdVisible = engineOsdVisible
+                engineOsdVisible = command.rect.osdVisible
+                subtitles.setSafeRect(command.rect)
+                if (engineOsdVisible && !wasOsdVisible && playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+                    syncPlayback()
+                }
+            }
             EngineCommand.StopPlayback -> stopEverything()
             EngineCommand.Exit -> moveTaskToBack(true)
         }
     }
 
+    private fun applyPlaybackSettings(updated: PlaybackSettings) {
+        val previousAudio = profile.audioOutput
+        savePlaybackSettings(updated)
+        seekStepSecs = updated.seekStep.secs.toDouble()
+        profile = buildProfile()
+        if (profile.audioOutput != previousAudio) {
+            brain.updateProfile(profile)
+            updateFallback {
+                it.copy(deviceLine = "${profile.name} · ${profile.model} · ${profile.audioOutput.label} · ${profile.deviceId}")
+            }
+        }
+        playback.updateTrackPreferences(
+            audioOutput = profile.audioOutput,
+            audioLang = updated.audioLang,
+        )
+        captionSettings = loadCaptionSettings() // Reduced motion is shared with captions
+        subtitles.setSettings(captionSettings)
+        syncSettingsToEngine()
+    }
+
+    private fun clearLocalCache() {
+        responses.clear()
+        browsedItems.clear()
+        discoveryLoaded = false
+        brain.clearCaches()
+        runCatching { File(cacheDir, "velvet-shaders").deleteRecursively() }
+        artwork.reset(brainUrl)
+        brain.refreshHome()
+        loadDiscovery()
+        showNotice("Local cache cleared")
+    }
+
+    private fun resetAllSettings() {
+        val defaultPlayback = PlaybackSettings()
+        val defaultCaptions = CaptionSettings()
+        saveNavSound(NavSound.DEFAULT)
+        saveCaptionSettings(defaultCaptions)
+        subtitles.setSettings(defaultCaptions)
+        subtitles.setSafeRect(CaptionSafeRect.restingFor(defaultCaptions.position), animate = false)
+        playback.updateTrackPreferences(
+            subtitleDefaultMode = defaultCaptions.defaultMode,
+            subtitleLang = defaultCaptions.language,
+        )
+        applyPlaybackSettings(defaultPlayback)
+        showNotice("Settings restored to defaults")
+    }
+
+    override fun onNavSound(sound: NavSound) {
+        navSounds?.play(sound)
+    }
+
     override fun onEngineRecreated() {
         artwork.reset(brainUrl)
-        val saved = loadCaptionSettings()
-        engine?.setSubtitleSettings(saved.style.wire, saved.size.wire, saved.streamStyling.wire)
+        lastPushedMediaKey = ""
+        syncSettingsToEngine()
         publishHome() // without moving a search rail to the front
         home?.let { artwork.prefetch(ArtworkPlan.forHome(it)) }
         searchResults?.let { requestSearchArt(it.second) }
@@ -692,6 +1228,17 @@ class MainActivity :
     // ---- Brain ----------------------------------------------------------------------------
 
     override fun onHome(json: String, home: JSONObject, cached: Boolean) {
+        onHome(json, home, ArtworkPlan.forHome(home), cached)
+    }
+
+    override fun onHome(json: String, home: JSONObject, artPlan: List<ArtRequest>, cached: Boolean) {
+        if (cached && !firstCachedHomeLogged) {
+            firstCachedHomeLogged = true
+            Log.i(BOOT_TAG, "first onHome cached=true +${SystemClock.elapsedRealtime() - bootStartMs}ms")
+        } else if (!cached && !firstLiveHomeLogged) {
+            firstLiveHomeLogged = true
+            Log.i(BOOT_TAG, "first onHome cached=false +${SystemClock.elapsedRealtime() - bootStartMs}ms")
+        }
         homeText = json
         this.home = home
         val rails = home.optJSONArray("rails")?.objects().orEmpty()
@@ -703,10 +1250,10 @@ class MainActivity :
             val known = mediaIndex[id]
             if (known == null || (known.isNull("progress") && !item.isNull("progress"))) mediaIndex[id] = item
         }
-        // The brain was unreachable when connect() asked.
+        // Retry discovery when the home catalog refreshes.
         if (!cached && !discoveryLoaded) loadDiscovery()
         publishHome()
-        if (engine != null) artwork.prefetch(ArtworkPlan.forHome(home))
+        if (engine != null) artwork.prefetch(artPlan)
         updateFallback {
             val source = if (cached) " (cached)" else ""
             fun count(n: Int, noun: String) = "$n $noun${if (n == 1) "" else "s"}"
@@ -725,7 +1272,54 @@ class MainActivity :
     }
 
     override fun onStatus(status: VelvetBrainClient.Status) {
+        lastBrainStatus = status
         updateFallback { it.copy(status = status) }
+        syncSettingsToEngine()
+        when {
+            status.reachable -> onBrainReachable()
+            status.error != null -> onBrainUnreachable()
+        }
+    }
+
+    override fun onBrainVerified() {
+        if (preferences().getBoolean(PREF_BRAIN_REPIN, false)) {
+            preferences().edit().remove(PREF_BRAIN_REPIN).apply()
+        }
+        if (!discoveryLoaded) loadDiscovery()
+    }
+
+    override fun onEnrollmentRequired(fingerprint: String) {
+        if (!started || enrollmentDialog != null) return
+        val input = EditText(this).apply {
+            hint = "TV pairing code"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            filters = arrayOf(InputFilter.LengthFilter(8))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Pair this TV")
+            .setMessage("Match this fingerprint with the Brain startup log, then enter the code from tv-pairing-code on the Brain host.\n\n$fingerprint")
+            .setView(input)
+            .setPositiveButton("Pair", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialog.setOnDismissListener {
+            enrollmentDialog = null
+        }
+        dialog.setOnShowListener {
+            val button = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            button.setOnClickListener {
+                button.isEnabled = false
+                brain.enroll(input.text.toString()) { result ->
+                    if (!dialog.isShowing) return@enroll
+                    result.onSuccess { dialog.dismiss() }.onFailure {
+                        input.error = it.message ?: "TV pairing failed"
+                        button.isEnabled = true
+                    }
+                }
+            }
+        }
+        enrollmentDialog = dialog
+        dialog.show()
     }
 
     override fun onPairing(info: JSONObject) {
@@ -799,17 +1393,21 @@ class MainActivity :
      */
     private fun cachedFetch(
         key: String?,
-        fetch: ((Result<Pair<String, JSONObject>>) -> Unit) -> Unit,
-        titles: (JSONObject) -> Set<String>?,
-        done: (Result<Pair<String, JSONObject>>) -> Unit,
+        fetch: ((Result<VelvetBrainClient.ParsedPayload>) -> Unit) -> Unit,
+        titles: (VelvetBrainClient.ParsedPayload) -> Set<String>?,
+        artPlanForHit: (JSONObject) -> List<ArtRequest>,
+        done: (Result<VelvetBrainClient.ParsedPayload>) -> Unit,
     ) {
         if (key == null) return fetch(done)
         val hit = responses.get(key)
-        if (hit != null) return done(Result.success(hit to JSONObject(hit)))
+        if (hit != null) {
+            val json = JSONObject(hit)
+            return done(Result.success(VelvetBrainClient.ParsedPayload(hit, json, artPlanForHit(json))))
+        }
         val asked = responses.revision
         fetch { result ->
             // Before [done], which edits the parsed object.
-            result.onSuccess { (raw, body) -> titles(body)?.let { responses.put(key, raw, it, asked) } }
+            result.onSuccess { payload -> titles(payload)?.let { responses.put(key, payload.raw, it, asked) } }
             done(result)
         }
     }
@@ -829,15 +1427,16 @@ class MainActivity :
         cachedFetch(
             key = ResponseCache.feedKey(command.feed).takeIf { command.page == 1 && !command.append },
             fetch = { brain.fetchFeed(command.feed, command.page, it) },
-            titles = { feed -> ResponseCache.feedTitles(feed).takeIf { it.isNotEmpty() } },
+            titles = { payload -> payload.titleTags },
+            artPlanForHit = ArtworkPlan::forFeedPage,
         ) { result ->
             if (replaceGeneration != feedGeneration) return@cachedFetch
             if (command.append && appendGeneration != feedAppendGeneration) return@cachedFetch
-            result.onSuccess { (raw, feed) ->
-                feed.optJSONArray("items")?.objects()?.forEach(::indexBrowsed)
-                engine?.setFeedJson(raw, command.append)
+            result.onSuccess { payload ->
+                payload.json.optJSONArray("items")?.objects()?.forEach(::indexBrowsed)
+                engine?.setFeedJson(payload.raw, command.append)
                 if (engine != null) {
-                    artwork.prefetchNext(ArtworkPlan.forFeedPage(feed), newScreen = !command.append)
+                    artwork.prefetchNext(payload.artPlan, newScreen = !command.append)
                 }
             }.onFailure {
                 engine?.setFeedJson(EnginePayloads.REQUEST_FAILED, command.append)
@@ -853,16 +1452,17 @@ class MainActivity :
         cachedFetch(
             key = ResponseCache.seriesKey(command.tmdbId),
             fetch = { brain.fetchSeries(command.tmdbId, it) },
-            titles = { showTitles(command.tmdbId, it) },
+            titles = { payload -> showTitles(command.tmdbId, payload.json) },
+            artPlanForHit = ArtworkPlan::forSeries,
         ) { result ->
             if (generation != seriesGeneration) return@cachedFetch
-            result.onSuccess { (raw, series) ->
-                indexSeries(command.tmdbId, command.mediaId, series)
+            result.onSuccess { payload ->
+                indexSeries(command.tmdbId, command.mediaId, payload.json)
                 shownSeries?.takeIf { it.tmdbId == command.tmdbId && it.season == null }?.let {
-                    shownSeries = it.copy(season = series.intOrNull("active_season"))
+                    shownSeries = it.copy(season = payload.json.intOrNull("active_season"))
                 }
-                engine?.setSeriesJson(raw)
-                if (engine != null) artwork.prefetchNext(ArtworkPlan.forSeries(series))
+                engine?.setSeriesJson(payload.raw)
+                if (engine != null) artwork.prefetchNext(payload.artPlan)
             }.onFailure {
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
                 showNotice("Could not load episodes: ${it.message}")
@@ -880,13 +1480,14 @@ class MainActivity :
         cachedFetch(
             key = ResponseCache.seasonKey(command.tmdbId, command.season),
             fetch = { brain.fetchSeason(command.tmdbId, command.season, it) },
-            titles = { showTitles(command.tmdbId, it) },
+            titles = { payload -> showTitles(command.tmdbId, payload.json) },
+            artPlanForHit = ArtworkPlan::forSeason,
         ) { result ->
             if (generation != seasonGeneration) return@cachedFetch
-            result.onSuccess { (raw, season) ->
-                episodeProgress.rememberAll(command.tmdbId, season.optJSONArray("episodes"))
-                engine?.setSeriesJson(raw)
-                if (engine != null) artwork.prefetchNext(ArtworkPlan.forSeason(season))
+            result.onSuccess { payload ->
+                episodeProgress.rememberAll(command.tmdbId, payload.json.optJSONArray("episodes"))
+                engine?.setSeriesJson(payload.raw)
+                if (engine != null) artwork.prefetchNext(payload.artPlan)
             }.onFailure {
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
                 showNotice("Could not load season ${command.season}: ${it.message}")
@@ -918,17 +1519,18 @@ class MainActivity :
 
         brain.fetchSeries(shown.tmdbId) { result ->
             if (!isCurrent()) return@fetchSeries
-            val (raw, detail) = result.getOrNull() ?: return@fetchSeries
+            val payload = result.getOrNull() ?: return@fetchSeries
+            val detail = payload.json
             indexSeries(shown.tmdbId, shown.mediaId, detail)
             val onScreen = shownSeries?.season
             if (onScreen == null || onScreen == detail.intOrNull("active_season")) {
-                engine?.setSeriesJson(raw)
+                engine?.setSeriesJson(payload.raw)
                 return@fetchSeries
             }
             // The brain's idea of the active season must not move the viewer off theirs.
             brain.fetchSeason(shown.tmdbId, onScreen) { seasonResult ->
                 if (!isCurrent()) return@fetchSeason
-                val (_, response) = seasonResult.getOrNull() ?: return@fetchSeason
+                val response = seasonResult.getOrNull()?.json ?: return@fetchSeason
                 episodeProgress.rememberAll(shown.tmdbId, response.optJSONArray("episodes"))
                 engine?.setSeriesJson(EnginePayloads.detailShowingSeason(detail, onScreen, response))
             }
@@ -966,7 +1568,7 @@ class MainActivity :
         season: Int?,
         episode: Int?,
         isCurrent: () -> Boolean,
-        done: (PlayContext, String, JSONObject) -> Unit,
+        done: (PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
         failed: (String) -> Unit,
     ) {
         withMedia(mediaId) { item ->
@@ -979,13 +1581,13 @@ class MainActivity :
     private fun resolveContext(
         context: PlayContext,
         isCurrent: () -> Boolean,
-        done: (PlayContext, String, JSONObject) -> Unit,
+        done: (PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
         failed: (String) -> Unit,
     ) {
         brain.resolveStreams(context.resolveRequest(profile.deviceId)) { result ->
             if (!isCurrent()) return@resolveStreams
-            result.mapCatching { it to JSONObject(it) }
-                .onSuccess { (raw, response) -> done(context, raw, response) }
+            result
+                .onSuccess { resolved -> done(context, resolved) }
                 .onFailure { failed(it.message ?: "unknown error") }
         }
     }
@@ -1004,7 +1606,8 @@ class MainActivity :
         resolve(
             mediaId, season, episode,
             isCurrent = { generation == playGeneration },
-            done = { context, raw, response ->
+            done = { context, resolved ->
+                val response = resolved.json
                 val startSecs = if (startFromBeginning) 0.0 else context.resumeSecs()
                 sources = context to response
                 sourcesFromBeginning = startFromBeginning
@@ -1033,8 +1636,8 @@ class MainActivity :
                     playCandidate(chosen, context, generation, startSecs)
                 } else {
                     playPending = false
-                    if (response.optJSONArray("candidates")?.length() ?: 0 > 0) {
-                        engine?.setStreamsJson(StreamPayloads.prepareForEngine(raw))
+                    if (resolved.engineJson.isNotEmpty()) {
+                        engine?.setStreamsJson(resolved.engineJson)
                         sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
                         showNotice("Choose a source")
                     } else {
@@ -1066,11 +1669,10 @@ class MainActivity :
         }
 
         val isCurrent = { generation == sourcesGeneration }
-        val done = { context: PlayContext, raw: String, response: JSONObject ->
-            sources = context to response
+        val done = { context: PlayContext, resolved: VelvetBrainClient.ResolvedStreams ->
+            sources = context to resolved.json
             sourcesFromBeginning = false
-            val empty = (response.optJSONArray("candidates")?.length() ?: 0) == 0
-            answered(if (empty) EnginePayloads.noStreams(context.mediaId) else StreamPayloads.prepareForEngine(raw))
+            answered(if (resolved.engineJson.isEmpty()) EnginePayloads.noStreams(context.mediaId) else resolved.engineJson)
         }
         val failed = { reason: String ->
             answered(EnginePayloads.noStreams(playing?.mediaId ?: command.mediaId))
@@ -1165,6 +1767,7 @@ class MainActivity :
 
     private fun startPlayback(session: VelvetPlaybackController.Session, startAtSecs: Double): Boolean {
         if (!playback.playMedia(session, startAtSecs)) return false
+        artwork.setPaused(true)
         playPending = false
         sourcePickerOpen = false
         // The engine ends its own trailer state when it sees a feature playing.
@@ -1317,28 +1920,45 @@ class MainActivity :
         val snapshot = playback.snapshot()
         val now = SystemClock.elapsedRealtime()
         val media = snapshot.mode == VelvetPlaybackController.Mode.MEDIA
+        artwork.setPaused(media)
         val badge = if (media && now < trackNoteUntil) trackNote ?: snapshot.badge else snapshot.badge
+        val osdVisible = media && (
+            engineOsdVisible ||
+                snapshot.paused ||
+                sourcePickerOpen ||
+                now - lastInputAt < OSD_MS ||
+                now < trackNoteUntil
+            )
+        val mediaMetaKey = "${snapshot.mode}|${snapshot.paused}|${snapshot.title}|$badge|${snapshot.durationSecs.toInt()}|${snapshot.videoVisible}"
 
-        engine?.setPlaybackState(
-            when (snapshot.mode) {
-                VelvetPlaybackController.Mode.MEDIA -> VelvetEngineView.PlaybackState(
-                    true, snapshot.paused, snapshot.positionSecs.toFloat(),
-                    snapshot.durationSecs.toFloat(), snapshot.title, badge,
-                )
-                // Not "playing": the UI stays in browse. The badge appears with the first
-                // frame, which is when the engine can safely turn its hero transparent.
-                VelvetPlaybackController.Mode.TRAILER -> VelvetEngineView.PlaybackState(
-                    false, false, snapshot.positionSecs.toFloat(), snapshot.durationSecs.toFloat(),
-                    snapshot.title, if (snapshot.videoVisible) "TRAILER" else "",
-                )
-                VelvetPlaybackController.Mode.IDLE -> VelvetEngineView.PlaybackState(false, false, 0f, 0f, "", "")
-            },
-        )
+        // Avoid waking the dirty-mode GL overlay and crossing JNI 4x/sec while fullscreen video
+        // plays with its OSD hidden; push immediately whenever metadata or OSD visibility changes.
+        if (!media || osdVisible || mediaMetaKey != lastPushedMediaKey) {
+            lastPushedMediaKey = mediaMetaKey
+            engine?.setPlaybackState(
+                when (snapshot.mode) {
+                    VelvetPlaybackController.Mode.MEDIA -> VelvetEngineView.PlaybackState(
+                        true, snapshot.paused, snapshot.positionSecs.toFloat(),
+                        snapshot.durationSecs.toFloat(), snapshot.title, badge,
+                    )
+                    // Not "playing": the UI stays in browse. The badge appears with the first
+                    // frame, which is when the engine can safely turn its hero transparent.
+                    VelvetPlaybackController.Mode.TRAILER -> VelvetEngineView.PlaybackState(
+                        false, false, snapshot.positionSecs.toFloat(), snapshot.durationSecs.toFloat(),
+                        snapshot.title, if (snapshot.videoVisible) "TRAILER" else "",
+                    )
+                    VelvetPlaybackController.Mode.IDLE -> VelvetEngineView.PlaybackState(false, false, 0f, 0f, "", "")
+                },
+            )
+        }
         if (!media) {
-            subtitles.setSafeRect(CaptionSafeRect.RESTING, animate = false)
+            engineOsdVisible = false
+            subtitles.setSafeRect(CaptionSafeRect.restingFor(subtitles.currentSettings.position), animate = false)
         } else if (engine == null) {
-            val osdVisible = snapshot.paused || now - lastInputAt < OSD_MS
-            subtitles.setSafeRect(if (osdVisible) CaptionSafeRect.OSD_OPEN else CaptionSafeRect.RESTING)
+            val fallbackOsd = snapshot.paused || now - lastInputAt < OSD_MS
+            subtitles.setSafeRect(
+                if (fallbackOsd) CaptionSafeRect.OSD_OPEN else CaptionSafeRect.restingFor(subtitles.currentSettings.position),
+            )
         }
         if (fallback != null) {
             updateFallback {
@@ -1349,6 +1969,14 @@ class MainActivity :
                     snapshot.copy(badge = badge)
                 }
                 it.copy(playback = shown, osdVisible = media && (snapshot.paused || now - lastInputAt < OSD_MS))
+            }
+        }
+
+        // A brain chosen while a feature played is taken once it stops, if still needed.
+        if (!media) {
+            deferredBrain?.let {
+                deferredBrain = null
+                if (started && brainFailed && !brainReachable) adoptBrain(it)
             }
         }
 
@@ -1369,6 +1997,19 @@ class MainActivity :
             wasPaused = snapshot.paused
         }
         sendDeviceState(snapshot, badge, now)
+        scheduleTicker(snapshot.mode, osdVisible)
+    }
+
+    private fun scheduleTicker(mode: VelvetPlaybackController.Mode, osdVisible: Boolean) {
+        main.removeCallbacks(ticker)
+        if (!started || isDestroyed) return
+        val delayMs = when (mode) {
+            VelvetPlaybackController.Mode.IDLE -> IDLE_TICK_MS
+            VelvetPlaybackController.Mode.TRAILER -> TRAILER_TICK_MS
+            VelvetPlaybackController.Mode.MEDIA ->
+                if (osdVisible || fallback != null) TICK_MS else MEDIA_HIDDEN_OSD_TICK_MS
+        }
+        main.postDelayed(ticker, delayMs)
     }
 
     private fun sendDeviceState(snapshot: VelvetPlaybackController.Snapshot, badge: String, now: Long) {
@@ -1379,8 +2020,11 @@ class MainActivity :
             searchResults != null -> "search"
             else -> "browse"
         }
-        // Changes go out at once; otherwise a 1 s position tick or an idle heartbeat.
-        val key = "$screen|${snapshot.paused}|${snapshot.title}|$badge|${snapshot.durationSecs.toInt()}"
+        // While a feature plays, and afterwards for as long as its failure is the latest news.
+        val telemetry = playback.currentTelemetry().takeIf { media || it.lastError != null }
+        // Changes go out at once; otherwise a 1 s position tick or an idle heartbeat. The
+        // telemetry key buckets dropped frames, so a rising counter rides the tick instead.
+        val key = DeviceStates.changeKey(screen, snapshot.paused, snapshot.title, badge, snapshot.durationSecs, telemetry)
         val interval = if (media && !snapshot.paused) 1_000L else 10_000L
         if (key == lastDeviceStateKey && now - lastDeviceStateAt < interval) return
         lastDeviceStateKey = key
@@ -1388,51 +2032,81 @@ class MainActivity :
 
         val context = snapshot.session?.context
         val nowPlaying = if (media) {
-            JSONObject()
-                .put("media_id", context?.mediaId.orEmpty())
-                .put("title", snapshot.title)
-                .put("subtitle", context?.subtitle ?: JSONObject.NULL)
-                .put("position_secs", snapshot.positionSecs)
-                .put("duration_secs", snapshot.durationSecs)
-                .put("paused", snapshot.paused)
-                .put("stream_badge", badge)
+            DeviceStates.nowPlaying(
+                context?.mediaId.orEmpty(), snapshot.title, context?.subtitle,
+                snapshot.positionSecs, snapshot.durationSecs, snapshot.paused, badge,
+            )
         } else {
-            JSONObject.NULL
+            null
         }
-        brain.sendEvent(
-            JSONObject()
-                .put("type", "device_state")
-                .put("device_id", profile.deviceId)
-                .put("device_name", profile.name)
-                .put("screen", screen)
-                .put("now_playing", nowPlaying),
-        )
+        brain.sendEvent(DeviceStates.build(profile.deviceId, profile.name, screen, nowPlaying, telemetry))
     }
 
     companion object {
-        const val EXTRA_BRAIN_URL = "brain_url"
-        const val EXTRA_AUDIO_OUTPUT = "audio_output"
+        /** Launch extras, honoured by debug builds only; see [ProvisioningReceiver]. */
+        const val EXTRA_BRAIN_URL = ProvisioningReceiver.EXTRA_BRAIN_URL
+        const val EXTRA_AUDIO_OUTPUT = ProvisioningReceiver.EXTRA_AUDIO_OUTPUT
+
+        /** `--es brain_url auto` (debug builds): forget the saved brain and discover one. */
+        const val BRAIN_URL_AUTO = ProvisioningReceiver.VALUE_AUTO
+
+        internal const val PREFS = "velvet"
+        internal const val PREF_BRAIN_URL = "brain_url"
+        internal const val PREF_BRAIN_SOURCE = "brain_source"
+        internal const val PREF_BRAIN_NAME = "brain_name"
+        internal const val PREF_BRAIN_ID = "brain_id"
+        internal const val PREF_AUDIO_OUTPUT = "audio_output"
+
+        /** Set by an ADB-provisioned `brain_url`: the next verified Brain may replace the identity pin. */
+        internal const val PREF_BRAIN_REPIN = "brain_repin"
+
+        /** Bumped by every [ProvisioningReceiver] commit, so a running activity knows to re-read. */
+        internal const val PREF_PROVISION_SEQ = "provision_seq"
+
+        /**
+         * Whether launch extras may change settings: debug builds only. Tests switch it off
+         * to run the activity the way a release build does.
+         */
+        internal var launchExtrasAllowed: () -> Boolean = { BuildConfig.DEBUG }
+
+        /** Builds the LAN browser. Tests swap in a fake platform; production uses NsdManager. */
+        internal var discoveryFactory: (Context, BrainDiscovery.Listener) -> BrainDiscovery =
+            { context, listener -> BrainDiscovery.forAndroid(context, listener) }
+
+        /** The unconfigured brain URL. Tests point it somewhere that is certainly closed. */
+        internal var defaultBrainUrl: () -> String = { BuildConfig.DEFAULT_BRAIN_URL }
 
         private const val TAG = "VelvetMain"
-        private const val PREFS = "velvet"
-        private const val PREF_BRAIN_URL = "brain_url"
-        private const val PREF_AUDIO_OUTPUT = "audio_output"
+        private const val BOOT_TAG = "VelvetBoot"
+        private const val PREF_AUDIO_LANG = "audio_lang"
+        private const val PREF_SEEK_STEP = "seek_step_secs"
+        private const val PREF_INSTANT_TRAILER = "instant_trailer"
         private const val PREF_DEVICE_ID = "device_id"
+        private const val PREF_SUB_DEFAULT = "sub_default"
+        private const val PREF_SUB_LANG = "sub_lang"
         private const val PREF_SUB_STYLE = "sub_style"
+        private const val PREF_SUB_OPACITY = "sub_opacity"
         private const val PREF_SUB_SIZE = "sub_size"
+        private const val PREF_SUB_POSITION = "sub_position"
         private const val PREF_SUB_STREAM_STYLING = "sub_stream_styling"
+        private const val PREF_SUB_SPEAKER_SFX = "sub_speaker_sfx"
         private const val PREF_REDUCED_MOTION = "reduced_motion"
+        private const val PREF_NAV_SOUND = "nav_sound"
 
         private const val TICK_MS = 250L
+        private const val MEDIA_HIDDEN_OSD_TICK_MS = 1_000L
+        private const val TRAILER_TICK_MS = 1_000L
+        private const val IDLE_TICK_MS = 10_000L
         private const val OSD_MS = 4_000L
         private const val NOTICE_MS = 3_000L
         private const val PROGRESS_INTERVAL_MS = 15_000L
         private const val TRAILER_KEY_WINDOW_MS = 4_000L
-        private const val SKIP_SECS = 15.0
         private const val SCRUB_REPEAT_STRIDE = 5
         private const val SEARCH_ART = 18
         private const val MAX_AUTO_FALLBACKS = 4
         private const val MAX_BROWSED_ITEMS = 600
+        private const val RESCAN_MIN_MS = 15_000L
+        private const val RESCAN_MAX_MS = 120_000L
         private const val BLOCKED_SOURCE = "That source points to a blocked address"
     }
 }

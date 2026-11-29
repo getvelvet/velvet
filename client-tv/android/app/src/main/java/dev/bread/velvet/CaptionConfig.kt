@@ -39,6 +39,36 @@ enum class CaptionSize(
     }
 }
 
+/** Glass plate opacity multiplier for [CaptionStyle.GLASS]. */
+enum class CaptionOpacity(
+    val wire: String,
+    val label: String,
+    val alphaScale: Float,
+) {
+    SUBTLE("subtle", "Subtle", 0.72f),
+    DEFAULT("default", "Default", 1.0f),
+    SOLID("solid", "Solid", 1.32f);
+
+    companion object {
+        fun fromWire(value: String?): CaptionOpacity? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+/** Resting lower-third caption baseline in 1920x1080 virtual coordinates. */
+enum class CaptionPosition(
+    val wire: String,
+    val label: String,
+    val bottomAt1080: Float,
+) {
+    LOW("low", "Low", 1012f),
+    DEFAULT("default", "Default", 980f),
+    RAISED("raised", "Raised", 936f);
+
+    companion object {
+        fun fromWire(value: String?): CaptionPosition? = entries.firstOrNull { it.wire == value }
+    }
+}
+
 /** Whether Velvet strips gaudy embedded stream paint or honors authored colors/positions. */
 enum class StreamStyling(val wire: String, val label: String) {
     VELVET("velvet", "Velvet"),
@@ -54,6 +84,11 @@ data class CaptionSettings(
     val size: CaptionSize = CaptionSize.DEFAULT,
     val streamStyling: StreamStyling = StreamStyling.VELVET,
     val reducedMotion: Boolean = false,
+    val defaultMode: SubtitleDefaultMode = SubtitleDefaultMode.ON,
+    val language: SubtitleLanguagePref = SubtitleLanguagePref.DEVICE_DEFAULT,
+    val opacity: CaptionOpacity = CaptionOpacity.DEFAULT,
+    val position: CaptionPosition = CaptionPosition.DEFAULT,
+    val speakerSfxStyling: Boolean = true,
 )
 
 /**
@@ -71,6 +106,9 @@ data class CaptionSafeRect(
     companion object {
         val RESTING = CaptionSafeRect(0f, 96f, 1920f, 980f, osdVisible = false, hidden = false)
         val OSD_OPEN = CaptionSafeRect(0f, 196f, 1920f, 868f, osdVisible = true, hidden = false)
+
+        fun restingFor(position: CaptionPosition): CaptionSafeRect =
+            CaptionSafeRect(0f, 96f, 1920f, position.bottomAt1080, osdVisible = false, hidden = false)
     }
 }
 

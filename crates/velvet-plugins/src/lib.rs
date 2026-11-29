@@ -19,23 +19,27 @@ mod transport;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use velvet_proto::{
     AdaptivePalette, ExternalIds, MediaItem, MediaKind, OpticalAudioBadge, ParsedRelease, StreamCandidate,
 };
 use wasmtime::component::{Component, HasSelf, Linker};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{
+    Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store, StoreLimits, StoreLimitsBuilder,
+};
 
 use bindings::{catalog, debrid, scraper, wit_http, wit_types};
-pub use policy::looks_like_jwt;
-pub use transport::{HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, OutboundResponse, ReqwestTransport};
+pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
+pub use transport::{
+    HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, OutboundResponse, ReqwestTransport,
+};
 
 /// Per-plugin budget for one scrape fan-out; a slow scraper never stalls playback.
 pub const SCRAPE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -62,15 +66,34 @@ pub const MAX_GUEST_LIST_ITEMS: usize = 500;
 pub const MAX_GUEST_STRING_BYTES: usize = 32 * 1024;
 const MAX_TABLE_ELEMENTS: usize = 10_000;
 const EPOCH_TICK: Duration = Duration::from_millis(10);
+/// Pooling-allocator instance slots. A store holds its slot from
+/// instantiation until it is dropped, which can briefly outlive its guest-call
+/// permit, and plugin loading instantiates outside the permits; 2x headroom
+/// over [`MAX_CONCURRENT_GUEST_CALLS`] keeps the pool from ever being the
+/// limiter (exhaustion would fail a call instead of queueing it).
+const POOL_SLOTS: u32 = (MAX_CONCURRENT_GUEST_CALLS as u32) * 2 + 8;
+/// Core module instances per component (MoonBit components use 1-5: the
+/// main module plus canonical-ABI shim/fixup modules).
+const POOL_CORE_INSTANCES_PER_COMPONENT: u32 = 16;
+const POOL_TABLES_PER_COMPONENT: u32 = 8;
+/// Extension of precompiled native artifacts in the plugin cache dir.
+const CWASM_EXT: &str = "cwasm";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct SecretConfig {
     pub tmdb_api_key: Option<String>,
     pub trakt_client_id: Option<String>,
     pub mdblist_api_key: Option<String>,
     pub premiumize_api_key: Option<String>,
     pub realdebrid_api_key: Option<String>,
+    #[serde(default)]
     pub extra_slots: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for SecretConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretConfig").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,11 +177,11 @@ impl wit_http::Host for PluginState {
                 .headers
                 .into_iter()
                 .map(|(name, value)| wit_http::Header {
-                    name: policy::redact_str(&name, needles),
-                    value: policy::redact_str(&value, needles),
+                    name: policy::redact_string(name, needles),
+                    value: policy::redact_string(value, needles),
                 })
                 .collect(),
-            body: policy::redact_bytes(&resp.body, needles),
+            body: policy::redact_owned(resp.body, needles),
         })
     }
 }
@@ -193,17 +216,115 @@ struct LoadedPlugin {
     kind: PluginKind,
 }
 
+/// Credential-dependent plugin routing, swapped atomically with secrets.
+#[derive(Default)]
+struct PluginRoutes {
+    /// Configured catalog plugins, TMDb first.
+    catalogs: Arc<[Arc<LoadedPlugin>]>,
+    /// Configured debrid plugins in load order.
+    debrids: Arc<[Arc<LoadedPlugin>]>,
+}
+
 struct Inner {
     engine: Engine,
-    ctx: Arc<HostContext>,
+    ctx: Arc<RwLock<Arc<HostContext>>>,
     plugins: Vec<Arc<LoadedPlugin>>,
-    ticker_stop: Arc<AtomicBool>,
+    /// Role lists are computed once at load and again on each credential
+    /// hot-reload (never filtered + sorted per request). Scrapers need no
+    /// credential; catalogs/debrids depend on the configured slots.
+    scrapers: Vec<Arc<LoadedPlugin>>,
+    routes: RwLock<Arc<PluginRoutes>>,
+    ticker: Arc<EpochTicker>,
     call_permits: Arc<Semaphore>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.ticker_stop.store(true, Ordering::Relaxed);
+        self.ticker.stop();
+    }
+}
+
+/// Drives `engine.increment_epoch()` every [`EPOCH_TICK`] while at least one
+/// guest call is running, and parks on a condvar (zero wakeups) while idle.
+/// Guests only need epochs to advance while they execute: a call that starts
+/// while parked wakes the ticker before entering the guest.
+struct EpochTicker {
+    state: Mutex<TickerState>,
+    wake: Condvar,
+    ticks: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct TickerState {
+    active: usize,
+    stopped: bool,
+}
+
+impl EpochTicker {
+    fn spawn(engine: Engine) -> Result<Arc<Self>> {
+        let ticker = Arc::new(Self {
+            state: Mutex::new(TickerState::default()),
+            wake: Condvar::new(),
+            ticks: std::sync::atomic::AtomicU64::new(0),
+        });
+        let worker = ticker.clone();
+        std::thread::Builder::new()
+            .name("velvet-wasm-epoch".into())
+            .spawn(move || worker.run(&engine))
+            .context("spawn epoch ticker")?;
+        Ok(ticker)
+    }
+
+    fn run(&self, engine: &Engine) {
+        loop {
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while state.active == 0 && !state.stopped {
+                    state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                if state.stopped {
+                    return;
+                }
+            }
+            std::thread::sleep(EPOCH_TICK);
+            engine.increment_epoch();
+            self.ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Mark a guest call active for the lifetime of the returned guard
+    /// (dropped on completion, error, or timeout cancellation).
+    fn enter(self: &Arc<Self>) -> ActiveCall {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active += 1;
+        if state.active == 1 {
+            self.wake.notify_one();
+        }
+        ActiveCall(self.clone())
+    }
+
+    fn stop(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
+        self.wake.notify_all();
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> usize {
+        self.state.lock().unwrap().active
+    }
+
+    #[cfg(test)]
+    fn ticks(&self) -> u64 {
+        self.ticks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+struct ActiveCall(Arc<EpochTicker>);
+
+impl Drop for ActiveCall {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = state.active.saturating_sub(1);
     }
 }
 
@@ -213,7 +334,7 @@ impl Inner {
             plugin_id: plugin_id.to_string(),
             roles,
             allowed_hosts,
-            ctx: self.ctx.clone(),
+            ctx: self.context(),
             limits: plugin_store_limits(),
             fetches: 0,
         };
@@ -230,9 +351,39 @@ impl Inner {
         self.store(&plugin.info.id, plugin.roles.clone(), plugin.allowed_hosts.clone())
     }
 
-    fn slot_configured(&self, plugin_id: &str) -> bool {
-        !policy::is_known_slot(plugin_id) || policy::secret_for_slot(plugin_id, &self.ctx.secrets).is_some()
+    fn context(&self) -> Arc<HostContext> {
+        self.ctx.read().unwrap().clone()
     }
+
+    fn slot_configured(&self, plugin_id: &str) -> bool {
+        slot_configured(plugin_id, &self.context().secrets)
+    }
+
+    fn routes(&self) -> Arc<PluginRoutes> {
+        self.routes.read().unwrap().clone()
+    }
+
+    fn compute_routes(&self, secrets: &SecretConfig) -> PluginRoutes {
+        let mut catalogs: Vec<_> = self
+            .plugins
+            .iter()
+            .filter(|p| matches!(p.kind, PluginKind::Catalog(_)) && slot_configured(&p.info.id, secrets))
+            .cloned()
+            .collect();
+        // TMDb is the primary catalog (artwork + trailers); others are fallbacks.
+        catalogs.sort_by_key(|p| p.info.id != "tmdb");
+        let debrids: Vec<_> = self
+            .plugins
+            .iter()
+            .filter(|p| matches!(p.kind, PluginKind::Debrid(_)) && slot_configured(&p.info.id, secrets))
+            .cloned()
+            .collect();
+        PluginRoutes { catalogs: catalogs.into(), debrids: debrids.into() }
+    }
+}
+
+fn slot_configured(plugin_id: &str, secrets: &SecretConfig) -> bool {
+    !policy::is_known_slot(plugin_id) || policy::secret_for_slot(plugin_id, secrets).is_some()
 }
 
 /// One linear memory per store makes `MAX_PLUGIN_MEMORY` a true total cap.
@@ -248,15 +399,16 @@ fn plugin_store_limits() -> StoreLimits {
 
 /// Run `fut` with a deadline, flattening timeout + plugin errors into one
 /// string. The guest-call permit is acquired inside the deadline so a queued
-/// call cannot wait forever.
+/// call cannot wait forever; the epoch ticker runs while the call is active.
 async fn with_timeout<T>(
-    permits: &Semaphore,
+    inner: &Inner,
     plugin_id: &str,
     limit: Duration,
     fut: impl Future<Output = wasmtime::Result<Result<T, String>>>,
 ) -> Result<T, String> {
     let guarded = async {
-        let _permit = permits.acquire().await.map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        let _permit = inner.call_permits.acquire().await.map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        let _active = inner.ticker.enter();
         fut.await
     };
     match tokio::time::timeout(limit, guarded).await {
@@ -272,10 +424,38 @@ pub struct PluginHost {
 }
 
 impl PluginHost {
-    /// Load every `*.component.wasm` in `dir` using the production reqwest transport.
+    /// New stores see the new credentials. In-flight calls keep one consistent
+    /// credential and redaction snapshot for their entire lifetime. The
+    /// configured catalog/debrid routes are recomputed under the same lock.
+    pub fn update_secrets(&self, secrets: SecretConfig) {
+        let redactions = policy::redaction_needles(&secrets);
+        let routes = Arc::new(self.inner.compute_routes(&secrets));
+        let mut ctx = self.inner.ctx.write().unwrap();
+        let transport = ctx.transport.clone();
+        *ctx = Arc::new(HostContext {
+            secrets,
+            transport,
+            redactions,
+        });
+        *self.inner.routes.write().unwrap() = routes;
+    }
+
+    pub fn secrets_snapshot(&self) -> SecretConfig {
+        self.inner.context().secrets.clone()
+    }
+
+    /// Load every `*.component.wasm` in `dir` using the production reqwest
+    /// transport, without a precompiled-artifact cache.
     pub async fn load_from_dir(dir: &Path, secrets: SecretConfig) -> Result<Self> {
         let transport = Arc::new(ReqwestTransport::new()?);
-        Self::load_from_dir_with_transport(dir, secrets, transport).await
+        Self::load_with_options(dir, secrets, transport, None).await
+    }
+
+    /// Like [`PluginHost::load_from_dir`], caching Cranelift output as
+    /// `.cwasm` files in `cache_dir` so warm restarts compile nothing.
+    pub async fn load_from_dir_cached(dir: &Path, cache_dir: &Path, secrets: SecretConfig) -> Result<Self> {
+        let transport = Arc::new(ReqwestTransport::new()?);
+        Self::load_with_options(dir, secrets, transport, Some(cache_dir.to_path_buf())).await
     }
 
     /// Like [`PluginHost::load_from_dir`] but with an injected transport —
@@ -286,28 +466,28 @@ impl PluginHost {
         secrets: SecretConfig,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self> {
-        let mut config = Config::new();
-        config.wasm_component_model(true);
-        config.epoch_interruption(true);
-        let engine = Engine::new(&config).map_err(|e| anyhow!("wasmtime engine: {e:#}"))?;
+        Self::load_with_options(dir, secrets, transport, None).await
+    }
 
-        let ticker_stop = Arc::new(AtomicBool::new(false));
-        {
-            let engine = engine.clone();
-            let stop = ticker_stop.clone();
-            std::thread::Builder::new()
-                .name("velvet-wasm-epoch".into())
-                .spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        std::thread::sleep(EPOCH_TICK);
-                        engine.increment_epoch();
-                    }
-                })
-                .context("spawn epoch ticker")?;
-        }
+    /// Full loader: optional `.cwasm` cache directory (see [`compile_cached`]).
+    ///
+    /// The cache directory must only be writable by the brain itself: a
+    /// precompiled artifact is native code and is trusted on load.
+    pub async fn load_with_options(
+        dir: &Path,
+        secrets: SecretConfig,
+        transport: Arc<dyn HttpTransport>,
+        cache_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let engine = build_engine()?;
+        let ticker = EpochTicker::spawn(engine.clone())?;
 
         let redactions = policy::redaction_needles(&secrets);
-        let ctx = Arc::new(HostContext { secrets, transport, redactions });
+        let ctx = Arc::new(RwLock::new(Arc::new(HostContext {
+            secrets,
+            transport,
+            redactions,
+        })));
 
         let mut linker: Linker<PluginState> = Linker::new(&engine);
         wit_http::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
@@ -319,7 +499,9 @@ impl PluginHost {
             engine: engine.clone(),
             ctx,
             plugins: Vec::new(),
-            ticker_stop,
+            scrapers: Vec::new(),
+            routes: RwLock::default(),
+            ticker,
             call_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_GUEST_CALLS)),
         };
 
@@ -336,18 +518,30 @@ impl PluginHost {
         paths.sort();
         let paths = select_plugin_paths(paths);
 
-        // Compile in parallel on the blocking pool (Cranelift is CPU-bound),
-        // bounded so a plugin dir full of components cannot pin every core.
+        let cache_dir = cache_dir.and_then(|dir| match prepare_cache_dir(&dir) {
+            Ok(()) => Some(Arc::new(dir)),
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e, "plugin compile cache unavailable; compiling in memory");
+                None
+            }
+        });
+        let compat = Arc::new(engine_compat_tag(&engine));
+
+        // Compile (or load precompiled) on the blocking pool (Cranelift is
+        // CPU-bound), bounded so a plugin dir full of components cannot pin
+        // every core.
         let compile_permits = Arc::new(Semaphore::new(COMPILE_CONCURRENCY));
         let mut compiles = JoinSet::new();
         for (idx, path) in paths.into_iter().enumerate() {
             let engine = engine.clone();
             let permits = compile_permits.clone();
+            let cache_dir = cache_dir.clone();
+            let compat = compat.clone();
             compiles.spawn(async move {
                 let _permit = permits.acquire_owned().await.ok();
                 let blocking_path = path.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    Component::from_file(&engine, &blocking_path).map_err(|e| anyhow!("{e:#}"))
+                    compile_cached(&engine, &blocking_path, cache_dir.as_deref().map(PathBuf::as_path), &compat)
                 })
                 .await
                 .unwrap_or_else(|e| Err(anyhow!("compile task panicked: {e}")));
@@ -361,9 +555,15 @@ impl PluginHost {
         compiled.sort_by_key(|(idx, _, _)| *idx);
 
         let mut seen_ids = HashSet::new();
+        let mut live_artifacts = HashSet::new();
+        let mut compiled_fresh = false;
         for (_, path, component) in compiled {
             let component = match component {
-                Ok(c) => c,
+                Ok((c, artifact, fresh)) => {
+                    live_artifacts.extend(artifact);
+                    compiled_fresh |= fresh;
+                    c
+                }
                 Err(e) => {
                     tracing::warn!(path = %path.display(), error = %e, "failed to compile plugin; skipping");
                     continue;
@@ -381,6 +581,18 @@ impl PluginHost {
                 Err(e) => tracing::warn!(path = %path.display(), error = %e, "failed to load plugin; skipping"),
             }
         }
+        if let Some(cache_dir) = &cache_dir {
+            prune_cache_dir(cache_dir, &live_artifacts);
+        }
+        if compiled_fresh {
+            // Cranelift's working set is freed by now but glibc keeps it
+            // mapped; hand it back so a cold boot settles at warm-boot RSS.
+            release_freed_heap();
+        }
+
+        inner.scrapers = inner.plugins.iter().filter(|p| matches!(p.kind, PluginKind::Scraper(_))).cloned().collect();
+        let routes = inner.compute_routes(&inner.context().secrets);
+        inner.routes = RwLock::new(Arc::new(routes));
         Ok(Self { inner: Arc::new(inner) })
     }
 
@@ -388,42 +600,30 @@ impl PluginHost {
         self.inner.plugins.iter().map(|p| p.info.clone()).collect()
     }
 
-    fn catalogs(&self) -> Vec<Arc<LoadedPlugin>> {
-        let mut v: Vec<_> = self
-            .inner
-            .plugins
-            .iter()
-            .filter(|p| matches!(p.kind, PluginKind::Catalog(_)) && self.inner.slot_configured(&p.info.id))
-            .cloned()
-            .collect();
-        // TMDb is the primary catalog (artwork + trailers); others are fallbacks.
-        v.sort_by_key(|p| p.info.id != "tmdb");
-        v
+    /// Configured catalog plugins, TMDb first (recomputed only on reload).
+    fn catalogs(&self) -> Arc<[Arc<LoadedPlugin>]> {
+        self.inner.routes().catalogs.clone()
     }
 
-    fn debrids(&self) -> Vec<Arc<LoadedPlugin>> {
-        self.inner
-            .plugins
-            .iter()
-            .filter(|p| matches!(p.kind, PluginKind::Debrid(_)) && self.inner.slot_configured(&p.info.id))
-            .cloned()
-            .collect()
+    /// Configured debrid plugins in load order (recomputed only on reload).
+    fn debrids(&self) -> Arc<[Arc<LoadedPlugin>]> {
+        self.inner.routes().debrids.clone()
     }
 
     /// Fetch a named feed. `feed` may be routed explicitly with a plugin
     /// prefix (`"trakt/trending_movies"`); otherwise catalog plugins are tried
     /// in priority order (TMDb first) and the first non-empty result wins.
     pub async fn fetch_feed(&self, feed: &str, page: u32) -> Result<Vec<MediaItem>> {
+        let catalogs = self.catalogs();
         let (targets, feed_name) = match feed.split_once('/') {
             Some((id, rest)) => {
-                let p = self
-                    .catalogs()
-                    .into_iter()
+                let p = catalogs
+                    .iter()
                     .find(|p| p.info.id == id)
                     .ok_or_else(|| anyhow!("no configured catalog plugin '{id}'"))?;
-                (vec![p], rest)
+                (std::slice::from_ref(p), rest)
             }
-            None => (self.catalogs(), feed),
+            None => (&catalogs[..], feed),
         };
         if targets.is_empty() {
             bail!("no configured catalog plugins loaded");
@@ -431,7 +631,7 @@ impl PluginHost {
         let mut errors = Vec::new();
         let mut any_ok = false;
         for plugin in targets {
-            match self.call_feed(&plugin, feed_name, page).await {
+            match self.call_feed(plugin, feed_name, page).await {
                 Ok(items) if !items.is_empty() => return Ok(items),
                 Ok(_) => any_ok = true,
                 Err(e) => errors.push(e),
@@ -443,7 +643,7 @@ impl PluginHost {
     async fn call_feed(&self, plugin: &LoadedPlugin, feed: &str, page: u32) -> Result<Vec<MediaItem>, String> {
         let PluginKind::Catalog(pre) = &plugin.kind else { return Err("not a catalog plugin".into()) };
         let mut store = self.inner.plugin_store(plugin);
-        let items = with_timeout(&self.inner.call_permits, &plugin.info.id, CATALOG_TIMEOUT, async {
+        let items = with_timeout(&self.inner, &plugin.info.id, CATALOG_TIMEOUT, async {
             let inst = pre.instantiate_async(&mut store).await?;
             inst.velvet_provider_catalog_provider().call_fetch_feed(&mut store, feed, page).await
         })
@@ -455,7 +655,7 @@ impl PluginHost {
     /// return `(plugin_id, elapsed_ms, result)` sorted in plugin load order.
     async fn fan_out<T, F, Fut>(
         &self,
-        plugins: Vec<Arc<LoadedPlugin>>,
+        plugins: &[Arc<LoadedPlugin>],
         timeout: Duration,
         call: F,
     ) -> Vec<(String, u64, Result<T, String>)>
@@ -465,14 +665,14 @@ impl PluginHost {
         Fut: std::future::Future<Output = wasmtime::Result<Result<T, String>>> + Send + 'static,
     {
         let mut set = JoinSet::new();
-        for (order, plugin) in plugins.into_iter().enumerate() {
+        for (order, plugin) in plugins.iter().cloned().enumerate() {
             let inner = self.inner.clone();
             let call = call.clone();
             set.spawn(async move {
                 let started = std::time::Instant::now();
                 let store = inner.plugin_store(&plugin);
                 let id = plugin.info.id.clone();
-                let res = with_timeout(&inner.call_permits, &id, timeout, call(plugin, store)).await;
+                let res = with_timeout(&inner, &id, timeout, call(plugin, store)).await;
                 (order, id, started.elapsed().as_millis() as u64, res)
             });
         }
@@ -505,7 +705,7 @@ impl PluginHost {
         let wit_kind = kind.map(media_kind_to_wit);
         let query = Arc::<str>::from(query);
         let outcomes = self
-            .fan_out(catalogs, CATALOG_TIMEOUT, move |plugin, mut store| {
+            .fan_out(&catalogs, CATALOG_TIMEOUT, move |plugin, mut store| {
                 let query = query.clone();
                 async move {
                     let PluginKind::Catalog(pre) = &plugin.kind else { unreachable!() };
@@ -565,15 +765,8 @@ impl PluginHost {
                 _ => None,
             },
         });
-        let scrapers: Vec<Arc<LoadedPlugin>> = self
-            .inner
-            .plugins
-            .iter()
-            .filter(|p| matches!(p.kind, PluginKind::Scraper(_)))
-            .cloned()
-            .collect();
         let outcomes = self
-            .fan_out(scrapers, SCRAPE_TIMEOUT, move |plugin, mut store| {
+            .fan_out(&self.inner.scrapers, SCRAPE_TIMEOUT, move |plugin, mut store| {
                 let query = query.clone();
                 async move {
                     let PluginKind::Scraper(pre) = &plugin.kind else { unreachable!() };
@@ -654,7 +847,7 @@ impl PluginHost {
         let hashes = Arc::new(normalized);
         let hashes_for_fanout = hashes.clone();
         let outcomes = self
-            .fan_out(self.debrids(), CACHE_CHECK_TIMEOUT, move |plugin, mut store| {
+            .fan_out(&self.debrids(), CACHE_CHECK_TIMEOUT, move |plugin, mut store| {
                 let hashes = hashes_for_fanout.clone();
                 async move {
                     let PluginKind::Debrid(pre) = &plugin.kind else { unreachable!() };
@@ -695,21 +888,21 @@ impl PluginHost {
         if !is_valid_info_hash(&hash) {
             bail!("invalid info hash '{info_hash}'");
         }
-        let candidates: Vec<Arc<LoadedPlugin>> = match debrid_id {
+        let debrids = self.debrids();
+        let candidates: &[Arc<LoadedPlugin>] = match debrid_id {
             Some(id) => {
                 let p = self
                     .inner
                     .plugins
                     .iter()
                     .find(|p| p.info.id == id && matches!(p.kind, PluginKind::Debrid(_)))
-                    .cloned()
                     .ok_or_else(|| anyhow!("no debrid plugin '{id}' loaded"))?;
                 if !self.inner.slot_configured(id) {
                     bail!("debrid plugin '{id}' has no credential configured");
                 }
-                vec![p]
+                std::slice::from_ref(p)
             }
-            None => self.debrids(),
+            None => &debrids,
         };
         if candidates.is_empty() {
             bail!("no configured debrid plugins loaded");
@@ -717,8 +910,8 @@ impl PluginHost {
         let mut errors = Vec::new();
         for plugin in candidates {
             let PluginKind::Debrid(pre) = &plugin.kind else { continue };
-            let mut store = self.inner.plugin_store(&plugin);
-            let res = with_timeout(&self.inner.call_permits, &plugin.info.id, RESOLVE_TIMEOUT, async {
+            let mut store = self.inner.plugin_store(plugin);
+            let res = with_timeout(&self.inner, &plugin.info.id, RESOLVE_TIMEOUT, async {
                 let inst = pre.instantiate_async(&mut store).await?;
                 inst.velvet_provider_debrid_provider()
                     .call_resolve(&mut store, &hash, file_idx, season, episode)
@@ -777,6 +970,7 @@ impl Inner {
 
         // meta() runs with an empty allowlist: it cannot reach the network.
         let mut store = self.store("<loading>", Arc::new(Vec::new()), Arc::new(Vec::new()));
+        let _active = self.ticker.enter();
         let fut = async {
             let meta = match &kind {
                 PluginKind::Catalog(pre) => {
@@ -948,6 +1142,170 @@ fn stream_candidate_from_wit(plugin_id: &str, raw: wit_types::RawStream) -> Opti
     })
 }
 
+// ---------------------------------------------------------------------------
+// Engine + precompiled artifact cache
+// ---------------------------------------------------------------------------
+
+fn base_config() -> Config {
+    let mut config = Config::new();
+    config.wasm_component_model(true);
+    config.epoch_interruption(true);
+    config
+}
+
+/// Engine with a pooling instance allocator (instantiation reuses pre-mapped
+/// memory/table/stack slots instead of mmap/munmap per call). Falls back to
+/// on-demand allocation if the pool's virtual reservation is refused (e.g. a
+/// strict `ulimit -v` or `vm.overcommit_memory=2`).
+fn build_engine() -> Result<Engine> {
+    let mut pool = PoolingAllocationConfig::default();
+    pool.total_component_instances(POOL_SLOTS)
+        .total_core_instances(POOL_SLOTS * POOL_CORE_INSTANCES_PER_COMPONENT)
+        .total_memories(POOL_SLOTS)
+        .total_tables(POOL_SLOTS * POOL_TABLES_PER_COMPONENT)
+        .total_stacks(POOL_SLOTS)
+        .max_core_instances_per_component(POOL_CORE_INSTANCES_PER_COMPONENT)
+        .max_memories_per_component(2)
+        .max_tables_per_component(POOL_TABLES_PER_COMPONENT)
+        .max_memories_per_module(1)
+        .max_tables_per_module(POOL_TABLES_PER_COMPONENT)
+        .table_elements(MAX_TABLE_ELEMENTS)
+        .max_memory_size(MAX_PLUGIN_MEMORY);
+    let mut config = base_config();
+    config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+    match Engine::new(&config) {
+        Ok(engine) => Ok(engine),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "wasmtime pooling allocator unavailable; using on-demand allocation");
+            Engine::new(&base_config()).map_err(|e| anyhow!("wasmtime engine: {e:#}"))
+        }
+    }
+}
+
+/// Stable tag for "artifacts produced by this engine build + config": wasmtime
+/// version, target, and the engine's own compatibility hash. Any change (new
+/// wasmtime, different tunables/features) yields a new cache key, and
+/// `deserialize_file` re-validates compatibility on top of that.
+fn engine_compat_tag(engine: &Engine) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    engine.precompile_compatibility_hash().hash(&mut hasher);
+    let mut tag = <sha2::Sha256 as Digest>::new();
+    tag.update(hasher.finish().to_le_bytes());
+    tag.update(std::env::consts::ARCH.as_bytes());
+    tag.update(std::env::consts::OS.as_bytes());
+    hex(&tag.finalize()[..8])
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn prepare_cache_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Precompiled artifacts are trusted native code: owner-only.
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Load a component, reusing a precompiled `.cwasm` from `cache_dir` keyed by
+/// SHA-256 of the component bytes + [`engine_compat_tag`]. On a miss (or any
+/// deserialize error: truncated file, version skew) the component is compiled
+/// once with Cranelift, written atomically (temp + rename), and memory-mapped
+/// from the cache. Returns the component, the artifact path it used, and
+/// whether Cranelift ran.
+fn compile_cached(
+    engine: &Engine,
+    path: &Path,
+    cache_dir: Option<&Path>,
+    compat: &str,
+) -> Result<(Component, Option<PathBuf>, bool)> {
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let Some(cache_dir) = cache_dir else {
+        let component = Component::new(engine, &bytes).map_err(|e| anyhow!("{e:#}"))?;
+        return Ok((component, None, true));
+    };
+    let digest = sha2::Sha256::digest(&bytes);
+    let artifact = cache_dir.join(format!("{}-{compat}.{CWASM_EXT}", hex(&digest[..16])));
+    if artifact.is_file() {
+        // SAFETY: the artifact was produced by `precompile_component` on an
+        // engine with the same compatibility tag and lives in a brain-owned,
+        // owner-only directory; wasmtime additionally validates the header
+        // and engine compatibility and errors (we then rebuild) on mismatch.
+        match unsafe { Component::deserialize_file(engine, &artifact) } {
+            Ok(component) => {
+                tracing::debug!(path = %path.display(), artifact = %artifact.display(), "loaded precompiled plugin");
+                return Ok((component, Some(artifact), false));
+            }
+            Err(e) => {
+                tracing::warn!(artifact = %artifact.display(), error = %format!("{e:#}"), "stale plugin artifact; recompiling");
+                let _ = std::fs::remove_file(&artifact);
+            }
+        }
+    }
+    let serialized = engine.precompile_component(&bytes).map_err(|e| anyhow!("{e:#}"))?;
+    match write_artifact(&artifact, &serialized) {
+        // SAFETY: as above; we just wrote this artifact from this engine.
+        Ok(()) => match unsafe { Component::deserialize_file(engine, &artifact) } {
+            Ok(component) => return Ok((component, Some(artifact), true)),
+            Err(e) => tracing::warn!(artifact = %artifact.display(), error = %format!("{e:#}"), "fresh plugin artifact unreadable"),
+        },
+        Err(e) => tracing::warn!(artifact = %artifact.display(), error = %e, "failed to cache plugin artifact"),
+    }
+    // SAFETY: `serialized` came from `precompile_component` on this engine.
+    let component = unsafe { Component::deserialize(engine, &serialized) }.map_err(|e| anyhow!("{e:#}"))?;
+    Ok((component, None, true))
+}
+
+/// Return freed heap pages to the OS (glibc only; a no-op elsewhere).
+fn release_freed_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: glibc's malloc_trim takes no pointers and is thread-safe.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
+fn write_artifact(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.with_context(|| format!("write {}", path.display()))
+}
+
+/// Remove `.cwasm` artifacts (and orphaned temp files) not used by this load.
+fn prune_cache_dir(dir: &Path, live: &HashSet<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let ours = path.extension().is_some_and(|e| e == CWASM_EXT) || name.contains(".tmp-");
+        if ours && !live.contains(&path) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// Plugin directory entries above the size cap are skipped and the list is
 /// truncated to [`MAX_PLUGINS`].
 fn select_plugin_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -1036,6 +1394,46 @@ mod tests {
         assert_eq!(selected.len(), MAX_PLUGINS);
         assert!(!selected.contains(&big));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn epoch_ticker_parks_while_no_guest_call_is_active() {
+        let engine = build_engine().unwrap();
+        let ticker = EpochTicker::spawn(engine).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(ticker.ticks(), 0, "idle ticker must not wake");
+        let guard = ticker.enter();
+        let nested = ticker.enter();
+        assert_eq!(ticker.active(), 2);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(ticker.ticks() >= 2, "active call must advance epochs (ticks={})", ticker.ticks());
+        drop(nested);
+        drop(guard);
+        assert_eq!(ticker.active(), 0);
+        std::thread::sleep(EPOCH_TICK * 3);
+        let parked_at = ticker.ticks();
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(ticker.ticks(), parked_at, "ticker must park again once idle");
+        ticker.stop();
+    }
+
+    #[test]
+    fn pooling_engine_builds_and_instantiates() {
+        let engine = build_engine().unwrap();
+        let mut store = Store::new(&engine, plugin_store_limits());
+        store.limiter(|l| l);
+        let module = wasmtime::Module::new(&engine, "(module (memory 1) (table 10 funcref))").unwrap();
+        // Repeated instantiate/drop cycles reuse pool slots instead of leaking them.
+        for _ in 0..(POOL_SLOTS * 3) {
+            let mut store = Store::new(&engine, plugin_store_limits());
+            store.limiter(|l| l);
+            wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        }
+        // A memory above the per-plugin cap is refused by the pool as well
+        // (already when the module is validated against the pool).
+        let refused = wasmtime::Module::new(&engine, "(module (memory 2064))")
+            .map_or(true, |m| wasmtime::Instance::new(&mut store, &m, &[]).is_err());
+        assert!(refused);
     }
 
     #[test]

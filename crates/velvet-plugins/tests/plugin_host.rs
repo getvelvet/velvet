@@ -37,7 +37,10 @@ fn fixture(name: &str) -> Vec<u8> {
 
 /// Locate a built component, or skip (or fail when VELVET_REQUIRE_PLUGINS=1).
 fn component(dir: &str, name: &str) -> Option<PathBuf> {
-    let path = repo_root().join("plugins").join(dir).join(format!("{name}.component.wasm"));
+    let root = std::env::var_os("VELVET_PLUGIN_FIXTURES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("plugins"));
+    let path = root.join(dir).join(format!("{name}.component.wasm"));
     if path.exists() {
         return Some(path);
     }
@@ -315,6 +318,73 @@ fn tmdb_details(id: u64) -> Value {
     })
 }
 
+#[tokio::test]
+async fn loaded_component_uses_new_key_and_redactions_without_its_source_file() {
+    const ROTATED_KEY: &str = "tmdb-ROTATED-ea3f0e";
+    let staged = staged!("dist" / "tmdb");
+    let mock = MockTransport::new(|request| {
+        if request.url.path() == "/3/trending/movie/week" {
+            let key = query(request, "api_key").unwrap();
+            return Reply::json(
+                json!({"results": [tmdb_list_item(603, &format!("echo {key}"), "test")]}),
+            );
+        }
+        Reply::status(404, "{}")
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    let first = host.fetch_feed("trending_movies", 1).await.unwrap();
+    assert_eq!(first[0].title, "echo [redacted]");
+    std::fs::remove_file(staged.0.join("tmdb.component.wasm")).unwrap();
+
+    host.update_secrets(SecretConfig {
+        tmdb_api_key: Some(ROTATED_KEY.into()),
+        ..secrets()
+    });
+    let second = host.fetch_feed("trending_movies", 1).await.unwrap();
+    assert_eq!(second[0].title, "echo [redacted]");
+    let sent: Vec<_> = mock
+        .requests()
+        .iter()
+        .filter(|request| request.url.path() == "/3/trending/movie/week")
+        .map(|request| query(request, "api_key").unwrap())
+        .collect();
+    assert_eq!(sent, [TMDB_KEY, ROTATED_KEY]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn credential_hot_reload_reroutes_precomputed_catalog_plugins() {
+    let staged = staged!("dist" / "tmdb");
+    let mock = MockTransport::new(|request| {
+        if request.url.path() == "/3/trending/movie/week" {
+            return Reply::json(json!({"results": [tmdb_list_item(603, "The Matrix", "test")]}));
+        }
+        Reply::status(404, "{}")
+    });
+    let mut unconfigured = secrets();
+    unconfigured.tmdb_api_key = None;
+    let trending_calls = || {
+        mock.requests()
+            .iter()
+            .filter(|request| request.url.path() == "/3/trending/movie/week")
+            .count()
+    };
+    let host = load(&staged, unconfigured.clone(), &mock).await;
+    assert!(host.fetch_feed("trending_movies", 1).await.is_err());
+    assert!(mock.requests().is_empty(), "an unconfigured catalog must not be called");
+
+    // Adding the key routes to TMDb without reloading or recompiling plugins.
+    host.update_secrets(secrets());
+    let items = host.fetch_feed("trending_movies", 1).await.unwrap();
+    assert_eq!(items[0].title, "The Matrix");
+    assert!(host.fetch_feed("tmdb/trending_movies", 1).await.is_ok());
+    assert_eq!(trending_calls(), 2);
+
+    // Clearing it removes the route again.
+    host.update_secrets(unconfigured);
+    assert!(host.fetch_feed("trending_movies", 1).await.is_err());
+    assert_eq!(trending_calls(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tmdb_feed_injects_key_enriches_heroes_and_redacts_echo() {
     let staged = staged!("dist" / "tmdb");
@@ -512,6 +582,79 @@ async fn stalled_upstream_and_runaway_guest_never_stall_the_fan_out() {
     // The host stays healthy after cancelling a runaway guest.
     let again = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
     assert_eq!(again.len(), 11);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn precompiled_cwasm_cache_survives_restart_and_rebuilds_corrupt_artifacts() {
+    let staged = staged!("dist" / "torrentio", "dist" / "comet", "dist" / "torz");
+    let cache = staged.0.join("compile-cache");
+    let mock = scraper_mock(0);
+    let cold_started = Instant::now();
+    let cold = PluginHost::load_with_options(&staged.0, secrets(), Arc::new(mock.clone()), Some(cache.clone()))
+        .await
+        .unwrap();
+    let cold_elapsed = cold_started.elapsed();
+    let baseline = cold.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    assert!(!baseline.is_empty());
+    drop(cold);
+
+    let artifacts = || -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "cwasm"))
+            .collect();
+        v.sort();
+        v
+    };
+    let first = artifacts();
+    assert_eq!(first.len(), 3, "one artifact per component: {first:?}");
+
+    // Warm restart: deserializes the artifacts, no Cranelift.
+    let warm_started = Instant::now();
+    let warm = PluginHost::load_with_options(&staged.0, secrets(), Arc::new(mock.clone()), Some(cache.clone()))
+        .await
+        .unwrap();
+    let warm_elapsed = warm_started.elapsed();
+    eprintln!("cold load {cold_elapsed:?} vs warm (precompiled) load {warm_elapsed:?}");
+    assert_eq!(artifacts(), first, "warm load reuses the same artifacts");
+    let again = warm.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    assert_eq!(again.len(), baseline.len());
+    drop(warm);
+
+    // A corrupt artifact plus a stale orphan: rebuilt / pruned transparently.
+    std::fs::write(&first[0], b"definitely not a cwasm").unwrap();
+    let orphan = cache.join("deadbeef-0000.cwasm");
+    std::fs::write(&orphan, b"stale").unwrap();
+    let repaired = PluginHost::load_with_options(&staged.0, secrets(), Arc::new(mock.clone()), Some(cache.clone()))
+        .await
+        .unwrap();
+    assert_eq!(repaired.loaded_plugins().len(), 3);
+    assert_eq!(artifacts(), first);
+    assert!(!orphan.exists(), "unused artifacts are pruned");
+    assert!(std::fs::read(&first[0]).unwrap().len() > 1024, "corrupt artifact rebuilt");
+    let after = repaired.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    assert_eq!(after.len(), baseline.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pooled_instances_handle_concurrent_fan_outs_beyond_the_call_permits() {
+    let staged = staged!("dist" / "torrentio", "dist" / "comet", "dist" / "torz");
+    let mock = scraper_mock(5);
+    let host = Arc::new(load(&staged, secrets(), &mock).await);
+    let expected = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await.len();
+    assert!(expected > 0);
+    // 24 concurrent fan-outs x 3 scrapers = 72 guest calls through 16 permits.
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..24 {
+        let host = host.clone();
+        set.spawn(async move {
+            host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await.len()
+        });
+    }
+    while let Some(n) = set.join_next().await {
+        assert_eq!(n.unwrap(), expected, "every concurrent fan-out returns the full merged set");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

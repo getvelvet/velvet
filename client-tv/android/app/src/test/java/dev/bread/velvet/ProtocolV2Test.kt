@@ -147,14 +147,69 @@ class ProtocolV2Test {
             ),
             parse("""{"cmd":"caption_safe_rect","left":0,"top":196,"right":1920,"bottom":868,"osd_visible":true,"hidden":true}"""),
         )
+        assertEquals(
+            EngineCommand.SetNavSound(NavSound.WARM_MARIMBA),
+            parse("""{"cmd":"set_nav_sound","sound":"warm_marimba"}"""),
+        )
+        assertEquals(
+            EngineCommand.SetNavSound(NavSound.OFF),
+            parse("""{"cmd":"set_nav_sound","sound":"off"}"""),
+        )
+        assertEquals(
+            EngineCommand.SetSubtitleSettings(
+                CaptionStyle.OFF,
+                CaptionSize.LARGE,
+                StreamStyling.AS_AUTHORED,
+                reducedMotion = true,
+                defaultMode = SubtitleDefaultMode.FORCED_ONLY,
+                language = SubtitleLanguagePref.JA,
+                opacity = CaptionOpacity.SOLID,
+                position = CaptionPosition.RAISED,
+                speakerSfxStyling = false,
+            ),
+            parse("""{"cmd":"set_subtitle_settings","style":"off","size":"large","stream_styling":"as_authored","reduced_motion":true,"default_mode":"forced_only","lang":"ja","opacity":"solid","position":"raised","speaker_sfx":false}"""),
+        )
+        assertEquals(
+            EngineCommand.SetPlaybackSettings(
+                audioOutput = AudioOutputSetting.HDMI_EARC,
+                audioLang = AudioLanguagePref.ORIGINAL,
+                seekStep = SeekStep.S30,
+                instantTrailer = true,
+                reducedMotion = true,
+            ),
+            parse("""{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"reduced_motion":true}"""),
+        )
+        assertEquals(EngineCommand.ReconnectBrain, parse("""{"cmd":"reconnect_brain"}"""))
+        assertEquals(EngineCommand.RefreshHome, parse("""{"cmd":"refresh_home"}"""))
+        assertEquals(EngineCommand.ClearCache, parse("""{"cmd":"clear_cache"}"""))
+        assertEquals(EngineCommand.ResetSettings, parse("""{"cmd":"reset_settings"}"""))
     }
 
     @Test
-    fun theBridgeDeclaresAllSixteenContractExports() {
+    fun theBridgeDeclaresAllTwentyTwoContractExports() {
         val natives = Class.forName("dev.bread.velvet.VelvetNativeBridge", false, javaClass.classLoader)
             .declaredMethods.filter { Modifier.isNative(it.modifiers) }
             .associate { method -> method.name to method.parameterTypes.map { it.simpleName } }
-        assertEquals(16, natives.size)
+        // Mirrors client-tv/engine's JNI exports (PR #7 nav sound, PR #9 settings, PR #12 perf).
+        assertEquals(
+            setOf(
+                "nativePreloadAtlas", "nativeSetShaderCacheDir", "nativeInit", "nativeResize",
+                "nativeFrame", "nativeFrameStatus", "nativeOnDpad", "nativeSetHomeJson",
+                "nativeSetStreamsJson", "nativeSetFeedJson", "nativeSetDiscoveryJson",
+                "nativeSetSeriesJson", "nativeSetPairingJson", "nativeSetPlaybackState",
+                "nativeSetSubtitleSettings", "nativeSetNavSound", "nativeSetSettingsJson",
+                "nativePollNavSound", "nativePollCommand", "nativeUploadTextureRgba",
+                "nativeUploadTextureDirect", "nativeDestroy",
+            ),
+            natives.keys,
+        )
+        assertEquals(22, natives.size)
+        assertEquals(emptyList<String>(), natives["nativePreloadAtlas"])
+        assertEquals(emptyList<String>(), natives["nativeFrameStatus"])
+        assertEquals(
+            listOf("String", "ByteBuffer", "int", "int", "int"),
+            natives["nativeUploadTextureDirect"],
+        )
         assertEquals(listOf("String"), natives["nativeSetShaderCacheDir"])
         assertEquals(listOf("String", "boolean"), natives["nativeSetFeedJson"])
         assertEquals(listOf("String"), natives["nativeSetDiscoveryJson"])
@@ -162,5 +217,8 @@ class ProtocolV2Test {
         assertEquals(listOf("String"), natives["nativeSetPairingJson"])
         assertEquals(EngineCommand.FetchPairing, EngineCommand.parse("""{"cmd":"fetch_pairing"}"""))
         assertEquals(listOf("String", "String", "String"), natives["nativeSetSubtitleSettings"])
+        assertEquals(listOf("String"), natives["nativeSetNavSound"])
+        assertEquals(listOf("String"), natives["nativeSetSettingsJson"])
+        assertEquals(emptyList<String>(), natives["nativePollNavSound"])
     }
 }

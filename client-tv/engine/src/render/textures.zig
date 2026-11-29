@@ -4,14 +4,15 @@ const core = @import("../core/core.zig");
 
 /// Browse + Continue Watching + Popular + Genres + Episodes stay resident together (no evict/pop-in).
 pub const MAX_TEXTURES: usize = 160;
-/// Logical texture byte ceiling (~96 MiB logical -> ~130 MB Mali GL mtrack) so 1280x720 HD backdrops
-/// never crowd out 4K Dolby Vision decode buffers on 1.7 GB Fire TVs.
-pub const MAX_VRAM_BYTES: usize = 96 * 1024 * 1024;
+/// Logical texture byte ceiling including mipmaps (~48 MiB logical -> ~90–100 MB Mali GL mtrack)
+/// so 1280x720 HD backdrops never crowd out 4K Dolby Vision decode buffers on 1.7 GB Fire TVs.
+pub const MAX_VRAM_BYTES: usize = 48 * 1024 * 1024;
 /// Max texture edge accepted from the host (GLES 3.0 guarantees 2048; TV GPUs report 4096+).
 pub const MAX_TEXTURE_EDGE: i32 = 4096;
 /// A visible art miss that has not been satisfied re-requests after this many frames (~6 s at 60 fps).
 pub const RETRY_FRAMES: u64 = 360;
 const PENDING_QUEUE_CAP: usize = 32;
+const MAX_MISSING_LOGOS: usize = 160;
 
 pub const CachedTexture = struct {
     key: []u8,
@@ -31,7 +32,7 @@ pub const CachedTexture = struct {
     luma_hi: f32 = 1.0,
 };
 
-pub const TexRef = struct { tex_id: gl.GLuint, revision: u32 };
+pub const TexRef = struct { tex_id: gl.GLuint, revision: u32, is_uploaded: bool = false };
 
 pub fn isClearlogoKey(key: []const u8) bool {
     return std.mem.indexOf(u8, key, "/clearlogo/") != null or std.mem.indexOf(u8, key, "/logo/") != null;
@@ -138,6 +139,7 @@ pub const TextureCache = struct {
     frame_counter: u64 = 1,
     revision_counter: u32 = 1,
     total_vram_bytes: usize = 0,
+    texture_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) TextureCache {
         return .{
@@ -201,15 +203,25 @@ pub const TextureCache = struct {
         }
 
         const use_mipmaps = !isBackdropKey(key);
-        const raw_bytes = up_w * up_h * 4;
-        const incoming_vram = if (use_mipmaps) (raw_bytes * 4) / 3 else raw_bytes;
+        var incoming_vram = up_w * up_h * 4;
+        if (use_mipmaps) {
+            var w = up_w;
+            var h = up_h;
+            while (w > 1 or h > 1) {
+                w = @max(1, w / 2);
+                h = @max(1, h / 2);
+                incoming_vram += w * h * 4;
+            }
+        }
 
-        // Reserve ownership (key + map slot) BEFORE creating any GL object so no failure path leaks it.
-        const existing_vram = if (self.entries.getPtr(key)) |e| e.vram_bytes else 0;
-        const extra_vram = incoming_vram -| existing_vram;
-        self.evictForBudget(if (self.entries.getPtr(key) == null) 1 else 0, extra_vram);
+        if (incoming_vram > MAX_VRAM_BYTES) return error.TextureBudgetExceeded;
 
+        // Protect the destination entry while evicting and credit its existing storage.
         const existing = self.entries.getPtr(key);
+        const extra_vram = incoming_vram -| if (existing) |e| e.vram_bytes else 0;
+        const extra_slot: usize = if (existing != null and existing.?.tex_id != 0) 0 else 1;
+        if (!self.evictForBudget(key, extra_slot, extra_vram)) return error.TextureBudgetExceeded;
+
         var owned_key: ?[]u8 = null;
         if (existing == null) {
             owned_key = try self.allocator.dupe(u8, key);
@@ -217,10 +229,10 @@ pub const TextureCache = struct {
             try self.entries.ensureUnusedCapacity(1);
         }
 
+        errdefer if (owned_key) |k| self.allocator.free(k);
         var tid: gl.GLuint = if (existing) |e| e.tex_id else 0;
         if (tid == 0) gl.glGenTextures(1, &tid);
         if (tid == 0) {
-            if (owned_key) |k| self.allocator.free(k);
             return error.GlTextureCreateFailed;
         }
         // No glGetError() here: it forces a full GPU pipeline flush on Mali for every poster. Size, edge and
@@ -235,17 +247,17 @@ pub const TextureCache = struct {
                 .width = 0,
                 .height = 0,
                 .vram_bytes = 0,
-                .last_used_frame = self.frame_counter,
+                .last_used_frame = self.frame_counter - 1,
                 .is_uploaded = true,
             });
             break :blk self.entries.getPtr(owned_key.?).?;
         };
         self.total_vram_bytes = self.total_vram_bytes -| entry.vram_bytes + incoming_vram;
+        self.texture_count += extra_slot;
         entry.tex_id = tid;
         entry.width = @intCast(up_w);
         entry.height = @intCast(up_h);
         entry.vram_bytes = incoming_vram;
-        entry.last_used_frame = self.frame_counter;
         entry.is_uploaded = true;
         entry.revision = rev;
         entry.request_frame = 0;
@@ -293,7 +305,18 @@ pub const TextureCache = struct {
             self.maybeRetry(entry);
             return null;
         }
-        self.evictIfFull();
+        if (self.entries.count() - self.texture_count >= MAX_MISSING_LOGOS) {
+            var oldest: ?*const CachedTexture = null;
+            var entries = self.entries.valueIterator();
+            while (entries.next()) |entry| {
+                if (entry.tex_id == 0 and (oldest == null or entry.last_used_frame < oldest.?.last_used_frame)) oldest = entry;
+            }
+            if (oldest) |entry| {
+                const stale_key = entry.key;
+                _ = self.entries.remove(stale_key);
+                self.allocator.free(stale_key);
+            }
+        }
         const owned_key = self.allocator.dupe(u8, key) catch return null;
         self.entries.put(owned_key, .{
             .key = owned_key,
@@ -308,23 +331,6 @@ pub const TextureCache = struct {
         };
         if (self.entries.getPtr(key)) |entry| self.maybeRetry(entry);
         return null;
-    }
-
-    /// True when real (host-uploaded) artwork exists for `key`.
-    pub fn isUploaded(self: *const TextureCache, key: []const u8) bool {
-        if (self.entries.get(key)) |e| return e.is_uploaded and e.tex_id != 0;
-        return false;
-    }
-
-    pub fn getOrGenerate(
-        self: *TextureCache,
-        key: []const u8,
-        seed: u32,
-        is_landscape: bool,
-        focus_rgb: core.Rgb,
-        ambient_rgb: core.Rgb,
-    ) gl.GLuint {
-        return self.getOrGenerateRef(key, seed, is_landscape, focus_rgb, ambient_rgb).tex_id;
     }
 
     /// Looks up uploaded artwork by key; if missing, synthesizes & caches a tiny procedural placeholder
@@ -343,11 +349,12 @@ pub const TextureCache = struct {
         else
             std.fmt.bufPrint(&proc_key_buf, "proc:{x}:{s}", .{ seed, if (is_landscape) "L" else "P" }) catch "proc:default";
 
-        if (self.entries.getPtr(cache_key)) |entry| {
+        const existing = self.entries.getPtr(cache_key);
+        if (existing) |entry| {
             entry.last_used_frame = self.frame_counter;
             if (entry.tex_id != 0) {
                 if (key.len > 0) self.maybeRetry(entry);
-                return .{ .tex_id = entry.tex_id, .revision = entry.revision };
+                return .{ .tex_id = entry.tex_id, .revision = entry.revision, .is_uploaded = entry.is_uploaded };
             }
         }
 
@@ -358,53 +365,44 @@ pub const TextureCache = struct {
         const pixels = pixels_buf[0 .. w * h * 4];
         generateFastCinemaGradient(pixels, w, h, seed, focus_rgb, ambient_rgb);
 
-        // Zero-texture placeholder (reserved by lookupUploaded): fill it in place.
-        if (self.entries.getPtr(cache_key)) |entry| {
-            var tid: gl.GLuint = 0;
-            gl.glGenTextures(1, &tid);
-            uploadSubImage(tid, pixels.ptr, w, 0, 0, w, h, false);
-            entry.tex_id = tid;
-            entry.width = @intCast(w);
-            entry.height = @intCast(h);
-            entry.revision = self.nextRevision();
-            if (key.len > 0) self.maybeRetry(entry);
-            return .{ .tex_id = tid, .revision = entry.revision };
-        }
-
-        self.evictIfFull();
-        const owned_key = self.allocator.dupe(u8, cache_key) catch return .{ .tex_id = 0, .revision = 0 };
-        self.entries.ensureUnusedCapacity(1) catch {
-            self.allocator.free(owned_key);
+        const bytes = pixels.len;
+        if (!self.evictForBudget(cache_key, 1, bytes)) return .{ .tex_id = 0, .revision = 0 };
+        const owned_key = if (existing == null) self.allocator.dupe(u8, cache_key) catch return .{ .tex_id = 0, .revision = 0 } else null;
+        if (owned_key) |k| self.entries.ensureUnusedCapacity(1) catch {
+            self.allocator.free(k);
             return .{ .tex_id = 0, .revision = 0 };
         };
         var tid: gl.GLuint = 0;
         gl.glGenTextures(1, &tid);
+        if (tid == 0) {
+            if (owned_key) |k| self.allocator.free(k);
+            return .{ .tex_id = 0, .revision = 0 };
+        }
         uploadSubImage(tid, pixels.ptr, w, 0, 0, w, h, false);
         const rev = self.nextRevision();
-        self.entries.putAssumeCapacity(owned_key, .{
-            .key = owned_key,
+        const entry = existing orelse self.entries.getOrPutAssumeCapacity(owned_key.?).value_ptr;
+        entry.* = .{
+            .key = if (existing) |old| old.key else owned_key.?,
             .tex_id = tid,
             .width = @intCast(w),
             .height = @intCast(h),
+            .vram_bytes = bytes,
             .last_used_frame = self.frame_counter,
             .is_uploaded = false,
             .revision = rev,
-        });
-        if (key.len > 0) {
-            if (self.entries.getPtr(owned_key)) |entry| self.maybeRetry(entry);
-        }
+            .request_frame = if (existing) |old| old.request_frame else 0,
+        };
+        self.texture_count += 1;
+        self.total_vram_bytes += bytes;
+        if (key.len > 0) self.maybeRetry(entry);
         return .{ .tex_id = tid, .revision = rev };
-    }
-
-    fn evictIfFull(self: *TextureCache) void {
-        self.evictForBudget(1, 0);
     }
 
     /// Evicts oldest offscreen textures until both slot count (`MAX_TEXTURES`) and VRAM (`MAX_VRAM_BYTES`)
     /// have headroom. Under VRAM pressure, evicts offscreen 1280x720 backdrops first so posters stay hot.
-    fn evictForBudget(self: *TextureCache, add_slots: usize, add_bytes: usize) void {
-        var guard: usize = 0;
-        while (guard < MAX_TEXTURES and (self.entries.count() + add_slots > MAX_TEXTURES or self.total_vram_bytes + add_bytes > MAX_VRAM_BYTES)) : (guard += 1) {
+    fn evictForBudget(self: *TextureCache, keep: []const u8, add_slots: usize, add_bytes: usize) bool {
+        if (add_bytes > MAX_VRAM_BYTES) return false;
+        while (self.texture_count + add_slots > MAX_TEXTURES or self.total_vram_bytes + add_bytes > MAX_VRAM_BYTES) {
             const vram_pressure = self.total_vram_bytes + add_bytes > MAX_VRAM_BYTES;
             var best_key: ?[]const u8 = null;
             var best_is_heavy = false;
@@ -412,7 +410,8 @@ pub const TextureCache = struct {
             var it = self.entries.iterator();
             while (it.next()) |kv| {
                 // Never evict something drawn this frame (keeps a stationary wall resident).
-                if (kv.value_ptr.last_used_frame >= self.frame_counter) continue;
+                if (kv.value_ptr.tex_id == 0 or kv.value_ptr.last_used_frame >= self.frame_counter or
+                    std.mem.eql(u8, kv.key_ptr.*, keep)) continue;
                 const heavy = vram_pressure and kv.value_ptr.vram_bytes >= 2 * 1024 * 1024;
                 const better = if (best_key == null)
                     true
@@ -426,13 +425,16 @@ pub const TextureCache = struct {
                     oldest_frame = kv.value_ptr.last_used_frame;
                 }
             }
-            const victim = best_key orelse break;
+            const victim = best_key orelse return false;
             if (self.entries.fetchRemove(victim)) |removed| {
                 self.total_vram_bytes -|= removed.value.vram_bytes;
-                if (removed.value.tex_id != 0) gl.glDeleteTextures(1, &removed.value.tex_id);
+                gl.glDeleteTextures(1, &removed.value.tex_id);
+                self.texture_count -= 1;
+                _ = self.nextRevision();
                 self.allocator.free(removed.value.key);
-            } else break;
+            } else unreachable;
         }
+        return true;
     }
 };
 
