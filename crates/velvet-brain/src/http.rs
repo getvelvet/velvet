@@ -357,7 +357,7 @@ async fn search(
         // Return immediately with content-addressed (fetch-through) artwork
         // paths; downloads, palettes and the catalog upsert finish in the
         // background.
-        let mut plugin_results = crate::series::dedupe_by_id(state.defer_catalog_items(plugin_results));
+        let mut plugin_results = crate::series::dedupe_by_id(state.defer_catalog_items(plugin_results).await);
         let _ = state.db.attach_latest_progress(&mut plugin_results).await;
         return Ok(Json(plugin_results));
     }

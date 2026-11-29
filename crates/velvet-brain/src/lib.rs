@@ -434,13 +434,15 @@ impl BrainState {
     /// Search results without blocking on downloads: every artwork field gets
     /// its content-addressed brain path immediately (identical to the path
     /// materialization produces, fetched through on first request), palettes
-    /// come from the memo when known, and full materialization + catalog
-    /// upsert run in the background.
-    pub fn defer_catalog_items(self: &Arc<Self>, items: Vec<MediaItem>) -> Vec<MediaItem> {
+    /// come from the memo or the stored catalog copy when known, items new to
+    /// the catalog are stored right away (so detail lookups find them), and
+    /// full materialization + catalog upsert run in the background.
+    pub async fn defer_catalog_items(self: &Arc<Self>, items: Vec<MediaItem>) -> Vec<MediaItem> {
         if !self.config.prewarm_artwork {
+            let _ = self.db.upsert_catalog_items(&items).await;
             return items;
         }
-        let deferred = items
+        let mut deferred: Vec<MediaItem> = items
             .iter()
             .cloned()
             .map(|mut item| {
@@ -464,6 +466,19 @@ impl BrainState {
                 item
             })
             .collect();
+        let mut fresh = Vec::new();
+        for item in &mut deferred {
+            match self.db.get_catalog_item(&item.id).await {
+                Ok(Some(stored)) => {
+                    if item.palette == AdaptivePalette::default() {
+                        item.palette = stored.palette;
+                    }
+                }
+                Ok(None) => fresh.push(item.clone()),
+                Err(_) => {}
+            }
+        }
+        let _ = self.db.upsert_catalog_items(&series::dedupe_by_id(fresh)).await;
         let state = self.clone();
         tokio::spawn(async move {
             let materialized = series::dedupe_by_id(state.materialize_catalog_items(items).await);
@@ -1284,7 +1299,7 @@ mod tests {
         found.backdrop_path = Some("https://velvet-test.invalid/backdrop.jpg".into());
         found.clearlogo_path = Some("/api/v1/artwork/clearlogo/already-local.webp".into());
         let started = Instant::now();
-        let out = state.defer_catalog_items(vec![found]);
+        let out = state.defer_catalog_items(vec![found]).await;
         assert!(started.elapsed() < Duration::from_millis(50));
         let expected = brain_artwork_path(ArtworkVariant::Poster, &sha256_hex(poster.as_bytes()));
         assert_eq!(out[0].poster_path.as_deref(), Some(expected.as_str()));
@@ -1293,6 +1308,9 @@ mod tests {
         // The artwork route can fetch it through on first request.
         let key = format!("poster/{}", sha256_hex(poster.as_bytes()));
         assert_eq!(state.pending_artwork.lock().unwrap().get(&key).map(String::as_str), Some(poster));
+        // New to the catalog: stored immediately so detail lookups find it.
+        let stored = state.db.get_catalog_item("movie:5").await.unwrap().unwrap();
+        assert_eq!(stored.poster_path.as_deref(), Some(expected.as_str()));
         let _ = std::fs::remove_dir_all(dir);
     }
 
