@@ -1278,30 +1278,101 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     try std.testing.expectEqual(@as(usize, 0), app.settings_idx);
 
-    // Row 0 invokes Phone Pairing modal and dispatches fetch_pairing.
+    // Settings starts on Playback & Audio tab, row 0 (Audio output).
+    try std.testing.expectEqual(types.SettingsTab.playback, app.settings_tab);
+    try std.testing.expectEqual(types.SettingsRowId.audio_output, app.focusedSettingsRow());
     drainCmds(&app);
+
+    // Row 0: Audio output cycles auto -> optical_spdif -> hdmi_earc -> stereo_pcm -> auto and emits set_playback_settings.
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.AudioOutputSetting.optical_spdif, app.audio_output);
+    try expectCmd(&app, "\"cmd\":\"set_playback_settings\",\"audio_output\":\"optical_spdif\"");
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.AudioOutputSetting.hdmi_earc, app.audio_output);
+    try expectCmd(&app, "\"audio_output\":\"hdmi_earc\"");
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.AudioOutputSetting.stereo_pcm, app.audio_output);
+    try expectCmd(&app, "\"audio_output\":\"stereo_pcm\"");
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.AudioOutputSetting.auto, app.audio_output);
+    try expectCmd(&app, "\"audio_output\":\"auto\"");
+
+    // Row 1: Preferred audio; Row 3: Seek step; Row 4: Instant trailer previews; Row 5: Reduced motion.
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.AudioLanguagePref.original, app.audio_lang);
+    try expectCmd(&app, "\"audio_lang\":\"original\"");
+
+    app.onDpad(.down); // nav_sound
+    app.onDpad(.down); // seek_step
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SeekStep.s30, app.seek_step);
+    try expectCmd(&app, "\"seek_step_secs\":30");
+
+    app.onDpad(.down); // instant_trailer
+    app.onDpad(.select);
+    try std.testing.expect(app.instant_trailer_enabled);
+    try expectCmd(&app, "\"instant_trailer\":true");
+
+    app.onDpad(.down); // reduced_motion
+    app.onDpad(.select);
+    try std.testing.expect(app.reduced_motion);
+    try expectCmd(&app, "\"cmd\":\"set_playback_settings\"");
+    try expectCmd(&app, "\"cmd\":\"set_subtitle_settings\"");
+
+    // Navigate up to Remote & Brain tab (index 2) and open Phone Pairing modal from row 0.
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.FocusZone.settings_tabs, app.focus_zone);
+    app.onDpad(.right); // Subtitles
+    app.onDpad(.right); // Remote & Brain
+    try std.testing.expectEqual(types.SettingsTab.remote, app.settings_tab);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.phone_pairing, app.focusedSettingsRow());
+    drainCmds(&app);
+
     app.onDpad(.select);
     try std.testing.expect(app.pairing.open);
     try std.testing.expect(app.pairing.loading);
     try std.testing.expectEqual(types.FocusZone.pairing_modal, app.focus_zone);
     try expectCmd(&app, "{\"cmd\":\"fetch_pairing\"}");
 
-    // Back returns focus to Settings row 0.
+    // Back returns focus to Remote & Brain row 0.
     app.onDpad(.back);
     try std.testing.expect(!app.pairing.open);
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     try std.testing.expectEqual(@as(usize, 0), app.settings_idx);
 
-    // Rows 1, 2, 3 toggle reduced_motion, instant_trailer_enabled, optical_spdif_mode.
+    // Reconnect to Brain & Refresh library emit dedicated commands.
     app.onDpad(.down);
     app.onDpad(.select);
-    try std.testing.expect(app.reduced_motion);
+    try expectCmd(&app, "{\"cmd\":\"reconnect_brain\"}");
     app.onDpad(.down);
     app.onDpad(.select);
-    try std.testing.expect(app.instant_trailer_enabled);
+    try expectCmd(&app, "{\"cmd\":\"refresh_home\"}");
+
+    // System tab: Clear cache + 2-step Reset settings confirmation.
+    app.onDpad(.back);
+    app.onDpad(.right); // System
+    try std.testing.expectEqual(types.SettingsTab.system, app.settings_tab);
     app.onDpad(.down);
     app.onDpad(.select);
-    try std.testing.expect(!app.optical_spdif_mode);
+    try expectCmd(&app, "{\"cmd\":\"clear_cache\"}");
+
+    app.onDpad(.down); // reset_settings
+    app.onDpad(.select); // arm
+    try std.testing.expect(app.settings_reset_armed);
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+    app.onDpad(.down); // moving away disarms
+    try std.testing.expect(!app.settings_reset_armed);
+    app.onDpad(.up);
+    app.onDpad(.select); // arm again
+    app.onDpad(.select); // confirm reset
+    try std.testing.expect(!app.settings_reset_armed);
+    try std.testing.expect(!app.reduced_motion);
+    try std.testing.expect(!app.instant_trailer_enabled);
+    try std.testing.expectEqual(types.SeekStep.s15, app.seek_step);
+    try expectCmd(&app, "{\"cmd\":\"reset_settings\"}");
+    drainCmds(&app);
 }
 
 test "pairing modal parses payload, builds QR URL, refreshes, handles errors and auto-closes" {
@@ -1367,41 +1438,79 @@ test "pairing modal parses payload, builds QR URL, refreshes, handles errors and
     try std.testing.expect(!app.pairing.open);
 }
 
-test "Settings subtitle controls cycle all 4 styles, sizes, and stream styling" {
+test "Settings subtitle controls cycle all options, tuck child rows dynamically, and hydrate via JSON" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);
     defer app.deinit();
 
-    // Hydrate persisted state without emitting commands
+    // Hydrate persisted state silently via legacy setter & unified JSON setter
     app.setSubtitleSettings("cinema", "large", "as_authored");
     try std.testing.expectEqual(types.SubtitleStyle.cinema, app.subtitle_style);
     try std.testing.expectEqual(types.SubtitleSize.large, app.subtitle_size);
     try std.testing.expectEqual(types.StreamStyling.as_authored, app.stream_styling);
     try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
 
-    // Reset to defaults via hydration
-    app.setSubtitleSettings("glass", "default", "velvet");
-
-    // Navigate to Settings via Drawer (Movies -> TV -> Anime -> Search -> Settings = 4 downs)
-    app.onDpad(.left);
-    try std.testing.expect(app.drawerOpen());
-    for (0..4) |_| app.onDpad(.down);
-    app.onDpad(.select);
-    try std.testing.expectEqual(types.Section.settings, app.section);
-    try std.testing.expect(!app.drawerOpen());
+    try app.setSettingsJson(
+        \\{"audio_output":"hdmi_earc","resolved_audio_output":"hdmi_earc","audio_lang":"ja","nav_sound":"smoked_glass","seek_step_secs":30,"instant_trailer":true,"reduced_motion":true,"sub_default":"forced_only","sub_lang":"en","sub_style":"glass","sub_opacity":"solid","sub_size":"default","sub_position":"raised","sub_stream_styling":"velvet","sub_speaker_sfx":false,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","app_version":"0.2.0"}
+    );
+    try std.testing.expectEqual(types.AudioOutputSetting.hdmi_earc, app.audio_output);
+    try std.testing.expectEqual(types.AudioLanguagePref.ja, app.audio_lang);
+    try std.testing.expectEqual(types.NavSound.smoked_glass, app.nav_sound);
+    try std.testing.expectEqual(types.SeekStep.s30, app.seek_step);
+    try std.testing.expect(app.instant_trailer_enabled);
+    try std.testing.expect(app.reduced_motion);
+    try std.testing.expectEqual(types.SubtitleDefaultMode.forced_only, app.subtitle_default);
+    try std.testing.expectEqual(types.SubtitleOpacity.solid, app.subtitle_opacity);
+    try std.testing.expectEqual(types.SubtitlePosition.raised, app.subtitle_position);
+    try std.testing.expect(!app.speaker_sfx_styling);
+    try std.testing.expectEqualStrings("AFTDCT31", app.runtime.deviceModel());
+    try std.testing.expectEqualStrings("0.2.0", app.runtime.appVersion());
     drainCmds(&app);
 
-    // Row 1 (Reduced motion) emits set_subtitle_settings with reduced_motion=true
-    app.onDpad(.down);
-    try std.testing.expectEqual(@as(usize, 1), app.settings_idx);
-    app.onDpad(.select);
-    try expectCmd(&app, "\"cmd\":\"set_subtitle_settings\",\"style\":\"glass\",\"size\":\"default\",\"stream_styling\":\"velvet\",\"reduced_motion\":true");
+    // Reset back to defaults for interactive tab test
+    try app.setSettingsJson(
+        \\{"reduced_motion":false,"sub_default":"on","sub_lang":"device_default","sub_style":"glass","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true}
+    );
+    drainCmds(&app);
 
-    // Move to Row 5 (Subtitle style) and cycle glass -> cinema -> high_contrast -> off -> glass
+    // Navigate to Settings -> Subtitles tab
+    app.onDpad(.left);
     for (0..4) |_| app.onDpad(.down);
-    try std.testing.expectEqual(@as(usize, 5), app.settings_idx);
+    app.onDpad(.select);
+    app.onDpad(.up); // focus settings_tabs
+    app.onDpad(.right); // Subtitles tab
+    app.onDpad(.down); // enter rows
+    try std.testing.expectEqual(types.SettingsTab.subtitles, app.settings_tab);
+    drainCmds(&app);
+
+    // With defaults (On + Glass + Velvet), all 8 rows (5 primary + 3 tucked) are visible.
+    var rbuf: [state.SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
+    try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len);
+
+    // Row 0: Default subtitles on -> forced_only -> off (tucks Preferred language!) -> on
+    try std.testing.expectEqual(types.SettingsRowId.sub_default, app.focusedSettingsRow());
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SubtitleDefaultMode.forced_only, app.subtitle_default);
+    try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len);
+    try expectCmd(&app, "\"default_mode\":\"forced_only\"");
+
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SubtitleDefaultMode.off, app.subtitle_default);
+    try std.testing.expectEqual(@as(usize, 7), app.settingsRows(&rbuf).len); // sub_lang tucked!
+    try expectCmd(&app, "\"default_mode\":\"off\"");
+
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SubtitleDefaultMode.on, app.subtitle_default);
+    try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len);
+    drainCmds(&app);
+
+    // Row 2: Subtitle style glass -> cinema (tucks Plate opacity!) -> high_contrast -> off -> glass
+    app.onDpad(.down); // sub_lang
+    app.onDpad(.down); // sub_style
+    try std.testing.expectEqual(types.SettingsRowId.sub_style, app.focusedSettingsRow());
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleStyle.cinema, app.subtitle_style);
+    try std.testing.expectEqual(@as(usize, 7), app.settingsRows(&rbuf).len); // sub_opacity tucked!
     try expectCmd(&app, "\"style\":\"cinema\"");
 
     app.onDpad(.right);
@@ -1414,21 +1523,35 @@ test "Settings subtitle controls cycle all 4 styles, sizes, and stream styling" 
 
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleStyle.glass, app.subtitle_style);
-    try expectCmd(&app, "\"style\":\"glass\"");
+    try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len);
+    drainCmds(&app);
 
-    // Row 6 (Subtitle size): default -> large -> small -> default
+    // Row 3 (tucked): Plate opacity; Row 4: Subtitle size; Row 5: Vertical position
     app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.sub_opacity, app.focusedSettingsRow());
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SubtitleOpacity.solid, app.subtitle_opacity);
+    try expectCmd(&app, "\"opacity\":\"solid\"");
+
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.sub_size, app.focusedSettingsRow());
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleSize.large, app.subtitle_size);
     try expectCmd(&app, "\"size\":\"large\"");
-    app.onDpad(.select);
-    try std.testing.expectEqual(types.SubtitleSize.small, app.subtitle_size);
-    try expectCmd(&app, "\"size\":\"small\"");
 
-    // Row 7 (Stream styling): velvet -> as_authored -> velvet
     app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.sub_position, app.focusedSettingsRow());
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SubtitlePosition.raised, app.subtitle_position);
+    try expectCmd(&app, "\"position\":\"raised\"");
+    try expectCmd(&app, "\"bottom\":936");
+
+    // Row 6: Stream styling velvet -> as_authored (tucks Speaker & SFX styling!)
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.sub_stream_styling, app.focusedSettingsRow());
     app.onDpad(.select);
     try std.testing.expectEqual(types.StreamStyling.as_authored, app.stream_styling);
+    try std.testing.expectEqual(@as(usize, 7), app.settingsRows(&rbuf).len); // sub_speaker_sfx tucked!
     try expectCmd(&app, "\"stream_styling\":\"as_authored\"");
 
     // Left still opens drawer from subtitle rows
@@ -1479,8 +1602,9 @@ test "navigation sound defaults to velvet_felt, fires only on real focus moves, 
     try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
     drainCmds(&app);
 
-    for (0..4) |_| app.onDpad(.down);
-    try std.testing.expectEqual(@as(usize, 4), app.settings_idx);
+    for (0..2) |_| app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 2), app.settings_idx);
+    try std.testing.expectEqual(types.SettingsRowId.nav_sound, app.focusedSettingsRow());
     try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
 
     // Cycle through all 6 sounds + Off: each audible selection persists AND triggers an audition cue.
@@ -1505,7 +1629,7 @@ test "navigation sound defaults to velvet_felt, fires only on real focus moves, 
     // Setting Off keeps directional navigation completely silent.
     app.setNavSound("off");
     app.onDpad(.up);
-    try std.testing.expectEqual(@as(usize, 3), app.settings_idx);
+    try std.testing.expectEqual(@as(usize, 1), app.settings_idx);
     try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
 
     // Active movie playback suppresses navigation ticks even when a sound is enabled.

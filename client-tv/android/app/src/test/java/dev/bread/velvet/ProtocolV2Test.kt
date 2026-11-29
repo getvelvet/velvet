@@ -156,17 +156,41 @@ class ProtocolV2Test {
             parse("""{"cmd":"set_nav_sound","sound":"off"}"""),
         )
         assertEquals(
-            EngineCommand.SetNavSound(NavSound.VELVET_FELT),
-            parse("""{"cmd":"set_nav_sound","sound":"unknown"}"""),
+            EngineCommand.SetSubtitleSettings(
+                CaptionStyle.OFF,
+                CaptionSize.LARGE,
+                StreamStyling.AS_AUTHORED,
+                reducedMotion = true,
+                defaultMode = SubtitleDefaultMode.FORCED_ONLY,
+                language = SubtitleLanguagePref.JA,
+                opacity = CaptionOpacity.SOLID,
+                position = CaptionPosition.RAISED,
+                speakerSfxStyling = false,
+            ),
+            parse("""{"cmd":"set_subtitle_settings","style":"off","size":"large","stream_styling":"as_authored","reduced_motion":true,"default_mode":"forced_only","lang":"ja","opacity":"solid","position":"raised","speaker_sfx":false}"""),
         )
+        assertEquals(
+            EngineCommand.SetPlaybackSettings(
+                audioOutput = AudioOutputSetting.HDMI_EARC,
+                audioLang = AudioLanguagePref.ORIGINAL,
+                seekStep = SeekStep.S30,
+                instantTrailer = true,
+                reducedMotion = true,
+            ),
+            parse("""{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"reduced_motion":true}"""),
+        )
+        assertEquals(EngineCommand.ReconnectBrain, parse("""{"cmd":"reconnect_brain"}"""))
+        assertEquals(EngineCommand.RefreshHome, parse("""{"cmd":"refresh_home"}"""))
+        assertEquals(EngineCommand.ClearCache, parse("""{"cmd":"clear_cache"}"""))
+        assertEquals(EngineCommand.ResetSettings, parse("""{"cmd":"reset_settings"}"""))
     }
 
     @Test
-    fun theBridgeDeclaresAllEighteenContractExports() {
+    fun theBridgeDeclaresAllNineteenContractExports() {
         val natives = Class.forName("dev.bread.velvet.VelvetNativeBridge", false, javaClass.classLoader)
             .declaredMethods.filter { Modifier.isNative(it.modifiers) }
             .associate { method -> method.name to method.parameterTypes.map { it.simpleName } }
-        assertEquals(18, natives.size)
+        assertEquals(19, natives.size)
         assertEquals(listOf("String"), natives["nativeSetShaderCacheDir"])
         assertEquals(listOf("String", "boolean"), natives["nativeSetFeedJson"])
         assertEquals(listOf("String"), natives["nativeSetDiscoveryJson"])
@@ -175,6 +199,7 @@ class ProtocolV2Test {
         assertEquals(EngineCommand.FetchPairing, EngineCommand.parse("""{"cmd":"fetch_pairing"}"""))
         assertEquals(listOf("String", "String", "String"), natives["nativeSetSubtitleSettings"])
         assertEquals(listOf("String"), natives["nativeSetNavSound"])
+        assertEquals(listOf("String"), natives["nativeSetSettingsJson"])
         assertEquals(emptyList<String>(), natives["nativePollNavSound"])
     }
 }

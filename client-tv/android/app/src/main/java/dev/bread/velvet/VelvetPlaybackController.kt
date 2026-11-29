@@ -40,7 +40,7 @@ class VelvetPlaybackController(
     private val context: Context,
     /** The configured brain, which is the one local host the player may open. */
     private val brainUrl: () -> String,
-    private val audioOutput: AudioOutput,
+    private var audioOutput: AudioOutput,
     private val videoSurface: SurfaceView,
     private val videoFrame: AspectRatioFrameLayout,
     private val subtitles: VelvetSubtitleView,
@@ -88,6 +88,10 @@ class VelvetPlaybackController(
     private var player: ExoPlayer? = null
     private var trailerTitle = ""
     private var videoVisible = false
+    private var audioLang: AudioLanguagePref = AudioLanguagePref.DEVICE_DEFAULT
+    private var subtitleDefaultMode: SubtitleDefaultMode = SubtitleDefaultMode.ON
+    private var subtitleLang: SubtitleLanguagePref = SubtitleLanguagePref.DEVICE_DEFAULT
+    private var manualSubtitleOverride = false
 
     /** Where a boxed trailer sits; null while the video is fullscreen. */
     private var stageBox: PixelBox? = null
@@ -124,6 +128,12 @@ class VelvetPlaybackController(
         override fun onRenderedFirstFrame() {
             videoVisible = true
             listener.onPlaybackChanged()
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            if (mode == Mode.MEDIA && subtitleDefaultMode == SubtitleDefaultMode.FORCED_ONLY && !manualSubtitleOverride) {
+                applyForcedOnlySelection(tracks)
+            }
         }
 
         override fun onCues(cueGroup: CueGroup) {
@@ -246,6 +256,7 @@ class VelvetPlaybackController(
     /** Cycles off -> track 1 -> ... -> track n -> off. */
     fun cycleSubtitle(): String? {
         val p = player?.takeIf { mode == Mode.MEDIA } ?: return null
+        manualSubtitleOverride = true
         val tracks = supportedTracks(p.currentTracks, C.TRACK_TYPE_TEXT)
         if (tracks.isEmpty()) return "No subtitle tracks"
         val textDisabled = C.TRACK_TYPE_TEXT in p.trackSelectionParameters.disabledTrackTypes
@@ -301,17 +312,32 @@ class VelvetPlaybackController(
         player = null
     }
 
+    /** Updates audio/subtitle track preferences live and for future titles. */
+    fun updateTrackPreferences(
+        audioOutput: AudioOutput = this.audioOutput,
+        audioLang: AudioLanguagePref = this.audioLang,
+        subtitleDefaultMode: SubtitleDefaultMode = this.subtitleDefaultMode,
+        subtitleLang: SubtitleLanguagePref = this.subtitleLang,
+    ) {
+        this.audioOutput = audioOutput
+        this.audioLang = audioLang
+        this.subtitleDefaultMode = subtitleDefaultMode
+        this.subtitleLang = subtitleLang
+        val p = player ?: return
+        p.trackSelectionParameters = applyPreferenceParams(p.trackSelectionParameters.buildUpon()).build()
+    }
+
     private fun prepare(url: String, mimeType: String?, startPositionMs: Long, muted: Boolean) {
         val p = player ?: buildPlayer().also { player = it }
         videoVisible = false
+        manualSubtitleOverride = false
         subtitles.resetTrack()
         p.stop()
         p.clearMediaItems()
-        // Track picks belong to the previous item.
-        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-            .clearOverrides()
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            .build()
+        // Track picks belong to the previous item; apply current audio & subtitle defaults.
+        p.trackSelectionParameters = applyPreferenceParams(
+            p.trackSelectionParameters.buildUpon().clearOverrides(),
+        ).build()
         // A silent preview must not take audio focus from whatever else is playing.
         p.setAudioAttributes(movieAudio, /* handleAudioFocus = */ !muted)
         p.volume = if (muted) 0f else 1f
@@ -319,6 +345,50 @@ class VelvetPlaybackController(
         p.setMediaItem(item, startPositionMs)
         p.prepare()
         p.playWhenReady = true
+    }
+
+    private fun applyPreferenceParams(
+        builder: androidx.media3.common.TrackSelectionParameters.Builder,
+    ): androidx.media3.common.TrackSelectionParameters.Builder {
+        val localeLang = Locale.getDefault().language
+        val audioLangs = audioLang.preferredLanguages(localeLang)
+        val textLangs = subtitleLang.preferredLanguages(localeLang)
+        builder
+            .setPreferredAudioMimeTypes(*audioOutput.preferredAudioMimeTypes.toTypedArray())
+            .setPreferredAudioLanguages(*audioLangs)
+            .setPreferredTextLanguages(*textLangs)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, subtitleDefaultMode == SubtitleDefaultMode.OFF)
+        return builder
+    }
+
+    private fun applyForcedOnlySelection(tracks: Tracks) {
+        val p = player ?: return
+        val supported = supportedTracks(tracks, C.TRACK_TYPE_TEXT)
+        val forced = supported.filter { (group, idx) ->
+            val fmt = group.getTrackFormat(idx)
+            (fmt.selectionFlags and C.SELECTION_FLAG_FORCED) != 0
+        }
+        val params = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        if (forced.isEmpty()) {
+            if (C.TRACK_TYPE_TEXT !in p.trackSelectionParameters.disabledTrackTypes) {
+                p.trackSelectionParameters = params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                subtitles.resetTrack()
+            }
+            return
+        }
+        val preferredLangs = subtitleLang.preferredLanguages(Locale.getDefault().language)
+        val picked = preferredLangs.firstNotNullOfOrNull { lang ->
+            forced.firstOrNull { (group, idx) ->
+                group.getTrackFormat(idx).language?.startsWith(lang, ignoreCase = true) == true
+            }
+        } ?: forced.first()
+        val (group, index) = picked
+        if (!group.isTrackSelected(index)) {
+            p.trackSelectionParameters = params
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+                .build()
+        }
     }
 
     /** Moves the video into a trailer box, or back to fullscreen for null. */
@@ -345,11 +415,7 @@ class VelvetPlaybackController(
         val selector = DefaultTrackSelector(context)
         // Language outranks codec in Media3, so an optical-friendly dub can never win over
         // the viewer's language.
-        val languages = listOf(Locale.getDefault().language, "en").distinct()
-        selector.parameters = selector.buildUponParameters()
-            .setPreferredAudioMimeTypes(*audioOutput.preferredAudioMimeTypes.toTypedArray())
-            .setPreferredAudioLanguages(*languages.toTypedArray())
-            .build()
+        selector.setParameters(applyPreferenceParams(selector.buildUponParameters()).build())
 
         // TV boxes have little RAM (and AFTDCT31 is 32-bit): cap the buffer by bytes.
         val loadControl = DefaultLoadControl.Builder()

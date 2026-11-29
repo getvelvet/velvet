@@ -1,0 +1,94 @@
+package dev.bread.velvet
+
+/**
+ * User-selected audio output mode. `AUTO` follows the hardware preset in [DeviceProfiles].
+ * Wire values mirror `client-tv/engine/src/core/types.zig::AudioOutputSetting`.
+ */
+enum class AudioOutputSetting(val wire: String, val label: String) {
+    AUTO("auto", "Auto"),
+    OPTICAL_SPDIF("optical_spdif", "Optical S/PDIF"),
+    HDMI_EARC("hdmi_earc", "HDMI eARC"),
+    STEREO_PCM("stereo_pcm", "Stereo PCM");
+
+    fun toOverrideWire(): String? = if (this == AUTO) null else wire
+
+    companion object {
+        fun fromWire(value: String?): AudioOutputSetting? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+/** Preferred spoken audio track language. Wire values mirror `types.zig::AudioLanguagePref`. */
+enum class AudioLanguagePref(val wire: String, val label: String) {
+    DEVICE_DEFAULT("device_default", "Device default"),
+    ORIGINAL("original", "Original"),
+    EN("en", "English"),
+    JA("ja", "Japanese"),
+    ES("es", "Spanish"),
+    FR("fr", "French");
+
+    fun preferredLanguages(defaultLocaleLang: String): Array<String> = when (this) {
+        DEVICE_DEFAULT -> listOf(defaultLocaleLang, "en").filter { it.isNotBlank() }.distinct().toTypedArray()
+        ORIGINAL -> emptyArray()
+        EN -> arrayOf("en")
+        JA -> arrayOf("ja", "en")
+        ES -> arrayOf("es", "en")
+        FR -> arrayOf("fr", "en")
+    }
+
+    companion object {
+        fun fromWire(value: String?): AudioLanguagePref? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+/** Seek interval in seconds for OSD scrubbing and remote FF/REW keys. */
+enum class SeekStep(val secs: Int) {
+    S10(10),
+    S15(15),
+    S30(30);
+
+    companion object {
+        val DEFAULT = S15
+
+        fun fromSecs(value: Int?): SeekStep? = entries.firstOrNull { it.secs == value }
+    }
+}
+
+/** Whether subtitles auto-enable at the start of a title. */
+enum class SubtitleDefaultMode(val wire: String, val label: String) {
+    ON("on", "On"),
+    FORCED_ONLY("forced_only", "Forced only"),
+    OFF("off", "Off");
+
+    companion object {
+        fun fromWire(value: String?): SubtitleDefaultMode? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+/** Preferred subtitle track language when subtitles are enabled. */
+enum class SubtitleLanguagePref(val wire: String, val label: String) {
+    DEVICE_DEFAULT("device_default", "Device default"),
+    EN("en", "English"),
+    JA("ja", "Japanese"),
+    ES("es", "Spanish"),
+    FR("fr", "French");
+
+    fun preferredLanguages(defaultLocaleLang: String): Array<String> = when (this) {
+        DEVICE_DEFAULT -> listOf(defaultLocaleLang, "en").filter { it.isNotBlank() }.distinct().toTypedArray()
+        EN -> arrayOf("en")
+        JA -> arrayOf("ja", "en")
+        ES -> arrayOf("es", "en")
+        FR -> arrayOf("fr", "en")
+    }
+
+    companion object {
+        fun fromWire(value: String?): SubtitleLanguagePref? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+data class PlaybackSettings(
+    val audioOutput: AudioOutputSetting = AudioOutputSetting.AUTO,
+    val audioLang: AudioLanguagePref = AudioLanguagePref.DEVICE_DEFAULT,
+    val seekStep: SeekStep = SeekStep.DEFAULT,
+    val instantTrailer: Boolean = false,
+    val reducedMotion: Boolean = false,
+)

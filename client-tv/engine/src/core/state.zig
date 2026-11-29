@@ -48,7 +48,11 @@ pub const KEYBOARD_GRID_KEYS: usize = 36;
 pub const KEYBOARD_ACTIONS = [_][]const u8{ "SPACE", "DEL", "CLEAR" };
 pub const SEARCH_COLS: usize = 5;
 
-pub const SETTINGS_COUNT: usize = 8;
+pub const SETTINGS_ROW_H: f32 = 64.0;
+pub const SETTINGS_SUBROW_H: f32 = 54.0;
+pub const SETTINGS_ROW_GAP: f32 = 10.0;
+pub const SETTINGS_LIST_HEIGHT: f32 = 696.0;
+pub const SETTINGS_MAX_ROWS: usize = 8;
 
 pub const PairingAction = enum(usize) {
     refresh = 0,
@@ -274,7 +278,10 @@ pub const AppState = struct {
     search_filter: types.SearchFilter = .all,
 
     // Settings
+    settings_tab: types.SettingsTab = .playback,
     settings_idx: usize = 0,
+    settings_scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
+    settings_reset_armed: bool = false,
 
     // Motion & physics
     reduced_motion: bool = false,
@@ -322,16 +329,25 @@ pub const AppState = struct {
     last_play_season: ?u16 = null,
     last_play_episode: ?u16 = null,
 
-    // Settings toggles (auto-trailer dwell disabled by default; Trailer key still triggers on demand)
-    optical_spdif_mode: bool = true,
+    // Settings values (hydrated from Android SharedPreferences via `nativeSetSettingsJson`)
+    audio_output: types.AudioOutputSetting = .auto,
+    audio_lang: types.AudioLanguagePref = .device_default,
+    seek_step: types.SeekStep = .s15,
     instant_trailer_enabled: bool = false,
     nav_sound: types.NavSound = .velvet_felt,
     /// Pending tile-navigation sound cue polled by the platform host once per frame (`off` = none).
     pending_nav_sound: types.NavSound = .off,
+    subtitle_default: types.SubtitleDefaultMode = .on,
+    subtitle_lang: types.SubtitleLanguagePref = .device_default,
     subtitle_style: types.SubtitleStyle = .glass,
+    subtitle_opacity: types.SubtitleOpacity = .default,
     subtitle_size: types.SubtitleSize = .default,
+    subtitle_position: types.SubtitlePosition = .default,
     stream_styling: types.StreamStyling = .velvet,
+    speaker_sfx_styling: bool = true,
+    runtime: types.RuntimeInfo = .{},
     last_caption_safe_state: u8 = 0,
+    last_caption_safe_bottom: i32 = 980,
 
     // Outgoing JSON command queue for Kotlin/Platform host
     commands: std.ArrayList([]u8),
@@ -370,10 +386,45 @@ pub const AppState = struct {
         if (types.SubtitleStyle.fromWire(style)) |st| self.subtitle_style = st;
         if (types.SubtitleSize.fromWire(size)) |sz| self.subtitle_size = sz;
         if (types.StreamStyling.fromWire(stream_styling)) |sm| self.stream_styling = sm;
+        self.clampSettingsIdx();
     }
 
     pub fn setNavSound(self: *AppState, wire: []const u8) void {
         if (types.NavSound.fromWire(wire)) |ns| self.nav_sound = ns;
+    }
+
+    /// Hydrates persisted settings and live device/Brain runtime info from the Android shell.
+    pub fn setSettingsJson(self: *AppState, json_bytes: []const u8) !void {
+        const patch = try json_parse.parseSettingsPatch(self.allocator, json_bytes);
+        if (patch.audio_output) |v| self.audio_output = v;
+        if (patch.resolved_audio_output) |v| self.runtime.resolved_audio_output = v;
+        if (patch.audio_lang) |v| self.audio_lang = v;
+        if (patch.nav_sound) |v| self.nav_sound = v;
+        if (patch.seek_step) |v| self.seek_step = v;
+        if (patch.instant_trailer) |v| self.instant_trailer_enabled = v;
+        if (patch.reduced_motion) |v| self.setReducedMotion(v);
+
+        if (patch.sub_default) |v| self.subtitle_default = v;
+        if (patch.sub_lang) |v| self.subtitle_lang = v;
+        if (patch.sub_style) |v| self.subtitle_style = v;
+        if (patch.sub_opacity) |v| self.subtitle_opacity = v;
+        if (patch.sub_size) |v| self.subtitle_size = v;
+        if (patch.sub_position) |v| self.subtitle_position = v;
+        if (patch.sub_stream_styling) |v| self.stream_styling = v;
+        if (patch.sub_speaker_sfx) |v| self.speaker_sfx_styling = v;
+
+        if (patch.has_runtime) {
+            const prev_resolved = self.runtime.resolved_audio_output;
+            self.runtime = patch.runtime;
+            if (patch.resolved_audio_output == null) self.runtime.resolved_audio_output = prev_resolved;
+        }
+        self.clampSettingsIdx();
+        self.syncCaptionSafeRect();
+    }
+
+    pub fn effectiveAudioOutput(self: *const AppState) types.AudioOutputSetting {
+        if (self.audio_output == .auto) return self.runtime.resolved_audio_output;
+        return self.audio_output;
     }
 
     /// Returns and clears the pending navigation sound cue (`.off` when silent).
@@ -396,16 +447,37 @@ pub const AppState = struct {
         }
     }
 
-    fn emitSubtitleSettings(self: *AppState) void {
+    fn emitPlaybackSettings(self: *AppState) void {
         var buf: [256]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"set_subtitle_settings\",\"style\":\"{s}\",\"size\":\"{s}\",\"stream_styling\":\"{s}\",\"reduced_motion\":{s}}}",
+            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"reduced_motion\":{s}}}",
+            .{
+                self.audio_output.wire(),
+                self.audio_lang.wire(),
+                self.seek_step.secs(),
+                if (self.instant_trailer_enabled) "true" else "false",
+                if (self.reduced_motion) "true" else "false",
+            },
+        ) catch return;
+        self.pushCommand(msg);
+    }
+
+    fn emitSubtitleSettings(self: *AppState) void {
+        var buf: [384]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "{{\"cmd\":\"set_subtitle_settings\",\"style\":\"{s}\",\"size\":\"{s}\",\"stream_styling\":\"{s}\",\"reduced_motion\":{s},\"default_mode\":\"{s}\",\"lang\":\"{s}\",\"opacity\":\"{s}\",\"position\":\"{s}\",\"speaker_sfx\":{s}}}",
             .{
                 self.subtitle_style.wire(),
                 self.subtitle_size.wire(),
                 self.stream_styling.wire(),
                 if (self.reduced_motion) "true" else "false",
+                self.subtitle_default.wire(),
+                self.subtitle_lang.wire(),
+                self.subtitle_opacity.wire(),
+                self.subtitle_position.wire(),
+                if (self.speaker_sfx_styling) "true" else "false",
             },
         ) catch return;
         self.pushCommand(msg);
@@ -422,11 +494,12 @@ pub const AppState = struct {
             1
         else
             0;
-        if (code == self.last_caption_safe_state) return;
-        self.last_caption_safe_state = code;
-
         const top: i32 = if (code == 0) 96 else 196;
-        const bottom: i32 = if (code == 0) 980 else 868;
+        const bottom: i32 = if (code == 0) self.subtitle_position.restingBottomPx() else 868;
+        if (code == self.last_caption_safe_state and bottom == self.last_caption_safe_bottom) return;
+        self.last_caption_safe_state = code;
+        self.last_caption_safe_bottom = bottom;
+
         const osd_visible = code != 0;
         const hidden = code == 2;
         var buf: [192]u8 = undefined;
@@ -1110,6 +1183,7 @@ pub const AppState = struct {
         detail_action_idx: usize,
         season_idx: usize,
         episode_idx: usize,
+        settings_tab: types.SettingsTab,
         settings_idx: usize,
         source_picker_open: bool,
         source_picker_idx: usize,
@@ -1133,6 +1207,7 @@ pub const AppState = struct {
             .detail_action_idx = self.detail_action_idx,
             .season_idx = self.season_idx,
             .episode_idx = self.episode_idx,
+            .settings_tab = self.settings_tab,
             .settings_idx = self.settings_idx,
             .source_picker_open = self.source_picker.open,
             .source_picker_idx = self.source_picker.selected_idx,
@@ -1184,6 +1259,7 @@ pub const AppState = struct {
             .content_grid => {
                 if (self.section == .settings) self.handleSettingsDpad(action) else self.handleContentGridDpad(action);
             },
+            .settings_tabs => self.handleSettingsTabsDpad(action),
             .search_keyboard => self.handleSearchKeyboardDpad(action),
             .search_filters => self.handleSearchFiltersDpad(action),
             .search_results => self.handleContentGridDpad(action),
@@ -1230,6 +1306,7 @@ pub const AppState = struct {
     pub fn openDrawer(self: *AppState) void {
         if (self.screen_mode != .browse) return;
         self.stopTrailerIfActive();
+        self.settings_reset_armed = false;
         self.drawer.set(true, self.reduced_motion);
         self.drawer_idx = @intFromEnum(self.section);
         self.focus_zone = .drawer;
@@ -1273,7 +1350,10 @@ pub const AppState = struct {
         self.focused_item_idx = 0;
         self.genre_idx = 0;
         self.list_idx = 0;
+        self.settings_tab = .playback;
         self.settings_idx = 0;
+        self.settings_reset_armed = false;
+        self.settings_scroll_y.snap(0.0);
         if (next.isBrowsable() and self.tab != .continue_watching) self.requestFeed(1, false);
         self.clampSelection();
         self.syncFocusTargets(false);
@@ -1506,59 +1586,302 @@ pub const AppState = struct {
     }
 
     // ---------------------------------------------------------------- Settings
+    /// Builds the visible rows for the active Settings tab, tucking child options cleanly
+    /// under their parent gate (`sub_lang` under `sub_default != off`, `sub_opacity` under
+    /// `sub_style == glass`, and `sub_speaker_sfx` under `stream_styling == velvet`).
+    pub fn settingsRows(self: *const AppState, buf: *[SETTINGS_MAX_ROWS]types.SettingsRowId) []const types.SettingsRowId {
+        var n: usize = 0;
+        switch (self.settings_tab) {
+            .playback => {
+                buf[n] = .audio_output;
+                n += 1;
+                buf[n] = .audio_lang;
+                n += 1;
+                buf[n] = .nav_sound;
+                n += 1;
+                buf[n] = .seek_step;
+                n += 1;
+                buf[n] = .instant_trailer;
+                n += 1;
+                buf[n] = .reduced_motion;
+                n += 1;
+            },
+            .subtitles => {
+                buf[n] = .sub_default;
+                n += 1;
+                if (self.subtitle_default != .off) {
+                    buf[n] = .sub_lang;
+                    n += 1;
+                }
+                buf[n] = .sub_style;
+                n += 1;
+                if (self.subtitle_style == .glass) {
+                    buf[n] = .sub_opacity;
+                    n += 1;
+                }
+                buf[n] = .sub_size;
+                n += 1;
+                buf[n] = .sub_position;
+                n += 1;
+                buf[n] = .sub_stream_styling;
+                n += 1;
+                if (self.stream_styling == .velvet) {
+                    buf[n] = .sub_speaker_sfx;
+                    n += 1;
+                }
+            },
+            .remote => {
+                buf[n] = .phone_pairing;
+                n += 1;
+                buf[n] = .reconnect_brain;
+                n += 1;
+                buf[n] = .refresh_library;
+                n += 1;
+            },
+            .system => {
+                buf[n] = .clear_cache;
+                n += 1;
+                buf[n] = .reset_settings;
+                n += 1;
+                buf[n] = .device_codecs;
+                n += 1;
+                buf[n] = .about_velvet;
+                n += 1;
+            },
+        }
+        return buf[0..n];
+    }
+
+    pub fn focusedSettingsRow(self: *const AppState) types.SettingsRowId {
+        var buf: [SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
+        const rows = self.settingsRows(&buf);
+        if (rows.len == 0) return .audio_output;
+        return rows[@min(self.settings_idx, rows.len - 1)];
+    }
+
+    fn clampSettingsIdx(self: *AppState) void {
+        var buf: [SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
+        const rows = self.settingsRows(&buf);
+        if (rows.len == 0) {
+            self.settings_idx = 0;
+        } else if (self.settings_idx >= rows.len) {
+            self.settings_idx = rows.len - 1;
+        }
+        self.updateSettingsScroll(false);
+    }
+
+    pub fn settingsRowHeight(row: types.SettingsRowId) f32 {
+        return if (row.isTucked()) SETTINGS_SUBROW_H else SETTINGS_ROW_H;
+    }
+
+    pub fn settingsContentHeight(self: *const AppState) f32 {
+        var buf: [SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
+        const rows = self.settingsRows(&buf);
+        var h: f32 = 0.0;
+        for (rows, 0..) |r, i| {
+            if (i > 0) h += SETTINGS_ROW_GAP;
+            h += settingsRowHeight(r);
+        }
+        return h;
+    }
+
+    fn updateSettingsScroll(self: *AppState, snap: bool) void {
+        var buf: [SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
+        const rows = self.settingsRows(&buf);
+        const total_h = self.settingsContentHeight();
+        const max_scroll = @max(0.0, total_h - SETTINGS_LIST_HEIGHT);
+        if (max_scroll <= 0.5 or rows.len == 0) {
+            if (snap or self.reduced_motion) self.settings_scroll_y.snap(0.0) else self.settings_scroll_y.setTarget(0.0, false);
+            return;
+        }
+        const idx = @min(self.settings_idx, rows.len - 1);
+        var row_top: f32 = 0.0;
+        for (rows[0..idx]) |r| row_top += settingsRowHeight(r) + SETTINGS_ROW_GAP;
+        const row_bot = row_top + settingsRowHeight(rows[idx]);
+        var target = self.settings_scroll_y.target;
+        const margin: f32 = 24.0;
+        if (row_top < target + margin) {
+            target = @max(0.0, row_top - margin);
+        } else if (row_bot > target + SETTINGS_LIST_HEIGHT - margin) {
+            target = row_bot - (SETTINGS_LIST_HEIGHT - margin);
+        }
+        target = std.math.clamp(target, 0.0, max_scroll);
+        if (snap or self.reduced_motion) self.settings_scroll_y.snap(target) else self.settings_scroll_y.setTarget(target, false);
+    }
+
+    fn setSettingsTab(self: *AppState, next: types.SettingsTab) void {
+        if (next == self.settings_tab) return;
+        self.settings_tab = next;
+        self.settings_idx = 0;
+        self.settings_reset_armed = false;
+        self.updateSettingsScroll(true);
+    }
+
+    fn handleSettingsTabsDpad(self: *AppState, action: types.DpadAction) void {
+        const cur = @intFromEnum(self.settings_tab);
+        switch (action) {
+            .left => {
+                if (cur > 0) {
+                    self.setSettingsTab(@enumFromInt(cur - 1));
+                } else {
+                    self.openDrawer();
+                }
+            },
+            .right => {
+                if (cur + 1 < types.SettingsTab.count) {
+                    self.setSettingsTab(@enumFromInt(cur + 1));
+                }
+            },
+            .down, .select => {
+                self.focus_zone = .content_grid;
+                self.clampSettingsIdx();
+            },
+            .back, .long_select => self.openDrawer(),
+            else => {},
+        }
+    }
+
+    fn activateSettingsRow(self: *AppState, row: types.SettingsRowId, allow_actions: bool) void {
+        if (row != .reset_settings) self.settings_reset_armed = false;
+        switch (row) {
+            .audio_output => {
+                self.audio_output = self.audio_output.next();
+                self.emitPlaybackSettings();
+            },
+            .audio_lang => {
+                self.audio_lang = self.audio_lang.next();
+                self.emitPlaybackSettings();
+            },
+            .nav_sound => {
+                self.nav_sound = self.nav_sound.next();
+                self.emitNavSoundSetting();
+            },
+            .seek_step => {
+                self.seek_step = self.seek_step.next();
+                self.emitPlaybackSettings();
+            },
+            .instant_trailer => {
+                self.instant_trailer_enabled = !self.instant_trailer_enabled;
+                self.emitPlaybackSettings();
+            },
+            .reduced_motion => {
+                self.setReducedMotion(!self.reduced_motion);
+                self.emitPlaybackSettings();
+                self.emitSubtitleSettings();
+            },
+            .sub_default => {
+                self.subtitle_default = self.subtitle_default.next();
+                self.clampSettingsIdx();
+                self.emitSubtitleSettings();
+            },
+            .sub_lang => {
+                self.subtitle_lang = self.subtitle_lang.next();
+                self.emitSubtitleSettings();
+            },
+            .sub_style => {
+                self.subtitle_style = self.subtitle_style.next();
+                self.clampSettingsIdx();
+                self.emitSubtitleSettings();
+            },
+            .sub_opacity => {
+                self.subtitle_opacity = self.subtitle_opacity.next();
+                self.emitSubtitleSettings();
+            },
+            .sub_size => {
+                self.subtitle_size = self.subtitle_size.next();
+                self.emitSubtitleSettings();
+            },
+            .sub_position => {
+                self.subtitle_position = self.subtitle_position.next();
+                self.emitSubtitleSettings();
+                self.syncCaptionSafeRect();
+            },
+            .sub_stream_styling => {
+                self.stream_styling = self.stream_styling.next();
+                self.clampSettingsIdx();
+                self.emitSubtitleSettings();
+            },
+            .sub_speaker_sfx => {
+                self.speaker_sfx_styling = !self.speaker_sfx_styling;
+                self.emitSubtitleSettings();
+            },
+            .phone_pairing => if (allow_actions) self.openPairingModal(),
+            .reconnect_brain => if (allow_actions) self.pushCommand("{\"cmd\":\"reconnect_brain\"}"),
+            .refresh_library => if (allow_actions) self.pushCommand("{\"cmd\":\"refresh_home\"}"),
+            .clear_cache => if (allow_actions) self.pushCommand("{\"cmd\":\"clear_cache\"}"),
+            .reset_settings => if (allow_actions) {
+                if (!self.settings_reset_armed) {
+                    self.settings_reset_armed = true;
+                } else {
+                    self.settings_reset_armed = false;
+                    self.resetAllSettings();
+                }
+            },
+            .device_codecs, .about_velvet => {},
+        }
+    }
+
+    fn resetAllSettings(self: *AppState) void {
+        self.audio_output = .auto;
+        self.audio_lang = .device_default;
+        self.nav_sound = .velvet_felt;
+        self.seek_step = .s15;
+        self.instant_trailer_enabled = false;
+        self.setReducedMotion(false);
+        self.subtitle_default = .on;
+        self.subtitle_lang = .device_default;
+        self.subtitle_style = .glass;
+        self.subtitle_opacity = .default;
+        self.subtitle_size = .default;
+        self.subtitle_position = .default;
+        self.stream_styling = .velvet;
+        self.speaker_sfx_styling = true;
+        self.pushCommand("{\"cmd\":\"reset_settings\"}");
+        self.emitPlaybackSettings();
+        self.emitSubtitleSettings();
+        self.emitNavSoundSetting();
+        self.syncCaptionSafeRect();
+        self.clampSettingsIdx();
+    }
+
     fn handleSettingsDpad(self: *AppState, action: types.DpadAction) void {
+        var buf: [SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
+        const rows = self.settingsRows(&buf);
+        const count = rows.len;
         switch (action) {
             .up => {
-                if (self.settings_idx > 0) self.settings_idx -= 1;
+                self.settings_reset_armed = false;
+                if (self.settings_idx > 0) {
+                    self.settings_idx -= 1;
+                    self.updateSettingsScroll(false);
+                } else {
+                    self.focus_zone = .settings_tabs;
+                }
             },
             .down => {
-                if (self.settings_idx + 1 < SETTINGS_COUNT) self.settings_idx += 1;
+                self.settings_reset_armed = false;
+                if (count > 0 and self.settings_idx + 1 < count) {
+                    self.settings_idx += 1;
+                    self.updateSettingsScroll(false);
+                }
             },
-            .right => switch (self.settings_idx) {
-                4 => {
-                    self.nav_sound = self.nav_sound.next();
-                    self.emitNavSoundSetting();
-                },
-                5 => {
-                    self.subtitle_style = self.subtitle_style.next();
-                    self.emitSubtitleSettings();
-                },
-                6 => {
-                    self.subtitle_size = self.subtitle_size.next();
-                    self.emitSubtitleSettings();
-                },
-                7 => {
-                    self.stream_styling = self.stream_styling.next();
-                    self.emitSubtitleSettings();
-                },
-                else => {},
+            .right => {
+                if (count > 0) {
+                    const row = rows[@min(self.settings_idx, count - 1)];
+                    self.activateSettingsRow(row, false);
+                }
             },
-            .select => switch (self.settings_idx) {
-                0 => self.openPairingModal(),
-                1 => {
-                    self.setReducedMotion(!self.reduced_motion);
-                    self.emitSubtitleSettings();
-                },
-                2 => self.instant_trailer_enabled = !self.instant_trailer_enabled,
-                3 => self.optical_spdif_mode = !self.optical_spdif_mode,
-                4 => {
-                    self.nav_sound = self.nav_sound.next();
-                    self.emitNavSoundSetting();
-                },
-                5 => {
-                    self.subtitle_style = self.subtitle_style.next();
-                    self.emitSubtitleSettings();
-                },
-                6 => {
-                    self.subtitle_size = self.subtitle_size.next();
-                    self.emitSubtitleSettings();
-                },
-                else => {
-                    self.stream_styling = self.stream_styling.next();
-                    self.emitSubtitleSettings();
-                },
+            .select => {
+                if (count > 0) {
+                    const row = rows[@min(self.settings_idx, count - 1)];
+                    self.activateSettingsRow(row, true);
+                }
             },
-            .left, .back, .long_select => self.openDrawer(),
+            .back => {
+                self.settings_reset_armed = false;
+                self.focus_zone = .settings_tabs;
+            },
+            .left, .long_select => self.openDrawer(),
             else => {},
         }
     }
@@ -2091,8 +2414,11 @@ pub const AppState = struct {
             },
             .left => {
                 if (self.playback.osd_control == .scrub) {
-                    self.playback.pos_secs = @max(0.0, self.playback.pos_secs - 15.0);
-                    self.pushCommand("{\"cmd\":\"seek\",\"secs\":-15,\"relative\":true}");
+                    const step = self.seek_step.secs();
+                    self.playback.pos_secs = @max(0.0, self.playback.pos_secs - @as(f32, @floatFromInt(step)));
+                    var buf: [64]u8 = undefined;
+                    const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"seek\",\"secs\":-{d},\"relative\":true}}", .{step}) catch return;
+                    self.pushCommand(cmd);
                 } else {
                     const idx = @intFromEnum(self.playback.osd_control);
                     if (idx > 1) self.playback.osd_control = @enumFromInt(idx - 1);
@@ -2100,10 +2426,13 @@ pub const AppState = struct {
             },
             .right => {
                 if (self.playback.osd_control == .scrub) {
+                    const step = self.seek_step.secs();
                     if (self.playback.dur_secs > 0.0) {
-                        self.playback.pos_secs = @min(self.playback.dur_secs, self.playback.pos_secs + 15.0);
+                        self.playback.pos_secs = @min(self.playback.dur_secs, self.playback.pos_secs + @as(f32, @floatFromInt(step)));
                     }
-                    self.pushCommand("{\"cmd\":\"seek\",\"secs\":15,\"relative\":true}");
+                    var buf: [64]u8 = undefined;
+                    const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"seek\",\"secs\":{d},\"relative\":true}}", .{step}) catch return;
+                    self.pushCommand(cmd);
                 } else {
                     const idx = @intFromEnum(self.playback.osd_control);
                     if (idx + 1 < types.OsdControl.count) self.playback.osd_control = @enumFromInt(idx + 1);
@@ -2343,6 +2672,7 @@ pub const AppState = struct {
 
         self.palette.step(dt, self.reduced_motion);
         self.grid_scroll_y.step(dt, self.reduced_motion);
+        self.settings_scroll_y.step(dt, self.reduced_motion);
         self.backdrop_crossfade.step(dt, self.reduced_motion);
         self.source_picker.scroll_y.step(dt, self.reduced_motion);
         self.source_picker.overlay_alpha.step(dt, self.reduced_motion);

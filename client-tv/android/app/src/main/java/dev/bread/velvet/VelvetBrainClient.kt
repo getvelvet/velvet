@@ -32,7 +32,7 @@ import java.util.concurrent.TimeUnit
 class VelvetBrainClient(
     cacheDir: File,
     private val stateDir: File,
-    private val profile: VelvetDeviceProfile,
+    private var profile: VelvetDeviceProfile,
     private val listener: Listener,
 ) {
     interface Listener {
@@ -194,6 +194,27 @@ class VelvetBrainClient(
     fun registerDevice() {
         post(http, "/api/v1/devices/register", profile.toJson()) { result ->
             result.onFailure { Log.w(TAG, "Device registration failed: ${it.message}") }
+        }
+    }
+
+    /** Updates the active TV profile (e.g. Audio output change) and re-registers with Brain immediately. */
+    fun updateProfile(next: VelvetDeviceProfile) {
+        profile = next
+        if (!running) return
+        registerDevice()
+        if (socketOpen) {
+            socket?.send(
+                JSONObject().put("type", "register_device").put("profile", profile.toJson()).toString(),
+            )
+        }
+    }
+
+    /** Evicts HTTP/artwork disk cache and cached home snapshots without affecting Brain watch progress. */
+    fun clearCaches() {
+        disk.execute {
+            runCatching { http.cache?.evictAll() }
+            stateDir.listFiles { file -> file.name.startsWith("home-") && file.name.endsWith(".json") }
+                ?.forEach { runCatching { it.delete() } }
         }
     }
 

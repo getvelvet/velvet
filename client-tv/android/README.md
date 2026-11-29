@@ -78,6 +78,7 @@ This is what the shell does at the JNI boundary. The C signatures alone don't pi
 | `nativeSetPlaybackState` | `(ZZFFLjava/lang/String;Ljava/lang/String;)V` |
 | `nativeSetSubtitleSettings` | `(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V` |
 | `nativeSetNavSound` | `(Ljava/lang/String;)V` |
+| `nativeSetSettingsJson` | `(Ljava/lang/String;)V` |
 | `nativePollNavSound` | `()I` |
 | `nativePollCommand` | `()Ljava/lang/String;` |
 | `nativeUploadTextureRgba` | `(Ljava/lang/String;II[B)V` |

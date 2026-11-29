@@ -134,8 +134,24 @@ sealed interface EngineCommand {
         val size: CaptionSize,
         val streamStyling: StreamStyling,
         val reducedMotion: Boolean,
+        val defaultMode: SubtitleDefaultMode = SubtitleDefaultMode.ON,
+        val language: SubtitleLanguagePref = SubtitleLanguagePref.DEVICE_DEFAULT,
+        val opacity: CaptionOpacity = CaptionOpacity.DEFAULT,
+        val position: CaptionPosition = CaptionPosition.DEFAULT,
+        val speakerSfxStyling: Boolean = true,
+    ) : EngineCommand
+    data class SetPlaybackSettings(
+        val audioOutput: AudioOutputSetting,
+        val audioLang: AudioLanguagePref,
+        val seekStep: SeekStep,
+        val instantTrailer: Boolean,
+        val reducedMotion: Boolean,
     ) : EngineCommand
     data class SetNavSound(val sound: NavSound) : EngineCommand
+    data object ReconnectBrain : EngineCommand
+    data object RefreshHome : EngineCommand
+    data object ClearCache : EngineCommand
+    data object ResetSettings : EngineCommand
     data class CaptionSafeRect(val rect: dev.bread.velvet.CaptionSafeRect) : EngineCommand
     data object StopPlayback : EngineCommand
     data object Exit : EngineCommand
@@ -204,10 +220,26 @@ sealed interface EngineCommand {
                     size = CaptionSize.fromWire(o.str("size")) ?: CaptionSize.DEFAULT,
                     streamStyling = StreamStyling.fromWire(o.str("stream_styling")) ?: StreamStyling.VELVET,
                     reducedMotion = o.optBoolean("reduced_motion", false),
+                    defaultMode = SubtitleDefaultMode.fromWire(o.str("default_mode")) ?: SubtitleDefaultMode.ON,
+                    language = SubtitleLanguagePref.fromWire(o.str("lang")) ?: SubtitleLanguagePref.DEVICE_DEFAULT,
+                    opacity = CaptionOpacity.fromWire(o.str("opacity")) ?: CaptionOpacity.DEFAULT,
+                    position = CaptionPosition.fromWire(o.str("position")) ?: CaptionPosition.DEFAULT,
+                    speakerSfxStyling = o.optBoolean("speaker_sfx", true),
+                )
+                "set_playback_settings" -> SetPlaybackSettings(
+                    audioOutput = AudioOutputSetting.fromWire(o.str("audio_output")) ?: AudioOutputSetting.AUTO,
+                    audioLang = AudioLanguagePref.fromWire(o.str("audio_lang")) ?: AudioLanguagePref.DEVICE_DEFAULT,
+                    seekStep = SeekStep.fromSecs(o.intOrNull("seek_step_secs")) ?: SeekStep.DEFAULT,
+                    instantTrailer = o.optBoolean("instant_trailer", false),
+                    reducedMotion = o.optBoolean("reduced_motion", false),
                 )
                 "set_nav_sound" -> SetNavSound(
                     sound = NavSound.fromWire(o.str("sound")) ?: NavSound.DEFAULT,
                 )
+                "reconnect_brain" -> ReconnectBrain
+                "refresh_home" -> RefreshHome
+                "clear_cache" -> ClearCache
+                "reset_settings" -> ResetSettings
                 "caption_safe_rect" -> CaptionSafeRect(
                     dev.bread.velvet.CaptionSafeRect(
                         left = o.doubleOrNull("left")?.toFloat() ?: 0f,

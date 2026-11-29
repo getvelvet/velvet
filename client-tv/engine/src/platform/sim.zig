@@ -788,21 +788,49 @@ pub fn main() !void {
     sim.settle(30);
     try sim.shot("v2-search.png", .none, null);
 
-    // 10. Settings screen + Phone Pairing modal with real QR code
+    // 10. Settings screens (Playback & Audio, Subtitles live preview, Remote & Brain, System) + Phone Pairing modal
     while (eng.state.focus_zone != .drawer) sim.dpad(.left);
     while (eng.state.drawer_idx < 4) sim.dpad(.down);
-    sim.dpad(.select); // Settings focused at row 0 (Phone Remote & Pairing)
+    sim.dpad(.select); // Settings -> Playback & Audio tab, Row 0 (Audio output)
     const SIM_PAIRING_JSON =
         \\{"brain_name":"Velvet Home Theater","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://velvet-brain.tailnet-9c2a.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
     ;
+    const SIM_SETTINGS_JSON =
+        \\{"audio_output":"auto","resolved_audio_output":"optical_spdif","audio_lang":"device_default","nav_sound":"velvet_felt","seek_step_secs":15,"instant_trailer":false,"reduced_motion":false,"sub_default":"on","sub_lang":"en","sub_style":"glass","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","device_id":"aftdct31-9f2a1c44","max_resolution":"4K","max_bitrate_mbps":65,"codecs":"HEVC · AV1 · DV · HDR10","app_version":"0.1.0"}
+    ;
     eng.setPairingJson(SIM_PAIRING_JSON);
+    eng.setSettingsJson(SIM_SETTINGS_JSON);
     sim.settle(25);
     try sim.shot("v2-settings.png", .none, null);
+
+    // Subtitles tab with live Projection Glass preview (focus on Subtitle style)
+    sim.dpad(.up); // settings_tabs
+    sim.dpad(.right); // Subtitles
+    sim.dpad(.down); // row 0 (Default subtitles)
+    sim.dpad(.down); // row 1 (Preferred language, tucked)
+    sim.dpad(.down); // row 2 (Subtitle style)
+    sim.settle(25);
+    try sim.shot("v2-settings-subtitles.png", .none, null);
+
+    // Remote & Brain tab (Phone Remote companion card) + Phone Pairing modal with real QR code
+    sim.dpad(.back); // settings_tabs
+    sim.dpad(.right); // Remote & Brain
+    sim.dpad(.down); // row 0 (Phone Remote & Pairing)
+    sim.settle(25);
+    try sim.shot("v2-settings-remote.png", .none, null);
 
     sim.dpad(.select); // opens Phone Pairing modal
     eng.setPairingJson(SIM_PAIRING_JSON);
     sim.settle(30);
     try sim.shot("v2-pairing.png", .none, null);
+
+    // System tab (Device & Build telemetry + Clear cache / Reset)
+    sim.dpad(.back); // close pairing modal
+    sim.dpad(.back); // settings_tabs
+    sim.dpad(.right); // System
+    sim.dpad(.down); // row 0 (Clear local cache)
+    sim.settle(25);
+    try sim.shot("v2-settings-system.png", .none, null);
 
     std.debug.print("[velvet-sim] All {d} v2 captures rendered successfully!\n", .{sim.count});
 }
