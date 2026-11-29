@@ -48,7 +48,7 @@ pub const KEYBOARD_GRID_KEYS: usize = 36;
 pub const KEYBOARD_ACTIONS = [_][]const u8{ "SPACE", "DEL", "CLEAR" };
 pub const SEARCH_COLS: usize = 5;
 
-pub const SETTINGS_COUNT: usize = 7;
+pub const SETTINGS_COUNT: usize = 8;
 
 pub const PairingAction = enum(usize) {
     refresh = 0,
@@ -325,6 +325,9 @@ pub const AppState = struct {
     // Settings toggles (auto-trailer dwell disabled by default; Trailer key still triggers on demand)
     optical_spdif_mode: bool = true,
     instant_trailer_enabled: bool = false,
+    nav_sound: types.NavSound = .velvet_felt,
+    /// Pending tile-navigation sound cue polled by the platform host once per frame (`off` = none).
+    pending_nav_sound: types.NavSound = .off,
     subtitle_style: types.SubtitleStyle = .glass,
     subtitle_size: types.SubtitleSize = .default,
     stream_styling: types.StreamStyling = .velvet,
@@ -367,6 +370,30 @@ pub const AppState = struct {
         if (types.SubtitleStyle.fromWire(style)) |st| self.subtitle_style = st;
         if (types.SubtitleSize.fromWire(size)) |sz| self.subtitle_size = sz;
         if (types.StreamStyling.fromWire(stream_styling)) |sm| self.stream_styling = sm;
+    }
+
+    pub fn setNavSound(self: *AppState, wire: []const u8) void {
+        if (types.NavSound.fromWire(wire)) |ns| self.nav_sound = ns;
+    }
+
+    /// Returns and clears the pending navigation sound cue (`.off` when silent).
+    pub fn pollNavSound(self: *AppState) types.NavSound {
+        const out = self.pending_nav_sound;
+        self.pending_nav_sound = .off;
+        return out;
+    }
+
+    fn emitNavSoundSetting(self: *AppState) void {
+        var buf: [96]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "{{\"cmd\":\"set_nav_sound\",\"sound\":\"{s}\"}}",
+            .{self.nav_sound.wire()},
+        ) catch return;
+        self.pushCommand(msg);
+        if (self.nav_sound != .off) {
+            self.pending_nav_sound = self.nav_sound;
+        }
     }
 
     fn emitSubtitleSettings(self: *AppState) void {
@@ -1068,7 +1095,68 @@ pub const AppState = struct {
     // D-pad dispatch
     // =============================================================================
 
+    const FocusSnapshot = struct {
+        screen_mode: types.ScreenMode,
+        section: types.Section,
+        tab: types.FilterTab,
+        focus_zone: types.FocusZone,
+        drawer_open: bool,
+        drawer_idx: usize,
+        focused_item_idx: usize,
+        genre_idx: usize,
+        list_idx: usize,
+        search_key_idx: usize,
+        search_filter: types.SearchFilter,
+        detail_action_idx: usize,
+        season_idx: usize,
+        episode_idx: usize,
+        settings_idx: usize,
+        source_picker_open: bool,
+        source_picker_idx: usize,
+        pairing_open: bool,
+        pairing_action_idx: usize,
+    };
+
+    fn captureFocus(self: *const AppState) FocusSnapshot {
+        return .{
+            .screen_mode = self.screen_mode,
+            .section = self.section,
+            .tab = self.tab,
+            .focus_zone = self.focus_zone,
+            .drawer_open = self.drawer.open,
+            .drawer_idx = self.drawer_idx,
+            .focused_item_idx = self.focused_item_idx,
+            .genre_idx = self.genre_idx,
+            .list_idx = self.list_idx,
+            .search_key_idx = self.search_key_idx,
+            .search_filter = self.search_filter,
+            .detail_action_idx = self.detail_action_idx,
+            .season_idx = self.season_idx,
+            .episode_idx = self.episode_idx,
+            .settings_idx = self.settings_idx,
+            .source_picker_open = self.source_picker.open,
+            .source_picker_idx = self.source_picker.selected_idx,
+            .pairing_open = self.pairing.open,
+            .pairing_action_idx = self.pairing.action_idx,
+        };
+    }
+
     pub fn onDpad(self: *AppState, action: types.DpadAction) void {
+        const directional = action == .up or action == .down or action == .left or action == .right;
+        const was_playing = self.playback.active;
+        const before: ?FocusSnapshot = if (directional and !was_playing and self.nav_sound != .off)
+            self.captureFocus()
+        else
+            null;
+        self.dispatchDpad(action);
+        if (before) |prev| {
+            if (!self.playback.active and self.nav_sound != .off and !std.meta.eql(prev, self.captureFocus())) {
+                self.pending_nav_sound = self.nav_sound;
+            }
+        }
+    }
+
+    fn dispatchDpad(self: *AppState, action: types.DpadAction) void {
         if (action == .home) {
             self.goHome();
             return;
@@ -1428,14 +1516,18 @@ pub const AppState = struct {
             },
             .right => switch (self.settings_idx) {
                 4 => {
+                    self.nav_sound = self.nav_sound.next();
+                    self.emitNavSoundSetting();
+                },
+                5 => {
                     self.subtitle_style = self.subtitle_style.next();
                     self.emitSubtitleSettings();
                 },
-                5 => {
+                6 => {
                     self.subtitle_size = self.subtitle_size.next();
                     self.emitSubtitleSettings();
                 },
-                6 => {
+                7 => {
                     self.stream_styling = self.stream_styling.next();
                     self.emitSubtitleSettings();
                 },
@@ -1450,10 +1542,14 @@ pub const AppState = struct {
                 2 => self.instant_trailer_enabled = !self.instant_trailer_enabled,
                 3 => self.optical_spdif_mode = !self.optical_spdif_mode,
                 4 => {
+                    self.nav_sound = self.nav_sound.next();
+                    self.emitNavSoundSetting();
+                },
+                5 => {
                     self.subtitle_style = self.subtitle_style.next();
                     self.emitSubtitleSettings();
                 },
-                5 => {
+                6 => {
                     self.subtitle_size = self.subtitle_size.next();
                     self.emitSubtitleSettings();
                 },

@@ -37,6 +37,8 @@ interface EngineLink {
 
     fun setSubtitleSettings(style: String, size: String, streamStyling: String) = Unit
 
+    fun setNavSound(sound: String) = Unit
+
     /** A trailer the engine asked for is over, and it was not the engine that stopped it. */
     fun notifyTrailerStopped()
 
@@ -60,6 +62,8 @@ class VelvetEngineView(
     /** All callbacks arrive on the main thread. */
     interface Listener {
         fun onEngineCommand(json: String)
+
+        fun onNavSound(sound: NavSound) = Unit
 
         /**
          * The EGL context was rebuilt. The engine keeps its UI state, but every uploaded
@@ -95,6 +99,8 @@ class VelvetEngineView(
     @Volatile private var playbackDirty = false
     @Volatile private var subtitleSettings: Triple<String, String, String>? = null
     @Volatile private var subtitleSettingsDirty = false
+    @Volatile private var navSound: String? = null
+    @Volatile private var navSoundDirty = false
 
     // GL thread only.
     private var initialised = false
@@ -163,6 +169,12 @@ class VelvetEngineView(
         if (next == subtitleSettings) return
         subtitleSettings = next
         subtitleSettingsDirty = true
+    }
+
+    override fun setNavSound(sound: String) {
+        if (sound == navSound) return
+        navSound = sound
+        navSoundDirty = true
     }
 
     /**
@@ -240,6 +252,7 @@ class VelvetEngineView(
             pairingDirty = pairingJson != null
             playbackDirty = playback != null
             subtitleSettingsDirty = subtitleSettings != null
+            navSoundDirty = navSound != null
             if (recreated) main.post { listener.onEngineRecreated() }
         }
     }
@@ -274,6 +287,10 @@ class VelvetEngineView(
                     VelvetNativeBridge.nativeSetSubtitleSettings(style, size, styling)
                 }
             }
+            if (navSoundDirty) {
+                navSoundDirty = false
+                navSound?.let { VelvetNativeBridge.nativeSetNavSound(it) }
+            }
             while (true) (ops.poll() ?: break).invoke()
             uploadWithinBudget()
 
@@ -281,6 +298,13 @@ class VelvetEngineView(
             val dt = if (lastFrameNanos == 0L) 1f / 60f else (now - lastFrameNanos) / 1_000_000_000f
             lastFrameNanos = now
             VelvetNativeBridge.nativeFrame(dt.coerceIn(0f, 0.1f))
+
+            val navCode = VelvetNativeBridge.nativePollNavSound()
+            if (navCode != 0) {
+                NavSound.fromCode(navCode)?.takeIf { it != NavSound.OFF }?.let { sound ->
+                    main.post { listener.onNavSound(sound) }
+                }
+            }
 
             for (i in 0 until MAX_COMMANDS_PER_FRAME) {
                 val command = VelvetNativeBridge.nativePollCommand() ?: break

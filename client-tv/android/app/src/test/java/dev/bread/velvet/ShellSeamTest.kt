@@ -39,6 +39,7 @@ class ShellSeamTest {
         @Volatile var playback: VelvetEngineView.PlaybackState? = null
         @Volatile var trailerStops = 0
         val subtitleSettings = CopyOnWriteArrayList<Triple<String, String, String>>()
+        val navSounds = CopyOnWriteArrayList<String>()
 
         override fun sendDpad(action: DpadAction) {
             dpads += action
@@ -74,6 +75,10 @@ class ShellSeamTest {
 
         override fun setSubtitleSettings(style: String, size: String, streamStyling: String) {
             subtitleSettings += Triple(style, size, streamStyling)
+        }
+
+        override fun setNavSound(sound: String) {
+            navSounds += sound
         }
 
         override fun notifyTrailerStopped() {
@@ -470,6 +475,44 @@ class ShellSeamTest {
             assertEquals(CaptionStyle.OFF, rebooted.get().subtitleView.currentSettings.style)
             assertEquals(CaptionSize.LARGE, rebooted.get().subtitleView.currentSettings.size)
             assertEquals(StreamStyling.AS_AUTHORED, rebooted.get().subtitleView.currentSettings.streamStyling)
+        } finally {
+            runCatching { rebooted.pause().stop().destroy() }
+        }
+    }
+
+    @Test
+    fun navSoundDefaultsToVelvetFeltPersistsAcrossRebuildsAndForwardsCues() {
+        assertEquals(NavSound.VELVET_FELT, activity.currentNavSound)
+
+        val played = CopyOnWriteArrayList<NavSound>()
+        activity.navSounds?.release()
+        activity.navSounds = object : NavSoundSink {
+            override fun play(sound: NavSound) {
+                played += sound
+            }
+
+            override fun release() = Unit
+        }
+
+        activity.onNavSound(NavSound.VELVET_FELT)
+        assertEquals(listOf(NavSound.VELVET_FELT), played.toList())
+
+        command("""{"cmd":"set_nav_sound","sound":"champagne_pluck"}""")
+        assertEquals(NavSound.CHAMPAGNE_PLUCK, activity.currentNavSound)
+
+        // Hydrate engine after EGL recreate
+        engine.navSounds.clear()
+        activity.onEngineRecreated()
+        assertEquals(listOf("champagne_pluck"), engine.navSounds.toList())
+
+        // Fresh Activity boot restores persisted nav sound
+        val rebooted = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
+        ).setup()
+        try {
+            assertEquals(NavSound.CHAMPAGNE_PLUCK, rebooted.get().currentNavSound)
         } finally {
             runCatching { rebooted.pause().stop().destroy() }
         }

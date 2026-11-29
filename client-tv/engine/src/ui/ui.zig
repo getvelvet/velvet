@@ -1172,12 +1172,14 @@ pub const VelvetUi = struct {
             "Reduced motion",
             "Instant trailer previews",
             "Audio output",
+            "Navigation sound",
         };
         const playback_values = [_][]const u8{
             "Open pairing",
             if (app.reduced_motion) "On" else "Off",
             if (app.instant_trailer_enabled) "On" else "Off",
             if (app.optical_spdif_mode) "Optical S/PDIF" else "HDMI passthrough",
+            app.nav_sound.label(),
         };
         for (playback_labels, 0..) |label, i| {
             self.settingsRow(
@@ -1207,12 +1209,13 @@ pub const VelvetUi = struct {
                 label,
                 subtitle_values[i],
                 null,
-                focused_zone and app.settings_idx == i + 4,
+                focused_zone and app.settings_idx == i + 5,
             );
         }
 
         space(1, 8);
-        text(app.subtitle_style.description(), theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_STONE, 26);
+        const detail_desc = if (app.settings_idx == 4) app.nav_sound.description() else app.subtitle_style.description();
+        text(detail_desc, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_STONE, 26);
         space(1, 6);
         const home_brain = if (app.home) |*h| h.brain_name else "Velvet Brain";
         const active_brain = if (app.pairing.info) |*p| (if (p.brain_name.len > 0) p.brain_name else home_brain) else home_brain;
