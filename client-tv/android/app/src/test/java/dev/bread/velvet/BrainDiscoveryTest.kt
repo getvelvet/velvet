@@ -545,7 +545,7 @@ class BrainDiscoveryTest {
     @Test
     fun onlyAnOkHealthReplyCountsAsABrain() {
         assertTrue(HealthReplies.isHealthy(true, """{"status":"ok","brain_name":"Den"}"""))
-        assertTrue(HealthReplies.isHealthy(true, "{}"))
+        assertFalse("a missing status is not ok", HealthReplies.isHealthy(true, "{}"))
         assertFalse(HealthReplies.isHealthy(true, """{"status":"starting"}"""))
         assertFalse(HealthReplies.isHealthy(false, """{"status":"ok"}"""))
         assertFalse(HealthReplies.isHealthy(true, "<html>router login</html>"))
@@ -654,12 +654,13 @@ class BrainAutoConnectTest {
 
     private fun urlOf(server: MockWebServer) = DiscoveredBrains.urlFor(InetAddress.getByName(server.hostName), server.port)!!
 
-    /** Plays NsdManager: finds [name] and resolves it to [server]. */
-    private fun advertise(server: MockWebServer, name: String) {
+    /** Plays NsdManager: finds [name] and resolves it to [server], with TXT `id` when given. */
+    private fun advertise(server: MockWebServer, name: String, id: String? = null) {
         val index = platform.resolves.size
         platform.found(name)
         assertEquals("resolve started for $name", index + 1, platform.resolves.size)
-        platform.answer(index, address(server), port = server.port, txt = mapOf("name" to name, "auth" to "false"))
+        val txt = mapOf("name" to name, "auth" to "false") + (id?.let { mapOf("id" to it) } ?: emptyMap())
+        platform.answer(index, address(server), port = server.port, txt = txt)
     }
 
     private fun await(what: String, condition: () -> Boolean) {
@@ -865,6 +866,107 @@ class BrainAutoConnectTest {
         assertNull(prefs().getString(MainActivity.PREF_BRAIN_URL, null))
         assertTrue("still looking", platform.browsing)
         assertFalse(requests.contains("lan GET /api/v1/home"))
+    }
+
+    @Test
+    fun anEmptyHealthObjectIsNotABrain() {
+        healthReply = { json("{}") }
+        val activity = boot()
+        awaitFailure(activity)
+        advertise(lanBrain, "Den Brain")
+        await("the probe") { events("brain_probe").isNotEmpty() }
+        val probe = events("brain_probe").single()
+        assertFalse(probe.getBoolean("healthy"))
+        assertEquals("unhealthy", probe.getString("reason"))
+        idleFor(BrainDiscovery.SCAN_TIMEOUT_MS / 1000) // not even held for the end of the scan
+        assertNull(prefs().getString(MainActivity.PREF_BRAIN_URL, null))
+        assertFalse(requests.contains("lan GET /api/v1/home"))
+    }
+
+    @Test
+    fun aDegradedBrainIsNotAdopted() {
+        healthReply = { json("""{"status":"degraded","brain_name":"Den Brain"}""") }
+        val activity = boot()
+        awaitFailure(activity)
+        advertise(lanBrain, "Den Brain")
+        await("the probe") { events("brain_probe").isNotEmpty() }
+        assertFalse(events("brain_probe").single().getBoolean("healthy"))
+        idleFor(BrainDiscovery.SCAN_TIMEOUT_MS / 1000)
+        assertNull(prefs().getString(MainActivity.PREF_BRAIN_URL, null))
+    }
+
+    @Test
+    fun aBrainWhoseHealthNamesAnotherBrainIdIsNotAdopted() {
+        // The address the mDNS record resolved to now answers as a different brain.
+        healthReply = { json("""{"status":"ok","brain_id":"kitchen-9"}""") }
+        val activity = boot()
+        awaitFailure(activity)
+        advertise(lanBrain, "Den Brain", id = "den-1")
+        await("the probe") { events("brain_probe").isNotEmpty() }
+        val probe = events("brain_probe").single()
+        assertFalse(probe.getBoolean("healthy"))
+        assertEquals("brain_id_mismatch", probe.getString("reason"))
+        assertEquals("kitchen-9", probe.getString("brain_id"))
+        idleFor(BrainDiscovery.SCAN_TIMEOUT_MS / 1000)
+        assertNull(prefs().getString(MainActivity.PREF_BRAIN_URL, null))
+        assertFalse(requests.contains("lan GET /api/v1/home"))
+    }
+
+    @Test
+    fun aMatchingBrainIdIsAdoptedAndPinned() {
+        healthReply = { json("""{"status":"ok","brain_id":"den-1"}""") }
+        val activity = boot()
+        awaitFailure(activity)
+        advertise(lanBrain, "Den Brain", id = "den-1")
+        await("adoption") { prefs().getString(MainActivity.PREF_BRAIN_URL, null) == urlOf(lanBrain) }
+        assertEquals("den-1", prefs().getString(MainActivity.PREF_BRAIN_ID, null))
+        assertTrue(events("brain_probe").single().isNull("reason"))
+    }
+
+    @Test
+    fun aBrainIdOnlyHealthReportsIsSavedWithTheBrain() {
+        healthReply = { json("""{"status":"ok","brain_id":"abc"}""") }
+        val activity = boot()
+        awaitFailure(activity)
+        advertise(lanBrain, "Den Brain") // an older advertisement with no TXT id
+        await("adoption") { prefs().getString(MainActivity.PREF_BRAIN_URL, null) == urlOf(lanBrain) }
+        assertEquals("abc", prefs().getString(MainActivity.PREF_BRAIN_ID, null))
+    }
+
+    @Test
+    fun anAdvertisedIdIsKeptWhenHealthDoesNotReportOne() {
+        val activity = boot() // the default reply carries no brain_id: an older brain
+        awaitFailure(activity)
+        advertise(lanBrain, "Den Brain", id = "den-1")
+        await("adoption") { prefs().getString(MainActivity.PREF_BRAIN_URL, null) == urlOf(lanBrain) }
+        assertEquals("den-1", prefs().getString(MainActivity.PREF_BRAIN_ID, null))
+    }
+
+    @Test
+    fun aHealthRedirectIsNotFollowed() {
+        // The candidate points /health at a real brain instead of answering for itself.
+        val realBrain = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    requests += "real ${request.method} ${request.path}"
+                    return json("""{"status":"ok"}""")
+                }
+            }
+            start()
+        }
+        try {
+            healthReply = { MockResponse().setResponseCode(302).setHeader("Location", realBrain.url("/health").toString()) }
+            val activity = boot()
+            awaitFailure(activity)
+            advertise(lanBrain, "Den Brain")
+            await("the probe") { events("brain_probe").isNotEmpty() }
+            assertFalse(events("brain_probe").single().getBoolean("healthy"))
+            assertFalse("the redirect was never followed", requests.any { it.startsWith("real ") })
+            idleFor(BrainDiscovery.SCAN_TIMEOUT_MS / 1000)
+            assertNull(prefs().getString(MainActivity.PREF_BRAIN_URL, null))
+        } finally {
+            runCatching { realBrain.shutdown() }
+        }
     }
 
     @Test

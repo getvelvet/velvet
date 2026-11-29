@@ -283,6 +283,7 @@ class BrainDiscovery(
 /** Turns a resolved DNS-SD answer into a [DiscoveredBrain] (no Android types). */
 object DiscoveredBrains {
     private const val MAX_NAME_CHARS = 64
+    private const val MAX_ID_CHARS = 64
     private const val MAX_PATH_CHARS = 128
     private val SAFE_PATH = Regex("^/[A-Za-z0-9._~/-]*$")
     private val ESCAPED_DECIMAL = Regex("""\\(\d{3})""")
@@ -305,7 +306,7 @@ object DiscoveredBrains {
             port = service.port,
             authRequired = txt.flag("auth"),
             version = txt.string("version")?.let(::cleanName),
-            id = txt.string("id")?.let(::cleanName),
+            id = cleanId(txt.string("id")),
         )
     }
 
@@ -364,6 +365,14 @@ object DiscoveredBrains {
             },
         ) { it.groupValues[1] }
 
+    /**
+     * A brain ID from TXT `id` or `/health` `brain_id`, cleaned the same way so the two
+     * compare equal. The brain keeps IDs non-blank and at most 64 characters; anything longer
+     * is rejected rather than truncated, so two IDs can't collide on a shared prefix.
+     */
+    fun cleanId(raw: String?): String? =
+        raw?.filter { !it.isISOControl() }?.trim()?.takeIf { it.isNotEmpty() && it.length <= MAX_ID_CHARS }
+
     private fun cleanName(raw: String?): String? {
         val cleaned = raw?.filter { !it.isISOControl() }?.trim()?.take(MAX_NAME_CHARS)?.trim()
         return cleaned?.takeIf { it.isNotEmpty() }
@@ -399,7 +408,7 @@ enum class BrainSource(val wire: String) {
     /** Found on the LAN and saved; looked for again if it stops answering (a new DHCP lease). */
     DISCOVERED("discovered"),
 
-    /** Set on purpose (`--es brain_url`). Discovery never touches it. */
+    /** Set on purpose: ADB provisioning, or `--es brain_url` on a debug build. Discovery never touches it. */
     EXPLICIT("intent");
 
     val mayDiscover: Boolean get() = this != EXPLICIT

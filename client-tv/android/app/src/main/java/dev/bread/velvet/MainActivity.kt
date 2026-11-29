@@ -5,6 +5,7 @@ package dev.bread.velvet
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaCodecList
@@ -99,6 +100,20 @@ class MainActivity :
 
     /** Shown once the adopted brain actually answers. */
     private var announceOnConnect: String? = null
+
+    /** The [PREF_PROVISION_SEQ] this activity has caught up with. */
+    private var seenProvisionSeq = 0L
+
+    /** A [recreate] is on its way; nothing else needs re-reading until it arrives. */
+    private var recreating = false
+
+    /**
+     * Hears [ProvisioningReceiver] commit while the activity is started. It's a field because
+     * SharedPreferences only holds its listeners weakly.
+     */
+    private val provisionListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == PREF_PROVISION_SEQ) catchUpWithProvisioning()
+    }
 
     private val rescan = Runnable {
         rescanPending = false
@@ -200,7 +215,10 @@ class MainActivity :
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        applyIntentExtras(intent)
+        // A recreate or restore hands back the original launch intent; its extras were
+        // applied the first time, and re-applying them would undo anything provisioned since.
+        if (savedInstanceState == null) applyIntentExtras(intent)
+        seenProvisionSeq = provisionSeq()
         profile = buildProfile()
         val choice = readBrainChoice()
         brainUrl = choice.url
@@ -227,27 +245,16 @@ class MainActivity :
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val previousAudio = profile.audioOutput
         applyIntentExtras(intent)
-        if (buildProfile().audioOutput != previousAudio) {
-            recreate()
-            return
-        }
-        val choice = readBrainChoice()
-        brainSource = choice.source
-        brainName = choice.name
-        brainId = choice.id
-        // An explicit brain always wins over whatever discovery is doing.
-        if (!brainSource.mayDiscover) stopBrainDiscovery()
-        if (choice.url != brainUrl) {
-            switchBrain(choice.url)
-        } else if (brainFailed) {
-            startBrainDiscovery() // `brain_url auto` on a brain that is not answering
-        }
+        syncSavedSettings()
     }
 
     override fun onStart() {
         super.onStart()
+        preferences().registerOnSharedPreferenceChangeListener(provisionListener)
+        // Provisioned while stopped. Before `started`, so a brain switch here doesn't connect
+        // twice: connect() below picks up the new brain.
+        catchUpWithProvisioning()
         started = true
         rescanDelayMs = RESCAN_MIN_MS
         connect()
@@ -272,6 +279,7 @@ class MainActivity :
 
     override fun onStop() {
         started = false
+        preferences().unregisterOnSharedPreferenceChangeListener(provisionListener)
         stopBrainDiscovery() // never scan, or hold the multicast lock, from the background
         cancelForStop()
         // Release before stopping the client so the final progress report goes out.
@@ -323,45 +331,61 @@ class MainActivity :
             .apply()
     }
 
+    /**
+     * `--es brain_url` / `--es audio_output` on the launch intent, for debug builds only. The
+     * activity is exported, so any app on the TV could send them; a release build ignores
+     * every extra that would change a setting and is provisioned over ADB through
+     * [ProvisioningReceiver] instead.
+     */
     private fun applyIntentExtras(intent: Intent?) {
-        val editor = preferences().edit()
-        intent?.getStringExtra(EXTRA_BRAIN_URL)?.let { raw ->
-            // The activity is exported: in a release build, only honour brain_url when
-            // launched by ADB shell (UID 2000 on API 34+), never from arbitrary TV apps.
-            val trustedCaller = BuildConfig.DEBUG ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-                    launchedFromUid == android.os.Process.SHELL_UID)
-            if (trustedCaller) {
-                if (raw.trim().equals(BRAIN_URL_AUTO, ignoreCase = true)) {
-                    // Back to zero-touch: the build default, then whatever the LAN advertises.
-                    editor.remove(PREF_BRAIN_URL)
-                        .remove(PREF_BRAIN_SOURCE)
-                        .remove(PREF_BRAIN_NAME)
-                        .remove(PREF_BRAIN_ID)
-                    return@let
-                }
-                val url = BrainUrls.normalize(raw)
-                if (url == null) {
-                    Log.w(TAG, "Ignoring invalid brain_url extra")
-                } else {
-                    editor.putString(PREF_BRAIN_URL, url)
-                        .putString(PREF_BRAIN_SOURCE, BrainSource.EXPLICIT.wire)
-                        .remove(PREF_BRAIN_NAME)
-                        .remove(PREF_BRAIN_ID)
-                }
-            } else {
-                Log.w(TAG, "Ignoring brain_url extra in a release build")
-            }
+        intent ?: return
+        val parsed = Provisioning.parse(intent)
+        if (parsed is Provisioning.Parsed.Invalid && parsed.error == Provisioning.NOTHING_TO_PROVISION) return
+        if (!launchExtrasAllowed()) {
+            Log.w(TAG, "Ignoring launch extras in a release build; provision over ADB with ${ProvisioningReceiver.ACTION_PROVISION}")
+            val keys = (parsed as? Provisioning.Parsed.Valid)?.request?.keys
+            VelvetStateLog.emit("launch_extras_ignored", "extras" to keys?.let { JSONArray(it) })
+            return
         }
-        intent?.getStringExtra(EXTRA_AUDIO_OUTPUT)?.let { raw ->
-            // "auto" (or anything unknown) goes back to the device preset.
-            if (AudioOutput.fromWire(raw) == null) {
-                editor.remove(PREF_AUDIO_OUTPUT)
-            } else {
-                editor.putString(PREF_AUDIO_OUTPUT, raw)
-            }
+        when (parsed) {
+            is Provisioning.Parsed.Invalid -> Log.w(TAG, "Ignoring launch extras: ${parsed.message}")
+            // The caller re-reads preferences straight after, so an in-memory apply is enough.
+            is Provisioning.Parsed.Valid -> Provisioning.save(preferences(), parsed.request, durable = false)
         }
-        editor.apply()
+    }
+
+    private fun provisionSeq(): Long = preferences().getLong(PREF_PROVISION_SEQ, 0L)
+
+    /** Applies whatever [ProvisioningReceiver] saved since this activity last looked. */
+    private fun catchUpWithProvisioning() {
+        val seq = provisionSeq()
+        if (seq == seenProvisionSeq) return
+        seenProvisionSeq = seq
+        syncSavedSettings()
+    }
+
+    /**
+     * Re-reads the saved brain and audio output after launch extras or provisioning changed
+     * them. A different audio output rebuilds the activity, since the player is set up for one.
+     */
+    private fun syncSavedSettings() {
+        if (recreating) return
+        if (buildProfile().audioOutput != profile.audioOutput) {
+            recreating = true
+            recreate()
+            return
+        }
+        val choice = readBrainChoice()
+        brainSource = choice.source
+        brainName = choice.name
+        brainId = choice.id
+        // An explicit brain always wins over whatever discovery is doing.
+        if (!brainSource.mayDiscover) stopBrainDiscovery()
+        if (choice.url != brainUrl) {
+            switchBrain(choice.url)
+        } else if (brainFailed) {
+            startBrainDiscovery() // `brain_url auto` on a brain that is not answering
+        }
     }
 
     private data class BrainChoice(
@@ -565,11 +589,21 @@ class MainActivity :
         }
         if (found.url == brainUrl) return // the one already being tried; its retries will reach it
         val generation = discoveryGeneration
-        // Only a brain that really answers may replace the configured one.
-        brain.probeHealth(found.url) { healthy ->
+        // Only a brain that really answers, as the brain it advertised, may replace the configured one.
+        brain.probeHealth(found.url) { reply ->
             if (generation != discoveryGeneration || !started) return@probeHealth
-            VelvetStateLog.emit("brain_probe", "name" to found.name, "url" to found.url, "healthy" to healthy)
-            if (healthy) onBrainVerified(found)
+            val verified = reply?.let { HealthReplies.verify(found, it) }
+            VelvetStateLog.emit(
+                "brain_probe",
+                "name" to found.name, "url" to found.url, "healthy" to (verified != null),
+                "brain_id" to reply?.brainId,
+                "reason" to when {
+                    reply == null -> "unhealthy"
+                    verified == null -> "brain_id_mismatch"
+                    else -> null
+                },
+            )
+            if (verified != null) onBrainVerified(verified)
         }
     }
 
@@ -1654,17 +1688,28 @@ class MainActivity :
     }
 
     companion object {
-        const val EXTRA_BRAIN_URL = "brain_url"
-        const val EXTRA_AUDIO_OUTPUT = "audio_output"
+        /** Launch extras, honoured by debug builds only; see [ProvisioningReceiver]. */
+        const val EXTRA_BRAIN_URL = ProvisioningReceiver.EXTRA_BRAIN_URL
+        const val EXTRA_AUDIO_OUTPUT = ProvisioningReceiver.EXTRA_AUDIO_OUTPUT
 
         /** `--es brain_url auto` (debug builds): forget the saved brain and discover one. */
-        const val BRAIN_URL_AUTO = "auto"
+        const val BRAIN_URL_AUTO = ProvisioningReceiver.VALUE_AUTO
 
         internal const val PREFS = "velvet"
         internal const val PREF_BRAIN_URL = "brain_url"
         internal const val PREF_BRAIN_SOURCE = "brain_source"
         internal const val PREF_BRAIN_NAME = "brain_name"
         internal const val PREF_BRAIN_ID = "brain_id"
+        internal const val PREF_AUDIO_OUTPUT = "audio_output"
+
+        /** Bumped by every [ProvisioningReceiver] commit, so a running activity knows to re-read. */
+        internal const val PREF_PROVISION_SEQ = "provision_seq"
+
+        /**
+         * Whether launch extras may change settings: debug builds only. Tests switch it off
+         * to run the activity the way a release build does.
+         */
+        internal var launchExtrasAllowed: () -> Boolean = { BuildConfig.DEBUG }
 
         /** Builds the LAN browser. Tests swap in a fake platform; production uses NsdManager. */
         internal var discoveryFactory: (Context, BrainDiscovery.Listener) -> BrainDiscovery =
@@ -1674,7 +1719,6 @@ class MainActivity :
         internal var defaultBrainUrl: () -> String = { BuildConfig.DEFAULT_BRAIN_URL }
 
         private const val TAG = "VelvetMain"
-        private const val PREF_AUDIO_OUTPUT = "audio_output"
         private const val PREF_DEVICE_ID = "device_id"
         private const val PREF_SUB_STYLE = "sub_style"
         private const val PREF_SUB_SIZE = "sub_size"
