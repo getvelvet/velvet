@@ -1,3 +1,4 @@
+pub mod cli;
 pub mod config;
 pub mod demo;
 mod embed;
@@ -192,6 +193,7 @@ impl BrainState {
         change(&mut effective)?;
         if persist {
             // Keep unrelated volatile and environment credentials out of the file.
+            let _file_lock = config::lock_for_update(&self.config.secrets_path)?;
             let mut persisted = config::read_secrets_file(&self.config.secrets_path)?;
             change(&mut persisted)?;
             config::write_secrets_atomic(&self.config.secrets_path, &persisted)?;

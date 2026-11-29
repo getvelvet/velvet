@@ -10,6 +10,7 @@ axum.workspace = true
 chrono.workspace = true
 futures.workspace = true
 getrandom = "0.4"
+if-addrs = "0.15"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 reqwest.workspace = true
 serde.workspace = true
@@ -21,6 +22,7 @@ toml_edit = "0.25"
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+turso.workspace = true
 url.workspace = true
 uuid.workspace = true
 velvet-artwork = { path = "../velvet-artwork" }

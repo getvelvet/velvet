@@ -1,0 +1,649 @@
+//! Machine-readable command line entry points for the brain.
+mod auth;
+mod config_cmd;
+mod doctor;
+mod import;
+mod init;
+mod service;
+mod tv;
+
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::config::{BrainConfig, CliOptions};
+
+const HELP: &str = "Usage: velvet-brain [COMMAND] [OPTIONS]
+
+Commands:
+  serve                     Run the brain (default)
+  init                      Create local config and secrets files
+  doctor                    Inspect setup, providers, and devices
+  config get|set            Read effective config or edit velvet.toml
+  auth realdebrid|trakt      Authorize a provider using a device code
+  setup-url                 Mint a short-lived browser setup link
+  service install           Install a per-user background service
+  tv discover|sideload      Find TVs or install the Velvet APK
+  import redlight|json      Import watch history
+
+Options:
+  --config PATH             Config file (default: ./velvet.toml)
+  --json                    Write one JSON result to stdout
+  -h, --help                Show help (also available on each command)
+  -V, --version             Print version";
+
+pub enum Command {
+    Serve(CliOptions),
+    Init,
+    Doctor {
+        brain: Option<Url>,
+        probe: bool,
+    },
+    ConfigGet(Option<config_cmd::Key>),
+    ConfigSet(config_cmd::Key, toml_edit::Value),
+    Auth {
+        brain: Option<Url>,
+        provider: String,
+        request: velvet_proto::DeviceAuthStartRequest,
+        no_wait: bool,
+    },
+    SetupUrl(Option<Url>),
+    Service {
+        kind: Option<service::Kind>,
+        print_only: bool,
+    },
+    TvDiscover,
+    TvSideload {
+        host: String,
+        apk: Option<PathBuf>,
+        brain_url: Option<Url>,
+    },
+    Import(import::Options),
+    Help(&'static str),
+    Version,
+}
+
+pub struct Invocation {
+    pub command: Command,
+    pub json: bool,
+    config_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+struct Spec {
+    name: &'static str,
+    usage: &'static str,
+    options: &'static [&'static str],
+    flags: &'static [&'static str],
+}
+
+const SPECS: &[Spec] = &[
+    Spec {
+        name: "serve",
+        usage: "serve [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--no-web-remote]",
+        options: &["--bind", "--data-dir", "--plugins-dir"],
+        flags: &["--no-web-remote"],
+    },
+    Spec {
+        name: "init",
+        usage: "init",
+        options: &[],
+        flags: &[],
+    },
+    Spec {
+        name: "doctor",
+        usage: "doctor [--brain URL] [--probe]",
+        options: &["--brain"],
+        flags: &["--probe"],
+    },
+    Spec {
+        name: "config",
+        usage: "config get [KEY]\n       velvet-brain config set KEY VALUE",
+        options: &[],
+        flags: &[],
+    },
+    Spec {
+        name: "auth",
+        usage: "auth <realdebrid|trakt> [--brain URL] [--client-id ID] [--client-secret SECRET] [--no-wait]",
+        options: &["--brain", "--client-id", "--client-secret"],
+        flags: &["--no-wait"],
+    },
+    Spec {
+        name: "setup-url",
+        usage: "setup-url [--brain URL]",
+        options: &["--brain"],
+        flags: &[],
+    },
+    Spec {
+        name: "service",
+        usage: "service install [--systemd|--launchd] [--print-only]",
+        options: &[],
+        flags: &["--systemd", "--launchd", "--print-only"],
+    },
+    Spec {
+        name: "tv",
+        usage: "tv discover\n       velvet-brain tv sideload HOST [--apk PATH] [--brain-url URL]",
+        options: &["--apk", "--brain-url"],
+        flags: &[],
+    },
+    Spec {
+        name: "import",
+        usage: "import <redlight|json> PATH [--brain URL] [--dry-run] [--batch-size N] [--dump-json PATH] [--token TOKEN]\n       Use - for JSON input on stdin. VELVET_TOKEN can supply a bearer token.",
+        options: &["--brain", "--batch-size", "--dump-json", "--token"],
+        flags: &["--dry-run"],
+    },
+];
+
+impl Invocation {
+    pub fn parse(args: &[String]) -> Result<Self> {
+        let mut spec = None;
+        let mut positionals = Vec::new();
+        let mut options = HashMap::new();
+        let mut json = false;
+        let mut positional_only = false;
+        let mut help = false;
+        let mut version = false;
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            if !positional_only {
+                match arg.as_str() {
+                    "--" => {
+                        positional_only = true;
+                        continue;
+                    }
+                    "--help" | "-h" => {
+                        help = true;
+                        continue;
+                    }
+                    "--version" | "-V" => {
+                        version = true;
+                        continue;
+                    }
+                    "--json" => {
+                        json = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+                let signed_number = arg.strip_prefix('-').is_some_and(|tail| {
+                    !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())
+                });
+                if arg.starts_with('-') && arg != "-" && !signed_number {
+                    let (name, attached) = arg
+                        .split_once('=')
+                        .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+                    let candidate: &Spec = spec.unwrap_or(&SPECS[0]);
+                    let option = std::iter::once(&"--config")
+                        .chain(candidate.options)
+                        .find(|key| **key == name);
+                    if let Some(&key) = option {
+                        let value = attached
+                            .or_else(|| {
+                                args.next()
+                                    .map(String::as_str)
+                                    .filter(|value| !value.starts_with("--"))
+                            })
+                            .filter(|value| !value.is_empty())
+                            .with_context(|| format!("{key} requires a value"))?;
+                        options.insert(key, value.to_owned());
+                    } else if let Some(&key) = candidate
+                        .flags
+                        .iter()
+                        .find(|key| **key == name && attached.is_none())
+                    {
+                        options.insert(key, String::new());
+                    } else {
+                        bail!("unknown option or option is out of place");
+                    }
+                    continue;
+                }
+            }
+            if spec.is_none() {
+                spec = Some(
+                    SPECS
+                        .iter()
+                        .find(|entry| entry.name == arg)
+                        .context("unknown command")?,
+                );
+            } else {
+                positionals.push(arg.as_str());
+            }
+        }
+
+        let config_path = options.remove("--config").map(PathBuf::from);
+        let command = if help {
+            Command::Help(spec.map_or(HELP, |entry| entry.usage))
+        } else if version {
+            Command::Version
+        } else {
+            let spec = spec.unwrap_or(&SPECS[0]);
+            if options
+                .keys()
+                .any(|k| !spec.options.contains(k) && !spec.flags.contains(k))
+            {
+                bail!("serve options are only available with serve");
+            }
+            match (spec.name, positionals.as_slice()) {
+                ("serve", []) => Command::Serve(CliOptions {
+                    config_path: config_path.clone(),
+                    bind_addr: options.remove("--bind"),
+                    data_dir: options.remove("--data-dir").map(PathBuf::from),
+                    plugins_dir: options.remove("--plugins-dir").map(PathBuf::from),
+                    no_web_remote: options.contains_key("--no-web-remote"),
+                }),
+                ("init", []) => Command::Init,
+                ("doctor", []) => Command::Doctor {
+                    brain: take_url(&mut options, "--brain")?,
+                    probe: options.contains_key("--probe"),
+                },
+                ("config", ["get"]) => Command::ConfigGet(None),
+                ("config", ["get", key]) => Command::ConfigGet(Some(key.parse()?)),
+                ("config", ["set", key, value]) => {
+                    let key: config_cmd::Key = key.parse()?;
+                    Command::ConfigSet(key, key.parse_value(value)?)
+                }
+                ("auth", [provider @ ("realdebrid" | "trakt")]) => Command::Auth {
+                    brain: take_url(&mut options, "--brain")?,
+                    provider: (*provider).into(),
+                    request: velvet_proto::DeviceAuthStartRequest {
+                        client_id: options.remove("--client-id"),
+                        client_secret: options.remove("--client-secret"),
+                    },
+                    no_wait: options.contains_key("--no-wait"),
+                },
+                ("setup-url", []) => Command::SetupUrl(take_url(&mut options, "--brain")?),
+                ("service", ["install"]) => Command::Service {
+                    kind: match (
+                        options.contains_key("--systemd"),
+                        options.contains_key("--launchd"),
+                    ) {
+                        (true, true) => bail!("choose only one of --systemd or --launchd"),
+                        (true, false) => Some(service::Kind::Systemd),
+                        (false, true) => Some(service::Kind::Launchd),
+                        _ => None,
+                    },
+                    print_only: options.contains_key("--print-only"),
+                },
+                ("tv", ["discover"]) if options.is_empty() => Command::TvDiscover,
+                ("tv", ["sideload", host]) => Command::TvSideload {
+                    host: tv::serial(host)?,
+                    apk: options.remove("--apk").map(PathBuf::from),
+                    brain_url: take_url(&mut options, "--brain-url")?,
+                },
+                ("import", [format @ ("redlight" | "json"), path]) => {
+                    let batch_size = options
+                        .get("--batch-size")
+                        .map_or(Some(500), |raw| raw.parse::<usize>().ok())
+                        .filter(|n| (1..=5_000).contains(n))
+                        .context("--batch-size must be an integer between 1 and 5000")?;
+                    let dump_json = options.remove("--dump-json").map(PathBuf::from);
+                    if json && dump_json.as_deref() == Some(Path::new("-")) {
+                        bail!("use --dump-json PATH with --json to keep stdout as one result");
+                    }
+                    Command::Import(import::Options {
+                        format: if *format == "redlight" {
+                            import::Format::Redlight
+                        } else {
+                            import::Format::Json
+                        },
+                        path: PathBuf::from(path),
+                        brain: take_url(&mut options, "--brain")?,
+                        dry_run: options.contains_key("--dry-run"),
+                        batch_size,
+                        dump_json,
+                        token: options.remove("--token"),
+                    })
+                }
+                _ => bail!(
+                    "usage: velvet-brain {} [--config PATH] [--json]",
+                    spec.usage
+                ),
+            }
+        };
+        Ok(Self {
+            command,
+            json,
+            config_path,
+        })
+    }
+
+    pub async fn run(self) -> Result<u8> {
+        let Self {
+            command,
+            json,
+            config_path,
+        } = self;
+        let cli = CliOptions {
+            config_path,
+            ..Default::default()
+        };
+        let result = match command {
+            Command::Serve(_) => bail!("serve must be dispatched by the binary"),
+            Command::Init => init::run(&cli)?,
+            Command::Doctor { brain, probe } => doctor::run(&cli, brain, probe).await?,
+            Command::ConfigGet(key) => config_cmd::get(&cli, key)?,
+            Command::ConfigSet(key, value) => config_cmd::set(&cli, key, value)?,
+            Command::Auth {
+                brain,
+                provider,
+                request,
+                no_wait,
+            } => auth::run(&cli, brain, provider, request, no_wait).await?,
+            Command::SetupUrl(brain) => auth::setup_url(&cli, brain).await?,
+            Command::Service { kind, print_only } => {
+                service::install(&cli, kind, print_only).await?
+            }
+            Command::TvDiscover => tv::discover().await?,
+            Command::TvSideload {
+                host,
+                apk,
+                brain_url,
+            } => tv::sideload(host, apk, brain_url).await?,
+            Command::Import(options) => import::run(&cli, options).await?,
+            Command::Help(usage) => {
+                return print(
+                    json,
+                    json!({"help": help_text(usage)}),
+                    Some(help_text(usage)),
+                )
+                .map(|_| 0);
+            }
+            Command::Version => {
+                let version = env!("CARGO_PKG_VERSION");
+                return print(
+                    json,
+                    json!({"version": version}),
+                    Some(format!("velvet-brain {version}")),
+                )
+                .map(|_| 0);
+            }
+        };
+        if !json && result.summary_to_stderr {
+            eprintln!("{}", serde_json::to_string_pretty(&result.value)?);
+        } else {
+            print(json, result.value, result.human)?;
+        }
+        Ok(result.code)
+    }
+}
+
+fn help_text(usage: &str) -> String {
+    if usage == HELP {
+        HELP.into()
+    } else {
+        format!("Usage: velvet-brain {usage}\n\nOptions: --config PATH, --json, --help, --version")
+    }
+}
+
+struct Output {
+    value: Value,
+    code: u8,
+    human: Option<String>,
+    summary_to_stderr: bool,
+}
+
+impl Output {
+    fn new(value: impl Serialize) -> Result<Self> {
+        Ok(Self {
+            value: serde_json::to_value(value)?,
+            code: 0,
+            human: None,
+            summary_to_stderr: false,
+        })
+    }
+
+    fn failed(mut self, failed: bool) -> Self {
+        self.code = u8::from(failed);
+        self
+    }
+
+    fn human(mut self, text: String) -> Self {
+        self.human = Some(text);
+        self
+    }
+}
+
+pub fn print(json: bool, value: Value, human: Option<String>) -> Result<()> {
+    let out = io::stdout();
+    let mut out = out.lock();
+    if json {
+        serde_json::to_writer(&mut out, &value)?;
+    } else if let Some(text) = human {
+        out.write_all(text.trim_end().as_bytes())?;
+    } else {
+        serde_json::to_writer_pretty(&mut out, &value)?;
+    }
+    writeln!(out)?;
+    out.flush()?;
+    Ok(())
+}
+
+pub fn print_error(json: bool, usage: bool, error: &anyhow::Error) {
+    let hint = if usage {
+        "Run velvet-brain --help for usage."
+    } else {
+        "Run velvet-brain doctor --json to inspect local setup."
+    };
+    if json {
+        let code = if usage {
+            "usage_error"
+        } else {
+            "command_failed"
+        };
+        let _ = print(
+            true,
+            json!({"code": code, "error": format!("{error:#}"), "hint": hint}),
+            None,
+        );
+    } else {
+        eprintln!("Error: {error:#}\n{hint}");
+    }
+}
+
+fn config_path(cli: &CliOptions) -> &Path {
+    cli.config_path
+        .as_deref()
+        .unwrap_or_else(|| Path::new("velvet.toml"))
+}
+
+fn absolute(path: &Path) -> Result<PathBuf> {
+    Ok(std::path::absolute(path)?)
+}
+
+fn http_url(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw).map_err(|_| anyhow!("expected an HTTP(S) URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("expected an HTTP(S) URL without credentials, query, or fragment");
+    }
+    Ok(url)
+}
+
+fn take_url(options: &mut HashMap<&str, String>, key: &str) -> Result<Option<Url>> {
+    options
+        .remove(key)
+        .map(|raw| http_url(&raw).with_context(|| format!("invalid {key}")))
+        .transpose()
+}
+
+fn local_url(config: &BrainConfig) -> Url {
+    let port = config
+        .bind_addr
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .unwrap_or(7420);
+    let loopback = if config.bind_addr.starts_with('[') {
+        "[::1]"
+    } else {
+        "127.0.0.1"
+    };
+    Url::parse(&format!("http://{loopback}:{port}")).expect("valid numeric loopback and port")
+}
+
+struct BrainClient {
+    client: Client,
+    base: Url,
+    token: Option<String>,
+}
+
+impl BrainClient {
+    fn new(base: Url) -> Result<Self> {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .context("could not initialize HTTP client")?;
+        let token = std::env::var("VELVET_TOKEN")
+            .ok()
+            .filter(|token| !token.trim().is_empty());
+        Ok(Self {
+            client,
+            base,
+            token,
+        })
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> RequestBuilder {
+        let mut target = self.base.clone();
+        target.set_path(&format!(
+            "{}{}",
+            self.base.path().trim_end_matches('/'),
+            path
+        ));
+        let request = self.client.request(method, target);
+        match &self.token {
+            Some(token) => request.bearer_auth(token.trim()),
+            None => request,
+        }
+    }
+}
+
+fn http_error(status: StatusCode, action: &str) -> anyhow::Error {
+    let hint = match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            " Use the brain host or supply a paired bearer token through VELVET_TOKEN."
+        }
+        StatusCode::NOT_FOUND => " Verify the brain URL and version.",
+        StatusCode::TOO_MANY_REQUESTS => " Wait before retrying.",
+        _ => "",
+    };
+    anyhow!("{action} failed (HTTP {}).{hint}", status.as_u16())
+}
+
+async fn response_json<T: DeserializeOwned>(response: Response, action: &str) -> Result<T> {
+    if !response.status().is_success() {
+        return Err(http_error(response.status(), action));
+    }
+    // Transport errors and untrusted upstream response bodies may contain secrets.
+    let mut response = response;
+    let mut body = Vec::new();
+    const LIMIT: usize = 4 * 1024 * 1024;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow!("could not read {action} response"))?
+    {
+        if chunk.len() > LIMIT - body.len() {
+            bail!("{action} response exceeded the size limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| anyhow!("invalid {action} response"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Invocation> {
+        Invocation::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn parses_command_specific_defaults_and_common_options() {
+        let parse_command = |args: &[&str]| parse(args).unwrap().command;
+        assert!(matches!(parse_command(&[]), Command::Serve(_)));
+        assert!(matches!(parse_command(&["init"]), Command::Init));
+        assert!(matches!(
+            parse_command(&["doctor"]),
+            Command::Doctor {
+                brain: None,
+                probe: false
+            }
+        ));
+        assert!(matches!(
+            parse_command(&["config", "get"]),
+            Command::ConfigGet(None)
+        ));
+        assert!(matches!(
+            parse_command(&["auth", "realdebrid"]),
+            Command::Auth { no_wait: false, .. }
+        ));
+        assert!(matches!(
+            parse_command(&["setup-url"]),
+            Command::SetupUrl(None)
+        ));
+        assert!(matches!(
+            parse_command(&["service", "install"]),
+            Command::Service {
+                kind: None,
+                print_only: false
+            }
+        ));
+        assert!(matches!(
+            parse_command(&["tv", "discover"]),
+            Command::TvDiscover
+        ));
+        assert!(
+            matches!(parse_command(&["tv", "sideload", "tv"]), Command::TvSideload { host, .. } if host == "tv:5555")
+        );
+        assert!(matches!(
+            parse_command(&["import", "json", "-"]),
+            Command::Import(import::Options {
+                batch_size: 500,
+                ..
+            })
+        ));
+
+        let invocation = parse(&["--json", "doctor", "--config=some path", "--probe"]).unwrap();
+        assert!(invocation.json);
+        assert_eq!(
+            invocation.config_path.as_deref(),
+            Some(Path::new("some path"))
+        );
+        assert!(matches!(
+            invocation.command,
+            Command::Doctor { probe: true, .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_cross_command_options_and_invalid_config_values() {
+        assert!(parse(&["--bind", "123", "doctor"]).is_err());
+        assert!(parse(&["tv", "discover", "--apk", "app.apk"]).is_err());
+        assert!(parse(&["auth", "tmdb"]).is_err());
+        assert!(parse(&["import", "json", "-", "--batch-size", "5001"]).is_err());
+        let error = parse(&["config", "set", "catalog.warm_interval_mins", "-1"])
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("nonnegative integer"));
+        assert!(matches!(
+            parse(&["config", "set", "brain.name", "--", "--json"]).unwrap().command,
+            Command::ConfigSet(_, key) if key.as_str() == Some("--json")
+        ));
+    }
+}

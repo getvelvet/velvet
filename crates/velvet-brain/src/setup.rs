@@ -108,26 +108,9 @@ impl BrainState {
         provider: &str,
         request: DeviceAuthStartRequest,
     ) -> Result<DeviceAuthStartResponse, DeviceAuthError> {
-        let provider = match provider {
-            "realdebrid" => Provider::RealDebrid,
-            "trakt" => {
-                let secrets = self.secrets.read().unwrap();
-                let client_id = request
-                    .client_id
-                    .as_deref()
-                    .or_else(|| secret_for_slot("trakt", &secrets));
-                let client_secret = request
-                    .client_secret
-                    .as_deref()
-                    .or_else(|| secret_for_slot("trakt_client_secret", &secrets));
-                Provider::Trakt {
-                    client_id: checked_credential(client_id)
-                        .ok_or(DeviceAuthError::TraktCredentials)?,
-                    client_secret: checked_credential(client_secret)
-                        .ok_or(DeviceAuthError::TraktCredentials)?,
-                }
-            }
-            _ => return Err(DeviceAuthError::InvalidProvider),
+        let provider = {
+            let secrets = self.secrets.read().unwrap();
+            Provider::configured(provider, request, &secrets)?
         };
         self.device_auth.start(&self.provider_http, provider).await
     }
@@ -143,22 +126,7 @@ impl BrainState {
                 provider,
                 session_id,
                 |provider, access_token| {
-                    self.change_secrets(true, |secrets| {
-                        config::set_secret_slot(
-                            secrets,
-                            provider.slot(),
-                            Some(match provider {
-                                Provider::RealDebrid => access_token.to_owned(),
-                                Provider::Trakt { client_id, .. } => client_id.clone(),
-                            }),
-                        )?;
-                        if matches!(provider, Provider::Trakt { .. }) {
-                            secrets
-                                .extra_slots
-                                .insert("trakt_access_token".into(), access_token.to_owned());
-                        }
-                        Ok(())
-                    })
+                    self.change_secrets(true, |secrets| provider.save(secrets, access_token))
                 },
             )
             .await
@@ -174,7 +142,7 @@ pub enum DeviceAuthError {
     Storage,
 }
 
-enum Provider {
+pub(crate) enum Provider {
     RealDebrid,
     Trakt {
         client_id: String,
@@ -183,6 +151,54 @@ enum Provider {
 }
 
 impl Provider {
+    pub(crate) fn configured(
+        provider: &str,
+        request: DeviceAuthStartRequest,
+        secrets: &velvet_plugins::SecretConfig,
+    ) -> Result<Self, DeviceAuthError> {
+        match provider {
+            "realdebrid" => Ok(Self::RealDebrid),
+            "trakt" => {
+                let client_id = request
+                    .client_id
+                    .as_deref()
+                    .or_else(|| secret_for_slot("trakt", secrets));
+                let client_secret = request
+                    .client_secret
+                    .as_deref()
+                    .or_else(|| secret_for_slot("trakt_client_secret", secrets));
+                Ok(Self::Trakt {
+                    client_id: checked_credential(client_id)
+                        .ok_or(DeviceAuthError::TraktCredentials)?,
+                    client_secret: checked_credential(client_secret)
+                        .ok_or(DeviceAuthError::TraktCredentials)?,
+                })
+            }
+            _ => Err(DeviceAuthError::InvalidProvider),
+        }
+    }
+
+    pub(crate) fn save(
+        &self,
+        secrets: &mut velvet_plugins::SecretConfig,
+        access_token: &str,
+    ) -> Result<()> {
+        config::set_secret_slot(
+            secrets,
+            self.slot(),
+            Some(match self {
+                Self::RealDebrid => access_token.to_owned(),
+                Self::Trakt { client_id, .. } => client_id.clone(),
+            }),
+        )?;
+        if matches!(self, Self::Trakt { .. }) {
+            secrets
+                .extra_slots
+                .insert("trakt_access_token".into(), access_token.to_owned());
+        }
+        Ok(())
+    }
+
     fn slot(&self) -> &'static str {
         match self {
             Self::RealDebrid => "realdebrid",
@@ -260,7 +276,7 @@ struct AccessToken {
 }
 
 impl DeviceAuth {
-    async fn start(
+    pub(crate) async fn start(
         &self,
         http: &Client,
         provider: Provider,
@@ -331,7 +347,7 @@ impl DeviceAuth {
         })
     }
 
-    async fn poll(
+    pub(crate) async fn poll(
         &self,
         http: &Client,
         provider: &str,
