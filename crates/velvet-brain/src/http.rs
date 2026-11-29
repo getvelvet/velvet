@@ -32,7 +32,8 @@ use velvet_db::EnrolledRole;
 use velvet_plugins::ResolvedPlayback;
 use velvet_proto::{
     ApiErrorBody, DeviceProfile, MediaItem, MediaKind, RemoteEvent, StreamCandidate,
-    StreamResolveRequest, TrailerResponse, WatchProgress,
+    StreamResolveRequest, SubtitleSearchRequest, SubtitleSearchResponse, TrailerResponse,
+    WatchProgress,
 };
 
 use crate::{BrainState, ClientAccess, DeviceRegistration};
@@ -128,6 +129,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/media/{id}", get(media_detail))
         .route("/api/v1/streams/resolve", post(resolve_stream))
         .route("/api/v1/streams/play", post(play_stream))
+        .route("/api/v1/subtitles/search", post(search_subtitles))
         .route("/api/v1/trailer/{kind}/{tmdb_id}", get(trailer))
         .route("/api/v1/progress", post(progress))
         .route("/api/v1/progress/batch", post(progress_batch))
@@ -148,6 +150,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         // client (OkHttp, Coil, browsers) caches one immutable copy per URL.
         // Same-origin and cross-origin <img> loads never need CORS.
         .route("/api/v1/artwork/{variant}/{filename}", get(artwork))
+        .route("/api/v1/subtitles/file/{filename}", get(subtitle_file))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_trusted_host,
@@ -255,6 +258,7 @@ fn auth_exempt(path: &str) -> bool {
         || path == "/remote"
         || path.starts_with("/remote/")
         || path.starts_with("/api/v1/artwork/")
+        || path.starts_with("/api/v1/subtitles/file/")
 }
 
 fn bearer_token_from_headers(headers: &HeaderMap) -> Option<String> {
@@ -631,6 +635,43 @@ async fn resolve_stream(
         .await
         .map(Json)
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+}
+
+async fn search_subtitles(
+    State(state): State<Arc<BrainState>>,
+    Json(request): Json<SubtitleSearchRequest>,
+) -> Result<Json<SubtitleSearchResponse>, ApiError> {
+    state
+        .search_subtitles(request)
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
+}
+
+async fn subtitle_file(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(filename): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let Some((mime, bytes)) = state
+        .subtitles
+        .fetch_file(&filename)
+        .await
+        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?
+    else {
+        return Err(api_error(StatusCode::NOT_FOUND, "subtitle not found"));
+    };
+    let content_type = format!("{mime}; charset=utf-8");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("text/plain; charset=utf-8")),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    Ok((StatusCode::OK, headers, Body::from(bytes)).into_response())
 }
 
 #[derive(Debug, Deserialize)]

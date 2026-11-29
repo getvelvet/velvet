@@ -897,6 +897,18 @@
     setText($("now-title"), playing.title || "Untitled");
     setText($("now-subtitle"), playing.subtitle || "");
     renderBadges(playing.stream_badge || "");
+    const audioValue = $("audio-track-value");
+    if (audioValue) {
+      const label = (playing.audio_track || "").trim();
+      setText(audioValue, label);
+      audioValue.hidden = !label;
+    }
+    const subValue = $("subtitle-track-value");
+    if (subValue) {
+      const label = (playing.subtitle_track || "").trim();
+      setText(subValue, label);
+      subValue.hidden = !label;
+    }
     showArtwork(playing.media_id || null);
     setAttr(playPauseIcon, "href", playing.paused ? "#i-play" : "#i-pause");
     setAttr(playPauseButton, "aria-label", playing.paused ? "Play" : "Pause");
