@@ -143,17 +143,23 @@
   }
 
   /**
-   * Parse `/remote#setup?token=...`, `/remote?setup_token=...`, `/remote#diagnostics`,
-   * and `/remote#pair=123456`, returning a redacted URL with secrets stripped.
+   * Parse `/remote#setup?token=...` (or `#setup&token=...`), `/remote#diagnostics`, and
+   * `/remote#pair=123456`, returning a redacted URL with secrets stripped.
+   *
+   * Setup tokens are read from the URL fragment only. A fragment never leaves the browser, so
+   * the token stays out of HTTP request lines, preload requests, proxy/access logs, and
+   * Referer headers. A legacy `?setup_token=` query parameter is never used as a credential:
+   * by the time this code runs it has already been sent to the server, so it is only scrubbed
+   * from the address bar and history, and the user is asked for a fresh fragment link.
    */
   function parseLocationIntent(pathname, search, hash) {
     const searchParams = new URLSearchParams(search || "");
-    const querySetupToken = searchParams.get("setup_token");
-    if (searchParams.has("setup_token")) searchParams.delete("setup_token");
+    const rejectedQueryToken = searchParams.has("setup_token");
+    searchParams.delete("setup_token");
 
-    let openSetup = Boolean(querySetupToken);
+    let openSetup = rejectedQueryToken;
     let initialTab = "setup";
-    let extractedSetupToken = querySetupToken ? querySetupToken.trim() : null;
+    let extractedSetupToken = null;
     let pairCode = null;
     let cleanHash = hash || "";
 
@@ -216,6 +222,7 @@
       openSetup,
       initialTab,
       setupToken: extractedSetupToken || null,
+      rejectedQueryToken,
       pairCode,
       cleanUrl,
       shouldReplace: cleanUrl !== currentUrl,
@@ -1393,6 +1400,10 @@
   }
 
   function updateTokenGate() {
+    // A rejected legacy link only matters when this brain actually requires a setup token.
+    if (setupTokenPromptReason?.legacyLink && setupStatus && !setupStatus.setup_token_required) {
+      setupTokenPromptReason = null;
+    }
     const gate = $("setup-token-gate");
     const needsToken = Boolean(setupTokenPromptReason || (setupStatus?.setup_token_required && !setupToken));
     gate.hidden = !needsToken;
@@ -2952,6 +2963,13 @@
     if (intent.setupToken) setSetupToken(intent.setupToken);
     if (intent.shouldReplace) {
       history.replaceState(null, "", intent.cleanUrl);
+    }
+    if (intent.rejectedQueryToken && !intent.setupToken && !setupToken) {
+      setupTokenPromptReason = {
+        legacyLink: true,
+        error: "This setup link put its token in the page address, where it can end up in server logs, so Velvet ignored it.",
+        hint: "Run velvet-brain setup-url on your brain host for a fresh link (it ends in #setup?token=…).",
+      };
     }
     if (intent.pairCode) {
       await exchangePairCode(intent.pairCode);

@@ -30,14 +30,21 @@ Credentials reach the brain through exactly two channels, both of which keep the
 | Provider kind | Channel | Command |
 | --- | --- | --- |
 | OAuth device code (`realdebrid`, `trakt`) | User approves on the provider's site with a short code | `velvet-brain auth <provider> --json` |
-| API key (`tmdb`, `premiumize`, `torbox`, `alldebrid`, `mdblist`) | User pastes into the brain's own web page | `velvet-brain setup-url --json` → `/remote#setup?token=…` |
+| API key (`tmdb`, `premiumize`, `torbox`, `alldebrid`, `mdblist`) | User pastes into the brain's own web page | `velvet-brain setup-url --json` → `/remote#setup?token=…` (token in the `#` fragment only) |
 
 Also:
 
 - Never `cat`, `grep`, print, copy, or upload `secrets.toml`. `doctor` tells you everything you need
   (configured / ok / invalid) without values.
+- Never print or copy `<data_dir>/admin.token`. The CLI and `velvet-brain mcp` read it themselves
+  (see Ground rules).
 - Never put keys in command-line arguments, environment variables, compose files, or shell history on
-  the user's behalf.
+  the user's behalf. No `velvet-brain` flag takes a secret (`--token`, `--setup-token`, and
+  `--client-secret` no longer exist). Credentials for a remote brain come from environment variables
+  the **user** sets: `VELVET_ADMIN_TOKEN`, `VELVET_BEARER_TOKEN` (or `VELVET_TOKEN`),
+  `VELVET_SETUP_TOKEN`, and `VELVET_TRAKT_CLIENT_SECRET`.
+- Setup links carry their token after `#` (`/remote#setup?token=…`), so it never reaches a server log.
+  The web remote ignores old `?setup_token=…` links; mint a fresh one instead.
 - If the user pastes a key anyway: don't repeat it, don't use it. Tell them it's now in the chat
   transcript, suggest rotating it at the provider, and hand them a setup URL for the new one.
 
@@ -50,6 +57,13 @@ Also:
   or installing an app on a TV. Explain what and why in one sentence.
 - **Prebuilt beats source.** Install a release binary or the Docker image. Build from source only if
   the user explicitly wants a development setup.
+- **Run `velvet …` on the brain host** (or through `docker compose exec`), as the same user as the
+  brain. Every time the brain starts it writes a new random admin token to `<data_dir>/admin.token`
+  (mode `0600`). The CLI and `velvet-brain mcp` read it automatically when they target the local
+  brain; `setup-url`, `doctor`, diagnostics, and `/api/v1/admin/reload` need it. Coming from loopback
+  alone doesn't grant admin access, and proxied requests never do. From another machine the user
+  exports `VELVET_ADMIN_TOKEN` (or, on a `require_auth` brain, a paired `VELVET_BEARER_TOKEN`) and
+  you add `--brain http://<host>:7420`.
 - If the user's agent host supports MCP, registering `velvet-brain mcp` gives you typed tools for
   steps 3–6 (`velvet_doctor`, `velvet_start_device_auth`, `velvet_test_resolve`, …). See
   [docs/AGENT-SETUP.md § MCP server](https://github.com/0xBreadguy/velvet/blob/master/docs/AGENT-SETUP.md#mcp-server). The CLI path below works everywhere.
@@ -113,14 +127,14 @@ docker compose ps                         # wait for "healthy"
 
 The container scaffolds `config/velvet.toml` + `config/secrets.toml` (mode `0600`) on first start.
 
-### Command prefix for the rest of this playbook
+### Command prefix and data directory for the rest of this playbook
 
-Below, `velvet …` means:
+Below, `velvet …` and `<data_dir>` mean:
 
-| Install | Use |
-| --- | --- |
-| Binary | `velvet-brain … --config ~/.config/velvet/velvet.toml` |
-| Docker | `docker compose exec velvet velvet …` (run from the compose directory) |
+| Install | `velvet …` | `<data_dir>` (holds `admin.token`, `first-run-setup.url`) |
+| --- | --- | --- |
+| Binary | `velvet-brain … --config ~/.config/velvet/velvet.toml` | `~/.local/share/velvet/data` |
+| Docker | `docker compose exec velvet velvet …` (run from the compose directory) | `/data` in the container, `./data` on the host |
 
 ---
 
@@ -138,6 +152,11 @@ velvet-brain service install --config ~/.config/velvet/velvet.toml              
 
 `init` reports the detected LAN and Tailscale URLs. On Linux, keep the user service alive after
 logout with `loginctl enable-linger "$USER"` (ask first; some distros need `sudo`).
+
+On a brand-new install the brain writes a one-time setup link (valid 30 minutes) to
+`<data_dir>/first-run-setup.url` (mode `0600`) instead of printing it in the logs. The brain revokes
+it and deletes the file automatically once setup completes. You don't need it: `velvet setup-url
+--json` (Step 3) always mints a fresh link.
 
 ### Docker
 
@@ -188,6 +207,10 @@ approval. On success the brain writes `secrets.toml` (`0600`) and hot-reloads. T
 through you. (Real-Debrid also offers a permanent token at `https://real-debrid.com/apitoken` via
 `/remote#setup` if the user prefers avoiding OAuth token expiry.)
 
+Trakt also needs an application client ID and secret. The brain reads them from `secrets.toml` or
+from `VELVET_TRAKT_CLIENT_ID` / `VELVET_TRAKT_CLIENT_SECRET`. There's no `--client-secret` flag; if
+the user has their own Trakt app, they set the variable themselves.
+
 ### API keys: TMDb, Premiumize, TorBox, AllDebrid, MDBList
 
 ```bash
@@ -195,8 +218,10 @@ velvet setup-url --json
 ```
 
 Give the user the returned `setup_url` (it looks like `http://<lan-ip>:7420/remote#setup?token=…` and
-expires in 15 minutes). They open it on a phone or laptop on the same network, paste keys into the
-brain's own page, and the brain validates and stores them. Each slot's `docs_url` in
+expires in 15 minutes). The token sits in the `#` fragment, which browsers never send to the server,
+so keep the link exactly as returned. Don't rewrite it as `?setup_token=…`; the web remote rejects
+that form. The user opens it on a phone or laptop on the same network, pastes keys into the brain's
+own page, and the brain validates and stores them. Each slot's `docs_url` in
 `GET /api/v1/setup/status` says where the user gets that key.
 
 ### Wait for ready
@@ -221,8 +246,13 @@ services needed. Your job is just getting the APK onto the TV.
 ```bash
 curl -fsSLO https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk
 velvet-brain tv discover --json                                   # finds TVs on the LAN
-velvet-brain tv sideload 192.168.1.40 --apk ./velvet-tv.apk --json   # user taps "Allow" on the TV the first time
+velvet-brain tv sideload 192.168.1.40 --apk ./velvet-tv.apk \
+  --brain-url http://<brain-lan-ip>:7420 --json                   # user taps "Allow" on the TV the first time
 ```
+
+`--brain-url` is optional but recommended: after installing, `sideload` hands the TV the brain's
+address over ADB (the provisioning broadcast below), so the TV connects even where mDNS is blocked.
+If the TV refuses it, `sideload` fails with `provision_failed` and the APK stays installed.
 
 Run `tv` commands from a host with `adb`. The Docker image doesn't ship it, so Docker users can grab the
 binary from Step 1a just for this, or use `adb connect <tv-ip>:5555 && adb install -r velvet-tv.apk`.
@@ -239,14 +269,21 @@ Google TV works the same way with Downloader or *Send Files to TV*.
 Then the user opens Velvet on the TV. It should find the brain within a few seconds. Confirm:
 
 ```bash
-curl -fsS http://127.0.0.1:7420/api/v1/devices      # or MCP velvet_list_devices
+velvet doctor --json | jq '.devices[] | {device_id, name, screen}'   # or MCP velvet_list_devices
 ```
 
-If the TV doesn't appear (mDNS blocked): on debug builds or Android 14+ (API 34+) via `adb shell`, you can
-point it at the brain once with
-`adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url http://<brain-lan-ip>:7420`. On older
-Android TV / Fire TV release builds, make sure the brain and TV share a multicast-enabled LAN (host
-networking on Linux Docker) so `_velvet._tcp.local.` discovery succeeds, or build with `-PvelvetBrainUrl=...`.
+If the TV doesn't appear (mDNS blocked), point it at the brain once over ADB. This works on release
+builds at every supported Android level (API 28 through 34+), Fire TV included:
+
+```bash
+adb shell am broadcast -n dev.bread.velvet/.ProvisioningReceiver -a dev.bread.velvet.ACTION_PROVISION \
+  -f 0x20 --es brain_url http://<brain-lan-ip>:7420
+```
+
+Success prints `Broadcast completed: result=-1` with `"ok":true` in the data. `result=0` means the TV
+rejected the value (the data says why). `-f 0x20` lets the broadcast reach an app that hasn't been
+opened yet. `--es brain_url auto` goes back to automatic discovery. Only the ADB shell can send this
+broadcast; other apps on the TV can't. `velvet-brain tv sideload --brain-url` runs the same broadcast for you.
 
 ---
 
@@ -265,7 +302,7 @@ With Docker, the file has to be visible inside the container. Copy it into `./da
 **Audio profile.** Ask how the TV's sound is wired, then check what the TV reports:
 
 ```bash
-curl -fsS http://127.0.0.1:7420/api/v1/diagnostics | jq '.devices[] | {device_id, name, profile: .profile.audio_output, telemetry}'
+velvet doctor --json | jq '.devices[] | {device_id, name, profile: .profile.audio_output, telemetry}'
 ```
 
 | User's setup | Profile (`audio_output`) | Ranking effect |
@@ -277,10 +314,12 @@ curl -fsS http://127.0.0.1:7420/api/v1/diagnostics | jq '.devices[] | {device_id
 Telemetry hints: `last_error` mentioning an audio decoder, or `audio_codec` containing `eac3`/`truehd`
 (Media3 reports MIME types such as `audio/eac3`, `audio/eac3-joc`, `audio/true-hd`, `video/hevc`) with no
 sound on an optical setup → set the device profile to `optical_spdif` so future stream resolves pick
-AC-3/DTS/PCM releases. Apply with MCP `velvet_set_device_audio_profile`, or:
+AC-3/DTS/PCM releases. Apply with MCP `velvet_set_device_audio_profile`, or on the brain host
+(the profile route needs the admin token; process substitution keeps it out of `ps` and shell history):
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:7420/api/v1/devices/<device_id>/profile \
+  -H @<(printf 'X-Velvet-Admin-Token: %s\n' "$(cat <data_dir>/admin.token)") \
   -H 'content-type: application/json' -d '{"audio_output":"optical_spdif"}'
 ```
 
@@ -296,7 +335,7 @@ curl -fsS -X POST http://127.0.0.1:7420/api/v1/streams/resolve -H 'content-type:
   "media_id": "movie:603", "ids": {"tmdb": 603, "imdb": "tt0133093", "trakt": null},
   "kind": "movie", "title": "The Matrix", "year": 1999, "season": null, "episode": null, "device_id": null
 }' | jq '{elapsed_ms, candidates: (.candidates | length), auto_play: .auto_play.raw_title}'
-curl -fsS http://127.0.0.1:7420/api/v1/diagnostics | jq '{needs_setup, slots, recent_resolves: .recent_resolves[:1]}'
+velvet doctor --json | jq '{needs_setup, slots, recent_resolves: .recent_resolves[:1]}'
 ```
 
 **Pass:** `candidates > 0`, `auto_play` is set, `needs_setup` is `false`, and the newest
@@ -318,6 +357,9 @@ configured (names and status only), TVs connected, audio profiles, and how to op
 | Remote access away from home | Not exposed beyond the LAN (good) | Install Tailscale on the brain host, `velvet config set brain.tailscale_url http://<host>.<tailnet>.ts.net:7420 --json`, and open `/remote` over the tailnet. Note: leave `brain.require_auth` off while using Android/Fire TV clients (TV bearer pairing is not yet supported); rely on Tailscale ACLs and never port-forward 7420 to the internet |
 | `doctor` shows `plugins: []` | `brain.plugins_dir` points at the wrong place | Binary: `~/.local/share/velvet/plugins`. Docker: built in at `/usr/share/velvet/plugins` |
 | Slot `invalid` after paste | Wrong or revoked key | Fresh `setup-url`; ask the user to re-copy from the provider's account page |
+| `setup-url`, `doctor`, or MCP fails with `401` / `SETUP_TOKEN_REQUIRED` | No admin token: CLI run as a different user or on another machine, `admin.token` not mode `0600`, or the brain restarted since `VELVET_ADMIN_TOKEN` was exported | Run `velvet …` on the brain host as the brain's user (Docker: `docker compose exec`). Remotely, the user re-exports `VELVET_ADMIN_TOKEN` from the new `<data_dir>/admin.token`, or uses a paired `VELVET_BEARER_TOKEN` |
+| Setup page asks for a token after opening an old link | Link used `?setup_token=…`, which is no longer accepted | Run `velvet setup-url --json` and send the fresh `#setup?token=…` link |
+| `tv sideload … --brain-url` returns `provision_failed` | TV rejected the URL, or the app is too old to have the provisioning receiver | Check the URL is `http(s)://<brain-lan-ip>:7420`, install the latest APK, and retry the `am broadcast` from Step 4 |
 | Slot `unreachable` | Provider outage or DNS/egress blocked | Retry later; check `curl -I https://api.themoviedb.org` from the host |
 | Device code expired | User took longer than `expires_in_secs` | Re-run `velvet auth <provider> --json` |
 | Container exits with code 73 | `./config` or `./data` not writable by the container user | `sudo chown -R $(id -u):$(id -g) config data`, then `VELVET_UID=$(id -u) VELVET_GID=$(id -g) docker compose up -d` |

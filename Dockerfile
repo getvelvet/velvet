@@ -35,10 +35,22 @@ ARG BRAIN_SOURCE=build
 # -----------------------------------------------------------------------------
 FROM --platform=$BUILDPLATFORM debian:${DEBIAN_RELEASE}-slim AS plugins
 ARG VELVET_PLUGINS=auto
-# Known-good toolchain for plugins/build.sh. Bump together and rebuild.
+# Known-good toolchain for plugins/build.sh. Bump together and rebuild; keep in sync
+# with .github/workflows/release.yml. Every archive is downloaded to a file and its
+# SHA-256 checked before extraction, so a version bump must also bump its digests:
+#   wasm-tools / wit-bindgen  GitHub release asset digests (gh api .../releases/tags/vX)
+#   moonbit                   https://cli.moonbitlang.com/binaries/<ver>/moonbit-<target>.tar.gz.sha256
+#   moonbit core              no published digest; sha256sum of cores/core-<ver>.tar.gz
 ARG MOONBIT_VERSION=1.0.0-rc1+3c0520448
+ARG MOONBIT_SHA256_X86_64=113527a9037fe12e463e6ac1e7698116bf703730243096328e4ac7e2774307c0
+ARG MOONBIT_SHA256_AARCH64=258cbac118ab59c45fc3b419b6984d2b25cdeab43dd821f3d4cb1d2f671c16d2
+ARG MOONBIT_CORE_SHA256=a3f7d82f1195e28ad9aad7b9b8b4cbca490cbf8146b306a376ea3beba4173751
 ARG WASM_TOOLS_VERSION=1.263.0
+ARG WASM_TOOLS_SHA256_X86_64=21c036c1740a0552124c79c6e2170cb61c5b016005671a6d5bc06cf642165431
+ARG WASM_TOOLS_SHA256_AARCH64=773b5e6bf957f0d93a9a337c9c5fc4c35509706301a80799f57a76fa367fd1ca
 ARG WIT_BINDGEN_VERSION=0.63.0
+ARG WIT_BINDGEN_SHA256_X86_64=bf4efe883ab70d34a4740253911dda20caf895d58a003af58369506b04684cbe
+ARG WIT_BINDGEN_SHA256_AARCH64=1f9b4fb9f3af15374e2a2d026f6a1fcd8b48f37655f59f48a32cb421e169cbe4
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 WORKDIR /src
 COPY wit/ wit/
@@ -76,20 +88,67 @@ apt-get update
 apt-get install -y --no-install-recommends ca-certificates curl git
 rm -rf /var/lib/apt/lists/*
 
+# BEGIN plugin-toolchain (mirrored in .github/workflows/release.yml)
 case "$(uname -m)" in
-  x86_64) arch=x86_64 ;;
-  aarch64|arm64) arch=aarch64 ;;
-  *) echo "error: no prebuilt wasm-tools/wit-bindgen for $(uname -m)" >&2; exit 1 ;;
+  x86_64)
+    arch=x86_64 moon_target=linux-x86_64
+    wasm_tools_sha256="$WASM_TOOLS_SHA256_X86_64"
+    wit_bindgen_sha256="$WIT_BINDGEN_SHA256_X86_64"
+    moonbit_sha256="$MOONBIT_SHA256_X86_64" ;;
+  aarch64|arm64)
+    arch=aarch64 moon_target=linux-aarch64
+    wasm_tools_sha256="$WASM_TOOLS_SHA256_AARCH64"
+    wit_bindgen_sha256="$WIT_BINDGEN_SHA256_AARCH64"
+    moonbit_sha256="$MOONBIT_SHA256_AARCH64" ;;
+  *) echo "error: no prebuilt plugin toolchain for $(uname -m)" >&2; exit 1 ;;
 esac
-mkdir -p /root/.local/bin
-gh=https://github.com/bytecodealliance
-curl -fsSL "$gh/wasm-tools/releases/download/v$WASM_TOOLS_VERSION/wasm-tools-$WASM_TOOLS_VERSION-$arch-linux.tar.gz" \
-  | tar xz --strip-components=1 -C /root/.local/bin "wasm-tools-$WASM_TOOLS_VERSION-$arch-linux/wasm-tools"
-curl -fsSL "$gh/wit-bindgen/releases/download/v$WIT_BINDGEN_VERSION/wit-bindgen-$WIT_BINDGEN_VERSION-$arch-linux.tar.gz" \
-  | tar xz --strip-components=1 -C /root/.local/bin "wit-bindgen-$WIT_BINDGEN_VERSION-$arch-linux/wit-bindgen"
-curl -fsSL https://cli.moonbitlang.com/install/unix.sh | MOONBIT_INSTALL_VERSION="$MOONBIT_VERSION" bash
 
-export PATH="/root/.local/bin:/root/.moon/bin:$PATH"
+# fetch <url> <sha256> <file>: download to a file and verify before anything reads it.
+fetch() {
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$3" "$1"
+  if ! printf '%s  %s\n' "$2" "$3" | sha256sum --check --strict --status -; then
+    echo "error: SHA-256 mismatch for $1" >&2
+    echo "       expected $2" >&2
+    echo "       got      $(sha256sum "$3" | cut -d' ' -f1)" >&2
+    exit 1
+  fi
+}
+
+dl="$(mktemp -d)"
+bin="$HOME/.local/bin"
+moon_home="$HOME/.moon"
+moon_ver="${MOONBIT_VERSION//+/%2B}"
+gh=https://github.com/bytecodealliance
+moon_cdn=https://cli.moonbitlang.com
+mkdir -p "$bin"
+
+fetch "$gh/wasm-tools/releases/download/v$WASM_TOOLS_VERSION/wasm-tools-$WASM_TOOLS_VERSION-$arch-linux.tar.gz" \
+  "$wasm_tools_sha256" "$dl/wasm-tools.tar.gz"
+tar -xzf "$dl/wasm-tools.tar.gz" --no-same-owner --strip-components=1 -C "$bin" \
+  "wasm-tools-$WASM_TOOLS_VERSION-$arch-linux/wasm-tools"
+
+fetch "$gh/wit-bindgen/releases/download/v$WIT_BINDGEN_VERSION/wit-bindgen-$WIT_BINDGEN_VERSION-$arch-linux.tar.gz" \
+  "$wit_bindgen_sha256" "$dl/wit-bindgen.tar.gz"
+tar -xzf "$dl/wit-bindgen.tar.gz" --no-same-owner --strip-components=1 -C "$bin" \
+  "wit-bindgen-$WIT_BINDGEN_VERSION-$arch-linux/wit-bindgen"
+
+# Same layout cli.moonbitlang.com/install/unix.sh produces, without piping a moving
+# script into bash: pinned toolchain + core archives, verified, then `moon bundle`.
+fetch "$moon_cdn/binaries/$moon_ver/moonbit-$moon_target.tar.gz" "$moonbit_sha256" "$dl/moonbit.tar.gz"
+fetch "$moon_cdn/cores/core-$moon_ver.tar.gz" "$MOONBIT_CORE_SHA256" "$dl/core.tar.gz"
+rm -rf "$moon_home"
+mkdir -p "$moon_home/lib"
+tar -xzf "$dl/moonbit.tar.gz" --no-same-owner -C "$moon_home"
+tar -xzf "$dl/core.tar.gz" --no-same-owner -C "$moon_home/lib"
+ln -sfn moon "$moon_home/bin/moonx"
+find "$moon_home/bin" -maxdepth 1 -type f -exec chmod +x {} +
+chmod +x "$moon_home/bin/internal/tcc"
+PATH="$moon_home/bin:$PATH" moon -C "$moon_home/lib/core" bundle --warn-list -a --all
+PATH="$moon_home/bin:$PATH" moon -C "$moon_home/lib/core" bundle --warn-list -a --target wasm-gc --quiet
+rm -rf "$dl"
+# END plugin-toolchain
+
+export PATH="$HOME/.local/bin:$HOME/.moon/bin:$PATH"
 moon version
 wasm-tools --version
 wit-bindgen --version

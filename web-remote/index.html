@@ -2,6 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <!-- Setup and pairing links carry one-time secrets; never leak this page's URL in Referer. -->
+  <meta name="referrer" content="no-referrer">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <title>Velvet Remote</title>
   <!-- The brain serves this page at /remote. Static <base> anchors assets before Chromium's preload scanner runs. -->

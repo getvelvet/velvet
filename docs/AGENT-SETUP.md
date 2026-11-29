@@ -9,7 +9,8 @@ error format.
 
 1. **Secrets never transit the agent.** Credentials enter through an OAuth device code
    (`auth`, `velvet_start_device_auth`) or the brain's own setup page (`setup-url` →
-   `/remote#setup`). No command, tool, or endpoint returns a secret value.
+   `/remote#setup?token=…`, with the token in the URL fragment only). No command, tool, or endpoint
+   returns a provider secret, and no CLI flag accepts one.
 2. **JSON is additive.** New fields can appear in any object. Ignore unknown fields, and branch on
    documented fields and error `code`s, never on human-readable text.
 
@@ -23,6 +24,8 @@ error format.
 | Config | `~/.config/velvet/velvet.toml` | `./config/velvet.toml` → `/config/velvet.toml` |
 | Secrets | `~/.config/velvet/secrets.toml` (`0600`) | `./config/secrets.toml` → `/config/secrets.toml` (`0600`) |
 | Data (Turso DB, artwork cache) | `~/.local/share/velvet/data` | `./data` → `/data` |
+| Local admin token | `<data_dir>/admin.token` (`0600`, new on every start) | `/data/admin.token` (`0600`) |
+| First-run setup link | `<data_dir>/first-run-setup.url` (`0600`, until setup completes) | `/data/first-run-setup.url` |
 | Plugins (`*.component.wasm`) | `~/.local/share/velvet/plugins` | `/usr/share/velvet/plugins` (built in) |
 | Run a command | `velvet-brain <cmd> … --config ~/.config/velvet/velvet.toml` | `docker compose exec velvet velvet <cmd> …` |
 | Service | `velvet-brain service install` (systemd user unit / launchd agent) | `restart: unless-stopped` |
@@ -56,6 +59,29 @@ progress go to stderr. A non-zero exit status means the command failed.
 Configuration precedence: built-in defaults < `velvet.toml` < `VELVET_*` environment variables <
 command-line flags. Secrets: `secrets.toml` < `VELVET_*_API_KEY` environment variables.
 
+### Credentials: local admin token and environment variables
+
+No subcommand takes a secret as a flag, because argv shows up in `ps`, shell history, and process
+accounting. The old `--token`, `--setup-token`, and `--client-secret` flags are gone.
+
+Every time `serve` starts, it writes a new random 64-hex-character admin token to
+`<data_dir>/admin.token` with mode `0600`. When the CLI or `velvet-brain mcp` targets the local brain
+(the configured local URL, or loopback on the same port), it reads that file and sends it as
+`X-Velvet-Admin-Token`. It ignores the file if the mode isn't exactly `0600` or the contents aren't a
+64-character hex token. Run admin commands on the brain host as the brain's user; inside Docker,
+`docker compose exec velvet velvet …` reads `/data/admin.token`. Loopback alone doesn't grant admin
+access, and requests with `Forwarded` / `X-Forwarded-For` headers never count as local.
+
+For a brain on another machine, the user sets environment variables in their own shell or MCP client
+config, and you pass `--brain URL`:
+
+| Variable | Read by | Purpose |
+| --- | --- | --- |
+| `VELVET_ADMIN_TOKEN` | CLI, `mcp` | Admin scope on a remote brain: the contents of that brain's `admin.token`. It changes whenever the brain restarts. |
+| `VELVET_BEARER_TOKEN` (or `VELVET_TOKEN`) | CLI, `mcp` | Durable paired bearer token. It's honored only when the brain has `brain.require_auth = true`. |
+| `VELVET_SETUP_TOKEN` | CLI, `mcp` | Setup token from `setup-url`: diagnostics, devices, device profiles, reload. It can't mint new setup tokens. |
+| `VELVET_TRAKT_CLIENT_SECRET` | brain, `auth trakt` | Secret for the user's own Trakt app (with `VELVET_TRAKT_CLIENT_ID`), when it isn't in `secrets.toml` |
+
 ### `serve` (default)
 
 ```text
@@ -65,6 +91,11 @@ velvet-brain [serve] [--config PATH] [--bind ADDR] [--data-dir PATH] [--plugins-
 Runs the brain: HTTP + WebSocket on `bind_addr` (default `0.0.0.0:7420`), the `/remote` web app and
 setup wizard, and mDNS advertisement of `_velvet._tcp.local.` for TV auto-discovery. Running with no
 subcommand is the same as `serve`.
+
+At startup it writes a new [`admin.token`](#credentials-local-admin-token-and-environment-variables).
+If setup has never completed, it also writes a one-time setup link (30-minute lifetime) to
+`<data_dir>/first-run-setup.url` (mode `0600`) and logs only that file's path, never the link.
+The first time setup completes, the brain revokes every outstanding setup token and deletes the file.
 
 ### `init`
 
@@ -119,14 +150,17 @@ Use absolute paths. The brain doesn't expand `~`. Credentials are not config key
 ### `auth`
 
 ```text
-velvet-brain auth <realdebrid|trakt> [--config PATH] [--brain URL] [--json]
+velvet-brain auth <realdebrid|trakt> [--config PATH] [--brain URL] [--client-id ID] [--no-wait] [--json]
+velvet-brain auth poll <realdebrid|trakt> <SESSION_ID> [--config PATH] [--brain URL] [--json]
 ```
 
 Runs the provider's OAuth2 device-code flow. It prints `verification_url` and `user_code`, polls at the
 provider's interval until the user approves, denies, or the code expires, then writes the token to
 `secrets.toml` (`0600`) and tells the running brain to hot-reload. The raw token never appears on
 stdout. Fields mirror `DeviceAuthStartResponse` and `DeviceAuthPollResponse` (see
-[HTTP setup endpoints](#setup-endpoints)).
+[HTTP setup endpoints](#setup-endpoints)). Trakt needs an application client ID and secret, taken from
+`secrets.toml`, `--client-id`, or `VELVET_TRAKT_CLIENT_ID`, plus `VELVET_TRAKT_CLIENT_SECRET`. There's
+no secret flag.
 
 ### `setup-url`
 
@@ -138,7 +172,16 @@ Mints a single-purpose setup token (15-minute lifetime) and returns a browser UR
 `http://<lan-url>/remote#setup?token=…`. The user opens it on any device on the network and pastes API
 keys into the brain's own page. JSON mirrors `SetupTokenResponse`:
 `{ "token": "…", "expires_in_secs": 900, "setup_url": "http://…/remote#setup?token=…" }`. The token only
-authorizes writing secrets for this short window; it is not a credential to any provider.
+authorizes writing secrets for this short window; it is not a credential to any provider. Minting
+needs admin scope: the local `admin.token`, which is read automatically, or `VELVET_ADMIN_TOKEN`
+against a remote brain (a paired bearer token also works when `brain.require_auth = true`).
+
+The token lives in the URL fragment (`#setup?token=…`; `#setup&token=…` also works), which browsers
+never send to the server. It stays out of request lines, access logs, preload requests, and `Referer`
+headers, and the page also sets `<meta name="referrer" content="no-referrer">`. The web remote strips
+the token from the address bar as soon as it reads it. It ignores and scrubs legacy
+`?setup_token=…` query links, because by the time the page runs, that token has already been sent to
+the server.
 
 ### `service install`
 
@@ -155,7 +198,7 @@ On Linux, `loginctl enable-linger "$USER"` keeps it running without an active lo
 
 ```text
 velvet-brain tv discover [--json]
-velvet-brain tv sideload <HOST> [--apk PATH] [--json]
+velvet-brain tv sideload <HOST> [--apk PATH] [--brain-url URL] [--json]
 ```
 
 `discover` scans the LAN for Android TV / Fire TV devices and lists their host, model, and whether ADB
@@ -163,15 +206,34 @@ is reachable. `sideload` connects over ADB (`HOST` or `HOST:5555`), installs or 
 launches Velvet. The first connection needs the user to accept the "Allow debugging" prompt on the TV.
 Requires `adb` on the host running the command.
 
+With `--brain-url`, `sideload` provisions the brain address before launching the app, through the TV
+app's ADB-only provisioning receiver. That works on release builds on every supported Android level,
+API 28 through 34+, Fire TV included. If the TV doesn't accept the URL, it fails with
+`provision_failed`; the APK stays installed. To do the same by hand:
+
+```bash
+adb shell am broadcast -n dev.bread.velvet/.ProvisioningReceiver -a dev.bread.velvet.ACTION_PROVISION \
+  -f 0x20 --es brain_url http://<brain-lan-ip>:7420
+```
+
+`-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`) reaches an app that hasn't been opened since install. The
+receiver also takes `--es audio_output optical_spdif|hdmi_earc|stereo_pcm`, and `auto` for either
+extra clears it. On success `am broadcast` prints `result=-1` with
+`{"ok":true,"applied":[…],"brain_url":…}`. On failure it prints `result=0` with
+`{"ok":false,"error":"<code>","message":…}`. The manifest guards the receiver with
+`android.permission.DUMP`, which the ADB shell holds and ordinary apps can't get. Release builds
+ignore launch-intent extras (`am start … --es brain_url`); those work only on debug builds.
+
 ### `import`
 
 ```text
-velvet-brain import <redlight|json> <PATH> [--brain URL] [--dry-run] [--json]
+velvet-brain import <redlight|json> <PATH> [--brain URL] [--dry-run] [--batch-size N] [--dump-json PATH] [--json]
 ```
 
 Imports watch history and resume points into the brain (`POST /api/v1/progress/batch`, idempotent,
-batched). `redlight` reads a Kodi Red Light `watched.db`; `json` reads a canonical Velvet export.
-`--dry-run` parses and reports counts without writing. Re-importing the same file is safe.
+batched). `redlight` reads a Kodi Red Light `watched.db`; `json` reads a canonical Velvet export (`-`
+reads stdin). `--dry-run` parses and reports counts without writing. Re-importing the same file is
+safe. On a `require_auth` brain, the bearer token comes from `VELVET_BEARER_TOKEN` or `VELVET_TOKEN`.
 
 ### `mcp`
 
@@ -181,15 +243,20 @@ velvet-brain mcp [--brain URL] [--config PATH]
 
 Runs a Model Context Protocol server on stdio exposing the [tools below](#mcp-tools). It's a thin
 client of the brain's HTTP API, so the brain must be running. Logs go to stderr; stdout carries only
-MCP frames.
+MCP frames. Against the local brain it reads `<data_dir>/admin.token` automatically. Otherwise it takes
+credentials from `VELVET_ADMIN_TOKEN`, `VELVET_BEARER_TOKEN` / `VELVET_TOKEN`, or
+`VELVET_SETUP_TOKEN` ([details](#credentials-local-admin-token-and-environment-variables)), never from flags.
 
 ---
 
 ## MCP server
 
-Register `velvet-brain mcp` as a **stdio** server. Add `"--brain", "http://<host>:7420"` when the brain
-runs on another machine. For Docker, run it inside the container:
-command `docker`, args `["exec", "-i", "velvet-brain", "velvet", "mcp"]`.
+Register `velvet-brain mcp` as a **stdio** server on the brain host, where it picks up the local
+`admin.token` by itself. For Docker, run it inside the container so it reads `/data/admin.token`:
+command `docker`, args `["exec", "-i", "velvet-brain", "velvet", "mcp"]`. When the brain runs on
+another machine, add `"--brain", "http://<host>:7420"`, and have the user put a credential in the
+client's `env` block. On a `require_auth` brain, a paired `VELVET_BEARER_TOKEN` is the durable
+choice. `VELVET_ADMIN_TOKEN` works on any brain but stops working when that brain restarts.
 
 **Claude Code**
 
@@ -265,6 +332,18 @@ progress, artwork, and WebSocket routes are listed in [ARCHITECTURE.md](ARCHITEC
 With `brain.require_auth = true`, control routes need `Authorization: Bearer <token>` from the pairing
 exchange. `/health` and pairing stay open.
 
+Admin and setup routes are scoped whether or not `require_auth` is on. Being on loopback isn't
+enough, and requests carrying `Forwarded` / `X-Forwarded-For` are never treated as local:
+
+| Routes | Accepted credentials |
+| --- | --- |
+| `POST /api/v1/setup/token` | `X-Velvet-Admin-Token`, or a paired bearer token (`require_auth` brains only) |
+| `/api/v1/diagnostics`, `GET /api/v1/devices`, `POST /api/v1/devices/{id}/profile`, `/api/v1/admin/reload` | Admin token, `X-Velvet-Setup-Token`, or a paired bearer token (`require_auth` brains only) |
+| `/api/v1/setup/secrets`, `/api/v1/setup/validate`, `/api/v1/setup/auth/*` | Same, plus unauthenticated loopback/LAN access on an open brain until setup first completes |
+
+Without a valid credential these return `401`. Every route except `/api/v1/setup/token` uses code
+`SETUP_TOKEN_REQUIRED`, with a hint to use the first-run link or `velvet-brain setup-url`.
+
 ### Discovery and diagnostics
 
 | Endpoint | Method | Purpose |
@@ -286,7 +365,7 @@ exchange. `/health` and pairing stay open.
 | `/api/v1/setup/auth/{provider}/start` | `POST` | `DeviceAuthStartRequest { client_id?, client_secret? }` → `DeviceAuthStartResponse` |
 | `/api/v1/setup/auth/{provider}/poll` | `POST` | `DeviceAuthPollRequest { session_id }` → `DeviceAuthPollResponse { status, retry_after_secs }` |
 | `/api/v1/admin/reload` | `POST` | Reload `secrets.toml` from disk and hot-swap plugin credentials without a restart |
-| `/remote` | `GET` | Phone remote (embedded in the binary); `/remote#setup` is the secret-safe setup wizard |
+| `/remote` | `GET` | Phone remote (embedded in the binary); `/remote#setup?token=…` is the secret-safe setup wizard |
 
 `/api/v1/setup/secrets` and `/api/v1/setup/validate` accept secret values. They exist for the
 `/remote#setup` page the **user** types into. Agents should not call them with real credentials.
@@ -382,7 +461,7 @@ How to handle each status class:
 | Status | Meaning | Agent action |
 | --- | --- | --- |
 | `400` / `422` | Malformed or invalid request | Fix the request; don't retry unchanged |
-| `401` | Bearer token required (`require_auth`) or setup token expired | Pair, or mint a new `setup-url` |
+| `401` | Bearer token required (`require_auth`), `SETUP_TOKEN_REQUIRED` (no admin/setup/bearer credential), or setup token expired | Run the CLI on the brain host so it reads `admin.token`, pair, or mint a new `setup-url` |
 | `403` | Not allowed from this client/origin | Use the CLI on the brain host or the tailnet URL |
 | `404` | Unknown route, device, or media id | Re-list (`/api/v1/devices`, `/api/v1/search`) and retry with a real id |
 | `409` | Conflicting state, such as an auth session already finished | Re-read state (`doctor`) before acting |
@@ -396,6 +475,11 @@ How to handle each status class:
 
 - `secrets.toml` is created `0600` and the brain warns if it's readable by others. Never commit it, and
   never read it into an agent's context.
+- `admin.token` and `first-run-setup.url` are `0600` files in the data directory. The CLI and MCP server
+  read the admin token themselves, so agents never need to print it. The admin token rotates on every
+  start. The first-run link is revoked and deleted once setup completes.
+- Setup tokens travel only in URL fragments, and the web remote sets a `no-referrer` policy
+  (`<meta name="referrer">`), so links don't leak through server logs or `Referer` headers.
 - Provider plugins are sandboxed WebAssembly components. The host injects a credential only for that
   slot's own domain and the plugin's declared role, and redacts echoes. Scrapers never see keys.
 - The brain is meant for your LAN or tailnet. Don't port-forward `7420` to the internet. Use Tailscale
