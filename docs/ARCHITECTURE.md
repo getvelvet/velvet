@@ -21,7 +21,7 @@ The TV stays thin: it renders a 60 fps OpenGL ES 3.2 UI and hands direct CDN URL
 │  │ Control Plane & Companion Surfaces (crates/velvet-brain)             │  │
 │  │ • Versioned /api/v1/* REST + /ws/remote bidirectional hub            │  │
 │  │ • Self-hosted zero-install Web Remote PWA at /remote                 │  │
-│  │ • Pre-sized WebP artwork cache + focus color extractor               │  │
+│  │ • Pre-sized JPEG/WebP artwork cache + focus color extractor          │  │
 │  │ • Instant trailer resolver + optional Bearer auth pairing exchange   │  │
 │  └──────────────────────────────────────────────────────────────────────┘  │
 └───────────────────────────────┬───────────────────────────────┬────────────┘
@@ -38,7 +38,7 @@ The TV stays thin: it renders a 60 fps OpenGL ES 3.2 UI and hands direct CDN URL
 
 ## Performance & Hardware Targets
 
-These are the design targets Velvet is engineered around (hardware measurements on both target TVs are tracked separately in [`client-tv/android/README.md`](../client-tv/android/README.md#what-still-needs-hardware)):
+These are the design targets Velvet is engineered around (reference presets target the Fire TV `AFTDCT31` and Chromecast `sabrina`, while any other Android TV / Fire TV device runs on the built-in generic hardware profile; hardware measurements are tracked separately in [`client-tv/android/README.md`](../client-tv/android/README.md#what-still-needs-hardware)):
 
 | Metric | Tuned Kodi 21.3 Baseline | Velvet Target |
 | :--- | :--- | :--- |
@@ -54,15 +54,18 @@ These are the design targets Velvet is engineered around (hardware measurements 
 | :--- | :--- |
 | `crates/velvet-proto` | Canonical wire structs (`HomeSnapshot`, `MediaItem`, `StreamResolveRequest`, `WatchProgress`, `DeviceProfile`, `RemoteEvent`, `PairingInfo`, discovery & series payloads) |
 | `crates/velvet-db` | Embedded async **Turso DB** (`turso` 0.8) storing watch progress, warm catalog items, artwork palettes, device profiles, and pairing tokens |
-| `crates/velvet-artwork` | Pre-sized WebP artwork cache (`poster`, `landscape`, `backdrop`, `clearlogo`) and adaptive focus RGB extraction |
+| `crates/velvet-artwork` | Pre-sized artwork cache (JPEG q84 for `poster`, `landscape`, `backdrop`; lossless WebP for `clearlogo`) and adaptive focus RGB extraction |
 | `crates/velvet-ranker` | **Goose** release parser + optical/HDR/codec ranker compiled to zero-allocation C and linked via `cc` |
 | `crates/velvet-plugins` | **Wasmtime 51** Component Model host with capability-gated HTTP, `auth-slot` injection, SSRF guards, and epoch preemption |
-| `crates/velvet-brain` | Axum HTTP/WebSocket control plane, background catalog warming, trailer resolver, remote hub, and static `/remote` server |
+| `crates/velvet-brain` | Axum HTTP/WebSocket control plane, background catalog warming, trailer resolver, remote hub, static `/remote` server, and setup CLI |
+| `crates/velvet-mcp` | Local stdio MCP server exposing typed diagnostics, device auth, catalog search, stream resolve, and playback tools (`velvet-brain mcp`) |
 | `plugins/` | Seven MoonBit WebAssembly Components (`tmdb`, `trakt`, `torrentio`, `comet`, `torz`, `premiumize`, `realdebrid`) plus test fixtures |
 | `client-tv/engine` | Modular Zig + Clay + OpenGL ES 3.2 TV UI engine, build-time font atlas baker, shader binary cache, and headless Linux EGL simulator |
 | `client-tv/android` | Zero-GMS Kotlin + Media3 (`ExoPlayer`) Android TV / Fire TV host and native Projection Glass subtitle view |
 | `web-remote/` | Self-hosted zero-install mobile companion PWA (no build step, no external dependencies) |
-| `scripts/` | Full-stack build, Linux Host deploy, ADB TV sideloading, and standalone watch-history import CLI |
+| `assets/brand/` | Master Parted Curtain SVG marks, wordmarks, poster, title card, and identity rules (`BRAND.md`) |
+| `skills/` | Agent setup playbook (`skills/velvet-setup/SKILL.md`) for guided Brain + TV installation |
+| `scripts/` | Full-stack build, Linux SSH deploy, ADB TV sideloading, and standalone watch-history import CLI |
 
 ## HTTP / WebSocket API Contract (`:7420`)
 
@@ -71,7 +74,7 @@ Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](.
 | Endpoint | Method | Purpose |
 | :--- | :--- | :--- |
 | `/health` | `GET` | Health, brain uptime, loaded Wasm plugins, and Goose kernel status (auth-exempt) |
-| `/api/v1/pairing` | `GET` | `PairingInfo`: `lan_url`, `tailscale_url`, `pair_code`, `remote_url` (redacts `pair_code` for unauthenticated non-loopback callers when `require_auth = true`) |
+| `/api/v1/pairing` | `GET` | `PairingInfo`: `lan_url`, `tailscale_url`, `pair_code`, `remote_url` (redacts `pair_code` for all unauthenticated callers, including loopback, when `require_auth = true`) |
 | `/api/v1/pairing/exchange` | `POST` | Exchange a one-time 6-digit code for a durable bearer with role `remote` or `tv` (TV enrollment also requires `device_id`); rate-limited per IP |
 | `/api/v1/identity/challenge` | `POST` | Sign a client-provided 32-byte hex nonce and the current `require_auth` setting with the persisted Brain P-256 identity key |
 | `/api/v1/ws/ticket` | `POST` | Exchange a `remote` bearer for a single-use WebSocket ticket that expires after 30 seconds |
@@ -88,7 +91,7 @@ Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](.
 | `/api/v1/progress` | `POST` | Upsert a single `WatchProgress` entry and broadcast the live delta over `/ws/remote` |
 | `/api/v1/progress/batch` | `POST` | Transactionally upsert up to 5,000 `WatchProgress` items idempotently (see [Watch History Import](HISTORY-IMPORT.md)) |
 | `/api/v1/devices/register` | `POST` | Register or update a `DeviceProfile` (`AFTDCT31` optical vs `sabrina` vs HDMI eARC) |
-| `/api/v1/artwork/{variant}/{filename}` | `GET` | Pre-sized WebP (`poster`, `landscape`, `backdrop`, `clearlogo`) with immutable cache headers (auth-exempt, mounted outside CORS so caches keep one copy) |
+| `/api/v1/artwork/{variant}/{filename}` | `GET` | Pre-sized artwork (JPEG q84 for `poster`, `landscape`, `backdrop`; lossless WebP for `clearlogo`) with immutable cache headers (auth-exempt, mounted outside CORS so caches keep one copy) |
 | `/ws/remote` | `WS` | Bidirectional `RemoteEvent` stream connecting TV clients and phone web remotes (up to 32 concurrent connections; enrolled TVs send an `Authorization: Bearer` header and paired browsers use `?ticket=…`) |
 | `/remote` & `/remote/{*path}` | `GET` | Self-hosted dark-velvet mobile/desktop companion PWA and static assets (auth-exempt) |
 
@@ -114,7 +117,7 @@ The Brain omits query strings from request spans. Configure reverse proxies to o
 - **Credentials stay off git and out of plugins:** `secrets.toml` is gitignored, checked/repaired to mode `0600` on startup (`ensure_private_file`), and parsed with sanitized TOML errors so malformed lines never echo keys into logs.
 - **Host-side `auth-slot` injection:** Wasmtime plugins never read API keys. They tag requests with a named `auth-slot` (such as `tmdb` or `realdebrid`), and the host injects credentials only when the plugin's WIT world grants that role and the URL's host, method, and path match the slot's allowlist. Echoed secrets in HTTP responses are redacted before the guest sees them.
 - **Browser origin allowlist:** CORS and browser WebSocket upgrades only allow loopback, RFC1918 LAN, Tailscale CGNAT (`100.64.0.0/10`), and explicitly configured `lan_url` / `tailscale_url` origins — blocking public web pages running in a LAN browser from hitting the brain.
-- **Optional Bearer auth (`require_auth = true`):** Off by default for trusted home LANs; when enabled (via `velvet.toml` or `VELVET_REQUIRE_AUTH=1`), every API/WS route except `/health`, `/api/v1/pairing`, `/api/v1/pairing/exchange`, `/api/v1/identity/challenge`, `/remote*`, and `/api/v1/artwork/*` requires a role-scoped Bearer token minted through the 6-digit pairing exchange (or a 30-second single-use `/api/v1/ws/ticket` for browser WebSocket upgrades). TVs pin the Brain's P-256 identity fingerprint during enrollment and bind their bearer token to a single `device_id`.
+- **Optional Bearer auth (`require_auth = true`):** Off by default for trusted home LANs; when enabled (via `velvet.toml` or `VELVET_REQUIRE_AUTH=1`), every API/WS route except the public/bootstrap routes (`/health`, `/api/v1`, `/api/v1/setup/status`, `/api/v1/pairing`, `/api/v1/pairing/exchange`, `/api/v1/identity/challenge`, `/remote*`, and `/api/v1/artwork/*`) and the self-authenticating WebSocket routes (`/api/v1/ws/ticket`, `/ws/remote`) requires a role-scoped Bearer token minted through the pairing exchange (or a 30-second single-use `/api/v1/ws/ticket` for browser WebSocket upgrades). TVs pin the Brain's P-256 identity fingerprint during enrollment and bind their bearer token to a single `device_id`.
 
 ## Visual Direction — v2 "Projection Room x Monolith"
 

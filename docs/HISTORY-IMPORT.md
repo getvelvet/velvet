@@ -1,6 +1,6 @@
 # Watch History Import & Batch Progress API
 
-Velvet does not bake third-party app importers into `velvet-brain`. Instead, the brain exposes a generic, idempotent **`POST /api/v1/progress/batch`** endpoint, and [`scripts/import_history.py`](../scripts/import_history.py) handles reading external formats on the client side using only the Python 3 standard library.
+The `velvet-brain` HTTP server does not read third-party app databases directly; instead it exposes a generic, idempotent **`POST /api/v1/progress/batch`** endpoint. On the client side, you can import external history using either the built-in CLI (`velvet-brain import <redlight|json> <path>`) or the standalone zero-dependency Python 3 script ([`scripts/import_history.py`](../scripts/import_history.py)).
 
 ## CLI Usage (`scripts/import_history.py`)
 

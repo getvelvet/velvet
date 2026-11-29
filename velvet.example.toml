@@ -16,11 +16,12 @@ enable_web_remote = true
 [catalog]
 # Background refresh interval for warm Home rails (minutes)
 warm_interval_mins = 30
-# Pre-size posters/backdrops into WebP + extract adaptive focus RGB
+# Pre-size artwork (JPEG q84 posters/backdrops, lossless WebP clearlogos) + extract adaptive focus RGB
 prewarm_artwork = true
 
 [secrets]
 # Keep actual tokens in secrets.toml (gitignored) or VELVET_* env vars:
-# VELVET_TMDB_API_KEY, VELVET_TRAKT_CLIENT_ID, VELVET_MDBLIST_API_KEY,
-# VELVET_PREMIUMIZE_API_KEY, VELVET_REALDEBRID_API_KEY
+# VELVET_TMDB_API_KEY, VELVET_TRAKT_CLIENT_ID, VELVET_TRAKT_CLIENT_SECRET,
+# VELVET_MDBLIST_API_KEY, VELVET_PREMIUMIZE_API_KEY, VELVET_REALDEBRID_API_KEY,
+# VELVET_TORBOX_API_KEY, VELVET_ALLDEBRID_API_KEY
 path = "./secrets.toml"

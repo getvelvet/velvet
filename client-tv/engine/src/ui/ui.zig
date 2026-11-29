@@ -1908,7 +1908,7 @@ pub const VelvetUi = struct {
                 text(err_fit.s, theme.FONT_REGULAR, err_fit.size, theme.COLOR_STONE, 28);
             }
             growY();
-            text("Brain address can also be overridden over ADB in debug builds.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+            textWrap("Provision or change Brain address over ADB with velvet-brain tv sideload.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
         }
         close();
     }
