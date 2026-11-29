@@ -1079,8 +1079,6 @@ test "playback Back dismisses visible OSD without stopping, then second Back sto
 
     // Move to Subtitles pill, then press Back -> hides OSD, resets control to .scrub, keeps playing.
     app.onDpad(.down);
-    app.onDpad(.right); // .stop
-    app.onDpad(.right); // .audio
     app.onDpad(.right); // .subtitles
     try std.testing.expectEqual(types.OsdControl.subtitles, app.playback.osd_control);
     app.onDpad(.back);
@@ -1171,24 +1169,21 @@ test "OSD explicit Stop pill navigation, execution, and stale tick guard" {
     app.setPlaybackState(true, false, 400.0, 7200.0, "Constantine", "4K");
     try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
 
-    // Down from scrub lands on Pause/Resume (not Stop); Right steps Pause -> Stop -> Audio -> Subtitles -> Sources.
+    // Down from scrub lands on Pause/Resume (not Stop); Right steps Pause -> Subtitles -> Audio -> Sources -> Stop.
     app.onDpad(.down);
     try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
     app.onDpad(.right);
-    try std.testing.expectEqual(types.OsdControl.stop, app.playback.osd_control);
+    try std.testing.expectEqual(types.OsdControl.subtitles, app.playback.osd_control);
     app.onDpad(.right);
     try std.testing.expectEqual(types.OsdControl.audio, app.playback.osd_control);
     app.onDpad(.right);
-    try std.testing.expectEqual(types.OsdControl.subtitles, app.playback.osd_control);
-    app.onDpad(.right);
     try std.testing.expectEqual(types.OsdControl.sources, app.playback.osd_control);
     app.onDpad(.right);
-    try std.testing.expectEqual(types.OsdControl.sources, app.playback.osd_control);
+    try std.testing.expectEqual(types.OsdControl.stop, app.playback.osd_control);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.stop, app.playback.osd_control);
 
-    // Navigate back to Stop and press Select.
-    app.onDpad(.left);
-    app.onDpad(.left);
-    app.onDpad(.left);
+    // Stop is already focused at the far right; press Select.
     try std.testing.expectEqual(types.OsdControl.stop, app.playback.osd_control);
     drainCmds(&app);
     app.onDpad(.select);
@@ -1216,7 +1211,10 @@ test "OSD 4-second auto-hide resets osd_control to scrub so blind Select pauses 
 
     app.setPlaybackState(true, false, 500.0, 7200.0, "Constantine", "4K");
     app.onDpad(.down);
-    app.onDpad(.right);
+    app.onDpad(.right); // .subtitles
+    app.onDpad(.right); // .audio
+    app.onDpad(.right); // .sources
+    app.onDpad(.right); // .stop
     try std.testing.expectEqual(types.OsdControl.stop, app.playback.osd_control);
 
     for (0..82) |_| app.update(0.05); // > 4.0s auto-hide
@@ -1738,4 +1736,112 @@ test "trailer key opens framed Detail cinema trailer stage unmuted and restores 
     app.onDpad(.back);
     try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
     try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
+}
+
+test "Projectionist Rail hydrates live tracks, shifts caption_safe_rect left, and supports bidirectional overshoot recovery" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 120.0, 7200.0, "Constantine", "4K DV · AC-3 5.1");
+    // Never hardcoded "English (CC)" before hydration.
+    try std.testing.expectEqualStrings("…", app.playback.subtitleLabel());
+    try std.testing.expectEqualStrings("…", app.playback.audioLabel());
+
+    const TRACKS_JSON =
+        \\{"audio_label":"English · AC-3 5.1","subtitle_label":"English","text_disabled":false,"active_is_bitmap":false,"unsupported_sub_count":1,"has_preferred_sub":true,"preferred_lang_label":"English","external_status":"idle","external_message":"","subtitle_tracks":[
+        \\  {"id":"0:0","label":"English","detail":"Full dialogue · Track 1","format":"SRT","lang":"en","lang_name":"English","preferred":true,"selected":true,"forced":false,"sdh":false,"external":false,"is_bitmap":false},
+        \\  {"id":"0:1","label":"English · Forced","detail":"Signs & Songs · Track 2","format":"ASS","lang":"en","lang_name":"English","preferred":true,"selected":false,"forced":true,"sdh":false,"external":false,"is_bitmap":false},
+        \\  {"id":"0:2","label":"English · SDH","detail":"Hearing impaired · Track 3","format":"PGS","lang":"en","lang_name":"English","preferred":true,"selected":false,"forced":false,"sdh":true,"external":false,"is_bitmap":true},
+        \\  {"id":"0:3","label":"Chinese (Simplified)","detail":"Track 4","format":"SRT","lang":"zh","lang_name":"Chinese (Simplified)","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":false}
+        \\],"audio_tracks":[
+        \\  {"id":"1:0","label":"English","codec":"AC-3 5.1","detail":"Optical native · Track 1","lang":"en","selected":true},
+        \\  {"id":"1:1","label":"Japanese","codec":"AAC 2.0","detail":"Optical native · Track 2","lang":"ja","selected":false}
+        \\]}
+    ;
+    try app.setPlaybackTracksJson(TRACKS_JSON);
+    try std.testing.expectEqualStrings("English", app.playback.subtitleLabel());
+    try std.testing.expectEqualStrings("English · AC-3 5.1", app.playback.audioLabel());
+    try std.testing.expectEqual(@as(u16, 1), app.playback.unsupported_sub_count);
+
+    // Open Rail from OSD Subtitles pill -> focuses active English track (index 1, after Off) and shifts safe_rect to [48..1280].
+    drainCmds(&app);
+    app.onDpad(.down); // play_pause
+    app.onDpad(.right); // subtitles
+    app.onDpad(.select);
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expectEqual(types.FocusZone.playback_rail_list, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 1), app.playback_rail.selected_idx);
+    try std.testing.expect(!app.transparentPlayback());
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":48,\"top\":96,\"right\":1280,\"bottom\":980,\"osd_visible\":true,\"hidden\":false");
+
+    // Advance past 4s: Rail never auto-hides!
+    for (0..100) |_| app.update(0.05);
+    try std.testing.expect(app.playback_rail.open);
+
+    // Overshoot to English · SDH (idx 3), apply live (Rail stays open!), then immediately step UP to Forced (idx 2) and apply!
+    drainCmds(&app);
+    app.onDpad(.down); // idx 2 (Forced)
+    app.onDpad(.down); // idx 3 (SDH)
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"select_subtitle\",\"id\":\"0:2\"}");
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expectEqualStrings("English · SDH", app.playback.subtitleLabel());
+    try std.testing.expect(app.playback.active_is_bitmap);
+
+    app.onDpad(.up); // idx 2 (Forced)
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"select_subtitle\",\"id\":\"0:1\"}");
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expectEqualStrings("English · Forced", app.playback.subtitleLabel());
+
+    // Selecting the already-active track closes the Rail and restores full-width caption_safe_rect.
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.playback_rail.open);
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":980,\"osd_visible\":false,\"hidden\":false");
+
+    // Reopen, switch to Off (idx 0) -> emits select_subtitle "off" and auto-closes.
+    app.onDpad(.down);
+    app.onDpad(.right);
+    app.onDpad(.select);
+    app.onDpad(.up); // idx 1
+    app.onDpad(.up); // idx 0 (Off)
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"select_subtitle\",\"id\":\"off\"}");
+    try std.testing.expect(!app.playback_rail.open);
+    try std.testing.expect(app.playback.text_disabled);
+    try std.testing.expectEqualStrings("Off", app.playback.subtitleLabel());
+
+    // Reloading tracks frees previous slices without leaking under testing.allocator; zero-English auto-expands & supports online search.
+    const CHINESE_ONLY_JSON =
+        \\{"audio_label":"English · AC-3 5.1","subtitle_label":"Chinese (Simplified)","text_disabled":false,"active_is_bitmap":false,"unsupported_sub_count":0,"has_preferred_sub":false,"preferred_lang_label":"English","external_status":"idle","external_message":"","subtitle_tracks":[
+        \\  {"id":"0:0","label":"Chinese (Simplified)","detail":"Track 1","format":"SRT","lang":"zh","lang_name":"Chinese (Simplified)","preferred":false,"selected":true,"forced":false,"sdh":false,"external":false,"is_bitmap":false}
+        \\],"audio_tracks":[]}
+    ;
+    try app.setPlaybackTracksJson(CHINESE_ONLY_JSON);
+    app.openPlaybackRail(.subtitles);
+    try std.testing.expect(app.playback_rail.other_langs_expanded);
+    // Rows: 0=Off, 1=Chinese (Simplified), 2=Search online subtitles, 3=Switch video source
+    app.onDpad(.down); // idx 2 (Search online subtitles)
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"fetch_external_subtitles\"}");
+    try std.testing.expectEqual(types.ExternalSubStatus.loading, app.playback.external_status);
+
+    // Tab to Style and cycle Position live -> updates caption_safe_rect bottom immediately!
+    app.onDpad(.up); // idx 1
+    app.onDpad(.up); // idx 0
+    app.onDpad(.up); // tabs
+    app.onDpad(.right); // audio
+    app.onDpad(.right); // style
+    app.onDpad(.down); // style row 0 (Style)
+    app.onDpad(.down); // row 1 (Opacity, tucked)
+    app.onDpad(.down); // row 2 (Size)
+    app.onDpad(.down); // row 3 (Position: default -> raised=936)
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"set_subtitle_settings\"");
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":48,\"top\":96,\"right\":1280,\"bottom\":936,\"osd_visible\":true,\"hidden\":false");
 }

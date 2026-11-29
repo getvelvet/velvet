@@ -445,6 +445,9 @@ pub const VelvetUi = struct {
 
         if (app.playback.active) {
             self.buildPlaybackOsd(app);
+            if (app.playback_rail.open or app.playbackRailT() > 0.01) {
+                self.buildPlaybackRail(app);
+            }
         } else switch (app.screen_mode) {
             .browse => self.buildBrowseScreen(app),
             .detail => self.buildDetailSheet(app),
@@ -2782,10 +2785,10 @@ pub const VelvetUi = struct {
 
         openAbs(PAD_X, 962, CONTENT_W, 60, 22, clay.CLAY_LEFT_TO_RIGHT, 12);
         self.osdButton(if (app.playback.paused) "Resume" else "Pause", "", if (app.playback.paused) .play else .pause, app.playback.osd_control == .play_pause, a);
-        self.osdButton("Stop", "", .stop, app.playback.osd_control == .stop, a);
-        self.osdButton("Audio", app.playback.audio_track_label, .audio, app.playback.osd_control == .audio, a);
-        self.osdButton("Subtitles", app.playback.subtitle_label, .subtitles, app.playback.osd_control == .subtitles, a);
+        self.osdButton("Subtitles", app.playback.subtitleLabel(), .subtitles, app.playback.osd_control == .subtitles, a);
+        self.osdButton("Audio", app.playback.audioLabel(), .audio, app.playback.osd_control == .audio, a);
         self.osdButton("Sources", "", .sources, app.playback.osd_control == .sources, a);
+        self.osdButton("Stop", "", .stop, app.playback.osd_control == .stop, a);
         growX();
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(60) }, .childGap = 12, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
         text("Back", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
@@ -2811,8 +2814,8 @@ pub const VelvetUi = struct {
         open(.{
             .layout = .{
                 .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(56) },
-                .padding = .{ .left = 22, .right = 24 },
-                .childGap = 12,
+                .padding = .{ .left = 20, .right = 22 },
+                .childGap = 10,
                 .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             },
@@ -2825,11 +2828,594 @@ pub const VelvetUi = struct {
         const fg_secondary = if (focused) theme.rgba(10, 9, 8, 175.0 * a) else theme.fade(theme.COLOR_STONE, a);
         self.icon(ic, 18, theme.norm(fg_primary));
         if (value.len > 0) {
+            const val_font = if (focused) theme.FONT_BOLD else theme.FONT_REGULAR;
+            const fitted = self.fitText(value, val_font, theme.SIZE_BODY, theme.SIZE_OPTICAL, 220.0);
             text(label, theme.FONT_REGULAR, theme.SIZE_BODY, fg_secondary, 30);
-            text(value, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, fg_primary, 30);
+            text(fitted.s, val_font, fitted.size, fg_primary, 30);
         } else {
             text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, fg_primary, 30);
         }
+        close();
+    }
+
+    // =========================================================================
+    // THE PROJECTIONIST RAIL (Right-edge 600px Smoked Espresso slide-over)
+    // =========================================================================
+    // Left 69% of the movie (0..1320) stays completely undimmed while live
+    // VelvetSubtitleView captions reflow cleanly into [48..1280].
+    // Uses painted Smoked Espresso (never `glass_panel`, whose uBlurTex holds
+    // stale Browse poster art during playback).
+    fn buildPlaybackRail(self: *VelvetUi, app: *const core.AppState) void {
+        const t = app.playbackRailT();
+        if (t <= 0.01) return;
+
+        const rail_x = theme.VIRTUAL_WIDTH - S.RAIL_W * t;
+        const inner_w: f32 = S.RAIL_W - 72.0; // 528px
+
+        // Soft cast shadow onto the right edge of the movie (no full-screen dim).
+        self.scrim(
+            rail_x - 64.0,
+            0.0,
+            64.0,
+            theme.VIRTUAL_HEIGHT,
+            .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 },
+            .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.56 * t },
+            true,
+            44,
+        );
+
+        // Smoked Espresso panel body
+        open(.{
+            .layout = .{ .sizing = fixed(S.RAIL_W, theme.VIRTUAL_HEIGHT) },
+            .backgroundColor = theme.rgba(14, 12, 10, 240.0 * t),
+            .floating = rootFloat(rail_x, 0.0, 45),
+        });
+        close();
+
+        // Crisp 1px warm ivory hairline along the left edge
+        open(.{
+            .layout = .{ .sizing = fixed(1.0, theme.VIRTUAL_HEIGHT) },
+            .backgroundColor = theme.rgba(242, 239, 234, 38.0 * t),
+            .floating = rootFloat(rail_x, 0.0, 46),
+        });
+        close();
+
+        // Header: serif title + quiet right count/status micro-caps
+        openAbs(rail_x + 36.0, 44.0, inner_w, 54.0, 47, clay.CLAY_LEFT_TO_RIGHT, 12);
+        text("Playback", theme.FONT_SERIF, 36, theme.fade(theme.COLOR_INK, t), 46);
+        growX();
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(46) }, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
+        const status_tag: []const u8 = switch (app.playback_rail.tab) {
+            .subtitles => if (app.playback.subtitle_tracks.len == 0)
+                "NO TRACKS"
+            else if (app.playback.subtitle_tracks.len == 1)
+                "1 TRACK"
+            else
+                self.fmt("{d} TRACKS", .{app.playback.subtitle_tracks.len}),
+            .audio => if (app.playback.audio_tracks.len == 1)
+                "1 TRACK"
+            else
+                self.fmt("{d} TRACKS", .{app.playback.audio_tracks.len}),
+            .style => "LIVE PREVIEW",
+        };
+        microCaps(status_tag, theme.fade(theme.COLOR_PEWTER, t));
+        close();
+        close();
+
+        // Underlined category tab bar: Subtitles · Audio · Style
+        const tabs_focused = app.focus_zone == .playback_rail_tabs;
+        openAbs(rail_x + 36.0, 112.0, inner_w, 48.0, 47, clay.CLAY_LEFT_TO_RIGHT, 34);
+        inline for (0..core.types.PlaybackRailTab.count) |i| {
+            const tab_kind: core.types.PlaybackRailTab = @enumFromInt(i);
+            const active = app.playback_rail.tab == tab_kind;
+            const focused = tabs_focused and active;
+            const fg = if (focused) theme.COLOR_ACCENT else if (active) theme.COLOR_INK else theme.COLOR_STONE;
+            open(.{ .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(48) },
+                .childGap = 8,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            } });
+            text(
+                tab_kind.label(),
+                if (active) theme.FONT_BOLD else theme.FONT_REGULAR,
+                theme.SIZE_BUTTON,
+                theme.fade(fg, t),
+                32,
+            );
+            if (active) {
+                open(.{
+                    .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(3) } },
+                    .backgroundColor = theme.fade(if (tabs_focused) theme.COLOR_ACCENT else theme.COLOR_INK, t),
+                    .cornerRadius = clay_wrap.cornerRadius(2),
+                });
+                close();
+            }
+            close();
+        }
+        close();
+
+        // Divider hairline below tabs
+        open(.{
+            .layout = .{ .sizing = fixed(inner_w, 1.0) },
+            .backgroundColor = theme.fade(theme.COLOR_DIVIDER, t),
+            .floating = rootFloat(rail_x + 36.0, 160.0, 47),
+        });
+        close();
+
+        // Section / diagnostic strip directly above scrollable list (y = 174..200)
+        const list_top: f32 = 212.0;
+        const list_h: f32 = S.RAIL_LIST_HEIGHT - 32.0; // 744px
+        openAbs(rail_x + 36.0, 174.0, inner_w, 26.0, 47, clay.CLAY_LEFT_TO_RIGHT, 10);
+        switch (app.playback_rail.tab) {
+            .subtitles => {
+                const pref_n = app.railPreferredSubCount();
+                const other_n = app.railOtherSubCount();
+                if (app.playback.subtitle_tracks.len == 0) {
+                    microCaps("EMBEDDED SUBTITLES", theme.fade(theme.COLOR_PEWTER, t));
+                } else if (pref_n > 0) {
+                    var up_buf: [48]u8 = undefined;
+                    const lang_raw = app.playback.preferredLangLabel();
+                    const up_len = @min(lang_raw.len, up_buf.len);
+                    for (0..up_len) |ci| up_buf[ci] = std.ascii.toUpper(lang_raw[ci]);
+                    microCaps(self.fmt("{s}  ·  {d}", .{ up_buf[0..up_len], pref_n }), theme.fade(theme.COLOR_ACCENT, t));
+                } else {
+                    microCaps(
+                        self.fmt("NO PREFERRED TRACKS  ·  {d} OTHER", .{other_n}),
+                        theme.fade(theme.COLOR_ACCENT, t),
+                    );
+                }
+                growX();
+                if (app.playback.unsupported_sub_count > 0) {
+                    text(
+                        self.fmt("{d} unsupported", .{app.playback.unsupported_sub_count}),
+                        theme.FONT_REGULAR,
+                        theme.SIZE_OPTICAL,
+                        theme.fade(theme.COLOR_PEWTER, t),
+                        24,
+                    );
+                }
+            },
+            .audio => {
+                microCaps("AUDIO TRACKS", theme.fade(theme.COLOR_PEWTER, t));
+                growX();
+                microCaps(app.effectiveAudioOutput().label(), theme.fade(theme.COLOR_STONE, t));
+            },
+            .style => {
+                microCaps("PROJECTION GLASS", theme.fade(theme.COLOR_ACCENT, t));
+                growX();
+                text("Updates live", theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_PEWTER, t), 24);
+            },
+        }
+        close();
+
+        // Scrollable clipped list viewport (20px horizontal bleed for lamp() focus ring + bloom)
+        const list_focused = app.focus_zone == .playback_rail_list;
+        const pad_x: f32 = 20.0;
+        const pad_top: f32 = 14.0;
+        const scroll_y = app.playback_rail.scroll_y.value;
+
+        open(.{
+            .id = clay_wrap.id("PlaybackRailClip"),
+            .layout = .{
+                .sizing = fixed(inner_w + pad_x * 2.0, list_h + pad_top),
+                .padding = .{ .left = @intFromFloat(pad_x), .right = @intFromFloat(pad_x), .top = @intFromFloat(pad_top) },
+                .childGap = @intFromFloat(S.RAIL_ROW_GAP),
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .clip = .{ .horizontal = false, .vertical = true, .childOffset = .{ .x = 0, .y = -scroll_y } },
+            .floating = rootFloat(rail_x + 36.0 - pad_x, list_top - pad_top, 47),
+        });
+
+        switch (app.playback_rail.tab) {
+            .subtitles => self.buildRailSubtitlesList(app, inner_w, list_h, scroll_y, list_focused, t),
+            .audio => self.buildRailAudioList(app, inner_w, list_h, scroll_y, list_focused, t),
+            .style => self.buildRailStyleList(app, inner_w, list_focused, t),
+        }
+
+        close(); // PlaybackRailClip
+
+        // Footer hints (y = 996..1036)
+        openAbs(rail_x + 36.0, 996.0, inner_w, 36.0, 48, clay.CLAY_LEFT_TO_RIGHT, 12);
+        const ok_label = self.railOkHint(app);
+        text("OK", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, t), 28);
+        text(ok_label, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, t), 28);
+        growX();
+        text("Left / Back", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, t), 28);
+        text("Close", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, t), 28);
+        close();
+    }
+
+    fn railOkHint(self: *VelvetUi, app: *const core.AppState) []const u8 {
+        _ = self;
+        if (app.focus_zone == .playback_rail_tabs) return "Open";
+        return switch (app.playback_rail.tab) {
+            .subtitles => blk: {
+                var buf: [S.RAIL_MAX_ROWS]S.RailSubRow = undefined;
+                const rows = app.railSubtitleRows(&buf);
+                if (app.playback_rail.selected_idx >= rows.len) break :blk "Apply";
+                break :blk switch (rows[app.playback_rail.selected_idx]) {
+                    .off => "Turn off",
+                    .track => |ti| if (app.playback.subtitle_tracks[ti].selected and !app.playback.text_disabled) "Close" else "Apply",
+                    .toggle_other => if (app.playback_rail.other_langs_expanded) "Collapse" else "Expand",
+                    .fetch_external => if (app.playback.external_status == .loading) "Searching…" else "Search",
+                    .switch_source => "Sources",
+                };
+            },
+            .audio => blk: {
+                const idx = app.playback_rail.selected_idx;
+                if (idx >= app.playback.audio_tracks.len) break :blk "Sources";
+                break :blk if (app.playback.audio_tracks[idx].selected) "Close" else "Apply";
+            },
+            .style => "Cycle",
+        };
+    }
+
+    fn buildRailSubtitlesList(
+        self: *VelvetUi,
+        app: *const core.AppState,
+        w: f32,
+        list_h: f32,
+        scroll_y: f32,
+        list_focused: bool,
+        t: f32,
+    ) void {
+        if (app.playback.subtitle_tracks.len == 0) {
+            open(.{
+                .layout = .{
+                    .sizing = .{ .width = clay_wrap.sizingFixed(w), .height = clay_wrap.sizingFit() },
+                    .padding = .{ .left = 20, .right = 20, .top = 18, .bottom = 18 },
+                    .childGap = 8,
+                    .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+                },
+                .backgroundColor = theme.fade(theme.COLOR_PLATE, t),
+                .cornerRadius = clay_wrap.cornerRadius(12),
+            });
+            text("No embedded subtitles", theme.FONT_SERIF, 28, theme.fade(theme.COLOR_INK, t), 36);
+            textWrap(
+                "This stream has no embedded subtitle tracks. Search online or switch to another source.",
+                theme.FONT_REGULAR,
+                theme.SIZE_OPTICAL,
+                theme.fade(theme.COLOR_STONE, t),
+                28,
+            );
+            close();
+            space(1, 8);
+        }
+
+        var rows_buf: [S.RAIL_MAX_ROWS]S.RailSubRow = undefined;
+        const rows = app.railSubtitleRows(&rows_buf);
+        const pitch = S.RAIL_ROW_PITCH;
+        const first: usize = if (scroll_y > pitch) @intFromFloat(@floor(scroll_y / pitch) - 1.0) else 0;
+        const visible_count: usize = @as(usize, @intFromFloat(@ceil(list_h / pitch))) + 3;
+        const last: usize = @min(rows.len, first + visible_count);
+
+        if (first > 0) {
+            space(1.0, @as(f32, @floatFromInt(first)) * pitch - S.RAIL_ROW_GAP);
+        }
+
+        const other_count = app.railOtherSubCount();
+        for (first..last) |idx| {
+            const focused = list_focused and app.playback_rail.selected_idx == idx;
+            switch (rows[idx]) {
+                .off => self.railTrackRow(
+                    w,
+                    "Off",
+                    "Hide subtitles for this title",
+                    "",
+                    app.playback.text_disabled,
+                    focused,
+                    false,
+                    t,
+                ),
+                .track => |ti| {
+                    const tr = &app.playback.subtitle_tracks[ti];
+                    const active = tr.selected and !app.playback.text_disabled;
+                    self.railTrackRow(
+                        w,
+                        tr.label,
+                        tr.detail,
+                        tr.format,
+                        active,
+                        focused,
+                        tr.external,
+                        t,
+                    );
+                },
+                .toggle_other => {
+                    const tag = if (app.playback_rail.other_langs_expanded)
+                        "Hide"
+                    else
+                        self.fmt("Show {d}", .{other_count});
+                    self.railActionRow(
+                        w,
+                        self.fmt("Other languages  ·  {d}", .{other_count}),
+                        if (app.playback_rail.other_langs_expanded) "Collapse non-preferred tracks" else "Browse all languages in this stream",
+                        tag,
+                        focused,
+                        false,
+                        t,
+                    );
+                },
+                .fetch_external => {
+                    const loading = app.playback.external_status == .loading;
+                    const primary = if (loading)
+                        "Searching online subtitles…"
+                    else if (app.playback.external_status == .loaded)
+                        "Refresh online subtitles"
+                    else
+                        "Search online subtitles";
+                    const secondary = if (app.playback.externalMessage().len > 0)
+                        app.playback.externalMessage()
+                    else if (app.playback.external_status == .empty)
+                        "No matching online subtitles found"
+                    else if (app.playback.external_status == .err)
+                        "Subtitle service unavailable — press OK to retry"
+                    else
+                        "Fetch matching tracks via Velvet Brain";
+                    self.railActionRow(w, primary, secondary, if (loading) "…" else "Online", focused, loading, t);
+                },
+                .switch_source => self.railActionRow(
+                    w,
+                    "Switch video source…",
+                    "Choose a release with English subtitles",
+                    "Sources",
+                    focused,
+                    false,
+                    t,
+                ),
+            }
+        }
+    }
+
+    fn buildRailAudioList(
+        self: *VelvetUi,
+        app: *const core.AppState,
+        w: f32,
+        list_h: f32,
+        scroll_y: f32,
+        list_focused: bool,
+        t: f32,
+    ) void {
+        const total = app.railAudioRowCount();
+        const pitch = S.RAIL_ROW_PITCH;
+        const first: usize = if (scroll_y > pitch) @intFromFloat(@floor(scroll_y / pitch) - 1.0) else 0;
+        const visible_count: usize = @as(usize, @intFromFloat(@ceil(list_h / pitch))) + 3;
+        const last: usize = @min(total, first + visible_count);
+
+        if (first > 0) {
+            space(1.0, @as(f32, @floatFromInt(first)) * pitch - S.RAIL_ROW_GAP);
+        }
+
+        for (first..last) |idx| {
+            const focused = list_focused and app.playback_rail.selected_idx == idx;
+            if (idx < app.playback.audio_tracks.len) {
+                const tr = &app.playback.audio_tracks[idx];
+                self.railTrackRow(w, tr.label, tr.detail, tr.codec, tr.selected, focused, false, t);
+            } else {
+                self.railActionRow(
+                    w,
+                    "Switch video source…",
+                    "Choose another release or audio mix",
+                    "Sources",
+                    focused,
+                    false,
+                    t,
+                );
+            }
+        }
+    }
+
+    fn buildRailStyleList(
+        self: *VelvetUi,
+        app: *const core.AppState,
+        w: f32,
+        list_focused: bool,
+        t: f32,
+    ) void {
+        var rows_buf: [6]S.RailStyleRow = undefined;
+        const rows = app.railStyleRows(&rows_buf);
+        for (rows, 0..) |row, idx| {
+            const focused = list_focused and app.playback_rail.selected_idx == idx;
+            const value: []const u8 = switch (row) {
+                .style => app.subtitle_style.label(),
+                .opacity => app.subtitle_opacity.label(),
+                .size => app.subtitle_size.label(),
+                .position => app.subtitle_position.label(),
+                .stream_styling => app.stream_styling.label(),
+                .speaker_sfx => if (app.speaker_sfx_styling) "On" else "Off",
+            };
+            self.railStyleRow(w, row.label(), value, row.isTucked(), focused, t);
+        }
+        if (app.playback.active_is_bitmap) {
+            space(1, 10);
+            open(.{
+                .layout = .{
+                    .sizing = .{ .width = clay_wrap.sizingFixed(w), .height = clay_wrap.sizingFit() },
+                    .padding = .{ .left = 18, .right = 18, .top = 14, .bottom = 14 },
+                },
+                .backgroundColor = theme.rgba(242, 239, 234, 12.0 * t),
+                .cornerRadius = clay_wrap.cornerRadius(10),
+            });
+            textWrap(
+                "PGS bitmap tracks use fixed size — Velvet softens their HDR brightness.",
+                theme.FONT_REGULAR,
+                theme.SIZE_OPTICAL,
+                theme.fade(theme.COLOR_PEWTER, t),
+                26,
+            );
+            close();
+        }
+    }
+
+    fn railTrackRow(
+        self: *VelvetUi,
+        w: f32,
+        primary: []const u8,
+        detail: []const u8,
+        right_tag: []const u8,
+        active: bool,
+        focused: bool,
+        highlight_tag: bool,
+        t: f32,
+    ) void {
+        open(.{
+            .layout = .{
+                .sizing = fixed(w, S.RAIL_ROW_H),
+                .padding = .{ .left = 18, .right = 20 },
+                .childGap = 14,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.fade(theme.COLOR_PLATE, t),
+            .cornerRadius = clay_wrap.cornerRadius(12),
+            .custom = .{ .customData = if (focused) self.lamp(12, 18, 0.08, t) else null },
+        });
+        // Active dot (8px Champagne, identical to left Browse Drawer)
+        if (active) {
+            rect(8, 8, theme.fade(theme.COLOR_ACCENT, t), 4);
+        } else {
+            space(8, 8);
+        }
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+            .childGap = 4,
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+        } });
+        // Line 1: label + right format/codec tag
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+            .childGap = 12,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        const name_font = if (active or focused) theme.FONT_BOLD else theme.FONT_REGULAR;
+        const max_name_w: f32 = if (right_tag.len > 0) w - 180.0 else w - 76.0;
+        const fitted_name = self.fitText(primary, name_font, theme.SIZE_BUTTON, theme.SIZE_OPTICAL, max_name_w);
+        text(
+            fitted_name.s,
+            name_font,
+            fitted_name.size,
+            theme.fade(if (active or focused) theme.COLOR_INK else theme.COLOR_BODY, t),
+            30,
+        );
+        growX();
+        if (right_tag.len > 0) {
+            const tag_color = if (active or highlight_tag) theme.COLOR_ACCENT else if (focused) theme.COLOR_STONE else theme.COLOR_PEWTER;
+            text(right_tag, theme.FONT_BOLD, theme.SIZE_OPTICAL, theme.fade(tag_color, t), 24);
+        }
+        close();
+        // Line 2: quiet detail line
+        if (detail.len > 0) {
+            const fitted_det = self.fitText(detail, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.SIZE_OPTICAL, w - 76.0);
+            text(
+                fitted_det.s,
+                theme.FONT_REGULAR,
+                fitted_det.size,
+                theme.fade(if (focused) theme.COLOR_STONE else theme.COLOR_PEWTER, t),
+                24,
+            );
+        }
+        close();
+        close();
+    }
+
+    fn railActionRow(
+        self: *VelvetUi,
+        w: f32,
+        primary: []const u8,
+        detail: []const u8,
+        right_tag: []const u8,
+        focused: bool,
+        accent_primary: bool,
+        t: f32,
+    ) void {
+        open(.{
+            .layout = .{
+                .sizing = fixed(w, S.RAIL_ROW_H),
+                .padding = .{ .left = 20, .right = 20 },
+                .childGap = 10,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.rgba(242, 239, 234, 12.0 * t),
+            .cornerRadius = clay_wrap.cornerRadius(12),
+            .border = .{
+                .color = if (focused) theme.COLOR_TRANSPARENT else theme.fade(theme.COLOR_DIVIDER, t),
+                .width = clay_wrap.borderAll(1),
+            },
+            .custom = .{ .customData = if (focused) self.lamp(12, 18, 0.08, t) else null },
+        });
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+            .childGap = 4,
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+        } });
+        const title_col = if (accent_primary or focused) theme.COLOR_ACCENT else theme.COLOR_INK;
+        const fitted_p = self.fitText(primary, theme.FONT_BOLD, theme.SIZE_BODY, theme.SIZE_OPTICAL, w - 140.0);
+        text(fitted_p.s, theme.FONT_BOLD, fitted_p.size, theme.fade(title_col, t), 28);
+        if (detail.len > 0) {
+            const fitted_d = self.fitText(detail, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.SIZE_OPTICAL, w - 140.0);
+            text(fitted_d.s, theme.FONT_REGULAR, fitted_d.size, theme.fade(theme.COLOR_PEWTER, t), 24);
+        }
+        close();
+        if (right_tag.len > 0) {
+            text(right_tag, theme.FONT_BOLD, theme.SIZE_OPTICAL, theme.fade(if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE, t), 24);
+        }
+        close();
+    }
+
+    fn railStyleRow(
+        self: *VelvetUi,
+        w: f32,
+        label: []const u8,
+        value: []const u8,
+        tucked: bool,
+        focused: bool,
+        t: f32,
+    ) void {
+        if (tucked) {
+            open(.{ .layout = .{
+                .sizing = fixed(w, S.SETTINGS_SUBROW_H),
+                .padding = .{ .left = 10 },
+                .childGap = 14,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            } });
+            rect(2, 24, theme.fade(if (focused) theme.COLOR_ACCENT else theme.COLOR_DIVIDER, t), 1);
+            open(.{
+                .layout = .{
+                    .sizing = fixed(w - 26.0, S.SETTINGS_SUBROW_H),
+                    .padding = .{ .left = 20, .right = 20 },
+                    .childGap = 12,
+                    .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                },
+                .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.rgba(242, 239, 234, 12.0 * t),
+                .cornerRadius = clay_wrap.cornerRadius(12),
+                .custom = .{ .customData = if (focused) self.lamp(12, 16, 0.08, t) else null },
+            });
+            text(label, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(if (focused) theme.COLOR_INK else theme.COLOR_BODY, t), 28);
+            growX();
+            text(value, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE, t), 28);
+            close();
+            close();
+            return;
+        }
+        open(.{
+            .layout = .{
+                .sizing = fixed(w, S.SETTINGS_ROW_H),
+                .padding = .{ .left = 22, .right = 22 },
+                .childGap = 12,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.fade(theme.COLOR_PLATE, t),
+            .cornerRadius = clay_wrap.cornerRadius(12),
+            .custom = .{ .customData = if (focused) self.lamp(12, 18, 0.08, t) else null },
+        });
+        text(label, theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.fade(theme.COLOR_INK, t), 30);
+        growX();
+        text(value, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE, t), 28);
         close();
     }
 };

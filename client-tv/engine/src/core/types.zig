@@ -401,6 +401,8 @@ pub const FocusZone = enum {
     source_picker,
     pairing_modal,
     playback_osd,
+    playback_rail_tabs,
+    playback_rail_list,
 };
 
 pub const SettingsTab = enum(usize) {
@@ -691,12 +693,112 @@ pub const SeriesPayload = union(enum) {
 pub const OsdControl = enum(usize) {
     scrub = 0,
     play_pause = 1,
-    stop = 2,
+    subtitles = 2,
     audio = 3,
-    subtitles = 4,
-    sources = 5,
+    sources = 4,
+    stop = 5,
 
     pub const count: usize = 6;
+};
+
+pub const PlaybackRailTab = enum(usize) {
+    subtitles = 0,
+    audio = 1,
+    style = 2,
+
+    pub const count: usize = 3;
+
+    pub fn label(self: PlaybackRailTab) []const u8 {
+        return switch (self) {
+            .subtitles => "Subtitles",
+            .audio => "Audio",
+            .style => "Style",
+        };
+    }
+};
+
+pub const ExternalSubStatus = enum(u8) {
+    idle = 0,
+    loading = 1,
+    loaded = 2,
+    empty = 3,
+    err = 4,
+    unavailable = 5,
+
+    pub fn fromWire(s: []const u8) ExternalSubStatus {
+        if (std.mem.eql(u8, s, "loading")) return .loading;
+        if (std.mem.eql(u8, s, "loaded")) return .loaded;
+        if (std.mem.eql(u8, s, "empty")) return .empty;
+        if (std.mem.eql(u8, s, "error")) return .err;
+        if (std.mem.eql(u8, s, "unavailable")) return .unavailable;
+        return .idle;
+    }
+};
+
+pub const SubtitleTrackInfo = struct {
+    id: []u8,
+    label: []u8,
+    detail: []u8,
+    format: []u8,
+    lang: []u8,
+    lang_name: []u8,
+    preferred: bool = false,
+    selected: bool = false,
+    forced: bool = false,
+    sdh: bool = false,
+    external: bool = false,
+    is_bitmap: bool = false,
+
+    pub fn deinit(self: *SubtitleTrackInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.label);
+        allocator.free(self.detail);
+        allocator.free(self.format);
+        allocator.free(self.lang);
+        allocator.free(self.lang_name);
+    }
+};
+
+pub const AudioTrackInfo = struct {
+    id: []u8,
+    label: []u8,
+    codec: []u8,
+    detail: []u8,
+    lang: []u8,
+    selected: bool = false,
+
+    pub fn deinit(self: *AudioTrackInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.label);
+        allocator.free(self.codec);
+        allocator.free(self.detail);
+        allocator.free(self.lang);
+    }
+};
+
+pub const PlaybackTracksPayload = struct {
+    audio_label: []u8,
+    subtitle_label: []u8,
+    text_disabled: bool = false,
+    active_is_bitmap: bool = false,
+    unsupported_sub_count: u16 = 0,
+    has_preferred_sub: bool = false,
+    preferred_lang_label: []u8,
+    external_status: ExternalSubStatus = .idle,
+    external_message: []u8,
+    subtitle_tracks: []SubtitleTrackInfo = &.{},
+    audio_tracks: []AudioTrackInfo = &.{},
+
+    pub fn deinit(self: *PlaybackTracksPayload, allocator: std.mem.Allocator) void {
+        allocator.free(self.audio_label);
+        allocator.free(self.subtitle_label);
+        allocator.free(self.preferred_lang_label);
+        allocator.free(self.external_message);
+        for (self.subtitle_tracks) |*t| t.deinit(allocator);
+        if (self.subtitle_tracks.len > 0) allocator.free(self.subtitle_tracks);
+        for (self.audio_tracks) |*t| t.deinit(allocator);
+        if (self.audio_tracks.len > 0) allocator.free(self.audio_tracks);
+    }
 };
 
 pub const SubtitleStyle = enum {
@@ -1358,8 +1460,22 @@ pub const PlaybackState = struct {
     badge_len: usize = 0,
     osd_timer: f32 = 0.0,
     osd_control: OsdControl = .scrub,
-    audio_track_label: []const u8 = "AC-3 5.1 Optical",
-    subtitle_label: []const u8 = "English (CC)",
+    audio_label_buf: [96]u8 = undefined,
+    audio_label_len: usize = 0,
+    subtitle_label_buf: [96]u8 = undefined,
+    subtitle_label_len: usize = 0,
+    tracks_hydrated: bool = false,
+    text_disabled: bool = false,
+    active_is_bitmap: bool = false,
+    unsupported_sub_count: u16 = 0,
+    has_preferred_sub: bool = false,
+    preferred_lang_buf: [48]u8 = undefined,
+    preferred_lang_len: usize = 0,
+    external_status: ExternalSubStatus = .idle,
+    external_msg_buf: [128]u8 = undefined,
+    external_msg_len: usize = 0,
+    subtitle_tracks: []SubtitleTrackInfo = &.{},
+    audio_tracks: []AudioTrackInfo = &.{},
 
     pub fn title(self: *const PlaybackState) []const u8 {
         return self.title_buf[0..self.title_len];
@@ -1367,6 +1483,68 @@ pub const PlaybackState = struct {
 
     pub fn badge(self: *const PlaybackState) []const u8 {
         return self.badge_buf[0..self.badge_len];
+    }
+
+    pub fn audioLabel(self: *const PlaybackState) []const u8 {
+        if (self.audio_label_len > 0) return self.audio_label_buf[0..self.audio_label_len];
+        return "…";
+    }
+
+    pub fn subtitleLabel(self: *const PlaybackState) []const u8 {
+        if (self.subtitle_label_len > 0) return self.subtitle_label_buf[0..self.subtitle_label_len];
+        return "…";
+    }
+
+    pub fn preferredLangLabel(self: *const PlaybackState) []const u8 {
+        if (self.preferred_lang_len > 0) return self.preferred_lang_buf[0..self.preferred_lang_len];
+        return "English";
+    }
+
+    pub fn externalMessage(self: *const PlaybackState) []const u8 {
+        return self.external_msg_buf[0..self.external_msg_len];
+    }
+
+    pub fn setAudioLabel(self: *PlaybackState, s: []const u8) void {
+        const n = utf8FloorLen(s, self.audio_label_buf.len);
+        @memcpy(self.audio_label_buf[0..n], s[0..n]);
+        self.audio_label_len = n;
+    }
+
+    pub fn setSubtitleLabel(self: *PlaybackState, s: []const u8) void {
+        const n = utf8FloorLen(s, self.subtitle_label_buf.len);
+        @memcpy(self.subtitle_label_buf[0..n], s[0..n]);
+        self.subtitle_label_len = n;
+    }
+
+    pub fn setPreferredLangLabel(self: *PlaybackState, s: []const u8) void {
+        const n = utf8FloorLen(s, self.preferred_lang_buf.len);
+        @memcpy(self.preferred_lang_buf[0..n], s[0..n]);
+        self.preferred_lang_len = n;
+    }
+
+    pub fn setExternalMessage(self: *PlaybackState, s: []const u8) void {
+        const n = utf8FloorLen(s, self.external_msg_buf.len);
+        @memcpy(self.external_msg_buf[0..n], s[0..n]);
+        self.external_msg_len = n;
+    }
+
+    pub fn clearTracks(self: *PlaybackState, allocator: std.mem.Allocator) void {
+        for (self.subtitle_tracks) |*t| t.deinit(allocator);
+        if (self.subtitle_tracks.len > 0) allocator.free(self.subtitle_tracks);
+        self.subtitle_tracks = &.{};
+        for (self.audio_tracks) |*t| t.deinit(allocator);
+        if (self.audio_tracks.len > 0) allocator.free(self.audio_tracks);
+        self.audio_tracks = &.{};
+        self.audio_label_len = 0;
+        self.subtitle_label_len = 0;
+        self.tracks_hydrated = false;
+        self.text_disabled = false;
+        self.active_is_bitmap = false;
+        self.unsupported_sub_count = 0;
+        self.has_preferred_sub = false;
+        self.preferred_lang_len = 0;
+        self.external_status = .idle;
+        self.external_msg_len = 0;
     }
 
     pub fn setTitle(self: *PlaybackState, s: []const u8) void {
