@@ -9,11 +9,15 @@ anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true
 futures.workspace = true
+getrandom = "0.4"
+mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle = "2"
 tokio.workspace = true
 toml.workspace = true
+toml_edit = "0.25"
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

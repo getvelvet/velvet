@@ -1,3 +1,5 @@
+mod admin;
+
 use std::net::{IpAddr, SocketAddr};
 use std::path::Component as PathComponent;
 use std::sync::Arc;
@@ -24,22 +26,48 @@ use velvet_artwork::{
 };
 use velvet_plugins::ResolvedPlayback;
 use velvet_proto::{
-    DeviceProfile, MediaItem, MediaKind, RemoteEvent, StreamCandidate, StreamResolveRequest,
-    TrailerResponse, WatchProgress,
+    ApiErrorBody, DeviceProfile, MediaItem, MediaKind, RemoteEvent, StreamCandidate,
+    StreamResolveRequest, TrailerResponse, WatchProgress,
 };
 
 use crate::BrainState;
 
-struct ApiError(StatusCode, String);
+struct ApiError(StatusCode, ApiErrorBody);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({ "error": self.1 }))).into_response()
+        (self.0, Json(self.1)).into_response()
     }
 }
 
 fn api_error(status: StatusCode, err: impl std::fmt::Display) -> ApiError {
-    ApiError(status, err.to_string())
+    let code = match status {
+        StatusCode::UNAUTHORIZED => "UNAUTHORIZED",
+        StatusCode::FORBIDDEN => "FORBIDDEN",
+        StatusCode::NOT_FOUND => "NOT_FOUND",
+        StatusCode::TOO_MANY_REQUESTS => "RATE_LIMITED",
+        StatusCode::BAD_GATEWAY => "UPSTREAM_ERROR",
+        StatusCode::SERVICE_UNAVAILABLE => "UNAVAILABLE",
+        status if status.is_client_error() => "BAD_REQUEST",
+        _ => "INTERNAL_ERROR",
+    };
+    coded_error(status, code, err, None)
+}
+
+fn coded_error(
+    status: StatusCode,
+    code: &str,
+    err: impl std::fmt::Display,
+    hint: Option<&str>,
+) -> ApiError {
+    ApiError(
+        status,
+        ApiErrorBody {
+            code: code.into(),
+            error: err.to_string(),
+            hint: hint.map(str::to_owned),
+        },
+    )
 }
 
 pub fn create_router(state: Arc<BrainState>) -> Router {
@@ -51,7 +79,11 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
                 .is_ok_and(|o| is_trusted_origin(o, &extra_origins))
         }))
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            admin::SETUP_HEADER,
+        ]);
     Router::new()
         .route("/health", get(health))
         .route("/api/v1/pairing", get(pairing))
@@ -71,7 +103,13 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/devices/register", post(register_device))
         .route("/ws/remote", get(remote_ws))
         .route("/remote", get(remote_index))
+        .route("/remote/", get(remote_index))
         .route("/remote/{*path}", get(remote_static))
+        .merge(admin::routes())
+        .fallback(|| async { api_error(StatusCode::NOT_FOUND, "route not found") })
+        .method_not_allowed_fallback(|| async {
+            api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        })
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .layer(cors)
         // Public, content-addressed and auth-exempt: mounted outside the CORS
@@ -121,13 +159,19 @@ fn is_trusted_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => {
             let o = v4.octets();
             v4.is_loopback()
+                || v4.is_link_local()
                 || o[0] == 10
                 || (o[0] == 172 && (16..=31).contains(&o[1]))
                 || (o[0] == 192 && o[1] == 168)
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
         }
         IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| is_trusted_ip(IpAddr::V4(v4)))
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_trusted_ip(IpAddr::V4(v4)))
         }
     }
 }
@@ -155,6 +199,8 @@ fn configured_origins(state: &BrainState) -> Vec<String> {
 /// code for unauthenticated non-loopback callers.
 fn auth_exempt(path: &str) -> bool {
     path == "/health"
+        || path == "/api/v1"
+        || path == "/api/v1/setup/status"
         || path == "/api/v1/pairing"
         || path == "/api/v1/pairing/exchange"
         || path == "/remote"
@@ -185,11 +231,25 @@ fn bearer_token(request: &Request) -> Option<String> {
     None
 }
 
-async fn require_auth(State(state): State<Arc<BrainState>>, request: Request, next: Next) -> Response {
-    if !state.config.require_auth
-        || request.method() == Method::OPTIONS
-        || auth_exempt(request.uri().path())
+async fn require_auth(
+    State(state): State<Arc<BrainState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    if request.method() != Method::OPTIONS
+        && let Some(access) = admin::scoped_access(path)
     {
+        if let Err(err) = admin::authorize(&state, &mut request, access).await {
+            return err.into_response();
+        }
+        let mut response = next.run(request).await;
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
+    if !state.config.require_auth || request.method() == Method::OPTIONS || auth_exempt(path) {
         return next.run(request).await;
     }
     match bearer_token(&request) {
@@ -448,6 +508,32 @@ async fn play_stream(
         ));
     };
 
+    let missing_key = match debrid.as_deref() {
+        Some(slot)
+            if velvet_plugins::KNOWN_SLOTS
+                .iter()
+                .any(|spec| spec.name == slot && spec.role == "debrid") =>
+        {
+            !state.has_secret(slot)
+        }
+        None => {
+            !state.has_debrid_key()
+                && !state.plugins.loaded_plugins().iter().any(|plugin| {
+                    plugin.roles.iter().any(|role| role == "debrid")
+                        && !velvet_plugins::is_known_slot(&plugin.id)
+                })
+        }
+        _ => false,
+    };
+    if missing_key {
+        return Err(coded_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MISSING_DEBRID_KEY",
+            "no debrid credential configured",
+            Some("Configure a debrid provider at /remote#setup."),
+        ));
+    }
+
     let playback: ResolvedPlayback = state
         .plugins
         .resolve_debrid(
@@ -536,7 +622,7 @@ async fn progress_batch(
         .upsert_watch_progress_batch(&items)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
-    if upserted > 0 && state.secrets.tmdb_api_key.is_some() {
+    if upserted > 0 && state.has_secret("tmdb") {
         let hydrate_state = state.clone();
         tokio::spawn(async move {
             hydrate_state.hydrate_continue_watching_metadata().await;
@@ -554,12 +640,15 @@ async fn register_device(
     Json(profile): Json<DeviceProfile>,
 ) -> Result<Json<DeviceProfile>, ApiError> {
     state
-        .db
-        .register_device(&profile)
+        .register_device(profile, None)
         .await
-        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
-    state.hub.register_disconnected_device(profile.clone());
-    Ok(Json(profile))
+        .map(Json)
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not register device",
+            )
+        })
 }
 
 async fn artwork(
@@ -623,10 +712,18 @@ async fn remote_socket(socket: WebSocket, state: Arc<BrainState>) {
         match message {
             Ok(Message::Text(text)) => {
                 if let Ok(event) = serde_json::from_str::<RemoteEvent>(&text) {
-                    if let RemoteEvent::RegisterDevice { profile } = &event {
-                        let _ = state.db.register_device(profile).await;
+                    match event {
+                        RemoteEvent::RegisterDevice { profile } => {
+                            if state
+                                .register_device(profile, Some(connection_id))
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!("could not register WebSocket device");
+                            }
+                        }
+                        event => state.hub.handle_event(connection_id, event),
                     }
-                    state.hub.handle_event(connection_id, event);
                 }
             }
             Ok(Message::Close(_)) => break,
@@ -662,29 +759,29 @@ async fn serve_remote_file(state: Arc<BrainState>, path: &str) -> Response {
             _ => return remote_fallback("The requested remote asset is not available."),
         }
     }
-    // Resolve symlinks and require the real target to stay under the root.
-    let contained = async {
-        let root = tokio::fs::canonicalize(&state.config.web_remote_dir).await.ok()?;
-        let target = tokio::fs::canonicalize(root.join(&safe)).await.ok()?;
-        target.starts_with(&root).then_some(target)
-    };
-    let Some(file) = contained.await else {
-        tracing::warn!(dir = %state.config.web_remote_dir.display(), path = %relative, "web-remote files missing or outside root; serving fallback page");
-        return remote_fallback(
-            "The phone remote is not installed on this Velvet brain.",
-        );
-    };
-    match tokio::fs::read(&file).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type_for(&file))
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| remote_fallback("The phone remote asset could not be served.")),
-        Err(err) => {
-            tracing::warn!(path = %file.display(), error = %err, "failed to read web-remote asset");
-            remote_fallback("The phone remote is not installed on this Velvet brain.")
-        }
+    if let Ok(root) = tokio::fs::canonicalize(&state.config.web_remote_dir).await
+        && let Ok(file) = tokio::fs::canonicalize(root.join(&safe)).await
+        && file.starts_with(&root)
+        && tokio::fs::metadata(&file)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        && let Ok(bytes) = tokio::fs::read(&file).await
+    {
+        return ([(header::CONTENT_TYPE, content_type_for(&safe))], bytes).into_response();
     }
+    let name = safe
+        .iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    if let Some(bytes) = crate::embed::asset(&name) {
+        return ([(header::CONTENT_TYPE, content_type_for(&safe))], bytes).into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        remote_fallback("The requested remote asset is not available."),
+    )
+        .into_response()
 }
 
 fn remote_fallback(message: &str) -> Response {
@@ -714,6 +811,9 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 }
 
 pub async fn serve(listener: tokio::net::TcpListener, state: Arc<BrainState>) -> Result<()> {
+    let addr = listener.local_addr()?;
+    state.note_bound_addr(addr);
+    let _advertisement = crate::mdns::advertise(&state.config, addr);
     axum::serve(
         listener,
         create_router(state).into_make_service_with_connect_info::<SocketAddr>(),
@@ -750,6 +850,7 @@ mod tests {
             bind_addr: "127.0.0.1:0".into(),
             data_dir: dir.clone(),
             plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("secrets.toml"),
             ..Default::default()
         };
         tweak(&mut config);
@@ -766,6 +867,248 @@ mod tests {
             let _ = serve(listener, server_state).await;
         });
         (format!("http://{addr}"), state, dir)
+    }
+
+    #[tokio::test]
+    async fn setup_routes_scope_credentials_and_embed_the_remote() {
+        let (base, state, dir) = test_server_with(|config| {
+            config.require_auth = true;
+            config.web_remote_dir = config.data_dir.join("missing-remote");
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let url = |path: &str| format!("{base}{path}");
+        let get = |path: &str| client.get(url(path));
+        let post = |path: &str| client.post(url(path));
+        let index: serde_json::Value = get("/api/v1").send().await.unwrap().json().await.unwrap();
+        assert_eq!(index["api_version"], "v1");
+        assert!(
+            index["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|route| route["path"] == "/api/v1/admin/reload")
+        );
+        let open: velvet_proto::SetupStatusResponse = get("/api/v1/setup/status")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(open.needs_setup);
+        assert_eq!(open.slots.len(), 7);
+        let denied = get("/api/v1/diagnostics")
+            .header("x-forwarded-for", "127.0.0.1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            denied.json::<ApiErrorBody>().await.unwrap().code,
+            "SETUP_TOKEN_REQUIRED"
+        );
+        let rebound = post("/api/v1/setup/token")
+            .header("host", "attacker.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebound.status(), StatusCode::UNAUTHORIZED);
+        let csrf = post("/api/v1/setup/token")
+            .header("origin", "https://attacker.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+
+        let minted = post("/api/v1/setup/token").send().await.unwrap();
+        assert_eq!(minted.headers()[header::CACHE_CONTROL], "no-store");
+        let setup: velvet_proto::SetupTokenResponse = minted.json().await.unwrap();
+        assert_eq!(setup.expires_in_secs, 900);
+        assert_eq!(
+            setup.setup_url,
+            format!("{base}/remote#setup?token={}", setup.token)
+        );
+        let via_setup = |req: reqwest::RequestBuilder| {
+            req.header("x-forwarded-for", "203.0.113.4")
+                .header(&admin::SETUP_HEADER, &setup.token)
+        };
+        assert_eq!(
+            via_setup(post("/api/v1/setup/token"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            via_setup(get("/api/v1/devices"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        const KEY: &str = "sentinel-provider-key-never-echo";
+        let update = via_setup(post("/api/v1/setup/secrets"))
+            .json(&json!({"slot": "tmdb", "value": KEY}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(update.status(), StatusCode::OK);
+        assert!(!update.text().await.unwrap().contains(KEY));
+        assert!(state.has_secret("tmdb"));
+        assert_eq!(
+            state.plugins.secrets_snapshot().tmdb_api_key.as_deref(),
+            Some(KEY)
+        );
+        let malformed = via_setup(post("/api/v1/setup/secrets"))
+            .json(&json!({"slot": "tmdb"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        assert!(state.has_secret("tmdb"));
+        let bad_slot = via_setup(post("/api/v1/setup/secrets"))
+            .json(&json!({"slot": KEY, "value": KEY}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_slot.status(), StatusCode::BAD_REQUEST);
+        let err: ApiErrorBody = bad_slot.json().await.unwrap();
+        assert_eq!(err.code, "INVALID_SLOT");
+        assert!(!err.error.contains(KEY));
+
+        let bad_reload = r#"tmdb_api_key = "broken"#;
+        std::fs::write(&state.config.secrets_path, bad_reload).unwrap();
+        let reload = via_setup(post("/api/v1/admin/reload"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reload.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(state.has_secret("tmdb"));
+        std::fs::write(&state.config.secrets_path, "realdebrid_api_key = 'other'").unwrap();
+        assert_eq!(
+            via_setup(post("/api/v1/admin/reload"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(!state.has_secret("tmdb"));
+        let report = via_setup(get("/api/v1/diagnostics")).send().await.unwrap();
+        assert_eq!(report.status(), StatusCode::OK);
+        let report_text = report.text().await.unwrap();
+        assert!(!report_text.contains(KEY));
+        let report: velvet_proto::DiagnosticsReport = serde_json::from_str(&report_text).unwrap();
+        assert!(report.slots.iter().any(|slot| slot.slot == "realdebrid"
+            && slot.status == velvet_proto::ProviderStatus::Unchecked));
+
+        let fallback = get("/remote/").send().await.unwrap();
+        assert_eq!(fallback.status(), StatusCode::OK);
+        assert!(fallback.text().await.unwrap().contains("wordmark-svg"));
+        let asset = get("/remote/fonts/newsreader-display.woff2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(asset.headers()[header::CONTENT_TYPE], "font/woff2");
+        assert!(asset.bytes().await.unwrap().starts_with(b"wOF2"));
+
+        let cors = client
+            .request(Method::OPTIONS, url("/api/v1/setup/secrets"))
+            .header(header::ORIGIN, "http://localhost")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "x-velvet-setup-token",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            cors.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS]
+                .to_str()
+                .unwrap()
+                .contains("x-velvet-setup-token")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn device_profile_overrides_survive_reconnect_and_legacy_telemetry_is_optional() {
+        let (base, state, dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let profile = DeviceProfile::fire_tv_aftdct31("tv-override");
+        let register = || {
+            client
+                .post(format!("{base}/api/v1/devices/register"))
+                .json(&profile)
+        };
+        assert_eq!(register().send().await.unwrap().status(), StatusCode::OK);
+        let update = client
+            .post(format!("{base}/api/v1/devices/tv-override/profile"))
+            .json(&json!({"name": "Den", "audio_output": "hdmi_earc", "max_bitrate_mbps": 100}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(update.status(), StatusCode::OK);
+        let patched: DeviceProfile = update.json().await.unwrap();
+        assert_eq!(patched.name, "Den");
+        assert_eq!(patched.max_bitrate_mbps, 100);
+        assert_eq!(
+            patched.audio_output,
+            velvet_proto::AudioOutputProfile::HdmiEarc
+        );
+        assert_eq!(
+            register()
+                .send()
+                .await
+                .unwrap()
+                .json::<DeviceProfile>()
+                .await
+                .unwrap()
+                .name,
+            "Den"
+        );
+        let (connection, _rx) = state.hub.connect().unwrap();
+        let old: RemoteEvent = serde_json::from_value(json!({
+            "type": "device_state", "device_id": "tv-override", "device_name": "From TV", "screen": "home", "now_playing": null
+        })).unwrap();
+        assert!(!serde_json::to_string(&old).unwrap().contains("telemetry"));
+        state.hub.handle_event(connection, old);
+        state.hub.handle_event(
+            connection,
+            RemoteEvent::DeviceState {
+                device_id: "tv-override".into(),
+                device_name: "From TV".into(),
+                screen: "player".into(),
+                now_playing: None,
+                telemetry: Some(velvet_proto::DeviceTelemetry {
+                    dropped_frames: 11,
+                    video_codec: Some("hevc".into()),
+                    ..Default::default()
+                }),
+            },
+        );
+        let devices = client
+            .get(format!("{base}/api/v1/devices"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<velvet_proto::ConnectedDeviceSummary>>()
+            .await
+            .unwrap();
+        let device = &devices[0];
+        assert!(device.online);
+        assert_eq!(device.name, "Den");
+        assert_eq!(device.profile.as_ref().unwrap().max_bitrate_mbps, 100);
+        assert_eq!(device.telemetry.as_ref().unwrap().dropped_frames, 11);
+        assert!(device.telemetry.as_ref().unwrap().updated_at.is_some());
+        state.hub.disconnect(connection);
+        assert!(!state.hub.list_devices()[0].online);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

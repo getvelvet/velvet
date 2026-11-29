@@ -37,7 +37,10 @@ fn fixture(name: &str) -> Vec<u8> {
 
 /// Locate a built component, or skip (or fail when VELVET_REQUIRE_PLUGINS=1).
 fn component(dir: &str, name: &str) -> Option<PathBuf> {
-    let path = repo_root().join("plugins").join(dir).join(format!("{name}.component.wasm"));
+    let root = std::env::var_os("VELVET_PLUGIN_FIXTURES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("plugins"));
+    let path = root.join(dir).join(format!("{name}.component.wasm"));
     if path.exists() {
         return Some(path);
     }
@@ -313,6 +316,39 @@ fn tmdb_details(id: u64) -> Value {
             {"iso_3166_1": "US", "release_dates": [{"certification": ""}, {"certification": "R"}]}
         ]}
     })
+}
+
+#[tokio::test]
+async fn loaded_component_uses_new_key_and_redactions_without_its_source_file() {
+    const ROTATED_KEY: &str = "tmdb-ROTATED-ea3f0e";
+    let staged = staged!("dist" / "tmdb");
+    let mock = MockTransport::new(|request| {
+        if request.url.path() == "/3/trending/movie/week" {
+            let key = query(request, "api_key").unwrap();
+            return Reply::json(
+                json!({"results": [tmdb_list_item(603, &format!("echo {key}"), "test")]}),
+            );
+        }
+        Reply::status(404, "{}")
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    let first = host.fetch_feed("trending_movies", 1).await.unwrap();
+    assert_eq!(first[0].title, "echo [redacted]");
+    std::fs::remove_file(staged.0.join("tmdb.component.wasm")).unwrap();
+
+    host.update_secrets(SecretConfig {
+        tmdb_api_key: Some(ROTATED_KEY.into()),
+        ..secrets()
+    });
+    let second = host.fetch_feed("trending_movies", 1).await.unwrap();
+    assert_eq!(second[0].title, "echo [redacted]");
+    let sent: Vec<_> = mock
+        .requests()
+        .iter()
+        .filter(|request| request.url.path() == "/3/trending/movie/week")
+        .map(|request| query(request, "api_key").unwrap())
+        .collect();
+    assert_eq!(sent, [TMDB_KEY, ROTATED_KEY]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

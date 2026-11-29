@@ -69,13 +69,12 @@ impl RemoteHub {
                 .connections
                 .remove(&connection_id)
                 .and_then(|entry| entry.device_id);
-            if let Some(device_id) = &device_id {
-                if let Some(device) = inner.devices.get_mut(device_id) {
-                    if device.connection_id == Some(connection_id) {
-                        device.connection_id = None;
-                        device.summary.online = false;
-                    }
-                }
+            if let Some(device_id) = &device_id
+                && let Some(device) = inner.devices.get_mut(device_id)
+                && device.connection_id == Some(connection_id)
+            {
+                device.connection_id = None;
+                device.summary.online = false;
             }
             device_id
         };
@@ -92,9 +91,19 @@ impl RemoteHub {
                 device_name,
                 screen,
                 now_playing,
+                telemetry,
             } => {
                 {
                     let mut inner = self.inner.lock().unwrap();
+                    if inner
+                        .devices
+                        .get(&device_id)
+                        .and_then(|d| d.connection_id)
+                        .is_some_and(|id| id != source)
+                        || !claim_device(&mut inner, source, &device_id)
+                    {
+                        return;
+                    }
                     let entry =
                         inner
                             .devices
@@ -107,10 +116,18 @@ impl RemoteHub {
                                     online: true,
                                     now_playing: None,
                                     screen: None,
+                                    telemetry: None,
+                                    profile: None,
                                 },
                                 connection_id: Some(source),
                             });
-                    entry.summary.name = device_name;
+                    if entry.summary.profile.is_none() {
+                        entry.summary.name = device_name;
+                    }
+                    if let Some(mut telemetry) = telemetry {
+                        telemetry.updated_at.get_or_insert_with(chrono::Utc::now);
+                        entry.summary.telemetry = Some(telemetry);
+                    }
                     entry.summary.online = true;
                     entry.summary.now_playing = now_playing;
                     entry.summary.screen = Some(screen).filter(|s| !s.is_empty());
@@ -143,57 +160,40 @@ impl RemoteHub {
     pub fn register_device(&self, connection_id: Uuid, profile: DeviceProfile) {
         {
             let mut inner = self.inner.lock().unwrap();
-            if let Some(connection) = inner.connections.get_mut(&connection_id) {
-                connection.device_id = Some(profile.device_id.clone());
+            if !claim_device(&mut inner, connection_id, &profile.device_id) {
+                return;
             }
-            inner.devices.insert(
-                profile.device_id.clone(),
-                DeviceEntry {
-                    summary: ConnectedDeviceSummary {
-                        device_id: profile.device_id.clone(),
-                        name: profile.name.clone(),
-                        model: profile.model.clone(),
-                        online: true,
-                        now_playing: None,
-                        screen: None,
-                    },
-                    connection_id: Some(connection_id),
-                },
-            );
+            let entry = upsert_profile(&mut inner, profile);
+            entry.summary.online = true;
+            entry.connection_id = Some(connection_id);
         }
         self.broadcast_device_list();
     }
 
     pub fn register_disconnected_device(&self, profile: DeviceProfile) {
-        let mut inner = self.inner.lock().unwrap();
-        inner
-            .devices
-            .entry(profile.device_id.clone())
-            .and_modify(|entry| {
-                entry.summary.name = profile.name.clone();
-                entry.summary.model = profile.model.clone();
-            })
-            .or_insert_with(|| DeviceEntry {
-                summary: ConnectedDeviceSummary {
-                    device_id: profile.device_id.clone(),
-                    name: profile.name.clone(),
-                    model: profile.model.clone(),
-                    online: false,
-                    now_playing: None,
-                    screen: None,
-                },
-                connection_id: None,
-            });
+        upsert_profile(&mut self.inner.lock().unwrap(), profile);
+        self.broadcast_device_list();
     }
 
-    pub fn devices(&self) -> Vec<ConnectedDeviceSummary> {
-        self.inner
+    pub fn list_devices(&self) -> Vec<ConnectedDeviceSummary> {
+        let mut devices: Vec<_> = self
+            .inner
             .lock()
             .unwrap()
             .devices
             .values()
             .map(|entry| entry.summary.clone())
-            .collect()
+            .collect();
+        devices.sort_unstable_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+        devices
+    }
+
+    pub fn devices(&self) -> Vec<ConnectedDeviceSummary> {
+        self.list_devices()
     }
 
     pub fn broadcast_raw(&self, message: String) {
@@ -238,14 +238,10 @@ impl RemoteHub {
     }
 
     fn device_list_message(&self) -> String {
-        let mut devices = self.devices();
-        devices.sort_by(|a, b| {
-            a.name
-                .cmp(&b.name)
-                .then_with(|| a.device_id.cmp(&b.device_id))
-        });
-        serde_json::to_string(&RemoteEvent::DeviceList { devices })
-            .unwrap_or_else(|_| "{\"type\":\"device_list\",\"devices\":[]}".into())
+        serde_json::to_string(&RemoteEvent::DeviceList {
+            devices: self.list_devices(),
+        })
+        .unwrap_or_else(|_| "{\"type\":\"device_list\",\"devices\":[]}".into())
     }
 
     fn send_to_connection(&self, connection_id: Uuid, message: String) {
@@ -256,12 +252,48 @@ impl RemoteHub {
             .connections
             .get(&connection_id)
             .map(|connection| connection.tx.clone());
-        if let Some(tx) = tx {
-            if let Err(TrySendError::Full(_)) = tx.try_send(message) {
-                self.evict(connection_id);
-            }
+        if let Some(tx) = tx
+            && let Err(TrySendError::Full(_)) = tx.try_send(message)
+        {
+            self.evict(connection_id);
         }
     }
+}
+
+fn claim_device(inner: &mut HubInner, connection_id: Uuid, device_id: &str) -> bool {
+    let Some(connection) = inner.connections.get_mut(&connection_id) else {
+        return false;
+    };
+    match &connection.device_id {
+        Some(id) => id == device_id,
+        None => {
+            connection.device_id = Some(device_id.to_owned());
+            true
+        }
+    }
+}
+
+fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEntry {
+    let entry = inner
+        .devices
+        .entry(profile.device_id.clone())
+        .or_insert_with(|| DeviceEntry {
+            summary: ConnectedDeviceSummary {
+                device_id: profile.device_id.clone(),
+                name: String::new(),
+                model: String::new(),
+                online: false,
+                now_playing: None,
+                screen: None,
+                telemetry: None,
+                profile: None,
+            },
+            connection_id: None,
+        });
+    entry.summary.name.clone_from(&profile.name);
+    entry.summary.model.clone_from(&profile.model);
+    entry.summary.profile = Some(profile);
+    entry
 }
 
 fn target_device_id(event: &RemoteEvent) -> Option<&str> {
@@ -379,6 +411,7 @@ mod tests {
                 device_name: "Den".into(),
                 screen: "detail".into(),
                 now_playing: None,
+                telemetry: None,
             },
         );
         let device = hub.devices().into_iter().find(|d| d.device_id == "tv-9").unwrap();

@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,6 +24,8 @@ pub struct BrainConfig {
     /// every API/WS route except health and pairing. Off by default so
     /// existing Fire TV / LAN web-remote setups keep working.
     pub require_auth: bool,
+    /// Override automatic mDNS advertisement on non-loopback listeners.
+    pub enable_mdns: Option<bool>,
 }
 
 impl Default for BrainConfig {
@@ -39,6 +43,7 @@ impl Default for BrainConfig {
             prewarm_artwork: true,
             secrets_path: PathBuf::from("./secrets.toml"),
             require_auth: false,
+            enable_mdns: None,
         }
     }
 }
@@ -121,17 +126,163 @@ pub fn load(cli: &CliOptions) -> Result<LoadedConfig> {
         brain.enable_web_remote = false;
     }
 
-    let mut secrets = SecretConfig::default();
-    if brain.secrets_path.exists() {
-        ensure_private_file(&brain.secrets_path);
-        let text = std::fs::read_to_string(&brain.secrets_path)
-            .with_context(|| format!("failed to read {}", brain.secrets_path.display()))?;
-        let parsed: SecretsFile = parse_secrets_sanitized(&text, &brain.secrets_path)?;
-        apply_secrets_file(&mut secrets, parsed);
-    }
-    apply_secret_env(&mut secrets);
-
+    let secrets = load_secrets(&brain.secrets_path)?;
     Ok(LoadedConfig { brain, secrets })
+}
+
+pub fn load_secrets(path: &Path) -> Result<SecretConfig> {
+    let mut secrets = read_secrets_file(path)?;
+    apply_secret_env(&mut secrets);
+    Ok(secrets)
+}
+
+pub(crate) fn read_secrets_file(path: &Path) -> Result<SecretConfig> {
+    ensure_private_file(path);
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(SecretConfig::default()),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
+    let mut secrets = SecretConfig::default();
+    apply_secrets_file(&mut secrets, parse_secrets_sanitized(&text, path)?);
+    Ok(secrets)
+}
+
+pub fn set_secret_slot(
+    secrets: &mut SecretConfig,
+    slot: &str,
+    value: Option<String>,
+) -> Result<()> {
+    let value = value.and_then(non_empty);
+    if value
+        .as_ref()
+        .is_some_and(|value| value.len() > 8192 || value.chars().any(char::is_control))
+    {
+        bail!("invalid credential format");
+    }
+    match slot {
+        "tmdb" => secrets.tmdb_api_key = value,
+        "trakt" => {
+            secrets.trakt_client_id = value;
+            secrets.extra_slots.remove("trakt_access_token");
+        }
+        "mdblist" => secrets.mdblist_api_key = value,
+        "premiumize" => secrets.premiumize_api_key = value,
+        "realdebrid" => secrets.realdebrid_api_key = value,
+        "torbox" | "alldebrid" => {
+            if let Some(value) = value {
+                secrets.extra_slots.insert(slot.into(), value);
+            } else {
+                secrets.extra_slots.remove(slot);
+            }
+        }
+        _ => bail!("unknown provider slot"),
+    }
+    Ok(())
+}
+
+pub fn write_secrets_atomic(path: &Path, secrets: &SecretConfig) -> Result<()> {
+    let text = toml::to_string_pretty(secrets).map_err(|_| anyhow!("could not encode secrets"))?;
+    write_atomic(path, text.as_bytes(), false)
+}
+
+pub fn write_brain_config_atomic(path: &Path, document: &toml_edit::DocumentMut) -> Result<()> {
+    write_atomic(path, document.to_string().as_bytes(), false)
+}
+
+pub fn get_config_value(
+    document: &toml_edit::DocumentMut,
+    section: &str,
+    key: &str,
+) -> Option<toml_edit::Value> {
+    document.get(section)?.get(key)?.as_value().cloned()
+}
+
+pub fn set_config_value(
+    document: &mut toml_edit::DocumentMut,
+    section: &str,
+    key: &str,
+    value: impl Into<toml_edit::Value>,
+) -> Result<()> {
+    let section = document
+        .entry(section)
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+    let table = section
+        .as_table_like_mut()
+        .ok_or_else(|| anyhow!("configuration section must be a table"))?;
+    let mut value = value.into();
+    if let Some(previous) = table.get(key).and_then(toml_edit::Item::as_value) {
+        *value.decor_mut() = previous.decor().clone();
+    }
+    table.insert(key, toml_edit::Item::Value(value));
+    Ok(())
+}
+
+pub fn write_default_config_if_missing(path: &Path) -> Result<()> {
+    if path.try_exists()? {
+        return Ok(());
+    }
+    write_atomic(path, DEFAULT_CONFIG.as_bytes(), true)
+}
+
+const DEFAULT_CONFIG: &str = r#"[brain]
+name = "Velvet Brain"
+bind_addr = "0.0.0.0:7420"
+data_dir = "./data"
+plugins_dir = "./plugins/dist"
+enable_web_remote = true
+web_remote_dir = "./web-remote"
+require_auth = false
+
+[catalog]
+warm_interval_mins = 30
+prewarm_artwork = true
+
+[secrets]
+path = "./secrets.toml"
+"#;
+
+fn write_atomic(path: &Path, bytes: &[u8], if_missing: bool) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(".velvet-{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if if_missing {
+            // Publish without ever overwriting a concurrently created file.
+            match fs::hard_link(&temp, path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        } else {
+            fs::rename(&temp, path)?;
+        }
+        #[cfg(unix)]
+        if let Err(err) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            tracing::warn!(error = %err, "could not sync configuration directory after commit");
+        }
+        Ok(())
+    })();
+    if let Err(err) = fs::remove_file(&temp)
+        && err.kind() != ErrorKind::NotFound
+    {
+        tracing::warn!(error = %err, "could not remove private configuration temporary file");
+    }
+    result.with_context(|| format!("failed to write {}", path.display()))
 }
 
 /// Parse `secrets.toml` without letting `toml`'s diagnostic render the raw
@@ -171,6 +322,7 @@ struct BrainSection {
     data_dir: Option<PathBuf>,
     plugins_dir: Option<PathBuf>,
     enable_web_remote: Option<bool>,
+    enable_mdns: Option<bool>,
     require_auth: Option<bool>,
     lan_url: Option<String>,
     tailscale_url: Option<String>,
@@ -211,6 +363,7 @@ struct SecretsFile {
 
 fn apply_brain_file(config: &mut BrainConfig, file: FileConfig) -> Result<()> {
     let b = file.brain;
+    config.enable_mdns = b.enable_mdns;
     if let Some(v) = b.name {
         config.name = v;
     }
@@ -282,6 +435,7 @@ fn apply_secrets_file(secrets: &mut SecretConfig, file: SecretsFile) {
     );
     secrets.extra_slots.extend(file.root.extra_slots);
     secrets.extra_slots.extend(file.secrets.extra_slots);
+    secrets.extra_slots.extend(file.api_keys.extra_slots);
 }
 
 fn non_empty(value: String) -> Option<String> {
@@ -317,6 +471,9 @@ fn apply_brain_env(config: &mut BrainConfig) -> Result<()> {
     if let Some(v) = env_bool("VELVET_ENABLE_WEB_REMOTE") {
         config.enable_web_remote = v;
     }
+    if let Some(v) = env_bool("VELVET_ENABLE_MDNS") {
+        config.enable_mdns = Some(v);
+    }
     if let Some(v) = env_bool("VELVET_REQUIRE_AUTH") {
         config.require_auth = v;
     }
@@ -348,6 +505,9 @@ fn apply_secret_env(secrets: &mut SecretConfig) {
         secrets.tmdb_api_key = Some(v);
     }
     if let Some(v) = env_string("VELVET_TRAKT_CLIENT_ID") {
+        if secrets.trakt_client_id.as_ref() != Some(&v) {
+            secrets.extra_slots.remove("trakt_access_token");
+        }
         secrets.trakt_client_id = Some(v);
     }
     if let Some(v) = env_string("VELVET_MDBLIST_API_KEY") {
@@ -358,6 +518,15 @@ fn apply_secret_env(secrets: &mut SecretConfig) {
     }
     if let Some(v) = env_string("VELVET_REALDEBRID_API_KEY") {
         secrets.realdebrid_api_key = Some(v);
+    }
+    for (slot, env) in [
+        ("torbox", "VELVET_TORBOX_API_KEY"),
+        ("alldebrid", "VELVET_ALLDEBRID_API_KEY"),
+        ("trakt_client_secret", "VELVET_TRAKT_CLIENT_SECRET"),
+    ] {
+        if let Some(value) = env_string(env) {
+            secrets.extra_slots.insert(slot.into(), value);
+        }
     }
 }
 
@@ -401,6 +570,83 @@ mod tests {
             "velvet-brain-config-{name}-{}-{nanos}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn atomic_secrets_round_trip_and_support_all_slots() {
+        let dir = temp_path("atomic");
+        let path = dir.join("nested/secrets.toml");
+        let mut secrets = SecretConfig::default();
+        for slot in velvet_plugins::KNOWN_SLOTS {
+            set_secret_slot(
+                &mut secrets,
+                slot.name,
+                Some(format!("  key-{}  ", slot.name)),
+            )
+            .unwrap();
+        }
+        assert!(set_secret_slot(&mut secrets, "unknown", Some("sentinel".into())).is_err());
+        write_secrets_atomic(&path, &secrets).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let mut secrets = read_secrets_file(&path).unwrap();
+        for slot in velvet_plugins::KNOWN_SLOTS {
+            assert_eq!(
+                velvet_plugins::secret_for_slot(slot.name, &secrets),
+                Some(format!("key-{}", slot.name).as_str())
+            );
+            set_secret_slot(&mut secrets, slot.name, None).unwrap();
+        }
+        write_secrets_atomic(&path, &secrets).unwrap();
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        let reloaded = read_secrets_file(&path).unwrap();
+        assert!(
+            velvet_plugins::KNOWN_SLOTS
+                .iter()
+                .all(|slot| velvet_plugins::secret_for_slot(slot.name, &reloaded).is_none())
+        );
+        fs::create_dir(dir.join("target")).unwrap();
+        assert!(write_secrets_atomic(&dir.join("target"), &secrets).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn config_edits_keep_other_sections_and_default_creation_does_not_overwrite() {
+        let dir = temp_path("typed");
+        let path = dir.join("velvet.toml");
+        write_default_config_if_missing(&path).unwrap();
+        let mut doc: toml_edit::DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
+        set_config_value(&mut doc, "brain", "require_auth", true).unwrap();
+        set_config_value(&mut doc, "future", "custom", 123_i64).unwrap();
+        write_brain_config_atomic(&path, &doc).unwrap();
+        write_default_config_if_missing(&path).unwrap();
+        let doc: toml_edit::DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(
+            get_config_value(&doc, "brain", "require_auth")
+                .unwrap()
+                .as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            get_config_value(&doc, "future", "custom")
+                .unwrap()
+                .as_integer(),
+            Some(123)
+        );
+        assert_eq!(
+            get_config_value(&doc, "catalog", "warm_interval_mins")
+                .unwrap()
+                .as_integer(),
+            Some(30)
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
