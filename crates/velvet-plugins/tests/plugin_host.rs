@@ -95,17 +95,21 @@ struct Reply {
     delay: Duration,
     status: u16,
     body: Vec<u8>,
+    location: Option<String>,
 }
 
 impl Reply {
     fn json(v: Value) -> Self {
-        Reply { delay: Duration::ZERO, status: 200, body: serde_json::to_vec(&v).unwrap() }
+        Reply { delay: Duration::ZERO, status: 200, body: serde_json::to_vec(&v).unwrap(), location: None }
     }
     fn raw(body: Vec<u8>) -> Self {
-        Reply { delay: Duration::ZERO, status: 200, body }
+        Reply { delay: Duration::ZERO, status: 200, body, location: None }
     }
     fn status(status: u16, body: &str) -> Self {
-        Reply { delay: Duration::ZERO, status, body: body.as_bytes().to_vec() }
+        Reply { delay: Duration::ZERO, status, body: body.as_bytes().to_vec(), location: None }
+    }
+    fn redirect(location: &str) -> Self {
+        Reply { delay: Duration::ZERO, status: 302, body: Vec::new(), location: Some(location.into()) }
     }
     fn after(mut self, ms: u64) -> Self {
         self.delay = Duration::from_millis(ms);
@@ -139,11 +143,9 @@ impl HttpTransport for MockTransport {
             if !reply.delay.is_zero() {
                 tokio::time::sleep(reply.delay).await;
             }
-            Ok(OutboundResponse {
-                status: reply.status,
-                headers: vec![("content-type".into(), "application/json".into())],
-                body: reply.body,
-            })
+            let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+            headers.extend(reply.location.map(|l| ("location".to_string(), l)));
+            Ok(OutboundResponse { status: reply.status, headers, body: reply.body })
         })
     }
 }
@@ -1237,4 +1239,89 @@ async fn policy_refusals_look_like_network_failures_to_remote_callers() {
     assert_eq!(err, velvet_plugins::AddonError::Blocked, "the host CLI keeps the precise error");
     assert_eq!(err.for_remote(), velvet_plugins::AddonError::Network);
     assert_eq!(err.for_remote().to_string(), velvet_plugins::AddonError::Network.to_string());
+}
+
+// ---------------------------------------------------------------------------
+// Debrid-mode addons: playback tickets
+// ---------------------------------------------------------------------------
+
+const CDN_URL: &str = "https://abc.download.example-debrid.com/d/XYZ/The.Matrix.1999.2160p.mkv";
+
+fn debrid_link(n: u32, seeders: u32) -> Value {
+    json!({
+        "name": format!("[RD+] AIO\n2160p #{n}"),
+        "description": format!("📄 The.Matrix.1999.2160p.UHD.BluRay.x265-GRP{n}.mkv\n💾 20 GB 👤 {seeders}"),
+        "url": format!("https://aio.example.com/playback/{ADDON_SECRET}/{n}"),
+        "behaviorHints": {"filename": format!("The.Matrix.1999.2160p.UHD.BluRay.x265-GRP{n}.mkv")}
+    })
+}
+
+fn debrid_mock() -> MockTransport {
+    MockTransport::new(|req| match req.url.path() {
+        p if p.ends_with("/stream/movie/tt0133093.json") => Reply::json(json!({"streams": [
+            debrid_link(1, 40),
+            debrid_link(2, 9),
+            addon_stream(ADDON_HASH_A, 3),
+            {"name": "[⛔️] AIO", "description": "Debrid key expired", "url": format!("https://aio.example.com/{ADDON_SECRET}/notice")},
+        ]})),
+        p if p.ends_with("/1") && p.starts_with("/playback/") => Reply::redirect(CDN_URL),
+        p if p.ends_with("/2") && p.starts_with("/playback/") => Reply::raw(b"video bytes".to_vec()),
+        _ => Reply::status(404, "{}"),
+    })
+}
+
+#[tokio::test]
+async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_link() {
+    let dir = empty_plugin_dir();
+    let mock = debrid_mock();
+    let addon_url = format!("https://aio.example.com/stremio/0d3c/{ADDON_SECRET}/manifest.json");
+    let host = load(&dir, with_addons(secrets(), &[("aio", addon(&addon_url))]), &mock).await;
+    let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    assert_eq!(streams.len(), 3, "2 debrid links + 1 torrent; the size-less notice is dropped: {streams:#?}");
+    assert_no_addon_secret("candidates", &serde_json::to_string(&streams).unwrap());
+
+    let tickets: Vec<_> = streams.iter().filter(|s| PluginHost::is_playback_stream(&s.id)).collect();
+    assert_eq!(tickets.len(), 2, "distinct links stay distinct (keyed by id, not an empty hash)");
+    for t in &tickets {
+        assert!(t.id.starts_with("aio:play:") && t.info_hash.is_none() && t.direct_url.is_none());
+        assert!(t.cached, "[RD+] describes the debrid account these links play through");
+        assert_eq!(t.size_bytes, 20 * 1024 * 1024 * 1024);
+    }
+    let torrent = streams.iter().find(|s| s.info_hash.is_some()).unwrap();
+    assert!(!torrent.cached, "torrents still ignore the addon's marker");
+
+    let first = tickets.iter().find(|t| t.raw_title.contains("GRP1")).unwrap();
+    let before = mock.requests().len();
+    let played = host.resolve_playback(&first.id).await.unwrap();
+    assert_eq!(played.direct_url, CDN_URL);
+    assert_eq!(played.filename.as_deref(), Some("The.Matrix.1999.2160p.UHD.BluRay.x265-GRP1.mkv"));
+    assert_eq!(played.size_bytes, Some(20 * 1024 * 1024 * 1024));
+    let sent = &mock.requests()[before..];
+    assert_eq!(sent.len(), 1, "only the addon link is requested; the CDN file is never fetched");
+    assert_eq!(sent[0].url.as_str(), format!("https://aio.example.com/playback/{ADDON_SECRET}/1"));
+
+    // A link that serves bytes itself (proxy mode) can't be handed out.
+    let second = tickets.iter().find(|t| t.raw_title.contains("GRP2")).unwrap();
+    assert_eq!(host.resolve_playback(&second.id).await.unwrap_err(), velvet_plugins::PlaybackError::ProxyOnly);
+
+    // Forged or re-labelled ids never resolve.
+    let ticket = first.id.trim_start_matches("aio:play:");
+    for forged in [
+        format!("other:play:{ticket}"),
+        "aio:play:ffffffffffffffffffffffffffffffff".to_string(),
+        format!("aio:play:{}", &ticket[..31]),
+    ] {
+        assert_eq!(host.resolve_playback(&forged).await.unwrap_err(), velvet_plugins::PlaybackError::Expired, "{forged}");
+    }
+
+    // Re-pointing the addon (new key/config) invalidates its old tickets.
+    host.update_secrets(with_addons(secrets(), &[("aio", addon("https://aio.example.com/stremio/0d3c/NEWCONFIGNEWCONFIG"))]));
+    assert_eq!(host.resolve_playback(&first.id).await.unwrap_err(), velvet_plugins::PlaybackError::AddonChanged);
+    host.update_secrets(with_addons(secrets(), &[("aio", addon(&addon_url))]));
+    assert_eq!(host.resolve_playback(&first.id).await.unwrap().direct_url, CDN_URL, "same URL again: ticket valid");
+    host.update_secrets(secrets());
+    assert_eq!(host.resolve_playback(&first.id).await.unwrap_err(), velvet_plugins::PlaybackError::AddonChanged);
+    for err in [velvet_plugins::PlaybackError::Expired, velvet_plugins::PlaybackError::ProxyOnly] {
+        assert_no_addon_secret("playback error", &err.to_string());
+    }
 }

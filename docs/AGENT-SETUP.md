@@ -212,8 +212,9 @@ user. For Docker, that's `docker compose exec velvet velvet addon …`.
   `--probe` fetches each manifest so `status` becomes `ok`, `invalid`, or `unreachable`.
 - `add` reads the URL from stdin: a hidden prompt on a terminal, or piped input otherwise. It never
   accepts the URL as an argument, because argv leaks through `ps` and shell history. It checks the
-  addon's manifest first unless you pass `--no-validate`, and warns when a sample scrape returns no
-  torrents (debrid mode). Adding an id that already exists replaces that entry. `--timeout-ms` takes
+  addon's manifest first unless you pass `--no-validate`, and warns when a sample scrape returns
+  nothing playable (no torrents and no debrid links). Adding an id that already exists replaces that
+  entry. `--timeout-ms` takes
   500–15000 (default 5000). Ids are 1–32 lowercase letters, digits, or dashes, and can't reuse a
   plugin id or credential slot.
 - `--allow-private-network` lets the addon use plain http and LAN, loopback, Tailscale, or ULA
@@ -461,7 +462,7 @@ user asked to remove don't involve the URL.
 - `persist: false` keeps the change in memory (until the next restart or reload) instead of writing
   `secrets.toml`.
 - `validate` (default `true`) checks the manifest before saving and, for a new URL, runs the same
-  sample scrape as `/validate`; `warning` carries the debrid-mode advice. A validating save takes one
+  sample scrape as `/validate`; `warning` says when nothing in it is playable. A validating save takes one
   slot of the 30-per-minute addon probe budget, which `/validate` and diagnostics `probe=1` (one slot
   per addon checked; the rest stay `unchecked`) share.
 - Over HTTP, a hostname whose DNS answers are all private is reported exactly like one that doesn't
@@ -472,10 +473,17 @@ user asked to remove don't involve the URL.
 
 `POST /api/v1/setup/addons/validate` takes `{ "id" }` for a configured addon or `{ "url" }` for a
 candidate. It fetches `<base>/manifest.json`, which must be a JSON object whose `resources` include
-`stream`, and runs one sample scrape of a well-known title. `sample_streams` and `sample_torrents`
-count what came back. `manifest_name` can prefill the label. When the addon returns streams but no
-torrents, `warning` says so: the addon is in debrid mode and needs to be switched to P2P/torrent mode,
-because Velvet resolves through its own debrid accounts.
+`stream`, and runs one sample scrape of a well-known title. `sample_streams` counts what came back,
+`sample_torrents` the info-hash streams Velvet's debrid plugins resolve, and `sample_links` the
+debrid-mode playback links the brain can play for the addon. `manifest_name` can prefill the label.
+When the addon returns streams but none of either kind, `warning` says so.
+
+Debrid-mode streams reach clients as candidates with an opaque id (`<addon>:play:<ticket>`), no
+`info_hash`, and no `direct_url`. `POST /api/v1/streams/play` with that `stream_id`/candidate makes
+the brain request the addon's link (which embeds its debrid key) and return only the first
+cross-origin redirect target, the debrid file URL. Errors: `410 PLAYBACK_EXPIRED` (ticket older than
+6 hours, evicted, or its addon was changed or removed; resolve again) and `502 ADDON_PLAYBACK_FAILED`
+(the addon failed, streams through its own proxy, or redirected somewhere Velvet won't hand out).
 
 Addon error codes (same `ApiErrorBody` as [Errors](#errors); `error` is fixed text and never echoes the
 URL):

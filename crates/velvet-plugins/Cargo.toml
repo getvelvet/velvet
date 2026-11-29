@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 futures.workspace = true
+# Unguessable ids for custom-addon playback tickets.
+getrandom = "0.4"
 memchr.workspace = true
 reqwest.workspace = true
 serde.workspace = true

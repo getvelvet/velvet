@@ -2755,11 +2755,12 @@
     return state;
   }
 
-  /** "Sample search: 12 streams · 9 torrents" from a validate response, or null. */
+  /** "Sample search: 12 streams · 9 torrents · 3 debrid links" from a validate response, or null. */
   function addonSampleLine(res) {
     if (!Number.isInteger(res?.sample_streams)) return null;
     const parts = [plural(res.sample_streams, "stream")];
     if (Number.isInteger(res.sample_torrents)) parts.push(plural(res.sample_torrents, "torrent"));
+    if (Number.isInteger(res.sample_links) && res.sample_links > 0) parts.push(plural(res.sample_links, "debrid link"));
     return `Sample search: ${parts.join(" · ")}`;
   }
 
@@ -3167,7 +3168,7 @@
       element(
         "p",
         "slot-desc",
-        "Velvet streams through your own debrid accounts, so set the addon to P2P or torrent mode.",
+        "P2P/torrent mode and debrid mode both work. Debrid links play through your brain, so the addon’s key never reaches your TV.",
       ),
       buildHostCommandLine("LAN addons (http://192.168…) are added on the brain host with ", "velvet-brain addon add", "."),
     );

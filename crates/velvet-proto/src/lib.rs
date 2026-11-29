@@ -656,7 +656,7 @@ pub struct SetupAddonUpdateResponse {
     pub persisted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validated: Option<bool>,
-    /// Non-fatal advice, e.g. the addon only returns debrid playback links.
+    /// Non-fatal advice, e.g. none of the sampled streams are playable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -683,12 +683,15 @@ pub struct SetupAddonValidateResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_name: Option<String>,
     /// Streams in a sample scrape of a well-known title, and how many of
-    /// them are torrents Velvet can resolve (the rest are ignored).
+    /// them are torrents (resolved by Velvet's debrid plugins).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_streams: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_torrents: Option<usize>,
-    /// Non-fatal advice, e.g. the addon only returns debrid playback links.
+    /// Debrid-mode playback links in the sample (played through the brain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_links: Option<usize>,
+    /// Non-fatal advice, e.g. none of the sampled streams are playable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }

@@ -83,7 +83,7 @@ Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](.
 | `/api/v1/search?q=...&kind=...` | `GET` | `Vec<MediaItem>`: instant search across TMDb and the warm cache |
 | `/api/v1/media/{id}` | `GET` | Full `MediaItem` detail |
 | `/api/v1/streams/resolve` | `POST` | `StreamResolveRequest` → `StreamResolveResponse` (parallel MoonBit + custom Stremio addon scrape + Debrid cache check + Goose optical-aware rank + auto-play pick) |
-| `/api/v1/streams/play` | `POST` | Resolve a chosen candidate (`info_hash` / `file_idx` / `season` / `episode`) through the configured Debrid plugin → direct CDN URL |
+| `/api/v1/streams/play` | `POST` | Resolve a chosen candidate (`info_hash` / `file_idx` / `season` / `episode`) through the configured Debrid plugin → direct CDN URL; a debrid-mode custom addon candidate (`<addon>:play:<ticket>`) is resolved by following the addon's link on the brain |
 | `/api/v1/trailer/{kind}/{tmdb_id}` | `GET` | `TrailerResponse`: cached direct streamable MP4/WebM URL for inline hero/detail preview |
 | `/api/v1/progress` | `POST` | Upsert a single `WatchProgress` entry and broadcast the live delta over `/ws/remote` |
 | `/api/v1/progress/batch` | `POST` | Transactionally upsert up to 5,000 `WatchProgress` items idempotently (see [Watch History Import](HISTORY-IMPORT.md)) |

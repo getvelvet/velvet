@@ -41,10 +41,11 @@ use wasmtime::{
     Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store, StoreLimits, StoreLimitsBuilder,
 };
 
-use addons::StremioAddon;
+use addons::{PlaybackTickets, StremioAddon};
 pub use addons::{
     AddonError, AddonSecret, AddonUrl, AddonUrlError, DEFAULT_ADDON_TIMEOUT, MAX_ADDON_TIMEOUT_MS, MAX_ADDONS,
-    MIN_ADDON_TIMEOUT_MS, ManifestProbe, NetworkScope, StreamSample, addon_id_from_name, addon_timeout, is_reserved_addon_id,
+    MIN_ADDON_TIMEOUT_MS, ManifestProbe, NetworkScope, PLAYBACK_TIMEOUT, PlaybackError, StreamSample,
+    addon_id_from_name, addon_timeout, is_reserved_addon_id,
     normalize_addon_url, sanitize_label, valid_addon_id,
 };
 use bindings::{catalog, debrid, scraper, wit_http, wit_types};
@@ -291,6 +292,8 @@ struct Inner {
     /// Concurrent custom-addon scrapes across all resolves, bounding the
     /// memory held by in-flight addon responses.
     addon_permits: Arc<Semaphore>,
+    /// Debrid-mode addon links behind ticketed candidate ids.
+    tickets: Arc<Mutex<PlaybackTickets>>,
 }
 
 impl Drop for Inner {
@@ -580,6 +583,7 @@ impl PluginHost {
             addon_transports,
             builtin_scrapers: AtomicBool::new(true),
             addon_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ADDON_SCRAPES)),
+            tickets: Arc::default(),
         };
 
         let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
@@ -856,7 +860,7 @@ impl PluginHost {
                     .await?;
                 Ok(res.map(|mut streams| {
                     streams.truncate(MAX_GUEST_LIST_ITEMS);
-                    streams
+                    streams.into_iter().map(Scraped::torrent).collect::<Vec<_>>()
                 }))
             }
         });
@@ -887,6 +891,7 @@ impl PluginHost {
         for (order, addon) in addons.iter().cloned().enumerate() {
             let transport = self.inner.addon_transports.for_scope(addon.scope);
             let permits = self.inner.addon_permits.clone();
+            let tickets = self.inner.tickets.clone();
             let target = target.clone();
             set.spawn(async move {
                 let started = std::time::Instant::now();
@@ -899,6 +904,16 @@ impl PluginHost {
                     Ok(res) => res,
                     Err(_) => Err(AddonError::Timeout(addon.timeout.as_millis() as u64)),
                 }
+                .map(|found| {
+                    let mut out: Vec<Scraped> = found.torrents.into_iter().map(Scraped::torrent).collect();
+                    let mut tickets = tickets.lock().unwrap_or_else(|e| e.into_inner());
+                    for link in found.links {
+                        if let Some(ticket) = tickets.mint(&addon, &link) {
+                            out.push(Scraped { raw: link.raw, ticket: Some(ticket) });
+                        }
+                    }
+                    out
+                })
                 .map_err(|e| format!("{}: {e}", addon.id));
                 (order, addon.id.clone(), started.elapsed().as_millis() as u64, res)
             });
@@ -1002,6 +1017,45 @@ impl PluginHost {
         Some(addons::sample_streams(transport.as_ref(), &addon.url, addon.scope, addon.timeout).await)
     }
 
+    /// True when `stream_id` names a debrid-mode addon stream (a ticket).
+    pub fn is_playback_stream(stream_id: &str) -> bool {
+        addons::ticket_from_stream_id(stream_id).is_some()
+    }
+
+    /// Play a debrid-mode addon stream: follow the ticket's addon link to
+    /// its first cross-origin redirect and return only that URL. Tickets
+    /// only resolve while their addon is configured with the same URL.
+    pub async fn resolve_playback(&self, stream_id: &str) -> Result<ResolvedPlayback, PlaybackError> {
+        let ticket = addons::ticket_from_stream_id(stream_id).ok_or(PlaybackError::Expired)?;
+        let entry = self
+            .inner
+            .tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ticket)
+            .ok_or(PlaybackError::Expired)?;
+        if stream_id != addons::ticket_stream_id(&entry.addon_id, ticket) {
+            return Err(PlaybackError::Expired);
+        }
+        let addon = self
+            .inner
+            .routes()
+            .addons
+            .iter()
+            .find(|a| a.id == entry.addon_id && a.url.secret_str() == entry.addon_base)
+            .cloned()
+            .ok_or(PlaybackError::AddonChanged)?;
+        let transport = self.inner.addon_transports.for_scope(addon.scope);
+        let target = addons::resolve_playback(transport.as_ref(), &addon, &entry.url).await?;
+        tracing::debug!(addon = %addon.id, "addon playback link resolved");
+        Ok(ResolvedPlayback {
+            direct_url: target.to_string(),
+            filename: entry.filename,
+            size_bytes: entry.size_bytes,
+            headers: Vec::new(),
+        })
+    }
+
     /// Scrape a well-known title once to count torrent (info-hash) streams
     /// versus url-only streams, so setup can warn about debrid-mode addons.
     pub async fn sample_addon_url(
@@ -1065,8 +1119,20 @@ impl AddonProber {
     }
 }
 
+/// One scraped stream; `ticket` is set for debrid-mode addon streams.
+struct Scraped {
+    raw: wit_types::RawStream,
+    ticket: Option<String>,
+}
+
+impl Scraped {
+    fn torrent(raw: wit_types::RawStream) -> Self {
+        Self { raw, ticket: None }
+    }
+}
+
 /// `(provider id, elapsed ms, streams or error)` for one scraper or addon.
-type ScrapeOutcome = (String, u64, Result<Vec<wit_types::RawStream>, String>);
+type ScrapeOutcome = (String, u64, Result<Vec<Scraped>, String>);
 
 /// Convert and dedupe scraper outcomes (in order: first provider wins the
 /// attribution; later duplicates only fill in seeders/size/cached/filename).
@@ -1087,10 +1153,21 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>) -> Vec<StreamCandidate> {
                 continue;
             }
         };
-        for raw in streams {
-            let Some(candidate) = stream_candidate_from_wit(&plugin_id, raw) else { continue };
+        for scraped in streams {
+            let candidate = match scraped.ticket {
+                Some(ticket) => ticket_candidate(&plugin_id, scraped.raw, &ticket),
+                None => match stream_candidate_from_wit(&plugin_id, scraped.raw) {
+                    Some(candidate) => candidate,
+                    None => continue,
+                },
+            };
+            // Ticketed streams have neither a hash nor a URL: key them by id.
             let key = (
-                candidate.info_hash.clone().or_else(|| candidate.direct_url.clone()).unwrap_or_default(),
+                candidate
+                    .info_hash
+                    .clone()
+                    .or_else(|| candidate.direct_url.clone())
+                    .unwrap_or_else(|| candidate.id.clone()),
                 candidate.file_idx,
             );
             match index.get(&key) {
@@ -1400,6 +1477,27 @@ fn dedupe_key(item: &MediaItem) -> String {
 fn is_valid_info_hash(h: &str) -> bool {
     (h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         || (h.len() == 32 && h.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')))
+}
+
+/// A debrid-mode addon stream: no hash and no URL, only an opaque ticketed
+/// id that `/streams/play` resolves on the brain.
+fn ticket_candidate(addon_id: &str, raw: wit_types::RawStream, ticket: &str) -> StreamCandidate {
+    StreamCandidate {
+        id: addons::ticket_stream_id(addon_id, ticket),
+        provider: addon_id.to_string(),
+        debrid_provider: None,
+        raw_title: cap_str(raw.title),
+        filename: cap_opt_str(raw.filename),
+        info_hash: None,
+        file_idx: None,
+        direct_url: None,
+        size_bytes: raw.size_bytes.unwrap_or(0),
+        seeders: raw.seeders.unwrap_or(0),
+        cached: raw.cached_hint.unwrap_or(false),
+        parsed: ParsedRelease::default(),
+        score: 0,
+        optical_badge: OpticalAudioBadge::Unknown,
+    }
 }
 
 fn stream_candidate_from_wit(plugin_id: &str, raw: wit_types::RawStream) -> Option<StreamCandidate> {

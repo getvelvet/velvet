@@ -86,7 +86,7 @@ velvet-brain setup-url               # one-time /remote#setup link for TMDb, Pre
 - **TVs:** install [`velvet-tv.apk`](https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk). On Fire TV, the Downloader app can fetch that URL directly. Or let the brain sideload it over ADB with `velvet-brain tv discover` and `velvet-brain tv sideload <tv-ip>`. Open the app and it finds the brain on its own.
 - **Phone remote:** `http://<brain-lan-ip>:7420/remote` (works over Tailscale too), or open **Settings → Remote & Brain** on the TV to scan the QR code.
 - **Kodi history:** `velvet-brain import redlight /path/to/watched.db --dry-run`, then drop `--dry-run`.
-- **Your own Stremio addons:** `velvet-brain addon add aiostreams`, then paste the addon URL at the hidden prompt, or use the `setup-url` page. Set the addon to P2P/torrent mode; Velvet resolves through your own debrid. [Details](docs/PLUGINS.md#custom-stremio-addons).
+- **Your own Stremio addons:** `velvet-brain addon add aiostreams`, then paste the addon URL at the hidden prompt, or use the `setup-url` page. P2P/torrent mode resolves through Velvet's debrid; debrid mode plays through the brain without exposing the addon's key. [Details](docs/PLUGINS.md#custom-stremio-addons).
 
 ### Build from source (contributors)
 

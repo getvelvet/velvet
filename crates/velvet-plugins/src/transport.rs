@@ -70,6 +70,20 @@ pub struct OutboundResponse {
 /// supply a mock through [`crate::PluginHost::load_from_dir_with_transport`].
 pub trait HttpTransport: Send + Sync + 'static {
     fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>>;
+
+    /// Like [`HttpTransport::send`] but returns only the status and headers
+    /// (an empty body): used to read a redirect target without downloading
+    /// what an addon's playback endpoint might stream. The default sends
+    /// normally and discards the body.
+    fn send_headers_only(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let sent = self.send(req);
+        Box::pin(async move {
+            sent.await.map(|mut response| {
+                response.body = Vec::new();
+                response
+            })
+        })
+    }
 }
 
 /// Production transport: rustls reqwest client with a DNS resolver that
@@ -128,8 +142,8 @@ impl ReqwestTransport {
     }
 }
 
-impl HttpTransport for ReqwestTransport {
-    fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+impl ReqwestTransport {
+    fn start(&self, req: OutboundRequest) -> BoxFuture<'static, Result<reqwest::Response, String>> {
         let client = self.client.clone();
         Box::pin(async move {
             let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
@@ -140,16 +154,37 @@ impl HttpTransport for ReqwestTransport {
             if let Some(body) = req.body {
                 builder = builder.body(body);
             }
-            // Strip the URL from reqwest errors: it may carry an injected key.
-            let mut resp = builder.send().await.map_err(|e| {
+            builder.send().await.map_err(|e| {
                 if refused_by_policy(&e) { ADDON_POLICY_REFUSAL.to_string() } else { e.without_url().to_string() }
-            })?;
+            })
+        })
+    }
+}
+
+fn response_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
+    resp.headers()
+        .iter()
+        .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string())))
+        .collect()
+}
+
+impl HttpTransport for ReqwestTransport {
+    fn send_headers_only(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let started = self.start(req);
+        Box::pin(async move {
+            // Dropping the response without reading it closes the body stream.
+            let resp = started.await?;
+            Ok(OutboundResponse { status: resp.status().as_u16(), headers: response_headers(&resp), body: Vec::new() })
+        })
+    }
+
+    fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        // Errors are URL-stripped in `start`: the URL may carry an injected key.
+        let started = self.start(req);
+        Box::pin(async move {
+            let mut resp = started.await?;
             let status = resp.status().as_u16();
-            let headers = resp
-                .headers()
-                .iter()
-                .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string())))
-                .collect();
+            let headers = response_headers(&resp);
             // Size the buffer once from Content-Length (capped) instead of
             // re-growing it chunk by chunk.
             let hint = resp.content_length().map_or(0, |n| n.min(MAX_RESPONSE_BYTES as u64) as usize);
@@ -315,6 +350,8 @@ mod tests {
         match path {
             "/hop" => format!("HTTP/1.1 302 Found\r\nlocation: http://rebind.example.com:{port}/stream/movie/tt1.json\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
             "/cross" => "HTTP/1.1 302 Found\r\nlocation: http://other.example.com/x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(),
+            // Claims a huge body it never sends: only a headers-only read returns.
+            "/huge" => "HTTP/1.1 200 OK\r\ncontent-type: video/x-matroska\r\ncontent-length: 100000000\r\n\r\npartial".into(),
             _ => "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".into(),
         }
     }
@@ -356,6 +393,21 @@ mod tests {
         let private = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
         assert_eq!(private.send(get(port, "/hop")).await.unwrap().status, 200);
         assert_eq!(private.send(get(port, "/cross")).await.unwrap().status, 302, "cross-origin redirect must stop");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn headers_only_reads_redirect_targets_without_downloading_bodies() {
+        let (port, server) = serve(ok_json).await;
+        let private = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        let redirect = private.send_headers_only(get(port, "/cross")).await.unwrap();
+        assert_eq!(redirect.status, 302, "a cross-origin redirect is returned, not followed");
+        assert!(redirect.headers.iter().any(|(k, v)| k == "location" && v == "http://other.example.com/x"));
+        let started = std::time::Instant::now();
+        let huge = private.send_headers_only(get(port, "/huge")).await.unwrap();
+        assert_eq!((huge.status, huge.body.len()), (200, 0));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(private.send(get(port, "/huge")).await.is_err(), "a full read of the truncated body fails");
         server.abort();
     }
 

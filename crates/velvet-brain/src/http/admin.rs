@@ -802,12 +802,12 @@ fn rate_limited() -> ApiError {
     )
 }
 
-/// Advice when a sample scrape shows the addon only returns debrid playback
-/// links, which Velvet ignores.
-fn debrid_only_warning(sample: &StreamSample) -> Option<String> {
-    (sample.streams > 0 && sample.torrents == 0).then(|| {
+/// Advice when a sample scrape returned streams but none Velvet can play
+/// (no torrents and no sized debrid links reachable under the addon scope).
+fn unplayable_warning(sample: &StreamSample) -> Option<String> {
+    (sample.streams > 0 && sample.torrents == 0 && sample.links == 0).then(|| {
         format!(
-            "This addon returned {} streams but none are torrents. Velvet resolves streams through its own debrid accounts, so set the addon to P2P/torrent mode.",
+            "This addon returned {} streams but none are playable in Velvet: no torrents and no debrid links with a known size. Check the addon's configuration.",
             sample.streams
         )
     })
@@ -884,7 +884,7 @@ async fn update_addon(
                     .map_err(|err| addon_validation_error(err.for_remote()))?;
                 manifest_name = probe.name;
                 if let Ok(sample) = state.plugins.sample_addon_url(url, NetworkScope::Public, timeout).await {
-                    warning = debrid_only_warning(&sample);
+                    warning = unplayable_warning(&sample);
                 }
             }
             (None, Some(id)) => match state.plugins.probe_addon(id).await.map(|info| info.status) {
@@ -1028,7 +1028,8 @@ async fn validate_addon(
         manifest_name,
         sample_streams: sample.map(|s| s.streams),
         sample_torrents: sample.map(|s| s.torrents),
-        warning: sample.as_ref().and_then(debrid_only_warning),
+        sample_links: sample.map(|s| s.links),
+        warning: sample.as_ref().and_then(unplayable_warning),
     }))
 }
 

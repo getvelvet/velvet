@@ -50,5 +50,6 @@ path = "./secrets.toml"
 # url = "http://192.168.1.20:8000/<config>/manifest.json"
 # allow_private_network = true   # host-only: allows http + LAN/loopback/Tailscale
 #
-# Set each addon to P2P/torrent mode. Velvet only uses info-hash streams and
-# resolves them through your own debrid account.
+# P2P/torrent mode and debrid mode both work: torrents resolve through
+# Velvet's debrid accounts; debrid links play through the brain, so the
+# addon's key never reaches your TV.
