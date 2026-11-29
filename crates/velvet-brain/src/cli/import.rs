@@ -13,7 +13,7 @@ use turso::Value as Sql;
 use url::Url;
 use velvet_proto::{MediaKind, WatchProgress};
 
-use super::{BrainClient, Output, http_url, local_url, response_json};
+use super::{BrainClient, Output, brain_target, http_url, response_json};
 use crate::config::{self, CliOptions};
 
 #[derive(Clone, Copy, Serialize)]
@@ -30,7 +30,6 @@ pub struct Options {
     pub(super) dry_run: bool,
     pub(super) batch_size: usize,
     pub(super) dump_json: Option<PathBuf>,
-    pub(super) token: Option<String>,
 }
 
 type ProgressKey = (String, Option<u16>, Option<u16>);
@@ -104,17 +103,15 @@ pub(super) async fn run(cli: &CliOptions, options: Options) -> Result<Output> {
     let imported = if options.dry_run || rows.is_empty() {
         0
     } else {
-        let base = match options.brain {
-            Some(brain) => brain,
+        let target = match options.brain {
+            Some(brain) => Some(brain),
             None => match std::env::var("VELVET_BRAIN_URL") {
-                Ok(brain) => http_url(&brain).context("invalid VELVET_BRAIN_URL")?,
-                Err(_) => local_url(&config::load_brain(cli)?),
+                Ok(brain) => Some(http_url(&brain).context("invalid VELVET_BRAIN_URL")?),
+                Err(_) => None,
             },
         };
-        let mut client = BrainClient::new(base)?;
-        if options.token.is_some() {
-            client.token = options.token;
-        }
+        let (base, config) = brain_target(cli, target)?;
+        let client = BrainClient::new(base, config.as_ref())?;
         upload(&client, &rows, options.batch_size).await?
     };
 

@@ -20,6 +20,7 @@ use anyhow::{Context, Result, anyhow};
 use config::BrainConfig;
 use futures::StreamExt;
 use remote::RemoteHub;
+use subtle::ConstantTimeEq;
 use velvet_artwork::{
     ArtworkVariant, CachedArtwork, extract_adaptive_palette_from_path, fetch_and_cache,
     public_artwork_client, sha256_hex,
@@ -28,8 +29,8 @@ use velvet_db::VelvetDb;
 use velvet_plugins::{KNOWN_SLOTS, PluginHost, SecretConfig, secret_for_slot};
 use velvet_proto::{
     AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, HomeRail, HomeSnapshot,
-    MediaItem, MediaKind, PairingInfo, ResolveTrace, StreamCandidate, StreamResolveRequest,
-    StreamResolveResponse, WatchProgress,
+    MediaItem, MediaKind, PairingInfo, RemoteEvent, ResolveTrace, StreamCandidate,
+    StreamResolveRequest, StreamResolveResponse, WatchProgress,
 };
 
 pub struct BrainState {
@@ -49,7 +50,9 @@ pub struct BrainState {
     pub artwork_http: reqwest::Client,
     pub started: Instant,
     brain_id: String,
+    admin_token: String,
     setup_completed: AtomicBool,
+    setup_completion_persisted: tokio::sync::Mutex<bool>,
     bound_addr: OnceLock<SocketAddr>,
     pair_code: RwLock<String>,
     pairing_attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
@@ -115,11 +118,12 @@ impl BrainState {
             }
         };
         let plugins = PluginHost::load_from_dir(&config.plugins_dir, secrets.clone()).await?;
-        let initially_ready = !Self::secrets_need_setup_for_plugins(&secrets, &plugins);
-        let setup_completed = initially_ready
-            || matches!(db.kv_get("setup_completed").await, Ok(Some(v)) if v == "1");
-        if initially_ready {
-            let _ = db.kv_set("setup_completed", "1").await;
+        let durable = config::load_secrets(&config.secrets_path)?;
+        let initially_ready = !Self::secrets_need_setup_for_plugins(&durable, &plugins);
+        let was_completed = db.kv_get("setup_completed").await?.as_deref() == Some("1");
+        let setup_completed = initially_ready || was_completed;
+        if initially_ready && !was_completed {
+            db.kv_set("setup_completed", "1").await?;
         }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(6))
@@ -127,6 +131,17 @@ impl BrainState {
             .build()
             .context("failed to build HTTP client")?;
         let artwork_http = public_artwork_client()?;
+        let provider_http = providers::client()?;
+        let admin_token = setup::new_token()?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        setup::remove_first_run_link(&config.data_dir)?;
+        config::write_atomic(
+            &config.data_dir.join(config::ADMIN_TOKEN_FILE),
+            admin_token.as_bytes(),
+            false,
+        )?;
         Ok(Self {
             config,
             secrets: RwLock::new(secrets),
@@ -134,7 +149,7 @@ impl BrainState {
             resolve_traces: Mutex::new(VecDeque::with_capacity(32)),
             setup_tokens: setup::SetupTokens::default(),
             device_auth: setup::DeviceAuth::default(),
-            provider_http: providers::client()?,
+            provider_http,
             device_updates: tokio::sync::Mutex::new(()),
             db,
             plugins,
@@ -143,7 +158,9 @@ impl BrainState {
             artwork_http,
             started: Instant::now(),
             brain_id,
+            admin_token,
             setup_completed: AtomicBool::new(setup_completed),
+            setup_completion_persisted: tokio::sync::Mutex::new(setup_completed),
             bound_addr: OnceLock::new(),
             pair_code: RwLock::new(pair_code),
             pairing_attempts: Mutex::new(HashMap::new()),
@@ -180,10 +197,35 @@ impl BrainState {
         self.setup_completed.load(Ordering::Acquire)
     }
 
+    pub(crate) fn admin_token_authorized(&self, token: &[u8]) -> bool {
+        bool::from(self.admin_token.as_bytes().ct_eq(token))
+    }
+
     pub async fn persist_setup_completed_if_ready(&self) {
-        if !self.needs_setup() {
+        let mut persisted = self.setup_completion_persisted.lock().await;
+        if *persisted {
+            return;
+        }
+        if !self.setup_ever_completed() {
+            let path = self.config.secrets_path.clone();
+            let Ok(Ok(durable)) =
+                tokio::task::spawn_blocking(move || config::load_secrets(&path)).await
+            else {
+                tracing::warn!("could not check durable setup credentials");
+                return;
+            };
+            if Self::secrets_need_setup_for_plugins(&durable, &self.plugins) {
+                return;
+            }
+            self.setup_tokens.revoke_all();
             self.setup_completed.store(true, Ordering::Release);
-            let _ = self.db.kv_set("setup_completed", "1").await;
+            if let Err(error) = setup::remove_first_run_link(&self.config.data_dir) {
+                tracing::warn!(%error, "could not remove revoked first-run setup link");
+            }
+        }
+        match self.db.kv_set("setup_completed", "1").await {
+            Ok(()) => *persisted = true,
+            Err(error) => tracing::warn!(%error, "could not record setup completion"),
         }
     }
 
@@ -276,13 +318,9 @@ impl BrainState {
     }
 
     fn publish_secrets(&self, secrets: SecretConfig) {
-        let ready = !Self::secrets_need_setup_for_plugins(&secrets, &self.plugins);
         let mut current = self.secrets.write().unwrap();
         self.plugins.update_secrets(secrets.clone());
         *current = secrets;
-        if ready {
-            self.setup_completed.store(true, Ordering::Release);
-        }
     }
 
     pub fn resolve_traces(&self) -> Vec<ResolveTrace> {
@@ -299,16 +337,57 @@ impl BrainState {
         &self,
         profile: DeviceProfile,
         connection: Option<uuid::Uuid>,
-    ) -> Result<DeviceProfile> {
-        let _update = self.device_updates.lock().await;
-        let effective = self.effective_device_profile(profile.clone()).await?;
-        self.db.register_device(&profile).await?;
-        if let Some(connection) = connection {
-            self.hub.register_device(connection, effective.clone());
-        } else {
-            self.hub.register_disconnected_device(effective.clone());
+    ) -> Result<Option<DeviceProfile>> {
+        if !remote::valid_device_profile(&profile) {
+            return Ok(None);
         }
-        Ok(effective)
+        let _update = self.device_updates.lock().await;
+        let id = &profile.device_id;
+        if let Some(connection) = connection {
+            if !self.hub.can_claim_device(connection, id) {
+                return Ok(None);
+            }
+        } else if !self.hub.can_add_device(id) {
+            return Ok(None);
+        } else if self.hub.device_is_online(id) {
+            // TVs also request the effective profile over HTTP after connecting.
+            // Only the owning socket may change a live device's base profile.
+            return match self.db.get_device(id).await? {
+                Some(existing) => self.effective_device_profile(existing).await.map(Some),
+                None => Ok(None),
+            };
+        }
+        let effective = self.effective_device_profile(profile.clone()).await?;
+        let effective = if remote::valid_device_profile(&effective) {
+            effective
+        } else {
+            // Legacy overrides may predate the field limits.
+            profile.clone()
+        };
+        self.db.register_device(&profile).await?;
+        let registered = if let Some(connection) = connection {
+            let registered = self.hub.register_device(connection, effective.clone());
+            if !registered {
+                // A slow connection can be evicted while the DB write is in flight.
+                // Count its saved profile against the device limit regardless.
+                self.hub.register_disconnected_device(effective.clone());
+            }
+            registered
+        } else {
+            self.hub.register_disconnected_device(effective.clone())
+        };
+        Ok(registered.then_some(effective))
+    }
+
+    pub(crate) async fn handle_remote_event(&self, connection: uuid::Uuid, event: RemoteEvent) {
+        // Telemetry from older TVs can also claim an identity. Serialize it with
+        // registration so a claim cannot change while the profile is being saved.
+        let _update = if matches!(event, RemoteEvent::DeviceState { .. }) {
+            Some(self.device_updates.lock().await)
+        } else {
+            None
+        };
+        self.hub.handle_event(connection, event);
     }
 
     pub async fn update_device_profile(
@@ -323,10 +402,13 @@ impl BrainState {
         let key = device_override_key(device_id);
         let mut overrides = self.device_profile_overrides(device_id).await?;
         merge_device_patch(&mut overrides, patch);
+        apply_device_patch(&mut profile, overrides.clone());
+        if !remote::valid_device_profile(&profile) {
+            anyhow::bail!("invalid device profile fields");
+        }
         self.db
             .kv_set(&key, &serde_json::to_string(&overrides)?)
             .await?;
-        apply_device_patch(&mut profile, overrides);
         self.hub.register_disconnected_device(profile.clone());
         Ok(Some(profile))
     }

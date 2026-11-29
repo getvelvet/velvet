@@ -5,13 +5,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Method, StatusCode};
 use serde_json::json;
 use tokio::time::Instant;
-use url::{Host, Url};
+use url::Url;
 use velvet_proto::{
     DeviceAuthPollRequest, DeviceAuthPollResponse, DeviceAuthStartRequest, DeviceAuthStartResponse,
     DeviceAuthStatus, SetupTokenResponse,
 };
 
-use super::{BrainClient, Output, local_url, response_json};
+use super::{BrainClient, Output, brain_target, is_loopback, response_json};
 use crate::{
     config::{self, CliOptions},
     providers,
@@ -31,26 +31,21 @@ pub(super) async fn run(
     cli: &CliOptions,
     brain: Option<Url>,
     provider: String,
-    request: DeviceAuthStartRequest,
+    mut request: DeviceAuthStartRequest,
     no_wait: bool,
 ) -> Result<Output> {
-    let config = if brain.is_none() {
-        Some(config::load_brain(cli)?)
-    } else {
-        None
-    };
-    let base = brain.unwrap_or_else(|| local_url(config.as_ref().unwrap()));
-    let loopback = match base.host() {
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(Host::Domain(host)) => host == "localhost",
-        _ => false,
-    };
+    let (base, config) = brain_target(cli, brain)?;
+    let loopback = is_loopback(&base);
+    if provider == "trakt" {
+        request.client_secret = std::env::var("VELVET_TRAKT_CLIENT_SECRET")
+            .ok()
+            .filter(|secret| !secret.trim().is_empty());
+    }
     if base.scheme() != "https" && !loopback && request.client_secret.is_some() {
         bail!("use HTTPS or a loopback brain to pass a Trakt client secret");
     }
     let can_fallback = loopback && base.scheme() == "http" && base.path() == "/";
-    let client = BrainClient::new(base)?;
+    let client = BrainClient::new(base, config.as_ref())?;
     let start = client
         .request(
             Method::POST,
@@ -75,7 +70,7 @@ pub(super) async fn run(
                 Some(config) => config.secrets_path,
                 None => config::load_brain(cli)?.secrets_path,
             };
-            let secrets = config::inspect_secrets(&secrets_path)?;
+            let secrets = config::load_secrets(&secrets_path)?;
             let provider =
                 Provider::configured(&provider, request, &secrets).map_err(auth_error)?;
             let manager = DeviceAuth::default();
@@ -160,11 +155,8 @@ pub(super) async fn poll(
     provider: String,
     session_id: String,
 ) -> Result<Output> {
-    let base = match brain {
-        Some(url) => url,
-        None => local_url(&config::load_brain(cli)?),
-    };
-    let client = BrainClient::new(base)?;
+    let (base, config) = brain_target(cli, brain)?;
+    let client = BrainClient::new(base, config.as_ref())?;
     let session = Session::Running(client);
     let reply = session.poll(&provider, &session_id).await?;
     let configured = reply.status == DeviceAuthStatus::Authorized;
@@ -238,7 +230,7 @@ impl Session {
 fn auth_error(error: DeviceAuthError) -> anyhow::Error {
     anyhow!(match error {
         DeviceAuthError::TraktCredentials =>
-            "Trakt needs an application client ID and client secret. Set VELVET_TRAKT_CLIENT_ID and VELVET_TRAKT_CLIENT_SECRET on the brain host or provide the client options",
+            "Trakt needs an application client ID and client secret. Configure them in secrets.toml or use VELVET_TRAKT_CLIENT_ID and VELVET_TRAKT_CLIENT_SECRET",
         DeviceAuthError::Upstream => "provider device authorization request failed",
         DeviceAuthError::InvalidProvider => "provider does not support device authorization",
         DeviceAuthError::Capacity => "too many device authorization sessions. Wait and retry",
@@ -247,11 +239,8 @@ fn auth_error(error: DeviceAuthError) -> anyhow::Error {
 }
 
 pub(super) async fn setup_url(cli: &CliOptions, brain: Option<Url>) -> Result<Output> {
-    let base = match brain {
-        Some(url) => url,
-        None => local_url(&config::load_brain(cli)?),
-    };
-    let client = BrainClient::new(base)?;
+    let (base, config) = brain_target(cli, brain)?;
+    let client = BrainClient::new(base, config.as_ref())?;
     let response = client
         .request(Method::POST, "/api/v1/setup/token")
         .send()

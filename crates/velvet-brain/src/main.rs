@@ -75,6 +75,7 @@ fn main() -> std::process::ExitCode {
 
 async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
     let loaded = config::load(&cli)?;
+    let listener = tokio::net::TcpListener::bind(&loaded.brain.bind_addr).await?;
     let state = Arc::new(BrainState::new(loaded.brain, loaded.secrets).await?);
     state.initialize().await?;
     #[cfg(unix)]
@@ -95,17 +96,15 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
         });
     }
 
-    let listener = tokio::net::TcpListener::bind(&state.config.bind_addr).await?;
     let addr = listener.local_addr()?;
     state.note_bound_addr(addr);
     let pairing = state.pairing_info();
-    if state.needs_setup() {
-        match state.first_run_setup_token(&pairing.lan_url) {
-            Ok(setup) => {
-                tracing::info!(url = %setup.setup_url, "first-run setup link (expires in 30 minutes)")
-            }
-            Err(err) => tracing::warn!(error = %err, "could not mint a first-run setup link"),
+    match state.write_first_run_setup_link().await {
+        Ok(Some(path)) => {
+            tracing::info!(path = %path.display(), "run velvet-brain setup-url to mint a setup link");
         }
+        Ok(None) => {}
+        Err(err) => tracing::warn!(error = %err, "could not write the first-run setup link"),
     }
     tracing::info!(
         bind = %addr,
@@ -143,9 +142,13 @@ fn listen_for_reload(state: Arc<BrainState>) {
     };
     tokio::spawn(async move {
         while hangup.recv().await.is_some() {
-            let state = state.clone();
-            match tokio::task::spawn_blocking(move || state.reload_secrets_from_disk()).await {
-                Ok(Ok(())) => tracing::info!("provider credentials reloaded"),
+            let reload_state = state.clone();
+            match tokio::task::spawn_blocking(move || reload_state.reload_secrets_from_disk()).await
+            {
+                Ok(Ok(())) => {
+                    state.persist_setup_completed_if_ready().await;
+                    tracing::info!("provider credentials reloaded");
+                }
                 Ok(Err(err)) => {
                     tracing::warn!(error = %err, "could not reload provider credentials")
                 }

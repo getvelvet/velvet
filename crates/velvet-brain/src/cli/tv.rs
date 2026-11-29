@@ -15,6 +15,9 @@ use url::Url;
 use super::Output;
 
 const ACTIVITY: &str = "dev.bread.velvet/.MainActivity";
+const PROVISION_RECEIVER: &str = "dev.bread.velvet/.ProvisioningReceiver";
+const PROVISION_ACTION: &str = "dev.bread.velvet.ACTION_PROVISION";
+const INCLUDE_STOPPED_PACKAGES: &str = "0x20";
 const APK_DIR: &str = "client-tv/android/app/build/outputs/apk";
 const FALLBACK: &str = "On a Fire TV, allow Downloader to install unknown apps, then open https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk in Downloader.";
 
@@ -270,15 +273,48 @@ pub(super) async fn sideload(
             false,
         );
     }
-    let mut args = vec!["-s", target, "shell", "am", "start", "-n", ACTIVITY];
-    // adb shell runs a command string on the device. Quote the URL for that shell.
-    let brain_arg = brain_url
-        .as_ref()
-        .map(|url| format!("'{}'", url.as_str().replace('\'', "'\\''")));
-    if let Some(url) = brain_arg.as_deref() {
-        args.extend(["--es", "brain_url", url]);
+    if let Some(url) = brain_url {
+        // adb shell runs a command string on the device. Quote the URL for that shell.
+        let url = format!("'{}'", url.as_str().replace('\'', "'\\''"));
+        let provisioned = adb(
+            &[
+                "-s",
+                target,
+                "shell",
+                "am",
+                "broadcast",
+                "-n",
+                PROVISION_RECEIVER,
+                "-a",
+                PROVISION_ACTION,
+                // Provision fresh installs before their first activity launch.
+                "-f",
+                INCLUDE_STOPPED_PACKAGES,
+                "--es",
+                "brain_url",
+                &url,
+            ],
+            15,
+        )
+        .await;
+        if !provisioned.is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                    line.trim()
+                        .strip_prefix("Broadcast completed: result=")
+                        .and_then(|rest| rest.split(',').next())
+                        == Some("-1")
+                })
+        }) {
+            return failure(
+                target,
+                "provision_failed",
+                "The APK is installed, but the TV did not accept the brain URL.",
+                true,
+            );
+        }
     }
-    let launched = adb(&args, 15).await;
+    let launched = adb(&["-s", target, "shell", "am", "start", "-n", ACTIVITY], 15).await;
     if !launched.is_ok_and(|output| output.status.success() && !contains(&output, "error")) {
         return failure(
             target,

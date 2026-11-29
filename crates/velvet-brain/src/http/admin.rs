@@ -10,8 +10,10 @@ use velvet_proto::{
 
 use crate::{providers, setup::DeviceAuthError};
 
-pub(super) const SETUP_HEADER: header::HeaderName =
+pub(crate) const SETUP_HEADER: header::HeaderName =
     header::HeaderName::from_static("x-velvet-setup-token");
+pub(crate) const ADMIN_HEADER: header::HeaderName =
+    header::HeaderName::from_static("x-velvet-admin-token");
 
 pub(super) fn routes() -> Router<Arc<BrainState>> {
     Router::new()
@@ -141,7 +143,7 @@ pub(super) fn scoped_access(method: &Method, path: &str) -> Option<Access> {
     match (method, path) {
         (_, "/api/v1/setup/token") => Some(Access::Token),
         (_, "/api/v1/diagnostics" | "/api/v1/admin/reload") => Some(Access::SetupToken),
-        (&Method::GET, "/api/v1/devices") => Some(Access::SetupToken),
+        (&Method::GET | &Method::HEAD, "/api/v1/devices") => Some(Access::SetupToken),
         (&Method::POST, p)
             if p.starts_with("/api/v1/devices/") && p.ends_with("/profile") =>
         {
@@ -159,33 +161,12 @@ pub(super) async fn authorize(
     access: Access,
 ) -> Result<(), ApiError> {
     let headers = request.headers();
-    let host = request
-        .uri()
-        .authority()
-        .map(|v| v.as_str())
-        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()));
-    let extra_origins = configured_origins(state);
-    if !scoped_origin_allowed(headers, host, &extra_origins) {
+    let host = request_host(request);
+    if !scoped_origin_allowed(state, headers, host) {
         return Err(api_error(StatusCode::FORBIDDEN, "untrusted origin"));
     }
-    // Peer addresses come from the listener. Do not take implicit local
-    // privileges through proxy forwarding headers or a DNS-rebound Host.
-    let peer = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip().to_canonical());
-    if local_authority(host) && !forwarded(headers) {
-        if peer.is_some_and(|ip| ip.is_loopback()) {
-            return Ok(());
-        }
-        if matches!(access, Access::FirstRunLan)
-            && !state.config.require_auth
-            && !state.setup_ever_completed()
-            && state.needs_setup()
-            && peer.is_some_and(private_lan_peer)
-        {
-            return Ok(());
-        }
+    if admin_token_matches(state, headers) {
+        return Ok(());
     }
     if !matches!(access, Access::Token)
         && headers
@@ -198,27 +179,58 @@ pub(super) async fn authorize(
     // Only trust enrolled bearer tokens for admin scopes when require_auth is
     // enabled; on open LAN brains `/api/v1/pairing` exposes the pair code to
     // every caller.
-    if state.config.require_auth
-        && let Some(token) = bearer_token_from_headers(headers)
-        && state.token_authorized(&token).await
+    if bearer_token_matches(state, headers).await {
+        return Ok(());
+    }
+    if matches!(access, Access::FirstRunLan)
+        && !state.config.require_auth
+        && !state.setup_ever_completed()
+        && state.needs_setup()
+        && !forwarded(headers)
+        && local_authority(host)
+        && request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|ConnectInfo(addr)| {
+                let ip = addr.ip().to_canonical();
+                ip.is_loopback() || private_lan_peer(ip)
+            })
     {
         return Ok(());
     }
     if matches!(access, Access::Token) {
         return Err(api_error(
             StatusCode::UNAUTHORIZED,
-            "local access or a bearer token is required",
+            "an admin token or bearer token is required",
         ));
     }
     Err(coded_error(
         StatusCode::UNAUTHORIZED,
         "SETUP_TOKEN_REQUIRED",
-        "a setup token or bearer token is required",
-        Some("Use the setup link printed by the Brain or request a token from a trusted session."),
+        "an admin, setup, or bearer token is required",
+        Some("Use the first-run setup link or run velvet-brain setup-url on the Brain host."),
     ))
 }
 
-fn scoped_origin_allowed(headers: &HeaderMap, host: Option<&str>, extra: &[String]) -> bool {
+pub(super) fn admin_token_matches(state: &BrainState, headers: &HeaderMap) -> bool {
+    headers
+        .get(&ADMIN_HEADER)
+        .is_some_and(|value| state.admin_token_authorized(value.as_bytes()))
+}
+
+pub(super) async fn bearer_token_matches(state: &BrainState, headers: &HeaderMap) -> bool {
+    state.config.require_auth
+        && match bearer_token_from_headers(headers) {
+            Some(token) => state.token_authorized(&token).await,
+            None => false,
+        }
+}
+
+pub(super) fn scoped_origin_allowed(
+    state: &BrainState,
+    headers: &HeaderMap,
+    host: Option<&str>,
+) -> bool {
     let Some(value) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -226,7 +238,10 @@ fn scoped_origin_allowed(headers: &HeaderMap, host: Option<&str>, extra: &[Strin
         return false;
     };
     let origin = origin.trim();
-    if extra.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
+    if configured_origins(state)
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case(origin))
+    {
         return true;
     }
     let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
@@ -259,29 +274,50 @@ fn scoped_origin_allowed(headers: &HeaderMap, host: Option<&str>, extra: &[Strin
     origin_host == req_host && origin_port == req_port
 }
 
-pub(super) fn host_allowed(host: Option<&str>, extra_origins: &[String]) -> bool {
-    let Some(raw) = host.map(str::trim).filter(|h| !h.is_empty()) else {
-        return true;
-    };
-    if local_authority(Some(raw)) {
-        return true;
-    }
+pub(super) fn host_allowed(raw: &str, state: &BrainState) -> bool {
     let Ok(authority) = raw.parse::<axum::http::uri::Authority>() else {
         return false;
     };
+    if raw.contains('@') || (raw.len() > authority.host().len() && authority.port().is_none()) {
+        return false;
+    }
     let req_host = authority
         .host()
         .trim_matches(['[', ']'])
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if req_host.ends_with(".localhost") || req_host.ends_with(".local") {
+    if req_host == "localhost"
+        || req_host.ends_with(".localhost")
+        || req_host
+            .strip_prefix("velvet-")
+            .and_then(|host| host.strip_suffix(".local"))
+            .is_some_and(|id| id.eq_ignore_ascii_case(state.brain_id()))
+        || req_host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| match ip.to_canonical() {
+                IpAddr::V4(ip) => {
+                    ip.is_loopback()
+                        || ip.is_private()
+                        || ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1])
+                }
+                IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+            })
+    {
         return true;
     }
-    extra_origins.iter().any(|origin| {
-        reqwest::Url::parse(origin).ok().and_then(|u| {
-            u.host_str()
-                .map(|h| h.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase())
-        }) == Some(req_host.clone())
+    [
+        state.config.lan_url.as_deref(),
+        state.config.tailscale_url.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|raw| reqwest::Url::parse(raw).ok())
+    .any(|url| {
+        url.host_str().is_some_and(|host| {
+            host.trim_matches(['[', ']'])
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&req_host)
+        })
     })
 }
 
@@ -298,7 +334,7 @@ fn local_authority(host: Option<&str>) -> bool {
             .is_ok_and(|ip| ip.is_loopback() || private_lan_peer(ip))
 }
 
-fn forwarded(headers: &HeaderMap) -> bool {
+pub(super) fn forwarded(headers: &HeaderMap) -> bool {
     headers.contains_key(header::FORWARDED)
         || headers
             .keys()
@@ -403,15 +439,17 @@ async fn patch_device(
     payload: Result<Json<DeviceProfilePatchRequest>, JsonRejection>,
 ) -> Result<Json<DeviceProfile>, ApiError> {
     let mut patch = payload_body(payload)?;
+    if !crate::remote::valid_device_field(&id) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid device ID"));
+    }
     for field in [&mut patch.name, &mut patch.model].into_iter().flatten() {
-        let value = field.trim();
-        if value.is_empty() || value.chars().count() > 128 || value.chars().any(char::is_control) {
+        if !crate::remote::valid_device_field(field) {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
-                "device name and model must contain 1 to 128 printable characters",
+                "device name and model must contain 1 to 128 bytes without control characters",
             ));
         }
-        *field = value.to_owned();
+        *field = field.trim().to_owned();
     }
     if [patch.max_width, patch.max_height, patch.max_bitrate_mbps].contains(&Some(0)) {
         return Err(api_error(
@@ -485,23 +523,30 @@ async fn update_secret(
     } else {
         None
     };
-    let state_for_write = state.clone();
-    let response = tokio::task::spawn_blocking(move || {
-        state_for_write
-            .update_secret_slot(&request.slot, value, request.persist)
-            .map_err(|_| internal("could not update credentials"))?;
-        Ok(Json(SetupSecretUpdateResponse {
-            configured: state_for_write.has_secret(&request.slot),
-            slot: request.slot,
-            persisted: request.persist,
-            validated,
-            needs_setup: state_for_write.needs_setup(),
-        }))
+    // Finish revocation even if the HTTP client disconnects during the disk write.
+    tokio::spawn(async move {
+        let persist = request.persist;
+        let state_for_write = state.clone();
+        let response = tokio::task::spawn_blocking(move || {
+            state_for_write.update_secret_slot(&request.slot, value, persist)?;
+            Ok::<_, anyhow::Error>(Json(SetupSecretUpdateResponse {
+                configured: state_for_write.has_secret(&request.slot),
+                slot: request.slot,
+                persisted: persist,
+                validated,
+                needs_setup: state_for_write.needs_setup(),
+            }))
+        })
+        .await
+        .map_err(|_| internal("could not update credentials"))?
+        .map_err(|_| internal("could not update credentials"))?;
+        if persist {
+            state.persist_setup_completed_if_ready().await;
+        }
+        Ok(response)
     })
     .await
-    .map_err(|_| internal("could not update credentials"))??;
-    state.persist_setup_completed_if_ready().await;
-    Ok(response)
+    .map_err(|_| internal("could not update credentials"))?
 }
 
 async fn validate_secret(
@@ -586,14 +631,11 @@ async fn auth_poll(
     payload: Result<Json<DeviceAuthPollRequest>, JsonRejection>,
 ) -> Result<Json<DeviceAuthPollResponse>, ApiError> {
     let request = payload_body(payload)?;
-    let response = state
+    state
         .poll_device_auth(&provider, &request.session_id)
         .await
-        .map_err(auth_error)?;
-    if response.status == velvet_proto::DeviceAuthStatus::Authorized {
-        state.persist_setup_completed_if_ready().await;
-    }
-    Ok(Json(response))
+        .map(Json)
+        .map_err(auth_error)
 }
 
 async fn reload(
