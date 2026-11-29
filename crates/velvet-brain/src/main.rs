@@ -43,6 +43,7 @@ async fn main() -> Result<()> {
     tracing::info!(
         bind = %state.config.bind_addr,
         lan_url = %state.pairing_info().lan_url,
+        fingerprint = %state.identity_fingerprint(),
         "velvet brain listening"
     );
     http::serve(listener, state).await

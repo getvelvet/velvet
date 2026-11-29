@@ -1,8 +1,10 @@
 pub mod config;
 pub mod demo;
 pub mod http;
+mod identity;
 pub mod remote;
 pub mod series;
+mod tickets;
 pub mod trailer;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -14,11 +16,12 @@ use anyhow::{Context, Result, anyhow};
 use config::BrainConfig;
 use futures::StreamExt;
 use remote::RemoteHub;
+use subtle::ConstantTimeEq;
 use velvet_artwork::{
     ArtworkVariant, CachedArtwork, extract_adaptive_palette_from_path, fetch_and_cache,
     public_artwork_client, sha256_hex,
 };
-use velvet_db::VelvetDb;
+use velvet_db::{EnrolledRole, VelvetDb};
 use velvet_plugins::{PluginHost, SecretConfig};
 use velvet_proto::{
     AdaptivePalette, CardStyle, DeviceProfile, HomeRail, HomeSnapshot, MediaItem, MediaKind,
@@ -36,6 +39,9 @@ pub struct BrainState {
     pub artwork_http: reqwest::Client,
     pub started: Instant,
     pair_code: RwLock<String>,
+    pairing_lock: tokio::sync::Mutex<()>,
+    identity: identity::BrainIdentity,
+    ws_tickets: tickets::Tickets,
     pairing_attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     catalog_lock: tokio::sync::Mutex<()>,
     /// Adaptive palettes by cached artwork key: warm feeds never re-decode
@@ -60,6 +66,7 @@ pub const PAIRING_ATTEMPTS_PER_MINUTE: usize = 5;
 pub enum PairingError {
     RateLimited,
     InvalidCode,
+    DeviceAlreadyEnrolled,
     Storage(String),
 }
 
@@ -68,6 +75,7 @@ impl std::fmt::Display for PairingError {
         match self {
             Self::RateLimited => write!(f, "too many pairing attempts; wait a minute"),
             Self::InvalidCode => write!(f, "invalid pairing code"),
+            Self::DeviceAlreadyEnrolled => write!(f, "this TV ID is already enrolled"),
             Self::Storage(err) => write!(f, "failed to store enrollment: {err}"),
         }
     }
@@ -90,6 +98,8 @@ impl BrainState {
                 code
             }
         };
+        let identity = identity::BrainIdentity::load_or_create(&config.data_dir)?;
+        identity::load_tv_pair_code(&config.data_dir)?;
         let plugins = PluginHost::load_from_dir(&config.plugins_dir, secrets.clone()).await?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(6))
@@ -107,6 +117,9 @@ impl BrainState {
             artwork_http,
             started: Instant::now(),
             pair_code: RwLock::new(pair_code),
+            pairing_lock: tokio::sync::Mutex::new(()),
+            identity,
+            ws_tickets: tickets::Tickets::default(),
             pairing_attempts: Mutex::new(HashMap::new()),
             catalog_lock: tokio::sync::Mutex::new(()),
             palette_cache: Mutex::new(HashMap::new()),
@@ -120,6 +133,10 @@ impl BrainState {
             self.hub.register_disconnected_device(profile);
         }
         Ok(())
+    }
+
+    pub fn identity_fingerprint(&self) -> String {
+        self.identity.fingerprint()
     }
 
     pub fn pairing_info(&self) -> PairingInfo {
@@ -145,24 +162,57 @@ impl BrainState {
         client_ip: IpAddr,
         code: &str,
         device_name: &str,
+        role: EnrolledRole,
     ) -> Result<String, PairingError> {
         if !self.note_pairing_attempt(client_ip, Instant::now()) {
             return Err(PairingError::RateLimited);
         }
-        let expected = self.pair_code.read().unwrap().clone();
+        let _guard = self.pairing_lock.lock().await;
+        let storage_error = |err: anyhow::Error| PairingError::Storage(err.to_string());
+        let expected = match &role {
+            EnrolledRole::Remote => self.pair_code.read().unwrap().clone(),
+            EnrolledRole::Tv(_) => {
+                identity::load_tv_pair_code(&self.config.data_dir).map_err(storage_error)?
+            }
+        };
         if !constant_time_eq(code.trim().as_bytes(), expected.as_bytes()) {
             return Err(PairingError::InvalidCode);
         }
         let token = generate_device_token();
         let name: String = device_name.trim().chars().take(64).collect();
-        let name = if name.is_empty() { "Velvet device".to_string() } else { name };
-        self.db
-            .enroll_device(&sha256_hex(token.as_bytes()), &name)
+        let name = if name.is_empty() {
+            "Velvet device".to_string()
+        } else {
+            name
+        };
+        let next = loop {
+            let code = match &role {
+                EnrolledRole::Remote => generate_pair_code(),
+                EnrolledRole::Tv(_) => generate_tv_pair_code(),
+            };
+            if code != expected {
+                break code;
+            }
+        };
+        if let EnrolledRole::Tv(id) = &role {
+            if self.db.tv_enrolled(id).await.map_err(storage_error)? {
+                return Err(PairingError::DeviceAlreadyEnrolled);
+            }
+            // Consume the locally provisioned code before issuing a credential.
+            identity::replace_tv_pair_code(&self.config.data_dir, &next).map_err(storage_error)?;
+        }
+        let inserted = self
+            .db
+            .enroll_device(&sha256_hex(token.as_bytes()), &name, &role, &next)
             .await
-            .map_err(|err| PairingError::Storage(err.to_string()))?;
-        let next = generate_pair_code();
-        let _ = self.db.kv_set("pair_code", &next).await;
-        *self.pair_code.write().unwrap() = next;
+            .map_err(storage_error)?;
+        if !inserted {
+            return Err(PairingError::DeviceAlreadyEnrolled);
+        }
+        match role {
+            EnrolledRole::Remote => *self.pair_code.write().unwrap() = next,
+            EnrolledRole::Tv(id) => self.hub.reserve_device(&id),
+        }
         Ok(token)
     }
 
@@ -186,16 +236,16 @@ impl BrainState {
         true
     }
 
-    /// True when `token` was issued by the pairing exchange.
-    pub async fn token_authorized(&self, token: &str) -> bool {
+    async fn token_role(&self, token: &str) -> Option<EnrolledRole> {
         let token = token.trim();
         if token.len() < 32 || token.len() > 256 {
-            return false;
+            return None;
         }
         self.db
-            .is_token_enrolled(&sha256_hex(token.as_bytes()))
+            .enrolled_role(&sha256_hex(token.as_bytes()))
             .await
-            .unwrap_or(false)
+            .ok()
+            .flatten()
     }
 
     pub async fn home_snapshot(&self) -> Result<HomeSnapshot> {
@@ -779,10 +829,7 @@ fn movie_candidate_matches_tokens(
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    bool::from(a.ct_eq(b))
 }
 
 /// 256 random bits derived from OS CSPRNG bytes via `uuid::Uuid::new_v4`, hex.
@@ -829,10 +876,16 @@ pub fn infer_lan_url(bind_addr: &str) -> String {
 }
 
 fn generate_pair_code() -> String {
+    format!("{:06}", pairing_entropy() % 1_000_000)
+}
+
+fn generate_tv_pair_code() -> String {
+    format!("{:08}", pairing_entropy() % 100_000_000)
+}
+
+fn pairing_entropy() -> u32 {
     let id = uuid::Uuid::new_v4();
-    let bytes = id.as_bytes();
-    let value = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % 1_000_000;
-    format!("{value:06}")
+    u32::from_be_bytes(id.as_bytes()[..4].try_into().unwrap())
 }
 
 #[cfg(test)]

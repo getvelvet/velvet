@@ -95,26 +95,16 @@ impl RemoteHub {
             } => {
                 {
                     let mut inner = self.inner.lock().unwrap();
-                    let entry =
-                        inner
-                            .devices
-                            .entry(device_id.clone())
-                            .or_insert_with(|| DeviceEntry {
-                                summary: ConnectedDeviceSummary {
-                                    device_id: device_id.clone(),
-                                    name: device_name.clone(),
-                                    model: "unknown".into(),
-                                    online: true,
-                                    now_playing: None,
-                                    screen: None,
-                                },
-                                connection_id: Some(source),
-                            });
+                    let Some(entry) = inner.devices.get_mut(&device_id) else {
+                        return;
+                    };
+                    if entry.connection_id != Some(source) {
+                        return;
+                    }
                     entry.summary.name = device_name;
                     entry.summary.online = true;
                     entry.summary.now_playing = now_playing;
                     entry.summary.screen = Some(screen).filter(|s| !s.is_empty());
-                    entry.connection_id = Some(source);
                 }
                 self.broadcast_device_list();
             }
@@ -143,9 +133,17 @@ impl RemoteHub {
     pub fn register_device(&self, connection_id: Uuid, profile: DeviceProfile) {
         {
             let mut inner = self.inner.lock().unwrap();
-            if let Some(connection) = inner.connections.get_mut(&connection_id) {
-                connection.device_id = Some(profile.device_id.clone());
+            let Some(connection) = inner.connections.get_mut(&connection_id) else {
+                return;
+            };
+            if connection
+                .device_id
+                .as_ref()
+                .is_some_and(|id| id != &profile.device_id)
+            {
+                return;
             }
+            connection.device_id = Some(profile.device_id.clone());
             inner.devices.insert(
                 profile.device_id.clone(),
                 DeviceEntry {
@@ -162,6 +160,21 @@ impl RemoteHub {
             );
         }
         self.broadcast_device_list();
+    }
+
+    pub(crate) fn reserve_device(&self, device_id: &str) {
+        let changed = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.devices.get_mut(device_id).is_some_and(|device| {
+                device.summary.online = false;
+                device.summary.now_playing = None;
+                device.summary.screen = None;
+                device.connection_id.take().is_some()
+            })
+        };
+        if changed {
+            self.broadcast_device_list();
+        }
     }
 
     pub fn register_disconnected_device(&self, profile: DeviceProfile) {
@@ -372,6 +385,7 @@ mod tests {
     async fn device_state_screen_is_tracked_in_summary() {
         let hub = RemoteHub::default();
         let (tv, _rx) = hub.connect().unwrap();
+        hub.register_device(tv, DeviceProfile::chromecast_sabrina("tv-9"));
         hub.handle_event(
             tv,
             RemoteEvent::DeviceState {

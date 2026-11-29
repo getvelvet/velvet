@@ -102,7 +102,7 @@
       const response = await fetch("/api/v1/pairing/exchange", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ code, device_name: "Web Remote" }),
+        body: JSON.stringify({ code, role: "remote", device_name: "Web Remote" }),
       });
       if (!response.ok) {
         if (response.status === 403) return { ok: false, error: "That code is invalid or expired." };
@@ -149,12 +149,15 @@
   let retryTimer = 0;
   let retryMs = 500;
   let everConnected = false;
+  let connecting = null;
 
   const isLive = () => socket !== null && socket.readyState === WebSocket.OPEN;
 
   function reconnect() {
     clearTimeout(retryTimer);
     retryMs = 500;
+    connecting?.abort();
+    connecting = null;
     if (socket) {
       const previous = socket;
       socket = null;
@@ -163,14 +166,45 @@
     connect();
   }
 
-  function connect() {
+  function retryConnection() {
+    setLinkState("reconnecting");
+    retryTimer = setTimeout(connect, retryMs + Math.random() * 250);
+    retryMs = Math.min(retryMs * 2, 8000);
+  }
+
+  async function connect() {
     clearTimeout(retryTimer);
-    if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
+    if (connecting || (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING))) return;
     setLinkState(everConnected ? "reconnecting" : "connecting");
 
-    const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-    const query = authToken ? `?token=${encodeURIComponent(authToken)}` : "";
-    const next = new WebSocket(`${scheme}//${location.host}/ws/remote${query}`);
+    const attempt = new AbortController();
+    connecting = attempt;
+    const timeout = setTimeout(() => attempt.abort(), 12000);
+    let next;
+    try {
+      const url = new URL("/ws/remote", location.href);
+      url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      if (authToken) {
+        const response = await fetch("/api/v1/ws/ticket", {
+          method: "POST",
+          headers: authHeaders({ Accept: "application/json" }),
+          signal: attempt.signal,
+          redirect: "error",
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const { ticket } = await response.json();
+        if (typeof ticket !== "string" || !ticket) throw new Error("Missing WebSocket ticket");
+        url.searchParams.set("ticket", ticket);
+      }
+      if (connecting !== attempt) return;
+      next = new WebSocket(url);
+    } catch {
+      if (connecting === attempt) retryConnection();
+      return;
+    } finally {
+      clearTimeout(timeout);
+      if (connecting === attempt) connecting = null;
+    }
     socket = next;
 
     next.addEventListener("open", () => {
@@ -198,10 +232,8 @@
         device.online = false;
         device.nowPlaying = null;
       }
-      setLinkState("reconnecting");
+      retryConnection();
       render();
-      retryTimer = setTimeout(connect, retryMs + Math.random() * 250);
-      retryMs = Math.min(retryMs * 2, 8000);
     });
   }
 

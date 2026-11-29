@@ -30,6 +30,7 @@ import java.util.concurrent.TimeUnit
 @Config(sdk = [28], qualifiers = "w960dp-h540dp-land-xhdpi")
 class ShellV2Test {
     private val server = MockWebServer()
+    private val identity = TestBrainIdentity()
     private val requests = CopyOnWriteArrayList<Pair<String, String>>()
 
     @Before
@@ -37,7 +38,10 @@ class ShellV2Test {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
-                if (path == "/ws/remote") return MockResponse().setResponseCode(404)
+                if (path.endsWith("/ws/remote")) return websocketResponse()
+                if (path.endsWith("/api/v1/identity/challenge")) {
+                    return identity.challenge(request.body.readUtf8(), requireAuth = false)
+                }
                 requests += "${request.method} $path" to request.body.readUtf8()
                 val body = when (path) {
                     "/api/v1/discovery" -> """{"categories":[]}"""
@@ -80,7 +84,7 @@ class ShellV2Test {
         MainActivity::class.java,
         Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
             .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
-    ).setup()
+    ).setup().also { await("discovery") { saw("GET /api/v1/discovery") } }
 
     /** Lets the fake brain's answer reach the main thread. */
     private fun settle() {
@@ -94,7 +98,6 @@ class ShellV2Test {
     fun feedAndSeriesCommandsHitTheBrainAndIndexWhatComesBack() {
         val controller = boot()
         val activity = controller.get()
-        await("discovery") { saw("GET /api/v1/discovery") }
 
         activity.onEngineCommand("""{"cmd":"load_feed","feed":"genre:movie:53","page":2,"append":true}""")
         activity.onEngineCommand("""{"cmd":"load_series","tmdb_id":105248,"media_id":"series:105248"}""")
@@ -156,7 +159,6 @@ class ShellV2Test {
     fun revisitsAreAnsweredFromMemoryUntilProgressOrTheBrainChanges() {
         val controller = boot()
         val activity = controller.get()
-        await("discovery") { saw("GET /api/v1/discovery") }
         val feeds = mutableListOf<String>()
         val series = mutableListOf<String>()
         activity.engine = object : EngineLink {
@@ -216,8 +218,9 @@ class ShellV2Test {
         settle()
         assertEquals(1, fetches("/api/v1/feed/fast?page=1"))
 
-        // Another brain starts empty.
+        // A changed Brain address starts with an empty feed cache.
         controller.newIntent(Intent().putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/other").toString()))
+        await("discovery at the new address") { saw("GET /other/api/v1/discovery") }
         feed("fast")
         await("feed from the new brain") { saw("GET /other/api/v1/feed/fast?page=1") }
         controller.pause().stop().destroy()

@@ -34,6 +34,15 @@ Audio output comes from the device preset: both target devices default to optica
 
 The launcher activity is exported, so any app on the TV can send these extras. That's why release builds ignore `brain_url`; `audio_output` works in both. Only `http` and `https` brain URLs are accepted.
 
+### Enroll a TV when Brain authentication is enabled
+
+1. Open the TV app and match the fingerprint in the pairing prompt to the Brain startup log.
+2. On the Brain host, read the eight-digit code from `tv-pairing-code` in the configured Brain data directory. Enter it on the TV. The file is private to the Brain user and the code rotates when used.
+3. The TV stores its bearer in app-private storage and verifies the same Brain key before reconnecting. Use a stable hostname so DHCP address changes can resolve to the same Brain. A debug build also accepts a new address through `brain_url`.
+
+Keep `brain-identity.pk8` with the Brain data during a move or restore. To deliberately trust a different Brain, clear Velvet's app storage on the TV, then enroll again. This also resets the TV's local settings and device ID.
+
+
 ## Network limits
 
 - Brain JSON responses are capped at 4 MiB and artwork downloads at 12 MiB.

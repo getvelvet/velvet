@@ -9,9 +9,13 @@ anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true
 futures.workspace = true
+hex = "0.4"
 reqwest.workspace = true
+ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
+subtle = "2"
+tempfile = "3"
 tokio.workspace = true
 toml.workspace = true
 tower-http.workspace = true
@@ -24,3 +28,6 @@ velvet-db = { path = "../velvet-db" }
 velvet-plugins = { path = "../velvet-plugins" }
 velvet-proto = { path = "../velvet-proto" }
 velvet-ranker = { path = "../velvet-ranker" }
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"

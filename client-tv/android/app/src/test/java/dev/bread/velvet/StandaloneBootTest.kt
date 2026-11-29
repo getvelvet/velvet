@@ -40,6 +40,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class StandaloneBootTest {
     private val server = MockWebServer()
+    private val identity = TestBrainIdentity()
     private val requests = CopyOnWriteArrayList<Pair<String, String>>()
     private val socketMessages = CopyOnWriteArrayList<JSONObject>()
     @Volatile private var tvSocket: WebSocket? = null
@@ -59,6 +60,9 @@ class StandaloneBootTest {
                             socketMessages += JSONObject(text)
                         }
                     })
+                }
+                if (path == "/api/v1/identity/challenge") {
+                    return identity.challenge(request.body.readUtf8(), requireAuth = false)
                 }
                 requests += "${request.method} $path" to request.body.readUtf8()
                 return when {

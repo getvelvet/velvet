@@ -16,6 +16,12 @@ use velvet_proto::{
 const PROGRESS_COLS: &str = "media_id, kind, title, season, episode, position_secs, duration_secs, percent, watched, last_played";
 const BATCH_CHUNK_SIZE: usize = 250;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnrolledRole {
+    Remote,
+    Tv(String),
+}
+
 #[derive(Clone)]
 pub struct VelvetDb {
     conn: Arc<Mutex<Connection>>,
@@ -110,6 +116,36 @@ impl VelvetDb {
             )
             .await
             .context("failed to migrate Turso schema")?;
+        let mut columns = conn
+            .query("PRAGMA table_info(enrolled_devices)", ())
+            .await?;
+        let mut has_role = false;
+        let mut has_device_id = false;
+        while let Some(row) = columns.next().await? {
+            match row.get::<String>(1)?.as_str() {
+                "role" => has_role = true,
+                "device_id" => has_device_id = true,
+                _ => {}
+            }
+        }
+        drop(columns);
+        // Existing bearers were issued before TV enrollment and remain phone remotes.
+        if !has_role {
+            conn.execute(
+                "ALTER TABLE enrolled_devices ADD COLUMN role TEXT NOT NULL DEFAULT 'remote'",
+                (),
+            )
+            .await?;
+        }
+        if !has_device_id {
+            conn.execute("ALTER TABLE enrolled_devices ADD COLUMN device_id TEXT", ())
+                .await?;
+        }
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_enrolled_tv ON enrolled_devices(device_id)",
+            (),
+        )
+        .await?;
         Ok(())
     }
 
@@ -790,37 +826,78 @@ impl VelvetDb {
         Ok(Some((value, updated_at)))
     }
 
-    /// Store a device enrolled through the one-time pairing exchange. Only the
-    /// SHA-256 of the bearer token is persisted.
-    pub async fn enroll_device(&self, token_hash: &str, device_name: &str) -> Result<()> {
-        let conn = self.conn.lock().await;
-        conn.execute(
-            r#"
-            INSERT INTO enrolled_devices(token_hash, device_name, created_at)
-            VALUES (?1, ?2, ?3)
-            ON CONFLICT(token_hash) DO UPDATE SET
-                device_name = excluded.device_name
-            "#,
-            (
-                token_hash.to_string(),
-                device_name.to_string(),
-                Utc::now().to_rfc3339(),
-            ),
-        )
-        .await
-        .context("failed to enroll device")?;
-        Ok(())
+    /// Persist a bearer hash and rotate the phone pairing code in the same transaction.
+    /// A previously enrolled TV ID cannot be reassigned with a new pairing code.
+    pub async fn enroll_device(
+        &self,
+        token_hash: &str,
+        device_name: &str,
+        role: &EnrolledRole,
+        next_code: &str,
+    ) -> Result<bool> {
+        let (role_name, device_id) = match role {
+            EnrolledRole::Remote => ("remote", None),
+            EnrolledRole::Tv(id) => ("tv", Some(id.clone())),
+        };
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().await?;
+        let now = Utc::now().to_rfc3339();
+        let inserted = tx
+            .execute(
+                "INSERT INTO enrolled_devices(token_hash, device_name, created_at, role, device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(device_id) DO NOTHING",
+                (
+                    token_hash.to_string(),
+                    device_name.to_string(),
+                    now.clone(),
+                    role_name,
+                    device_id,
+                ),
+            )
+            .await
+            .context("failed to enroll device")?;
+        if inserted == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        if matches!(role, EnrolledRole::Remote) {
+            tx.execute(
+                "INSERT INTO brain_kv(key, value, updated_at) VALUES ('pair_code', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (next_code.to_string(), now),
+            ).await.context("failed to rotate pairing code")?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
-    pub async fn is_token_enrolled(&self, token_hash: &str) -> Result<bool> {
+    pub async fn enrolled_role(&self, token_hash: &str) -> Result<Option<EnrolledRole>> {
         let conn = self.conn.lock().await;
         let mut rows = conn
             .query(
-                "SELECT 1 FROM enrolled_devices WHERE token_hash = ?1",
+                "SELECT role, device_id FROM enrolled_devices WHERE token_hash = ?1",
                 (token_hash.to_string(),),
             )
             .await
             .context("failed to look up enrolled device")?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        match row.get::<String>(0)?.as_str() {
+            "remote" => Ok(Some(EnrolledRole::Remote)),
+            "tv" => Ok(Some(EnrolledRole::Tv(row.get(1)?))),
+            _ => Err(anyhow!("invalid enrollment role")),
+        }
+    }
+
+    pub async fn tv_enrolled(&self, device_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT 1 FROM enrolled_devices WHERE device_id = ?1",
+                (device_id.to_string(),),
+            )
+            .await?;
         Ok(rows.next().await?.is_some())
     }
 
@@ -1643,6 +1720,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn older_enrollment_rows_migrate_to_remote_role() {
+        let path = temp_path("legacy-enrollment");
+        {
+            let legacy = Builder::new_local(&path.to_string_lossy())
+                .build()
+                .await
+                .unwrap();
+            legacy
+                .connect()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE enrolled_devices (
+                    token_hash TEXT PRIMARY KEY, device_name TEXT NOT NULL, created_at TEXT NOT NULL
+                );
+                INSERT INTO enrolled_devices VALUES ('legacy', 'Phone', '2026-01-01');",
+                )
+                .await
+                .unwrap();
+        }
+        let db = VelvetDb::open(&path).await.unwrap();
+        assert_eq!(
+            db.enrolled_role("legacy").await.unwrap(),
+            Some(EnrolledRole::Remote)
+        );
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn trailer_entry_and_enrollment_round_trip() {
         let (db, path) = test_db("trailer-enroll").await;
         let trailer = TrailerResponse {
@@ -1658,9 +1764,21 @@ mod tests {
         assert_eq!(cached.youtube_key, "abc");
         assert!(Utc::now().signed_duration_since(fetched_at).num_seconds() < 60);
 
-        assert!(!db.is_token_enrolled("hash").await.unwrap());
-        db.enroll_device("hash", "Living Room").await.unwrap();
-        assert!(db.is_token_enrolled("hash").await.unwrap());
+        assert_eq!(db.enrolled_role("hash").await.unwrap(), None);
+        let tv = EnrolledRole::Tv("living-room".into());
+        assert!(
+            db.enroll_device("hash", "Living Room", &tv, "012345")
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.enrolled_role("hash").await.unwrap(), Some(tv.clone()));
+        assert!(db.tv_enrolled("living-room").await.unwrap());
+        assert!(
+            !db.enroll_device("another", "Living Room", &tv, "111111")
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.enrolled_role("another").await.unwrap(), None);
         let _ = std::fs::remove_file(path);
     }
 

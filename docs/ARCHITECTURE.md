@@ -46,12 +46,15 @@
 
 ## HTTP / WebSocket API Contract (`:7420`)
 
-All JSON structs are defined canonically in [`crates/velvet-proto/src/lib.rs`](../crates/velvet-proto/src/lib.rs).
+Shared media and event JSON structs are defined in [`crates/velvet-proto/src/lib.rs`](../crates/velvet-proto/src/lib.rs).
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/health` | `GET` | Health + brain uptime + loaded Wasm plugins + Goose kernel status |
 | `/api/v1/pairing` | `GET` | `PairingInfo`: `lan_url`, `tailscale_url`, `pair_code`, `remote_url` |
+| `/api/v1/pairing/exchange` | `POST` | Exchange a one-time code for a bearer with role `remote` or `tv`. TV enrollment also requires `device_id`. |
+| `/api/v1/identity/challenge` | `POST` | Sign a client-provided 32-byte hex nonce and the current auth setting with the persisted Brain key. |
+| `/api/v1/ws/ticket` | `POST` | Exchange a remote bearer for a single-use ticket that expires after 30 seconds. |
 | `/api/v1/home` | `GET` | `HomeSnapshot`: warm Continue Watching (16:9) + Movies/TV/Anime rails with `AdaptivePalette` |
 | `/api/v1/search?q=...&kind=...` | `GET` | `Vec<MediaItem>`: instant search across TMDb/warm cache |
 | `/api/v1/media/{id}` | `GET` | Full `MediaItem` detail + episodes/seasons if series |
@@ -62,8 +65,14 @@ All JSON structs are defined canonically in [`crates/velvet-proto/src/lib.rs`](.
 | `/api/v1/progress/batch` | `POST` | Transactionally upsert up to 5,000 `WatchProgress` entries idempotently (used by `scripts/import_history.py`) |
 | `/api/v1/devices/register` | `POST` | Register/update `DeviceProfile` (`AFTDCT31` optical vs `sabrina` vs HDMI eARC) |
 | `/api/v1/artwork/{variant}/{hash}.webp` | `GET` | Pre-sized WebP (`poster`, `landscape`, `backdrop`, `clearlogo`) with immutable cache headers |
-| `/ws/remote` | `WS` | Bidirectional `RemoteEvent` stream for TV clients + phone web remote |
+| `/ws/remote` | `WS` | Bidirectional `RemoteEvent` stream. Enrolled TVs send a bearer header and paired browsers use `?ticket=…`. |
 | `/remote` | `GET` | Lightweight zero-install dark-velvet mobile/desktop web remote SPA |
+
+An enrolled TV may register and report state only for its own device ID. Existing pairing tokens carry the remote role after migration. Open LAN mode allows uncredentialed access and legacy TV registration for unenrolled IDs.
+
+The Brain identity uses P-256 ECDSA with SHA-256. The challenge response carries the hex SEC1 public key, the hex DER signature, and `require_auth`. The signed bytes are the ASCII context `velvet-brain-identity-v1` followed by one NUL byte, the 32 decoded nonce bytes, and one byte for the auth flag (0 or 1). The fingerprint is SHA-256 of the SEC1 public key.
+
+The Brain omits query strings from request spans. Configure reverse proxies to omit queries on WebSocket routes as well. Use HTTPS/WSS to protect credentials and traffic in transit. On plain HTTP, a live intermediary can relay the challenge and read subsequent traffic.
 
 ## Headless-First & Swappable UI Contract (Open-Source Architecture)
 - **Zero UI coupling in `velvet-brain`:** The brain is a pure headless control plane exposing versioned contracts (`velvet-proto` over HTTP/WS `/api/v1/*`, reachable over LAN or Tailscale). Any client (our Zig/Clay TV app, a future Swift/Apple TV app, Web/Tauri desktop client, CLI, or third-party skin) can hot-swap in without changing a line of brain, database, ranker, or plugin code.

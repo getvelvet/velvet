@@ -3,6 +3,7 @@
 package dev.bread.velvet
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -13,6 +14,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.InputFilter
+import android.text.InputType
 import android.util.Log
 import android.util.TypedValue
 import android.view.Display
@@ -23,6 +26,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.media3.common.MimeTypes
@@ -46,6 +50,7 @@ class MainActivity :
 
     private lateinit var profile: VelvetDeviceProfile
     private lateinit var brain: VelvetBrainClient
+    private var enrollmentDialog: AlertDialog? = null
     private lateinit var artwork: ArtworkLoader
     private lateinit var playback: VelvetPlaybackController
     private lateinit var root: FrameLayout
@@ -214,6 +219,7 @@ class MainActivity :
 
     override fun onStop() {
         started = false
+        enrollmentDialog?.dismiss()
         cancelForStop()
         // Release before stopping the client so the final progress report goes out.
         playback.release()
@@ -384,7 +390,6 @@ class MainActivity :
         }
         updateFallback { it.copy(brainUrl = brainUrl) }
         brain.start(brainUrl)
-        loadDiscovery()
     }
 
     private fun loadDiscovery() {
@@ -398,6 +403,7 @@ class MainActivity :
     }
 
     private fun switchBrain(next: String) {
+        enrollmentDialog?.dismiss()
         stopEverything()
         brainUrl = next
         // Nothing from the old brain may survive into the new one.
@@ -703,7 +709,7 @@ class MainActivity :
             val known = mediaIndex[id]
             if (known == null || (known.isNull("progress") && !item.isNull("progress"))) mediaIndex[id] = item
         }
-        // The brain was unreachable when connect() asked.
+        // Retry discovery when the home catalog refreshes.
         if (!cached && !discoveryLoaded) loadDiscovery()
         publishHome()
         if (engine != null) artwork.prefetch(ArtworkPlan.forHome(home))
@@ -726,6 +732,44 @@ class MainActivity :
 
     override fun onStatus(status: VelvetBrainClient.Status) {
         updateFallback { it.copy(status = status) }
+    }
+
+    override fun onBrainVerified() {
+        if (!discoveryLoaded) loadDiscovery()
+    }
+
+    override fun onEnrollmentRequired(fingerprint: String) {
+        if (!started || enrollmentDialog != null) return
+        val input = EditText(this).apply {
+            hint = "TV pairing code"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            filters = arrayOf(InputFilter.LengthFilter(8))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Pair this TV")
+            .setMessage("Match this fingerprint with the Brain startup log, then enter the code from tv-pairing-code on the Brain host.\n\n$fingerprint")
+            .setView(input)
+            .setPositiveButton("Pair", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialog.setOnDismissListener {
+            enrollmentDialog = null
+        }
+        dialog.setOnShowListener {
+            val button = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            button.setOnClickListener {
+                button.isEnabled = false
+                brain.enroll(input.text.toString()) { result ->
+                    if (!dialog.isShowing) return@enroll
+                    result.onSuccess { dialog.dismiss() }.onFailure {
+                        input.error = it.message ?: "TV pairing failed"
+                        button.isEnabled = true
+                    }
+                }
+            }
+        }
+        enrollmentDialog = dialog
+        dialog.show()
     }
 
     override fun onPairing(info: JSONObject) {

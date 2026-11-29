@@ -1,6 +1,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::Component as PathComponent;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use axum::body::Body;
@@ -22,6 +23,7 @@ use velvet_artwork::{
     ArtworkVariant, artwork_cache_path, ensure_valid_hash_filename, is_legacy_artwork,
     sniff_content_type, upgrade_legacy_artwork,
 };
+use velvet_db::EnrolledRole;
 use velvet_plugins::ResolvedPlayback;
 use velvet_proto::{
     DeviceProfile, MediaItem, MediaKind, RemoteEvent, StreamCandidate, StreamResolveRequest,
@@ -56,6 +58,8 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/health", get(health))
         .route("/api/v1/pairing", get(pairing))
         .route("/api/v1/pairing/exchange", post(pairing_exchange))
+        .route("/api/v1/identity/challenge", post(identity_challenge))
+        .route("/api/v1/ws/ticket", post(ws_ticket))
         .route("/api/v1/home", get(home))
         .route("/api/v1/discovery", get(discovery))
         .route("/api/v1/feed/{feed}", get(feed_page))
@@ -79,7 +83,16 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         // client (OkHttp, Coil, browsers) caches one immutable copy per URL.
         // Same-origin and cross-origin <img> loads never need CORS.
         .route("/api/v1/artwork/{variant}/{filename}", get(artwork))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &Request| {
+                tracing::debug_span!(
+                    "request",
+                    method = %request.method(),
+                    path = %request.uri().path(),
+                    version = ?request.version()
+                )
+            }),
+        )
         .with_state(state)
 }
 
@@ -157,6 +170,9 @@ fn auth_exempt(path: &str) -> bool {
     path == "/health"
         || path == "/api/v1/pairing"
         || path == "/api/v1/pairing/exchange"
+        || path == "/api/v1/identity/challenge"
+        || path == "/api/v1/ws/ticket"
+        || path == "/ws/remote"
         || path == "/remote"
         || path.starts_with("/remote/")
         || path.starts_with("/api/v1/artwork/")
@@ -170,32 +186,91 @@ fn bearer_token_from_headers(headers: &HeaderMap) -> Option<String> {
         .then(|| token.trim().to_string())
 }
 
-fn bearer_token(request: &Request) -> Option<String> {
-    if request.headers().contains_key(header::AUTHORIZATION) {
-        return bearer_token_from_headers(request.headers());
-    }
-    // Browsers cannot set headers on WebSocket upgrades: allow `?token=`.
-    if request.uri().path() == "/ws/remote" {
-        return request.uri().query().and_then(|q| {
-            url::form_urlencoded::parse(q.as_bytes())
-                .find(|(k, _)| k == "token")
-                .map(|(_, v)| v.into_owned())
-        });
-    }
-    None
+async fn bearer_role(state: &BrainState, headers: &HeaderMap) -> Option<EnrolledRole> {
+    state.token_role(&bearer_token_from_headers(headers)?).await
 }
 
-async fn require_auth(State(state): State<Arc<BrainState>>, request: Request, next: Next) -> Response {
-    if !state.config.require_auth
-        || request.method() == Method::OPTIONS
-        || auth_exempt(request.uri().path())
-    {
+#[derive(Clone)]
+enum Access {
+    OpenLan,
+    Enrolled(EnrolledRole),
+}
+
+async fn require_auth(
+    State(state): State<Arc<BrainState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if request.method() == Method::OPTIONS || auth_exempt(request.uri().path()) {
         return next.run(request).await;
     }
-    match bearer_token(&request) {
-        Some(token) if state.token_authorized(&token).await => next.run(request).await,
-        _ => api_error(StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response(),
+    let access = match bearer_role(&state, request.headers()).await {
+        Some(role) => Access::Enrolled(role),
+        None if !state.config.require_auth
+            && !request.headers().contains_key(header::AUTHORIZATION) =>
+        {
+            Access::OpenLan
+        }
+        None => {
+            return api_error(StatusCode::UNAUTHORIZED, "missing or invalid bearer token")
+                .into_response();
+        }
+    };
+    request.extensions_mut().insert(access);
+    next.run(request).await
+}
+
+#[derive(Deserialize)]
+struct IdentityChallenge {
+    nonce: String,
+}
+
+async fn identity_challenge(
+    State(state): State<Arc<BrainState>>,
+    Json(challenge): Json<IdentityChallenge>,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut nonce = [0; 32];
+    hex::decode_to_slice(challenge.nonce, &mut nonce)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "expected a 32-byte hex nonce"))?;
+    let proof = state
+        .identity
+        .sign(&nonce, state.config.require_auth)
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(proof)))
+}
+
+async fn ws_ticket(
+    State(state): State<Arc<BrainState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    match bearer_role(&state, &headers).await {
+        Some(EnrolledRole::Remote) => {}
+        Some(EnrolledRole::Tv(_)) => {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "remote enrollment required",
+            ));
+        }
+        None => {
+            return Err(api_error(
+                StatusCode::UNAUTHORIZED,
+                "missing or invalid bearer token",
+            ));
+        }
     }
+    let ticket = state.ws_tickets.mint(Instant::now()).ok_or_else(|| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many pending WebSocket tickets",
+        )
+    })?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ticket": ticket,
+            "expires_in": crate::tickets::TTL.as_secs(),
+        })),
+    ))
 }
 
 fn peer_ip(connect: Option<&Extension<ConnectInfo<SocketAddr>>>) -> Option<IpAddr> {
@@ -224,39 +299,77 @@ async fn pairing(
         // With auth enforced the code is the enrollment secret: only show it
         // to the brain host itself or to an already-enrolled client.
         let loopback = peer_ip(connect.as_ref()).is_some_and(|ip| ip.is_loopback());
-        let authed = match bearer_token_from_headers(&headers) {
-            Some(token) => state.token_authorized(&token).await,
-            None => false,
-        };
+        let authed = bearer_role(&state, &headers).await.is_some();
         if !loopback && !authed {
             info.pair_code = String::new();
         }
     }
-    Json(info)
+    ([(header::CACHE_CONTROL, "no-store")], Json(info))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PairingRole {
+    #[default]
+    Remote,
+    Tv,
+}
+
+#[derive(Deserialize)]
 struct PairingExchangeRequest {
     code: String,
     #[serde(default)]
     device_name: Option<String>,
+    #[serde(default)]
+    role: PairingRole,
+    device_id: Option<String>,
 }
 
 async fn pairing_exchange(
     State(state): State<Arc<BrainState>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(request): Json<PairingExchangeRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let ip = peer_ip(connect.as_ref()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
-    match state
-        .exchange_pairing(
-            ip,
-            &request.code,
-            request.device_name.as_deref().unwrap_or_default(),
-        )
-        .await
-    {
-        Ok(token) => Ok(Json(json!({ "token": token, "token_type": "Bearer" }))),
+    let role = match (request.role, request.device_id) {
+        (PairingRole::Remote, None) => EnrolledRole::Remote,
+        (PairingRole::Tv, Some(id))
+            if !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) =>
+        {
+            EnrolledRole::Tv(id)
+        }
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "TV enrollment requires a valid device_id",
+            ));
+        }
+    };
+    // Once issued, a pairing exchange must finish even if its HTTP client disconnects.
+    let outcome = tokio::spawn(async move {
+        state
+            .exchange_pairing(
+                ip,
+                &request.code,
+                request.device_name.as_deref().unwrap_or_default(),
+                role,
+            )
+            .await
+    })
+    .await
+    .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    match outcome {
+        Ok(token) => Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "token": token, "token_type": "Bearer" })),
+        )),
+        Err(err @ crate::PairingError::DeviceAlreadyEnrolled) => {
+            Err(api_error(StatusCode::CONFLICT, err))
+        }
         Err(err @ crate::PairingError::RateLimited) => {
             Err(api_error(StatusCode::TOO_MANY_REQUESTS, err))
         }
@@ -551,15 +664,47 @@ async fn progress_batch(
 
 async fn register_device(
     State(state): State<Arc<BrainState>>,
+    Extension(access): Extension<Access>,
     Json(profile): Json<DeviceProfile>,
 ) -> Result<Json<DeviceProfile>, ApiError> {
+    register_profile(&state, &access, &profile, None).await?;
+    Ok(Json(profile))
+}
+
+async fn register_profile(
+    state: &BrainState,
+    access: &Access,
+    profile: &DeviceProfile,
+    connection_id: Option<uuid::Uuid>,
+) -> Result<(), ApiError> {
+    // Serialize the open LAN fallback with enrollment so it cannot overwrite an
+    // enrolled profile between the authorization check and the route update.
+    let _guard = state.pairing_lock.lock().await;
+    let allowed = match access {
+        Access::Enrolled(EnrolledRole::Tv(id)) => id == &profile.device_id,
+        Access::Enrolled(EnrolledRole::Remote) => false,
+        Access::OpenLan => !state
+            .db
+            .tv_enrolled(&profile.device_id)
+            .await
+            .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?,
+    };
+    if !allowed {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "TV enrollment does not match device_id",
+        ));
+    }
     state
         .db
-        .register_device(&profile)
+        .register_device(profile)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
-    state.hub.register_disconnected_device(profile.clone());
-    Ok(Json(profile))
+    match connection_id {
+        Some(id) => state.hub.register_device(id, profile.clone()),
+        None => state.hub.register_disconnected_device(profile.clone()),
+    }
+    Ok(())
 }
 
 async fn artwork(
@@ -590,9 +735,16 @@ async fn artwork(
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
 }
 
+#[derive(Deserialize)]
+struct WsQuery {
+    ticket: Option<String>,
+    token: Option<String>,
+}
+
 async fn remote_ws(
     State(state): State<Arc<BrainState>>,
     headers: HeaderMap,
+    Query(query): Query<WsQuery>,
     ws: WsUpgrade,
 ) -> Response {
     if !ws_origin_allowed(&headers, &configured_origins(&state)) {
@@ -602,11 +754,33 @@ async fn remote_ws(
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "too many remote connections")
             .into_response();
     }
+    let access = match (query.ticket, headers.contains_key(header::AUTHORIZATION)) {
+        (Some(ticket), false)
+            if query.token.is_none() && state.ws_tickets.consume(&ticket, Instant::now()) =>
+        {
+            Some(Access::Enrolled(EnrolledRole::Remote))
+        }
+        (None, true) if query.token.is_none() => match bearer_role(&state, &headers).await {
+            Some(role @ EnrolledRole::Tv(_)) => Some(Access::Enrolled(role)),
+            _ => None,
+        },
+        (None, false) if query.token.is_none() && !state.config.require_auth => {
+            Some(Access::OpenLan)
+        }
+        _ => None,
+    };
+    let Some(access) = access else {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid WebSocket credential",
+        )
+        .into_response();
+    };
     ws.max_message_size(64 * 1024)
-        .on_upgrade(move |socket| remote_socket(socket, state))
+        .on_upgrade(move |socket| remote_socket(socket, state, access))
 }
 
-async fn remote_socket(socket: WebSocket, state: Arc<BrainState>) {
+async fn remote_socket(socket: WebSocket, state: Arc<BrainState>, access: Access) {
     let Some((connection_id, mut outgoing)) = state.hub.connect() else {
         return;
     };
@@ -622,11 +796,22 @@ async fn remote_socket(socket: WebSocket, state: Arc<BrainState>) {
     while let Some(message) = receiver.next().await {
         match message {
             Ok(Message::Text(text)) => {
-                if let Ok(event) = serde_json::from_str::<RemoteEvent>(&text) {
-                    if let RemoteEvent::RegisterDevice { profile } = &event {
-                        let _ = state.db.register_device(profile).await;
+                match serde_json::from_str::<RemoteEvent>(&text) {
+                    Ok(RemoteEvent::RegisterDevice { profile }) => {
+                        let _ =
+                            register_profile(&state, &access, &profile, Some(connection_id)).await;
                     }
-                    state.hub.handle_event(connection_id, event);
+                    Ok(event @ RemoteEvent::DeviceState { .. }) => {
+                        // The hub accepts state only from the connection that registered the ID.
+                        state.hub.handle_event(connection_id, event);
+                    }
+                    Ok(event @ RemoteEvent::DeviceList { .. }) => {
+                        state.hub.handle_event(connection_id, event);
+                    }
+                    Ok(event) if !matches!(access, Access::Enrolled(EnrolledRole::Tv(_))) => {
+                        state.hub.handle_event(connection_id, event);
+                    }
+                    _ => {}
                 }
             }
             Ok(Message::Close(_)) => break,
@@ -1222,6 +1407,227 @@ mod tests {
             limited |= r.status() == StatusCode::TOO_MANY_REQUESTS;
         }
         assert!(limited, "pairing attempts must be rate limited");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn websocket_tickets_are_bearer_gated_and_consumed_by_one_upgrade() {
+        let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let client = reqwest::Client::new();
+        let post_ticket = || client.post(format!("{base}/api/v1/ws/ticket"));
+        assert_eq!(
+            post_ticket().send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let token = state
+            .exchange_pairing(
+                IpAddr::from([127, 0, 0, 1]),
+                &state.pairing_info().pair_code,
+                "Phone",
+                EnrolledRole::Remote,
+            )
+            .await
+            .unwrap();
+        let response = post_ticket().bearer_auth(&token).send().await.unwrap();
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body: serde_json::Value = response.json().await.unwrap();
+        let ticket = body["ticket"].as_str().unwrap();
+        let ws = |query: String| {
+            client
+                .get(format!("{base}/ws/remote?{query}"))
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        };
+        assert_eq!(
+            ws(format!("token={token}")).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            ws(String::new())
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            ws(format!("ticket={ticket}"))
+                .header("Origin", "https://remote.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(
+            !client
+                .get(format!("{base}/ws/remote?ticket={ticket}"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let (a, b) = tokio::join!(
+            ws(format!("ticket={ticket}")).send(),
+            ws(format!("ticket={ticket}")).send()
+        );
+        let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+        statuses.sort();
+        assert_eq!(
+            statuses,
+            [StatusCode::SWITCHING_PROTOCOLS, StatusCode::UNAUTHORIZED]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn enrolled_tv_owns_its_websocket_route() {
+        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+        use velvet_proto::DpadAction;
+
+        let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let client = reqwest::Client::new();
+        let exchange = |body: serde_json::Value| {
+            client
+                .post(format!("{base}/api/v1/pairing/exchange"))
+                .json(&body)
+        };
+        let tv_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let enrolled: serde_json::Value =
+            exchange(json!({"code": tv_code, "role": "tv", "device_id": "tv-1"}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        let tv_token = enrolled["token"].as_str().unwrap();
+        let next_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        assert_ne!(tv_code, next_code);
+        assert_eq!(
+            exchange(json!({"code": next_code, "role": "tv", "device_id": "tv-1"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        let remote_token = state
+            .exchange_pairing(
+                IpAddr::from([127, 0, 0, 1]),
+                &state.pairing_info().pair_code,
+                "Phone",
+                EnrolledRole::Remote,
+            )
+            .await
+            .unwrap();
+        let ticket: serde_json::Value = client
+            .post(format!("{base}/api/v1/ws/ticket"))
+            .bearer_auth(&remote_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let profile = DeviceProfile::fire_tv_aftdct31("tv-1");
+        let register = |token: &str, profile: &DeviceProfile| {
+            client
+                .post(format!("{base}/api/v1/devices/register"))
+                .bearer_auth(token)
+                .json(profile)
+        };
+        assert_eq!(
+            register(&remote_token, &profile)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let other = DeviceProfile::fire_tv_aftdct31("another-tv");
+        assert_eq!(
+            register(tv_token, &other).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            register(tv_token, &profile).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let ws_url = base.replacen("http", "ws", 1) + "/ws/remote";
+        let mut request = ws_url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {tv_token}").parse().unwrap(),
+        );
+        let (mut tv, _) = connect_async(request).await.unwrap();
+        let event = |event| WsMessage::Text(serde_json::to_string(&event).unwrap().into());
+        tv.send(event(RemoteEvent::RegisterDevice {
+            profile: profile.clone(),
+        }))
+        .await
+        .unwrap();
+
+        // Wait for the TV's online list update before trying to take its route.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(Ok(WsMessage::Text(message))) = tv.next().await {
+                if message.contains("\"online\":true") {
+                    return;
+                }
+            }
+            panic!("TV did not come online");
+        })
+        .await
+        .unwrap();
+        let (mut remote, _) = connect_async(format!(
+            "{ws_url}?ticket={}",
+            ticket["ticket"].as_str().unwrap()
+        ))
+        .await
+        .unwrap();
+        remote
+            .send(event(RemoteEvent::RegisterDevice {
+                profile: DeviceProfile {
+                    name: "impostor".into(),
+                    ..profile
+                },
+            }))
+            .await
+            .unwrap();
+        remote
+            .send(event(RemoteEvent::DeviceState {
+                device_id: "tv-1".into(),
+                device_name: "impostor".into(),
+                screen: "fake".into(),
+                now_playing: None,
+            }))
+            .await
+            .unwrap();
+        remote
+            .send(event(RemoteEvent::Dpad {
+                target_device_id: "tv-1".into(),
+                action: DpadAction::Select,
+            }))
+            .await
+            .unwrap();
+        let routed = tokio::time::timeout(std::time::Duration::from_secs(2), tv.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(routed.into_text().unwrap().contains("\"type\":\"dpad\""));
+        assert_ne!(state.hub.devices()[0].name, "impostor");
         let _ = std::fs::remove_dir_all(dir);
     }
 
