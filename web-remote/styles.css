@@ -13,6 +13,14 @@
   font-display: swap;
   src: url("fonts/newsreader-regular.woff2") format("woff2");
 }
+/* Inter is the companion body face (assets/brand/BRAND.md section 3). One variable file covers weights 400-700. Noto Sans stays as the glyph fallback. */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("fonts/inter-variable.woff2") format("woff2");
+}
 @font-face {
   font-family: "Noto Sans";
   font-style: normal;
@@ -74,7 +82,8 @@ html {
 body {
   min-height: 100dvh;
   background:
-    radial-gradient(120% 44% at 50% -10%, rgb(78 18 29 / 0.36), transparent 68%),
+    /* Projector-lamp spill in Quiet Champagne. Oxblood stays on brand surfaces only (BRAND.md section 2). */
+    radial-gradient(120% 44% at 50% -10%, rgb(233 218 187 / 0.06), transparent 68%),
     var(--canvas);
   color: var(--text);
   font: 15px/1.4 var(--font-body);

@@ -10,9 +10,9 @@ __     __   _            _
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-5C1420.svg)](LICENSE)
 [![Brain: Rust + Turso + Wasmtime](https://img.shields.io/badge/brain-Rust%20%7C%20Turso%20%7C%20Wasmtime-12100E.svg)](docs/ARCHITECTURE.md)
-[![Ranker: Goose](https://img.shields.io/badge/ranker-Goose-E89B4F.svg)](crates/velvet-ranker)
-[![Plugins: MoonBit WIT](https://img.shields.io/badge/plugins-MoonBit%20WIT-6C5CE7.svg)](wit/velvet-provider.wit)
-[![TV Client: Zig + Clay + GLES 3.2](https://img.shields.io/badge/tv%20client-Zig%20%7C%20Clay%20%7C%20GLES%203.2-F7A41D.svg)](client-tv/engine)
+[![Ranker: Goose](https://img.shields.io/badge/ranker-Goose-1C1815.svg)](crates/velvet-ranker)
+[![Plugins: MoonBit WIT](https://img.shields.io/badge/plugins-MoonBit%20WIT-1C1815.svg)](wit/velvet-provider.wit)
+[![TV Client: Zig + Clay + GLES 3.2](https://img.shields.io/badge/tv%20client-Zig%20%7C%20Clay%20%7C%20GLES%203.2-E9DABB.svg)](client-tv/engine)
 
 Velvet is a split-brain, headless-first living-room streaming engine built to replace heavy Kodi + Python addon stacks on low-RAM Android TV and Fire TV hardware.
 
