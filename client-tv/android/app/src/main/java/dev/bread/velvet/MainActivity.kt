@@ -212,6 +212,10 @@ class MainActivity :
     private var lastDeviceStateAt = 0L
     private var engineOsdVisible = false
     private var lastPushedMediaKey = ""
+    private var lastPushedTracksJson = ""
+    private var lastTrackCatalog: TrackCatalog.BuiltCatalog? = null
+    private var externalSubGeneration = 0
+    private var autoExternalSubsTried = false
     private var captionSettings = CaptionSettings()
     private var bootStartMs = 0L
     private var firstStartLogged = false
@@ -1093,6 +1097,21 @@ class MainActivity :
                 if (command.relative) playback.seekBy(command.secs) else playback.seekTo(command.secs)
             EngineCommand.CycleAudio -> cycleAudio()
             EngineCommand.CycleSubtitle -> cycleSubtitle()
+            is EngineCommand.SelectSubtitle -> {
+                if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+                    playback.selectSubtitle(command.id)
+                }
+            }
+            is EngineCommand.SelectAudio -> {
+                if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+                    playback.selectAudio(command.id)
+                }
+            }
+            EngineCommand.FetchExternalSubtitles -> {
+                if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+                    fetchExternalSubtitles(autoActivate = false)
+                }
+            }
             is EngineCommand.Search -> search(command.query)
             EngineCommand.FetchPairing -> brain.fetchPairing {
                 engine?.setPairingJson(EnginePayloads.REQUEST_FAILED)
@@ -1584,7 +1603,11 @@ class MainActivity :
         done: (PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
         failed: (String) -> Unit,
     ) {
-        brain.resolveStreams(context.resolveRequest(profile.deviceId)) { result ->
+        val pbPrefs = loadPlaybackSettings()
+        val localeLang = java.util.Locale.getDefault().language
+        val prefAudio = pbPrefs.audioLang.preferredLanguages(localeLang).firstOrNull()
+        val prefSub = captionSettings.language.preferredLanguages(localeLang).firstOrNull()
+        brain.resolveStreams(context.resolveRequest(profile.deviceId, prefAudio, prefSub)) { result ->
             if (!isCurrent()) return@resolveStreams
             result
                 .onSuccess { resolved -> done(context, resolved) }
@@ -1770,6 +1793,10 @@ class MainActivity :
         artwork.setPaused(true)
         playPending = false
         sourcePickerOpen = false
+        externalSubGeneration++
+        autoExternalSubsTried = false
+        lastPushedTracksJson = ""
+        lastTrackCatalog = null
         // The engine ends its own trailer state when it sees a feature playing.
         trailerGeneration++
         trailerRequested = false
@@ -1777,6 +1804,7 @@ class MainActivity :
         touchOsd()
         lastProgressAt = SystemClock.elapsedRealtime()
         wasPaused = false
+        pushPlaybackTracks(playback.currentTrackCatalog())
         return true
     }
 
@@ -1826,12 +1854,96 @@ class MainActivity :
 
     private fun cycleAudio() {
         if (playback.mode != VelvetPlaybackController.Mode.MEDIA) return
-        showTrackNote(playback.cycleAudio() ?: "No other audio tracks")
+        val note = playback.cycleAudio() ?: "No other audio tracks"
+        if (engine == null) showTrackNote(note) else showNotice(note)
     }
 
     private fun cycleSubtitle() {
         if (playback.mode != VelvetPlaybackController.Mode.MEDIA) return
-        showTrackNote(playback.cycleSubtitle() ?: return)
+        val note = playback.cycleSubtitle() ?: return
+        if (engine == null) showTrackNote(note) else showNotice(note)
+    }
+
+    private fun pushPlaybackTracks(catalog: TrackCatalog.BuiltCatalog) {
+        lastTrackCatalog = catalog
+        val json = catalog.toJson()
+        if (json == lastPushedTracksJson) return
+        lastPushedTracksJson = json
+        engine?.setPlaybackTracksJson(json)
+    }
+
+    private fun fetchExternalSubtitles(autoActivate: Boolean) {
+        val sess = playback.session ?: return
+        val context = sess.context ?: run {
+            playback.updateExternalSubtitles(emptyList(), "unavailable", "No catalog metadata for online search")
+            return
+        }
+        val gen = ++externalSubGeneration
+        playback.updateExternalSubtitles(emptyList(), "loading", "Searching online subtitles…")
+
+        val localeLang = java.util.Locale.getDefault().language
+        val langs = captionSettings.language.preferredLanguages(localeLang)
+            .mapNotNull { TrackCatalog.baseLanguage(it) }
+            .ifEmpty { listOf("en") }
+            .distinct()
+        val ids = context.item?.optJSONObject("ids")
+        val imdb = ids?.str("imdb")
+        val tmdb = ids?.longOrNull("tmdb") ?: MediaRef.parse(context.mediaId).tmdbId
+
+        val req = JSONObject()
+            .put("kind", context.kind)
+            .put("imdb_id", imdb ?: JSONObject.NULL)
+            .put("tmdb_id", tmdb ?: JSONObject.NULL)
+            .put("season", context.season ?: JSONObject.NULL)
+            .put("episode", context.episode ?: JSONObject.NULL)
+            .put("languages", JSONArray(langs))
+            .put("filename", sess.title)
+
+        brain.searchSubtitles(req) { result ->
+            if (gen != externalSubGeneration || playback.mode != VelvetPlaybackController.Mode.MEDIA) return@searchSubtitles
+            result.onSuccess { json ->
+                val list = json.optJSONArray("subtitles")?.objects().orEmpty().mapNotNull { o ->
+                    val rawUrl = o.str("url") ?: return@mapNotNull null
+                    val fullUrl = BrainUrls.resolve(brainUrl, rawUrl) ?: return@mapNotNull null
+                    TrackCatalog.ExternalTrack(
+                        id = o.str("id") ?: return@mapNotNull null,
+                        provider = o.str("provider") ?: "OpenSubtitles",
+                        language = o.str("language") ?: "en",
+                        languageName = o.str("language_name") ?: "English",
+                        label = o.str("label") ?: "OpenSubtitles",
+                        format = o.str("format") ?: "srt",
+                        mimeType = o.str("mime_type") ?: "application/x-subrip",
+                        url = fullUrl,
+                        hearingImpaired = o.optBoolean("hearing_impaired", false),
+                        forced = o.optBoolean("forced", false),
+                    )
+                }
+                if (list.isEmpty()) {
+                    playback.updateExternalSubtitles(emptyList(), "empty", "No matching online subtitles found")
+                } else {
+                    val msg = "Found ${list.size} online ${if (list.size == 1) "track" else "tracks"}"
+                    playback.updateExternalSubtitles(list, "loaded", msg, autoActivate = autoActivate)
+                }
+            }.onFailure { err ->
+                Log.w(TAG, "Online subtitle search failed: ${err.message}")
+                playback.updateExternalSubtitles(emptyList(), "error", "Couldn’t reach subtitle service")
+            }
+        }
+    }
+
+    override fun onTracksUpdated(catalog: TrackCatalog.BuiltCatalog) {
+        main.post {
+            if (isDestroyed || playback.mode != VelvetPlaybackController.Mode.MEDIA) return@post
+            pushPlaybackTracks(catalog)
+            if (!catalog.hasPreferredSub &&
+                !autoExternalSubsTried &&
+                catalog.externalStatus == "idle" &&
+                playback.session?.context != null
+            ) {
+                autoExternalSubsTried = true
+                fetchExternalSubtitles(autoActivate = captionSettings.defaultMode == SubtitleDefaultMode.ON)
+            }
+        }
     }
 
     /** Shown as a notice and, briefly, in place of the OSD badge. */
@@ -1874,6 +1986,10 @@ class MainActivity :
         ended: Boolean,
     ) {
         sourcePickerOpen = false
+        externalSubGeneration++
+        autoExternalSubsTried = false
+        lastPushedTracksJson = ""
+        lastTrackCatalog = null
         reportProgress(session, positionSecs, durationSecs, ended, refreshAfter = true)
     }
 
@@ -1921,7 +2037,7 @@ class MainActivity :
         val now = SystemClock.elapsedRealtime()
         val media = snapshot.mode == VelvetPlaybackController.Mode.MEDIA
         artwork.setPaused(media)
-        val badge = if (media && now < trackNoteUntil) trackNote ?: snapshot.badge else snapshot.badge
+        val badge = if (media && engine == null && now < trackNoteUntil) trackNote ?: snapshot.badge else snapshot.badge
         val osdVisible = media && (
             engineOsdVisible ||
                 snapshot.paused ||
@@ -2022,9 +2138,15 @@ class MainActivity :
         }
         // While a feature plays, and afterwards for as long as its failure is the latest news.
         val telemetry = playback.currentTelemetry().takeIf { media || it.lastError != null }
+        val trackCat = if (media) lastTrackCatalog else null
+        val audioTrack = trackCat?.audioLabel?.takeIf { it != "…" && it != "None" }
+        val subtitleTrack = trackCat?.subtitleLabel?.takeIf { it != "…" }
         // Changes go out at once; otherwise a 1 s position tick or an idle heartbeat. The
         // telemetry key buckets dropped frames, so a rising counter rides the tick instead.
-        val key = DeviceStates.changeKey(screen, snapshot.paused, snapshot.title, badge, snapshot.durationSecs, telemetry)
+        val key = DeviceStates.changeKey(
+            screen, snapshot.paused, snapshot.title, badge, snapshot.durationSecs, telemetry,
+            audioTrack = audioTrack, subtitleTrack = subtitleTrack,
+        )
         val interval = if (media && !snapshot.paused) 1_000L else 10_000L
         if (key == lastDeviceStateKey && now - lastDeviceStateAt < interval) return
         lastDeviceStateKey = key
@@ -2035,6 +2157,7 @@ class MainActivity :
             DeviceStates.nowPlaying(
                 context?.mediaId.orEmpty(), snapshot.title, context?.subtitle,
                 snapshot.positionSecs, snapshot.durationSecs, snapshot.paused, badge,
+                audioTrack = audioTrack, subtitleTrack = subtitleTrack,
             )
         } else {
             null

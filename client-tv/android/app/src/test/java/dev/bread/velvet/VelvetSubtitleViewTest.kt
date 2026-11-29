@@ -174,4 +174,36 @@ class VelvetSubtitleViewTest {
             runCatching { controller.pause().stop().destroy() }
         }
     }
+
+    @Test
+    fun projectionistRailSafeRectReflowsHorizontallyAndTopCueDoesNotTriggerBottomScrim() {
+        val view = VelvetSubtitleView(RuntimeEnvironment.getApplication())
+        view.layout(0, 0, 1920, 1080)
+
+        // Top-band opening credit cue should NOT fade in the bottom scrim.
+        view.setCues(listOf(Cue.Builder().setText("DIRECTED BY FRANCIS LAWRENCE").setLine(0.08f, Cue.LINE_TYPE_FRACTION).build()))
+        assertEquals(0f, view.currentScrimAlpha, 0.001f)
+
+        // Bottom dialogue cue with Projectionist Rail open [48..1280]: zero pixels may bleed into the right rail (x >= 1320).
+        val railSafeRect = CaptionSafeRect(48f, 96f, 1280f, 980f, osdVisible = true, hidden = false)
+        val bmp = render(
+            CaptionStyle.GLASS,
+            safeRect = railSafeRect,
+            cues = listOf(Cue.Builder().setText("Plain text followed by a longer line for the Projectionist Rail left stage.").build()),
+        )
+        var leftInk = 0
+        for (y in 800 until 980 step 2) {
+            for (x in 48 until 1280 step 4) {
+                if (Color.alpha(bmp.getPixel(x, y)) > 20) leftInk++
+            }
+        }
+        var railOverlap = 0
+        for (y in 0 until 1080 step 4) {
+            for (x in 1320 until 1920 step 4) {
+                if (Color.alpha(bmp.getPixel(x, y)) > 0) railOverlap++
+            }
+        }
+        assertTrue("Expected rendered caption pixels inside left stage [48..1280]", leftInk > 50)
+        assertEquals("Subtitles must never paint over the right Projectionist Rail (x >= 1320)", 0, railOverlap)
+    }
 }

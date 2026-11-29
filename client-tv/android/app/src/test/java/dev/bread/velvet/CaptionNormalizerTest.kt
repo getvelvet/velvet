@@ -183,4 +183,30 @@ class CaptionNormalizerTest {
         assertEquals(0, spanned.getSpans(0, spanned.length, ForegroundColorSpan::class.java).size)
         assertEquals(0, spanned.getSpans(0, spanned.length, RelativeSizeSpan::class.java).size)
     }
+
+    @Test
+    fun speakerDashPlusSpeakerLabelAndSfxAreBothStyledAndMergedCuesLeftAlign() {
+        val cue1 = Cue.Builder().setText("- HALE: Stay low.").build()
+        val cue2 = Cue.Builder().setText("- [sighs]").build()
+        val reg = CaptionNormalizer().normalize(listOf(cue1, cue2), CaptionSettings()).single()
+        assertTrue("Merged two-speaker dialogue must left-align", reg.leftAlignedBlock)
+        assertEquals("– HALE: Stay low.\n– [sighs]", reg.text.toString())
+        val spanned = reg.text as Spanned
+        val fgColors = spanned.getSpans(0, spanned.length, ForegroundColorSpan::class.java).map { it.foregroundColor }
+        assertTrue("Speaker label after leading dash must receive champagne ink", VelvetCaptionTokens.INK_SPEAKER in fgColors)
+        assertTrue("SFX after leading dash must receive muted ink", VelvetCaptionTokens.INK_SFX in fgColors)
+    }
+
+    @Test
+    fun centeredMidScreenSignRemainsPositionedAndDuplicateLinesDedup() {
+        val sign = Cue.Builder().setText("TOKYO, 2049").setLine(0.5f, Cue.LINE_TYPE_FRACTION).setPosition(0.5f).build()
+        val reg = CaptionNormalizer().normalize(listOf(sign), CaptionSettings()).single()
+        assertEquals(CaptionBand.POSITIONED, reg.band)
+        assertTrue(reg.isPositionedSign)
+
+        val dup1 = Cue.Builder().setText("Hello").build()
+        val dup2 = Cue.Builder().setText("Hello").build()
+        val merged = CaptionNormalizer().normalize(listOf(dup1, dup2), CaptionSettings()).single()
+        assertEquals("Hello", merged.text.toString())
+    }
 }

@@ -133,6 +133,9 @@ object VelvetNativeBridge {
     /** Full persisted settings + live device/Brain runtime telemetry JSON snapshot. */
     external fun nativeSetSettingsJson(json: String)
 
+    /** Live playback audio & subtitle tracks + OSD pill labels for the Projectionist Rail. */
+    external fun nativeSetPlaybackTracksJson(json: String)
+
     /** Pending [NavSound.code] cue to play for this frame (`0` when silent). */
     external fun nativePollNavSound(): Int
 

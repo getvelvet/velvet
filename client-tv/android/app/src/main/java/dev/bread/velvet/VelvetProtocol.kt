@@ -124,6 +124,9 @@ sealed interface EngineCommand {
     data class Seek(val secs: Double, val relative: Boolean) : EngineCommand
     data object CycleAudio : EngineCommand
     data object CycleSubtitle : EngineCommand
+    data class SelectSubtitle(val id: String) : EngineCommand
+    data class SelectAudio(val id: String) : EngineCommand
+    data object FetchExternalSubtitles : EngineCommand
     data class Search(val query: String) : EngineCommand
 
     // Optional extensions beyond the required set.
@@ -211,6 +214,9 @@ sealed interface EngineCommand {
                 }
                 "cycle_audio" -> CycleAudio
                 "cycle_subtitle" -> CycleSubtitle
+                "select_subtitle" -> o.str("id")?.let { SelectSubtitle(it) }
+                "select_audio" -> o.str("id")?.let { SelectAudio(it) }
+                "fetch_external_subtitles" -> FetchExternalSubtitles
                 // An empty query is meaningful: it clears the results.
                 "search" -> if (o.isNull("query")) null else Search(o.optString("query"))
                 "fetch_pairing" -> FetchPairing
@@ -530,7 +536,11 @@ data class PlayContext(
     }
 
     /** Body for `POST /api/v1/streams/resolve` (`velvet_proto::StreamResolveRequest`). */
-    fun resolveRequest(deviceId: String): JSONObject {
+    fun resolveRequest(
+        deviceId: String,
+        preferredAudioLang: String? = null,
+        preferredSubtitleLang: String? = null,
+    ): JSONObject {
         val ids = item?.optJSONObject("ids")
             ?: JSONObject()
                 .put("tmdb", MediaRef.parse(mediaId).tmdbId ?: JSONObject.NULL)
@@ -545,6 +555,10 @@ data class PlayContext(
             .put("season", season ?: JSONObject.NULL)
             .put("episode", episode ?: JSONObject.NULL)
             .put("device_id", deviceId)
+            .apply {
+                if (!preferredAudioLang.isNullOrBlank()) put("preferred_audio_lang", preferredAudioLang)
+                if (!preferredSubtitleLang.isNullOrBlank()) put("preferred_subtitle_lang", preferredSubtitleLang)
+            }
     }
 
     companion object {
@@ -788,6 +802,8 @@ object DeviceStates {
         durationSecs: Double,
         paused: Boolean,
         badge: String,
+        audioTrack: String? = null,
+        subtitleTrack: String? = null,
     ): JSONObject = JSONObject()
         .put("media_id", mediaId)
         .put("title", title)
@@ -796,6 +812,10 @@ object DeviceStates {
         .put("duration_secs", durationSecs)
         .put("paused", paused)
         .put("stream_badge", badge)
+        .apply {
+            if (!audioTrack.isNullOrBlank()) put("audio_track", audioTrack)
+            if (!subtitleTrack.isNullOrBlank()) put("subtitle_track", subtitleTrack)
+        }
 
     /** A change in any of these goes out at once; otherwise the periodic tick carries it. */
     fun changeKey(
@@ -805,7 +825,9 @@ object DeviceStates {
         badge: String,
         durationSecs: Double,
         telemetry: PlaybackTelemetry?,
-    ): String = "$screen|$paused|$title|$badge|${durationSecs.toInt()}|${telemetry?.changeKey}"
+        audioTrack: String? = null,
+        subtitleTrack: String? = null,
+    ): String = "$screen|$paused|$title|$badge|${durationSecs.toInt()}|${telemetry?.changeKey}|$audioTrack|$subtitleTrack"
 }
 
 /**

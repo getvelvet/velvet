@@ -540,6 +540,10 @@ class VelvetBrainClient(
         post(slow, "/api/v1/streams/play", request, parse = ::JSONObject, done = done)
     }
 
+    fun searchSubtitles(request: JSONObject, done: (Result<JSONObject>) -> Unit) {
+        post(api, "/api/v1/subtitles/search", request, parse = ::JSONObject, done = done)
+    }
+
     fun fetchTrailer(ref: MediaRef, done: (Result<JSONObject>) -> Unit) {
         val tmdb = ref.tmdbId ?: return done(Result.failure(IOException("No TMDb id")))
         val url = BrainUrls.resolve(baseUrl, "/api/v1/trailer/${ref.kind}/$tmdb")
