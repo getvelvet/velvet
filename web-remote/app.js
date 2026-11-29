@@ -26,11 +26,47 @@
     try { localStorage.setItem(key, value); } catch { /* private mode: not essential */ }
   }
 
+  function readSession(key) {
+    try { return sessionStorage.getItem(key); } catch { return null; }
+  }
+
+  function writeSession(key, value) {
+    try { sessionStorage.setItem(key, value); } catch { /* private mode: closure fallback remains active */ }
+  }
+
+  function clearSession(key) {
+    try { sessionStorage.removeItem(key); } catch { /* ignore */ }
+  }
+
   function element(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
     if (text !== undefined) node.textContent = text;
     return node;
+  }
+
+  function svgIcon(symbolId, extraClass = "") {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", extraClass ? `icon ${extraClass}` : "icon");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    const use = document.createElementNS(ns, "use");
+    use.setAttribute("href", `#${symbolId}`);
+    svg.append(use);
+    return svg;
+  }
+
+  function safeExternalUrl(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    try {
+      const url = new URL(raw.trim());
+      if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+      const display = `${url.host}${url.pathname}`.replace(/\/+$/, "");
+      return { href: url.href, display: display || url.host };
+    } catch {
+      return null;
+    }
   }
 
   /** Only change the DOM when needed, so screen readers and focus are left alone. */
@@ -92,6 +128,100 @@
   /** Bearer token from the one-time pairing exchange; absent on open LAN brains. */
   let authToken = readPreference("velvet.token");
 
+  /** Setup token is kept strictly in memory + sessionStorage, never localStorage. */
+  let setupToken = readSession("velvet.setup_token");
+
+  function setSetupToken(token) {
+    const clean = typeof token === "string" ? token.trim() : "";
+    if (clean) {
+      setupToken = clean;
+      writeSession("velvet.setup_token", clean);
+    } else {
+      setupToken = null;
+      clearSession("velvet.setup_token");
+    }
+  }
+
+  /**
+   * Parse `/remote#setup?token=...`, `/remote?setup_token=...`, `/remote#diagnostics`,
+   * and `/remote#pair=123456`, returning a redacted URL with secrets stripped.
+   */
+  function parseLocationIntent(pathname, search, hash) {
+    const searchParams = new URLSearchParams(search || "");
+    const querySetupToken = searchParams.get("setup_token");
+    if (searchParams.has("setup_token")) searchParams.delete("setup_token");
+
+    let openSetup = Boolean(querySetupToken);
+    let initialTab = "setup";
+    let extractedSetupToken = querySetupToken ? querySetupToken.trim() : null;
+    let pairCode = null;
+    let cleanHash = hash || "";
+
+    const rawHash = (hash || "").replace(/^#/, "");
+    if (rawHash) {
+      let hashRoute = rawHash;
+      let hashQuery = "";
+      const qIndex = rawHash.indexOf("?");
+      if (qIndex >= 0) {
+        hashRoute = rawHash.slice(0, qIndex);
+        hashQuery = rawHash.slice(qIndex + 1);
+      } else if (/^(setup|diagnostics)&/i.test(rawHash)) {
+        const ampIndex = rawHash.indexOf("&");
+        hashRoute = rawHash.slice(0, ampIndex);
+        hashQuery = rawHash.slice(ampIndex + 1);
+      }
+      const routeLower = hashRoute.toLowerCase();
+      if (routeLower === "setup" || routeLower === "diagnostics") {
+        openSetup = true;
+        const hashParams = new URLSearchParams(hashQuery);
+        const tokenFromHash = hashParams.get("token") || hashParams.get("setup_token");
+        if (tokenFromHash && tokenFromHash.trim()) extractedSetupToken = tokenFromHash.trim();
+        hashParams.delete("token");
+        hashParams.delete("setup_token");
+        const pairFromHashQuery = hashParams.get("pair");
+        if (pairFromHashQuery) {
+          pairCode = pairFromHashQuery;
+          hashParams.delete("pair");
+        }
+        const tabParam = (hashParams.get("tab") || "").toLowerCase();
+        if (routeLower === "diagnostics" || tabParam === "diagnostics") initialTab = "diagnostics";
+        const remainingHashQuery = hashParams.toString();
+        cleanHash = `#${routeLower}${remainingHashQuery ? `?${remainingHashQuery}` : ""}`;
+      } else {
+        const hashParams = new URLSearchParams(rawHash);
+        let modified = false;
+        if (hashParams.has("pair")) {
+          pairCode = hashParams.get("pair");
+          hashParams.delete("pair");
+          modified = true;
+        }
+        if (hashParams.has("setup_token")) {
+          const val = hashParams.get("setup_token");
+          if (val && val.trim()) extractedSetupToken = val.trim();
+          openSetup = true;
+          hashParams.delete("setup_token");
+          modified = true;
+        }
+        if (modified) {
+          const remaining = hashParams.toString();
+          cleanHash = remaining ? `#${remaining}` : "";
+        }
+      }
+    }
+
+    const cleanSearch = searchParams.toString();
+    const cleanUrl = `${pathname || ""}${cleanSearch ? `?${cleanSearch}` : ""}${cleanHash}`;
+    const currentUrl = `${pathname || ""}${search || ""}${hash || ""}`;
+    return {
+      openSetup,
+      initialTab,
+      setupToken: extractedSetupToken || null,
+      pairCode,
+      cleanUrl,
+      shouldReplace: cleanUrl !== currentUrl,
+    };
+  }
+
   /** Exchange a 6-digit pairing code for a durable bearer token. */
   async function exchangePairCode(rawCode) {
     const code = String(rawCode || "").replace(/\D+/g, "");
@@ -121,26 +251,48 @@
     }
   }
 
-  /** `/remote#pair=123456` exchanges the code once, then forgets it. */
-  async function pairFromHash() {
-    const params = new URLSearchParams(location.hash.replace(/^#/, ""));
-    const code = params.get("pair");
-    if (!code) return;
-    history.replaceState(null, "", location.pathname + location.search);
-    await exchangePairCode(code);
-  }
-
   function authHeaders(extra) {
     return authToken ? { ...extra, Authorization: `Bearer ${authToken}` } : extra;
   }
 
-  async function getJson(path, signal) {
-    const timeout = AbortSignal.timeout ? AbortSignal.timeout(12000) : null;
+  function setupHeaders(extra = {}) {
+    const headers = authHeaders({ Accept: "application/json", ...extra });
+    if (setupToken) headers["X-Velvet-Setup-Token"] = setupToken;
+    return headers;
+  }
+
+  async function apiJson(path, { method = "GET", body, signal, timeoutMs = 15000, includeSetupToken = true } = {}) {
+    const timeout = AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : null;
     const signals = [signal, timeout].filter(Boolean);
     const combined = signals.length > 1 && AbortSignal.any ? AbortSignal.any(signals) : signals[0];
-    const response = await fetch(path, { signal: combined, headers: authHeaders({ Accept: "application/json" }) });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return response.json();
+    const extra = body !== undefined ? { "Content-Type": "application/json" } : {};
+    const headers = includeSetupToken ? setupHeaders(extra) : authHeaders({ Accept: "application/json", ...extra });
+    const init = { method, signal: combined, headers };
+    if (body !== undefined) init.body = JSON.stringify(body);
+    const response = await fetch(path, init);
+    let data = null;
+    const contentType = response.headers?.get?.("content-type") || "";
+    if (!contentType || contentType.includes("json")) {
+      try { data = await response.json(); } catch { data = null; }
+    }
+    if (!response.ok) {
+      const detail = typeof data?.error === "string" && data.error.trim()
+        ? data.error.trim()
+        : typeof data?.message === "string" && data.message.trim()
+          ? data.message.trim()
+          : null;
+      const err = new Error(detail || `HTTP ${response.status}`);
+      err.status = response.status;
+      err.code = typeof data?.code === "string" ? data.code : null;
+      err.hint = typeof data?.hint === "string" && data.hint.trim() ? data.hint.trim() : null;
+      err.detail = detail;
+      throw err;
+    }
+    return data;
+  }
+
+  async function getJson(path, signal) {
+    return apiJson(path, { signal, timeoutMs: 12000, includeSetupToken: false });
   }
 
   /* ---------- /ws/remote ---------- */
@@ -179,6 +331,7 @@
       retryMs = 500;
       setLinkState("live");
       loadPairing();
+      if (!setupStatus && !setupUnsupported) loadSetupStatus({ silent: true });
       render();
     });
 
@@ -882,9 +1035,11 @@
   }
 
   function uptime(seconds) {
-    const days = Math.floor(seconds / 86400);
-    const hours = Math.floor((seconds % 86400) / 3600);
-    const minutes = Math.floor((seconds % 3600) / 60);
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    if (total < 60) return `${total}s`;
+    const days = Math.floor(total / 86400);
+    const hours = Math.floor((total % 86400) / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
     return days ? `${days}d ${hours}h` : hours ? `${hours}h ${minutes}m` : `${minutes}m`;
   }
 
@@ -1001,22 +1156,49 @@
   });
 
   /** The brain is plain HTTP on the LAN, where the async clipboard API is unavailable. */
-  async function copyText(node) {
-    const value = node.dataset.raw || node.textContent;
+  async function copyString(value, fallbackNode = null) {
+    const text = String(value ?? "");
     try {
       if (window.isSecureContext && navigator.clipboard) {
-        await navigator.clipboard.writeText(value);
+        await navigator.clipboard.writeText(text);
         return true;
       }
-    } catch { /* fall through to the selection-based copy */ }
-    const range = document.createRange();
-    range.selectNodeContents(node);
-    const selection = getSelection();
-    selection.removeAllRanges();
-    selection.addRange(range);
-    const copied = document.execCommand("copy");
-    if (copied) selection.removeAllRanges();
-    return copied;
+    } catch { /* fall through to selection-based copy */ }
+    if (fallbackNode) {
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(fallbackNode);
+        const selection = getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        const copied = document.execCommand("copy");
+        if (copied) selection.removeAllRanges();
+        if (copied) return true;
+      } catch { /* fall through to temporary textarea */ }
+    }
+    try {
+      const host = document.querySelector("dialog[open]") || document.body;
+      const previousFocus = document.activeElement;
+      const area = element("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+      host.append(area);
+      area.select();
+      area.setSelectionRange(0, text.length);
+      const copied = document.execCommand("copy");
+      area.remove();
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
+        previousFocus.focus({ preventScroll: true });
+      }
+      return copied;
+    } catch {
+      return false;
+    }
+  }
+
+  async function copyText(node) {
+    return copyString(node.dataset.raw || node.textContent, node);
   }
 
   for (const button of document.querySelectorAll("[data-copy]")) {
@@ -1026,8 +1208,1740 @@
     });
   }
 
+  /* ---------- Setup Wizard & Live Diagnostics ---------- */
+
+  const SLOT_META = {
+    tmdb: {
+      desc: "Artwork, synopses, episodes, and search.",
+      tag: "Essential",
+      primary: true,
+      placeholder: "Paste TMDb API key or read token",
+      linkLabel: "Get TMDb key",
+    },
+    realdebrid: {
+      desc: "Instant cached 4K streams via one-tap device login.",
+      tag: "Recommended",
+      primary: true,
+      placeholder: "Paste Real-Debrid API token",
+      linkLabel: "API token page",
+    },
+    premiumize: {
+      desc: "Cloud debrid cache and high-speed streams.",
+      placeholder: "Paste Premiumize API key",
+      linkLabel: "Get API key",
+    },
+    torbox: {
+      desc: "Cached torrent and usenet debrid streaming.",
+      placeholder: "Paste TorBox API key",
+      linkLabel: "Get API key",
+    },
+    alldebrid: {
+      desc: "Multi-host cached debrid streaming.",
+      placeholder: "Paste AllDebrid API key",
+      linkLabel: "Get API key",
+    },
+    trakt: {
+      desc: "Sync watch history, lists, and progress.",
+      placeholder: "Paste Trakt access token",
+      linkLabel: "Trakt applications",
+    },
+    mdblist: {
+      desc: "Curated movie & show lists and ratings.",
+      placeholder: "Paste MDBList API key",
+      linkLabel: "Get API key",
+    },
+  };
+
+  const AUDIO_PROFILES = [
+    { value: "optical_spdif", label: "Optical SPDIF" },
+    { value: "hdmi_earc", label: "HDMI eARC" },
+    { value: "stereo_pcm", label: "Stereo PCM" },
+  ];
+
+  const setupSheet = $("setup-sheet");
+  const slotUiState = new Map();
+  const slotCardNodes = new Map();
+  const deviceAudioBusy = new Set();
+  const deviceAudioFeedback = new Map();
+
+  let setupStatus = null;
+  let setupUnsupported = false;
+  let setupBannerDismissed = readSession("velvet.setup_banner_dismissed") === "1";
+  let setupTokenPromptReason = null;
+  let setupStatusReqId = 0;
+  let activeSetupTab = "setup";
+  let optionalCatalogOpen = false;
+
+  let diagnosticsData = null;
+  let diagnosticsProbed = false;
+  let diagnosticsReqId = 0;
+  let diagnosticsProbing = false;
+
+  function getSlotUi(slotName) {
+    let state = slotUiState.get(slotName);
+    if (!state) {
+      state = {
+        expanded: false,
+        editing: false,
+        manualMode: false,
+        traktCustomApp: false,
+        busy: null,
+        confirmRemove: false,
+        verified: false,
+        feedback: null,
+        oauth: null,
+      };
+      slotUiState.set(slotName, state);
+    }
+    return state;
+  }
+
+  function isSetupTokenError(err) {
+    if (!err) return false;
+    return err.code === "SETUP_TOKEN_REQUIRED"
+      || err.code === "SETUP_TOKEN_INVALID"
+      || err.status === 401
+      || err.status === 403;
+  }
+
+  function isUnsupportedError(err) {
+    return Boolean(err && (err.status === 404 || err.status === 405 || err.status === 501));
+  }
+
+  function renderInlineAlert(node, message, hint = null) {
+    if (!message) {
+      node.hidden = true;
+      node.replaceChildren();
+      return;
+    }
+    node.hidden = false;
+    const parts = [element("p", "", message)];
+    if (hint) parts.push(element("p", "inline-alert-hint", hint));
+    node.replaceChildren(...parts);
+  }
+
+  function formatStatusPill(rawStatus, configured = false) {
+    const key = String(rawStatus || (configured ? "ok" : "missing")).toLowerCase();
+    const map = {
+      ok: { label: "OK", tone: "ok" },
+      healthy: { label: "Healthy", tone: "ok" },
+      ready: { label: "Ready", tone: "ok" },
+      configured: { label: "Configured", tone: "ok" },
+      verified: { label: "Verified", tone: "ok" },
+      degraded: { label: "Degraded", tone: "warn" },
+      needs_setup: { label: "Needs setup", tone: "accent" },
+      missing: { label: "Not set", tone: "muted" },
+      invalid: { label: "Invalid", tone: "error" },
+      unreachable: { label: "Unreachable", tone: "warn" },
+      error: { label: "Error", tone: "error" },
+    };
+    return map[key] || { label: rawStatus ? String(rawStatus) : "Unknown", tone: "muted" };
+  }
+
+  function formatTimestamp(ts) {
+    if (!ts) return "";
+    const parsed = new Date(ts);
+    if (Number.isNaN(parsed.getTime())) return String(ts);
+    const diffSecs = Math.max(0, Math.floor((Date.now() - parsed.getTime()) / 1000));
+    if (diffSecs < 60) return `${diffSecs}s ago`;
+    if (diffSecs < 3600) return `${Math.floor(diffSecs / 60)}m ago`;
+    return parsed.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+
+  function computeEssentials(status) {
+    const slots = Array.isArray(status?.slots) ? status.slots : [];
+    const catalogSlots = slots.filter((s) => s && s.role === "catalog");
+    const debridSlots = slots.filter((s) => s && s.role === "debrid");
+    const hasCatalog = catalogSlots.some((s) => s.configured === true);
+    const hasDebrid = debridSlots.some((s) => s.configured === true);
+    const readyCount = (hasCatalog ? 1 : 0) + (hasDebrid ? 1 : 0);
+    return { slots, catalogSlots, debridSlots, hasCatalog, hasDebrid, readyCount };
+  }
+
+  function updateBrainSubtitle(info) {
+    const node = $("setup-brain-meta");
+    if (!info) return;
+    const parts = [info.brain_name, info.lan_url].filter(Boolean);
+    setText(node, parts.join(" · "));
+  }
+
+  function updateSetupCue() {
+    const trigger = $("open-setup");
+    const banner = $("setup-banner");
+    const tabBadge = $("tab-setup-badge");
+    const needsSetup = Boolean(setupStatus && setupStatus.needs_setup === true && !setupUnsupported);
+
+    trigger.dataset.needsSetup = String(needsSetup);
+    trigger.setAttribute("aria-label", needsSetup ? "Setup and diagnostics, setup needed" : "Setup and diagnostics");
+
+    banner.hidden = !needsSetup || setupBannerDismissed;
+    if (needsSetup) {
+      const { hasCatalog, hasDebrid, readyCount } = computeEssentials(setupStatus);
+      let detail = "Connect a catalog key and a debrid provider to stream.";
+      if (hasCatalog && !hasDebrid) detail = "Catalog is ready. Connect Real-Debrid or another debrid provider to stream.";
+      else if (!hasCatalog && hasDebrid) detail = "Debrid is ready. Add a TMDb API key to load movies and shows.";
+      setText($("setup-banner-detail"), detail);
+      tabBadge.hidden = false;
+      tabBadge.dataset.tone = "accent";
+      setText(tabBadge, `${readyCount}/2`);
+    } else if (setupStatus && !setupUnsupported) {
+      tabBadge.hidden = false;
+      tabBadge.dataset.tone = "ok";
+      setText(tabBadge, "Ready");
+    } else {
+      tabBadge.hidden = true;
+    }
+  }
+
+  function updateTokenGate() {
+    const gate = $("setup-token-gate");
+    const needsToken = Boolean(setupTokenPromptReason || (setupStatus?.setup_token_required && !setupToken));
+    gate.hidden = !needsToken;
+    const errNode = $("setup-token-error");
+    const hintNode = $("setup-token-hint");
+    const clearBtn = $("setup-token-clear");
+    if (clearBtn) {
+      clearBtn.hidden = !(setupToken && setupStatus?.setup_token_required);
+    }
+    if (!needsToken) {
+      errNode.hidden = true;
+      setText(errNode, "");
+      $("setup-token-input").removeAttribute("aria-invalid");
+      return;
+    }
+    if (setupTokenPromptReason?.error) {
+      errNode.hidden = false;
+      setText(errNode, setupTokenPromptReason.error);
+    } else {
+      errNode.hidden = true;
+      setText(errNode, "");
+    }
+    if (setupTokenPromptReason?.hint) {
+      hintNode.replaceChildren(document.createTextNode(setupTokenPromptReason.hint));
+    } else {
+      hintNode.replaceChildren(
+        document.createTextNode("Run "),
+        element("code", "mono-inline", "velvet-brain setup-url"),
+        document.createTextNode(" on your brain host to generate a setup link or token."),
+      );
+    }
+  }
+
+  function handleSetupAuthFailure(err) {
+    if (!isSetupTokenError(err)) return false;
+    if (setupToken) setSetupToken(null);
+    setupTokenPromptReason = {
+      error: err.detail || (err.code === "SETUP_TOKEN_INVALID"
+        ? "That setup token was rejected or expired."
+        : "A setup token is required to access setup and diagnostics."),
+      hint: err.hint || "Run velvet-brain setup-url on your brain host.",
+    };
+    updateTokenGate();
+    return true;
+  }
+
+  function setActiveSetupTab(tab, { load = true, focus = false } = {}) {
+    const nextTab = tab === "diagnostics" ? "diagnostics" : "setup";
+    activeSetupTab = nextTab;
+    const setupBtn = $("tab-setup");
+    const diagBtn = $("tab-diagnostics");
+    const isSetup = nextTab === "setup";
+
+    setupBtn.setAttribute("aria-selected", String(isSetup));
+    setupBtn.tabIndex = isSetup ? 0 : -1;
+    diagBtn.setAttribute("aria-selected", String(!isSetup));
+    diagBtn.tabIndex = isSetup ? -1 : 0;
+
+    $("panel-setup").hidden = !isSetup;
+    $("panel-diagnostics").hidden = isSetup;
+
+    if (focus) (isSetup ? setupBtn : diagBtn).focus();
+    if (load) {
+      if (isSetup) loadSetupStatus({ silent: false });
+      else loadDiagnostics({ probe: false });
+    }
+  }
+
+  function openSetupSheet(tab = "setup") {
+    setActiveSetupTab(tab, { load: false, focus: false });
+    openSheet(setupSheet);
+    if (tab === "diagnostics") {
+      loadDiagnostics({ probe: false });
+      if (!setupStatus && !setupUnsupported) loadSetupStatus({ silent: true });
+    } else {
+      loadSetupStatus({ silent: false });
+    }
+    if (!$("setup-token-gate").hidden) {
+      $("setup-token-input")?.focus({ preventScroll: true });
+    }
+  }
+
+  /* ---------- OAuth device-code lifecycle ---------- */
+
+  function clearOAuthTimers(oauth) {
+    if (!oauth) return;
+    clearTimeout(oauth.timerId);
+    clearInterval(oauth.countdownId);
+    oauth.timerId = 0;
+    oauth.countdownId = 0;
+    if (oauth.abortController) {
+      try { oauth.abortController.abort(); } catch { /* ignore */ }
+      oauth.abortController = null;
+    }
+  }
+
+  function cancelOAuth(slotName, { rerender = true } = {}) {
+    const ui = slotUiState.get(slotName);
+    if (!ui?.oauth) return;
+    clearOAuthTimers(ui.oauth);
+    ui.oauth = null;
+    if (rerender) rerenderSingleSlot(slotName);
+  }
+
+  function cancelAllOAuth() {
+    for (const [slotName, ui] of slotUiState) {
+      if (ui.oauth) {
+        clearOAuthTimers(ui.oauth);
+        ui.oauth = null;
+      }
+      ui.confirmRemove = false;
+    }
+  }
+
+  function clearAllSetupPasswords() {
+    for (const input of setupSheet.querySelectorAll('input[type="password"]')) {
+      input.value = "";
+      input.removeAttribute("aria-invalid");
+    }
+  }
+
+  function updateOAuthCountdownText(slotName) {
+    const ui = slotUiState.get(slotName);
+    const oauth = ui?.oauth;
+    if (!oauth || oauth.status !== "pending") return;
+    const liveNode = $(`oauth-live-${slotName}`);
+    const remaining = Math.max(0, Math.ceil((oauth.expiresAt - Date.now()) / 1000));
+    if (remaining <= 0) {
+      clearOAuthTimers(oauth);
+      oauth.status = "expired";
+      oauth.message = "Device code expired. Start a new code to continue.";
+      rerenderSingleSlot(slotName);
+      return;
+    }
+    if (liveNode) {
+      setText(liveNode, `Waiting for approval · ${clock(remaining)} left`);
+    }
+  }
+
+  async function startOAuthFlow(slot, extraBody = {}) {
+    const ui = getSlotUi(slot.slot);
+    cancelOAuth(slot.slot, { rerender: false });
+    ui.busy = "starting";
+    ui.feedback = null;
+    ui.confirmRemove = false;
+    rerenderSingleSlot(slot.slot);
+
+    try {
+      const payload = await apiJson(`/api/v1/setup/auth/${encodeURIComponent(slot.slot)}/start`, {
+        method: "POST",
+        body: extraBody,
+        timeoutMs: 20000,
+      });
+      if (!setupSheet.open) {
+        ui.busy = null;
+        return;
+      }
+      const expiresSecs = Math.max(30, Number(payload?.expires_in_secs) || 600);
+      const intervalSecs = Math.max(2, Number(payload?.interval_secs) || 5);
+      const oauth = {
+        sessionId: payload.session_id,
+        provider: payload.provider || slot.slot,
+        verificationUrl: payload.verification_url || "",
+        userCode: payload.user_code || "",
+        expiresAt: Date.now() + expiresSecs * 1000,
+        intervalSecs,
+        status: "pending",
+        message: null,
+        hint: null,
+        failures: 0,
+        timerId: 0,
+        countdownId: 0,
+        abortController: new AbortController(),
+      };
+      ui.oauth = oauth;
+      ui.manualMode = false;
+      ui.busy = null;
+      rerenderSingleSlot(slot.slot);
+
+      oauth.countdownId = setInterval(() => updateOAuthCountdownText(slot.slot), 1000);
+      const schedulePoll = () => {
+        if (ui.oauth !== oauth || oauth.status !== "pending" || !setupSheet.open) return;
+        oauth.timerId = setTimeout(runPoll, oauth.intervalSecs * 1000);
+      };
+
+      const runPoll = async () => {
+        if (ui.oauth !== oauth || oauth.status !== "pending" || !setupSheet.open) return;
+        if (Date.now() >= oauth.expiresAt) {
+          clearOAuthTimers(oauth);
+          oauth.status = "expired";
+          oauth.message = "Device code expired. Start a new code to continue.";
+          rerenderSingleSlot(slot.slot);
+          return;
+        }
+        try {
+          const result = await apiJson(`/api/v1/setup/auth/${encodeURIComponent(slot.slot)}/poll`, {
+            method: "POST",
+            body: { session_id: oauth.sessionId },
+            signal: oauth.abortController?.signal,
+            timeoutMs: 15000,
+          });
+          if (ui.oauth !== oauth || !setupSheet.open) return;
+          oauth.failures = 0;
+          const status = String(result?.status || "pending").toLowerCase();
+          if (status === "authorized") {
+            clearOAuthTimers(oauth);
+            ui.oauth = null;
+            ui.editing = false;
+            ui.expanded = false;
+            ui.verified = true;
+            slot.configured = true;
+            ui.feedback = { state: "ok", message: result?.message || `Connected to ${slot.label}` };
+            haptic(14);
+            toast(result?.message || `Connected to ${slot.label}`);
+            rerenderSingleSlot(slot.slot);
+            loadSetupStatus({ silent: true });
+            return;
+          }
+          if (status === "expired") {
+            clearOAuthTimers(oauth);
+            oauth.status = "expired";
+            oauth.message = result?.message || "Device code expired. Start a new code to continue.";
+            rerenderSingleSlot(slot.slot);
+            return;
+          }
+          if (status === "error") {
+            clearOAuthTimers(oauth);
+            oauth.status = "error";
+            oauth.message = result?.message || `${slot.label} sign-in failed.`;
+            oauth.hint = result?.hint || null;
+            rerenderSingleSlot(slot.slot);
+            return;
+          }
+          schedulePoll();
+        } catch (err) {
+          if (err?.name === "AbortError" || ui.oauth !== oauth || !setupSheet.open) return;
+          if (handleSetupAuthFailure(err)) {
+            clearOAuthTimers(oauth);
+            ui.oauth = null;
+            rerenderSingleSlot(slot.slot);
+            return;
+          }
+          oauth.failures += 1;
+          if ((err.status && err.status >= 400 && err.status < 500) || oauth.failures >= 4) {
+            clearOAuthTimers(oauth);
+            oauth.status = "error";
+            oauth.message = err.detail || err.message || "Authorization polling failed.";
+            oauth.hint = err.hint || null;
+            rerenderSingleSlot(slot.slot);
+            return;
+          }
+          schedulePoll();
+        }
+      };
+
+      schedulePoll();
+    } catch (err) {
+      ui.busy = null;
+      if (!handleSetupAuthFailure(err)) {
+        if (slot.slot === "trakt" && /client/i.test(`${err.detail || ""} ${err.hint || ""}`)) {
+          ui.traktCustomApp = true;
+        }
+        ui.feedback = {
+          state: "error",
+          message: err.detail || err.message || `Could not start ${slot.label} login.`,
+          hint: err.hint || null,
+        };
+      }
+      rerenderSingleSlot(slot.slot);
+    }
+  }
+
+  /* ---------- Slot actions (Save & Verify, Test, Remove) ---------- */
+
+  async function saveSlotSecret(slot, inputEl) {
+    const ui = getSlotUi(slot.slot);
+    const rawValue = inputEl.value.trim();
+    if (!rawValue) {
+      inputEl.setAttribute("aria-invalid", "true");
+      ui.feedback = { state: "error", message: `Paste your ${slot.label} key first.` };
+      rerenderSingleSlot(slot.slot);
+      const refreshedInput = $(`secret-${slot.slot}`);
+      refreshedInput?.setAttribute("aria-invalid", "true");
+      refreshedInput?.focus();
+      return;
+    }
+
+    inputEl.removeAttribute("aria-invalid");
+    ui.busy = "saving";
+    ui.feedback = null;
+    ui.confirmRemove = false;
+    rerenderSingleSlot(slot.slot);
+
+    try {
+      const res = await apiJson("/api/v1/setup/secrets", {
+        method: "POST",
+        body: { slot: slot.slot, value: rawValue, validate: true },
+        timeoutMs: 25000,
+      });
+      // Immediately scrub the key from any DOM input so raw secrets never sit on screen.
+      inputEl.value = "";
+      const liveInput = $(`secret-${slot.slot}`);
+      if (liveInput) liveInput.value = "";
+
+      slot.configured = res?.configured !== false;
+      ui.verified = res?.validated === true;
+      ui.editing = false;
+      ui.expanded = false;
+      ui.manualMode = false;
+      ui.busy = null;
+      ui.feedback = {
+        state: res?.validated === false ? "info" : "ok",
+        message: res?.message || (res?.validated ? `Connected to ${slot.label}` : `${slot.label} saved`),
+      };
+      haptic(14);
+      toast(ui.feedback.message);
+      rerenderSingleSlot(slot.slot);
+      loadSetupStatus({ silent: true });
+    } catch (err) {
+      ui.busy = null;
+      if (!handleSetupAuthFailure(err)) {
+        ui.feedback = {
+          state: "error",
+          message: err.detail || err.message || `Could not save ${slot.label} key.`,
+          hint: err.hint || null,
+        };
+      }
+      rerenderSingleSlot(slot.slot);
+      const liveInput = $(`secret-${slot.slot}`);
+      if (liveInput && !isSetupTokenError(err)) {
+        liveInput.setAttribute("aria-invalid", "true");
+        liveInput.focus();
+      }
+    }
+  }
+
+  async function validateSlot(slot) {
+    const ui = getSlotUi(slot.slot);
+    ui.busy = "validating";
+    ui.confirmRemove = false;
+    ui.feedback = null;
+    rerenderSingleSlot(slot.slot);
+
+    try {
+      const res = await apiJson("/api/v1/setup/validate", {
+        method: "POST",
+        body: { slot: slot.slot },
+        timeoutMs: 25000,
+      });
+      ui.busy = null;
+      if (res?.valid === true) {
+        ui.verified = true;
+        ui.feedback = { state: "ok", message: res.message || `Connected to ${slot.label}` };
+        haptic(12);
+        toast(ui.feedback.message);
+      } else {
+        ui.verified = false;
+        ui.feedback = {
+          state: "error",
+          message: res?.message || `${slot.label} verification failed.`,
+          hint: res?.hint || null,
+        };
+        haptic(18);
+      }
+      rerenderSingleSlot(slot.slot);
+    } catch (err) {
+      ui.busy = null;
+      if (!handleSetupAuthFailure(err)) {
+        ui.verified = false;
+        ui.feedback = {
+          state: "error",
+          message: err.detail || err.message || `Could not verify ${slot.label}.`,
+          hint: err.hint || null,
+        };
+      }
+      rerenderSingleSlot(slot.slot);
+    }
+  }
+
+  async function clearSlotSecret(slot) {
+    const ui = getSlotUi(slot.slot);
+    cancelOAuth(slot.slot, { rerender: false });
+    ui.busy = "removing";
+    ui.confirmRemove = false;
+    ui.feedback = null;
+    rerenderSingleSlot(slot.slot);
+
+    try {
+      const res = await apiJson("/api/v1/setup/secrets", {
+        method: "POST",
+        body: { slot: slot.slot, clear: true },
+        timeoutMs: 15000,
+      });
+      slot.configured = false;
+      ui.verified = false;
+      ui.editing = false;
+      ui.expanded = false;
+      ui.manualMode = false;
+      ui.busy = null;
+      ui.feedback = { state: "info", message: res?.message || `${slot.label} removed.` };
+      haptic(10);
+      toast(`${slot.label} removed`);
+      rerenderSingleSlot(slot.slot);
+      loadSetupStatus({ silent: true });
+    } catch (err) {
+      ui.busy = null;
+      if (!handleSetupAuthFailure(err)) {
+        ui.feedback = {
+          state: "error",
+          message: err.detail || err.message || `Could not remove ${slot.label}.`,
+          hint: err.hint || null,
+        };
+      }
+      rerenderSingleSlot(slot.slot);
+    }
+  }
+
+  /* ---------- Setup DOM rendering ---------- */
+
+  function buildFeedbackNode(feedback, slotName) {
+    if (!feedback?.message) return null;
+    const box = element("div", "slot-feedback");
+    box.id = `feedback-${slotName}`;
+    box.dataset.state = feedback.state || "info";
+    box.setAttribute("role", feedback.state === "error" ? "alert" : "status");
+    box.append(element("span", "", feedback.message));
+    if (feedback.hint) {
+      box.append(element("span", "slot-feedback-hint", feedback.hint));
+    }
+    return box;
+  }
+
+  function buildApiKeyForm(slot, ui, { canCancel, cancelAction }) {
+    const meta = SLOT_META[slot.slot] || {};
+    const form = element("form", "secret-form");
+    form.noValidate = true;
+
+    const label = element("label", "sr-only", `${slot.label} API key`);
+    label.htmlFor = `secret-${slot.slot}`;
+
+    const input = element("input", "secret-input");
+    input.id = `secret-${slot.slot}`;
+    input.name = "secret";
+    input.type = "password";
+    input.autocomplete = "off";
+    input.setAttribute("autocapitalize", "off");
+    input.setAttribute("autocorrect", "off");
+    input.spellcheck = false;
+    input.placeholder = meta.placeholder || `Paste ${slot.label} API key`;
+    if (ui.feedback?.state === "error") input.setAttribute("aria-describedby", `feedback-${slot.slot}`);
+
+    const actions = element("div", "action-row");
+    const submit = element("button", "btn-primary");
+    submit.type = "submit";
+    submit.disabled = Boolean(ui.busy);
+    if (ui.busy === "saving") {
+      submit.setAttribute("aria-busy", "true");
+      submit.append(element("span", "spinner"), element("span", "", "Verifying…"));
+    } else {
+      submit.textContent = "Save & Verify";
+    }
+    actions.append(submit);
+
+    if (canCancel) {
+      const cancel = element("button", "btn-ghost", "Cancel");
+      cancel.type = "button";
+      cancel.disabled = Boolean(ui.busy);
+      cancel.addEventListener("click", () => {
+        haptic(6);
+        input.value = "";
+        cancelAction();
+      });
+      actions.append(cancel);
+    }
+
+    form.append(label, input, actions);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      haptic();
+      saveSlotSecret(slot, input);
+    });
+    return form;
+  }
+
+  function buildOAuthPanel(slot, ui) {
+    const oauth = ui.oauth;
+    const box = element("div", "oauth-box");
+    const linkInfo = safeExternalUrl(oauth.verificationUrl);
+
+    box.append(
+      element(
+        "p",
+        "oauth-steps",
+        linkInfo
+          ? `1. Copy this code · 2. Open ${linkInfo.display} and approve.`
+          : `Enter this code on ${slot.label} to link your account.`,
+      ),
+    );
+
+    const codeRow = element("div", "oauth-code-row");
+    const codeNode = element("span", "oauth-code", oauth.userCode || "····");
+    codeNode.id = `oauth-code-${slot.slot}`;
+    codeNode.dataset.raw = oauth.userCode || "";
+
+    const copyBtn = element("button", "btn-secondary btn-compact");
+    copyBtn.type = "button";
+    copyBtn.append(svgIcon("i-copy", "btn-icon"), element("span", "", "Copy"));
+    copyBtn.addEventListener("click", async () => {
+      haptic();
+      const ok = await copyString(oauth.userCode || "", codeNode);
+      toast(ok ? "Code copied" : "Selected code. Copy from your browser.");
+    });
+    codeRow.append(codeNode, copyBtn);
+    box.append(codeRow);
+
+    if (linkInfo) {
+      const link = element("a", "btn-primary btn-full");
+      link.href = linkInfo.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.append(element("span", "", `Open ${linkInfo.display}`), svgIcon("i-external", "btn-icon"));
+      box.append(link);
+    }
+
+    const statusRow = element("div", "oauth-status-row");
+    const live = element("span", "oauth-live");
+    live.id = `oauth-live-${slot.slot}`;
+    live.setAttribute("role", "status");
+    live.dataset.state = oauth.status;
+
+    if (oauth.status === "pending") {
+      const remaining = Math.max(0, Math.ceil((oauth.expiresAt - Date.now()) / 1000));
+      live.textContent = `Waiting for approval · ${clock(remaining)} left`;
+      const cancelBtn = element("button", "text-button compact-link", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", () => {
+        haptic(6);
+        cancelOAuth(slot.slot);
+      });
+      statusRow.append(live, cancelBtn);
+    } else {
+      live.textContent = oauth.message || "Authorization stopped.";
+      statusRow.append(live);
+    }
+    box.append(statusRow);
+
+    if (oauth.hint) {
+      box.append(element("p", "slot-feedback-hint", oauth.hint));
+    }
+
+    if (oauth.status !== "pending") {
+      const retryRow = element("div", "action-row");
+      const retry = element("button", "btn-primary btn-compact", "Start new code");
+      retry.type = "button";
+      retry.addEventListener("click", () => {
+        haptic();
+        startOAuthFlow(slot, {});
+      });
+      const dismiss = element("button", "btn-ghost btn-compact", "Dismiss");
+      dismiss.type = "button";
+      dismiss.addEventListener("click", () => {
+        haptic(6);
+        cancelOAuth(slot.slot);
+      });
+      retryRow.append(retry, dismiss);
+      box.append(retryRow);
+    }
+
+    return box;
+  }
+
+  function populateSlotCard(card, slot, { isPrimary }) {
+    const ui = getSlotUi(slot.slot);
+    const meta = SLOT_META[slot.slot] || {};
+    const isOauth = slot.auth_mode === "oauth_device";
+
+    card.dataset.slot = slot.slot;
+    card.dataset.primary = String(Boolean(isPrimary));
+    card.dataset.configured = String(Boolean(slot.configured));
+    card.replaceChildren();
+
+    // Header: Name + optional tag + status pill
+    const head = element("div", "slot-head");
+    const titleCol = element("div", "slot-title-col");
+    const nameRow = element("div", "slot-name-row");
+    nameRow.append(element("h4", "slot-name", slot.label || slot.slot));
+    if (!slot.configured && meta.tag) {
+      nameRow.append(element("span", "slot-tag", meta.tag));
+    }
+    titleCol.append(nameRow);
+    if (meta.desc) titleCol.append(element("p", "slot-desc", meta.desc));
+
+    const pillInfo = slot.configured
+      ? formatStatusPill(ui.verified ? "verified" : "configured", true)
+      : formatStatusPill("missing", false);
+    const pill = element("span", "status-pill", pillInfo.label);
+    pill.dataset.tone = pillInfo.tone;
+    head.append(titleCol, pill);
+    card.append(head);
+
+    // Docs link (validated http/https only); hide while OAuth device login shows its own activation link.
+    const docsInfo = safeExternalUrl(slot.docs_url);
+    if (docsInfo && !ui.oauth && (!slot.configured || ui.editing || ui.expanded)) {
+      const metaRow = element("div", "slot-meta-row");
+      const docsLink = element("a", "ext-link");
+      docsLink.href = docsInfo.href;
+      docsLink.target = "_blank";
+      docsLink.rel = "noopener noreferrer";
+      docsLink.append(element("span", "", meta.linkLabel || "Get API key"), svgIcon("i-external"));
+      metaRow.append(docsLink);
+      card.append(metaRow);
+    }
+
+    // Body: Configured actions vs OAuth flow vs API key form vs collapsed secondary CTA
+    if (slot.configured && !ui.editing && !ui.oauth) {
+      const actions = element("div", "action-row");
+
+      const testBtn = element("button", "btn-secondary btn-compact");
+      testBtn.type = "button";
+      testBtn.disabled = Boolean(ui.busy);
+      if (ui.busy === "validating") {
+        testBtn.setAttribute("aria-busy", "true");
+        testBtn.append(element("span", "spinner"), element("span", "", "Testing…"));
+      } else {
+        testBtn.textContent = "Test";
+      }
+      testBtn.addEventListener("click", () => {
+        haptic();
+        validateSlot(slot);
+      });
+
+      const replaceBtn = element("button", "btn-ghost btn-compact", isOauth ? "Reconnect" : "Replace");
+      replaceBtn.type = "button";
+      replaceBtn.disabled = Boolean(ui.busy);
+      replaceBtn.addEventListener("click", () => {
+        haptic(6);
+        ui.editing = true;
+        ui.confirmRemove = false;
+        ui.feedback = null;
+        rerenderSingleSlot(slot.slot);
+        const focusTarget = $(`secret-${slot.slot}`) || card.querySelector(".btn-primary, button");
+        focusTarget?.focus();
+      });
+
+      const removeBtn = element("button", "btn-ghost danger btn-compact");
+      removeBtn.type = "button";
+      removeBtn.disabled = Boolean(ui.busy);
+      if (ui.busy === "removing") {
+        removeBtn.setAttribute("aria-busy", "true");
+        removeBtn.append(element("span", "spinner"), element("span", "", "Removing…"));
+      } else {
+        removeBtn.textContent = "Remove";
+      }
+      removeBtn.addEventListener("click", () => {
+        haptic(6);
+        ui.confirmRemove = !ui.confirmRemove;
+        rerenderSingleSlot(slot.slot);
+      });
+
+      actions.append(testBtn, replaceBtn, removeBtn);
+      card.append(actions);
+
+      if (ui.confirmRemove) {
+        const confirmBar = element("div", "confirm-bar");
+        confirmBar.append(element("span", "confirm-text", `Remove ${slot.label} credentials?`));
+        const confirmActions = element("div", "confirm-actions");
+        const keepBtn = element("button", "btn-ghost btn-compact", "Keep");
+        keepBtn.type = "button";
+        keepBtn.addEventListener("click", () => {
+          haptic(6);
+          ui.confirmRemove = false;
+          rerenderSingleSlot(slot.slot);
+        });
+        const yesBtn = element("button", "btn-ghost danger btn-compact", "Confirm remove");
+        yesBtn.type = "button";
+        yesBtn.addEventListener("click", () => {
+          haptic(12);
+          clearSlotSecret(slot);
+        });
+        confirmActions.append(keepBtn, yesBtn);
+        confirmBar.append(confirmActions);
+        card.append(confirmBar);
+      }
+    } else if (ui.oauth) {
+      card.append(buildOAuthPanel(slot, ui));
+    } else if (isOauth) {
+      // Device-code OAuth entry + optional Trakt app credentials + manual API token toggle
+      let clientIdInput = null;
+      let clientSecretInput = null;
+
+      if (slot.slot === "trakt" && ui.traktCustomApp && !ui.manualMode) {
+        const fields = element("div", "secret-form");
+        const idGroup = element("div", "secret-field-group");
+        const idLabel = element("label", "field-label", "Trakt Client ID (optional)");
+        idLabel.htmlFor = "trakt-client-id";
+        clientIdInput = element("input", "secret-input");
+        clientIdInput.id = "trakt-client-id";
+        clientIdInput.type = "text";
+        clientIdInput.autocomplete = "off";
+        clientIdInput.spellcheck = false;
+        clientIdInput.placeholder = "Paste Trakt Client ID";
+        idGroup.append(idLabel, clientIdInput);
+
+        const secGroup = element("div", "secret-field-group");
+        const secLabel = element("label", "field-label", "Trakt Client Secret (optional)");
+        secLabel.htmlFor = "trakt-client-secret";
+        clientSecretInput = element("input", "secret-input");
+        clientSecretInput.id = "trakt-client-secret";
+        clientSecretInput.type = "password";
+        clientSecretInput.autocomplete = "off";
+        clientSecretInput.spellcheck = false;
+        clientSecretInput.placeholder = "Paste Trakt Client Secret";
+        secGroup.append(secLabel, clientSecretInput);
+
+        fields.append(idGroup, secGroup);
+        card.append(fields);
+      }
+
+      if (!ui.manualMode) {
+        const actions = element("div", "action-row");
+        const startBtn = element("button", "btn-primary");
+        startBtn.type = "button";
+        startBtn.disabled = Boolean(ui.busy);
+        if (ui.busy === "starting") {
+          startBtn.setAttribute("aria-busy", "true");
+          startBtn.append(element("span", "spinner"), element("span", "", "Starting…"));
+        } else {
+          startBtn.textContent = `Sign in with ${slot.label}`;
+        }
+        startBtn.addEventListener("click", () => {
+          haptic();
+          const extra = {};
+          if (clientIdInput && clientIdInput.value.trim()) extra.client_id = clientIdInput.value.trim();
+          if (clientSecretInput && clientSecretInput.value.trim()) {
+            extra.client_secret = clientSecretInput.value.trim();
+            clientSecretInput.value = "";
+          }
+          startOAuthFlow(slot, extra);
+        });
+        actions.append(startBtn);
+
+        if (ui.editing) {
+          const cancelBtn = element("button", "btn-ghost", "Cancel");
+          cancelBtn.type = "button";
+          cancelBtn.disabled = Boolean(ui.busy);
+          cancelBtn.addEventListener("click", () => {
+            haptic(6);
+            ui.editing = false;
+            ui.manualMode = false;
+            rerenderSingleSlot(slot.slot);
+          });
+          actions.append(cancelBtn);
+        }
+        card.append(actions);
+
+        if (slot.slot === "trakt") {
+          const appToggle = element(
+            "button",
+            "subtle-toggle",
+            ui.traktCustomApp ? "Hide custom Trakt app credentials" : "Use custom Trakt app credentials",
+          );
+          appToggle.type = "button";
+          appToggle.addEventListener("click", () => {
+            haptic(6);
+            ui.traktCustomApp = !ui.traktCustomApp;
+            rerenderSingleSlot(slot.slot);
+          });
+          card.append(appToggle);
+        }
+
+        const manualToggle = element("button", "subtle-toggle", "Or paste API token manually");
+        manualToggle.type = "button";
+        manualToggle.addEventListener("click", () => {
+          haptic(6);
+          ui.manualMode = true;
+          ui.feedback = null;
+          rerenderSingleSlot(slot.slot);
+          $(`secret-${slot.slot}`)?.focus();
+        });
+        card.append(manualToggle);
+      } else {
+        card.append(
+          buildApiKeyForm(slot, ui, {
+            canCancel: true,
+            cancelAction: () => {
+              ui.manualMode = false;
+              ui.feedback = null;
+              rerenderSingleSlot(slot.slot);
+            },
+          }),
+        );
+      }
+    } else if (isPrimary || ui.editing || ui.expanded) {
+      card.append(
+        buildApiKeyForm(slot, ui, {
+          canCancel: !isPrimary || ui.editing,
+          cancelAction: () => {
+            ui.editing = false;
+            ui.expanded = false;
+            ui.feedback = null;
+            rerenderSingleSlot(slot.slot);
+          },
+        }),
+      );
+    } else {
+      const expandRow = element("div", "action-row");
+      const addBtn = element("button", "btn-secondary btn-compact", `Add ${slot.label} key`);
+      addBtn.type = "button";
+      addBtn.addEventListener("click", () => {
+        haptic(6);
+        ui.expanded = true;
+        ui.feedback = null;
+        rerenderSingleSlot(slot.slot);
+        $(`secret-${slot.slot}`)?.focus();
+      });
+      expandRow.append(addBtn);
+      card.append(expandRow);
+    }
+
+    const fb = buildFeedbackNode(ui.feedback, slot.slot);
+    if (fb) card.append(fb);
+  }
+
+  function rerenderSingleSlot(slotName) {
+    if (!setupStatus) return;
+    const slot = (setupStatus.slots || []).find((s) => s.slot === slotName);
+    const entry = slotCardNodes.get(slotName);
+    if (!slot || !entry) {
+      renderSetupTab();
+      return;
+    }
+    populateSlotCard(entry.card, slot, { isPrimary: entry.isPrimary });
+    renderSetupProgress();
+  }
+
+  function renderSetupProgress() {
+    const panel = $("setup-progress");
+    if (!setupStatus || setupUnsupported) {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+    const { hasCatalog, hasDebrid, readyCount } = computeEssentials(setupStatus);
+    const allReady = readyCount === 2 && setupStatus.needs_setup !== true;
+    panel.dataset.ready = String(allReady);
+
+    const title = allReady
+      ? "2 of 2 essentials ready: Catalog + Debrid"
+      : readyCount === 1
+        ? "1 of 2 essentials ready"
+        : "Add a Catalog key and at least one Debrid provider to stream";
+    const detail = allReady
+      ? `Everything needed to browse and stream is active on ${setupStatus.brain_name || "Velvet Brain"}.`
+      : hasCatalog && !hasDebrid
+        ? "Catalog metadata is connected. Add Real-Debrid or another debrid service below."
+        : !hasCatalog && hasDebrid
+          ? "Debrid streaming is connected. Add a TMDb key below for posters and search."
+          : "Start with TMDb for metadata and Real-Debrid (or another debrid provider) for streams.";
+
+    setText($("setup-progress-title"), title);
+    setText($("setup-progress-detail"), detail);
+
+    const pill = $("setup-progress-pill");
+    const pillInfo = allReady ? formatStatusPill("ready", true) : formatStatusPill("needs_setup", false);
+    pill.dataset.tone = pillInfo.tone;
+    setText(pill, pillInfo.label);
+
+    const meter = $("setup-progress-meter");
+    const catSeg = meter.querySelector('[data-seg="catalog"]');
+    const debSeg = meter.querySelector('[data-seg="debrid"]');
+    if (catSeg) catSeg.dataset.done = String(hasCatalog);
+    if (debSeg) debSeg.dataset.done = String(hasDebrid);
+
+    const list = $("setup-essentials");
+    const catChip = element("li", "essential-chip", hasCatalog ? "Catalog ready" : "Catalog needed");
+    catChip.dataset.done = String(hasCatalog);
+    const debChip = element("li", "essential-chip", hasDebrid ? "Debrid ready" : "Debrid needed");
+    debChip.dataset.done = String(hasDebrid);
+    list.replaceChildren(catChip, debChip);
+
+    updateTokenGate();
+  }
+
+  function renderSetupTab() {
+    const groups = $("setup-groups");
+    renderSetupProgress();
+
+    if (setupUnsupported) {
+      $("setup-loading").hidden = true;
+      renderInlineAlert($("setup-error"), null);
+      groups.replaceChildren(
+        element("p", "empty-note", "This Velvet Brain version does not expose the /api/v1/setup wizard yet."),
+      );
+      return;
+    }
+    if (!setupStatus) {
+      groups.replaceChildren();
+      return;
+    }
+
+    const { slots, catalogSlots, debridSlots } = computeEssentials(setupStatus);
+    const primaryCatalog = catalogSlots.find((s) => s.slot === "tmdb") || catalogSlots[0] || null;
+    const optionalCatalog = catalogSlots.filter((s) => s !== primaryCatalog);
+    const primaryDebrid = debridSlots.find((s) => s.slot === "realdebrid") || debridSlots[0] || null;
+    const otherDebrid = debridSlots.filter((s) => s !== primaryDebrid);
+    const extraSlots = slots.filter((s) => s.role !== "catalog" && s.role !== "debrid");
+
+    slotCardNodes.clear();
+    const fragments = [];
+
+    const makeCard = (slot, isPrimary) => {
+      const card = element("article", "slot-card");
+      populateSlotCard(card, slot, { isPrimary });
+      slotCardNodes.set(slot.slot, { card, isPrimary });
+      return card;
+    };
+
+    if (catalogSlots.length > 0) {
+      const section = element("section", "setup-section");
+      const head = element("div", "setup-section-head");
+      head.append(
+        element("h3", "setup-section-title", "Catalog & Metadata"),
+        element("span", "setup-section-sub", "Movies, TV & artwork"),
+      );
+      section.append(head);
+      if (primaryCatalog) section.append(makeCard(primaryCatalog, true));
+      if (optionalCatalog.length > 0) {
+        const details = element("details", "panel setup-optional");
+        details.open = optionalCatalogOpen;
+        details.addEventListener("toggle", () => { optionalCatalogOpen = details.open; });
+
+        const summary = element("summary", "setup-optional-summary");
+        summary.addEventListener("click", () => haptic(6));
+        const left = element("span", "setup-optional-left");
+        left.append(element("span", "setup-optional-title", "Optional catalog providers"));
+        const configuredCount = optionalCatalog.filter((s) => s.configured).length;
+        const metaText = configuredCount > 0
+          ? `${configuredCount} of ${optionalCatalog.length} configured`
+          : optionalCatalog.map((s) => s.label).join(", ");
+        left.append(element("span", "setup-optional-meta", metaText));
+        summary.append(left);
+
+        const optList = element("div", "setup-optional-list");
+        for (const slot of optionalCatalog) optList.append(makeCard(slot, false));
+        details.append(summary, optList);
+        section.append(details);
+      }
+      fragments.push(section);
+    }
+
+    if (debridSlots.length > 0) {
+      const section = element("section", "setup-section");
+      const head = element("div", "setup-section-head");
+      head.append(
+        element("h3", "setup-section-title", "Debrid Streaming"),
+        element("span", "setup-section-sub", "At least one required"),
+      );
+      section.append(head);
+      if (primaryDebrid) section.append(makeCard(primaryDebrid, true));
+      for (const slot of otherDebrid) section.append(makeCard(slot, false));
+      fragments.push(section);
+    }
+
+    if (extraSlots.length > 0) {
+      const section = element("section", "setup-section");
+      const head = element("div", "setup-section-head");
+      head.append(element("h3", "setup-section-title", "Other Providers"));
+      section.append(head);
+      for (const slot of extraSlots) section.append(makeCard(slot, false));
+      fragments.push(section);
+    }
+
+    groups.replaceChildren(...fragments);
+  }
+
+  async function loadSetupStatus({ silent = false } = {}) {
+    const reqId = ++setupStatusReqId;
+    if (!silent && !setupStatus) {
+      $("setup-loading").hidden = false;
+      renderInlineAlert($("setup-error"), null);
+    }
+
+    try {
+      const data = await apiJson("/api/v1/setup/status", { timeoutMs: 12000 });
+      if (reqId !== setupStatusReqId) return;
+      setupUnsupported = false;
+      setupStatus = data;
+      for (const slot of Array.isArray(data?.slots) ? data.slots : []) {
+        if (slot && !slot.configured) {
+          const ui = slotUiState.get(slot.slot);
+          if (ui) ui.verified = false;
+        }
+      }
+      if (setupToken) setupTokenPromptReason = null;
+      $("setup-loading").hidden = true;
+      renderInlineAlert($("setup-error"), null);
+      updateBrainSubtitle(data);
+      updateSetupCue();
+      updateTokenGate();
+      if (setupSheet.open) {
+        // Avoid replacing DOM if user is actively typing inside a password field.
+        const activeInSetup = document.activeElement instanceof HTMLInputElement
+          && $("setup-groups").contains(document.activeElement);
+        if (activeInSetup) renderSetupProgress();
+        else renderSetupTab();
+      }
+    } catch (err) {
+      if (reqId !== setupStatusReqId) return;
+      $("setup-loading").hidden = true;
+      if (isUnsupportedError(err)) {
+        setupUnsupported = true;
+        setupStatus = null;
+        updateSetupCue();
+        if (!silent && setupSheet.open) renderSetupTab();
+        return;
+      }
+      if (handleSetupAuthFailure(err)) {
+        if (setupSheet.open) renderSetupTab();
+        return;
+      }
+      if (!silent) {
+        renderInlineAlert(
+          $("setup-error"),
+          err.detail || err.message || "Could not load setup status.",
+          err.hint || null,
+        );
+      }
+    }
+  }
+
+  /* ---------- Live Diagnostics & TV Audio Tuning ---------- */
+
+  function updateDeviceAudioSegmentInPlace(segment, selectedValue, busy) {
+    for (const btn of segment.querySelectorAll('[role="radio"]')) {
+      const checked = btn.dataset.audioOutput === selectedValue;
+      btn.setAttribute("aria-checked", String(checked));
+      btn.tabIndex = checked ? 0 : -1;
+      btn.disabled = busy;
+    }
+    if (!segment.querySelector('[role="radio"][aria-checked="true"]')) {
+      const first = segment.querySelector('[role="radio"]');
+      if (first) first.tabIndex = 0;
+    }
+  }
+
+  async function updateDeviceAudioProfile(device, nextAudio, segment, feedbackNode) {
+    const id = device.device_id;
+    const current = device.telemetry?.audio_output ?? device.audio_output ?? null;
+    if (deviceAudioBusy.has(id) || current === nextAudio) return;
+
+    deviceAudioBusy.add(id);
+    deviceAudioFeedback.delete(id);
+    updateDeviceAudioSegmentInPlace(segment, nextAudio, true);
+    feedbackNode.hidden = true;
+
+    try {
+      await apiJson(`/api/v1/devices/${encodeURIComponent(id)}/profile`, {
+        method: "POST",
+        body: { audio_output: nextAudio },
+        timeoutMs: 12000,
+      });
+      if (!device.telemetry) device.telemetry = {};
+      device.telemetry.audio_output = nextAudio;
+      const label = AUDIO_PROFILES.find((p) => p.value === nextAudio)?.label || nextAudio;
+      haptic(12);
+      toast(`${device.name || "TV"} audio: ${label}`);
+      deviceAudioFeedback.set(id, { state: "ok", message: `Audio profile updated to ${label}.` });
+      feedbackNode.dataset.state = "ok";
+      feedbackNode.hidden = false;
+      feedbackNode.replaceChildren(element("span", "", `Audio profile updated to ${label}.`));
+    } catch (err) {
+      updateDeviceAudioSegmentInPlace(segment, current, false);
+      if (!handleSetupAuthFailure(err)) {
+        const msg = err.detail || err.message || "Could not update audio profile.";
+        deviceAudioFeedback.set(id, { state: "error", message: msg, hint: err.hint || null });
+        feedbackNode.dataset.state = "error";
+        feedbackNode.hidden = false;
+        feedbackNode.replaceChildren(element("span", "", msg));
+        if (err.hint) feedbackNode.append(element("span", "slot-feedback-hint", err.hint));
+      }
+      deviceAudioBusy.delete(id);
+      return;
+    }
+
+    deviceAudioBusy.delete(id);
+    updateDeviceAudioSegmentInPlace(segment, nextAudio, false);
+  }
+
+  function renderDiagnostics() {
+    const container = $("diag-content");
+    const copyBtn = $("diag-copy");
+    const tabBadge = $("tab-diag-badge");
+
+    if (!diagnosticsData) {
+      copyBtn.disabled = true;
+      container.replaceChildren();
+      return;
+    }
+
+    copyBtn.disabled = false;
+    const d = diagnosticsData;
+    const overall = formatStatusPill(d.status === "ok" ? "healthy" : (d.status || "healthy"), d.status === "ok");
+    tabBadge.hidden = false;
+    tabBadge.dataset.tone = overall.tone;
+    setText(tabBadge, d.status === "ok" ? "OK" : overall.label);
+
+    const cards = [];
+
+    // 1. Brain health summary
+    const summaryCard = element("section", "diag-card");
+    const summaryHead = element("div", "diag-card-head");
+    const titleWrap = element("div", "slot-name-row");
+    titleWrap.append(element("h3", "diag-card-title", d.brain_name || "Velvet Brain"));
+    if (d.version) titleWrap.append(element("span", "version-tag", `v${d.version}`));
+    const overallPill = element("span", "status-pill", overall.label);
+    overallPill.dataset.tone = overall.tone;
+    summaryHead.append(titleWrap, overallPill);
+    summaryCard.append(summaryHead);
+
+    const facts = element("dl", "facts");
+    if (Number.isFinite(d.uptime_secs)) fact(facts, "Uptime", uptime(d.uptime_secs));
+    if (d.ranker) fact(facts, "Ranker", d.ranker);
+    if (d.lan_url) fact(facts, "LAN", d.lan_url);
+    if (d.tailscale_url) fact(facts, "Tailscale", d.tailscale_url);
+    fact(facts, "Auth", d.require_auth ? "Token required" : "Open LAN");
+    const plugins = Array.isArray(d.plugins) ? d.plugins : [];
+    fact(facts, "Plugins", `${plugins.length} loaded`);
+    summaryCard.append(facts);
+
+    if (plugins.length > 0) {
+      const pluginDetails = element("details", "panel setup-optional");
+      const pluginSummary = element("summary", "setup-optional-summary");
+      pluginSummary.addEventListener("click", () => haptic(6));
+      const left = element("span", "setup-optional-left");
+      left.append(
+        element("span", "setup-optional-title", "Loaded plugins"),
+        element("span", "setup-optional-meta", `${plugins.length}`),
+      );
+      pluginSummary.append(left);
+
+      const pluginList = element("ul", "plugin-list");
+      for (const p of plugins) {
+        const li = element("li", "plugin-item");
+        const nameText = p.version ? `${p.name || p.id} · v${p.version}` : (p.name || p.id || "Plugin");
+        li.append(element("span", "", nameText));
+        if (Array.isArray(p.roles) && p.roles.length > 0) {
+          const roles = element("span", "plugin-roles");
+          for (const role of p.roles) roles.append(element("span", "micro-chip", role));
+          li.append(roles);
+        }
+        pluginList.append(li);
+      }
+      pluginDetails.append(pluginSummary, pluginList);
+      summaryCard.append(pluginDetails);
+    }
+    cards.push(summaryCard);
+
+    // 2. Suggested next steps
+    const nextSteps = Array.isArray(d.next_steps) ? d.next_steps.filter(Boolean) : [];
+    if (nextSteps.length > 0) {
+      const stepsCard = element("section", "diag-card");
+      const stepsHead = element("div", "diag-card-head");
+      stepsHead.append(element("h3", "diag-card-title", "Next steps"));
+      if (d.status === "needs_setup") {
+        const jump = element("button", "text-button compact-link", "Open Setup");
+        jump.type = "button";
+        jump.addEventListener("click", () => {
+          haptic();
+          setActiveSetupTab("setup", { load: true, focus: true });
+        });
+        stepsHead.append(jump);
+      }
+      const ol = element("ol", "next-steps-list");
+      for (const step of nextSteps) ol.append(element("li", "", String(step)));
+      stepsCard.append(stepsHead, ol);
+      cards.push(stepsCard);
+    }
+
+    // 3. Providers status
+    const providers = Array.isArray(d.providers) ? d.providers : [];
+    const provCard = element("section", "diag-card");
+    const provHead = element("div", "diag-card-head");
+    provHead.append(
+      element("h3", "diag-card-title", "Providers"),
+      element("span", "diag-card-sub", diagnosticsProbed ? "Live check" : "Cached status"),
+    );
+    provCard.append(provHead);
+    if (providers.length === 0) {
+      provCard.append(element("p", "empty-note", "No providers reported by brain."));
+    } else {
+      const list = element("ul", "diag-list");
+      for (const p of providers) {
+        const li = element("li", "diag-row");
+        const top = element("div", "diag-row-top");
+        const nameWrap = element("span");
+        nameWrap.append(element("span", "diag-row-name", p.label || p.slot));
+        if (p.role) nameWrap.append(element("span", "diag-row-role", p.role));
+        const info = formatStatusPill(p.status, p.configured);
+        const pill = element("span", "status-pill", info.label);
+        pill.dataset.tone = info.tone;
+        top.append(nameWrap, pill);
+        li.append(top);
+        if (p.message) li.append(element("p", "diag-row-msg", p.message));
+        if (p.hint) li.append(element("p", "diag-row-hint", p.hint));
+        list.append(li);
+      }
+      provCard.append(list);
+    }
+    cards.push(provCard);
+
+    // 4. Connected TVs & Audio Tuning
+    const diagDevices = Array.isArray(d.devices) ? d.devices : [];
+    const tvCard = element("section", "diag-card");
+    const tvHead = element("div", "diag-card-head");
+    tvHead.append(
+      element("h3", "diag-card-title", "Connected TVs & Audio"),
+      element("span", "diag-card-sub", `${diagDevices.length} device${diagDevices.length === 1 ? "" : "s"}`),
+    );
+    tvCard.append(tvHead);
+
+    if (diagDevices.length === 0) {
+      tvCard.append(element("p", "empty-note", "No TVs connected yet. Open Velvet on a TV on this network."));
+    } else {
+      for (const dev of diagDevices) {
+        const box = element("article", "tv-diag-card");
+        const head = element("div", "diag-row-top");
+        head.append(element("span", "diag-row-name", dev.name || dev.device_id || "TV"));
+        const onlinePill = element("span", "status-pill", dev.online ? "Online" : "Offline");
+        onlinePill.dataset.tone = dev.online ? "ok" : "muted";
+        head.append(onlinePill);
+        box.append(head);
+
+        const metaParts = [dev.model, dev.screen ? `Screen: ${dev.screen}` : null].filter(Boolean);
+        if (metaParts.length > 0) box.append(element("p", "tv-diag-meta", metaParts.join(" · ")));
+
+        const t = dev.telemetry || null;
+        if (t) {
+          const chips = element("div", "telemetry-chips");
+          if (Number(t.width) > 0 && Number(t.height) > 0) {
+            const res = t.width >= 3840 ? `4K (${t.width}×${t.height})` : `${t.width}×${t.height}`;
+            const chip = element("span", "micro-chip", res);
+            chip.dataset.tone = "accent";
+            chips.append(chip);
+          }
+          if (t.video_codec) chips.append(element("span", "micro-chip", t.video_codec));
+          if (t.audio_codec) chips.append(element("span", "micro-chip", t.audio_codec));
+          if (Number.isFinite(t.dropped_frames)) {
+            const dropped = element("span", "micro-chip", `${t.dropped_frames} dropped`);
+            if (t.dropped_frames > 0) dropped.dataset.tone = "warn";
+            chips.append(dropped);
+          }
+          if (chips.childElementCount > 0) box.append(chips);
+
+          if (t.last_error) {
+            const errBox = element("div", "telemetry-error");
+            errBox.setAttribute("role", "status");
+            errBox.append(svgIcon("i-alert"), element("span", "", `Last error: ${t.last_error}`));
+            box.append(errBox);
+          }
+        }
+
+        // 3-way audio profile selector
+        if (dev.device_id) {
+          const audioBlock = element("div", "audio-profile-block");
+          const audioLabelId = `audio-label-${dev.device_id}`;
+          const audioLabel = element("span", "audio-profile-label", "Audio output profile");
+          audioLabel.id = audioLabelId;
+
+          const segment = element("div", "audio-segment");
+          segment.setAttribute("role", "radiogroup");
+          segment.setAttribute("aria-labelledby", audioLabelId);
+
+          const fb = element("div", "slot-feedback");
+          fb.setAttribute("role", "status");
+          const existingFb = deviceAudioFeedback.get(dev.device_id);
+          if (existingFb) {
+            fb.dataset.state = existingFb.state;
+            fb.append(element("span", "", existingFb.message));
+            if (existingFb.hint) fb.append(element("span", "slot-feedback-hint", existingFb.hint));
+          } else {
+            fb.hidden = true;
+          }
+
+          const currentAudio = t?.audio_output ?? dev.audio_output ?? null;
+          const isBusy = deviceAudioBusy.has(dev.device_id);
+
+          for (const opt of AUDIO_PROFILES) {
+            const btn = element("button", "audio-option", opt.label);
+            btn.type = "button";
+            btn.setAttribute("role", "radio");
+            btn.dataset.audioOutput = opt.value;
+            const checked = currentAudio === opt.value;
+            btn.setAttribute("aria-checked", String(checked));
+            btn.tabIndex = checked ? 0 : -1;
+            btn.disabled = isBusy;
+            btn.addEventListener("click", () => {
+              haptic();
+              updateDeviceAudioProfile(dev, opt.value, segment, fb);
+            });
+            segment.append(btn);
+          }
+          if (!segment.querySelector('[role="radio"][aria-checked="true"]')) {
+            const first = segment.querySelector('[role="radio"]');
+            if (first) first.tabIndex = 0;
+          }
+          radioKeys(segment);
+
+          audioBlock.append(audioLabel, segment, fb);
+          box.append(audioBlock);
+        }
+
+        tvCard.append(box);
+      }
+    }
+    cards.push(tvCard);
+
+    // 5. Recent Stream Resolves
+    const resolves = Array.isArray(d.recent_resolves) ? d.recent_resolves : [];
+    const resCard = element("section", "diag-card");
+    const resHead = element("div", "diag-card-head");
+    resHead.append(
+      element("h3", "diag-card-title", "Recent stream resolves"),
+      element("span", "diag-card-sub", `${resolves.length}`),
+    );
+    resCard.append(resHead);
+
+    if (resolves.length === 0) {
+      resCard.append(element("p", "empty-note", "No recent stream resolves recorded."));
+    } else {
+      const list = element("ul", "diag-list");
+      for (const item of resolves) {
+        const li = element("li", "resolve-item");
+        const head = element("div", "resolve-head");
+        head.append(element("span", "resolve-title", item.title || item.media_id || "Unknown title"));
+        if (Number.isFinite(item.elapsed_ms)) {
+          head.append(element("span", "resolve-ms", `${Math.round(item.elapsed_ms)} ms`));
+        }
+        li.append(head);
+
+        const meta = element("div", "resolve-meta");
+        if (Number.isFinite(item.cached_count) || Number.isFinite(item.candidate_count)) {
+          meta.append(element("span", "", `${item.cached_count ?? 0}/${item.candidate_count ?? 0} cached`));
+        }
+        if (Number.isFinite(item.selected_score)) {
+          meta.append(element("span", "", `Score ${item.selected_score}`));
+        }
+        if (item.timestamp) {
+          const ts = formatTimestamp(item.timestamp);
+          if (ts) meta.append(element("span", "", ts));
+        }
+        if (meta.childElementCount > 0) li.append(meta);
+
+        if (item.error) {
+          li.append(element("p", "resolve-error", item.error));
+        } else if (item.selected_title) {
+          li.append(element("p", "resolve-selected", item.selected_title));
+        }
+        list.append(li);
+      }
+      resCard.append(list);
+    }
+    cards.push(resCard);
+
+    container.replaceChildren(...cards);
+  }
+
+  async function loadDiagnostics({ probe = false } = {}) {
+    const reqId = ++diagnosticsReqId;
+    const probeBtn = $("diag-probe");
+    const probeLabel = $("diag-probe-label");
+
+    if (probe) {
+      diagnosticsProbing = true;
+      probeBtn.disabled = true;
+      probeBtn.setAttribute("aria-busy", "true");
+      setText(probeLabel, "Checking providers…");
+    } else if (!diagnosticsData) {
+      $("diag-loading").hidden = false;
+    }
+    renderInlineAlert($("diag-error"), null);
+
+    try {
+      const path = probe ? "/api/v1/diagnostics?probe=1" : "/api/v1/diagnostics";
+      const data = await apiJson(path, { timeoutMs: probe ? 30000 : 12000 });
+      if (reqId !== diagnosticsReqId) return;
+      diagnosticsData = data;
+      if (probe) diagnosticsProbed = true;
+      if (setupToken) setupTokenPromptReason = null;
+      $("diag-loading").hidden = true;
+      updateBrainSubtitle(data);
+      updateTokenGate();
+      renderDiagnostics();
+      if (probe) {
+        haptic(12);
+        toast("Live provider checks complete");
+      }
+    } catch (err) {
+      if (reqId !== diagnosticsReqId) return;
+      $("diag-loading").hidden = true;
+      if (handleSetupAuthFailure(err)) return;
+      if (isUnsupportedError(err)) {
+        renderInlineAlert(
+          $("diag-error"),
+          "Live diagnostics are not available on this brain build.",
+          "Basic brain details are still available in Phone Pairing.",
+        );
+        return;
+      }
+      renderInlineAlert(
+        $("diag-error"),
+        err.detail || err.message || "Could not load diagnostics.",
+        err.hint || null,
+      );
+    } finally {
+      if (reqId === diagnosticsReqId && probe) {
+        diagnosticsProbing = false;
+        probeBtn.disabled = false;
+        probeBtn.removeAttribute("aria-busy");
+        setText(probeLabel, "Run live provider checks");
+      }
+    }
+  }
+
+  /* ---------- Setup & Diagnostics event wiring ---------- */
+
+  $("open-setup").addEventListener("click", () => {
+    haptic();
+    openSetupSheet("setup");
+  });
+
+  $("setup-banner-open").addEventListener("click", () => {
+    haptic();
+    openSetupSheet("setup");
+  });
+
+  $("setup-banner-dismiss").addEventListener("click", () => {
+    haptic(6);
+    setupBannerDismissed = true;
+    writeSession("velvet.setup_banner_dismissed", "1");
+    updateSetupCue();
+  });
+
+  const setupTabs = $("setup-tabs");
+  for (const tabBtn of setupTabs.querySelectorAll('[role="tab"]')) {
+    tabBtn.addEventListener("click", () => {
+      haptic(6);
+      setActiveSetupTab(tabBtn.dataset.tab, { load: true, focus: false });
+    });
+  }
+  setupTabs.addEventListener("keydown", (event) => {
+    const tabs = [...setupTabs.querySelectorAll('[role="tab"]')];
+    const index = tabs.indexOf(document.activeElement);
+    if (index < 0) return;
+    let nextIndex = -1;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") nextIndex = (index + 1) % tabs.length;
+    else if (event.key === "ArrowLeft" || event.key === "ArrowUp") nextIndex = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = tabs.length - 1;
+    if (nextIndex < 0) return;
+    event.preventDefault();
+    haptic(6);
+    setActiveSetupTab(tabs[nextIndex].dataset.tab, { load: true, focus: true });
+  });
+
+  $("setup-token-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    haptic();
+    const input = $("setup-token-input");
+    const val = input.value.trim();
+    if (!val) {
+      input.setAttribute("aria-invalid", "true");
+      const errNode = $("setup-token-error");
+      errNode.hidden = false;
+      setText(errNode, "Paste a setup token first.");
+      input.focus();
+      return;
+    }
+    setSetupToken(val);
+    input.value = "";
+    input.removeAttribute("aria-invalid");
+    setupTokenPromptReason = null;
+    updateTokenGate();
+    toast("Setup session unlocked");
+    if (activeSetupTab === "diagnostics") {
+      loadDiagnostics({ probe: false });
+      loadSetupStatus({ silent: true });
+    } else {
+      loadSetupStatus({ silent: false });
+    }
+  });
+
+  $("setup-token-clear").addEventListener("click", () => {
+    haptic(6);
+    setSetupToken(null);
+    setupTokenPromptReason = null;
+    updateTokenGate();
+    toast("Setup token cleared");
+  });
+
+  $("diag-probe").addEventListener("click", () => {
+    if (diagnosticsProbing) return;
+    haptic();
+    loadDiagnostics({ probe: true });
+  });
+
+  $("diag-copy").addEventListener("click", async () => {
+    if (!diagnosticsData) return;
+    haptic();
+    const ok = await copyString(JSON.stringify(diagnosticsData, null, 2));
+    toast(ok ? "Diagnostics JSON copied" : "Could not copy diagnostics JSON.");
+  });
+
+  setupSheet.addEventListener("close", () => {
+    cancelAllOAuth();
+    clearAllSetupPasswords();
+    if (/^#(setup|diagnostics)(\?|$|&)/i.test(location.hash)) {
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+  });
+
+  async function applyLocationIntent({ fromHashChange = false } = {}) {
+    const intent = parseLocationIntent(location.pathname, location.search, location.hash);
+    if (intent.setupToken) setSetupToken(intent.setupToken);
+    if (intent.shouldReplace) {
+      history.replaceState(null, "", intent.cleanUrl);
+    }
+    if (intent.pairCode) {
+      await exchangePairCode(intent.pairCode);
+      if (fromHashChange) {
+        reconnect();
+        loadPairing();
+      }
+    }
+    if (intent.openSetup) {
+      openSetupSheet(intent.initialTab);
+    }
+    return intent;
+  }
+
+  window.addEventListener("hashchange", () => {
+    applyLocationIntent({ fromHashChange: true });
+  });
+
   /* ---------- Start ---------- */
 
   render();
-  pairFromHash().finally(connect);
+  applyLocationIntent({ fromHashChange: false }).then((intent) => {
+    connect();
+    if (!intent.openSetup) loadSetupStatus({ silent: true });
+  });
 })();
