@@ -1,12 +1,10 @@
-```text
-__     __   _            _
-\ \   / /__| |_   _____ | |_
- \ \ / / _ \ \ \ / / _ \| __|
-  \ V /  __/ |\ V /  __/| |_
-   \_/ \___|_| \_/ \___| \__|
-```
-
-# Velvet
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/velvet-wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/velvet-wordmark-light.svg">
+    <img alt="Velvet" src="assets/brand/velvet-wordmark-light.svg" width="240">
+  </picture>
+</h1>
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-5C1420.svg)](LICENSE)
 [![Brain: Rust · Turso · Wasmtime 51](https://img.shields.io/badge/brain-Rust%20%C2%B7%20Turso%20%C2%B7%20Wasmtime%2051-12100E.svg)](docs/ARCHITECTURE.md)
