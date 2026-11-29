@@ -485,10 +485,12 @@ impl PluginHost {
 
         let mut seen_ids = HashSet::new();
         let mut live_artifacts = HashSet::new();
+        let mut compiled_fresh = false;
         for (_, path, component) in compiled {
             let component = match component {
-                Ok((c, artifact)) => {
+                Ok((c, artifact, fresh)) => {
                     live_artifacts.extend(artifact);
+                    compiled_fresh |= fresh;
                     c
                 }
                 Err(e) => {
@@ -510,6 +512,11 @@ impl PluginHost {
         }
         if let Some(cache_dir) = &cache_dir {
             prune_cache_dir(cache_dir, &live_artifacts);
+        }
+        if compiled_fresh {
+            // Cranelift's working set is freed by now but glibc keeps it
+            // mapped; hand it back so a cold boot settles at warm-boot RSS.
+            release_freed_heap();
         }
 
         let mut catalogs: Vec<_> = inner
@@ -1150,17 +1157,18 @@ fn prepare_cache_dir(dir: &Path) -> Result<()> {
 /// SHA-256 of the component bytes + [`engine_compat_tag`]. On a miss (or any
 /// deserialize error: truncated file, version skew) the component is compiled
 /// once with Cranelift, written atomically (temp + rename), and memory-mapped
-/// from the cache. Returns the component and the artifact path it used.
+/// from the cache. Returns the component, the artifact path it used, and
+/// whether Cranelift ran.
 fn compile_cached(
     engine: &Engine,
     path: &Path,
     cache_dir: Option<&Path>,
     compat: &str,
-) -> Result<(Component, Option<PathBuf>)> {
+) -> Result<(Component, Option<PathBuf>, bool)> {
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let Some(cache_dir) = cache_dir else {
         let component = Component::new(engine, &bytes).map_err(|e| anyhow!("{e:#}"))?;
-        return Ok((component, None));
+        return Ok((component, None, true));
     };
     let digest = sha2::Sha256::digest(&bytes);
     let artifact = cache_dir.join(format!("{}-{compat}.{CWASM_EXT}", hex(&digest[..16])));
@@ -1172,7 +1180,7 @@ fn compile_cached(
         match unsafe { Component::deserialize_file(engine, &artifact) } {
             Ok(component) => {
                 tracing::debug!(path = %path.display(), artifact = %artifact.display(), "loaded precompiled plugin");
-                return Ok((component, Some(artifact)));
+                return Ok((component, Some(artifact), false));
             }
             Err(e) => {
                 tracing::warn!(artifact = %artifact.display(), error = %format!("{e:#}"), "stale plugin artifact; recompiling");
@@ -1184,14 +1192,28 @@ fn compile_cached(
     match write_artifact(&artifact, &serialized) {
         // SAFETY: as above; we just wrote this artifact from this engine.
         Ok(()) => match unsafe { Component::deserialize_file(engine, &artifact) } {
-            Ok(component) => return Ok((component, Some(artifact))),
+            Ok(component) => return Ok((component, Some(artifact), true)),
             Err(e) => tracing::warn!(artifact = %artifact.display(), error = %format!("{e:#}"), "fresh plugin artifact unreadable"),
         },
         Err(e) => tracing::warn!(artifact = %artifact.display(), error = %e, "failed to cache plugin artifact"),
     }
     // SAFETY: `serialized` came from `precompile_component` on this engine.
     let component = unsafe { Component::deserialize(engine, &serialized) }.map_err(|e| anyhow!("{e:#}"))?;
-    Ok((component, None))
+    Ok((component, None, true))
+}
+
+/// Return freed heap pages to the OS (glibc only; a no-op elsewhere).
+fn release_freed_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: glibc's malloc_trim takes no pointers and is thread-safe.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
 }
 
 fn write_artifact(path: &Path, bytes: &[u8]) -> Result<()> {
