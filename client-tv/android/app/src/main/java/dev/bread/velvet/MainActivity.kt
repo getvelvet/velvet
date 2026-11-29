@@ -1999,10 +1999,15 @@ class MainActivity :
     }
 
     private fun handlePlaybackOverlayState(command: EngineCommand.PlaybackOverlayState) {
+        val closedOverlay = (playbackOverlayTrayOpen && !command.trayOpen) ||
+            (playbackOverlayUpNext && !command.upNextVisible)
         playbackOverlayTrayOpen = command.trayOpen
         playbackOverlayUpNext = command.upNextVisible
         playbackOverlayPostEpisode = command.postEpisodeActive
         val needsArt = playbackOverlayTrayOpen || playbackOverlayUpNext || playbackOverlayPostEpisode
+        if (closedOverlay && !needsArt && !engineOsdVisible) {
+            lastInputAt = Long.MIN_VALUE / 2
+        }
         if (!needsArt && playback.mode != VelvetPlaybackController.Mode.MEDIA && !replacingEpisodePlayback && !playPending) {
             playbackQueue = null
             playbackQueueGeneration++

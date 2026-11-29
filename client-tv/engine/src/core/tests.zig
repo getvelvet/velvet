@@ -1962,6 +1962,33 @@ test "Episode Tray handles season switching, source picker handoff, playback jum
     app.onDpad(.select);
     try std.testing.expect(!app.episode_tray.open);
     try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":2,\"episode\":2,\"mark_current_watched\":false");
+
+    // Multi-season tray: Up from seasons strip closes the tray back to video
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.onDpad(.down);
+    try std.testing.expect(app.episode_tray.open);
+    app.onDpad(.up); // episodes -> seasons
+    try std.testing.expectEqual(types.FocusZone.playback_tray_seasons, app.focus_zone);
+    app.onDpad(.up); // seasons -> closes tray
+    try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+
+    // Single-season tray: Up directly from episodes closes the tray back to video
+    const single_season_queue =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\"current_season":1,"current_episode":1,"episode_title":"Pilot","credits_window_secs":75.0,"ended":false,
+        \\"seasons":[{"season_number":1,"name":"Season 1","episode_count":2}],
+        \\"loaded_season":1,"episodes":[{"season":1,"episode":1,"title":"Pilot"},{"season":1,"episode":2,"title":"Second"}]}
+    ;
+    try app.setPlaybackQueueJson(single_season_queue);
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.onDpad(.down);
+    try std.testing.expect(app.episode_tray.open);
+    app.onDpad(.up);
+    try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
 }
 
 test "Post-Episode Waiting Slate counts down 8s, cancels on input, handles finale, and skips manual stop" {

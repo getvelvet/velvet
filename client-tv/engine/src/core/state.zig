@@ -3107,6 +3107,7 @@ pub const AppState = struct {
                     }
                     self.focus_zone = .playback_tray_episodes;
                 },
+                .up => self.closeEpisodeTray(),
                 else => {},
             }
             return;
@@ -3124,6 +3125,8 @@ pub const AppState = struct {
             },
             .up => if (q.seasons.len > 1) {
                 self.focus_zone = .playback_tray_seasons;
+            } else {
+                self.closeEpisodeTray();
             },
             .select => {
                 if (en == 0 or self.episode_tray.loading_season != null) return;
