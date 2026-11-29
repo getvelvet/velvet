@@ -101,4 +101,29 @@ class VelvetSubtitleViewTest {
         assertTrue("Bitmap cue should render in lifted zone", Color.alpha(px) > 0)
         assertTrue("Warm ivory dimming keeps R >= B", Color.red(px) >= Color.blue(px))
     }
+
+    @Test
+    fun glassOpacityScalesPlateDensityAndPositionShiftsRestingBaseline() {
+        fun renderWith(settings: CaptionSettings): Bitmap {
+            val ctx = RuntimeEnvironment.getApplication()
+            val view = VelvetSubtitleView(ctx)
+            view.layout(0, 0, 1920, 1080)
+            view.setSettings(settings.copy(reducedMotion = true))
+            view.setCues(listOf(Cue.Builder().setText("Test caption line").build()))
+            val out = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+            out.eraseColor(Color.TRANSPARENT)
+            view.draw(Canvas(out))
+            return out
+        }
+
+        val subtle = renderWith(CaptionSettings(style = CaptionStyle.GLASS, opacity = CaptionOpacity.SUBTLE))
+        val solid = renderWith(CaptionSettings(style = CaptionStyle.GLASS, opacity = CaptionOpacity.SOLID))
+        assertTrue(
+            "SOLID Glass plate should be denser than SUBTLE",
+            Color.alpha(solid.getPixel(960, 976)) > Color.alpha(subtle.getPixel(960, 976)),
+        )
+
+        val raised = renderWith(CaptionSettings(style = CaptionStyle.GLASS, position = CaptionPosition.RAISED))
+        assertTrue("RAISED caption sits above y=936", Color.alpha(raised.getPixel(960, 920)) > 0)
+    }
 }

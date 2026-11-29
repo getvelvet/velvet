@@ -39,6 +39,8 @@ interface EngineLink {
 
     fun setNavSound(sound: String) = Unit
 
+    fun setSettingsJson(json: String) = Unit
+
     /** A trailer the engine asked for is over, and it was not the engine that stopped it. */
     fun notifyTrailerStopped()
 
@@ -101,6 +103,8 @@ class VelvetEngineView(
     @Volatile private var subtitleSettingsDirty = false
     @Volatile private var navSound: String? = null
     @Volatile private var navSoundDirty = false
+    @Volatile private var settingsJson: String? = null
+    @Volatile private var settingsDirty = false
 
     // GL thread only.
     private var initialised = false
@@ -175,6 +179,12 @@ class VelvetEngineView(
         if (sound == navSound) return
         navSound = sound
         navSoundDirty = true
+    }
+
+    override fun setSettingsJson(json: String) {
+        if (json == settingsJson) return
+        settingsJson = json
+        settingsDirty = true
     }
 
     /**
@@ -253,6 +263,7 @@ class VelvetEngineView(
             playbackDirty = playback != null
             subtitleSettingsDirty = subtitleSettings != null
             navSoundDirty = navSound != null
+            settingsDirty = settingsJson != null
             if (recreated) main.post { listener.onEngineRecreated() }
         }
     }
@@ -290,6 +301,10 @@ class VelvetEngineView(
             if (navSoundDirty) {
                 navSoundDirty = false
                 navSound?.let { VelvetNativeBridge.nativeSetNavSound(it) }
+            }
+            if (settingsDirty) {
+                settingsDirty = false
+                settingsJson?.let { VelvetNativeBridge.nativeSetSettingsJson(it) }
             }
             while (true) (ops.poll() ?: break).invoke()
             uploadWithinBudget()

@@ -477,3 +477,86 @@ pub fn parsePairingInfo(allocator: std.mem.Allocator, json_bytes: []const u8) !t
     info.remote_url = try allocator.dupe(u8, getStrRaw(root, "remote_url"));
     return info;
 }
+
+pub const SettingsPatch = struct {
+    audio_output: ?types.AudioOutputSetting = null,
+    resolved_audio_output: ?types.AudioOutputSetting = null,
+    audio_lang: ?types.AudioLanguagePref = null,
+    nav_sound: ?types.NavSound = null,
+    seek_step: ?types.SeekStep = null,
+    instant_trailer: ?bool = null,
+    reduced_motion: ?bool = null,
+
+    sub_default: ?types.SubtitleDefaultMode = null,
+    sub_lang: ?types.SubtitleLanguagePref = null,
+    sub_style: ?types.SubtitleStyle = null,
+    sub_opacity: ?types.SubtitleOpacity = null,
+    sub_size: ?types.SubtitleSize = null,
+    sub_position: ?types.SubtitlePosition = null,
+    sub_stream_styling: ?types.StreamStyling = null,
+    sub_speaker_sfx: ?bool = null,
+
+    has_runtime: bool = false,
+    runtime: types.RuntimeInfo = .{},
+};
+
+fn getBoolOpt(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .bool => |b| b,
+        else => null,
+    };
+}
+
+/// Parses a partial or full Settings + Runtime JSON payload from the Android shell.
+pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) !SettingsPatch {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSettingsPayload;
+    const o = parsed.value.object;
+
+    var patch = SettingsPatch{};
+    if (getStr(o, "audio_output")) |s| patch.audio_output = types.AudioOutputSetting.fromWire(s);
+    if (getStr(o, "resolved_audio_output")) |s| {
+        if (types.AudioOutputSetting.fromWire(s)) |a| {
+            if (a != .auto) patch.resolved_audio_output = a;
+        }
+    }
+    if (getStr(o, "audio_lang")) |s| patch.audio_lang = types.AudioLanguagePref.fromWire(s);
+    if (getStr(o, "nav_sound")) |s| patch.nav_sound = types.NavSound.fromWire(s);
+    if (getU64(o, "seek_step_secs")) |n| patch.seek_step = types.SeekStep.fromSecs(n);
+    patch.instant_trailer = getBoolOpt(o, "instant_trailer");
+    patch.reduced_motion = getBoolOpt(o, "reduced_motion");
+
+    if (getStr(o, "sub_default")) |s| patch.sub_default = types.SubtitleDefaultMode.fromWire(s);
+    if (getStr(o, "sub_lang")) |s| patch.sub_lang = types.SubtitleLanguagePref.fromWire(s);
+    if (getStr(o, "sub_style")) |s| patch.sub_style = types.SubtitleStyle.fromWire(s);
+    if (getStr(o, "sub_opacity")) |s| patch.sub_opacity = types.SubtitleOpacity.fromWire(s);
+    if (getStr(o, "sub_size")) |s| patch.sub_size = types.SubtitleSize.fromWire(s);
+    if (getStr(o, "sub_position")) |s| patch.sub_position = types.SubtitlePosition.fromWire(s);
+    if (getStr(o, "sub_stream_styling")) |s| patch.sub_stream_styling = types.StreamStyling.fromWire(s);
+    patch.sub_speaker_sfx = getBoolOpt(o, "sub_speaker_sfx");
+
+    if (o.get("brain_url") != null or o.get("brain_reachable") != null or o.get("device_model") != null or o.get("app_version") != null) {
+        patch.has_runtime = true;
+        if (o.get("brain_url") != null) patch.runtime.setBrainUrl(getStrRaw(o, "brain_url"));
+        if (o.get("brain_error") != null) patch.runtime.setBrainError(getStrRaw(o, "brain_error"));
+        if (getBoolOpt(o, "brain_reachable")) |b| {
+            patch.runtime.brain_reachable = b;
+            patch.runtime.brain_status_known = true;
+        }
+        if (getBoolOpt(o, "brain_socket_open")) |b| {
+            patch.runtime.brain_socket_open = b;
+            patch.runtime.brain_status_known = true;
+        }
+        if (getStr(o, "device_name")) |s| patch.runtime.setDeviceName(s);
+        if (getStr(o, "device_model")) |s| patch.runtime.setDeviceModel(s);
+        if (getStr(o, "device_id")) |s| patch.runtime.setDeviceId(s);
+        if (getStr(o, "max_resolution")) |s| patch.runtime.setMaxResolution(s);
+        if (getStr(o, "codecs")) |s| patch.runtime.setCodecs(s);
+        if (getStr(o, "app_version")) |s| patch.runtime.setAppVersion(s);
+        if (getU64(o, "max_bitrate_mbps")) |n| patch.runtime.max_bitrate_mbps = @intCast(@min(n, 65535));
+        if (patch.resolved_audio_output) |r| patch.runtime.resolved_audio_output = r;
+    }
+    return patch;
+}

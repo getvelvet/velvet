@@ -391,6 +391,7 @@ pub const FocusZone = enum {
     top_tabs,
     category_strip,
     content_grid,
+    settings_tabs,
     search_keyboard,
     search_filters,
     search_results,
@@ -400,6 +401,73 @@ pub const FocusZone = enum {
     source_picker,
     pairing_modal,
     playback_osd,
+};
+
+pub const SettingsTab = enum(usize) {
+    playback = 0,
+    subtitles = 1,
+    remote = 2,
+    system = 3,
+
+    pub const count: usize = 4;
+
+    pub fn label(self: SettingsTab) []const u8 {
+        return switch (self) {
+            .playback => "Playback & Audio",
+            .subtitles => "Subtitles",
+            .remote => "Remote & Brain",
+            .system => "System",
+        };
+    }
+};
+
+pub const SettingsRowId = enum {
+    // Playback & Audio
+    audio_output,
+    audio_lang,
+    nav_sound,
+    seek_step,
+    instant_trailer,
+    reduced_motion,
+    // Subtitles
+    sub_default,
+    sub_lang,
+    sub_style,
+    sub_opacity,
+    sub_size,
+    sub_position,
+    sub_stream_styling,
+    sub_speaker_sfx,
+    // Remote & Brain
+    phone_pairing,
+    reconnect_brain,
+    refresh_library,
+    // System
+    clear_cache,
+    reset_settings,
+    device_codecs,
+    about_velvet,
+
+    pub fn isTucked(self: SettingsRowId) bool {
+        return switch (self) {
+            .sub_lang, .sub_opacity, .sub_speaker_sfx => true,
+            else => false,
+        };
+    }
+
+    pub fn isAction(self: SettingsRowId) bool {
+        return switch (self) {
+            .phone_pairing, .reconnect_brain, .refresh_library, .clear_cache, .reset_settings => true,
+            else => false,
+        };
+    }
+
+    pub fn isReadOnly(self: SettingsRowId) bool {
+        return switch (self) {
+            .device_codecs, .about_velvet => true,
+            else => false,
+        };
+    }
 };
 
 pub const PairingInfo = struct {
@@ -830,6 +898,452 @@ pub const NavSound = enum(i32) {
             .champagne_pluck => .curtain_whisper,
             .off => .champagne_pluck,
         };
+    }
+};
+
+/// Audio output profile preference; `auto` follows the detected TV hardware preset.
+/// Concrete wire values mirror `velvet_proto::AudioOutputProfile` and `DeviceProfiles.kt::AudioOutput`.
+pub const AudioOutputSetting = enum {
+    auto,
+    optical_spdif,
+    hdmi_earc,
+    stereo_pcm,
+
+    pub fn wire(self: AudioOutputSetting) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .optical_spdif => "optical_spdif",
+            .hdmi_earc => "hdmi_earc",
+            .stereo_pcm => "stereo_pcm",
+        };
+    }
+
+    pub fn label(self: AudioOutputSetting) []const u8 {
+        return switch (self) {
+            .auto => "Auto",
+            .optical_spdif => "Optical S/PDIF",
+            .hdmi_earc => "HDMI eARC",
+            .stereo_pcm => "Stereo PCM",
+        };
+    }
+
+    pub fn shortLabel(self: AudioOutputSetting) []const u8 {
+        return switch (self) {
+            .auto => "Auto",
+            .optical_spdif => "Optical",
+            .hdmi_earc => "eARC",
+            .stereo_pcm => "Stereo",
+        };
+    }
+
+    pub fn description(self: AudioOutputSetting) []const u8 {
+        return switch (self) {
+            .auto => "Follows this TV's hardware preset and syncs it with your Velvet Brain.",
+            .optical_spdif => "Prioritizes AC-3 5.1, DTS, and PCM streams for clean optical passthrough without heavy TV transcode.",
+            .hdmi_earc => "Unlocks TrueHD Atmos, DTS-HD MA, and DD+ passthrough for eARC soundbars and AV receivers.",
+            .stereo_pcm => "Prefers crisp stereo PCM, AAC, and AC-3 mixes for TV speakers or 2.0 setups.",
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?AudioOutputSetting {
+        if (std.mem.eql(u8, s, "auto")) return .auto;
+        if (std.mem.eql(u8, s, "optical_spdif")) return .optical_spdif;
+        if (std.mem.eql(u8, s, "hdmi_earc")) return .hdmi_earc;
+        if (std.mem.eql(u8, s, "stereo_pcm")) return .stereo_pcm;
+        return null;
+    }
+
+    pub fn next(self: AudioOutputSetting) AudioOutputSetting {
+        return switch (self) {
+            .auto => .optical_spdif,
+            .optical_spdif => .hdmi_earc,
+            .hdmi_earc => .stereo_pcm,
+            .stereo_pcm => .auto,
+        };
+    }
+};
+
+pub const AudioLanguagePref = enum {
+    device_default,
+    original,
+    en,
+    ja,
+    es,
+    fr,
+
+    pub fn wire(self: AudioLanguagePref) []const u8 {
+        return switch (self) {
+            .device_default => "device_default",
+            .original => "original",
+            .en => "en",
+            .ja => "ja",
+            .es => "es",
+            .fr => "fr",
+        };
+    }
+
+    pub fn label(self: AudioLanguagePref) []const u8 {
+        return switch (self) {
+            .device_default => "Device default",
+            .original => "Original",
+            .en => "English",
+            .ja => "Japanese",
+            .es => "Spanish",
+            .fr => "French",
+        };
+    }
+
+    pub fn description(self: AudioLanguagePref) []const u8 {
+        return switch (self) {
+            .device_default => "Matches your TV's system language, falling back to English.",
+            .original => "Keeps the stream's default original audio track without forcing a dub.",
+            .en => "Prefers English audio tracks when multiple dubs are bundled.",
+            .ja => "Prefers Japanese audio tracks first, ideal for anime and Japanese cinema.",
+            .es => "Prefers Spanish audio tracks when available.",
+            .fr => "Prefers French audio tracks when available.",
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?AudioLanguagePref {
+        if (std.mem.eql(u8, s, "device_default")) return .device_default;
+        if (std.mem.eql(u8, s, "original")) return .original;
+        if (std.mem.eql(u8, s, "en")) return .en;
+        if (std.mem.eql(u8, s, "ja")) return .ja;
+        if (std.mem.eql(u8, s, "es")) return .es;
+        if (std.mem.eql(u8, s, "fr")) return .fr;
+        return null;
+    }
+
+    pub fn next(self: AudioLanguagePref) AudioLanguagePref {
+        return switch (self) {
+            .device_default => .original,
+            .original => .en,
+            .en => .ja,
+            .ja => .es,
+            .es => .fr,
+            .fr => .device_default,
+        };
+    }
+};
+
+pub const SeekStep = enum(u16) {
+    s10 = 10,
+    s15 = 15,
+    s30 = 30,
+
+    pub fn secs(self: SeekStep) u16 {
+        return @intFromEnum(self);
+    }
+
+    pub fn label(self: SeekStep) []const u8 {
+        return switch (self) {
+            .s10 => "10s",
+            .s15 => "15s",
+            .s30 => "30s",
+        };
+    }
+
+    pub fn fromSecs(n: u64) ?SeekStep {
+        return switch (n) {
+            10 => .s10,
+            15 => .s15,
+            30 => .s30,
+            else => null,
+        };
+    }
+
+    pub fn next(self: SeekStep) SeekStep {
+        return switch (self) {
+            .s10 => .s15,
+            .s15 => .s30,
+            .s30 => .s10,
+        };
+    }
+};
+
+pub const SubtitleDefaultMode = enum {
+    on,
+    forced_only,
+    off,
+
+    pub fn wire(self: SubtitleDefaultMode) []const u8 {
+        return switch (self) {
+            .on => "on",
+            .forced_only => "forced_only",
+            .off => "off",
+        };
+    }
+
+    pub fn label(self: SubtitleDefaultMode) []const u8 {
+        return switch (self) {
+            .on => "On",
+            .forced_only => "Forced only",
+            .off => "Off",
+        };
+    }
+
+    pub fn description(self: SubtitleDefaultMode) []const u8 {
+        return switch (self) {
+            .on => "Automatically enables your preferred subtitle track when playback starts.",
+            .forced_only => "Only displays forced tracks for foreign dialogue and on-screen signs.",
+            .off => "Starts every title with subtitles off; toggle anytime from the playback OSD.",
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?SubtitleDefaultMode {
+        if (std.mem.eql(u8, s, "on")) return .on;
+        if (std.mem.eql(u8, s, "forced_only")) return .forced_only;
+        if (std.mem.eql(u8, s, "off")) return .off;
+        return null;
+    }
+
+    pub fn next(self: SubtitleDefaultMode) SubtitleDefaultMode {
+        return switch (self) {
+            .on => .forced_only,
+            .forced_only => .off,
+            .off => .on,
+        };
+    }
+};
+
+pub const SubtitleLanguagePref = enum {
+    device_default,
+    en,
+    ja,
+    es,
+    fr,
+
+    pub fn wire(self: SubtitleLanguagePref) []const u8 {
+        return switch (self) {
+            .device_default => "device_default",
+            .en => "en",
+            .ja => "ja",
+            .es => "es",
+            .fr => "fr",
+        };
+    }
+
+    pub fn label(self: SubtitleLanguagePref) []const u8 {
+        return switch (self) {
+            .device_default => "Device default",
+            .en => "English",
+            .ja => "Japanese",
+            .es => "Spanish",
+            .fr => "French",
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?SubtitleLanguagePref {
+        if (std.mem.eql(u8, s, "device_default")) return .device_default;
+        if (std.mem.eql(u8, s, "en")) return .en;
+        if (std.mem.eql(u8, s, "ja")) return .ja;
+        if (std.mem.eql(u8, s, "es")) return .es;
+        if (std.mem.eql(u8, s, "fr")) return .fr;
+        return null;
+    }
+
+    pub fn next(self: SubtitleLanguagePref) SubtitleLanguagePref {
+        return switch (self) {
+            .device_default => .en,
+            .en => .ja,
+            .ja => .es,
+            .es => .fr,
+            .fr => .device_default,
+        };
+    }
+};
+
+pub const SubtitleOpacity = enum {
+    subtle,
+    default,
+    solid,
+
+    pub fn wire(self: SubtitleOpacity) []const u8 {
+        return switch (self) {
+            .subtle => "subtle",
+            .default => "default",
+            .solid => "solid",
+        };
+    }
+
+    pub fn label(self: SubtitleOpacity) []const u8 {
+        return switch (self) {
+            .subtle => "Subtle",
+            .default => "Default",
+            .solid => "Solid",
+        };
+    }
+
+    pub fn description(self: SubtitleOpacity) []const u8 {
+        return switch (self) {
+            .subtle => "Lighter smoked-espresso tint that lets bright scenes breathe behind dialogue.",
+            .default => "Balanced Projection Glass opacity tuned for 4K HDR contrast.",
+            .solid => "Deeper espresso glass plate for busy or bright backgrounds.",
+        };
+    }
+
+    pub fn alphaScale(self: SubtitleOpacity) f32 {
+        return switch (self) {
+            .subtle => 0.72,
+            .default => 1.0,
+            .solid => 1.32,
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?SubtitleOpacity {
+        if (std.mem.eql(u8, s, "subtle")) return .subtle;
+        if (std.mem.eql(u8, s, "default")) return .default;
+        if (std.mem.eql(u8, s, "solid")) return .solid;
+        return null;
+    }
+
+    pub fn next(self: SubtitleOpacity) SubtitleOpacity {
+        return switch (self) {
+            .subtle => .default,
+            .default => .solid,
+            .solid => .subtle,
+        };
+    }
+};
+
+pub const SubtitlePosition = enum {
+    low,
+    default,
+    raised,
+
+    pub fn wire(self: SubtitlePosition) []const u8 {
+        return switch (self) {
+            .low => "low",
+            .default => "default",
+            .raised => "raised",
+        };
+    }
+
+    pub fn label(self: SubtitlePosition) []const u8 {
+        return switch (self) {
+            .low => "Low",
+            .default => "Default",
+            .raised => "Raised",
+        };
+    }
+
+    pub fn description(self: SubtitlePosition) []const u8 {
+        return switch (self) {
+            .low => "Sits closer to the bottom letterbox edge, keeping the frame clear.",
+            .default => "Standard cinema lower-third baseline inside the 10-foot safe zone.",
+            .raised => "Lifts captions higher to clear lower-third credits or soundbars.",
+        };
+    }
+
+    pub fn restingBottomPx(self: SubtitlePosition) i32 {
+        return switch (self) {
+            .low => 1012,
+            .default => 980,
+            .raised => 936,
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?SubtitlePosition {
+        if (std.mem.eql(u8, s, "low")) return .low;
+        if (std.mem.eql(u8, s, "default")) return .default;
+        if (std.mem.eql(u8, s, "raised")) return .raised;
+        return null;
+    }
+
+    pub fn next(self: SubtitlePosition) SubtitlePosition {
+        return switch (self) {
+            .low => .default,
+            .default => .raised,
+            .raised => .low,
+        };
+    }
+};
+
+/// Live device & Brain telemetry hydrated from the Android shell via `nativeSetSettingsJson`.
+pub const RuntimeInfo = struct {
+    brain_url_buf: [160]u8 = undefined,
+    brain_url_len: usize = 0,
+    brain_error_buf: [160]u8 = undefined,
+    brain_error_len: usize = 0,
+    brain_status_known: bool = false,
+    brain_reachable: bool = false,
+    brain_socket_open: bool = false,
+
+    device_name_buf: [96]u8 = undefined,
+    device_name_len: usize = 0,
+    device_model_buf: [64]u8 = undefined,
+    device_model_len: usize = 0,
+    device_id_buf: [64]u8 = undefined,
+    device_id_len: usize = 0,
+    max_res_buf: [32]u8 = undefined,
+    max_res_len: usize = 0,
+    codecs_buf: [96]u8 = undefined,
+    codecs_len: usize = 0,
+    app_version_buf: [32]u8 = undefined,
+    app_version_len: usize = 0,
+    max_bitrate_mbps: u16 = 65,
+    resolved_audio_output: AudioOutputSetting = .optical_spdif,
+
+    fn setBuf(buf: []u8, len_ptr: *usize, s: []const u8) void {
+        const n = utf8FloorLen(s, buf.len);
+        @memcpy(buf[0..n], s[0..n]);
+        len_ptr.* = n;
+    }
+
+    pub fn setBrainUrl(self: *RuntimeInfo, s: []const u8) void {
+        setBuf(&self.brain_url_buf, &self.brain_url_len, s);
+    }
+    pub fn brainUrl(self: *const RuntimeInfo) []const u8 {
+        return self.brain_url_buf[0..self.brain_url_len];
+    }
+
+    pub fn setBrainError(self: *RuntimeInfo, s: []const u8) void {
+        setBuf(&self.brain_error_buf, &self.brain_error_len, s);
+    }
+    pub fn brainError(self: *const RuntimeInfo) []const u8 {
+        return self.brain_error_buf[0..self.brain_error_len];
+    }
+
+    pub fn setDeviceName(self: *RuntimeInfo, s: []const u8) void {
+        setBuf(&self.device_name_buf, &self.device_name_len, s);
+    }
+    pub fn deviceName(self: *const RuntimeInfo) []const u8 {
+        return if (self.device_name_len > 0) self.device_name_buf[0..self.device_name_len] else "Velvet TV";
+    }
+
+    pub fn setDeviceModel(self: *RuntimeInfo, s: []const u8) void {
+        setBuf(&self.device_model_buf, &self.device_model_len, s);
+    }
+    pub fn deviceModel(self: *const RuntimeInfo) []const u8 {
+        return if (self.device_model_len > 0) self.device_model_buf[0..self.device_model_len] else "Unknown TV";
+    }
+
+    pub fn setDeviceId(self: *RuntimeInfo, s: []const u8) void {
+        setBuf(&self.device_id_buf, &self.device_id_len, s);
+    }
+    pub fn deviceId(self: *const RuntimeInfo) []const u8 {
+        return self.device_id_buf[0..self.device_id_len];
+    }
+
+    pub fn setMaxResolution(self: *RuntimeInfo, s: []const u8) void {
+        setBuf(&self.max_res_buf, &self.max_res_len, s);
+    }
+    pub fn maxResolution(self: *const RuntimeInfo) []const u8 {
+        return if (self.max_res_len > 0) self.max_res_buf[0..self.max_res_len] else "4K";
+    }
+
+    pub fn setCodecs(self: *RuntimeInfo, s: []const u8) void {
+        setBuf(&self.codecs_buf, &self.codecs_len, s);
+    }
+    pub fn codecs(self: *const RuntimeInfo) []const u8 {
+        return if (self.codecs_len > 0) self.codecs_buf[0..self.codecs_len] else "HEVC · HDR10";
+    }
+
+    pub fn setAppVersion(self: *RuntimeInfo, s: []const u8) void {
+        setBuf(&self.app_version_buf, &self.app_version_len, s);
+    }
+    pub fn appVersion(self: *const RuntimeInfo) []const u8 {
+        return if (self.app_version_len > 0) self.app_version_buf[0..self.app_version_len] else "0.1.0";
     }
 };
 

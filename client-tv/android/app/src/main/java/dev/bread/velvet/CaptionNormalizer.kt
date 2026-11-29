@@ -49,7 +49,7 @@ class CaptionNormalizer {
 
     fun normalize(cues: List<Cue>, settings: CaptionSettings): List<NormalizedRegion> {
         if (cues.isEmpty()) return emptyList()
-        if (settings.streamStyling == StreamStyling.VELVET) {
+        if (settings.streamStyling == StreamStyling.VELVET && settings.speakerSfxStyling) {
             sampleSpeakerColors(cues)
         }
 
@@ -91,7 +91,7 @@ class CaptionNormalizer {
                 continue
             }
 
-            val built = normalizeText(raw, settings.style) ?: continue
+            val built = normalizeText(raw, settings.style, settings.speakerSfxStyling) ?: continue
             items += NormalizedRegion(
                 text = built.text,
                 bitmap = null,
@@ -138,7 +138,7 @@ class CaptionNormalizer {
 
     private data class BuiltText(val text: CharSequence, val leftAlignedBlock: Boolean)
 
-    private fun normalizeText(raw: CharSequence, style: CaptionStyle): BuiltText? {
+    private fun normalizeText(raw: CharSequence, style: CaptionStyle, speakerSfxStyling: Boolean): BuiltText? {
         val collapsed = collapseWhitespace(raw)
         if (collapsed.cleaned.isEmpty()) return null
 
@@ -146,7 +146,7 @@ class CaptionNormalizer {
         val rawSpanned = raw as? Spanned
         val map = collapsed.rawToClean
         val highContrast = style == CaptionStyle.HIGH_CONTRAST
-        val mapSpeakerColors = useSpeakerColorMapping() && !highContrast
+        val mapSpeakerColors = speakerSfxStyling && useSpeakerColorMapping() && !highContrast
 
         if (rawSpanned != null) {
             for (span in rawSpanned.getSpans(0, rawSpanned.length, Any::class.java)) {
@@ -205,11 +205,15 @@ class CaptionNormalizer {
             }
         }
 
-        val leftAligned = applyLineSemantics(builder, style)
+        val leftAligned = applyLineSemantics(builder, style, speakerSfxStyling)
         return BuiltText(builder, leftAligned)
     }
 
-    private fun applyLineSemantics(builder: SpannableStringBuilder, style: CaptionStyle): Boolean {
+    private fun applyLineSemantics(
+        builder: SpannableStringBuilder,
+        style: CaptionStyle,
+        speakerSfxStyling: Boolean,
+    ): Boolean {
         val highContrast = style == CaptionStyle.HIGH_CONTRAST
         var lineStart = 0
         var lineCount = 0
@@ -227,7 +231,7 @@ class CaptionNormalizer {
                 val replaceEnd = lineStart + dashMatch.range.last + 1
                 builder.replace(lineStart, replaceEnd, "– ")
                 lineEnd = lineEnd - (replaceEnd - lineStart) + 2
-                if (!highContrast) {
+                if (speakerSfxStyling && !highContrast) {
                     builder.setSpan(
                         ForegroundColorSpan(VelvetCaptionTokens.INK_SFX),
                         lineStart,
@@ -238,7 +242,7 @@ class CaptionNormalizer {
             }
 
             val updatedLine = builder.substring(lineStart, lineEnd)
-            if (isSfxLine(updatedLine)) {
+            if (speakerSfxStyling && isSfxLine(updatedLine)) {
                 if (!highContrast) {
                     builder.setSpan(
                         ForegroundColorSpan(VelvetCaptionTokens.INK_SFX),
@@ -253,7 +257,7 @@ class CaptionNormalizer {
                     lineEnd,
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                 )
-            } else {
+            } else if (speakerSfxStyling) {
                 val speakerMatch = SPEAKER_LABEL_RE.find(updatedLine)
                 if (speakerMatch != null) {
                     val labelEnd = lineStart + speakerMatch.range.last + 1

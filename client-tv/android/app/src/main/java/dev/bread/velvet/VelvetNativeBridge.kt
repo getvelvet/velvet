@@ -71,6 +71,9 @@ object VelvetNativeBridge {
     /** Persisted [NavSound.wire] preference (`"velvet_felt"` default, `"off"` silent). */
     external fun nativeSetNavSound(sound: String)
 
+    /** Full persisted settings + live device/Brain runtime telemetry JSON snapshot. */
+    external fun nativeSetSettingsJson(json: String)
+
     /** Pending [NavSound.code] cue to play for this frame (`0` when silent). */
     external fun nativePollNavSound(): Int
 

@@ -135,11 +135,17 @@ class VelvetSubtitleView @JvmOverloads constructor(
 
     fun setSettings(next: CaptionSettings) {
         if (next == settings) return
-        val renormalize = next.streamStyling != settings.streamStyling || next.style != settings.style
+        val renormalize = next.streamStyling != settings.streamStyling ||
+            next.style != settings.style ||
+            next.speakerSfxStyling != settings.speakerSfxStyling
+        val positionChanged = next.position != settings.position
         settings = next
         layoutCache.clear()
         applyInkPaintSettings()
         rebuildScrimShader()
+        if (positionChanged && !targetSafeRect.osdVisible && !targetSafeRect.hidden) {
+            setSafeRect(CaptionSafeRect.restingFor(next.position), animate = false)
+        }
         if (!next.style.hasScrim) {
             mainHandler.removeCallbacks(hideScrimTask)
             scrimAnimator?.cancel()
@@ -348,6 +354,10 @@ class VelvetSubtitleView @JvmOverloads constructor(
             fillPaint.shader = null
             fillPaint.color = scaleAlpha(VelvetCaptionTokens.HC_PLATE_FILL, contentAlpha)
         } else {
+            val opacityScale = settings.opacity.alphaScale
+            val plateColors = IntArray(VelvetCaptionTokens.PLATE_FILL_COLORS.size) { idx ->
+                scaleAlphaClamped(VelvetCaptionTokens.PLATE_FILL_COLORS[idx], opacityScale, 236)
+            }
             fillPaint.color = Color.WHITE
             fillPaint.alpha = (contentAlpha * 255f).roundToInt().coerceIn(0, 255)
             fillPaint.shader = LinearGradient(
@@ -355,7 +365,7 @@ class VelvetSubtitleView @JvmOverloads constructor(
                 rect.top,
                 rect.left,
                 rect.bottom,
-                VelvetCaptionTokens.PLATE_FILL_COLORS,
+                plateColors,
                 VelvetCaptionTokens.PLATE_FILL_POSITIONS,
                 Shader.TileMode.CLAMP,
             )
@@ -642,6 +652,12 @@ class VelvetSubtitleView @JvmOverloads constructor(
     private fun scaleAlpha(argb: Int, factor: Float): Int {
         val baseAlpha = Color.alpha(argb)
         val nextAlpha = (baseAlpha * factor).roundToInt().coerceIn(0, 255)
+        return (argb and 0x00FFFFFF) or (nextAlpha shl 24)
+    }
+
+    private fun scaleAlphaClamped(argb: Int, factor: Float, maxAlpha: Int): Int {
+        val baseAlpha = Color.alpha(argb)
+        val nextAlpha = (baseAlpha * factor).roundToInt().coerceIn(0, maxAlpha)
         return (argb and 0x00FFFFFF) or (nextAlpha shl 24)
     }
 

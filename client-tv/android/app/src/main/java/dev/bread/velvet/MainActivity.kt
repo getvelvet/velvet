@@ -29,6 +29,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.ui.AspectRatioFrameLayout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 /**
@@ -58,6 +59,13 @@ class MainActivity :
     internal var navSounds: NavSoundSink? = null
 
     internal val currentNavSound: NavSound get() = loadNavSound()
+
+    internal val currentPlaybackSettings: PlaybackSettings get() = loadPlaybackSettings()
+
+    internal val currentProfile: VelvetDeviceProfile get() = profile
+
+    private var lastBrainStatus: VelvetBrainClient.Status? = null
+    private var seekStepSecs: Double = SeekStep.DEFAULT.secs.toDouble()
 
     /** Where UI data goes; null while the fallback canvas is showing. Tests record it here. */
     @Volatile
@@ -171,9 +179,19 @@ class MainActivity :
         }
         val videoFrame = buildViews()
         val videoSurface = videoFrame.getChildAt(0) as SurfaceView
+        val playbackPrefs = loadPlaybackSettings()
+        val captionPrefs = loadCaptionSettings()
+        seekStepSecs = playbackPrefs.seekStep.secs.toDouble()
         playback = VelvetPlaybackController(
             this, { brainUrl }, profile.audioOutput, videoSurface, videoFrame, subtitles, this,
-        )
+        ).also {
+            it.updateTrackPreferences(
+                audioOutput = profile.audioOutput,
+                audioLang = playbackPrefs.audioLang,
+                subtitleDefaultMode = captionPrefs.defaultMode,
+                subtitleLang = captionPrefs.language,
+            )
+        }
         navSounds = SoundPoolNavSoundPlayer(this)
 
         val loadError = VelvetNativeBridge.loadError
@@ -257,6 +275,15 @@ class MainActivity :
             streamStyling = StreamStyling.fromWire(prefs.getString(PREF_SUB_STREAM_STYLING, null))
                 ?: StreamStyling.VELVET,
             reducedMotion = prefs.getBoolean(PREF_REDUCED_MOTION, false),
+            defaultMode = SubtitleDefaultMode.fromWire(prefs.getString(PREF_SUB_DEFAULT, null))
+                ?: SubtitleDefaultMode.ON,
+            language = SubtitleLanguagePref.fromWire(prefs.getString(PREF_SUB_LANG, null))
+                ?: SubtitleLanguagePref.DEVICE_DEFAULT,
+            opacity = CaptionOpacity.fromWire(prefs.getString(PREF_SUB_OPACITY, null))
+                ?: CaptionOpacity.DEFAULT,
+            position = CaptionPosition.fromWire(prefs.getString(PREF_SUB_POSITION, null))
+                ?: CaptionPosition.DEFAULT,
+            speakerSfxStyling = prefs.getBoolean(PREF_SUB_SPEAKER_SFX, true),
         )
     }
 
@@ -266,7 +293,41 @@ class MainActivity :
             .putString(PREF_SUB_SIZE, settings.size.wire)
             .putString(PREF_SUB_STREAM_STYLING, settings.streamStyling.wire)
             .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
+            .putString(PREF_SUB_DEFAULT, settings.defaultMode.wire)
+            .putString(PREF_SUB_LANG, settings.language.wire)
+            .putString(PREF_SUB_OPACITY, settings.opacity.wire)
+            .putString(PREF_SUB_POSITION, settings.position.wire)
+            .putBoolean(PREF_SUB_SPEAKER_SFX, settings.speakerSfxStyling)
             .apply()
+    }
+
+    private fun loadPlaybackSettings(): PlaybackSettings {
+        val prefs = preferences()
+        return PlaybackSettings(
+            audioOutput = AudioOutputSetting.fromWire(prefs.getString(PREF_AUDIO_OUTPUT, null))
+                ?: AudioOutputSetting.AUTO,
+            audioLang = AudioLanguagePref.fromWire(prefs.getString(PREF_AUDIO_LANG, null))
+                ?: AudioLanguagePref.DEVICE_DEFAULT,
+            seekStep = SeekStep.fromSecs(prefs.getInt(PREF_SEEK_STEP, SeekStep.DEFAULT.secs))
+                ?: SeekStep.DEFAULT,
+            instantTrailer = prefs.getBoolean(PREF_INSTANT_TRAILER, false),
+            reducedMotion = prefs.getBoolean(PREF_REDUCED_MOTION, false),
+        )
+    }
+
+    private fun savePlaybackSettings(settings: PlaybackSettings) {
+        val editor = preferences().edit()
+            .putString(PREF_AUDIO_LANG, settings.audioLang.wire)
+            .putInt(PREF_SEEK_STEP, settings.seekStep.secs)
+            .putBoolean(PREF_INSTANT_TRAILER, settings.instantTrailer)
+            .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
+        val audioOverride = settings.audioOutput.toOverrideWire()
+        if (audioOverride == null) {
+            editor.remove(PREF_AUDIO_OUTPUT)
+        } else {
+            editor.putString(PREF_AUDIO_OUTPUT, audioOverride)
+        }
+        editor.apply()
     }
 
     private fun loadNavSound(): NavSound =
@@ -274,6 +335,59 @@ class MainActivity :
 
     private fun saveNavSound(sound: NavSound) {
         preferences().edit().putString(PREF_NAV_SOUND, sound.wire).apply()
+    }
+
+    private fun buildSettingsJson(): String {
+        val pb = loadPlaybackSettings()
+        val sub = loadCaptionSettings()
+        val nav = loadNavSound()
+        val status = lastBrainStatus
+        val codecs = buildList {
+            if (profile.supportsHevc) add("HEVC")
+            if (profile.supportsAv1) add("AV1")
+            if (profile.supportsDolbyVision) add("DV")
+            if (profile.supportsHdr10) add("HDR10")
+        }.joinToString(" · ").ifEmpty { "H.264" }
+        val maxRes = if (profile.maxHeight >= 2160) "4K" else "${profile.maxHeight}p"
+        return JSONObject()
+            .put("audio_output", pb.audioOutput.wire)
+            .put("resolved_audio_output", profile.audioOutput.wire)
+            .put("audio_lang", pb.audioLang.wire)
+            .put("nav_sound", nav.wire)
+            .put("seek_step_secs", pb.seekStep.secs)
+            .put("instant_trailer", pb.instantTrailer)
+            .put("reduced_motion", pb.reducedMotion)
+            .put("sub_default", sub.defaultMode.wire)
+            .put("sub_lang", sub.language.wire)
+            .put("sub_style", sub.style.wire)
+            .put("sub_opacity", sub.opacity.wire)
+            .put("sub_size", sub.size.wire)
+            .put("sub_position", sub.position.wire)
+            .put("sub_stream_styling", sub.streamStyling.wire)
+            .put("sub_speaker_sfx", sub.speakerSfxStyling)
+            .put("brain_url", brainUrl)
+            .apply {
+                if (status != null) {
+                    put("brain_reachable", status.reachable)
+                    put("brain_socket_open", status.socketOpen)
+                    put("brain_error", status.error.orEmpty())
+                }
+            }
+            .put("device_name", profile.name)
+            .put("device_model", profile.model)
+            .put("device_id", profile.deviceId)
+            .put("max_resolution", maxRes)
+            .put("max_bitrate_mbps", profile.maxBitrateMbps)
+            .put("codecs", codecs)
+            .put("app_version", BuildConfig.VERSION_NAME)
+            .toString()
+    }
+
+    private fun syncSettingsToEngine(target: EngineLink? = engine) {
+        val saved = loadCaptionSettings()
+        target?.setSubtitleSettings(saved.style.wire, saved.size.wire, saved.streamStyling.wire)
+        target?.setNavSound(loadNavSound().wire)
+        target?.setSettingsJson(buildSettingsJson())
     }
 
     private fun applyIntentExtras(intent: Intent?) {
@@ -337,7 +451,9 @@ class MainActivity :
         root.addView(videoFrame, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
 
         subtitles = VelvetSubtitleView(this)
-        subtitles.setSettings(loadCaptionSettings())
+        val savedCaptions = loadCaptionSettings()
+        subtitles.setSettings(savedCaptions)
+        subtitles.setSafeRect(CaptionSafeRect.restingFor(savedCaptions.position), animate = false)
         root.addView(subtitles, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         notice = TextView(this)
@@ -362,9 +478,7 @@ class MainActivity :
     /** Surfaces sit right above the video; subtitles and notices stay on top of both. */
     private fun attachEngine() {
         val view = VelvetEngineView(this, this)
-        val saved = loadCaptionSettings()
-        view.setSubtitleSettings(saved.style.wire, saved.size.wire, saved.streamStyling.wire)
-        view.setNavSound(loadNavSound().wire)
+        syncSettingsToEngine(view)
         engine = view
         engineView = view
         root.addView(view, 1, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -435,6 +549,8 @@ class MainActivity :
         engine?.setDiscoveryJson(JSONObject().put("categories", JSONArray()).toString())
         engine?.setHomeJson(JSONObject().put("brain_name", "").put("rails", JSONArray()).toString())
         engine?.setPairingJson("{}")
+        lastBrainStatus = null
+        syncSettingsToEngine()
         updateFallback { it.copy(pairCode = null, remoteUrl = null, library = null, status = null) }
         showNotice("Brain: $next")
         if (started) connect()
@@ -484,8 +600,8 @@ class MainActivity :
             }
             RemoteKey.STOP -> if (firstDown) stopEverything()
             // Holding scrubs, but not at the raw key-repeat rate.
-            RemoteKey.FAST_FORWARD -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(SKIP_SECS)
-            RemoteKey.REWIND -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(-SKIP_SECS)
+            RemoteKey.FAST_FORWARD -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(seekStepSecs)
+            RemoteKey.REWIND -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(-seekStepSecs)
         }
         return true
     }
@@ -564,8 +680,8 @@ class MainActivity :
     private fun fallbackPlaybackInput(action: DpadAction) {
         when (action) {
             DpadAction.SELECT -> playback.toggle()
-            DpadAction.LEFT -> playback.seekBy(-SKIP_SECS)
-            DpadAction.RIGHT -> playback.seekBy(SKIP_SECS)
+            DpadAction.LEFT -> playback.seekBy(-seekStepSecs)
+            DpadAction.RIGHT -> playback.seekBy(seekStepSecs)
             DpadAction.UP -> cycleAudio()
             DpadAction.DOWN -> cycleSubtitle()
             else -> Unit
@@ -678,15 +794,96 @@ class MainActivity :
                     size = command.size,
                     streamStyling = command.streamStyling,
                     reducedMotion = command.reducedMotion,
+                    defaultMode = command.defaultMode,
+                    language = command.language,
+                    opacity = command.opacity,
+                    position = command.position,
+                    speakerSfxStyling = command.speakerSfxStyling,
                 )
                 saveCaptionSettings(updated)
                 subtitles.setSettings(updated)
+                playback.updateTrackPreferences(
+                    subtitleDefaultMode = updated.defaultMode,
+                    subtitleLang = updated.language,
+                )
+                syncSettingsToEngine()
             }
-            is EngineCommand.SetNavSound -> saveNavSound(command.sound)
+            is EngineCommand.SetPlaybackSettings -> applyPlaybackSettings(
+                PlaybackSettings(
+                    audioOutput = command.audioOutput,
+                    audioLang = command.audioLang,
+                    seekStep = command.seekStep,
+                    instantTrailer = command.instantTrailer,
+                    reducedMotion = command.reducedMotion,
+                ),
+            )
+            is EngineCommand.SetNavSound -> {
+                saveNavSound(command.sound)
+                syncSettingsToEngine()
+            }
+            EngineCommand.ReconnectBrain -> {
+                showNotice("Reconnecting to Velvet Brain…")
+                connect()
+            }
+            EngineCommand.RefreshHome -> {
+                responses.clear()
+                discoveryLoaded = false
+                brain.refreshHome()
+                loadDiscovery()
+                showNotice("Refreshing library…")
+            }
+            EngineCommand.ClearCache -> clearLocalCache()
+            EngineCommand.ResetSettings -> resetAllSettings()
             is EngineCommand.CaptionSafeRect -> subtitles.setSafeRect(command.rect)
             EngineCommand.StopPlayback -> stopEverything()
             EngineCommand.Exit -> moveTaskToBack(true)
         }
+    }
+
+    private fun applyPlaybackSettings(updated: PlaybackSettings) {
+        val previousAudio = profile.audioOutput
+        savePlaybackSettings(updated)
+        seekStepSecs = updated.seekStep.secs.toDouble()
+        profile = buildProfile()
+        if (profile.audioOutput != previousAudio) {
+            brain.updateProfile(profile)
+            updateFallback {
+                it.copy(deviceLine = "${profile.name} · ${profile.model} · ${profile.audioOutput.label} · ${profile.deviceId}")
+            }
+        }
+        playback.updateTrackPreferences(
+            audioOutput = profile.audioOutput,
+            audioLang = updated.audioLang,
+        )
+        subtitles.setSettings(loadCaptionSettings())
+        syncSettingsToEngine()
+    }
+
+    private fun clearLocalCache() {
+        responses.clear()
+        browsedItems.clear()
+        discoveryLoaded = false
+        brain.clearCaches()
+        runCatching { File(cacheDir, "velvet-shaders").deleteRecursively() }
+        artwork.reset(brainUrl)
+        brain.refreshHome()
+        loadDiscovery()
+        showNotice("Local cache cleared")
+    }
+
+    private fun resetAllSettings() {
+        val defaultPlayback = PlaybackSettings()
+        val defaultCaptions = CaptionSettings()
+        saveNavSound(NavSound.DEFAULT)
+        saveCaptionSettings(defaultCaptions)
+        subtitles.setSettings(defaultCaptions)
+        subtitles.setSafeRect(CaptionSafeRect.restingFor(defaultCaptions.position), animate = false)
+        playback.updateTrackPreferences(
+            subtitleDefaultMode = defaultCaptions.defaultMode,
+            subtitleLang = defaultCaptions.language,
+        )
+        applyPlaybackSettings(defaultPlayback)
+        showNotice("Settings restored to defaults")
     }
 
     override fun onNavSound(sound: NavSound) {
@@ -695,9 +892,7 @@ class MainActivity :
 
     override fun onEngineRecreated() {
         artwork.reset(brainUrl)
-        val saved = loadCaptionSettings()
-        engine?.setSubtitleSettings(saved.style.wire, saved.size.wire, saved.streamStyling.wire)
-        engine?.setNavSound(loadNavSound().wire)
+        syncSettingsToEngine()
         publishHome() // without moving a search rail to the front
         home?.let { artwork.prefetch(ArtworkPlan.forHome(it)) }
         searchResults?.let { requestSearchArt(it.second) }
@@ -747,7 +942,9 @@ class MainActivity :
     }
 
     override fun onStatus(status: VelvetBrainClient.Status) {
+        lastBrainStatus = status
         updateFallback { it.copy(status = status) }
+        syncSettingsToEngine()
     }
 
     override fun onPairing(info: JSONObject) {
@@ -1357,10 +1554,12 @@ class MainActivity :
             },
         )
         if (!media) {
-            subtitles.setSafeRect(CaptionSafeRect.RESTING, animate = false)
+            subtitles.setSafeRect(CaptionSafeRect.restingFor(subtitles.currentSettings.position), animate = false)
         } else if (engine == null) {
             val osdVisible = snapshot.paused || now - lastInputAt < OSD_MS
-            subtitles.setSafeRect(if (osdVisible) CaptionSafeRect.OSD_OPEN else CaptionSafeRect.RESTING)
+            subtitles.setSafeRect(
+                if (osdVisible) CaptionSafeRect.OSD_OPEN else CaptionSafeRect.restingFor(subtitles.currentSettings.position),
+            )
         }
         if (fallback != null) {
             updateFallback {
@@ -1439,10 +1638,18 @@ class MainActivity :
         private const val PREFS = "velvet"
         private const val PREF_BRAIN_URL = "brain_url"
         private const val PREF_AUDIO_OUTPUT = "audio_output"
+        private const val PREF_AUDIO_LANG = "audio_lang"
+        private const val PREF_SEEK_STEP = "seek_step_secs"
+        private const val PREF_INSTANT_TRAILER = "instant_trailer"
         private const val PREF_DEVICE_ID = "device_id"
+        private const val PREF_SUB_DEFAULT = "sub_default"
+        private const val PREF_SUB_LANG = "sub_lang"
         private const val PREF_SUB_STYLE = "sub_style"
+        private const val PREF_SUB_OPACITY = "sub_opacity"
         private const val PREF_SUB_SIZE = "sub_size"
+        private const val PREF_SUB_POSITION = "sub_position"
         private const val PREF_SUB_STREAM_STYLING = "sub_stream_styling"
+        private const val PREF_SUB_SPEAKER_SFX = "sub_speaker_sfx"
         private const val PREF_REDUCED_MOTION = "reduced_motion"
         private const val PREF_NAV_SOUND = "nav_sound"
 
@@ -1451,7 +1658,6 @@ class MainActivity :
         private const val NOTICE_MS = 3_000L
         private const val PROGRESS_INTERVAL_MS = 15_000L
         private const val TRAILER_KEY_WINDOW_MS = 4_000L
-        private const val SKIP_SECS = 15.0
         private const val SCRUB_REPEAT_STRIDE = 5
         private const val SEARCH_ART = 18
         private const val MAX_AUTO_FALLBACKS = 4

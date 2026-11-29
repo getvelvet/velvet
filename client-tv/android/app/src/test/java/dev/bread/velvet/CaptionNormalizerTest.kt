@@ -170,4 +170,17 @@ class CaptionNormalizerTest {
         assertEquals(CaptionBand.BOTTOM, reg.band)
         assertFalse(reg.isPositionedSign)
     }
+
+    @Test
+    fun disablingSpeakerSfxStylingRemovesSpeakerAndSfxSpansWhileKeepingCleanDashes() {
+        val cue = Cue.Builder().setText("[RAIN]\n- MARA: Leave the lamp on.").build()
+        val reg = CaptionNormalizer().normalize(
+            listOf(cue),
+            CaptionSettings(speakerSfxStyling = false),
+        ).single()
+        assertEquals("[RAIN]\n– MARA: Leave the lamp on.", reg.text.toString())
+        val spanned = reg.text as Spanned
+        assertEquals(0, spanned.getSpans(0, spanned.length, ForegroundColorSpan::class.java).size)
+        assertEquals(0, spanned.getSpans(0, spanned.length, RelativeSizeSpan::class.java).size)
+    }
 }

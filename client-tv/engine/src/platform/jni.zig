@@ -229,6 +229,19 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetNavSound(
     }.call);
 }
 
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSettingsJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    withJString(env, json, eng, struct {
+        fn call(e: *engine.VelvetEngine, s: []const u8) void {
+            e.setSettingsJson(s);
+        }
+    }.call);
+}
+
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePollNavSound(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,

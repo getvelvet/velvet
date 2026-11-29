@@ -150,6 +150,12 @@ pub const VelvetEngine = struct {
         self.state.setNavSound(sound);
     }
 
+    pub fn setSettingsJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setSettingsJson(json) catch |err| {
+            std.log.warn("Velvet setSettingsJson failed: {}", .{err});
+        };
+    }
+
     pub fn pollNavSound(self: *VelvetEngine) i32 {
         return @intFromEnum(self.state.pollNavSound());
     }

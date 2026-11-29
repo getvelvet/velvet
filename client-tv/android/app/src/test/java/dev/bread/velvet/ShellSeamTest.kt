@@ -77,8 +77,14 @@ class ShellSeamTest {
             subtitleSettings += Triple(style, size, streamStyling)
         }
 
+        val settingsJsons = CopyOnWriteArrayList<JSONObject>()
+
         override fun setNavSound(sound: String) {
             navSounds += sound
+        }
+
+        override fun setSettingsJson(json: String) {
+            settingsJsons += JSONObject(json)
         }
 
         override fun notifyTrailerStopped() {
@@ -516,6 +522,68 @@ class ShellSeamTest {
         } finally {
             runCatching { rebooted.pause().stop().destroy() }
         }
+    }
+
+    @Test
+    fun playbackSettingsSyncAudioProfileToBrainPersistAcrossRestartsAndResetCleanly() {
+        requests.clear()
+        engine.settingsJsons.clear()
+
+        // Changing audio_output updates profile, re-registers with Brain, and persists all playback toggles.
+        command(
+            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"reduced_motion":true}""",
+        )
+        assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
+        assertEquals(AudioLanguagePref.ORIGINAL, activity.currentPlaybackSettings.audioLang)
+        assertEquals(SeekStep.S30, activity.currentPlaybackSettings.seekStep)
+        assertEquals(true, activity.currentPlaybackSettings.instantTrailer)
+        assertEquals(true, activity.currentPlaybackSettings.reducedMotion)
+        assertEquals(true, activity.subtitleView.currentSettings.reducedMotion)
+
+        await("device re-register") {
+            requests.any { (path, body) ->
+                path == "POST /api/v1/devices/register" && body.contains("\"hdmi_earc\"")
+            }
+        }
+        val hydrated = engine.settingsJsons.last()
+        assertEquals("hdmi_earc", hydrated.getString("audio_output"))
+        assertEquals("hdmi_earc", hydrated.getString("resolved_audio_output"))
+        assertEquals(true, hydrated.getBoolean("reduced_motion"))
+        assertEquals(true, hydrated.getBoolean("instant_trailer"))
+        assertEquals(30, hydrated.getInt("seek_step_secs"))
+
+        // EGL recreate replays full settings JSON including reduced_motion & instant_trailer.
+        engine.settingsJsons.clear()
+        activity.onEngineRecreated()
+        assertEquals(true, engine.settingsJsons.last().getBoolean("reduced_motion"))
+        assertEquals(true, engine.settingsJsons.last().getBoolean("instant_trailer"))
+
+        // Cold restart restores persisted audio_output, seek_step, instant_trailer, reduced_motion.
+        val rebooted = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
+        ).setup()
+        try {
+            val prefs = rebooted.get().currentPlaybackSettings
+            assertEquals(AudioOutputSetting.HDMI_EARC, prefs.audioOutput)
+            assertEquals(AudioLanguagePref.ORIGINAL, prefs.audioLang)
+            assertEquals(SeekStep.S30, prefs.seekStep)
+            assertEquals(true, prefs.instantTrailer)
+            assertEquals(true, prefs.reducedMotion)
+        } finally {
+            runCatching { rebooted.pause().stop().destroy() }
+        }
+
+        // Reset restores all defaults cleanly.
+        command("""{"cmd":"reset_settings"}""")
+        assertEquals(AudioOutputSetting.AUTO, activity.currentPlaybackSettings.audioOutput)
+        assertEquals(AudioLanguagePref.DEVICE_DEFAULT, activity.currentPlaybackSettings.audioLang)
+        assertEquals(SeekStep.S15, activity.currentPlaybackSettings.seekStep)
+        assertEquals(false, activity.currentPlaybackSettings.instantTrailer)
+        assertEquals(false, activity.currentPlaybackSettings.reducedMotion)
+        assertEquals(NavSound.VELVET_FELT, activity.currentNavSound)
+        assertEquals(CaptionStyle.GLASS, activity.subtitleView.currentSettings.style)
     }
 
     @Test
