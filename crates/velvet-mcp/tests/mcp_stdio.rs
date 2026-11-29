@@ -114,7 +114,15 @@ async fn http(
             let request: velvet_proto::StreamResolveRequest =
                 serde_json::from_value(payload).unwrap();
             assert_eq!(request.ids.tmdb, Some(1));
-            let candidates:Vec<_>=(0..12).map(|i|json!({"id":i.to_string(),"provider":"scraper","raw_title":"One","direct_url":"PRIVATE","size_bytes":23,"seeders":2,"cached":i%2==0,"parsed":velvet_proto::ParsedRelease::default(),"score":100-i,"optical_badge":"optical_native"})).collect();
+            let candidates: Vec<_> = (0..12)
+                .map(|i| {
+                    let parsed = velvet_proto::ParsedRelease {
+                        dv_profile: (i == 1).then_some(velvet_proto::DolbyVisionProfile::Profile8),
+                        ..Default::default()
+                    };
+                    json!({"id":i.to_string(),"provider":"scraper","raw_title":"One","direct_url":"PRIVATE","size_bytes":23,"seeders":2,"cached":i%2==0,"parsed":parsed,"score":100-i,"optical_badge":"optical_native"})
+                })
+                .collect();
             json!({"candidates":candidates,"auto_play":candidates[0],"elapsed_ms":20})
         }
         ("GET", "/api/v1/search") => json!([]),
@@ -249,6 +257,7 @@ async fn all_tools_use_the_brain_wire_contract() {
                 assert_eq!(value["candidates"].as_array().unwrap().len(), 10);
                 assert_eq!(value["auto_play"]["score"], 100);
                 assert_eq!(value["candidates"][1]["optical_badge"], "optical_native");
+                assert!(value["candidates"][1].get("parsed").is_none());
             }
             "search" => assert_eq!(value["items"], json!([])),
             "play_on_tv" => assert_eq!(value["status"], "sent"),

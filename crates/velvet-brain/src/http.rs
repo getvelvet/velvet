@@ -1773,11 +1773,21 @@ mod tests {
                 .post(format!("{base}/api/v1/devices/register"))
                 .json(&profile)
         };
-        assert_eq!(register().send().await.unwrap().status(), StatusCode::OK);
+        // Android registrations omit the FEL capability. Keep the old shape in
+        // the response until a client or an explicit override opts in.
+        let registered = register().send().await.unwrap();
+        assert_eq!(registered.status(), StatusCode::OK);
+        let registered: serde_json::Value = registered.json().await.unwrap();
+        assert!(registered.get("supports_dv_fel").is_none());
         let update = client
             .post(format!("{base}/api/v1/devices/tv-override/profile"))
             .header(&ADMIN_HEADER, &state.admin_token)
-            .json(&json!({"name": "Den", "audio_output": "hdmi_earc", "max_bitrate_mbps": 100}))
+            .json(&json!({
+                "name": "Den",
+                "audio_output": "hdmi_earc",
+                "max_bitrate_mbps": 100,
+                "supports_dv_fel": true
+            }))
             .send()
             .await
             .unwrap();
@@ -1785,6 +1795,7 @@ mod tests {
         let patched: DeviceProfile = update.json().await.unwrap();
         assert_eq!(patched.name, "Den");
         assert_eq!(patched.max_bitrate_mbps, 100);
+        assert!(patched.supports_dv_fel);
         assert_eq!(
             patched.audio_output,
             velvet_proto::AudioOutputProfile::HdmiEarc
@@ -1841,6 +1852,7 @@ mod tests {
         assert!(device.online);
         assert_eq!(device.name, "Den");
         assert_eq!(device.profile.as_ref().unwrap().max_bitrate_mbps, 100);
+        assert!(device.profile.as_ref().unwrap().supports_dv_fel);
         assert_eq!(device.telemetry.as_ref().unwrap().dropped_frames, 11);
         assert!(device.telemetry.as_ref().unwrap().updated_at.is_some());
         state.hub.disconnect(connection);

@@ -112,7 +112,7 @@ const SAMPLE_STREAMS_JSON =
     \\      "size_bytes": 68400000000,
     \\      "seeders": 95,
     \\      "cached": true,
-    \\      "parsed": { "resolution": 2160, "codec": "HEVC", "hdr": "DV", "audio": "TRUEHD", "channels": "7.1", "is_remux": true, "is_webdl": false, "is_cam": false },
+    \\      "parsed": { "resolution": 2160, "codec": "HEVC", "hdr": "DV", "dv_profile": "likely_profile7", "audio": "TRUEHD", "channels": "7.1", "is_remux": true, "is_webdl": false, "is_cam": false },
     \\      "score": 740,
     \\      "optical_badge": "optical_heavy"
     \\    }
@@ -177,6 +177,8 @@ test "JSON parsing for HomeSnapshot and StreamResolveResponse" {
     try std.testing.expectEqual(@as(usize, 2), streams.candidates.len);
     try std.testing.expectEqual(types.OpticalAudioBadge.optical_native, streams.candidates[0].optical_badge);
     try std.testing.expectEqual(types.OpticalAudioBadge.optical_heavy, streams.candidates[1].optical_badge);
+    try std.testing.expectEqualStrings("DV", streams.candidates[1].parsed.hdr);
+    try std.testing.expect(streams.candidates[1].parsed.is_remux);
 }
 
 test "D-pad spatial focus, trailer dwell, source picker, and command queue" {

@@ -66,6 +66,13 @@ class DeviceProfilesTest {
     }
 
     @Test
+    fun androidDolbyVisionDoesNotAdvertiseFelSupport() {
+        val profile = DeviceProfiles.resolve("Chromecast", "sabrina", "id", noCodecs).toJson()
+        assertTrue(profile.getBoolean("supports_dolby_vision"))
+        assertEquals(false, profile.has("supports_dv_fel"))
+    }
+
+    @Test
     fun unknownHardwareIsProbedAndAssumesStereoUnlessOverridden() {
         val probe = { CodecSupport(hevc = true, av1 = false, dolbyVision = false, hdr10 = true) }
         val profile = DeviceProfiles.resolve("Mystery", "box", "id", probe)
