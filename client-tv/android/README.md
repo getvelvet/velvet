@@ -37,9 +37,11 @@ The launcher activity is exported, so any app on the TV can send these extras. T
 ## Network limits
 
 - Brain JSON responses are capped at 4 MiB and artwork downloads at 12 MiB.
-- The player only opens `http(s)` stream and trailer URLs. Loopback, link-local, `0.0.0.0` and private addresses (RFC1918 and IPv6 unique-local) are refused, as are `localhost` names and unusual IPv4 spellings. The configured brain's host is the exception, compared as written, so a brain reached by name doesn't exempt its IP.
-- Media3 doesn't follow cross-protocol redirects.
-- The check doesn't cover DNS names that resolve to private addresses, same-protocol redirects, or the URLs inside an HLS playlist.
+- The player only opens `http(s)`, and every request it sends must go to a public address. That covers the stream, each HLS playlist, key and segment, and each redirect hop. The address rules match `velvet_proto::net::is_public_ip`: loopback, RFC1918, link-local, CGNAT and Tailscale (`100.64.0.0/10`), `0.0.0.0/8`, multicast, broadcast, reserved, documentation and benchmarking ranges are refused, along with IPv6 unique-local (including Tailscale's `fd7a:115c:a1e0::/48`), link-local, site-local, multicast, NAT64, and IPv4-mapped or IPv4-compatible forms of any of them.
+- Names are refused outright when they only mean something locally: `localhost`, single-label names, `.local`, `.lan`, `.internal`, `.home.arpa` and `.localdomain`. Unusual IPv4 spellings like `127.1` or `2130706433` are refused too. Every other name is checked after DNS: if any address in the answer isn't public, the request fails. OkHttp connects only to the addresses that were checked, so DNS rebinding can't get around this.
+- OkHttp's own redirect following is off. Velvet follows up to 5 redirects itself and checks each hop before sending it. A redirect can't change scheme, so HTTPS never falls back to HTTP, and it can't reach the brain from another origin.
+- The configured brain's exact origin (scheme, host and port) is the one exception. Another port or scheme on the brain's host is refused, and so is the brain's address written another way or reached under another name.
+- The player ignores system HTTP proxies, because a proxy would do its own DNS.
 - Artwork that can't be decoded, or keeps returning an HTTP error, is given up on after three tries (`.svg` and oversized files immediately). It's remembered until the brain changes or the app restarts.
 
 ## Remote keys
