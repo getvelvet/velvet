@@ -465,6 +465,13 @@ class MainActivity :
         preferences().edit().putString(PREF_NAV_SOUND, sound.wire).apply()
     }
 
+    private fun loadTrayHintUses(): Int =
+        preferences().getInt(PREF_TRAY_HINT_USES, 0).coerceIn(0, TRAY_HINT_RETIRE_USES)
+
+    private fun saveTrayHintUses(uses: Int) {
+        preferences().edit().putInt(PREF_TRAY_HINT_USES, uses.coerceIn(0, TRAY_HINT_RETIRE_USES)).apply()
+    }
+
     private fun buildSettingsJson(): String {
         val pb = loadPlaybackSettings()
         val sub = captionSettings
@@ -486,6 +493,7 @@ class MainActivity :
             .put("instant_trailer", pb.instantTrailer)
             .put("auto_play_next", pb.autoPlayNext)
             .put("reduced_motion", pb.reducedMotion)
+            .put("tray_hint_uses", loadTrayHintUses())
             .put("sub_default", sub.defaultMode.wire)
             .put("sub_lang", sub.language.wire)
             .put("sub_style", sub.style.wire)
@@ -1235,6 +1243,7 @@ class MainActivity :
         val defaultPlayback = PlaybackSettings()
         val defaultCaptions = CaptionSettings()
         saveNavSound(NavSound.DEFAULT)
+        saveTrayHintUses(0)
         saveCaptionSettings(defaultCaptions)
         subtitles.setSettings(defaultCaptions)
         subtitles.setSafeRect(CaptionSafeRect.restingFor(defaultCaptions.position), animate = false)
@@ -1999,11 +2008,19 @@ class MainActivity :
     }
 
     private fun handlePlaybackOverlayState(command: EngineCommand.PlaybackOverlayState) {
+        val openedTray = !playbackOverlayTrayOpen && command.trayOpen
         val closedOverlay = (playbackOverlayTrayOpen && !command.trayOpen) ||
             (playbackOverlayUpNext && !command.upNextVisible)
         playbackOverlayTrayOpen = command.trayOpen
         playbackOverlayUpNext = command.upNextVisible
         playbackOverlayPostEpisode = command.postEpisodeActive
+        if (openedTray && playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            val uses = loadTrayHintUses()
+            if (uses < TRAY_HINT_RETIRE_USES) {
+                saveTrayHintUses(uses + 1)
+                syncSettingsToEngine()
+            }
+        }
         val needsArt = playbackOverlayTrayOpen || playbackOverlayUpNext || playbackOverlayPostEpisode
         if (closedOverlay && !needsArt && !engineOsdVisible) {
             lastInputAt = Long.MIN_VALUE / 2
@@ -2469,6 +2486,8 @@ class MainActivity :
         private const val PREF_SUB_SPEAKER_SFX = "sub_speaker_sfx"
         private const val PREF_REDUCED_MOTION = "reduced_motion"
         private const val PREF_NAV_SOUND = "nav_sound"
+        private const val PREF_TRAY_HINT_USES = "tray_hint_uses"
+        private const val TRAY_HINT_RETIRE_USES = 2
 
         private const val TICK_MS = 250L
         private const val MEDIA_HIDDEN_OSD_TICK_MS = 1_000L

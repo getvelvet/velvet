@@ -1813,7 +1813,7 @@ const SAMPLE_QUEUE_FINALE_JSON =
     \\ "next_episode":null}
 ;
 
-test "episodic OSD exposes Episodes pill only when queue active and opens tray on Down" {
+test "episodic OSD shares 5-pill row, uses 2-tier Down to open tray, and retires hint after 2 uses" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);
     defer app.deinit();
@@ -1823,30 +1823,50 @@ test "episodic OSD exposes Episodes pill only when queue active and opens tray o
     try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
     drainCmds(&app);
 
-    app.onDpad(.down); // play_pause
+    // 5-pill transport row matches movies (play_pause .. streams; no Episodes pill)
+    app.onDpad(.down); // scrub -> play_pause
+    try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
     var steps: usize = 0;
     while (steps < 8) : (steps += 1) app.onDpad(.right);
-    try std.testing.expectEqual(types.OsdControl.episodes, app.playback.osd_control);
-    app.onDpad(.select);
+    try std.testing.expectEqual(types.OsdControl.sources, app.playback.osd_control);
+
+    // Pressing Down from Tier 1 OSD control row opens Tier 2 Episode Tray
+    app.onDpad(.down);
     try std.testing.expect(app.episode_tray.open);
+    try std.testing.expectEqual(@as(u8, 1), app.tray_hint_uses);
     try std.testing.expectEqual(types.FocusZone.playback_tray_episodes, app.focus_zone);
-    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":688");
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":672");
     try expectCmd(&app, "\"cmd\":\"playback_overlay_state\",\"tray_open\":true");
 
-    // Closing tray restores transparent OSD state after fade
+    // Back from tray escapes straight to bare video (OSD stays hidden)
     app.onDpad(.back);
     try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expect(!app.isOsdVisible());
     try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
 
-    // Down when OSD is hidden opens Episode Tray immediately
+    // 2-tier Down when OSD is hidden:
+    // 1st Down wakes Tier 1 OSD on play_pause (does NOT jump straight to tray)
     app.playback.osd_timer = 0.0;
     app.osd_alpha.snap(0.0);
     app.onDpad(.down);
+    try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
+
+    // 2nd Down opens Tier 2 Episode Tray and retires the onboarding hint (uses == 2)
+    app.onDpad(.down);
     try std.testing.expect(app.episode_tray.open);
+    try std.testing.expectEqual(@as(u8, 2), app.tray_hint_uses);
     try std.testing.expectEqual(types.FocusZone.playback_tray_episodes, app.focus_zone);
+
+    // Hydrating tray_hint_uses from settings and resetting restores 0
+    try app.setSettingsJson("{\"tray_hint_uses\":2}");
+    try std.testing.expectEqual(@as(u8, 2), app.tray_hint_uses);
+    app.resetAllSettings();
+    try std.testing.expectEqual(@as(u8, 0), app.tray_hint_uses);
 }
 
-test "peripheral Up Next appears only in credits window, yields to OSD, dismisses on Back, and plays on OK" {
+test "peripheral Up Next appears in credits window, guards OK for 0.6s, yields to OSD on Down/Left, and plays on OK" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);
     defer app.deinit();
@@ -1859,7 +1879,28 @@ test "peripheral Up Next appears only in credits window, yields to OSD, dismisse
 
     // Heartbeat entering credits window (3000 - 2850 = 150s <= 300s) wakes Up Next
     app.setPlaybackState(true, false, 2850.0, 3000.0, "The Glass Coast", "4K");
-    for (0..12) |_| app.update(0.05);
+    for (0..4) |_| app.update(0.05); // 0.20s < 0.60s guard
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
+
+    // Pressing OK within the 0.6s grace window pauses & wakes Tier 1 OSD instead of skipping
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(app.playback.paused);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    var saw_playback_toggle = false;
+    var saw_play_next = false;
+    while (app.popCommand()) |cmd| {
+        defer alloc.free(cmd);
+        if (std.mem.indexOf(u8, cmd, "\"cmd\":\"playback_toggle\"") != null) saw_playback_toggle = true;
+        if (std.mem.indexOf(u8, cmd, "\"cmd\":\"play_next_episode\"") != null) saw_play_next = true;
+    }
+    try std.testing.expect(saw_playback_toggle);
+    try std.testing.expect(!saw_play_next);
+    // Unpause and let OSD hide again
+    app.onDpad(.play_pause);
+    for (0..90) |_| app.update(0.05);
     try std.testing.expect(app.isUpNextVisible());
     try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
 
@@ -1868,7 +1909,17 @@ test "peripheral Up Next appears only in credits window, yields to OSD, dismisse
     try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
     try std.testing.expect(!app.isOsdVisible());
 
-    // Pressing Left yields to OSD cleanly
+    // Pressing Down from Up Next yields to Tier 1 OSD on play_pause (not straight to tray)
+    app.onDpad(.down);
+    try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expect(!app.isUpNextVisible());
+
+    // Let OSD hide again -> Up Next returns; Left also yields to OSD
+    for (0..90) |_| app.update(0.05);
+    try std.testing.expect(app.isUpNextVisible());
     app.onDpad(.left);
     try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
     try std.testing.expect(app.isOsdVisible());
@@ -1896,13 +1947,14 @@ test "peripheral Up Next appears only in credits window, yields to OSD, dismisse
     app.playback.osd_timer = 0.0;
     app.osd_alpha.snap(0.0);
     app.syncUpNextVisibility(true);
+    for (0..15) |_| app.update(0.05); // 0.75s > 0.60s guard
     try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
     drainCmds(&app);
     app.onDpad(.select);
     try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":1,\"episode\":8,\"mark_current_watched\":true");
 }
 
-test "Episode Tray handles season switching, source picker handoff, playback jump, and transparent render policy" {
+test "Episode Tray handles season switching, source picker handoff, Up-to-Tier-1 OSD, and transparent render policy" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);
     defer app.deinit();
@@ -1913,8 +1965,10 @@ test "Episode Tray handles season switching, source picker handoff, playback jum
     app.osd_alpha.snap(0.0);
     try std.testing.expect(app.transparentPlayback());
 
-    // Open tray anchored on E6 (idx 2 in SAMPLE_QUEUE_JSON)
-    app.onDpad(.down);
+    // 2-tier Down opens tray anchored on E6 (idx 2 in SAMPLE_QUEUE_JSON)
+    app.onDpad(.down); // Tier 1 OSD (play_pause)
+    try std.testing.expect(!app.episode_tray.open);
+    app.onDpad(.down); // Tier 2 Episode Tray
     try std.testing.expect(app.episode_tray.open);
     try std.testing.expectEqual(@as(usize, 2), app.episode_tray.episode_idx);
     app.update(0.25);
@@ -1927,11 +1981,13 @@ test "Episode Tray handles season switching, source picker handoff, playback jum
     try std.testing.expect(!app.isOsdVisible());
     app.onDpad(.play_pause);
 
-    // Select on current episode closes tray
+    // Select on current episode closes tray straight to video
     app.onDpad(.select);
     try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expect(!app.isOsdVisible());
 
-    // Reopen, switch season (Up -> Right emits load_playback_season)
+    // Reopen via 2-tier Down, switch season (Up -> Right emits load_playback_season)
+    app.onDpad(.down);
     app.onDpad(.down);
     drainCmds(&app);
     app.onDpad(.up);
@@ -1963,18 +2019,21 @@ test "Episode Tray handles season switching, source picker handoff, playback jum
     try std.testing.expect(!app.episode_tray.open);
     try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":2,\"episode\":2,\"mark_current_watched\":false");
 
-    // Multi-season tray: Up from seasons strip closes the tray back to video
+    // Multi-season tray: Up from seasons strip returns to Tier 1 OSD on play_pause
     app.playback.osd_timer = 0.0;
     app.osd_alpha.snap(0.0);
+    app.onDpad(.down);
     app.onDpad(.down);
     try std.testing.expect(app.episode_tray.open);
     app.onDpad(.up); // episodes -> seasons
     try std.testing.expectEqual(types.FocusZone.playback_tray_seasons, app.focus_zone);
-    app.onDpad(.up); // seasons -> closes tray
+    app.onDpad(.up); // seasons -> Tier 1 OSD
     try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
     try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
 
-    // Single-season tray: Up directly from episodes closes the tray back to video
+    // Single-season tray: Up directly from episodes returns to Tier 1 OSD on play_pause
     const single_season_queue =
         \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
         \\"current_season":1,"current_episode":1,"episode_title":"Pilot","credits_window_secs":75.0,"ended":false,
@@ -1985,9 +2044,12 @@ test "Episode Tray handles season switching, source picker handoff, playback jum
     app.playback.osd_timer = 0.0;
     app.osd_alpha.snap(0.0);
     app.onDpad(.down);
+    app.onDpad(.down);
     try std.testing.expect(app.episode_tray.open);
     app.onDpad(.up);
     try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
     try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
 }
 
@@ -2067,14 +2129,14 @@ test "accepting Up Next and advancing to next episode clears popup and zeroes st
     app.setPlaybackState(true, false, 2960.0, 3000.0, "The Glass Coast", "4K");
     try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
     app.onDpad(.back); // dismiss OSD
-    for (0..30) |_| app.update(0.05);
+    for (0..30) |_| app.update(0.05); // 1.5s > 0.6s OK guard
     try std.testing.expect(app.isUpNextVisible());
     try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
 
-    // Accepting Up Next immediately snaps Up Next alpha to 0 and emits play_next_episode
+    // Accepting Up Next immediately snaps Up Next tween to 0 and emits play_next_episode
     drainCmds(&app);
     app.onDpad(.select);
-    try std.testing.expectEqual(@as(f32, 0.0), app.up_next_alpha.value);
+    try std.testing.expectEqual(@as(f32, 0.0), app.up_next_tween.progress);
     try std.testing.expect(!app.isUpNextVisible());
     try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
     try expectCmd(&app, "\"cmd\":\"play_next_episode\"");
@@ -2093,7 +2155,7 @@ test "accepting Up Next and advancing to next episode clears popup and zeroes st
     try std.testing.expectEqual(@as(f32, 0.0), app.playback.pos_secs);
     try std.testing.expectEqual(@as(f32, 0.0), app.playback.dur_secs);
     try std.testing.expect(!app.isUpNextVisible());
-    try std.testing.expectEqual(@as(f32, 0.0), app.up_next_alpha.value);
+    try std.testing.expectEqual(@as(f32, 0.0), app.up_next_tween.progress);
     try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
 
     // Even after the 4s OSD auto-hides during Episode 7, Up Next stays hidden

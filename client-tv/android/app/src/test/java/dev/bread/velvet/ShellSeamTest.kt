@@ -640,12 +640,19 @@ class ShellSeamTest {
             engine.playbackQueues.any { it.optBoolean("active", false) && it.optInt("loaded_season") == 1 && it.optJSONArray("episodes")?.length() == 1 }
         }
 
-        // Overlay state toggles setPlaybackOverlayNeedsArt
+        // Overlay state toggles setPlaybackOverlayNeedsArt and persists tray_hint_uses up to 2
         engine.overlayNeedsArt.clear()
+        engine.settingsJsons.clear()
         command("""{"cmd":"playback_overlay_state","tray_open":true,"up_next_visible":false,"post_episode_active":false}""")
         assertEquals(true, engine.overlayNeedsArt.last())
+        assertEquals(1, engine.settingsJsons.last().getInt("tray_hint_uses"))
         command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false}""")
         assertEquals(false, engine.overlayNeedsArt.last())
+        command("""{"cmd":"playback_overlay_state","tray_open":true,"up_next_visible":false,"post_episode_active":false}""")
+        assertEquals(2, engine.settingsJsons.last().getInt("tray_hint_uses"))
+        command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false}""")
+        command("""{"cmd":"reset_settings"}""")
+        assertEquals(0, engine.settingsJsons.last().getInt("tray_hint_uses"))
 
         // LoadPlaybackSeason fetches season 2 and pushes updated queue JSON
         command("""{"cmd":"load_playback_season","media_id":"series:7","season":2}""")

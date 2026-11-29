@@ -716,15 +716,17 @@ const Sim = struct {
             found_command = found_command or std.mem.eql(u8, command, "{}");
         }
         if (!found_command) return error.MissingCommand;
+        // Second frame while transparent still clears any stale swapped back-buffer
+        // to alpha=0 without running Clay layout or issuing draw calls.
         gl.glClearColor(0, 0, 0, 1);
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
         self.eng.frame(1.0 / 60.0);
         gl.glReadPixels(0, 0, 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &pixel);
-        if (self.eng.frame_status != 4 or pixel[3] != 255) return error.TransparentIdleRenderedAgain;
+        if (self.eng.frame_status != 4 or self.eng.renderer.draws != 0 or pixel[3] != 0) return error.TransparentIdleRenderedAgain;
         self.eng.setPlaybackState(false, false, 0, 0, "", "");
         self.settle(1);
         if (self.eng.frame_status & 4 != 0) return error.TransparentIdleDidNotExit;
-        std.debug.print("[velvet-sim] Hidden playback cleared once and resumed drawing on exit\n", .{});
+        std.debug.print("[velvet-sim] Hidden playback cleared stale back buffers with 0 draws and resumed drawing on exit\n", .{});
     }
 
     fn shot(self: *Sim, name: []const u8, mode: Composite, probe: ?[2]usize) !void {
@@ -1002,6 +1004,7 @@ pub fn main() !void {
     ;
     eng.setPlaybackState(true, false, 1250.0, 3060.0, "The Glass Coast", "4K  ·  Dolby Vision  ·  HEVC  ·  EAC-3 5.1");
     eng.setPlaybackQueueJson(SIM_PLAYBACK_QUEUE_JSON);
+    sim.dpad(.down); // focus Pause on control bar so resting pills, self-retiring hint, and bottom pull bar all show
     sim.settle(20);
     try sim.shot("v2-playback-osd-episode.png", .cinema_still, .{ 960, 540 });
 
@@ -1012,8 +1015,9 @@ pub fn main() !void {
     sim.settle(25);
     try sim.shot("v2-playback-up-next.png", .cinema_still, .{ 960, 540 });
 
-    // 13. Minimal Bottom Episode Tray (live video unobstructed above, season word strip, centered card strip)
-    sim.dpad(.down);
+    // 13. Minimal Bottom Episode Tray (2-tier Down: Tier 1 OSD -> Tier 2 Episode Tray)
+    sim.dpad(.down); // wakes Tier 1 OSD on play_pause
+    sim.dpad(.down); // opens Tier 2 Episode Tray
     sim.settle(25);
     try sim.shot("v2-playback-episode-tray.png", .cinema_still, .{ 960, 300 });
 

@@ -700,9 +700,8 @@ pub const OsdControl = enum(usize) {
     audio = 3,
     subtitles = 4,
     sources = 5,
-    episodes = 6,
 
-    pub const count: usize = 7;
+    pub const count: usize = 6;
 };
 
 pub const SubtitleStyle = enum {

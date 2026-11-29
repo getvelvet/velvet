@@ -539,6 +539,7 @@ pub const SettingsPatch = struct {
     seek_step: ?types.SeekStep = null,
     instant_trailer: ?bool = null,
     auto_play_next: ?bool = null,
+    tray_hint_uses: ?u8 = null,
     reduced_motion: ?bool = null,
 
     sub_default: ?types.SubtitleDefaultMode = null,
@@ -581,6 +582,7 @@ pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) 
     if (getU64(o, "seek_step_secs")) |n| patch.seek_step = types.SeekStep.fromSecs(n);
     patch.instant_trailer = getBoolOpt(o, "instant_trailer");
     patch.auto_play_next = getBoolOpt(o, "auto_play_next");
+    if (getU64(o, "tray_hint_uses")) |n| patch.tray_hint_uses = @intCast(@min(n, 255));
     patch.reduced_motion = getBoolOpt(o, "reduced_motion");
 
     if (getStr(o, "sub_default")) |s| patch.sub_default = types.SubtitleDefaultMode.fromWire(s);
