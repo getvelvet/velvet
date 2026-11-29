@@ -2,16 +2,10 @@
 @font-face {
   font-family: "Newsreader";
   font-style: normal;
-  font-weight: 400;
-  font-display: swap;
-  src: url("fonts/newsreader-display.woff2") format("woff2");
-}
-@font-face {
-  font-family: "Newsreader";
-  font-style: normal;
   font-weight: 500;
   font-display: swap;
   src: url("fonts/newsreader-regular.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00FF, U+0100-017F, U+2000-206F, U+2190-21FF, U+2212, U+25B6, U+25CF, U+2713;
 }
 @font-face {
   font-family: "Noto Sans";
@@ -19,6 +13,7 @@
   font-weight: 400;
   font-display: swap;
   src: url("fonts/noto-sans-regular.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00FF, U+0100-017F, U+2000-206F, U+2190-21FF, U+2212, U+25B6, U+25CF, U+2713;
 }
 @font-face {
   font-family: "Noto Sans";
@@ -26,6 +21,7 @@
   font-weight: 500;
   font-display: swap;
   src: url("fonts/noto-sans-medium.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00FF, U+0100-017F, U+2000-206F, U+2190-21FF, U+2212, U+25B6, U+25CF, U+2713;
 }
 @font-face {
   font-family: "Noto Sans";
@@ -33,6 +29,7 @@
   font-weight: 600;
   font-display: swap;
   src: url("fonts/noto-sans-bold.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00FF, U+0100-017F, U+2000-206F, U+2190-21FF, U+2212, U+25B6, U+25CF, U+2713;
 }
 
 :root {
@@ -477,7 +474,7 @@ button {
   overflow: hidden;
 }
 .sheet[open] { display: flex; flex-direction: column; animation: sheet-up var(--glide) var(--ease-out); }
-.sheet::backdrop { background: rgb(10 9 8 / 0.78); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+.sheet::backdrop { background: rgb(10 9 8 / 0.84); }
 @keyframes sheet-up { from { transform: translateY(40px); opacity: 0; } }
 .search-sheet { height: calc(100dvh - env(safe-area-inset-top, 0px) - 12px); max-height: none; }
 .pairing-sheet { max-height: 88dvh; }
@@ -528,6 +525,8 @@ button {
   align-items: center;
   padding: 10px 0;
   border-bottom: 1px solid var(--divider);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 105px;
 }
 .poster {
   width: 56px;
@@ -541,7 +540,15 @@ button {
   font: 500 22px/1 var(--font-display);
   color: var(--muted);
 }
-.poster img { width: 100%; height: 100%; object-fit: cover; }
+.poster-initial, .poster img { grid-area: 1 / 1; }
+.poster img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 160ms var(--ease-out);
+}
+.poster img.loaded { opacity: 1; }
 .result-text { flex: 1; min-width: 0; }
 .result-title {
   font: 500 15px/1.3 var(--font-display);

@@ -8,13 +8,24 @@
   const REPEAT_EVERY_MS = 115;
   const SEEK_SETTLE_MS = 1500;
   const SEARCH_DEBOUNCE_MS = 280;
+  const SOCKET_STALE_MS = 30000;
+  const SOCKET_PROBE_TIMEOUT_MS = 4000;
+  const MEDIA_CACHE_LIMIT = 120;
 
   const $ = (id) => document.getElementById(id);
   const app = document.querySelector(".app");
+  const scrub = $("scrub");
+  const timePosition = $("time-position");
+  const timeDuration = $("time-duration");
+  const timeEnds = $("time-ends");
+  const playPauseButton = $("play-pause");
+  const playPauseIcon = $("play-pause-icon");
+  const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
   /** device_id -> { id, name, model, online, screen, nowPlaying, receivedAt } */
   const devices = new Map();
-  let selectedId = readPreference("velvet.device");
+  let preferredDeviceId = readPreference("velvet.device");
+  let selectedId = preferredDeviceId;
 
   /* ---------- Small helpers ---------- */
 
@@ -38,6 +49,10 @@
     if (node.textContent !== value) node.textContent = value;
   }
 
+  function setAttr(node, name, value) {
+    if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+  }
+
   function clock(seconds) {
     const total = Math.max(0, Math.floor(seconds || 0));
     const h = Math.floor(total / 3600);
@@ -46,7 +61,8 @@
     return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
   }
 
-  const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+  const reducedMotionQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  const reducedMotion = () => reducedMotionQuery?.matches === true;
 
   function haptic(ms = 8) {
     if (reducedMotion()) return;
@@ -149,11 +165,21 @@
   let retryTimer = 0;
   let retryMs = 500;
   let everConnected = false;
+  let lastMessageAt = 0;
+  let socketStartedAt = 0;
+  let socketProbeTimer = 0;
 
   const isLive = () => socket !== null && socket.readyState === WebSocket.OPEN;
+  const networkUsable = () => document.visibilityState === "visible" && navigator.onLine !== false;
+
+  function clearSocketProbe() {
+    clearTimeout(socketProbeTimer);
+    socketProbeTimer = 0;
+  }
 
   function reconnect() {
     clearTimeout(retryTimer);
+    clearSocketProbe();
     retryMs = 500;
     if (socket) {
       const previous = socket;
@@ -163,13 +189,25 @@
     connect();
   }
 
+  function scheduleReconnect() {
+    clearTimeout(retryTimer);
+    if (!networkUsable()) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = 0;
+      if (networkUsable()) connect();
+    }, retryMs + Math.random() * 250);
+    retryMs = Math.min(retryMs * 2, 8000);
+  }
+
   function connect() {
     clearTimeout(retryTimer);
+    if (!networkUsable()) return;
     if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
     setLinkState(everConnected ? "reconnecting" : "connecting");
 
     const scheme = location.protocol === "https:" ? "wss:" : "ws:";
     const query = authToken ? `?token=${encodeURIComponent(authToken)}` : "";
+    socketStartedAt = performance.now();
     const next = new WebSocket(`${scheme}//${location.host}/ws/remote${query}`);
     socket = next;
 
@@ -177,13 +215,15 @@
       if (socket !== next) return;
       everConnected = true;
       retryMs = 500;
+      lastMessageAt = performance.now();
       setLinkState("live");
-      loadPairing();
       render();
     });
 
     next.addEventListener("message", (message) => {
       if (socket !== next || typeof message.data !== "string") return;
+      lastMessageAt = performance.now();
+      clearSocketProbe();
       let event;
       try { event = JSON.parse(message.data); } catch { return; }
       handleEvent(event);
@@ -192,6 +232,7 @@
     next.addEventListener("close", () => {
       if (socket !== next) return;
       socket = null;
+      clearSocketProbe();
       stopAllHolds();
       // What we knew about the TVs is stale until the brain tells us again.
       for (const device of devices.values()) {
@@ -200,9 +241,22 @@
       }
       setLinkState("reconnecting");
       render();
-      retryTimer = setTimeout(connect, retryMs + Math.random() * 250);
-      retryMs = Math.min(retryMs * 2, 8000);
+      scheduleReconnect();
     });
+  }
+
+  function probeSocket() {
+    if (!isLive() || performance.now() - lastMessageAt <= SOCKET_STALE_MS) return;
+    try {
+      socket.send(JSON.stringify({ type: "device_list", devices: [] }));
+      clearTimeout(socketProbeTimer);
+      socketProbeTimer = setTimeout(() => {
+        socketProbeTimer = 0;
+        if (isLive() && performance.now() - lastMessageAt > SOCKET_STALE_MS) reconnect();
+      }, SOCKET_PROBE_TIMEOUT_MS);
+    } catch {
+      reconnect();
+    }
   }
 
   function setLinkState(state) {
@@ -229,17 +283,38 @@
 
   // Phones drop sockets in the background; come back without waiting out the backoff.
   function reconnectNow() {
-    if (document.visibilityState === "visible" && !isLive()) {
-      retryMs = 500;
-      connect();
+    if (!networkUsable()) return;
+    if (socket?.readyState === WebSocket.CONNECTING) {
+      if (performance.now() - socketStartedAt > 10000) reconnect();
+      return;
     }
+    if (isLive()) {
+      probeSocket();
+      return;
+    }
+    retryMs = 500;
+    connect();
   }
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") stopAllHolds();
-    else reconnectNow();
+    if (document.visibilityState === "hidden") {
+      stopAllHolds();
+      clearTimeout(retryTimer);
+      retryTimer = 0;
+      clearSocketProbe();
+      stopTimesTimer();
+    } else {
+      reconnectNow();
+      renderTimes();
+      syncTimesTimer();
+    }
   });
   window.addEventListener("online", reconnectNow);
   window.addEventListener("pageshow", reconnectNow);
+  window.addEventListener("offline", () => {
+    clearTimeout(retryTimer);
+    retryTimer = 0;
+    clearSocketProbe();
+  });
 
   function upsert(id, changes) {
     if (typeof id !== "string" || !id) return null;
@@ -307,7 +382,7 @@
     const current = activeDevice();
     if (current && current.online) return;
     const online = [...devices.values()].filter((d) => d.online);
-    const remembered = devices.get(readPreference("velvet.device"));
+    const remembered = devices.get(preferredDeviceId);
     const next = (remembered && remembered.online ? remembered : null)
       || online.find((d) => d.nowPlaying)
       || online[0]
@@ -320,15 +395,17 @@
 
   function renderDevices() {
     const container = $("devices");
-    container.dataset.count = String(devices.size);
+    const count = String(devices.size);
+    if (container.dataset.count !== count) container.dataset.count = count;
     for (const [id, button] of deviceButtons) {
       if (!devices.has(id)) {
         button.remove();
         deviceButtons.delete(id);
       }
     }
-    container.hidden = devices.size <= 1;
-    if (devices.size <= 1) return;
+    const hide = devices.size <= 1;
+    if (container.hidden !== hide) container.hidden = hide;
+    if (hide) return;
     const multiTv = devices.size > 1;
     for (const device of devices.values()) {
       let button = deviceButtons.get(device.id);
@@ -344,11 +421,14 @@
         container.append(button);
       }
       const checked = device.id === selectedId;
-      button.disabled = !multiTv;
-      button.dataset.online = String(device.online);
-      button.setAttribute("aria-checked", String(checked));
-      button.setAttribute("aria-label", `${device.name}, ${device.online ? "online" : "offline"}`);
-      button.tabIndex = multiTv && checked ? 0 : -1;
+      const disabled = !multiTv;
+      const online = String(device.online);
+      const tabIndex = multiTv && checked ? 0 : -1;
+      if (button.disabled !== disabled) button.disabled = disabled;
+      if (button.dataset.online !== online) button.dataset.online = online;
+      setAttr(button, "aria-checked", String(checked));
+      setAttr(button, "aria-label", `${device.name}, ${device.online ? "online" : "offline"}`);
+      if (button.tabIndex !== tabIndex) button.tabIndex = tabIndex;
       setText(button.lastElementChild, device.name);
     }
   }
@@ -356,6 +436,7 @@
   function selectDevice(id) {
     stopAllHolds();
     selectedId = id;
+    preferredDeviceId = id;
     pending = null;
     writePreference("velvet.device", id);
     haptic();
@@ -385,6 +466,27 @@
   let pending = null; // { deviceId, until } after an optimistic change
   let artworkFor = null;
   const mediaCache = new Map();
+  let timesTimer = 0;
+  const timeDom = {
+    key: "", disabled: null, max: null, value: null, fill: null,
+    position: null, duration: null, ends: null, aria: null, endMinute: null, endMinuteText: "",
+  };
+
+  function cacheMedia(id, item) {
+    if (!id || !item) return;
+    mediaCache.delete(id);
+    mediaCache.set(id, item);
+    while (mediaCache.size > MEDIA_CACHE_LIMIT) mediaCache.delete(mediaCache.keys().next().value);
+  }
+
+  function cachedMedia(id) {
+    const item = mediaCache.get(id);
+    if (item) {
+      mediaCache.delete(id);
+      mediaCache.set(id, item);
+    }
+    return item;
+  }
 
   function position(device) {
     const playing = device.nowPlaying;
@@ -412,21 +514,85 @@
 
   function renderTimes() {
     const device = activeDevice();
-    if (!device?.nowPlaying) return;
+    if (!device?.nowPlaying) {
+      timeDom.key = "";
+      return;
+    }
     const duration = Number(device.nowPlaying.duration_secs) || 0;
-    const scrub = $("scrub");
+    const durationSecond = Math.max(0, Math.round(duration));
     const at = scrubbing ? Number(scrub.value) : position(device);
-    scrub.disabled = duration <= 0;
-    scrub.max = String(Math.max(1, Math.round(duration)));
-    if (!scrubbing) scrub.value = String(Math.round(at));
-    scrub.style.setProperty("--fill", `${duration > 0 ? (at / duration) * 100 : 0}%`);
-    scrub.setAttribute("aria-valuetext", `${clock(at)} of ${clock(duration)}`);
-    setText($("time-position"), clock(at));
-    setText($("time-duration"), duration > 0 ? clock(duration) : "–:––");
-    const ends = duration > 0 && !device.nowPlaying.paused
-      ? `Ends at ${new Date(Date.now() + (duration - at) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
-      : device.nowPlaying.paused ? "Paused" : "";
-    setText($("time-ends"), ends);
+    const second = Math.max(0, Math.floor(at));
+    const paused = device.nowPlaying.paused === true;
+    const endAtMs = duration > 0 && !paused ? Date.now() + (duration - at) * 1000 : 0;
+    const endMinute = endAtMs ? Math.floor(endAtMs / 60000) : 0;
+    const key = [second, durationSecond, paused, endMinute, scrubbing].join("|");
+    if (key === timeDom.key) return;
+    timeDom.key = key;
+
+    const disabled = duration <= 0;
+    if (timeDom.disabled !== disabled) {
+      scrub.disabled = disabled;
+      timeDom.disabled = disabled;
+    }
+    const max = String(Math.max(1, durationSecond));
+    if (timeDom.max !== max) {
+      scrub.max = max;
+      timeDom.max = max;
+    }
+    const value = String(second);
+    if (!scrubbing && timeDom.value !== value) {
+      scrub.value = value;
+    }
+    timeDom.value = value;
+    const fill = duration > 0 ? `${Math.min(100, (second / Math.max(1, durationSecond)) * 100)}%` : "0%";
+    if (timeDom.fill !== fill) {
+      scrub.style.setProperty("--fill", fill);
+      timeDom.fill = fill;
+    }
+    const aria = `${clock(second)} of ${clock(duration)}`;
+    if (timeDom.aria !== aria) {
+      scrub.setAttribute("aria-valuetext", aria);
+      timeDom.aria = aria;
+    }
+    const positionText = clock(second);
+    if (timeDom.position !== positionText) {
+      setText(timePosition, positionText);
+      timeDom.position = positionText;
+    }
+    const durationText = duration > 0 ? clock(duration) : "–:––";
+    if (timeDom.duration !== durationText) {
+      setText(timeDuration, durationText);
+      timeDom.duration = durationText;
+    }
+    let endsMinute = "";
+    if (endMinute) {
+      if (timeDom.endMinute !== endMinute) {
+        timeDom.endMinute = endMinute;
+        timeDom.endMinuteText = timeFmt.format(new Date(endAtMs));
+      }
+      endsMinute = timeDom.endMinuteText;
+    }
+    const ends = endMinute ? `Ends at ${endsMinute}` : paused ? "Paused" : "";
+    if (timeDom.ends !== ends) {
+      setText(timeEnds, ends);
+      timeDom.ends = ends;
+    }
+  }
+
+  function stopTimesTimer() {
+    clearInterval(timesTimer);
+    timesTimer = 0;
+  }
+
+  function syncTimesTimer() {
+    const device = activeDevice();
+    const playing = device?.online ? device.nowPlaying : null;
+    const active = document.visibilityState === "visible" && playing && !playing.paused;
+    if (active) {
+      if (!timesTimer) timesTimer = setInterval(renderTimes, 1000);
+    } else {
+      stopTimesTimer();
+    }
   }
 
   /** "4K · DV · HEVC · AC3 5.1 · Optical native" -> chips, optical one highlighted. */
@@ -479,14 +645,15 @@
       if (accent) app.style.setProperty("--media-accent", accent);
     };
 
-    if (mediaCache.has(mediaId)) {
-      apply(mediaCache.get(mediaId));
+    const cached = cachedMedia(mediaId);
+    if (cached) {
+      apply(cached);
       return;
     }
     getJson(`/api/v1/media/${encodeURIComponent(mediaId)}`)
       .then((body) => {
         const item = body?.id ? body : body?.item || body?.media;
-        if (item) mediaCache.set(mediaId, item);
+        if (item) cacheMedia(mediaId, item);
         apply(item);
       })
       .catch(() => { /* artwork is decoration; the controls do not depend on it */ });
@@ -519,6 +686,8 @@
       }
       setText($("idle-title"), title);
       setText($("idle-detail"), detail);
+      timeDom.key = "";
+      syncTimesTimer();
       return;
     }
 
@@ -526,9 +695,10 @@
     setText($("now-subtitle"), playing.subtitle || "");
     renderBadges(playing.stream_badge || "");
     showArtwork(playing.media_id || null);
-    $("play-pause-icon").setAttribute("href", playing.paused ? "#i-play" : "#i-pause");
-    $("play-pause").setAttribute("aria-label", playing.paused ? "Play" : "Pause");
+    setAttr(playPauseIcon, "href", playing.paused ? "#i-play" : "#i-pause");
+    setAttr(playPauseButton, "aria-label", playing.paused ? "Play" : "Pause");
     renderTimes();
+    syncTimesTimer();
   }
 
   function render() {
@@ -540,11 +710,6 @@
     renderNowPlaying();
   }
 
-  setInterval(() => {
-    if (document.visibilityState === "visible") renderTimes();
-  }, 500);
-
-  const scrub = $("scrub");
   scrub.addEventListener("input", () => {
     scrubbing = true;
     renderTimes();
@@ -557,7 +722,7 @@
   scrub.addEventListener("pointercancel", () => { scrubbing = false; });
   scrub.addEventListener("blur", () => { scrubbing = false; });
 
-  $("play-pause").addEventListener("click", () => {
+  playPauseButton.addEventListener("click", () => {
     const device = activeDevice();
     if (!device?.nowPlaying) return;
     haptic();
@@ -783,18 +948,24 @@
   }
 
   function resultRow(item) {
-    mediaCache.set(item.id, item);
+    cacheMedia(item.id, item);
     const row = element("li");
 
-    const poster = element("div", "poster", (item.title || "?").trim().charAt(0).toUpperCase());
+    const poster = element("div", "poster");
     poster.setAttribute("aria-hidden", "true");
+    poster.append(element("span", "poster-initial", (item.title || "?").trim().charAt(0).toUpperCase()));
     const url = artworkUrl(item.poster_path);
     if (url) {
       const image = element("img");
       image.alt = "";
-      image.decoding = "async";
-      // Swap in only once loaded, so a missing poster keeps the initial.
-      image.addEventListener("load", () => poster.replaceChildren(image));
+      image.setAttribute("loading", "lazy");
+      image.setAttribute("decoding", "async");
+      image.setAttribute("width", "56");
+      image.setAttribute("height", "84");
+      // The initial stays underneath until the lazy image loads; a missing poster keeps it.
+      image.addEventListener("load", () => image.classList.add("loaded"), { once: true });
+      image.addEventListener("error", () => image.remove(), { once: true });
+      poster.append(image);
       image.src = url;
     }
 
