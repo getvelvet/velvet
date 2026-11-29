@@ -351,7 +351,7 @@ WCAG 2.x ratios, computed from the tokens:
 | :--- | :--- | :--- |
 | **Editorial display**: wordmark, section titles, hero fallbacks, drawer, modal titles, pair codes, Now Playing titles | **Newsreader** | Engine: `client-tv/engine/assets/Newsreader-Display.ttf` (static `opsz=72`), `Newsreader-Regular.ttf` (text cut). Android: `app/src/main/assets/fonts/Newsreader-Display.ttf`. Web: `web-remote/fonts/newsreader-display.woff2`, `newsreader-regular.woff2` |
 | **Functional UI (TV, Android)**: metadata, buttons, hints, micro-caps, captions, controls | **Noto Sans** | Engine: `NotoSans-Regular.ttf`, `NotoSans-Bold.ttf`. Android captions: `NotoSans-Medium`, `-MediumItalic`, `-Bold`, `-BoldItalic`, `-Regular` |
-| **Companion body (Web Remote)**: labels, buttons, status, sheets | **Inter** (BRAND.md §3), Noto Sans as glyph fallback | Web: `web-remote/fonts/inter-variable.woff2` (Inter 4.1 variable, weights 100–900, preloaded; OFL in `Inter-OFL.txt`). Fallback: `noto-sans-regular/medium/bold.woff2` |
+| **Companion body (Web Remote)**: labels, buttons, status, sheets | **Inter** (BRAND.md §3), Noto Sans as glyph fallback | Web: `web-remote/fonts/inter-variable.woff2` (Inter 4.1 variable, subsetted `wght 400–700` / `opsz 14` Latin + UI glyphs, preloaded; OFL in `Inter-OFL.txt`). Fallback: `noto-sans-regular/medium/bold.woff2` |
 | Diagnostics only | System monospace | Brain URLs and `adb` lines in fallback/diagnostic panels, plus the remote's badges, timecodes and pair input |
 
 **Optical sizing in the engine** (`render/text.zig`): serif at ≤30px uses the 16pt text cut, and
