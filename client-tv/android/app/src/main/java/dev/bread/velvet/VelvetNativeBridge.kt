@@ -68,6 +68,12 @@ object VelvetNativeBridge {
 
     external fun nativeSetSubtitleSettings(style: String, size: String, streamStyling: String)
 
+    /** Persisted [NavSound.wire] preference (`"velvet_felt"` default, `"off"` silent). */
+    external fun nativeSetNavSound(sound: String)
+
+    /** Pending [NavSound.code] cue to play for this frame (`0` when silent). */
+    external fun nativePollNavSound(): Int
+
     /** One queued UI command as JSON, or null when the queue is empty. */
     external fun nativePollCommand(): String?
 

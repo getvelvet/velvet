@@ -54,6 +54,11 @@ class MainActivity :
 
     internal val subtitleView: VelvetSubtitleView get() = subtitles
 
+    /** Low-latency UI tile-navigation sound player; tests may replace it to observe cues. */
+    internal var navSounds: NavSoundSink? = null
+
+    internal val currentNavSound: NavSound get() = loadNavSound()
+
     /** Where UI data goes; null while the fallback canvas is showing. Tests record it here. */
     @Volatile
     internal var engine: EngineLink? = null
@@ -169,6 +174,7 @@ class MainActivity :
         playback = VelvetPlaybackController(
             this, { brainUrl }, profile.audioOutput, videoSurface, videoFrame, subtitles, this,
         )
+        navSounds = SoundPoolNavSoundPlayer(this)
 
         val loadError = VelvetNativeBridge.loadError
         if (loadError == null) attachEngine() else attachFallback(loadError)
@@ -227,6 +233,8 @@ class MainActivity :
         main.removeCallbacksAndMessages(null)
         engineView?.destroyEngine()
         engine = null
+        navSounds?.release()
+        navSounds = null
         artwork.shutdown()
         brain.shutdown()
         super.onDestroy()
@@ -259,6 +267,13 @@ class MainActivity :
             .putString(PREF_SUB_STREAM_STYLING, settings.streamStyling.wire)
             .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
             .apply()
+    }
+
+    private fun loadNavSound(): NavSound =
+        NavSound.fromWire(preferences().getString(PREF_NAV_SOUND, null)) ?: NavSound.DEFAULT
+
+    private fun saveNavSound(sound: NavSound) {
+        preferences().edit().putString(PREF_NAV_SOUND, sound.wire).apply()
     }
 
     private fun applyIntentExtras(intent: Intent?) {
@@ -349,6 +364,7 @@ class MainActivity :
         val view = VelvetEngineView(this, this)
         val saved = loadCaptionSettings()
         view.setSubtitleSettings(saved.style.wire, saved.size.wire, saved.streamStyling.wire)
+        view.setNavSound(loadNavSound().wire)
         engine = view
         engineView = view
         root.addView(view, 1, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -666,16 +682,22 @@ class MainActivity :
                 saveCaptionSettings(updated)
                 subtitles.setSettings(updated)
             }
+            is EngineCommand.SetNavSound -> saveNavSound(command.sound)
             is EngineCommand.CaptionSafeRect -> subtitles.setSafeRect(command.rect)
             EngineCommand.StopPlayback -> stopEverything()
             EngineCommand.Exit -> moveTaskToBack(true)
         }
     }
 
+    override fun onNavSound(sound: NavSound) {
+        navSounds?.play(sound)
+    }
+
     override fun onEngineRecreated() {
         artwork.reset(brainUrl)
         val saved = loadCaptionSettings()
         engine?.setSubtitleSettings(saved.style.wire, saved.size.wire, saved.streamStyling.wire)
+        engine?.setNavSound(loadNavSound().wire)
         publishHome() // without moving a search rail to the front
         home?.let { artwork.prefetch(ArtworkPlan.forHome(it)) }
         searchResults?.let { requestSearchArt(it.second) }
@@ -1422,6 +1444,7 @@ class MainActivity :
         private const val PREF_SUB_SIZE = "sub_size"
         private const val PREF_SUB_STREAM_STYLING = "sub_stream_styling"
         private const val PREF_REDUCED_MOTION = "reduced_motion"
+        private const val PREF_NAV_SOUND = "nav_sound"
 
         private const val TICK_MS = 250L
         private const val OSD_MS = 4_000L

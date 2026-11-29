@@ -17,6 +17,7 @@ pub const PairingInfo = types.PairingInfo;
 pub const StreamCandidate = types.StreamCandidate;
 pub const StreamResolveResponse = types.StreamResolveResponse;
 pub const OpticalAudioBadge = types.OpticalAudioBadge;
+pub const NavSound = types.NavSound;
 pub const AdaptivePalette = types.AdaptivePalette;
 pub const Rgb = types.Rgb;
 

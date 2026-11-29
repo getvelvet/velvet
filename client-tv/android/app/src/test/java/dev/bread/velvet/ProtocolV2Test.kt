@@ -147,14 +147,26 @@ class ProtocolV2Test {
             ),
             parse("""{"cmd":"caption_safe_rect","left":0,"top":196,"right":1920,"bottom":868,"osd_visible":true,"hidden":true}"""),
         )
+        assertEquals(
+            EngineCommand.SetNavSound(NavSound.WARM_MARIMBA),
+            parse("""{"cmd":"set_nav_sound","sound":"warm_marimba"}"""),
+        )
+        assertEquals(
+            EngineCommand.SetNavSound(NavSound.OFF),
+            parse("""{"cmd":"set_nav_sound","sound":"off"}"""),
+        )
+        assertEquals(
+            EngineCommand.SetNavSound(NavSound.VELVET_FELT),
+            parse("""{"cmd":"set_nav_sound","sound":"unknown"}"""),
+        )
     }
 
     @Test
-    fun theBridgeDeclaresAllSixteenContractExports() {
+    fun theBridgeDeclaresAllEighteenContractExports() {
         val natives = Class.forName("dev.bread.velvet.VelvetNativeBridge", false, javaClass.classLoader)
             .declaredMethods.filter { Modifier.isNative(it.modifiers) }
             .associate { method -> method.name to method.parameterTypes.map { it.simpleName } }
-        assertEquals(16, natives.size)
+        assertEquals(18, natives.size)
         assertEquals(listOf("String"), natives["nativeSetShaderCacheDir"])
         assertEquals(listOf("String", "boolean"), natives["nativeSetFeedJson"])
         assertEquals(listOf("String"), natives["nativeSetDiscoveryJson"])
@@ -162,5 +174,7 @@ class ProtocolV2Test {
         assertEquals(listOf("String"), natives["nativeSetPairingJson"])
         assertEquals(EngineCommand.FetchPairing, EngineCommand.parse("""{"cmd":"fetch_pairing"}"""))
         assertEquals(listOf("String", "String", "String"), natives["nativeSetSubtitleSettings"])
+        assertEquals(listOf("String"), natives["nativeSetNavSound"])
+        assertEquals(emptyList<String>(), natives["nativePollNavSound"])
     }
 }

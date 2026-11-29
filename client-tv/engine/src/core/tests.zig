@@ -1397,9 +1397,9 @@ test "Settings subtitle controls cycle all 4 styles, sizes, and stream styling" 
     app.onDpad(.select);
     try expectCmd(&app, "\"cmd\":\"set_subtitle_settings\",\"style\":\"glass\",\"size\":\"default\",\"stream_styling\":\"velvet\",\"reduced_motion\":true");
 
-    // Move to Row 4 (Subtitle style) and cycle glass -> cinema -> high_contrast -> off -> glass
-    for (0..3) |_| app.onDpad(.down);
-    try std.testing.expectEqual(@as(usize, 4), app.settings_idx);
+    // Move to Row 5 (Subtitle style) and cycle glass -> cinema -> high_contrast -> off -> glass
+    for (0..4) |_| app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 5), app.settings_idx);
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleStyle.cinema, app.subtitle_style);
     try expectCmd(&app, "\"style\":\"cinema\"");
@@ -1416,7 +1416,7 @@ test "Settings subtitle controls cycle all 4 styles, sizes, and stream styling" 
     try std.testing.expectEqual(types.SubtitleStyle.glass, app.subtitle_style);
     try expectCmd(&app, "\"style\":\"glass\"");
 
-    // Row 5 (Subtitle size): default -> large -> small -> default
+    // Row 6 (Subtitle size): default -> large -> small -> default
     app.onDpad(.down);
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleSize.large, app.subtitle_size);
@@ -1425,7 +1425,7 @@ test "Settings subtitle controls cycle all 4 styles, sizes, and stream styling" 
     try std.testing.expectEqual(types.SubtitleSize.small, app.subtitle_size);
     try expectCmd(&app, "\"size\":\"small\"");
 
-    // Row 6 (Stream styling): velvet -> as_authored -> velvet
+    // Row 7 (Stream styling): velvet -> as_authored -> velvet
     app.onDpad(.down);
     app.onDpad(.select);
     try std.testing.expectEqual(types.StreamStyling.as_authored, app.stream_styling);
@@ -1434,6 +1434,87 @@ test "Settings subtitle controls cycle all 4 styles, sizes, and stream styling" 
     // Left still opens drawer from subtitle rows
     app.onDpad(.left);
     try std.testing.expect(app.drawerOpen());
+}
+
+test "navigation sound defaults to velvet_felt, fires only on real focus moves, and cycles with audition in Settings" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    // Default is Velvet Felt and starts with no pending cue.
+    try std.testing.expectEqual(types.NavSound.velvet_felt, app.nav_sound);
+    try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
+
+    // Moving right across tiles queues Velvet Felt once and clears on poll.
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
+    try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
+    // Does not pollute the JSON command queue.
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // Hitting the right wall (item 1 is last in SAMPLE_HOME_JSON Continue Watching) stays silent.
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
+
+    // Hydration updates preference silently (no command, no audio cue).
+    app.setNavSound("warm_marimba");
+    try std.testing.expectEqual(types.NavSound.warm_marimba, app.nav_sound);
+    try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
+    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+
+    // Unknown wire values are ignored cleanly.
+    app.setNavSound("bogus_sound");
+    try std.testing.expectEqual(types.NavSound.warm_marimba, app.nav_sound);
+
+    // Reset back to default and navigate to Settings row 4 (Navigation sound).
+    app.setNavSound("velvet_felt");
+    app.onDpad(.left); // grid item 1 -> 0
+    _ = app.pollNavSound();
+    app.onDpad(.left); // open drawer
+    try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
+    for (0..4) |_| app.onDpad(.down);
+    _ = app.pollNavSound();
+    app.onDpad(.select); // enter Settings (select does not fire a move tick)
+    try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
+    drainCmds(&app);
+
+    for (0..4) |_| app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 4), app.settings_idx);
+    try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
+
+    // Cycle through all 6 sounds + Off: each audible selection persists AND triggers an audition cue.
+    const expected = [_]types.NavSound{
+        .projection_click,
+        .smoked_glass,
+        .warm_marimba,
+        .curtain_whisper,
+        .champagne_pluck,
+        .off,
+        .velvet_felt,
+    };
+    for (expected) |want| {
+        app.onDpad(.right);
+        try std.testing.expectEqual(want, app.nav_sound);
+        var needle_buf: [64]u8 = undefined;
+        const needle = std.fmt.bufPrint(&needle_buf, "\"cmd\":\"set_nav_sound\",\"sound\":\"{s}\"", .{want.wire()}) catch unreachable;
+        try expectCmd(&app, needle);
+        try std.testing.expectEqual(want, app.pollNavSound());
+    }
+
+    // Setting Off keeps directional navigation completely silent.
+    app.setNavSound("off");
+    app.onDpad(.up);
+    try std.testing.expectEqual(@as(usize, 3), app.settings_idx);
+    try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
+
+    // Active movie playback suppresses navigation ticks even when a sound is enabled.
+    app.setNavSound("velvet_felt");
+    app.setPlaybackState(true, false, 30.0, 3600.0, "Movie", "4K");
+    drainCmds(&app);
+    app.onDpad(.down);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
 }
 
 test "caption_safe_rect emits only on state transitions across OSD, auto-hide, and Source Picker" {

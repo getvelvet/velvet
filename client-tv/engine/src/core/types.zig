@@ -751,6 +751,88 @@ pub const StreamStyling = enum {
     }
 };
 
+/// Subtle UI tile-navigation sound theme. Wire values & integer codes match `NavSound.kt`.
+pub const NavSound = enum(i32) {
+    off = 0,
+    velvet_felt = 1,
+    projection_click = 2,
+    smoked_glass = 3,
+    warm_marimba = 4,
+    curtain_whisper = 5,
+    champagne_pluck = 6,
+
+    pub fn wire(self: NavSound) []const u8 {
+        return switch (self) {
+            .off => "off",
+            .velvet_felt => "velvet_felt",
+            .projection_click => "projection_click",
+            .smoked_glass => "smoked_glass",
+            .warm_marimba => "warm_marimba",
+            .curtain_whisper => "curtain_whisper",
+            .champagne_pluck => "champagne_pluck",
+        };
+    }
+
+    pub fn label(self: NavSound) []const u8 {
+        return switch (self) {
+            .off => "Off",
+            .velvet_felt => "Velvet Felt",
+            .projection_click => "Projection Click",
+            .smoked_glass => "Smoked Glass",
+            .warm_marimba => "Warm Marimba",
+            .curtain_whisper => "Curtain Whisper",
+            .champagne_pluck => "Champagne Pluck",
+        };
+    }
+
+    pub fn description(self: NavSound) []const u8 {
+        return switch (self) {
+            .off => "Silent tile navigation with zero UI sound cues.",
+            .velvet_felt => "Soft muted wood-and-felt detent with warm low body.",
+            .projection_click => "Crisp analog cinema tick with a tight mechanical latch.",
+            .smoked_glass => "Clean dark glass-tap note with a gentle sub-octave anchor.",
+            .warm_marimba => "Cozy hollow rosewood bar note struck with a soft mallet.",
+            .curtain_whisper => "Feather-light cushioned pulse and soft brushed texture.",
+            .champagne_pluck => "Muted felt-kalimba note stepping gently across tiles.",
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?NavSound {
+        if (std.mem.eql(u8, s, "off")) return .off;
+        if (std.mem.eql(u8, s, "velvet_felt")) return .velvet_felt;
+        if (std.mem.eql(u8, s, "projection_click")) return .projection_click;
+        if (std.mem.eql(u8, s, "smoked_glass")) return .smoked_glass;
+        if (std.mem.eql(u8, s, "warm_marimba")) return .warm_marimba;
+        if (std.mem.eql(u8, s, "curtain_whisper")) return .curtain_whisper;
+        if (std.mem.eql(u8, s, "champagne_pluck")) return .champagne_pluck;
+        return null;
+    }
+
+    pub fn next(self: NavSound) NavSound {
+        return switch (self) {
+            .velvet_felt => .projection_click,
+            .projection_click => .smoked_glass,
+            .smoked_glass => .warm_marimba,
+            .warm_marimba => .curtain_whisper,
+            .curtain_whisper => .champagne_pluck,
+            .champagne_pluck => .off,
+            .off => .velvet_felt,
+        };
+    }
+
+    pub fn prev(self: NavSound) NavSound {
+        return switch (self) {
+            .velvet_felt => .off,
+            .projection_click => .velvet_felt,
+            .smoked_glass => .projection_click,
+            .warm_marimba => .smoked_glass,
+            .curtain_whisper => .warm_marimba,
+            .champagne_pluck => .curtain_whisper,
+            .off => .champagne_pluck,
+        };
+    }
+};
+
 pub const PlaybackState = struct {
     active: bool = false,
     paused: bool = false,

@@ -146,6 +146,14 @@ pub const VelvetEngine = struct {
         self.state.setSubtitleSettings(style, size, stream_styling);
     }
 
+    pub fn setNavSound(self: *VelvetEngine, sound: []const u8) void {
+        self.state.setNavSound(sound);
+    }
+
+    pub fn pollNavSound(self: *VelvetEngine) i32 {
+        return @intFromEnum(self.state.pollNavSound());
+    }
+
     pub fn pollCommand(self: *VelvetEngine) ?[]u8 {
         return self.state.popCommand();
     }

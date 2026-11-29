@@ -135,6 +135,7 @@ sealed interface EngineCommand {
         val streamStyling: StreamStyling,
         val reducedMotion: Boolean,
     ) : EngineCommand
+    data class SetNavSound(val sound: NavSound) : EngineCommand
     data class CaptionSafeRect(val rect: dev.bread.velvet.CaptionSafeRect) : EngineCommand
     data object StopPlayback : EngineCommand
     data object Exit : EngineCommand
@@ -203,6 +204,9 @@ sealed interface EngineCommand {
                     size = CaptionSize.fromWire(o.str("size")) ?: CaptionSize.DEFAULT,
                     streamStyling = StreamStyling.fromWire(o.str("stream_styling")) ?: StreamStyling.VELVET,
                     reducedMotion = o.optBoolean("reduced_motion", false),
+                )
+                "set_nav_sound" -> SetNavSound(
+                    sound = NavSound.fromWire(o.str("sound")) ?: NavSound.DEFAULT,
                 )
                 "caption_safe_rect" -> CaptionSafeRect(
                     dev.bread.velvet.CaptionSafeRect(
