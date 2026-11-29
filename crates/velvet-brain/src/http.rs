@@ -21,7 +21,7 @@ use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
-use tower_http::compression::CompressionLayer;
+use tower_http::compression::{CompressionLayer, CompressionLevel};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use velvet_artwork::{
@@ -75,10 +75,17 @@ fn coded_error(
     )
 }
 
-/// gzip/br/zstd for JSON, HTML, CSS and JS (tower-http's default predicate:
+/// gzip (level 4) for JSON, HTML, CSS and JS (tower-http's default predicate:
 /// > 32 bytes, not images/gRPC/SSE), skipping already-compressed fonts.
+///
+/// Brotli is intentionally omitted: `tower-http` does not expose `lgwin`, so
+/// `brotli` allocates an 8 MiB ring buffer + tables per concurrent stream
+/// (+90 MiB retained `RssAnon` across Tokio worker arenas) while gzip level 4
+/// hits the same ~26–30 KiB wire size at ~2× lower CPU and ~11× less RAM.
 fn compression() -> CompressionLayer<impl Predicate> {
-    CompressionLayer::new().compress_when(DefaultPredicate::new().and(NotForContentType::const_new("font/")))
+    CompressionLayer::new()
+        .quality(CompressionLevel::Precise(4))
+        .compress_when(DefaultPredicate::new().and(NotForContentType::const_new("font/")))
 }
 
 /// Server-side WebSocket keepalive: NAT/Wi-Fi idle timeouts never silently
@@ -2589,20 +2596,27 @@ mod tests {
         assert_eq!(home.headers()[header::CONTENT_ENCODING], "gzip");
         let gz = home.bytes().await.unwrap();
         assert_eq!(&gz[..2], &[0x1f, 0x8b]);
-        for encoding in ["br", "zstd"] {
-            let resp = raw
-                .get(format!("{base}/api/v1/home"))
-                .header(header::ACCEPT_ENCODING, encoding)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.headers()[header::CONTENT_ENCODING], encoding);
-        }
         // Clients that ask for nothing get identity JSON.
         let plain = raw.get(format!("{base}/api/v1/home")).send().await.unwrap();
         assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
         let plain_bytes = plain.bytes().await.unwrap();
         assert!(gz.len() * 3 < plain_bytes.len(), "gzip {} vs identity {}", gz.len(), plain_bytes.len());
+        // Browser Accept-Encoding lists negotiate gzip (Brotli/zstd disabled to
+        // keep per-stream encoder RAM out of glibc worker arenas).
+        let browser = raw
+            .get(format!("{base}/api/v1/home"))
+            .header(header::ACCEPT_ENCODING, "gzip, deflate, br, zstd")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(browser.headers()[header::CONTENT_ENCODING], "gzip");
+        let br_only = raw
+            .get(format!("{base}/api/v1/home"))
+            .header(header::ACCEPT_ENCODING, "br")
+            .send()
+            .await
+            .unwrap();
+        assert!(br_only.headers().get(header::CONTENT_ENCODING).is_none());
         // The transparent-decompressing client sees the same JSON.
         let decoded: serde_json::Value = reqwest::Client::new()
             .get(format!("{base}/api/v1/home"))
@@ -2780,6 +2794,12 @@ mod tests {
             font_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
             "font/woff2"
         );
+        let newsreader_bytes = font_resp.bytes().await.unwrap();
+        assert!(
+            newsreader_bytes.len() < 48 * 1024,
+            "newsreader-regular.woff2 should stay subsetted, got {} bytes",
+            newsreader_bytes.len()
+        );
         let inter_resp = client
             .get(format!("{base}/remote/fonts/inter-variable.woff2"))
             .send()
@@ -2789,6 +2809,12 @@ mod tests {
         assert_eq!(
             inter_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
             "font/woff2"
+        );
+        let inter_bytes = inter_resp.bytes().await.unwrap();
+        assert!(
+            inter_bytes.len() < 64 * 1024,
+            "inter-variable.woff2 should stay subsetted, got {} bytes",
+            inter_bytes.len()
         );
 
         let icon_resp = client
