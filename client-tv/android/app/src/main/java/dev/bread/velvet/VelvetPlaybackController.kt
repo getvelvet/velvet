@@ -3,7 +3,9 @@
 package dev.bread.velvet
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import android.view.Gravity
 import android.view.SurfaceView
@@ -302,6 +304,9 @@ class VelvetPlaybackController(
     }
 
     private fun prepare(url: String, mimeType: String?, startPositionMs: Long, muted: Boolean) {
+        if (videoSurface.visibility != View.VISIBLE) {
+            videoSurface.visibility = View.VISIBLE
+        }
         val p = player ?: buildPlayer().also { player = it }
         videoVisible = false
         subtitles.resetTrack()
@@ -351,10 +356,11 @@ class VelvetPlaybackController(
             .setPreferredAudioLanguages(*languages.toTypedArray())
             .build()
 
-        // TV boxes have little RAM (and AFTDCT31 is 32-bit): cap the buffer by bytes.
+        // TV boxes have little RAM (and AFTDCT31 is 32-bit / 1.7 GB): cap buffer at 40 MiB there.
+        val maxBufferBytes = resolveMaxBufferBytes()
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
-            .setTargetBufferBytes(MAX_BUFFER_BYTES)
+            .setTargetBufferBytes(maxBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
@@ -392,8 +398,27 @@ class VelvetPlaybackController(
             stop()
             clearMediaItems()
         }
+        if (videoSurface.visibility != View.GONE) {
+            videoSurface.visibility = View.GONE
+        }
         subtitles.resetTrack()
         listener.onPlaybackChanged()
+    }
+
+    private fun resolveMaxBufferBytes(): Int {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val isLowRam = runCatching { am?.isLowRamDevice == true }.getOrDefault(false)
+        val totalMem = runCatching {
+            val info = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(info)
+            info.totalMem
+        }.getOrDefault(0L)
+        return selectMaxBufferBytes(
+            model = Build.MODEL.orEmpty(),
+            is32BitOnly = Build.SUPPORTED_64_BIT_ABIS.isEmpty(),
+            isLowRamDevice = isLowRam,
+            totalMemBytes = totalMem,
+        )
     }
 
     private fun supportedTracks(tracks: Tracks, type: Int): List<Pair<Tracks.Group, Int>> =
@@ -429,7 +454,7 @@ class VelvetPlaybackController(
     private fun languageName(code: String?): String? =
         code?.takeIf { it != "und" }?.let { Locale.forLanguageTag(it).displayLanguage.ifEmpty { it } }
 
-    private companion object {
+    internal companion object {
         val movieAudio: AudioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -439,5 +464,20 @@ class VelvetPlaybackController(
         const val CONNECT_TIMEOUT_MS = 15_000
         const val READ_TIMEOUT_MS = 30_000
         const val MAX_BUFFER_BYTES = 64 * 1024 * 1024
+        const val LOW_RAM_MAX_BUFFER_BYTES = 40 * 1024 * 1024
+        private const val LOW_RAM_TOTAL_BYTES = 2_200L * 1024 * 1024
+
+        fun selectMaxBufferBytes(
+            model: String,
+            is32BitOnly: Boolean,
+            isLowRamDevice: Boolean,
+            totalMemBytes: Long,
+        ): Int {
+            val lowRam = is32BitOnly ||
+                isLowRamDevice ||
+                model.equals("AFTDCT31", ignoreCase = true) ||
+                (totalMemBytes in 1L..LOW_RAM_TOTAL_BYTES)
+            return if (lowRam) LOW_RAM_MAX_BUFFER_BYTES else MAX_BUFFER_BYTES
+        }
     }
 }

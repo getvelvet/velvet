@@ -29,6 +29,8 @@ android {
 
     buildTypes {
         release {
+            // Sideloadable TV release build signed with the local debug keystore.
+            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

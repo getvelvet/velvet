@@ -2,16 +2,21 @@
 
 package dev.bread.velvet
 
+import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.os.Looper
 import androidx.media3.common.text.Cue
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -100,5 +105,48 @@ class VelvetSubtitleViewTest {
         val px = lifted.getPixel(960, 830)
         assertTrue("Bitmap cue should render in lifted zone", Color.alpha(px) > 0)
         assertTrue("Warm ivory dimming keeps R >= B", Color.red(px) >= Color.blue(px))
+    }
+
+    @Test
+    fun safeAnimatorCleansUpAfterCompletionAndNonAnimatedCancel() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val activity = controller.get()
+            var invalidates = 0
+            val view = object : VelvetSubtitleView(activity) {
+                override fun invalidate() {
+                    invalidates++
+                    super.invalidate()
+                }
+            }
+            activity.setContentView(view)
+            view.layout(0, 0, 1920, 1080)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue("View must be attached to run safeRect animation", view.isAttachedToWindow)
+
+            // 1. Trigger an animated safe-rect lift and let it finish; animator must be nulled on end.
+            view.setSafeRect(CaptionSafeRect.OSD_OPEN, animate = true)
+            assertTrue("Animator should be active while lifting", view.hasActiveSafeAnimator)
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(500))
+            assertFalse("Animator must be cleared after completion", view.hasActiveSafeAnimator)
+            assertEquals(CaptionSafeRect.OSD_OPEN, view.currentSafeRect)
+
+            // Repeated identical setSafeRect calls must be no-ops (no 4 Hz invalidate storm).
+            val before = invalidates
+            repeat(10) { view.setSafeRect(CaptionSafeRect.OSD_OPEN, animate = false) }
+            assertEquals("Identical safeRect must not re-invalidate once settled", before, invalidates)
+
+            // 2. Start another animation and immediately override with animate=false; animator must be nulled.
+            view.setSafeRect(CaptionSafeRect.RESTING, animate = true)
+            assertTrue(view.hasActiveSafeAnimator)
+            view.setSafeRect(CaptionSafeRect.RESTING, animate = false)
+            assertFalse("Non-animated setSafeRect must cancel and null safeAnimator", view.hasActiveSafeAnimator)
+
+            val afterReset = invalidates
+            repeat(10) { view.setSafeRect(CaptionSafeRect.RESTING, animate = false) }
+            assertEquals("Identical resting safeRect must not re-invalidate", afterReset, invalidates)
+        } finally {
+            runCatching { controller.pause().stop().destroy() }
+        }
     }
 }

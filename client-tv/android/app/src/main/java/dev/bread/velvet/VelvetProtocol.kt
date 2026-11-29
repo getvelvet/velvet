@@ -370,25 +370,44 @@ object StreamPayloads {
      */
     fun prepareForEngine(responseJson: String): String {
         val root = parseObject(responseJson) ?: return responseJson
-        fun ensurePlaceholder(candidate: JSONObject) {
+        return prepareForEngine(root)
+    }
+
+    /**
+     * Same preparation from an already-parsed [JSONObject] without re-parsing the raw string
+     * or mutating [root] (so caller lookups still see every candidate and real `direct_url`s).
+     */
+    fun prepareForEngine(root: JSONObject): String {
+        fun withPlaceholder(candidate: JSONObject): JSONObject {
             val id = candidate.str("id")
-            if (id != null && candidate.str("direct_url") == null) {
-                candidate.put("direct_url", PLACEHOLDER + id)
+            if (id == null || candidate.str("direct_url") != null) return candidate
+            val copy = JSONObject()
+            val keys = candidate.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                copy.put(k, candidate.get(k))
             }
+            copy.put("direct_url", PLACEHOLDER + id)
+            return copy
         }
-        root.optJSONObject("auto_play")?.let(::ensurePlaceholder)
+        val out = JSONObject()
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            out.put(k, root.get(k))
+        }
+        root.optJSONObject("auto_play")?.let { out.put("auto_play", withPlaceholder(it)) }
         val orig = root.optJSONArray("candidates")
         if (orig != null) {
             val trimmed = JSONArray()
             val limit = minOf(orig.length(), MAX_ENGINE_CANDIDATES)
             for (i in 0 until limit) {
                 val candidate = orig.optJSONObject(i) ?: continue
-                ensurePlaceholder(candidate)
-                trimmed.put(candidate)
+                trimmed.put(withPlaceholder(candidate))
             }
-            root.put("candidates", trimmed)
+            out.put("candidates", trimmed)
         }
-        return root.toString()
+        return out.toString()
     }
 
     /** Finds the candidate a `play_stream` command or a remote `stream_id` refers to. */

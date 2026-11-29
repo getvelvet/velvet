@@ -150,11 +150,17 @@ class ProtocolV2Test {
     }
 
     @Test
-    fun theBridgeDeclaresAllSixteenContractExports() {
+    fun theBridgeDeclaresAllNineteenContractExports() {
         val natives = Class.forName("dev.bread.velvet.VelvetNativeBridge", false, javaClass.classLoader)
             .declaredMethods.filter { Modifier.isNative(it.modifiers) }
             .associate { method -> method.name to method.parameterTypes.map { it.simpleName } }
-        assertEquals(16, natives.size)
+        assertEquals(19, natives.size)
+        assertEquals(emptyList<String>(), natives["nativePreloadAtlas"])
+        assertEquals(emptyList<String>(), natives["nativeFrameStatus"])
+        assertEquals(
+            listOf("String", "ByteBuffer", "int", "int", "int"),
+            natives["nativeUploadTextureDirect"],
+        )
         assertEquals(listOf("String"), natives["nativeSetShaderCacheDir"])
         assertEquals(listOf("String", "boolean"), natives["nativeSetFeedJson"])
         assertEquals(listOf("String"), natives["nativeSetDiscoveryJson"])
