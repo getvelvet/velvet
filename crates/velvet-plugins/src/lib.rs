@@ -19,8 +19,8 @@ mod transport;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -34,8 +34,10 @@ use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
 use bindings::{catalog, debrid, scraper, wit_http, wit_types};
-pub use policy::looks_like_jwt;
-pub use transport::{HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, OutboundResponse, ReqwestTransport};
+pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
+pub use transport::{
+    HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, OutboundResponse, ReqwestTransport,
+};
 
 /// Per-plugin budget for one scrape fan-out; a slow scraper never stalls playback.
 pub const SCRAPE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -63,14 +65,21 @@ pub const MAX_GUEST_STRING_BYTES: usize = 32 * 1024;
 const MAX_TABLE_ELEMENTS: usize = 10_000;
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct SecretConfig {
     pub tmdb_api_key: Option<String>,
     pub trakt_client_id: Option<String>,
     pub mdblist_api_key: Option<String>,
     pub premiumize_api_key: Option<String>,
     pub realdebrid_api_key: Option<String>,
+    #[serde(default)]
     pub extra_slots: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for SecretConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretConfig").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,7 +204,7 @@ struct LoadedPlugin {
 
 struct Inner {
     engine: Engine,
-    ctx: Arc<HostContext>,
+    ctx: Arc<RwLock<Arc<HostContext>>>,
     plugins: Vec<Arc<LoadedPlugin>>,
     ticker_stop: Arc<AtomicBool>,
     call_permits: Arc<Semaphore>,
@@ -213,7 +222,7 @@ impl Inner {
             plugin_id: plugin_id.to_string(),
             roles,
             allowed_hosts,
-            ctx: self.ctx.clone(),
+            ctx: self.context(),
             limits: plugin_store_limits(),
             fetches: 0,
         };
@@ -230,8 +239,13 @@ impl Inner {
         self.store(&plugin.info.id, plugin.roles.clone(), plugin.allowed_hosts.clone())
     }
 
+    fn context(&self) -> Arc<HostContext> {
+        self.ctx.read().unwrap().clone()
+    }
+
     fn slot_configured(&self, plugin_id: &str) -> bool {
-        !policy::is_known_slot(plugin_id) || policy::secret_for_slot(plugin_id, &self.ctx.secrets).is_some()
+        !policy::is_known_slot(plugin_id)
+            || policy::secret_for_slot(plugin_id, &self.context().secrets).is_some()
     }
 }
 
@@ -272,6 +286,22 @@ pub struct PluginHost {
 }
 
 impl PluginHost {
+    /// New stores see the new credentials. In-flight calls keep one consistent
+    /// credential and redaction snapshot for their entire lifetime.
+    pub fn update_secrets(&self, secrets: SecretConfig) {
+        let redactions = policy::redaction_needles(&secrets);
+        let transport = self.inner.context().transport.clone();
+        *self.inner.ctx.write().unwrap() = Arc::new(HostContext {
+            secrets,
+            transport,
+            redactions,
+        });
+    }
+
+    pub fn secrets_snapshot(&self) -> SecretConfig {
+        self.inner.context().secrets.clone()
+    }
+
     /// Load every `*.component.wasm` in `dir` using the production reqwest transport.
     pub async fn load_from_dir(dir: &Path, secrets: SecretConfig) -> Result<Self> {
         let transport = Arc::new(ReqwestTransport::new()?);
@@ -307,7 +337,11 @@ impl PluginHost {
         }
 
         let redactions = policy::redaction_needles(&secrets);
-        let ctx = Arc::new(HostContext { secrets, transport, redactions });
+        let ctx = Arc::new(RwLock::new(Arc::new(HostContext {
+            secrets,
+            transport,
+            redactions,
+        })));
 
         let mut linker: Linker<PluginState> = Linker::new(&engine);
         wit_http::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)

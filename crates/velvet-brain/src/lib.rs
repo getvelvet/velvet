@@ -1,13 +1,17 @@
 pub mod config;
 pub mod demo;
+mod embed;
 pub mod http;
+pub mod mdns;
+pub mod providers;
 pub mod remote;
 pub mod series;
+pub mod setup;
 pub mod trailer;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, UdpSocket};
-use std::sync::{Mutex, RwLock};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -19,15 +23,22 @@ use velvet_artwork::{
     public_artwork_client, sha256_hex,
 };
 use velvet_db::VelvetDb;
-use velvet_plugins::{PluginHost, SecretConfig};
+use velvet_plugins::{KNOWN_SLOTS, PluginHost, SecretConfig, secret_for_slot};
 use velvet_proto::{
-    AdaptivePalette, CardStyle, DeviceProfile, HomeRail, HomeSnapshot, MediaItem, MediaKind,
-    PairingInfo, StreamCandidate, StreamResolveRequest, StreamResolveResponse, WatchProgress,
+    AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, HomeRail, HomeSnapshot,
+    MediaItem, MediaKind, PairingInfo, ResolveTrace, StreamCandidate, StreamResolveRequest,
+    StreamResolveResponse, WatchProgress,
 };
 
 pub struct BrainState {
     pub config: BrainConfig,
-    pub secrets: SecretConfig,
+    secrets: RwLock<SecretConfig>,
+    secret_updates: Mutex<()>,
+    resolve_traces: Mutex<VecDeque<ResolveTrace>>,
+    setup_tokens: setup::SetupTokens,
+    device_auth: setup::DeviceAuth,
+    provider_http: reqwest::Client,
+    device_updates: tokio::sync::Mutex<()>,
     pub db: VelvetDb,
     pub plugins: PluginHost,
     pub hub: RemoteHub,
@@ -35,6 +46,7 @@ pub struct BrainState {
     /// Public-IP-only client with per-hop redirect validation for artwork.
     pub artwork_http: reqwest::Client,
     pub started: Instant,
+    bound_addr: OnceLock<SocketAddr>,
     pair_code: RwLock<String>,
     pairing_attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     catalog_lock: tokio::sync::Mutex<()>,
@@ -99,13 +111,20 @@ impl BrainState {
         let artwork_http = public_artwork_client()?;
         Ok(Self {
             config,
-            secrets,
+            secrets: RwLock::new(secrets),
+            secret_updates: Mutex::new(()),
+            resolve_traces: Mutex::new(VecDeque::with_capacity(32)),
+            setup_tokens: setup::SetupTokens::default(),
+            device_auth: setup::DeviceAuth::default(),
+            provider_http: providers::client()?,
+            device_updates: tokio::sync::Mutex::new(()),
             db,
             plugins,
             hub: RemoteHub::default(),
             http,
             artwork_http,
             started: Instant::now(),
+            bound_addr: OnceLock::new(),
             pair_code: RwLock::new(pair_code),
             pairing_attempts: Mutex::new(HashMap::new()),
             catalog_lock: tokio::sync::Mutex::new(()),
@@ -116,10 +135,142 @@ impl BrainState {
     }
 
     pub async fn initialize(&self) -> Result<()> {
-        for profile in self.db.devices().await.unwrap_or_default() {
+        for profile in self.db.devices().await? {
+            let profile = self.effective_device_profile(profile).await?;
             self.hub.register_disconnected_device(profile);
         }
         Ok(())
+    }
+
+    pub fn has_secret(&self, slot: &str) -> bool {
+        secret_for_slot(slot, &self.secrets.read().unwrap()).is_some()
+    }
+
+    pub fn has_debrid_key(&self) -> bool {
+        Self::secrets_have_debrid(&self.secrets.read().unwrap())
+    }
+
+    fn secrets_have_debrid(secrets: &SecretConfig) -> bool {
+        KNOWN_SLOTS
+            .iter()
+            .any(|spec| spec.role == "debrid" && secret_for_slot(spec.name, secrets).is_some())
+    }
+
+    fn secrets_need_setup(secrets: &SecretConfig) -> bool {
+        secret_for_slot("tmdb", secrets).is_none() || !Self::secrets_have_debrid(secrets)
+    }
+
+    pub fn needs_setup(&self) -> bool {
+        Self::secrets_need_setup(&self.secrets.read().unwrap())
+    }
+
+    pub fn reload_secrets_from_disk(&self) -> Result<()> {
+        let _update = self.secret_updates.lock().unwrap();
+        let secrets = config::load_secrets(&self.config.secrets_path)?;
+        self.publish_secrets(secrets);
+        Ok(())
+    }
+
+    pub fn update_secret_slot(
+        &self,
+        slot: &str,
+        value: Option<String>,
+        persist: bool,
+    ) -> Result<()> {
+        self.change_secrets(persist, |secrets| {
+            config::set_secret_slot(secrets, slot, value.clone())
+        })
+    }
+
+    fn change_secrets(
+        &self,
+        persist: bool,
+        change: impl Fn(&mut SecretConfig) -> Result<()>,
+    ) -> Result<()> {
+        let _update = self.secret_updates.lock().unwrap();
+        let mut effective = self.secrets.read().unwrap().clone();
+        change(&mut effective)?;
+        if persist {
+            // Keep unrelated volatile and environment credentials out of the file.
+            let mut persisted = config::read_secrets_file(&self.config.secrets_path)?;
+            change(&mut persisted)?;
+            config::write_secrets_atomic(&self.config.secrets_path, &persisted)?;
+        }
+        self.publish_secrets(effective);
+        Ok(())
+    }
+
+    fn publish_secrets(&self, secrets: SecretConfig) {
+        let mut current = self.secrets.write().unwrap();
+        self.plugins.update_secrets(secrets.clone());
+        *current = secrets;
+    }
+
+    pub fn resolve_traces(&self) -> Vec<ResolveTrace> {
+        self.resolve_traces
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) async fn register_device(
+        &self,
+        profile: DeviceProfile,
+        connection: Option<uuid::Uuid>,
+    ) -> Result<DeviceProfile> {
+        let _update = self.device_updates.lock().await;
+        let effective = self.effective_device_profile(profile.clone()).await?;
+        self.db.register_device(&profile).await?;
+        if let Some(connection) = connection {
+            self.hub.register_device(connection, effective.clone());
+        } else {
+            self.hub.register_disconnected_device(effective.clone());
+        }
+        Ok(effective)
+    }
+
+    pub async fn update_device_profile(
+        &self,
+        device_id: &str,
+        patch: DeviceProfilePatchRequest,
+    ) -> Result<Option<DeviceProfile>> {
+        let _update = self.device_updates.lock().await;
+        let Some(mut profile) = self.db.get_device(device_id).await? else {
+            return Ok(None);
+        };
+        let key = device_override_key(device_id);
+        let mut overrides = self.device_profile_overrides(device_id).await?;
+        merge_device_patch(&mut overrides, patch);
+        self.db
+            .kv_set(&key, &serde_json::to_string(&overrides)?)
+            .await?;
+        apply_device_patch(&mut profile, overrides);
+        self.hub.register_disconnected_device(profile.clone());
+        Ok(Some(profile))
+    }
+
+    async fn device_profile_overrides(&self, id: &str) -> Result<DeviceProfilePatchRequest> {
+        self.db
+            .kv_get(&device_override_key(id))
+            .await?
+            .map(|text| {
+                serde_json::from_str(&text).context("invalid stored device profile overrides")
+            })
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    async fn effective_device_profile(&self, mut profile: DeviceProfile) -> Result<DeviceProfile> {
+        let patch = self.device_profile_overrides(&profile.device_id).await?;
+        apply_device_patch(&mut profile, patch);
+        Ok(profile)
+    }
+
+    pub fn note_bound_addr(&self, addr: SocketAddr) {
+        let _ = self.bound_addr.set(addr);
     }
 
     pub fn pairing_info(&self) -> PairingInfo {
@@ -127,7 +278,10 @@ impl BrainState {
             .config
             .lan_url
             .clone()
-            .unwrap_or_else(|| infer_lan_url(&self.config.bind_addr));
+            .unwrap_or_else(|| match self.bound_addr.get() {
+                Some(addr) => infer_lan_url(&addr.to_string()),
+                None => infer_lan_url(&self.config.bind_addr),
+            });
         PairingInfo {
             brain_name: self.config.name.clone(),
             remote_url: format!("{}/remote", lan_url.trim_end_matches('/')),
@@ -264,12 +418,12 @@ impl BrainState {
         let mut seen = std::collections::HashSet::new();
         let mut missing = Vec::new();
         for item in continue_items {
-            if item.poster_path.is_none() && item.backdrop_path.is_none() {
-                if let Some(tmdb_id) = item.ids.tmdb {
-                    if seen.insert(item.id.clone()) {
-                        missing.push((item.id, item.kind, tmdb_id));
-                    }
-                }
+            if item.poster_path.is_none()
+                && item.backdrop_path.is_none()
+                && let Some(tmdb_id) = item.ids.tmdb
+                && seen.insert(item.id.clone())
+            {
+                missing.push((item.id, item.kind, tmdb_id));
             }
         }
         futures::stream::iter(missing.into_iter().map(|(id, kind, tmdb_id)| async move {
@@ -320,13 +474,12 @@ impl BrainState {
         }
 
         let [poster, landscape, backdrop, _] = cached_slots;
-        if item.palette == AdaptivePalette::default() || poster.is_some() {
-            if let Some(palette_source) = poster.as_ref().or(backdrop.as_ref()).or(landscape.as_ref())
-            {
-                if let Some(palette) = self.palette_for(palette_source).await {
-                    item.palette = palette;
-                }
-            }
+        if (item.palette == AdaptivePalette::default() || poster.is_some())
+            && let Some(palette_source) =
+                poster.as_ref().or(backdrop.as_ref()).or(landscape.as_ref())
+            && let Some(palette) = self.palette_for(palette_source).await
+        {
+            item.palette = palette;
         }
         item
     }
@@ -429,11 +582,10 @@ impl BrainState {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<String> {
-        let api_key = self
-            .secrets
-            .tmdb_api_key
-            .as_deref()
+        let api_key = secret_for_slot("tmdb", &self.secrets.read().unwrap())
+            .map(str::to_owned)
             .ok_or_else(|| anyhow!("TMDb API key is required"))?;
+        let api_key = api_key.as_str();
         let mut req = self.http.get(format!("{base_url}{path}"));
         if velvet_plugins::looks_like_jwt(api_key) {
             req = req.bearer_auth(api_key);
@@ -461,9 +613,49 @@ impl BrainState {
 
     pub async fn resolve_streams(
         &self,
-        mut request: StreamResolveRequest,
+        request: StreamResolveRequest,
     ) -> Result<StreamResolveResponse> {
         let started = Instant::now();
+        let device_id = request
+            .device_id
+            .as_ref()
+            .map(|id| id.chars().take(256).collect());
+        let media_id = request.media_id.chars().take(256).collect();
+        let title = request.title.chars().take(512).collect();
+        let result = self.resolve_streams_inner(request, started).await;
+        let resolved = result.as_ref().ok();
+        let selected = resolved.and_then(|r| r.auto_play.as_ref());
+        let trace = ResolveTrace {
+            timestamp: chrono::Utc::now(),
+            media_id,
+            title,
+            device_id,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            candidate_count: resolved.map_or(0, |r| r.candidates.len()),
+            cached_count: resolved.map_or(0, |r| r.candidates.iter().filter(|c| c.cached).count()),
+            selected_title: selected.map(|c| c.raw_title.chars().take(512).collect()),
+            selected_score: selected.map(|c| c.score),
+            error: match &result {
+                Err(_) => Some("Stream resolution failed".into()),
+                Ok(response) if response.candidates.is_empty() => {
+                    Some("No stream candidates found".into())
+                }
+                _ => None,
+            },
+        };
+        let mut traces = self.resolve_traces.lock().unwrap();
+        if traces.len() == 32 {
+            traces.pop_front();
+        }
+        traces.push_back(trace);
+        result
+    }
+
+    async fn resolve_streams_inner(
+        &self,
+        mut request: StreamResolveRequest,
+        started: Instant,
+    ) -> Result<StreamResolveResponse> {
         // Scrapers (Torrentio, Comet, Torz) resolve by IMDb ID. Catalog feed items #4..20
         // don't include IMDb IDs until details are fetched, so hydrate on demand and cache.
         if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty() {
@@ -485,11 +677,10 @@ impl BrainState {
         }
 
         let device = match request.device_id.as_deref() {
-            Some(device_id) => self
-                .db
-                .get_device(device_id)
-                .await?
-                .unwrap_or_else(|| DeviceProfile::chromecast_sabrina(device_id)),
+            Some(device_id) => match self.db.get_device(device_id).await? {
+                Some(profile) => self.effective_device_profile(profile).await?,
+                None => DeviceProfile::chromecast_sabrina(device_id),
+            },
             None => DeviceProfile::chromecast_sabrina("unknown"),
         };
         let mut candidates = self
@@ -509,11 +700,11 @@ impl BrainState {
             .collect();
         let cache = self.plugins.check_debrid_cache(&hashes).await;
         for candidate in &mut candidates {
-            if let Some(hash) = &candidate.info_hash {
-                if let Some(provider) = cache.get(hash) {
-                    candidate.cached = true;
-                    candidate.debrid_provider = Some(provider.clone());
-                }
+            if let Some(hash) = &candidate.info_hash
+                && let Some(provider) = cache.get(hash)
+            {
+                candidate.cached = true;
+                candidate.debrid_provider = Some(provider.clone());
             }
         }
         velvet_ranker::rank_candidates(&mut candidates, &device);
@@ -549,18 +740,17 @@ impl BrainState {
         tmdb_hint: Option<u64>,
     ) -> Option<MediaItem> {
         let cached = self.db.get_catalog_item(media_id).await.ok().flatten();
-        if let Some(item) = &cached {
-            if !needs_hydration(item) {
-                return cached;
-            }
+        if let Some(item) = &cached
+            && !needs_hydration(item)
+        {
+            return cached;
         }
         let marker = format!("hydrated:{media_id}");
-        if cached.is_some() {
-            if let Ok(Some((_, updated_at))) = self.db.kv_get_with_updated_at(&marker).await {
-                if velvet_db::is_fresh(updated_at, chrono::Utc::now(), 24 * 3600) {
-                    return cached;
-                }
-            }
+        if cached.is_some()
+            && let Ok(Some((_, updated_at))) = self.db.kv_get_with_updated_at(&marker).await
+            && velvet_db::is_fresh(updated_at, chrono::Utc::now(), 24 * 3600)
+        {
+            return cached;
         }
         let tmdb_id = tmdb_hint
             .or_else(|| cached.as_ref().and_then(|c| c.ids.tmdb))
@@ -598,6 +788,36 @@ impl BrainState {
         self.hub.broadcast_progress(&progress);
         Ok(())
     }
+}
+
+fn device_override_key(id: &str) -> String {
+    format!("device_profile_override:{id}")
+}
+
+// Keep persisted overrides independent of the hardware defaults reported by a TV.
+macro_rules! device_fields {
+    ($field:ident, $($args:ident),+) => {
+        $field!($($args),+; name, model, max_width, max_height, supports_hevc, supports_av1,
+            supports_dolby_vision, supports_hdr10, audio_output, max_bitrate_mbps);
+    };
+}
+
+fn merge_device_patch(current: &mut DeviceProfilePatchRequest, patch: DeviceProfilePatchRequest) {
+    macro_rules! merge {
+        ($target:ident, $source:ident; $($field:ident),+ $(,)?) => {
+            $(if $source.$field.is_some() { $target.$field = $source.$field; })+
+        };
+    }
+    device_fields!(merge, current, patch);
+}
+
+fn apply_device_patch(profile: &mut DeviceProfile, patch: DeviceProfilePatchRequest) {
+    macro_rules! apply {
+        ($target:ident, $source:ident; $($field:ident),+ $(,)?) => {
+            $(if let Some(value) = $source.$field { $target.$field = value; })+
+        };
+    }
+    device_fields!(apply, profile, patch);
 }
 
 fn non_blank(value: Option<&str>) -> bool {
@@ -825,7 +1045,11 @@ pub fn infer_lan_url(bind_addr: &str) -> String {
             .map(|(host, _)| host.trim_matches(['[', ']']).to_string())
             .unwrap_or_else(|| "127.0.0.1".into())
     };
-    format!("http://{host}:{port}")
+    if host.contains(':') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    }
 }
 
 fn generate_pair_code() -> String {
@@ -971,6 +1195,50 @@ mod tests {
         assert!(constant_time_eq(b"123456", b"123456"));
         assert!(!constant_time_eq(b"123456", b"123457"));
         assert!(!constant_time_eq(b"12345", b"123456"));
+    }
+
+    #[tokio::test]
+    async fn resolve_diagnostics_keep_newest_32_attempts() {
+        let dir =
+            std::env::temp_dir().join(format!("velvet-resolve-trace-{}", uuid::Uuid::new_v4()));
+        let brain = BrainState::new(
+            BrainConfig {
+                data_dir: dir.clone(),
+                plugins_dir: dir.join("plugins"),
+                ..Default::default()
+            },
+            SecretConfig::default(),
+        )
+        .await
+        .unwrap();
+        for id in 0..35 {
+            let result = brain
+                .resolve_streams(StreamResolveRequest {
+                    media_id: format!("movie:{id}"),
+                    ids: velvet_proto::ExternalIds {
+                        imdb: Some("tt1234567".into()),
+                        ..Default::default()
+                    },
+                    kind: MediaKind::Movie,
+                    title: "Trace title".into(),
+                    year: None,
+                    season: None,
+                    episode: None,
+                    device_id: None,
+                })
+                .await
+                .unwrap();
+            assert!(result.candidates.is_empty());
+        }
+        let traces = brain.resolve_traces();
+        assert_eq!(traces.len(), 32);
+        assert_eq!(traces[0].media_id, "movie:34");
+        assert_eq!(traces[31].media_id, "movie:3");
+        assert_eq!(traces[0].candidate_count, 0);
+        assert_eq!(traces[0].cached_count, 0);
+        assert!(traces[0].error.is_some());
+        drop(brain);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

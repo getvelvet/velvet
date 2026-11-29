@@ -241,10 +241,10 @@ async fn build_feed_page(
     }
     let _ = state.db.upsert_catalog_items(&items).await;
     let page_data = CachedFeedPage { has_more, items };
-    if !page_data.items.is_empty() {
-        if let Ok(raw) = serde_json::to_string(&page_data) {
-            let _ = state.db.kv_set(cache_key, &raw).await;
-        }
+    if !page_data.items.is_empty()
+        && let Ok(raw) = serde_json::to_string(&page_data)
+    {
+        let _ = state.db.kv_set(cache_key, &raw).await;
     }
     Ok(page_data)
 }
@@ -311,7 +311,7 @@ pub async fn fetch_series_detail(
     state: &Arc<BrainState>,
     tmdb_id: u64,
 ) -> Result<SeriesDetailResponse> {
-    if state.secrets.tmdb_api_key.is_none() {
+    if !state.has_secret("tmdb") {
         return Err(anyhow!("TMDb API key is required for series seasons"));
     }
 
@@ -454,7 +454,7 @@ pub async fn fetch_season_episodes(
     tmdb_id: u64,
     season: u16,
 ) -> Result<SeasonEpisodesResponse> {
-    if state.secrets.tmdb_api_key.is_none() {
+    if !state.has_secret("tmdb") {
         return Err(anyhow!("TMDb API key is required for season episodes"));
     }
     let kind_hint = show_kind_hint(state, tmdb_id).await;
@@ -867,16 +867,16 @@ async fn fetch_tmdb_cached(
     ttl_for: fn(&str) -> u64,
 ) -> Result<String> {
     let mut stale = None;
-    if let Ok(Some((cached, updated_at))) = state.db.kv_get_with_updated_at(kv_key).await {
-        if !cached.is_empty() {
-            let now = chrono::Utc::now();
-            if velvet_db::is_fresh(updated_at, now, TMDB_TTL_LIVE_SECS)
-                || velvet_db::is_fresh(updated_at, now, ttl_for(&cached))
-            {
-                return Ok(cached);
-            }
-            stale = Some(cached);
+    if let Ok(Some((cached, updated_at))) = state.db.kv_get_with_updated_at(kv_key).await
+        && !cached.is_empty()
+    {
+        let now = chrono::Utc::now();
+        if velvet_db::is_fresh(updated_at, now, TMDB_TTL_LIVE_SECS)
+            || velvet_db::is_fresh(updated_at, now, ttl_for(&cached))
+        {
+            return Ok(cached);
         }
+        stale = Some(cached);
     }
     match state.tmdb_get_text(path, query).await {
         Ok(body) => {

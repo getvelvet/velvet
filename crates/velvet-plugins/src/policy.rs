@@ -54,32 +54,83 @@ pub(crate) enum Injection {
     Header { name: &'static str, value: String },
 }
 
-struct SlotSpec {
-    name: &'static str,
+pub struct SlotSpec {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub role: &'static str,
+    pub auth_mode: &'static str,
+    pub docs_url: &'static str,
     domains: &'static [&'static str],
-    /// The plugin must hold at least one of these (world-derived) roles.
-    roles: &'static [&'static str],
 }
 
-pub(crate) const CATALOG_ROLES: &[&str] = &["catalog", "metadata"];
 pub(crate) const DEBRID_ROLES: &[&str] = &["debrid"];
+pub(crate) const CATALOG_ROLES: &[&str] = &["catalog", "metadata"];
 
-const SLOTS: &[SlotSpec] = &[
-    SlotSpec { name: "tmdb", domains: &["api.themoviedb.org"], roles: CATALOG_ROLES },
-    SlotSpec { name: "trakt", domains: &["api.trakt.tv"], roles: CATALOG_ROLES },
-    SlotSpec { name: "mdblist", domains: &["api.mdblist.com", "mdblist.com"], roles: CATALOG_ROLES },
-    SlotSpec { name: "premiumize", domains: &["www.premiumize.me"], roles: DEBRID_ROLES },
-    SlotSpec { name: "realdebrid", domains: &["api.real-debrid.com"], roles: DEBRID_ROLES },
-    SlotSpec { name: "torbox", domains: &["api.torbox.app"], roles: DEBRID_ROLES },
-    SlotSpec { name: "alldebrid", domains: &["api.alldebrid.com"], roles: DEBRID_ROLES },
+pub const KNOWN_SLOTS: &[SlotSpec] = &[
+    SlotSpec {
+        name: "tmdb",
+        label: "TMDb",
+        role: "catalog",
+        auth_mode: "api_key",
+        docs_url: "https://developer.themoviedb.org/docs/getting-started",
+        domains: &["api.themoviedb.org"],
+    },
+    SlotSpec {
+        name: "trakt",
+        label: "Trakt",
+        role: "catalog",
+        auth_mode: "oauth_device",
+        docs_url: "https://trakt.tv/oauth/applications",
+        domains: &["api.trakt.tv"],
+    },
+    SlotSpec {
+        name: "mdblist",
+        label: "MDBList",
+        role: "catalog",
+        auth_mode: "api_key",
+        docs_url: "https://mdblist.com/preferences/",
+        domains: &["api.mdblist.com", "mdblist.com"],
+    },
+    SlotSpec {
+        name: "realdebrid",
+        label: "Real-Debrid",
+        role: "debrid",
+        auth_mode: "oauth_device",
+        docs_url: "https://real-debrid.com/apitoken",
+        domains: &["api.real-debrid.com"],
+    },
+    SlotSpec {
+        name: "premiumize",
+        label: "Premiumize",
+        role: "debrid",
+        auth_mode: "api_key",
+        docs_url: "https://www.premiumize.me/account",
+        domains: &["www.premiumize.me"],
+    },
+    SlotSpec {
+        name: "torbox",
+        label: "TorBox",
+        role: "debrid",
+        auth_mode: "api_key",
+        docs_url: "https://torbox.app/settings",
+        domains: &["api.torbox.app"],
+    },
+    SlotSpec {
+        name: "alldebrid",
+        label: "AllDebrid",
+        role: "debrid",
+        auth_mode: "api_key",
+        docs_url: "https://alldebrid.com/apikeys/",
+        domains: &["api.alldebrid.com"],
+    },
 ];
 
 /// True when `name` is a host-known credential slot.
-pub(crate) fn is_known_slot(name: &str) -> bool {
-    SLOTS.iter().any(|s| s.name == name)
+pub fn is_known_slot(name: &str) -> bool {
+    KNOWN_SLOTS.iter().any(|s| s.name == name)
 }
 
-pub(crate) fn secret_for_slot<'a>(slot: &str, secrets: &'a SecretConfig) -> Option<&'a str> {
+pub fn secret_for_slot<'a>(slot: &str, secrets: &'a SecretConfig) -> Option<&'a str> {
     let value = match slot {
         "tmdb" => secrets.tmdb_api_key.as_deref(),
         "trakt" => secrets.trakt_client_id.as_deref(),
@@ -106,7 +157,7 @@ pub(crate) fn credential_injections(
     roles: &[String],
     secrets: &SecretConfig,
 ) -> Result<Vec<Injection>, String> {
-    let spec = SLOTS
+    let spec = KNOWN_SLOTS
         .iter()
         .find(|s| s.name == slot)
         .ok_or_else(|| format!("unknown auth slot '{slot}'"))?;
@@ -114,10 +165,15 @@ pub(crate) fn credential_injections(
     if !spec.domains.iter().any(|d| *d == host) {
         return Err(format!("auth slot '{slot}' is not permitted for host '{host}'"));
     }
-    if !roles.iter().any(|r| spec.roles.contains(&r.as_str())) {
+    let allowed_roles = if spec.role == "catalog" {
+        CATALOG_ROLES
+    } else {
+        DEBRID_ROLES
+    };
+    if !roles.iter().any(|r| allowed_roles.contains(&r.as_str())) {
         return Err(format!(
             "auth slot '{slot}' requires one of roles {:?}; plugin has {:?}",
-            spec.roles, roles
+            allowed_roles, roles
         ));
     }
     credential_route_allowed(slot, method, url.path())?;
@@ -129,11 +185,30 @@ pub(crate) fn credential_injections(
             name: "authorization",
             value: format!("Bearer {secret}"),
         }],
-        "tmdb" => vec![Injection::Query { key: "api_key", value: secret }],
-        "trakt" => vec![
-            Injection::Header { name: "trakt-api-key", value: secret },
-            Injection::Header { name: "trakt-api-version", value: "2".into() },
-        ],
+        "tmdb" => vec![Injection::Query {
+            key: "api_key",
+            value: secret,
+        }],
+        "trakt" => {
+            let mut headers = vec![
+                Injection::Header {
+                    name: "trakt-api-key",
+                    value: secret,
+                },
+                Injection::Header {
+                    name: "trakt-api-version",
+                    value: "2".into(),
+                },
+            ];
+            // Trakt still requires the application ID when using an OAuth token.
+            if let Some(token) = secret_for_slot("trakt_access_token", secrets) {
+                headers.push(Injection::Header {
+                    name: "authorization",
+                    value: format!("Bearer {token}"),
+                });
+            }
+            headers
+        }
         "premiumize" if secret.len() >= 32 => vec![Injection::Header {
             name: "authorization",
             value: format!("Bearer {secret}"),
@@ -148,7 +223,9 @@ pub(crate) fn credential_injections(
 /// deletion endpoints beyond what the stock plugin needs. A prefix ending in
 /// `/` matches any sub-path; otherwise the path must equal the prefix or
 /// continue with `/`.
-const CREDENTIAL_ROUTES: &[(&str, &[(&str, &[&str])])] = &[
+type MethodRoutes = (&'static str, &'static [&'static str]);
+
+const CREDENTIAL_ROUTES: &[(&str, &[MethodRoutes])] = &[
     ("tmdb", &[("GET", &["/3/"])]),
     ("trakt", &[("GET", &["/"]), ("POST", &["/"])]),
     ("mdblist", &[("GET", &["/"])]),
