@@ -653,6 +653,7 @@ fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
     use velvet_plugins::PlaybackError;
     let (status, code) = match err {
         PlaybackError::Expired | PlaybackError::AddonChanged => (StatusCode::GONE, "PLAYBACK_EXPIRED"),
+        PlaybackError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "ADDON_PLAYBACK_BUSY"),
         _ => (StatusCode::BAD_GATEWAY, "ADDON_PLAYBACK_FAILED"),
     };
     let hint = match err {

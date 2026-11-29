@@ -482,8 +482,11 @@ Debrid-mode streams reach clients as candidates with an opaque id (`<addon>:play
 `info_hash`, and no `direct_url`. `POST /api/v1/streams/play` with that `stream_id`/candidate makes
 the brain request the addon's link (which embeds its debrid key) and return only the first
 cross-origin redirect target, the debrid file URL. Errors: `410 PLAYBACK_EXPIRED` (ticket older than
-6 hours, evicted, or its addon was changed or removed; resolve again) and `502 ADDON_PLAYBACK_FAILED`
-(the addon failed, streams through its own proxy, or redirected somewhere Velvet won't hand out).
+6 hours, evicted, or its addon was changed or removed; resolve again), `502 ADDON_PLAYBACK_FAILED`
+(the addon failed, streams through its own proxy, or redirected somewhere Velvet won't hand out), and
+`503 ADDON_PLAYBACK_BUSY` (too many addon streams starting at once; retry). The id of a given stream is
+stable across resolves, so a `stream_id` from `velvet_test_resolve` still matches when the TV
+re-resolves.
 
 Addon error codes (same `ApiErrorBody` as [Errors](#errors); `error` is fixed text and never echoes the
 URL):

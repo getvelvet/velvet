@@ -75,6 +75,10 @@ const COMPILE_CONCURRENCY: usize = 4;
 pub const MAX_CONCURRENT_GUEST_CALLS: usize = 16;
 /// Concurrent custom-addon scrapes across all resolves.
 pub const MAX_CONCURRENT_ADDON_SCRAPES: usize = 8;
+/// Concurrent debrid-mode addon playback resolutions.
+pub const MAX_CONCURRENT_PLAYBACK_RESOLVES: usize = 4;
+/// How long a resolved debrid redirect is reused for the same ticket.
+const PLAYBACK_REUSE: Duration = Duration::from_secs(10 * 60);
 /// Guest-returned lists (feed/search/stream results) are truncated to this.
 pub const MAX_GUEST_LIST_ITEMS: usize = 500;
 /// Guest-returned strings are truncated to this many bytes.
@@ -294,6 +298,12 @@ struct Inner {
     addon_permits: Arc<Semaphore>,
     /// Debrid-mode addon links behind ticketed candidate ids.
     tickets: Arc<Mutex<PlaybackTickets>>,
+    /// Concurrent ticket resolutions (each may make an addon add a torrent
+    /// to the user's debrid account).
+    playback_permits: Arc<Semaphore>,
+    /// Base URLs of addons whose links turned out to stream through their
+    /// own proxy: their links are skipped instead of offered.
+    proxy_addons: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Drop for Inner {
@@ -495,6 +505,13 @@ impl PluginHost {
     pub fn update_secrets(&self, secrets: SecretConfig) {
         let redactions = policy::redaction_needles(&secrets);
         let routes = Arc::new(self.inner.compute_routes(&secrets));
+        // Forget proxy-mode verdicts for addons that are no longer configured
+        // with the same URL (turning the addon's proxy off changes its URL).
+        self.inner
+            .proxy_addons
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|base| routes.addons.iter().any(|a| a.url.secret_str() == base));
         let mut ctx = self.inner.ctx.write().unwrap();
         let transport = ctx.transport.clone();
         *ctx = Arc::new(HostContext {
@@ -583,7 +600,11 @@ impl PluginHost {
             addon_transports,
             builtin_scrapers: AtomicBool::new(true),
             addon_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ADDON_SCRAPES)),
-            tickets: Arc::default(),
+            tickets: Arc::new(Mutex::new(
+                addons::PlaybackTickets::new().context("system randomness unavailable for playback tickets")?,
+            )),
+            playback_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PLAYBACK_RESOLVES)),
+            proxy_addons: Arc::default(),
         };
 
         let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
@@ -892,6 +913,7 @@ impl PluginHost {
             let transport = self.inner.addon_transports.for_scope(addon.scope);
             let permits = self.inner.addon_permits.clone();
             let tickets = self.inner.tickets.clone();
+            let proxy_addons = self.inner.proxy_addons.clone();
             let target = target.clone();
             set.spawn(async move {
                 let started = std::time::Instant::now();
@@ -906,9 +928,14 @@ impl PluginHost {
                 }
                 .map(|found| {
                     let mut out: Vec<Scraped> = found.torrents.into_iter().map(Scraped::torrent).collect();
-                    let mut tickets = tickets.lock().unwrap_or_else(|e| e.into_inner());
-                    for link in found.links {
-                        if let Some(ticket) = tickets.mint(&addon, &link) {
+                    let proxied = proxy_addons
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(addon.url.secret_str());
+                    if !proxied {
+                        let mut tickets = tickets.lock().unwrap_or_else(|e| e.into_inner());
+                        for link in found.links {
+                            let ticket = tickets.mint(&addon, &link);
                             out.push(Scraped { raw: link.raw, ticket: Some(ticket) });
                         }
                     }
@@ -1023,8 +1050,10 @@ impl PluginHost {
     }
 
     /// Play a debrid-mode addon stream: follow the ticket's addon link to
-    /// its first cross-origin redirect and return only that URL. Tickets
-    /// only resolve while their addon is configured with the same URL.
+    /// its first redirect to another host and return only that URL. Tickets
+    /// only resolve while their addon is configured with the same URL; a
+    /// resolved target is reused for a few minutes (single-flight per
+    /// ticket), and at most [`MAX_CONCURRENT_PLAYBACK_RESOLVES`] run at once.
     pub async fn resolve_playback(&self, stream_id: &str) -> Result<ResolvedPlayback, PlaybackError> {
         let ticket = addons::ticket_from_stream_id(stream_id).ok_or(PlaybackError::Expired)?;
         let entry = self
@@ -1042,11 +1071,40 @@ impl PluginHost {
             .routes()
             .addons
             .iter()
-            .find(|a| a.id == entry.addon_id && a.url.secret_str() == entry.addon_base)
+            .find(|a| a.id == entry.addon_id && a.url.secret_str() == &*entry.addon_base)
             .cloned()
             .ok_or(PlaybackError::AddonChanged)?;
-        let transport = self.inner.addon_transports.for_scope(addon.scope);
-        let target = addons::resolve_playback(transport.as_ref(), &addon, &entry.url).await?;
+        if self.inner.proxy_addons.lock().unwrap_or_else(|e| e.into_inner()).contains(&*entry.addon_base) {
+            return Err(PlaybackError::ProxyOnly);
+        }
+        let mut cached = entry.resolved.lock().await;
+        let target = match cached.as_ref() {
+            Some((target, at)) if at.elapsed() < PLAYBACK_REUSE => target.clone(),
+            _ => {
+                let _permit = tokio::time::timeout(PLAYBACK_TIMEOUT, self.inner.playback_permits.acquire())
+                    .await
+                    .map_err(|_| PlaybackError::Busy)?
+                    .map_err(|_| PlaybackError::Busy)?;
+                let scope = addons::link_scope(&addon.url, addon.scope, &entry.url);
+                let transport = self.inner.addon_transports.for_scope(scope);
+                match addons::resolve_playback(transport.as_ref(), &addon, &entry.url).await {
+                    Ok(target) => {
+                        *cached = Some((target.clone(), std::time::Instant::now()));
+                        target
+                    }
+                    Err(PlaybackError::ProxyOnly) => {
+                        tracing::warn!(addon = %addon.id, "custom addon streams through its own proxy; skipping its debrid links");
+                        self.inner
+                            .proxy_addons
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(entry.addon_base.to_string());
+                        return Err(PlaybackError::ProxyOnly);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
         tracing::debug!(addon = %addon.id, "addon playback link resolved");
         Ok(ResolvedPlayback {
             direct_url: target.to_string(),

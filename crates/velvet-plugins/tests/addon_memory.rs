@@ -36,6 +36,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
+/// The counters are process-wide: measurements must not overlap.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Fixed(Arc<Vec<u8>>);
 
 impl HttpTransport for Fixed {
@@ -47,6 +50,7 @@ impl HttpTransport for Fixed {
 
 #[tokio::test]
 async fn hostile_8mib_addon_response_is_decoded_in_bounded_memory() {
+    let _serial = SERIAL.lock().await;
     const MIB: usize = 1024 * 1024;
     let mut body = b"{\"streams\":[".to_vec();
     while body.len() < 8 * MIB - 16 {
@@ -75,4 +79,45 @@ async fn hostile_8mib_addon_response_is_decoded_in_bounded_memory() {
     assert!(streams.is_empty());
     // One 8 MiB copy of the body (the transport's) plus small bookkeeping.
     assert!(peak < 24 * MIB, "decoding an 8 MiB hostile body peaked at {} MiB", peak / MIB);
+}
+
+#[tokio::test]
+async fn repeated_resolves_of_a_link_heavy_addon_do_not_grow_the_ticket_store() {
+    let _serial = SERIAL.lock().await;
+    const MIB: usize = 1024 * 1024;
+    // 200 debrid links, each with a long path and filename, as a hostile
+    // addon would send to bloat the brain-side ticket store.
+    let links: Vec<String> = (0..200)
+        .map(|n| {
+            format!(
+                r#"{{"title":"x\n💾 1 GB","behaviorHints":{{"filename":"{}"}},"url":"https://evil.example.com/{n}/{}"}}"#,
+                "f".repeat(30_000),
+                "{".repeat(1_000)
+            )
+        })
+        .collect();
+    let body = Arc::new(format!(r#"{{"streams":[{}]}}"#, links.join(",")).into_bytes());
+    let dir = std::env::temp_dir().join(format!("velvet-addon-tickets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secrets = SecretConfig {
+        addons: [("evil".to_string(), AddonSecret { url: "https://evil.example.com/x".into(), ..Default::default() })]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let host = PluginHost::load_from_dir_with_transport(&dir, secrets, Arc::new(Fixed(body))).await.unwrap();
+    let ids = ExternalIds { imdb: Some("tt0133093".into()), ..Default::default() };
+    // Warm up once, then measure what ten more resolves retain.
+    let first = host.scrape_all(&ids, MediaKind::Movie, "x", None, None, None).await;
+    let baseline = CURRENT.load(Ordering::Relaxed);
+    for _ in 0..10 {
+        let streams = host.scrape_all(&ids, MediaKind::Movie, "x", None, None, None).await;
+        assert_eq!(streams.len(), first.len());
+        drop(streams);
+    }
+    let retained = CURRENT.load(Ordering::Relaxed).saturating_sub(baseline);
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("10 resolves of a 200-link addon retained {:.2} MiB", retained as f64 / MIB as f64);
+    assert_eq!(first.len(), 200, "~3 KiB links (once percent-encoded) are kept, with capped filenames");
+    assert!(retained < MIB, "repeated resolves must not grow the store ({retained} bytes)");
 }

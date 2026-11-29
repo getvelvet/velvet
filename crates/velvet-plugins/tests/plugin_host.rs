@@ -1260,6 +1260,7 @@ fn debrid_mock() -> MockTransport {
     MockTransport::new(|req| match req.url.path() {
         p if p.ends_with("/stream/movie/tt0133093.json") => Reply::json(json!({"streams": [
             debrid_link(1, 40),
+            debrid_link(1, 41),
             debrid_link(2, 9),
             addon_stream(ADDON_HASH_A, 3),
             {"name": "[⛔️] AIO", "description": "Debrid key expired", "url": format!("https://aio.example.com/{ADDON_SECRET}/notice")},
@@ -1277,11 +1278,11 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
     let addon_url = format!("https://aio.example.com/stremio/0d3c/{ADDON_SECRET}/manifest.json");
     let host = load(&dir, with_addons(secrets(), &[("aio", addon(&addon_url))]), &mock).await;
     let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
-    assert_eq!(streams.len(), 3, "2 debrid links + 1 torrent; the size-less notice is dropped: {streams:#?}");
+    assert_eq!(streams.len(), 3, "2 debrid links (one listed twice) + 1 torrent; the notice is dropped: {streams:#?}");
     assert_no_addon_secret("candidates", &serde_json::to_string(&streams).unwrap());
 
     let tickets: Vec<_> = streams.iter().filter(|s| PluginHost::is_playback_stream(&s.id)).collect();
-    assert_eq!(tickets.len(), 2, "distinct links stay distinct (keyed by id, not an empty hash)");
+    assert_eq!(tickets.len(), 2, "the same link dedupes; distinct links stay distinct");
     for t in &tickets {
         assert!(t.id.starts_with("aio:play:") && t.info_hash.is_none() && t.direct_url.is_none());
         assert!(t.cached, "[RD+] describes the debrid account these links play through");
@@ -1299,10 +1300,25 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
     let sent = &mock.requests()[before..];
     assert_eq!(sent.len(), 1, "only the addon link is requested; the CDN file is never fetched");
     assert_eq!(sent[0].url.as_str(), format!("https://aio.example.com/playback/{ADDON_SECRET}/1"));
+    assert_eq!(host.resolve_playback(&first.id).await.unwrap().direct_url, CDN_URL);
+    assert_eq!(mock.requests().len(), before + 1, "a resolved link is reused, not re-requested");
 
-    // A link that serves bytes itself (proxy mode) can't be handed out.
+    // Ids are stable across resolves (the TV re-resolves for MCP picks).
+    let again = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    let ids = |list: &[velvet_proto::StreamCandidate]| {
+        let mut ids: Vec<String> = list.iter().map(|s| s.id.clone()).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids(&again), ids(&streams));
+
+    // A link that serves bytes itself (proxy mode) can't be handed out, and
+    // that addon's debrid links are skipped from then on.
     let second = tickets.iter().find(|t| t.raw_title.contains("GRP2")).unwrap();
     assert_eq!(host.resolve_playback(&second.id).await.unwrap_err(), velvet_plugins::PlaybackError::ProxyOnly);
+    let after_proxy = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    assert!(after_proxy.iter().all(|s| !PluginHost::is_playback_stream(&s.id)), "{after_proxy:#?}");
+    assert_eq!(after_proxy.len(), 1, "torrents from the same addon still work");
 
     // Forged or re-labelled ids never resolve.
     let ticket = first.id.trim_start_matches("aio:play:");
@@ -1314,7 +1330,8 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
         assert_eq!(host.resolve_playback(&forged).await.unwrap_err(), velvet_plugins::PlaybackError::Expired, "{forged}");
     }
 
-    // Re-pointing the addon (new key/config) invalidates its old tickets.
+    // Re-pointing the addon (new key/config) invalidates its old tickets and
+    // forgets the proxy verdict for the old URL.
     host.update_secrets(with_addons(secrets(), &[("aio", addon("https://aio.example.com/stremio/0d3c/NEWCONFIGNEWCONFIG"))]));
     assert_eq!(host.resolve_playback(&first.id).await.unwrap_err(), velvet_plugins::PlaybackError::AddonChanged);
     host.update_secrets(with_addons(secrets(), &[("aio", addon(&addon_url))]));
