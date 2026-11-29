@@ -13,7 +13,7 @@ export JAVA_HOME=$(mise where java@temurin-17.0.21+9)
 export ANDROID_HOME=$HOME/Android/Sdk
 cd client-tv/android
 ./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
-./gradlew testDebugUnitTest    # protocol, artwork, input, device profiles, network limits, boot and shell flows
+./gradlew testDebugUnitTest    # protocol, artwork, input, device profiles, network limits, discovery, telemetry, boot and shell flows
 ```
 
 `assembleRelease` builds a minified APK, but it's unsigned since there's no signing config yet.
@@ -24,15 +24,52 @@ The standalone boot test runs the real activity under Robolectric at API 28 agai
 
 ## Point it at a brain
 
+Usually you don't have to. A TV that was never pointed anywhere finds a brain on its own: `velvet-brain` advertises `_velvet._tcp.local.` over mDNS, and the shell browses for it with the plain SDK `NsdManager` (no Play Services).
+
+- It starts looking at launch when nothing is saved, and also whenever a brain it found earlier stops answering (a new DHCP lease, say).
+- Each scan lasts at most 12 seconds. The Wi-Fi multicast lock is held only during a scan and released on timeout, on stop, and when the app goes to the background. A scan that finds nothing is retried after 15 s, then 30 s, up to every 2 minutes.
+- A brain only gets adopted once it answers `GET /health`. The build default still gets its chance first: if it answers, scanning stops and nothing gets saved. If it fails, the TV switches, says "Connected to …", and remembers the brain (`brain_source=discovered`).
+- When a saved brain is looked for again, a brain with the same advertised name gets picked right away. A differently named one is only taken if the scan ends without finding anything better.
+- It never switches in the middle of a feature: it waits for the feature to stop.
+- Addresses are picked in this order: private LAN IPv4, other IPv4, routable IPv6, IPv4 link-local, loopback. IPv6 link-local never gets used because it needs a zone index that a URL can't carry. TXT `name`, `auth`, `version` and a plain `path` are read.
+
+To pin a brain explicitly (debug builds):
+
 ```bash
 adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url http://<host>:7420
+adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url auto   # forget it, discover again
 ```
 
-The URL is remembered, and it works while the app is already running. **Only debug builds accept `brain_url`.** A release build ignores it, so set its brain at build time. The build default is `http://127.0.0.1:7420`, which pairs with `adb reverse tcp:7420 tcp:7420`. Override it with `-PvelvetBrainUrl=...`.
+The URL is remembered, and it works while the app is already running. An explicit URL always wins: discovery never replaces it. **Only debug builds accept `brain_url`.** A release build ignores it and relies on discovery, or on the build-time default. That default is `http://127.0.0.1:7420`, which pairs with `adb reverse tcp:7420 tcp:7420`; override it with `-PvelvetBrainUrl=...`. A loopback URL saved before discovery existed counts as unconfigured.
 
 Audio output comes from the device preset: both target devices default to optical SPDIF, and unknown hardware gets stereo PCM. If a TV is wired differently, pass `--es audio_output hdmi_earc` (or `optical_spdif`, `stereo_pcm`, or `auto` to go back to the preset).
 
 The launcher activity is exported, so any app on the TV can send these extras. That's why release builds ignore `brain_url`; `audio_output` works in both. Only `http` and `https` brain URLs are accepted.
+
+## Telemetry and state logs
+
+While a feature plays, every `device_state` on `/ws/remote` carries `velvet_proto::DeviceTelemetry`:
+
+```json
+"telemetry": {
+  "video_codec": "video/hevc", "audio_codec": "audio/ac3", "audio_output": "optical_spdif",
+  "width": 3840, "height": 2160, "dropped_frames": 0, "last_error": null,
+  "updated_at": "2026-11-28T18:00:00Z"
+}
+```
+
+Codecs are the sample MIME types the decoder actually got. The size is the decoded size (falling back to the container's). Dropped frames add up per item. Unknown values are JSON `null`, except `dropped_frames`, which is always a number. `last_error` is `ERROR_CODE_…: detail`, with URLs and `key=value` secrets stripped. It sticks around after a failed feature, so it still goes out with idle states, until a later feature reaches READY. With nothing playing and no error, `telemetry` is left out entirely.
+
+Changes go out right away, but dropped frames only count when they cross an order of magnitude (1, 10, 100…). Otherwise the regular 1 s playback tick picks up the new count, so a rising counter can't flood the socket.
+
+Key transitions also go to logcat as one JSON object per line, so an agent on ADB can parse them instead of grepping prose:
+
+```bash
+adb logcat -s VelvetState:I
+# I VelvetState: {"event":"brain_discovered","at":"…","name":"Den","url":"http://192.168.1.50:7420",…}
+```
+
+Events: `discovery_started`, `brain_discovered`, `brain_probe` (`healthy`), `brain_adopted`, `brain_connected`, `discovery_finished` (`outcome`, `brains_found`), `playback_started` and `playback_error` (`error_code`, codecs, size). Stream URLs never get logged.
 
 ## Network limits
 
