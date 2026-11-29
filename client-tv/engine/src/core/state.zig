@@ -1127,6 +1127,19 @@ pub const AppState = struct {
             self.up_next_alpha.snap(0.0);
         } else if (!prev_active or !same_ep) {
             self.up_next_dismissed = false;
+            self.up_next_alpha.snap(0.0);
+            if (self.focus_zone == .playback_up_next) {
+                self.focus_zone = .playback_osd;
+            }
+            if (prev_active and !same_ep) {
+                // Zero previous episode timestamps before syncUpNextVisibility runs so the
+                // ending timestamps of episode N can never trigger Up Next on episode N+1.
+                self.playback.pos_secs = 0.0;
+                self.playback.dur_secs = 0.0;
+                if (self.playback.active and !next.ended and !self.episode_tray.open and !self.source_picker.open) {
+                    self.wakeOsd();
+                }
+            }
             self.up_next_episode_id_len = copyClipped(&self.up_next_episode_id_buf, next.series_id);
             self.up_next_episode_season = next.current_season;
             self.up_next_episode_number = next.current_episode;
@@ -3016,7 +3029,7 @@ pub const AppState = struct {
                     const ns = nxt.season;
                     const ne = nxt.episode;
                     self.up_next_dismissed = true;
-                    self.up_next_alpha.setTarget(0.0, self.reduced_motion);
+                    self.up_next_alpha.snap(0.0);
                     self.focus_zone = .playback_osd;
                     self.emitPlayNextEpisode(sid, ns, ne, true);
                     self.syncCaptionSafeRect();

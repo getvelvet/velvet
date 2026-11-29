@@ -106,7 +106,7 @@ class PlaybackSeriesQueueTest {
         assertEquals("The Glass Coast", engineObj.getString("show_title"))
         assertEquals(1, engineObj.getInt("current_season"))
         assertEquals(8, engineObj.getInt("current_episode"))
-        assertEquals(60.0, engineObj.getDouble("credits_window_secs"), 0.01)
+        assertEquals(75.0, engineObj.getDouble("credits_window_secs"), 0.01)
     }
 
     @Test
@@ -178,16 +178,33 @@ class PlaybackSeriesQueueTest {
         tv.mergeSeries(sampleSeries())
         assertEquals(0.0, tv.creditsWindowSecs(90.0), 0.001)
         assertEquals(30.0, tv.creditsWindowSecs(300.0), 0.001) // 10%
-        assertEquals(60.0, tv.creditsWindowSecs(3600.0), 0.001) // capped at 60s
+        assertEquals(75.0, tv.creditsWindowSecs(3600.0), 0.001) // capped at 75s
         assertFalse(tv.inCreditsWindow(2000.0, 3600.0, "2026-11-29"))
-        assertTrue(tv.inCreditsWindow(3550.0, 3600.0, "2026-11-29"))
+        assertTrue(tv.inCreditsWindow(3535.0, 3600.0, "2026-11-29"))
 
         val anime = PlaybackSeriesQueue(showContext(kind = "anime", season = 1, episode = 6), 77001L)
         anime.mergeSeries(sampleSeries(kind = "anime"))
         assertEquals(0.0, anime.creditsWindowSecs(119.0), 0.001)
-        assertEquals(90.0, anime.creditsWindowSecs(1440.0), 0.001) // 12% of 24m = 172.8s capped at 90s
+        assertEquals(115.0, anime.creditsWindowSecs(1440.0), 0.001) // 12% of 24m = 172.8s capped at 115s
 
-        // Pre-resolve fires once inside final 90s and stops once in-flight or stored
+        // Embedded MKV ED chapter overrides fallback timing so Up Next fires right when ED music starts
+        anime.setStreamChapters(
+            listOf(
+                MkvChapterReader.Chapter(0.0, listOf("OP")),
+                MkvChapterReader.Chapter(1300.0, listOf("ED")),
+                MkvChapterReader.Chapter(1390.0, listOf("Preview")),
+            ),
+        )
+        assertEquals(140.0, anime.creditsWindowSecs(1440.0), 0.01)
+        assertTrue(anime.inCreditsWindow(1305.0, 1440.0, "2026-11-29"))
+        // Pre-resolve fires ~25s ahead of the chapter-driven Up Next window
+        assertNotNull(anime.shouldPreResolve(1280.0, 1440.0, "2026-11-29"))
+
+        // Advancing to next episode clears previous episode's stream chapters
+        anime.advanceTo(showContext(kind = "anime", season = 1, episode = 7))
+        assertEquals(115.0, anime.creditsWindowSecs(1440.0), 0.01)
+
+        // Pre-resolve fires once inside lead window and stops once in-flight or stored
         assertNull(tv.shouldPreResolve(3400.0, 3600.0, "2026-11-29"))
         val candidate = tv.shouldPreResolve(3515.0, 3600.0, "2026-11-29")
         assertNotNull(candidate)

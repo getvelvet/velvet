@@ -1890,6 +1890,11 @@ test "peripheral Up Next appears only in credits window, yields to OSD, dismisse
         \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","current_season":1,"current_episode":7,"episode_title":"Lamp Room","credits_window_secs":300.0,"seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":8}],"loaded_season":1,"episodes":[],"next_episode":{"season":1,"episode":8,"title":"High Water Mark","overview":""}}
     );
     try std.testing.expect(!app.up_next_dismissed);
+    // Old episode timestamps were zeroed on episode change, so Up Next waits until E7 reaches its own credits window
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    app.setPlaybackState(true, false, 2850.0, 3000.0, "The Glass Coast", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
     app.syncUpNextVisibility(true);
     try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
     drainCmds(&app);
@@ -2024,4 +2029,50 @@ test "Post-Episode Waiting Slate counts down 8s, cancels on input, handles final
     app.onDpad(.select);
     try std.testing.expect(!app.post_episode.active);
 }
+
+test "accepting Up Next and advancing to next episode clears popup and zeroes stale episode timestamps" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    // Episode 6 enters credits window -> Up Next becomes visible and focused
+    app.setPlaybackState(true, false, 2960.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
+    app.onDpad(.back); // dismiss OSD
+    for (0..30) |_| app.update(0.05);
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
+
+    // Accepting Up Next immediately snaps Up Next alpha to 0 and emits play_next_episode
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expectEqual(@as(f32, 0.0), app.up_next_alpha.value);
+    try std.testing.expect(!app.isUpNextVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try expectCmd(&app, "\"cmd\":\"play_next_episode\"");
+
+    // Episode 7 queue arrives BEFORE Episode 7 playback timestamps arrive:
+    // stale Episode 6 timestamps (2960/3000) must be zeroed so Up Next does not reappear on Episode 7.
+    const ep7_queue =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\"current_season":1,"current_episode":7,"episode_title":"Lamp Room",
+        \\"credits_window_secs":75.0,"ended":false,
+        \\"seasons":[{"season_number":1,"name":"Season 1","episode_count":8}],
+        \\"loaded_season":1,"episodes":[{"season":1,"episode":7,"title":"Lamp Room"}],
+        \\"next_episode":{"season":1,"episode":8,"title":"High Water Mark"}}
+    ;
+    try app.setPlaybackQueueJson(ep7_queue);
+    try std.testing.expectEqual(@as(f32, 0.0), app.playback.pos_secs);
+    try std.testing.expectEqual(@as(f32, 0.0), app.playback.dur_secs);
+    try std.testing.expect(!app.isUpNextVisible());
+    try std.testing.expectEqual(@as(f32, 0.0), app.up_next_alpha.value);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+
+    // Even after the 4s OSD auto-hides during Episode 7, Up Next stays hidden
+    for (0..100) |_| app.update(0.05);
+    try std.testing.expect(!app.isUpNextVisible());
+    try std.testing.expect(app.transparentPlayback());
+}
+
 

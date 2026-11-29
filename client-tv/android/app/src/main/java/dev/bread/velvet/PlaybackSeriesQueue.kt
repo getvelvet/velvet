@@ -35,7 +35,9 @@ class PlaybackSeriesQueue(
     val seriesId: String = initialContext.mediaId
     var showTitle: String = initialContext.item?.str("title")?.takeIf { it.isNotEmpty() } ?: initialContext.title
         private set
-    var isAnime: Boolean = initialContext.kind == "anime"
+    var isAnime: Boolean = initialContext.kind == "anime" ||
+        initialContext.mediaId.startsWith("anime:") ||
+        hasAnimeGenre(initialContext.item)
         private set
     var backdropPath: String? =
         initialContext.item?.str("backdrop_path") ?: initialContext.item?.str("landscape_path")
@@ -52,6 +54,7 @@ class PlaybackSeriesQueue(
     var currentStillPath: String? = null
         private set
     var ended: Boolean = false
+    private var streamChapters: List<MkvChapterReader.Chapter> = emptyList()
 
     private val seasons: MutableList<JSONObject> = mutableListOf()
     private val episodesBySeason: MutableMap<Int, List<JSONObject>> = HashMap()
@@ -71,23 +74,28 @@ class PlaybackSeriesQueue(
         currentEpisode = context.episode ?: currentEpisode
         loadedSeason = currentSeason
         ended = false
+        streamChapters = emptyList()
         preResolveInFlightKey = null
         preResolved = null
         if (context.item != null) {
             seriesItem = context.item
             context.item.str("title")?.takeIf { it.isNotEmpty() }?.let { showTitle = it }
-            isAnime = context.kind == "anime"
+            isAnime = isAnime || context.kind == "anime" || context.mediaId.startsWith("anime:") || hasAnimeGenre(context.item)
             backdropPath = context.item.str("backdrop_path") ?: context.item.str("landscape_path") ?: backdropPath
         }
         refreshCurrentEpisodeMetadata()
         return this
     }
 
+    fun setStreamChapters(chapters: List<MkvChapterReader.Chapter>) {
+        streamChapters = chapters
+    }
+
     fun mergeSeries(detail: JSONObject) {
         detail.optJSONObject("item")?.let { item ->
             seriesItem = item
             item.str("title")?.takeIf { it.isNotEmpty() }?.let { showTitle = it }
-            isAnime = item.str("kind") == "anime"
+            isAnime = isAnime || item.str("kind") == "anime" || hasAnimeGenre(item)
             backdropPath = item.str("backdrop_path") ?: item.str("landscape_path") ?: backdropPath
         }
         val parsedSeasons = detail.optJSONArray("seasons")?.objects().orEmpty()
@@ -228,6 +236,10 @@ class PlaybackSeriesQueue(
 
     fun creditsWindowSecs(durationSecs: Double): Double {
         if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS) return 0.0
+        val chapterStart = MkvChapterReader.findCreditsStartSecs(streamChapters, durationSecs)
+        if (chapterStart != null) {
+            return (durationSecs - chapterStart).coerceIn(15.0, 300.0)
+        }
         return if (isAnime) {
             min(ANIME_CREDITS_CAP_SECS, durationSecs * 0.12)
         } else {
@@ -251,7 +263,8 @@ class PlaybackSeriesQueue(
         todayIso: String = LocalDate.now().toString(),
     ): NextEpisode? {
         if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS) return null
-        if ((durationSecs - positionSecs) > PRE_RESOLVE_WINDOW_SECS) return null
+        val leadWindow = maxOf(PRE_RESOLVE_WINDOW_SECS, creditsWindowSecs(durationSecs) + 25.0).coerceAtMost(210.0)
+        if ((durationSecs - positionSecs) > leadWindow) return null
         val nxt = nextEpisode(todayIso) ?: return null
         val key = targetKey(seriesId, nxt.season, nxt.episode)
         if (key == preResolvedKey() || key == preResolveInFlightKey) return null
@@ -381,10 +394,18 @@ class PlaybackSeriesQueue(
     companion object {
         const val INACTIVE_JSON = """{"active":false}"""
         private const val MIN_DURATION_FOR_WINDOWS_SECS = 120.0
-        private const val TV_CREDITS_CAP_SECS = 60.0
-        private const val ANIME_CREDITS_CAP_SECS = 90.0
+        private const val TV_CREDITS_CAP_SECS = 75.0
+        private const val ANIME_CREDITS_CAP_SECS = 115.0
         private const val PRE_RESOLVE_WINDOW_SECS = 90.0
         private const val MAX_OVERLAY_ART_KEYS = 16
+
+        private fun hasAnimeGenre(item: JSONObject?): Boolean {
+            val arr = item?.optJSONArray("genres") ?: return false
+            for (i in 0 until arr.length()) {
+                if (arr.optString(i, "").equals("anime", ignoreCase = true)) return true
+            }
+            return false
+        }
 
         private fun targetKey(mediaId: String, season: Int, episode: Int): String =
             "${MediaIds.normalize(mediaId)}:$season:$episode"

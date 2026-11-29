@@ -33,11 +33,15 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.media3.common.MimeTypes
 import androidx.media3.ui.AspectRatioFrameLayout
+import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.time.LocalDate
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 /**
  * Wires remote input, the brain, the player and the engine together. Layer order, bottom up:
@@ -194,6 +198,18 @@ class MainActivity :
     private var replacingEpisodePlayback = false
     private var forcedWatchedSession: VelvetPlaybackController.Session? = null
     internal var todayProvider: () -> String = { LocalDate.now().toString() }
+    private val chapterExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "velvet-chapters").apply { isDaemon = true }
+    }
+    private val chapterHttp by lazy {
+        PlaybackHttp.callFactory(
+            brainUrl = { brainUrl },
+            base = OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(5, TimeUnit.SECONDS)
+                .build(),
+        )
+    }
 
     /** The engine is showing a source picker over the video, so Back belongs to it. */
     private var sourcePickerOpen = false
@@ -362,6 +378,7 @@ class MainActivity :
         navSounds = null
         artwork.shutdown()
         brain.shutdown()
+        chapterExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -963,6 +980,7 @@ class MainActivity :
                     view?.sendDpad(action)
                 }
                 action == DpadAction.BACK && view != null -> {
+                    lastInputAt = Long.MIN_VALUE / 2
                     clearTrackNote()
                     view.sendDpad(action)
                 }
@@ -1844,12 +1862,35 @@ class MainActivity :
         val ctx = session.context
         if (ctx != null && ctx.season != null && ctx.episode != null) {
             setupEpisodicPlaybackQueue(ctx)
+            probeStreamChapters(session.url, playbackQueue, playbackQueueGeneration)
         } else {
             playbackQueue = null
             playbackQueueGeneration++
             engine?.setPlaybackQueueJson(PlaybackSeriesQueue.INACTIVE_JSON)
         }
+        lastPushedMediaKey = ""
+        syncPlayback()
         return true
+    }
+
+    private fun probeStreamChapters(url: String, queue: PlaybackSeriesQueue?, generation: Int) {
+        if (queue == null || PlaybackUrlGuard.sanitize(url, brainUrl) == null) return
+        chapterExecutor.execute {
+            val chapters = MkvChapterReader.fetchChapters(url, chapterHttp)
+            if (chapters.isEmpty()) return@execute
+            main.post {
+                if (isDestroyed || generation != playbackQueueGeneration || playbackQueue !== queue) return@post
+                queue.setStreamChapters(chapters)
+                val dur = playback.snapshot().durationSecs
+                if (dur >= 120.0) {
+                    val start = MkvChapterReader.findCreditsStartSecs(chapters, dur)
+                    if (start != null) {
+                        Log.i(TAG, "MKV credits chapter at ${start.toInt()}s / ${dur.toInt()}s (window=${(dur - start).toInt()}s)")
+                    }
+                    pushPlaybackQueueJson(queue, dur)
+                }
+            }
+        }
     }
 
     private fun setupEpisodicPlaybackQueue(context: PlayContext) {
@@ -2244,7 +2285,7 @@ class MainActivity :
         var creditsJustEntered = false
         val queue = playbackQueue
         if (media && queue != null) {
-            if (snapshot.durationSecs >= 120.0 && lastPushedQueueDurationSecs < 120.0) {
+            if (snapshot.durationSecs >= 120.0 && abs(snapshot.durationSecs - lastPushedQueueDurationSecs) > 2.0) {
                 pushPlaybackQueueJson(queue, snapshot.durationSecs)
             }
             val today = todayProvider()
@@ -2253,6 +2294,9 @@ class MainActivity :
                 lastCreditsWindowEntered = true
                 creditsJustEntered = true
                 requestQueueOverlayArt(queue)
+            } else if (!inCredits && lastCreditsWindowEntered) {
+                lastCreditsWindowEntered = false
+                creditsJustEntered = true
             }
             maybePreResolveNext(queue, snapshot, today)
         }
