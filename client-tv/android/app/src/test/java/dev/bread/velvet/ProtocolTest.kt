@@ -42,6 +42,10 @@ class ProtocolTest {
     fun remoteCommandsOnlyApplyToTheTargetedTv() {
         val dpad = """{"type":"dpad","target_device_id":"tv-1","action":"long_select"}"""
         assertEquals(RemoteCommand.Dpad(DpadAction.LONG_SELECT), RemoteCommand.parse(dpad, "tv-1"))
+        assertEquals(
+            RemoteCommand.Dpad(DpadAction.RIGHT, repeat = true),
+            RemoteCommand.parse("""{"type":"dpad","target_device_id":"tv-1","action":"right","repeat":true}""", "tv-1"),
+        )
         assertNull(RemoteCommand.parse(dpad, "tv-2"))
         assertEquals(
             RemoteCommand.Control(PlaybackAction.SEEK, 120.0),

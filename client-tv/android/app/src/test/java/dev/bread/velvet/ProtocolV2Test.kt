@@ -186,15 +186,16 @@ class ProtocolV2Test {
     }
 
     @Test
-    fun theBridgeDeclaresAllTwentyTwoContractExports() {
+    fun theBridgeDeclaresAllTwentyFourContractExports() {
         val natives = Class.forName("dev.bread.velvet.VelvetNativeBridge", false, javaClass.classLoader)
             .declaredMethods.filter { Modifier.isNative(it.modifiers) }
             .associate { method -> method.name to method.parameterTypes.map { it.simpleName } }
-        // Mirrors client-tv/engine's JNI exports (PR #7 nav sound, PR #9 settings, PR #12 perf).
+        // Mirrors client-tv/engine's JNI exports (PR #7 nav sound, PR #9 settings, PR #12 perf, tap-seek).
         assertEquals(
             setOf(
                 "nativePreloadAtlas", "nativeSetShaderCacheDir", "nativeInit", "nativeResize",
-                "nativeFrame", "nativeFrameStatus", "nativeOnDpad", "nativeSetHomeJson",
+                "nativeFrame", "nativeFrameStatus", "nativeOnDpad", "nativeOnDpadEx",
+                "nativeOnSeekInput", "nativeSetHomeJson",
                 "nativeSetStreamsJson", "nativeSetFeedJson", "nativeSetDiscoveryJson",
                 "nativeSetSeriesJson", "nativeSetPairingJson", "nativeSetPlaybackState",
                 "nativeSetSubtitleSettings", "nativeSetNavSound", "nativeSetSettingsJson",
@@ -203,7 +204,9 @@ class ProtocolV2Test {
             ),
             natives.keys,
         )
-        assertEquals(22, natives.size)
+        assertEquals(24, natives.size)
+        assertEquals(listOf("int", "boolean"), natives["nativeOnDpadEx"])
+        assertEquals(listOf("int", "boolean"), natives["nativeOnSeekInput"])
         assertEquals(emptyList<String>(), natives["nativePreloadAtlas"])
         assertEquals(emptyList<String>(), natives["nativeFrameStatus"])
         assertEquals(

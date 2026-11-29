@@ -15,6 +15,9 @@ pub const REQUEST_TIMEOUT_SECS: f32 = 12.0;
 pub const OUT_OF_GRID_DIM: f32 = 0.86;
 pub const TRAILER_DWELL_THRESHOLD_SECS: f32 = 1.8;
 pub const OSD_AUTO_HIDE_SECS: f32 = 4.0;
+pub const SKIP_COMMIT_DELAY_SECS: f32 = 0.75;
+pub const SKIP_LINGER_SECS: f32 = 0.65;
+pub const SEEK_SETTLE_SECS: f32 = 1.0;
 pub const RESUME_PENDING_TIMEOUT_SECS: f32 = 1.0;
 pub const STOP_PENDING_TIMEOUT_SECS: f32 = 1.5;
 
@@ -803,6 +806,11 @@ pub const AppState = struct {
         }
         self.playback.pos_secs = types.sanitizeSecs(pos_secs);
         self.playback.dur_secs = types.sanitizeSecs(dur_secs);
+        if (self.playback.seek_settle_secs > 0.0 and
+            @abs(self.playback.pos_secs - self.playback.seek_settle_target_secs) <= 5.0)
+        {
+            self.playback.seek_settle_secs = 0.0;
+        }
         self.playback.setTitle(title);
         self.playback.setBadge(badge);
 
@@ -811,6 +819,7 @@ pub const AppState = struct {
             self.trailer_active = false;
             if (self.pairing.open) self.closePairingModal();
             if (!was_active) {
+                self.playback.clearSkip();
                 self.playback.osd_control = .scrub;
                 self.osd_dismissed_by_back = false;
                 self.osd_resume_pending = false;
@@ -841,6 +850,7 @@ pub const AppState = struct {
                 if (self.trailer_surface_ready) self.trailer_wait_secs = 0.0;
             }
             if (was_active) {
+                self.playback.clearSkip();
                 self.playback.osd_timer = 0.0;
                 self.playback.osd_control = .scrub;
                 self.osd_dismissed_by_back = false;
@@ -875,6 +885,8 @@ pub const AppState = struct {
     }
 
     fn dismissOsd(self: *AppState) void {
+        self.commitPendingSkip(false);
+        self.playback.skip_linger_secs = 0.0;
         self.playback.osd_timer = 0.0;
         self.playback.osd_control = .scrub;
         self.osd_dismissed_by_back = true;
@@ -889,6 +901,7 @@ pub const AppState = struct {
     }
 
     fn stopPlayback(self: *AppState) void {
+        self.playback.clearSkip();
         self.pushCommand("{\"cmd\":\"stop\"}");
         self.playback.active = false;
         self.playback.paused = false;
@@ -1239,13 +1252,17 @@ pub const AppState = struct {
     }
 
     pub fn onDpad(self: *AppState, action: types.DpadAction) void {
+        self.onDpadRepeat(action, false);
+    }
+
+    pub fn onDpadRepeat(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
         const directional = action == .up or action == .down or action == .left or action == .right;
         const was_playing = self.playback.active;
         const before: ?FocusSnapshot = if (directional and !was_playing and self.nav_sound != .off)
             self.captureFocus()
         else
             null;
-        self.dispatchDpad(action);
+        self.dispatchDpad(action, is_repeat);
         if (before) |prev| {
             if (!self.playback.active and self.nav_sound != .off and !std.meta.eql(prev, self.captureFocus())) {
                 self.pending_nav_sound = self.nav_sound;
@@ -1253,7 +1270,22 @@ pub const AppState = struct {
         }
     }
 
-    fn dispatchDpad(self: *AppState, action: types.DpadAction) void {
+    /// Dedicated Fast Forward / Rewind remote key input: wakes the OSD onto the scrub bar and
+    /// applies progressive tap-to-skip (on taps) or continuous hold-to-scrub (on repeats).
+    pub fn onSeekInput(self: *AppState, dir: i8, is_repeat: bool) void {
+        if (dir == 0 or !self.playback.active or self.source_picker.open or self.pairing.open) return;
+        const step_dir: i8 = if (dir < 0) -1 else 1;
+        self.wakeOsd();
+        self.playback.osd_control = .scrub;
+        if (is_repeat) {
+            self.applyHoldScrub(step_dir);
+        } else {
+            self.applyTapSkip(step_dir);
+        }
+        self.syncCaptionSafeRect();
+    }
+
+    fn dispatchDpad(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
         if (action == .home) {
             self.goHome();
             return;
@@ -1267,7 +1299,7 @@ pub const AppState = struct {
             return;
         }
         if (self.playback.active) {
-            self.handlePlaybackOsdDpad(action);
+            self.handlePlaybackOsdDpad(action, is_repeat);
             return;
         }
         if (self.drawer.open) {
@@ -1290,7 +1322,7 @@ pub const AppState = struct {
             .series_episodes => self.handleEpisodesDpad(action),
             .source_picker => self.handleSourcePickerDpad(action),
             .pairing_modal => self.handlePairingModalDpad(action),
-            .playback_osd => self.handlePlaybackOsdDpad(action),
+            .playback_osd => self.handlePlaybackOsdDpad(action, is_repeat),
         }
     }
 
@@ -1299,6 +1331,7 @@ pub const AppState = struct {
         self.closeSourcePicker();
         self.closePairingModal();
         if (self.playback.active) {
+            self.playback.clearSkip();
             self.pushCommand("{\"cmd\":\"stop\"}");
             self.playback.active = false;
             self.playback.paused = false;
@@ -2419,7 +2452,68 @@ pub const AppState = struct {
         }
     }
 
-    fn handlePlaybackOsdDpad(self: *AppState, action: types.DpadAction) void {
+    fn applyTapSkip(self: *AppState, dir: i8) void {
+        if (!self.playback.skip_active) {
+            self.playback.skip_anchor_secs = self.playback.displayPosSecs(self.seek_step);
+            self.playback.skip_active = true;
+            self.playback.skip_step_idx = dir;
+            self.playback.skip_commit_timer = SKIP_COMMIT_DELAY_SECS;
+            self.playback.skip_linger_secs = 0.0;
+            self.playback.skip_last_delta_secs = self.seek_step.tapDeltaSecs(dir);
+            return;
+        }
+        const cur_delta: f32 = @floatFromInt(self.seek_step.tapDeltaSecs(self.playback.skip_step_idx));
+        const cur_raw = self.playback.skip_anchor_secs + cur_delta;
+        const already_at_min = dir < 0 and self.playback.skip_step_idx <= 0 and cur_raw <= 0.0;
+        const already_at_max = dir > 0 and self.playback.skip_step_idx >= 0 and
+            self.playback.dur_secs > 0.0 and cur_raw >= self.playback.dur_secs;
+        if (!already_at_min and !already_at_max) {
+            self.playback.skip_step_idx += dir;
+        }
+        self.playback.skip_commit_timer = SKIP_COMMIT_DELAY_SECS;
+        self.playback.skip_last_delta_secs = self.seek_step.tapDeltaSecs(self.playback.skip_step_idx);
+    }
+
+    fn applyHoldScrub(self: *AppState, dir: i8) void {
+        const base_pos = self.playback.displayPosSecs(self.seek_step);
+        const step_f: f32 = @floatFromInt(self.seek_step.secs());
+        const target = self.playback.clampPos(base_pos + @as(f32, @floatFromInt(dir)) * step_f);
+        self.playback.skip_active = false;
+        self.playback.skip_step_idx = 0;
+        self.playback.skip_commit_timer = 0.0;
+        self.playback.skip_linger_secs = 0.0;
+        self.playback.skip_last_delta_secs = 0;
+        self.playback.pos_secs = target;
+        self.playback.seek_settle_target_secs = target;
+        self.playback.seek_settle_secs = SEEK_SETTLE_SECS;
+        var buf: [64]u8 = undefined;
+        const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"seek\",\"secs\":{d:.2},\"relative\":false}}", .{target}) catch return;
+        self.pushCommand(cmd);
+    }
+
+    fn commitPendingSkip(self: *AppState, keep_linger: bool) void {
+        if (!self.playback.skip_active) return;
+        const delta = self.seek_step.tapDeltaSecs(self.playback.skip_step_idx);
+        const target = self.playback.displayPosSecs(self.seek_step);
+        self.playback.skip_active = false;
+        self.playback.skip_step_idx = 0;
+        self.playback.skip_commit_timer = 0.0;
+        if (delta == 0) {
+            self.playback.skip_linger_secs = 0.0;
+            self.playback.skip_last_delta_secs = 0;
+            return;
+        }
+        self.playback.pos_secs = target;
+        self.playback.seek_settle_target_secs = target;
+        self.playback.seek_settle_secs = SEEK_SETTLE_SECS;
+        self.playback.skip_last_delta_secs = delta;
+        self.playback.skip_linger_secs = if (keep_linger) SKIP_LINGER_SECS else 0.0;
+        var buf: [64]u8 = undefined;
+        const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"seek\",\"secs\":{d:.2},\"relative\":false}}", .{target}) catch return;
+        self.pushCommand(cmd);
+    }
+
+    fn handlePlaybackOsdDpad(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
         if (action == .back) {
             if (self.isOsdVisible()) {
                 self.dismissOsd();
@@ -2431,16 +2525,13 @@ pub const AppState = struct {
         self.wakeOsd();
         switch (action) {
             .play_pause => {
+                self.commitPendingSkip(false);
                 self.playback.paused = !self.playback.paused;
                 self.pushCommand("{\"cmd\":\"playback_toggle\"}");
             },
             .left => {
                 if (self.playback.osd_control == .scrub) {
-                    const step = self.seek_step.secs();
-                    self.playback.pos_secs = @max(0.0, self.playback.pos_secs - @as(f32, @floatFromInt(step)));
-                    var buf: [64]u8 = undefined;
-                    const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"seek\",\"secs\":-{d},\"relative\":true}}", .{step}) catch return;
-                    self.pushCommand(cmd);
+                    if (is_repeat) self.applyHoldScrub(-1) else self.applyTapSkip(-1);
                 } else {
                     const idx = @intFromEnum(self.playback.osd_control);
                     if (idx > 1) self.playback.osd_control = @enumFromInt(idx - 1);
@@ -2448,35 +2539,36 @@ pub const AppState = struct {
             },
             .right => {
                 if (self.playback.osd_control == .scrub) {
-                    const step = self.seek_step.secs();
-                    if (self.playback.dur_secs > 0.0) {
-                        self.playback.pos_secs = @min(self.playback.dur_secs, self.playback.pos_secs + @as(f32, @floatFromInt(step)));
-                    }
-                    var buf: [64]u8 = undefined;
-                    const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"seek\",\"secs\":{d},\"relative\":true}}", .{step}) catch return;
-                    self.pushCommand(cmd);
+                    if (is_repeat) self.applyHoldScrub(1) else self.applyTapSkip(1);
                 } else {
                     const idx = @intFromEnum(self.playback.osd_control);
                     if (idx + 1 < types.OsdControl.count) self.playback.osd_control = @enumFromInt(idx + 1);
                 }
             },
             .down => {
+                self.commitPendingSkip(false);
                 if (self.playback.osd_control == .scrub) self.playback.osd_control = .play_pause;
             },
             .up => {
                 if (self.playback.osd_control != .scrub) self.playback.osd_control = .scrub;
             },
-            .select => switch (self.playback.osd_control) {
-                .scrub, .play_pause => {
-                    self.playback.paused = !self.playback.paused;
-                    self.pushCommand("{\"cmd\":\"playback_toggle\"}");
-                },
-                .stop => self.stopPlayback(),
-                .audio => self.pushCommand("{\"cmd\":\"cycle_audio\"}"),
-                .subtitles => self.pushCommand("{\"cmd\":\"cycle_subtitle\"}"),
-                .sources => self.openSourcePickerForPlayback(),
+            .select => {
+                self.commitPendingSkip(false);
+                switch (self.playback.osd_control) {
+                    .scrub, .play_pause => {
+                        self.playback.paused = !self.playback.paused;
+                        self.pushCommand("{\"cmd\":\"playback_toggle\"}");
+                    },
+                    .stop => self.stopPlayback(),
+                    .audio => self.pushCommand("{\"cmd\":\"cycle_audio\"}"),
+                    .subtitles => self.pushCommand("{\"cmd\":\"cycle_subtitle\"}"),
+                    .sources => self.openSourcePickerForPlayback(),
+                }
             },
-            .long_select => self.openSourcePickerForPlayback(),
+            .long_select => {
+                self.commitPendingSkip(false);
+                self.openSourcePickerForPlayback();
+            },
             else => {},
         }
         self.syncCaptionSafeRect();
@@ -2764,8 +2856,21 @@ pub const AppState = struct {
             }
         }
 
-        // Playback OSD 4-second auto-hide
+        // Playback OSD 4-second auto-hide + progressive tap-skip commit timer
         if (self.playback.active) {
+            if (self.playback.skip_active) {
+                self.playback.osd_timer = OSD_AUTO_HIDE_SECS;
+                self.playback.skip_commit_timer -= dt;
+                if (self.playback.skip_commit_timer <= 0.0) {
+                    self.commitPendingSkip(true);
+                }
+            }
+            if (self.playback.skip_linger_secs > 0.0) {
+                self.playback.skip_linger_secs = @max(0.0, self.playback.skip_linger_secs - dt);
+            }
+            if (self.playback.seek_settle_secs > 0.0) {
+                self.playback.seek_settle_secs = @max(0.0, self.playback.seek_settle_secs - dt);
+            }
             if (!self.playback.paused and self.playback.osd_timer > 0.0) {
                 self.playback.osd_timer -= dt;
                 if (self.playback.osd_timer <= 0.0) {
@@ -2796,7 +2901,9 @@ pub const AppState = struct {
             (self.source_picker.open and self.source_picker.loading)) return true;
 
         if (self.playback.active) {
-            return (!self.playback.paused and self.playback.osd_timer > 0.0) or
+            return self.playback.skip_active or self.playback.skip_linger_secs > 0.0 or
+                self.playback.seek_settle_secs > 0.0 or
+                (!self.playback.paused and self.playback.osd_timer > 0.0) or
                 (!self.osd_alpha.isSettled() and (self.osd_alpha.value > 0.01 or self.osd_alpha.target > 0.01));
         }
 

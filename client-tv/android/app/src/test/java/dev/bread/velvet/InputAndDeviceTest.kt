@@ -82,3 +82,76 @@ class DeviceProfilesTest {
         assertTrue("audio/true-hd" !in optical && "audio/vnd.dts.hd" !in optical)
     }
 }
+
+class ProgressiveSeekTrackerTest {
+    private var pos = 600.0
+    private var dur = 7200.0
+    private var baseStep = 15
+    private var pending: Runnable? = null
+    private val previews = mutableListOf<Pair<Double, String>>()
+    private val commits = mutableListOf<Double>()
+    private var clears = 0
+
+    private val tracker = ProgressiveSeekTracker(
+        schedule = { task, _ -> pending = task },
+        cancel = { if (pending === it) pending = null },
+        baseStepSecs = { baseStep },
+        positionAndDuration = { pos to dur },
+        onPreview = { target, label -> previews += target to label },
+        onCommit = { target ->
+            commits += target
+            pos = target
+        },
+        onCleared = { clears++ },
+    )
+
+    private fun elapse() = pending?.also { pending = null }?.run()
+
+    @Test
+    fun rapidTapsClimbKodiLadderAndCommitOnce() {
+        repeat(7) { tracker.tap(1) }
+        assertEquals(
+            listOf("+15s", "+30s", "+1m", "+3m", "+5m", "+10m", "+30m"),
+            previews.map { it.second },
+        )
+        assertEquals(emptyList<Double>(), commits)
+
+        elapse()
+        assertEquals(listOf(2400.0), commits)
+    }
+
+    @Test
+    fun oppositeTapStepsBackDownAndCancelsAtZero() {
+        repeat(4) { tracker.tap(1) } // +3m
+        tracker.tap(-1) // +1m
+        assertEquals("+1m", previews.last().second)
+        assertEquals(660.0, previews.last().first, 0.01)
+
+        repeat(3) { tracker.tap(-1) } // +30s -> +15s -> 0s
+        assertEquals("0s", previews.last().second)
+        elapse()
+        assertEquals(emptyList<Double>(), commits)
+    }
+
+    @Test
+    fun holdRepeatPreservesContinuousScrubbingWithoutEscalating() {
+        tracker.tap(1) // initial keydown previews +15s (615)
+        tracker.holdRepeat(1) // hold repeat absorbs +15s and steps to 630
+        tracker.holdRepeat(1) // 645
+        tracker.holdRepeat(1) // 660
+        assertEquals(listOf(630.0, 645.0, 660.0), commits)
+        assertTrue(!tracker.isActive)
+    }
+
+    @Test
+    fun boundaryClampDoesNotStackInvisibleRungs() {
+        pos = 50.0
+        dur = 100.0
+        repeat(6) { tracker.tap(1) } // +15s (65), +30s (80), +1m (100 clamped), extra taps clamped
+        assertEquals("+1m", previews.last().second)
+        assertEquals(100.0, previews.last().first, 0.01)
+        tracker.tap(-1) // one opposite tap immediately steps back to +30s (80)
+        assertEquals("+30s", previews.last().second)
+        assertEquals(80.0, previews.last().first, 0.01)
+    }
+}
