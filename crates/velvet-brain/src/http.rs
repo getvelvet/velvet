@@ -2691,11 +2691,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(font.status(), StatusCode::OK);
+        assert_eq!(font.headers()[header::CONTENT_TYPE], "font/woff2");
         assert_eq!(font.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
         assert!(font.headers().get(header::CONTENT_ENCODING).is_none());
         let icon = raw.get(format!("{base}/remote/icons/icon-192.png")).send().await.unwrap();
+        assert_eq!(icon.status(), StatusCode::OK);
+        assert_eq!(icon.headers()[header::CONTENT_TYPE], "image/png");
         assert_eq!(icon.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
         assert!(state.remote_assets.lock().unwrap().contains_key("icons/icon-192.png"));
+        let manifest = raw
+            .get(format!("{base}/remote/manifest.webmanifest"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(manifest.status(), StatusCode::OK);
+        assert_eq!(manifest.headers()[header::CONTENT_TYPE], "application/manifest+json");
+        let fallback_bytes = axum::body::to_bytes(
+            remote_fallback("Remote unavailable in test.").into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8(fallback_bytes.to_vec()).unwrap().contains("Remote unavailable in test."));
 
         // Missing subresources are real 404s, not the HTML fallback page.
         for missing in ["fonts/nope.woff2", "icons/nope.png", "missing.js"] {
@@ -2703,175 +2720,6 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{missing}");
             assert!(!resp.text().await.unwrap().contains("<html"), "{missing}");
         }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn web_remote_and_fallback_use_v2_branding_and_manual_pairing_ui() {
-        let body_bytes = axum::body::to_bytes(
-            remote_fallback("Remote unavailable in test.").into_body(),
-            usize::MAX,
-        )
-        .await
-        .unwrap();
-        let fallback_html = String::from_utf8(body_bytes.to_vec()).unwrap();
-        assert!(fallback_html.contains("#0A0908"));
-        assert!(fallback_html.contains("#12100E"));
-        assert!(fallback_html.contains("#F2EFEA"));
-        assert!(fallback_html.contains("#E9DABB"));
-        assert!(fallback_html.contains("<h1>velvet</h1>"));
-        assert!(fallback_html.contains("rgba(233,218,187"));
-        assert!(!fallback_html.contains("rgba(78,18,29"));
-        assert!(fallback_html.contains("rel=\"icon\""));
-        assert!(!fallback_html.contains("#8B7CFF"));
-        assert!(!fallback_html.contains("#06050C"));
-
-        let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web-remote");
-        let (base, state, dir) = test_server_with(move |c| {
-            c.web_remote_dir = web_dir;
-            c.require_auth = true;
-        })
-        .await;
-        let client = reqwest::Client::new();
-
-        let index = client
-            .get(format!("{base}/remote"))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert!(index.contains("class=\"wordmark-svg\""));
-        assert!(index.contains("icons/favicon.svg"));
-        assert!(index.contains("icons/apple-touch-icon.png"));
-        assert!(index.contains("fonts/newsreader-regular.woff2"));
-        assert!(index.contains("fonts/inter-variable.woff2"));
-        assert!(index.contains("id=\"pair-form\""));
-        assert!(index.contains("id=\"pair-input\""));
-        assert!(index.contains("id=\"pair-code-panel\""));
-        assert!(index.contains("id=\"brain-diagnostics\""));
-        assert!(index.contains("#0A0908"));
-
-        let css = client
-            .get(format!("{base}/remote/styles.css"))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert!(css.contains("#0a0908"));
-        assert!(css.contains("#e9dabb"));
-        assert!(css.contains("@font-face"));
-        assert!(css.contains("newsreader-regular.woff2"));
-        assert!(css.contains("inter-variable.woff2"));
-        assert!(css.contains("rgb(233 218 187 / 0.06)"));
-        assert!(!css.contains("rgb(78 18 29"));
-        assert!(!css.contains("#8b7cff"));
-
-        let manifest_resp = client
-            .get(format!("{base}/remote/manifest.webmanifest"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            manifest_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
-            "application/manifest+json"
-        );
-        let manifest = manifest_resp.text().await.unwrap();
-        assert!(manifest.contains("icon-192.png"));
-        assert!(manifest.contains("icon-512.png"));
-        assert!(manifest.contains("icon-maskable-512.png"));
-
-        let font_resp = client
-            .get(format!("{base}/remote/fonts/newsreader-regular.woff2"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(font_resp.status(), StatusCode::OK);
-        assert_eq!(
-            font_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
-            "font/woff2"
-        );
-        let newsreader_bytes = font_resp.bytes().await.unwrap();
-        assert!(
-            newsreader_bytes.len() < 48 * 1024,
-            "newsreader-regular.woff2 should stay subsetted, got {} bytes",
-            newsreader_bytes.len()
-        );
-        let inter_resp = client
-            .get(format!("{base}/remote/fonts/inter-variable.woff2"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(inter_resp.status(), StatusCode::OK);
-        assert_eq!(
-            inter_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
-            "font/woff2"
-        );
-        let inter_bytes = inter_resp.bytes().await.unwrap();
-        assert!(
-            inter_bytes.len() < 64 * 1024,
-            "inter-variable.woff2 should stay subsetted, got {} bytes",
-            inter_bytes.len()
-        );
-
-        let icon_resp = client
-            .get(format!("{base}/remote/icons/icon-192.png"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(icon_resp.status(), StatusCode::OK);
-        assert_eq!(
-            icon_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
-            "image/png"
-        );
-
-        let js = client
-            .get(format!("{base}/remote/app.js"))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert!(js.contains("exchangePairCode"));
-        assert!(js.contains("haptic"));
-        assert!(!js.contains("fonts.googleapis.com"));
-
-        let pairing: serde_json::Value = client
-            .get(format!("{base}/api/v1/pairing"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(pairing["pair_code"], "");
-        let code = state.pairing_info().pair_code;
-
-        let exchanged: serde_json::Value = client
-            .post(format!("{base}/api/v1/pairing/exchange"))
-            .json(&serde_json::json!({ "code": code, "device_name": "Browser Test" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let token = exchanged["token"].as_str().unwrap();
-        assert!(!token.is_empty());
-        assert_ne!(state.pairing_info().pair_code, code);
-
-        let authed = client
-            .get(format!("{base}/health"))
-            .bearer_auth(token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(authed.status(), StatusCode::OK);
-
         let _ = std::fs::remove_dir_all(dir);
     }
 

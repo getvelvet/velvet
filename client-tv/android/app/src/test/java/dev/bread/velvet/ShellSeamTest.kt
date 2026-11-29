@@ -597,14 +597,6 @@ class ShellSeamTest {
         assertEquals(CaptionStyle.GLASS, activity.subtitleView.currentSettings.style)
     }
 
-    @Test
-    fun neonBrandDrawablesInflateCleanly() {
-        val ctx = RuntimeEnvironment.getApplication()
-        assertNotNull(ctx.getDrawable(R.drawable.velvet_banner))
-        assertNotNull(ctx.getDrawable(R.drawable.ic_velvet_background))
-        assertNotNull(ctx.getDrawable(R.drawable.ic_velvet_foreground))
-    }
-
     private companion object {
         const val HOME = """{"brain_name":"b","rails":[{"id":"popular","section":"movies","title":"Popular","items":[]}]}"""
         const val SERIES = """{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show"},

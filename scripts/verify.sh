@@ -61,7 +61,8 @@ run_tier1() {
     cd "$ROOT/client-tv/android"
     ./gradlew --no-daemon testDebugUnitTest \
       --tests 'dev.bread.velvet.ProtocolTest' \
-      --tests 'dev.bread.velvet.ArtworkPlanTest' \
+      --tests 'dev.bread.velvet.ProtocolV2Test' \
+      --tests 'dev.bread.velvet.ArtworkPlanV2Test' \
       --tests 'dev.bread.velvet.BrainIdentityTest' \
       --tests 'dev.bread.velvet.ResponseCacheTest' \
       --tests 'dev.bread.velvet.NavSoundTest' \
@@ -72,9 +73,8 @@ run_tier1() {
       --tests 'dev.bread.velvet.HealthReplyTest' \
       --tests 'dev.bread.velvet.ProvisioningParseTest' \
       --tests 'dev.bread.velvet.TextureQueueJvmTest' \
-      --tests 'dev.bread.velvet.NetworkGuardJvmTest' \
-      --tests 'dev.bread.velvet.EngineRenderPolicyTest' \
-      --fail-fast || ./gradlew --no-daemon testDebugUnitTest
+      --tests 'dev.bread.velvet.NetworkAndIdsJvmTest' \
+      --tests 'dev.bread.velvet.EngineRenderPolicyTest'
   )
 
   echo "==> Tier 1 passed in $(( $(date +%s) - t0 ))s"

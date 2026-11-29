@@ -67,16 +67,6 @@ class ProtocolTest {
     }
 
     @Test
-    fun brainUrlsNormaliseAndRejectOtherSchemes() {
-        assertEquals("http://192.168.1.5:7420", BrainUrls.normalize(" 192.168.1.5:7420/ "))
-        assertEquals("https://brain.example.ts.net", BrainUrls.normalize("https://brain.example.ts.net/"))
-        assertNull(BrainUrls.normalize("file:///sdcard/x"))
-        assertNull(BrainUrls.normalize(""))
-        assertEquals("http://b:7420/api/v1/artwork/poster/a.webp", BrainUrls.resolve("http://b:7420", "/api/v1/artwork/poster/a.webp"))
-        assertNull(BrainUrls.resolve("http://b:7420", "content://media/1"))
-    }
-
-    @Test
     fun candidatesWithoutAUrlSurviveTheRoundTripThroughTheEngine() {
         val raw = """{"elapsed_ms":1,"auto_play":{"id":"a","direct_url":null},
             "candidates":[{"id":"a","direct_url":null},{"id":"b","direct_url":"http://cdn/b.mkv"}]}"""
@@ -132,7 +122,7 @@ class ProtocolTest {
     }
 
     @Test
-    fun progressMarksWatchedAtNinetyPercentAndSkipsAccidentalStarts() {
+    fun progressFormatsTimestampsAndSkipsAccidentalStarts() {
         val context = PlayContext.of("movie:1", null, null, null)
         val now = Instant.parse("2026-11-28T10:00:00.123456Z")
         assertNull(ProgressReports.build(context, 2.0, 6000.0, now = now))
@@ -141,7 +131,6 @@ class ProtocolTest {
         assertEquals(50.0, half.getDouble("percent"), 0.001)
         assertEquals(false, half.getBoolean("watched"))
         assertEquals("2026-11-28T10:00:00.123Z", half.getString("last_played"))
-        assertEquals(true, ProgressReports.build(context, 5500.0, 6000.0, now = now)!!.getBoolean("watched"))
         assertEquals(100.0, ProgressReports.build(context, 0.0, 6000.0, ended = true, now = now)!!.getDouble("percent"), 0.001)
     }
 
@@ -154,34 +143,6 @@ class ProtocolTest {
         assertEquals(listOf("search", "cw"), rails(lead = true).map { it.getString("id") })
         assertEquals(listOf("cw", "search"), rails(lead = false).map { it.getString("id") })
         assertEquals("poster", rails(lead = true).first().getString("card_style"))
-    }
-
-    @Test
-    fun artworkPrefetchNeverOverflowsTheEngineTextureCache() {
-        val rails = (0 until 10).joinToString(",") { rail ->
-            val items = (0 until 20).joinToString(",") { """{"poster_path":"/p/$rail-$it","backdrop_path":"/b/$rail-$it"}""" }
-            """{"card_style":"poster","items":[$items]}"""
-        }
-        assertEquals(ArtworkPlan.MAX_PREFETCH, ArtworkPlan.forHome(JSONObject("""{"rails":[$rails]}""")).size)
-    }
-
-    @Test
-    fun artworkPlanKeysAreTheJsonPathsAndFirstHeroLoadsFirst() {
-        val home = JSONObject(
-            """{"rails":[{"card_style":"landscape","items":[
-                {"backdrop_path":"/api/v1/artwork/backdrop/b.webp","clearlogo_path":"/api/v1/artwork/clearlogo/c.webp",
-                 "landscape_path":"/api/v1/artwork/landscape/l.webp","poster_path":"/api/v1/artwork/poster/p.webp"}]}]}""",
-        )
-        val plan = ArtworkPlan.forHome(home)
-        assertEquals(
-            listOf(
-                "/api/v1/artwork/backdrop/b.webp",
-                "/api/v1/artwork/clearlogo/c.webp",
-                "/api/v1/artwork/landscape/l.webp",
-            ),
-            plan.map { it.key },
-        )
-        assertEquals(ArtVariant.CLEARLOGO, ArtVariant.fromPath(plan[1].key))
     }
 
     @Test

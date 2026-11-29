@@ -1440,19 +1440,7 @@ mod tests {
         assert!(!redirect_allowed(&metadata, 1));
     }
 
-    #[test]
-    fn public_ip_filter_rejects_private_and_mapped_ranges() {
-        for ip in [
-            "127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.1.1", "169.254.169.254",
-            "100.64.0.1", "100.127.255.1", "224.0.0.1", "0.0.0.0", "::1", "fe80::1",
-            "fd12::1", "::ffff:10.0.0.1", "::ffff:169.254.169.254",
-        ] {
-            assert!(!is_public_ip(ip.parse().unwrap()), "{ip} must be rejected");
-        }
-        for ip in ["1.1.1.1", "151.101.1.1", "2606:4700::1111"] {
-            assert!(is_public_ip(ip.parse().unwrap()), "{ip} should be allowed");
-        }
-    }
+    // Full IP-range classification lives in `velvet_proto::tests::shared_ssrf_vectors_match_is_public_ip`.
 
     #[test]
     fn decoder_rejects_oversized_dimensions() {
