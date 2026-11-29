@@ -486,7 +486,7 @@ pub enum PlaybackAction {
     SubtitleTrackNext,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NowPlayingState {
     pub media_id: String,
     pub title: String,
@@ -497,7 +497,7 @@ pub struct NowPlayingState {
     pub stream_badge: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConnectedDeviceSummary {
     pub device_id: String,
     pub name: String,

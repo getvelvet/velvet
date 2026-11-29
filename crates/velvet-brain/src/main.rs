@@ -23,6 +23,8 @@ async fn main() -> Result<()> {
     let loaded = config::load(&cli)?;
     let state = Arc::new(BrainState::new(loaded.brain, loaded.secrets).await?);
     state.initialize().await?;
+    // Background, throttled: legacy lossless artwork -> JPEG q84 in place.
+    state.spawn_maintenance();
 
     if state.config.warm_interval_mins > 0 {
         let warm_state = state.clone();

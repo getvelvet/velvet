@@ -3,7 +3,7 @@ use std::path::Component as PathComponent;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{
     ConnectInfo, Path as AxumPath, Query, Request, State, WebSocketUpgrade as WsUpgrade,
@@ -16,11 +16,13 @@ use axum::{Extension, Json, Router};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use velvet_artwork::{
-    ArtworkVariant, artwork_cache_path, ensure_valid_hash_filename, is_legacy_artwork,
-    sniff_content_type, upgrade_legacy_artwork,
+    ArtworkVariant, artwork_cache_path, ensure_valid_hash_filename, is_legacy_bytes,
+    sniff_content_type, upgrade_legacy_bytes,
 };
 use velvet_plugins::ResolvedPlayback;
 use velvet_proto::{
@@ -42,6 +44,16 @@ fn api_error(status: StatusCode, err: impl std::fmt::Display) -> ApiError {
     ApiError(status, err.to_string())
 }
 
+/// gzip/br/zstd for JSON, HTML, CSS and JS (tower-http's default predicate:
+/// > 32 bytes, not images/gRPC/SSE), skipping already-compressed fonts.
+fn compression() -> CompressionLayer<impl Predicate + Clone> {
+    CompressionLayer::new().compress_when(DefaultPredicate::new().and(NotForContentType::const_new("font/")))
+}
+
+/// Server-side WebSocket keepalive: NAT/Wi-Fi idle timeouts never silently
+/// drop an idle remote or TV connection.
+const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(25);
+
 pub fn create_router(state: Arc<BrainState>) -> Router {
     let extra_origins = Arc::new(configured_origins(&state));
     let cors = CorsLayer::new()
@@ -52,6 +64,12 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         }))
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+    // The phone remote shell is public static content (auth-exempt): served
+    // outside CORS, compressed, from an in-memory cache with ETags.
+    let remote = Router::new()
+        .route("/remote", get(remote_index))
+        .route("/remote/{*path}", get(remote_static))
+        .layer(compression());
     Router::new()
         .route("/health", get(health))
         .route("/api/v1/pairing", get(pairing))
@@ -69,11 +87,12 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/progress", post(progress))
         .route("/api/v1/progress/batch", post(progress_batch))
         .route("/api/v1/devices/register", post(register_device))
+        .layer(compression())
+        // WebSocket upgrades stay outside the compression layer.
         .route("/ws/remote", get(remote_ws))
-        .route("/remote", get(remote_index))
-        .route("/remote/{*path}", get(remote_static))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .layer(cors)
+        .merge(remote)
         // Public, content-addressed and auth-exempt: mounted outside the CORS
         // layer so responses carry no `Vary: origin, ...` header and every
         // client (OkHttp, Coil, browsers) caches one immutable copy per URL.
@@ -277,7 +296,7 @@ async fn home(
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
 }
 
-async fn discovery() -> Json<velvet_proto::DiscoveryCatalog> {
+async fn discovery() -> Json<&'static velvet_proto::DiscoveryCatalog> {
     Json(crate::series::discovery_catalog())
 }
 
@@ -335,9 +354,10 @@ async fn search(
         .ok()
         .unwrap_or_default();
     if !plugin_results.is_empty() {
-        let mut plugin_results =
-            crate::series::dedupe_by_id(state.materialize_catalog_items(plugin_results).await);
-        let _ = state.db.upsert_catalog_items(&plugin_results).await;
+        // Return immediately with content-addressed (fetch-through) artwork
+        // paths; downloads, palettes and the catalog upsert finish in the
+        // background.
+        let mut plugin_results = crate::series::dedupe_by_id(state.defer_catalog_items(plugin_results));
         let _ = state.db.attach_latest_progress(&mut plugin_results).await;
         return Ok(Json(plugin_results));
     }
@@ -571,17 +591,29 @@ async fn artwork(
     let hash = ensure_valid_hash_filename(&filename)
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, err))?;
     let path = artwork_cache_path(&state.config.data_dir, variant, hash);
-    if !path.exists() {
-        // Deferred episode stills are fetched through on first request.
-        state.fetch_pending_artwork(variant, hash).await;
-    } else if is_legacy_artwork(&path, variant) {
+    // Read first (one async open), sniff in memory: no blocking stat/probe.
+    let mut bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            // Not on disk: never trust a stale verified-memo entry again, and
+            // fetch deferred artwork (episode stills, search) through now.
+            velvet_artwork::forget_cached(&path);
+            state.fetch_pending_artwork(variant, hash).await;
+            tokio::fs::read(&path)
+                .await
+                .map_err(|_| api_error(StatusCode::NOT_FOUND, "artwork not found"))?
+        }
+    };
+    if is_legacy_bytes(&bytes, variant) {
         // Pre-JPEG lossless opaque file: transcode once in place (same URL).
         let legacy = path.clone();
-        let _ = tokio::task::spawn_blocking(move || upgrade_legacy_artwork(&legacy, variant)).await;
-    }
-    let bytes = tokio::fs::read(&path)
+        bytes = tokio::task::spawn_blocking(move || match upgrade_legacy_bytes(&legacy, variant, &bytes) {
+            Ok(Some((_, jpeg))) => jpeg,
+            _ => bytes,
+        })
         .await
-        .map_err(|_| api_error(StatusCode::NOT_FOUND, "artwork not found"))?;
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, sniff_content_type(&bytes))
@@ -612,9 +644,24 @@ async fn remote_socket(socket: WebSocket, state: Arc<BrainState>) {
     };
     let (mut sender, mut receiver) = socket.split();
     let writer = tokio::spawn(async move {
-        while let Some(text) = outgoing.recv().await {
-            if sender.send(Message::Text(text.into())).await.is_err() {
-                break;
+        let mut keepalive =
+            tokio::time::interval_at(tokio::time::Instant::now() + WS_PING_INTERVAL, WS_PING_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                next = outgoing.recv() => match next {
+                    Some(text) => {
+                        if sender.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                _ = keepalive.tick() => {
+                    if sender.send(Message::Ping(Bytes::new())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -638,18 +685,80 @@ async fn remote_socket(socket: WebSocket, state: Arc<BrainState>) {
     writer.abort();
 }
 
-async fn remote_index(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
-    serve_remote_file(state, "index.html").await
+async fn remote_index(State(state): State<Arc<BrainState>>, headers: HeaderMap) -> Response {
+    serve_remote_file(&state, "index.html", &headers).await
 }
 
 async fn remote_static(
     State(state): State<Arc<BrainState>>,
     AxumPath(path): AxumPath<String>,
-) -> impl IntoResponse {
-    serve_remote_file(state, &path).await
+    headers: HeaderMap,
+) -> Response {
+    serve_remote_file(&state, &path, &headers).await
 }
 
-async fn serve_remote_file(state: Arc<BrainState>, path: &str) -> Response {
+/// A `/remote` file held in memory with its validator.
+pub(crate) struct StaticAsset {
+    bytes: Bytes,
+    etag: HeaderValue,
+    content_type: &'static str,
+    /// Canonical on-disk target (inside the web-remote root).
+    target: std::path::PathBuf,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    /// Fonts and icons are content-stable: served `immutable` without
+    /// re-checking the file.
+    immutable: bool,
+}
+
+/// Bound for the in-memory remote asset cache (the shell is ~20 files).
+const REMOTE_ASSET_CAPACITY: usize = 256;
+
+fn is_immutable_remote_path(relative: &str) -> bool {
+    relative.starts_with("fonts/") || relative.starts_with("icons/")
+}
+
+/// Missing subresources (fonts, icons, scripts, images...) get a real 404;
+/// only page-like paths fall back to the branded HTML page.
+fn is_static_asset_path(relative: &str) -> bool {
+    is_immutable_remote_path(relative)
+        || std::path::Path::new(relative)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| !ext.eq_ignore_ascii_case("html"))
+}
+
+fn remote_not_found() -> Response {
+    (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "not found").into_response()
+}
+
+fn etag_matches(headers: &HeaderMap, etag: &HeaderValue) -> bool {
+    let Some(raw) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let etag = etag.to_str().unwrap_or_default();
+    raw.split(',').map(str::trim).any(|candidate| {
+        candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+    })
+}
+
+fn asset_response(asset: &StaticAsset, headers: &HeaderMap) -> Response {
+    let cache_control = if asset.immutable { "public, max-age=31536000, immutable" } else { "public, no-cache" };
+    let builder = Response::builder()
+        .header(header::ETAG, asset.etag.clone())
+        .header(header::CACHE_CONTROL, cache_control);
+    let response = if etag_matches(headers, &asset.etag) {
+        builder.status(StatusCode::NOT_MODIFIED).body(Body::empty())
+    } else {
+        builder
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, asset.content_type)
+            .body(Body::from(asset.bytes.clone()))
+    };
+    response.unwrap_or_else(|_| remote_fallback("The phone remote asset could not be served."))
+}
+
+async fn serve_remote_file(state: &BrainState, path: &str, headers: &HeaderMap) -> Response {
     if !state.config.enable_web_remote {
         return remote_fallback("The web remote is disabled in velvet.toml.");
     }
@@ -662,29 +771,63 @@ async fn serve_remote_file(state: Arc<BrainState>, path: &str) -> Response {
             _ => return remote_fallback("The requested remote asset is not available."),
         }
     }
+    let key = safe.to_string_lossy().into_owned();
+    let cached = state.remote_assets.lock().unwrap().get(&key).cloned();
+    if let Some(asset) = cached {
+        if asset.immutable {
+            return asset_response(&asset, headers);
+        }
+        // Mutable shell files: one stat to notice edits/redeploys.
+        if let Ok(meta) = tokio::fs::metadata(&asset.target).await {
+            if meta.len() == asset.len && meta.modified().ok() == asset.modified {
+                return asset_response(&asset, headers);
+            }
+        }
+    }
     // Resolve symlinks and require the real target to stay under the root.
     let contained = async {
-        let root = tokio::fs::canonicalize(&state.config.web_remote_dir).await.ok()?;
+        let root = state.remote_root()?;
         let target = tokio::fs::canonicalize(root.join(&safe)).await.ok()?;
         target.starts_with(&root).then_some(target)
     };
     let Some(file) = contained.await else {
+        if is_static_asset_path(&key) {
+            return remote_not_found();
+        }
         tracing::warn!(dir = %state.config.web_remote_dir.display(), path = %relative, "web-remote files missing or outside root; serving fallback page");
         return remote_fallback(
             "The phone remote is not installed on this Velvet brain.",
         );
     };
-    match tokio::fs::read(&file).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type_for(&file))
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| remote_fallback("The phone remote asset could not be served.")),
-        Err(err) => {
+    let (bytes, meta) = match tokio::join!(tokio::fs::read(&file), tokio::fs::metadata(&file)) {
+        (Ok(bytes), Ok(meta)) => (bytes, meta),
+        (Err(err), _) | (_, Err(err)) => {
             tracing::warn!(path = %file.display(), error = %err, "failed to read web-remote asset");
-            remote_fallback("The phone remote is not installed on this Velvet brain.")
+            if is_static_asset_path(&key) {
+                return remote_not_found();
+            }
+            return remote_fallback("The phone remote is not installed on this Velvet brain.");
         }
+    };
+    let etag = HeaderValue::from_str(&format!("\"{}\"", &velvet_artwork::sha256_hex(&bytes)[..32]))
+        .unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
+    let asset = Arc::new(StaticAsset {
+        content_type: content_type_for(&file),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        bytes: Bytes::from(bytes),
+        etag,
+        target: file,
+        immutable: is_immutable_remote_path(&key),
+    });
+    {
+        let mut assets = state.remote_assets.lock().unwrap();
+        if assets.len() >= REMOTE_ASSET_CAPACITY && !assets.contains_key(&key) {
+            assets.clear();
+        }
+        assets.insert(key, asset.clone());
     }
+    asset_response(&asset, headers)
 }
 
 fn remote_fallback(message: &str) -> Response {
@@ -1245,6 +1388,120 @@ mod tests {
         assert!(!leak.text().await.unwrap().contains("TOP-SECRET"));
         let _ = std::fs::remove_file(secret);
         let _ = std::fs::remove_dir_all(remote_dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn api_and_remote_are_compressed_and_remote_assets_revalidate_with_etags() {
+        let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web-remote");
+        let (base, state, dir) = test_server_with(move |c| c.web_remote_dir = web_dir).await;
+        // Raw client: no transparent decompression, so headers are visible.
+        let raw = reqwest::Client::builder().no_gzip().build().unwrap();
+
+        let home = raw
+            .get(format!("{base}/api/v1/home"))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(home.status(), StatusCode::OK);
+        assert_eq!(home.headers()[header::CONTENT_ENCODING], "gzip");
+        let gz = home.bytes().await.unwrap();
+        assert_eq!(&gz[..2], &[0x1f, 0x8b]);
+        for encoding in ["br", "zstd"] {
+            let resp = raw
+                .get(format!("{base}/api/v1/home"))
+                .header(header::ACCEPT_ENCODING, encoding)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.headers()[header::CONTENT_ENCODING], encoding);
+        }
+        // Clients that ask for nothing get identity JSON.
+        let plain = raw.get(format!("{base}/api/v1/home")).send().await.unwrap();
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let plain_bytes = plain.bytes().await.unwrap();
+        assert!(gz.len() * 3 < plain_bytes.len(), "gzip {} vs identity {}", gz.len(), plain_bytes.len());
+        // The transparent-decompressing client sees the same JSON.
+        let decoded: serde_json::Value = reqwest::Client::new()
+            .get(format!("{base}/api/v1/home"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(decoded["rails"].as_array().unwrap().len() >= 6);
+
+        // Artwork is already JPEG/WebP: never re-compressed, still immutable.
+        let poster = decoded["rails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|r| r["items"][0]["poster_path"].as_str().map(str::to_string))
+            .unwrap();
+        let art = raw
+            .get(format!("{base}{poster}"))
+            .header(header::ACCEPT_ENCODING, "gzip, br, zstd")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(art.status(), StatusCode::OK);
+        assert!(art.headers().get(header::CONTENT_ENCODING).is_none());
+
+        // Mutable shell file: compressed, no-cache + ETag, 304 on revalidation.
+        let js = raw
+            .get(format!("{base}/remote/app.js"))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(js.status(), StatusCode::OK);
+        assert_eq!(js.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(js.headers()[header::CACHE_CONTROL], "public, no-cache");
+        assert!(js.headers().get(header::VARY).is_none_or(|v| !v.to_str().unwrap().contains("origin")));
+        let etag = js.headers()[header::ETAG].clone();
+        assert!(etag.to_str().unwrap().starts_with('"'));
+        let revalidated = raw
+            .get(format!("{base}/remote/app.js"))
+            .header(header::IF_NONE_MATCH, etag.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(revalidated.headers()[header::ETAG], etag);
+        assert!(revalidated.bytes().await.unwrap().is_empty());
+        let stale = raw
+            .get(format!("{base}/remote/app.js"))
+            .header(header::IF_NONE_MATCH, "\"not-the-etag\"")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::OK);
+        let index = raw.get(format!("{base}/remote")).send().await.unwrap();
+        assert_eq!(index.headers()[header::CACHE_CONTROL], "public, no-cache");
+        assert!(index.headers().contains_key(header::ETAG));
+
+        // Fonts/icons: immutable for a year, fonts never re-compressed.
+        let font = raw
+            .get(format!("{base}/remote/fonts/newsreader-display.woff2"))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(font.status(), StatusCode::OK);
+        assert_eq!(font.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+        assert!(font.headers().get(header::CONTENT_ENCODING).is_none());
+        let icon = raw.get(format!("{base}/remote/icons/icon-192.png")).send().await.unwrap();
+        assert_eq!(icon.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+        assert!(state.remote_assets.lock().unwrap().contains_key("icons/icon-192.png"));
+
+        // Missing subresources are real 404s, not the HTML fallback page.
+        for missing in ["fonts/nope.woff2", "icons/nope.png", "missing.js"] {
+            let resp = raw.get(format!("{base}/remote/{missing}")).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{missing}");
+            assert!(!resp.text().await.unwrap().contains("<html"), "{missing}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -7,7 +7,9 @@ pub mod trailer;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, UdpSocket};
-use std::sync::{Mutex, RwLock};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -48,7 +50,26 @@ pub struct BrainState {
     /// Keys of background jobs in flight (feed refreshes, still prewarms) so
     /// repeated requests never stack duplicate work.
     background_jobs: Mutex<HashSet<String>>,
+    /// LAN URL resolved once at startup (the UDP routing probe is not free).
+    lan_url: String,
+    /// Set once the catalog has rails; rails are only ever replaced, never
+    /// all removed, so warm stays warm and skips the count query.
+    catalog_warm: AtomicBool,
+    /// Deserialized feed pages by `brain_kv` key with their `updated_at`, so
+    /// warm feed requests skip the KV read + JSON parse.
+    feed_pages: Mutex<HashMap<String, (Arc<series::CachedFeedPage>, chrono::DateTime<chrono::Utc>)>>,
+    /// Canonical web-remote root (resolved lazily until the dir exists).
+    remote_root: RwLock<Option<PathBuf>>,
+    /// In-memory `/remote` static assets by sanitized relative path.
+    pub(crate) remote_assets: Mutex<HashMap<String, Arc<http::StaticAsset>>>,
 }
+
+/// Bound for the deserialized feed-page memo (cleared when full).
+const FEED_PAGE_MEMO_CAPACITY: usize = 256;
+/// Delay before the legacy-artwork sweep starts (lets startup traffic settle).
+const LEGACY_SWEEP_DELAY: Duration = Duration::from_secs(30);
+/// Pause after each converted file so the sweep never competes with traffic.
+const LEGACY_SWEEP_PAUSE: Duration = Duration::from_millis(50);
 
 /// Bound for the in-memory palette / pending-artwork maps (cleared when full).
 const MEMO_CAPACITY: usize = 16_384;
@@ -90,13 +111,23 @@ impl BrainState {
                 code
             }
         };
-        let plugins = PluginHost::load_from_dir(&config.plugins_dir, secrets.clone()).await?;
+        // Precompiled plugin artifacts live under the brain's own data dir
+        // (never the plugin dir, which may be shared or read-only).
+        let plugin_cache = config.data_dir.join("cache").join("plugins");
+        let plugins = PluginHost::load_from_dir_cached(&config.plugins_dir, &plugin_cache, secrets.clone()).await?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(6))
+            .connect_timeout(Duration::from_secs(3))
+            .tcp_nodelay(true)
             .user_agent(concat!("velvet-brain/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("failed to build HTTP client")?;
         let artwork_http = public_artwork_client()?;
+        let lan_url = config
+            .lan_url
+            .clone()
+            .unwrap_or_else(|| infer_lan_url(&config.bind_addr));
+        let remote_root = std::fs::canonicalize(&config.web_remote_dir).ok();
         Ok(Self {
             config,
             secrets,
@@ -112,7 +143,69 @@ impl BrainState {
             palette_cache: Mutex::new(HashMap::new()),
             pending_artwork: Mutex::new(HashMap::new()),
             background_jobs: Mutex::new(HashSet::new()),
+            lan_url,
+            catalog_warm: AtomicBool::new(false),
+            feed_pages: Mutex::new(HashMap::new()),
+            remote_root: RwLock::new(remote_root),
+            remote_assets: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Canonical web-remote root, retried until the directory exists.
+    pub(crate) fn remote_root(&self) -> Option<PathBuf> {
+        if let Some(root) = self.remote_root.read().unwrap().clone() {
+            return Some(root);
+        }
+        let root = std::fs::canonicalize(&self.config.web_remote_dir).ok()?;
+        *self.remote_root.write().unwrap() = Some(root.clone());
+        Some(root)
+    }
+
+    /// Memoized deserialized feed page for `key`.
+    pub(crate) fn cached_feed_page(
+        &self,
+        key: &str,
+    ) -> Option<(Arc<series::CachedFeedPage>, chrono::DateTime<chrono::Utc>)> {
+        self.feed_pages.lock().unwrap().get(key).cloned()
+    }
+
+    pub(crate) fn remember_feed_page(
+        &self,
+        key: &str,
+        page: Arc<series::CachedFeedPage>,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        let mut memo = self.feed_pages.lock().unwrap();
+        if memo.len() >= FEED_PAGE_MEMO_CAPACITY && !memo.contains_key(key) {
+            memo.clear();
+        }
+        memo.insert(key.to_string(), (page, updated_at));
+    }
+
+    /// Low-priority startup maintenance: after a short delay, transcode legacy
+    /// lossless opaque artwork to JPEG q84 on two throttled plain threads
+    /// (outside the async runtime and its blocking pool).
+    pub fn spawn_maintenance(self: &Arc<Self>) {
+        let data_dir = self.config.data_dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("velvet-artwork-sweep".into())
+            .spawn(move || {
+                std::thread::sleep(LEGACY_SWEEP_DELAY);
+                let started = Instant::now();
+                let stats = velvet_artwork::sweep_legacy_artwork(&data_dir, 2, LEGACY_SWEEP_PAUSE, &|| false);
+                if stats.converted > 0 || stats.failed > 0 {
+                    tracing::info!(
+                        converted = stats.converted,
+                        failed = stats.failed,
+                        freed_mib = (stats.bytes_before.saturating_sub(stats.bytes_after)) / (1024 * 1024),
+                        elapsed_secs = started.elapsed().as_secs(),
+                        "legacy artwork transcoded to JPEG"
+                    );
+                }
+            });
+        if let Err(err) = spawned {
+            tracing::warn!(error = %err, "failed to start artwork maintenance");
+        }
     }
 
     pub async fn initialize(&self) -> Result<()> {
@@ -123,11 +216,7 @@ impl BrainState {
     }
 
     pub fn pairing_info(&self) -> PairingInfo {
-        let lan_url = self
-            .config
-            .lan_url
-            .clone()
-            .unwrap_or_else(|| infer_lan_url(&self.config.bind_addr));
+        let lan_url = self.lan_url.clone();
         PairingInfo {
             brain_name: self.config.name.clone(),
             remote_url: format!("{}/remote", lan_url.trim_end_matches('/')),
@@ -204,14 +293,23 @@ impl BrainState {
     }
 
     pub async fn ensure_warm_catalog(&self) -> Result<()> {
+        if self.catalog_warm.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if self.db.catalog_rail_count().await? > 0 {
+            self.catalog_warm.store(true, Ordering::Release);
             return Ok(());
         }
         let _guard = self.catalog_lock.lock().await;
         if self.db.catalog_rail_count().await? > 0 {
+            self.catalog_warm.store(true, Ordering::Release);
             return Ok(());
         }
-        self.refresh_warm_catalog_inner().await
+        self.refresh_warm_catalog_inner().await?;
+        if self.db.catalog_rail_count().await? > 0 {
+            self.catalog_warm.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub async fn refresh_warm_catalog(&self) -> Result<()> {
@@ -221,14 +319,23 @@ impl BrainState {
 
     async fn refresh_warm_catalog_inner(&self) -> Result<()> {
         let mut inserted = false;
-        for (position, section, feed, title) in [
+        let sections = [
             (0, "movies", "trending_movies", "Movies"),
             (1, "tv", "trending_tv", "TV Shows"),
             (2, "anime", "trending_anime", "Anime"),
-        ] {
+        ];
+        // The three trending feeds (plugin call + artwork) run concurrently;
+        // rails are still written in position order.
+        let fetched = futures::future::join_all(sections.iter().map(|&(_, _, feed, _)| async move {
             match self.plugins.fetch_feed(feed, 1).await {
+                Ok(items) if !items.is_empty() => Ok(self.materialize_catalog_items(items).await),
+                other => other,
+            }
+        }))
+        .await;
+        for ((position, section, feed, title), result) in sections.into_iter().zip(fetched) {
+            match result {
                 Ok(items) if !items.is_empty() => {
-                    let items = self.materialize_catalog_items(items).await;
                     let rail = HomeRail {
                         id: format!("warm-{section}"),
                         section: section.into(),
@@ -295,31 +402,24 @@ impl BrainState {
     }
 
     async fn materialize_catalog_item(&self, mut item: MediaItem) -> MediaItem {
-        let mut cached_slots: [Option<CachedArtwork>; 4] = [None, None, None, None];
-        let variants = [
-            ArtworkVariant::Poster,
-            ArtworkVariant::Landscape,
-            ArtworkVariant::Backdrop,
-            ArtworkVariant::Clearlogo,
-        ];
-        let fields = [
-            &mut item.poster_path,
-            &mut item.landscape_path,
-            &mut item.backdrop_path,
-            &mut item.clearlogo_path,
-        ];
-        for ((variant, field), slot) in variants
-            .into_iter()
-            .zip(fields)
-            .zip(cached_slots.iter_mut())
-        {
-            if let Some(cached) = self.cache_remote_artwork(variant, field.as_deref()).await {
+        // The four variants download/transcode concurrently.
+        let (poster, landscape, backdrop, clearlogo) = tokio::join!(
+            self.cache_remote_artwork(ArtworkVariant::Poster, item.poster_path.as_deref()),
+            self.cache_remote_artwork(ArtworkVariant::Landscape, item.landscape_path.as_deref()),
+            self.cache_remote_artwork(ArtworkVariant::Backdrop, item.backdrop_path.as_deref()),
+            self.cache_remote_artwork(ArtworkVariant::Clearlogo, item.clearlogo_path.as_deref()),
+        );
+        for (field, cached) in [
+            (&mut item.poster_path, &poster),
+            (&mut item.landscape_path, &landscape),
+            (&mut item.backdrop_path, &backdrop),
+            (&mut item.clearlogo_path, &clearlogo),
+        ] {
+            if let Some(cached) = cached {
                 *field = Some(brain_artwork_path(cached.variant, &cached.sha256));
-                *slot = Some(cached);
             }
         }
 
-        let [poster, landscape, backdrop, _] = cached_slots;
         if item.palette == AdaptivePalette::default() || poster.is_some() {
             if let Some(palette_source) = poster.as_ref().or(backdrop.as_ref()).or(landscape.as_ref())
             {
@@ -329,6 +429,61 @@ impl BrainState {
             }
         }
         item
+    }
+
+    /// Search results without blocking on downloads: every artwork field gets
+    /// its content-addressed brain path immediately (identical to the path
+    /// materialization produces, fetched through on first request), palettes
+    /// come from the memo when known, and full materialization + catalog
+    /// upsert run in the background.
+    pub fn defer_catalog_items(self: &Arc<Self>, items: Vec<MediaItem>) -> Vec<MediaItem> {
+        if !self.config.prewarm_artwork {
+            return items;
+        }
+        let deferred = items
+            .iter()
+            .cloned()
+            .map(|mut item| {
+                for (variant, field) in [
+                    (ArtworkVariant::Poster, &mut item.poster_path),
+                    (ArtworkVariant::Landscape, &mut item.landscape_path),
+                    (ArtworkVariant::Backdrop, &mut item.backdrop_path),
+                    (ArtworkVariant::Clearlogo, &mut item.clearlogo_path),
+                ] {
+                    if let Some(url) = field.as_deref().filter(|u| u.starts_with("https://")) {
+                        if let Some(path) = self.deferred_artwork_path(variant, url) {
+                            *field = Some(path);
+                        }
+                    }
+                }
+                if item.palette == AdaptivePalette::default() {
+                    if let Some(palette) = self.memo_palette_for_paths(&item) {
+                        item.palette = palette;
+                    }
+                }
+                item
+            })
+            .collect();
+        let state = self.clone();
+        tokio::spawn(async move {
+            let materialized = series::dedupe_by_id(state.materialize_catalog_items(items).await);
+            let _ = state.db.upsert_catalog_items(&materialized).await;
+        });
+        deferred
+    }
+
+    /// Palette already computed for one of `item`'s brain artwork paths.
+    fn memo_palette_for_paths(&self, item: &MediaItem) -> Option<AdaptivePalette> {
+        let memo = self.palette_cache.lock().unwrap();
+        [&item.poster_path, &item.backdrop_path, &item.landscape_path]
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let rest = p.strip_prefix("/api/v1/artwork/")?;
+                let (variant, file) = rest.split_once('/')?;
+                memo.get(&format!("{variant}/{}", file.strip_suffix(".webp")?)).copied()
+            })
+            .next()
     }
 
     /// Memoized adaptive palette for a cached artwork file.
@@ -364,7 +519,9 @@ impl BrainState {
         }
         let sha = sha256_hex(url.as_bytes());
         let path = velvet_artwork::artwork_cache_path(&self.config.data_dir, variant, &sha);
-        if !path.exists() {
+        // Memo check only (no stat): an unknown-but-present file just gets a
+        // harmless pending entry the artwork route never needs.
+        if velvet_artwork::known_cached(&path).is_none() {
             let mut pending = self.pending_artwork.lock().unwrap();
             if pending.len() >= MEMO_CAPACITY {
                 pending.clear();
@@ -460,16 +617,18 @@ impl BrainState {
     }
 
     pub async fn resolve_streams(
-        &self,
+        self: &Arc<Self>,
         mut request: StreamResolveRequest,
     ) -> Result<StreamResolveResponse> {
         let started = Instant::now();
         // Scrapers (Torrentio, Comet, Torz) resolve by IMDb ID. Catalog feed items #4..20
         // don't include IMDb IDs until details are fetched, so hydrate on demand and cache.
+        // Only the ids are needed here: artwork materialization for the
+        // hydrated item continues in the background instead of delaying scrapes.
         if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty() {
             let tmdb_hint = request.ids.tmdb;
             if let Some(item) = self
-                .hydrate_media_item(&request.media_id, request.kind, tmdb_hint)
+                .hydrate_media_item_ids_first(&request.media_id, request.kind, tmdb_hint)
                 .await
             {
                 if non_blank(item.ids.imdb.as_deref()) {
@@ -548,17 +707,66 @@ impl BrainState {
         kind: MediaKind,
         tmdb_hint: Option<u64>,
     ) -> Option<MediaItem> {
+        match self.hydrate_details(media_id, kind, tmdb_hint).await? {
+            Hydration::Ready(item) => Some(item),
+            Hydration::Fetched { merged, marker } => self.finish_hydration(merged, &marker).await,
+        }
+    }
+
+    /// [`Self::hydrate_media_item`] that returns as soon as TMDb details are
+    /// merged (ids/year are final at that point) and finishes artwork
+    /// materialization + persistence in the background.
+    async fn hydrate_media_item_ids_first(
+        self: &Arc<Self>,
+        media_id: &str,
+        kind: MediaKind,
+        tmdb_hint: Option<u64>,
+    ) -> Option<MediaItem> {
+        match self.hydrate_details(media_id, kind, tmdb_hint).await? {
+            Hydration::Ready(item) => Some(item),
+            Hydration::Fetched { merged, marker } => {
+                let job = format!("hydrate-art:{media_id}");
+                if self.try_begin_job(&job) {
+                    let state = self.clone();
+                    let background = merged.clone();
+                    tokio::spawn(async move {
+                        let _ = state.finish_hydration(background, &marker).await;
+                        state.end_job(&job);
+                    });
+                }
+                Some(merged)
+            }
+        }
+    }
+
+    async fn finish_hydration(&self, merged: MediaItem, marker: &str) -> Option<MediaItem> {
+        let merged = self
+            .materialize_catalog_items(vec![merged])
+            .await
+            .pop()?;
+        let _ = self.db.upsert_catalog_item(&merged).await;
+        let _ = self.db.kv_set(marker, "1").await;
+        Some(merged)
+    }
+
+    /// Cache check + TMDb details fetch + merge, without artwork work.
+    async fn hydrate_details(
+        &self,
+        media_id: &str,
+        kind: MediaKind,
+        tmdb_hint: Option<u64>,
+    ) -> Option<Hydration> {
         let cached = self.db.get_catalog_item(media_id).await.ok().flatten();
         if let Some(item) = &cached {
             if !needs_hydration(item) {
-                return cached;
+                return cached.map(Hydration::Ready);
             }
         }
         let marker = format!("hydrated:{media_id}");
         if cached.is_some() {
             if let Ok(Some((_, updated_at))) = self.db.kv_get_with_updated_at(&marker).await {
                 if velvet_db::is_fresh(updated_at, chrono::Utc::now(), 24 * 3600) {
-                    return cached;
+                    return cached.map(Hydration::Ready);
                 }
             }
         }
@@ -570,7 +778,7 @@ impl BrainState {
                     .and_then(|(_, raw)| raw.parse::<u64>().ok())
             });
         let Some(tmdb_id) = tmdb_id else {
-            return cached;
+            return cached.map(Hydration::Ready);
         };
         let feed = format!("details:{}:{tmdb_id}", kind.tmdb_path());
         let detailed = match self.plugins.fetch_feed(&feed, 1).await {
@@ -581,16 +789,10 @@ impl BrainState {
             }
         };
         let Some(detailed) = detailed else {
-            return cached;
+            return cached.map(Hydration::Ready);
         };
         let merged = merge_hydrated(cached, detailed, media_id, kind);
-        let merged = self
-            .materialize_catalog_items(vec![merged])
-            .await
-            .pop()?;
-        let _ = self.db.upsert_catalog_item(&merged).await;
-        let _ = self.db.kv_set(&marker, "1").await;
-        Some(merged)
+        Some(Hydration::Fetched { merged, marker })
     }
 
     pub async fn upsert_progress(&self, progress: WatchProgress) -> Result<()> {
@@ -598,6 +800,13 @@ impl BrainState {
         self.hub.broadcast_progress(&progress);
         Ok(())
     }
+}
+
+enum Hydration {
+    /// Cached item is complete (or recently re-checked): nothing to do.
+    Ready(MediaItem),
+    /// Fresh TMDb details merged; artwork + persistence still pending.
+    Fetched { merged: MediaItem, marker: String },
 }
 
 fn non_blank(value: Option<&str>) -> bool {
@@ -701,12 +910,18 @@ pub fn refine_ranked_candidates(
             candidates.retain(|_| keep.next().unwrap_or(false));
         }
     }
+    let mut penalized = false;
     for candidate in &mut candidates {
         if is_legacy_release(&candidate.raw_title, candidate.filename.as_deref()) {
             candidate.score = candidate.score.saturating_sub(LEGACY_CONTAINER_PENALTY);
+            penalized = true;
         }
     }
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.score));
+    // Input arrives score-sorted from the ranker and `retain` keeps order, so
+    // re-sort (stable, same result) only when a penalty changed a score.
+    if penalized || !candidates.is_sorted_by_key(|c| std::cmp::Reverse(c.score)) {
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.score));
+    }
     candidates
 }
 
@@ -1049,6 +1264,35 @@ mod tests {
         assert!(raw_v3.contains("language=en-US"), "{raw_v3}");
         assert!(!raw_v3.to_ascii_lowercase().contains("authorization:"), "{raw_v3}");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn search_results_get_final_artwork_paths_without_waiting_for_downloads() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("velvet-defer-{}-{nanos}", std::process::id()));
+        let config = BrainConfig { data_dir: dir.clone(), plugins_dir: dir.join("plugins"), ..Default::default() };
+        let state = Arc::new(BrainState::new(config, SecretConfig::default()).await.unwrap());
+        let mut found = item("movie:5", MediaKind::Movie);
+        // Unresolvable host: a blocking materialization would take the full
+        // DNS/connect timeout; the deferred path answers instantly.
+        let poster = "https://velvet-test.invalid/poster.jpg";
+        found.poster_path = Some(poster.into());
+        found.backdrop_path = Some("https://velvet-test.invalid/backdrop.jpg".into());
+        found.clearlogo_path = Some("/api/v1/artwork/clearlogo/already-local.webp".into());
+        let started = Instant::now();
+        let out = state.defer_catalog_items(vec![found]);
+        assert!(started.elapsed() < Duration::from_millis(50));
+        let expected = brain_artwork_path(ArtworkVariant::Poster, &sha256_hex(poster.as_bytes()));
+        assert_eq!(out[0].poster_path.as_deref(), Some(expected.as_str()));
+        assert!(out[0].backdrop_path.as_deref().unwrap().starts_with("/api/v1/artwork/backdrop/"));
+        assert_eq!(out[0].clearlogo_path.as_deref(), Some("/api/v1/artwork/clearlogo/already-local.webp"));
+        // The artwork route can fetch it through on first request.
+        let key = format!("poster/{}", sha256_hex(poster.as_bytes()));
+        assert_eq!(state.pending_artwork.lock().unwrap().get(&key).map(String::as_str), Some(poster));
         let _ = std::fs::remove_dir_all(dir);
     }
 

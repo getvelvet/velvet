@@ -93,7 +93,7 @@ impl RemoteHub {
                 screen,
                 now_playing,
             } => {
-                {
+                let changed = {
                     let mut inner = self.inner.lock().unwrap();
                     let entry =
                         inner
@@ -110,13 +110,20 @@ impl RemoteHub {
                                 },
                                 connection_id: Some(source),
                             });
+                    let before = entry.summary.clone();
+                    let screen = Some(screen).filter(|s| !s.is_empty());
                     entry.summary.name = device_name;
                     entry.summary.online = true;
                     entry.summary.now_playing = now_playing;
-                    entry.summary.screen = Some(screen).filter(|s| !s.is_empty());
+                    entry.summary.screen = screen;
                     entry.connection_id = Some(source);
+                    // TVs report state on every screen change and playback
+                    // tick; only fan out a device list when it changed.
+                    before != entry.summary
+                };
+                if changed {
+                    self.broadcast_device_list();
                 }
-                self.broadcast_device_list();
             }
             RemoteEvent::DeviceList { .. } => {
                 self.send_to_connection(source, self.device_list_message());
@@ -197,12 +204,19 @@ impl RemoteHub {
     }
 
     pub fn broadcast_raw(&self, message: String) {
+        self.broadcast_where(message, |_| true);
+    }
+
+    /// Send `message` to every connection matching `filter`, evicting any
+    /// client whose queue is full.
+    fn broadcast_where(&self, message: String, filter: impl Fn(&ConnectionEntry) -> bool) {
         let senders = self
             .inner
             .lock()
             .unwrap()
             .connections
             .iter()
+            .filter(|(_, connection)| filter(connection))
             .map(|(id, connection)| (*id, connection.tx.clone()))
             .collect::<Vec<_>>();
         let mut slow = Vec::new();
@@ -223,13 +237,17 @@ impl RemoteHub {
         self.disconnect(connection_id);
     }
 
+    /// Progress updates go to registered devices (TVs) only: the phone
+    /// remote never registers a device and ignores everything but
+    /// `device_list`.
     pub fn broadcast_progress(&self, progress: &velvet_proto::WatchProgress) {
-        self.broadcast_raw(
+        self.broadcast_where(
             json!({
                 "type": "watch_progress",
                 "progress": progress,
             })
             .to_string(),
+            |connection| connection.device_id.is_some(),
         );
     }
 
@@ -366,6 +384,53 @@ mod tests {
         assert!(hub.connect().is_none(), "connection cap must reject client #33");
         hub.disconnect(held.pop().unwrap().0);
         assert!(hub.connect().is_some());
+    }
+
+    #[tokio::test]
+    async fn progress_goes_to_tvs_only_and_unchanged_device_state_is_not_rebroadcast() {
+        let hub = RemoteHub::default();
+        let (tv, mut tv_rx) = hub.connect().unwrap();
+        let (_phone, mut phone_rx) = hub.connect().unwrap();
+        hub.handle_event(tv, RemoteEvent::RegisterDevice { profile: DeviceProfile::fire_tv_aftdct31("tv-1") });
+        while tv_rx.try_recv().is_ok() {}
+        while phone_rx.try_recv().is_ok() {}
+
+        let progress = velvet_proto::WatchProgress {
+            media_id: "movie:1".into(),
+            kind: velvet_proto::MediaKind::Movie,
+            title: "M".into(),
+            season: None,
+            episode: None,
+            position_secs: 10.0,
+            duration_secs: None,
+            percent: 5.0,
+            watched: false,
+            last_played: chrono::Utc::now(),
+        };
+        hub.broadcast_progress(&progress);
+        assert!(tv_rx.try_recv().unwrap().contains("watch_progress"));
+        assert!(phone_rx.try_recv().is_err(), "web remote must not receive progress");
+
+        let state = || RemoteEvent::DeviceState {
+            device_id: "tv-1".into(),
+            device_name: "Living Room".into(),
+            screen: "home".into(),
+            now_playing: None,
+        };
+        hub.handle_event(tv, state());
+        assert!(phone_rx.try_recv().unwrap().contains("device_list"));
+        hub.handle_event(tv, state());
+        assert!(phone_rx.try_recv().is_err(), "identical device state must not rebroadcast");
+        hub.handle_event(
+            tv,
+            RemoteEvent::DeviceState {
+                device_id: "tv-1".into(),
+                device_name: "Living Room".into(),
+                screen: "detail".into(),
+                now_playing: None,
+            },
+        );
+        assert!(phone_rx.try_recv().unwrap().contains("\"detail\""));
     }
 
     #[tokio::test]

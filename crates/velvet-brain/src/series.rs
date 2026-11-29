@@ -35,9 +35,9 @@ const FEED_PAGE_TTL_SECS: u64 = 30 * 60;
 const FEED_PAGE_CACHE_VERSION: &str = "feedpage:v1";
 
 #[derive(serde::Serialize, Deserialize)]
-struct CachedFeedPage {
-    has_more: bool,
-    items: Vec<MediaItem>,
+pub(crate) struct CachedFeedPage {
+    pub(crate) has_more: bool,
+    pub(crate) items: Vec<MediaItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,7 +95,13 @@ struct TmdbEpisodeEntry {
     still_path: Option<String>,
 }
 
-pub fn discovery_catalog() -> DiscoveryCatalog {
+/// The static discovery catalog, built once per process.
+pub fn discovery_catalog() -> &'static DiscoveryCatalog {
+    static CATALOG: std::sync::OnceLock<DiscoveryCatalog> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(build_discovery_catalog)
+}
+
+fn build_discovery_catalog() -> DiscoveryCatalog {
     let cats = vec![
         // Movies — Curated Lists
         cat("trending_movies", "Trending Now", "list", "movies"),
@@ -153,10 +159,8 @@ fn cat(id: &str, label: &str, group: &str, section: &str) -> DiscoveryCategory {
 }
 
 pub fn feed_meta(feed: &str) -> (String, String) {
-    for c in discovery_catalog().categories {
-        if c.id == feed {
-            return (c.label, c.section);
-        }
+    if let Some(c) = discovery_catalog().categories.iter().find(|c| c.id == feed) {
+        return (c.label.clone(), c.section.clone());
     }
     let section = if feed.contains("anime") {
         "anime"
@@ -188,23 +192,30 @@ pub async fn fetch_feed_page(
         });
     }
     let cache_key = format!("{FEED_PAGE_CACHE_VERSION}:{feed}:{page}");
-    let cached = match state.db.kv_get_with_updated_at(&cache_key).await {
-        Ok(Some((raw, updated_at))) => serde_json::from_str::<CachedFeedPage>(&raw)
-            .ok()
-            .map(|page_data| {
-                let fresh = velvet_db::is_fresh(updated_at, chrono::Utc::now(), FEED_PAGE_TTL_SECS);
-                (page_data, fresh)
+    // Deserialized pages are memoized in memory; `brain_kv` is the durable
+    // copy (first read after a restart).
+    let cached = match state.cached_feed_page(&cache_key) {
+        Some(hit) => Some(hit),
+        None => match state.db.kv_get_with_updated_at(&cache_key).await {
+            Ok(Some((raw, updated_at))) => serde_json::from_str::<CachedFeedPage>(&raw).ok().map(|page_data| {
+                let page_data = Arc::new(page_data);
+                state.remember_feed_page(&cache_key, page_data.clone(), updated_at);
+                (page_data, updated_at)
             }),
-        _ => None,
+            _ => None,
+        },
     };
-    let CachedFeedPage { has_more, mut items } = match cached {
-        Some((page_data, fresh)) => {
-            if !fresh {
+    let (has_more, mut items) = match cached {
+        Some((page_data, updated_at)) => {
+            if !velvet_db::is_fresh(updated_at, chrono::Utc::now(), FEED_PAGE_TTL_SECS) {
                 spawn_feed_refresh(state, feed.to_string(), page, cache_key);
             }
-            page_data
+            (page_data.has_more, page_data.items.clone())
         }
-        None => build_feed_page(state, feed, page, is_boxoffice, &cache_key).await?,
+        None => {
+            let page_data = build_feed_page(state, feed, page, is_boxoffice, &cache_key).await?;
+            (page_data.has_more, page_data.items.clone())
+        }
     };
 
     // Progress is per-user state: never cached, attached in one batched query.
@@ -230,7 +241,7 @@ async fn build_feed_page(
     page: u32,
     is_boxoffice: bool,
     cache_key: &str,
-) -> Result<CachedFeedPage> {
+) -> Result<Arc<CachedFeedPage>> {
     let raw_items = state.plugins.fetch_feed(feed, page).await?;
     let has_more = raw_items.len() >= 15 && !is_boxoffice;
     let raw_items = dedupe_by_id(raw_items);
@@ -240,10 +251,12 @@ async fn build_feed_page(
         item.progress = None;
     }
     let _ = state.db.upsert_catalog_items(&items).await;
-    let page_data = CachedFeedPage { has_more, items };
+    let page_data = Arc::new(CachedFeedPage { has_more, items });
     if !page_data.items.is_empty() {
-        if let Ok(raw) = serde_json::to_string(&page_data) {
-            let _ = state.db.kv_set(cache_key, &raw).await;
+        if let Ok(raw) = serde_json::to_string(&*page_data) {
+            if state.db.kv_set(cache_key, &raw).await.is_ok() {
+                state.remember_feed_page(cache_key, page_data.clone(), chrono::Utc::now());
+            }
         }
     }
     Ok(page_data)
