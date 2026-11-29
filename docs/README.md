@@ -22,3 +22,9 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 - **[Watch History Import](HISTORY-IMPORT.md)** — Generic `POST /api/v1/progress/batch` endpoint and zero-dependency [`scripts/import_history.py`](../scripts/import_history.py) CLI (`redlight` SQLite and canonical `json`).
 - **[Brand Language](BRAND-LANGUAGE.md)** — Canonical tokens, typography, materials, motion, surface playbooks, and voice across TV, subtitles, launcher, Web Remote, and release surfaces.
 - **[Brand Identity — The Parted Curtain](../assets/brand/BRAND.md)** — Strict either/or mark rules, palette split, Newsreader optical kerning, and SVG asset inventory.
+
+## Contributing & policies
+
+- **[Contributing Guide](../CONTRIBUTING.md)** — Repository map, per-stack prerequisites, local test commands, `velvet-sim`, and plugin authoring.
+- **[Security Policy](../SECURITY.md)** — Private vulnerability disclosure, Brain/Wasmtime/Android trust boundaries, and deployment caveats.
+- **[Third-Party Notices](../THIRD_PARTY_NOTICES.md)** — Attributions and licenses for vendored libraries, Goose generated runtime, and bundled fonts.
