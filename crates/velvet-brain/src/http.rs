@@ -1438,8 +1438,78 @@ mod tests {
         let home = state.configured_addon("homecomet").unwrap();
         assert!(home.allow_private_network && home.url.starts_with("http://192.168.1.20:8000/"));
 
-        // Validation probes are budgeted (they make outbound requests).
+        // A derived id only ever creates: a second "My AIO" gets its own id
+        // and the first addon's URL is untouched; reserved names get a suffix.
+        let second = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"name": "AIOStreams", "url": "https://other.example.com/OTHERBLOB/manifest.json", "validate": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let second: velvet_proto::SetupAddonUpdateResponse = second.json().await.unwrap();
+        assert_eq!(second.id, "aiostreams");
+        let third: velvet_proto::SetupAddonUpdateResponse = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"name": "AIOStreams", "url": "https://third.example.com/THIRDBLOB", "validate": false}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(third.id, "aiostreams-2");
+        assert!(state.configured_addon("aiostreams").unwrap().url.contains("OTHERBLOB"));
+        assert!(state.configured_addon("my-aio").unwrap().url.contains(ADDON_SECRET));
+        let reserved: velvet_proto::SetupAddonUpdateResponse = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"name": "Torrentio", "url": "https://torrentio.example.org/opts", "validate": false}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reserved.id, "torrentio-2");
+        // An addon kept in memory only (persist=false) can still be removed.
+        let memory: velvet_proto::SetupAddonUpdateResponse = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"name": "Temp", "url": "https://temp.example.com/x", "validate": false, "persist": false}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!memory.persisted);
+        let removed = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"id": "temp", "clear": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(removed.status(), StatusCode::OK);
+        assert!(state.configured_addon("temp").is_none());
+        for id in ["aiostreams", "aiostreams-2", "torrentio-2"] {
+            let response = admin(client.post(url("/api/v1/setup/addons")))
+                .json(&json!({"id": id, "clear": true}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{id}");
+        }
+
+        // Probes are budgeted (they make outbound requests), and
+        // diagnostics probe=1 draws from the same budget.
         while state.allow_addon_probe() {}
+        let report: velvet_proto::DiagnosticsReport = admin(client.get(url("/api/v1/diagnostics?probe=1")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            report.addons.iter().all(|a| a.status != velvet_proto::ProviderStatus::Unreachable
+                && a.status != velvet_proto::ProviderStatus::Ok),
+            "no addon is probed once the budget is spent: {:?}",
+            report.addons
+        );
         let limited = admin(client.post(url("/api/v1/setup/addons/validate")))
             .json(&json!({"url": addon_url}))
             .send()

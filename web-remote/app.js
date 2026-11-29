@@ -2774,6 +2774,7 @@
         ? "Couldn’t reach that addon."
         : "That link isn’t a Stremio addon with streams.",
       RATE_LIMITED: "Too many addon checks. Wait a minute, then try again.",
+      ADDON_EXISTS: "Another addon was just added with that name. Try again.",
     };
     return {
       state: "error",
@@ -3148,6 +3149,9 @@
     url.setAttribute("autocorrect", "off");
     url.spellcheck = false;
     url.inputMode = "url";
+    // Opt out of password-manager save/sync prompts (the link is not a login).
+    for (const attr of ["data-1p-ignore", "data-lpignore", "data-bwignore"]) url.setAttribute(attr, "true");
+    url.setAttribute("data-form-type", "other");
     url.placeholder = "https://…/manifest.json";
     url.addEventListener("input", () => url.removeAttribute("aria-invalid"));
     urlGroup.append(urlLabel, url);

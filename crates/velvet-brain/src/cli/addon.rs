@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Method;
 use serde_json::json;
 use velvet_plugins::{
-    AddonProber, AddonSecret, MAX_ADDON_TIMEOUT_MS, MIN_ADDON_TIMEOUT_MS, NetworkScope,
+    AddonError, AddonProber, AddonSecret, MAX_ADDON_TIMEOUT_MS, MIN_ADDON_TIMEOUT_MS, NetworkScope,
     addon_timeout, describe_addons, is_reserved_addon_id, normalize_addon_url, sanitize_label,
     valid_addon_id,
 };
@@ -146,27 +146,39 @@ impl Drop for EchoOff {
 
 /// Read the addon URL from stdin: a hidden prompt on a terminal, otherwise
 /// the whole (bounded) input.
-fn read_url_from_stdin() -> Result<String> {
-    let stdin = std::io::stdin();
-    let mut raw = String::new();
-    if stdin.is_terminal() {
+async fn read_url_from_stdin() -> Result<String> {
+    let raw = if std::io::stdin().is_terminal() {
         eprint!("Addon URL (manifest or stremio:// link, input hidden): ");
         let _ = std::io::stderr().flush();
         let echo = EchoOff::new();
-        stdin
-            .lock()
-            .take(MAX_URL_INPUT)
-            .read_line_into(&mut raw)
-            .context("could not read the addon URL")?;
+        // A detached thread does the blocking read, so Ctrl-C can restore
+        // terminal echo (the guard drops) and exit without waiting on it.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let result = std::io::stdin().lock().take(MAX_URL_INPUT).read_line_into(&mut line).map(|_| line);
+            let _ = tx.send(result);
+        });
+        let line = tokio::select! {
+            line = rx => line.context("could not read the addon URL")?.context("could not read the addon URL")?,
+            _ = tokio::signal::ctrl_c() => {
+                drop(echo);
+                eprintln!();
+                bail!("cancelled");
+            }
+        };
         drop(echo);
         eprintln!();
+        line
     } else {
-        stdin
+        let mut raw = String::new();
+        std::io::stdin()
             .lock()
             .take(MAX_URL_INPUT)
             .read_to_string(&mut raw)
             .context("could not read the addon URL from stdin")?;
-    }
+        raw
+    };
     let raw = raw.trim().to_owned();
     if raw.is_empty() {
         bail!("no addon URL on stdin. Pipe it in, e.g. velvet-brain addon add aio < url.txt");
@@ -218,7 +230,7 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
     } else {
         NetworkScope::Public
     };
-    let raw = read_url_from_stdin()?;
+    let raw = read_url_from_stdin().await?;
     let url = normalize_addon_url(&raw, scope).map_err(|err| anyhow!("{err}"))?;
     drop(raw);
     let mut warnings = Vec::new();
@@ -226,10 +238,12 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
     let mut validated = None;
     if options.validate {
         let prober = AddonProber::new()?;
-        let probe = prober
-            .probe(&url, scope)
-            .await
-            .map_err(|err| anyhow!("addon check failed: {err}. Use --no-validate to save it anyway"))?;
+        let probe = prober.probe(&url, scope).await.map_err(|err| match err {
+            AddonError::Blocked => anyhow!(
+                "addon check failed: the host resolves only to private or reserved addresses. For an addon on your own network, add --allow-private-network"
+            ),
+            err => anyhow!("addon check failed: {err}. Use --no-validate to save it anyway"),
+        })?;
         manifest_name = probe.name;
         validated = Some(true);
         if let Ok(sample) = prober.sample(&url, scope, addon_timeout(options.timeout_ms)).await

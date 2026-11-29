@@ -71,7 +71,7 @@ allow_private_network = true   # host-only opt-in for LAN addons (see below)
 
 - **Ids** are 1–32 lowercase letters, digits, or dashes, starting with a letter or digit. They can't reuse a bundled or loaded plugin id (`torrentio`, `comet`, `torz`, …) or a credential slot (`realdebrid`, `tmdb`, …). The id is the provider name on stream candidates.
 - **Up to 16 addons.** Extras are listed with a `problem` but not scraped.
-- **A broken entry stays contained.** An unknown key, wrong type, or bad URL shows up in `velvet-brain doctor` as that addon's `problem`, and that addon isn't scraped. The rest of `secrets.toml` loads normally.
+- **A broken entry stays contained.** An unknown key, wrong type, or bad URL shows up in `velvet-brain doctor` as that addon's `problem`, and that addon isn't scraped. The rest of `secrets.toml` loads normally, and saving any other credential writes the broken entry back untouched. Define each addon once, as a top-level `[addons.<id>]` table: if the same id also appears under `[secrets]`, Velvet refuses to rewrite `secrets.toml` (credential saves fail) until you fix it, rather than drop a copy.
 - **Only your addons:** set `[scrapers] builtin = false` in `velvet.toml` (or `VELVET_BUILTIN_SCRAPERS=false`, or `velvet-brain config set scrapers.builtin false`) and restart. The bundled Torrentio, Comet, and Torz scrapers stop running.
 
 Env values are visible in systemd unit files and `docker inspect`, so prefer `secrets.toml` for anything real.
@@ -89,12 +89,14 @@ Trailing slashes and `#fragments` are dropped. A `?query` string, a `user:passwo
 
 ### Security model
 
-- **https and public addresses by default.** Any port works, but the host has to be a public name or a public IP. Plain http, private and loopback IPs, and local names (`localhost`, single-label names, `.local`, `.lan`, `.internal`, `.home.arpa`, `.localdomain`) are refused.
+- **https and public addresses by default.** Any port works, but the host has to be a public name or a public IP. Plain http, private and loopback IPs, IPv6 transition forms that can carry another target (6to4 with a non-public IPv4 inside, Teredo, `fec0::/10`, `100::/64`), and local names (`localhost`, single-label names, `.local`, `.lan`, `.internal`, `.home.arpa`, `.localdomain`) are refused.
 - **DNS pinned to the scope.** The addon client's own resolver drops answers outside the allowed scope, so a public name that resolves or rebinds to a LAN address is refused. Proxy settings are bypassed so that resolver always gets the final say.
 - **Same-origin redirects only:** same scheme, host, and port, at most 3 hops. Any other redirect isn't followed, and the request fails.
-- **Narrow requests.** `GET` only, `accept: application/json`, no `Referer`, 3 s connect timeout, 8 MiB response cap, at most 500 streams per response.
+- **Narrow requests.** `GET` only, `accept: application/json`, no `Referer`, 3 s connect timeout, 8 MiB response cap (1 MiB for manifests), at most 500 streams per response.
+- **Bounded decoding.** Responses are decoded straight into the few fields the parser reads, never into a full JSON tree, so a hostile 8 MiB body costs roughly its own size in memory. At most 8 addon scrapes run at once across all resolves, and a lone UTF-16 surrogate in one title can't spoil the whole response.
+- **No DNS oracle over HTTP.** Setup and diagnostics report a name whose answers are all private the same way as a name that doesn't resolve. Addon checks share a 30-per-minute budget.
 - **Private-network opt-in is host-only.** `allow_private_network = true` allows http plus LAN, loopback, CGNAT/Tailscale, and ULA addresses. Only the brain host can set it: in `secrets.toml`, with `velvet-brain addon add --allow-private-network`, or through `VELVET_ADDON_<ID>_ALLOW_PRIVATE_NETWORK`. The HTTP setup API can never set it, and won't edit or remove addons that have it. Even with the opt-in, link-local and cloud-metadata addresses (`169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `fd00:ec2::254`), multicast, broadcast, and unspecified addresses stay blocked.
-- **The URL never shows up anywhere.** The API, `doctor`, and the setup page identify an addon by id, label, and origin (`scheme://host[:port]`), never the path. Logs carry the addon id and a fixed error message, and no error text echoes the URL. Addon URLs are also on the redaction list, so a plugin response that echoes one is scrubbed before the guest sees it.
+- **The URL never shows up anywhere.** The API, `doctor`, and the setup page identify an addon by id, label, and origin (`scheme://host[:port]`), never the path. Labels are stripped of control and invisible formatting characters (bidi overrides, zero-width spaces). Logs carry the addon id and a fixed error message, and no error text echoes the URL. Addon URLs are also on the redaction list, so a plugin response that echoes one is scrubbed before the guest sees it.
 
 ### Behaviour
 

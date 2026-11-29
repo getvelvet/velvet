@@ -28,8 +28,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use url::{Host, Url};
 use velvet_proto::net::{is_local_hostname, is_public_ip};
 use velvet_proto::{AddonInfo, MediaKind, ProviderStatus};
@@ -86,9 +86,10 @@ pub struct AddonSecret {
     /// URL); the addon is listed but not scraped. Never persisted.
     #[serde(skip)]
     pub problem: Option<String>,
-    /// The original `[addons.<id>]` TOML of an entry that failed to parse,
-    /// written back verbatim so saving another credential never destroys a
-    /// hand-edited (secret) entry. Secret; never shown.
+    /// The original value of an `[addons.<id>]` entry that failed to parse
+    /// (any TOML shape, encoded by the brain's config loader), written back
+    /// verbatim so saving another credential never destroys a hand-edited
+    /// (secret) entry. Secret; never shown.
     #[serde(skip)]
     pub preserved_toml: Option<String>,
 }
@@ -117,7 +118,7 @@ impl AddonSecret {
     /// Only the brain host may change env-sourced, private-network, or
     /// malformed (hand-edited) addons.
     pub fn managed_on_host(&self) -> bool {
-        self.from_env || self.allow_private_network || self.preserved_toml.is_some()
+        self.from_env || self.allow_private_network || self.preserved_toml.is_some() || self.problem.is_some()
     }
 }
 
@@ -168,9 +169,20 @@ pub fn addon_id_from_name(name: &str) -> Option<String> {
     valid_addon_id(&out).then_some(out)
 }
 
-/// Trim, strip control characters, collapse whitespace, and cap a label.
+/// Invisible formatting characters (Unicode Cf subset) that can reorder or
+/// hide text in a terminal or UI: bidi overrides/isolates, zero-width
+/// characters, word joiners, BOM, soft hyphen, Arabic letter mark.
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+}
+
+/// Trim, strip control and invisible formatting characters, collapse
+/// whitespace, and cap a label.
 pub fn sanitize_label(raw: &str) -> Option<String> {
-    let collapsed = raw
+    let visible: String = raw.chars().filter(|c| !is_format_char(*c)).collect();
+    let collapsed = visible
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -379,9 +391,26 @@ fn check_ip(ip: IpAddr, scope: NetworkScope) -> Result<(), AddonUrlError> {
 /// Whether a resolved or literal address is reachable under `scope`.
 pub(crate) fn scope_allows_ip(scope: NetworkScope, ip: IpAddr) -> bool {
     match scope {
-        NetworkScope::Public => is_public_ip(ip),
+        NetworkScope::Public => public_scope_ip_allowed(ip),
         NetworkScope::PrivateOptIn => private_scope_ip_allowed(ip),
     }
+}
+
+/// `is_public_ip`, minus IPv6 transition and deprecated forms that can
+/// carry a non-public target: 6to4 (judged by its embedded IPv4), Teredo
+/// (2001::/32), site-local fec0::/10, and the discard prefix 100::/64.
+fn public_scope_ip_allowed(ip: IpAddr) -> bool {
+    if !is_public_ip(ip) {
+        return false;
+    }
+    let IpAddr::V6(v6) = ip else { return true };
+    let seg = v6.segments();
+    if seg[0] == 0x2002 {
+        let [a, b] = seg[1].to_be_bytes();
+        let [c, d] = seg[2].to_be_bytes();
+        return is_public_ip(IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)));
+    }
+    !((seg[0] == 0x2001 && seg[1] == 0) || (seg[0] & 0xffc0) == 0xfec0 || seg[..4] == [0x0100, 0, 0, 0])
 }
 
 /// Cloud metadata endpoints that live inside otherwise-private ranges:
@@ -479,11 +508,12 @@ pub(crate) fn resolve_addons(
     let mut out = ResolvedAddons::default();
     let mut invalid_ids = 0usize;
     for (raw_id, secret) in addons {
+        // `#` can never appear in a valid id, so placeholders cannot collide.
         let id = if valid_addon_id(raw_id) {
             raw_id.clone()
         } else {
             invalid_ids += 1;
-            format!("invalid-id-{invalid_ids}")
+            format!("#invalid-{invalid_ids}")
         };
         let name = secret.name.as_deref().and_then(sanitize_label).unwrap_or_else(|| id.clone());
         let timeout = addon_timeout(secret.timeout_ms);
@@ -520,7 +550,7 @@ pub(crate) fn resolve_addons(
                     origin: normalized.ok().map(|url| url.origin()),
                     private_network: secret.allow_private_network,
                     from_env: secret.from_env,
-                    managed_on_host: secret.managed_on_host(),
+                    managed_on_host: secret.managed_on_host() || !valid_addon_id(raw_id),
                     timeout_ms: timeout.as_millis() as u64,
                     status: ProviderStatus::Invalid,
                     problem: Some(problem),
@@ -557,8 +587,10 @@ pub(crate) fn redaction_values(addons: &BTreeMap<String, AddonSecret>) -> Vec<St
                     values.push(path.to_string());
                 }
             }
-            // Unparseable entries are still redacted verbatim.
-            Err(_) => values.push(raw.to_string()),
+            // Unparseable entries are still redacted verbatim, unless too
+            // short to be anything but a common word.
+            Err(_) if raw.len() >= 16 => values.push(raw.to_string()),
+            Err(_) => {}
         }
     }
     values
@@ -602,14 +634,25 @@ impl std::fmt::Display for AddonError {
 impl std::error::Error for AddonError {}
 
 impl AddonError {
-    /// Diagnostic classification shared with credential probes.
+    /// Diagnostic classification shared with credential probes. A policy
+    /// refusal reads as `Unreachable`, like a host that does not resolve.
     pub fn provider_status(self) -> ProviderStatus {
         match self {
             Self::Status(400 | 401 | 403 | 404 | 410) | Self::NotStremioAddon | Self::InvalidResponse => {
                 ProviderStatus::Invalid
             }
-            Self::Blocked => ProviderStatus::Invalid,
             _ => ProviderStatus::Unreachable,
+        }
+    }
+
+    /// The error as shown to HTTP/MCP callers: a DNS answer refused by the
+    /// network policy is reported exactly like any other network failure,
+    /// so probes cannot be used to learn which names resolve to internal
+    /// addresses. The brain host's CLI keeps the precise error.
+    pub fn for_remote(self) -> Self {
+        match self {
+            Self::Blocked => Self::Network,
+            other => other,
         }
     }
 }
@@ -651,13 +694,19 @@ fn valid_imdb_id(id: &str) -> bool {
         .is_some_and(|digits| (1..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// GET `url` under `scope` and decode a JSON body.
-async fn get_json(
+/// Largest manifest accepted (manifests are a few KiB; the cap bounds the
+/// cost of a hostile one).
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// GET `url` under `scope` and return the (size-capped) body bytes with lone
+/// surrogate escapes repaired.
+async fn get_body(
     transport: &dyn HttpTransport,
     url: Url,
     scope: NetworkScope,
     timeout: Duration,
-) -> Result<Value, AddonError> {
+    max_bytes: usize,
+) -> Result<Vec<u8>, AddonError> {
     check_host(&url, scope).map_err(|_| AddonError::Blocked)?;
     let request = OutboundRequest {
         method: "GET".into(),
@@ -678,10 +727,13 @@ async fn get_json(
     if !(200..300).contains(&response.status) {
         return Err(AddonError::Status(response.status));
     }
-    if response.body.len() > MAX_RESPONSE_BYTES {
+    if response.body.len() > max_bytes {
         return Err(AddonError::TooLarge);
     }
-    serde_json::from_slice(&replace_lone_surrogates(&response.body)).map_err(|_| AddonError::InvalidResponse)
+    Ok(match replace_lone_surrogates(&response.body) {
+        std::borrow::Cow::Borrowed(_) => response.body,
+        std::borrow::Cow::Owned(fixed) => fixed,
+    })
 }
 
 /// Replace `\uD800`-`\uDFFF` escapes that are not part of a valid surrogate
@@ -739,9 +791,8 @@ impl StremioAddon {
         transport: &dyn HttpTransport,
         target: &StremioTarget,
     ) -> Result<Vec<wit_types::RawStream>, AddonError> {
-        let body = get_json(transport, self.url.stream_url(target), self.scope, self.timeout).await?;
-        let mut streams = parse_streams(&self.id, &body);
-        streams.truncate(MAX_ADDON_STREAMS);
+        let body = get_body(transport, self.url.stream_url(target), self.scope, self.timeout, MAX_RESPONSE_BYTES).await?;
+        let mut streams = parse_streams(&self.id, &decode_streams(&body)?);
         for stream in &mut streams {
             stream.direct_url = None;
             stream.cached_hint = None;
@@ -772,9 +823,9 @@ pub(crate) async fn sample_streams(
     timeout: Duration,
 ) -> Result<StreamSample, AddonError> {
     let target = StremioTarget { kind: "movie", id: SAMPLE_IMDB.to_string() };
-    let body = get_json(transport, url.stream_url(&target), scope, timeout).await?;
-    let streams = body.get("streams").and_then(Value::as_array).map_or(0, Vec::len);
-    Ok(StreamSample { streams, torrents: parse_streams("sample", &body).len() })
+    let body = get_body(transport, url.stream_url(&target), scope, timeout, MAX_RESPONSE_BYTES).await?;
+    let response = decode_streams(&body)?;
+    Ok(StreamSample { streams: response.total, torrents: response.streams.len() })
 }
 
 /// Outcome of a manifest probe.
@@ -791,16 +842,445 @@ pub(crate) async fn probe_manifest(
     url: &AddonUrl,
     scope: NetworkScope,
 ) -> Result<ManifestProbe, AddonError> {
-    let manifest = get_json(transport, url.manifest_url(), scope, MANIFEST_TIMEOUT).await?;
-    let offers_streams = manifest.get("resources").and_then(Value::as_array).is_some_and(|resources| {
-        resources.iter().any(|r| {
-            r.as_str() == Some("stream") || r.get("name").and_then(Value::as_str) == Some("stream")
-        })
-    });
-    if !manifest.is_object() || !offers_streams {
+    let body = get_body(transport, url.manifest_url(), scope, MANIFEST_TIMEOUT, MAX_MANIFEST_BYTES).await?;
+    let manifest: WireManifest = serde_json::from_slice(&body).map_err(|_| AddonError::InvalidResponse)?;
+    if !manifest.is_object || !manifest.offers_streams {
         return Err(AddonError::NotStremioAddon);
     }
-    Ok(ManifestProbe { name: manifest.get("name").and_then(Value::as_str).and_then(sanitize_label) })
+    Ok(ManifestProbe { name: manifest.name.as_deref().and_then(sanitize_label) })
+}
+
+// ---------------------------------------------------------------------------
+// Bounded, lenient JSON decoding
+//
+// Addon responses are decoded straight into the handful of fields the parser
+// reads instead of a `serde_json::Value` tree, which costs ~17x the body size
+// for hostile input (`{"streams":[0,0,...]}`). Semantics match the forgiving
+// MoonBit accessors over a JSON tree: wrong-typed fields read as absent,
+// duplicate keys keep the last value, non-object entries are skipped, and
+// collection stops after MAX_ADDON_STREAMS info-hash entries (the rest are
+// only counted).
+// ---------------------------------------------------------------------------
+
+/// The fields of one Stremio stream object that `parse_streams` reads.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct WireStream {
+    name: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
+    info_hash: Option<String>,
+    url: Option<String>,
+    file_idx: Option<f64>,
+    hint_filename: Option<String>,
+    hint_video_size: Option<f64>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct WireResponse {
+    /// Up to MAX_ADDON_STREAMS entries that carry a non-empty `infoHash`.
+    streams: Vec<WireStream>,
+    /// Every element of the `streams` array (including url-only entries).
+    total: usize,
+}
+
+pub(crate) fn decode_streams(body: &[u8]) -> Result<WireResponse, AddonError> {
+    serde_json::from_slice(body).map_err(|_| AddonError::InvalidResponse)
+}
+
+/// Skip whatever value a visitor was handed.
+fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element::<IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+/// Implements every non-target `visit_*` as "absent" (`Default`).
+macro_rules! lenient_visitor {
+    ($ty:ty) => {
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<$ty, E> {
+            Ok(Default::default())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<$ty, E> {
+            Ok(Default::default())
+        }
+        fn visit_none<E: de::Error>(self) -> Result<$ty, E> {
+            Ok(Default::default())
+        }
+    };
+}
+
+/// A string field: `Some` only for a non-empty JSON string (`get_str`).
+struct LenientStr(Option<String>);
+
+impl<'de> Deserialize<'de> for LenientStr {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<String>;
+            lenient_visitor!(Option<String>);
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Option<String>, E> {
+                Ok((!v.is_empty()).then(|| v.to_string()))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Option<String>, E> {
+                Ok((!v.is_empty()).then_some(v))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Option<String>, E> {
+                Ok(None)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Option<String>, E> {
+                Ok(None)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Option<String>, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Option<String>, A::Error> {
+                drain_seq(seq).map(|_| None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Option<String>, A::Error> {
+                drain_map(map).map(|_| None)
+            }
+        }
+        d.deserialize_any(V).map(LenientStr)
+    }
+}
+
+/// A numeric field: numbers or numeric strings, finite only (`as_num`).
+struct LenientNum(Option<f64>);
+
+impl<'de> Deserialize<'de> for LenientNum {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<f64>;
+            lenient_visitor!(Option<f64>);
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Option<f64>, E> {
+                Ok(Some(v as f64))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Option<f64>, E> {
+                Ok(Some(v as f64))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Option<f64>, E> {
+                Ok(v.is_finite().then_some(v))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Option<f64>, E> {
+                Ok(v.parse::<f64>().ok().filter(|n| n.is_finite()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Option<f64>, A::Error> {
+                drain_seq(seq).map(|_| None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Option<f64>, A::Error> {
+                drain_map(map).map(|_| None)
+            }
+        }
+        d.deserialize_any(V).map(LenientNum)
+    }
+}
+
+/// `behaviorHints`: `(filename, videoSize)`; anything but an object is absent.
+struct WireHints(Option<String>, Option<f64>);
+
+impl<'de> Deserialize<'de> for WireHints {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = (Option<String>, Option<f64>);
+            lenient_visitor!((Option<String>, Option<f64>));
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq).map(|_| (None, None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = (None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "filename" => out.0 = map.next_value::<LenientStr>()?.0,
+                        "videoSize" => out.1 = map.next_value::<LenientNum>()?.0,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(V).map(|(f, v)| WireHints(f, v))
+    }
+}
+
+/// One element of `streams`: `Some` for objects, `None` for anything else.
+struct MaybeStream(Option<WireStream>);
+
+impl<'de> Deserialize<'de> for MaybeStream {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<WireStream>;
+            lenient_visitor!(Option<WireStream>);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq).map(|_| None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut s = WireStream::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => s.name = map.next_value::<LenientStr>()?.0,
+                        "title" => s.title = map.next_value::<LenientStr>()?.0,
+                        "description" => s.description = map.next_value::<LenientStr>()?.0,
+                        "infoHash" => s.info_hash = map.next_value::<LenientStr>()?.0,
+                        "url" => s.url = map.next_value::<LenientStr>()?.0,
+                        "fileIdx" => s.file_idx = map.next_value::<LenientNum>()?.0,
+                        "behaviorHints" => {
+                            let WireHints(filename, size) = map.next_value()?;
+                            (s.hint_filename, s.hint_video_size) = (filename, size);
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Some(s))
+            }
+        }
+        d.deserialize_any(V).map(MaybeStream)
+    }
+}
+
+/// The `streams` array; anything but an array is an empty list.
+struct WireStreamList(WireResponse);
+
+impl<'de> Deserialize<'de> for WireStreamList {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = WireResponse;
+            lenient_visitor!(WireResponse);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<WireResponse, E> {
+                Ok(WireResponse::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<WireResponse, E> {
+                Ok(WireResponse::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<WireResponse, E> {
+                Ok(WireResponse::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<WireResponse, E> {
+                Ok(WireResponse::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<WireResponse, A::Error> {
+                drain_map(map).map(|_| WireResponse::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<WireResponse, A::Error> {
+                let mut out = WireResponse::default();
+                loop {
+                    if out.streams.len() >= MAX_ADDON_STREAMS {
+                        if seq.next_element::<IgnoredAny>()?.is_none() {
+                            break;
+                        }
+                    } else {
+                        match seq.next_element::<MaybeStream>()? {
+                            None => break,
+                            Some(MaybeStream(Some(stream))) if stream.info_hash.is_some() => out.streams.push(stream),
+                            Some(_) => {}
+                        }
+                    }
+                    out.total += 1;
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(V).map(WireStreamList)
+    }
+}
+
+impl<'de> Deserialize<'de> for WireResponse {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = WireResponse;
+            lenient_visitor!(WireResponse);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<WireResponse, E> {
+                Ok(WireResponse::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<WireResponse, E> {
+                Ok(WireResponse::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<WireResponse, E> {
+                Ok(WireResponse::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<WireResponse, E> {
+                Ok(WireResponse::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<WireResponse, A::Error> {
+                drain_seq(seq).map(|_| WireResponse::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<WireResponse, A::Error> {
+                let mut out = WireResponse::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "streams" {
+                        out = map.next_value::<WireStreamList>()?.0;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// A manifest: whether it is an object, its `name`, and whether `resources`
+/// lists `"stream"` (as a string or an object with that `name`).
+#[derive(Default)]
+struct WireManifest {
+    is_object: bool,
+    name: Option<String>,
+    offers_streams: bool,
+}
+
+/// One `resources` entry: `true` when it is the stream resource.
+struct IsStreamResource(bool);
+
+impl<'de> Deserialize<'de> for IsStreamResource {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = bool;
+            lenient_visitor!(bool);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
+                Ok(v == "stream")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<bool, A::Error> {
+                drain_seq(seq).map(|_| false)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+                let mut stream = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "name" {
+                        stream = map.next_value::<LenientStr>()?.0.as_deref() == Some("stream");
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(stream)
+            }
+        }
+        d.deserialize_any(V).map(IsStreamResource)
+    }
+}
+
+/// `resources`: `true` when any entry is the stream resource.
+struct OffersStreams(bool);
+
+impl<'de> Deserialize<'de> for OffersStreams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = bool;
+            lenient_visitor!(bool);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<bool, A::Error> {
+                drain_map(map).map(|_| false)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+                let mut any = false;
+                while let Some(IsStreamResource(stream)) = seq.next_element()? {
+                    any |= stream;
+                }
+                Ok(any)
+            }
+        }
+        d.deserialize_any(V).map(OffersStreams)
+    }
+}
+
+impl<'de> Deserialize<'de> for WireManifest {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = WireManifest;
+            lenient_visitor!(WireManifest);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<WireManifest, E> {
+                Ok(WireManifest::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<WireManifest, E> {
+                Ok(WireManifest::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<WireManifest, E> {
+                Ok(WireManifest::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<WireManifest, E> {
+                Ok(WireManifest::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<WireManifest, A::Error> {
+                drain_seq(seq).map(|_| WireManifest::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<WireManifest, A::Error> {
+                let mut out = WireManifest { is_object: true, ..Default::default() };
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => out.name = map.next_value::<LenientStr>()?.0,
+                        "resources" => out.offers_streams = map.next_value::<OffersStreams>()?.0,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -814,27 +1294,9 @@ fn mbt_trim(s: &str) -> &str {
     s.trim_matches(|c| matches!(c, '\t' | '\n' | '\r' | ' '))
 }
 
-/// `get_str`: a non-empty JSON string field.
-fn get_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
-    v.get(key)?.as_str().filter(|s| !s.is_empty())
-}
-
-/// `as_num`: numbers or numeric strings (finite only).
-fn get_num(v: &Value, key: &str) -> Option<f64> {
-    let n = match v.get(key)? {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.parse::<f64>().ok(),
-        _ => None,
-    }?;
-    n.is_finite().then_some(n)
-}
-
-fn get_u64(v: &Value, key: &str) -> Option<u64> {
-    get_num(v, key).filter(|n| *n >= 0.0).map(|n| n as u64)
-}
-
-fn get_u32(v: &Value, key: &str) -> Option<u32> {
-    get_num(v, key).filter(|n| *n >= 0.0).map(|n| n as u32)
+/// `get_u64` / `get_uint` over an already-decoded number.
+fn non_negative(n: Option<f64>) -> Option<f64> {
+    n.filter(|n| *n >= 0.0)
 }
 
 fn split_lines(s: &str) -> impl Iterator<Item = &str> {
@@ -897,31 +1359,21 @@ fn tag_suffix(name: &str) -> String {
     if tags.is_empty() { String::new() } else { format!(" [{}]", tags.join(" ")) }
 }
 
-/// Parse a Stremio `{ "streams": [...] }` response exactly like
-/// `parse_streams` in `stremio.mbt`: url-only entries without an `infoHash`
-/// are dropped.
-pub(crate) fn parse_streams(provider: &str, body: &Value) -> Vec<wit_types::RawStream> {
-    let Some(streams) = body.get("streams").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let null = Value::Null;
-    let mut out = Vec::new();
-    for s in streams {
-        // The host keeps the first MAX_GUEST_LIST_ITEMS of a guest's list;
-        // stop at the same point instead of parsing a huge array.
-        if out.len() >= MAX_ADDON_STREAMS {
-            break;
-        }
-        let Some(info_hash) = get_str(s, "infoHash").map(str::to_ascii_lowercase) else {
+/// Parse decoded Stremio streams exactly like `parse_streams` in
+/// `stremio.mbt` (url-only entries without an `infoHash` were already
+/// skipped by the decoder). `sources` are not read: candidates never use
+/// them (and private-tracker announce URLs carry passkeys).
+pub(crate) fn parse_streams(provider: &str, body: &WireResponse) -> Vec<wit_types::RawStream> {
+    let mut out = Vec::with_capacity(body.streams.len());
+    for s in &body.streams {
+        let Some(info_hash) = s.info_hash.as_deref().map(str::to_ascii_lowercase) else {
             continue;
         };
-        let direct_url = get_str(s, "url").map(str::to_string);
-        let name = get_str(s, "name").unwrap_or("");
-        let title_field = get_str(s, "title");
-        let desc_field = get_str(s, "description");
+        let name = s.name.as_deref().unwrap_or("");
+        let title_field = s.title.as_deref();
+        let desc_field = s.description.as_deref();
         let text = format!("{}\n{}", title_field.unwrap_or(""), desc_field.unwrap_or(""));
-        let hints = s.get("behaviorHints").unwrap_or(&null);
-        let filename = get_str(hints, "filename").or_else(|| line_with(&text, "📄")).map(str::to_string);
+        let filename = s.hint_filename.as_deref().or_else(|| line_with(&text, "📄")).map(str::to_string);
         let release = match line_with(&text, "📄") {
             Some(r) => Some(r.to_string()),
             None => match title_field {
@@ -929,7 +1381,8 @@ pub(crate) fn parse_streams(provider: &str, body: &Value) -> Vec<wit_types::RawS
                 None => filename.clone().or_else(|| first_line(desc_field.unwrap_or("")).map(str::to_string)),
             },
         };
-        let size_bytes = get_u64(hints, "videoSize")
+        let size_bytes = non_negative(s.hint_video_size)
+            .map(|n| n as u64)
             .or_else(|| size_after(&text, "💾"))
             .or_else(|| size_after(&text, "📦"));
         let seeders = number_after(&text, "👤").map(|n| n as u32);
@@ -940,23 +1393,18 @@ pub(crate) fn parse_streams(provider: &str, body: &Value) -> Vec<wit_types::RawS
         } else {
             None
         };
-        let sources = s
-            .get("sources")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(|v| v.as_str().filter(|s| !s.is_empty())).map(str::to_string).collect())
-            .unwrap_or_default();
         let title = release.unwrap_or_else(|| first_line(name).unwrap_or(provider).to_string()) + &tag_suffix(name);
         out.push(wit_types::RawStream {
             provider: provider.to_string(),
             title,
             filename,
             info_hash: Some(info_hash),
-            file_idx: get_u32(s, "fileIdx"),
-            direct_url,
+            file_idx: non_negative(s.file_idx).map(|n| n as u32),
+            direct_url: s.url.clone(),
             size_bytes,
             seeders,
             cached_hint,
-            sources,
+            sources: Vec::new(),
         });
     }
     out
@@ -965,7 +1413,11 @@ pub(crate) fn parse_streams(provider: &str, body: &Value) -> Vec<wit_types::RawS
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    fn parse_json(provider: &str, body: &Value) -> Vec<wit_types::RawStream> {
+        parse_streams(provider, &decode_streams(&serde_json::to_vec(body).unwrap()).unwrap())
+    }
 
     fn public(raw: &str) -> Result<String, AddonUrlError> {
         normalize_addon_url(raw, NetworkScope::Public).map(|u| u.secret_str().to_string())
@@ -1145,7 +1597,7 @@ mod tests {
         assert_eq!(by_id("badlan").origin, None);
         assert!(by_id("torrentio").problem.unwrap().contains("collides"));
         assert!(by_id("myplugin").problem.unwrap().contains("collides"));
-        assert!(by_id("invalid-id-1").problem.is_some());
+        assert!(by_id("#invalid-1").problem.is_some() && by_id("#invalid-1").managed_on_host);
         let lan = by_id("lan");
         assert!(lan.private_network && lan.managed_on_host);
         assert_eq!(lan.origin.as_deref(), Some("http://192.168.1.2:8000"));
@@ -1200,7 +1652,7 @@ mod tests {
             {"name": "Download only", "title": "   ", "infoHash": "aaaa"},
             {"name": "X ⚡", "description": "first\nsecond", "infoHash": "bbbb"},
         ]});
-        let streams = parse_streams("aio", &body);
+        let streams = parse_json("aio", &body);
         assert_eq!(streams.len(), 4);
         let s = &streams[0];
         assert_eq!(s.title, "The Matrix 1999 2160p [4k DV | HDR]");
@@ -1210,7 +1662,7 @@ mod tests {
         assert_eq!(s.seeders, Some(1365));
         assert_eq!(s.file_idx, Some(3));
         assert_eq!(s.cached_hint, None);
-        assert_eq!(s.sources, ["tracker:udp://t.example:1337"]);
+        assert!(s.sources.is_empty(), "sources are never read (announce URLs can carry passkeys)");
         assert!(s.direct_url.is_some(), "parse keeps url for parity; scrape() strips it");
         let c = &streams[1];
         assert_eq!(c.title, "The.Matrix.1999.1080p.mkv [1080p]");
@@ -1227,8 +1679,43 @@ mod tests {
         let e = &streams[3];
         assert_eq!(e.title, "first");
         assert_eq!(e.cached_hint, Some(true));
-        assert!(parse_streams("aio", &json!([])).is_empty());
-        assert!(parse_streams("aio", &json!({"streams": {}})).is_empty());
+        assert!(parse_json("aio", &json!([])).is_empty());
+        assert!(parse_json("aio", &json!({"streams": {}})).is_empty());
+        assert!(parse_json("aio", &json!("streams")).is_empty());
+    }
+
+    #[test]
+    fn decoder_matches_json_tree_semantics_and_is_bounded() {
+        // Duplicate keys keep the last value; wrong types read as absent.
+        let body = br#"{"streams":[{"name":"A","name":"B","infoHash":"AA","fileIdx":"3","fileIdx":"x",
+            "title":["nested",{"deep":[1,2]}],"behaviorHints":{"filename":"f.mkv"},"behaviorHints":7},
+            5, null, "str", [1], {"url":"https://x/only"}],"streams2":1}"#;
+        let decoded = decode_streams(body).unwrap();
+        assert_eq!(decoded.total, 6);
+        assert_eq!(decoded.streams.len(), 1);
+        let s = &decoded.streams[0];
+        assert_eq!((s.name.as_deref(), s.info_hash.as_deref(), s.file_idx, s.title.as_deref()), (Some("B"), Some("AA"), None, None));
+        assert_eq!((s.hint_filename.as_deref(), s.hint_video_size), (None, None), "last behaviorHints (not an object) wins");
+        // The last `streams` key wins, like a JSON object.
+        let twice = decode_streams(br#"{"streams":[{"infoHash":"aa"}],"streams":[]}"#).unwrap();
+        assert_eq!((twice.total, twice.streams.len()), (0, 0));
+        // Collection stops at the cap; the rest is counted, not kept.
+        let many = format!("{{\"streams\":[{}]}}", vec![r#"{"infoHash":"ab","name":"n"}"#; MAX_ADDON_STREAMS + 50].join(","));
+        let decoded = decode_streams(many.as_bytes()).unwrap();
+        assert_eq!((decoded.streams.len(), decoded.total), (MAX_ADDON_STREAMS, MAX_ADDON_STREAMS + 50));
+        assert_eq!(decode_streams(b"{not json").unwrap_err(), AddonError::InvalidResponse);
+        assert_eq!(decode_streams(br#"{"streams":[1,2"#).unwrap_err(), AddonError::InvalidResponse);
+    }
+
+    #[test]
+    fn manifest_decoder_accepts_string_and_object_resources_only() {
+        let decode = |b: &str| serde_json::from_str::<WireManifest>(b).unwrap();
+        let m = decode(r#"{"name":"AIO","resources":["catalog",{"name":"stream","types":["movie"]}]}"#);
+        assert!(m.is_object && m.offers_streams && m.name.as_deref() == Some("AIO"));
+        assert!(!decode(r#"{"resources":["catalog",{"name":["stream"]}],"name":5}"#).offers_streams);
+        assert!(!decode(r#"{"resources":"stream"}"#).offers_streams);
+        assert!(!decode(r#"["stream"]"#).is_object);
+        assert!(decode(r#"{"resources":["stream"],"resources":["stream"]}"#).offers_streams);
     }
 
     #[test]
@@ -1266,6 +1753,20 @@ mod tests {
         assert_eq!(fix("trailing \\"), "trailing \\");
         let plain = br#"{"streams":[]}"#;
         assert!(matches!(replace_lone_surrogates(plain), std::borrow::Cow::Borrowed(_)), "zero-copy when clean");
+    }
+
+    #[test]
+    fn public_scope_refuses_ipv6_transition_forms_and_labels_drop_invisible_chars() {
+        for bad in ["2002:a9fe:a9fe::1", "2002:7f00:1::", "2001:0:4136:e378::1", "fec0::1", "100::1"] {
+            assert!(!public_scope_ip_allowed(bad.parse().unwrap()), "{bad}");
+        }
+        for ok in ["2002:0808:0808::1", "2606:4700::1111", "1.1.1.1"] {
+            assert!(public_scope_ip_allowed(ok.parse().unwrap()), "{ok}");
+        }
+        let tricky: String = ['C', 'o', 'm', 'e', 't', '\u{202E}', 'g', 'n', 'p', '\u{200B}', '\u{2066}', ' ', 'x'].iter().collect();
+        assert_eq!(sanitize_label(&tricky).as_deref(), Some("Cometgnp x"));
+        assert_eq!(AddonError::Blocked.for_remote(), AddonError::Network);
+        assert_eq!(AddonError::Blocked.provider_status(), ProviderStatus::Unreachable);
     }
 
     #[test]

@@ -91,19 +91,23 @@ pub struct BrainState {
     addon_probes: Mutex<VecDeque<Instant>>,
 }
 
-/// Custom-addon validation probes allowed per minute across all callers.
-pub const ADDON_PROBES_PER_MINUTE: usize = 12;
+/// Custom-addon manifest probes allowed per minute across all callers
+/// (setup validation and diagnostics `probe=1`, one per addon checked).
+pub const ADDON_PROBES_PER_MINUTE: usize = 30;
 
 /// A change to one custom Stremio addon made through the setup API.
 #[derive(Clone)]
 pub enum AddonChange {
     Remove,
     /// Create or update a public addon. `url` is the normalized base URL
-    /// (secret); `None` keeps the stored URL of an existing addon.
+    /// (secret); `None` keeps the stored URL of an existing addon. With
+    /// `create_only`, an existing id is refused instead of updated (ids
+    /// derived from a name must never replace another addon's URL).
     Upsert {
         url: Option<String>,
         name: Option<String>,
         timeout_ms: Option<u64>,
+        create_only: bool,
     },
 }
 
@@ -115,6 +119,7 @@ pub enum AddonChangeError {
     ManagedOnHost,
     Limit,
     MissingUrl,
+    Exists,
 }
 
 impl std::fmt::Display for AddonChangeError {
@@ -124,6 +129,7 @@ impl std::fmt::Display for AddonChangeError {
             Self::ManagedOnHost => "this addon is managed on the brain host",
             Self::Limit => "the custom addon limit is reached",
             Self::MissingUrl => "a new addon needs a URL",
+            Self::Exists => "an addon with this id already exists",
         })
     }
 }
@@ -499,11 +505,29 @@ impl BrainState {
     /// `persist`, to `secrets.toml` (read-modify-write under the file lock).
     /// Host-managed addons (env, private-network, hand-edited) are refused.
     pub fn change_addon(&self, id: &str, change: AddonChange, persist: bool) -> Result<()> {
+        if matches!(change, AddonChange::Remove) {
+            // Removal succeeds if either side has the addon, so an addon
+            // added with persist=false (memory only) can still be removed.
+            let in_memory = self.secrets.read().unwrap().addons.contains_key(id);
+            let on_disk = persist
+                && config::read_secrets_file(&self.config.secrets_path)?
+                    .addons
+                    .contains_key(id);
+            if !in_memory && !on_disk {
+                return Err(AddonChangeError::NotFound.into());
+            }
+        }
         self.change_secrets(persist, |secrets| apply_addon_change(secrets, id, &change))
     }
 
-    /// Take one slot from the addon validation budget.
+    /// Take one slot from the addon probe budget.
     pub(crate) fn allow_addon_probe(&self) -> bool {
+        self.take_addon_probes(1) == 1
+    }
+
+    /// Take up to `wanted` slots from the addon probe budget; returns how
+    /// many were granted.
+    pub(crate) fn take_addon_probes(&self, wanted: usize) -> usize {
         let now = Instant::now();
         let mut probes = self.addon_probes.lock().unwrap();
         while probes
@@ -512,11 +536,9 @@ impl BrainState {
         {
             probes.pop_front();
         }
-        if probes.len() >= ADDON_PROBES_PER_MINUTE {
-            return false;
-        }
-        probes.push_back(now);
-        true
+        let granted = wanted.min(ADDON_PROBES_PER_MINUTE.saturating_sub(probes.len()));
+        probes.extend(std::iter::repeat_n(now, granted));
+        granted
     }
 
     fn publish_secrets(&self, secrets: SecretConfig) {
@@ -1346,15 +1368,18 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
     }
     match change {
         AddonChange::Remove => {
-            if !config::remove_addon(secrets, id) {
-                return Err(AddonChangeError::NotFound.into());
-            }
+            // Existence was checked across memory and disk by the caller.
+            config::remove_addon(secrets, id);
         }
         AddonChange::Upsert {
             url,
             name,
             timeout_ms,
+            create_only,
         } => {
+            if *create_only && existing.is_some() {
+                return Err(AddonChangeError::Exists.into());
+            }
             if existing.is_none() && secrets.addons.len() >= MAX_ADDONS {
                 return Err(AddonChangeError::Limit.into());
             }

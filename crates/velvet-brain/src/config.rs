@@ -207,7 +207,12 @@ pub fn write_secrets_atomic(path: &Path, secrets: &SecretConfig) -> Result<()> {
 
 /// Encode secrets as TOML. Addon entries that failed to parse are written
 /// back verbatim from [`AddonSecret::preserved_toml`], so saving one
-/// credential never rewrites or drops a hand-edited addon.
+/// credential never rewrites or drops a hand-edited addon. An entry whose
+/// original cannot be reproduced (an id defined in two sections, a
+/// non-table `addons` key) makes the write fail rather than lose it.
+///
+/// Env-sourced addons are skipped: every writer passes the file-only
+/// configuration from [`read_secrets_file`], never the env-merged one.
 fn encode_secrets(secrets: &SecretConfig) -> Result<String> {
     let encode_error = || anyhow!("could not encode secrets");
     let mut base = secrets.clone();
@@ -219,15 +224,32 @@ fn encode_secrets(secrets: &SecretConfig) -> Result<String> {
             if addon.from_env {
                 continue;
             }
-            let value = match &addon.preserved_toml {
-                Some(raw) => toml::from_str::<toml::Table>(raw).map(toml::Value::Table).map_err(|_| encode_error())?,
-                None => toml::Value::try_from(&addon).map_err(|_| encode_error())?,
+            let value = match (&addon.preserved_toml, &addon.problem) {
+                (Some(raw), _) => restore_addon_value(raw).ok_or_else(encode_error)?,
+                (None, Some(_)) => bail!(
+                    "secrets.toml has an addon entry Velvet cannot rewrite without losing data; fix the [addons] section on the brain host"
+                ),
+                (None, None) => toml::Value::try_from(&addon).map_err(|_| encode_error())?,
             };
             encoded.insert(id, value);
         }
         table.insert("addons".into(), toml::Value::Table(encoded));
     }
     toml::to_string_pretty(&table).map_err(|_| encode_error())
+}
+
+const PRESERVED_KEY: &str = "value";
+
+/// Encode any TOML value losslessly (wrapped in a one-key table, so strings,
+/// arrays and arrays of tables survive too).
+fn preserve_addon_value(value: &toml::Value) -> Option<String> {
+    let mut wrapper = toml::Table::new();
+    wrapper.insert(PRESERVED_KEY.into(), value.clone());
+    toml::to_string(&wrapper).ok()
+}
+
+fn restore_addon_value(raw: &str) -> Option<toml::Value> {
+    toml::from_str::<toml::Table>(raw).ok()?.remove(PRESERVED_KEY)
 }
 
 /// Insert or replace an addon entry.
@@ -484,9 +506,10 @@ struct SecretKeySection {
     #[serde(default)]
     extra_slots: HashMap<String, String>,
     /// Parsed per entry (see [`parse_addon_entry`]) so one malformed addon
-    /// cannot make the whole secrets file fail to load.
+    /// (or a non-table `addons` key) cannot make the whole secrets file fail
+    /// to load.
     #[serde(default)]
-    addons: BTreeMap<String, toml::Value>,
+    addons: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -576,14 +599,37 @@ fn apply_secrets_file(secrets: &mut SecretConfig, file: SecretsFile) {
     secrets.extra_slots.extend(file.root.extra_slots);
     secrets.extra_slots.extend(file.secrets.extra_slots);
     secrets.extra_slots.extend(file.api_keys.extra_slots);
-    for (id, value) in file
-        .root
-        .addons
+    for section in [file.root.addons, file.secrets.addons, file.api_keys.addons]
         .into_iter()
-        .chain(file.secrets.addons)
-        .chain(file.api_keys.addons)
+        .flatten()
     {
-        secrets.addons.insert(id, parse_addon_entry(value));
+        let toml::Value::Table(entries) = section else {
+            // `#` keeps this placeholder out of the valid id space; it has no
+            // preserved value, so writes refuse instead of dropping the key.
+            secrets.addons.insert(
+                "#addons".into(),
+                AddonSecret {
+                    problem: Some("`addons` must be a table of [addons.<id>] entries".into()),
+                    ..Default::default()
+                },
+            );
+            continue;
+        };
+        for (id, value) in entries {
+            match secrets.addons.get_mut(&id) {
+                // Writes keep a single [addons] table, so a second definition
+                // could not be written back: list it and refuse writes.
+                Some(existing) => {
+                    existing.problem = Some(
+                        "this addon id is defined in more than one section of secrets.toml".into(),
+                    );
+                    existing.preserved_toml = None;
+                }
+                None => {
+                    secrets.addons.insert(id, parse_addon_entry(value));
+                }
+            }
+        }
     }
 }
 
@@ -595,10 +641,7 @@ const ADDON_KEYS: &[&str] = &["url", "name", "allow_private_network", "timeout_m
 fn parse_addon_entry(value: toml::Value) -> AddonSecret {
     let preserve = |value: &toml::Value, problem: String| AddonSecret {
         problem: Some(problem),
-        preserved_toml: match value {
-            toml::Value::Table(table) => toml::to_string(table).ok(),
-            _ => None,
-        },
+        preserved_toml: preserve_addon_value(value),
         ..Default::default()
     };
     let toml::Value::Table(table) = &value else {
@@ -1070,6 +1113,47 @@ url = "https://n.example.com/x"
         assert!(!remove_addon(&mut secrets, "typo"));
         write_secrets_atomic(&path, &secrets).unwrap();
         assert!(!read_secrets_file(&path).unwrap().addons.contains_key("typo"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_table_addon_entries_survive_saves_and_unsafe_rewrites_are_refused() {
+        let dir = temp_path("addon-shapes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.toml");
+        std::fs::write(
+            &path,
+            "[addons]\ninline = \"https://i.example.com/SECRETINLINE/manifest.json\"\n\n[[addons.arr]]\nurl = \"https://a.example.com/SECRETARR\"\n",
+        )
+        .unwrap();
+        let mut secrets = read_secrets_file(&path).unwrap();
+        assert!(secrets.addons["inline"].managed_on_host() && secrets.addons["arr"].managed_on_host());
+        set_secret_slot(&mut secrets, "realdebrid", Some("rd-3".into())).unwrap();
+        write_secrets_atomic(&path, &secrets).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("SECRETINLINE") && text.contains("SECRETARR"), "{text}");
+        let again = read_secrets_file(&path).unwrap();
+        assert_eq!(again.realdebrid_api_key.as_deref(), Some("rd-3"));
+        assert!(again.addons["inline"].problem.is_some() && again.addons["arr"].problem.is_some());
+
+        // The same id in two sections cannot be written back as one table:
+        // listed as a problem, and writes fail instead of dropping a copy.
+        let original = "[addons.dup]\nurl = \"https://root.example.com/SECRETROOT\"\n\n[secrets.addons.dup]\nurl = \"https://nested.example.com/SECRETNESTED\"\n";
+        std::fs::write(&path, original).unwrap();
+        let secrets = read_secrets_file(&path).unwrap();
+        let dup = &secrets.addons["dup"];
+        assert!(dup.problem.as_deref().unwrap().contains("more than one section") && dup.managed_on_host());
+        let err = write_secrets_atomic(&path, &secrets).unwrap_err().to_string();
+        assert!(err.contains("cannot rewrite") && !err.contains("SECRET"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        // A non-table `addons` key no longer fails the whole file.
+        std::fs::write(&path, "tmdb_api_key = \"t\"\naddons = \"oops\"\n").unwrap();
+        let secrets = read_secrets_file(&path).unwrap();
+        assert_eq!(secrets.tmdb_api_key.as_deref(), Some("t"));
+        let listing = velvet_plugins::describe_addons(&secrets.addons);
+        assert!(listing[0].problem.as_deref().unwrap().contains("must be a table"));
+        assert!(write_secrets_atomic(&path, &secrets).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

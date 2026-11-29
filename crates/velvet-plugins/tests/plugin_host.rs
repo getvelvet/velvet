@@ -1204,3 +1204,37 @@ async fn builtin_scrapers_and_custom_addons_resolve_in_parallel() {
     assert!(streams.iter().any(|s| s.provider == "aio"));
     assert_no_addon_secret("merged", &serde_json::to_string(&streams).unwrap());
 }
+
+/// Fails every request: `internal.*` as if the scoped resolver refused a
+/// private answer, everything else as an ordinary DNS failure.
+struct FailingTransport;
+
+impl HttpTransport for FailingTransport {
+    fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let refused = req.url.host_str().is_some_and(|h| h.starts_with("internal."));
+        Box::pin(async move {
+            Err(if refused { velvet_plugins::ADDON_POLICY_REFUSAL.to_string() } else { "dns error".to_string() })
+        })
+    }
+}
+
+#[tokio::test]
+async fn policy_refusals_look_like_network_failures_to_remote_callers() {
+    let dir = empty_plugin_dir();
+    let secrets = with_addons(
+        secrets(),
+        &[("internal", addon("https://internal.example.com/x")), ("nx", addon("https://nx.example.com/x"))],
+    );
+    let host = PluginHost::load_from_dir_with_transport(&dir.0, secrets, Arc::new(FailingTransport)).await.unwrap();
+    let statuses: Vec<_> = host.probe_addons().await.into_iter().map(|a| (a.id, a.status)).collect();
+    assert_eq!(
+        statuses,
+        [("internal".to_string(), ProviderStatus::Unreachable), ("nx".to_string(), ProviderStatus::Unreachable)],
+        "a name that resolves only to private addresses must not be distinguishable from one that does not resolve"
+    );
+    let url = velvet_plugins::normalize_addon_url("https://internal.example.com/x", velvet_plugins::NetworkScope::Public).unwrap();
+    let err = host.probe_addon_url(&url, velvet_plugins::NetworkScope::Public).await.unwrap_err();
+    assert_eq!(err, velvet_plugins::AddonError::Blocked, "the host CLI keeps the precise error");
+    assert_eq!(err.for_remote(), velvet_plugins::AddonError::Network);
+    assert_eq!(err.for_remote().to_string(), velvet_plugins::AddonError::Network.to_string());
+}

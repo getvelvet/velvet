@@ -452,15 +452,21 @@ user asked to remove don't involve the URL.
 `POST /api/v1/setup/addons`:
 
 - **Create or update:** `{ "name"?, "id"?, "url"?, "timeout_ms"?, "validate"?: true, "persist"?: true }`.
-  `id` defaults to a slug of `name`, or of the manifest's name. A new addon needs `url`. For an
-  existing id, `url` is optional and the stored URL is kept. A URL sent over HTTP is always public
-  scope (https, public host). LAN addons are set up on the brain host only.
+  With an explicit `id`, that addon is updated (or created); `url` is optional for an existing id and
+  the stored URL is kept. Without `id`, the request only ever creates: the id is a slug of `name` (or
+  of the manifest's name), suffixed `-2`, `-3`, … when taken or reserved, so adding a second
+  "AIOStreams" never replaces the first one's URL. A URL sent over HTTP is always public scope (https,
+  public host). LAN addons are set up on the brain host only.
 - **Remove:** `{ "id": "aiostreams", "clear": true }`.
 - `persist: false` keeps the change in memory (until the next restart or reload) instead of writing
   `secrets.toml`.
 - `validate` (default `true`) checks the manifest before saving and, for a new URL, runs the same
-  sample scrape as `/validate`; `warning` carries the debrid-mode advice. A validating save counts
-  toward the 12-per-minute probe budget.
+  sample scrape as `/validate`; `warning` carries the debrid-mode advice. A validating save takes one
+  slot of the 30-per-minute addon probe budget, which `/validate` and diagnostics `probe=1` (one slot
+  per addon checked; the rest stay `unchecked`) share.
+- Over HTTP, a hostname whose DNS answers are all private is reported exactly like one that doesn't
+  resolve (`unreachable`, "request failed"), so probes can't map internal names. The brain host's
+  `velvet-brain addon add` says precisely when a name resolves to a private address.
 - `timeout_ms` outside 500–15000 is rejected with `INVALID_ADDON` (values hand-written in
   `secrets.toml` are clamped instead).
 
@@ -479,10 +485,12 @@ URL):
 | `400` | `INVALID_ADDON` | Missing or malformed URL, bad id, or a private/LAN URL sent over HTTP | Have the user fix the input on the setup page |
 | `404` | `ADDON_NOT_FOUND` | No addon with that id | Re-list with `GET /api/v1/setup/addons` |
 | `409` | `ADDON_MANAGED_ON_HOST` | The addon is env-sourced or uses `allow_private_network` | Show `hint`: edit `secrets.toml` or `VELVET_ADDON_*` on the brain host |
+| `409` | `ADDON_MANAGED_ON_HOST` | Also returned for hand-edited entries that `secrets.toml` can't parse | Fix the entry on the brain host |
 | `409` | `ADDON_LIMIT` | Already at `max_addons` (16) | Remove one first |
+| `409` | `ADDON_EXISTS` | Two creates raced for the same derived id | Retry |
 | `422` | `VALIDATION_FAILED` | The manifest isn't a Stremio stream addon, or the addon rejected the request | Check the URL came from the addon's configure page |
 | `502` | `VALIDATION_FAILED` | The addon was unreachable or timed out | Treat as `unreachable`; retry later |
-| `429` | `RATE_LIMITED` | Too many addon validation probes (12 per minute) | Wait a minute, then retry |
+| `429` | `RATE_LIMITED` | Addon probe budget spent (30 per minute) | Wait a minute, then retry |
 
 ### Provider slots
 

@@ -426,7 +426,10 @@ async fn diagnostics(
     };
     let addons = async {
         if query.probe == 1 {
-            state.plugins.probe_addons().await
+            // Diagnostics probes share the addon probe budget, so they
+            // cannot bypass the validation rate limit.
+            let granted = state.take_addon_probes(state.plugins.active_addon_count());
+            state.plugins.probe_addons_limited(granted).await
         } else {
             state.plugins.custom_addons()
         }
@@ -766,6 +769,12 @@ fn addon_change_error(err: anyhow::Error) -> ApiError {
             Some("Remove an addon first."),
         ),
         Some(AddonChangeError::MissingUrl) => invalid_addon("a new addon needs a URL"),
+        Some(AddonChangeError::Exists) => coded_error(
+            StatusCode::CONFLICT,
+            "ADDON_EXISTS",
+            "an addon with this id was just added",
+            Some("Retry the request."),
+        ),
         None => internal("could not update addons"),
     }
 }
@@ -839,16 +848,25 @@ async fn update_addon(
         )));
     }
     let name = request.name.as_deref().and_then(sanitize_label);
-    let mut id = match request.id.as_deref() {
-        Some(id) => Some(checked_addon_id(id)?),
-        None => name.as_deref().and_then(addon_id_from_name),
-    };
-    let existing = id.as_deref().and_then(|id| state.configured_addon(id));
+    // An explicit id updates (or creates) that addon. Without one, the id is
+    // derived from a name and the request only ever creates a new addon, so
+    // adding a second "AIOStreams" can never replace the first one's URL.
+    let explicit_id = request.id.as_deref().map(checked_addon_id).transpose()?;
+    let existing = explicit_id.as_deref().and_then(|id| state.configured_addon(id));
     if existing.as_ref().is_some_and(|addon| addon.managed_on_host()) {
         return Err(addon_change_error(AddonChangeError::ManagedOnHost.into()));
     }
+    if let Some(id) = explicit_id.as_deref()
+        && existing.is_none()
+        && reserved_or_plugin_id(&state, id)
+    {
+        return Err(invalid_addon("addon id collides with a bundled provider; choose another id"));
+    }
     if url.is_none() && existing.is_none() {
         return Err(invalid_addon("a new addon needs a URL"));
+    }
+    if explicit_id.is_none() && name.as_deref().and_then(addon_id_from_name).is_none() && !request.validate {
+        return Err(invalid_addon("send a name for this addon"));
     }
     let mut manifest_name = None;
     let mut warning = None;
@@ -857,49 +875,71 @@ async fn update_addon(
             return Err(rate_limited());
         }
         let timeout = addon_timeout(request.timeout_ms.or(existing.as_ref().and_then(|a| a.timeout_ms)));
-        match (&url, id.as_deref()) {
+        match (&url, explicit_id.as_deref()) {
             (Some(url), _) => {
                 let probe = state
                     .plugins
                     .probe_addon_url(url, NetworkScope::Public)
                     .await
-                    .map_err(addon_validation_error)?;
+                    .map_err(|err| addon_validation_error(err.for_remote()))?;
                 manifest_name = probe.name;
                 if let Ok(sample) = state.plugins.sample_addon_url(url, NetworkScope::Public, timeout).await {
                     warning = debrid_only_warning(&sample);
                 }
             }
-            (None, Some(id)) => {
-                let info = state.plugins.probe_addon(id).await;
-                match info.map(|info| info.status) {
-                    Some(ProviderStatus::Ok) => {}
-                    Some(ProviderStatus::Unreachable) => {
-                        return Err(addon_validation_error(AddonError::Network));
-                    }
-                    _ => return Err(addon_validation_error(AddonError::NotStremioAddon)),
+            (None, Some(id)) => match state.plugins.probe_addon(id).await.map(|info| info.status) {
+                Some(ProviderStatus::Ok) => {}
+                Some(ProviderStatus::Unreachable) => {
+                    return Err(addon_validation_error(AddonError::Network));
                 }
-            }
+                _ => return Err(addon_validation_error(AddonError::NotStremioAddon)),
+            },
             (None, None) => unreachable!("a new addon without a URL was rejected above"),
         }
         Some(true)
     } else {
         None
     };
-    if id.is_none() {
-        id = manifest_name.as_deref().and_then(addon_id_from_name);
-    }
-    let id = id.ok_or_else(|| invalid_addon("send a name for this addon"))?;
-    let plugin_ids: Vec<String> = state.plugins.loaded_plugins().into_iter().map(|p| p.id).collect();
-    if is_reserved_addon_id(&id) || plugin_ids.contains(&id) {
-        return Err(invalid_addon("addon id collides with a bundled provider; choose another name"));
-    }
+    let (id, create_only) = match explicit_id {
+        Some(id) => (id, false),
+        None => {
+            let base = name
+                .as_deref()
+                .or(manifest_name.as_deref())
+                .and_then(addon_id_from_name)
+                .ok_or_else(|| invalid_addon("send a name for this addon"))?;
+            (unique_addon_id(&state, &base), true)
+        }
+    };
     let name = name.or_else(|| if existing.is_none() { manifest_name.clone() } else { None });
     let change = AddonChange::Upsert {
         url: url.map(|url| url.expose_secret().to_string()),
         name,
         timeout_ms: request.timeout_ms,
+        create_only,
     };
     run_addon_change(state, id, change, persist, validated, warning).await
+}
+
+fn reserved_or_plugin_id(state: &BrainState, id: &str) -> bool {
+    is_reserved_addon_id(id) || state.plugins.loaded_plugins().iter().any(|p| p.id == id)
+}
+
+/// `base`, or `base-2`, `base-3`, ... (kept within the id length limit):
+/// the first id that is not configured and not reserved.
+fn unique_addon_id(state: &BrainState, base: &str) -> String {
+    let taken = |id: &str| reserved_or_plugin_id(state, id) || state.configured_addon(id).is_some();
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|n| {
+            let suffix = format!("-{n}");
+            let stem = base[..base.len().min(32 - suffix.len())].trim_end_matches('-');
+            format!("{stem}{suffix}")
+        })
+        .find(|id| valid_addon_id(id) && !taken(id))
+        .expect("a free suffix exists below the addon limit")
 }
 
 async fn run_addon_change(
@@ -974,7 +1014,10 @@ async fn validate_addon(
                     .ok();
                 (None, ProviderStatus::Ok, None, probe.name, sample)
             }
-            Err(err) => (None, err.provider_status(), Some(err.to_string()), None, None),
+            Err(err) => {
+                let err = err.for_remote();
+                (None, err.provider_status(), Some(err.to_string()), None, None)
+            }
         },
     };
     Ok(Json(SetupAddonValidateResponse {

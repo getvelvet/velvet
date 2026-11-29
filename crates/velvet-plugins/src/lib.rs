@@ -72,6 +72,8 @@ pub const MAX_PLUGINS: usize = 32;
 const COMPILE_CONCURRENCY: usize = 4;
 /// Concurrent guest calls across all plugins.
 pub const MAX_CONCURRENT_GUEST_CALLS: usize = 16;
+/// Concurrent custom-addon scrapes across all resolves.
+pub const MAX_CONCURRENT_ADDON_SCRAPES: usize = 8;
 /// Guest-returned lists (feed/search/stream results) are truncated to this.
 pub const MAX_GUEST_LIST_ITEMS: usize = 500;
 /// Guest-returned strings are truncated to this many bytes.
@@ -286,6 +288,9 @@ struct Inner {
     addon_transports: AddonTransports,
     /// `[scrapers] builtin`: run the bundled Wasm scrapers.
     builtin_scrapers: AtomicBool,
+    /// Concurrent custom-addon scrapes across all resolves, bounding the
+    /// memory held by in-flight addon responses.
+    addon_permits: Arc<Semaphore>,
 }
 
 impl Drop for Inner {
@@ -574,6 +579,7 @@ impl PluginHost {
             call_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_GUEST_CALLS)),
             addon_transports,
             builtin_scrapers: AtomicBool::new(true),
+            addon_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ADDON_SCRAPES)),
         };
 
         let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
@@ -880,10 +886,20 @@ impl PluginHost {
         let mut set = JoinSet::new();
         for (order, addon) in addons.iter().cloned().enumerate() {
             let transport = self.inner.addon_transports.for_scope(addon.scope);
+            let permits = self.inner.addon_permits.clone();
             let target = target.clone();
             set.spawn(async move {
                 let started = std::time::Instant::now();
-                let res = addon.scrape(transport.as_ref(), &target).await.map_err(|e| format!("{}: {e}", addon.id));
+                // Waiting for a permit counts against the addon's own budget.
+                let scrape = async {
+                    let _permit = permits.acquire().await.map_err(|_| AddonError::Network)?;
+                    addon.scrape(transport.as_ref(), &target).await
+                };
+                let res = match tokio::time::timeout(addon.timeout, scrape).await {
+                    Ok(res) => res,
+                    Err(_) => Err(AddonError::Timeout(addon.timeout.as_millis() as u64)),
+                }
+                .map_err(|e| format!("{}: {e}", addon.id));
                 (order, addon.id.clone(), started.elapsed().as_millis() as u64, res)
             });
         }
@@ -926,8 +942,14 @@ impl PluginHost {
 
     /// Probe every configured addon's manifest concurrently.
     pub async fn probe_addons(&self) -> Vec<AddonInfo> {
+        self.probe_addons_limited(usize::MAX).await
+    }
+
+    /// Probe at most `limit` addons (in id order); the rest stay
+    /// `unchecked`. Callers charge `limit` against a probe budget.
+    pub async fn probe_addons_limited(&self, limit: usize) -> Vec<AddonInfo> {
         let routes = self.inner.routes();
-        let probes = routes.addons.iter().map(|addon| {
+        let probes = routes.addons.iter().take(limit).map(|addon| {
             let transport = self.inner.addon_transports.for_scope(addon.scope);
             async move {
                 let status = match addons::probe_manifest(transport.as_ref(), &addon.url, addon.scope).await {
