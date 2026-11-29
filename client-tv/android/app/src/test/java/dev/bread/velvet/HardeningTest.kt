@@ -12,6 +12,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Before
@@ -31,6 +32,7 @@ import java.util.concurrent.TimeUnit
 class HardeningTest {
     private val server = MockWebServer()
     private val paths = CopyOnWriteArrayList<String>()
+    private val identity = TestBrainIdentity()
 
     @Volatile private var reply: (String) -> MockResponse = { MockResponse().setBody("not an image") }
 
@@ -39,7 +41,11 @@ class HardeningTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 paths += request.path.orEmpty()
-                return reply(request.path.orEmpty())
+                return if (request.path == "/api/v1/identity/challenge") {
+                    identity.challenge(request.body.readUtf8(), requireAuth = false)
+                } else {
+                    reply(request.path.orEmpty())
+                }
             }
         }
         server.start()
@@ -77,14 +83,18 @@ class HardeningTest {
     @Test
     fun theBrainClientRefusesAnOversizedJsonResponse() {
         reply = { path ->
-            if (path.startsWith("/api/v1/media/")) {
-                MockResponse().setChunkedBody(payload(BoundedBody.MAX_JSON_BYTES + 1), 64 * 1024)
-            } else {
-                MockResponse().setResponseCode(404)
+            when {
+                path.startsWith("/api/v1/media/") ->
+                    MockResponse().setChunkedBody(payload(BoundedBody.MAX_JSON_BYTES + 1), 64 * 1024)
+                path == "/api/v1/devices/register" -> MockResponse().setBody("{}")
+                path == "/api/v1/home" -> MockResponse().setBody("{}")
+                path == "/ws/remote" -> websocketResponse()
+                else -> MockResponse().setResponseCode(404)
             }
         }
         val app = RuntimeEnvironment.getApplication()
         val profile = DeviceProfiles.resolve("m", "d", "tv-1", { CodecSupport(false, false, false, false) }, null)
+        var ready = false
         val client = VelvetBrainClient(
             app.cacheDir, app.filesDir, profile,
             object : VelvetBrainClient.Listener {
@@ -92,15 +102,97 @@ class HardeningTest {
                 override fun onStatus(status: VelvetBrainClient.Status) = Unit
                 override fun onPairing(info: JSONObject) = Unit
                 override fun onRemoteCommand(command: RemoteCommand) = Unit
-                override fun onRemoteConnected() = Unit
+                override fun onRemoteConnected() { ready = true }
             },
         )
         client.start(base())
+        await { ready }
         var result: Result<JSONObject>? = null
         client.fetchMedia("movie:1") { result = it }
         await { result != null }
         client.shutdown()
         assertEquals("Response exceeded size limit", result!!.exceptionOrNull()?.message)
+    }
+
+    @Test
+    fun tvEnrollmentSendsTheBearerOnlyAfterVerifyingThePinnedBrainAtItsNewAddress() {
+        val token = "a".repeat(64)
+        val app = RuntimeEnvironment.getApplication()
+        val profile = DeviceProfiles.resolve("m", "d", "tv-1", { CodecSupport(false, false, false, false) }, null)
+        var prompt: String? = null
+        var error: String? = null
+        var connections = 0
+        val client = VelvetBrainClient(
+            app.cacheDir, app.filesDir, profile,
+            object : VelvetBrainClient.Listener {
+                override fun onHome(json: String, home: JSONObject, cached: Boolean) = Unit
+                override fun onStatus(status: VelvetBrainClient.Status) { error = status.error }
+                override fun onPairing(info: JSONObject) = Unit
+                override fun onEnrollmentRequired(fingerprint: String) { prompt = fingerprint }
+                override fun onRemoteCommand(command: RemoteCommand) = Unit
+                override fun onRemoteConnected() { connections++ }
+            },
+        )
+        val enrollmentBodies = CopyOnWriteArrayList<JSONObject>()
+        val authorized = CopyOnWriteArrayList<String>()
+        val mismatched = MockWebServer()
+        val moved = MockWebServer()
+
+        fun brain(key: TestBrainIdentity) = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                paths += path
+                if (request.getHeader("Authorization") == "Bearer $token") authorized += path
+                return when {
+                    path == "/api/v1/identity/challenge" ->
+                        key.challenge(request.body.readUtf8(), requireAuth = true)
+                    path == "/api/v1/pairing/exchange" -> {
+                        enrollmentBodies += JSONObject(request.body.readUtf8())
+                        MockResponse().setBody(JSONObject().put("token", token).toString())
+                    }
+                    request.getHeader("Authorization") != "Bearer $token" ->
+                        MockResponse().setResponseCode(401)
+                    path == "/ws/remote" -> websocketResponse()
+                    else -> MockResponse().setBody("{}")
+                }
+            }
+        }
+
+        try {
+            server.dispatcher = brain(identity)
+            client.start(base())
+            await { prompt != null }
+            assertEquals(listOf("/api/v1/identity/challenge"), paths.toList())
+            var enrolled = false
+            client.enroll("12345678") {
+                it.getOrThrow()
+                enrolled = true
+            }
+            await { enrolled && connections == 1 }
+            assertEquals("tv", enrollmentBodies.single().getString("role"))
+            assertEquals("tv-1", enrollmentBodies.single().getString("device_id"))
+            assertTrue(authorized.containsAll(listOf("/ws/remote", "/api/v1/devices/register")))
+
+            moved.dispatcher = brain(identity)
+            moved.start()
+            authorized.clear()
+            client.start(moved.url("/").toString().trimEnd('/'))
+            await { connections == 2 }
+            assertTrue(authorized.containsAll(listOf("/ws/remote", "/api/v1/devices/register")))
+            assertEquals(1, enrollmentBodies.size)
+
+            mismatched.dispatcher = brain(TestBrainIdentity())
+            mismatched.start()
+            authorized.clear()
+            client.start(mismatched.url("/").toString().trimEnd('/'))
+            await { error?.contains("identity changed") == true }
+            assertTrue(authorized.isEmpty())
+            assertEquals(1, mismatched.requestCount)
+        } finally {
+            client.shutdown()
+            moved.close()
+            mismatched.close()
+        }
     }
 
     // ---- Playback URL guard ---------------------------------------------------------------

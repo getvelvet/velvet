@@ -14,6 +14,30 @@ import java.util.concurrent.TimeUnit
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
+/** Pure dirty-mode render and command-polling rules driven by `nativeFrameStatus()`. */
+internal object EngineRenderPolicy {
+    const val STATUS_NEEDS_NEXT_FRAME = 1
+    const val STATUS_HAS_COMMANDS = 2
+    const val STATUS_TRANSPARENT_IDLE = 4
+    const val LEGACY_STATUS = STATUS_NEEDS_NEXT_FRAME or STATUS_HAS_COMMANDS
+
+    fun shouldPollCommands(status: Int): Boolean =
+        (status and STATUS_HAS_COMMANDS) != 0
+
+    fun isTransparentIdle(status: Int): Boolean =
+        (status and STATUS_TRANSPARENT_IDLE) != 0
+
+    fun shouldRequestNextFrame(
+        status: Int,
+        hasPendingOpsOrState: Boolean,
+        hasPendingTextures: Boolean,
+    ): Boolean {
+        if (hasPendingOpsOrState) return true
+        if (isTransparentIdle(status)) return false
+        return (status and STATUS_NEEDS_NEXT_FRAME) != 0 || hasPendingTextures
+    }
+}
+
 /**
  * What the shell sends the engine. [VelvetEngineView] is the real one; tests record it.
  * Every method is safe to call from the main thread.
@@ -51,9 +75,9 @@ interface EngineLink {
 /**
  * Translucent GLES 3 surface hosting the engine UI above the video `SurfaceView`.
  *
- * Every public method is safe to call from the main thread: work is queued and run inside
- * `onDrawFrame`, which is the only point where the engine is initialised and a context is
- * guaranteed current.
+ * Runs in [RENDERMODE_WHEN_DIRTY] so idle browsing and fullscreen 4K playback with a hidden OSD
+ * spend 0 fps on the GL overlay. Every public method is safe to call from the main thread: work
+ * is queued, triggers a render, and runs inside `onDrawFrame` with the EGL context current.
  */
 @SuppressLint("ViewConstructor")
 class VelvetEngineView(
@@ -89,6 +113,10 @@ class VelvetEngineView(
     private val ops = ConcurrentLinkedQueue<() -> Unit>()
     private val textures = PendingTextureQueue()
     @Volatile private var destroyed = false
+    @Volatile private var transparentIdle = false
+
+    /** Overridable hook for unit tests to observe dirty-mode `requestRender()` calls. */
+    internal var renderRequester: () -> Unit = ::requestRender
 
     // Sticky state: only the latest value matters, and it is replayed after a context loss.
     @Volatile private var homeJson: String? = null
@@ -114,58 +142,77 @@ class VelvetEngineView(
 
     init {
         setEGLContextClientVersion(3)
-        setEGLConfigChooser(8, 8, 8, 8, 16, 0)
+        // 2D overlay has no depth testing; dropping the 16-bit depth buffer saves ~4 MiB GPU RAM.
+        setEGLConfigChooser(8, 8, 8, 8, 0, 0)
         holder.setFormat(PixelFormat.TRANSLUCENT)
         setZOrderMediaOverlay(true) // above the video surface, below the window's own views
         preserveEGLContextOnPause = true
         // The UI is authored for 1920x1080; never pay for a larger overlay on a 4K panel.
         if (resources.displayMetrics.widthPixels > UI_WIDTH) holder.setFixedSize(UI_WIDTH, UI_HEIGHT)
         setRenderer(this)
-        renderMode = RENDERMODE_CONTINUOUSLY
+        renderMode = RENDERMODE_WHEN_DIRTY
         isFocusable = false // the Activity owns the remote
+    }
+
+    private fun scheduleRender() {
+        if (!destroyed && !failed) renderRequester()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        scheduleRender()
     }
 
     override fun sendDpad(action: DpadAction) {
         ops.add { VelvetNativeBridge.nativeOnDpad(action.code) }
+        scheduleRender()
     }
 
     override fun setHomeJson(json: String) {
         homeJson = json
         homeDirty = true
+        scheduleRender()
     }
 
     override fun setStreamsJson(json: String) {
         ops.add { VelvetNativeBridge.nativeSetStreamsJson(json) }
+        scheduleRender()
     }
 
     /** Queued, not sticky: every page matters and must arrive in order. */
     override fun setFeedJson(json: String, append: Boolean) {
         ops.add { VelvetNativeBridge.nativeSetFeedJson(json, append) }
+        scheduleRender()
     }
 
     /** Sticky, so it is replayed after a context loss. */
     override fun setDiscoveryJson(json: String) {
         discoveryJson = json
         discoveryDirty = true
+        scheduleRender()
     }
 
     override fun setSeriesJson(json: String) {
         ops.add { VelvetNativeBridge.nativeSetSeriesJson(json) }
+        scheduleRender()
     }
 
     override fun setPairingJson(json: String) {
         if (json.isEmpty()) {
             ops.add { VelvetNativeBridge.nativeSetPairingJson(json) }
+            scheduleRender()
             return
         }
         pairingJson = json
         pairingDirty = true
+        scheduleRender()
     }
 
     override fun setPlaybackState(state: PlaybackState) {
         if (state == playback) return
         playback = state
         playbackDirty = true
+        scheduleRender()
     }
 
     override fun setSubtitleSettings(style: String, size: String, streamStyling: String) {
@@ -173,18 +220,21 @@ class VelvetEngineView(
         if (next == subtitleSettings) return
         subtitleSettings = next
         subtitleSettingsDirty = true
+        scheduleRender()
     }
 
     override fun setNavSound(sound: String) {
         if (sound == navSound) return
         navSound = sound
         navSoundDirty = true
+        scheduleRender()
     }
 
     override fun setSettingsJson(json: String) {
         if (json == settingsJson) return
         settingsJson = json
         settingsDirty = true
+        scheduleRender()
     }
 
     /**
@@ -198,12 +248,31 @@ class VelvetEngineView(
                 VelvetNativeBridge.nativeSetPlaybackState(false, false, 0f, 0f, "", TRAILER_STOPPED_BADGE)
             }
         }
+        scheduleRender()
     }
 
     /** Called from the artwork decoder threads. */
     override fun uploadTexture(key: String, art: DecodedArt, priority: Boolean): List<String> {
-        if (destroyed) return emptyList()
-        return textures.offer(PendingTexture(key, art.width, art.height, art.rgba, priority))
+        if (destroyed) {
+            art.release()
+            return emptyList()
+        }
+        val dropped = textures.offer(
+            PendingTexture(
+                key = key,
+                width = art.width,
+                height = art.height,
+                buffer = art.buffer,
+                byteCount = art.byteCount,
+                variant = art.variant.ordinal,
+                priority = priority,
+                onRelease = { art.release() },
+            ),
+        )
+        if (!transparentIdle && playback?.playing != true) {
+            scheduleRender()
+        }
+        return dropped
     }
 
     /** Releases the engine on its own thread. Call before the view goes away. */
@@ -232,6 +301,7 @@ class VelvetEngineView(
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         freshContext = true
+        transparentIdle = false
         // After a lost context, pending uploads are stale: the shell re-requests its art.
         // Before the first init they are simply early, and still wanted.
         if (initialised) textures.clear()
@@ -242,6 +312,7 @@ class VelvetEngineView(
         guard("nativeInit/nativeResize") {
             if (!freshContext && initialised) {
                 VelvetNativeBridge.nativeResize(width, height)
+                scheduleRender()
                 return@guard
             }
             val recreated = initialised
@@ -255,6 +326,7 @@ class VelvetEngineView(
             Log.i(TAG, "nativeInit ${width}x${height} took ${ms}ms")
             initialised = true
             freshContext = false
+            transparentIdle = false
             lastFrameNanos = 0L
             // Home is not replayed here: a home that leads with search results would pull the
             // viewer back to Search. onEngineRecreated republishes it without that.
@@ -265,6 +337,7 @@ class VelvetEngineView(
             navSoundDirty = navSound != null
             settingsDirty = settingsJson != null
             if (recreated) main.post { listener.onEngineRecreated() }
+            scheduleRender()
         }
     }
 
@@ -307,13 +380,19 @@ class VelvetEngineView(
                 settingsJson?.let { VelvetNativeBridge.nativeSetSettingsJson(it) }
             }
             while (true) (ops.poll() ?: break).invoke()
-            uploadWithinBudget()
+
+            val inMediaPlayback = playback?.playing == true
+            if (!inMediaPlayback) {
+                uploadWithinBudget()
+            }
 
             val now = System.nanoTime()
             val dt = if (lastFrameNanos == 0L) 1f / 60f else (now - lastFrameNanos) / 1_000_000_000f
             lastFrameNanos = now
             VelvetNativeBridge.nativeFrame(dt.coerceIn(0f, 0.1f))
 
+            // Every frame, not gated on frameStatus(): a D-pad move wakes exactly one dirty-mode
+            // frame, and its tick must reach NavSoundPlayer from that same frame.
             val navCode = VelvetNativeBridge.nativePollNavSound()
             if (navCode != 0) {
                 NavSound.fromCode(navCode)?.takeIf { it != NavSound.OFF }?.let { sound ->
@@ -321,20 +400,42 @@ class VelvetEngineView(
                 }
             }
 
-            for (i in 0 until MAX_COMMANDS_PER_FRAME) {
-                val command = VelvetNativeBridge.nativePollCommand() ?: break
-                main.post { listener.onEngineCommand(command) }
+            val status = VelvetNativeBridge.frameStatus()
+            transparentIdle = EngineRenderPolicy.isTransparentIdle(status)
+
+            if (EngineRenderPolicy.shouldPollCommands(status)) {
+                for (i in 0 until MAX_COMMANDS_PER_FRAME) {
+                    val command = VelvetNativeBridge.nativePollCommand() ?: break
+                    main.post { listener.onEngineCommand(command) }
+                }
+            }
+
+            val hasPendingOpsOrState = !ops.isEmpty() || homeDirty || discoveryDirty ||
+                pairingDirty || playbackDirty || subtitleSettingsDirty || navSoundDirty || settingsDirty
+            val hasPendingTextures = !inMediaPlayback && textures.isNotEmpty()
+            if (EngineRenderPolicy.shouldRequestNextFrame(status, hasPendingOpsOrState, hasPendingTextures)) {
+                scheduleRender()
+            } else {
+                // Reset frame delta clock when going idle so the next wakeup gets a clean 16.7ms step.
+                lastFrameNanos = 0L
             }
         }
     }
 
-    /** Spreads artwork across frames so a burst of decodes cannot drop the UI below 60 fps. */
+    /** Spreads artwork across frames without overshooting budget so Mali stays at 60 fps. */
     private fun uploadWithinBudget() {
         var uploaded = 0
-        while (uploaded < UPLOAD_BYTES_PER_FRAME) {
-            val t = textures.poll() ?: return
-            VelvetNativeBridge.nativeUploadTextureRgba(t.key, t.width, t.height, t.rgba)
-            uploaded += t.rgba.size
+        var count = 0
+        while (true) {
+            val remaining = UPLOAD_BYTES_PER_FRAME - uploaded
+            val t = textures.pollWithinBudget(remaining, forceOne = count == 0) ?: return
+            try {
+                VelvetNativeBridge.uploadTexture(t.key, t.buffer, t.byteCount, t.width, t.height, t.variant)
+            } finally {
+                t.release()
+            }
+            uploaded += t.byteCount
+            count++
         }
     }
 
@@ -357,8 +458,8 @@ class VelvetEngineView(
         private const val TAG = "VelvetEngineView"
         private const val UI_WIDTH = 1920
         private const val UI_HEIGHT = 1080
-        /** Room for one 1280x720 backdrop and a few posters. */
-        private const val UPLOAD_BYTES_PER_FRAME = 6 * 1024 * 1024
+        /** Cap per-frame upload budget at 4 MiB (always allowing at least 1 texture) for smooth Mali pacing. */
+        const val UPLOAD_BYTES_PER_FRAME = 4 * 1024 * 1024
         private const val MAX_COMMANDS_PER_FRAME = 16
     }
 }

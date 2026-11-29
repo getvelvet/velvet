@@ -12,11 +12,14 @@ You need JDK 17, `platforms;android-34`, `build-tools;34.0.0` and `ndk;27.2.1247
 export JAVA_HOME=$(mise where java@temurin-17.0.21+9)
 export ANDROID_HOME=$HOME/Android/Sdk
 cd client-tv/android
+./gradlew assembleRelease      # app/build/outputs/apk/release/app-release.apk (R8 + resource shrink)
 ./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
-./gradlew testDebugUnitTest    # protocol, artwork, input, device profiles, network limits, boot and shell flows
+./gradlew testDebugUnitTest    # protocol, artwork, input, device profiles, network limits, discovery, provisioning,
+                               # Brain identity/enrollment, telemetry, settings, nav sounds, perf, boot and shell flows
+./gradlew lintDebug
 ```
 
-`assembleRelease` builds a minified APK, but it's unsigned since there's no signing config yet.
+`assembleRelease` is the default for `scripts/build-all.sh` and `scripts/sideload-tv.sh`. It's minified with R8, shrinks resources, and is signed with the local debug keystore so it sideloads. `proguard-rules.pro` keeps the 22 JNI entry points and the ADB `ProvisioningReceiver`; everything else on the wire is parsed by hand with `org.json`, so nothing needs reflection. GMS and Firebase are excluded from every configuration, transitively too.
 
 To bundle the engine, copy it into `app/src/main/jniLibs/{armeabi-v7a,arm64-v8a}/libvelvet_engine.so` (`scripts/build-all.sh` does this). Those files are gitignored.
 
@@ -24,15 +27,100 @@ The standalone boot test runs the real activity under Robolectric at API 28 agai
 
 ## Point it at a brain
 
+Usually you don't have to. A TV that was never pointed anywhere finds a brain on its own: `velvet-brain` advertises `_velvet._tcp.local.` over mDNS, and the shell browses for it with the plain SDK `NsdManager` (no Play Services).
+
+- It starts looking at launch when nothing is saved, and also whenever a brain it found earlier stops answering (a new DHCP lease, say).
+- Each scan lasts at most 12 seconds. The Wi-Fi multicast lock is held only during a scan and released on timeout, on stop, and when the app goes to the background. A scan that finds nothing is retried after 15 s, then 30 s, up to every 2 minutes.
+- A brain only gets adopted once its `GET /health` says exactly `"status": "ok"`. `{}`, any other status, a non-2xx reply or a redirect doesn't count: the address has to answer for itself. If the TXT `id` and the reply's `brain_id` are both there, they have to match. A `brain_id` only `/health` reports gets saved with the brain.
+- The build default still gets its chance first: if it answers, scanning stops and nothing gets saved. If it fails, the TV switches, says "Connected to …", and remembers the brain (`brain_source=discovered`).
+- When a saved brain is looked for again, a brain with the same advertised name gets picked right away. A differently named one is only taken if the scan ends without finding anything better.
+- It never switches in the middle of a feature: it waits for the feature to stop.
+- It never adopts a brain whose TXT says `auth=true`: enrolling needs a person to check the fingerprint and type the Brain host's code (see [Brain identity and enrollment](#brain-identity-and-enrollment)). Point the TV at such a brain explicitly instead.
+- Addresses are picked in this order: private LAN IPv4, other IPv4, routable IPv6, IPv4 link-local, loopback. IPv6 link-local never gets used because it needs a zone index that a URL can't carry. TXT `name`, `auth`, `version` and a plain `path` are read.
+
+To pin a brain explicitly, provision the TV over ADB. This works on release builds:
+
 ```bash
-adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url http://<host>:7420
+adb shell am broadcast -a dev.bread.velvet.ACTION_PROVISION -n dev.bread.velvet/.ProvisioningReceiver -f 0x20 \
+    --es brain_url http://<host>:7420
+# forget it and discover again:      --es brain_url auto
+# audio wired differently:           --es audio_output hdmi_earc   (optical_spdif, stereo_pcm, or auto for the preset)
 ```
 
-The URL is remembered, and it works while the app is already running. **Only debug builds accept `brain_url`.** A release build ignores it, so set its brain at build time. The build default is `http://127.0.0.1:7420`, which pairs with `adb reverse tcp:7420 tcp:7420`. Override it with `-PvelvetBrainUrl=...`.
+The URL is remembered. An explicit URL always wins: discovery never replaces it. Without one, a release build relies on discovery, or on the build-time default. That default is `http://127.0.0.1:7420`, which pairs with `adb reverse tcp:7420 tcp:7420`; override it with `-PvelvetBrainUrl=...`. A loopback URL saved before discovery existed counts as unconfigured.
 
-Audio output comes from the device preset: both target devices default to optical SPDIF, and unknown hardware gets stereo PCM. If a TV is wired differently, pass `--es audio_output hdmi_earc` (or `optical_spdif`, `stereo_pcm`, or `auto` to go back to the preset).
+Audio output comes from the device preset: both target devices default to optical SPDIF, and unknown hardware gets stereo PCM. `audio_output` overrides it.
 
-The launcher activity is exported, so any app on the TV can send these extras. That's why release builds ignore `brain_url`; `audio_output` works in both. Only `http` and `https` brain URLs are accepted.
+### Provisioning
+
+`ProvisioningReceiver` is exported, but the manifest only lets senders holding `android.permission.DUMP` reach it. That's a signature|privileged|development permission: the ADB shell (UID 2000) holds it on every API level the app supports (28 and up), and a third-party app can't get it without someone granting it over ADB.
+
+- The `-n` is required: Android 8+ doesn't deliver implicit broadcasts to manifest receivers. `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`) makes sure the broadcast arrives even if the app was just installed and has never been opened.
+- Only `dev.bread.velvet.ACTION_PROVISION` is accepted. Pass `brain_url`, `audio_output` or both, as strings (`--es`). `auto` clears either one; `brain_url auto` also forgets the discovered brain's name and ID.
+- Brain URLs go through the same normalization as everywhere else, and only `http` and `https` are accepted. Audio outputs have to be one of the names above.
+- A request is all or nothing. If one value is invalid, nothing is written.
+- Preferences are committed to disk before the result goes back, so an `am start` straight after sees them. A TV that's already running applies them at once: it switches brain, or rebuilds itself for a new audio output. One that's in the background picks them up when it comes back.
+- Provisioning a `brain_url` (including `auto`) is the deliberate way to retarget a TV that has already pinned a Brain identity. It arms a one-shot re-pin: the next Brain that proves its identity replaces the pin, and any bearer bound to the old one is dropped. The flag clears as soon as a Brain verifies. Discovery and launch extras never set it.
+- `scripts/sideload-tv.sh` with `BRAIN_URL=...` sends this broadcast for you, then launches the app.
+
+`am broadcast` prints the result. `-1` is `RESULT_OK`, and the data is the saved state:
+
+```text
+Broadcast completed: result=-1, data="{"ok":true,"applied":["brain_url"],"brain_url":"http://192.168.1.50:7420","brain_source":"intent","audio_output":"auto"}"
+```
+
+`0` is `RESULT_CANCELED`, with `{"ok":false,"error":"<code>","message":"…"}`. The codes are `invalid_brain_url`, `invalid_audio_output`, `nothing_to_provision`, `unsupported_action`, `unreadable_extras` and `commit_failed`. If the receiver never ran, the result stays `0` with no data, so check for `result=-1`.
+
+### Launch extras (debug builds only)
+
+Debug builds also take the same two extras on the launch intent, and apply them while the app is running too:
+
+```bash
+adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url http://<host>:7420
+adb shell am start -n dev.bread.velvet/.MainActivity --es audio_output hdmi_earc
+```
+
+The launcher activity is exported, so any app on the TV can start it with extras. **Release builds ignore every launch extra that would change a setting**, and log `launch_extras_ignored` instead. A recreated activity doesn't replay its launch extras, so it can't undo a later provisioning. A launch-extra `brain_url` can move the address of the pinned Brain but never re-pin a different one.
+
+## Telemetry and state logs
+
+While a feature plays, every `device_state` on `/ws/remote` carries `velvet_proto::DeviceTelemetry`:
+
+```json
+"telemetry": {
+  "video_codec": "video/hevc", "audio_codec": "audio/ac3", "audio_output": "optical_spdif",
+  "width": 3840, "height": 2160, "dropped_frames": 0, "last_error": null,
+  "updated_at": "2026-11-28T18:00:00Z"
+}
+```
+
+Codecs are the sample MIME types the decoder actually got. The size is the decoded size (falling back to the container's). Dropped frames add up per item. Unknown values are JSON `null`, except `dropped_frames`, which is always a number. `last_error` is `ERROR_CODE_…: detail`, with URLs and `key=value` secrets stripped. It sticks around after a failed feature, so it still goes out with idle states, until a later feature reaches READY. With nothing playing and no error, `telemetry` is left out entirely.
+
+Changes go out right away, but dropped frames only count when they cross an order of magnitude (1, 10, 100…). Otherwise the regular 1 s playback tick picks up the new count, so a rising counter can't flood the socket.
+
+Key transitions also go to logcat as one JSON object per line, so an agent on ADB can parse them instead of grepping prose:
+
+```bash
+adb logcat -s VelvetState:I
+# I VelvetState: {"event":"brain_discovered","at":"…","name":"Den","url":"http://192.168.1.50:7420",…}
+```
+
+Events: `discovery_started`, `brain_discovered`, `brain_probe` (`healthy`, `brain_id`, and `reason`: `unhealthy` or `brain_id_mismatch`), `brain_adopted`, `brain_connected`, `discovery_finished` (`outcome`, `brains_found`), `provisioned` (`applied`, `brain_url`, `brain_source`, `audio_output`), `provision_rejected` (`error`), `launch_extras_ignored` (`extras`), `playback_started` and `playback_error` (`error_code`, codecs, size). Stream URLs never get logged.
+
+## Brain identity and enrollment
+
+Every session starts with `POST /api/v1/identity/challenge`: the Brain signs a fresh nonce (and its `require_auth` flag) with its P-256 key, and the TV pins the key's SHA-256 fingerprint in `brain-trust.json`. No other API call, and no bearer, leaves the TV until that proof checks out. A host that answers with a different key is refused with "Brain identity changed" and treated as unreachable, so discovery can go looking for the real one.
+
+- **`require_auth = false`:** nothing to do. The first Brain the TV verifies is pinned silently (trust on first use), and discovery, provisioning and reconnects work as above.
+- **`require_auth = true`:** the TV asks to be enrolled:
+  1. Match the fingerprint in the TV's pairing prompt to the Brain startup log.
+  2. On the Brain host, read the eight-digit code from `tv-pairing-code` in the configured Brain data directory and enter it on the TV. The file is private to the Brain user and the code rotates when used. (It's separate from the six-digit phone-remote code.)
+  3. The TV keeps a device-bound bearer in app-private storage and re-verifies the same Brain key before every reconnect, including at a new address.
+
+The TV sends its bearer as an `Authorization` header on `/ws/remote`; browsers use the single-use `?ticket=` from `POST /api/v1/ws/ticket` instead.
+
+Keep `brain-identity.pk8` with the Brain data during a move or restore. To deliberately trust a different Brain, provision its `brain_url` over ADB (see [Provisioning](#provisioning)); that keeps the TV's settings and device ID. Clearing Velvet's app storage also works, but resets both.
+
 
 ## Network limits
 
@@ -68,11 +156,15 @@ This is what the shell does at the JNI boundary. The C signatures alone don't pi
 
 `VelvetNativeBridge` is a Kotlin `object` without `@JvmStatic`, so each export is `Java_dev_bread_velvet_VelvetNativeBridge_<name>(JNIEnv*, jobject, ...)`.
 
+There are 22, and `ProtocolV2Test` checks the list against this table.
+
 | Method | JNI signature |
 | --- | --- |
+| `nativePreloadAtlas` | `()V` |
 | `nativeSetShaderCacheDir` | `(Ljava/lang/String;)V` |
 | `nativeInit`, `nativeResize` | `(II)V` |
 | `nativeFrame` | `(F)V` |
+| `nativeFrameStatus` | `()I` |
 | `nativeOnDpad` | `(I)V` |
 | `nativeSetHomeJson`, `nativeSetStreamsJson` | `(Ljava/lang/String;)V` |
 | `nativeSetDiscoveryJson`, `nativeSetSeriesJson`, `nativeSetPairingJson` | `(Ljava/lang/String;)V` |
@@ -84,16 +176,18 @@ This is what the shell does at the JNI boundary. The C signatures alone don't pi
 | `nativePollNavSound` | `()I` |
 | `nativePollCommand` | `()Ljava/lang/String;` |
 | `nativeUploadTextureRgba` | `(Ljava/lang/String;II[B)V` |
+| `nativeUploadTextureDirect` | `(Ljava/lang/String;Ljava/nio/ByteBuffer;III)Z` |
 | `nativeDestroy` | `()V` |
 
 JNI strings are *modified* UTF-8. Emoji and other characters outside the BMP arrive from `GetStringUTFChars` as surrogate pairs, and `NewStringUTF` needs the same encoding on the way back.
 
 ### Threads and lifecycle
 
-- Every call happens on the one GL thread with the context current.
+- Every call happens on the one GL thread with the context current, except `nativePreloadAtlas`, which runs once on a background thread during `onCreate` (before EGL exists) to inflate the glyph atlas early.
+- The surface renders in `RENDERMODE_WHEN_DIRTY`. A frame runs only when the shell has something new (D-pad input, any JSON or settings push, nav sound preset, playback state, a queued texture) or when the last frame asked for another. Artwork workers pause during a feature, and with the OSD hidden playback state is pushed only when it changes, so fullscreen playback draws 0 overlay frames.
 - If the EGL context is lost, the shell calls `nativeInit` again **without** `nativeDestroy`. The engine must keep its UI state, rebuild its GL resources and clear its texture cache. The shell drops pending uploads, replays discovery JSON and playback state, republishes Home with any search rail last (so focus doesn't jump to Search), then uploads artwork again.
-- Each frame the shell calls `nativeFrame` (`dt` is clamped to 0.1 s), then polls commands until `null`, up to 16.
-- The surface is `RGBA8888` with 16-bit depth and composites **premultiplied** alpha. Clear to `(0,0,0,0)` wherever video should show through. The engine owns clearing.
+- Each frame the shell calls `nativeFrame` (`dt` is clamped to 0.1 s), then `nativePollNavSound` (every frame, so a D-pad tick plays from the frame that move woke), then `nativeFrameStatus`. Its bits: `1` wants another frame, `2` has commands (the shell then polls `nativePollCommand` until `null`, up to 16), `4` transparent idle (video shows through and nothing animates, so even pending textures wait). A library without `nativeFrameStatus` gets `1|2`, the old continuous behaviour.
+- The surface is `RGBA8888` with no depth buffer and composites **premultiplied** alpha. Clear to `(0,0,0,0)` wherever video should show through. The engine owns clearing.
 - On panels wider than 1920 px, the surface is fixed at 1920×1080.
 - A missing symbol or a Java-side exception switches to the fallback screen. A native crash can't be caught.
 
@@ -101,6 +195,7 @@ JNI strings are *modified* UTF-8. Emoji and other characters outside the BMP arr
 
 - The key is the **exact string** from `poster_path`, `landscape_path`, `backdrop_path` or `clearlogo_path`.
 - Pixels are tightly packed RGBA8, top row first, with **straight** (non-premultiplied) alpha.
+- `nativeUploadTextureDirect` gets a direct `ByteBuffer` from a reusable pool (position 0, limit = byte count) and returns `false` to ask for the `nativeUploadTextureRgba` copy instead. A library without it gets the `byte[]` path.
 - Maximum widths: poster 300, landscape 480, backdrop 640, clearlogo 500.
 - The shell prefetches the most visible Home art, up to 80 textures and 48 MB of RGBA, at about 3 MB of uploads per frame. Each feed page, series or season adds up to 48 more, ahead of anything still queued and outside the 48 MB budget. For anything else, send `{"cmd":"load_art","key":"<path>"}`. That includes art your cache has evicted: the shell can't see evictions.
 - A key can be uploaded more than once. Replace the old texture.

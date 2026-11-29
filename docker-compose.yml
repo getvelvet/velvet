@@ -1,0 +1,56 @@
+# Velvet Brain — ready-to-run Docker Compose.
+#
+#   mkdir -p config data          # create these yourself so they're owned by you, not root
+#   docker compose up -d
+#   docker compose exec velvet velvet doctor --json
+#   docker compose exec velvet velvet setup-url      # open the printed /remote#setup link to add keys
+#
+# Pulls the published image when available and falls back to building this checkout.
+# Force a local build with:  docker compose up -d --build
+#
+# Config lives in ./config (velvet.toml + secrets.toml, 0600); the database,
+# artwork cache, and device profiles live in ./data. Both survive upgrades:
+#   docker compose pull && docker compose up -d
+
+name: velvet
+
+services:
+  velvet:
+    image: ${VELVET_IMAGE:-ghcr.io/0xbreadguy/velvet-brain:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: velvet-brain
+    restart: unless-stopped
+
+    # Host networking (recommended on Linux): the brain advertises
+    # _velvet._tcp.local. over mDNS so Android TV / Fire TV clients find it
+    # with zero setup, and LAN/Tailscale URL detection sees real interfaces.
+    network_mode: host
+
+    # macOS / Windows Docker Desktop (no LAN multicast through the VM):
+    # comment out `network_mode: host` above and use a port mapping instead.
+    # TVs then need the brain URL entered once (or sideloaded with it), and you
+    # should pin the advertised URL with VELVET_LAN_URL below.
+    # ports:
+    #   - "7420:7420"
+
+    # Run as the owner of ./config and ./data. Override when your uid isn't 1000:
+    #   VELVET_UID=$(id -u) VELVET_GID=$(id -g) docker compose up -d
+    user: "${VELVET_UID:-1000}:${VELVET_GID:-1000}"
+
+    volumes:
+      - ./config:/config
+      - ./data:/data
+
+    environment:
+      RUST_LOG: ${RUST_LOG:-velvet_brain=info,tower_http=info}
+      # Advertised URLs used in pairing payloads and setup links (auto-detected
+      # by `velvet init` when unset):
+      # VELVET_LAN_URL: "http://192.168.1.50:7420"
+      # VELVET_TAILSCALE_URL: "http://my-brain.tailnet.ts.net:7420"
+      # Require Bearer tokens on control routes once every client is paired:
+      # VELVET_REQUIRE_AUTH: "true"
+      # Change the listen port (also update VELVET_HEALTH_URL for the healthcheck):
+      # VELVET_BIND_ADDR: "0.0.0.0:7420"
+      # VELVET_HEALTH_URL: "http://127.0.0.1:7420/health"

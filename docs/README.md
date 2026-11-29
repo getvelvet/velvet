@@ -17,6 +17,8 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 
 ## Operations & brand
 
+- **[Agent Setup, CLI & MCP Reference](AGENT-SETUP.md)** — `velvet-brain` setup subcommands (`init`, `doctor`, `auth`, `setup-url`, `config`, `service`, `tv`, `import`), `velvet-brain mcp` stdio tools, and the setup/diagnostics HTTP contract.
 - **[Deploying `velvet-brain` on Linux](DEPLOY-LINUX.md)** — Build/sync script, `velvet.toml` & `secrets.toml`, systemd user service with lingering, and TV sideloading.
 - **[Watch History Import](HISTORY-IMPORT.md)** — Generic `POST /api/v1/progress/batch` endpoint and zero-dependency [`scripts/import_history.py`](../scripts/import_history.py) CLI (`redlight` SQLite and canonical `json`).
+- **[Brand Language](BRAND-LANGUAGE.md)** — Canonical tokens, typography, materials, motion, surface playbooks, and voice across TV, subtitles, launcher, Web Remote, and release surfaces.
 - **[Brand Identity — The Parted Curtain](../assets/brand/BRAND.md)** — Strict either/or mark rules, palette split, Newsreader optical kerning, and SVG asset inventory.

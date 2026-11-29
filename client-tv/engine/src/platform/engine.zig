@@ -1,4 +1,5 @@
 const std = @import("std");
+const is_android = @import("builtin").abi.isAndroid();
 const core = @import("../core/core.zig");
 const ui_mod = @import("../ui/ui.zig");
 const render_mod = @import("../render/render.zig");
@@ -9,6 +10,9 @@ pub const VelvetEngine = struct {
     state: core.AppState,
     renderer: *render_mod.GlesRenderer,
     ui: *ui_mod.VelvetUi,
+    transparent_idle: bool = false,
+    frame_status: i32 = 0,
+    perf: if (is_android) FrameTelemetry else void = if (is_android) .{} else {},
 
     pub fn init(allocator: std.mem.Allocator, width: i32, height: i32) !*VelvetEngine {
         const self = try allocator.create(VelvetEngine);
@@ -39,53 +43,75 @@ pub const VelvetEngine = struct {
         return .{ .renderer = renderer, .ui = ui };
     }
 
-    /// Android EGL context loss / sleep-wake / HDR switch: rebuild Clay + GL resources for the new
-    /// context while preserving all app state (screen, focus, feeds, series). GL names from the lost
-    /// context are never deleted (they may alias objects of the new context). Textures re-stream
-    /// through `load_art` as cards draw.
+    /// Rebuilds GPU resources after EGL context loss. Clay and its atlas metrics keep their addresses.
     pub fn recreateGl(self: *VelvetEngine, width: i32, height: i32) !void {
-        self.ui.deinit();
-        self.renderer.deinitEx(false);
-        const gfx = try createGfx(self.allocator, width, height);
-        self.renderer = gfx.renderer;
-        self.ui = gfx.ui;
+        const old = self.renderer;
+        const next = try render_mod.GlesRenderer.initWithAtlas(self.allocator, width, height, old.text_atlas);
+        next.owns_atlas = true;
+        old.owns_atlas = false;
+        old.deinitEx(false);
+        self.renderer = next;
+        self.transparent_idle = false;
+        self.frame_status = 0;
     }
 
     pub fn deinit(self: *VelvetEngine) void {
+        self.deinitEx(self.renderer.glContextValid());
+    }
+
+    fn deinitEx(self: *VelvetEngine, gl_valid: bool) void {
         self.ui.deinit();
-        self.renderer.deinit();
+        self.renderer.deinitEx(gl_valid);
         self.state.deinit();
         self.allocator.destroy(self);
     }
 
     pub fn resize(self: *VelvetEngine, width: i32, height: i32) void {
         self.renderer.resize(width, height);
+        self.transparent_idle = false;
     }
 
     pub fn frame(self: *VelvetEngine, dt_seconds: f32) void {
+        var timer: ?std.time.Timer = if (is_android and !self.transparent_idle) std.time.Timer.start() catch null else null;
         self.state.update(dt_seconds);
-        const cmds = self.ui.layout(&self.state);
-        // Clear alpha to 0.0 when native Media3 SurfaceView video (feature OR instant trailer) is active underneath
-        self.renderer.render(cmds, self.state.playback.active or self.state.trailer_surface_ready);
-        // Forward any missing/evicted artwork texture requests to the platform shell
+        const update_ns = if (timer) |*t| t.lap() else 0;
+        if (self.state.transparentPlayback()) {
+            if (!self.transparent_idle) {
+                self.renderer.clear(true);
+                self.transparent_idle = true;
+            }
+        } else {
+            self.transparent_idle = false;
+            const cmds = self.ui.layout(&self.state);
+            const layout_ns = if (timer) |*t| t.lap() else 0;
+            self.renderer.render(cmds, self.state.playback.active or self.state.trailer_surface_ready);
+            if (is_android) {
+                if (timer) |*t| self.perf.record(dt_seconds, update_ns, layout_ns, t.read(), self.renderer);
+            }
+        }
+        self.forwardArtRequests();
+        self.frame_status = if (self.state.needsNextFrame() or (!self.transparent_idle and self.renderer.animated_halo)) 1 else 0;
+        if (self.state.commands.items.len != 0) self.frame_status |= 2;
+        if (self.transparent_idle) self.frame_status |= 4;
+    }
+
+    fn forwardArtRequests(self: *VelvetEngine) void {
         while (self.renderer.textures.popPendingLoad()) |art_key| {
             defer self.allocator.free(art_key);
             var buf: [1024]u8 = undefined;
             var fbs = std.io.fixedBufferStream(&buf);
             const w = fbs.writer();
-            if (w.writeAll("{\"cmd\":\"load_art\",\"key\":")) |_| {
-                if (std.json.encodeJsonString(art_key, .{}, w)) |_| {
-                    if (w.writeAll("}")) |_| {
-                        self.state.pushCommand(fbs.getWritten());
-                    } else |_| {}
-                } else |_| {}
-            } else |_| {}
+            w.writeAll("{\"cmd\":\"load_art\",\"key\":") catch continue;
+            std.json.encodeJsonString(art_key, .{}, w) catch continue;
+            w.writeAll("}") catch continue;
+            self.state.pushCommand(fbs.getWritten());
         }
     }
 
     pub fn onDpad(self: *VelvetEngine, action_code: i32) void {
         if (core.DpadAction.fromCode(action_code)) |action| {
             self.state.onDpad(action);
+            self.frame_status |= 1;
         }
     }
 
@@ -148,26 +174,79 @@ pub const VelvetEngine = struct {
 
     pub fn setNavSound(self: *VelvetEngine, sound: []const u8) void {
         self.state.setNavSound(sound);
+        self.frame_status |= 1;
     }
 
     pub fn setSettingsJson(self: *VelvetEngine, json: []const u8) void {
         self.state.setSettingsJson(json) catch |err| {
             std.log.warn("Velvet setSettingsJson failed: {}", .{err});
+            return;
         };
+        self.frame_status |= 1;
     }
 
     pub fn pollNavSound(self: *VelvetEngine) i32 {
         return @intFromEnum(self.state.pollNavSound());
     }
 
-    pub fn pollCommand(self: *VelvetEngine) ?[]u8 {
+    pub fn pollCommand(self: *VelvetEngine) ?[:0]u8 {
         return self.state.popCommand();
     }
 
     pub fn uploadTextureRgba(self: *VelvetEngine, key: []const u8, width: i32, height: i32, rgba: []const u8) void {
+        _ = self.tryUploadTextureRgba(key, width, height, rgba);
+    }
+
+    pub fn tryUploadTextureRgba(self: *VelvetEngine, key: []const u8, width: i32, height: i32, rgba: []const u8) bool {
         self.renderer.uploadTextureRgba(key, width, height, rgba) catch |err| {
             std.log.warn("Velvet uploadTextureRgba failed: {}", .{err});
+            return false;
         };
+        return true;
+    }
+};
+
+const FrameTelemetry = struct {
+    const window = 120;
+    frames: [window]u64 = undefined,
+    count: usize = 0,
+    seconds: f32 = 0,
+    update_ns: u64 = 0,
+    layout_ns: u64 = 0,
+    render_ns: u64 = 0,
+    draws: usize = 0,
+    text_draws: usize = 0,
+
+    fn record(self: *FrameTelemetry, dt: f32, update: u64, layout: u64, render: u64, renderer: *const render_mod.GlesRenderer) void {
+        self.frames[self.count] = update + layout + render;
+        self.count += 1;
+        self.seconds += std.math.clamp(dt, 0.0, 0.1);
+        self.update_ns += update;
+        self.layout_ns += layout;
+        self.render_ns += render;
+        self.draws += renderer.draws;
+        self.text_draws += renderer.text_draws;
+        if (self.count < window and self.seconds < 2.0) return;
+
+        const samples = self.frames[0..self.count];
+        std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+        const n: f64 = @floatFromInt(self.count);
+        std.log.scoped(.VelvetPerf).info(
+            "fps={d:.1} frame_ms={d:.2}/{d:.2} (p50/p95) upd/lay/ren={d:.2}/{d:.2}/{d:.2} draws={d} text_draws={d} vram_mb={d:.1} textures={d}",
+            .{
+                n / @max(@as(f64, self.seconds), 0.001),
+                render_mod.nsToMs(samples[(self.count - 1) / 2]),
+                render_mod.nsToMs(samples[(self.count * 95 + 99) / 100 - 1]),
+                render_mod.nsToMs(self.update_ns) / n,
+                render_mod.nsToMs(self.layout_ns) / n,
+                render_mod.nsToMs(self.render_ns) / n,
+                self.draws / self.count,
+                self.text_draws / self.count,
+                @as(f64, @floatFromInt(renderer.textures.total_vram_bytes)) / (1024.0 * 1024.0),
+                renderer.textures.texture_count,
+            },
+        );
+        self.* = .{};
     }
 };
 
@@ -190,10 +269,9 @@ pub export fn velvet_set_shader_cache_dir(dir: ?[*:0]const u8) callconv(.C) void
 
 pub export fn velvet_init(width: i32, height: i32) callconv(.C) i32 {
     if (global_engine) |eng| {
-        // Re-init on a live engine = new EGL context: keep app state, rebuild GL + Clay only.
+        // Re-init on a live engine = new EGL context.
         eng.recreateGl(width, height) catch {
-            eng.state.deinit();
-            eng.allocator.destroy(eng);
+            eng.deinitEx(false);
             global_engine = null;
             return -1;
         };

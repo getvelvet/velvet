@@ -350,12 +350,13 @@ pub const AppState = struct {
     last_caption_safe_bottom: i32 = 980,
 
     // Outgoing JSON command queue for Kotlin/Platform host
-    commands: std.ArrayList([]u8),
+    commands: std.ArrayList([:0]u8),
+    trailer_dwelling: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) AppState {
         var st = AppState{
             .allocator = allocator,
-            .commands = std.ArrayList([]u8).init(allocator),
+            .commands = std.ArrayList([:0]u8).init(allocator),
         };
         st.syncFocusTargets(true);
         return st;
@@ -946,33 +947,50 @@ pub const AppState = struct {
         return if (tab == .lists) "list" else "genre";
     }
 
+    pub fn categories(self: *const AppState, tab: types.FilterTab) CategoryIterator {
+        const discovered = if (self.discovery) |d| d.categories else &.{};
+        return .{ .discovered = discovered, .section = self.section.railSectionKey(), .group = groupKey(tab) };
+    }
+
+    pub const CategoryIterator = struct {
+        discovered: []const types.DiscoveryCategory,
+        section: []const u8,
+        group: []const u8,
+        index: usize = 0,
+
+        pub fn next(self: *CategoryIterator) ?CategoryRef {
+            if (self.discovered.len > 0) {
+                while (self.index < self.discovered.len) {
+                    const cat = self.discovered[self.index];
+                    self.index += 1;
+                    if (self.matches(cat.section, cat.group)) return .{ .id = cat.id, .label = cat.label };
+                }
+            } else {
+                while (self.index < BUILTIN_CATEGORIES.len) {
+                    const cat = BUILTIN_CATEGORIES[self.index];
+                    self.index += 1;
+                    if (self.matches(cat.section, cat.group)) return .{ .id = cat.id, .label = cat.label };
+                }
+            }
+            return null;
+        }
+
+        fn matches(self: *const CategoryIterator, section: []const u8, group: []const u8) bool {
+            return std.mem.eql(u8, self.section, section) and std.mem.eql(u8, self.group, group);
+        }
+    };
+
     pub fn categoryCount(self: *const AppState, tab: types.FilterTab) usize {
+        var it = self.categories(tab);
         var n: usize = 0;
-        var i: usize = 0;
-        while (self.categoryAt(tab, i)) |_| : (i += 1) n += 1;
+        while (it.next() != null) n += 1;
         return n;
     }
 
     pub fn categoryAt(self: *const AppState, tab: types.FilterTab, idx: usize) ?CategoryRef {
-        const sec = self.section.railSectionKey();
-        const group = groupKey(tab);
-        var seen: usize = 0;
-        if (self.discovery) |*d| {
-            if (d.categories.len > 0) {
-                for (d.categories) |c| {
-                    if (!std.mem.eql(u8, c.section, sec) or !std.mem.eql(u8, c.group, group)) continue;
-                    if (seen == idx) return .{ .id = c.id, .label = c.label };
-                    seen += 1;
-                }
-                return null;
-            }
-        }
-        for (BUILTIN_CATEGORIES) |c| {
-            if (!std.mem.eql(u8, c.section, sec) or !std.mem.eql(u8, c.group, group)) continue;
-            if (seen == idx) return .{ .id = c.id, .label = c.label };
-            seen += 1;
-        }
-        return null;
+        var it = self.categories(tab);
+        for (0..idx) |_| _ = it.next() orelse return null;
+        return it.next();
     }
 
     pub fn categoryIndex(self: *const AppState, tab: types.FilterTab) usize {
@@ -1050,9 +1068,13 @@ pub const AppState = struct {
     }
 
     pub fn isLandscapeMode(self: *const AppState) bool {
+        return self.usesLandscapeRail(if (self.tab == .continue_watching) self.activeRail() else null);
+    }
+
+    pub fn usesLandscapeRail(self: *const AppState, rail: ?*const types.HomeRail) bool {
         if (!self.section.isBrowsable()) return false;
         if (self.tab == .continue_watching) {
-            if (self.activeRail()) |r| return r.card_style == .landscape or std.mem.indexOf(u8, r.id, "continue") != null;
+            if (rail) |r| return r.card_style == .landscape or std.mem.indexOf(u8, r.id, "continue") != null;
             return true;
         }
         return false;
@@ -1159,7 +1181,7 @@ pub const AppState = struct {
     }
 
     /// Pops the oldest queued command (caller owns returned slice and must free with `allocator`).
-    pub fn popCommand(self: *AppState) ?[]u8 {
+    pub fn popCommand(self: *AppState) ?[:0]u8 {
         if (self.commands.items.len == 0) return null;
         return self.commands.orderedRemove(0);
     }
@@ -2705,7 +2727,9 @@ pub const AppState = struct {
         }
 
         // Instant Trailer dwell timer (Browse poster wall only)
+        self.trailer_dwelling = false;
         if (self.instant_trailer_enabled and
+            !self.trailer_requested_for_focus and
             self.screen_mode == .browse and
             !self.drawer.open and
             !self.playback.active and
@@ -2715,12 +2739,12 @@ pub const AppState = struct {
             !self.isLandscapeMode())
         {
             if (self.focusedItem()) |item| {
-                if (item.hasTrailer() and !self.trailer_requested_for_focus) {
+                if (item.hasTrailer()) {
                     self.trailer_dwell_secs += dt;
                     if (self.trailer_dwell_secs >= TRAILER_DWELL_THRESHOLD_SECS) {
                         self.trailer_requested_for_focus = true;
                         self.emitPlayTrailer(item, true, false);
-                    }
+                    } else self.trailer_dwelling = true;
                 }
             }
         }
@@ -2754,6 +2778,39 @@ pub const AppState = struct {
             }
         }
         self.syncCaptionSafeRect();
+    }
+
+    pub fn transparentPlayback(self: *const AppState) bool {
+        return self.playback.active and self.osd_alpha.value <= 0.01 and
+            !self.source_picker.open and self.source_picker.overlay_alpha.value <= 0.02 and
+            !self.pairing.open and self.pairing.overlay_alpha.value <= 0.02;
+    }
+
+    pub fn needsNextFrame(self: *const AppState) bool {
+        if (self.feed_loading or self.series.loading or self.pairing.loading or
+            (self.trailer_active and !self.trailer_surface_ready) or self.trailer_dwelling or
+            self.osd_resume_pending or self.playback_stop_pending) return true;
+
+        if (!self.source_picker.scroll_y.isSettled() or !self.source_picker.overlay_alpha.isSettled() or
+            !self.pairing.overlay_alpha.isSettled() or
+            (self.source_picker.open and self.source_picker.loading)) return true;
+
+        if (self.playback.active) {
+            return (!self.playback.paused and self.playback.osd_timer > 0.0) or
+                (!self.osd_alpha.isSettled() and (self.osd_alpha.value > 0.01 or self.osd_alpha.target > 0.01));
+        }
+
+        if (!self.drawer.isSettled() or !self.palette.focus.isSettled() or !self.palette.ambient.isSettled() or
+            !self.backdrop_crossfade.isSettled() or !self.grid_scroll_y.isSettled() or
+            !self.episode_scroll_y.isSettled() or !self.settings_scroll_y.isSettled()) return true;
+        for (&self.card_anims) |*card| {
+            if (!card.scale.isSettled() or !card.luminance.isSettled() or !card.halo.isSettled()) return true;
+        }
+        for (&self.episode_expand) |*expand| {
+            if (!expand.isSettled()) return true;
+        }
+        return self.screen_mode == .browse and self.section == .search and !self.reduced_motion and
+            ((self.focus_zone == .search_keyboard and !self.drawerOpen()) or self.searchQuery().len > 0);
     }
 
     // =============================================================================
@@ -2896,7 +2953,7 @@ pub fn hashSeed(s: []const u8) u32 {
 /// Re-encodes JSON text as pure ASCII: every non-ASCII codepoint becomes `\uXXXX` (UTF-16 surrogate
 /// pairs above U+FFFF); invalid UTF-8 becomes `�`. Safe for JNI `NewStringUTF` (Modified UTF-8),
 /// which aborts the process on 4-byte sequences. Only valid for JSON whose non-ASCII lives in strings.
-pub fn escapeJsonNonAscii(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+pub fn escapeJsonNonAscii(allocator: std.mem.Allocator, src: []const u8) ![:0]u8 {
     var ascii = true;
     for (src) |b| {
         if (b >= 0x80) {
@@ -2904,7 +2961,7 @@ pub fn escapeJsonNonAscii(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
             break;
         }
     }
-    if (ascii) return allocator.dupe(u8, src);
+    if (ascii) return allocator.dupeZ(u8, src);
 
     var out = try std.ArrayList(u8).initCapacity(allocator, src.len + 32);
     errdefer out.deinit();
@@ -2942,7 +2999,7 @@ pub fn escapeJsonNonAscii(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
         }
         i += n;
     }
-    return out.toOwnedSlice();
+    return out.toOwnedSliceSentinel(0);
 }
 
 /// Converts JNI Modified UTF-8 (`GetStringUTFChars`: supplementary characters as CESU-8 surrogate

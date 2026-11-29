@@ -260,11 +260,8 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePollCommand(
     defer eng.allocator.free(cmd);
 
     // Commands are pure-ASCII JSON (non-ASCII escaped at enqueue), always valid Modified UTF-8.
-    const zcmd = eng.allocator.dupeZ(u8, cmd) catch return null;
-    defer eng.allocator.free(zcmd);
-
     const new_str = env.*.*.NewStringUTF orelse return null;
-    return new_str(env, zcmd.ptr);
+    return new_str(env, cmd.ptr);
 }
 
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureRgba(
@@ -302,4 +299,45 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeDestroy(
     _: jni.jobject,
 ) callconv(.C) void {
     engine.velvet_destroy();
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePreloadAtlas(
+    _: [*c]jni.JNIEnv,
+    _: jni.jclass,
+) callconv(.C) void {
+    @import("../render/text.zig").preloadAtlas() catch |err| {
+        std.log.warn("Velvet atlas preload failed: {}", .{err});
+    };
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeFrameStatus(
+    _: [*c]jni.JNIEnv,
+    _: jni.jclass,
+) callconv(.C) jni.jint {
+    const eng = engine.getGlobal() orelse return 0;
+    return eng.frame_status;
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureDirect(
+    env: [*c]jni.JNIEnv,
+    _: jni.jclass,
+    key: jni.jstring,
+    buffer: jni.jobject,
+    width: jni.jint,
+    height: jni.jint,
+    _: jni.jint, // Allocation and sampler defaults are inferred from the artwork key.
+) callconv(.C) jni.jboolean {
+    const eng = engine.getGlobal() orelse return jni.JNI_FALSE;
+    if (env == null or key == null or buffer == null) return jni.JNI_FALSE;
+    const expected = @import("../render/textures.zig").rgbaByteCount(width, height) orelse return jni.JNI_FALSE;
+    const fns = env.*.*;
+    const capacity = fns.GetDirectBufferCapacity orelse return jni.JNI_FALSE;
+    const address = fns.GetDirectBufferAddress orelse return jni.JNI_FALSE;
+    if (capacity(env, buffer) < @as(jni.jlong, @intCast(expected))) return jni.JNI_FALSE;
+    const bytes: [*]const u8 = @ptrCast(address(env, buffer) orelse return jni.JNI_FALSE);
+    const get_key = fns.GetStringUTFChars orelse return jni.JNI_FALSE;
+    const release_key = fns.ReleaseStringUTFChars orelse return jni.JNI_FALSE;
+    const chars = get_key(env, key, null) orelse return jni.JNI_FALSE;
+    defer release_key(env, key, chars);
+    return @intFromBool(eng.tryUploadTextureRgba(std.mem.span(chars), width, height, bytes[0..expected]));
 }

@@ -1,33 +1,50 @@
+pub mod cli;
 pub mod config;
 pub mod demo;
+mod embed;
 pub mod http;
+mod identity;
+pub mod mdns;
+pub mod providers;
 pub mod remote;
 pub mod series;
+pub mod setup;
+mod tickets;
 pub mod trailer;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, UdpSocket};
-use std::sync::{Mutex, RwLock};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use config::BrainConfig;
 use futures::StreamExt;
 use remote::RemoteHub;
+use subtle::ConstantTimeEq;
 use velvet_artwork::{
     ArtworkVariant, CachedArtwork, extract_adaptive_palette_from_path, fetch_and_cache,
     public_artwork_client, sha256_hex,
 };
-use velvet_db::VelvetDb;
-use velvet_plugins::{PluginHost, SecretConfig};
+use velvet_db::{EnrolledRole, VelvetDb};
+use velvet_plugins::{KNOWN_SLOTS, PluginHost, SecretConfig, secret_for_slot};
 use velvet_proto::{
-    AdaptivePalette, CardStyle, DeviceProfile, HomeRail, HomeSnapshot, MediaItem, MediaKind,
-    PairingInfo, StreamCandidate, StreamResolveRequest, StreamResolveResponse, WatchProgress,
+    AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, HomeRail, HomeSnapshot,
+    MediaItem, MediaKind, PairingInfo, RemoteEvent, ResolveTrace, StreamCandidate,
+    StreamResolveRequest, StreamResolveResponse, WatchProgress,
 };
 
 pub struct BrainState {
     pub config: BrainConfig,
-    pub secrets: SecretConfig,
+    secrets: RwLock<SecretConfig>,
+    secret_updates: Mutex<()>,
+    resolve_traces: Mutex<VecDeque<ResolveTrace>>,
+    setup_tokens: setup::SetupTokens,
+    device_auth: setup::DeviceAuth,
+    provider_http: reqwest::Client,
+    device_updates: tokio::sync::Mutex<()>,
     pub db: VelvetDb,
     pub plugins: PluginHost,
     pub hub: RemoteHub,
@@ -35,7 +52,15 @@ pub struct BrainState {
     /// Public-IP-only client with per-hop redirect validation for artwork.
     pub artwork_http: reqwest::Client,
     pub started: Instant,
+    brain_id: String,
+    admin_token: String,
+    setup_completed: AtomicBool,
+    setup_completion_persisted: tokio::sync::Mutex<bool>,
+    bound_addr: OnceLock<SocketAddr>,
     pair_code: RwLock<String>,
+    pairing_lock: tokio::sync::Mutex<()>,
+    identity: identity::BrainIdentity,
+    ws_tickets: tickets::Tickets,
     pairing_attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     catalog_lock: tokio::sync::Mutex<()>,
     /// Adaptive palettes by cached artwork key: warm feeds never re-decode
@@ -48,7 +73,30 @@ pub struct BrainState {
     /// Keys of background jobs in flight (feed refreshes, still prewarms) so
     /// repeated requests never stack duplicate work.
     background_jobs: Mutex<HashSet<String>>,
+    /// LAN URL resolved at startup and again once the listener is bound
+    /// (the UDP routing probe is not free, so it never runs per request).
+    lan_url: RwLock<String>,
+    /// Set once the catalog has rails; rails are only ever replaced, never
+    /// all removed, so warm stays warm and skips the count query.
+    catalog_warm: AtomicBool,
+    /// Deserialized feed pages by `brain_kv` key with their `updated_at`, so
+    /// warm feed requests skip the KV read + JSON parse.
+    feed_pages: Mutex<HashMap<String, MemoFeedPage>>,
+    /// Canonical web-remote root (resolved lazily until the dir exists).
+    remote_root: RwLock<Option<PathBuf>>,
+    /// In-memory `/remote` static assets by sanitized relative path.
+    pub(crate) remote_assets: Mutex<HashMap<String, Arc<http::StaticAsset>>>,
 }
+
+/// A deserialized feed page and the `brain_kv.updated_at` it was read at.
+type MemoFeedPage = (Arc<series::CachedFeedPage>, chrono::DateTime<chrono::Utc>);
+
+/// Bound for the deserialized feed-page memo (cleared when full).
+const FEED_PAGE_MEMO_CAPACITY: usize = 256;
+/// Delay before the legacy-artwork sweep starts (lets startup traffic settle).
+const LEGACY_SWEEP_DELAY: Duration = Duration::from_secs(30);
+/// Pause after each converted file so the sweep never competes with traffic.
+const LEGACY_SWEEP_PAUSE: Duration = Duration::from_millis(50);
 
 /// Bound for the in-memory palette / pending-artwork maps (cleared when full).
 const MEMO_CAPACITY: usize = 16_384;
@@ -56,10 +104,30 @@ const MEMO_CAPACITY: usize = 16_384;
 /// Pairing exchange attempts allowed per client IP per minute.
 pub const PAIRING_ATTEMPTS_PER_MINUTE: usize = 5;
 
+/// How a request or WebSocket authenticated to the Brain.
+#[derive(Clone, Debug)]
+pub(crate) enum ClientAccess {
+    /// No bearer on a Brain with `require_auth = false`.
+    OpenLan,
+    Enrolled(EnrolledRole),
+}
+
+/// Outcome of a device profile registration.
+pub(crate) enum DeviceRegistration {
+    Registered(DeviceProfile),
+    /// The caller's enrollment does not own this device ID.
+    NotOwner,
+    /// The device is claimed by another live connection or the device table is full.
+    Unavailable,
+}
+
+struct NotDeviceOwner;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairingError {
     RateLimited,
     InvalidCode,
+    DeviceAlreadyEnrolled,
     Storage(String),
 }
 
@@ -68,6 +136,7 @@ impl std::fmt::Display for PairingError {
         match self {
             Self::RateLimited => write!(f, "too many pairing attempts; wait a minute"),
             Self::InvalidCode => write!(f, "invalid pairing code"),
+            Self::DeviceAlreadyEnrolled => write!(f, "this TV ID is already enrolled"),
             Self::Storage(err) => write!(f, "failed to store enrollment: {err}"),
         }
     }
@@ -90,44 +159,444 @@ impl BrainState {
                 code
             }
         };
-        let plugins = PluginHost::load_from_dir(&config.plugins_dir, secrets.clone()).await?;
+        let brain_id = match db.kv_get("brain_id").await {
+            Ok(Some(id)) if !id.trim().is_empty() && id.len() <= 64 => id,
+            _ => {
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                let _ = db.kv_set("brain_id", &id).await;
+                id
+            }
+        };
+        let identity = identity::BrainIdentity::load_or_create(&config.data_dir)?;
+        identity::load_tv_pair_code(&config.data_dir)?;
+        // Precompiled plugin artifacts live under the brain's own data dir
+        // (never the plugin dir, which may be shared or read-only).
+        let plugin_cache = config.data_dir.join("cache").join("plugins");
+        let plugins =
+            PluginHost::load_from_dir_cached(&config.plugins_dir, &plugin_cache, secrets.clone())
+                .await?;
+        let durable = config::load_secrets(&config.secrets_path)?;
+        let initially_ready = !Self::secrets_need_setup_for_plugins(&durable, &plugins);
+        let was_completed = db.kv_get("setup_completed").await?.as_deref() == Some("1");
+        let setup_completed = initially_ready || was_completed;
+        if initially_ready && !was_completed {
+            db.kv_set("setup_completed", "1").await?;
+        }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(6))
+            .connect_timeout(Duration::from_secs(3))
+            .tcp_nodelay(true)
             .user_agent(concat!("velvet-brain/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("failed to build HTTP client")?;
         let artwork_http = public_artwork_client()?;
+        let provider_http = providers::client()?;
+        let admin_token = setup::new_token()?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        setup::remove_first_run_link(&config.data_dir)?;
+        config::write_atomic(
+            &config.data_dir.join(config::ADMIN_TOKEN_FILE),
+            admin_token.as_bytes(),
+            false,
+        )?;
+        let lan_url = config
+            .lan_url
+            .clone()
+            .unwrap_or_else(|| infer_lan_url(&config.bind_addr));
+        let remote_root = std::fs::canonicalize(&config.web_remote_dir).ok();
         Ok(Self {
             config,
-            secrets,
+            secrets: RwLock::new(secrets),
+            secret_updates: Mutex::new(()),
+            resolve_traces: Mutex::new(VecDeque::with_capacity(32)),
+            setup_tokens: setup::SetupTokens::default(),
+            device_auth: setup::DeviceAuth::default(),
+            provider_http,
+            device_updates: tokio::sync::Mutex::new(()),
             db,
             plugins,
             hub: RemoteHub::default(),
             http,
             artwork_http,
             started: Instant::now(),
+            brain_id,
+            admin_token,
+            setup_completed: AtomicBool::new(setup_completed),
+            setup_completion_persisted: tokio::sync::Mutex::new(setup_completed),
+            bound_addr: OnceLock::new(),
             pair_code: RwLock::new(pair_code),
+            pairing_lock: tokio::sync::Mutex::new(()),
+            identity,
+            ws_tickets: tickets::Tickets::default(),
             pairing_attempts: Mutex::new(HashMap::new()),
             catalog_lock: tokio::sync::Mutex::new(()),
             palette_cache: Mutex::new(HashMap::new()),
             pending_artwork: Mutex::new(HashMap::new()),
             background_jobs: Mutex::new(HashSet::new()),
+            lan_url: RwLock::new(lan_url),
+            catalog_warm: AtomicBool::new(false),
+            feed_pages: Mutex::new(HashMap::new()),
+            remote_root: RwLock::new(remote_root),
+            remote_assets: Mutex::new(HashMap::new()),
         })
     }
 
+    /// Canonical web-remote root, retried until the directory exists.
+    pub(crate) fn remote_root(&self) -> Option<PathBuf> {
+        if let Some(root) = self.remote_root.read().unwrap().clone() {
+            return Some(root);
+        }
+        let root = std::fs::canonicalize(&self.config.web_remote_dir).ok()?;
+        *self.remote_root.write().unwrap() = Some(root.clone());
+        Some(root)
+    }
+
+    /// Memoized deserialized feed page for `key`.
+    pub(crate) fn cached_feed_page(
+        &self,
+        key: &str,
+    ) -> Option<MemoFeedPage> {
+        self.feed_pages.lock().unwrap().get(key).cloned()
+    }
+
+    pub(crate) fn remember_feed_page(
+        &self,
+        key: &str,
+        page: Arc<series::CachedFeedPage>,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        let mut memo = self.feed_pages.lock().unwrap();
+        if memo.len() >= FEED_PAGE_MEMO_CAPACITY && !memo.contains_key(key) {
+            memo.clear();
+        }
+        memo.insert(key.to_string(), (page, updated_at));
+    }
+
+    /// Low-priority startup maintenance: after a short delay, transcode legacy
+    /// lossless opaque artwork to JPEG q84 on two throttled plain threads
+    /// (outside the async runtime and its blocking pool).
+    pub fn spawn_maintenance(self: &Arc<Self>) {
+        let data_dir = self.config.data_dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("velvet-artwork-sweep".into())
+            .spawn(move || {
+                std::thread::sleep(LEGACY_SWEEP_DELAY);
+                let started = Instant::now();
+                let stats = velvet_artwork::sweep_legacy_artwork(&data_dir, 2, LEGACY_SWEEP_PAUSE, &|| false);
+                if stats.converted > 0 || stats.failed > 0 {
+                    tracing::info!(
+                        converted = stats.converted,
+                        failed = stats.failed,
+                        freed_mib = (stats.bytes_before.saturating_sub(stats.bytes_after)) / (1024 * 1024),
+                        elapsed_secs = started.elapsed().as_secs(),
+                        "legacy artwork transcoded to JPEG"
+                    );
+                }
+            });
+        if let Err(err) = spawned {
+            tracing::warn!(error = %err, "failed to start artwork maintenance");
+        }
+    }
+
     pub async fn initialize(&self) -> Result<()> {
-        for profile in self.db.devices().await.unwrap_or_default() {
+        for profile in self.db.devices().await? {
+            let profile = match self.effective_device_profile(profile.clone()).await {
+                Ok(profile) => profile,
+                Err(err) => {
+                    tracing::warn!(
+                        device_id = %profile.device_id,
+                        error = %err,
+                        "skipping corrupt device profile overrides during startup"
+                    );
+                    profile
+                }
+            };
             self.hub.register_disconnected_device(profile);
         }
         Ok(())
     }
 
+    pub fn brain_id(&self) -> &str {
+        &self.brain_id
+    }
+
+    pub fn setup_ever_completed(&self) -> bool {
+        self.setup_completed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn admin_token_authorized(&self, token: &[u8]) -> bool {
+        bool::from(self.admin_token.as_bytes().ct_eq(token))
+    }
+
+    pub async fn persist_setup_completed_if_ready(&self) {
+        let mut persisted = self.setup_completion_persisted.lock().await;
+        if *persisted {
+            return;
+        }
+        if !self.setup_ever_completed() {
+            let path = self.config.secrets_path.clone();
+            let Ok(Ok(durable)) =
+                tokio::task::spawn_blocking(move || config::load_secrets(&path)).await
+            else {
+                tracing::warn!("could not check durable setup credentials");
+                return;
+            };
+            if Self::secrets_need_setup_for_plugins(&durable, &self.plugins) {
+                return;
+            }
+            self.setup_tokens.revoke_all();
+            self.setup_completed.store(true, Ordering::Release);
+            if let Err(error) = setup::remove_first_run_link(&self.config.data_dir) {
+                tracing::warn!(%error, "could not remove revoked first-run setup link");
+            }
+        }
+        match self.db.kv_set("setup_completed", "1").await {
+            Ok(()) => *persisted = true,
+            Err(error) => tracing::warn!(%error, "could not record setup completion"),
+        }
+    }
+
+    pub fn has_secret(&self, slot: &str) -> bool {
+        secret_for_slot(slot, &self.secrets.read().unwrap()).is_some()
+    }
+
+    pub fn has_debrid_key(&self) -> bool {
+        Self::secrets_have_debrid_for_plugins(&self.secrets.read().unwrap(), &self.plugins)
+    }
+
+    /// Only debrid slots backed by a loaded debrid plugin (or the built-in
+    /// shipped plugins `realdebrid` / `premiumize` when no debrid plugins are
+    /// loaded yet, e.g. in unit tests) count toward playback readiness.
+    fn secrets_have_debrid_for_plugins(secrets: &SecretConfig, plugins: &PluginHost) -> bool {
+        let loaded = plugins.loaded_plugins();
+        let loaded_debrid_ids: Vec<&str> = loaded
+            .iter()
+            .filter(|p| p.roles.iter().any(|r| r == "debrid"))
+            .map(|p| p.id.as_str())
+            .collect();
+        KNOWN_SLOTS.iter().any(|spec| {
+            if spec.role != "debrid" || secret_for_slot(spec.name, secrets).is_none() {
+                return false;
+            }
+            if loaded_debrid_ids.is_empty() {
+                matches!(spec.name, "realdebrid" | "premiumize")
+            } else {
+                loaded_debrid_ids.contains(&spec.name)
+            }
+        })
+    }
+
+    pub(crate) fn secrets_need_setup(secrets: &SecretConfig) -> bool {
+        secret_for_slot("tmdb", secrets).is_none()
+            || !KNOWN_SLOTS.iter().any(|spec| {
+                spec.role == "debrid"
+                    && matches!(spec.name, "realdebrid" | "premiumize")
+                    && secret_for_slot(spec.name, secrets).is_some()
+            })
+    }
+
+    pub(crate) fn secrets_need_setup_for_plugins(
+        secrets: &SecretConfig,
+        plugins: &PluginHost,
+    ) -> bool {
+        secret_for_slot("tmdb", secrets).is_none()
+            || !Self::secrets_have_debrid_for_plugins(secrets, plugins)
+    }
+
+    pub fn needs_setup(&self) -> bool {
+        Self::secrets_need_setup_for_plugins(&self.secrets.read().unwrap(), &self.plugins)
+    }
+
+    pub fn reload_secrets_from_disk(&self) -> Result<()> {
+        let _update = self.secret_updates.lock().unwrap();
+        let secrets = config::load_secrets(&self.config.secrets_path)?;
+        self.publish_secrets(secrets);
+        Ok(())
+    }
+
+    pub fn update_secret_slot(
+        &self,
+        slot: &str,
+        value: Option<String>,
+        persist: bool,
+    ) -> Result<()> {
+        self.change_secrets(persist, |secrets| {
+            config::set_secret_slot(secrets, slot, value.clone())
+        })
+    }
+
+    fn change_secrets(
+        &self,
+        persist: bool,
+        change: impl Fn(&mut SecretConfig) -> Result<()>,
+    ) -> Result<()> {
+        let _update = self.secret_updates.lock().unwrap();
+        let mut effective = self.secrets.read().unwrap().clone();
+        change(&mut effective)?;
+        if persist {
+            // Keep unrelated volatile and environment credentials out of the file.
+            let _file_lock = config::lock_for_update(&self.config.secrets_path)?;
+            let mut persisted = config::read_secrets_file(&self.config.secrets_path)?;
+            change(&mut persisted)?;
+            config::write_secrets_atomic(&self.config.secrets_path, &persisted)?;
+        }
+        self.publish_secrets(effective);
+        Ok(())
+    }
+
+    fn publish_secrets(&self, secrets: SecretConfig) {
+        let mut current = self.secrets.write().unwrap();
+        self.plugins.update_secrets(secrets.clone());
+        *current = secrets;
+    }
+
+    pub fn resolve_traces(&self) -> Vec<ResolveTrace> {
+        self.resolve_traces
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) async fn register_device(
+        &self,
+        profile: DeviceProfile,
+        connection: Option<uuid::Uuid>,
+        access: &ClientAccess,
+    ) -> Result<DeviceRegistration> {
+        Ok(match self.register_device_inner(profile, connection, access).await? {
+            Ok(Some(profile)) => DeviceRegistration::Registered(profile),
+            Ok(None) => DeviceRegistration::Unavailable,
+            Err(NotDeviceOwner) => DeviceRegistration::NotOwner,
+        })
+    }
+
+    async fn register_device_inner(
+        &self,
+        profile: DeviceProfile,
+        connection: Option<uuid::Uuid>,
+        access: &ClientAccess,
+    ) -> Result<Result<Option<DeviceProfile>, NotDeviceOwner>> {
+        if !remote::valid_device_profile(&profile) {
+            return Ok(Ok(None));
+        }
+        // Serialize the open LAN fallback with TV enrollment so it cannot
+        // overwrite an enrolled profile between this check and the route update.
+        // Lock order: pairing_lock, then device_updates.
+        let _enrollment = self.pairing_lock.lock().await;
+        let allowed = match access {
+            ClientAccess::Enrolled(EnrolledRole::Tv(id)) => id == &profile.device_id,
+            ClientAccess::Enrolled(EnrolledRole::Remote) => false,
+            ClientAccess::OpenLan => !self.db.tv_enrolled(&profile.device_id).await?,
+        };
+        if !allowed {
+            return Ok(Err(NotDeviceOwner));
+        }
+        let _update = self.device_updates.lock().await;
+        let id = &profile.device_id;
+        if let Some(connection) = connection {
+            if !self.hub.can_claim_device(connection, id) {
+                return Ok(Ok(None));
+            }
+        } else if !self.hub.can_add_device(id) {
+            return Ok(Ok(None));
+        } else if self.hub.device_is_online(id) {
+            // TVs also request the effective profile over HTTP after connecting.
+            // Only the owning socket may change a live device's base profile.
+            return match self.db.get_device(id).await? {
+                Some(existing) => Ok(Ok(Some(self.effective_device_profile(existing).await?))),
+                None => Ok(Ok(None)),
+            };
+        }
+        let effective = self.effective_device_profile(profile.clone()).await?;
+        let effective = if remote::valid_device_profile(&effective) {
+            effective
+        } else {
+            // Legacy overrides may predate the field limits.
+            profile.clone()
+        };
+        self.db.register_device(&profile).await?;
+        let registered = if let Some(connection) = connection {
+            let registered = self.hub.register_device(connection, effective.clone());
+            if !registered {
+                // A slow connection can be evicted while the DB write is in flight.
+                // Count its saved profile against the device limit regardless.
+                self.hub.register_disconnected_device(effective.clone());
+            }
+            registered
+        } else {
+            self.hub.register_disconnected_device(effective.clone())
+        };
+        Ok(Ok(registered.then_some(effective)))
+    }
+
+    pub(crate) async fn handle_remote_event(&self, connection: uuid::Uuid, event: RemoteEvent) {
+        // Serialize device state with registration so a route cannot change
+        // while its profile is being saved.
+        let _update = if matches!(event, RemoteEvent::DeviceState { .. }) {
+            Some(self.device_updates.lock().await)
+        } else {
+            None
+        };
+        self.hub.handle_event(connection, event);
+    }
+
+    pub async fn update_device_profile(
+        &self,
+        device_id: &str,
+        patch: DeviceProfilePatchRequest,
+    ) -> Result<Option<DeviceProfile>> {
+        let _update = self.device_updates.lock().await;
+        let Some(mut profile) = self.db.get_device(device_id).await? else {
+            return Ok(None);
+        };
+        let key = device_override_key(device_id);
+        let mut overrides = self.device_profile_overrides(device_id).await?;
+        merge_device_patch(&mut overrides, patch);
+        apply_device_patch(&mut profile, overrides.clone());
+        if !remote::valid_device_profile(&profile) {
+            anyhow::bail!("invalid device profile fields");
+        }
+        self.db
+            .kv_set(&key, &serde_json::to_string(&overrides)?)
+            .await?;
+        self.hub.register_disconnected_device(profile.clone());
+        Ok(Some(profile))
+    }
+
+    async fn device_profile_overrides(&self, id: &str) -> Result<DeviceProfilePatchRequest> {
+        self.db
+            .kv_get(&device_override_key(id))
+            .await?
+            .map(|text| {
+                serde_json::from_str(&text).context("invalid stored device profile overrides")
+            })
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    async fn effective_device_profile(&self, mut profile: DeviceProfile) -> Result<DeviceProfile> {
+        let patch = self.device_profile_overrides(&profile.device_id).await?;
+        apply_device_patch(&mut profile, patch);
+        Ok(profile)
+    }
+
+    pub fn note_bound_addr(&self, addr: SocketAddr) {
+        if self.bound_addr.set(addr).is_ok() && self.config.lan_url.is_none() {
+            *self.lan_url.write().unwrap() = infer_lan_url(&addr.to_string());
+        }
+    }
+
+    pub fn identity_fingerprint(&self) -> String {
+        self.identity.fingerprint()
+    }
+
     pub fn pairing_info(&self) -> PairingInfo {
-        let lan_url = self
-            .config
-            .lan_url
-            .clone()
-            .unwrap_or_else(|| infer_lan_url(&self.config.bind_addr));
+        let lan_url = self.lan_url.read().unwrap().clone();
         PairingInfo {
             brain_name: self.config.name.clone(),
             remote_url: format!("{}/remote", lan_url.trim_end_matches('/')),
@@ -145,24 +614,57 @@ impl BrainState {
         client_ip: IpAddr,
         code: &str,
         device_name: &str,
+        role: EnrolledRole,
     ) -> Result<String, PairingError> {
         if !self.note_pairing_attempt(client_ip, Instant::now()) {
             return Err(PairingError::RateLimited);
         }
-        let expected = self.pair_code.read().unwrap().clone();
+        let _guard = self.pairing_lock.lock().await;
+        let storage_error = |err: anyhow::Error| PairingError::Storage(err.to_string());
+        let expected = match &role {
+            EnrolledRole::Remote => self.pair_code.read().unwrap().clone(),
+            EnrolledRole::Tv(_) => {
+                identity::load_tv_pair_code(&self.config.data_dir).map_err(storage_error)?
+            }
+        };
         if !constant_time_eq(code.trim().as_bytes(), expected.as_bytes()) {
             return Err(PairingError::InvalidCode);
         }
         let token = generate_device_token();
         let name: String = device_name.trim().chars().take(64).collect();
-        let name = if name.is_empty() { "Velvet device".to_string() } else { name };
-        self.db
-            .enroll_device(&sha256_hex(token.as_bytes()), &name)
+        let name = if name.is_empty() {
+            "Velvet device".to_string()
+        } else {
+            name
+        };
+        let next = loop {
+            let code = match &role {
+                EnrolledRole::Remote => generate_pair_code(),
+                EnrolledRole::Tv(_) => generate_tv_pair_code(),
+            };
+            if code != expected {
+                break code;
+            }
+        };
+        if let EnrolledRole::Tv(id) = &role {
+            if self.db.tv_enrolled(id).await.map_err(storage_error)? {
+                return Err(PairingError::DeviceAlreadyEnrolled);
+            }
+            // Consume the locally provisioned code before issuing a credential.
+            identity::replace_tv_pair_code(&self.config.data_dir, &next).map_err(storage_error)?;
+        }
+        let inserted = self
+            .db
+            .enroll_device(&sha256_hex(token.as_bytes()), &name, &role, &next)
             .await
-            .map_err(|err| PairingError::Storage(err.to_string()))?;
-        let next = generate_pair_code();
-        let _ = self.db.kv_set("pair_code", &next).await;
-        *self.pair_code.write().unwrap() = next;
+            .map_err(storage_error)?;
+        if !inserted {
+            return Err(PairingError::DeviceAlreadyEnrolled);
+        }
+        match role {
+            EnrolledRole::Remote => *self.pair_code.write().unwrap() = next,
+            EnrolledRole::Tv(id) => self.hub.reserve_device(&id),
+        }
         Ok(token)
     }
 
@@ -186,16 +688,16 @@ impl BrainState {
         true
     }
 
-    /// True when `token` was issued by the pairing exchange.
-    pub async fn token_authorized(&self, token: &str) -> bool {
+    async fn token_role(&self, token: &str) -> Option<EnrolledRole> {
         let token = token.trim();
         if token.len() < 32 || token.len() > 256 {
-            return false;
+            return None;
         }
         self.db
-            .is_token_enrolled(&sha256_hex(token.as_bytes()))
+            .enrolled_role(&sha256_hex(token.as_bytes()))
             .await
-            .unwrap_or(false)
+            .ok()
+            .flatten()
     }
 
     pub async fn home_snapshot(&self) -> Result<HomeSnapshot> {
@@ -204,14 +706,23 @@ impl BrainState {
     }
 
     pub async fn ensure_warm_catalog(&self) -> Result<()> {
+        if self.catalog_warm.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if self.db.catalog_rail_count().await? > 0 {
+            self.catalog_warm.store(true, Ordering::Release);
             return Ok(());
         }
         let _guard = self.catalog_lock.lock().await;
         if self.db.catalog_rail_count().await? > 0 {
+            self.catalog_warm.store(true, Ordering::Release);
             return Ok(());
         }
-        self.refresh_warm_catalog_inner().await
+        self.refresh_warm_catalog_inner().await?;
+        if self.db.catalog_rail_count().await? > 0 {
+            self.catalog_warm.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub async fn refresh_warm_catalog(&self) -> Result<()> {
@@ -221,14 +732,23 @@ impl BrainState {
 
     async fn refresh_warm_catalog_inner(&self) -> Result<()> {
         let mut inserted = false;
-        for (position, section, feed, title) in [
+        let sections = [
             (0, "movies", "trending_movies", "Movies"),
             (1, "tv", "trending_tv", "TV Shows"),
             (2, "anime", "trending_anime", "Anime"),
-        ] {
+        ];
+        // The three trending feeds (plugin call + artwork) run concurrently;
+        // rails are still written in position order.
+        let fetched = futures::future::join_all(sections.iter().map(|&(_, _, feed, _)| async move {
             match self.plugins.fetch_feed(feed, 1).await {
+                Ok(items) if !items.is_empty() => Ok(self.materialize_catalog_items(items).await),
+                other => other,
+            }
+        }))
+        .await;
+        for ((position, section, feed, title), result) in sections.into_iter().zip(fetched) {
+            match result {
                 Ok(items) if !items.is_empty() => {
-                    let items = self.materialize_catalog_items(items).await;
                     let rail = HomeRail {
                         id: format!("warm-{section}"),
                         section: section.into(),
@@ -264,12 +784,12 @@ impl BrainState {
         let mut seen = std::collections::HashSet::new();
         let mut missing = Vec::new();
         for item in continue_items {
-            if item.poster_path.is_none() && item.backdrop_path.is_none() {
-                if let Some(tmdb_id) = item.ids.tmdb {
-                    if seen.insert(item.id.clone()) {
-                        missing.push((item.id, item.kind, tmdb_id));
-                    }
-                }
+            if item.poster_path.is_none()
+                && item.backdrop_path.is_none()
+                && let Some(tmdb_id) = item.ids.tmdb
+                && seen.insert(item.id.clone())
+            {
+                missing.push((item.id, item.kind, tmdb_id));
             }
         }
         futures::stream::iter(missing.into_iter().map(|(id, kind, tmdb_id)| async move {
@@ -295,40 +815,102 @@ impl BrainState {
     }
 
     async fn materialize_catalog_item(&self, mut item: MediaItem) -> MediaItem {
-        let mut cached_slots: [Option<CachedArtwork>; 4] = [None, None, None, None];
-        let variants = [
-            ArtworkVariant::Poster,
-            ArtworkVariant::Landscape,
-            ArtworkVariant::Backdrop,
-            ArtworkVariant::Clearlogo,
-        ];
-        let fields = [
-            &mut item.poster_path,
-            &mut item.landscape_path,
-            &mut item.backdrop_path,
-            &mut item.clearlogo_path,
-        ];
-        for ((variant, field), slot) in variants
-            .into_iter()
-            .zip(fields)
-            .zip(cached_slots.iter_mut())
-        {
-            if let Some(cached) = self.cache_remote_artwork(variant, field.as_deref()).await {
+        // The four variants download/transcode concurrently.
+        let (poster, landscape, backdrop, clearlogo) = tokio::join!(
+            self.cache_remote_artwork(ArtworkVariant::Poster, item.poster_path.as_deref()),
+            self.cache_remote_artwork(ArtworkVariant::Landscape, item.landscape_path.as_deref()),
+            self.cache_remote_artwork(ArtworkVariant::Backdrop, item.backdrop_path.as_deref()),
+            self.cache_remote_artwork(ArtworkVariant::Clearlogo, item.clearlogo_path.as_deref()),
+        );
+        for (field, cached) in [
+            (&mut item.poster_path, &poster),
+            (&mut item.landscape_path, &landscape),
+            (&mut item.backdrop_path, &backdrop),
+            (&mut item.clearlogo_path, &clearlogo),
+        ] {
+            if let Some(cached) = cached {
                 *field = Some(brain_artwork_path(cached.variant, &cached.sha256));
-                *slot = Some(cached);
             }
         }
 
-        let [poster, landscape, backdrop, _] = cached_slots;
-        if item.palette == AdaptivePalette::default() || poster.is_some() {
-            if let Some(palette_source) = poster.as_ref().or(backdrop.as_ref()).or(landscape.as_ref())
-            {
-                if let Some(palette) = self.palette_for(palette_source).await {
-                    item.palette = palette;
-                }
-            }
+        if (item.palette == AdaptivePalette::default() || poster.is_some())
+            && let Some(palette_source) =
+                poster.as_ref().or(backdrop.as_ref()).or(landscape.as_ref())
+            && let Some(palette) = self.palette_for(palette_source).await
+        {
+            item.palette = palette;
         }
         item
+    }
+
+    /// Search results without blocking on downloads: every artwork field gets
+    /// its content-addressed brain path immediately (identical to the path
+    /// materialization produces, fetched through on first request), palettes
+    /// come from the memo or the stored catalog copy when known, items new to
+    /// the catalog are stored right away (so detail lookups find them), and
+    /// full materialization + catalog upsert run in the background.
+    pub async fn defer_catalog_items(self: &Arc<Self>, items: Vec<MediaItem>) -> Vec<MediaItem> {
+        if !self.config.prewarm_artwork {
+            let _ = self.db.upsert_catalog_items(&items).await;
+            return items;
+        }
+        let mut deferred: Vec<MediaItem> = items
+            .iter()
+            .cloned()
+            .map(|mut item| {
+                for (variant, field) in [
+                    (ArtworkVariant::Poster, &mut item.poster_path),
+                    (ArtworkVariant::Landscape, &mut item.landscape_path),
+                    (ArtworkVariant::Backdrop, &mut item.backdrop_path),
+                    (ArtworkVariant::Clearlogo, &mut item.clearlogo_path),
+                ] {
+                    if let Some(url) = field.as_deref().filter(|u| u.starts_with("https://"))
+                        && let Some(path) = self.deferred_artwork_path(variant, url)
+                    {
+                        *field = Some(path);
+                    }
+                }
+                if item.palette == AdaptivePalette::default()
+                    && let Some(palette) = self.memo_palette_for_paths(&item)
+                {
+                    item.palette = palette;
+                }
+                item
+            })
+            .collect();
+        let mut fresh = Vec::new();
+        for item in &mut deferred {
+            match self.db.get_catalog_item(&item.id).await {
+                Ok(Some(stored)) => {
+                    if item.palette == AdaptivePalette::default() {
+                        item.palette = stored.palette;
+                    }
+                }
+                Ok(None) => fresh.push(item.clone()),
+                Err(_) => {}
+            }
+        }
+        let _ = self.db.upsert_catalog_items(&series::dedupe_by_id(fresh)).await;
+        let state = self.clone();
+        tokio::spawn(async move {
+            let materialized = series::dedupe_by_id(state.materialize_catalog_items(items).await);
+            let _ = state.db.upsert_catalog_items(&materialized).await;
+        });
+        deferred
+    }
+
+    /// Palette already computed for one of `item`'s brain artwork paths.
+    fn memo_palette_for_paths(&self, item: &MediaItem) -> Option<AdaptivePalette> {
+        let memo = self.palette_cache.lock().unwrap();
+        [&item.poster_path, &item.backdrop_path, &item.landscape_path]
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let rest = p.strip_prefix("/api/v1/artwork/")?;
+                let (variant, file) = rest.split_once('/')?;
+                memo.get(&format!("{variant}/{}", file.strip_suffix(".webp")?)).copied()
+            })
+            .next()
     }
 
     /// Memoized adaptive palette for a cached artwork file.
@@ -364,7 +946,9 @@ impl BrainState {
         }
         let sha = sha256_hex(url.as_bytes());
         let path = velvet_artwork::artwork_cache_path(&self.config.data_dir, variant, &sha);
-        if !path.exists() {
+        // Memo check only (no stat): an unknown-but-present file just gets a
+        // harmless pending entry the artwork route never needs.
+        if velvet_artwork::known_cached(&path).is_none() {
             let mut pending = self.pending_artwork.lock().unwrap();
             if pending.len() >= MEMO_CAPACITY {
                 pending.clear();
@@ -429,11 +1013,10 @@ impl BrainState {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<String> {
-        let api_key = self
-            .secrets
-            .tmdb_api_key
-            .as_deref()
+        let api_key = secret_for_slot("tmdb", &self.secrets.read().unwrap())
+            .map(str::to_owned)
             .ok_or_else(|| anyhow!("TMDb API key is required"))?;
+        let api_key = api_key.as_str();
         let mut req = self.http.get(format!("{base_url}{path}"));
         if velvet_plugins::looks_like_jwt(api_key) {
             req = req.bearer_auth(api_key);
@@ -460,16 +1043,58 @@ impl BrainState {
     }
 
     pub async fn resolve_streams(
-        &self,
-        mut request: StreamResolveRequest,
+        self: &Arc<Self>,
+        request: StreamResolveRequest,
     ) -> Result<StreamResolveResponse> {
         let started = Instant::now();
+        let device_id = request
+            .device_id
+            .as_ref()
+            .map(|id| id.chars().take(256).collect());
+        let media_id = request.media_id.chars().take(256).collect();
+        let title = request.title.chars().take(512).collect();
+        let result = self.resolve_streams_inner(request, started).await;
+        let resolved = result.as_ref().ok();
+        let selected = resolved.and_then(|r| r.auto_play.as_ref());
+        let trace = ResolveTrace {
+            timestamp: chrono::Utc::now(),
+            media_id,
+            title,
+            device_id,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            candidate_count: resolved.map_or(0, |r| r.candidates.len()),
+            cached_count: resolved.map_or(0, |r| r.candidates.iter().filter(|c| c.cached).count()),
+            selected_title: selected.map(|c| c.raw_title.chars().take(512).collect()),
+            selected_score: selected.map(|c| c.score),
+            error: match &result {
+                Err(_) => Some("Stream resolution failed".into()),
+                Ok(response) if response.candidates.is_empty() => {
+                    Some("No stream candidates found".into())
+                }
+                _ => None,
+            },
+        };
+        let mut traces = self.resolve_traces.lock().unwrap();
+        if traces.len() == 32 {
+            traces.pop_front();
+        }
+        traces.push_back(trace);
+        result
+    }
+
+    async fn resolve_streams_inner(
+        self: &Arc<Self>,
+        mut request: StreamResolveRequest,
+        started: Instant,
+    ) -> Result<StreamResolveResponse> {
         // Scrapers (Torrentio, Comet, Torz) resolve by IMDb ID. Catalog feed items #4..20
         // don't include IMDb IDs until details are fetched, so hydrate on demand and cache.
+        // Only the ids are needed here: artwork materialization for the
+        // hydrated item continues in the background instead of delaying scrapes.
         if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty() {
             let tmdb_hint = request.ids.tmdb;
             if let Some(item) = self
-                .hydrate_media_item(&request.media_id, request.kind, tmdb_hint)
+                .hydrate_media_item_ids_first(&request.media_id, request.kind, tmdb_hint)
                 .await
             {
                 if non_blank(item.ids.imdb.as_deref()) {
@@ -485,11 +1110,10 @@ impl BrainState {
         }
 
         let device = match request.device_id.as_deref() {
-            Some(device_id) => self
-                .db
-                .get_device(device_id)
-                .await?
-                .unwrap_or_else(|| DeviceProfile::chromecast_sabrina(device_id)),
+            Some(device_id) => match self.db.get_device(device_id).await? {
+                Some(profile) => self.effective_device_profile(profile).await?,
+                None => DeviceProfile::chromecast_sabrina(device_id),
+            },
             None => DeviceProfile::chromecast_sabrina("unknown"),
         };
         let mut candidates = self
@@ -509,11 +1133,11 @@ impl BrainState {
             .collect();
         let cache = self.plugins.check_debrid_cache(&hashes).await;
         for candidate in &mut candidates {
-            if let Some(hash) = &candidate.info_hash {
-                if let Some(provider) = cache.get(hash) {
-                    candidate.cached = true;
-                    candidate.debrid_provider = Some(provider.clone());
-                }
+            if let Some(hash) = &candidate.info_hash
+                && let Some(provider) = cache.get(hash)
+            {
+                candidate.cached = true;
+                candidate.debrid_provider = Some(provider.clone());
             }
         }
         velvet_ranker::rank_candidates(&mut candidates, &device);
@@ -548,19 +1172,67 @@ impl BrainState {
         kind: MediaKind,
         tmdb_hint: Option<u64>,
     ) -> Option<MediaItem> {
-        let cached = self.db.get_catalog_item(media_id).await.ok().flatten();
-        if let Some(item) = &cached {
-            if !needs_hydration(item) {
-                return cached;
+        match self.hydrate_details(media_id, kind, tmdb_hint).await? {
+            Hydration::Ready(item) => Some(item),
+            Hydration::Fetched { merged, marker } => self.finish_hydration(merged, &marker).await,
+        }
+    }
+
+    /// [`Self::hydrate_media_item`] that returns as soon as TMDb details are
+    /// merged (ids/year are final at that point) and finishes artwork
+    /// materialization + persistence in the background.
+    async fn hydrate_media_item_ids_first(
+        self: &Arc<Self>,
+        media_id: &str,
+        kind: MediaKind,
+        tmdb_hint: Option<u64>,
+    ) -> Option<MediaItem> {
+        match self.hydrate_details(media_id, kind, tmdb_hint).await? {
+            Hydration::Ready(item) => Some(item),
+            Hydration::Fetched { merged, marker } => {
+                let job = format!("hydrate-art:{media_id}");
+                if self.try_begin_job(&job) {
+                    let state = self.clone();
+                    let background = merged.clone();
+                    tokio::spawn(async move {
+                        let _ = state.finish_hydration(background, &marker).await;
+                        state.end_job(&job);
+                    });
+                }
+                Some(merged)
             }
         }
+    }
+
+    async fn finish_hydration(&self, merged: MediaItem, marker: &str) -> Option<MediaItem> {
+        let merged = self
+            .materialize_catalog_items(vec![merged])
+            .await
+            .pop()?;
+        let _ = self.db.upsert_catalog_item(&merged).await;
+        let _ = self.db.kv_set(marker, "1").await;
+        Some(merged)
+    }
+
+    /// Cache check + TMDb details fetch + merge, without artwork work.
+    async fn hydrate_details(
+        &self,
+        media_id: &str,
+        kind: MediaKind,
+        tmdb_hint: Option<u64>,
+    ) -> Option<Hydration> {
+        let cached = self.db.get_catalog_item(media_id).await.ok().flatten();
+        if let Some(item) = &cached
+            && !needs_hydration(item)
+        {
+            return cached.map(Hydration::Ready);
+        }
         let marker = format!("hydrated:{media_id}");
-        if cached.is_some() {
-            if let Ok(Some((_, updated_at))) = self.db.kv_get_with_updated_at(&marker).await {
-                if velvet_db::is_fresh(updated_at, chrono::Utc::now(), 24 * 3600) {
-                    return cached;
-                }
-            }
+        if cached.is_some()
+            && let Ok(Some((_, updated_at))) = self.db.kv_get_with_updated_at(&marker).await
+            && velvet_db::is_fresh(updated_at, chrono::Utc::now(), 24 * 3600)
+        {
+            return cached.map(Hydration::Ready);
         }
         let tmdb_id = tmdb_hint
             .or_else(|| cached.as_ref().and_then(|c| c.ids.tmdb))
@@ -570,7 +1242,7 @@ impl BrainState {
                     .and_then(|(_, raw)| raw.parse::<u64>().ok())
             });
         let Some(tmdb_id) = tmdb_id else {
-            return cached;
+            return cached.map(Hydration::Ready);
         };
         let feed = format!("details:{}:{tmdb_id}", kind.tmdb_path());
         let detailed = match self.plugins.fetch_feed(&feed, 1).await {
@@ -581,16 +1253,10 @@ impl BrainState {
             }
         };
         let Some(detailed) = detailed else {
-            return cached;
+            return cached.map(Hydration::Ready);
         };
         let merged = merge_hydrated(cached, detailed, media_id, kind);
-        let merged = self
-            .materialize_catalog_items(vec![merged])
-            .await
-            .pop()?;
-        let _ = self.db.upsert_catalog_item(&merged).await;
-        let _ = self.db.kv_set(&marker, "1").await;
-        Some(merged)
+        Some(Hydration::Fetched { merged, marker })
     }
 
     pub async fn upsert_progress(&self, progress: WatchProgress) -> Result<()> {
@@ -598,6 +1264,43 @@ impl BrainState {
         self.hub.broadcast_progress(&progress);
         Ok(())
     }
+}
+
+fn device_override_key(id: &str) -> String {
+    format!("device_profile_override:{id}")
+}
+
+// Keep persisted overrides independent of the hardware defaults reported by a TV.
+macro_rules! device_fields {
+    ($field:ident, $($args:ident),+) => {
+        $field!($($args),+; name, model, max_width, max_height, supports_hevc, supports_av1,
+            supports_dolby_vision, supports_hdr10, audio_output, max_bitrate_mbps);
+    };
+}
+
+fn merge_device_patch(current: &mut DeviceProfilePatchRequest, patch: DeviceProfilePatchRequest) {
+    macro_rules! merge {
+        ($target:ident, $source:ident; $($field:ident),+ $(,)?) => {
+            $(if $source.$field.is_some() { $target.$field = $source.$field; })+
+        };
+    }
+    device_fields!(merge, current, patch);
+}
+
+fn apply_device_patch(profile: &mut DeviceProfile, patch: DeviceProfilePatchRequest) {
+    macro_rules! apply {
+        ($target:ident, $source:ident; $($field:ident),+ $(,)?) => {
+            $(if let Some(value) = $source.$field { $target.$field = value; })+
+        };
+    }
+    device_fields!(apply, profile, patch);
+}
+
+enum Hydration {
+    /// Cached item is complete (or recently re-checked): nothing to do.
+    Ready(MediaItem),
+    /// Fresh TMDb details merged; artwork + persistence still pending.
+    Fetched { merged: MediaItem, marker: String },
 }
 
 fn non_blank(value: Option<&str>) -> bool {
@@ -701,12 +1404,18 @@ pub fn refine_ranked_candidates(
             candidates.retain(|_| keep.next().unwrap_or(false));
         }
     }
+    let mut penalized = false;
     for candidate in &mut candidates {
         if is_legacy_release(&candidate.raw_title, candidate.filename.as_deref()) {
             candidate.score = candidate.score.saturating_sub(LEGACY_CONTAINER_PENALTY);
+            penalized = true;
         }
     }
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.score));
+    // Input arrives score-sorted from the ranker and `retain` keeps order, so
+    // re-sort (stable, same result) only when a penalty changed a score.
+    if penalized || !candidates.is_sorted_by_key(|c| std::cmp::Reverse(c.score)) {
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.score));
+    }
     candidates
 }
 
@@ -779,10 +1488,7 @@ fn movie_candidate_matches_tokens(
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    bool::from(a.ct_eq(b))
 }
 
 /// 256 random bits derived from OS CSPRNG bytes via `uuid::Uuid::new_v4`, hex.
@@ -825,14 +1531,24 @@ pub fn infer_lan_url(bind_addr: &str) -> String {
             .map(|(host, _)| host.trim_matches(['[', ']']).to_string())
             .unwrap_or_else(|| "127.0.0.1".into())
     };
-    format!("http://{host}:{port}")
+    if host.contains(':') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    }
 }
 
 fn generate_pair_code() -> String {
+    format!("{:06}", pairing_entropy() % 1_000_000)
+}
+
+fn generate_tv_pair_code() -> String {
+    format!("{:08}", pairing_entropy() % 100_000_000)
+}
+
+fn pairing_entropy() -> u32 {
     let id = uuid::Uuid::new_v4();
-    let bytes = id.as_bytes();
-    let value = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % 1_000_000;
-    format!("{value:06}")
+    u32::from_be_bytes(id.as_bytes()[..4].try_into().unwrap())
 }
 
 #[cfg(test)]
@@ -974,6 +1690,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolve_diagnostics_keep_newest_32_attempts() {
+        let dir =
+            std::env::temp_dir().join(format!("velvet-resolve-trace-{}", uuid::Uuid::new_v4()));
+        let brain = Arc::new(
+            BrainState::new(
+            BrainConfig {
+                data_dir: dir.clone(),
+                plugins_dir: dir.join("plugins"),
+                ..Default::default()
+            },
+            SecretConfig::default(),
+        )
+        .await
+        .unwrap(),
+        );
+        for id in 0..35 {
+            let result = brain
+                .resolve_streams(StreamResolveRequest {
+                    media_id: format!("movie:{id}"),
+                    ids: velvet_proto::ExternalIds {
+                        imdb: Some("tt1234567".into()),
+                        ..Default::default()
+                    },
+                    kind: MediaKind::Movie,
+                    title: "Trace title".into(),
+                    year: None,
+                    season: None,
+                    episode: None,
+                    device_id: None,
+                })
+                .await
+                .unwrap();
+            assert!(result.candidates.is_empty());
+        }
+        let traces = brain.resolve_traces();
+        assert_eq!(traces.len(), 32);
+        assert_eq!(traces[0].media_id, "movie:34");
+        assert_eq!(traces[31].media_id, "movie:3");
+        assert_eq!(traces[0].candidate_count, 0);
+        assert_eq!(traces[0].cached_count, 0);
+        assert!(traces[0].error.is_some());
+        drop(brain);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn tmdb_get_text_uses_bearer_for_v4_jwt_and_query_for_v3_key() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1049,6 +1811,38 @@ mod tests {
         assert!(raw_v3.contains("language=en-US"), "{raw_v3}");
         assert!(!raw_v3.to_ascii_lowercase().contains("authorization:"), "{raw_v3}");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn search_results_get_final_artwork_paths_without_waiting_for_downloads() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("velvet-defer-{}-{nanos}", std::process::id()));
+        let config = BrainConfig { data_dir: dir.clone(), plugins_dir: dir.join("plugins"), ..Default::default() };
+        let state = Arc::new(BrainState::new(config, SecretConfig::default()).await.unwrap());
+        let mut found = item("movie:5", MediaKind::Movie);
+        // Unresolvable host: a blocking materialization would take the full
+        // DNS/connect timeout; the deferred path answers instantly.
+        let poster = "https://velvet-test.invalid/poster.jpg";
+        found.poster_path = Some(poster.into());
+        found.backdrop_path = Some("https://velvet-test.invalid/backdrop.jpg".into());
+        found.clearlogo_path = Some("/api/v1/artwork/clearlogo/already-local.webp".into());
+        let started = Instant::now();
+        let out = state.defer_catalog_items(vec![found]).await;
+        assert!(started.elapsed() < Duration::from_millis(50));
+        let expected = brain_artwork_path(ArtworkVariant::Poster, &sha256_hex(poster.as_bytes()));
+        assert_eq!(out[0].poster_path.as_deref(), Some(expected.as_str()));
+        assert!(out[0].backdrop_path.as_deref().unwrap().starts_with("/api/v1/artwork/backdrop/"));
+        assert_eq!(out[0].clearlogo_path.as_deref(), Some("/api/v1/artwork/clearlogo/already-local.webp"));
+        // The artwork route can fetch it through on first request.
+        let key = format!("poster/{}", sha256_hex(poster.as_bytes()));
+        assert_eq!(state.pending_artwork.lock().unwrap().get(&key).map(String::as_str), Some(poster));
+        // New to the catalog: stored immediately so detail lookups find it.
+        let stored = state.db.get_catalog_item("movie:5").await.unwrap().unwrap();
+        assert_eq!(stored.poster_path.as_deref(), Some(expected.as_str()));
         let _ = std::fs::remove_dir_all(dir);
     }
 

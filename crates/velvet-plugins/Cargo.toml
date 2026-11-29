@@ -7,13 +7,17 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 futures.workspace = true
+memchr.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 velvet-proto = { path = "../velvet-proto" }
+sha2.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+# Tests build tiny modules from WAT text.
+wasmtime = { workspace = true, features = ["wat"] }

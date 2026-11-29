@@ -7,6 +7,7 @@ members = [
     "crates/velvet-artwork",
     "crates/velvet-plugins",
     "crates/velvet-brain",
+    "crates/velvet-mcp",
 ]
 
 [workspace.package]
@@ -27,10 +28,30 @@ serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 toml = "1"
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "compression-br", "compression-zstd"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-turso = "0.8"
+# No mimalloc global allocator (it hoarded ~330 MB RSS in the brain) and no
+# tantivy FTS: velvet-db only uses core SQL + json_extract.
+turso = { version = "0.8", default-features = false }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
-wasmtime = { version = "51", features = ["component-model", "async"] }
+# Only what the plugin host uses: Cranelift JIT, async component model,
+# pooling allocator. No GC proposals, debug/coredump/addr2line/demangle,
+# profiling, WAT parser (tests opt back in), or the on-disk `cache` crate
+# (velvet-plugins keeps its own `.cwasm` cache).
+wasmtime = { version = "51", default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+    "component-model",
+    "async",
+    "pooling-allocator",
+] }
+memchr = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

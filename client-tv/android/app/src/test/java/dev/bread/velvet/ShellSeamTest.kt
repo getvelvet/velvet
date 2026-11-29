@@ -2,6 +2,7 @@ package dev.bread.velvet
 
 import android.content.Intent
 import android.os.Looper
+import android.view.ViewGroup
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -95,6 +96,7 @@ class ShellSeamTest {
     }
 
     private val server = MockWebServer()
+    private val identity = TestBrainIdentity()
     private val requests = CopyOnWriteArrayList<Pair<String, String>>()
     private val engine = RecordingEngine()
     private lateinit var controller: ActivityController<MainActivity>
@@ -112,10 +114,14 @@ class ShellSeamTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
-                if (path == "/ws/remote") return MockResponse().setResponseCode(404)
+                if (path == "/ws/remote") return websocketResponse()
+                if (path == "/api/v1/identity/challenge") {
+                    return identity.challenge(request.body.readUtf8(), requireAuth = false)
+                }
                 requests += "${request.method} $path" to request.body.readUtf8()
                 return when {
                     path == "/api/v1/discovery" -> json("""{"categories":[]}""")
+                    path == "/api/v1/home" -> json(HOME)
                     path == "/api/v1/pairing" -> pairingReply()
                     path.startsWith("/api/v1/search") -> json("[]")
                     path == "/api/v1/streams/resolve" -> resolveReply()
@@ -140,7 +146,12 @@ class ShellSeamTest {
                 .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
         ).setup()
         activity = controller.get()
-        await("discovery") { saw("GET /api/v1/discovery") }
+        val root = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ViewGroup
+        await("verified Brain boot") {
+            val fallback = (0 until root.childCount)
+                .firstNotNullOfOrNull { root.getChildAt(it) as? VelvetFallbackView }
+            saw("GET /api/v1/discovery") && fallback?.state?.library != null && fallback.state.pairCode != null
+        }
         activity.engine = engine
     }
 

@@ -7,6 +7,9 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -176,5 +179,99 @@ class ArtworkOrderTest {
         assertEquals(emptyList<String>(), queue.add("n3", size = 100))
         queue.clear()
         assertEquals(emptyList<String>(), queue.add("n4", size = 100))
+    }
+
+    @Test
+    fun directBufferPoolReusesBucketsAndQueueReleasesOnEvictReplaceAndClear() {
+        val pool = DirectBufferPool(maxPooledBytes = 8L * 1024 * 1024)
+        val first = pool.acquire(540 * 1024)
+        assertTrue("Pooled buffer must be direct", first.isDirect)
+        assertEquals(DirectBufferPool.BUCKET_SMALL, first.capacity())
+        assertEquals(540 * 1024, first.remaining())
+        pool.release(first)
+        assertEquals(1, pool.pooledCount)
+
+        val reused = pool.acquire(300 * 1024)
+        assertSame("Pool should recycle small direct buffer", first, reused)
+        assertEquals(0, pool.pooledCount)
+
+        // Queue releases buffers back to pool on replace, eviction, and clear.
+        val queue = PendingTextureQueue(capacity = 2)
+        fun offerPooled(key: String, bytes: Int, priority: Boolean = false) {
+            val buf = pool.acquire(bytes)
+            queue.offer(
+                PendingTexture(key, 1, 1, buf, bytes, ArtVariant.POSTER.ordinal, priority) {
+                    pool.release(buf)
+                },
+            )
+        }
+        pool.release(reused)
+        assertEquals(1, pool.pooledCount)
+
+        offerPooled("a", 500 * 1024) // takes reused small buffer
+        assertEquals(0, pool.pooledCount)
+        offerPooled("a", 500 * 1024) // replaces "a" -> old buffer returned to pool
+        assertEquals(1, pool.pooledCount)
+        offerPooled("b", 500 * 1024)
+        offerPooled("c", 500 * 1024) // evicts "a" -> buffer returned to pool
+        assertEquals(1, pool.pooledCount)
+        queue.clear() // releases "b" and "c" -> all 3 back in pool
+        assertEquals(3, pool.pooledCount)
+    }
+
+    @Test
+    fun pollWithinBudgetPeeksBeforePollingToPreventBackdropOvershoot() {
+        val queue = PendingTextureQueue()
+        val posterBytes = 540 * 1024 // ~0.53 MiB
+        val backdropBytes = 1280 * 720 * 4 // ~3.52 MiB
+        val budget = VelvetEngineView.UPLOAD_BYTES_PER_FRAME // 4 MiB
+
+        queue.add("poster1", priority = true, size = posterBytes)
+        queue.add("backdrop1", priority = true, size = backdropBytes)
+        queue.add("poster2", priority = true, size = posterBytes)
+
+        // Frame 1: poster1 fits; remaining is ~3.47 MiB, so 3.52 MiB backdrop must NOT be polled this frame!
+        var uploaded = 0
+        var count = 0
+        val frame1 = mutableListOf<String>()
+        while (true) {
+            val next = queue.pollWithinBudget(budget - uploaded, forceOne = count == 0) ?: break
+            frame1 += next.key
+            uploaded += next.byteCount
+            count++
+        }
+        assertEquals(listOf("poster1"), frame1)
+        assertEquals("backdrop1", queue.peek()?.key)
+
+        // Frame 2: backdrop1 fits as first texture; poster2 (~0.53 MiB) exceeds remaining (~0.48 MiB) so waits.
+        uploaded = 0
+        count = 0
+        val frame2 = mutableListOf<String>()
+        while (true) {
+            val next = queue.pollWithinBudget(budget - uploaded, forceOne = count == 0) ?: break
+            frame2 += next.key
+            uploaded += next.byteCount
+            count++
+        }
+        assertEquals(listOf("backdrop1"), frame2)
+        assertEquals("poster2", queue.peek()?.key)
+
+        // Oversized single texture still uploads when forceOne = true so queue never starves.
+        queue.clear()
+        queue.add("huge", priority = true, size = budget + 1024)
+        assertNull(queue.pollWithinBudget(budget, forceOne = false))
+        assertEquals("huge", queue.pollWithinBudget(budget, forceOne = true)?.key)
+    }
+
+    @Test
+    fun pausingArtworkLoaderHaltsQueuedDecodesAndResumingDrainsThem() {
+        loader.setPaused(true)
+        loader.prefetch(names("paused", 1..4).map(::art))
+        Thread.sleep(150)
+        assertEquals(emptyList<String>(), decoded.toList())
+
+        loader.setPaused(false)
+        await("resumed decodes") { decoded.size == 4 }
+        assertEquals(names("paused", 1..4).toSet(), decoded.toSet())
     }
 }

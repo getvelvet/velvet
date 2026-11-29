@@ -1,28 +1,87 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use velvet_brain::config;
 use velvet_brain::{BrainState, http};
+use velvet_brain::{cli, config};
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "velvet_brain=info,tower_http=info".into()),
-        )
-        .init();
-
-    let cli = match config::parse_cli(std::env::args().skip(1)) {
-        Ok(cli) => cli,
+fn main() -> std::process::ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let wants_json = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json");
+    let invocation = match args
+        .into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| anyhow::anyhow!("arguments must be UTF-8"))
+        })
+        .collect::<Result<Vec<_>>>()
+        .and_then(|args| cli::Invocation::parse(&args))
+    {
+        Ok(invocation) => invocation,
         Err(err) => {
-            eprintln!("{err:#}");
-            std::process::exit(2);
+            cli::print_error(wants_json, true, &err);
+            return 2.into();
         }
     };
+
+    let json = invocation.json;
+    let serving = matches!(invocation.command, cli::Command::Serve(_));
+    let log_to_stderr = json || !serving;
+    let filter = if serving {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "velvet_brain=info,tower_http=info".into())
+    } else {
+        // Keep dependency-level protocol traces off for commands that handle secrets.
+        "off,velvet_brain=info,velvet_plugins=warn".into()
+    };
+    tracing_subscriber::fmt()
+        .with_writer(move || -> Box<dyn std::io::Write> {
+            if log_to_stderr {
+                Box::new(std::io::stderr())
+            } else {
+                Box::new(std::io::stdout())
+            }
+        })
+        .with_env_filter(filter)
+        .init();
+
+    let mut runtime = if serving {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    let result = runtime
+        .enable_all()
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|runtime| {
+            runtime.block_on(async move {
+                match invocation.command {
+                    cli::Command::Serve(options) => serve(options, json).await,
+                    _ => invocation.run().await,
+                }
+            })
+        });
+    match result {
+        Ok(code) => code.into(),
+        Err(err) => {
+            cli::print_error(json, false, &err);
+            1.into()
+        }
+    }
+}
+
+async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
     let loaded = config::load(&cli)?;
+    let listener = tokio::net::TcpListener::bind(&loaded.brain.bind_addr).await?;
     let state = Arc::new(BrainState::new(loaded.brain, loaded.secrets).await?);
     state.initialize().await?;
+    #[cfg(unix)]
+    listen_for_reload(state.clone());
+    // Background, throttled: legacy lossless artwork -> JPEG q84 in place.
+    state.spawn_maintenance();
 
     if state.config.warm_interval_mins > 0 {
         let warm_state = state.clone();
@@ -39,11 +98,65 @@ async fn main() -> Result<()> {
         });
     }
 
-    let listener = tokio::net::TcpListener::bind(&state.config.bind_addr).await?;
+    let addr = listener.local_addr()?;
+    state.note_bound_addr(addr);
+    let pairing = state.pairing_info();
+    match state.write_first_run_setup_link().await {
+        Ok(Some(path)) => {
+            tracing::info!(path = %path.display(), "run velvet-brain setup-url to mint a setup link");
+        }
+        Ok(None) => {}
+        Err(err) => tracing::warn!(error = %err, "could not write the first-run setup link"),
+    }
     tracing::info!(
-        bind = %state.config.bind_addr,
-        lan_url = %state.pairing_info().lan_url,
+        bind = %addr,
+        lan_url = %pairing.lan_url,
+        fingerprint = %state.identity_fingerprint(),
         "velvet brain listening"
     );
-    http::serve(listener, state).await
+    if json {
+        cli::print(
+            true,
+            serde_json::json!({
+                "status": "listening", "bind": addr, "lan_url": pairing.lan_url
+            }),
+            None,
+        )?;
+        // The startup receipt has already been written to stdout.
+        if let Err(error) = http::serve(listener, state).await {
+            tracing::error!(%error, "brain stopped");
+            return Ok(1);
+        }
+        return Ok(0);
+    }
+    http::serve(listener, state).await.map(|()| 0)
+}
+
+#[cfg(unix)]
+fn listen_for_reload(state: Arc<BrainState>) {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut hangup = match signal(SignalKind::hangup()) {
+        Ok(signal) => signal,
+        Err(err) => {
+            tracing::warn!(error = %err, "SIGHUP credential reload unavailable");
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        while hangup.recv().await.is_some() {
+            let reload_state = state.clone();
+            match tokio::task::spawn_blocking(move || reload_state.reload_secrets_from_disk()).await
+            {
+                Ok(Ok(())) => {
+                    state.persist_setup_completed_if_ready().await;
+                    tracing::info!("provider credentials reloaded");
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "could not reload provider credentials")
+                }
+                Err(err) => tracing::warn!(error = %err, "credential reload task failed"),
+            }
+        }
+    });
 }

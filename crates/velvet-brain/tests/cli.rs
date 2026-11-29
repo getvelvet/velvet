@@ -1,0 +1,910 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Json;
+use axum::Router;
+use axum::extract::RawQuery;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use uuid::Uuid;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("velvet-cli-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_velvet-brain"));
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("VELVET_") {
+                command.env_remove(key);
+            }
+        }
+        command
+            .args(args)
+            .current_dir(&self.0)
+            .env("HOME", &self.0)
+            .env("XDG_CONFIG_HOME", self.path(".config"))
+            .env("RUST_LOG", "error")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn run(&self, args: &[&str]) -> Output {
+        tokio::time::timeout(Duration::from_secs(20), self.command(args).output())
+            .await
+            .expect("CLI timed out")
+            .expect("could not start CLI")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn parsed(output: &Output, code: i32) -> Value {
+    let out = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stdout: {out}\nstderr: {err}"
+    );
+    let value = serde_json::from_str::<Value>(&out)
+        .unwrap_or_else(|error| panic!("{error}: stdout: {out}\nstderr: {err}"));
+    assert!(value.is_object());
+    value
+}
+
+struct Mock {
+    url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Mock {
+    async fn serve(router: Router) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Self { url, task }
+    }
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn global_help_version_and_usage_errors() {
+    let dir = Scratch::new();
+    let usage = dir.run(&["--help"]).await;
+    assert!(usage.status.success());
+    assert!(String::from_utf8_lossy(&usage.stdout).contains("doctor"));
+    assert!(parsed(&dir.run(&["--json", "-V"]).await, 0)["version"].is_string());
+    let help = parsed(&dir.run(&["tv", "sideload", "--help", "--json"]).await, 0);
+    assert!(help["help"].as_str().unwrap().contains("--apk"));
+    for args in [
+        vec!["--json", "unknown"],
+        vec!["auth", "trakt", "--client-secret=my-test-secret", "--json"],
+        vec!["mcp", "--token", "my-test-secret", "--json"],
+        vec!["mcp", "--setup-token=my-test-secret", "--json"],
+        vec!["import", "json", "-", "--token=my-test-secret", "--json"],
+        vec!["service", "install", "--systemd", "--launchd", "--json"],
+        vec!["tv", "sideload", "tv:0", "--json"],
+        vec![
+            "setup-url",
+            "--brain",
+            "https://my-test-secret@example.com",
+            "--json",
+        ],
+    ] {
+        let output = dir.run(&args).await;
+        assert_eq!(parsed(&output, 2)["code"], "usage_error");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("my-test-secret"));
+    }
+}
+
+#[tokio::test]
+async fn implicit_and_explicit_serve_preserve_flags_and_emit_a_startup_receipt() {
+    let dir = Scratch::new();
+    fs::write(
+        dir.path("local.toml"),
+        "[brain]\nenable_mdns=false\n[catalog]\nwarm_interval_mins=0\n",
+    )
+    .unwrap();
+    let mut previous_admin = None;
+    for prefix in [&[][..], &["serve"][..]] {
+        let mut args = prefix.to_vec();
+        args.extend([
+            "--json",
+            "--config",
+            "local.toml",
+            "--bind",
+            "127.0.0.1:0",
+            "--data-dir",
+            "local-data",
+            "--plugins-dir",
+            "local-plugins",
+            "--no-web-remote",
+        ]);
+        let mut command = dir.command(&args);
+        let mut process = command
+            .env("RUST_LOG", "velvet_brain=info")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(process.stdout.take().unwrap()).lines();
+        let receipt = tokio::time::timeout(Duration::from_secs(20), stdout.next_line())
+            .await
+            .expect("serve did not start")
+            .unwrap()
+            .expect("serve exited");
+        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt["status"], "listening");
+        let bind = receipt["bind"].as_str().unwrap();
+        assert!(bind.starts_with("127.0.0.1:") && !bind.ends_with(":0"));
+        let remote = reqwest::get(format!("http://{bind}/remote")).await.unwrap();
+        assert!(
+            remote
+                .text()
+                .await
+                .unwrap()
+                .contains("The web remote is disabled")
+        );
+        assert!(dir.path("local-data").is_dir());
+        let admin = fs::read_to_string(dir.path("local-data/admin.token")).unwrap();
+        assert_eq!(admin.len(), 64);
+        assert!(admin.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(Some(&admin), previous_admin.as_ref());
+        previous_admin = Some(admin);
+        let setup_url = fs::read_to_string(dir.path("local-data/first-run-setup.url")).unwrap();
+        let setup_token = setup_url.split_once("#setup?token=").unwrap().1;
+        assert_eq!(setup_token.len(), 64);
+        process.kill().await.unwrap();
+        assert!(stdout.next_line().await.unwrap().is_none());
+        let mut logs = String::new();
+        process
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut logs)
+            .await
+            .unwrap();
+        assert!(logs.contains("first-run-setup.url"));
+        assert!(!logs.contains(setup_token));
+    }
+}
+
+#[tokio::test]
+async fn init_scaffolds_once_concurrently_and_repairs_only_permissions() {
+    let dir = Scratch::new();
+    let args = ["--config", "nested/config/velvet.toml", "--json", "init"];
+    let (one, two) = tokio::join!(dir.run(&args), dir.run(&args));
+    let one = parsed(&one, 0);
+    let two = parsed(&two, 0);
+    assert_ne!(one["created_config"], two["created_config"]);
+    assert_ne!(one["created_secrets"], two["created_secrets"]);
+    let secrets = dir.path("nested/config/secrets.toml");
+    assert_eq!(one["secrets_path"], json!(secrets));
+    assert_eq!(fs::metadata(&secrets).unwrap().len(), 0);
+    let config = dir.path("nested/config/velvet.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    assert!(original.contains("Velvet Brain"));
+    assert!(one["lan_url"].as_str().unwrap().starts_with("http://"));
+
+    fs::write(&config, format!("# keep comment\n{original}")).unwrap();
+    fs::write(&secrets, "tmdb_api_key = 'test-key-keep'\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&secrets, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let output = dir.run(&args).await;
+    let report = parsed(&output, 0);
+    assert_eq!(report["created_config"], false);
+    assert_eq!(report["created_secrets"], false);
+    assert!(
+        fs::read_to_string(config)
+            .unwrap()
+            .starts_with("# keep comment")
+    );
+    assert!(
+        fs::read_to_string(&secrets)
+            .unwrap()
+            .contains("test-key-keep")
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("test-key-keep"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(secrets).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
+}
+
+#[tokio::test]
+async fn config_preserves_comments_and_resolves_effective_values_without_loading_secrets() {
+    let dir = Scratch::new();
+    fs::write(
+        dir.path("velvet.toml"),
+        "# file\n[brain]\nname = 'Old' # description\n\n[unknown]\nnumber = 10\n",
+    )
+    .unwrap();
+    let secrets = "(invalid with test-key-keep";
+    fs::write(dir.path("secrets.toml"), secrets).unwrap();
+    let (one, two) = tokio::join!(
+        dir.run(&["config", "set", "brain.name", "Living Room", "--json"]),
+        dir.run(&["config", "set", "catalog.warm_interval_mins", "0", "--json"]),
+    );
+    assert_eq!(parsed(&one, 0)["value"], "Living Room");
+    assert_eq!(parsed(&two, 0)["value"], 0);
+    let stored = fs::read_to_string(dir.path("velvet.toml")).unwrap();
+    assert!(stored.contains("# description") && stored.contains("[unknown]"));
+    let effective = parsed(&dir.run(&["config", "get", "--json"]).await, 0);
+    assert_eq!(effective["brain"]["name"], "Living Room");
+    assert_eq!(effective["catalog"]["warm_interval_mins"], 0);
+    assert!(effective.get("unknown").is_none());
+    let env = dir
+        .command(&["config", "get", "brain.name", "--json"])
+        .env("VELVET_BRAIN_NAME", "Override")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        parsed(&env, 0),
+        json!({"key":"brain.name","value":"Override"})
+    );
+    for (key, value) in [
+        ("brain.require_auth", "yes"),
+        ("catalog.warm_interval_mins", "-1"),
+        ("brain.bind_addr", "bad"),
+        ("secrets.tmdb_api_key", "test-key-keep"),
+    ] {
+        let invalid = dir.run(&["config", "set", key, value, "--json"]).await;
+        assert_eq!(parsed(&invalid, 2)["code"], "usage_error");
+        assert!(!String::from_utf8_lossy(&invalid.stdout).contains("test-key-keep"));
+    }
+    assert_eq!(fs::read_to_string(dir.path("velvet.toml")).unwrap(), stored);
+    assert_eq!(
+        fs::read_to_string(dir.path("secrets.toml")).unwrap(),
+        secrets
+    );
+}
+
+fn live_diagnostics() -> Value {
+    json!({
+        "version": "test", "brain_name": "Test brain", "uptime_secs": 42,
+        "lan_url": "http://example.test:7420", "tailscale_url": null, "require_auth": false,
+        "needs_setup": false, "ranker": "goose-c",
+        "plugins": [{"id": "tmdb", "name": "TMDb", "version": "1", "roles": ["catalog"]}],
+        "slots": [
+            {"slot": "tmdb", "label": "TMDb", "role": "catalog", "configured": true, "status": "ok"},
+            {"slot": "realdebrid", "label": "Real-Debrid", "role": "debrid", "configured": true, "status": "ok"},
+        ],
+        "devices": [], "recent_resolves": []
+    })
+}
+
+#[tokio::test]
+async fn doctor_merges_live_probe_and_file_permissions() {
+    let dir = Scratch::new();
+    let server = Mock::serve(Router::new().route(
+        "/api/v1/diagnostics",
+        get(|query: RawQuery| async move {
+            assert_eq!(query.0.as_deref(), Some("probe=1"));
+            Json(live_diagnostics())
+        }),
+    ))
+    .await;
+    let setup = dir.run(&["init", "--json"]).await;
+    parsed(&setup, 0);
+    let result = dir
+        .run(&["doctor", "--brain", &server.url, "--probe", "--json"])
+        .await;
+    let report = parsed(&result, 0);
+    assert_eq!(report["brain_reachable"], true);
+    assert_eq!(report["secrets_permissions_ok"], true);
+    assert_eq!(report["brain_name"], "Test brain");
+    assert_eq!(report["uptime_secs"], 42);
+    assert_eq!(report["next_steps"], json!([]));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path("secrets.toml"), fs::Permissions::from_mode(0o644)).unwrap();
+        let result = dir
+            .run(&["doctor", "--brain", &server.url, "--probe", "--json"])
+            .await;
+        let report = parsed(&result, 1);
+        assert_eq!(report["secrets_permissions_ok"], false);
+        assert!(report["next_steps"].to_string().contains("0600"));
+        assert_eq!(
+            fs::metadata(dir.path("secrets.toml"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+    }
+}
+
+#[tokio::test]
+async fn doctor_offline_uses_config_and_never_echoes_credentials() {
+    let dir = Scratch::new();
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reserved.local_addr().unwrap().port();
+    drop(reserved);
+    fs::write(
+        dir.path("velvet.toml"),
+        format!("[brain]\nname='Offline'\nbind_addr='127.0.0.1:{port}'\n"),
+    )
+    .unwrap();
+    fs::write(dir.path("secrets.toml"), "tmdb_api_key='test-key-keep'\n").unwrap();
+    let offline = dir.run(&["doctor", "--json"]).await;
+    let report = parsed(&offline, 1);
+    assert_eq!(report["brain_name"], "Offline");
+    assert_eq!(report["brain_reachable"], false);
+    assert_eq!(report["needs_setup"], true);
+    assert!(
+        report["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|slot| slot["slot"] == "tmdb"
+                && slot["configured"] == true
+                && slot["status"] == "unchecked")
+    );
+    assert!(
+        report["next_steps"]
+            .to_string()
+            .contains("velvet-brain serve")
+    );
+    assert!(report["next_steps"].to_string().contains("auth realdebrid"));
+    assert!(!String::from_utf8_lossy(&offline.stdout).contains("test-key-keep"));
+    assert!(!String::from_utf8_lossy(&offline.stderr).contains("test-key-keep"));
+}
+
+#[tokio::test]
+async fn auth_no_wait_and_wait_use_device_session_and_keep_secrets_out_of_output() {
+    let dir = Scratch::new();
+    let polls = Arc::new(Mutex::new(Vec::new()));
+    let tracked = polls.clone();
+    let server = Mock::serve(Router::new()
+        .route("/api/v1/setup/auth/trakt/start", post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["client_id"], "test-app");
+            assert_eq!(body["client_secret"], "test-client-secret");
+            Json(json!({
+                "session_id": "test-session", "user_code": "AA12", "verification_url": "https://example.test/link",
+                "expires_in_secs": 20, "interval_secs": 1, "access_token": "test-access-token"
+            }))
+        }))
+        .route("/api/v1/setup/auth/trakt/poll", post(move |Json(body): Json<Value>| {
+            let tracked = tracked.clone();
+            async move {
+                assert_eq!(body, json!({"session_id":"test-session"}));
+                let mut polls = tracked.lock().unwrap();
+                polls.push(std::time::Instant::now());
+                match polls.len() {
+                    1 => Json(json!({"status":"pending","retry_after_secs":2})),
+                    _ => Json(json!({"status":"authorized","access_token":"test-access-token"})),
+                }
+            }
+        }))
+    ).await;
+    let args = [
+        "auth",
+        "trakt",
+        "--brain",
+        &server.url,
+        "--client-id",
+        "test-app",
+        "--json",
+    ];
+    let mut detached = args.to_vec();
+    detached.push("--no-wait");
+    let output = dir
+        .command(&detached)
+        .env("VELVET_TRAKT_CLIENT_SECRET", "test-client-secret")
+        .output()
+        .await
+        .unwrap();
+    let response = parsed(&output, 0);
+    assert_eq!(response["session_id"], "test-session");
+    assert_eq!(response["provider"], "trakt");
+    assert_eq!(response["verification_url"], "https://example.test/link");
+    assert_eq!(response["user_code"], "AA12");
+    assert_eq!(response["expires_in_secs"], 20);
+    assert_eq!(response["interval_secs"], 1);
+    assert!(polls.lock().unwrap().is_empty());
+
+    let output = dir
+        .command(&args)
+        .env("VELVET_TRAKT_CLIENT_SECRET", "test-client-secret")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        parsed(&output, 0),
+        json!({"provider":"trakt","status":"authorized","configured":true})
+    );
+    let times = polls.lock().unwrap();
+    assert!(times[1].duration_since(times[0]) >= Duration::from_secs(2));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("AA12") && err.contains("https://example.test/link"));
+    for bytes in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("test-client-secret") && !text.contains("test-access-token"));
+    }
+    assert!(!dir.path("secrets.toml").exists());
+}
+
+#[tokio::test]
+async fn auth_denial_and_http_error_are_distinct_failures() {
+    let dir = Scratch::new();
+    let server = Mock::serve(Router::new()
+        .route("/api/v1/setup/auth/realdebrid/start", post(|| async {
+            Json(json!({"session_id":"s","user_code":"code","verification_url":"https://example.test",
+                "expires_in_secs":10,"interval_secs":1}))
+        }))
+        .route("/api/v1/setup/auth/realdebrid/poll", post(|| async {
+            Json(json!({"status":"denied"}))
+        }))
+        .route("/api/v1/setup/auth/trakt/start", post(|| async {
+            (StatusCode::UNAUTHORIZED, Json(json!({"error":"test-echoed-credential"})))
+        }))
+    ).await;
+    let output = dir
+        .run(&["auth", "realdebrid", "--brain", &server.url, "--json"])
+        .await;
+    assert_eq!(
+        parsed(&output, 1),
+        json!({"provider":"realdebrid","status":"denied","configured":false})
+    );
+    let output = dir
+        .run(&["auth", "trakt", "--brain", &server.url, "--json"])
+        .await;
+    assert!(
+        parsed(&output, 1)["error"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 401")
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("test-echoed-credential"));
+}
+
+#[tokio::test]
+async fn setup_url_uses_the_lan_url_from_the_brain() {
+    let dir = Scratch::new();
+    let expected = json!({"token":"setup-token","expires_in_secs":900,
+        "setup_url":"http://brain.test:7420/remote#setup?token=setup-token"});
+    let receipt = expected.clone();
+    let server = Mock::serve(
+        Router::new().route("/api/v1/setup/token", post(move || async { Json(receipt) })),
+    )
+    .await;
+    assert_eq!(
+        parsed(
+            &dir.run(&["setup-url", "--brain", &server.url, "--json"])
+                .await,
+            0
+        ),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn service_print_only_renders_both_platforms_without_writing_files() {
+    let dir = Scratch::new();
+    let config = "config & unusual % name.toml";
+    for (flag, manager, directive) in [
+        ("--systemd", "systemd", "config & unusual %% name.toml"),
+        ("--launchd", "launchd", "config &amp; unusual % name.toml"),
+    ] {
+        let output = dir
+            .run(&[
+                "service",
+                "install",
+                flag,
+                "--print-only",
+                "--config",
+                config,
+                "--json",
+            ])
+            .await;
+        let report = parsed(&output, 0);
+        assert_eq!(report["manager"], manager);
+        assert_eq!(report["print_only"], true);
+        assert!(!Path::new(report["path"].as_str().unwrap()).exists());
+        assert!(report["content"].as_str().unwrap().contains(directive));
+        assert!(!report["commands"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+fn script(path: &Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn service_installs_and_reports_each_systemd_action() {
+    let dir = Scratch::new();
+    script(&dir.path("systemctl"), "#!/bin/sh\n[ \"$2\" != enable ]\n");
+    let output = dir
+        .command(&["service", "install", "--systemd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let report = parsed(&output, 1);
+    assert_eq!(report["installed"], true);
+    assert_eq!(report["started"], false);
+    assert_eq!(report["actions"][0]["exit_code"], 0);
+    assert_eq!(report["actions"][1]["exit_code"], 1);
+    let unit = fs::read_to_string(report["path"].as_str().unwrap()).unwrap();
+    assert!(unit.contains(&format!("WorkingDirectory={}/.", dir.0.display())));
+    assert!(unit.contains(" serve --config "));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tv_handles_missing_adb_and_reports_adb_device_states() {
+    let dir = Scratch::new();
+    let discover = ["tv", "discover", "--json"];
+    let output = dir
+        .command(&discover)
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(parsed(&output, 0)["adb_available"], false);
+    let sideload = ["tv", "sideload", "tv.test", "--json"];
+    let output = dir
+        .command(&sideload)
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let failure = parsed(&output, 1);
+    assert_eq!(failure["code"], "adb_missing");
+    assert!(failure["hint"].as_str().unwrap().contains("Downloader"));
+
+    script(
+        &dir.path("adb"),
+        r#"#!/bin/sh
+case "$1" in
+  version) exit 0 ;;
+  devices) printf 'List of devices attached\ntv.test:5555 unauthorized model:Fire_TV\nusb-123 device model:Another_TV\n' ;;
+  connect) printf 'failed to authenticate to tv.test:5555\n' ;;
+esac
+"#,
+    );
+    fs::write(dir.path("velvet-tv.apk"), "placeholder").unwrap();
+    let output = dir
+        .command(&discover)
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let report = parsed(&output, 0);
+    assert_eq!(report["adb_available"], true);
+    assert_eq!(report["devices"][0]["status"], "unauthorized");
+    assert_eq!(report["devices"][0]["model"], "Fire_TV");
+    assert_eq!(report["devices"][1]["adb_reachable"], true);
+    let output = dir
+        .command(&sideload)
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(parsed(&output, 1)["code"], "adb_unauthorized");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tv_installs_and_starts_the_requested_ipv6_device() {
+    let dir = Scratch::new();
+    script(
+        &dir.path("adb"),
+        r#"#!/bin/sh
+printf '<%s>' "$@" >> adb-args
+printf '\n' >> adb-args
+case "$1" in
+  devices) printf 'List of devices attached\n[::1]:5555 device\n' ;;
+  connect) printf 'connected to [::1]:5555\n' ;;
+  -s)
+    if [ "$5" = broadcast ]; then
+      printf 'Broadcast completed: result=%s\n' "${PROVISION_RESULT:--1}"
+    fi ;;
+esac
+"#,
+    );
+    fs::write(dir.path("local test.apk"), "placeholder").unwrap();
+    let command = |result: &str| {
+        let mut command = dir.command(&[
+            "tv",
+            "sideload",
+            "::1",
+            "--apk",
+            "local test.apk",
+            "--brain-url",
+            "http://brain.test/with;semicolon",
+            "--json",
+        ]);
+        command.env("PATH", &dir.0).env("PROVISION_RESULT", result);
+        command
+    };
+    let rejected = command("-10").output().await.unwrap();
+    assert_eq!(parsed(&rejected, 1)["code"], "provision_failed");
+    assert!(
+        !fs::read_to_string(dir.path("adb-args"))
+            .unwrap()
+            .contains("<start>")
+    );
+    let output = command("-1").output().await.unwrap();
+    assert_eq!(parsed(&output, 0)["launched"], true);
+    let args = fs::read_to_string(dir.path("adb-args")).unwrap();
+    assert!(args.contains("<connect><[::1]:5555>"));
+    assert!(args.contains("<-s><[::1]:5555><install><-r><-d>"));
+    assert!(args.ends_with(concat!(
+        "<-s><[::1]:5555><shell><am><broadcast><-n><dev.bread.velvet/.ProvisioningReceiver>",
+        "<-a><dev.bread.velvet.ACTION_PROVISION><-f><0x20><--es><brain_url><'http://brain.test/with;semicolon'>\n",
+        "<-s><[::1]:5555><shell><am><start><-n><dev.bread.velvet/.MainActivity>\n",
+    )));
+}
+
+#[tokio::test]
+async fn import_redlight_reads_sqlite_and_preserves_watched_precedence() {
+    let dir = Scratch::new();
+    let path = dir.path("watched.db");
+    {
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        for statement in [
+            "CREATE TABLE watched(db_type, media_id, season, episode, last_played, title)",
+            "CREATE TABLE progress(db_type, media_id, season, episode, resume_point, curr_time, last_played, title)",
+            "INSERT INTO watched VALUES ('movie', '12', 9, 9, '2024-01-01 12:00:00', 'Movie'), ('unknown', '4', NULL, NULL, NULL, NULL)",
+            "INSERT INTO progress VALUES ('movie', '12', 9, 9, '0.4', 80, '2024-01-01T12:00:00Z', 'At tie'), ('episode', 'imdb:tt1', '1', 2.5, 0.5, '44.5', '1704110401', NULL)",
+        ] {
+            conn.execute(statement, ()).await.unwrap();
+        }
+    }
+    let original = fs::read(&path).unwrap();
+    let result = dir
+        .run(&[
+            "import",
+            "redlight",
+            "watched.db",
+            "--dry-run",
+            "--dump-json",
+            "history.json",
+            "--json",
+        ])
+        .await;
+    assert_eq!(
+        parsed(&result, 0),
+        json!({"format":"redlight","parsed":4,"imported":0,"skipped":1,"merged":2,"dry_run":true})
+    );
+    let exported: Value =
+        serde_json::from_slice(&fs::read(dir.path("history.json")).unwrap()).unwrap();
+    assert_eq!(exported["items"][0]["media_id"], "movie:12");
+    assert_eq!(exported["items"][0]["title"], "Movie");
+    assert_eq!(exported["items"][0]["season"], Value::Null);
+    assert_eq!(exported["items"][0]["watched"], true);
+    assert_eq!(exported["items"][1]["media_id"], "imdb:tt1");
+    assert_eq!(exported["items"][1]["episode"], 2);
+    assert_eq!(exported["items"][1]["percent"], 50.0);
+    assert_eq!(exported["items"][1]["position_secs"], 44.5);
+    assert_eq!(exported["items"][1]["last_played"], "2024-01-01T12:00:01Z");
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[tokio::test]
+async fn import_json_reads_stdin_and_uploads_at_most_5000_per_batch() {
+    let dir = Scratch::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tracked = seen.clone();
+    let server = Mock::serve(Router::new().route(
+        "/api/v1/progress/batch",
+        post(move |headers: HeaderMap, Json(value): Json<Value>| {
+            let tracked = tracked.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Bearer test-pairing-token");
+                let batch = value["items"].as_array().unwrap();
+                tracked.lock().unwrap().push(batch.len());
+                assert_eq!(
+                    batch[0]["media_id"],
+                    if batch.len() > 1 {
+                        "series:0"
+                    } else {
+                        "series:5000"
+                    }
+                );
+                assert_eq!(batch[0]["watched"], true);
+                assert_eq!(batch[0]["percent"], 95.0);
+                assert_eq!(batch[0]["last_played"], "2024-01-01T00:00:00Z");
+                Json(json!({"received": batch.len(), "upserted": batch.len()-1}))
+            }
+        }),
+    ))
+    .await;
+    let mut input: Vec<_> = (0..=5000)
+        .map(|id| {
+            json!({
+                "media_id": id, "kind": "Anime", "season":1, "episode":2, "title":"Test",
+                "percent": "95", "last_played":"2024-01-01T01:30:00+01:30"
+            })
+        })
+        .collect();
+    input.push(json!(null));
+    input.push(json!({"media_id":0,"kind":"anime","season":1,"episode":2,"percent":2}));
+    let input = serde_json::to_vec(&json!({"items":input})).unwrap();
+    let mut command = dir.command(&[
+        "import",
+        "json",
+        "-",
+        "--brain",
+        &server.url,
+        "--batch-size",
+        "5000",
+        "--json",
+    ]);
+    let mut child = command
+        .env("VELVET_TOKEN", "test-pairing-token")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&input).await.unwrap();
+    let result = child.wait_with_output().await.unwrap();
+    assert_eq!(seen.lock().unwrap().as_slice(), &[5000, 1]);
+    assert_eq!(
+        parsed(&result, 0),
+        json!({"format":"json","parsed":5003,"imported":4999,"skipped":1,"merged":5001,"dry_run":false})
+    );
+}
+
+#[tokio::test]
+async fn auth_offline_uses_local_preflight_and_keeps_detached_sessions_on_the_brain() {
+    let dir = Scratch::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    fs::write(
+        dir.path("velvet.toml"),
+        format!("[brain]\nbind_addr='{address}'\n"),
+    )
+    .unwrap();
+
+    let output = dir.run(&["auth", "trakt", "--json"]).await;
+    assert!(
+        parsed(&output, 1)["error"]
+            .as_str()
+            .unwrap()
+            .contains("application client ID")
+    );
+    let output = dir
+        .run(&["auth", "realdebrid", "--no-wait", "--json"])
+        .await;
+    assert!(
+        parsed(&output, 1)["error"]
+            .as_str()
+            .unwrap()
+            .contains("requires a running brain")
+    );
+    assert!(!dir.path("secrets.toml").exists());
+}
+
+#[tokio::test]
+async fn mcp_subcommand_roundtrips_against_live_brain() {
+    let dir = Scratch::new();
+    let cfg = velvet_brain::config::BrainConfig {
+        data_dir: dir.path("data"),
+        plugins_dir: dir.path("plugins"),
+        secrets_path: dir.path("secrets.toml"),
+        bind_addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    };
+    let state = Arc::new(
+        velvet_brain::BrainState::new(cfg, Default::default())
+            .await
+            .unwrap(),
+    );
+    state.initialize().await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    state.note_bound_addr(addr);
+    let brain_url = format!("http://{addr}");
+    fs::write(
+        dir.path("velvet.toml"),
+        format!("[brain]\nbind_addr='{addr}'\n"),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let _ = velvet_brain::http::serve(listener, state).await;
+    });
+    let setup = parsed(&dir.run(&["setup-url", "--json"]).await, 0);
+    assert_eq!(setup["expires_in_secs"], 900);
+    assert!(setup["setup_url"].as_str().unwrap().starts_with(&brain_url));
+
+    let mut child = dir
+        .command(&["mcp", "--brain", &brain_url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    for req in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"velvet_doctor","arguments":{"probe":false}}}),
+    ] {
+        stdin
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    stdin.flush().await.unwrap();
+    drop(stdin);
+
+    let init: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(init["id"], 1);
+    assert_eq!(init["result"]["serverInfo"]["name"], "velvet-mcp");
+
+    let list: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(list["id"], 2);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+
+    let doctor: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(doctor["id"], 3);
+    assert_eq!(doctor["result"]["isError"], false);
+    assert_eq!(doctor["result"]["structuredContent"]["needs_setup"], true);
+    assert!(
+        !doctor["result"]["structuredContent"]["next_steps"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("mcp process did not exit on EOF")
+        .unwrap();
+    assert!(status.success());
+    server.abort();
+}

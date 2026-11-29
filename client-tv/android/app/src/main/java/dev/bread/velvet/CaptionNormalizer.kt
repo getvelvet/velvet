@@ -62,7 +62,7 @@ class CaptionNormalizer {
                     text = null,
                     bitmap = bitmap,
                     band = band,
-                    anchorX = resolveAnchorX(cue),
+                    anchorX = resolveAnchorX(cue, band),
                     positionedY = resolvePositionedY(cue, band),
                     leftAlignedBlock = false,
                     isPositionedSign = band == CaptionBand.POSITIONED,
@@ -73,12 +73,12 @@ class CaptionNormalizer {
 
             val raw = cue.text ?: continue
             val band = resolveBand(cue)
-            val anchorX = resolveAnchorX(cue)
+            val anchorX = resolveAnchorX(cue, band)
             val positionedY = resolvePositionedY(cue, band)
             val isSign = band == CaptionBand.POSITIONED
 
             if (settings.streamStyling == StreamStyling.AS_AUTHORED) {
-                if (raw.toString().isBlank()) continue
+                if (raw.isBlank()) continue
                 items += NormalizedRegion(
                     text = raw,
                     bitmap = null,
@@ -112,7 +112,7 @@ class CaptionNormalizer {
             if (sampledCues >= SPEAKER_SAMPLE_LIMIT) break
             if (cue.bitmap != null) continue
             val text = cue.text ?: continue
-            if (text.toString().isBlank()) continue
+            if (text.isBlank()) continue
             sampledCues++
 
             if (cue.windowColorSet && Color.alpha(cue.windowColor) > 0) {
@@ -226,7 +226,7 @@ class CaptionNormalizer {
 
             val lineStr = builder.substring(lineStart, lineEnd)
             val dashMatch = LEADING_DASH_RE.find(lineStr)
-            if (dashMatch != null) {
+            val updatedLine = if (dashMatch != null) {
                 speakerDashCount++
                 val replaceEnd = lineStart + dashMatch.range.last + 1
                 builder.replace(lineStart, replaceEnd, "– ")
@@ -239,9 +239,11 @@ class CaptionNormalizer {
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
                 }
+                builder.substring(lineStart, lineEnd)
+            } else {
+                lineStr
             }
 
-            val updatedLine = builder.substring(lineStart, lineEnd)
             if (speakerSfxStyling && isSfxLine(updatedLine)) {
                 if (!highContrast) {
                     builder.setSpan(
@@ -329,10 +331,10 @@ class CaptionNormalizer {
         return if (isTop) CaptionBand.TOP else CaptionBand.BOTTOM
     }
 
-    private fun resolveAnchorX(cue: Cue): Float {
+    private fun resolveAnchorX(cue: Cue, band: CaptionBand): Float {
         val pos = cue.position
         if (pos == Cue.DIMEN_UNSET) return 0.5f
-        if (resolveBand(cue) == CaptionBand.POSITIONED) return pos.coerceIn(0.08f, 0.92f)
+        if (band == CaptionBand.POSITIONED) return pos.coerceIn(0.08f, 0.92f)
         return when {
             pos < 0.35f -> 0.30f
             pos > 0.65f -> 0.70f

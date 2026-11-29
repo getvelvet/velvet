@@ -3,7 +3,9 @@
 package dev.bread.velvet
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import android.view.Gravity
 import android.view.SurfaceView
@@ -24,7 +26,9 @@ import androidx.media3.common.util.Util
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -94,6 +98,12 @@ class VelvetPlaybackController(
     private var subtitleLang: SubtitleLanguagePref = SubtitleLanguagePref.DEVICE_DEFAULT
     private var manualSubtitleOverride = false
 
+    /** Codecs, size, drops and the last failure of the feature, for `device_state`. */
+    private val telemetry = PlaybackTelemetryTracker(audioOutput.wire)
+
+    /** The current feature has reached READY once, so it counts as playing cleanly. */
+    private var mediaReady = false
+
     /** Where a boxed trailer sits; null while the video is fullscreen. */
     private var stageBox: PixelBox? = null
 
@@ -105,6 +115,11 @@ class VelvetPlaybackController(
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_READY && mode == Mode.MEDIA && !mediaReady) {
+                mediaReady = true
+                telemetry.onPlayingCleanly()
+                logMediaState("playback_started")
+            }
             if (playbackState == Player.STATE_ENDED) {
                 when (mode) {
                     Mode.MEDIA -> close(ended = true)
@@ -123,6 +138,7 @@ class VelvetPlaybackController(
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             if (videoSize.width == 0 || videoSize.height == 0) return
             videoFrame.setAspectRatio(videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height)
+            if (mode == Mode.MEDIA) telemetry.onVideoSize(videoSize.width, videoSize.height)
         }
 
         override fun onRenderedFirstFrame() {
@@ -144,8 +160,36 @@ class VelvetPlaybackController(
         override fun onPlayerError(error: PlaybackException) {
             Log.w(TAG, "Playback error ${error.errorCodeName}", error)
             val failedMode = mode
+            // A trailer failing says nothing about the feature, so only features are kept.
+            if (failedMode == Mode.MEDIA) {
+                telemetry.onError(PlaybackErrors.describe(error.errorCodeName, error.message, error.cause?.message))
+                logMediaState("playback_error", "error_code" to error.errorCodeName)
+            }
             close(ended = false)
             listener.onPlaybackError(failedMode, error.errorCodeName)
+        }
+    }
+
+    /** Decoder-side facts the player listener does not carry. Features only. */
+    private val analyticsListener = object : AnalyticsListener {
+        override fun onVideoInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime,
+            format: Format,
+            decoderReuseEvaluation: DecoderReuseEvaluation?,
+        ) {
+            if (mode == Mode.MEDIA) telemetry.onVideoFormat(format.sampleMimeType, format.width, format.height)
+        }
+
+        override fun onAudioInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime,
+            format: Format,
+            decoderReuseEvaluation: DecoderReuseEvaluation?,
+        ) {
+            if (mode == Mode.MEDIA) telemetry.onAudioFormat(format.sampleMimeType)
+        }
+
+        override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) {
+            if (mode == Mode.MEDIA) telemetry.onDroppedFrames(droppedFrames)
         }
     }
 
@@ -165,6 +209,8 @@ class VelvetPlaybackController(
         closeCurrentMedia()
         session = next
         mode = Mode.MEDIA
+        mediaReady = false
+        telemetry.startItem()
         prepare(url, mimeType = null, (startPositionSecs * 1000).toLong(), muted = false)
         listener.onPlaybackChanged()
         return true
@@ -282,6 +328,12 @@ class VelvetPlaybackController(
         return "Subtitles: ${format.label ?: languageName(format.language) ?: "Track ${next + 1}"}"
     }
 
+    /**
+     * What the feature is decoding, plus the last feature failure. The same instance comes
+     * back until something changes. Main thread only.
+     */
+    fun currentTelemetry(): PlaybackTelemetry = telemetry.current()
+
     fun snapshot(): Snapshot {
         val p = player
         val active = mode != Mode.IDLE && p != null
@@ -307,6 +359,7 @@ class VelvetPlaybackController(
         stop()
         player?.run {
             removeListener(playerListener)
+            removeAnalyticsListener(analyticsListener)
             release()
         }
         player = null
@@ -320,6 +373,7 @@ class VelvetPlaybackController(
         subtitleLang: SubtitleLanguagePref = this.subtitleLang,
     ) {
         this.audioOutput = audioOutput
+        telemetry.audioOutput = audioOutput.wire
         this.audioLang = audioLang
         this.subtitleDefaultMode = subtitleDefaultMode
         this.subtitleLang = subtitleLang
@@ -328,6 +382,9 @@ class VelvetPlaybackController(
     }
 
     private fun prepare(url: String, mimeType: String?, startPositionMs: Long, muted: Boolean) {
+        if (videoSurface.visibility != View.VISIBLE) {
+            videoSurface.visibility = View.VISIBLE
+        }
         val p = player ?: buildPlayer().also { player = it }
         videoVisible = false
         manualSubtitleOverride = false
@@ -417,10 +474,11 @@ class VelvetPlaybackController(
         // the viewer's language.
         selector.setParameters(applyPreferenceParams(selector.buildUponParameters()).build())
 
-        // TV boxes have little RAM (and AFTDCT31 is 32-bit): cap the buffer by bytes.
+        // TV boxes have little RAM (and AFTDCT31 is 32-bit / 1.7 GB): cap buffer at 40 MiB there.
+        val maxBufferBytes = resolveMaxBufferBytes()
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
-            .setTargetBufferBytes(MAX_BUFFER_BYTES)
+            .setTargetBufferBytes(maxBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
@@ -436,6 +494,7 @@ class VelvetPlaybackController(
             .build()
             .also {
                 it.addListener(playerListener)
+                it.addAnalyticsListener(analyticsListener)
                 it.setVideoSurfaceView(videoSurface)
             }
     }
@@ -449,7 +508,11 @@ class VelvetPlaybackController(
 
     private fun close(ended: Boolean) {
         stage(null)
-        if (mode == Mode.MEDIA) closeCurrentMedia(ended)
+        if (mode == Mode.MEDIA) {
+            closeCurrentMedia(ended)
+            telemetry.endItem()
+            mediaReady = false
+        }
         // Leave IDLE before stop() so the callbacks it triggers see a closed controller.
         mode = Mode.IDLE
         videoVisible = false
@@ -458,8 +521,44 @@ class VelvetPlaybackController(
             stop()
             clearMediaItems()
         }
+        if (videoSurface.visibility != View.GONE) {
+            videoSurface.visibility = View.GONE
+        }
         subtitles.resetTrack()
         listener.onPlaybackChanged()
+    }
+
+    /** A `VelvetState` line about the feature. Never the URL: it can carry debrid tokens. */
+    private fun logMediaState(event: String, vararg extra: Pair<String, Any?>) {
+        val t = telemetry.current()
+        VelvetStateLog.emit(
+            event,
+            "media_id" to session?.context?.mediaId,
+            "title" to session?.title,
+            "video_codec" to t.videoCodec,
+            "audio_codec" to t.audioCodec,
+            "audio_output" to t.audioOutput,
+            "width" to t.width,
+            "height" to t.height,
+            "last_error" to t.lastError,
+            *extra,
+        )
+    }
+
+    private fun resolveMaxBufferBytes(): Int {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val isLowRam = runCatching { am?.isLowRamDevice == true }.getOrDefault(false)
+        val totalMem = runCatching {
+            val info = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(info)
+            info.totalMem
+        }.getOrDefault(0L)
+        return selectMaxBufferBytes(
+            model = Build.MODEL.orEmpty(),
+            is32BitOnly = Build.SUPPORTED_64_BIT_ABIS.isEmpty(),
+            isLowRamDevice = isLowRam,
+            totalMemBytes = totalMem,
+        )
     }
 
     private fun supportedTracks(tracks: Tracks, type: Int): List<Pair<Tracks.Group, Int>> =
@@ -495,7 +594,7 @@ class VelvetPlaybackController(
     private fun languageName(code: String?): String? =
         code?.takeIf { it != "und" }?.let { Locale.forLanguageTag(it).displayLanguage.ifEmpty { it } }
 
-    private companion object {
+    internal companion object {
         val movieAudio: AudioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -503,5 +602,20 @@ class VelvetPlaybackController(
 
         const val TAG = "VelvetPlayback"
         const val MAX_BUFFER_BYTES = 64 * 1024 * 1024
+        const val LOW_RAM_MAX_BUFFER_BYTES = 40 * 1024 * 1024
+        private const val LOW_RAM_TOTAL_BYTES = 2_200L * 1024 * 1024
+
+        fun selectMaxBufferBytes(
+            model: String,
+            is32BitOnly: Boolean,
+            isLowRamDevice: Boolean,
+            totalMemBytes: Long,
+        ): Int {
+            val lowRam = is32BitOnly ||
+                isLowRamDevice ||
+                model.equals("AFTDCT31", ignoreCase = true) ||
+                (totalMemBytes in 1L..LOW_RAM_TOTAL_BYTES)
+            return if (lowRam) LOW_RAM_MAX_BUFFER_BYTES else MAX_BUFFER_BYTES
+        }
     }
 }

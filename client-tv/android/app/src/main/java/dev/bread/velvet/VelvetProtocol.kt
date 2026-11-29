@@ -406,25 +406,44 @@ object StreamPayloads {
      */
     fun prepareForEngine(responseJson: String): String {
         val root = parseObject(responseJson) ?: return responseJson
-        fun ensurePlaceholder(candidate: JSONObject) {
+        return prepareForEngine(root)
+    }
+
+    /**
+     * Same preparation from an already-parsed [JSONObject] without re-parsing the raw string
+     * or mutating [root] (so caller lookups still see every candidate and real `direct_url`s).
+     */
+    fun prepareForEngine(root: JSONObject): String {
+        fun withPlaceholder(candidate: JSONObject): JSONObject {
             val id = candidate.str("id")
-            if (id != null && candidate.str("direct_url") == null) {
-                candidate.put("direct_url", PLACEHOLDER + id)
+            if (id == null || candidate.str("direct_url") != null) return candidate
+            val copy = JSONObject()
+            val keys = candidate.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                copy.put(k, candidate.get(k))
             }
+            copy.put("direct_url", PLACEHOLDER + id)
+            return copy
         }
-        root.optJSONObject("auto_play")?.let(::ensurePlaceholder)
+        val out = JSONObject()
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            out.put(k, root.get(k))
+        }
+        root.optJSONObject("auto_play")?.let { out.put("auto_play", withPlaceholder(it)) }
         val orig = root.optJSONArray("candidates")
         if (orig != null) {
             val trimmed = JSONArray()
             val limit = minOf(orig.length(), MAX_ENGINE_CANDIDATES)
             for (i in 0 until limit) {
                 val candidate = orig.optJSONObject(i) ?: continue
-                ensurePlaceholder(candidate)
-                trimmed.put(candidate)
+                trimmed.put(withPlaceholder(candidate))
             }
-            root.put("candidates", trimmed)
+            out.put("candidates", trimmed)
         }
-        return root.toString()
+        return out.toString()
     }
 
     /** Finds the candidate a `play_stream` command or a remote `stream_id` refers to. */
@@ -653,5 +672,186 @@ object SearchRail {
         val others = home.optJSONArray("rails")?.objects().orEmpty().filter { it.str("id") != ID }
         val ordered = if (lead) listOf(search) + others else others + search
         return home.put("rails", JSONArray(ordered)).toString()
+    }
+}
+
+/**
+ * `velvet_proto::DeviceTelemetry`: what the player is really decoding, carried in
+ * `device_state` so the brain, and any agent asking it, can see codecs, size and failures
+ * without ADB. Built by [PlaybackTelemetryTracker]; a new instance only when something changed.
+ */
+data class PlaybackTelemetry(
+    /** The video sample MIME type, e.g. `video/hevc` or `video/dolby-vision`. */
+    val videoCodec: String? = null,
+    /** The audio sample MIME type, e.g. `audio/ac3` or `audio/eac3-joc`. */
+    val audioCodec: String? = null,
+    /** [AudioOutput.wire]. */
+    val audioOutput: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val droppedFrames: Long = 0,
+    /** `ERROR_CODE_...: detail` from the last failed feature, with URLs and secrets removed. */
+    val lastError: String? = null,
+    /** Wall-clock millis of the last change; 0 for never. */
+    val updatedAtMs: Long = 0,
+) {
+    /**
+     * What `device_state` change detection compares: everything but the timestamp, with the
+     * dropped-frame count bucketed so a slowly rising counter cannot force a send per tick.
+     */
+    val changeKey: String =
+        "$videoCodec|$audioCodec|$audioOutput|${width}x$height|${droppedFrameBucket(droppedFrames)}|$lastError"
+
+    /** Nulls are written out, as in the canonical example; `dropped_frames` never is. */
+    fun toJson(): JSONObject = JSONObject()
+        .put("video_codec", videoCodec ?: JSONObject.NULL)
+        .put("audio_codec", audioCodec ?: JSONObject.NULL)
+        .put("audio_output", audioOutput ?: JSONObject.NULL)
+        .put("width", width ?: JSONObject.NULL)
+        .put("height", height ?: JSONObject.NULL)
+        .put("dropped_frames", droppedFrames.coerceAtLeast(0))
+        .put("last_error", lastError ?: JSONObject.NULL)
+        .put("updated_at", if (updatedAtMs > 0) isoInstant(updatedAtMs) else JSONObject.NULL)
+
+    companion object {
+        /** 0 for none, then one bucket per order of magnitude: 1-9, 10-99, 100-999... */
+        fun droppedFrameBucket(dropped: Long): Int {
+            if (dropped <= 0) return 0
+            var bucket = 1
+            var rest = dropped
+            while (rest >= 10) {
+                rest /= 10
+                bucket++
+            }
+            return bucket
+        }
+
+        /** The proto's `Option<u16>`: anything outside 1..65535 is unknown, not an error. */
+        fun dimension(pixels: Int): Int? = pixels.takeIf { it in 1..65_535 }
+
+        /** RFC 3339 UTC, which chrono's `DateTime<Utc>` parses: `2026-11-28T18:00:00Z`. */
+        fun isoInstant(epochMs: Long): String = Instant.ofEpochMilli(epochMs).toString()
+    }
+}
+
+/** Short, log-safe descriptions of playback failures. */
+object PlaybackErrors {
+    private const val MAX_CHARS = 200
+    private val URL = Regex("""(?i)\b(?:https?|wss?|rtmp|ftp)://\S+""")
+    private val SECRET = Regex("""(?i)\b(token|access_token|apikey|api_key|key|auth|password|secret|sig|signature)=[^\s&;,]+""")
+    private val WHITESPACE = Regex("""\s+""")
+
+    /**
+     * `ERROR_CODE_IO_BAD_HTTP_STATUS: Response code: 403`. Stream URLs carry debrid tokens,
+     * so URLs and `key=value` secrets are removed before anything is kept or logged.
+     */
+    fun describe(codeName: String, vararg details: String?): String {
+        val detail = details.asSequence()
+            .filterNotNull()
+            .map { sanitize(it) }
+            .filter { it.isNotEmpty() && it != codeName }
+            .distinct()
+            .joinToString(" · ")
+        val text = if (detail.isEmpty()) codeName else "$codeName: $detail"
+        return if (text.length <= MAX_CHARS) text else text.take(MAX_CHARS - 1).trimEnd() + "…"
+    }
+
+    fun sanitize(text: String): String =
+        SECRET.replace(URL.replace(text, "<url>")) { "${it.groupValues[1]}=<redacted>" }
+            .replace(WHITESPACE, " ")
+            .trim()
+}
+
+/** `velvet_proto::RemoteEvent::DeviceState` and the key that decides when it is resent. */
+object DeviceStates {
+    fun build(
+        deviceId: String,
+        deviceName: String,
+        screen: String,
+        nowPlaying: JSONObject?,
+        telemetry: PlaybackTelemetry?,
+    ): JSONObject = JSONObject()
+        .put("type", "device_state")
+        .put("device_id", deviceId)
+        .put("device_name", deviceName)
+        .put("screen", screen)
+        .put("now_playing", nowPlaying ?: JSONObject.NULL)
+        // `#[serde(default, skip_serializing_if = "Option::is_none")]` on the brain: omitted, not null.
+        .apply { if (telemetry != null) put("telemetry", telemetry.toJson()) }
+
+    /** `velvet_proto::NowPlayingState`. */
+    fun nowPlaying(
+        mediaId: String,
+        title: String,
+        subtitle: String?,
+        positionSecs: Double,
+        durationSecs: Double,
+        paused: Boolean,
+        badge: String,
+    ): JSONObject = JSONObject()
+        .put("media_id", mediaId)
+        .put("title", title)
+        .put("subtitle", subtitle ?: JSONObject.NULL)
+        .put("position_secs", positionSecs)
+        .put("duration_secs", durationSecs)
+        .put("paused", paused)
+        .put("stream_badge", badge)
+
+    /** A change in any of these goes out at once; otherwise the periodic tick carries it. */
+    fun changeKey(
+        screen: String,
+        paused: Boolean,
+        title: String,
+        badge: String,
+        durationSecs: Double,
+        telemetry: PlaybackTelemetry?,
+    ): String = "$screen|$paused|$title|$badge|${durationSecs.toInt()}|${telemetry?.changeKey}"
+}
+
+/**
+ * One-line JSON for the `VelvetState` logcat tag, so an agent on ADB can follow the TV with
+ * `adb logcat -s VelvetState:I` and parse each line instead of grepping prose.
+ */
+object VelvetStateLines {
+    fun line(event: String, fields: Map<String, Any?>, nowMs: Long = System.currentTimeMillis()): String {
+        val o = JSONObject().put("event", event).put("at", PlaybackTelemetry.isoInstant(nowMs))
+        for ((key, value) in fields) o.put(key, value ?: JSONObject.NULL)
+        return o.toString()
+    }
+}
+
+/** A healthy answer to `GET /health`. [brainId] is the brain's persistent `brain_id`, if it sent one. */
+data class HealthReply(val brainId: String? = null)
+
+/**
+ * What counts as a brain answering `GET /health`: a 2xx JSON object that says exactly
+ * `"status": "ok"`. A missing status (`{}`), any other status, or a `brain_id` that isn't a
+ * usable string means it isn't a brain the TV may adopt.
+ */
+object HealthReplies {
+    fun parse(success: Boolean, body: String?): HealthReply? {
+        if (!success || body == null) return null
+        val o = parseObject(body) ?: return null
+        if (o.opt("status") != "ok") return null
+        val brainId = when (val raw = o.opt("brain_id")) {
+            null, JSONObject.NULL -> null
+            is String -> DiscoveredBrains.cleanId(raw) ?: return null
+            else -> return null
+        }
+        return HealthReply(brainId)
+    }
+
+    fun isHealthy(success: Boolean, body: String?): Boolean = parse(success, body) != null
+
+    /**
+     * [found] once [reply] has vouched for it, or null when the reply came from a different
+     * brain. If the mDNS record and `/health` both name a brain ID, they have to match. An ID
+     * only `/health` reports gets adopted, so the saved brain stays pinned to it.
+     */
+    fun verify(found: DiscoveredBrain, reply: HealthReply): DiscoveredBrain? = when {
+        reply.brainId == null -> found
+        found.id == null -> found.copy(id = reply.brainId)
+        found.id == reply.brainId -> found
+        else -> null
     }
 }

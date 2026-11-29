@@ -4,11 +4,13 @@
 # Usage: ./scripts/sideload-tv.sh [apk] [adb-serial ...]
 # Env:   VELVET_TV_HOST  TV address (host or host:port) to `adb connect` when no
 #                        serial is given, e.g. VELVET_TV_HOST=<tv-ip>:5555
-#        BRAIN_URL       optional brain URL passed to the app on launch
+#        BRAIN_URL       optional brain URL (or "auto") provisioned before launch through
+#                        the ADB-only ProvisioningReceiver; release builds ignore launch
+#                        extras, so this is the one path that works for every build type
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APK="${1:-$ROOT/client-tv/android/app/build/outputs/apk/debug/app-debug.apk}"
+APK="${1:-$ROOT/client-tv/android/app/build/outputs/apk/release/app-release.apk}"
 BRAIN_URL="${BRAIN_URL:-}"
 TV_HOST="${VELVET_TV_HOST:-}"
 TARGETS=("${@:2}")
@@ -42,10 +44,16 @@ for serial in "${TARGETS[@]}"; do
   echo "==> Installing Velvet onto $serial ..."
   adb -s "$serial" install -r -d "$APK"
   if [ -n "$BRAIN_URL" ]; then
-    echo "==> Launching Velvet on $serial pointed at $BRAIN_URL ..."
-    adb -s "$serial" shell am start -n dev.bread.velvet/.MainActivity --es brain_url "$BRAIN_URL"
-  else
-    echo "==> Launching Velvet on $serial ..."
-    adb -s "$serial" shell am start -n dev.bread.velvet/.MainActivity
+    echo "==> Provisioning Velvet on $serial with brain_url=$BRAIN_URL ..."
+    # -f 0x20 (FLAG_INCLUDE_STOPPED_PACKAGES) reaches a freshly installed, never-launched app.
+    receipt="$(adb -s "$serial" shell am broadcast -a dev.bread.velvet.ACTION_PROVISION \
+      -n dev.bread.velvet/.ProvisioningReceiver -f 0x20 --es brain_url "'$BRAIN_URL'")"
+    echo "$receipt"
+    case "$receipt" in
+      *"result=-1"*) ;; # RESULT_OK; the data line is the JSON receipt
+      *) echo "Provisioning failed on $serial (see the receipt above)" >&2; exit 1 ;;
+    esac
   fi
+  echo "==> Launching Velvet on $serial ..."
+  adb -s "$serial" shell am start -n dev.bread.velvet/.MainActivity
 done

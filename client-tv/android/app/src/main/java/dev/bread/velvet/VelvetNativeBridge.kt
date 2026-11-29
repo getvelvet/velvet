@@ -1,6 +1,9 @@
 package dev.bread.velvet
 
+import android.os.SystemClock
 import android.util.Log
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * JNI surface of `libvelvet_engine.so` (Zig + Clay + GLES 3.2, built by `client-tv/engine`).
@@ -8,14 +11,19 @@ import android.util.Log
  * This is a Kotlin `object` without `@JvmStatic`, so every export has the shape
  * `Java_dev_bread_velvet_VelvetNativeBridge_<name>(JNIEnv*, jobject, ...)`.
  *
- * Threading: [VelvetEngineView] makes every call from the one GL thread with the EGL context
- * current. The engine needs no locking and may touch GL from any of these entry points.
+ * Threading: [VelvetEngineView] makes every GL call from the one GL thread with the EGL context
+ * current. [nativePreloadAtlas] is the sole entry point designed to run early on a background
+ * thread before EGL/GL init.
  *
  * Value conventions are documented in `client-tv/android/README.md` ("Engine contract").
  */
 object VelvetNativeBridge {
     private const val TAG = "VelvetNative"
     private const val LIBRARY = "velvet_engine"
+
+    private val atlasPreloadStarted = AtomicBoolean(false)
+    @Volatile private var frameStatusSupported = true
+    @Volatile private var directUploadSupported = true
 
     /** Null when the library loaded; otherwise why the shell is running its fallback canvas. */
     val loadError: String? = try {
@@ -30,6 +38,54 @@ object VelvetNativeBridge {
         "lib$LIBRARY.so could not be loaded"
     }
 
+    /** Inflates the embedded glyph atlas on a background thread to overlap with view/EGL setup. */
+    fun preloadAtlasAsync() {
+        if (loadError != null || !atlasPreloadStarted.compareAndSet(false, true)) return
+        Thread({
+            val startMs = SystemClock.elapsedRealtime()
+            try {
+                nativePreloadAtlas()
+                Log.i(TAG, "nativePreloadAtlas took ${SystemClock.elapsedRealtime() - startMs}ms")
+            } catch (_: UnsatisfiedLinkError) {
+                Log.d(TAG, "nativePreloadAtlas not exported by this lib$LIBRARY.so")
+            }
+        }, "velvet-atlas-preload").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** Returns frame status bitmask, falling back to legacy continuous+poll flags if unexported. */
+    fun frameStatus(): Int {
+        if (!frameStatusSupported) return EngineRenderPolicy.LEGACY_STATUS
+        return try {
+            nativeFrameStatus()
+        } catch (_: UnsatisfiedLinkError) {
+            frameStatusSupported = false
+            Log.d(TAG, "nativeFrameStatus not exported by this lib$LIBRARY.so; using legacy flags")
+            EngineRenderPolicy.LEGACY_STATUS
+        }
+    }
+
+    /** Zero-copy direct-buffer upload when exported, falling back to ByteArray upload otherwise. */
+    fun uploadTexture(key: String, rgba: ByteBuffer, byteCount: Int, width: Int, height: Int, variant: Int) {
+        if (directUploadSupported && rgba.isDirect) {
+            try {
+                rgba.position(0)
+                rgba.limit(byteCount)
+                if (nativeUploadTextureDirect(key, rgba, width, height, variant)) return
+            } catch (_: UnsatisfiedLinkError) {
+                directUploadSupported = false
+                Log.d(TAG, "nativeUploadTextureDirect not exported by this lib$LIBRARY.so; using ByteArray fallback")
+            }
+        }
+        val bytes = bufferToByteArray(rgba, byteCount)
+        nativeUploadTextureRgba(key, width, height, bytes)
+    }
+
+    /** Optional background pre-inflation of the embedded glyph atlas; safe before [nativeInit]. */
+    external fun nativePreloadAtlas()
+
     /** Optional directory for GLES 3.0 compiled shader binaries (`glProgramBinary`). Call before [nativeInit]. */
     external fun nativeSetShaderCacheDir(dirPath: String)
     external fun nativeInit(width: Int, height: Int)
@@ -37,6 +93,9 @@ object VelvetNativeBridge {
     external fun nativeResize(width: Int, height: Int)
 
     external fun nativeFrame(dtSeconds: Float)
+
+    /** Bitmask after [nativeFrame]: bit 0 = needs_next_frame, bit 1 = has_commands, bit 2 = transparent_idle. */
+    external fun nativeFrameStatus(): Int
 
     /** See [DpadAction.code]. */
     external fun nativeOnDpad(actionCode: Int)
@@ -82,6 +141,15 @@ object VelvetNativeBridge {
 
     /** `rgba` is tightly packed, top row first, straight (non-premultiplied) alpha. */
     external fun nativeUploadTextureRgba(key: String, width: Int, height: Int, rgba: ByteArray)
+
+    /** Zero-copy direct ByteBuffer texture upload; `variant` matches [ArtVariant.ordinal]. */
+    external fun nativeUploadTextureDirect(
+        key: String,
+        rgba: ByteBuffer,
+        width: Int,
+        height: Int,
+        variant: Int,
+    ): Boolean
 
     external fun nativeDestroy()
 }

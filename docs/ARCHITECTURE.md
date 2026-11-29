@@ -66,13 +66,15 @@ These are the design targets Velvet is engineered around (hardware measurements 
 
 ## HTTP / WebSocket API Contract (`:7420`)
 
-All canonical JSON payloads live in [`crates/velvet-proto/src/lib.rs`](../crates/velvet-proto/src/lib.rs). Routes are registered in [`crates/velvet-brain/src/http.rs`](../crates/velvet-brain/src/http.rs).
+Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](../crates/velvet-proto/src/lib.rs). Routes are registered in [`crates/velvet-brain/src/http.rs`](../crates/velvet-brain/src/http.rs).
 
 | Endpoint | Method | Purpose |
 | :--- | :--- | :--- |
 | `/health` | `GET` | Health, brain uptime, loaded Wasm plugins, and Goose kernel status (auth-exempt) |
 | `/api/v1/pairing` | `GET` | `PairingInfo`: `lan_url`, `tailscale_url`, `pair_code`, `remote_url` (redacts `pair_code` for unauthenticated non-loopback callers when `require_auth = true`) |
-| `/api/v1/pairing/exchange` | `POST` | Exchange a 6-digit `code` (+ optional `device_name`) for a durable `Bearer` token; rate-limited per IP |
+| `/api/v1/pairing/exchange` | `POST` | Exchange a one-time 6-digit code for a durable bearer with role `remote` or `tv` (TV enrollment also requires `device_id`); rate-limited per IP |
+| `/api/v1/identity/challenge` | `POST` | Sign a client-provided 32-byte hex nonce and the current `require_auth` setting with the persisted Brain P-256 identity key |
+| `/api/v1/ws/ticket` | `POST` | Exchange a `remote` bearer for a single-use WebSocket ticket that expires after 30 seconds |
 | `/api/v1/home` | `GET` | `HomeSnapshot`: warm Continue Watching (16:9) + Movies/TV/Anime rails with `AdaptivePalette` |
 | `/api/v1/discovery` | `GET` | `DiscoveryCatalog`: browse categories, genres, and curated feeds |
 | `/api/v1/feed/{feed}?page=1` | `GET` | `FeedPageResponse`: paginated catalog rail items for a discovery feed |
@@ -87,8 +89,14 @@ All canonical JSON payloads live in [`crates/velvet-proto/src/lib.rs`](../crates
 | `/api/v1/progress/batch` | `POST` | Transactionally upsert up to 5,000 `WatchProgress` items idempotently (see [Watch History Import](HISTORY-IMPORT.md)) |
 | `/api/v1/devices/register` | `POST` | Register or update a `DeviceProfile` (`AFTDCT31` optical vs `sabrina` vs HDMI eARC) |
 | `/api/v1/artwork/{variant}/{filename}` | `GET` | Pre-sized WebP (`poster`, `landscape`, `backdrop`, `clearlogo`) with immutable cache headers (auth-exempt, mounted outside CORS so caches keep one copy) |
-| `/ws/remote` | `WS` | Bidirectional `RemoteEvent` stream connecting TV clients and phone web remotes (up to 32 concurrent connections; accepts `?token=` when `require_auth` is enabled) |
+| `/ws/remote` | `WS` | Bidirectional `RemoteEvent` stream connecting TV clients and phone web remotes (up to 32 concurrent connections; enrolled TVs send an `Authorization: Bearer` header and paired browsers use `?ticket=…`) |
 | `/remote` & `/remote/{*path}` | `GET` | Self-hosted dark-velvet mobile/desktop companion PWA and static assets (auth-exempt) |
+
+An enrolled TV may register and report state only for its own bound `device_id`. Existing pairing tokens carry the `remote` role after migration. Open LAN mode (`require_auth = false`) allows uncredentialed access and legacy TV registration for unenrolled IDs.
+
+The Brain identity uses P-256 ECDSA with SHA-256. The `/api/v1/identity/challenge` response carries the hex SEC1 public key, the hex DER signature, and `require_auth`. The signed bytes are the ASCII context `velvet-brain-identity-v1` followed by one NUL byte, the 32 decoded nonce bytes, and one byte for the auth flag (`0` or `1`). The pinned fingerprint is SHA-256 of the SEC1 public key.
+
+The Brain omits query strings from request spans. Configure reverse proxies to omit queries on WebSocket routes as well. Use HTTPS/WSS to protect credentials and traffic in transit; on plain HTTP, a live intermediary can relay the challenge and read subsequent traffic.
 
 ## Headless-First & Swappable UI Contract
 
@@ -106,7 +114,7 @@ All canonical JSON payloads live in [`crates/velvet-proto/src/lib.rs`](../crates
 - **Credentials stay off git and out of plugins:** `secrets.toml` is gitignored, checked/repaired to mode `0600` on startup (`ensure_private_file`), and parsed with sanitized TOML errors so malformed lines never echo keys into logs.
 - **Host-side `auth-slot` injection:** Wasmtime plugins never read API keys. They tag requests with a named `auth-slot` (such as `tmdb` or `realdebrid`), and the host injects credentials only when the plugin's WIT world grants that role and the URL's host, method, and path match the slot's allowlist. Echoed secrets in HTTP responses are redacted before the guest sees them.
 - **Browser origin allowlist:** CORS and browser WebSocket upgrades only allow loopback, RFC1918 LAN, Tailscale CGNAT (`100.64.0.0/10`), and explicitly configured `lan_url` / `tailscale_url` origins — blocking public web pages running in a LAN browser from hitting the brain.
-- **Optional Bearer auth (`require_auth = true`):** Off by default for trusted home LANs; when enabled (via `velvet.toml` or `VELVET_REQUIRE_AUTH=1`), every API/WS route except `/health`, `/api/v1/pairing`, `/api/v1/pairing/exchange`, `/remote*`, and `/api/v1/artwork/*` requires a Bearer token minted through the 6-digit pairing exchange.
+- **Optional Bearer auth (`require_auth = true`):** Off by default for trusted home LANs; when enabled (via `velvet.toml` or `VELVET_REQUIRE_AUTH=1`), every API/WS route except `/health`, `/api/v1/pairing`, `/api/v1/pairing/exchange`, `/api/v1/identity/challenge`, `/remote*`, and `/api/v1/artwork/*` requires a role-scoped Bearer token minted through the 6-digit pairing exchange (or a 30-second single-use `/api/v1/ws/ticket` for browser WebSocket upgrades). TVs pin the Brain's P-256 identity fingerprint during enrollment and bind their bearer token to a single `device_id`.
 
 ## Visual Direction — v2 "Projection Room x Monolith"
 
@@ -121,5 +129,5 @@ Velvet's in-app TV and companion remote chrome uses warm mineral obsidian, warm 
 | Body Ivory / Stone / Pewter | `#DCD6CC` / `#BDB6AB` / `#8E877D` | Synopsis, metadata, and secondary hints |
 | Quiet Champagne | `#E9DABB` | Primary accent and focus ring |
 
-- **Typography:** `Newsreader` for the lowercase `velvet` wordmark and editorial display headings; `Noto Sans` (`400` / `700`, plus `500` / `500 Italic` for Projection Glass captions) for body copy, metadata, and couch-readable controls.
-- **Brand surfaces:** Theatrical Oxblood (`#5C1420`) is reserved strictly for brand surfaces (app icon, TV launcher banner, title card, teaser poster) — never in-app UI chrome. See [`assets/brand/BRAND.md`](../assets/brand/BRAND.md) for the full **Parted Curtain** specification and strict either/or mark rules.
+- **Typography:** `Newsreader` for the lowercase `velvet` wordmark and editorial display headings; `Noto Sans` (`400` / `700`, plus `500` / `500 Italic` for Projection Glass captions) on the TV engine; bundled `Inter` (`web-remote/fonts/inter-variable.woff2`) with `Noto Sans` fallback on the Web Remote.
+- **Brand surfaces:** Theatrical Oxblood (`#5C1420`) is reserved strictly for brand surfaces (app icon, TV launcher banner, title card, teaser poster) — never in-app UI chrome. See [`assets/brand/BRAND.md`](../assets/brand/BRAND.md) for the **Parted Curtain** asset rules and [Brand Language](BRAND-LANGUAGE.md) for the unified visual, motion, and voice specification.

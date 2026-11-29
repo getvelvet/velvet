@@ -1,9 +1,13 @@
+mod admin;
+pub(crate) use admin::{ADMIN_HEADER, SETUP_HEADER};
+
 use std::net::{IpAddr, SocketAddr};
 use std::path::Component as PathComponent;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{
     ConnectInfo, Path as AxumPath, Query, Request, State, WebSocketUpgrade as WsUpgrade,
@@ -16,31 +20,70 @@ use axum::{Extension, Json, Router};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use velvet_artwork::{
-    ArtworkVariant, artwork_cache_path, ensure_valid_hash_filename, is_legacy_artwork,
-    sniff_content_type, upgrade_legacy_artwork,
+    ArtworkVariant, artwork_cache_path, ensure_valid_hash_filename, is_legacy_bytes,
+    sniff_content_type, upgrade_legacy_bytes,
 };
+use velvet_db::EnrolledRole;
 use velvet_plugins::ResolvedPlayback;
 use velvet_proto::{
-    DeviceProfile, MediaItem, MediaKind, RemoteEvent, StreamCandidate, StreamResolveRequest,
-    TrailerResponse, WatchProgress,
+    ApiErrorBody, DeviceProfile, MediaItem, MediaKind, RemoteEvent, StreamCandidate,
+    StreamResolveRequest, TrailerResponse, WatchProgress,
 };
 
-use crate::BrainState;
+use crate::{BrainState, ClientAccess, DeviceRegistration};
 
-struct ApiError(StatusCode, String);
+struct ApiError(StatusCode, ApiErrorBody);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({ "error": self.1 }))).into_response()
+        (self.0, Json(self.1)).into_response()
     }
 }
 
 fn api_error(status: StatusCode, err: impl std::fmt::Display) -> ApiError {
-    ApiError(status, err.to_string())
+    let code = match status {
+        StatusCode::UNAUTHORIZED => "UNAUTHORIZED",
+        StatusCode::FORBIDDEN => "FORBIDDEN",
+        StatusCode::NOT_FOUND => "NOT_FOUND",
+        StatusCode::TOO_MANY_REQUESTS => "RATE_LIMITED",
+        StatusCode::BAD_GATEWAY => "UPSTREAM_ERROR",
+        StatusCode::SERVICE_UNAVAILABLE => "UNAVAILABLE",
+        status if status.is_client_error() => "BAD_REQUEST",
+        _ => "INTERNAL_ERROR",
+    };
+    coded_error(status, code, err, None)
 }
+
+fn coded_error(
+    status: StatusCode,
+    code: &str,
+    err: impl std::fmt::Display,
+    hint: Option<&str>,
+) -> ApiError {
+    ApiError(
+        status,
+        ApiErrorBody {
+            code: code.into(),
+            error: err.to_string(),
+            hint: hint.map(str::to_owned),
+        },
+    )
+}
+
+/// gzip/br/zstd for JSON, HTML, CSS and JS (tower-http's default predicate:
+/// > 32 bytes, not images/gRPC/SSE), skipping already-compressed fonts.
+fn compression() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().compress_when(DefaultPredicate::new().and(NotForContentType::const_new("font/")))
+}
+
+/// Server-side WebSocket keepalive: NAT/Wi-Fi idle timeouts never silently
+/// drop an idle remote or TV connection.
+const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(25);
 
 pub fn create_router(state: Arc<BrainState>) -> Router {
     let extra_origins = Arc::new(configured_origins(&state));
@@ -51,11 +94,24 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
                 .is_ok_and(|o| is_trusted_origin(o, &extra_origins))
         }))
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            admin::SETUP_HEADER,
+        ]);
+    // The phone remote shell is public static content (auth-exempt): served
+    // outside CORS, compressed, from an in-memory cache with ETags.
+    let remote = Router::new()
+        .route("/remote", get(remote_index))
+        .route("/remote/", get(remote_index))
+        .route("/remote/{*path}", get(remote_static))
+        .layer(compression());
     Router::new()
         .route("/health", get(health))
         .route("/api/v1/pairing", get(pairing))
         .route("/api/v1/pairing/exchange", post(pairing_exchange))
+        .route("/api/v1/identity/challenge", post(identity_challenge))
+        .route("/api/v1/ws/ticket", post(ws_ticket))
         .route("/api/v1/home", get(home))
         .route("/api/v1/discovery", get(discovery))
         .route("/api/v1/feed/{feed}", get(feed_page))
@@ -69,17 +125,38 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/progress", post(progress))
         .route("/api/v1/progress/batch", post(progress_batch))
         .route("/api/v1/devices/register", post(register_device))
+        .merge(admin::routes())
+        .layer(compression())
+        // WebSocket upgrades stay outside the compression layer.
         .route("/ws/remote", get(remote_ws))
-        .route("/remote", get(remote_index))
-        .route("/remote/{*path}", get(remote_static))
+        .fallback(|| async { api_error(StatusCode::NOT_FOUND, "route not found") })
+        .method_not_allowed_fallback(|| async {
+            api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        })
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .layer(cors)
+        .merge(remote)
         // Public, content-addressed and auth-exempt: mounted outside the CORS
         // layer so responses carry no `Vary: origin, ...` header and every
         // client (OkHttp, Coil, browsers) caches one immutable copy per URL.
         // Same-origin and cross-origin <img> loads never need CORS.
         .route("/api/v1/artwork/{variant}/{filename}", get(artwork))
-        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_trusted_host,
+        ))
+        // Spans record the path only: query strings can carry one-time
+        // WebSocket tickets and must never reach logs.
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &Request| {
+                tracing::debug_span!(
+                    "request",
+                    method = %request.method(),
+                    path = %request.uri().path(),
+                    version = ?request.version()
+                )
+            }),
+        )
         .with_state(state)
 }
 
@@ -121,13 +198,19 @@ fn is_trusted_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => {
             let o = v4.octets();
             v4.is_loopback()
+                || v4.is_link_local()
                 || o[0] == 10
                 || (o[0] == 172 && (16..=31).contains(&o[1]))
                 || (o[0] == 192 && o[1] == 168)
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
         }
         IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| is_trusted_ip(IpAddr::V4(v4)))
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_trusted_ip(IpAddr::V4(v4)))
         }
     }
 }
@@ -152,11 +235,16 @@ fn configured_origins(state: &BrainState) -> Vec<String> {
 /// Routes reachable without a bearer token when `require_auth` is on. The
 /// remote shell and content-addressed artwork carry no private data (image
 /// loaders on the TV cannot attach headers); `/api/v1/pairing` redacts the
-/// code for unauthenticated non-loopback callers.
+/// code for callers without an admin or bearer token when auth is required.
 fn auth_exempt(path: &str) -> bool {
     path == "/health"
+        || path == "/api/v1"
+        || path == "/api/v1/setup/status"
         || path == "/api/v1/pairing"
         || path == "/api/v1/pairing/exchange"
+        || path == "/api/v1/identity/challenge"
+        || path == "/api/v1/ws/ticket"
+        || path == "/ws/remote"
         || path == "/remote"
         || path.starts_with("/remote/")
         || path.starts_with("/api/v1/artwork/")
@@ -170,32 +258,134 @@ fn bearer_token_from_headers(headers: &HeaderMap) -> Option<String> {
         .then(|| token.trim().to_string())
 }
 
-fn bearer_token(request: &Request) -> Option<String> {
-    if request.headers().contains_key(header::AUTHORIZATION) {
-        return bearer_token_from_headers(request.headers());
-    }
-    // Browsers cannot set headers on WebSocket upgrades: allow `?token=`.
-    if request.uri().path() == "/ws/remote" {
-        return request.uri().query().and_then(|q| {
-            url::form_urlencoded::parse(q.as_bytes())
-                .find(|(k, _)| k == "token")
-                .map(|(_, v)| v.into_owned())
-        });
-    }
-    None
+async fn bearer_role(state: &BrainState, headers: &HeaderMap) -> Option<EnrolledRole> {
+    state.token_role(&bearer_token_from_headers(headers)?).await
 }
 
-async fn require_auth(State(state): State<Arc<BrainState>>, request: Request, next: Next) -> Response {
-    if !state.config.require_auth
-        || request.method() == Method::OPTIONS
-        || auth_exempt(request.uri().path())
+async fn require_auth(
+    State(state): State<Arc<BrainState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    if request.method() != Method::OPTIONS
+        && let Some(access) = admin::scoped_access(request.method(), path)
     {
+        if let Err(err) = admin::authorize(&state, &mut request, access).await {
+            return err.into_response();
+        }
+        let mut response = next.run(request).await;
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
+    if request.method() == Method::OPTIONS || auth_exempt(path) {
         return next.run(request).await;
     }
-    match bearer_token(&request) {
-        Some(token) if state.token_authorized(&token).await => next.run(request).await,
-        _ => api_error(StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response(),
+    let access = match bearer_role(&state, request.headers()).await {
+        Some(role) => ClientAccess::Enrolled(role),
+        None if !state.config.require_auth
+            && !request.headers().contains_key(header::AUTHORIZATION) =>
+        {
+            ClientAccess::OpenLan
+        }
+        None => {
+            return api_error(StatusCode::UNAUTHORIZED, "missing or invalid bearer token")
+                .into_response();
+        }
+    };
+    request.extensions_mut().insert(access);
+    next.run(request).await
+}
+
+#[derive(Deserialize)]
+struct IdentityChallenge {
+    nonce: String,
+}
+
+async fn identity_challenge(
+    State(state): State<Arc<BrainState>>,
+    Json(challenge): Json<IdentityChallenge>,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut nonce = [0; 32];
+    hex::decode_to_slice(challenge.nonce, &mut nonce)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "expected a 32-byte hex nonce"))?;
+    let proof = state
+        .identity
+        .sign(&nonce, state.config.require_auth)
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(proof)))
+}
+
+async fn ws_ticket(
+    State(state): State<Arc<BrainState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    match bearer_role(&state, &headers).await {
+        Some(EnrolledRole::Remote) => {}
+        Some(EnrolledRole::Tv(_)) => {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "remote enrollment required",
+            ));
+        }
+        None => {
+            return Err(api_error(
+                StatusCode::UNAUTHORIZED,
+                "missing or invalid bearer token",
+            ));
+        }
     }
+    let ticket = state.ws_tickets.mint(Instant::now()).ok_or_else(|| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many pending WebSocket tickets",
+        )
+    })?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ticket": ticket,
+            "expires_in": crate::tickets::TTL.as_secs(),
+        })),
+    ))
+}
+
+fn request_host(request: &Request) -> Option<&str> {
+    request
+        .uri()
+        .authority()
+        .map(|authority| authority.as_str())
+        .or_else(|| request.headers().get(header::HOST)?.to_str().ok())
+}
+
+async fn require_trusted_host(
+    State(state): State<Arc<BrainState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut hosts = request.headers().get_all(header::HOST).iter();
+    let host = hosts.next();
+    if hosts.next().is_some()
+        || (host.is_none()
+            && request
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .is_some())
+        || host.is_some_and(|value| {
+            !value
+                .to_str()
+                .is_ok_and(|host| admin::host_allowed(host, &state))
+        })
+        || request
+            .uri()
+            .authority()
+            .is_some_and(|authority| !admin::host_allowed(authority.as_str(), &state))
+    {
+        return api_error(StatusCode::FORBIDDEN, "untrusted host").into_response();
+    }
+    next.run(request).await
 }
 
 fn peer_ip(connect: Option<&Extension<ConnectInfo<SocketAddr>>>) -> Option<IpAddr> {
@@ -208,55 +398,93 @@ async fn health(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
         "status": "ok",
         "uptime_secs": state.started.elapsed().as_secs(),
         "brain_name": state.config.name,
+        "brain_id": state.brain_id(),
         "plugins": plugins,
         "plugin_count": plugins.len(),
         "ranker": velvet_ranker::kernel_engine_name(),
     }))
 }
 
-async fn pairing(
-    State(state): State<Arc<BrainState>>,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
+async fn pairing(State(state): State<Arc<BrainState>>, request: Request) -> impl IntoResponse {
     let mut info = state.pairing_info();
     if state.config.require_auth {
-        // With auth enforced the code is the enrollment secret: only show it
-        // to the brain host itself or to an already-enrolled client.
-        let loopback = peer_ip(connect.as_ref()).is_some_and(|ip| ip.is_loopback());
-        let authed = match bearer_token_from_headers(&headers) {
-            Some(token) => state.token_authorized(&token).await,
-            None => false,
-        };
-        if !loopback && !authed {
+        // The host middleware checks both the Host header and URI authority.
+        // Any enrolled bearer (phone remote or TV) may read the phone pairing code.
+        let headers = request.headers();
+        if admin::forwarded(headers)
+            || !admin::scoped_origin_allowed(&state, headers, request_host(&request))
+            || !(admin::admin_token_matches(&state, headers)
+                || bearer_role(&state, headers).await.is_some())
+        {
             info.pair_code = String::new();
         }
     }
-    Json(info)
+    ([(header::CACHE_CONTROL, "no-store")], Json(info))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PairingRole {
+    #[default]
+    Remote,
+    Tv,
+}
+
+#[derive(Deserialize)]
 struct PairingExchangeRequest {
     code: String,
     #[serde(default)]
     device_name: Option<String>,
+    #[serde(default)]
+    role: PairingRole,
+    device_id: Option<String>,
 }
 
 async fn pairing_exchange(
     State(state): State<Arc<BrainState>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(request): Json<PairingExchangeRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let ip = peer_ip(connect.as_ref()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
-    match state
-        .exchange_pairing(
-            ip,
-            &request.code,
-            request.device_name.as_deref().unwrap_or_default(),
-        )
-        .await
-    {
-        Ok(token) => Ok(Json(json!({ "token": token, "token_type": "Bearer" }))),
+    let role = match (request.role, request.device_id) {
+        (PairingRole::Remote, None) => EnrolledRole::Remote,
+        (PairingRole::Tv, Some(id))
+            if !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) =>
+        {
+            EnrolledRole::Tv(id)
+        }
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "TV enrollment requires a valid device_id",
+            ));
+        }
+    };
+    // Once issued, a pairing exchange must finish even if its HTTP client disconnects.
+    let outcome = tokio::spawn(async move {
+        state
+            .exchange_pairing(
+                ip,
+                &request.code,
+                request.device_name.as_deref().unwrap_or_default(),
+                role,
+            )
+            .await
+    })
+    .await
+    .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    match outcome {
+        Ok(token) => Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "token": token, "token_type": "Bearer" })),
+        )),
+        Err(err @ crate::PairingError::DeviceAlreadyEnrolled) => {
+            Err(api_error(StatusCode::CONFLICT, err))
+        }
         Err(err @ crate::PairingError::RateLimited) => {
             Err(api_error(StatusCode::TOO_MANY_REQUESTS, err))
         }
@@ -277,7 +505,7 @@ async fn home(
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
 }
 
-async fn discovery() -> Json<velvet_proto::DiscoveryCatalog> {
+async fn discovery() -> Json<&'static velvet_proto::DiscoveryCatalog> {
     Json(crate::series::discovery_catalog())
 }
 
@@ -335,9 +563,10 @@ async fn search(
         .ok()
         .unwrap_or_default();
     if !plugin_results.is_empty() {
-        let mut plugin_results =
-            crate::series::dedupe_by_id(state.materialize_catalog_items(plugin_results).await);
-        let _ = state.db.upsert_catalog_items(&plugin_results).await;
+        // Return immediately with content-addressed (fetch-through) artwork
+        // paths; downloads, palettes and the catalog upsert finish in the
+        // background.
+        let mut plugin_results = crate::series::dedupe_by_id(state.defer_catalog_items(plugin_results).await);
         let _ = state.db.attach_latest_progress(&mut plugin_results).await;
         return Ok(Json(plugin_results));
     }
@@ -448,6 +677,32 @@ async fn play_stream(
         ));
     };
 
+    let missing_key = match debrid.as_deref() {
+        Some(slot)
+            if velvet_plugins::KNOWN_SLOTS
+                .iter()
+                .any(|spec| spec.name == slot && spec.role == "debrid") =>
+        {
+            !state.has_secret(slot)
+        }
+        None => {
+            !state.has_debrid_key()
+                && !state.plugins.loaded_plugins().iter().any(|plugin| {
+                    plugin.roles.iter().any(|role| role == "debrid")
+                        && !velvet_plugins::is_known_slot(&plugin.id)
+                })
+        }
+        _ => false,
+    };
+    if missing_key {
+        return Err(coded_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MISSING_DEBRID_KEY",
+            "no debrid credential configured",
+            Some("Configure a debrid provider at /remote#setup."),
+        ));
+    }
+
     let playback: ResolvedPlayback = state
         .plugins
         .resolve_debrid(
@@ -536,7 +791,7 @@ async fn progress_batch(
         .upsert_watch_progress_batch(&items)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
-    if upserted > 0 && state.secrets.tmdb_api_key.is_some() {
+    if upserted > 0 && state.has_secret("tmdb") {
         let hydrate_state = state.clone();
         tokio::spawn(async move {
             hydrate_state.hydrate_continue_watching_metadata().await;
@@ -551,15 +806,37 @@ async fn progress_batch(
 
 async fn register_device(
     State(state): State<Arc<BrainState>>,
+    Extension(access): Extension<ClientAccess>,
     Json(profile): Json<DeviceProfile>,
 ) -> Result<Json<DeviceProfile>, ApiError> {
-    state
-        .db
-        .register_device(&profile)
+    if !crate::remote::valid_device_profile(&profile) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "device ID, name, and model must contain 1 to 128 bytes without control characters",
+        ));
+    }
+    // Complete the in-memory registration if the request ends during the DB write.
+    let outcome = tokio::spawn(async move { state.register_device(profile, None, &access).await })
         .await
-        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
-    state.hub.register_disconnected_device(profile.clone());
-    Ok(Json(profile))
+        .map_err(anyhow::Error::from)
+        .and_then(std::convert::identity)
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not register device",
+            )
+        })?;
+    match outcome {
+        DeviceRegistration::Registered(profile) => Ok(Json(profile)),
+        DeviceRegistration::NotOwner => Err(api_error(
+            StatusCode::FORBIDDEN,
+            "TV enrollment does not match device_id",
+        )),
+        DeviceRegistration::Unavailable => Err(api_error(
+            StatusCode::CONFLICT,
+            "the device cannot be registered",
+        )),
+    }
 }
 
 async fn artwork(
@@ -571,17 +848,29 @@ async fn artwork(
     let hash = ensure_valid_hash_filename(&filename)
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, err))?;
     let path = artwork_cache_path(&state.config.data_dir, variant, hash);
-    if !path.exists() {
-        // Deferred episode stills are fetched through on first request.
-        state.fetch_pending_artwork(variant, hash).await;
-    } else if is_legacy_artwork(&path, variant) {
+    // Read first (one async open), sniff in memory: no blocking stat/probe.
+    let mut bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            // Not on disk: never trust a stale verified-memo entry again, and
+            // fetch deferred artwork (episode stills, search) through now.
+            velvet_artwork::forget_cached(&path);
+            state.fetch_pending_artwork(variant, hash).await;
+            tokio::fs::read(&path)
+                .await
+                .map_err(|_| api_error(StatusCode::NOT_FOUND, "artwork not found"))?
+        }
+    };
+    if is_legacy_bytes(&bytes, variant) {
         // Pre-JPEG lossless opaque file: transcode once in place (same URL).
         let legacy = path.clone();
-        let _ = tokio::task::spawn_blocking(move || upgrade_legacy_artwork(&legacy, variant)).await;
-    }
-    let bytes = tokio::fs::read(&path)
+        bytes = tokio::task::spawn_blocking(move || match upgrade_legacy_bytes(&legacy, variant, &bytes) {
+            Ok(Some((_, jpeg))) => jpeg,
+            _ => bytes,
+        })
         .await
-        .map_err(|_| api_error(StatusCode::NOT_FOUND, "artwork not found"))?;
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, sniff_content_type(&bytes))
@@ -590,9 +879,16 @@ async fn artwork(
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
 }
 
+#[derive(Deserialize)]
+struct WsQuery {
+    ticket: Option<String>,
+    token: Option<String>,
+}
+
 async fn remote_ws(
     State(state): State<Arc<BrainState>>,
     headers: HeaderMap,
+    Query(query): Query<WsQuery>,
     ws: WsUpgrade,
 ) -> Response {
     if !ws_origin_allowed(&headers, &configured_origins(&state)) {
@@ -602,19 +898,56 @@ async fn remote_ws(
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "too many remote connections")
             .into_response();
     }
+    let access = match (query.ticket, headers.contains_key(header::AUTHORIZATION)) {
+        (Some(ticket), false)
+            if query.token.is_none() && state.ws_tickets.consume(&ticket, Instant::now()) =>
+        {
+            Some(ClientAccess::Enrolled(EnrolledRole::Remote))
+        }
+        (None, true) if query.token.is_none() => match bearer_role(&state, &headers).await {
+            Some(role @ EnrolledRole::Tv(_)) => Some(ClientAccess::Enrolled(role)),
+            _ => None,
+        },
+        (None, false) if query.token.is_none() && !state.config.require_auth => {
+            Some(ClientAccess::OpenLan)
+        }
+        _ => None,
+    };
+    let Some(access) = access else {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid WebSocket credential",
+        )
+        .into_response();
+    };
     ws.max_message_size(64 * 1024)
-        .on_upgrade(move |socket| remote_socket(socket, state))
+        .on_upgrade(move |socket| remote_socket(socket, state, access))
 }
 
-async fn remote_socket(socket: WebSocket, state: Arc<BrainState>) {
+async fn remote_socket(socket: WebSocket, state: Arc<BrainState>, access: ClientAccess) {
     let Some((connection_id, mut outgoing)) = state.hub.connect() else {
         return;
     };
     let (mut sender, mut receiver) = socket.split();
     let writer = tokio::spawn(async move {
-        while let Some(text) = outgoing.recv().await {
-            if sender.send(Message::Text(text.into())).await.is_err() {
-                break;
+        let mut keepalive =
+            tokio::time::interval_at(tokio::time::Instant::now() + WS_PING_INTERVAL, WS_PING_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                next = outgoing.recv() => match next {
+                    Some(text) => {
+                        if sender.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                _ = keepalive.tick() => {
+                    if sender.send(Message::Ping(Bytes::new())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -622,11 +955,25 @@ async fn remote_socket(socket: WebSocket, state: Arc<BrainState>) {
     while let Some(message) = receiver.next().await {
         match message {
             Ok(Message::Text(text)) => {
-                if let Ok(event) = serde_json::from_str::<RemoteEvent>(&text) {
-                    if let RemoteEvent::RegisterDevice { profile } = &event {
-                        let _ = state.db.register_device(profile).await;
+                match serde_json::from_str::<RemoteEvent>(&text) {
+                    Ok(RemoteEvent::RegisterDevice { profile }) => {
+                        if state
+                            .register_device(profile, Some(connection_id), &access)
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!("could not register WebSocket device");
+                        }
                     }
-                    state.hub.handle_event(connection_id, event);
+                    // The hub accepts state only from the connection that registered the ID.
+                    Ok(event @ (RemoteEvent::DeviceState { .. } | RemoteEvent::DeviceList { .. })) => {
+                        state.handle_remote_event(connection_id, event).await;
+                    }
+                    // Device-bound TV bearers may not drive other devices.
+                    Ok(event) if !matches!(access, ClientAccess::Enrolled(EnrolledRole::Tv(_))) => {
+                        state.handle_remote_event(connection_id, event).await;
+                    }
+                    _ => {}
                 }
             }
             Ok(Message::Close(_)) => break,
@@ -638,18 +985,91 @@ async fn remote_socket(socket: WebSocket, state: Arc<BrainState>) {
     writer.abort();
 }
 
-async fn remote_index(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
-    serve_remote_file(state, "index.html").await
+async fn remote_index(State(state): State<Arc<BrainState>>, headers: HeaderMap) -> Response {
+    serve_remote_file(&state, "index.html", &headers).await
 }
 
 async fn remote_static(
     State(state): State<Arc<BrainState>>,
     AxumPath(path): AxumPath<String>,
-) -> impl IntoResponse {
-    serve_remote_file(state, &path).await
+    headers: HeaderMap,
+) -> Response {
+    serve_remote_file(&state, &path, &headers).await
 }
 
-async fn serve_remote_file(state: Arc<BrainState>, path: &str) -> Response {
+/// A `/remote` file held in memory with its validator.
+pub(crate) struct StaticAsset {
+    bytes: Bytes,
+    etag: HeaderValue,
+    content_type: &'static str,
+    /// Canonical on-disk target (inside the web-remote root); `None` for the
+    /// copy embedded in the binary.
+    target: Option<std::path::PathBuf>,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    /// Fonts and icons are content-stable: served `immutable` without
+    /// re-checking the file.
+    immutable: bool,
+}
+
+/// Bound for the in-memory remote asset cache (the shell is ~20 files).
+const REMOTE_ASSET_CAPACITY: usize = 256;
+
+fn is_immutable_remote_path(relative: &str) -> bool {
+    relative.starts_with("fonts/") || relative.starts_with("icons/")
+}
+
+/// Missing subresources (fonts, icons, scripts, images...) get a real 404;
+/// only page-like paths fall back to the branded HTML page.
+fn is_static_asset_path(relative: &str) -> bool {
+    is_immutable_remote_path(relative)
+        || std::path::Path::new(relative)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| !ext.eq_ignore_ascii_case("html"))
+}
+
+fn remote_not_found() -> Response {
+    (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "not found").into_response()
+}
+
+fn etag_matches(headers: &HeaderMap, etag: &HeaderValue) -> bool {
+    let Some(raw) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let etag = etag.to_str().unwrap_or_default();
+    raw.split(',').map(str::trim).any(|candidate| {
+        candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+    })
+}
+
+fn asset_response(asset: &StaticAsset, headers: &HeaderMap) -> Response {
+    if asset.content_type.starts_with("text/html") {
+        // The shell is opened from setup links: never store it or leak its
+        // URL through Referer (`remote_shell_headers`).
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, asset.content_type)
+            .body(Body::from(asset.bytes.clone()))
+            .unwrap_or_else(|_| remote_fallback("The phone remote asset could not be served."));
+        return remote_shell_headers(response);
+    }
+    let cache_control = if asset.immutable { "public, max-age=31536000, immutable" } else { "public, no-cache" };
+    let builder = Response::builder()
+        .header(header::ETAG, asset.etag.clone())
+        .header(header::CACHE_CONTROL, cache_control);
+    let response = if etag_matches(headers, &asset.etag) {
+        builder.status(StatusCode::NOT_MODIFIED).body(Body::empty())
+    } else {
+        builder
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, asset.content_type)
+            .body(Body::from(asset.bytes.clone()))
+    };
+    response.unwrap_or_else(|_| remote_fallback("The phone remote asset could not be served."))
+}
+
+async fn serve_remote_file(state: &BrainState, path: &str, headers: &HeaderMap) -> Response {
     if !state.config.enable_web_remote {
         return remote_fallback("The web remote is disabled in velvet.toml.");
     }
@@ -662,36 +1082,124 @@ async fn serve_remote_file(state: Arc<BrainState>, path: &str) -> Response {
             _ => return remote_fallback("The requested remote asset is not available."),
         }
     }
-    // Resolve symlinks and require the real target to stay under the root.
-    let contained = async {
-        let root = tokio::fs::canonicalize(&state.config.web_remote_dir).await.ok()?;
-        let target = tokio::fs::canonicalize(root.join(&safe)).await.ok()?;
-        target.starts_with(&root).then_some(target)
-    };
-    let Some(file) = contained.await else {
-        tracing::warn!(dir = %state.config.web_remote_dir.display(), path = %relative, "web-remote files missing or outside root; serving fallback page");
-        return remote_fallback(
-            "The phone remote is not installed on this Velvet brain.",
-        );
-    };
-    match tokio::fs::read(&file).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type_for(&file))
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| remote_fallback("The phone remote asset could not be served.")),
-        Err(err) => {
-            tracing::warn!(path = %file.display(), error = %err, "failed to read web-remote asset");
-            remote_fallback("The phone remote is not installed on this Velvet brain.")
+    let key = safe
+        .iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    let cached = state.remote_assets.lock().unwrap().get(&key).cloned();
+    if let Some(asset) = cached {
+        match &asset.target {
+            // Fonts and icons are content-stable: no re-check.
+            Some(_) if asset.immutable => return asset_response(&asset, headers),
+            // Mutable shell files: one stat to notice edits/redeploys.
+            Some(target) => {
+                if let Ok(meta) = tokio::fs::metadata(target).await
+                    && meta.len() == asset.len
+                    && meta.modified().ok() == asset.modified
+                {
+                    return asset_response(&asset, headers);
+                }
+            }
+            // Embedded assets stay valid until an on-disk remote is installed.
+            None if state.remote_root().is_none() => return asset_response(&asset, headers),
+            None => {}
         }
     }
+    let asset = match read_remote_disk_asset(state, &safe, &key).await {
+        Some(asset) => asset,
+        None => match crate::embed::asset(&key) {
+            Some(bytes) => StaticAsset {
+                content_type: content_type_for(&safe),
+                len: bytes.len() as u64,
+                modified: None,
+                etag: content_etag(bytes),
+                bytes: Bytes::from_static(bytes),
+                target: None,
+                immutable: is_immutable_remote_path(&key),
+            },
+            None if is_static_asset_path(&key) => return remote_not_found(),
+            None => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    remote_fallback("The requested remote asset is not available."),
+                )
+                    .into_response();
+            }
+        },
+    };
+    let asset = Arc::new(asset);
+    {
+        let mut assets = state.remote_assets.lock().unwrap();
+        if assets.len() >= REMOTE_ASSET_CAPACITY && !assets.contains_key(&key) {
+            assets.clear();
+        }
+        assets.insert(key, asset.clone());
+    }
+    asset_response(&asset, headers)
+}
+
+fn content_etag(bytes: &[u8]) -> HeaderValue {
+    HeaderValue::from_str(&format!("\"{}\"", &velvet_artwork::sha256_hex(bytes)[..32]))
+        .unwrap_or_else(|_| HeaderValue::from_static("\"0\""))
+}
+
+/// Read `safe` from the configured web-remote root, resolving symlinks and
+/// requiring the real target to stay under the root.
+async fn read_remote_disk_asset(
+    state: &BrainState,
+    safe: &std::path::Path,
+    key: &str,
+) -> Option<StaticAsset> {
+    let root = state.remote_root()?;
+    let file = tokio::fs::canonicalize(root.join(safe)).await.ok()?;
+    // Keep startup credentials private if the configured asset root overlaps
+    // the data directory, including aliases through in-root symlinks.
+    if !file.starts_with(&root)
+        || file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                matches!(name, crate::config::ADMIN_TOKEN_FILE | crate::setup::FIRST_RUN_LINK)
+            })
+    {
+        return None;
+    }
+    let (bytes, meta) = match tokio::join!(tokio::fs::read(&file), tokio::fs::metadata(&file)) {
+        (Ok(bytes), Ok(meta)) if meta.is_file() => (bytes, meta),
+        (Err(err), _) | (_, Err(err)) => {
+            tracing::warn!(path = %file.display(), error = %err, "failed to read web-remote asset");
+            return None;
+        }
+        _ => return None,
+    };
+    Some(StaticAsset {
+        content_type: content_type_for(&file),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        etag: content_etag(&bytes),
+        bytes: Bytes::from(bytes),
+        target: Some(file),
+        immutable: is_immutable_remote_path(key),
+    })
+}
+
+fn remote_shell_headers(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn remote_fallback(message: &str) -> Response {
-    Html(format!(
-        r##"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0A0908"><title>Velvet Remote</title><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3CradialGradient id='g' cx='50%25' cy='80%25' r='80%25'%3E%3Cstop offset='0%25' stop-color='%2348101A'/%3E%3Cstop offset='65%25' stop-color='%2314090B'/%3E%3Cstop offset='100%25' stop-color='%230A0908'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='7' fill='url(%23g)'/%3E%3Cg transform='translate(3.2,3.7) scale(0.256)'%3E%3Cpath d='M13 16h25c.8 23 4.4 45 8.6 68h-4.2C29 62.5 18.2 40.5 13 16z' fill='%23F2EFEA'/%3E%3Cpath d='M69.5 16H87c-5.2 24.5-16 46.5-29.4 68h-4.2C60.5 61 66.2 39 69.5 16z' fill='%23E9DABB'/%3E%3C/g%3E%3C/svg%3E"><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0A0908;background-image:radial-gradient(120% 45% at 50% -10%,rgba(78,18,29,0.36),transparent 68%);color:#F2EFEA;font:16px/1.5 "Noto Sans",Inter,system-ui,sans-serif}}main{{max-width:34rem;margin:1.5rem;padding:2rem;border:1px solid rgba(242,239,234,0.14);border-radius:1.25rem;background:#12100E}}.eyebrow{{margin:0 0 .35rem;color:#E9DABB;font-size:.75rem;font-weight:600;letter-spacing:.12em;text-transform:uppercase}}h1{{margin:0 0 .75rem;color:#F2EFEA;font-family:Newsreader,Georgia,serif;font-weight:400;letter-spacing:-0.022em;font-size:2rem;line-height:1.1}}p{{margin:0;color:#BDB6AB;line-height:1.55}}</style></head><body><main><div class="eyebrow">Companion Remote</div><h1>velvet</h1><p>{message}</p></main></body></html>"##
+    remote_shell_headers(Html(format!(
+        r##"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0A0908"><title>Velvet Remote</title><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3CradialGradient id='g' cx='50%25' cy='80%25' r='80%25'%3E%3Cstop offset='0%25' stop-color='%2348101A'/%3E%3Cstop offset='65%25' stop-color='%2314090B'/%3E%3Cstop offset='100%25' stop-color='%230A0908'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='7' fill='url(%23g)'/%3E%3Cg transform='translate(3.2,3.7) scale(0.256)'%3E%3Cpath d='M13 16h25c.8 23 4.4 45 8.6 68h-4.2C29 62.5 18.2 40.5 13 16z' fill='%23F2EFEA'/%3E%3Cpath d='M69.5 16H87c-5.2 24.5-16 46.5-29.4 68h-4.2C60.5 61 66.2 39 69.5 16z' fill='%23E9DABB'/%3E%3C/g%3E%3C/svg%3E"><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0A0908;background-image:radial-gradient(120% 45% at 50% -10%,rgba(233,218,187,0.06),transparent 68%);color:#F2EFEA;font:16px/1.5 Inter,"Noto Sans",system-ui,sans-serif}}main{{max-width:34rem;margin:1.5rem;padding:2rem;border:1px solid rgba(242,239,234,0.14);border-radius:1.25rem;background:#12100E}}.eyebrow{{margin:0 0 .35rem;color:#E9DABB;font-size:.75rem;font-weight:600;letter-spacing:.12em;text-transform:uppercase}}h1{{margin:0 0 .75rem;color:#F2EFEA;font-family:Newsreader,Georgia,serif;font-weight:400;letter-spacing:-0.022em;font-size:2rem;line-height:1.1}}p{{margin:0;color:#BDB6AB;line-height:1.55}}</style></head><body><main><div class="eyebrow">Companion Remote</div><h1>velvet</h1><p>{message}</p></main></body></html>"##
     ))
-    .into_response()
+    .into_response())
 }
 
 fn content_type_for(path: &std::path::Path) -> &'static str {
@@ -714,6 +1222,9 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 }
 
 pub async fn serve(listener: tokio::net::TcpListener, state: Arc<BrainState>) -> Result<()> {
+    let addr = listener.local_addr()?;
+    state.note_bound_addr(addr);
+    let _advertisement = crate::mdns::advertise(&state.config, addr, state.brain_id());
     axum::serve(
         listener,
         create_router(state).into_make_service_with_connect_info::<SocketAddr>(),
@@ -728,6 +1239,7 @@ mod tests {
     use crate::config::BrainConfig;
     use chrono::Utc;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use velvet_plugins::SecretConfig;
     use velvet_proto::{MediaKind, WatchProgress};
 
@@ -750,6 +1262,7 @@ mod tests {
             bind_addr: "127.0.0.1:0".into(),
             data_dir: dir.clone(),
             plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("secrets.toml"),
             ..Default::default()
         };
         tweak(&mut config);
@@ -766,6 +1279,566 @@ mod tests {
             let _ = serve(listener, server_state).await;
         });
         (format!("http://{addr}"), state, dir)
+    }
+
+    #[tokio::test]
+    async fn setup_routes_scope_credentials_and_embed_the_remote() {
+        let (base, state, dir) = test_server_with(|config| {
+            config.require_auth = true;
+            config.web_remote_dir = config.data_dir.join("missing-remote");
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let url = |path: &str| format!("{base}{path}");
+        let get = |path: &str| client.get(url(path));
+        let post = |path: &str| client.post(url(path));
+        let index: serde_json::Value = get("/api/v1").send().await.unwrap().json().await.unwrap();
+        assert_eq!(index["api_version"], "v1");
+        assert!(
+            index["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|route| route["path"] == "/api/v1/admin/reload")
+        );
+        let open: velvet_proto::SetupStatusResponse = get("/api/v1/setup/status")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(open.needs_setup);
+        assert_eq!(open.slots.len(), 7);
+        let denied = get("/api/v1/diagnostics")
+            .header("x-forwarded-for", "127.0.0.1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            denied.json::<ApiErrorBody>().await.unwrap().code,
+            "SETUP_TOKEN_REQUIRED"
+        );
+        let rebound = post("/api/v1/setup/token")
+            .header("host", "attacker.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebound.status(), StatusCode::FORBIDDEN);
+        let csrf = post("/api/v1/setup/token")
+            .header("origin", "https://attacker.example")
+            .header(&ADMIN_HEADER, &state.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+
+        let minted = post("/api/v1/setup/token")
+            .header(&ADMIN_HEADER, &state.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(minted.headers()[header::CACHE_CONTROL], "no-store");
+        let setup: velvet_proto::SetupTokenResponse = minted.json().await.unwrap();
+        assert_eq!(setup.expires_in_secs, 900);
+        assert_eq!(
+            setup.setup_url,
+            format!("{base}/remote#setup?token={}", setup.token)
+        );
+        let via_setup = |req: reqwest::RequestBuilder| {
+            req.header("x-forwarded-for", "203.0.113.4")
+                .header(&admin::SETUP_HEADER, &setup.token)
+        };
+        assert_eq!(
+            via_setup(post("/api/v1/setup/token"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            via_setup(get("/api/v1/devices"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            via_setup(get("/api/v1/home"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            via_setup(post("/api/v1/setup/secrets"))
+                .header("origin", "http://127.0.0.1:9999")
+                .json(&json!({"slot": "tmdb", "value": "x"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        const KEY: &str = "sentinel-provider-key-never-echo";
+        let update = via_setup(post("/api/v1/setup/secrets"))
+            .json(&json!({"slot": "tmdb", "value": KEY}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(update.status(), StatusCode::OK);
+        assert!(!update.text().await.unwrap().contains(KEY));
+        assert!(state.has_secret("tmdb"));
+        assert_eq!(
+            state.plugins.secrets_snapshot().tmdb_api_key.as_deref(),
+            Some(KEY)
+        );
+        let malformed = via_setup(post("/api/v1/setup/secrets"))
+            .json(&json!({"slot": "tmdb"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        assert!(state.has_secret("tmdb"));
+        let bad_slot = via_setup(post("/api/v1/setup/secrets"))
+            .json(&json!({"slot": KEY, "value": KEY}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_slot.status(), StatusCode::BAD_REQUEST);
+        let err: ApiErrorBody = bad_slot.json().await.unwrap();
+        assert_eq!(err.code, "INVALID_SLOT");
+        assert!(!err.error.contains(KEY));
+
+        let bad_reload = r#"tmdb_api_key = "broken"#;
+        std::fs::write(&state.config.secrets_path, bad_reload).unwrap();
+        let reload = via_setup(post("/api/v1/admin/reload"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reload.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(state.has_secret("tmdb"));
+        std::fs::write(&state.config.secrets_path, "realdebrid_api_key = 'other'").unwrap();
+        assert_eq!(
+            via_setup(post("/api/v1/admin/reload"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(!state.has_secret("tmdb"));
+        let report = via_setup(get("/api/v1/diagnostics")).send().await.unwrap();
+        assert_eq!(report.status(), StatusCode::OK);
+        let report_text = report.text().await.unwrap();
+        assert!(!report_text.contains(KEY));
+        let report: velvet_proto::DiagnosticsReport = serde_json::from_str(&report_text).unwrap();
+        assert!(report.slots.iter().any(|slot| slot.slot == "realdebrid"
+            && slot.status == velvet_proto::ProviderStatus::Unchecked));
+
+        let fallback = get("/remote/").send().await.unwrap();
+        assert_eq!(fallback.status(), StatusCode::OK);
+        assert_eq!(fallback.headers()[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(fallback.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(fallback.text().await.unwrap().contains("wordmark-svg"));
+        let asset = get("/remote/fonts/newsreader-regular.woff2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(asset.headers()[header::CONTENT_TYPE], "font/woff2");
+        assert_eq!(
+            asset.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert!(asset.bytes().await.unwrap().starts_with(b"wOF2"));
+
+        let cors = client
+            .request(Method::OPTIONS, url("/api/v1/setup/secrets"))
+            .header(header::ORIGIN, "http://localhost")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "x-velvet-setup-token",
+            )
+            .send()
+            .await
+            .unwrap();
+        let allowed = cors.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS]
+            .to_str()
+            .unwrap();
+        assert!(allowed.contains("x-velvet-setup-token"));
+        assert!(!allowed.contains(ADMIN_HEADER.as_str()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn loopback_proxy_cannot_access_pair_code_or_admin_routes() {
+        let (base, state, dir) = test_server_with(|config| config.require_auth = true).await;
+        let client = reqwest::Client::new();
+        for forwarded in [false, true] {
+            for (method, path) in [
+                (Method::GET, "/api/v1/pairing"),
+                (Method::POST, "/api/v1/setup/token"),
+                (Method::GET, "/api/v1/diagnostics"),
+            ] {
+                let mut request = client
+                    .request(method, format!("{base}{path}"))
+                    .header(header::HOST, "public.example");
+                if forwarded {
+                    request = request.header("x-forwarded-for", "203.0.113.4");
+                }
+                let response = request.send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+                assert!(!response.text().await.unwrap().contains("pair_code"));
+            }
+        }
+        for credential in [None, Some(state.admin_token.as_str())] {
+            let mut request = client.get(format!("{base}/api/v1/pairing"));
+            if let Some(token) = credential {
+                request = request
+                    .header(&ADMIN_HEADER, token)
+                    .header(header::FORWARDED, "for=203.0.113.4");
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["pair_code"],
+                ""
+            );
+        }
+        for (method, path) in [
+            (Method::POST, "/api/v1/setup/token"),
+            (Method::GET, "/api/v1/diagnostics"),
+            (Method::HEAD, "/api/v1/devices"),
+        ] {
+            for credential in [None, Some("0".repeat(64))] {
+                let mut request = client.request(method.clone(), format!("{base}{path}"));
+                if let Some(token) = credential {
+                    request = request.header(&ADMIN_HEADER, token);
+                }
+                assert_eq!(
+                    request.send().await.unwrap().status(),
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn tcp_requests_require_a_trusted_host() {
+        let (base, state, dir) = test_server_with(|config| {
+            config.tailscale_url = Some("https://velvet.example.ts.net".into());
+        })
+        .await;
+        let client = reqwest::Client::new();
+        for (host, expected) in [
+            ("attacker.local".to_string(), StatusCode::FORBIDDEN),
+            (
+                format!("velvet-{}.local:7420", state.brain_id()),
+                StatusCode::OK,
+            ),
+            ("living-room.localhost".to_string(), StatusCode::OK),
+            ("100.64.0.1".to_string(), StatusCode::OK),
+            ("velvet.example.ts.net".to_string(), StatusCode::OK),
+        ] {
+            let response = client
+                .get(format!("{base}/health"))
+                .header(header::HOST, &host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{host}");
+        }
+        for header in ["", "Host: \r\n"] {
+            let mut socket = tokio::net::TcpStream::connect(base.strip_prefix("http://").unwrap())
+                .await
+                .unwrap();
+            socket
+                .write_all(
+                    format!("GET /health HTTP/1.1\r\n{header}Connection: close\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                socket.read_to_string(&mut response),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                response.starts_with("HTTP/1.1 400 ") || response.starts_with("HTTP/1.1 403 "),
+                "{response}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn durable_setup_revokes_tokens_and_removes_first_run_link() {
+        let (base, state, dir) = test_server_with(|config| {
+            config.web_remote_dir = config.data_dir.clone();
+        })
+        .await;
+        let link_file = state.write_first_run_setup_link().await.unwrap().unwrap();
+        let link = std::fs::read_to_string(&link_file).unwrap();
+        let token = link.split_once("#setup?token=").unwrap().1;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&link_file, &dir.join("admin.token")] {
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+                    0o600
+                );
+            }
+        }
+        let client = reqwest::Client::new();
+        for name in [
+            crate::config::ADMIN_TOKEN_FILE,
+            crate::setup::FIRST_RUN_LINK,
+        ] {
+            let response = client
+                .get(format!("{base}/remote/{name}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        let update = |slot, persist| {
+            client
+                .post(format!("{base}/api/v1/setup/secrets"))
+                .json(&json!({"slot": slot, "value": "test-key", "persist": persist}))
+        };
+        let diagnostics = || {
+            client
+                .get(format!("{base}/api/v1/diagnostics"))
+                .header(&SETUP_HEADER, token)
+        };
+
+        // Loopback may configure an unconfigured open Brain, but cannot mint tokens.
+        assert_eq!(
+            update("tmdb", false)
+                .header(header::FORWARDED, "for=203.0.113.4")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let bearer = state
+            .exchange_pairing(
+                IpAddr::from([127, 0, 0, 1]),
+                &state.pairing_info().pair_code,
+                "TV",
+                EnrolledRole::Remote,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/setup/token"))
+                .bearer_auth(bearer)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            update("tmdb", false).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            update("realdebrid", false)
+                .header(&SETUP_HEADER, token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(!state.needs_setup());
+        state.persist_setup_completed_if_ready().await;
+        assert!(!state.setup_ever_completed());
+        assert!(state.db.kv_get("setup_completed").await.unwrap().is_none());
+        assert!(link_file.exists());
+        assert_eq!(diagnostics().send().await.unwrap().status(), StatusCode::OK);
+
+        assert_eq!(
+            update("tmdb", true)
+                .header(&SETUP_HEADER, token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(
+            !state.setup_ever_completed(),
+            "volatile debrid key cannot complete setup"
+        );
+        assert_eq!(
+            update("realdebrid", true)
+                .header(&SETUP_HEADER, token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(state.setup_ever_completed());
+        assert_eq!(
+            state.db.kv_get("setup_completed").await.unwrap().as_deref(),
+            Some("1")
+        );
+        assert!(!link_file.exists());
+        assert_eq!(
+            diagnostics().send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(state.write_first_run_setup_link().await.unwrap().is_none());
+
+        state.update_secret_slot("tmdb", None, true).unwrap();
+        assert!(state.needs_setup());
+        assert_eq!(
+            update("tmdb", true).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn live_device_ownership_protects_the_stored_profile() {
+        let (base, state, dir) = test_server().await;
+        let (owner, _owner_rx) = state.hub.connect().unwrap();
+        let (other, _other_rx) = state.hub.connect().unwrap();
+        let profile = DeviceProfile::fire_tv_aftdct31("tv");
+        let mut replacement = profile.clone();
+        replacement.name = "Replacement".into();
+        let (left, right) = tokio::join!(
+            state.register_device(profile.clone(), Some(owner), &ClientAccess::OpenLan),
+            state.register_device(replacement.clone(), Some(other), &ClientAccess::OpenLan)
+        );
+        assert!(matches!(left.unwrap(), DeviceRegistration::Registered(_)));
+        assert!(matches!(right.unwrap(), DeviceRegistration::Unavailable));
+        let client = reqwest::Client::new();
+        let returned: DeviceProfile = client
+            .post(format!("{base}/api/v1/devices/register"))
+            .json(&replacement)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(returned.name, profile.name);
+        let stored = state.db.get_device("tv").await.unwrap().unwrap();
+        assert_eq!(stored.name, profile.name);
+
+        for invalid in ["é".repeat(65), "TV\n".into(), " ".into()] {
+            replacement.name = invalid;
+            let response = client
+                .post(format!("{base}/api/v1/devices/register"))
+                .json(&replacement)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn device_profile_overrides_survive_reconnect_and_legacy_telemetry_is_optional() {
+        let (base, state, dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let profile = DeviceProfile::fire_tv_aftdct31("tv-override");
+        let register = || {
+            client
+                .post(format!("{base}/api/v1/devices/register"))
+                .json(&profile)
+        };
+        assert_eq!(register().send().await.unwrap().status(), StatusCode::OK);
+        let update = client
+            .post(format!("{base}/api/v1/devices/tv-override/profile"))
+            .header(&ADMIN_HEADER, &state.admin_token)
+            .json(&json!({"name": "Den", "audio_output": "hdmi_earc", "max_bitrate_mbps": 100}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(update.status(), StatusCode::OK);
+        let patched: DeviceProfile = update.json().await.unwrap();
+        assert_eq!(patched.name, "Den");
+        assert_eq!(patched.max_bitrate_mbps, 100);
+        assert_eq!(
+            patched.audio_output,
+            velvet_proto::AudioOutputProfile::HdmiEarc
+        );
+        assert_eq!(
+            register()
+                .send()
+                .await
+                .unwrap()
+                .json::<DeviceProfile>()
+                .await
+                .unwrap()
+                .name,
+            "Den"
+        );
+        let (connection, _rx) = state.hub.connect().unwrap();
+        // Device state is accepted only from the socket that registered the ID.
+        assert!(matches!(
+            state
+                .register_device(profile.clone(), Some(connection), &ClientAccess::OpenLan)
+                .await
+                .unwrap(),
+            DeviceRegistration::Registered(_)
+        ));
+        let old: RemoteEvent = serde_json::from_value(json!({
+            "type": "device_state", "device_id": "tv-override", "device_name": "From TV", "screen": "home", "now_playing": null
+        })).unwrap();
+        assert!(!serde_json::to_string(&old).unwrap().contains("telemetry"));
+        state.hub.handle_event(connection, old);
+        state.hub.handle_event(
+            connection,
+            RemoteEvent::DeviceState {
+                device_id: "tv-override".into(),
+                device_name: "From TV".into(),
+                screen: "player".into(),
+                now_playing: None,
+                telemetry: Some(velvet_proto::DeviceTelemetry {
+                    dropped_frames: 11,
+                    video_codec: Some("hevc".into()),
+                    ..Default::default()
+                }),
+            },
+        );
+        let devices = client
+            .get(format!("{base}/api/v1/devices"))
+            .header(&ADMIN_HEADER, &state.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<velvet_proto::ConnectedDeviceSummary>>()
+            .await
+            .unwrap();
+        let device = &devices[0];
+        assert!(device.online);
+        assert_eq!(device.name, "Den");
+        assert_eq!(device.profile.as_ref().unwrap().max_bitrate_mbps, 100);
+        assert_eq!(device.telemetry.as_ref().unwrap().dropped_frames, 11);
+        assert!(device.telemetry.as_ref().unwrap().updated_at.is_some());
+        state.hub.disconnect(connection);
+        assert!(!state.hub.list_devices()[0].online);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1169,14 +2242,23 @@ mod tests {
     async fn pairing_exchange_issues_tokens_and_require_auth_enforces_them() {
         let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
         let client = reqwest::Client::new();
-        assert_eq!(client.get(format!("{base}/health")).send().await.unwrap().status(), StatusCode::OK);
+        let health: serde_json::Value = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["brain_id"], state.brain_id());
         assert_eq!(
             client.get(format!("{base}/api/v1/home")).send().await.unwrap().status(),
             StatusCode::UNAUTHORIZED
         );
-        // Loopback callers (the brain host) can read the code to pair.
+        // A local admin can read the enrollment code.
         let pairing: serde_json::Value = client
             .get(format!("{base}/api/v1/pairing"))
+            .header(&ADMIN_HEADER, &state.admin_token)
             .send().await.unwrap().json().await.unwrap();
         let code = pairing["pair_code"].as_str().unwrap().to_string();
         assert_eq!(code.len(), 6);
@@ -1193,6 +2275,26 @@ mod tests {
             .send().await.unwrap().json().await.unwrap();
         let token = issued["token"].as_str().unwrap().to_string();
         assert_eq!(token.len(), 64, "256-bit hex token");
+        let pairing: serde_json::Value = client
+            .get(format!("{base}/api/v1/pairing"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pairing["pair_code"], state.pairing_info().pair_code);
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/setup/token"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
 
         let home = client
             .get(format!("{base}/api/v1/home"))
@@ -1225,6 +2327,228 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn websocket_tickets_are_bearer_gated_and_consumed_by_one_upgrade() {
+        let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let client = reqwest::Client::new();
+        let post_ticket = || client.post(format!("{base}/api/v1/ws/ticket"));
+        assert_eq!(
+            post_ticket().send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let token = state
+            .exchange_pairing(
+                IpAddr::from([127, 0, 0, 1]),
+                &state.pairing_info().pair_code,
+                "Phone",
+                EnrolledRole::Remote,
+            )
+            .await
+            .unwrap();
+        let response = post_ticket().bearer_auth(&token).send().await.unwrap();
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body: serde_json::Value = response.json().await.unwrap();
+        let ticket = body["ticket"].as_str().unwrap();
+        let ws = |query: String| {
+            client
+                .get(format!("{base}/ws/remote?{query}"))
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        };
+        assert_eq!(
+            ws(format!("token={token}")).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            ws(String::new())
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            ws(format!("ticket={ticket}"))
+                .header("Origin", "https://remote.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(
+            !client
+                .get(format!("{base}/ws/remote?ticket={ticket}"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let (a, b) = tokio::join!(
+            ws(format!("ticket={ticket}")).send(),
+            ws(format!("ticket={ticket}")).send()
+        );
+        let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+        statuses.sort();
+        assert_eq!(
+            statuses,
+            [StatusCode::SWITCHING_PROTOCOLS, StatusCode::UNAUTHORIZED]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn enrolled_tv_owns_its_websocket_route() {
+        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+        use velvet_proto::DpadAction;
+
+        let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let client = reqwest::Client::new();
+        let exchange = |body: serde_json::Value| {
+            client
+                .post(format!("{base}/api/v1/pairing/exchange"))
+                .json(&body)
+        };
+        let tv_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let enrolled: serde_json::Value =
+            exchange(json!({"code": tv_code, "role": "tv", "device_id": "tv-1"}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        let tv_token = enrolled["token"].as_str().unwrap();
+        let next_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        assert_ne!(tv_code, next_code);
+        assert_eq!(
+            exchange(json!({"code": next_code, "role": "tv", "device_id": "tv-1"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        let remote_token = state
+            .exchange_pairing(
+                IpAddr::from([127, 0, 0, 1]),
+                &state.pairing_info().pair_code,
+                "Phone",
+                EnrolledRole::Remote,
+            )
+            .await
+            .unwrap();
+        let ticket: serde_json::Value = client
+            .post(format!("{base}/api/v1/ws/ticket"))
+            .bearer_auth(&remote_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let profile = DeviceProfile::fire_tv_aftdct31("tv-1");
+        let register = |token: &str, profile: &DeviceProfile| {
+            client
+                .post(format!("{base}/api/v1/devices/register"))
+                .bearer_auth(token)
+                .json(profile)
+        };
+        assert_eq!(
+            register(&remote_token, &profile)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let other = DeviceProfile::fire_tv_aftdct31("another-tv");
+        assert_eq!(
+            register(tv_token, &other).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            register(tv_token, &profile).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let ws_url = base.replacen("http", "ws", 1) + "/ws/remote";
+        let mut request = ws_url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {tv_token}").parse().unwrap(),
+        );
+        let (mut tv, _) = connect_async(request).await.unwrap();
+        let event = |event| WsMessage::Text(serde_json::to_string(&event).unwrap().into());
+        tv.send(event(RemoteEvent::RegisterDevice {
+            profile: profile.clone(),
+        }))
+        .await
+        .unwrap();
+
+        // Wait for the TV's online list update before trying to take its route.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(Ok(WsMessage::Text(message))) = tv.next().await {
+                if message.contains("\"online\":true") {
+                    return;
+                }
+            }
+            panic!("TV did not come online");
+        })
+        .await
+        .unwrap();
+        let (mut remote, _) = connect_async(format!(
+            "{ws_url}?ticket={}",
+            ticket["ticket"].as_str().unwrap()
+        ))
+        .await
+        .unwrap();
+        remote
+            .send(event(RemoteEvent::RegisterDevice {
+                profile: DeviceProfile {
+                    name: "impostor".into(),
+                    ..profile
+                },
+            }))
+            .await
+            .unwrap();
+        remote
+            .send(event(RemoteEvent::DeviceState {
+                device_id: "tv-1".into(),
+                device_name: "impostor".into(),
+                screen: "fake".into(),
+                now_playing: None,
+                telemetry: None,
+            }))
+            .await
+            .unwrap();
+        remote
+            .send(event(RemoteEvent::Dpad {
+                target_device_id: "tv-1".into(),
+                action: DpadAction::Select,
+            }))
+            .await
+            .unwrap();
+        let routed = tokio::time::timeout(std::time::Duration::from_secs(2), tv.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(routed.into_text().unwrap().contains("\"type\":\"dpad\""));
+        assert_ne!(state.hub.devices()[0].name, "impostor");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn remote_static_rejects_symlinks_outside_root() {
@@ -1249,6 +2573,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn api_and_remote_are_compressed_and_remote_assets_revalidate_with_etags() {
+        let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web-remote");
+        let (base, state, dir) = test_server_with(move |c| c.web_remote_dir = web_dir).await;
+        // Raw client: no transparent decompression, so headers are visible.
+        let raw = reqwest::Client::builder().no_gzip().build().unwrap();
+
+        let home = raw
+            .get(format!("{base}/api/v1/home"))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(home.status(), StatusCode::OK);
+        assert_eq!(home.headers()[header::CONTENT_ENCODING], "gzip");
+        let gz = home.bytes().await.unwrap();
+        assert_eq!(&gz[..2], &[0x1f, 0x8b]);
+        for encoding in ["br", "zstd"] {
+            let resp = raw
+                .get(format!("{base}/api/v1/home"))
+                .header(header::ACCEPT_ENCODING, encoding)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.headers()[header::CONTENT_ENCODING], encoding);
+        }
+        // Clients that ask for nothing get identity JSON.
+        let plain = raw.get(format!("{base}/api/v1/home")).send().await.unwrap();
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let plain_bytes = plain.bytes().await.unwrap();
+        assert!(gz.len() * 3 < plain_bytes.len(), "gzip {} vs identity {}", gz.len(), plain_bytes.len());
+        // The transparent-decompressing client sees the same JSON.
+        let decoded: serde_json::Value = reqwest::Client::new()
+            .get(format!("{base}/api/v1/home"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(decoded["rails"].as_array().unwrap().len() >= 6);
+
+        // Artwork is already JPEG/WebP: never re-compressed, still immutable.
+        let poster = decoded["rails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|r| r["items"][0]["poster_path"].as_str().map(str::to_string))
+            .unwrap();
+        let art = raw
+            .get(format!("{base}{poster}"))
+            .header(header::ACCEPT_ENCODING, "gzip, br, zstd")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(art.status(), StatusCode::OK);
+        assert!(art.headers().get(header::CONTENT_ENCODING).is_none());
+
+        // Mutable shell file: compressed, no-cache + ETag, 304 on revalidation.
+        let js = raw
+            .get(format!("{base}/remote/app.js"))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(js.status(), StatusCode::OK);
+        assert_eq!(js.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(js.headers()[header::CACHE_CONTROL], "public, no-cache");
+        assert!(js.headers().get(header::VARY).is_none_or(|v| !v.to_str().unwrap().contains("origin")));
+        let etag = js.headers()[header::ETAG].clone();
+        assert!(etag.to_str().unwrap().starts_with('"'));
+        let revalidated = raw
+            .get(format!("{base}/remote/app.js"))
+            .header(header::IF_NONE_MATCH, etag.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(revalidated.headers()[header::ETAG], etag);
+        assert!(revalidated.bytes().await.unwrap().is_empty());
+        let stale = raw
+            .get(format!("{base}/remote/app.js"))
+            .header(header::IF_NONE_MATCH, "\"not-the-etag\"")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::OK);
+        // The HTML shell is never stored and never leaks its URL via Referer,
+        // whether freshly read or served from the in-memory asset cache.
+        for _ in 0..2 {
+            let index = raw.get(format!("{base}/remote")).send().await.unwrap();
+            assert_eq!(index.status(), StatusCode::OK);
+            assert_eq!(index.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(index.headers()[header::REFERRER_POLICY], "no-referrer");
+            assert!(!index.headers().contains_key(header::ETAG));
+        }
+
+        // Fonts/icons: immutable for a year, fonts never re-compressed.
+        let font = raw
+            .get(format!("{base}/remote/fonts/newsreader-regular.woff2"))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(font.status(), StatusCode::OK);
+        assert_eq!(font.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+        assert!(font.headers().get(header::CONTENT_ENCODING).is_none());
+        let icon = raw.get(format!("{base}/remote/icons/icon-192.png")).send().await.unwrap();
+        assert_eq!(icon.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+        assert!(state.remote_assets.lock().unwrap().contains_key("icons/icon-192.png"));
+
+        // Missing subresources are real 404s, not the HTML fallback page.
+        for missing in ["fonts/nope.woff2", "icons/nope.png", "missing.js"] {
+            let resp = raw.get(format!("{base}/remote/{missing}")).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{missing}");
+            assert!(!resp.text().await.unwrap().contains("<html"), "{missing}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn web_remote_and_fallback_use_v2_branding_and_manual_pairing_ui() {
         let body_bytes = axum::body::to_bytes(
             remote_fallback("Remote unavailable in test.").into_body(),
@@ -1262,7 +2706,8 @@ mod tests {
         assert!(fallback_html.contains("#F2EFEA"));
         assert!(fallback_html.contains("#E9DABB"));
         assert!(fallback_html.contains("<h1>velvet</h1>"));
-        assert!(fallback_html.contains("rgba(78,18,29"));
+        assert!(fallback_html.contains("rgba(233,218,187"));
+        assert!(!fallback_html.contains("rgba(78,18,29"));
         assert!(fallback_html.contains("rel=\"icon\""));
         assert!(!fallback_html.contains("#8B7CFF"));
         assert!(!fallback_html.contains("#06050C"));
@@ -1286,7 +2731,8 @@ mod tests {
         assert!(index.contains("class=\"wordmark-svg\""));
         assert!(index.contains("icons/favicon.svg"));
         assert!(index.contains("icons/apple-touch-icon.png"));
-        assert!(index.contains("fonts/newsreader-display.woff2"));
+        assert!(index.contains("fonts/newsreader-regular.woff2"));
+        assert!(index.contains("fonts/inter-variable.woff2"));
         assert!(index.contains("id=\"pair-form\""));
         assert!(index.contains("id=\"pair-input\""));
         assert!(index.contains("id=\"pair-code-panel\""));
@@ -1304,8 +2750,10 @@ mod tests {
         assert!(css.contains("#0a0908"));
         assert!(css.contains("#e9dabb"));
         assert!(css.contains("@font-face"));
-        assert!(css.contains("newsreader-display.woff2"));
-        assert!(css.contains("rgb(78 18 29"));
+        assert!(css.contains("newsreader-regular.woff2"));
+        assert!(css.contains("inter-variable.woff2"));
+        assert!(css.contains("rgb(233 218 187 / 0.06)"));
+        assert!(!css.contains("rgb(78 18 29"));
         assert!(!css.contains("#8b7cff"));
 
         let manifest_resp = client
@@ -1323,13 +2771,23 @@ mod tests {
         assert!(manifest.contains("icon-maskable-512.png"));
 
         let font_resp = client
-            .get(format!("{base}/remote/fonts/newsreader-display.woff2"))
+            .get(format!("{base}/remote/fonts/newsreader-regular.woff2"))
             .send()
             .await
             .unwrap();
         assert_eq!(font_resp.status(), StatusCode::OK);
         assert_eq!(
             font_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
+            "font/woff2"
+        );
+        let inter_resp = client
+            .get(format!("{base}/remote/fonts/inter-variable.woff2"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inter_resp.status(), StatusCode::OK);
+        assert_eq!(
+            inter_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
             "font/woff2"
         );
 
@@ -1364,8 +2822,8 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let code = pairing["pair_code"].as_str().unwrap();
-        assert_eq!(code.len(), 6);
+        assert_eq!(pairing["pair_code"], "");
+        let code = state.pairing_info().pair_code;
 
         let exchanged: serde_json::Value = client
             .post(format!("{base}/api/v1/pairing/exchange"))

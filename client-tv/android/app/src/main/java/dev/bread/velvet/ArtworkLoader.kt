@@ -3,6 +3,8 @@ package dev.bread.velvet
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.ImageDecoder
+import android.os.Build
 import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -12,10 +14,35 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-/** Tightly packed straight-alpha RGBA8, top row first. */
-class DecodedArt(val width: Int, val height: Int, val rgba: ByteArray)
+/** Tightly packed straight-alpha RGBA8, top row first, backed by a direct [ByteBuffer]. */
+class DecodedArt(
+    val width: Int,
+    val height: Int,
+    val buffer: ByteBuffer,
+    val byteCount: Int = buffer.remaining(),
+    val variant: ArtVariant = ArtVariant.BACKDROP,
+    private val onRelease: ((ByteBuffer) -> Unit)? = null,
+) {
+    private val released = AtomicBoolean(false)
+
+    constructor(
+        width: Int,
+        height: Int,
+        rgba: ByteArray,
+        variant: ArtVariant = ArtVariant.BACKDROP,
+    ) : this(width, height, ByteBuffer.wrap(rgba), rgba.size, variant, null)
+
+    /** Copies out a heap ByteArray for unit tests and legacy fallback upload. */
+    val rgba: ByteArray
+        get() = bufferToByteArray(buffer, byteCount)
+
+    fun release() {
+        if (released.compareAndSet(false, true)) onRelease?.invoke(buffer)
+    }
+}
 
 /**
  * Remembers artwork that keeps failing, so a broken image is not downloaded again every time
@@ -57,14 +84,21 @@ class ArtworkFailures(
 }
 
 /**
- * Fetches brain artwork, decodes it to straight-alpha RGBA and hands it to [sink] on a
- * worker thread. Encoded bytes live in the OkHttp disk cache, so re-uploading is cheap.
+ * Fetches brain artwork, decodes it to straight-alpha RGBA into pooled direct buffers, and hands
+ * it to [sink] on a worker thread. Encoded bytes live in the OkHttp disk cache, so re-uploading is cheap.
  */
 class ArtworkLoader(
     private val http: OkHttpClient,
-    private val decoder: (encoded: ByteArray, maxWidth: Int) -> DecodedArt? = ::decodeArt,
+    decoder: ((encoded: ByteArray, maxWidth: Int) -> DecodedArt?)? = null,
+    private val bufferPool: DirectBufferPool = DirectBufferPool(),
     private val sink: (key: String, art: DecodedArt, priority: Boolean) -> Unit,
 ) {
+    private val decodeFn: (ByteArray, ArtVariant) -> DecodedArt? = if (decoder != null) {
+        { bytes, variant -> decoder(bytes, variant.maxWidth) }
+    } else {
+        { bytes, variant -> decodeArt(bytes, variant.maxWidth, bufferPool, variant) }
+    }
+
     /** A queued load. Re-queueing a key replaces its ticket, which orphans the older task. */
     private class Ticket(
         val request: ArtRequest,
@@ -83,10 +117,19 @@ class ArtworkLoader(
     private val lanes = Any()
     private val demanded = ArrayDeque<Ticket>()
     private val planned = ArrayDeque<Ticket>()
+    private var paused = false
 
     private val queue = LinkedBlockingDeque<Runnable>()
-    private val workers = ThreadPoolExecutor(WORKERS, WORKERS, 0L, TimeUnit.MILLISECONDS, queue).apply {
-        prestartAllCoreThreads() // tasks are added to the deque directly, not through execute()
+    // Lazily spawn workers on first artwork request instead of synchronously in onCreate().
+    private val workers = ThreadPoolExecutor(
+        WORKERS,
+        WORKERS,
+        WORKER_KEEP_ALIVE_SECS,
+        TimeUnit.SECONDS,
+        queue,
+        ThreadPoolExecutor.DiscardPolicy(),
+    ).apply {
+        allowCoreThreadTimeOut(true)
     }
     private val claimed: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val queued = ConcurrentHashMap<String, Ticket>()
@@ -102,6 +145,24 @@ class ArtworkLoader(
 
     internal val isIdle: Boolean
         get() = queue.isEmpty() && workers.activeCount == 0
+
+    /**
+     * Pauses background artwork downloads/decodes during fullscreen media playback so 4K HDR
+     * decoding gets full CPU/GPU/bandwidth, and resumes queued work immediately on return.
+     */
+    fun setPaused(paused: Boolean) {
+        val pendingCount: Int
+        synchronized(lanes) {
+            if (this.paused == paused) return
+            this.paused = paused
+            if (paused) {
+                queue.clear()
+                return
+            }
+            pendingCount = demanded.size + planned.size
+        }
+        submitTasks(pendingCount)
+    }
 
     /** Forget everything delivered so far (new brain, or the GL context was lost). */
     fun reset(brainBase: String) {
@@ -179,6 +240,7 @@ class ArtworkLoader(
     fun shutdown() {
         generation++
         workers.shutdownNow()
+        bufferPool.clear()
     }
 
     /**
@@ -186,14 +248,25 @@ class ArtworkLoader(
      * went in first, which for a batch going to the front is the last one in the plan.
      */
     private fun enqueue(tickets: List<Ticket>, lane: ArrayDeque<Ticket>, front: Boolean) {
+        if (tickets.isEmpty()) return
+        val shouldSubmit: Boolean
         synchronized(lanes) {
             for (ticket in tickets) queued[ticket.request.key] = ticket
             if (front) lane.addAll(0, tickets) else lane.addAll(tickets)
+            shouldSubmit = !paused
         }
-        repeat(tickets.size) { queue.addLast(Runnable { next()?.let(::load) }) }
+        if (shouldSubmit) submitTasks(tickets.size)
     }
 
-    private fun next(): Ticket? = synchronized(lanes) { demanded.removeFirstOrNull() ?: planned.removeFirstOrNull() }
+    private fun submitTasks(count: Int) {
+        repeat(count) {
+            workers.execute { next()?.let(::load) }
+        }
+    }
+
+    private fun next(): Ticket? = synchronized(lanes) {
+        if (paused) null else demanded.removeFirstOrNull() ?: planned.removeFirstOrNull()
+    }
 
     private fun load(ticket: Ticket) {
         val key = ticket.request.key
@@ -206,7 +279,7 @@ class ArtworkLoader(
         }
         try {
             val url = BrainUrls.resolve(base, key) ?: return
-            // BitmapFactory has no SVG support, so do not even download one.
+            // Platform decoders have no SVG support, so do not even download one.
             if (url.substringBefore('?').endsWith(".svg", ignoreCase = true)) {
                 failures.block(key)
                 return
@@ -219,14 +292,17 @@ class ArtworkLoader(
                 }
                 BoundedBody.bytes(response.body ?: throw IOException("empty body"), BoundedBody.MAX_ARTWORK_BYTES)
             }
-            val art = decoder(encoded, ticket.request.variant.maxWidth)
+            val art = decodeFn(encoded, ticket.request.variant)
             if (art == null) {
                 failures.record(key)
                 throw IOException("undecodable image")
             }
             failures.succeeded(key)
-            if (ticket.generation != generation) return
-            if (ticket.budgeted) prefetchedBytes.addAndGet(art.rgba.size.toLong())
+            if (ticket.generation != generation) {
+                art.release()
+                return
+            }
+            if (ticket.budgeted) prefetchedBytes.addAndGet(art.byteCount.toLong())
             sink(key, art, ticket.priority)
         } catch (e: ResponseTooLargeException) {
             failures.block(key) // it will not get smaller
@@ -249,9 +325,10 @@ class ArtworkLoader(
         const val TAG = "VelvetArtwork"
         /** One per core on the Fire TV: keep-alive downloads and decodes side by side. */
         const val WORKERS = 4
+        const val WORKER_KEEP_ALIVE_SECS = 30L
 
-        /** Decoded bytes of home art. An HD backdrop alone is 3.5 MiB. */
-        const val PREFETCH_BUDGET_BYTES = 64L * 1024 * 1024
+        /** Decoded bytes of home art. Covers visible home wall + next screens without spiking ART heap. */
+        const val PREFETCH_BUDGET_BYTES = 32L * 1024 * 1024
 
         /** Plans list the most visible art first. */
         const val PRIORITY_PLAN_ENTRIES = 8
@@ -260,14 +337,63 @@ class ArtworkLoader(
 
 private const val MAX_SOURCE_EDGE = 8192
 
-internal fun decodeArt(encoded: ByteArray, maxWidth: Int): DecodedArt? {
+private class OversizedImageException : IOException()
+
+internal fun decodeArt(
+    encoded: ByteArray,
+    maxWidth: Int,
+    pool: DirectBufferPool? = null,
+    variant: ArtVariant = ArtVariant.BACKDROP,
+): DecodedArt? {
     val bitmap = decodeBitmap(encoded, maxWidth) ?: return null
-    val art = DecodedArt(bitmap.width, bitmap.height, rgbaBytes(bitmap))
-    bitmap.recycle()
-    return art
+    val width = bitmap.width
+    val height = bitmap.height
+    val byteCount = width * height * 4
+    val buffer = pool?.acquire(byteCount) ?: ByteBuffer.allocateDirect(byteCount)
+    try {
+        writeRgba(bitmap, buffer)
+        buffer.position(0)
+        buffer.limit(byteCount)
+        return DecodedArt(width, height, buffer, byteCount, variant) { pool?.release(it) }
+    } catch (t: Throwable) {
+        pool?.release(buffer)
+        throw t
+    } finally {
+        bitmap.recycle()
+    }
 }
 
 private fun decodeBitmap(encoded: ByteArray, maxWidth: Int): Bitmap? {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        try {
+            val source = ImageDecoder.createSource(ByteBuffer.wrap(encoded))
+            val bmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                val srcW = info.size.width
+                val srcH = info.size.height
+                if (srcW <= 0 || srcH <= 0 || srcW > MAX_SOURCE_EDGE || srcH > MAX_SOURCE_EDGE) {
+                    throw OversizedImageException()
+                }
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                if (srcW > maxWidth) {
+                    val targetH = (srcH.toLong() * maxWidth / srcW).toInt().coerceAtLeast(1)
+                    decoder.setTargetSize(maxWidth, targetH)
+                }
+            }
+            if (bmp.width <= maxWidth) return bmp
+            // Robolectric's shadow ImageDecoder can ignore setTargetSize; fall back to BitmapFactory.
+            bmp.recycle()
+        } catch (_: OversizedImageException) {
+            return null
+        } catch (_: IOException) {
+            // Fall through to BitmapFactory fallback.
+        } catch (_: RuntimeException) {
+            // Robolectric / vendor ImageDecoder quirk; fall through to BitmapFactory fallback.
+        }
+    }
+    return decodeBitmapFactory(encoded, maxWidth)
+}
+
+private fun decodeBitmapFactory(encoded: ByteArray, maxWidth: Int): Bitmap? {
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(encoded, 0, encoded.size, options)
     if (options.outWidth <= 0 || options.outWidth > MAX_SOURCE_EDGE || options.outHeight > MAX_SOURCE_EDGE) {
@@ -304,6 +430,38 @@ private fun copyPixels(bitmap: Bitmap): ByteArray {
     val out = ByteArray(bitmap.byteCount)
     bitmap.copyPixelsToBuffer(ByteBuffer.wrap(out))
     return out
+}
+
+/**
+ * Writes straight-alpha RGBA directly into [out] without allocating an intermediate full-image
+ * ByteArray. Opaque bitmaps copy in one native memcpy; translucent bitmaps un-premultiply row by row.
+ */
+internal fun writeRgba(
+    bitmap: Bitmap,
+    out: ByteBuffer,
+    memoryIsRgba: Boolean = bitmapMemoryIsRgba,
+) {
+    out.position(0)
+    val copyable = memoryIsRgba && !bitmap.hasAlpha() && bitmap.config == Bitmap.Config.ARGB_8888 &&
+        bitmap.rowBytes == bitmap.width * 4
+    if (copyable) {
+        bitmap.copyPixelsToBuffer(out)
+        return
+    }
+    val width = bitmap.width
+    val row = IntArray(width)
+    val rowBytes = ByteArray(width * 4)
+    for (y in 0 until bitmap.height) {
+        bitmap.getPixels(row, 0, width, 0, y, width, 1)
+        var o = 0
+        for (argb in row) {
+            rowBytes[o++] = (argb shr 16).toByte()
+            rowBytes[o++] = (argb shr 8).toByte()
+            rowBytes[o++] = argb.toByte()
+            rowBytes[o++] = (argb ushr 24).toByte()
+        }
+        out.put(rowBytes)
+    }
 }
 
 /**

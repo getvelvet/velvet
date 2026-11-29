@@ -1,0 +1,48 @@
+# Keep the build context small and secret-free. The image needs only:
+#   Cargo.toml, Cargo.lock, crates/, wit/, plugins/ (source + optional dist/),
+#   web-remote/, velvet.example.toml, and (release CI only) dist/docker/.
+
+# --- Never send credentials or local runtime state to the daemon -------------
+secrets.toml
+**/secrets.toml
+velvet.toml
+*.local.toml
+.env
+.env.*
+config/
+data/
+cache/
+*.db
+*.db-*
+*.db-shm
+*.db-wal
+
+# --- VCS, CI, editor, agent scratch ------------------------------------------
+.git
+.github
+.vscode
+.idea
+**/.DS_Store
+**/*.swp
+**/*~
+
+# --- Build output (rebuilt inside the image) ---------------------------------
+target/
+**/target/
+plugins/_build/
+plugins/dist-test/
+*.wasm.tmp
+
+# --- Not needed by the brain image -------------------------------------------
+client-tv/
+
+docs/
+scripts/
+skills/
+Dockerfile
+docker-compose.yml
+.dockerignore
+
+# --- Release CI drops prebuilt binaries here; nothing else under dist/ -------
+dist/*
+!dist/docker/
