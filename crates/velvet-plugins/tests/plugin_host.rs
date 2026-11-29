@@ -871,6 +871,65 @@ async fn debrid_priority_fallback_and_unconfigured_skip() {
     assert!(err.to_string().contains("no credential configured"), "{err}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn anime_episode_file_selection_handles_fansub_packs_file_idx_and_single_files() {
+    const HASH_S3_PACK: &str = "1111111111111111111111111111111111111111";
+    const HASH_ABS_BATCH: &str = "2222222222222222222222222222222222222222";
+    const HASH_SINGLE: &str = "3333333333333333333333333333333333333333";
+    const HASH_WRONG_S01: &str = "4444444444444444444444444444444444444444";
+
+    let staged = staged!("dist" / "premiumize");
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/api/transfer/directdl" => {
+            let body = body_str(req);
+            if body.contains(HASH_S3_PACK) {
+                Reply::json(json!({"status": "success", "content": [
+                    {"path": "JJK/[BudLightSubs] Jujutsu Kaisen S3 - 11 [1080p].mkv", "size": 1_200_000_000u64, "link": "https://cdn.pm/s3e11"},
+                    {"path": "JJK/[BudLightSubs] Jujutsu Kaisen S3 - 12 [1080p].mkv", "size": 1_300_000_000u64, "link": "https://cdn.pm/s3e12"},
+                    {"path": "JJK/[Almighty] Jujutsu Kaisen S3 - 12 [BD 1920x1080 x264 FLAC].mkv", "size": 2_400_000_000u64, "link": "https://cdn.pm/s3e12bd"}
+                ]}))
+            } else if body.contains(HASH_ABS_BATCH) {
+                Reply::json(json!({"status": "success", "content": [
+                    {"path": "Batch/[SubsPlease] Jujutsu Kaisen - 58 (1080p) [AAA].mkv", "size": 1_400_000_000u64, "link": "https://cdn.pm/e58"},
+                    {"path": "Batch/[SubsPlease] Jujutsu Kaisen - 59 (1080p) [EC8F1EBF].mkv", "size": 1_450_000_000u64, "link": "https://cdn.pm/e59"}
+                ]}))
+            } else if body.contains(HASH_SINGLE) {
+                Reply::json(json!({"status": "success", "content": [
+                    {"path": "[SubsPlease] Jujutsu Kaisen - 59 (1080p) [EC8F1EBF].mkv", "size": 1_450_000_000u64, "link": "https://cdn.pm/single59"}
+                ]}))
+            } else if body.contains(HASH_WRONG_S01) {
+                Reply::json(json!({"status": "success", "content": [
+                    {"path": "Jujutsu.Kaisen.S01E01.1080p.mkv", "size": 1_450_000_000u64, "link": "https://cdn.pm/wrong"}
+                ]}))
+            } else {
+                Reply::json(json!({"status": "error", "message": "not cached"}))
+            }
+        }
+        _ => Reply::status(404, "{}"),
+    });
+    let host = load(&staged, secrets(), &mock).await;
+
+    // 1. Season pack using anime "S3 - 12" (with 1920x1080 in filename) matches largest episode 12.
+    let s3 = host.resolve_debrid(Some("premiumize"), HASH_S3_PACK, None, Some(3), Some(12)).await.unwrap();
+    assert_eq!(s3.direct_url, "https://cdn.pm/s3e12bd");
+
+    // 2. Absolute-numbered batch pack with file_idx picks the hinted file even when season=3, ep=12.
+    let by_idx = host.resolve_debrid(Some("premiumize"), HASH_ABS_BATCH, Some(1), Some(3), Some(12)).await.unwrap();
+    assert_eq!(by_idx.direct_url, "https://cdn.pm/e59");
+
+    // 3. Absolute-numbered batch pack without file_idx resolves via absolute retry (season=None, ep=59).
+    let by_abs = host.resolve_debrid(Some("premiumize"), HASH_ABS_BATCH, None, None, Some(59)).await.unwrap();
+    assert_eq!(by_abs.direct_url, "https://cdn.pm/e59");
+
+    // 4. Standalone single-video anime file with absolute number resolves under season=3, ep=12.
+    let single = host.resolve_debrid(Some("premiumize"), HASH_SINGLE, None, Some(3), Some(12)).await.unwrap();
+    assert_eq!(single.direct_url, "https://cdn.pm/single59");
+
+    // 5. File explicitly naming a conflicting S01E01 is still rejected even with file_idx=0 or single file.
+    let err = host.resolve_debrid(Some("premiumize"), HASH_WRONG_S01, Some(0), Some(3), Some(12)).await.unwrap_err();
+    assert!(err.to_string().contains("no file matches"), "{err}");
+}
+
 // ---------------------------------------------------------------------------
 // Live smoke test (network): `cargo test -p velvet-plugins -- --ignored live_`
 // ---------------------------------------------------------------------------

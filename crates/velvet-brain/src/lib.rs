@@ -2,6 +2,7 @@ pub mod cli;
 pub mod config;
 pub mod demo;
 mod embed;
+pub(crate) mod episode_map;
 pub mod http;
 mod identity;
 pub mod mdns;
@@ -1116,6 +1117,28 @@ impl BrainState {
             },
             None => DeviceProfile::chromecast_sabrina("unknown"),
         };
+        let has_scrapers = self
+            .plugins
+            .loaded_plugins()
+            .iter()
+            .any(|p| p.roles.iter().any(|r| r == "scraper"));
+        let (scrape_season, scrape_episode, remapped_from) = match (request.season, request.episode)
+        {
+            (Some(s), Some(e)) if request.kind != MediaKind::Movie && has_scrapers => {
+                let tmdb_id = request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id));
+                let mapped = episode_map::resolve_episode(
+                    self,
+                    request.ids.imdb.as_deref(),
+                    tmdb_id,
+                    s,
+                    e,
+                )
+                .await;
+                let orig = mapped.remapped.then_some((s, e));
+                (Some(mapped.season), Some(mapped.episode), orig)
+            }
+            (s, e) => (s, e, None),
+        };
         let mut candidates = self
             .plugins
             .scrape_all(
@@ -1123,10 +1146,33 @@ impl BrainState {
                 request.kind,
                 &request.title,
                 request.year,
-                request.season,
-                request.episode,
+                scrape_season,
+                scrape_episode,
             )
             .await;
+        if candidates.is_empty()
+            && let Some((orig_s, orig_e)) = remapped_from
+        {
+            tracing::debug!(
+                media_id = %request.media_id,
+                mapped_season = scrape_season,
+                mapped_episode = scrape_episode,
+                orig_season = orig_s,
+                orig_episode = orig_e,
+                "remapped scrape returned 0 candidates; falling back to original TMDb episode"
+            );
+            candidates = self
+                .plugins
+                .scrape_all(
+                    &request.ids,
+                    request.kind,
+                    &request.title,
+                    request.year,
+                    Some(orig_s),
+                    Some(orig_e),
+                )
+                .await;
+        }
         let hashes: Vec<String> = candidates
             .iter()
             .filter_map(|c| c.info_hash.clone())
@@ -1158,6 +1204,33 @@ impl BrainState {
             auto_play,
             candidates,
         })
+    }
+
+    /// Resolves cached `(imdb_id, tmdb_id)` for a `media_id` (checking `series:`/`anime:` aliases).
+    pub(crate) async fn imdb_and_tmdb_for_media(
+        &self,
+        media_id: &str,
+    ) -> (Option<String>, Option<u64>) {
+        let tmdb_from_id = parse_tmdb_id(media_id);
+        let mut lookup_ids = vec![media_id.to_owned()];
+        if let Some(rest) = media_id.strip_prefix("anime:") {
+            lookup_ids.push(format!("series:{rest}"));
+        } else if let Some(rest) = media_id.strip_prefix("series:") {
+            lookup_ids.push(format!("anime:{rest}"));
+        } else if let Some(rest) = media_id.strip_prefix("tv:") {
+            lookup_ids.push(format!("series:{rest}"));
+            lookup_ids.push(format!("anime:{rest}"));
+        }
+        for id in lookup_ids {
+            if let Ok(Some(item)) = self.db.get_catalog_item(&id).await {
+                let imdb = item.ids.imdb.filter(|s| !s.trim().is_empty());
+                let tmdb = item.ids.tmdb.or(tmdb_from_id);
+                if imdb.is_some() || tmdb.is_some() {
+                    return (imdb, tmdb);
+                }
+            }
+        }
+        (None, tmdb_from_id)
     }
 
     /// The one metadata-hydration path shared by stream resolve, series detail
@@ -1498,6 +1571,11 @@ fn generate_device_token() -> String {
         *chunk = *uuid::Uuid::new_v4().as_bytes();
     }
     sha256_hex(&entropy)
+}
+
+fn parse_tmdb_id(media_id: &str) -> Option<u64> {
+    let (_, raw) = media_id.rsplit_once(':')?;
+    raw.parse::<u64>().ok().filter(|&id| id > 0)
 }
 
 fn brain_artwork_path(variant: ArtworkVariant, sha256: &str) -> String {

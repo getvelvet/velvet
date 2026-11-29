@@ -1,0 +1,648 @@
+//! Maps TMDb `(season, episode)` coordinates to Cinemeta/IMDb `(season, episode)`
+//! coordinates for Stremio-protocol scrapers and debrid file selection.
+//!
+//! Velvet's series screens and watch progress follow TMDb's season structure,
+//! where many anime (e.g. Jujutsu Kaisen, Demon Slayer, Solo Leveling, Dan Da Dan)
+//! place all episodes under Season 1 (`S1 E1..E59`). Stremio addons (Torrentio,
+//! Comet, Torz) index against Cinemeta/IMDb seasons (`S1`, `S2`, `S3`, …). Without
+//! mapping, scraping `tt12343534:1:59` returns almost nothing (or stray fansubs),
+//! while `tt12343534:3:12` returns the full catalog of English-subbed/dual-audio
+//! releases.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+
+use crate::BrainState;
+
+const CINEMETA_BASE_URL: &str = "https://v3-cinemeta.strem.io";
+const CINEMETA_TTL_SECS: u64 = 12 * 3600;
+const CINEMETA_TIMEOUT: Duration = Duration::from_millis(3500);
+const CINEMETA_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum air-date difference (in days) treated as the same episode (covers JST/UTC offset).
+const AIR_DATE_MATCH_DAYS: i64 = 2;
+/// Minimum air-date disagreement (in days) before remapping a `(season, episode)` that
+/// already exists directly in Cinemeta (catches divergent multi-season splits like Money Heist).
+const AIR_DATE_CONFLICT_DAYS: i64 = 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappedEpisode {
+    pub season: u16,
+    pub episode: u16,
+    /// 1-based regular-episode index across seasons >= 1, when known.
+    pub absolute: Option<u16>,
+    /// True when `(season, episode)` differs from the input TMDb coordinates.
+    pub remapped: bool,
+}
+
+impl MappedEpisode {
+    pub fn unchanged(season: u16, episode: u16, absolute: Option<u16>) -> Self {
+        Self {
+            season,
+            episode,
+            absolute,
+            remapped: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CinemetaEpisode {
+    #[serde(rename = "s")]
+    pub season: u16,
+    #[serde(rename = "e")]
+    pub episode: u16,
+    #[serde(rename = "d", default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<String>,
+    #[serde(rename = "n", default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TmdbEpisodeContext {
+    pub air_date: Option<NaiveDate>,
+    pub name: Option<String>,
+    /// 1-based regular-episode index computed from TMDb season counts.
+    pub absolute_episode: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCinemetaResponse {
+    meta: Option<RawCinemetaMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCinemetaMeta {
+    #[serde(default)]
+    videos: Vec<RawCinemetaVideo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCinemetaVideo {
+    season: Option<i64>,
+    episode: Option<i64>,
+    number: Option<i64>,
+    released: Option<String>,
+    name: Option<String>,
+    title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CachedTmdbShow {
+    #[serde(default)]
+    seasons: Vec<CachedTmdbSeason>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CachedTmdbSeason {
+    season_number: i32,
+    episode_count: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CachedTmdbSeasonDetail {
+    #[serde(default)]
+    episodes: Vec<CachedTmdbEpisode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CachedTmdbEpisode {
+    episode_number: u16,
+    name: Option<String>,
+    air_date: Option<String>,
+}
+
+/// Validates IMDb IDs before interpolating into an upstream path (`tt` + ASCII digits).
+fn is_valid_imdb_id(imdb_id: &str) -> bool {
+    let Some(digits) = imdb_id.strip_prefix("tt") else {
+        return false;
+    };
+    !digits.is_empty() && digits.len() <= 16 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_date(raw: Option<&str>) -> Option<NaiveDate> {
+    let s = raw?.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d").ok()
+}
+
+fn normalized_tokens(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .map(|t| t.to_ascii_lowercase())
+        .collect()
+}
+
+fn title_overlap(a: Option<&str>, b: Option<&str>) -> usize {
+    let (Some(a), Some(b)) = (a, b) else {
+        return 0;
+    };
+    let ta = normalized_tokens(a);
+    let tb = normalized_tokens(b);
+    ta.intersection(&tb).count()
+}
+
+/// Pure TMDb -> Cinemeta episode mapper (zero network / DB).
+pub fn map_episode(
+    tmdb_season: u16,
+    tmdb_episode: u16,
+    tmdb_ctx: Option<&TmdbEpisodeContext>,
+    cinemeta: &[CinemetaEpisode],
+) -> MappedEpisode {
+    let abs_ep = tmdb_ctx
+        .and_then(|c| c.absolute_episode)
+        .or_else(|| (tmdb_season == 1 && tmdb_episode >= 1).then_some(tmdb_episode));
+
+    // Specials (season 0) have show-specific numbering; leave untouched.
+    if tmdb_season == 0 || tmdb_episode == 0 || cinemeta.is_empty() {
+        return MappedEpisode::unchanged(tmdb_season, tmdb_episode, abs_ep);
+    }
+
+    // Deduplicate and sort regular episodes (`season >= 1, episode >= 1`) by `(season, episode)`.
+    let mut by_key: BTreeMap<(u16, u16), &CinemetaEpisode> = BTreeMap::new();
+    for ep in cinemeta {
+        if ep.season >= 1 && ep.episode >= 1 {
+            by_key.entry((ep.season, ep.episode)).or_insert(ep);
+        }
+    }
+    if by_key.is_empty() {
+        return MappedEpisode::unchanged(tmdb_season, tmdb_episode, abs_ep);
+    }
+    let regular: Vec<&CinemetaEpisode> = by_key.values().copied().collect();
+
+    let tmdb_date = tmdb_ctx.and_then(|c| c.air_date);
+    let tmdb_name = tmdb_ctx.and_then(|c| c.name.as_deref());
+
+    let pick_by_air_date = |wanted: NaiveDate| -> Option<&CinemetaEpisode> {
+        let mut best: Option<(&CinemetaEpisode, usize, i64, usize)> = None;
+        for (idx, ep) in regular.iter().enumerate() {
+            let Some(ep_date) = parse_date(ep.released.as_deref()) else {
+                continue;
+            };
+            let day_diff = (ep_date - wanted).num_days().abs();
+            if day_diff > AIR_DATE_MATCH_DAYS {
+                continue;
+            }
+            let overlap = title_overlap(tmdb_name, ep.name.as_deref());
+            let abs_dist = abs_ep
+                .map(|a| (idx + 1).abs_diff(a as usize))
+                .unwrap_or(usize::MAX);
+            let better = match best {
+                None => true,
+                Some((_, best_overlap, best_days, best_dist)) => {
+                    overlap > best_overlap
+                        || (overlap == best_overlap && day_diff < best_days)
+                        || (overlap == best_overlap && day_diff == best_days && abs_dist < best_dist)
+                }
+            };
+            if better {
+                best = Some((*ep, overlap, day_diff, abs_dist));
+            }
+        }
+        best.map(|(ep, _, _, _)| ep)
+    };
+
+    if let Some(direct) = by_key.get(&(tmdb_season, tmdb_episode)).copied() {
+        // Direct `(season, episode)` exists in Cinemeta: only remap if both air dates are known
+        // and clearly disagree (divergent multi-season split such as Money Heist or One Piece).
+        if let (Some(td), Some(cd)) = (tmdb_date, parse_date(direct.released.as_deref()))
+            && (td - cd).num_days().abs() > AIR_DATE_CONFLICT_DAYS
+        {
+            if let Some(matched) = pick_by_air_date(td) {
+                return MappedEpisode {
+                    season: matched.season,
+                    episode: matched.episode,
+                    absolute: abs_ep,
+                    remapped: (matched.season, matched.episode) != (tmdb_season, tmdb_episode),
+                };
+            }
+            if let Some(n) = abs_ep
+                && let Some(by_abs) = regular.get((n - 1) as usize)
+            {
+                let date_ok = parse_date(by_abs.released.as_deref())
+                    .is_none_or(|d| (d - td).num_days().abs() <= AIR_DATE_CONFLICT_DAYS);
+                if date_ok {
+                    return MappedEpisode {
+                        season: by_abs.season,
+                        episode: by_abs.episode,
+                        absolute: abs_ep,
+                        remapped: (by_abs.season, by_abs.episode) != (tmdb_season, tmdb_episode),
+                    };
+                }
+            }
+        }
+        return MappedEpisode::unchanged(tmdb_season, tmdb_episode, abs_ep);
+    }
+
+    // `(tmdb_season, tmdb_episode)` does NOT exist in Cinemeta (e.g. Jujutsu Kaisen S1 E59,
+    // Demon Slayer S1 E63, Solo Leveling S1 E13): match by air date first, then by cumulative
+    // regular-episode index.
+    if let Some(td) = tmdb_date
+        && let Some(matched) = pick_by_air_date(td)
+    {
+        return MappedEpisode {
+            season: matched.season,
+            episode: matched.episode,
+            absolute: abs_ep,
+            remapped: (matched.season, matched.episode) != (tmdb_season, tmdb_episode),
+        };
+    }
+
+    if let Some(n) = abs_ep
+        && n >= 1
+        && let Some(by_abs) = regular.get((n - 1) as usize)
+    {
+        return MappedEpisode {
+            season: by_abs.season,
+            episode: by_abs.episode,
+            absolute: Some(n),
+            remapped: (by_abs.season, by_abs.episode) != (tmdb_season, tmdb_episode),
+        };
+    }
+
+    MappedEpisode::unchanged(tmdb_season, tmdb_episode, abs_ep)
+}
+
+/// Parses a raw Cinemeta `/meta/series/{imdb}.json` payload into compact episode entries.
+fn parse_cinemeta_payload(body: &str) -> Option<Vec<CinemetaEpisode>> {
+    let parsed: RawCinemetaResponse = serde_json::from_str(body).ok()?;
+    let videos = parsed.meta?.videos;
+    let mut out = Vec::with_capacity(videos.len());
+    for v in videos {
+        let Some(season) = v.season.filter(|&s| (0..=u16::MAX as i64).contains(&s)) else {
+            continue;
+        };
+        let ep_raw = v.episode.or(v.number);
+        let Some(episode) = ep_raw.filter(|&e| (1..=u16::MAX as i64).contains(&e)) else {
+            continue;
+        };
+        let released = v
+            .released
+            .as_deref()
+            .and_then(|r| parse_date(Some(r)).map(|d| d.format("%Y-%m-%d").to_string()));
+        let name = v
+            .name
+            .or(v.title)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        out.push(CinemetaEpisode {
+            season: season as u16,
+            episode: episode as u16,
+            released,
+            name,
+        });
+    }
+    Some(out)
+}
+
+async fn load_tmdb_context(
+    state: &Arc<BrainState>,
+    tmdb_id: Option<u64>,
+    tmdb_season: u16,
+    tmdb_episode: u16,
+) -> Option<TmdbEpisodeContext> {
+    let tmdb_id = tmdb_id?;
+    let mut ctx = TmdbEpisodeContext::default();
+
+    // Read cached TMDb season detail (populated whenever the user opened the show's Series screen).
+    let season_key = format!("tmdb:tv:{tmdb_id}:s:{tmdb_season}");
+    let season_raw = match state.db.kv_get(&season_key).await.ok().flatten() {
+        Some(raw) if !raw.is_empty() => Some(raw),
+        _ if tmdb_season > 1 && state.has_secret("tmdb") => {
+            match state
+                .tmdb_get_text(
+                    &format!("/tv/{tmdb_id}/season/{tmdb_season}"),
+                    &[("language", "en-US")],
+                )
+                .await
+            {
+                Ok(raw) => {
+                    let _ = state.db.kv_set(&season_key, &raw).await;
+                    Some(raw)
+                }
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    };
+    if let Some(raw) = season_raw
+        && let Ok(detail) = serde_json::from_str::<CachedTmdbSeasonDetail>(&raw)
+        && let Some(ep) = detail
+            .episodes
+            .iter()
+            .find(|e| e.episode_number == tmdb_episode)
+    {
+        ctx.air_date = parse_date(ep.air_date.as_deref());
+        ctx.name = ep.name.clone().filter(|n| !n.trim().is_empty());
+    }
+
+    if tmdb_season == 1 {
+        ctx.absolute_episode = Some(tmdb_episode);
+    } else {
+        let show_key = format!("tmdb:tv:{tmdb_id}");
+        let show_raw = match state.db.kv_get(&show_key).await.ok().flatten() {
+            Some(raw) if !raw.is_empty() => Some(raw),
+            _ if state.has_secret("tmdb") => {
+                match state
+                    .tmdb_get_text(&format!("/tv/{tmdb_id}"), &[("language", "en-US")])
+                    .await
+                {
+                    Ok(raw) => {
+                        let _ = state.db.kv_set(&show_key, &raw).await;
+                        Some(raw)
+                    }
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(raw) = show_raw
+            && let Ok(show) = serde_json::from_str::<CachedTmdbShow>(&raw)
+        {
+            let mut prior: u32 = 0;
+            for s in show.seasons {
+                if s.season_number >= 1 && (s.season_number as u16) < tmdb_season {
+                    prior = prior.saturating_add(s.episode_count.unwrap_or(0) as u32);
+                }
+            }
+            let total = prior.saturating_add(tmdb_episode as u32);
+            if total <= u16::MAX as u32 {
+                ctx.absolute_episode = Some(total as u16);
+            }
+        }
+    }
+
+    if ctx.air_date.is_some() || ctx.name.is_some() || ctx.absolute_episode.is_some() {
+        Some(ctx)
+    } else {
+        None
+    }
+}
+
+pub(crate) async fn fetch_cinemeta_from(
+    state: &Arc<BrainState>,
+    base_url: &str,
+    imdb_id: &str,
+) -> Option<Vec<CinemetaEpisode>> {
+    if !is_valid_imdb_id(imdb_id) {
+        return None;
+    }
+    let kv_key = format!("cinemeta:series:{imdb_id}");
+    let mut stale: Option<Vec<CinemetaEpisode>> = None;
+    if let Ok(Some((cached, updated_at))) = state.db.kv_get_with_updated_at(&kv_key).await
+        && !cached.is_empty()
+        && let Ok(parsed) = serde_json::from_str::<Vec<CinemetaEpisode>>(&cached)
+    {
+        if velvet_db::is_fresh(updated_at, chrono::Utc::now(), CINEMETA_TTL_SECS) {
+            return Some(parsed);
+        }
+        stale = Some(parsed);
+    }
+
+    let url = format!("{base_url}/meta/series/{imdb_id}.json");
+    let response = match state.http.get(&url).timeout(CINEMETA_TIMEOUT).send().await {
+        Ok(resp) if resp.status().is_success() => resp,
+        Ok(resp) => {
+            tracing::debug!(imdb_id, status = %resp.status(), "Cinemeta lookup returned non-2xx");
+            return stale;
+        }
+        Err(err) => {
+            tracing::debug!(imdb_id, error = %err.without_url(), "Cinemeta lookup failed");
+            return stale;
+        }
+    };
+    if response.content_length().is_some_and(|n| n as usize > CINEMETA_MAX_BYTES) {
+        return stale;
+    }
+    let bytes = match response.bytes().await {
+        Ok(b) if b.len() <= CINEMETA_MAX_BYTES => b,
+        _ => return stale,
+    };
+    let Ok(body) = std::str::from_utf8(&bytes) else {
+        return stale;
+    };
+    let Some(episodes) = parse_cinemeta_payload(body) else {
+        return stale;
+    };
+    if let Ok(compact) = serde_json::to_string(&episodes) {
+        let _ = state.db.kv_set(&kv_key, &compact).await;
+    }
+    Some(episodes)
+}
+
+/// Resolves TMDb `(tmdb_season, tmdb_episode)` to the Cinemeta/IMDb coordinates expected by
+/// Stremio scrapers and debrid file selectors. Never fails: falls back to the input on any error.
+pub async fn resolve_episode(
+    state: &Arc<BrainState>,
+    imdb_id: Option<&str>,
+    tmdb_id: Option<u64>,
+    tmdb_season: u16,
+    tmdb_episode: u16,
+) -> MappedEpisode {
+    let fallback_abs = (tmdb_season == 1 && tmdb_episode >= 1).then_some(tmdb_episode);
+    if tmdb_season == 0 || tmdb_episode == 0 {
+        return MappedEpisode::unchanged(tmdb_season, tmdb_episode, fallback_abs);
+    }
+    let Some(imdb) = imdb_id.map(str::trim).filter(|id| is_valid_imdb_id(id)) else {
+        return MappedEpisode::unchanged(tmdb_season, tmdb_episode, fallback_abs);
+    };
+    let tmdb_ctx = load_tmdb_context(state, tmdb_id, tmdb_season, tmdb_episode).await;
+    let Some(cinemeta) = fetch_cinemeta_from(state, CINEMETA_BASE_URL, imdb).await else {
+        return MappedEpisode::unchanged(
+            tmdb_season,
+            tmdb_episode,
+            tmdb_ctx.and_then(|c| c.absolute_episode).or(fallback_abs),
+        );
+    };
+    let mapped = map_episode(tmdb_season, tmdb_episode, tmdb_ctx.as_ref(), &cinemeta);
+    if mapped.remapped {
+        tracing::info!(
+            imdb_id = imdb,
+            tmdb_season,
+            tmdb_episode,
+            mapped_season = mapped.season,
+            mapped_episode = mapped.episode,
+            absolute = mapped.absolute,
+            "remapped TMDb episode to Cinemeta/IMDb season numbering"
+        );
+    }
+    mapped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BrainConfig;
+    use velvet_plugins::SecretConfig;
+
+    fn cm(season: u16, episode: u16, released: Option<&str>, name: Option<&str>) -> CinemetaEpisode {
+        CinemetaEpisode {
+            season,
+            episode,
+            released: released.map(str::to_owned),
+            name: name.map(str::to_owned),
+        }
+    }
+
+    fn build_seasons(counts: &[(u16, u16)]) -> Vec<CinemetaEpisode> {
+        let mut out = Vec::new();
+        for &(s, count) in counts {
+            for e in 1..=count {
+                out.push(cm(s, e, None, None));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn jujutsu_kaisen_single_season_tmdb_maps_to_cinemeta_seasons() {
+        let mut jjk = build_seasons(&[(1, 24), (2, 23), (3, 12), (4, 1)]);
+        // Include specials (season 0) to confirm they don't shift regular indices.
+        jjk.insert(0, cm(0, 1, Some("2021-01-08"), Some("Special")));
+        // Stamp S3 E12 air date (2026-03-26).
+        if let Some(ep) = jjk.iter_mut().find(|e| e.season == 3 && e.episode == 12) {
+            ep.released = Some("2026-03-26".into());
+            ep.name = Some("Sendai Colony".into());
+        }
+
+        // S1 E1..E24 stay unchanged.
+        let s1 = map_episode(1, 12, None, &jjk);
+        assert_eq!((s1.season, s1.episode, s1.remapped), (1, 12, false));
+        let s1_end = map_episode(1, 24, None, &jjk);
+        assert_eq!((s1_end.season, s1_end.episode, s1_end.remapped), (1, 24, false));
+
+        // S1 E25 -> S2 E1, S1 E48 -> S3 E1, S1 E59 -> S3 E12 (even with no TMDb context).
+        let s2_start = map_episode(1, 25, None, &jjk);
+        assert_eq!((s2_start.season, s2_start.episode, s2_start.absolute, s2_start.remapped), (2, 1, Some(25), true));
+
+        let s3_start = map_episode(1, 48, None, &jjk);
+        assert_eq!((s3_start.season, s3_start.episode, s3_start.absolute, s3_start.remapped), (3, 1, Some(48), true));
+
+        let s3_end = map_episode(1, 59, None, &jjk);
+        assert_eq!((s3_end.season, s3_end.episode, s3_end.absolute, s3_end.remapped), (3, 12, Some(59), true));
+
+        // Air-date match also maps JST/UTC ±1 day cleanly.
+        let ctx = TmdbEpisodeContext {
+            air_date: NaiveDate::from_ymd_opt(2026, 3, 27),
+            name: Some("Sendai Colony".into()),
+            absolute_episode: Some(59),
+        };
+        let by_date = map_episode(1, 59, Some(&ctx), &jjk);
+        assert_eq!((by_date.season, by_date.episode, by_date.remapped), (3, 12, true));
+
+        // Specials (season 0) stay unchanged.
+        let special = map_episode(0, 1, None, &jjk);
+        assert_eq!((special.season, special.episode, special.remapped), (0, 1, false));
+    }
+
+    #[test]
+    fn demon_slayer_and_solo_leveling_and_dandadan_map_cleanly() {
+        let demon_slayer = build_seasons(&[(1, 26), (2, 7), (3, 11), (4, 11), (5, 8)]);
+        assert_eq!(
+            map_episode(1, 63, None, &demon_slayer),
+            MappedEpisode { season: 5, episode: 8, absolute: Some(63), remapped: true }
+        );
+        assert_eq!(
+            map_episode(1, 27, None, &demon_slayer),
+            MappedEpisode { season: 2, episode: 1, absolute: Some(27), remapped: true }
+        );
+
+        let solo = build_seasons(&[(1, 12), (2, 13)]);
+        assert_eq!(
+            map_episode(1, 13, None, &solo),
+            MappedEpisode { season: 2, episode: 1, absolute: Some(13), remapped: true }
+        );
+
+        let dandadan = build_seasons(&[(1, 12), (2, 12)]);
+        assert_eq!(
+            map_episode(1, 24, None, &dandadan),
+            MappedEpisode { season: 2, episode: 12, absolute: Some(24), remapped: true }
+        );
+    }
+
+    #[test]
+    fn divergent_multi_season_split_remaps_via_air_date_and_breaks_batch_ties() {
+        // Money Heist-style split: TMDb S2 E1 aired 2019-07-19, while Cinemeta S2 E1 aired 2017-10-16
+        // and Cinemeta S3 E1 + S3 E2 both dropped on 2019-07-19.
+        let cinemeta = vec![
+            cm(1, 1, Some("2017-05-02"), Some("Do as Planned")),
+            cm(2, 1, Some("2017-10-16"), Some("Masked")),
+            cm(3, 1, Some("2019-07-19"), Some("We're Back")),
+            cm(3, 2, Some("2019-07-19"), Some("Aikido")),
+        ];
+        let ctx = TmdbEpisodeContext {
+            air_date: NaiveDate::from_ymd_opt(2019, 7, 19),
+            name: Some("We're Back".into()),
+            absolute_episode: Some(16),
+        };
+        let mapped = map_episode(2, 1, Some(&ctx), &cinemeta);
+        assert_eq!((mapped.season, mapped.episode, mapped.remapped), (3, 1, true));
+
+        // Normal show where dates agree stays untouched.
+        let normal_ctx = TmdbEpisodeContext {
+            air_date: NaiveDate::from_ymd_opt(2017, 10, 17),
+            name: Some("Masked".into()),
+            absolute_episode: Some(14),
+        };
+        let unchanged = map_episode(2, 1, Some(&normal_ctx), &cinemeta);
+        assert_eq!((unchanged.season, unchanged.episode, unchanged.remapped), (2, 1, false));
+    }
+
+    #[tokio::test]
+    async fn cinemeta_fetch_caches_compact_entries_and_falls_back_to_stale_on_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"meta":{"id":"tt12343534","videos":[{"season":1,"episode":1,"released":"2020-10-02T00:00:00.000Z","name":"Ryomen Sukuna"},{"season":3,"episode":12,"released":"2026-03-26T00:00:00.000Z","name":"Sendai Colony"}]}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let dir = std::env::temp_dir().join(format!("velvet-epmap-{}", uuid::Uuid::new_v4()));
+        let brain = Arc::new(
+            BrainState::new(
+                BrainConfig {
+                    data_dir: dir.clone(),
+                    plugins_dir: dir.join("plugins"),
+                    ..Default::default()
+                },
+                SecretConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let base = format!("http://{addr}");
+
+        // First call hits mock Cinemeta and caches compact entries in brain_kv.
+        let eps = fetch_cinemeta_from(&brain, &base, "tt12343534").await.unwrap();
+        server.await.unwrap();
+        assert_eq!(eps.len(), 2);
+        assert_eq!(eps[1].season, 3);
+        assert_eq!(eps[1].episode, 12);
+        assert_eq!(eps[1].released.as_deref(), Some("2026-03-26"));
+
+        // Second call serves from brain_kv even though the mock server is now closed.
+        let cached = fetch_cinemeta_from(&brain, &base, "tt12343534").await.unwrap();
+        assert_eq!(cached, eps);
+
+        // Invalid IMDb IDs are rejected without network I/O.
+        assert!(fetch_cinemeta_from(&brain, &base, "../etc/passwd").await.is_none());
+
+        drop(brain);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
