@@ -212,9 +212,10 @@ user. For Docker, that's `docker compose exec velvet velvet addon …`.
   `--probe` fetches each manifest so `status` becomes `ok`, `invalid`, or `unreachable`.
 - `add` reads the URL from stdin: a hidden prompt on a terminal, or piped input otherwise. It never
   accepts the URL as an argument, because argv leaks through `ps` and shell history. It checks the
-  addon's manifest first unless you pass `--no-validate`. `--timeout-ms` takes 500–15000 (default
-  5000). Ids are 1–32 lowercase letters, digits, or dashes, and can't reuse a plugin id or credential
-  slot.
+  addon's manifest first unless you pass `--no-validate`, and warns when a sample scrape returns no
+  torrents (debrid mode). Adding an id that already exists replaces that entry. `--timeout-ms` takes
+  500–15000 (default 5000). Ids are 1–32 lowercase letters, digits, or dashes, and can't reuse a
+  plugin id or credential slot.
 - `--allow-private-network` lets the addon use plain http and LAN, loopback, Tailscale, or ULA
   addresses, for an addon running on your own network. It's a host-operator flag: the HTTP setup API
   can never set it, and addons that have it are read-only over HTTP. Link-local and cloud-metadata
@@ -455,8 +456,13 @@ user asked to remove don't involve the URL.
   existing id, `url` is optional and the stored URL is kept. A URL sent over HTTP is always public
   scope (https, public host). LAN addons are set up on the brain host only.
 - **Remove:** `{ "id": "aiostreams", "clear": true }`.
-- `persist: false` keeps the change in memory until the next restart instead of writing `secrets.toml`.
-- `validate` (default `true`) checks the manifest before saving. `warning` carries non-fatal advice.
+- `persist: false` keeps the change in memory (until the next restart or reload) instead of writing
+  `secrets.toml`.
+- `validate` (default `true`) checks the manifest before saving and, for a new URL, runs the same
+  sample scrape as `/validate`; `warning` carries the debrid-mode advice. A validating save counts
+  toward the 12-per-minute probe budget.
+- `timeout_ms` outside 500–15000 is rejected with `INVALID_ADDON` (values hand-written in
+  `secrets.toml` are clamped instead).
 
 `POST /api/v1/setup/addons/validate` takes `{ "id" }` for a configured addon or `{ "url" }` for a
 candidate. It fetches `<base>/manifest.json`, which must be a JSON object whose `resources` include
