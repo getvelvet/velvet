@@ -784,11 +784,13 @@ async fn auth_offline_uses_local_preflight_and_keeps_detached_sessions_on_the_br
 #[tokio::test]
 async fn mcp_subcommand_roundtrips_against_live_brain() {
     let dir = Scratch::new();
-    let mut cfg = velvet_brain::config::BrainConfig::default();
-    cfg.data_dir = dir.path("data");
-    cfg.plugins_dir = dir.path("plugins");
-    cfg.secrets_path = dir.path("secrets.toml");
-    cfg.bind_addr = "127.0.0.1:0".into();
+    let cfg = velvet_brain::config::BrainConfig {
+        data_dir: dir.path("data"),
+        plugins_dir: dir.path("plugins"),
+        secrets_path: dir.path("secrets.toml"),
+        bind_addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    };
     let state = Arc::new(
         velvet_brain::BrainState::new(cfg, Default::default())
             .await

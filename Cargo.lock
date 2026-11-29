@@ -4264,6 +4264,7 @@ dependencies = [
  "uuid",
  "velvet-artwork",
  "velvet-db",
+ "velvet-mcp",
  "velvet-plugins",
  "velvet-proto",
  "velvet-ranker",
