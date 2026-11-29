@@ -1619,13 +1619,18 @@
             rerenderSingleSlot(slot.slot);
             return;
           }
-          if (status === "error") {
+          if (status === "denied" || status === "error") {
             clearOAuthTimers(oauth);
             oauth.status = "error";
-            oauth.message = result?.message || `${slot.label} sign-in failed.`;
+            oauth.message = result?.message || (status === "denied"
+              ? `${slot.label} sign-in was declined.`
+              : `${slot.label} sign-in failed.`);
             oauth.hint = result?.hint || null;
             rerenderSingleSlot(slot.slot);
             return;
+          }
+          if (Number.isFinite(result?.retry_after_secs) && result.retry_after_secs > 0) {
+            oauth.intervalSecs = Math.max(oauth.intervalSecs, result.retry_after_secs);
           }
           schedulePoll();
         } catch (err) {
@@ -2441,7 +2446,7 @@
 
   async function updateDeviceAudioProfile(device, nextAudio, segment, feedbackNode) {
     const id = device.device_id;
-    const current = device.telemetry?.audio_output ?? device.audio_output ?? null;
+    const current = device.profile?.audio_output ?? device.telemetry?.audio_output ?? device.audio_output ?? null;
     if (deviceAudioBusy.has(id) || current === nextAudio) return;
 
     deviceAudioBusy.add(id);
@@ -2450,11 +2455,17 @@
     feedbackNode.hidden = true;
 
     try {
-      await apiJson(`/api/v1/devices/${encodeURIComponent(id)}/profile`, {
+      const updated = await apiJson(`/api/v1/devices/${encodeURIComponent(id)}/profile`, {
         method: "POST",
         body: { audio_output: nextAudio },
         timeoutMs: 12000,
       });
+      if (updated && typeof updated === "object" && updated.audio_output) {
+        device.profile = updated;
+      } else {
+        if (!device.profile) device.profile = {};
+        device.profile.audio_output = nextAudio;
+      }
       if (!device.telemetry) device.telemetry = {};
       device.telemetry.audio_output = nextAudio;
       const label = AUDIO_PROFILES.find((p) => p.value === nextAudio)?.label || nextAudio;
@@ -2495,10 +2506,21 @@
 
     copyBtn.disabled = false;
     const d = diagnosticsData;
-    const overall = formatStatusPill(d.status === "ok" ? "healthy" : (d.status || "healthy"), d.status === "ok");
+    const providers = Array.isArray(d.slots)
+      ? d.slots
+      : (Array.isArray(d.providers) ? d.providers : []);
+    const hasProviderFault = providers.some(
+      (p) => p && (p.status === "invalid" || p.status === "unreachable"),
+    );
+    const derivedStatus = d.status
+      || (d.needs_setup ? "needs_setup" : (hasProviderFault ? "degraded" : "ok"));
+    const overall = formatStatusPill(
+      derivedStatus === "ok" ? "healthy" : derivedStatus,
+      derivedStatus === "ok",
+    );
     tabBadge.hidden = false;
     tabBadge.dataset.tone = overall.tone;
-    setText(tabBadge, d.status === "ok" ? "OK" : overall.label);
+    setText(tabBadge, derivedStatus === "ok" ? "OK" : overall.label);
 
     const cards = [];
 
@@ -2552,12 +2574,27 @@
     cards.push(summaryCard);
 
     // 2. Suggested next steps
-    const nextSteps = Array.isArray(d.next_steps) ? d.next_steps.filter(Boolean) : [];
+    const nextSteps = Array.isArray(d.next_steps) && d.next_steps.length > 0
+      ? d.next_steps.filter(Boolean)
+      : (() => {
+          const derived = [];
+          if (d.needs_setup) {
+            derived.push("Add at least one catalog provider (TMDb) and one Debrid provider in Setup.");
+          }
+          for (const p of providers) {
+            if (p && p.status === "invalid") {
+              derived.push(`${p.label || p.slot} rejected its saved credential — replace or re-authorize it in Setup.`);
+            } else if (p && p.status === "unreachable") {
+              derived.push(`${p.label || p.slot} could not be reached during live check — retry shortly.`);
+            }
+          }
+          return derived;
+        })();
     if (nextSteps.length > 0) {
       const stepsCard = element("section", "diag-card");
       const stepsHead = element("div", "diag-card-head");
       stepsHead.append(element("h3", "diag-card-title", "Next steps"));
-      if (d.status === "needs_setup") {
+      if (derivedStatus === "needs_setup") {
         const jump = element("button", "text-button compact-link", "Open Setup");
         jump.type = "button";
         jump.addEventListener("click", () => {
@@ -2573,7 +2610,6 @@
     }
 
     // 3. Providers status
-    const providers = Array.isArray(d.providers) ? d.providers : [];
     const provCard = element("section", "diag-card");
     const provHead = element("div", "diag-card-head");
     provHead.append(
@@ -2677,7 +2713,7 @@
             fb.hidden = true;
           }
 
-          const currentAudio = t?.audio_output ?? dev.audio_output ?? null;
+          const currentAudio = dev.profile?.audio_output ?? t?.audio_output ?? dev.audio_output ?? null;
           const isBusy = deviceAudioBusy.has(dev.device_id);
 
           for (const opt of AUDIO_PROFILES) {
