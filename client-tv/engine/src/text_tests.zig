@@ -8,7 +8,7 @@ fn atlas() !*text.TextAtlas {
 test "atlas bakes ASCII + Latin-1 + Latin Extended-A for every face with zero dropped glyphs" {
     const a = try atlas();
     defer a.deinit();
-    std.debug.print("\n[text] atlas rows used {d}/{d}, overflow {d}, missing {d}\n", .{ a.used_rows, text.ATLAS_H, a.overflow_glyphs, a.missing_glyphs });
+    std.debug.print("\n[text] atlas rows used {d}/{d}, overflow {d}, missing {d}\n", .{ a.used_rows, a.height, a.overflow_glyphs, a.missing_glyphs });
     try std.testing.expectEqual(@as(usize, 0), a.overflow_glyphs);
     try std.testing.expect(a.used_rows <= text.ATLAS_H);
 }
@@ -189,7 +189,7 @@ test "baked atlas blob inflates to glyph ink exactly where the UVs point" {
         for (face.glyphs) |g| {
             if (g.w == 0 or g.h == 0) continue;
             const x0: usize = @intFromFloat(@round(g.u0 * text.ATLAS_W));
-            const y0: usize = @intFromFloat(@round(g.v0 * text.ATLAS_H));
+            const y0: usize = @intFromFloat(@round(g.v0 * @as(f32, @floatFromInt(a.height))));
             const w: usize = @intFromFloat(g.w);
             const h: usize = @intFromFloat(g.h);
             try std.testing.expect(y0 + h <= a.used_rows);

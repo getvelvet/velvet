@@ -439,12 +439,12 @@ test "paged feeds replace on tab switch and infinite scroll appends within 2 row
     try std.testing.expectEqual(@as(usize, 18), app.gridCount());
 
     app.onDpad(.down); // grid row 0 (3 rows total -> row 0 is already within 2 rows of the bottom)
-    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
     app.onDpad(.down); // row 1 -> triggers next page
     try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":2,\"append\":true}");
     try std.testing.expect(app.feed_loading);
     app.onDpad(.down); // already loading -> no duplicate request
-    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
 
     // Page 2 overlaps one id -> dedup
     const page2 = try feedJson(alloc, "popular_movies", 2, false, 17, 7, "movie");
@@ -454,7 +454,7 @@ test "paged feeds replace on tab switch and infinite scroll appends within 2 row
     try std.testing.expectEqual(@as(u32, 2), app.feed_page);
     try std.testing.expect(!app.feed_has_more);
     app.onDpad(.down);
-    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand()); // has_more == false
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand()); // has_more == false
 }
 
 test "Genres and Lists use discovery categories with built-in defaults" {
@@ -1090,7 +1090,7 @@ test "playback Back dismisses visible OSD without stopping, then second Back sto
     try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
     try std.testing.expect(!app.isOsdVisible());
     try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":980,\"osd_visible\":false,\"hidden\":false");
-    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
 
     // Immediately pressing Back again (even before fade completes) stops playback.
     app.onDpad(.back);
@@ -1119,7 +1119,7 @@ test "playback Back during auto-hide fade dismisses OSD instead of stopping" {
     try std.testing.expect(app.osd_dismissed_by_back);
     try std.testing.expect(!app.isOsdVisible());
     try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":980,\"osd_visible\":false,\"hidden\":false");
-    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
 
     // Second Back with nothing on screen stops playback.
     app.onDpad(.back);
@@ -1248,14 +1248,14 @@ test "source picker over video closes on Back, then next Back hides OSD, then th
     try std.testing.expect(app.isOsdVisible());
     try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
     try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":196,\"right\":1920,\"bottom\":868,\"osd_visible\":true,\"hidden\":false");
-    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
 
     // 2nd Back: hides OSD; playback still active.
     app.onDpad(.back);
     try std.testing.expect(app.playback.active);
     try std.testing.expect(!app.isOsdVisible());
     try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":980,\"osd_visible\":false,\"hidden\":false");
-    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
 
     // 3rd Back: stops playback.
     app.onDpad(.back);
@@ -1377,7 +1377,7 @@ test "Settings subtitle controls cycle all 4 styles, sizes, and stream styling" 
     try std.testing.expectEqual(types.SubtitleStyle.cinema, app.subtitle_style);
     try std.testing.expectEqual(types.SubtitleSize.large, app.subtitle_size);
     try std.testing.expectEqual(types.StreamStyling.as_authored, app.stream_styling);
-    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
 
     // Reset to defaults via hydration
     app.setSubtitleSettings("glass", "default", "velvet");
@@ -1444,21 +1444,21 @@ test "caption_safe_rect emits only on state transitions across OSD, auto-hide, a
 
     // Steady idle frames emit nothing
     for (0..5) |_| app.update(0.05);
-    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
 
     // Starting playback wakes OSD -> emits OSD_OPEN safe rect once
     app.setPlaybackState(true, false, 10.0, 3600.0, "Constantine", "4K");
     try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":196,\"right\":1920,\"bottom\":868,\"osd_visible\":true,\"hidden\":false");
-    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
 
     // Steady frames while OSD visible emit zero duplicates
     for (0..10) |_| app.update(0.05);
-    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
 
     // Auto-hide timer expiring returns to RESTING safe rect once
     for (0..80) |_| app.update(0.05);
     try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":980,\"osd_visible\":false,\"hidden\":false");
-    try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
 
     // Opening Source Picker emits hidden=true; closing restores OSD open rect
     app.onDpad(.long_select);

@@ -24,7 +24,6 @@ fn androidLog(
     comptime format: []const u8,
     args: anytype,
 ) void {
-    _ = scope;
     const prio = switch (level) {
         .err => ANDROID_LOG_ERROR,
         .warn => ANDROID_LOG_WARN,
@@ -37,5 +36,6 @@ fn androidLog(
         buf[buf.len - 1] = 0;
         break :blk buf[0 .. buf.len - 1 :0];
     };
-    _ = __android_log_write(prio, "VelvetEngine", msg.ptr);
+    const tag = if (scope == .VelvetPerf) "VelvetPerf" else "VelvetEngine";
+    _ = __android_log_write(prio, tag, msg.ptr);
 }

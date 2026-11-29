@@ -66,3 +66,8 @@ void velvet_clay_release_context(void *ctx) {
         Clay_SetCurrentContext(NULL);
     }
 }
+
+// Read the layout high-water mark in the headless simulator without exposing Clay internals to Zig.
+int32_t velvet_clay_element_count(void) {
+    return Clay_GetCurrentContext()->layoutElements.length;
+}

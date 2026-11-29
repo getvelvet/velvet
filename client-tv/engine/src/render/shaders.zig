@@ -25,7 +25,6 @@ pub const QUAD_VERT_SRC =
     \\}
 ;
 
-
 /// Interleaved gradient noise dither (+-1 LSB) — kills 8-bit banding on obsidian ramps — and a static
 /// warm film grain hash for atmospheric surfaces. Spliced into fragment shaders after the precision line.
 pub const DITHER_GLSL =
@@ -61,9 +60,12 @@ pub const SDF_RECT_FRAG_SRC = withDither(
     \\out vec4 fragColor;
     \\
     \\float sdRoundedBox(vec2 p, vec2 b, vec4 r) {
-    \\    vec2 rr = (p.x > 0.0) ? ((p.y > 0.0) ? vec2(r.z, r.z) : vec2(r.y, r.y))
-    \\                          : ((p.y > 0.0) ? vec2(r.w, r.w) : vec2(r.x, r.x));
-    \\    float rad = min(rr.x, min(b.x, b.y));
+    \\    // Flat rails and hairlines skip corner selection while keeping the same outside AA.
+    \\    float rad = 0.0;
+    \\    if (any(notEqual(r, vec4(0.0)))) {
+    \\        float corner = p.x > 0.0 ? (p.y > 0.0 ? r.z : r.y) : (p.y > 0.0 ? r.w : r.x);
+    \\        rad = min(corner, min(b.x, b.y));
+    \\    }
     \\    vec2 q = abs(p) - b + vec2(rad);
     \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
     \\}
@@ -78,7 +80,7 @@ pub const SDF_RECT_FRAG_SRC = withDither(
     \\    float fillMask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
     \\
     \\    float tY = clamp((vLocalPx.y - uGlowMargin) / max(uBoxSize.y, 1.0), 0.0, 1.0);
-    \\    vec4 fillCol = mix(uColorTop, uColorBottom, tY);
+    \\    vec4 fillCol = all(equal(uColorTop, uColorBottom)) ? uColorTop : mix(uColorTop, uColorBottom, tY);
     \\
     \\    // Optional internal progress fill (e.g., Instant Trailer dwell bar)
     \\    if (uFillFrac > 0.001) {
@@ -177,13 +179,22 @@ pub const BACKDROP_COMP_FRAG_SRC = withDither(
     \\    vec3 floorCol = CANVAS + amb * 0.08;
     \\    vec3 col = floorCol;
     \\    if (uMode < 0.5) {
-    \\        vec3 sharp = mix(texture(uSharpTex0, vUv, -0.5).rgb, texture(uSharpTex1, vUv, -0.5).rgb, clamp(uCrossfade, 0.0, 1.0));
-    \\        vec3 art = mix(blurred, sharp, 0.95);
     \\        // Title & synopsis column (x < ~770px) sits on clean obsidian; art holds through the tab bar.
     \\        float xMask = smoothstep(0.40, 0.66, vUv.x);
     \\        float yMask = 1.0 - smoothstep(uHeroFrac * 0.70, uHeroFrac * 1.06, vUv.y);
     \\        float vis = xMask * yMask;
-    \\        col = mix(floorCol, art * 0.95, vis * 0.97);
+    \\        if (vis > 0.001) {
+    \\            vec3 sharp;
+    \\            if (uCrossfade >= 0.999) {
+    \\                sharp = textureLod(uSharpTex1, vUv, 0.0).rgb;
+    \\            } else if (uCrossfade <= 0.001) {
+    \\                sharp = textureLod(uSharpTex0, vUv, 0.0).rgb;
+    \\            } else {
+    \\                sharp = mix(textureLod(uSharpTex0, vUv, 0.0).rgb, textureLod(uSharpTex1, vUv, 0.0).rgb, uCrossfade);
+    \\            }
+    \\            vec3 art = mix(blurred, sharp, 0.95);
+    \\            col = mix(floorCol, art * 0.95, vis * 0.97);
+    \\        }
     \\        // Soft top vignette so the wordmark & clock always sit on calm ground
     \\        col = mix(col, floorCol, (1.0 - smoothstep(0.0, 0.14, vUv.y)) * 0.45);
     \\        // Faint ambient spill under the hero keeps the poster wall from feeling pasted on
@@ -246,7 +257,13 @@ pub const MEDIA_CARD_FRAG_SRC = withDither(
     \\
     \\    vec2 local = vLocalPx - vec2(uGlowMargin);
     \\    vec2 cardUv = clamp(local / max(uBoxSize, vec2(1.0)), 0.0, 1.0);
-    \\    vec3 rgb = texture(uTex, cardUv, -0.5).rgb * uLuminance;
+    \\    // Derivatives must be taken before branching on coverage. Scale them to retain the -0.5 mip bias.
+    \\    vec2 dx = dFdx(cardUv) * 0.70710678;
+    \\    vec2 dy = dFdy(cardUv) * 0.70710678;
+    \\    vec3 rgb = vec3(0.0);
+    \\    if (cardMask > 0.001) {
+    \\        rgb = textureGrad(uTex, cardUv, dx, dy).rgb * uLuminance;
+    \\    }
     \\
     \\    if (uBottomScrim > 0.001) {
     \\        float s = smoothstep(0.34, 1.0, cardUv.y);
@@ -584,13 +601,16 @@ pub const TEXT_VERT_SRC =
     \\
     \\layout(location = 0) in vec2 aPos;
     \\layout(location = 1) in vec2 aUv;
+    \\layout(location = 2) in vec4 aColor;
     \\
     \\uniform vec2 uVirtualRes;
     \\
     \\out vec2 vUv;
+    \\flat out vec4 vColor;
     \\
     \\void main() {
     \\    vUv = aUv;
+    \\    vColor = aColor;
     \\    vec2 ndc = vec2(
     \\        (aPos.x / uVirtualRes.x) * 2.0 - 1.0,
     \\        1.0 - (aPos.y / uVirtualRes.y) * 2.0
@@ -606,14 +626,14 @@ pub const TEXT_FRAG_SRC =
     \\in vec2 vUv;
     \\
     \\uniform sampler2D uAtlas;
-    \\uniform vec4 uColor;
+    \\flat in vec4 vColor;
     \\
     \\out vec4 fragColor;
     \\
     \\void main() {
     \\    float a = texture(uAtlas, vUv).r;
     \\    if (a < 0.004) discard;
-    \\    fragColor = vec4(uColor.rgb, uColor.a * a);
+    \\    fragColor = vec4(vColor.rgb, vColor.a * a);
     \\}
 ;
 

@@ -24,7 +24,7 @@ pub fn build(b: *std.Build) void {
 
     // -------------------------------------------------------------------------
     // 0. Build-time text atlas: `velvet-bake-atlas` rasterizes every glyph on the host and the output
-    //    (`velvet_atlas.bin`: metrics + kerning + zlib R8 bitmap) is embedded as `baked_atlas`.
+    //    (`velvet_atlas.bin`: metrics + kerning + LZ4 R8 bitmap) is embedded as `baked_atlas`.
     //    Regenerated automatically whenever the fonts or the atlas code change; no .ttf ships on device.
     // -------------------------------------------------------------------------
     const baker = b.addExecutable(.{
@@ -177,8 +177,7 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot: []cons
         .root_source_file = b.path("src/android_main.zig"),
         .target = spec.target,
         .optimize = spec.optimize,
-        .strip = false,
-        .single_threaded = true,
+        .strip = spec.optimize == .ReleaseFast,
     });
     lib.root_module.addAnonymousImport("baked_atlas", .{ .root_source_file = baked_atlas });
 

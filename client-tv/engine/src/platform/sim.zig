@@ -309,12 +309,16 @@ pub const EglHeadless = struct {
     }
 
     pub fn deinit(self: *EglHeadless) void {
+        self.release(true);
+    }
+
+    fn release(self: *EglHeadless, terminate_display: bool) void {
         gl.glDeleteFramebuffers(1, &self.fbo);
         gl.glDeleteTextures(1, &self.color_tex);
         _ = egl.eglMakeCurrent(self.display, egl.EGL_NO_SURFACE, egl.EGL_NO_SURFACE, egl.EGL_NO_CONTEXT);
         _ = egl.eglDestroyContext(self.display, self.context);
         if (self.surface != egl.EGL_NO_SURFACE) _ = egl.eglDestroySurface(self.display, self.surface);
-        _ = egl.eglTerminate(self.display);
+        if (terminate_display) _ = egl.eglTerminate(self.display);
     }
 };
 fn resolveMediaDir(allocator: std.mem.Allocator) ![]u8 {
@@ -612,14 +616,72 @@ const Sim = struct {
     fbo: gl.GLuint,
     media_dir: []const u8,
     count: usize = 0,
+    peak_elements: usize = 0,
 
     fn dpad(self: *Sim, a: core.DpadAction) void {
         self.eng.onDpad(@intFromEnum(a));
     }
 
     fn settle(self: *Sim, frames: usize) void {
-        for (0..frames) |_| self.eng.frame(1.0 / 60.0);
+        for (0..frames) |_| {
+            self.eng.frame(1.0 / 60.0);
+            self.peak_elements = @max(self.peak_elements, self.eng.ui.elementCount());
+        }
         while (self.eng.pollCommand()) |c| self.allocator.free(c);
+    }
+
+    fn checkFrameStatusAndLayout(self: *Sim) !void {
+        var candidates = std.ArrayList(u8).init(self.allocator);
+        defer candidates.deinit();
+        const writer = candidates.writer();
+        try writer.writeAll("{\"elapsed_ms\":10,\"candidates\":[");
+        for (0..36) |i| {
+            if (i > 0) try writer.writeByte(',');
+            try writer.print("{{\"id\":\"stream-{d}\",\"provider\":\"torrentio\",\"raw_title\":\"4K Dolby Vision example source\",\"direct_url\":\"velvet-stream:{d}\",\"cached\":true}}", .{ i, i });
+        }
+        try writer.writeAll("]}");
+        self.dpad(.back); // close pairing
+        try self.eng.state.setStreamsJson(candidates.items);
+        self.settle(30);
+        for (0..35) |_| {
+            self.dpad(.down);
+            self.settle(1);
+        }
+        self.settle(40);
+        if (self.eng.state.source_picker.selected_idx != 35) return error.SourcePickerScrollFailed;
+        if (self.peak_elements >= 768) return error.ClayHeadroomTooSmall;
+        std.debug.print("[velvet-sim] Clay peak: {d}/1536 elements across captures and 36-source scroll\n", .{self.peak_elements});
+
+        self.eng.state.deinit();
+        self.eng.state = core.AppState.init(self.allocator);
+        self.eng.state.section = .settings;
+        self.eng.state.reduced_motion = true;
+        self.eng.setPlaybackState(true, false, 1, 100, "Stress test", "4K");
+        self.settle(1);
+        if (self.eng.frame_status & 1 == 0) return error.MissingOsdTimerStatus;
+        self.eng.state.playback.osd_timer = 0;
+        self.eng.state.osd_alpha.snap(0);
+        self.eng.state.pushCommand("{}");
+        self.eng.frame(1.0 / 60.0);
+        if (self.eng.frame_status != 6 or self.eng.renderer.draws != 0) return error.MissingTransparentIdleStatus;
+        var pixel: [4]u8 = undefined;
+        gl.glReadPixels(0, 0, 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &pixel);
+        if (pixel[3] != 0) return error.TransparentIdleDidNotClear;
+        var found_command = false;
+        while (self.eng.pollCommand()) |command| {
+            defer self.allocator.free(command);
+            found_command = found_command or std.mem.eql(u8, command, "{}");
+        }
+        if (!found_command) return error.MissingCommand;
+        gl.glClearColor(0, 0, 0, 1);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+        self.eng.frame(1.0 / 60.0);
+        gl.glReadPixels(0, 0, 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &pixel);
+        if (self.eng.frame_status != 4 or pixel[3] != 255) return error.TransparentIdleRenderedAgain;
+        self.eng.setPlaybackState(false, false, 0, 0, "", "");
+        self.settle(1);
+        if (self.eng.frame_status & 4 != 0) return error.TransparentIdleDidNotExit;
+        std.debug.print("[velvet-sim] Hidden playback cleared once and resumed drawing on exit\n", .{});
     }
 
     fn shot(self: *Sim, name: []const u8, mode: Composite, probe: ?[2]usize) !void {
@@ -627,7 +689,7 @@ const Sim = struct {
         defer self.allocator.free(p);
         try capturePng(self.allocator, self.fbo, p, mode, probe);
         self.count += 1;
-        std.debug.print("[velvet-sim] Wrote {s}\n", .{p});
+        std.debug.print("[velvet-sim] Wrote {s} ({d} draws, {d} text batches)\n", .{ p, self.eng.renderer.draws, self.eng.renderer.text_draws });
     }
 };
 
@@ -639,11 +701,14 @@ pub fn main() !void {
     const args = try std.process.argsAlloc(allocator);
     defer std.process.argsFree(allocator, args);
     var real_art_dir: ?[]const u8 = null;
+    var preload_atlas = false;
     var ai: usize = 1;
     while (ai < args.len) : (ai += 1) {
         if (std.mem.eql(u8, args[ai], "--real-art") and ai + 1 < args.len) {
             real_art_dir = args[ai + 1];
             ai += 1;
+        } else if (std.mem.eql(u8, args[ai], "--preload-atlas")) {
+            preload_atlas = true;
         }
     }
     if (real_art_dir) |dir| return @import("sim_real_art.zig").run(allocator, dir, media_dir);
@@ -656,9 +721,21 @@ pub fn main() !void {
         std.debug.print("[velvet-sim] Headless EGL + GLES ready: {s}\n", .{std.mem.span(renderer_str)});
     }
 
+    if (preload_atlas) {
+        const atlas_mod = @import("../render/text.zig");
+        const thread = try std.Thread.spawn(.{}, struct {
+            fn preload() void {
+                atlas_mod.preloadAtlas() catch @panic("atlas preload failed");
+            }
+        }.preload, .{});
+        defer thread.join();
+        try atlas_mod.preloadAtlas();
+    }
     const eng = try engine_mod.VelvetEngine.init(allocator, SIM_W, SIM_H);
-    defer eng.deinit();
-    std.debug.print("[velvet-sim] Text atlas rows used: {d}/2048, dropped glyphs: {d}\n", .{ eng.renderer.text_atlas.used_rows, eng.renderer.text_atlas.overflow_glyphs });
+    var engine_needs_cleanup = true;
+    defer if (engine_needs_cleanup) eng.deinit();
+    if (preload_atlas and eng.renderer.text_atlas.inflate_ns != 0) return error.PreloadedAtlasNotConsumed;
+    std.debug.print("[velvet-sim] Text atlas rows used: {d}/{d}, dropped glyphs: {d}\n", .{ eng.renderer.text_atlas.used_rows, eng.renderer.text_atlas.height, eng.renderer.text_atlas.overflow_glyphs });
 
     var sim = Sim{ .allocator = allocator, .eng = eng, .fbo = headless.fbo, .media_dir = media_dir };
 
@@ -803,6 +880,25 @@ pub fn main() !void {
     eng.setPairingJson(SIM_PAIRING_JSON);
     sim.settle(30);
     try sim.shot("v2-pairing.png", .none, null);
+
+    try sim.checkFrameStatusAndLayout();
+    const ui = eng.ui;
+    const atlas = eng.renderer.text_atlas;
+    const bitmap = atlas.bitmap.?.ptr;
+    // Replace the context while keeping the engine and all CPU-side layout resources.
+    var replacement = try EglHeadless.init();
+    defer {
+        replacement.release(false);
+        _ = egl.eglMakeCurrent(headless.display, headless.surface, headless.surface, headless.context);
+    }
+    try eng.recreateGl(SIM_W, SIM_H);
+    engine_needs_cleanup = false;
+    defer eng.deinit();
+    if (eng.ui != ui or eng.renderer.text_atlas != atlas or atlas.bitmap.?.ptr != bitmap or atlas.inflate_ns != 0)
+        return error.RecreatedCpuResources;
+    sim.settle(1);
+    if (eng.renderer.draws == 0 or gl.glGetError() != gl.GL_NO_ERROR) return error.RecreatedGlResourcesInvalid;
+    std.debug.print("[velvet-sim] Context recreation retained Clay and the decoded atlas\n", .{});
 
     std.debug.print("[velvet-sim] All {d} v2 captures rendered successfully!\n", .{sim.count});
 }
