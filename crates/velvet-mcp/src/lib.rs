@@ -14,6 +14,7 @@ pub struct McpConfig {
     pub brain_url: String,
     pub bearer_token: Option<String>,
     pub setup_token: Option<String>,
+    pub admin_token: Option<String>,
     pub timeout: Duration,
 }
 
@@ -23,6 +24,7 @@ impl Default for McpConfig {
             brain_url: "http://127.0.0.1:7420".into(),
             bearer_token: None,
             setup_token: None,
+            admin_token: None,
             timeout: Duration::from_secs(60),
         }
     }
@@ -31,22 +33,21 @@ impl Default for McpConfig {
 impl McpConfig {
     pub fn from_env() -> Self {
         let mut config = Self::default();
-        if let Ok(url) = std::env::var("VELVET_BRAIN_URL") {
+        if let Some(url) = credential_env("VELVET_BRAIN_URL") {
             config.brain_url = url;
         }
-        config.bearer_token = std::env::var("VELVET_BEARER_TOKEN")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("VELVET_TOKEN")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            });
-        config.setup_token = std::env::var("VELVET_SETUP_TOKEN")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
+        config.bearer_token =
+            credential_env("VELVET_BEARER_TOKEN").or_else(|| credential_env("VELVET_TOKEN"));
+        config.setup_token = credential_env("VELVET_SETUP_TOKEN");
+        config.admin_token = credential_env("VELVET_ADMIN_TOKEN");
         config
     }
+}
+
+fn credential_env(name: &str) -> Option<String> {
+    let value = std::env::var(name).ok()?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 pub struct McpServer {
@@ -80,6 +81,7 @@ impl McpServer {
                 config.bearer_token.map(|v| format!("Bearer {v}")),
             ),
             ("x-velvet-setup-token".parse()?, config.setup_token),
+            ("x-velvet-admin-token".parse()?, config.admin_token),
         ] {
             if let Some(value) = value {
                 let mut header =
@@ -91,6 +93,7 @@ impl McpServer {
         let client = reqwest::Client::builder()
             .default_headers(headers.clone())
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .timeout(config.timeout)
             .build()?;
         Ok(Self {

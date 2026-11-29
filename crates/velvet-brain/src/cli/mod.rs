@@ -8,12 +8,12 @@ mod service;
 mod tv;
 
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, header::HeaderValue};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use url::Url;
@@ -74,8 +74,6 @@ pub enum Command {
     Import(import::Options),
     Mcp {
         brain: Option<Url>,
-        token: Option<String>,
-        setup_token: Option<String>,
     },
     Help(&'static str),
     Version,
@@ -122,8 +120,8 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "auth",
-        usage: "auth <realdebrid|trakt> [--brain URL] [--client-id ID] [--client-secret SECRET] [--no-wait]\n       velvet-brain auth poll <realdebrid|trakt> SESSION_ID [--brain URL]",
-        options: &["--brain", "--client-id", "--client-secret"],
+        usage: "auth <realdebrid|trakt> [--brain URL] [--client-id ID] [--no-wait]\n       velvet-brain auth poll <realdebrid|trakt> SESSION_ID [--brain URL]\n       Use VELVET_TRAKT_CLIENT_SECRET for a Trakt client secret.",
+        options: &["--brain", "--client-id"],
         flags: &["--no-wait"],
     },
     Spec {
@@ -146,14 +144,14 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "import",
-        usage: "import <redlight|json> PATH [--brain URL] [--dry-run] [--batch-size N] [--dump-json PATH] [--token TOKEN]\n       Use - for JSON input on stdin. VELVET_TOKEN can supply a bearer token.",
-        options: &["--brain", "--batch-size", "--dump-json", "--token"],
+        usage: "import <redlight|json> PATH [--brain URL] [--dry-run] [--batch-size N] [--dump-json PATH]\n       Use - for JSON input on stdin. VELVET_BEARER_TOKEN or VELVET_TOKEN can supply a bearer token.",
+        options: &["--brain", "--batch-size", "--dump-json"],
         flags: &["--dry-run"],
     },
     Spec {
         name: "mcp",
-        usage: "mcp [--brain URL] [--token TOKEN] [--setup-token TOKEN]",
-        options: &["--brain", "--token", "--setup-token"],
+        usage: "mcp [--brain URL]\n       Credentials can come from VELVET_BEARER_TOKEN, VELVET_TOKEN, VELVET_SETUP_TOKEN, or VELVET_ADMIN_TOKEN.",
+        options: &["--brain"],
         flags: &[],
     },
 ];
@@ -271,7 +269,7 @@ impl Invocation {
                     provider: (*provider).into(),
                     request: velvet_proto::DeviceAuthStartRequest {
                         client_id: options.remove("--client-id"),
-                        client_secret: options.remove("--client-secret"),
+                        client_secret: None,
                     },
                     no_wait: options.contains_key("--no-wait"),
                 },
@@ -322,13 +320,10 @@ impl Invocation {
                         dry_run: options.contains_key("--dry-run"),
                         batch_size,
                         dump_json,
-                        token: options.remove("--token"),
                     })
                 }
                 ("mcp", []) => Command::Mcp {
                     brain: take_url(&mut options, "--brain")?,
-                    token: options.remove("--token"),
-                    setup_token: options.remove("--setup-token"),
                 },
                 _ => bail!(
                     "usage: velvet-brain {} [--config PATH] [--json]",
@@ -381,32 +376,23 @@ impl Invocation {
                 brain_url,
             } => tv::sideload(host, apk, brain_url).await?,
             Command::Import(options) => import::run(&cli, options).await?,
-            Command::Mcp {
-                brain,
-                token,
-                setup_token,
-            } => {
+            Command::Mcp { brain } => {
                 let mut config = velvet_mcp::McpConfig::from_env();
+                let loaded = crate::config::load_brain(&cli).ok();
                 if let Some(url) = brain {
                     config.brain_url = url.to_string();
                 } else if std::env::var("VELVET_BRAIN_URL")
                     .ok()
                     .filter(|v| !v.trim().is_empty())
                     .is_none()
-                    && let Ok(loaded) = crate::config::load_brain(&cli)
+                    && let Some(loaded) = &loaded
                 {
-                    config.brain_url = local_url(&loaded).to_string();
+                    config.brain_url = local_url(loaded).to_string();
                 }
-                if let Some(token) = token {
-                    config.bearer_token = Some(token);
-                } else if config.bearer_token.is_none()
-                    && let Ok(token) = std::env::var("VELVET_TOKEN")
-                    && !token.trim().is_empty()
+                if config.admin_token.is_none()
+                    && let Ok(base) = http_url(&config.brain_url)
                 {
-                    config.bearer_token = Some(token);
-                }
-                if let Some(setup_token) = setup_token {
-                    config.setup_token = Some(setup_token);
+                    config.admin_token = local_admin_token(&base, loaded.as_ref());
                 }
                 velvet_mcp::run_stdio(config).await?;
                 return Ok(0);
@@ -567,14 +553,62 @@ fn local_url(config: &BrainConfig) -> Url {
     Url::parse(&format!("http://{loopback}:{port}")).expect("valid numeric loopback and port")
 }
 
+fn brain_target(cli: &CliOptions, brain: Option<Url>) -> Result<(Url, Option<BrainConfig>)> {
+    let config = crate::config::load_brain(cli);
+    match brain {
+        Some(url) => Ok((url, config.ok())),
+        None => {
+            let config = config?;
+            Ok((local_url(&config), Some(config)))
+        }
+    }
+}
+
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip).to_canonical().is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+fn local_admin_token(base: &Url, config: Option<&BrainConfig>) -> Option<String> {
+    let config = config?;
+    // Another address on the same loopback port can belong to a different service.
+    if base != &local_url(config) {
+        return None;
+    }
+    let path = config.data_dir.join(crate::config::ADMIN_TOKEN_FILE);
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() != 64 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o7777 != 0o600 {
+            return None;
+        }
+    }
+    let mut token = String::new();
+    file.take(65).read_to_string(&mut token).ok()?;
+    (token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(token)
+}
+
 struct BrainClient {
     client: Client,
     base: Url,
     token: Option<String>,
+    scoped_headers: reqwest::header::HeaderMap,
 }
 
 impl BrainClient {
-    fn new(base: Url) -> Result<Self> {
+    fn new(base: Url, config: Option<&BrainConfig>) -> Result<Self> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(30))
@@ -582,13 +616,29 @@ impl BrainClient {
             .no_proxy()
             .build()
             .context("could not initialize HTTP client")?;
-        let token = std::env::var("VELVET_TOKEN")
-            .ok()
-            .filter(|token| !token.trim().is_empty());
+        let credentials = velvet_mcp::McpConfig::from_env();
+        let mut scoped_headers = reqwest::header::HeaderMap::new();
+        for (name, value) in [
+            (
+                crate::http::ADMIN_HEADER,
+                credentials
+                    .admin_token
+                    .or_else(|| local_admin_token(&base, config)),
+            ),
+            (crate::http::SETUP_HEADER, credentials.setup_token),
+        ] {
+            if let Some(value) = value {
+                let mut header =
+                    HeaderValue::from_str(&value).context("invalid credential header")?;
+                header.set_sensitive(true);
+                scoped_headers.insert(name, header);
+            }
+        }
         Ok(Self {
             client,
             base,
-            token,
+            token: credentials.bearer_token,
+            scoped_headers,
         })
     }
 
@@ -599,7 +649,10 @@ impl BrainClient {
             self.base.path().trim_end_matches('/'),
             path
         ));
-        let request = self.client.request(method, target);
+        let request = self
+            .client
+            .request(method, target)
+            .headers(self.scoped_headers.clone());
         match &self.token {
             Some(token) => request.bearer_auth(token.trim()),
             None => request,
@@ -610,7 +663,7 @@ impl BrainClient {
 fn http_error(status: StatusCode, action: &str) -> anyhow::Error {
     let hint = match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            " Use the brain host or supply a paired bearer token through VELVET_TOKEN."
+            " Use the local admin token or supply VELVET_ADMIN_TOKEN or a paired VELVET_BEARER_TOKEN."
         }
         StatusCode::NOT_FOUND => " Verify the brain URL and version.",
         StatusCode::TOO_MANY_REQUESTS => " Wait before retrying.",

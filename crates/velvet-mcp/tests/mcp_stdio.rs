@@ -32,6 +32,10 @@ fn authenticated(headers: &HeaderMap) -> bool {
             .get("x-velvet-setup-token")
             .and_then(|h| h.to_str().ok())
             == Some("setup")
+        && headers
+            .get("x-velvet-admin-token")
+            .and_then(|h| h.to_str().ok())
+            == Some("admin")
 }
 fn denied() -> Response {
     (
@@ -129,6 +133,7 @@ fn server(url: &str) -> McpServer {
         brain_url: url.into(),
         bearer_token: Some("example".into()),
         setup_token: Some("setup".into()),
+        admin_token: Some("admin".into()),
         ..Default::default()
     })
     .unwrap()
@@ -361,6 +366,45 @@ async fn history_files_and_dry_runs() {
     assert_eq!(r["result"]["structuredContent"]["code"], "invalid_history");
     assert!(log.lock().unwrap().is_empty());
 }
+#[tokio::test]
+async fn standalone_mcp_reads_credentials_from_env_and_rejects_secret_flags() {
+    let (url, _) = brain().await;
+    let binary = env!("CARGO_BIN_EXE_velvet-mcp");
+    for flag in ["--token", "--setup-token"] {
+        let output = tokio::process::Command::new(binary)
+            .args([flag, "sentinel"])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("sentinel"));
+    }
+    let mut process = tokio::process::Command::new(binary)
+        .env("VELVET_BRAIN_URL", url)
+        .env_remove("VELVET_BEARER_TOKEN")
+        .env("VELVET_TOKEN", "example")
+        .env("VELVET_SETUP_TOKEN", "setup")
+        .env("VELVET_ADMIN_TOKEN", "admin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = process.stdin.take().unwrap();
+    stdin.write_all(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"velvet_doctor","arguments":{}}}"#)
+        .await.unwrap();
+    stdin.write_all(b"\n").await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(5), process.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["result"]["isError"], false, "{result}");
+}
+
 #[tokio::test]
 async fn stdio_flushes_frames_and_recovers_through_eof() {
     let mut process = tokio::process::Command::new(env!("CARGO_BIN_EXE_velvet-mcp"))

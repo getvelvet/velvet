@@ -68,7 +68,10 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         }
     };
 
-    let client = BrainClient::new(brain.unwrap_or_else(|| local_url(&config)))?;
+    let client = BrainClient::new(
+        brain.unwrap_or_else(|| local_url(&config)),
+        config_ok.then_some(&config),
+    )?;
     let mut request = client
         .request(Method::GET, "/api/v1/diagnostics")
         .timeout(Duration::from_secs(if probe { 10 } else { 4 }));

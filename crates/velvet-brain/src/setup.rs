@@ -1,4 +1,6 @@
 use std::collections::{HashMap, VecDeque};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,14 +25,28 @@ const SESSION_CAPACITY: usize = 16;
 const TOKEN_CAPACITY: usize = 16;
 const RD_CLIENT_ID: &str = "X245A4XAIBGVM";
 const RD_GRANT: &str = "http://oauth.net/grant_type/device/1.0";
+pub(crate) const FIRST_RUN_LINK: &str = "first-run-setup.url";
+
+pub(crate) fn new_token() -> Result<[u8; 32]> {
+    let mut token = [0; 32];
+    getrandom::fill(&mut token).map_err(|_| anyhow!("system randomness unavailable"))?;
+    Ok(token)
+}
+
+pub(crate) fn remove_first_run_link(data_dir: &Path) -> Result<()> {
+    match std::fs::remove_file(data_dir.join(FIRST_RUN_LINK)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct SetupTokens(Mutex<VecDeque<([u8; 32], Instant)>>);
 
 impl SetupTokens {
     fn mint(&self, now: Instant, ttl: Duration) -> Result<String> {
-        let mut token = [0; 32];
-        getrandom::fill(&mut token).map_err(|_| anyhow!("system randomness unavailable"))?;
+        let token = new_token()?;
         let mut entries = self.0.lock().unwrap();
         entries.retain(|(_, expiry)| *expiry > now);
         if entries.len() == TOKEN_CAPACITY {
@@ -38,6 +54,10 @@ impl SetupTokens {
         }
         entries.push_back((token, now + ttl));
         Ok(token.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    pub(crate) fn revoke_all(&self) {
+        self.0.lock().unwrap().clear();
     }
 
     fn authorized(&self, token: &str, now: Instant) -> bool {
@@ -83,8 +103,15 @@ impl BrainState {
         self.setup_token(TOKEN_TTL, &self.pairing_info().lan_url)
     }
 
-    pub fn first_run_setup_token(&self, lan_url: &str) -> Result<SetupTokenResponse> {
-        self.setup_token(FIRST_RUN_TOKEN_TTL, lan_url)
+    pub async fn write_first_run_setup_link(&self) -> Result<Option<PathBuf>> {
+        let _completion = self.setup_completion_persisted.lock().await;
+        if self.setup_ever_completed() || !self.needs_setup() {
+            return Ok(None);
+        }
+        let setup = self.setup_token(FIRST_RUN_TOKEN_TTL, &self.pairing_info().lan_url)?;
+        let path = self.config.data_dir.join(FIRST_RUN_LINK);
+        config::write_atomic(&path, setup.setup_url.as_bytes(), false)?;
+        Ok(Some(path))
     }
 
     fn setup_token(&self, ttl: Duration, lan_url: &str) -> Result<SetupTokenResponse> {
@@ -127,11 +154,17 @@ impl BrainState {
                 provider,
                 session_id,
                 move |provider, token| async move {
-                    tokio::task::spawn_blocking(move || {
-                        state.change_secrets(true, |secrets| provider.save(secrets, &token))
+                    tokio::spawn(async move {
+                        let state_for_write = state.clone();
+                        tokio::task::spawn_blocking(move || {
+                            state_for_write
+                                .change_secrets(true, |secrets| provider.save(secrets, &token))
+                        })
+                        .await??;
+                        state.persist_setup_completed_if_ready().await;
+                        Ok(())
                     })
-                    .await
-                    .map_err(|err| anyhow::anyhow!("credential save task failed: {err}"))?
+                    .await?
                 },
             )
             .await

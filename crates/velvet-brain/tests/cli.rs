@@ -10,7 +10,7 @@ use axum::extract::RawQuery;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -105,7 +105,10 @@ async fn global_help_version_and_usage_errors() {
     assert!(help["help"].as_str().unwrap().contains("--apk"));
     for args in [
         vec!["--json", "unknown"],
-        vec!["auth", "trakt", "--client-secret", "--json"],
+        vec!["auth", "trakt", "--client-secret=my-test-secret", "--json"],
+        vec!["mcp", "--token", "my-test-secret", "--json"],
+        vec!["mcp", "--setup-token=my-test-secret", "--json"],
+        vec!["import", "json", "-", "--token=my-test-secret", "--json"],
         vec!["service", "install", "--systemd", "--launchd", "--json"],
         vec!["tv", "sideload", "tv:0", "--json"],
         vec![
@@ -129,6 +132,7 @@ async fn implicit_and_explicit_serve_preserve_flags_and_emit_a_startup_receipt()
         "[brain]\nenable_mdns=false\n[catalog]\nwarm_interval_mins=0\n",
     )
     .unwrap();
+    let mut previous_admin = None;
     for prefix in [&[][..], &["serve"][..]] {
         let mut args = prefix.to_vec();
         args.extend([
@@ -145,8 +149,9 @@ async fn implicit_and_explicit_serve_preserve_flags_and_emit_a_startup_receipt()
         ]);
         let mut command = dir.command(&args);
         let mut process = command
+            .env("RUST_LOG", "velvet_brain=info")
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let mut stdout = BufReader::new(process.stdout.take().unwrap()).lines();
@@ -168,8 +173,26 @@ async fn implicit_and_explicit_serve_preserve_flags_and_emit_a_startup_receipt()
                 .contains("The web remote is disabled")
         );
         assert!(dir.path("local-data").is_dir());
+        let admin = fs::read_to_string(dir.path("local-data/admin.token")).unwrap();
+        assert_eq!(admin.len(), 64);
+        assert!(admin.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(Some(&admin), previous_admin.as_ref());
+        previous_admin = Some(admin);
+        let setup_url = fs::read_to_string(dir.path("local-data/first-run-setup.url")).unwrap();
+        let setup_token = setup_url.split_once("#setup?token=").unwrap().1;
+        assert_eq!(setup_token.len(), 64);
         process.kill().await.unwrap();
         assert!(stdout.next_line().await.unwrap().is_none());
+        let mut logs = String::new();
+        process
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut logs)
+            .await
+            .unwrap();
+        assert!(logs.contains("first-run-setup.url"));
+        assert!(!logs.contains(setup_token));
     }
 }
 
@@ -398,13 +421,16 @@ async fn auth_no_wait_and_wait_use_device_session_and_keep_secrets_out_of_output
         &server.url,
         "--client-id",
         "test-app",
-        "--client-secret",
-        "test-client-secret",
         "--json",
     ];
     let mut detached = args.to_vec();
     detached.push("--no-wait");
-    let output = dir.run(&detached).await;
+    let output = dir
+        .command(&detached)
+        .env("VELVET_TRAKT_CLIENT_SECRET", "test-client-secret")
+        .output()
+        .await
+        .unwrap();
     let response = parsed(&output, 0);
     assert_eq!(response["session_id"], "test-session");
     assert_eq!(response["provider"], "trakt");
@@ -414,7 +440,12 @@ async fn auth_no_wait_and_wait_use_device_session_and_keep_secrets_out_of_output
     assert_eq!(response["interval_secs"], 1);
     assert!(polls.lock().unwrap().is_empty());
 
-    let output = dir.run(&args).await;
+    let output = dir
+        .command(&args)
+        .env("VELVET_TRAKT_CLIENT_SECRET", "test-client-secret")
+        .output()
+        .await
+        .unwrap();
     assert_eq!(
         parsed(&output, 0),
         json!({"provider":"trakt","status":"authorized","configured":true})
@@ -607,12 +638,16 @@ printf '\n' >> adb-args
 case "$1" in
   devices) printf 'List of devices attached\n[::1]:5555 device\n' ;;
   connect) printf 'connected to [::1]:5555\n' ;;
+  -s)
+    if [ "$5" = broadcast ]; then
+      printf 'Broadcast completed: result=%s\n' "${PROVISION_RESULT:--1}"
+    fi ;;
 esac
 "#,
     );
     fs::write(dir.path("local test.apk"), "placeholder").unwrap();
-    let output = dir
-        .command(&[
+    let command = |result: &str| {
+        let mut command = dir.command(&[
             "tv",
             "sideload",
             "::1",
@@ -621,18 +656,27 @@ esac
             "--brain-url",
             "http://brain.test/with;semicolon",
             "--json",
-        ])
-        .env("PATH", &dir.0)
-        .output()
-        .await
-        .unwrap();
+        ]);
+        command.env("PATH", &dir.0).env("PROVISION_RESULT", result);
+        command
+    };
+    let rejected = command("-10").output().await.unwrap();
+    assert_eq!(parsed(&rejected, 1)["code"], "provision_failed");
+    assert!(
+        !fs::read_to_string(dir.path("adb-args"))
+            .unwrap()
+            .contains("<start>")
+    );
+    let output = command("-1").output().await.unwrap();
     assert_eq!(parsed(&output, 0)["launched"], true);
     let args = fs::read_to_string(dir.path("adb-args")).unwrap();
     assert!(args.contains("<connect><[::1]:5555>"));
     assert!(args.contains("<-s><[::1]:5555><install><-r><-d>"));
-    assert!(args.contains(
-        "<dev.bread.velvet/.MainActivity><--es><brain_url><'http://brain.test/with;semicolon'>"
-    ));
+    assert!(args.ends_with(concat!(
+        "<-s><[::1]:5555><shell><am><broadcast><-n><dev.bread.velvet/.ProvisioningReceiver>",
+        "<-a><dev.bread.velvet.ACTION_PROVISION><-f><0x20><--es><brain_url><'http://brain.test/with;semicolon'>\n",
+        "<-s><[::1]:5555><shell><am><start><-n><dev.bread.velvet/.MainActivity>\n",
+    )));
 }
 
 #[tokio::test]
@@ -801,9 +845,17 @@ async fn mcp_subcommand_roundtrips_against_live_brain() {
     let addr = listener.local_addr().unwrap();
     state.note_bound_addr(addr);
     let brain_url = format!("http://{addr}");
+    fs::write(
+        dir.path("velvet.toml"),
+        format!("[brain]\nbind_addr='{addr}'\n"),
+    )
+    .unwrap();
     let server = tokio::spawn(async move {
         let _ = velvet_brain::http::serve(listener, state).await;
     });
+    let setup = parsed(&dir.run(&["setup-url", "--json"]).await, 0);
+    assert_eq!(setup["expires_in_secs"], 900);
+    assert!(setup["setup_url"].as_str().unwrap().starts_with(&brain_url));
 
     let mut child = dir
         .command(&["mcp", "--brain", &brain_url])

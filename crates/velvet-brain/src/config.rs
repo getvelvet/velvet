@@ -7,6 +7,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use velvet_plugins::SecretConfig;
 
+pub(crate) const ADMIN_TOKEN_FILE: &str = "admin.token";
+
 #[derive(Debug, Clone)]
 pub struct BrainConfig {
     pub name: String,

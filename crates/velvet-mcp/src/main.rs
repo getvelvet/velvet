@@ -7,7 +7,9 @@ async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
-            eprintln!("velvet-mcp [--brain URL] [--token TOKEN] [--setup-token TOKEN]");
+            eprintln!(
+                "velvet-mcp [--brain URL]\nCredentials: VELVET_BEARER_TOKEN (or VELVET_TOKEN), VELVET_SETUP_TOKEN, VELVET_ADMIN_TOKEN"
+            );
             return Ok(());
         }
         let Some(value) = args
@@ -18,8 +20,6 @@ async fn main() -> Result<()> {
         };
         match flag.as_str() {
             "--brain" => config.brain_url = value,
-            "--token" => config.bearer_token = Some(value),
-            "--setup-token" => config.setup_token = Some(value),
             _ => bail!("unknown option (see --help)"),
         }
     }
