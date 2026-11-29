@@ -95,6 +95,12 @@ fn required_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result
 }
 
 pub fn load(cli: &CliOptions) -> Result<LoadedConfig> {
+    let brain = load_brain(cli)?;
+    let secrets = load_secrets(&brain.secrets_path)?;
+    Ok(LoadedConfig { brain, secrets })
+}
+
+pub(crate) fn load_brain(cli: &CliOptions) -> Result<BrainConfig> {
     let config_path = cli
         .config_path
         .clone()
@@ -105,8 +111,12 @@ pub fn load(cli: &CliOptions) -> Result<LoadedConfig> {
     if config_path.exists() {
         let text = std::fs::read_to_string(&config_path)
             .with_context(|| format!("failed to read {}", config_path.display()))?;
-        let parsed: FileConfig = toml::from_str(&text)
-            .with_context(|| format!("invalid {}", config_path.display()))?;
+        let parsed: FileConfig = toml::from_str(&text).map_err(|_| {
+            anyhow!(
+                "invalid {}: TOML syntax or type error",
+                config_path.display()
+            )
+        })?;
         apply_brain_file(&mut brain, parsed)?;
     } else if explicit_config {
         bail!("config file does not exist: {}", config_path.display());
@@ -126,18 +136,21 @@ pub fn load(cli: &CliOptions) -> Result<LoadedConfig> {
         brain.enable_web_remote = false;
     }
 
-    let secrets = load_secrets(&brain.secrets_path)?;
-    Ok(LoadedConfig { brain, secrets })
+    Ok(brain)
 }
 
 pub fn load_secrets(path: &Path) -> Result<SecretConfig> {
+    ensure_private_file(path);
+    inspect_secrets(path)
+}
+
+pub(crate) fn inspect_secrets(path: &Path) -> Result<SecretConfig> {
     let mut secrets = read_secrets_file(path)?;
     apply_secret_env(&mut secrets);
     Ok(secrets)
 }
 
 pub(crate) fn read_secrets_file(path: &Path) -> Result<SecretConfig> {
-    ensure_private_file(path);
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(SecretConfig::default()),
@@ -183,11 +196,11 @@ pub fn set_secret_slot(
 
 pub fn write_secrets_atomic(path: &Path, secrets: &SecretConfig) -> Result<()> {
     let text = toml::to_string_pretty(secrets).map_err(|_| anyhow!("could not encode secrets"))?;
-    write_atomic(path, text.as_bytes(), false)
+    write_atomic(path, text.as_bytes(), false).map(|_| ())
 }
 
 pub fn write_brain_config_atomic(path: &Path, document: &toml_edit::DocumentMut) -> Result<()> {
-    write_atomic(path, document.to_string().as_bytes(), false)
+    write_atomic(path, document.to_string().as_bytes(), false).map(|_| ())
 }
 
 pub fn get_config_value(
@@ -219,10 +232,70 @@ pub fn set_config_value(
 }
 
 pub fn write_default_config_if_missing(path: &Path) -> Result<()> {
+    scaffold_config(path, None).map(|_| ())
+}
+
+pub(crate) fn scaffold_config(path: &Path, secrets_path: Option<&Path>) -> Result<bool> {
     if path.try_exists()? {
-        return Ok(());
+        return Ok(false);
     }
-    write_atomic(path, DEFAULT_CONFIG.as_bytes(), true)
+    let mut document = DEFAULT_CONFIG.parse::<toml_edit::DocumentMut>()?;
+    if let Some(secrets_path) = secrets_path {
+        let path = secrets_path
+            .to_str()
+            .context("secrets path must be UTF-8")?;
+        set_config_value(&mut document, "secrets", "path", path)?;
+    }
+    write_atomic(path, document.to_string().as_bytes(), true)
+}
+
+pub(crate) fn scaffold_secrets(path: &Path) -> Result<bool> {
+    let created = if path.try_exists()? {
+        false
+    } else {
+        write_atomic(path, b"", true)?
+    };
+    let info = fs::symlink_metadata(path)?;
+    if !info.is_file() {
+        bail!("secrets path must be a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if info.permissions().mode() & 0o7777 != 0o600 {
+            // Change permissions on the opened file, after checking we opened
+            // the same file that was stat'ed.
+            use std::os::unix::fs::MetadataExt;
+            let file = fs::File::open(path)?;
+            let opened = file.metadata()?;
+            if opened.ino() != info.ino() || opened.dev() != info.dev() {
+                bail!("secrets file changed while correcting permissions");
+            }
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(created)
+}
+
+pub(crate) fn lock_for_update(path: &Path) -> Result<fs::File> {
+    let parent = parent_dir(path);
+    fs::create_dir_all(parent)?;
+    let mut name = path
+        .file_name()
+        .context("expected a file path")?
+        .to_os_string();
+    name.push(".lock");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // Lock a stable file because the actual TOML inode changes on rename.
+    let lock = options.open(parent.join(name))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 const DEFAULT_CONFIG: &str = r#"[brain]
@@ -242,11 +315,14 @@ prewarm_artwork = true
 path = "./secrets.toml"
 "#;
 
-fn write_atomic(path: &Path, bytes: &[u8], if_missing: bool) -> Result<()> {
-    let parent = path
-        .parent()
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or(Path::new("."))
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], if_missing: bool) -> Result<bool> {
+    let parent = parent_dir(path);
     fs::create_dir_all(parent)?;
     let temp = parent.join(format!(".velvet-{}.tmp", uuid::Uuid::new_v4()));
     let mut options = OpenOptions::new();
@@ -257,7 +333,12 @@ fn write_atomic(path: &Path, bytes: &[u8], if_missing: bool) -> Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&temp)?;
-    let result = (|| -> std::io::Result<()> {
+    let result = (|| -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -265,7 +346,7 @@ fn write_atomic(path: &Path, bytes: &[u8], if_missing: bool) -> Result<()> {
             // Publish without ever overwriting a concurrently created file.
             match fs::hard_link(&temp, path) {
                 Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(()),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
                 Err(err) => return Err(err),
             }
         } else {
@@ -275,7 +356,7 @@ fn write_atomic(path: &Path, bytes: &[u8], if_missing: bool) -> Result<()> {
         if let Err(err) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
             tracing::warn!(error = %err, "could not sync configuration directory after commit");
         }
-        Ok(())
+        Ok(true)
     })();
     if let Err(err) = fs::remove_file(&temp)
         && err.kind() != ErrorKind::NotFound
@@ -405,9 +486,8 @@ fn apply_brain_file(config: &mut BrainConfig, file: FileConfig) -> Result<()> {
 }
 
 fn apply_secrets_file(secrets: &mut SecretConfig, file: SecretsFile) {
-    let pick = |a: Option<String>, b: Option<String>, c: Option<String>| {
-        a.or(b).or(c).and_then(non_empty)
-    };
+    let pick =
+        |a: Option<String>, b: Option<String>, c: Option<String>| a.or(b).or(c).and_then(non_empty);
     secrets.tmdb_api_key = pick(
         file.api_keys.tmdb_api_key,
         file.secrets.tmdb_api_key,
