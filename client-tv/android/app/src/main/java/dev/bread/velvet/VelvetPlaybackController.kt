@@ -20,7 +20,8 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.common.util.Util
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -38,7 +39,7 @@ import java.util.Locale
  */
 class VelvetPlaybackController(
     private val context: Context,
-    /** The configured brain, which is the one local host the player may open. */
+    /** The configured brain, whose exact origin is the one local destination the player may open. */
     private val brainUrl: () -> String,
     private var audioOutput: AudioOutput,
     private val videoSurface: SurfaceView,
@@ -96,12 +97,11 @@ class VelvetPlaybackController(
     /** Where a boxed trailer sits; null while the video is fullscreen. */
     private var stageBox: PixelBox? = null
 
-    // Debrid CDN traffic: no HTTP cache (these are multi-gigabyte bodies), patient reads.
-    // Cross-protocol redirects stay off, so an HTTPS source cannot bounce to plain HTTP.
-    private val streamingHttp = DefaultHttpDataSource.Factory()
-        .setAllowCrossProtocolRedirects(false)
-        .setConnectTimeoutMs(CONNECT_TIMEOUT_MS)
-        .setReadTimeoutMs(READ_TIMEOUT_MS)
+    // Every request the player sends (the stream, HLS playlists and segments, each redirect
+    // hop) goes through PlaybackHttp, which checks the destination and every address its name
+    // resolves to. Only the brain's exact origin may be local.
+    private val streamingHttp = OkHttpDataSource.Factory(PlaybackHttp.callFactory(brainUrl))
+        .setUserAgent(Util.getUserAgent(context, "Velvet"))
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -502,8 +502,6 @@ class VelvetPlaybackController(
             .build()
 
         const val TAG = "VelvetPlayback"
-        const val CONNECT_TIMEOUT_MS = 15_000
-        const val READ_TIMEOUT_MS = 30_000
         const val MAX_BUFFER_BYTES = 64 * 1024 * 1024
     }
 }
