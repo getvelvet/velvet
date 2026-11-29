@@ -2874,4 +2874,106 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[tokio::test]
+    async fn admin_authorization_matrix_enforces_scopes_origins_and_roles() {
+        // 1. Open LAN brain with unconfigured secrets: FirstRunLan allows local /setup/secrets,
+        //    but X-Forwarded-For / Forwarded / untrusted Origin must be rejected, and Token/SetupToken
+        //    scopes (/setup/token, /diagnostics) still require credentials.
+        let (open_base, open_state, open_dir) = test_server_with(|c| {
+            c.require_auth = false;
+        })
+        .await;
+        let client = reqwest::Client::new();
+
+        // Untrusted Origin rejected with 403 across admin routes.
+        let bad_origin = client
+            .get(format!("{open_base}/api/v1/diagnostics"))
+            .header(header::ORIGIN, "https://evil.example")
+            .header(admin::ADMIN_HEADER, &open_state.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // X-Forwarded-For / Forwarded disables FirstRunLan bypass on /setup/validate.
+        for (hdr, val) in [
+            ("x-forwarded-for", "192.168.1.9"),
+            ("forwarded", "for=192.168.1.9"),
+        ] {
+            let resp = client
+                .post(format!("{open_base}/api/v1/setup/validate"))
+                .header(hdr, val)
+                .json(&json!({ "slot": "tmdb", "value": "dummy" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "header {hdr}");
+        }
+
+        // Token-scoped route rejects setup token; SetupToken-scoped route accepts setup token.
+        let setup_tok = open_state.mint_setup_token().unwrap().token;
+        let mint_with_setup = client
+            .post(format!("{open_base}/api/v1/setup/token"))
+            .header(admin::SETUP_HEADER, &setup_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mint_with_setup.status(), StatusCode::UNAUTHORIZED);
+
+        let diag_with_setup = client
+            .get(format!("{open_base}/api/v1/diagnostics"))
+            .header(admin::SETUP_HEADER, &setup_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(diag_with_setup.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(open_dir);
+
+        // 2. Auth-enabled brain: TV bearer is rejected on admin routes; Remote bearer is accepted.
+        let (auth_base, auth_state, auth_dir) = test_server_with(|c| {
+            c.require_auth = true;
+        })
+        .await;
+        let tv_code = crate::identity::load_tv_pair_code(&auth_dir).unwrap();
+        let tv_enrolled: serde_json::Value = client
+            .post(format!("{auth_base}/api/v1/pairing/exchange"))
+            .json(&json!({ "code": tv_code, "role": "tv", "device_id": "tv-admin-test" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tv_token = tv_enrolled["token"].as_str().unwrap();
+        let tv_diag = client
+            .get(format!("{auth_base}/api/v1/diagnostics"))
+            .bearer_auth(tv_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tv_diag.status(), StatusCode::UNAUTHORIZED);
+
+        let code = auth_state.pairing_info().pair_code;
+        let remote_resp: serde_json::Value = client
+            .post(format!("{auth_base}/api/v1/pairing/exchange"))
+            .json(&json!({ "code": code, "role": "remote", "device_name": "Phone" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let remote_token = remote_resp["token"].as_str().unwrap();
+        let remote_diag = client
+            .get(format!("{auth_base}/api/v1/diagnostics"))
+            .bearer_auth(remote_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remote_diag.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(auth_dir);
+    }
 }

@@ -1,0 +1,35 @@
+{
+  "feed": "popular_movies",
+  "title": "Popular Movies",
+  "section": "movies",
+  "page": 1,
+  "has_more": true,
+  "items": [
+    {
+      "id": "movie:693134",
+      "ids": { "tmdb": 693134, "imdb": "tt15239678", "trakt": null },
+      "kind": "movie",
+      "title": "Dune: Part Two",
+      "year": 2024,
+      "premiered": "2024-02-27",
+      "overview": "Follow the mythic journey of Paul Atreides.",
+      "rating": 8.5,
+      "mdblist_score": null,
+      "runtime_mins": 166,
+      "certification": "PG-13",
+      "director": "Denis Villeneuve",
+      "genres": ["Science Fiction"],
+      "poster_path": "/api/v1/artwork/poster/dune2.webp",
+      "landscape_path": null,
+      "backdrop_path": "/api/v1/artwork/backdrop/dune2.webp",
+      "clearlogo_path": "/api/v1/artwork/clearlogo/dune2.webp",
+      "trailer_youtube_key": "Way9Dexny3w",
+      "palette": {
+        "focus_rgb": [233, 218, 187],
+        "ambient_rgb": [24, 19, 16],
+        "on_focus_rgb": [18, 16, 14]
+      },
+      "progress": null
+    }
+  ]
+}

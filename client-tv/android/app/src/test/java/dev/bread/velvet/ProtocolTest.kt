@@ -183,4 +183,44 @@ class ProtocolTest {
         )
         assertEquals(ArtVariant.CLEARLOGO, ArtVariant.fromPath(plan[1].key))
     }
+
+    @Test
+    fun sharedVelvetProtoContractGoldensParseCleanly() {
+        fun contract(name: String): String {
+            val file = java.io.File("../../../testdata/contract/$name")
+            assertTrue("Missing contract fixture ${file.absolutePath}", file.isFile)
+            return file.readText()
+        }
+
+        val home = JSONObject(contract("home.json"))
+        assertEquals("Contract Brain", home.getString("brain_name"))
+        assertTrue(ArtworkPlan.forHome(home).isNotEmpty())
+
+        val feed = JSONObject(contract("feed.json"))
+        assertEquals("popular_movies", feed.getString("feed"))
+        assertTrue(ArtworkPlan.forFeedPage(feed).isNotEmpty())
+
+        val series = JSONObject(contract("series.json"))
+        assertTrue(ArtworkPlan.forSeries(series).isNotEmpty())
+
+        val streamsRaw = contract("streams.json")
+        val streams = JSONObject(streamsRaw)
+        val prepared = JSONObject(StreamPayloads.prepareForEngine(streamsRaw))
+        val echoed = prepared.getJSONArray("candidates").getJSONObject(0).getString("direct_url")
+        assertEquals("c-0", StreamPayloads.findCandidate(streams, echoed, null)!!.getString("id"))
+
+        val events = JSONArray(contract("remote_events.json"))
+        assertEquals(
+            RemoteCommand.Dpad(DpadAction.LONG_SELECT),
+            RemoteCommand.parse(events.getJSONObject(0).toString(), "tv-1"),
+        )
+        assertEquals(
+            RemoteCommand.PlayMedia("movie:693134", null, null, null),
+            RemoteCommand.parse(events.getJSONObject(1).toString(), "tv-1"),
+        )
+        assertEquals(
+            RemoteCommand.Control(PlaybackAction.SEEK, 120.5),
+            RemoteCommand.parse(events.getJSONObject(2).toString(), "tv-1"),
+        )
+    }
 }
