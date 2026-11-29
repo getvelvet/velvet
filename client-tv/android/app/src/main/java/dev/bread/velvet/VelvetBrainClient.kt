@@ -65,9 +65,15 @@ class VelvetBrainClient(
 
     private val socketClient = http.newBuilder().pingInterval(20, TimeUnit.SECONDS).build()
 
-    /** For brains found on the LAN: uncached and quick to give up, as most guesses are cheap. */
+    /**
+     * For brains found on the LAN: uncached and quick to give up, as most guesses are cheap.
+     * Redirects aren't followed, so the candidate address has to answer `/health` itself
+     * instead of pointing at some other server that does.
+     */
     private val probeClient = http.newBuilder()
         .cache(null)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(3, TimeUnit.SECONDS)
         .callTimeout(5, TimeUnit.SECONDS)
@@ -342,31 +348,32 @@ class VelvetBrainClient(
     }
 
     /**
-     * Whether a brain answers `GET /health` at [base] (auth-exempt on the brain), on the main
-     * thread. It deliberately sits outside [epoch] and never touches this client's status:
-     * [base] is a candidate, not the brain in use.
+     * Asks [base] for `GET /health` (auth-exempt on the brain) and hands the main thread its
+     * [HealthReply], or null unless it said exactly `"status": "ok"` (see [HealthReplies]).
+     * It deliberately sits outside [epoch] and never touches this client's status: [base] is
+     * a candidate, not the brain in use.
      */
-    fun probeHealth(base: String, done: (Boolean) -> Unit) {
+    fun probeHealth(base: String, done: (HealthReply?) -> Unit) {
         val url = BrainUrls.resolve(base, "/health")?.takeIf { BrainUrls.isHttp(it) }
         if (url == null) {
-            main.post { done(false) }
+            main.post { done(null) }
             return
         }
         probeClient.newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                main.post { done(false) }
+                main.post { done(null) }
             }
 
             override fun onResponse(call: Call, response: Response) {
-                val healthy = try {
+                val reply = try {
                     response.use {
                         val body = it.body?.takeIf { _ -> it.isSuccessful }?.let { b -> BoundedBody.text(b, MAX_HEALTH_BYTES) }
-                        HealthReplies.isHealthy(it.isSuccessful, body)
+                        HealthReplies.parse(it.isSuccessful, body)
                     }
                 } catch (_: IOException) {
-                    false
+                    null
                 }
-                main.post { done(healthy) }
+                main.post { done(reply) }
             }
         })
     }

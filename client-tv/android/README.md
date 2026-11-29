@@ -13,7 +13,7 @@ export JAVA_HOME=$(mise where java@temurin-17.0.21+9)
 export ANDROID_HOME=$HOME/Android/Sdk
 cd client-tv/android
 ./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
-./gradlew testDebugUnitTest    # protocol, artwork, input, device profiles, network limits, discovery, telemetry, boot and shell flows
+./gradlew testDebugUnitTest    # protocol, artwork, input, device profiles, network limits, discovery, provisioning, telemetry, boot and shell flows
 ```
 
 `assembleRelease` builds a minified APK, but it's unsigned since there's no signing config yet.
@@ -28,23 +28,53 @@ Usually you don't have to. A TV that was never pointed anywhere finds a brain on
 
 - It starts looking at launch when nothing is saved, and also whenever a brain it found earlier stops answering (a new DHCP lease, say).
 - Each scan lasts at most 12 seconds. The Wi-Fi multicast lock is held only during a scan and released on timeout, on stop, and when the app goes to the background. A scan that finds nothing is retried after 15 s, then 30 s, up to every 2 minutes.
-- A brain only gets adopted once it answers `GET /health`. The build default still gets its chance first: if it answers, scanning stops and nothing gets saved. If it fails, the TV switches, says "Connected to …", and remembers the brain (`brain_source=discovered`).
+- A brain only gets adopted once its `GET /health` says exactly `"status": "ok"`. `{}`, any other status, a non-2xx reply or a redirect doesn't count: the address has to answer for itself. If the TXT `id` and the reply's `brain_id` are both there, they have to match. A `brain_id` only `/health` reports gets saved with the brain.
+- The build default still gets its chance first: if it answers, scanning stops and nothing gets saved. If it fails, the TV switches, says "Connected to …", and remembers the brain (`brain_source=discovered`).
 - When a saved brain is looked for again, a brain with the same advertised name gets picked right away. A differently named one is only taken if the scan ends without finding anything better.
 - It never switches in the middle of a feature: it waits for the feature to stop.
 - Addresses are picked in this order: private LAN IPv4, other IPv4, routable IPv6, IPv4 link-local, loopback. IPv6 link-local never gets used because it needs a zone index that a URL can't carry. TXT `name`, `auth`, `version` and a plain `path` are read.
 
-To pin a brain explicitly (debug builds):
+To pin a brain explicitly, provision the TV over ADB. This works on release builds:
+
+```bash
+adb shell am broadcast -a dev.bread.velvet.ACTION_PROVISION -n dev.bread.velvet/.ProvisioningReceiver -f 0x20 \
+    --es brain_url http://<host>:7420
+# forget it and discover again:      --es brain_url auto
+# audio wired differently:           --es audio_output hdmi_earc   (optical_spdif, stereo_pcm, or auto for the preset)
+```
+
+The URL is remembered. An explicit URL always wins: discovery never replaces it. Without one, a release build relies on discovery, or on the build-time default. That default is `http://127.0.0.1:7420`, which pairs with `adb reverse tcp:7420 tcp:7420`; override it with `-PvelvetBrainUrl=...`. A loopback URL saved before discovery existed counts as unconfigured.
+
+Audio output comes from the device preset: both target devices default to optical SPDIF, and unknown hardware gets stereo PCM. `audio_output` overrides it.
+
+### Provisioning
+
+`ProvisioningReceiver` is exported, but the manifest only lets senders holding `android.permission.DUMP` reach it. That's a signature|privileged|development permission: the ADB shell (UID 2000) holds it on every API level the app supports (28 and up), and a third-party app can't get it without someone granting it over ADB.
+
+- The `-n` is required: Android 8+ doesn't deliver implicit broadcasts to manifest receivers. `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`) makes sure the broadcast arrives even if the app was just installed and has never been opened.
+- Only `dev.bread.velvet.ACTION_PROVISION` is accepted. Pass `brain_url`, `audio_output` or both, as strings (`--es`). `auto` clears either one; `brain_url auto` also forgets the discovered brain's name and ID.
+- Brain URLs go through the same normalization as everywhere else, and only `http` and `https` are accepted. Audio outputs have to be one of the names above.
+- A request is all or nothing. If one value is invalid, nothing is written.
+- Preferences are committed to disk before the result goes back, so an `am start` straight after sees them. A TV that's already running applies them at once: it switches brain, or rebuilds itself for a new audio output. One that's in the background picks them up when it comes back.
+
+`am broadcast` prints the result. `-1` is `RESULT_OK`, and the data is the saved state:
+
+```text
+Broadcast completed: result=-1, data="{"ok":true,"applied":["brain_url"],"brain_url":"http://192.168.1.50:7420","brain_source":"intent","audio_output":"auto"}"
+```
+
+`0` is `RESULT_CANCELED`, with `{"ok":false,"error":"<code>","message":"…"}`. The codes are `invalid_brain_url`, `invalid_audio_output`, `nothing_to_provision`, `unsupported_action`, `unreadable_extras` and `commit_failed`. If the receiver never ran, the result stays `0` with no data, so check for `result=-1`.
+
+### Launch extras (debug builds only)
+
+Debug builds also take the same two extras on the launch intent, and apply them while the app is running too:
 
 ```bash
 adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url http://<host>:7420
-adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url auto   # forget it, discover again
+adb shell am start -n dev.bread.velvet/.MainActivity --es audio_output hdmi_earc
 ```
 
-The URL is remembered, and it works while the app is already running. An explicit URL always wins: discovery never replaces it. **Only debug builds accept `brain_url`.** A release build ignores it and relies on discovery, or on the build-time default. That default is `http://127.0.0.1:7420`, which pairs with `adb reverse tcp:7420 tcp:7420`; override it with `-PvelvetBrainUrl=...`. A loopback URL saved before discovery existed counts as unconfigured.
-
-Audio output comes from the device preset: both target devices default to optical SPDIF, and unknown hardware gets stereo PCM. If a TV is wired differently, pass `--es audio_output hdmi_earc` (or `optical_spdif`, `stereo_pcm`, or `auto` to go back to the preset).
-
-The launcher activity is exported, so any app on the TV can send these extras. That's why release builds ignore `brain_url`; `audio_output` works in both. Only `http` and `https` brain URLs are accepted.
+The launcher activity is exported, so any app on the TV can start it with extras. **Release builds ignore every launch extra that would change a setting**, and log `launch_extras_ignored` instead. A recreated activity doesn't replay its launch extras, so it can't undo a later provisioning.
 
 ## Telemetry and state logs
 
@@ -69,7 +99,7 @@ adb logcat -s VelvetState:I
 # I VelvetState: {"event":"brain_discovered","at":"…","name":"Den","url":"http://192.168.1.50:7420",…}
 ```
 
-Events: `discovery_started`, `brain_discovered`, `brain_probe` (`healthy`), `brain_adopted`, `brain_connected`, `discovery_finished` (`outcome`, `brains_found`), `playback_started` and `playback_error` (`error_code`, codecs, size). Stream URLs never get logged.
+Events: `discovery_started`, `brain_discovered`, `brain_probe` (`healthy`, `brain_id`, and `reason`: `unhealthy` or `brain_id_mismatch`), `brain_adopted`, `brain_connected`, `discovery_finished` (`outcome`, `brains_found`), `provisioned` (`applied`, `brain_url`, `brain_source`, `audio_output`), `provision_rejected` (`error`), `launch_extras_ignored` (`extras`), `playback_started` and `playback_error` (`error_code`, codecs, size). Stream URLs never get logged.
 
 ## Network limits
 

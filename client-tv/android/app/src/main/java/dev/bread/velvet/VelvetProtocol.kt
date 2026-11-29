@@ -765,12 +765,38 @@ object VelvetStateLines {
     }
 }
 
-/** What counts as a brain answering `GET /health` (`{"status":"ok", ...}`). */
+/** A healthy answer to `GET /health`. [brainId] is the brain's persistent `brain_id`, if it sent one. */
+data class HealthReply(val brainId: String? = null)
+
+/**
+ * What counts as a brain answering `GET /health`: a 2xx JSON object that says exactly
+ * `"status": "ok"`. A missing status (`{}`), any other status, or a `brain_id` that isn't a
+ * usable string means it isn't a brain the TV may adopt.
+ */
 object HealthReplies {
-    fun isHealthy(success: Boolean, body: String?): Boolean {
-        if (!success || body == null) return false
-        val o = parseObject(body) ?: return false
-        // Older brains may not say; a brain that says anything else is not ready.
-        return o.isNull("status") || o.str("status").equals("ok", ignoreCase = true)
+    fun parse(success: Boolean, body: String?): HealthReply? {
+        if (!success || body == null) return null
+        val o = parseObject(body) ?: return null
+        if (o.opt("status") != "ok") return null
+        val brainId = when (val raw = o.opt("brain_id")) {
+            null, JSONObject.NULL -> null
+            is String -> DiscoveredBrains.cleanId(raw) ?: return null
+            else -> return null
+        }
+        return HealthReply(brainId)
+    }
+
+    fun isHealthy(success: Boolean, body: String?): Boolean = parse(success, body) != null
+
+    /**
+     * [found] once [reply] has vouched for it, or null when the reply came from a different
+     * brain. If the mDNS record and `/health` both name a brain ID, they have to match. An ID
+     * only `/health` reports gets adopted, so the saved brain stays pinned to it.
+     */
+    fun verify(found: DiscoveredBrain, reply: HealthReply): DiscoveredBrain? = when {
+        reply.brainId == null -> found
+        found.id == null -> found.copy(id = reply.brainId)
+        found.id == reply.brainId -> found
+        else -> null
     }
 }
