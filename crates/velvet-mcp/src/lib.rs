@@ -34,8 +34,17 @@ impl McpConfig {
         if let Ok(url) = std::env::var("VELVET_BRAIN_URL") {
             config.brain_url = url;
         }
-        config.bearer_token = std::env::var("VELVET_BEARER_TOKEN").ok();
-        config.setup_token = std::env::var("VELVET_SETUP_TOKEN").ok();
+        config.bearer_token = std::env::var("VELVET_BEARER_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VELVET_TOKEN")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        config.setup_token = std::env::var("VELVET_SETUP_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         config
     }
 }

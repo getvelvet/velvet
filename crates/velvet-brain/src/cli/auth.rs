@@ -154,6 +154,33 @@ pub(super) async fn run(
     )
 }
 
+pub(super) async fn poll(
+    cli: &CliOptions,
+    brain: Option<Url>,
+    provider: String,
+    session_id: String,
+) -> Result<Output> {
+    let base = match brain {
+        Some(url) => url,
+        None => local_url(&config::load_brain(cli)?),
+    };
+    let client = BrainClient::new(base)?;
+    let session = Session::Running(client);
+    let reply = session.poll(&provider, &session_id).await?;
+    let configured = reply.status == DeviceAuthStatus::Authorized;
+    let failed = matches!(
+        reply.status,
+        DeviceAuthStatus::Expired | DeviceAuthStatus::Denied
+    );
+    Ok(Output::new(json!({
+        "provider": provider,
+        "status": reply.status,
+        "configured": configured,
+        "retry_after_secs": reply.retry_after_secs,
+    }))?
+    .failed(failed))
+}
+
 impl Session {
     async fn poll(&self, provider: &str, session_id: &str) -> Result<DeviceAuthPollResponse> {
         match self {

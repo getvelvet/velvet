@@ -63,7 +63,7 @@ impl BrainState {
     pub fn setup_status(&self) -> SetupStatusResponse {
         let secrets = self.secrets.read().unwrap();
         SetupStatusResponse {
-            needs_setup: Self::secrets_need_setup(&secrets),
+            needs_setup: Self::secrets_need_setup_for_plugins(&secrets, &self.plugins),
             require_auth: self.config.require_auth,
             slots: KNOWN_SLOTS
                 .iter()
@@ -116,17 +116,22 @@ impl BrainState {
     }
 
     pub async fn poll_device_auth(
-        &self,
+        self: &Arc<Self>,
         provider: &str,
         session_id: &str,
     ) -> Result<DeviceAuthPollResponse, DeviceAuthError> {
+        let state = self.clone();
         self.device_auth
-            .poll(
+            .poll_async(
                 &self.provider_http,
                 provider,
                 session_id,
-                |provider, access_token| {
-                    self.change_secrets(true, |secrets| provider.save(secrets, access_token))
+                move |provider, token| async move {
+                    tokio::task::spawn_blocking(move || {
+                        state.change_secrets(true, |secrets| provider.save(secrets, &token))
+                    })
+                    .await
+                    .map_err(|err| anyhow::anyhow!("credential save task failed: {err}"))?
                 },
             )
             .await
@@ -142,6 +147,16 @@ pub enum DeviceAuthError {
     Storage,
 }
 
+#[derive(Clone)]
+pub(crate) struct AuthorizedToken {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Clone)]
 pub(crate) enum Provider {
     RealDebrid,
     Trakt {
@@ -181,20 +196,57 @@ impl Provider {
     pub(crate) fn save(
         &self,
         secrets: &mut velvet_plugins::SecretConfig,
-        access_token: &str,
+        token: &AuthorizedToken,
     ) -> Result<()> {
         config::set_secret_slot(
             secrets,
             self.slot(),
             Some(match self {
-                Self::RealDebrid => access_token.to_owned(),
+                Self::RealDebrid => token.access_token.clone(),
                 Self::Trakt { client_id, .. } => client_id.clone(),
             }),
         )?;
-        if matches!(self, Self::Trakt { .. }) {
-            secrets
-                .extra_slots
-                .insert("trakt_access_token".into(), access_token.to_owned());
+        match self {
+            Self::RealDebrid => {
+                if let Some(refresh) = &token.refresh_token {
+                    secrets
+                        .extra_slots
+                        .insert("realdebrid_refresh_token".into(), refresh.clone());
+                }
+                if let Some(client_id) = &token.client_id {
+                    secrets
+                        .extra_slots
+                        .insert("realdebrid_client_id".into(), client_id.clone());
+                }
+                if let Some(client_secret) = &token.client_secret {
+                    secrets
+                        .extra_slots
+                        .insert("realdebrid_client_secret".into(), client_secret.clone());
+                }
+                if let Some(expires_at) = &token.expires_at {
+                    secrets
+                        .extra_slots
+                        .insert("realdebrid_expires_at".into(), expires_at.clone());
+                }
+            }
+            Self::Trakt { client_secret, .. } => {
+                secrets
+                    .extra_slots
+                    .insert("trakt_access_token".into(), token.access_token.clone());
+                secrets
+                    .extra_slots
+                    .insert("trakt_client_secret".into(), client_secret.clone());
+                if let Some(refresh) = &token.refresh_token {
+                    secrets
+                        .extra_slots
+                        .insert("trakt_refresh_token".into(), refresh.clone());
+                }
+                if let Some(expires_at) = &token.expires_at {
+                    secrets
+                        .extra_slots
+                        .insert("trakt_expires_at".into(), expires_at.clone());
+                }
+            }
         }
         Ok(())
     }
@@ -251,7 +303,7 @@ enum Stage {
         client_id: String,
         client_secret: String,
     },
-    Save(String),
+    Save(AuthorizedToken),
     Finished(DeviceAuthStatus),
 }
 
@@ -273,6 +325,10 @@ struct RealDebridCredentials {
 #[derive(Deserialize)]
 struct AccessToken {
     access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
 }
 
 impl DeviceAuth {
@@ -352,8 +408,25 @@ impl DeviceAuth {
         http: &Client,
         provider: &str,
         session_id: &str,
-        save: impl FnOnce(&Provider, &str) -> Result<()>,
+        save: impl FnOnce(&Provider, &AuthorizedToken) -> Result<()>,
     ) -> Result<DeviceAuthPollResponse, DeviceAuthError> {
+        self.poll_async(http, provider, session_id, |provider, token| async move {
+            save(&provider, &token)
+        })
+        .await
+    }
+
+    pub(crate) async fn poll_async<F, Fut>(
+        &self,
+        http: &Client,
+        provider: &str,
+        session_id: &str,
+        save: F,
+    ) -> Result<DeviceAuthPollResponse, DeviceAuthError>
+    where
+        F: FnOnce(Provider, AuthorizedToken) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         if !matches!(provider, "realdebrid" | "trakt") {
             return Err(DeviceAuthError::InvalidProvider);
         }
@@ -398,7 +471,9 @@ impl DeviceAuth {
                 Err(_) => DeviceAuthStatus::Expired,
             };
         let status = if let Stage::Save(token) = &session.stage {
-            save(&session.provider, token).map_err(|_| DeviceAuthError::Storage)?;
+            save(session.provider.clone(), token.clone())
+                .await
+                .map_err(|_| DeviceAuthError::Storage)?;
             DeviceAuthStatus::Authorized
         } else {
             status
@@ -458,7 +533,7 @@ impl DeviceAuth {
                     if !status.is_success() {
                         return poll_status(session, status, true);
                     }
-                    session.stage = Stage::Save(access_token(token)?);
+                    session.stage = Stage::Save(authorized_token(token, None, None)?);
                 }
             }
         }
@@ -468,6 +543,8 @@ impl DeviceAuth {
             client_secret,
         } = &session.stage
         {
+            let rd_client_id = client_id.clone();
+            let rd_client_secret = client_secret.clone();
             let request = http.post(format!("{}/token", self.realdebrid)).form(&[
                 ("client_id", client_id.as_str()),
                 ("client_secret", client_secret.as_str()),
@@ -478,7 +555,11 @@ impl DeviceAuth {
             if !status.is_success() {
                 return Err(DeviceAuthError::Upstream);
             }
-            session.stage = Stage::Save(access_token(token)?);
+            session.stage = Stage::Save(authorized_token(
+                token,
+                Some(rd_client_id),
+                Some(rd_client_secret),
+            )?);
         }
         Ok(DeviceAuthStatus::Pending)
     }
@@ -490,9 +571,28 @@ fn checked_credential(raw: Option<&str>) -> Option<String> {
         .then(|| value.into())
 }
 
-fn access_token(token: Option<AccessToken>) -> Result<String, DeviceAuthError> {
-    checked_credential(token.as_ref().map(|t| t.access_token.as_str()))
-        .ok_or(DeviceAuthError::Upstream)
+fn authorized_token(
+    token: Option<AccessToken>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+) -> Result<AuthorizedToken, DeviceAuthError> {
+    let token = token.ok_or(DeviceAuthError::Upstream)?;
+    let access_token =
+        checked_credential(Some(token.access_token.as_str())).ok_or(DeviceAuthError::Upstream)?;
+    let refresh_token = checked_credential(token.refresh_token.as_deref());
+    let expires_at = token
+        .expires_in
+        .filter(|secs| *secs > 0 && *secs <= 365 * 24 * 3600)
+        .map(|secs| {
+            (chrono::Utc::now() + chrono::Duration::seconds(secs as i64)).to_rfc3339()
+        });
+    Ok(AuthorizedToken {
+        access_token,
+        refresh_token,
+        client_id: checked_credential(client_id.as_deref()),
+        client_secret: checked_credential(client_secret.as_deref()),
+        expires_at,
+    })
 }
 
 fn poll_response(
@@ -650,6 +750,7 @@ mod tests {
         };
         let mut brain = BrainState::new(cfg, SecretConfig::default()).await.unwrap();
         brain.device_auth.realdebrid = base;
+        let brain = Arc::new(brain);
         let start = brain
             .start_device_auth("realdebrid", DeviceAuthStartRequest::default())
             .await
@@ -764,7 +865,7 @@ mod tests {
         let result = auth
             .poll(&client, "trakt", id, |provider, token| {
                 assert_eq!(provider.slot(), "trakt");
-                assert_eq!(token, "private-trakt-token");
+                assert_eq!(token.access_token, "private-trakt-token");
                 Ok(())
             })
             .await

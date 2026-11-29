@@ -74,6 +74,7 @@ class MainActivity :
 
     /** The saved brain's advertised name; rediscovery prefers a brain that still has it. */
     private var brainName: String? = null
+    private var brainId: String? = null
 
     /** Created on first use, so a TV with an explicit brain never touches NsdManager. */
     private var brainDiscovery: BrainDiscovery? = null
@@ -205,6 +206,7 @@ class MainActivity :
         brainUrl = choice.url
         brainSource = choice.source
         brainName = choice.name
+        brainId = choice.id
 
         brain = VelvetBrainClient(cacheDir, filesDir, profile, this)
         artwork = ArtworkLoader(brain.http) { key, art, priority ->
@@ -234,6 +236,7 @@ class MainActivity :
         val choice = readBrainChoice()
         brainSource = choice.source
         brainName = choice.name
+        brainId = choice.id
         // An explicit brain always wins over whatever discovery is doing.
         if (!brainSource.mayDiscover) stopBrainDiscovery()
         if (choice.url != brainUrl) {
@@ -323,12 +326,18 @@ class MainActivity :
     private fun applyIntentExtras(intent: Intent?) {
         val editor = preferences().edit()
         intent?.getStringExtra(EXTRA_BRAIN_URL)?.let { raw ->
-            // The activity is exported: in a release build, honouring this would let any app
-            // on the TV repoint it at a brain of its choosing, for good.
-            if (BuildConfig.DEBUG) {
+            // The activity is exported: in a release build, only honour brain_url when
+            // launched by ADB shell (UID 2000 on API 34+), never from arbitrary TV apps.
+            val trustedCaller = BuildConfig.DEBUG ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                    launchedFromUid == android.os.Process.SHELL_UID)
+            if (trustedCaller) {
                 if (raw.trim().equals(BRAIN_URL_AUTO, ignoreCase = true)) {
                     // Back to zero-touch: the build default, then whatever the LAN advertises.
-                    editor.remove(PREF_BRAIN_URL).remove(PREF_BRAIN_SOURCE).remove(PREF_BRAIN_NAME)
+                    editor.remove(PREF_BRAIN_URL)
+                        .remove(PREF_BRAIN_SOURCE)
+                        .remove(PREF_BRAIN_NAME)
+                        .remove(PREF_BRAIN_ID)
                     return@let
                 }
                 val url = BrainUrls.normalize(raw)
@@ -338,6 +347,7 @@ class MainActivity :
                     editor.putString(PREF_BRAIN_URL, url)
                         .putString(PREF_BRAIN_SOURCE, BrainSource.EXPLICIT.wire)
                         .remove(PREF_BRAIN_NAME)
+                        .remove(PREF_BRAIN_ID)
                 }
             } else {
                 Log.w(TAG, "Ignoring brain_url extra in a release build")
@@ -354,7 +364,12 @@ class MainActivity :
         editor.apply()
     }
 
-    private data class BrainChoice(val url: String, val source: BrainSource, val name: String?)
+    private data class BrainChoice(
+        val url: String,
+        val source: BrainSource,
+        val name: String?,
+        val id: String?,
+    )
 
     private fun readBrainChoice(): BrainChoice {
         val prefs = preferences()
@@ -363,6 +378,7 @@ class MainActivity :
             url = saved ?: BrainUrls.normalize(defaultBrainUrl()).orEmpty(),
             source = BrainSource.of(saved, prefs.getString(PREF_BRAIN_SOURCE, null)),
             name = prefs.getString(PREF_BRAIN_NAME, null),
+            id = prefs.getString(PREF_BRAIN_ID, null),
         )
     }
 
@@ -538,9 +554,15 @@ class MainActivity :
     private fun onLanBrain(found: DiscoveredBrain) {
         VelvetStateLog.emit(
             "brain_discovered",
-            "name" to found.name, "url" to found.url, "host" to found.host, "port" to found.port,
-            "auth_required" to found.authRequired, "version" to found.version,
+            "name" to found.name, "id" to found.id, "url" to found.url, "host" to found.host,
+            "port" to found.port, "auth_required" to found.authRequired, "version" to found.version,
         )
+        if (found.authRequired) {
+            // TV clients do not yet carry a bearer token; skip auth-required brains during
+            // zero-touch LAN adoption rather than adopting a brain that rejects every API call.
+            VelvetStateLog.emit("brain_skipped_auth_required", "name" to found.name, "url" to found.url)
+            return
+        }
         if (found.url == brainUrl) return // the one already being tried; its retries will reach it
         val generation = discoveryGeneration
         // Only a brain that really answers may replace the configured one.
@@ -565,8 +587,12 @@ class MainActivity :
         }
     }
 
-    /** Rediscovering a saved brain, only a brain with its name is taken without waiting. */
-    private fun isPreferred(found: DiscoveredBrain): Boolean = brainName == null || found.name == brainName
+    /** Rediscovering a saved brain, pin on stable brain ID when known, else advertised name. */
+    private fun isPreferred(found: DiscoveredBrain): Boolean = when {
+        brainId != null -> found.id == brainId
+        brainName != null -> found.name == brainName
+        else -> true
+    }
 
     private fun onLanScanFinished(outcome: BrainDiscovery.ScanOutcome, brainsFound: Int) {
         VelvetStateLog.emit("discovery_finished", "outcome" to outcome.wire, "brains_found" to brainsFound)
@@ -589,13 +615,15 @@ class MainActivity :
             return
         }
         stopBrainDiscovery()
-        preferences().edit()
+        val editor = preferences().edit()
             .putString(PREF_BRAIN_URL, found.url)
             .putString(PREF_BRAIN_SOURCE, BrainSource.DISCOVERED.wire)
             .putString(PREF_BRAIN_NAME, found.name)
-            .apply()
+        if (found.id != null) editor.putString(PREF_BRAIN_ID, found.id) else editor.remove(PREF_BRAIN_ID)
+        editor.apply()
         brainSource = BrainSource.DISCOVERED
         brainName = found.name
+        brainId = found.id
         announceOnConnect = found.name
         VelvetStateLog.emit(
             "brain_adopted", "name" to found.name, "url" to found.url, "auth_required" to found.authRequired,
@@ -1636,6 +1664,7 @@ class MainActivity :
         internal const val PREF_BRAIN_URL = "brain_url"
         internal const val PREF_BRAIN_SOURCE = "brain_source"
         internal const val PREF_BRAIN_NAME = "brain_name"
+        internal const val PREF_BRAIN_ID = "brain_id"
 
         /** Builds the LAN browser. Tests swap in a fake platform; production uses NsdManager. */
         internal var discoveryFactory: (Context, BrainDiscovery.Listener) -> BrainDiscovery =

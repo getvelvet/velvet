@@ -12,6 +12,7 @@ pub mod trailer;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,8 @@ pub struct BrainState {
     /// Public-IP-only client with per-hop redirect validation for artwork.
     pub artwork_http: reqwest::Client,
     pub started: Instant,
+    brain_id: String,
+    setup_completed: AtomicBool,
     bound_addr: OnceLock<SocketAddr>,
     pair_code: RwLock<String>,
     pairing_attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
@@ -103,7 +106,21 @@ impl BrainState {
                 code
             }
         };
+        let brain_id = match db.kv_get("brain_id").await {
+            Ok(Some(id)) if !id.trim().is_empty() && id.len() <= 64 => id,
+            _ => {
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                let _ = db.kv_set("brain_id", &id).await;
+                id
+            }
+        };
         let plugins = PluginHost::load_from_dir(&config.plugins_dir, secrets.clone()).await?;
+        let initially_ready = !Self::secrets_need_setup_for_plugins(&secrets, &plugins);
+        let setup_completed = initially_ready
+            || matches!(db.kv_get("setup_completed").await, Ok(Some(v)) if v == "1");
+        if initially_ready {
+            let _ = db.kv_set("setup_completed", "1").await;
+        }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(6))
             .user_agent(concat!("velvet-brain/", env!("CARGO_PKG_VERSION")))
@@ -125,6 +142,8 @@ impl BrainState {
             http,
             artwork_http,
             started: Instant::now(),
+            brain_id,
+            setup_completed: AtomicBool::new(setup_completed),
             bound_addr: OnceLock::new(),
             pair_code: RwLock::new(pair_code),
             pairing_attempts: Mutex::new(HashMap::new()),
@@ -137,10 +156,35 @@ impl BrainState {
 
     pub async fn initialize(&self) -> Result<()> {
         for profile in self.db.devices().await? {
-            let profile = self.effective_device_profile(profile).await?;
+            let profile = match self.effective_device_profile(profile.clone()).await {
+                Ok(profile) => profile,
+                Err(err) => {
+                    tracing::warn!(
+                        device_id = %profile.device_id,
+                        error = %err,
+                        "skipping corrupt device profile overrides during startup"
+                    );
+                    profile
+                }
+            };
             self.hub.register_disconnected_device(profile);
         }
         Ok(())
+    }
+
+    pub fn brain_id(&self) -> &str {
+        &self.brain_id
+    }
+
+    pub fn setup_ever_completed(&self) -> bool {
+        self.setup_completed.load(Ordering::Acquire)
+    }
+
+    pub async fn persist_setup_completed_if_ready(&self) {
+        if !self.needs_setup() {
+            self.setup_completed.store(true, Ordering::Release);
+            let _ = self.db.kv_set("setup_completed", "1").await;
+        }
     }
 
     pub fn has_secret(&self, slot: &str) -> bool {
@@ -148,21 +192,50 @@ impl BrainState {
     }
 
     pub fn has_debrid_key(&self) -> bool {
-        Self::secrets_have_debrid(&self.secrets.read().unwrap())
+        Self::secrets_have_debrid_for_plugins(&self.secrets.read().unwrap(), &self.plugins)
     }
 
-    fn secrets_have_debrid(secrets: &SecretConfig) -> bool {
-        KNOWN_SLOTS
+    /// Only debrid slots backed by a loaded debrid plugin (or the built-in
+    /// shipped plugins `realdebrid` / `premiumize` when no debrid plugins are
+    /// loaded yet, e.g. in unit tests) count toward playback readiness.
+    fn secrets_have_debrid_for_plugins(secrets: &SecretConfig, plugins: &PluginHost) -> bool {
+        let loaded = plugins.loaded_plugins();
+        let loaded_debrid_ids: Vec<&str> = loaded
             .iter()
-            .any(|spec| spec.role == "debrid" && secret_for_slot(spec.name, secrets).is_some())
+            .filter(|p| p.roles.iter().any(|r| r == "debrid"))
+            .map(|p| p.id.as_str())
+            .collect();
+        KNOWN_SLOTS.iter().any(|spec| {
+            if spec.role != "debrid" || secret_for_slot(spec.name, secrets).is_none() {
+                return false;
+            }
+            if loaded_debrid_ids.is_empty() {
+                matches!(spec.name, "realdebrid" | "premiumize")
+            } else {
+                loaded_debrid_ids.contains(&spec.name)
+            }
+        })
     }
 
-    fn secrets_need_setup(secrets: &SecretConfig) -> bool {
-        secret_for_slot("tmdb", secrets).is_none() || !Self::secrets_have_debrid(secrets)
+    pub(crate) fn secrets_need_setup(secrets: &SecretConfig) -> bool {
+        secret_for_slot("tmdb", secrets).is_none()
+            || !KNOWN_SLOTS.iter().any(|spec| {
+                spec.role == "debrid"
+                    && matches!(spec.name, "realdebrid" | "premiumize")
+                    && secret_for_slot(spec.name, secrets).is_some()
+            })
+    }
+
+    pub(crate) fn secrets_need_setup_for_plugins(
+        secrets: &SecretConfig,
+        plugins: &PluginHost,
+    ) -> bool {
+        secret_for_slot("tmdb", secrets).is_none()
+            || !Self::secrets_have_debrid_for_plugins(secrets, plugins)
     }
 
     pub fn needs_setup(&self) -> bool {
-        Self::secrets_need_setup(&self.secrets.read().unwrap())
+        Self::secrets_need_setup_for_plugins(&self.secrets.read().unwrap(), &self.plugins)
     }
 
     pub fn reload_secrets_from_disk(&self) -> Result<()> {
@@ -203,9 +276,13 @@ impl BrainState {
     }
 
     fn publish_secrets(&self, secrets: SecretConfig) {
+        let ready = !Self::secrets_need_setup_for_plugins(&secrets, &self.plugins);
         let mut current = self.secrets.write().unwrap();
         self.plugins.update_secrets(secrets.clone());
         *current = secrets;
+        if ready {
+            self.setup_completed.store(true, Ordering::Release);
+        }
     }
 
     pub fn resolve_traces(&self) -> Vec<ResolveTrace> {

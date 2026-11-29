@@ -498,8 +498,14 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [meta, plugins, brain, apk]
-    if: needs.meta.outputs.publish == 'true'
+    needs: [meta, plugins, brain, apk, docker]
+    if: >-
+      always()
+      && needs.meta.outputs.publish == 'true'
+      && needs.plugins.result == 'success'
+      && needs.brain.result == 'success'
+      && needs.apk.result == 'success'
+      && (needs.docker.result == 'success' || needs.docker.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

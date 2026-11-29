@@ -14,14 +14,18 @@ impl Drop for Advertisement {
     }
 }
 
-pub(crate) fn advertise(config: &BrainConfig, addr: SocketAddr) -> Option<Advertisement> {
+pub(crate) fn advertise(
+    config: &BrainConfig,
+    addr: SocketAddr,
+    brain_id: &str,
+) -> Option<Advertisement> {
     if !config
         .enable_mdns
         .unwrap_or_else(|| !addr.ip().is_loopback())
     {
         return None;
     }
-    match register(config, addr) {
+    match register(config, addr, brain_id) {
         Ok(advertisement) => Some(advertisement),
         Err(err) => {
             tracing::warn!(error = %err, "mDNS advertisement unavailable");
@@ -30,8 +34,12 @@ pub(crate) fn advertise(config: &BrainConfig, addr: SocketAddr) -> Option<Advert
     }
 }
 
-fn register(config: &BrainConfig, addr: SocketAddr) -> mdns_sd::Result<Advertisement> {
-    let info = service(config, addr, &uuid::Uuid::new_v4().simple().to_string())?;
+fn register(
+    config: &BrainConfig,
+    addr: SocketAddr,
+    brain_id: &str,
+) -> mdns_sd::Result<Advertisement> {
+    let info = service(config, addr, brain_id)?;
     let advertisement = Advertisement(ServiceDaemon::new()?);
     let daemon = &advertisement.0;
     if addr.is_ipv4() {
@@ -62,7 +70,9 @@ fn service(config: &BrainConfig, addr: SocketAddr, id: &str) -> mdns_sd::Result<
     };
     let instance = &instance[..instance.floor_char_boundary(55)];
     let display_name = &config.name[..config.name.floor_char_boundary(250)];
+    let stable_id = &id[..id.floor_char_boundary(64)];
     let properties = [
+        ("id", stable_id),
         ("name", display_name),
         ("version", env!("CARGO_PKG_VERSION")),
         ("auth", auth),
@@ -103,6 +113,7 @@ mod tests {
         let info = service(&config, addr, "test").unwrap();
         assert_eq!(info.get_fullname(), "Velvet Upstairs._velvet._tcp.local.");
         assert_eq!(info.get_port(), 42042);
+        assert_eq!(info.get_property_val_str("id"), Some("test"));
         assert_eq!(info.get_property_val_str("name"), Some("Velvet Upstairs"));
         assert_eq!(
             info.get_property_val_str("version"),
@@ -110,6 +121,6 @@ mod tests {
         );
         assert_eq!(info.get_property_val_str("auth"), Some("true"));
         assert_eq!(info.get_property_val_str("path"), Some("/"));
-        assert!(advertise(&config, "127.0.0.1:42042".parse().unwrap()).is_none());
+        assert!(advertise(&config, "127.0.0.1:42042".parse().unwrap(), "test").is_none());
     }
 }

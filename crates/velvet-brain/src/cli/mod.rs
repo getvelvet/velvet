@@ -55,6 +55,11 @@ pub enum Command {
         request: velvet_proto::DeviceAuthStartRequest,
         no_wait: bool,
     },
+    AuthPoll {
+        brain: Option<Url>,
+        provider: String,
+        session_id: String,
+    },
     SetupUrl(Option<Url>),
     Service {
         kind: Option<service::Kind>,
@@ -117,7 +122,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "auth",
-        usage: "auth <realdebrid|trakt> [--brain URL] [--client-id ID] [--client-secret SECRET] [--no-wait]",
+        usage: "auth <realdebrid|trakt> [--brain URL] [--client-id ID] [--client-secret SECRET] [--no-wait]\n       velvet-brain auth poll <realdebrid|trakt> SESSION_ID [--brain URL]",
         options: &["--brain", "--client-id", "--client-secret"],
         flags: &["--no-wait"],
     },
@@ -270,6 +275,13 @@ impl Invocation {
                     },
                     no_wait: options.contains_key("--no-wait"),
                 },
+                ("auth", ["poll", provider @ ("realdebrid" | "trakt"), session_id]) => {
+                    Command::AuthPoll {
+                        brain: take_url(&mut options, "--brain")?,
+                        provider: (*provider).into(),
+                        session_id: (*session_id).into(),
+                    }
+                }
                 ("setup-url", []) => Command::SetupUrl(take_url(&mut options, "--brain")?),
                 ("service", ["install"]) => Command::Service {
                     kind: match (
@@ -353,6 +365,11 @@ impl Invocation {
                 request,
                 no_wait,
             } => auth::run(&cli, brain, provider, request, no_wait).await?,
+            Command::AuthPoll {
+                brain,
+                provider,
+                session_id,
+            } => auth::poll(&cli, brain, provider, session_id).await?,
             Command::SetupUrl(brain) => auth::setup_url(&cli, brain).await?,
             Command::Service { kind, print_only } => {
                 service::install(&cli, kind, print_only).await?
@@ -376,9 +393,9 @@ impl Invocation {
                     .ok()
                     .filter(|v| !v.trim().is_empty())
                     .is_none()
-                    && let Ok(loaded) = crate::config::load(&cli)
+                    && let Ok(loaded) = crate::config::load_brain(&cli)
                 {
-                    config.brain_url = local_url(&loaded.brain).to_string();
+                    config.brain_url = local_url(&loaded).to_string();
                 }
                 if let Some(token) = token {
                     config.bearer_token = Some(token);
@@ -526,6 +543,17 @@ fn take_url(options: &mut HashMap<&str, String>, key: &str) -> Result<Option<Url
 }
 
 fn local_url(config: &BrainConfig) -> Url {
+    if let Ok(addr) = config.bind_addr.parse::<std::net::SocketAddr>() {
+        let host = if addr.ip().is_unspecified() {
+            if addr.is_ipv6() { "[::1]".into() } else { "127.0.0.1".into() }
+        } else if addr.is_ipv6() {
+            format!("[{}]", addr.ip())
+        } else {
+            addr.ip().to_string()
+        };
+        return Url::parse(&format!("http://{host}:{}", addr.port()))
+            .expect("valid numeric address and port");
+    }
     let port = config
         .bind_addr
         .rsplit_once(':')

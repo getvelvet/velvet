@@ -238,7 +238,7 @@ async fn require_auth(
 ) -> Response {
     let path = request.uri().path();
     if request.method() != Method::OPTIONS
-        && let Some(access) = admin::scoped_access(path)
+        && let Some(access) = admin::scoped_access(request.method(), path)
     {
         if let Err(err) = admin::authorize(&state, &mut request, access).await {
             return err.into_response();
@@ -248,6 +248,16 @@ async fn require_auth(
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return response;
+    }
+    if request.method() != Method::OPTIONS {
+        let host = request
+            .uri()
+            .authority()
+            .map(|v| v.as_str())
+            .or_else(|| request.headers().get(header::HOST).and_then(|v| v.to_str().ok()));
+        if !admin::host_allowed(host, &configured_origins(&state)) {
+            return api_error(StatusCode::FORBIDDEN, "untrusted host").into_response();
+        }
     }
     if !state.config.require_auth || request.method() == Method::OPTIONS || auth_exempt(path) {
         return next.run(request).await;
@@ -813,7 +823,7 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 pub async fn serve(listener: tokio::net::TcpListener, state: Arc<BrainState>) -> Result<()> {
     let addr = listener.local_addr()?;
     state.note_bound_addr(addr);
-    let _advertisement = crate::mdns::advertise(&state.config, addr);
+    let _advertisement = crate::mdns::advertise(&state.config, addr, state.brain_id());
     axum::serve(
         listener,
         create_router(state).into_make_service_with_connect_info::<SocketAddr>(),
@@ -947,7 +957,25 @@ mod tests {
                 .await
                 .unwrap()
                 .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            via_setup(get("/api/v1/home"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
             StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            via_setup(post("/api/v1/setup/secrets"))
+                .header("origin", "http://127.0.0.1:9999")
+                .json(&json!({"slot": "tmdb", "value": "x"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
         );
 
         const KEY: &str = "sentinel-provider-key-never-echo";

@@ -18,6 +18,8 @@ data class DiscoveredBrain(
     /** The brain's TXT `auth` flag: `require_auth` is on, so API calls need a token. */
     val authRequired: Boolean,
     val version: String? = null,
+    /** Persistent brain identity from TXT `id`, stable across reboots and DHCP leases. */
+    val id: String? = null,
 )
 
 /**
@@ -303,6 +305,7 @@ object DiscoveredBrains {
             port = service.port,
             authRequired = txt.flag("auth"),
             version = txt.string("version")?.let(::cleanName),
+            id = txt.string("id")?.let(::cleanName),
         )
     }
 

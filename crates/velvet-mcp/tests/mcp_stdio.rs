@@ -76,7 +76,7 @@ async fn http(
         .push(json!({"uri":uri.to_string(),"body":payload}));
     let res = match (method.as_str(), uri.path()) {
         ("GET", "/api/v1/diagnostics") => {
-            json!({"slots":[{"slot":"trakt","status":"missing","role":"catalog","configured":false}],"needs_setup":true,"devices":[]})
+            json!({"slots":[{"slot":"tmdb","status":"ok","role":"catalog","configured":true},{"slot":"realdebrid","status":"missing","role":"debrid","configured":false}],"needs_setup":true,"devices":[]})
         }
         ("POST", "/api/v1/setup/auth/trakt/start") => {
             json!({"session_id":"session","verification_url":"https://example.invalid","user_code":"code","expires_in_secs":200,"interval_secs":2,"access_token":"PRIVATE"})

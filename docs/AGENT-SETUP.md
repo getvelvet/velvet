@@ -285,7 +285,7 @@ exchange. `/health` and pairing stay open.
 | `/api/v1/setup/validate` | `POST` | `SetupValidateRequest { slot, value? }` → `SetupValidateResponse { slot, valid, status }` |
 | `/api/v1/setup/auth/{provider}/start` | `POST` | `DeviceAuthStartRequest { client_id?, client_secret? }` → `DeviceAuthStartResponse` |
 | `/api/v1/setup/auth/{provider}/poll` | `POST` | `DeviceAuthPollRequest { session_id }` → `DeviceAuthPollResponse { status, retry_after_secs }` |
-| `/api/v1/admin/reload` | `POST` | Reload config, secrets, and plugins without a restart |
+| `/api/v1/admin/reload` | `POST` | Reload `secrets.toml` from disk and hot-swap plugin credentials without a restart |
 | `/remote` | `GET` | Phone remote (embedded in the binary); `/remote#setup` is the secret-safe setup wizard |
 
 `/api/v1/setup/secrets` and `/api/v1/setup/validate` accept secret values. They exist for the
@@ -300,12 +300,17 @@ user where to get the key.
 | `tmdb` | catalog | `api_key` | `setup-url` |
 | `trakt` | catalog | `oauth_device` | `auth trakt` |
 | `mdblist` | catalog | `api_key` | `setup-url` |
-| `realdebrid` | debrid | `oauth_device` | `auth realdebrid` |
+| `realdebrid` | debrid | `oauth_device` | `auth realdebrid` (or `/apitoken` via `setup-url`) |
 | `premiumize` | debrid | `api_key` | `setup-url` |
-| `torbox` | debrid | `api_key` | `setup-url` |
-| `alldebrid` | debrid | `api_key` | `setup-url` |
+| `torbox` | debrid | `api_key` | `setup-url` *(requires TorBox plugin)* |
+| `alldebrid` | debrid | `api_key` | `setup-url` *(requires AllDebrid plugin)* |
 
-**Ready to stream** = at least one catalog slot and one debrid slot with `status: "ok"`.
+**Ready to stream** = **TMDb** (`tmdb`) plus at least one plugin-backed debrid slot (`realdebrid` or
+`premiumize`, or another debrid plugin installed in `brain.plugins_dir`) with `status: "ok"`.
+
+For non-blocking agent shells, pair `velvet-brain auth <provider> --no-wait --json` with
+`velvet-brain auth poll <provider> <session_id> --json` (or use MCP `velvet_start_device_auth` /
+`velvet_poll_device_auth`). Setup tokens minted by `setup-url` are reusable for 15 minutes.
 
 ---
 
@@ -334,7 +339,7 @@ user where to get the key.
       "device_id": "…", "name": "Living Room", "screen": "home",
       "profile": { "model": "AFTDCT31", "audio_output": "optical_spdif", "supports_hevc": true, "…": "…" },
       "telemetry": {
-        "video_codec": "hevc", "audio_codec": "ac3", "audio_output": "spdif",
+        "video_codec": "video/hevc", "audio_codec": "audio/ac3", "audio_output": "optical_spdif",
         "width": 3840, "height": 2160, "dropped_frames": 0,
         "last_error": null, "updated_at": "2026-11-28T20:14:03Z"
       }
@@ -394,4 +399,7 @@ How to handle each status class:
 - Provider plugins are sandboxed WebAssembly components. The host injects a credential only for that
   slot's own domain and the plugin's declared role, and redacts echoes. Scrapers never see keys.
 - The brain is meant for your LAN or tailnet. Don't port-forward `7420` to the internet. Use Tailscale
-  plus `brain.require_auth = true` for remote access.
+  for remote access. Note: `brain.require_auth = true` requires a paired Bearer token (`VELVET_TOKEN` /
+  `VELVET_BEARER_TOKEN`) for non-setup MCP tools (`velvet_search`, `velvet_test_resolve`,
+  `velvet_play_on_tv`, `velvet_import_history`) and is not yet supported by the Android TV / Fire TV
+  client (leave `require_auth = false` while using TV clients on a trusted LAN/tailnet).

@@ -168,24 +168,25 @@ Read these fields (full schema in the reference):
 - `plugins[]` — loaded provider plugins. An empty list means `brain.plugins_dir` is wrong; fix that first.
 - `next_steps[]` — what the brain itself suggests doing next. Prefer it over guessing.
 
-**Ready** = at least one catalog slot (`tmdb`, `trakt`, `mdblist`) **and** at least one debrid slot
-(`realdebrid`, `premiumize`, `torbox`, `alldebrid`) with `status: "ok"`. TMDb is the recommended catalog
-(artwork, search, trailers). Ask the user which debrid service they pay for; don't assume.
+**Ready** = **TMDb** (`tmdb`, required for artwork, search, details, and trailers) **and** at least one
+plugin-backed debrid slot (`realdebrid` or `premiumize`, or another debrid plugin installed in
+`brain.plugins_dir`) with `status: "ok"`. Ask the user which debrid service they pay for; don't assume.
 
 ### OAuth device code: Real-Debrid, Trakt
 
+For non-blocking agent shells, start the session with `--no-wait` and poll after the user approves (or use
+MCP `velvet_start_device_auth` / `velvet_poll_device_auth`):
+
 ```bash
-velvet auth realdebrid --json
+velvet auth realdebrid --no-wait --json
+# Relay verification_url and user_code to the user, then poll after interval_secs:
+velvet auth poll realdebrid <session_id> --json
 ```
 
-The command prints a `verification_url` and `user_code`, then keeps polling until the user approves.
-Relay both to the user ("Open https://real-debrid.com/device and enter `ABCD1234`") and leave the
-command running. On success the brain writes `secrets.toml` (`0600`) and hot-reloads. The token never
-passes through you.
-
-If your host can't keep a long-running command open, use MCP `velvet_start_device_auth` /
-`velvet_poll_device_auth`, or the HTTP pair `POST /api/v1/setup/auth/{provider}/start` →
-`POST /api/v1/setup/auth/{provider}/poll` with the returned `session_id`, respecting `interval_secs`.
+If you're running interactively in a terminal, `velvet auth realdebrid --json` waits and polls until
+approval. On success the brain writes `secrets.toml` (`0600`) and hot-reloads. The token never passes
+through you. (Real-Debrid also offers a permanent token at `https://real-debrid.com/apitoken` via
+`/remote#setup` if the user prefers avoiding OAuth token expiry.)
 
 ### API keys: TMDb, Premiumize, TorBox, AllDebrid, MDBList
 
@@ -241,9 +242,11 @@ Then the user opens Velvet on the TV. It should find the brain within a few seco
 curl -fsS http://127.0.0.1:7420/api/v1/devices      # or MCP velvet_list_devices
 ```
 
-If the TV doesn't appear (mDNS blocked), point it at the brain once:
-`adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url http://<brain-lan-ip>:7420`.
-The app remembers it.
+If the TV doesn't appear (mDNS blocked): on debug builds or Android 14+ (API 34+) via `adb shell`, you can
+point it at the brain once with
+`adb shell am start -n dev.bread.velvet/.MainActivity --es brain_url http://<brain-lan-ip>:7420`. On older
+Android TV / Fire TV release builds, make sure the brain and TV share a multicast-enabled LAN (host
+networking on Linux Docker) so `_velvet._tcp.local.` discovery succeeds, or build with `-PvelvetBrainUrl=...`.
 
 ---
 
@@ -271,8 +274,10 @@ curl -fsS http://127.0.0.1:7420/api/v1/diagnostics | jq '.devices[] | {device_id
 | AVR / soundbar on **HDMI eARC/ARC** | `hdmi_earc` (`HdmiEarc`) | TrueHD Atmos, DTS-HD MA, DD+ all native |
 | TV speakers / stereo | `stereo_pcm` (`StereoPcm`) | Clean stereo / AAC / AC-3 |
 
-Telemetry hints: `last_error` mentioning an audio decoder, or `audio_codec` = `eac3`/`truehd` with no sound
-on an optical setup → `optical_spdif`. Apply with MCP `velvet_set_device_audio_profile`, or:
+Telemetry hints: `last_error` mentioning an audio decoder, or `audio_codec` containing `eac3`/`truehd`
+(Media3 reports MIME types such as `audio/eac3`, `audio/eac3-joc`, `audio/true-hd`, `video/hevc`) with no
+sound on an optical setup → set the device profile to `optical_spdif` so future stream resolves pick
+AC-3/DTS/PCM releases. Apply with MCP `velvet_set_device_audio_profile`, or:
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:7420/api/v1/devices/<device_id>/profile \
@@ -288,9 +293,9 @@ playback:
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:7420/api/v1/streams/resolve -H 'content-type: application/json' -d '{
-  "media_id": "tmdb:603", "ids": {"tmdb": 603, "imdb": "tt0133093", "trakt": null},
+  "media_id": "movie:603", "ids": {"tmdb": 603, "imdb": "tt0133093", "trakt": null},
   "kind": "movie", "title": "The Matrix", "year": 1999, "season": null, "episode": null, "device_id": null
-}' | jq '{elapsed_ms, candidates: (.candidates | length), auto_play: .auto_play.title}'
+}' | jq '{elapsed_ms, candidates: (.candidates | length), auto_play: .auto_play.raw_title}'
 curl -fsS http://127.0.0.1:7420/api/v1/diagnostics | jq '{needs_setup, slots, recent_resolves: .recent_resolves[:1]}'
 ```
 
@@ -310,7 +315,7 @@ configured (names and status only), TVs connected, audio profiles, and how to op
 | TV/phone can't reach the brain | Host firewall | `sudo ufw allow 7420/tcp && sudo ufw allow 5353/udp` (or `firewall-cmd --add-port=7420/tcp --add-service=mdns --permanent && firewall-cmd --reload`). macOS: allow `velvet-brain` in System Settings → Network → Firewall |
 | TV never auto-discovers, but the URL works | mDNS blocked: guest Wi-Fi, AP/client isolation, mesh or VLAN split, Docker Desktop | Put TV and brain on the same main SSID/VLAN, use host networking (Linux Docker), or set the brain URL once on the TV (Step 4) |
 | Video plays, **no audio** on an optical soundbar | DD+/TrueHD over S/PDIF | Set the device to `optical_spdif` (Step 5) |
-| Remote access away from home | Not exposed beyond the LAN (good) | Install Tailscale on the brain host, `velvet config set brain.tailscale_url http://<host>.<tailnet>.ts.net:7420 --json`, consider `brain.require_auth true`, and open `/remote` over the tailnet. Never port-forward 7420 to the internet |
+| Remote access away from home | Not exposed beyond the LAN (good) | Install Tailscale on the brain host, `velvet config set brain.tailscale_url http://<host>.<tailnet>.ts.net:7420 --json`, and open `/remote` over the tailnet. Note: leave `brain.require_auth` off while using Android/Fire TV clients (TV bearer pairing is not yet supported); rely on Tailscale ACLs and never port-forward 7420 to the internet |
 | `doctor` shows `plugins: []` | `brain.plugins_dir` points at the wrong place | Binary: `~/.local/share/velvet/plugins`. Docker: built in at `/usr/share/velvet/plugins` |
 | Slot `invalid` after paste | Wrong or revoked key | Fresh `setup-url`; ask the user to re-copy from the provider's account page |
 | Slot `unreachable` | Provider outage or DNS/egress blocked | Retry later; check `curl -I https://api.themoviedb.org` from the host |

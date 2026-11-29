@@ -166,12 +166,14 @@ impl McpServer {
             _ => transport(),
         })?;
         let target = args["device_id"].as_str().unwrap();
+        let mut frames = 0usize;
         loop {
             match socket.next().await {
                 Some(Ok(Message::Text(text))) => {
-                    let event: RemoteEvent =
-                        serde_json::from_str(&text).map_err(|_| invalid_response())?;
-                    if let RemoteEvent::DeviceList { devices } = event {
+                    frames += 1;
+                    if let Ok(RemoteEvent::DeviceList { devices }) =
+                        serde_json::from_str::<RemoteEvent>(&text)
+                    {
                         if !devices.iter().any(|d| d.device_id == target && d.online) {
                             return Err(error(
                                 "device_offline",
@@ -180,6 +182,9 @@ impl McpServer {
                             ));
                         }
                         break;
+                    }
+                    if frames >= 32 {
+                        return Err(invalid_response());
                     }
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
@@ -206,21 +211,49 @@ fn candidate_summary(s: &StreamCandidate) -> Value {
 
 fn next_steps(report: &Value) -> ToolResult<Vec<String>> {
     let slots = report["slots"].as_array().ok_or_else(invalid_response)?;
+    let has_tmdb = slots
+        .iter()
+        .any(|s| s["slot"] == "tmdb" && s["configured"] == true);
+    let loaded_debrid_ids: Vec<&str> = report["plugins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| {
+            p["roles"]
+                .as_array()
+                .is_some_and(|roles| roles.iter().any(|r| r == "debrid"))
+        })
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    let is_active_debrid = |slot: &str| {
+        if loaded_debrid_ids.is_empty() {
+            matches!(slot, "realdebrid" | "premiumize")
+        } else {
+            loaded_debrid_ids.contains(&slot)
+        }
+    };
+    let has_active_debrid = slots.iter().any(|s| {
+        s["role"] == "debrid"
+            && s["configured"] == true
+            && s["slot"].as_str().is_some_and(is_active_debrid)
+    });
     let mut steps = Vec::new();
     for s in slots {
         let slot = s["slot"].as_str().ok_or_else(invalid_response)?;
         let step = match s["status"].as_str() {
             Some("invalid") => Some(format!("Reauthorize {slot} using {}.", setup_tool(slot))),
+            Some("missing") if report["needs_setup"] == true && slot == "tmdb" && !has_tmdb => {
+                Some("Configure tmdb using velvet_get_setup_url (required for catalog metadata).".into())
+            }
             Some("missing")
                 if report["needs_setup"] == true
-                    && !slots
-                        .iter()
-                        .any(|other| other["role"] == s["role"] && other["configured"] == true) =>
+                    && s["role"] == "debrid"
+                    && is_active_debrid(slot)
+                    && !has_active_debrid =>
             {
                 Some(format!(
-                    "Configure {slot} using {} if this is your preferred {} provider.",
+                    "Configure {slot} using {} if this is your preferred debrid provider.",
                     setup_tool(slot),
-                    s["role"].as_str().unwrap_or("Velvet")
                 ))
             }
             Some("unreachable") => Some(format!(

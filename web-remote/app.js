@@ -1298,10 +1298,7 @@
 
   function isSetupTokenError(err) {
     if (!err) return false;
-    return err.code === "SETUP_TOKEN_REQUIRED"
-      || err.code === "SETUP_TOKEN_INVALID"
-      || err.status === 401
-      || err.status === 403;
+    return err.code === "SETUP_TOKEN_REQUIRED" || err.code === "SETUP_TOKEN_INVALID";
   }
 
   function isUnsupportedError(err) {
@@ -1352,8 +1349,10 @@
     const slots = Array.isArray(status?.slots) ? status.slots : [];
     const catalogSlots = slots.filter((s) => s && s.role === "catalog");
     const debridSlots = slots.filter((s) => s && s.role === "debrid");
-    const hasCatalog = catalogSlots.some((s) => s.configured === true);
-    const hasDebrid = debridSlots.some((s) => s.configured === true);
+    const hasCatalog = catalogSlots.some((s) => s.slot === "tmdb" && s.configured === true);
+    const hasDebrid = debridSlots.some(
+      (s) => (s.slot === "realdebrid" || s.slot === "premiumize") && s.configured === true,
+    );
     const readyCount = (hasCatalog ? 1 : 0) + (hasDebrid ? 1 : 0);
     return { slots, catalogSlots, debridSlots, hasCatalog, hasDebrid, readyCount };
   }
@@ -2466,8 +2465,6 @@
         if (!device.profile) device.profile = {};
         device.profile.audio_output = nextAudio;
       }
-      if (!device.telemetry) device.telemetry = {};
-      device.telemetry.audio_output = nextAudio;
       const label = AUDIO_PROFILES.find((p) => p.value === nextAudio)?.label || nextAudio;
       haptic(12);
       toast(`${device.name || "TV"} audio: ${label}`);

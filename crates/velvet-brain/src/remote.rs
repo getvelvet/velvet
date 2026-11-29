@@ -11,7 +11,22 @@ pub const CONNECTION_QUEUE: usize = 64;
 /// Maximum simultaneous WebSocket clients.
 pub const MAX_CONNECTIONS: usize = 32;
 use uuid::Uuid;
-use velvet_proto::{ConnectedDeviceSummary, DeviceProfile, RemoteEvent};
+use velvet_proto::{ConnectedDeviceSummary, DeviceProfile, DeviceTelemetry, RemoteEvent};
+
+fn clamp_opt_string(value: &mut Option<String>, max_bytes: usize) {
+    if let Some(text) = value.as_mut()
+        && text.len() > max_bytes
+    {
+        text.truncate(text.floor_char_boundary(max_bytes));
+    }
+}
+
+fn clamp_telemetry(telemetry: &mut DeviceTelemetry) {
+    clamp_opt_string(&mut telemetry.video_codec, 128);
+    clamp_opt_string(&mut telemetry.audio_codec, 128);
+    clamp_opt_string(&mut telemetry.audio_output, 64);
+    clamp_opt_string(&mut telemetry.last_error, 512);
+}
 
 #[derive(Clone, Default)]
 pub struct RemoteHub {
@@ -125,6 +140,7 @@ impl RemoteHub {
                         entry.summary.name = device_name;
                     }
                     if let Some(mut telemetry) = telemetry {
+                        clamp_telemetry(&mut telemetry);
                         telemetry.updated_at.get_or_insert_with(chrono::Utc::now);
                         entry.summary.telemetry = Some(telemetry);
                     }

@@ -137,12 +137,18 @@ pub(super) enum Access {
     FirstRunLan,
 }
 
-pub(super) fn scoped_access(path: &str) -> Option<Access> {
-    match path {
-        "/api/v1/setup/token" => Some(Access::Token),
-        "/api/v1/diagnostics" | "/api/v1/admin/reload" => Some(Access::SetupToken),
-        "/api/v1/setup/secrets" | "/api/v1/setup/validate" => Some(Access::FirstRunLan),
-        _ if path.starts_with("/api/v1/setup/auth/") => Some(Access::FirstRunLan),
+pub(super) fn scoped_access(method: &Method, path: &str) -> Option<Access> {
+    match (method, path) {
+        (_, "/api/v1/setup/token") => Some(Access::Token),
+        (_, "/api/v1/diagnostics" | "/api/v1/admin/reload") => Some(Access::SetupToken),
+        (&Method::GET, "/api/v1/devices") => Some(Access::SetupToken),
+        (&Method::POST, p)
+            if p.starts_with("/api/v1/devices/") && p.ends_with("/profile") =>
+        {
+            Some(Access::SetupToken)
+        }
+        (_, "/api/v1/setup/secrets" | "/api/v1/setup/validate") => Some(Access::FirstRunLan),
+        (_, p) if p.starts_with("/api/v1/setup/auth/") => Some(Access::FirstRunLan),
         _ => None,
     }
 }
@@ -153,7 +159,13 @@ pub(super) async fn authorize(
     access: Access,
 ) -> Result<(), ApiError> {
     let headers = request.headers();
-    if request.method() == Method::POST && !ws_origin_allowed(headers, &configured_origins(state)) {
+    let host = request
+        .uri()
+        .authority()
+        .map(|v| v.as_str())
+        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()));
+    let extra_origins = configured_origins(state);
+    if !scoped_origin_allowed(headers, host, &extra_origins) {
         return Err(api_error(StatusCode::FORBIDDEN, "untrusted origin"));
     }
     // Peer addresses come from the listener. Do not take implicit local
@@ -162,17 +174,13 @@ pub(super) async fn authorize(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| addr.ip().to_canonical());
-    let host = request
-        .uri()
-        .authority()
-        .map(|v| v.as_str())
-        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()));
     if local_authority(host) && !forwarded(headers) {
         if peer.is_some_and(|ip| ip.is_loopback()) {
             return Ok(());
         }
         if matches!(access, Access::FirstRunLan)
             && !state.config.require_auth
+            && !state.setup_ever_completed()
             && state.needs_setup()
             && peer.is_some_and(private_lan_peer)
         {
@@ -187,7 +195,11 @@ pub(super) async fn authorize(
     {
         return Ok(());
     }
-    if let Some(token) = bearer_token_from_headers(headers)
+    // Only trust enrolled bearer tokens for admin scopes when require_auth is
+    // enabled; on open LAN brains `/api/v1/pairing` exposes the pair code to
+    // every caller.
+    if state.config.require_auth
+        && let Some(token) = bearer_token_from_headers(headers)
         && state.token_authorized(&token).await
     {
         return Ok(());
@@ -204,6 +216,73 @@ pub(super) async fn authorize(
         "a setup token or bearer token is required",
         Some("Use the setup link printed by the Brain or request a token from a trusted session."),
     ))
+}
+
+fn scoped_origin_allowed(headers: &HeaderMap, host: Option<&str>, extra: &[String]) -> bool {
+    let Some(value) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = value.to_str() else {
+        return false;
+    };
+    let origin = origin.trim();
+    if extra.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
+        return true;
+    }
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let Ok(url) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() {
+        return false;
+    }
+    let Ok(req_auth) = host.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let origin_host = match url.host() {
+        Some(url::Host::Domain(d)) => d.trim_end_matches('.').to_ascii_lowercase(),
+        Some(url::Host::Ipv4(v4)) => v4.to_string(),
+        Some(url::Host::Ipv6(v6)) => v6.to_string(),
+        None => return false,
+    };
+    let req_host = req_auth
+        .host()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let origin_port = url.port_or_known_default();
+    let req_port = req_auth
+        .port_u16()
+        .or_else(|| if url.scheme() == "https" { Some(443) } else { Some(80) });
+    origin_host == req_host && origin_port == req_port
+}
+
+pub(super) fn host_allowed(host: Option<&str>, extra_origins: &[String]) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return true;
+    };
+    if local_authority(Some(raw)) {
+        return true;
+    }
+    let Ok(authority) = raw.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let req_host = authority
+        .host()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if req_host.ends_with(".localhost") || req_host.ends_with(".local") {
+        return true;
+    }
+    extra_origins.iter().any(|origin| {
+        reqwest::Url::parse(origin).ok().and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase())
+        }) == Some(req_host.clone())
+    })
 }
 
 fn local_authority(host: Option<&str>) -> bool {
@@ -262,7 +341,10 @@ async fn diagnostics(
                 (spec, key.is_some(), probe)
             })
             .collect::<Vec<_>>();
-        (BrainState::secrets_need_setup(&secrets), inputs)
+        (
+            BrainState::secrets_need_setup_for_plugins(&secrets, &state.plugins),
+            inputs,
+        )
     };
     let slots = futures::future::join_all(inputs.into_iter().map(|(spec, configured, probe)| {
         let http = &state.provider_http;
@@ -403,20 +485,23 @@ async fn update_secret(
     } else {
         None
     };
-    tokio::task::spawn_blocking(move || {
-        state
+    let state_for_write = state.clone();
+    let response = tokio::task::spawn_blocking(move || {
+        state_for_write
             .update_secret_slot(&request.slot, value, request.persist)
             .map_err(|_| internal("could not update credentials"))?;
         Ok(Json(SetupSecretUpdateResponse {
-            configured: state.has_secret(&request.slot),
+            configured: state_for_write.has_secret(&request.slot),
             slot: request.slot,
             persisted: request.persist,
             validated,
-            needs_setup: state.needs_setup(),
+            needs_setup: state_for_write.needs_setup(),
         }))
     })
     .await
-    .map_err(|_| internal("could not update credentials"))?
+    .map_err(|_| internal("could not update credentials"))??;
+    state.persist_setup_completed_if_ready().await;
+    Ok(response)
 }
 
 async fn validate_secret(
@@ -501,24 +586,30 @@ async fn auth_poll(
     payload: Result<Json<DeviceAuthPollRequest>, JsonRejection>,
 ) -> Result<Json<DeviceAuthPollResponse>, ApiError> {
     let request = payload_body(payload)?;
-    state
+    let response = state
         .poll_device_auth(&provider, &request.session_id)
         .await
-        .map(Json)
-        .map_err(auth_error)
+        .map_err(auth_error)?;
+    if response.status == velvet_proto::DeviceAuthStatus::Authorized {
+        state.persist_setup_completed_if_ready().await;
+    }
+    Ok(Json(response))
 }
 
 async fn reload(
     State(state): State<Arc<BrainState>>,
 ) -> Result<Json<SetupStatusResponse>, ApiError> {
-    tokio::task::spawn_blocking(move || {
-        state
+    let state_for_reload = state.clone();
+    let response = tokio::task::spawn_blocking(move || {
+        state_for_reload
             .reload_secrets_from_disk()
             .map_err(|_| internal("could not reload credentials"))?;
-        Ok(Json(state.setup_status()))
+        Ok(Json(state_for_reload.setup_status()))
     })
     .await
-    .map_err(|_| internal("could not reload credentials"))?
+    .map_err(|_| internal("could not reload credentials"))??;
+    state.persist_setup_completed_if_ready().await;
+    Ok(response)
 }
 
 fn auth_error(err: DeviceAuthError) -> ApiError {
