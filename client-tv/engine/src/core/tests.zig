@@ -884,12 +884,17 @@ test "parsers never leak or double-free under any single allocation failure" {
             h.deinit(a);
         }
     }.run, .{home_json});
+    const full_streams =
+        \\{"media_id":"series:95479","title":"Jujutsu Kaisen · S1 E59","season":1,"episode":59,
+        \\ "request_id":3,"resolve_id":42,"unsolicited":false,"elapsed_ms":120,
+        \\ "candidates":[{"id":"c1","provider":"torrentio","raw_title":"JJK.mkv","parsed":{"resolution":1080,"codec":"HEVC"}}]}
+    ;
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(a: std.mem.Allocator, j: []const u8) !void {
             var r = try json_parse.parseStreamResolveResponse(a, j);
             r.deinit(a);
         }
-    }.run, .{SAMPLE_STREAMS_JSON});
+    }.run, .{full_streams});
 }
 
 test "commands are pure-ASCII JSON: emoji and 4-byte characters escape as UTF-16 surrogate pairs" {
@@ -1738,4 +1743,164 @@ test "trailer key opens framed Detail cinema trailer stage unmuted and restores 
     app.onDpad(.back);
     try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
     try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
+}
+
+test "source picker: unsolicited play_media fallback replaces stale title, target, and play_stream context" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+    drainCmds(&app);
+
+    // 1. Long-press Jujutsu Kaisen S1 E59 -> 0 candidates -> Back.
+    app.openSourcePicker("anime:95479", "Jujutsu Kaisen · S1 E59", 1, 59);
+    try expectCmd(&app, "\"request_id\":1");
+    try app.setStreamsJson(
+        \\{"media_id":"anime:95479","title":"Jujutsu Kaisen · S1 E59","season":1,"episode":59,"request_id":1,"unsolicited":false,"elapsed_ms":50,"candidates":[]}
+    );
+    try std.testing.expectEqualStrings("Jujutsu Kaisen · S1 E59", app.source_picker.title());
+    app.onDpad(.back);
+    try std.testing.expect(!app.source_picker.open);
+
+    // 2. Single-click Whale Fall -> brain returns candidates with auto_play=null -> unsolicited setStreamsJson.
+    try app.setStreamsJson(
+        \\{"media_id":"movie:55","title":"Whale Fall","resolve_id":7,"unsolicited":true,"elapsed_ms":88,
+        \\ "candidates":[{"id":"wf1","provider":"torrentio","raw_title":"Whale.Fall.2026.2160p.mkv","direct_url":"velvet-stream:wf1","parsed":{"resolution":2160,"codec":"HEVC","hdr":"SDR","audio":"AC3","channels":"5.1"}}]}
+    );
+    try std.testing.expect(app.source_picker.open);
+    try std.testing.expectEqualStrings("Whale Fall", app.source_picker.title());
+    try std.testing.expectEqualStrings("movie:55", app.source_picker.mediaId());
+    try std.testing.expectEqual(@as(?u16, null), app.source_picker.season);
+    try std.testing.expectEqual(@as(?u16, null), app.source_picker.episode);
+
+    // 3. Picking row 0 emits Whale Fall + resolve_id=7 and records Whale Fall in last_play_*.
+    drainCmds(&app);
+    app.onDpad(.select);
+    const cmd = app.popCommand() orelse return error.ExpectedPlayStream;
+    defer alloc.free(cmd);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "\"title\":\"Whale Fall\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "\"resolve_id\":7") != null);
+    try std.testing.expectEqualStrings("movie:55", app.lastPlayMediaId());
+    try std.testing.expectEqual(@as(?u16, null), app.last_play_season);
+    try std.testing.expectEqual(@as(?u16, null), app.last_play_episode);
+}
+
+test "source picker: request_id rejects stale replies, unsolicited bypasses dismissed_pending, close is idempotent" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+    drainCmds(&app);
+
+    // Open A (req 1), Back while loading, open B (req 2).
+    app.openSourcePicker("movie:1", "Title A", null, null);
+    try expectCmd(&app, "\"request_id\":1");
+    app.onDpad(.back);
+    try std.testing.expect(!app.source_picker.open);
+
+    // An unsolicited play_media fallback right after Back-while-loading must NOT be dropped by dismissed_pending.
+    try app.setStreamsJson(
+        \\{"media_id":"movie:9","title":"Remote Pick","resolve_id":11,"unsolicited":true,"elapsed_ms":10,"candidates":[{"id":"r1","provider":"p","raw_title":"Remote.mkv"}]}
+    );
+    try std.testing.expect(app.source_picker.open);
+    try std.testing.expectEqualStrings("Remote Pick", app.source_picker.title());
+
+    // Idempotent close closes the open picker; calling it again when closed does not touch focus or screen.
+    const return_zone = app.source_picker.return_zone;
+    try app.setStreamsJson("{\"close\":true}");
+    try std.testing.expect(!app.source_picker.open);
+    try std.testing.expectEqual(return_zone, app.focus_zone);
+    try app.setStreamsJson("{\"close\":true}");
+    try std.testing.expect(!app.source_picker.open);
+    try std.testing.expectEqual(return_zone, app.focus_zone);
+
+    // Reopen B (req 2): late reply for req 1 is dropped; reply for req 2 is accepted.
+    drainCmds(&app);
+    app.openSourcePicker("movie:2", "Title B", null, null);
+    try expectCmd(&app, "\"request_id\":2");
+    try app.setStreamsJson(
+        \\{"media_id":"movie:1","title":"Title A","request_id":1,"unsolicited":false,"elapsed_ms":20,"candidates":[{"id":"a1","provider":"p","raw_title":"A.mkv"}]}
+    );
+    try std.testing.expect(app.source_picker.loading);
+    try std.testing.expectEqualStrings("Title B", app.source_picker.title());
+    try std.testing.expect(app.source_picker.response == null);
+
+    try app.setStreamsJson(
+        \\{"media_id":"movie:2","title":"Title B","request_id":2,"resolve_id":12,"unsolicited":false,"elapsed_ms":20,"candidates":[{"id":"b1","provider":"p","raw_title":"B.mkv"}]}
+    );
+    try std.testing.expect(!app.source_picker.loading);
+    try std.testing.expectEqualStrings("Title B", app.source_picker.title());
+    try std.testing.expectEqual(@as(usize, 1), app.source_picker.response.?.candidates.len);
+
+    // Legacy reply without request_id/title on a closed picker never leaks the previous title.
+    app.onDpad(.back);
+    try app.setStreamsJson(SAMPLE_STREAMS_JSON);
+    try std.testing.expect(app.source_picker.open);
+    try std.testing.expectEqualStrings("", app.source_picker.title());
+}
+
+test "source picker: OSD Sources without remembered play, idle->playing auto-close, fade retention, parse error" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+    drainCmds(&app);
+
+    // 1. Fresh boot phone-remote playback (last_play_media_len == 0): OSD Sources uses playing title, not focused card.
+    app.setPlaybackState(true, false, 10, 100, "Playing Show", "4K");
+    drainCmds(&app);
+    app.onDpad(.long_select);
+    try std.testing.expect(app.source_picker.open);
+    try std.testing.expectEqualStrings("Playing Show", app.source_picker.title());
+    try expectCmd(&app, "\"hidden\":true");
+    try expectCmd(&app, "\"request_id\":1");
+    try app.setStreamsJson(
+        \\{"media_id":"series:1","title":"Playing Show · S3 E5","season":3,"episode":5,"request_id":1,"resolve_id":3,"unsolicited":false,"elapsed_ms":15,"candidates":[{"id":"p1","provider":"p","raw_title":"Show.S03E05.mkv"}]}
+    );
+    try std.testing.expectEqualStrings("Playing Show · S3 E5", app.source_picker.title());
+    try std.testing.expectEqualStrings("series:1", app.source_picker.mediaId());
+    try std.testing.expectEqual(@as(?u16, 3), app.source_picker.season);
+    try std.testing.expectEqual(@as(?u16, 5), app.source_picker.episode);
+    app.setPlaybackState(false, false, 0, 0, "", "");
+    try std.testing.expect(!app.source_picker.open);
+
+    // 2. Open loaded browse picker from detail_actions, then playback starts (e.g. phone auto-play):
+    // picker closes cleanly and playback_return_zone captures detail_actions.
+    app.focus_zone = .detail_actions;
+    app.openSourcePicker("movie:9001", "Constantine", null, null);
+    try app.setStreamsJson(
+        \\{"media_id":"movie:9001","title":"Constantine","request_id":2,"resolve_id":4,"unsolicited":false,"elapsed_ms":10,"candidates":[{"id":"c1","provider":"p","raw_title":"Constantine.mkv"}]}
+    );
+    try std.testing.expect(app.source_picker.open);
+    app.setPlaybackState(true, false, 5, 100, "Remote Film", "4K");
+    try std.testing.expect(!app.source_picker.open);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try std.testing.expectEqual(types.FocusZone.detail_actions, app.playback_return_zone);
+    app.setPlaybackState(false, false, 0, 0, "", "");
+    try std.testing.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
+
+    // 3. Fade-out keeps title & response while overlay_alpha > 0.02, then releases once settled.
+    app.openSourcePicker("movie:9001", "Constantine", null, null);
+    app.update(0.5);
+    try app.setStreamsJson(
+        \\{"media_id":"movie:9001","title":"Constantine","request_id":3,"resolve_id":5,"unsolicited":false,"elapsed_ms":10,"candidates":[{"id":"c1","provider":"p","raw_title":"Constantine.mkv"}]}
+    );
+    app.onDpad(.back);
+    app.update(0.05);
+    try std.testing.expect(app.source_picker.overlay_alpha.value > 0.02);
+    try std.testing.expectEqualStrings("Constantine", app.source_picker.title());
+    try std.testing.expect(app.source_picker.response != null);
+    for (0..40) |_| app.update(0.05);
+    try std.testing.expect(app.source_picker.overlay_alpha.value <= 0.02);
+    try std.testing.expectEqualStrings("", app.source_picker.title());
+    try std.testing.expect(app.source_picker.response == null);
+
+    // 4. Parse error while loading stops the spinner and sets load_failed instead of hanging.
+    app.openSourcePicker("movie:9001", "Constantine", null, null);
+    try std.testing.expectError(error.SyntaxError, app.setStreamsJson("{not json"));
+    try std.testing.expect(app.source_picker.open);
+    try std.testing.expect(!app.source_picker.loading);
+    try std.testing.expect(app.source_picker.load_failed);
+    app.onDpad(.back);
+    try std.testing.expect(!app.source_picker.open);
 }

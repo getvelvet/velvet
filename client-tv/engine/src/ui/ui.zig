@@ -2665,6 +2665,8 @@ pub const VelvetUi = struct {
             const last = @min(max_rows, @as(usize, @intFromFloat(@ceil((scroll + 492.0 - 6.0) / pitch) + 1.0)));
             if (first > 0) space(1, @as(f32, @floatFromInt(first)) * pitch - 12.0);
             for (resp.candidates[first..last], first..) |*cand, idx| self.sourceRow(cand, idx == app.source_picker.selected_idx, a);
+        } else if (app.source_picker.load_failed) {
+            text("Couldn’t load sources — press Back to close.", theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.fade(theme.COLOR_STONE, a), 34);
         } else {
             text("Finding the best sources for your setup…", theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.fade(theme.COLOR_STONE, a), 34);
         }

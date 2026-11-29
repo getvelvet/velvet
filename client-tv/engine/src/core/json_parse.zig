@@ -54,6 +54,14 @@ fn getBool(obj: std.json.ObjectMap, key: []const u8) bool {
     };
 }
 
+fn getOptBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .bool => |b| b,
+        else => null,
+    };
+}
+
 fn parseRgbTriplet(val: ?std.json.Value, fallback: [3]u8) [3]u8 {
     const v = val orelse return fallback;
     if (v != .array or v.array.items.len < 3) return fallback;
@@ -231,13 +239,23 @@ fn parseStreamCandidate(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !
     return cand;
 }
 
-/// Parses `velvet_proto::StreamResolveResponse` JSON.
+/// Parses `velvet_proto::StreamResolveResponse` JSON (plus optional shell-added target/control fields).
 pub fn parseStreamResolveResponse(allocator: std.mem.Allocator, json_bytes: []const u8) !types.StreamResolveResponse {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidStreamsResponse;
     const root = parsed.value.object;
+
+    if (getBool(root, "close")) {
+        return .{ .close = true };
+    }
+
+    const media_id = try types.dupeOpt(allocator, getStr(root, "media_id"));
+    errdefer if (media_id) |s| allocator.free(s);
+
+    const title = try types.dupeOpt(allocator, getStr(root, "title"));
+    errdefer if (title) |s| allocator.free(s);
 
     var cands = std.ArrayList(types.StreamCandidate).init(allocator);
     errdefer {
@@ -257,9 +275,18 @@ pub fn parseStreamResolveResponse(allocator: std.mem.Allocator, json_bytes: []co
         }
     }
 
+    const owned_cands = try cands.toOwnedSlice();
     return .{
         .elapsed_ms = getU64(root, "elapsed_ms") orelse 0,
-        .candidates = try cands.toOwnedSlice(),
+        .candidates = owned_cands,
+        .media_id = media_id,
+        .title = title,
+        .season = if (getU64(root, "season")) |n| @intCast(@min(n, std.math.maxInt(u16))) else null,
+        .episode = if (getU64(root, "episode")) |n| @intCast(@min(n, std.math.maxInt(u16))) else null,
+        .request_id = if (getU64(root, "request_id")) |n| @intCast(@min(n, std.math.maxInt(u32))) else null,
+        .resolve_id = getU64(root, "resolve_id"),
+        .unsolicited = getOptBool(root, "unsolicited"),
+        .close = false,
     };
 }
 
