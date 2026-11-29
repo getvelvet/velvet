@@ -312,7 +312,7 @@ jobs:
           chmod 0755 "$stage/velvet-brain"
           ln -s velvet-brain "$stage/velvet"
           cp dist/plugins/*.component.wasm "$stage/plugins/"
-          cp velvet.example.toml README.md LICENSE "$stage/"
+          cp velvet.example.toml README.md LICENSE THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
           echo "$VERSION" > "$stage/VERSION"
           (cd "$stage" && find . -type f | LC_ALL=C sort | sed 's|^\./||' \
             | while read -r f; do sha256 "$f"; done > ../SHA256SUMS.tmp)
