@@ -1,0 +1,64 @@
+[
+  {
+    "type": "dpad",
+    "target_device_id": "tv-1",
+    "action": "long_select"
+  },
+  {
+    "type": "play_media",
+    "target_device_id": "tv-1",
+    "media_id": "movie:693134",
+    "season": null,
+    "episode": null,
+    "stream_id": null
+  },
+  {
+    "type": "playback_control",
+    "target_device_id": "tv-1",
+    "action": "seek",
+    "seek_secs": 120.5
+  },
+  {
+    "type": "search_text",
+    "target_device_id": "tv-1",
+    "query": "Dune"
+  },
+  {
+    "type": "device_state",
+    "device_id": "tv-1",
+    "device_name": "Living Room Fire TV",
+    "screen": "player",
+    "now_playing": {
+      "media_id": "movie:693134",
+      "title": "Dune: Part Two",
+      "subtitle": null,
+      "position_secs": 61.5,
+      "duration_secs": 9960.0,
+      "paused": false,
+      "stream_badge": "4K · DV · HEVC · AC3 5.1 · Optical native"
+    },
+    "telemetry": {
+      "video_codec": "video/hevc",
+      "audio_codec": "audio/ac3",
+      "audio_output": "optical_spdif",
+      "width": 3840,
+      "height": 2160,
+      "dropped_frames": 0,
+      "last_error": null,
+      "updated_at": "2026-11-28T18:00:00Z"
+    }
+  },
+  {
+    "type": "device_list",
+    "devices": [
+      {
+        "device_id": "tv-1",
+        "name": "Living Room Fire TV",
+        "model": "AFTDCT31",
+        "online": true,
+        "now_playing": null,
+        "screen": "home"
+      }
+    ]
+  }
+]
