@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
-use velvet_plugins::{HttpTransport, OutboundRequest, OutboundResponse, PluginHost, SCRAPE_TIMEOUT, SecretConfig};
-use velvet_proto::{ExternalIds, MediaKind};
+use velvet_plugins::{
+    AddonSecret, HttpTransport, OutboundRequest, OutboundResponse, PluginHost, SCRAPE_TIMEOUT, SecretConfig,
+};
+use velvet_proto::{ExternalIds, MediaKind, ProviderStatus, StreamCandidate};
 
 const TMDB_KEY: &str = "tmdb-SECRET-7f3a9c11";
 const TRAKT_ID: &str = "trakt-SECRET-client-2b8e";
@@ -85,6 +87,7 @@ fn secrets() -> SecretConfig {
         premiumize_api_key: Some(PM_KEY.into()),
         realdebrid_api_key: Some(RD_KEY.into()),
         extra_slots: Default::default(),
+        addons: Default::default(),
     }
 }
 
@@ -887,4 +890,317 @@ async fn live_public_scrapers_via_reqwest_transport() {
         eprintln!("  [{}] {} | {} seeders | {} bytes", s.provider, s.raw_title, s.seeders, s.size_bytes);
     }
     assert!(!streams.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Custom Stremio addons (host-side client)
+// ---------------------------------------------------------------------------
+
+/// Path blob standing in for the debrid key / config AIOStreams, Comet and
+/// Torrentio embed in their addon URLs.
+const ADDON_SECRET: &str = "eyJkZWJyaWRBcGlLZXkiOiJTRUNSRVQtUkQta2V5LTk5In0";
+
+fn addon(url: &str) -> AddonSecret {
+    AddonSecret { url: url.into(), ..Default::default() }
+}
+
+fn with_addons(base: SecretConfig, addons: &[(&str, AddonSecret)]) -> SecretConfig {
+    SecretConfig { addons: addons.iter().map(|(id, a)| (id.to_string(), a.clone())).collect(), ..base }
+}
+
+/// A plugin directory with no components: addon behaviour needs no Wasm.
+fn empty_plugin_dir() -> Staged {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "velvet-addons-test-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    Staged(dir)
+}
+
+fn assert_no_addon_secret(label: &str, text: &str) {
+    assert!(!text.contains(ADDON_SECRET), "{label} leaked the addon URL secret: {text}");
+    assert!(!text.contains("SECRET-RD-key"), "{label} leaked an embedded key: {text}");
+}
+
+fn addon_stream(hash: &str, seeders: u32) -> Value {
+    json!({
+        "name": "[RD+] AIO\n2160p",
+        "description": format!("📄 The.Matrix.1999.2160p.UHD.BluRay.x265-GRP.mkv\n💾 20 GB 👤 {seeders}"),
+        "infoHash": hash,
+        "fileIdx": 1,
+        // Debrid playback proxy URL: embeds the same secret as the addon URL.
+        "url": format!("https://aio.example.com/playback/{ADDON_SECRET}/{hash}/1"),
+        "behaviorHints": {"filename": "The.Matrix.1999.2160p.UHD.BluRay.x265-GRP.mkv", "bingeGroup": "aio|2160p"}
+    })
+}
+
+const ADDON_HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ADDON_HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+#[tokio::test]
+async fn custom_addon_scrapes_normalized_url_and_never_exposes_its_secret() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        p if p.ends_with("/stream/movie/tt0133093.json") => Reply::json(json!({"streams": [
+            addon_stream(ADDON_HASH_A, 42),
+            {"name": "notice", "url": format!("https://aio.example.com/{ADDON_SECRET}/notice")},
+        ]})),
+        _ => Reply::status(404, "{}"),
+    });
+    let url = format!("stremio://aio.example.com/stremio/0d3c/{ADDON_SECRET}/manifest.json");
+    let host = load(&dir, with_addons(secrets(), &[("aio", addon(&url))]), &mock).await;
+
+    let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[0].url.as_str(), format!("https://aio.example.com/stremio/0d3c/{ADDON_SECRET}/stream/movie/tt0133093.json"));
+    assert_eq!(header(&reqs[0], "accept"), Some("application/json"));
+
+    assert_eq!(streams.len(), 1, "url-only notices are dropped");
+    let s = &streams[0];
+    assert_eq!(s.id, format!("aio:{ADDON_HASH_A}:1"));
+    assert_eq!(s.provider, "aio");
+    assert_eq!(s.info_hash.as_deref(), Some(ADDON_HASH_A));
+    assert_eq!(s.direct_url, None, "addon playback URLs embed the addon secret and are never surfaced");
+    assert_eq!(s.raw_title, "The.Matrix.1999.2160p.UHD.BluRay.x265-GRP.mkv [2160p]");
+    assert_eq!(s.seeders, 42);
+    assert_eq!(s.size_bytes, 20 * 1024 * 1024 * 1024);
+    assert!(!s.cached, "an addon's [RD+] marker describes its debrid, not Velvet's: never auto-play eligible");
+    assert_no_addon_secret("candidates", &serde_json::to_string(&streams).unwrap());
+
+    let listing = host.custom_addons();
+    assert_eq!(listing.len(), 1);
+    assert_eq!(listing[0].origin.as_deref(), Some("https://aio.example.com"));
+    assert_eq!(listing[0].status, ProviderStatus::Unchecked);
+    assert_no_addon_secret("listing", &serde_json::to_string(&listing).unwrap());
+    assert_no_addon_secret("secrets debug", &format!("{:?}", host.secrets_snapshot()));
+}
+
+#[tokio::test]
+async fn series_and_anime_use_stremio_episode_ids_and_bad_imdb_ids_send_nothing() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|_| Reply::json(json!({"streams": []})));
+    let host = load(&dir, with_addons(secrets(), &[("aio", addon("https://aio.example.com/c"))]), &mock).await;
+    let got = ExternalIds { imdb: Some("tt0944947".into()), ..Default::default() };
+    host.scrape_all(&got, MediaKind::Series, "GoT", None, Some(1), Some(2)).await;
+    host.scrape_all(&got, MediaKind::Anime, "x", None, None, Some(7)).await;
+    let paths: Vec<String> = mock.requests().iter().map(|r| r.url.path().to_string()).collect();
+    assert_eq!(paths, ["/c/stream/series/tt0944947:1:2.json", "/c/stream/series/tt0944947:1:7.json"]);
+
+    for imdb in [None, Some("tt12/../../admin"), Some("nm0000206"), Some("tt1?x=")] {
+        let ids = ExternalIds { imdb: imdb.map(str::to_string), ..Default::default() };
+        assert!(host.scrape_all(&ids, MediaKind::Movie, "x", None, None, None).await.is_empty());
+    }
+    assert!(host.scrape_all(&got, MediaKind::Series, "no episode", None, None, None).await.is_empty());
+    assert_eq!(mock.requests().len(), 2, "invalid ids never reach the network");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_addons_run_concurrently_with_per_addon_timeouts_and_merge() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.host_str() {
+        Some("one.example.com") => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 10)]})).after(400),
+        Some("two.example.com") => {
+            Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 99), addon_stream(ADDON_HASH_B, 5)]})).after(400)
+        }
+        Some("slow.example.com") => Reply::json(json!({"streams": [addon_stream("cccccccccccccccccccccccccccccccccccccccc", 1)]})).after(5_000),
+        Some("broken.example.com") => Reply::raw(b"<html>oops</html>".to_vec()),
+        Some("down.example.com") => Reply::status(503, &format!("upstream says {ADDON_SECRET}")),
+        _ => Reply::status(404, "{}"),
+    });
+    let slow = AddonSecret { timeout_ms: Some(700), ..addon("https://slow.example.com/x") };
+    let host = load(
+        &dir,
+        with_addons(
+            secrets(),
+            &[
+                ("one", addon("https://one.example.com/a")),
+                ("two", addon("https://two.example.com/b")),
+                ("slow", slow),
+                ("broken", addon("https://broken.example.com/")),
+                ("down", addon("https://down.example.com/")),
+            ],
+        ),
+        &mock,
+    )
+    .await;
+    let started = Instant::now();
+    let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(1_200), "addons must run concurrently and honour their timeout: {elapsed:?}");
+    assert_eq!(streams.len(), 2, "{streams:#?}");
+    // Same hash from two addons merges once: first addon (id order) keeps the
+    // attribution, the higher seeder count wins.
+    let a = streams.iter().find(|s| s.info_hash.as_deref() == Some(ADDON_HASH_A)).unwrap();
+    assert_eq!((a.provider.as_str(), a.seeders), ("one", 99));
+    assert!(streams.iter().any(|s| s.provider == "two" && s.info_hash.as_deref() == Some(ADDON_HASH_B)));
+}
+
+#[tokio::test]
+async fn private_network_addons_need_the_opt_in_and_probe_their_manifest() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/cfg/manifest.json" => Reply::json(json!({"id": "comet", "name": "Comet\u{0} (home)", "resources": [{"name": "stream", "types": ["movie"]}]})),
+        "/bad/manifest.json" => Reply::json(json!({"id": "x", "resources": ["catalog"]})),
+        "/cfg/stream/movie/tt0133093.json" => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 3)]})),
+        _ => Reply::json(json!({"streams": []})),
+    });
+    let lan = AddonSecret { allow_private_network: true, ..addon("http://192.168.1.20:8000/cfg/manifest.json") };
+    let host = load(
+        &dir,
+        with_addons(
+            secrets(),
+            &[("homecomet", lan), ("nolan", addon("http://192.168.1.20:8000/cfg")), ("bad", addon("https://bad.example.com/bad"))],
+        ),
+        &mock,
+    )
+    .await;
+    let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "x", None, None, None).await;
+    assert_eq!(streams.iter().map(|s| s.provider.as_str()).collect::<Vec<_>>(), ["homecomet"]);
+    let urls: Vec<String> = mock.requests().iter().map(|r| r.url.to_string()).collect();
+    assert!(urls.contains(&"http://192.168.1.20:8000/cfg/stream/movie/tt0133093.json".to_string()), "{urls:?}");
+    assert!(urls.iter().all(|u| !u.starts_with("http://192.168.1.20:8000/cfg/stream") || u.contains("tt0133093")));
+
+    let home = host.probe_addon("homecomet").await.unwrap();
+    assert_eq!(home.status, ProviderStatus::Ok);
+    assert!(home.private_network && home.managed_on_host);
+    assert_eq!(home.origin.as_deref(), Some("http://192.168.1.20:8000"));
+    assert_eq!(host.probe_addon("bad").await.unwrap().status, ProviderStatus::Invalid, "manifest without stream resource");
+    assert_eq!(host.probe_addon("nolan").await.unwrap().status, ProviderStatus::Invalid);
+    assert!(host.probe_addon("missing").await.is_none());
+    let url = velvet_plugins::normalize_addon_url("http://192.168.1.20:8000/cfg", velvet_plugins::NetworkScope::PrivateOptIn).unwrap();
+    let manifest = host.probe_addon_url(&url, velvet_plugins::NetworkScope::PrivateOptIn).await.unwrap();
+    assert_eq!(manifest.name.as_deref(), Some("Comet (home)"));
+}
+
+#[tokio::test]
+async fn addons_hot_reload_with_credentials_and_no_addons_is_a_no_op() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|_| Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})));
+    let host = load(&dir, secrets(), &mock).await;
+    assert!(host.custom_addons().is_empty());
+    assert!(host.scrape_all(&matrix_ids(), MediaKind::Movie, "x", None, None, None).await.is_empty());
+    assert!(mock.requests().is_empty(), "no addons configured means no addon traffic");
+
+    host.update_secrets(with_addons(secrets(), &[("aio", addon("https://aio.example.com/x"))]));
+    assert_eq!(host.active_addon_count(), 1);
+    assert_eq!(host.scrape_all(&matrix_ids(), MediaKind::Movie, "x", None, None, None).await.len(), 1);
+    host.update_secrets(secrets());
+    assert_eq!(host.active_addon_count(), 0);
+    assert!(host.scrape_all(&matrix_ids(), MediaKind::Movie, "x", None, None, None).await.is_empty());
+}
+
+type ParityRow = (String, Option<String>, Option<String>, Option<u32>, u64, u32);
+
+/// Fields both parsers must agree on. `cached` is excluded on purpose: the
+/// host ignores an addon's own cached marker (see `StremioAddon::scrape`).
+fn comparable(streams: &[StreamCandidate]) -> Vec<ParityRow> {
+    let mut rows: Vec<_> = streams
+        .iter()
+        .map(|s| (s.raw_title.clone(), s.filename.clone(), s.info_hash.clone(), s.file_idx, s.size_bytes, s.seeders))
+        .collect();
+    rows.sort();
+    rows
+}
+
+const PARITY_FIXTURES: [(&str, &str, &str); 4] = [
+    ("torrentio", "torrentio.strem.fun", "torrentio_movie.json"),
+    ("comet", "comet.elfhosted.com", "comet_movie.json"),
+    ("torz", "stremthru.13377001.xyz", "torz_movie.json"),
+    // Hand-written corner cases (blank titles, numeric strings, 📦 sizes,
+    // comma digits, negative/fractional fileIdx, url-only and empty hashes).
+    ("torrentio", "torrentio.strem.fun", "stremio_edge_cases.json"),
+];
+
+/// MoonBit `stremio.mbt` output per fixture, committed so the host parser is
+/// checked against it even where the MoonBit toolchain is not installed.
+/// Regenerate with `VELVET_UPDATE_GOLDEN=1 cargo test -p velvet-plugins
+/// --test plugin_host host_parser_matches_moonbit` (needs ./plugins/build.sh).
+fn golden_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stremio_golden.json")
+}
+
+fn golden() -> std::collections::BTreeMap<String, Vec<ParityRow>> {
+    serde_json::from_slice(&std::fs::read(golden_path()).unwrap()).unwrap()
+}
+
+/// Always runs: the host parser (through a configured custom addon) must
+/// reproduce the committed MoonBit output for every fixture.
+#[tokio::test]
+async fn host_parser_matches_committed_moonbit_golden_output() {
+    let golden = golden();
+    for (_, _, fixture_name) in PARITY_FIXTURES {
+        let dir = empty_plugin_dir();
+        let body = fixture(fixture_name);
+        let mock = MockTransport::new(move |_| Reply::raw(body.clone()));
+        let host = load(&dir, with_addons(secrets(), &[("mirror", addon("https://mirror.example.com/opts"))]), &mock).await;
+        let custom = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+        assert!(custom.iter().all(|s| s.direct_url.is_none() && !s.cached));
+        assert_eq!(comparable(&custom), golden[fixture_name], "{fixture_name}: host parser drifted from stremio.mbt golden");
+    }
+}
+
+/// The host parser must produce exactly what the MoonBit `stremio.mbt`
+/// parser produces for the same upstream body (provider id aside, and the
+/// host additionally never surfaces `direct_url`).
+#[tokio::test(flavor = "multi_thread")]
+async fn host_parser_matches_moonbit_stremio_parser_on_every_fixture() {
+    let update = std::env::var_os("VELVET_UPDATE_GOLDEN").is_some();
+    let mut generated = std::collections::BTreeMap::new();
+    for (plugin, upstream, fixture_name) in PARITY_FIXTURES {
+        let staged = staged!("dist" / "torrentio", "dist" / "comet", "dist" / "torz");
+        let body = fixture(fixture_name);
+        let mock = MockTransport::new(move |req| match req.url.host_str() {
+            Some(h) if h == upstream || h == "mirror.example.com" => Reply::raw(body.clone()),
+            _ => Reply::status(404, "{}"),
+        });
+        let host = load(&staged, secrets(), &mock).await;
+        let builtin: Vec<_> = host
+            .scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None)
+            .await
+            .into_iter()
+            .filter(|s| s.provider == plugin)
+            .collect();
+        assert!(!builtin.is_empty(), "{plugin}");
+
+        host.update_secrets(with_addons(secrets(), &[("mirror", addon("https://mirror.example.com/opts/manifest.json"))]));
+        host.set_builtin_scrapers(false);
+        let before = mock.requests().len();
+        let custom = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+        let sent = &mock.requests()[before..];
+        assert_eq!(sent.len(), 1, "builtin scrapers disabled: only the addon is queried");
+        assert_eq!(sent[0].url.host_str(), Some("mirror.example.com"));
+        assert!(custom.iter().all(|s| s.provider == "mirror" && s.direct_url.is_none()));
+        assert_eq!(comparable(&custom), comparable(&builtin), "{fixture_name}: host parser drifted from stremio.mbt");
+        generated.insert(fixture_name.to_string(), comparable(&builtin));
+    }
+    if update {
+        std::fs::write(golden_path(), serde_json::to_vec_pretty(&generated).unwrap()).unwrap();
+    } else {
+        assert_eq!(generated, golden(), "stremio.mbt output changed: regenerate tests/fixtures/stremio_golden.json");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn builtin_scrapers_and_custom_addons_resolve_in_parallel() {
+    let staged = staged!("dist" / "torrentio", "dist" / "comet", "dist" / "torz");
+    let mock = MockTransport::new(|req| match req.url.host_str() {
+        Some("torrentio.strem.fun") => Reply::raw(fixture("torrentio_movie.json")).after(400),
+        Some("stremthru.13377001.xyz") => Reply::raw(fixture("torz_movie.json")).after(400),
+        Some("comet.elfhosted.com") => Reply::raw(fixture("comet_movie.json")).after(400),
+        Some("aio.example.com") => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 7)]})).after(400),
+        _ => Reply::status(404, "{}"),
+    });
+    let host = load(&staged, with_addons(secrets(), &[("aio", addon("https://aio.example.com/x"))]), &mock).await;
+    let started = Instant::now();
+    let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(1_100), "builtin + custom must run concurrently ({elapsed:?})");
+    assert_eq!(streams.len(), 13, "12 builtin + 1 addon");
+    assert!(streams.iter().any(|s| s.provider == "aio"));
+    assert_no_addon_secret("merged", &serde_json::to_string(&streams).unwrap());
 }

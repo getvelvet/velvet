@@ -1,14 +1,20 @@
 use super::*;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use velvet_plugins::{KNOWN_SLOTS, is_known_slot, secret_for_slot};
+use velvet_plugins::{
+    AddonError, AddonUrl, KNOWN_SLOTS, MAX_ADDON_TIMEOUT_MS, MAX_ADDONS, MIN_ADDON_TIMEOUT_MS,
+    NetworkScope, StreamSample, addon_id_from_name, addon_timeout, is_known_slot,
+    is_reserved_addon_id, normalize_addon_url, sanitize_label, secret_for_slot, valid_addon_id,
+};
 use velvet_proto::{
-    ConnectedDeviceSummary, DeviceAuthPollRequest, DeviceAuthPollResponse, DeviceAuthStartRequest,
-    DeviceAuthStartResponse, DeviceProfilePatchRequest, DiagnosticPlugin, DiagnosticsReport,
-    ProviderSlotStatus, ProviderStatus, SetupSecretUpdateRequest, SetupSecretUpdateResponse,
-    SetupStatusResponse, SetupTokenResponse, SetupValidateRequest, SetupValidateResponse,
+    AddonInfo, ConnectedDeviceSummary, DeviceAuthPollRequest, DeviceAuthPollResponse,
+    DeviceAuthStartRequest, DeviceAuthStartResponse, DeviceProfilePatchRequest, DiagnosticPlugin,
+    DiagnosticsReport, ProviderSlotStatus, ProviderStatus, SetupAddonUpdateRequest,
+    SetupAddonUpdateResponse, SetupAddonValidateRequest, SetupAddonValidateResponse,
+    SetupAddonsResponse, SetupSecretUpdateRequest, SetupSecretUpdateResponse, SetupStatusResponse,
+    SetupTokenResponse, SetupValidateRequest, SetupValidateResponse,
 };
 
-use crate::{providers, setup::DeviceAuthError};
+use crate::{AddonChange, AddonChangeError, providers, setup::DeviceAuthError};
 
 pub(crate) const SETUP_HEADER: header::HeaderName =
     header::HeaderName::from_static("x-velvet-setup-token");
@@ -27,6 +33,8 @@ pub(super) fn routes() -> Router<Arc<BrainState>> {
         .route("/api/v1/setup/validate", post(validate_secret))
         .route("/api/v1/setup/auth/{provider}/start", post(auth_start))
         .route("/api/v1/setup/auth/{provider}/poll", post(auth_poll))
+        .route("/api/v1/setup/addons", get(list_addons).post(update_addon))
+        .route("/api/v1/setup/addons/validate", post(validate_addon))
         .route("/api/v1/admin/reload", post(reload))
 }
 
@@ -126,6 +134,21 @@ async fn index() -> Json<serde_json::Value> {
             "Poll device authorization",
         ),
         (
+            "GET",
+            "/api/v1/setup/addons",
+            "Custom Stremio addons (id, label, origin; never URLs)",
+        ),
+        (
+            "POST",
+            "/api/v1/setup/addons",
+            "Add, update, or remove a public custom Stremio addon",
+        ),
+        (
+            "POST",
+            "/api/v1/setup/addons/validate",
+            "Check a custom addon's manifest and sample its streams",
+        ),
+        (
             "POST",
             "/api/v1/admin/reload",
             "Reload credentials from disk",
@@ -139,7 +162,7 @@ async fn index() -> Json<serde_json::Value> {
         "api_version": "v1",
         "capabilities": ["diagnostics", "provider_probes", "secret_hot_reload", "setup_tokens",
             "device_code_auth", "device_profiles", "device_telemetry", "embedded_remote", "mdns",
-            "ws_tickets", "tv_enrollment"],
+            "ws_tickets", "tv_enrollment", "custom_addons"],
         "routes": routes
             .into_iter()
             .map(|(method, path, description)| json!({ "method": method, "path": path, "description": description }))
@@ -157,6 +180,10 @@ pub(super) fn scoped_access(method: &Method, path: &str) -> Option<Access> {
     match (method, path) {
         (_, "/api/v1/setup/token") => Some(Access::Token),
         (_, "/api/v1/diagnostics" | "/api/v1/admin/reload") => Some(Access::SetupToken),
+        // Addon URLs are secrets that receive every title watched and can
+        // inject streams, and validation makes outbound requests: never
+        // reachable through the open first-run LAN path.
+        (_, "/api/v1/setup/addons" | "/api/v1/setup/addons/validate") => Some(Access::SetupToken),
         (&Method::GET | &Method::HEAD, "/api/v1/devices") => Some(Access::SetupToken),
         (&Method::POST, p)
             if p.starts_with("/api/v1/devices/") && p.ends_with("/profile") =>
@@ -397,6 +424,13 @@ async fn diagnostics(
             inputs,
         )
     };
+    let addons = async {
+        if query.probe == 1 {
+            state.plugins.probe_addons().await
+        } else {
+            state.plugins.custom_addons()
+        }
+    };
     let slots = futures::future::join_all(inputs.into_iter().map(|(spec, configured, probe)| {
         let http = &state.provider_http;
         async move {
@@ -415,8 +449,8 @@ async fn diagnostics(
                 status,
             }
         }
-    }))
-    .await;
+    }));
+    let (slots, addons) = tokio::join!(slots, addons);
     let pairing = state.pairing_info();
     Ok(Json(DiagnosticsReport {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -441,6 +475,8 @@ async fn diagnostics(
         slots,
         devices: state.hub.list_devices(),
         recent_resolves: state.resolve_traces(),
+        builtin_scrapers: state.plugins.builtin_scrapers_enabled(),
+        addons,
     }))
 }
 
@@ -690,6 +726,267 @@ fn auth_error(err: DeviceAuthError) -> ApiError {
         ),
         DeviceAuthError::Storage => internal("could not save authorized credential"),
     }
+}
+
+async fn list_addons(State(state): State<Arc<BrainState>>) -> Json<SetupAddonsResponse> {
+    Json(SetupAddonsResponse {
+        builtin_scrapers: state.plugins.builtin_scrapers_enabled(),
+        max_addons: MAX_ADDONS,
+        addons: state.plugins.custom_addons(),
+    })
+}
+
+fn invalid_addon(message: impl std::fmt::Display) -> ApiError {
+    coded_error(
+        StatusCode::BAD_REQUEST,
+        "INVALID_ADDON",
+        message,
+        Some("Paste the addon's https manifest or stremio:// install link. LAN addons are added on the brain host with velvet-brain addon add."),
+    )
+}
+
+fn addon_change_error(err: anyhow::Error) -> ApiError {
+    match err.downcast_ref::<AddonChangeError>() {
+        Some(AddonChangeError::NotFound) => coded_error(
+            StatusCode::NOT_FOUND,
+            "ADDON_NOT_FOUND",
+            "no custom addon has this id",
+            Some("See GET /api/v1/setup/addons for configured addons."),
+        ),
+        Some(AddonChangeError::ManagedOnHost) => coded_error(
+            StatusCode::CONFLICT,
+            "ADDON_MANAGED_ON_HOST",
+            "this addon is managed on the brain host",
+            Some("Edit secrets.toml or the VELVET_ADDON_* environment on the brain host, or use velvet-brain addon."),
+        ),
+        Some(AddonChangeError::Limit) => coded_error(
+            StatusCode::CONFLICT,
+            "ADDON_LIMIT",
+            format!("at most {MAX_ADDONS} custom addons are supported"),
+            Some("Remove an addon first."),
+        ),
+        Some(AddonChangeError::MissingUrl) => invalid_addon("a new addon needs a URL"),
+        None => internal("could not update addons"),
+    }
+}
+
+fn addon_validation_error(err: AddonError) -> ApiError {
+    let (status, hint) = match err.provider_status() {
+        ProviderStatus::Unreachable => (
+            StatusCode::BAD_GATEWAY,
+            "Check that the addon is online and reachable from the brain, then retry.",
+        ),
+        _ => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Copy the manifest link from the addon's configure page.",
+        ),
+    };
+    coded_error(status, "VALIDATION_FAILED", format!("addon check failed: {err}"), Some(hint))
+}
+
+fn rate_limited() -> ApiError {
+    coded_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "RATE_LIMITED",
+        "too many addon checks",
+        Some("Wait a minute before checking again."),
+    )
+}
+
+/// Advice when a sample scrape shows the addon only returns debrid playback
+/// links, which Velvet ignores.
+fn debrid_only_warning(sample: &StreamSample) -> Option<String> {
+    (sample.streams > 0 && sample.torrents == 0).then(|| {
+        format!(
+            "This addon returned {} streams but none are torrents. Velvet resolves streams through its own debrid accounts, so set the addon to P2P/torrent mode.",
+            sample.streams
+        )
+    })
+}
+
+fn checked_addon_id(id: &str) -> Result<String, ApiError> {
+    let id = id.trim();
+    if !valid_addon_id(id) {
+        return Err(invalid_addon("addon id must be 1-32 lowercase letters, digits, or dashes"));
+    }
+    Ok(id.to_string())
+}
+
+fn public_addon_url(raw: &str) -> Result<AddonUrl, ApiError> {
+    // Caller-supplied URLs are always public scope: LAN addons are host-only.
+    normalize_addon_url(raw, NetworkScope::Public).map_err(invalid_addon)
+}
+
+async fn update_addon(
+    State(state): State<Arc<BrainState>>,
+    payload: Result<Json<SetupAddonUpdateRequest>, JsonRejection>,
+) -> Result<Json<SetupAddonUpdateResponse>, ApiError> {
+    let request = payload_body(payload)?;
+    let persist = request.persist;
+    if request.clear {
+        if request.url.is_some() || request.name.is_some() || request.timeout_ms.is_some() {
+            return Err(invalid_addon("send only the id with clear=true"));
+        }
+        let id = checked_addon_id(request.id.as_deref().unwrap_or_default())?;
+        return run_addon_change(state, id, AddonChange::Remove, persist, None, None).await;
+    }
+    let url = request.url.as_deref().map(public_addon_url).transpose()?;
+    if let Some(ms) = request.timeout_ms
+        && !(MIN_ADDON_TIMEOUT_MS..=MAX_ADDON_TIMEOUT_MS).contains(&ms)
+    {
+        return Err(invalid_addon(format!(
+            "timeout_ms must be between {MIN_ADDON_TIMEOUT_MS} and {MAX_ADDON_TIMEOUT_MS}"
+        )));
+    }
+    let name = request.name.as_deref().and_then(sanitize_label);
+    let mut id = match request.id.as_deref() {
+        Some(id) => Some(checked_addon_id(id)?),
+        None => name.as_deref().and_then(addon_id_from_name),
+    };
+    let existing = id.as_deref().and_then(|id| state.configured_addon(id));
+    if existing.as_ref().is_some_and(|addon| addon.managed_on_host()) {
+        return Err(addon_change_error(AddonChangeError::ManagedOnHost.into()));
+    }
+    if url.is_none() && existing.is_none() {
+        return Err(invalid_addon("a new addon needs a URL"));
+    }
+    let mut manifest_name = None;
+    let mut warning = None;
+    let validated = if request.validate {
+        if !state.allow_addon_probe() {
+            return Err(rate_limited());
+        }
+        let timeout = addon_timeout(request.timeout_ms.or(existing.as_ref().and_then(|a| a.timeout_ms)));
+        match (&url, id.as_deref()) {
+            (Some(url), _) => {
+                let probe = state
+                    .plugins
+                    .probe_addon_url(url, NetworkScope::Public)
+                    .await
+                    .map_err(addon_validation_error)?;
+                manifest_name = probe.name;
+                if let Ok(sample) = state.plugins.sample_addon_url(url, NetworkScope::Public, timeout).await {
+                    warning = debrid_only_warning(&sample);
+                }
+            }
+            (None, Some(id)) => {
+                let info = state.plugins.probe_addon(id).await;
+                match info.map(|info| info.status) {
+                    Some(ProviderStatus::Ok) => {}
+                    Some(ProviderStatus::Unreachable) => {
+                        return Err(addon_validation_error(AddonError::Network));
+                    }
+                    _ => return Err(addon_validation_error(AddonError::NotStremioAddon)),
+                }
+            }
+            (None, None) => unreachable!("a new addon without a URL was rejected above"),
+        }
+        Some(true)
+    } else {
+        None
+    };
+    if id.is_none() {
+        id = manifest_name.as_deref().and_then(addon_id_from_name);
+    }
+    let id = id.ok_or_else(|| invalid_addon("send a name for this addon"))?;
+    let plugin_ids: Vec<String> = state.plugins.loaded_plugins().into_iter().map(|p| p.id).collect();
+    if is_reserved_addon_id(&id) || plugin_ids.contains(&id) {
+        return Err(invalid_addon("addon id collides with a bundled provider; choose another name"));
+    }
+    let name = name.or_else(|| if existing.is_none() { manifest_name.clone() } else { None });
+    let change = AddonChange::Upsert {
+        url: url.map(|url| url.expose_secret().to_string()),
+        name,
+        timeout_ms: request.timeout_ms,
+    };
+    run_addon_change(state, id, change, persist, validated, warning).await
+}
+
+async fn run_addon_change(
+    state: Arc<BrainState>,
+    id: String,
+    change: AddonChange,
+    persist: bool,
+    validated: Option<bool>,
+    warning: Option<String>,
+) -> Result<Json<SetupAddonUpdateResponse>, ApiError> {
+    let removed = matches!(change, AddonChange::Remove);
+    // Finish the write even if the HTTP client disconnects mid-request.
+    tokio::spawn(async move {
+        let state_for_write = state.clone();
+        let id_for_write = id.clone();
+        tokio::task::spawn_blocking(move || state_for_write.change_addon(&id_for_write, change, persist))
+            .await
+            .map_err(|_| internal("could not update addons"))?
+            .map_err(addon_change_error)?;
+        let addon = if removed {
+            None
+        } else {
+            state.plugins.custom_addons().into_iter().find(|a| a.id == id)
+        };
+        Ok(Json(SetupAddonUpdateResponse {
+            id,
+            addon,
+            removed,
+            persisted: persist,
+            validated,
+            warning,
+        }))
+    })
+    .await
+    .map_err(|_| internal("could not update addons"))?
+}
+
+async fn validate_addon(
+    State(state): State<Arc<BrainState>>,
+    payload: Result<Json<SetupAddonValidateRequest>, JsonRejection>,
+) -> Result<Json<SetupAddonValidateResponse>, ApiError> {
+    let request = payload_body(payload)?;
+    let target = match (request.id.as_deref(), request.url.as_deref()) {
+        (Some(id), None) => Ok(checked_addon_id(id)?),
+        (None, Some(url)) => Err(public_addon_url(url)?),
+        _ => return Err(invalid_addon("send either id or url")),
+    };
+    if let Ok(id) = &target
+        && !state.plugins.custom_addons().iter().any(|a| &a.id == id)
+    {
+        return Err(addon_change_error(AddonChangeError::NotFound.into()));
+    }
+    if !state.allow_addon_probe() {
+        return Err(rate_limited());
+    }
+    let (id, status, problem, manifest_name, sample) = match target {
+        Ok(id) => {
+            let info: Option<AddonInfo> = state.plugins.probe_addon(&id).await;
+            let info = info.ok_or_else(|| addon_change_error(AddonChangeError::NotFound.into()))?;
+            let sample = match info.status {
+                ProviderStatus::Ok => state.plugins.sample_addon(&id).await.and_then(Result::ok),
+                _ => None,
+            };
+            (Some(id), info.status, info.problem, None, sample)
+        }
+        Err(url) => match state.plugins.probe_addon_url(&url, NetworkScope::Public).await {
+            Ok(probe) => {
+                let sample = state
+                    .plugins
+                    .sample_addon_url(&url, NetworkScope::Public, addon_timeout(None))
+                    .await
+                    .ok();
+                (None, ProviderStatus::Ok, None, probe.name, sample)
+            }
+            Err(err) => (None, err.provider_status(), Some(err.to_string()), None, None),
+        },
+    };
+    Ok(Json(SetupAddonValidateResponse {
+        id,
+        valid: status == ProviderStatus::Ok,
+        status,
+        problem,
+        manifest_name,
+        sample_streams: sample.map(|s| s.streams),
+        sample_torrents: sample.map(|s| s.torrents),
+        warning: sample.as_ref().and_then(debrid_only_warning),
+    }))
 }
 
 fn payload_body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {

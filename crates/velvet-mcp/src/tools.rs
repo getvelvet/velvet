@@ -279,6 +279,24 @@ fn next_steps(report: &Value) -> ToolResult<Vec<String>> {
     if slots.iter().any(|s| s["status"] == "unchecked") {
         steps.push("Run velvet_doctor with probe enabled to check configured providers.".into())
     }
+    // Custom Stremio addons: report by id only. Agents never handle addon
+    // URLs (they embed debrid keys); the user re-enters them in the browser.
+    let addons = report["addons"].as_array().map(Vec::as_slice).unwrap_or_default();
+    for addon in addons {
+        let Some(id) = addon["id"].as_str() else { continue };
+        match addon["status"].as_str() {
+            Some("invalid") => steps.push(format!(
+                "Custom addon {id} is misconfigured; ask the user to fix its URL via velvet_get_setup_url (LAN addons: velvet-brain addon add on the brain host)."
+            )),
+            Some("unreachable") => steps.push(format!(
+                "Check that custom addon {id} is online, then retry velvet_doctor with probe enabled."
+            )),
+            _ => {}
+        }
+    }
+    if report["builtin_scrapers"] == false && !addons.iter().any(|a| a["status"] != "invalid") {
+        steps.push("No stream scrapers are enabled: re-enable scrapers.builtin or add a custom addon via velvet_get_setup_url.".into())
+    }
     if report["devices"].as_array().is_some_and(Vec::is_empty) {
         steps.push("Open Velvet on the TV and connect it to this brain.".into())
     }

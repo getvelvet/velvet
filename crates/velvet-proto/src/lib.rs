@@ -585,6 +585,112 @@ pub struct DiagnosticsReport {
     pub slots: Vec<ProviderSlotStatus>,
     pub devices: Vec<ConnectedDeviceSummary>,
     pub recent_resolves: Vec<ResolveTrace>,
+    /// Whether the bundled public scraper plugins run (`[scrapers] builtin`).
+    #[serde(default = "default_true")]
+    pub builtin_scrapers: bool,
+    /// User-configured Stremio addons (display-safe view, never the URL).
+    #[serde(default)]
+    pub addons: Vec<AddonInfo>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Display-safe view of a user-configured Stremio-protocol scraper addon.
+///
+/// Addon URLs routinely embed debrid API keys or private config blobs in the
+/// path, so this never carries the path, query, or any token: only the id,
+/// the user's label, and the `scheme://host[:port]` origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddonInfo {
+    pub id: String,
+    pub name: String,
+    /// `scheme://host[:port]`, or `None` when the configured URL is invalid.
+    pub origin: Option<String>,
+    /// Host-only opt-in that lets the addon reach LAN/loopback addresses.
+    pub private_network: bool,
+    /// Configured through `VELVET_ADDON_*` environment variables.
+    pub from_env: bool,
+    /// Only the brain host can change it (private-network or env addons).
+    pub managed_on_host: bool,
+    pub timeout_ms: u64,
+    pub status: ProviderStatus,
+    /// Fixed description of a configuration problem; never echoes the URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupAddonsResponse {
+    pub builtin_scrapers: bool,
+    pub max_addons: usize,
+    pub addons: Vec<AddonInfo>,
+}
+
+/// Create, update, or remove a custom addon. `url` is a secret: it is stored
+/// in `secrets.toml` and never returned by any endpoint.
+#[derive(Default, Deserialize, Serialize)]
+pub struct SetupAddonUpdateRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default = "default_true")]
+    pub validate: bool,
+    #[serde(default = "default_persist")]
+    pub persist: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupAddonUpdateResponse {
+    pub id: String,
+    pub addon: Option<AddonInfo>,
+    pub removed: bool,
+    pub persisted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validated: Option<bool>,
+    /// Non-fatal advice, e.g. the addon only returns debrid playback links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Check a configured addon (`id`) or a candidate URL (`url`, a secret)
+/// by fetching its `manifest.json`.
+#[derive(Default, Deserialize, Serialize)]
+pub struct SetupAddonValidateRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupAddonValidateResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub valid: bool,
+    pub status: ProviderStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// Sanitized `name` from the addon manifest, to prefill a label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_name: Option<String>,
+    /// Streams in a sample scrape of a well-known title, and how many of
+    /// them are torrents Velvet can resolve (the rest are ignored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_streams: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_torrents: Option<usize>,
+    /// Non-fatal advice, e.g. the addon only returns debrid playback links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -12,13 +12,18 @@
 //!   the host injects the secret only for that slot's own domain and only for
 //!   plugins whose *implemented world* grants the slot's role. Any echo of a
 //!   secret in responses or errors is redacted before it reaches the guest.
+//! - User-configured Stremio addons (whose URLs are secrets) are scraped by a
+//!   host-side client ([`addons`]) next to the Wasm scrapers, so their URLs
+//!   never enter plugin memory either.
 
+mod addons;
 mod bindings;
 mod policy;
 mod transport;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
@@ -28,17 +33,24 @@ use sha2::Digest;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use velvet_proto::{
-    AdaptivePalette, ExternalIds, MediaItem, MediaKind, OpticalAudioBadge, ParsedRelease, StreamCandidate,
+    AdaptivePalette, AddonInfo, ExternalIds, MediaItem, MediaKind, OpticalAudioBadge, ParsedRelease, ProviderStatus,
+    StreamCandidate,
 };
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{
     Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store, StoreLimits, StoreLimitsBuilder,
 };
 
+use addons::StremioAddon;
+pub use addons::{
+    AddonError, AddonSecret, AddonUrl, AddonUrlError, DEFAULT_ADDON_TIMEOUT, MAX_ADDON_TIMEOUT_MS, MAX_ADDONS,
+    MIN_ADDON_TIMEOUT_MS, ManifestProbe, NetworkScope, StreamSample, addon_id_from_name, addon_timeout, is_reserved_addon_id,
+    normalize_addon_url, sanitize_label, valid_addon_id,
+};
 use bindings::{catalog, debrid, scraper, wit_http, wit_types};
 pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
 pub use transport::{
-    HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, OutboundResponse, ReqwestTransport,
+    ADDON_POLICY_REFUSAL, HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, OutboundResponse, ReqwestTransport,
 };
 
 /// Per-plugin budget for one scrape fan-out; a slow scraper never stalls playback.
@@ -88,6 +100,10 @@ pub struct SecretConfig {
     pub realdebrid_api_key: Option<String>,
     #[serde(default)]
     pub extra_slots: HashMap<String, String>,
+    /// User-configured Stremio addons by id (`[addons.<id>]` in
+    /// `secrets.toml`). The URLs are secrets.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub addons: BTreeMap<String, AddonSecret>,
 }
 
 impl std::fmt::Debug for SecretConfig {
@@ -121,6 +137,33 @@ struct HostContext {
     secrets: SecretConfig,
     transport: Arc<dyn HttpTransport>,
     redactions: Vec<Vec<u8>>,
+}
+
+/// Transports for custom addons, one per [`NetworkScope`].
+#[derive(Clone)]
+struct AddonTransports {
+    public: Arc<dyn HttpTransport>,
+    private: Arc<dyn HttpTransport>,
+}
+
+impl AddonTransports {
+    fn production() -> Result<Self> {
+        Ok(Self {
+            public: Arc::new(ReqwestTransport::for_addons(NetworkScope::Public)?),
+            private: Arc::new(ReqwestTransport::for_addons(NetworkScope::PrivateOptIn)?),
+        })
+    }
+
+    fn shared(transport: Arc<dyn HttpTransport>) -> Self {
+        Self { public: transport.clone(), private: transport }
+    }
+
+    fn for_scope(&self, scope: NetworkScope) -> Arc<dyn HttpTransport> {
+        match scope {
+            NetworkScope::Public => self.public.clone(),
+            NetworkScope::PrivateOptIn => self.private.clone(),
+        }
+    }
 }
 
 struct PluginState {
@@ -223,6 +266,10 @@ struct PluginRoutes {
     catalogs: Arc<[Arc<LoadedPlugin>]>,
     /// Configured debrid plugins in load order.
     debrids: Arc<[Arc<LoadedPlugin>]>,
+    /// Validated custom Stremio addons, sorted by id.
+    addons: Arc<[Arc<StremioAddon>]>,
+    /// Display-safe entry for every configured addon (valid or not).
+    addon_listing: Arc<[AddonInfo]>,
 }
 
 struct Inner {
@@ -236,6 +283,9 @@ struct Inner {
     routes: RwLock<Arc<PluginRoutes>>,
     ticker: Arc<EpochTicker>,
     call_permits: Arc<Semaphore>,
+    addon_transports: AddonTransports,
+    /// `[scrapers] builtin`: run the bundled Wasm scrapers.
+    builtin_scrapers: AtomicBool,
 }
 
 impl Drop for Inner {
@@ -378,7 +428,14 @@ impl Inner {
             .filter(|p| matches!(p.kind, PluginKind::Debrid(_)) && slot_configured(&p.info.id, secrets))
             .cloned()
             .collect();
-        PluginRoutes { catalogs: catalogs.into(), debrids: debrids.into() }
+        let plugin_ids: HashSet<String> = self.plugins.iter().map(|p| p.info.id.clone()).collect();
+        let addons = addons::resolve_addons(&secrets.addons, &plugin_ids);
+        PluginRoutes {
+            catalogs: catalogs.into(),
+            debrids: debrids.into(),
+            addons: addons.active.into(),
+            addon_listing: addons.listing.into(),
+        }
     }
 }
 
@@ -448,19 +505,20 @@ impl PluginHost {
     /// transport, without a precompiled-artifact cache.
     pub async fn load_from_dir(dir: &Path, secrets: SecretConfig) -> Result<Self> {
         let transport = Arc::new(ReqwestTransport::new()?);
-        Self::load_with_options(dir, secrets, transport, None).await
+        Self::load_inner(dir, secrets, transport, AddonTransports::production()?, None).await
     }
 
     /// Like [`PluginHost::load_from_dir`], caching Cranelift output as
     /// `.cwasm` files in `cache_dir` so warm restarts compile nothing.
     pub async fn load_from_dir_cached(dir: &Path, cache_dir: &Path, secrets: SecretConfig) -> Result<Self> {
         let transport = Arc::new(ReqwestTransport::new()?);
-        Self::load_with_options(dir, secrets, transport, Some(cache_dir.to_path_buf())).await
+        Self::load_inner(dir, secrets, transport, AddonTransports::production()?, Some(cache_dir.to_path_buf())).await
     }
 
     /// Like [`PluginHost::load_from_dir`] but with an injected transport —
     /// used by tests to serve deterministic upstream responses. Allowlists,
-    /// SSRF guards, credential injection and redaction still apply.
+    /// SSRF guards, credential injection and redaction still apply. Custom
+    /// addons use the same transport (their URL scope checks still apply).
     pub async fn load_from_dir_with_transport(
         dir: &Path,
         secrets: SecretConfig,
@@ -477,6 +535,17 @@ impl PluginHost {
         dir: &Path,
         secrets: SecretConfig,
         transport: Arc<dyn HttpTransport>,
+        cache_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let addon_transports = AddonTransports::shared(transport.clone());
+        Self::load_inner(dir, secrets, transport, addon_transports, cache_dir).await
+    }
+
+    async fn load_inner(
+        dir: &Path,
+        secrets: SecretConfig,
+        transport: Arc<dyn HttpTransport>,
+        addon_transports: AddonTransports,
         cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
         let engine = build_engine()?;
@@ -503,6 +572,8 @@ impl PluginHost {
             routes: RwLock::default(),
             ticker,
             call_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_GUEST_CALLS)),
+            addon_transports,
+            builtin_scrapers: AtomicBool::new(true),
         };
 
         let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
@@ -743,8 +814,10 @@ impl PluginHost {
         Ok(out)
     }
 
-    /// Fan out to every scraper in parallel. Each scraper gets [`SCRAPE_TIMEOUT`];
-    /// late or failing scrapers are dropped (logged) without delaying the rest.
+    /// Fan out to every scraper in parallel: the bundled Wasm scrapers (unless
+    /// `[scrapers] builtin = false`), each under [`SCRAPE_TIMEOUT`], and every
+    /// custom Stremio addon, each under its own timeout. Late or failing
+    /// sources are dropped (logged by id) without delaying the rest.
     pub async fn scrape_all(
         &self,
         ids: &ExternalIds,
@@ -765,68 +838,262 @@ impl PluginHost {
                 _ => None,
             },
         });
-        let outcomes = self
-            .fan_out(&self.inner.scrapers, SCRAPE_TIMEOUT, move |plugin, mut store| {
-                let query = query.clone();
-                async move {
-                    let PluginKind::Scraper(pre) = &plugin.kind else { unreachable!() };
-                    let inst = pre.instantiate_async(&mut store).await?;
-                    let res = inst
-                        .velvet_provider_scraper_provider()
-                        .call_scrape(&mut store, &query)
-                        .await?;
-                    Ok(res.map(|mut streams| {
-                        streams.truncate(MAX_GUEST_LIST_ITEMS);
-                        streams
-                    }))
-                }
-            })
-            .await;
+        let builtin: &[Arc<LoadedPlugin>] = if self.builtin_scrapers_enabled() { &self.inner.scrapers } else { &[] };
+        let wasm = self.fan_out(builtin, SCRAPE_TIMEOUT, move |plugin, mut store| {
+            let query = query.clone();
+            async move {
+                let PluginKind::Scraper(pre) = &plugin.kind else { unreachable!() };
+                let inst = pre.instantiate_async(&mut store).await?;
+                let res = inst
+                    .velvet_provider_scraper_provider()
+                    .call_scrape(&mut store, &query)
+                    .await?;
+                Ok(res.map(|mut streams| {
+                    streams.truncate(MAX_GUEST_LIST_ITEMS);
+                    streams
+                }))
+            }
+        });
+        let custom = self.scrape_addons(ids.imdb.as_deref(), kind, season, episode);
+        let (mut outcomes, custom) = tokio::join!(wasm, custom);
+        outcomes.extend(custom);
+        merge_scrape_outcomes(outcomes)
+    }
 
-        let mut out: Vec<StreamCandidate> = Vec::new();
-        let mut index: HashMap<(String, Option<u32>), usize> = HashMap::new();
-        for (plugin_id, elapsed_ms, outcome) in outcomes {
-            tracing::debug!(
-                plugin = %plugin_id,
-                elapsed_ms,
-                ok = outcome.is_ok(),
-                "scrape finished"
-            );
-            let streams = match outcome {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(plugin = %plugin_id, error = %e, "scraper failed");
-                    continue;
+    /// Scrape every configured custom addon concurrently, each under its own
+    /// timeout. Outcomes come back in addon (id) order.
+    async fn scrape_addons(
+        &self,
+        imdb: Option<&str>,
+        kind: MediaKind,
+        season: Option<u16>,
+        episode: Option<u16>,
+    ) -> Vec<ScrapeOutcome> {
+        let addons = self.inner.routes().addons.clone();
+        if addons.is_empty() {
+            return Vec::new();
+        }
+        let target = match addons::stremio_target(imdb, kind, season, episode) {
+            Ok(target) => Arc::new(target),
+            Err(err) => return addons.iter().map(|a| (a.id.clone(), 0, Err(format!("{}: {err}", a.id)))).collect(),
+        };
+        let mut set = JoinSet::new();
+        for (order, addon) in addons.iter().cloned().enumerate() {
+            let transport = self.inner.addon_transports.for_scope(addon.scope);
+            let target = target.clone();
+            set.spawn(async move {
+                let started = std::time::Instant::now();
+                let res = addon.scrape(transport.as_ref(), &target).await.map_err(|e| format!("{}: {e}", addon.id));
+                (order, addon.id.clone(), started.elapsed().as_millis() as u64, res)
+            });
+        }
+        let mut outcomes = Vec::with_capacity(addons.len());
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(outcome) => outcomes.push(outcome),
+                // A JoinError's text can include a panic message: keep it out.
+                Err(_) => outcomes.push((usize::MAX, "<addon>".into(), 0, Err("addon task failed".into()))),
+            }
+        }
+        outcomes.sort_by_key(|(order, ..)| *order);
+        outcomes.into_iter().map(|(_, id, elapsed, res)| (id, elapsed, res)).collect()
+    }
+
+    /// Enable or disable the bundled Wasm scrapers (`[scrapers] builtin`).
+    /// Custom addons are unaffected.
+    pub fn set_builtin_scrapers(&self, enabled: bool) {
+        self.inner.builtin_scrapers.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn builtin_scrapers_enabled(&self) -> bool {
+        self.inner.builtin_scrapers.load(Ordering::Relaxed)
+    }
+
+    /// Number of bundled Wasm scraper plugins loaded.
+    pub fn builtin_scraper_count(&self) -> usize {
+        self.inner.scrapers.len()
+    }
+
+    /// Number of custom addons that will be scraped.
+    pub fn active_addon_count(&self) -> usize {
+        self.inner.routes().addons.len()
+    }
+
+    /// Display-safe listing of every configured custom addon (never URLs).
+    pub fn custom_addons(&self) -> Vec<AddonInfo> {
+        self.inner.routes().addon_listing.to_vec()
+    }
+
+    /// Probe every configured addon's manifest concurrently.
+    pub async fn probe_addons(&self) -> Vec<AddonInfo> {
+        let routes = self.inner.routes();
+        let probes = routes.addons.iter().map(|addon| {
+            let transport = self.inner.addon_transports.for_scope(addon.scope);
+            async move {
+                let status = match addons::probe_manifest(transport.as_ref(), &addon.url, addon.scope).await {
+                    Ok(_) => ProviderStatus::Ok,
+                    Err(err) => err.provider_status(),
+                };
+                (addon.id.clone(), status)
+            }
+        });
+        let statuses: HashMap<String, ProviderStatus> = futures::future::join_all(probes).await.into_iter().collect();
+        routes
+            .addon_listing
+            .iter()
+            .cloned()
+            .map(|mut info| {
+                if let Some(status) = statuses.get(&info.id) {
+                    info.status = *status;
                 }
+                info
+            })
+            .collect()
+    }
+
+    /// Probe one configured addon; `None` when no addon has this id.
+    pub async fn probe_addon(&self, id: &str) -> Option<AddonInfo> {
+        let routes = self.inner.routes();
+        let mut info = routes.addon_listing.iter().find(|a| a.id == id)?.clone();
+        if let Some(addon) = routes.addons.iter().find(|a| a.id == id) {
+            let transport = self.inner.addon_transports.for_scope(addon.scope);
+            info.status = match addons::probe_manifest(transport.as_ref(), &addon.url, addon.scope).await {
+                Ok(_) => ProviderStatus::Ok,
+                Err(err) => err.provider_status(),
             };
-            for raw in streams {
-                let Some(candidate) = stream_candidate_from_wit(&plugin_id, raw) else { continue };
-                let key = (
-                    candidate.info_hash.clone().or_else(|| candidate.direct_url.clone()).unwrap_or_default(),
-                    candidate.file_idx,
-                );
-                match index.get(&key) {
-                    Some(&i) => {
-                        let existing = &mut out[i];
-                        existing.seeders = existing.seeders.max(candidate.seeders);
-                        if existing.size_bytes == 0 {
-                            existing.size_bytes = candidate.size_bytes;
-                        }
-                        existing.cached |= candidate.cached;
-                        if existing.filename.is_none() {
-                            existing.filename = candidate.filename;
-                        }
+        }
+        Some(info)
+    }
+
+    /// Validate a candidate addon URL (not yet configured) by fetching its
+    /// manifest under `scope`.
+    pub async fn probe_addon_url(&self, url: &AddonUrl, scope: NetworkScope) -> Result<ManifestProbe, AddonError> {
+        let transport = self.inner.addon_transports.for_scope(scope);
+        addons::probe_manifest(transport.as_ref(), url, scope).await
+    }
+
+    /// Sample a configured addon (see [`PluginHost::sample_addon_url`]);
+    /// `None` when no active addon has this id.
+    pub async fn sample_addon(&self, id: &str) -> Option<Result<StreamSample, AddonError>> {
+        let addon = self.inner.routes().addons.iter().find(|a| a.id == id)?.clone();
+        let transport = self.inner.addon_transports.for_scope(addon.scope);
+        Some(addons::sample_streams(transport.as_ref(), &addon.url, addon.scope, addon.timeout).await)
+    }
+
+    /// Scrape a well-known title once to count torrent (info-hash) streams
+    /// versus url-only streams, so setup can warn about debrid-mode addons.
+    pub async fn sample_addon_url(
+        &self,
+        url: &AddonUrl,
+        scope: NetworkScope,
+        timeout: Duration,
+    ) -> Result<StreamSample, AddonError> {
+        let transport = self.inner.addon_transports.for_scope(scope);
+        addons::sample_streams(transport.as_ref(), url, scope, timeout).await
+    }
+}
+
+/// Display-safe listing of configured addons without a plugin host (CLI,
+/// offline doctor). Never includes URLs.
+pub fn describe_addons(addons: &BTreeMap<String, AddonSecret>) -> Vec<AddonInfo> {
+    addons::resolve_addons(addons, &HashSet::new()).listing
+}
+
+/// Manifest probes and stream samples for addons outside a running brain
+/// (the `velvet-brain addon` CLI and offline doctor), using the same scoped
+/// production transports as the brain.
+pub struct AddonProber {
+    transports: AddonTransports,
+}
+
+impl AddonProber {
+    pub fn new() -> Result<Self> {
+        Ok(Self { transports: AddonTransports::production()? })
+    }
+
+    pub async fn probe(&self, url: &AddonUrl, scope: NetworkScope) -> Result<ManifestProbe, AddonError> {
+        addons::probe_manifest(self.transports.for_scope(scope).as_ref(), url, scope).await
+    }
+
+    pub async fn sample(&self, url: &AddonUrl, scope: NetworkScope, timeout: Duration) -> Result<StreamSample, AddonError> {
+        addons::sample_streams(self.transports.for_scope(scope).as_ref(), url, scope, timeout).await
+    }
+
+    /// Probe every valid configured addon; invalid ones keep their problem.
+    pub async fn probe_all(&self, addons: &BTreeMap<String, AddonSecret>) -> Vec<AddonInfo> {
+        let resolved = addons::resolve_addons(addons, &HashSet::new());
+        let probes = resolved.active.iter().map(|addon| async move {
+            let status = match self.probe(&addon.url, addon.scope).await {
+                Ok(_) => ProviderStatus::Ok,
+                Err(err) => err.provider_status(),
+            };
+            (addon.id.clone(), status)
+        });
+        let statuses: HashMap<String, ProviderStatus> = futures::future::join_all(probes).await.into_iter().collect();
+        resolved
+            .listing
+            .into_iter()
+            .map(|mut info| {
+                if let Some(status) = statuses.get(&info.id) {
+                    info.status = *status;
+                }
+                info
+            })
+            .collect()
+    }
+}
+
+/// `(provider id, elapsed ms, streams or error)` for one scraper or addon.
+type ScrapeOutcome = (String, u64, Result<Vec<wit_types::RawStream>, String>);
+
+/// Convert and dedupe scraper outcomes (in order: first provider wins the
+/// attribution; later duplicates only fill in seeders/size/cached/filename).
+fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>) -> Vec<StreamCandidate> {
+    let mut out: Vec<StreamCandidate> = Vec::new();
+    let mut index: HashMap<(String, Option<u32>), usize> = HashMap::new();
+    for (plugin_id, elapsed_ms, outcome) in outcomes {
+        tracing::debug!(
+            plugin = %plugin_id,
+            elapsed_ms,
+            ok = outcome.is_ok(),
+            "scrape finished"
+        );
+        let streams = match outcome {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(plugin = %plugin_id, error = %e, "scraper failed");
+                continue;
+            }
+        };
+        for raw in streams {
+            let Some(candidate) = stream_candidate_from_wit(&plugin_id, raw) else { continue };
+            let key = (
+                candidate.info_hash.clone().or_else(|| candidate.direct_url.clone()).unwrap_or_default(),
+                candidate.file_idx,
+            );
+            match index.get(&key) {
+                Some(&i) => {
+                    let existing = &mut out[i];
+                    existing.seeders = existing.seeders.max(candidate.seeders);
+                    if existing.size_bytes == 0 {
+                        existing.size_bytes = candidate.size_bytes;
                     }
-                    None => {
-                        index.insert(key, out.len());
-                        out.push(candidate);
+                    existing.cached |= candidate.cached;
+                    if existing.filename.is_none() {
+                        existing.filename = candidate.filename;
                     }
+                }
+                None => {
+                    index.insert(key, out.len());
+                    out.push(candidate);
                 }
             }
         }
-        out
     }
+    out
+}
 
+impl PluginHost {
     /// Ask every configured debrid plugin (in parallel) which hashes are
     /// instantly cached. Returns `info_hash -> debrid plugin id`, preferring
     /// plugins in load order when several have the same hash cached.

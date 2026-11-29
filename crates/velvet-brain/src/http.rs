@@ -408,6 +408,8 @@ async fn health(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
         "brain_id": state.brain_id(),
         "plugins": plugins,
         "plugin_count": plugins.len(),
+        // Public route: a count only, never addon names, hosts, or URLs.
+        "custom_addon_count": state.plugins.active_addon_count(),
         "ranker": velvet_ranker::kernel_engine_name(),
     }))
 }
@@ -1286,6 +1288,263 @@ mod tests {
             let _ = serve(listener, server_state).await;
         });
         (format!("http://{addr}"), state, dir)
+    }
+
+    const ADDON_SECRET: &str = "eyJkZWJyaWRBcGlLZXkiOiJTRUNSRVQtUkQta2V5LTk5In0";
+
+    fn assert_no_addon_secret(label: &str, text: &str) {
+        assert!(
+            !text.contains(ADDON_SECRET),
+            "{label} leaked the addon URL secret: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_addon_endpoints_are_setup_scoped_and_never_echo_urls() {
+        let (base, state, dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let url = |path: &str| format!("{base}{path}");
+        let admin = |req: reqwest::RequestBuilder| req.header(&ADMIN_HEADER, &state.admin_token);
+        let addon_url = format!("https://aio.example.com/stremio/0d3c/{ADDON_SECRET}/manifest.json");
+
+        // First-run open LAN may set provider keys, but never addons.
+        assert!(state.needs_setup() && !state.setup_ever_completed());
+        for request in [
+            client.get(url("/api/v1/setup/addons")),
+            client
+                .post(url("/api/v1/setup/addons"))
+                .json(&json!({"name": "AIO", "url": addon_url, "validate": false})),
+            client
+                .post(url("/api/v1/setup/addons/validate"))
+                .json(&json!({"url": addon_url})),
+        ] {
+            let denied = request.send().await.unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                denied.json::<ApiErrorBody>().await.unwrap().code,
+                "SETUP_TOKEN_REQUIRED"
+            );
+        }
+        assert!(state.plugins.custom_addons().is_empty());
+
+        let created = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"name": "My AIO", "url": addon_url, "validate": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let text = created.text().await.unwrap();
+        assert_no_addon_secret("create response", &text);
+        let created: velvet_proto::SetupAddonUpdateResponse = serde_json::from_str(&text).unwrap();
+        assert_eq!(created.id, "my-aio");
+        let addon = created.addon.unwrap();
+        assert_eq!(addon.origin.as_deref(), Some("https://aio.example.com"));
+        assert!(!addon.managed_on_host && !addon.private_network);
+        let on_disk = std::fs::read_to_string(&state.config.secrets_path).unwrap();
+        assert!(
+            on_disk.contains(&format!("url = \"https://aio.example.com/stremio/0d3c/{ADDON_SECRET}\"")),
+            "normalized URL persisted: {on_disk}"
+        );
+
+        // Saving any other credential keeps the addon in secrets.toml.
+        let tmdb = admin(client.post(url("/api/v1/setup/secrets")))
+            .json(&json!({"slot": "tmdb", "value": "tmdb-key-123456"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tmdb.status(), StatusCode::OK);
+        let reread = crate::config::read_secrets_file(&state.config.secrets_path).unwrap();
+        assert!(reread.addons.contains_key("my-aio"));
+
+        // Every read surface shows id/label/origin only.
+        for path in ["/api/v1/setup/addons", "/api/v1/diagnostics", "/health", "/api/v1/setup/status"] {
+            let response = admin(client.get(url(path))).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_no_addon_secret(path, &response.text().await.unwrap());
+        }
+        let health: serde_json::Value = client.get(url("/health")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(health["custom_addon_count"], 1);
+        let listing: velvet_proto::SetupAddonsResponse = admin(client.get(url("/api/v1/setup/addons")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(listing.builtin_scrapers);
+        assert_eq!(listing.max_addons, velvet_plugins::MAX_ADDONS);
+        assert_eq!(listing.addons[0].name, "My AIO");
+
+        // Rename without resending the URL keeps the stored URL.
+        let renamed = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"id": "my-aio", "name": "AIOStreams", "timeout_ms": 8000, "validate": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(renamed.status(), StatusCode::OK);
+        let addon = state.configured_addon("my-aio").unwrap();
+        assert_eq!(addon.name.as_deref(), Some("AIOStreams"));
+        assert_eq!(addon.timeout_ms, Some(8000));
+        assert!(addon.url.contains(ADDON_SECRET));
+
+        // Refusals: fixed messages, never the submitted URL.
+        for (body, status, code) in [
+            (json!({"name": "lan", "url": format!("http://192.168.1.5:8000/{ADDON_SECRET}"), "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"name": "loop", "url": format!("https://127.0.0.1/{ADDON_SECRET}"), "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"name": "q", "url": format!("https://q.example.com/x?key={ADDON_SECRET}"), "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"id": "torrentio", "url": format!("https://t.example.com/{ADDON_SECRET}"), "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"id": "Bad Id", "url": format!("https://t.example.com/{ADDON_SECRET}"), "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"name": "slow", "url": format!("https://s.example.com/{ADDON_SECRET}"), "timeout_ms": 60000, "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"name": "nourl", "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"id": "missing", "clear": true}), StatusCode::NOT_FOUND, "ADDON_NOT_FOUND"),
+            (json!({"id": "my-aio", "clear": true, "url": addon_url}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+        ] {
+            let response = admin(client.post(url("/api/v1/setup/addons"))).json(&body).send().await.unwrap();
+            assert_eq!(response.status(), status, "{body}");
+            let text = response.text().await.unwrap();
+            assert_no_addon_secret("error", &text);
+            assert_eq!(serde_json::from_str::<ApiErrorBody>(&text).unwrap().code, code, "{text}");
+        }
+        let lan_check = admin(client.post(url("/api/v1/setup/addons/validate")))
+            .json(&json!({"url": format!("http://10.0.0.2/{ADDON_SECRET}")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lan_check.status(), StatusCode::BAD_REQUEST, "caller URLs are always public scope");
+        assert_no_addon_secret("validate error", &lan_check.text().await.unwrap());
+
+        // Host-managed (LAN opt-in, written on the host) addons are read-only over HTTP.
+        let mut secrets = crate::config::read_secrets_file(&state.config.secrets_path).unwrap();
+        crate::config::set_addon(
+            &mut secrets,
+            "homecomet",
+            velvet_plugins::AddonSecret {
+                url: format!("http://192.168.1.20:8000/{ADDON_SECRET}"),
+                allow_private_network: true,
+                ..Default::default()
+            },
+        );
+        crate::config::write_secrets_atomic(&state.config.secrets_path, &secrets).unwrap();
+        assert_eq!(admin(client.post(url("/api/v1/admin/reload"))).send().await.unwrap().status(), StatusCode::OK);
+        for body in [
+            json!({"id": "homecomet", "clear": true}),
+            json!({"id": "homecomet", "url": "https://evil.example.com/x", "validate": false}),
+            json!({"id": "homecomet", "name": "renamed", "validate": false}),
+        ] {
+            let response = admin(client.post(url("/api/v1/setup/addons"))).json(&body).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{body}");
+            assert_eq!(response.json::<ApiErrorBody>().await.unwrap().code, "ADDON_MANAGED_ON_HOST");
+        }
+        let home = state.configured_addon("homecomet").unwrap();
+        assert!(home.allow_private_network && home.url.starts_with("http://192.168.1.20:8000/"));
+
+        // Validation probes are budgeted (they make outbound requests).
+        while state.allow_addon_probe() {}
+        let limited = admin(client.post(url("/api/v1/setup/addons/validate")))
+            .json(&json!({"url": addon_url}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.json::<ApiErrorBody>().await.unwrap().code, "RATE_LIMITED");
+
+        let removed = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"id": "my-aio", "clear": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(removed.status(), StatusCode::OK);
+        assert!(removed.json::<velvet_proto::SetupAddonUpdateResponse>().await.unwrap().removed);
+        let on_disk = std::fs::read_to_string(&state.config.secrets_path).unwrap();
+        assert!(!on_disk.contains("my-aio") && on_disk.contains("homecomet") && on_disk.contains("tmdb-key-123456"));
+        assert_eq!(state.plugins.active_addon_count(), 1);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_scrapes_a_lan_opt_in_addon_end_to_end_without_leaking_it() {
+        use axum::{Json as AxumJson, Router as AxumRouter, extract::Path as AxumPath, routing::get as axum_get};
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let addon = AxumRouter::new()
+            .route(
+                "/{blob}/manifest.json",
+                axum_get(|| async { AxumJson(json!({"id": "comet", "name": "Home Comet", "resources": ["stream"]})) }),
+            )
+            .route(
+                "/{blob}/stream/movie/{id}",
+                axum_get(move |AxumPath((blob, id)): AxumPath<(String, String)>| {
+                    let counter = counter.clone();
+                    async move {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        assert_eq!((blob.as_str(), id.as_str()), (ADDON_SECRET, "tt0133093.json"));
+                        AxumJson(json!({"streams": [{
+                            "name": "[RD+] Comet\n2160p",
+                            "description": "📄 The.Matrix.1999.2160p.UHD.BluRay.x265-GRP.mkv\n💾 20 GB 👤 50",
+                            "infoHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "url": format!("http://127.0.0.1/playback/{ADDON_SECRET}/aaaa"),
+                        }, {"name": "notice", "url": format!("http://127.0.0.1/{ADDON_SECRET}")}]}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addon_base = format!("http://{}/{ADDON_SECRET}/manifest.json", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, addon).await.unwrap() });
+
+        let (base, state, dir) = test_server().await;
+        let mut secrets = crate::config::read_secrets_file(&state.config.secrets_path).unwrap();
+        crate::config::set_addon(
+            &mut secrets,
+            "homecomet",
+            velvet_plugins::AddonSecret { url: addon_base.clone(), allow_private_network: true, ..Default::default() },
+        );
+        // The same LAN URL without the host opt-in is listed as invalid and never fetched.
+        crate::config::set_addon(
+            &mut secrets,
+            "nolan",
+            velvet_plugins::AddonSecret { url: addon_base, ..Default::default() },
+        );
+        crate::config::write_secrets_atomic(&state.config.secrets_path, &secrets).unwrap();
+        state.reload_secrets_from_disk().unwrap();
+        state.plugins.set_builtin_scrapers(false);
+
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("{base}/api/v1/streams/resolve"))
+            .json(&json!({
+                "media_id": "movie:603",
+                "ids": {"tmdb": 603, "imdb": "tt0133093"},
+                "kind": "movie",
+                "title": "The Matrix",
+                "year": 1999,
+                "season": null,
+                "episode": null,
+                "device_id": null
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = response.text().await.unwrap();
+        assert_no_addon_secret("resolve response", &text);
+        let resolved: velvet_proto::StreamResolveResponse = serde_json::from_str(&text).unwrap();
+        assert_eq!(resolved.candidates.len(), 1);
+        let candidate = &resolved.candidates[0];
+        assert_eq!(candidate.provider, "homecomet");
+        assert_eq!(candidate.direct_url, None);
+        assert!(!candidate.cached, "the addon's [RD+] marker is not Velvet's debrid cache");
+        assert!(resolved.auto_play.is_none());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let report = state.plugins.probe_addons().await;
+        let status = |id: &str| report.iter().find(|a| a.id == id).unwrap().status;
+        assert_eq!(status("homecomet"), velvet_proto::ProviderStatus::Ok);
+        assert_eq!(status("nolan"), velvet_proto::ProviderStatus::Invalid);
+        assert_no_addon_secret("probe", &serde_json::to_string(&report).unwrap());
+        server.abort();
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
