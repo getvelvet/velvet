@@ -36,6 +36,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.time.LocalDate
 import java.util.UUID
 
 /**
@@ -181,7 +182,18 @@ class MainActivity :
     private var seriesGeneration = 0
     private var seasonGeneration = 0
     private var seriesRefreshGeneration = 0
+    private var playbackQueueGeneration = 0
     private var playPending = false
+
+    private var playbackQueue: PlaybackSeriesQueue? = null
+    private var playbackOverlayTrayOpen = false
+    private var playbackOverlayUpNext = false
+    private var playbackOverlayPostEpisode = false
+    private var lastPushedQueueDurationSecs = 0.0
+    private var lastCreditsWindowEntered = false
+    private var replacingEpisodePlayback = false
+    private var forcedWatchedSession: VelvetPlaybackController.Session? = null
+    internal var todayProvider: () -> String = { LocalDate.now().toString() }
 
     /** The engine is showing a source picker over the video, so Back belongs to it. */
     private var sourcePickerOpen = false
@@ -408,6 +420,7 @@ class MainActivity :
             seekStep = SeekStep.fromSecs(prefs.getInt(PREF_SEEK_STEP, SeekStep.DEFAULT.secs))
                 ?: SeekStep.DEFAULT,
             instantTrailer = prefs.getBoolean(PREF_INSTANT_TRAILER, false),
+            autoPlayNext = prefs.getBoolean(PREF_AUTO_PLAY_NEXT, true),
             reducedMotion = prefs.getBoolean(PREF_REDUCED_MOTION, false),
         )
     }
@@ -417,6 +430,7 @@ class MainActivity :
             .putString(PREF_AUDIO_LANG, settings.audioLang.wire)
             .putInt(PREF_SEEK_STEP, settings.seekStep.secs)
             .putBoolean(PREF_INSTANT_TRAILER, settings.instantTrailer)
+            .putBoolean(PREF_AUTO_PLAY_NEXT, settings.autoPlayNext)
             .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
         val audioOverride = settings.audioOutput.toOverrideWire()
         if (audioOverride == null) {
@@ -453,6 +467,7 @@ class MainActivity :
             .put("nav_sound", nav.wire)
             .put("seek_step_secs", pb.seekStep.secs)
             .put("instant_trailer", pb.instantTrailer)
+            .put("auto_play_next", pb.autoPlayNext)
             .put("reduced_motion", pb.reducedMotion)
             .put("sub_default", sub.defaultMode.wire)
             .put("sub_lang", sub.language.wire)
@@ -1124,9 +1139,18 @@ class MainActivity :
                     audioLang = command.audioLang,
                     seekStep = command.seekStep,
                     instantTrailer = command.instantTrailer,
+                    autoPlayNext = command.autoPlayNext,
                     reducedMotion = command.reducedMotion,
                 ),
             )
+            is EngineCommand.LoadPlaybackSeason -> loadPlaybackSeason(command)
+            is EngineCommand.PlayNextEpisode -> advanceToEpisode(
+                command.mediaId,
+                command.season,
+                command.episode,
+                command.markCurrentWatched,
+            )
+            is EngineCommand.PlaybackOverlayState -> handlePlaybackOverlayState(command)
             is EngineCommand.SetNavSound -> {
                 saveNavSound(command.sound)
                 syncSettingsToEngine()
@@ -1353,6 +1377,13 @@ class MainActivity :
                     PlaybackAction.STOP -> stopEverything()
                     PlaybackAction.AUDIO_TRACK_NEXT -> cycleAudio()
                     PlaybackAction.SUBTITLE_TRACK_NEXT -> cycleSubtitle()
+                    PlaybackAction.NEXT_EPISODE -> {
+                        val queue = playbackQueue
+                        val next = queue?.nextEpisode(todayProvider())
+                        if (queue != null && next != null) {
+                            advanceToEpisode(queue.seriesId, next.season, next.episode, markCurrentWatched = true)
+                        }
+                    }
                 }
             }
         }
@@ -1607,49 +1638,64 @@ class MainActivity :
             mediaId, season, episode,
             isCurrent = { generation == playGeneration },
             done = { context, resolved ->
-                val response = resolved.json
                 val startSecs = if (startFromBeginning) 0.0 else context.resumeSecs()
-                sources = context to response
-                sourcesFromBeginning = startFromBeginning
-                autoPlayFallbacks.clear()
-                autoPlayContext = null
-                autoPlayFallbackGen = -1
-                val chosen = if (streamId != null) {
-                    StreamPayloads.findCandidate(response, null, streamId)
-                } else {
-                    val primary = response.optJSONObject("auto_play")
-                    val primaryId = primary?.str("id")
-                    val all = response.optJSONArray("candidates")?.objects().orEmpty()
-                    val seen = HashSet<String>()
-                    if (primaryId != null) seen.add(primaryId)
-                    for (cand in all) {
-                        if (autoPlayFallbacks.size >= MAX_AUTO_FALLBACKS) break
-                        val id = cand.str("id") ?: continue
-                        if (seen.add(id)) autoPlayFallbacks.addLast(cand)
-                    }
-                    autoPlayContext = context
-                    autoPlayStartSecs = startSecs
-                    autoPlayFallbackGen = generation
-                    primary
-                }
-                if (chosen != null) {
-                    playCandidate(chosen, context, generation, startSecs)
-                } else {
-                    playPending = false
-                    if (resolved.engineJson.isNotEmpty()) {
-                        engine?.setStreamsJson(resolved.engineJson)
-                        sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
-                        showNotice("Choose a source")
-                    } else {
-                        showNotice("No streams found for ${context.title}")
-                    }
-                }
+                launchFromResolved(context, resolved, generation, startSecs, streamId, startFromBeginning)
             },
             failed = {
                 playPending = false
+                replacingEpisodePlayback = false
+                forcedWatchedSession = null
                 showNotice("Could not resolve streams: $it")
             },
         )
+    }
+
+    private fun launchFromResolved(
+        context: PlayContext,
+        resolved: VelvetBrainClient.ResolvedStreams,
+        generation: Int,
+        startSecs: Double,
+        streamId: String? = null,
+        startFromBeginning: Boolean = false,
+    ) {
+        val response = resolved.json
+        sources = context to response
+        sourcesFromBeginning = startFromBeginning
+        autoPlayFallbacks.clear()
+        autoPlayContext = null
+        autoPlayFallbackGen = -1
+        val chosen = if (streamId != null) {
+            StreamPayloads.findCandidate(response, null, streamId)
+        } else {
+            val primary = response.optJSONObject("auto_play")
+            val primaryId = primary?.str("id")
+            val all = response.optJSONArray("candidates")?.objects().orEmpty()
+            val seen = HashSet<String>()
+            if (primaryId != null) seen.add(primaryId)
+            for (cand in all) {
+                if (autoPlayFallbacks.size >= MAX_AUTO_FALLBACKS) break
+                val id = cand.str("id") ?: continue
+                if (seen.add(id)) autoPlayFallbacks.addLast(cand)
+            }
+            autoPlayContext = context
+            autoPlayStartSecs = startSecs
+            autoPlayFallbackGen = generation
+            primary
+        }
+        if (chosen != null) {
+            playCandidate(chosen, context, generation, startSecs)
+        } else {
+            playPending = false
+            replacingEpisodePlayback = false
+            forcedWatchedSession = null
+            if (resolved.engineJson.isNotEmpty()) {
+                engine?.setStreamsJson(resolved.engineJson)
+                sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
+                showNotice("Choose a source")
+            } else {
+                showNotice("No streams found for ${context.title}")
+            }
+        }
     }
 
     private fun fetchStreams(command: EngineCommand.FetchStreams) {
@@ -1657,9 +1703,13 @@ class MainActivity :
         sourcesPending = true
         val overVideo = playback.mode == VelvetPlaybackController.Mode.MEDIA
         if (overVideo) sourcePickerOpen = true
-        // Over video, "Sources" means sources for what is playing. The command is built from
-        // whatever the engine last had in focus, which can be another episode or title.
+        // Over video, "Sources" defaults to what is playing, unless the tray targeted a specific episode.
         val playing = if (overVideo) playback.session?.context else null
+        val targetingDifferentEpisode = playing != null &&
+            MediaIds.normalize(command.mediaId) == MediaIds.normalize(playing.mediaId) &&
+            command.season != null &&
+            command.episode != null &&
+            (command.season != playing.season || command.episode != playing.episode)
 
         // Either way the engine's picker stays up, so Back is still its to handle.
         fun answered(json: String) {
@@ -1675,11 +1725,12 @@ class MainActivity :
             answered(if (resolved.engineJson.isEmpty()) EnginePayloads.noStreams(context.mediaId) else resolved.engineJson)
         }
         val failed = { reason: String ->
-            answered(EnginePayloads.noStreams(playing?.mediaId ?: command.mediaId))
+            val fallbackId = if (targetingDifferentEpisode) command.mediaId else playing?.mediaId ?: command.mediaId
+            answered(EnginePayloads.noStreams(fallbackId))
             showNotice("Could not load sources: $reason")
         }
 
-        if (playing != null) {
+        if (playing != null && !targetingDifferentEpisode) {
             resolveContext(episodeProgress.apply(playing), isCurrent, done, failed)
         } else {
             resolve(command.mediaId, command.season, command.episode, isCurrent, done, failed)
@@ -1757,7 +1808,12 @@ class MainActivity :
     private fun tryNextAutoFallback(generation: Int): Boolean {
         if (generation != playGeneration || generation != autoPlayFallbackGen) return false
         val context = autoPlayContext ?: return false
-        val next = autoPlayFallbacks.removeFirstOrNull() ?: return false
+        val next = autoPlayFallbacks.removeFirstOrNull()
+        if (next == null) {
+            replacingEpisodePlayback = false
+            forcedWatchedSession = null
+            return false
+        }
         Log.i(TAG, "Auto-falling back to next ranked stream ${next.str("id")} for ${context.title}")
         playPending = true
         showNotice("Trying next source…", persist = true)
@@ -1767,6 +1823,14 @@ class MainActivity :
 
     private fun startPlayback(session: VelvetPlaybackController.Session, startAtSecs: Double): Boolean {
         if (!playback.playMedia(session, startAtSecs)) return false
+        replacingEpisodePlayback = false
+        forcedWatchedSession = null
+        playbackOverlayTrayOpen = false
+        playbackOverlayUpNext = false
+        playbackOverlayPostEpisode = false
+        lastCreditsWindowEntered = false
+        lastPushedQueueDurationSecs = 0.0
+        engine?.setPlaybackOverlayNeedsArt(false)
         artwork.setPaused(true)
         playPending = false
         sourcePickerOpen = false
@@ -1777,7 +1841,227 @@ class MainActivity :
         touchOsd()
         lastProgressAt = SystemClock.elapsedRealtime()
         wasPaused = false
+        val ctx = session.context
+        if (ctx != null && ctx.season != null && ctx.episode != null) {
+            setupEpisodicPlaybackQueue(ctx)
+        } else {
+            playbackQueue = null
+            playbackQueueGeneration++
+            engine?.setPlaybackQueueJson(PlaybackSeriesQueue.INACTIVE_JSON)
+        }
         return true
+    }
+
+    private fun setupEpisodicPlaybackQueue(context: PlayContext) {
+        val tmdbId = EpisodeProgress.tmdbIdOf(context) ?: 0L
+        val existing = playbackQueue
+        val queue = if (existing != null && MediaIds.normalize(existing.seriesId) == MediaIds.normalize(context.mediaId)) {
+            existing.advanceTo(context)
+        } else {
+            PlaybackSeriesQueue(context, tmdbId)
+        }
+        playbackQueue = queue
+        val gen = ++playbackQueueGeneration
+
+        if (tmdbId > 0L) {
+            responses.get(ResponseCache.seriesKey(tmdbId))?.let { raw ->
+                runCatching { queue.mergeSeries(JSONObject(raw)) }
+            }
+            responses.get(ResponseCache.seasonKey(tmdbId, queue.currentSeason))?.let { raw ->
+                runCatching { queue.mergeSeason(queue.currentSeason, JSONObject(raw)) }
+            }
+        }
+        pushPlaybackQueueJson(queue)
+
+        if (tmdbId <= 0L) return
+
+        val needSeries = responses.get(ResponseCache.seriesKey(tmdbId)) == null
+        fun maybePreloadNextSeason() {
+            val preloadSeason = queue.nextSeasonToPreload(todayProvider()) ?: return
+            fetchQueueSeason(queue, tmdbId, preloadSeason, gen, selectLoadedSeason = false, requestArt = false)
+        }
+        fun afterSeriesReady() {
+            if (gen != playbackQueueGeneration || playbackQueue !== queue) return
+            if (queue.episodesFor(queue.currentSeason).isEmpty()) {
+                fetchQueueSeason(queue, tmdbId, queue.currentSeason, gen, selectLoadedSeason = true, requestArt = false) {
+                    maybePreloadNextSeason()
+                }
+            } else {
+                maybePreloadNextSeason()
+            }
+        }
+
+        if (needSeries) {
+            cachedFetch(
+                key = ResponseCache.seriesKey(tmdbId),
+                fetch = { brain.fetchSeries(tmdbId, it) },
+                titles = { payload -> showTitles(tmdbId, payload.json) },
+                artPlanForHit = ArtworkPlan::forSeries,
+            ) { result ->
+                if (gen != playbackQueueGeneration || playbackQueue !== queue) return@cachedFetch
+                result.onSuccess { payload ->
+                    indexSeries(tmdbId, queue.seriesId, payload.json)
+                    queue.mergeSeries(payload.json)
+                    pushPlaybackQueueJson(queue)
+                    sendDeviceStateIfActive()
+                    afterSeriesReady()
+                }
+            }
+        } else {
+            afterSeriesReady()
+        }
+    }
+
+    private fun fetchQueueSeason(
+        queue: PlaybackSeriesQueue,
+        tmdbId: Long,
+        season: Int,
+        generation: Int,
+        selectLoadedSeason: Boolean,
+        requestArt: Boolean,
+        onDone: (() -> Unit)? = null,
+    ) {
+        cachedFetch(
+            key = ResponseCache.seasonKey(tmdbId, season),
+            fetch = { brain.fetchSeason(tmdbId, season, it) },
+            titles = { payload -> showTitles(tmdbId, payload.json) },
+            artPlanForHit = ArtworkPlan::forSeason,
+        ) { result ->
+            if (generation != playbackQueueGeneration || playbackQueue !== queue) return@cachedFetch
+            result.onSuccess { payload ->
+                episodeProgress.rememberAll(tmdbId, payload.json.optJSONArray("episodes"))
+                queue.mergeSeason(season, payload.json, selectLoadedSeason = selectLoadedSeason)
+                pushPlaybackQueueJson(queue)
+                if (requestArt) requestQueueOverlayArt(queue)
+                sendDeviceStateIfActive()
+                onDone?.invoke()
+            }
+        }
+    }
+
+    private fun loadPlaybackSeason(command: EngineCommand.LoadPlaybackSeason) {
+        val queue = playbackQueue ?: return
+        if (MediaIds.normalize(queue.seriesId) != MediaIds.normalize(command.mediaId)) return
+        val tmdbId = queue.tmdbId.takeIf { it > 0 } ?: MediaRef.parse(command.mediaId).tmdbId ?: return
+        val existingEps = queue.episodesFor(command.season)
+        if (existingEps.isNotEmpty()) {
+            // Even when episodes are cached in memory, re-merge/select via ResponseCache or select directly.
+            val cached = responses.get(ResponseCache.seasonKey(tmdbId, command.season))
+            if (cached != null) {
+                runCatching { queue.mergeSeason(command.season, JSONObject(cached), selectLoadedSeason = true) }
+                pushPlaybackQueueJson(queue)
+                requestQueueOverlayArt(queue)
+                return
+            }
+        }
+        fetchQueueSeason(queue, tmdbId, command.season, playbackQueueGeneration, selectLoadedSeason = true, requestArt = true)
+    }
+
+    private fun handlePlaybackOverlayState(command: EngineCommand.PlaybackOverlayState) {
+        playbackOverlayTrayOpen = command.trayOpen
+        playbackOverlayUpNext = command.upNextVisible
+        playbackOverlayPostEpisode = command.postEpisodeActive
+        val needsArt = playbackOverlayTrayOpen || playbackOverlayUpNext || playbackOverlayPostEpisode
+        if (!needsArt && playback.mode != VelvetPlaybackController.Mode.MEDIA && !replacingEpisodePlayback && !playPending) {
+            playbackQueue = null
+            playbackQueueGeneration++
+            engine?.setPlaybackOverlayNeedsArt(false)
+            artwork.setPaused(false)
+            engine?.setPlaybackQueueJson(PlaybackSeriesQueue.INACTIVE_JSON)
+            sendDeviceStateIfActive()
+            return
+        }
+        engine?.setPlaybackOverlayNeedsArt(needsArt)
+        artwork.setPaused(playback.mode == VelvetPlaybackController.Mode.MEDIA && !needsArt)
+        if (needsArt) {
+            playbackQueue?.let { requestQueueOverlayArt(it) }
+        }
+    }
+
+    private fun advanceToEpisode(
+        mediaId: String,
+        season: Int,
+        episode: Int,
+        markCurrentWatched: Boolean,
+    ) {
+        if (markCurrentWatched) {
+            val active = playback.session
+            if (active != null && active.context?.let { MediaIds.normalize(it.mediaId) == MediaIds.normalize(mediaId) } == true) {
+                val snap = playback.snapshot()
+                forcedWatchedSession = active
+                reportProgress(
+                    active,
+                    snap.positionSecs,
+                    snap.durationSecs,
+                    ended = false,
+                    refreshAfter = true,
+                    forceWatched = true,
+                )
+                active.context.season?.let { s ->
+                    active.context.episode?.let { e -> playbackQueue?.markEpisodeWatchedLocal(s, e) }
+                }
+            }
+        }
+        replacingEpisodePlayback = playback.mode == VelvetPlaybackController.Mode.MEDIA
+        val pre = playbackQueue?.getPreResolved(mediaId, season, episode)
+        if (pre != null && pre.resolved.json.optJSONObject("auto_play") != null) {
+            cancelPending()
+            val generation = playGeneration
+            playPending = true
+            showNotice("Starting next episode…", persist = true)
+            launchFromResolved(
+                episodeProgress.apply(pre.context),
+                pre.resolved,
+                generation,
+                startSecs = 0.0,
+                streamId = null,
+                startFromBeginning = true,
+            )
+        } else {
+            playMedia(mediaId, season, episode, null, startFromBeginning = true)
+        }
+    }
+
+    private fun pushPlaybackQueueJson(queue: PlaybackSeriesQueue, durationSecs: Double = playback.snapshot().durationSecs) {
+        if (durationSecs >= 120.0) {
+            lastPushedQueueDurationSecs = durationSecs
+        }
+        engine?.setPlaybackQueueJson(queue.toEngineJson(durationSecs, todayProvider()))
+    }
+
+    private fun requestQueueOverlayArt(queue: PlaybackSeriesQueue) {
+        if (engine == null) return
+        for (path in queue.visibleArtPaths(todayProvider())) {
+            artwork.request(ArtRequest(path, ArtVariant.fromPath(path)))
+        }
+    }
+
+    private fun maybePreResolveNext(
+        queue: PlaybackSeriesQueue,
+        snapshot: VelvetPlaybackController.Snapshot,
+        todayIso: String,
+    ) {
+        val nxt = queue.shouldPreResolve(snapshot.positionSecs, snapshot.durationSecs, todayIso) ?: return
+        val gen = playbackQueueGeneration
+        queue.markPreResolveInFlight(nxt.season, nxt.episode)
+        val ctx = episodeProgress.apply(queue.buildContextFor(nxt.season, nxt.episode))
+        brain.resolveStreams(ctx.resolveRequest(profile.deviceId)) { result ->
+            if (gen != playbackQueueGeneration || playbackQueue !== queue) return@resolveStreams
+            result.onSuccess { resolved ->
+                queue.storePreResolved(nxt.season, nxt.episode, ctx, resolved)
+                pushPlaybackQueueJson(queue, snapshot.durationSecs)
+            }.onFailure {
+                queue.clearPreResolveInFlight(nxt.season, nxt.episode)
+            }
+        }
+    }
+
+    private fun sendDeviceStateIfActive() {
+        val snap = playback.snapshot()
+        val now = SystemClock.elapsedRealtime()
+        val media = snap.mode == VelvetPlaybackController.Mode.MEDIA
+        val badge = if (media && now < trackNoteUntil) trackNote ?: snap.badge else snap.badge
+        sendDeviceState(snap, badge, now)
     }
 
     private fun playTrailer(command: EngineCommand.PlayTrailer) {
@@ -1874,7 +2158,29 @@ class MainActivity :
         ended: Boolean,
     ) {
         sourcePickerOpen = false
-        reportProgress(session, positionSecs, durationSecs, ended, refreshAfter = true)
+        val wasForcedWatched = session === forcedWatchedSession
+        forcedWatchedSession = null
+        if (!wasForcedWatched || ended) {
+            reportProgress(session, positionSecs, durationSecs, ended, refreshAfter = true, forceWatched = ended)
+        }
+        val queue = playbackQueue
+        if (ended && queue != null) {
+            queue.ended = true
+            queue.markEpisodeWatchedLocal(queue.currentSeason, queue.currentEpisode)
+            playbackOverlayPostEpisode = true
+            engine?.setPlaybackOverlayNeedsArt(true)
+            artwork.setPaused(false)
+            pushPlaybackQueueJson(queue, durationSecs)
+            requestQueueOverlayArt(queue)
+        } else if (!ended && !replacingEpisodePlayback) {
+            playbackQueue = null
+            playbackQueueGeneration++
+            playbackOverlayTrayOpen = false
+            playbackOverlayUpNext = false
+            playbackOverlayPostEpisode = false
+            engine?.setPlaybackOverlayNeedsArt(false)
+            engine?.setPlaybackQueueJson(PlaybackSeriesQueue.INACTIVE_JSON)
+        }
     }
 
     override fun onTrailerFinished() = endTrailer()
@@ -1886,6 +2192,8 @@ class MainActivity :
         }
         if (mode == VelvetPlaybackController.Mode.MEDIA) {
             if (tryNextAutoFallback(playGeneration)) return
+            replacingEpisodePlayback = false
+            forcedWatchedSession = null
             showNotice("Playback failed ($message). Hold OK for other sources.")
         }
     }
@@ -1896,9 +2204,10 @@ class MainActivity :
         durationSecs: Double,
         ended: Boolean = false,
         refreshAfter: Boolean = false,
+        forceWatched: Boolean = false,
     ) {
         val context = session.context ?: return
-        val report = ProgressReports.build(context, positionSecs, durationSecs, ended) ?: return
+        val report = ProgressReports.build(context, positionSecs, durationSecs, ended, forceWatched = forceWatched) ?: return
         // Replaying right away must resume from here, even before the home refresh lands.
         mediaIndex[context.mediaId]?.put("progress", report)
         val tmdbId = EpisodeProgress.tmdbIdOf(context)
@@ -1920,7 +2229,8 @@ class MainActivity :
         val snapshot = playback.snapshot()
         val now = SystemClock.elapsedRealtime()
         val media = snapshot.mode == VelvetPlaybackController.Mode.MEDIA
-        artwork.setPaused(media)
+        val overlayNeedsArt = playbackOverlayTrayOpen || playbackOverlayUpNext || playbackOverlayPostEpisode
+        artwork.setPaused(media && !overlayNeedsArt)
         val badge = if (media && now < trackNoteUntil) trackNote ?: snapshot.badge else snapshot.badge
         val osdVisible = media && (
             engineOsdVisible ||
@@ -1931,9 +2241,25 @@ class MainActivity :
             )
         val mediaMetaKey = "${snapshot.mode}|${snapshot.paused}|${snapshot.title}|$badge|${snapshot.durationSecs.toInt()}|${snapshot.videoVisible}"
 
+        var creditsJustEntered = false
+        val queue = playbackQueue
+        if (media && queue != null) {
+            if (snapshot.durationSecs >= 120.0 && lastPushedQueueDurationSecs < 120.0) {
+                pushPlaybackQueueJson(queue, snapshot.durationSecs)
+            }
+            val today = todayProvider()
+            val inCredits = queue.inCreditsWindow(snapshot.positionSecs, snapshot.durationSecs, today)
+            if (inCredits && !lastCreditsWindowEntered) {
+                lastCreditsWindowEntered = true
+                creditsJustEntered = true
+                requestQueueOverlayArt(queue)
+            }
+            maybePreResolveNext(queue, snapshot, today)
+        }
+
         // Avoid waking the dirty-mode GL overlay and crossing JNI 4x/sec while fullscreen video
-        // plays with its OSD hidden; push immediately whenever metadata or OSD visibility changes.
-        if (!media || osdVisible || mediaMetaKey != lastPushedMediaKey) {
+        // plays with its OSD hidden; push immediately whenever metadata, credits boundary, or OSD visibility changes.
+        if (!media || osdVisible || creditsJustEntered || mediaMetaKey != lastPushedMediaKey) {
             lastPushedMediaKey = mediaMetaKey
             engine?.setPlaybackState(
                 when (snapshot.mode) {
@@ -2022,9 +2348,10 @@ class MainActivity :
         }
         // While a feature plays, and afterwards for as long as its failure is the latest news.
         val telemetry = playback.currentTelemetry().takeIf { media || it.lastError != null }
+        val nextEpLabel = if (media) playbackQueue?.nextEpisodeLabel(todayProvider()) else null
         // Changes go out at once; otherwise a 1 s position tick or an idle heartbeat. The
         // telemetry key buckets dropped frames, so a rising counter rides the tick instead.
-        val key = DeviceStates.changeKey(screen, snapshot.paused, snapshot.title, badge, snapshot.durationSecs, telemetry)
+        val key = DeviceStates.changeKey(screen, snapshot.paused, snapshot.title, badge, snapshot.durationSecs, telemetry, nextEpLabel)
         val interval = if (media && !snapshot.paused) 1_000L else 10_000L
         if (key == lastDeviceStateKey && now - lastDeviceStateAt < interval) return
         lastDeviceStateKey = key
@@ -2034,7 +2361,7 @@ class MainActivity :
         val nowPlaying = if (media) {
             DeviceStates.nowPlaying(
                 context?.mediaId.orEmpty(), snapshot.title, context?.subtitle,
-                snapshot.positionSecs, snapshot.durationSecs, snapshot.paused, badge,
+                snapshot.positionSecs, snapshot.durationSecs, snapshot.paused, badge, nextEpLabel,
             )
         } else {
             null
@@ -2081,6 +2408,7 @@ class MainActivity :
         private const val PREF_AUDIO_LANG = "audio_lang"
         private const val PREF_SEEK_STEP = "seek_step_secs"
         private const val PREF_INSTANT_TRAILER = "instant_trailer"
+        private const val PREF_AUTO_PLAY_NEXT = "auto_play_next"
         private const val PREF_DEVICE_ID = "device_id"
         private const val PREF_SUB_DEFAULT = "sub_default"
         private const val PREF_SUB_LANG = "sub_lang"

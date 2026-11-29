@@ -923,7 +923,7 @@ pub fn main() !void {
         \\{"brain_name":"Velvet Home Theater","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://velvet-brain.tailnet-9c2a.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
     ;
     const SIM_SETTINGS_JSON =
-        \\{"audio_output":"auto","resolved_audio_output":"optical_spdif","audio_lang":"device_default","nav_sound":"velvet_felt","seek_step_secs":15,"instant_trailer":false,"reduced_motion":false,"sub_default":"on","sub_lang":"en","sub_style":"glass","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","device_id":"aftdct31-9f2a1c44","max_resolution":"4K","max_bitrate_mbps":65,"codecs":"HEVC · AV1 · DV · HDR10","app_version":"0.1.0"}
+        \\{"audio_output":"auto","resolved_audio_output":"optical_spdif","audio_lang":"device_default","nav_sound":"velvet_felt","seek_step_secs":15,"instant_trailer":false,"auto_play_next":true,"reduced_motion":false,"sub_default":"on","sub_lang":"en","sub_style":"glass","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","device_id":"aftdct31-9f2a1c44","max_resolution":"4K","max_bitrate_mbps":65,"codecs":"HEVC · AV1 · DV · HDR10","app_version":"0.1.0"}
     ;
     eng.setPairingJson(SIM_PAIRING_JSON);
     eng.setSettingsJson(SIM_SETTINGS_JSON);
@@ -958,6 +958,79 @@ pub fn main() !void {
     sim.dpad(.down); // row 0 (Clear local cache)
     sim.settle(25);
     try sim.shot("v2-settings-system.png", .none, null);
+
+    // 11. Episodic Playback OSD (show + S·E·title header + Episodes pill)
+    const SIM_PLAYBACK_QUEUE_JSON =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\ "current_season":1,"current_episode":6,"episode_title":"What the Water Keeps",
+        \\ "credits_window_secs":300.0,"ended":false,
+        \\ "current_still_path":"/sim/still/6","backdrop_path":"/sim/backdrop/glasscoast",
+        \\ "seasons":[
+        \\  {"season_number":1,"name":"Season 1","overview":"","episode_count":8,"poster_path":null},
+        \\  {"season_number":2,"name":"Season 2","overview":"","episode_count":6,"poster_path":null}
+        \\ ],
+        \\ "loaded_season":1,
+        \\ "episodes":[
+        \\  {"season":1,"episode":1,"title":"Slack Water","overview":"","runtime_mins":52,"still_path":"/sim/still/1","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":2,"title":"The Keeper's Log","overview":"","runtime_mins":48,"still_path":"/sim/still/2","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":3,"title":"Spring Tide","overview":"","runtime_mins":47,"still_path":"/sim/still/3","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":4,"title":"Foghorn","overview":"","runtime_mins":50,"still_path":"/sim/still/4","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":5,"title":"Undertow","overview":"","runtime_mins":49,"still_path":"/sim/still/5","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"percent":41.0,"watched":false}},
+        \\  {"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","runtime_mins":53,"still_path":"/sim/still/7","progress":null},
+        \\  {"season":1,"episode":8,"title":"High Water Mark","overview":"","runtime_mins":58,"still_path":"/sim/still/8","progress":null}
+        \\ ],
+        \\ "next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","still_path":"/sim/still/7","runtime_mins":53,"pre_resolved":true}}
+    ;
+    const SIM_PLAYBACK_ENDED_JSON =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\ "current_season":1,"current_episode":6,"episode_title":"What the Water Keeps",
+        \\ "credits_window_secs":300.0,"ended":true,
+        \\ "current_still_path":"/sim/still/6","backdrop_path":"/sim/backdrop/glasscoast",
+        \\ "seasons":[
+        \\  {"season_number":1,"name":"Season 1","overview":"","episode_count":8,"poster_path":null},
+        \\  {"season_number":2,"name":"Season 2","overview":"","episode_count":6,"poster_path":null}
+        \\ ],
+        \\ "loaded_season":1,
+        \\ "episodes":[
+        \\  {"season":1,"episode":5,"title":"Undertow","overview":"","runtime_mins":49,"still_path":"/sim/still/5","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","runtime_mins":53,"still_path":"/sim/still/7","progress":null},
+        \\  {"season":1,"episode":8,"title":"High Water Mark","overview":"","runtime_mins":58,"still_path":"/sim/still/8","progress":null}
+        \\ ],
+        \\ "next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","still_path":"/sim/still/7","runtime_mins":53,"pre_resolved":true}}
+    ;
+    eng.setPlaybackState(true, false, 1250.0, 3060.0, "The Glass Coast", "4K  ·  Dolby Vision  ·  HEVC  ·  EAC-3 5.1");
+    eng.setPlaybackQueueJson(SIM_PLAYBACK_QUEUE_JSON);
+    sim.settle(20);
+    try sim.shot("v2-playback-osd-episode.png", .cinema_still, .{ 960, 540 });
+
+    // 12. Peripheral Up Next card (credits window, OSD hidden)
+    eng.state.playback.osd_timer = 0.0;
+    eng.state.osd_alpha.snap(0.0);
+    eng.setPlaybackState(true, false, 2860.0, 3060.0, "The Glass Coast", "4K  ·  Dolby Vision  ·  HEVC  ·  EAC-3 5.1");
+    sim.settle(25);
+    try sim.shot("v2-playback-up-next.png", .cinema_still, .{ 960, 540 });
+
+    // 13. Minimal Bottom Episode Tray (live video unobstructed above, season word strip, centered card strip)
+    sim.dpad(.down);
+    sim.settle(25);
+    try sim.shot("v2-playback-episode-tray.png", .cinema_still, .{ 960, 300 });
+
+    // 14. Post-Episode Waiting Slate (draining 8s champagne countdown pill)
+    eng.setPlaybackQueueJson(SIM_PLAYBACK_ENDED_JSON);
+    eng.setPlaybackState(false, false, 3060.0, 3060.0, "", "");
+    // Advance ~2.5s so countdown pill displays partial champagne drain clearly
+    var tick: usize = 0;
+    while (tick < 150) : (tick += 1) {
+        sim.eng.frame(1.0 / 60.0);
+    }
+    try sim.shot("v2-playback-post-episode.png", .none, null);
+
+    // Clean up playback queue before layout stress checks
+    eng.setPlaybackQueueJson("{\"active\":false}");
+    sim.dpad(.back);
+    sim.settle(5);
 
     std.debug.print("[velvet-sim] Clay peak across capture frames: {d} elements\n", .{sim.peak_elements});
     try sim.checkSettingsFrameStatus();

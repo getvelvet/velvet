@@ -175,9 +175,24 @@ class ProtocolV2Test {
                 audioLang = AudioLanguagePref.ORIGINAL,
                 seekStep = SeekStep.S30,
                 instantTrailer = true,
+                autoPlayNext = false,
                 reducedMotion = true,
             ),
-            parse("""{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"reduced_motion":true}"""),
+            parse("""{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true}"""),
+        )
+        assertEquals(
+            EngineCommand.LoadPlaybackSeason("series:77001", 2),
+            parse("""{"cmd":"load_playback_season","media_id":"series:77001","season":2}"""),
+        )
+        assertNull(parse("""{"cmd":"load_playback_season","media_id":"","season":2}"""))
+        assertEquals(
+            EngineCommand.PlayNextEpisode("series:77001", 1, 7, markCurrentWatched = true),
+            parse("""{"cmd":"play_next_episode","media_id":"series:77001","season":1,"episode":7,"mark_current_watched":true}"""),
+        )
+        assertNull(parse("""{"cmd":"play_next_episode","media_id":"series:77001","season":1,"episode":0}"""))
+        assertEquals(
+            EngineCommand.PlaybackOverlayState(trayOpen = true, upNextVisible = false, postEpisodeActive = true),
+            parse("""{"cmd":"playback_overlay_state","tray_open":true,"up_next_visible":false,"post_episode_active":true}"""),
         )
         assertEquals(EngineCommand.ReconnectBrain, parse("""{"cmd":"reconnect_brain"}"""))
         assertEquals(EngineCommand.RefreshHome, parse("""{"cmd":"refresh_home"}"""))
@@ -186,24 +201,49 @@ class ProtocolV2Test {
     }
 
     @Test
-    fun theBridgeDeclaresAllTwentyTwoContractExports() {
+    fun parsesNextEpisodeRemoteAndAlignedWatchedThresholds() {
+        val remote = RemoteCommand.parse(
+            """{"type":"playback_control","target_device_id":"tv-1","action":"next_episode"}""",
+            "tv-1",
+        )
+        assertEquals(RemoteCommand.Control(PlaybackAction.NEXT_EPISODE, null), remote)
+
+        val np = DeviceStates.nowPlaying(
+            "series:77001", "The Glass Coast", "S1 · E6", 10.0, 3000.0, false, "4K", "S1 · E7 · Lamp Room",
+        )
+        assertEquals("S1 · E7 · Lamp Room", np.getString("next_episode"))
+        val movieNp = DeviceStates.nowPlaying("movie:9", "Constantine", null, 10.0, 7200.0, false, "4K")
+        assertEquals(false, movieNp.has("next_episode"))
+
+        val animeCtx = PlayContext("anime:10", "anime", "Frieren", 1, 4, null)
+        val anime89 = ProgressReports.build(animeCtx, 89.0, 100.0)!!
+        assertEquals(true, anime89.getBoolean("watched"))
+        val tvCtx = PlayContext("series:10", "series", "Show", 1, 4, null)
+        val tv89 = ProgressReports.build(tvCtx, 89.0, 100.0)!!
+        assertEquals(false, tv89.getBoolean("watched"))
+        val forced = ProgressReports.build(tvCtx, 2.0, 100.0, ended = false, forceWatched = true)!!
+        assertEquals(true, forced.getBoolean("watched"))
+    }
+
+    @Test
+    fun theBridgeDeclaresAllTwentyThreeContractExports() {
         val natives = Class.forName("dev.bread.velvet.VelvetNativeBridge", false, javaClass.classLoader)
             .declaredMethods.filter { Modifier.isNative(it.modifiers) }
             .associate { method -> method.name to method.parameterTypes.map { it.simpleName } }
-        // Mirrors client-tv/engine's JNI exports (PR #7 nav sound, PR #9 settings, PR #12 perf).
+        // Mirrors client-tv/engine's JNI exports (PR #7 nav sound, PR #9 settings, PR #12 perf, episodic nav).
         assertEquals(
             setOf(
                 "nativePreloadAtlas", "nativeSetShaderCacheDir", "nativeInit", "nativeResize",
                 "nativeFrame", "nativeFrameStatus", "nativeOnDpad", "nativeSetHomeJson",
                 "nativeSetStreamsJson", "nativeSetFeedJson", "nativeSetDiscoveryJson",
-                "nativeSetSeriesJson", "nativeSetPairingJson", "nativeSetPlaybackState",
-                "nativeSetSubtitleSettings", "nativeSetNavSound", "nativeSetSettingsJson",
-                "nativePollNavSound", "nativePollCommand", "nativeUploadTextureRgba",
-                "nativeUploadTextureDirect", "nativeDestroy",
+                "nativeSetSeriesJson", "nativeSetPairingJson", "nativeSetPlaybackQueueJson",
+                "nativeSetPlaybackState", "nativeSetSubtitleSettings", "nativeSetNavSound",
+                "nativeSetSettingsJson", "nativePollNavSound", "nativePollCommand",
+                "nativeUploadTextureRgba", "nativeUploadTextureDirect", "nativeDestroy",
             ),
             natives.keys,
         )
-        assertEquals(22, natives.size)
+        assertEquals(23, natives.size)
         assertEquals(emptyList<String>(), natives["nativePreloadAtlas"])
         assertEquals(emptyList<String>(), natives["nativeFrameStatus"])
         assertEquals(
@@ -215,6 +255,7 @@ class ProtocolV2Test {
         assertEquals(listOf("String"), natives["nativeSetDiscoveryJson"])
         assertEquals(listOf("String"), natives["nativeSetSeriesJson"])
         assertEquals(listOf("String"), natives["nativeSetPairingJson"])
+        assertEquals(listOf("String"), natives["nativeSetPlaybackQueueJson"])
         assertEquals(EngineCommand.FetchPairing, EngineCommand.parse("""{"cmd":"fetch_pairing"}"""))
         assertEquals(listOf("String", "String", "String"), natives["nativeSetSubtitleSettings"])
         assertEquals(listOf("String"), natives["nativeSetNavSound"])

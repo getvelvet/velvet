@@ -445,6 +445,15 @@ pub const VelvetUi = struct {
 
         if (app.playback.active) {
             self.buildPlaybackOsd(app);
+            if (app.up_next_alpha.value > 0.01) self.buildPlaybackUpNext(app);
+            if (app.episode_tray.open or app.episode_tray.overlay_alpha.value > 0.01) {
+                self.buildPlaybackEpisodeTray(app);
+            }
+        } else if (app.post_episode.active or app.post_episode.alpha.value > 0.02) {
+            self.buildPostEpisodeSlate(app);
+            if (app.episode_tray.open or app.episode_tray.overlay_alpha.value > 0.01) {
+                self.buildPlaybackEpisodeTray(app);
+            }
         } else switch (app.screen_mode) {
             .browse => self.buildBrowseScreen(app),
             .detail => self.buildDetailSheet(app),
@@ -1234,6 +1243,7 @@ pub const VelvetUi = struct {
             .nav_sound => "Navigation sound",
             .seek_step => "Seek step",
             .instant_trailer => "Instant trailer previews",
+            .auto_play_next => "Auto-play next episode",
             .reduced_motion => "Reduced motion",
             .sub_default => "Default subtitles",
             .sub_lang => "Preferred language",
@@ -1271,6 +1281,7 @@ pub const VelvetUi = struct {
             .nav_sound => app.nav_sound.label(),
             .seek_step => app.seek_step.label(),
             .instant_trailer => if (app.instant_trailer_enabled) "On" else "Off",
+            .auto_play_next => if (app.auto_play_next_enabled) "On" else "Off",
             .reduced_motion => if (app.reduced_motion) "On" else "Off",
             .sub_default => app.subtitle_default.label(),
             .sub_lang => app.subtitle_lang.label(),
@@ -1400,7 +1411,7 @@ pub const VelvetUi = struct {
                 .clear_cache => "Clear cache",
                 .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Reset",
                 .device_codecs, .about_velvet => "",
-                .instant_trailer, .reduced_motion, .sub_speaker_sfx => "Toggle",
+                .instant_trailer, .auto_play_next, .reduced_motion, .sub_speaker_sfx => "Toggle",
                 else => "Cycle",
             };
             self.buildHints("Menu", ok_hint, "Up / Back  Categories", 10);
@@ -1838,6 +1849,16 @@ pub const VelvetUi = struct {
                 self.settingsSpecRow("On-demand trailers", "Always available via Trailer key or Details", false, 480.0);
                 growY();
                 text("Keeping this off preserves instant poster browsing on older Fire TV sticks.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+            },
+            .auto_play_next => {
+                settingsStageHeader("Auto-Play Next Episode", "EPISODE FLOW");
+                space(1, 20);
+                textWrap("Starts an 8-second countdown after an episode finishes playing. End credits stay unobstructed with a manual Play Next card.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
+                space(1, 28);
+                self.settingsSpecRow("Post-episode countdown", if (app.auto_play_next_enabled) "8 seconds · Auto-play" else "Off · Manual choice", app.auto_play_next_enabled, 480.0);
+                self.settingsSpecRow("During end credits", "Manual Play Next card only", false, 480.0);
+                growY();
+                text("Pressing any directional key or Back cancels an active countdown.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
             },
             else => {
                 settingsStageHeader("Reduced Motion", "ACCESSIBILITY");
@@ -2749,9 +2770,40 @@ pub const VelvetUi = struct {
         // Top: serif title + quiet stream line; right: clock + Ends at
         openAbs(PAD_X, 52, CONTENT_W, 110, 22, clay.CLAY_LEFT_TO_RIGHT, 20);
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() }, .childGap = 6, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
-        const play_title = if (app.playback.title().len > 0) app.playback.title() else "Now Playing";
-        text(play_title, theme.FONT_SERIF, theme.SIZE_WORDMARK + 4, theme.fade(theme.COLOR_INK, a), 58);
-        if (app.playback.badge().len > 0) text(app.playback.badge(), theme.FONT_REGULAR, theme.SIZE_HINT + 2, theme.fade(theme.COLOR_STONE, a), 30);
+        const queue_opt: ?*const core.types.PlaybackQueuePayload = if (app.playback_queue.payload) |*p| (if (p.active) p else null) else null;
+        if (queue_opt) |q| {
+            const show_name = if (q.show_title.len > 0) q.show_title else if (app.playback.title().len > 0) app.playback.title() else "Now Playing";
+            const fit_show = self.fitText(show_name, theme.FONT_SERIF, theme.SIZE_WORDMARK + 4, 28, 1320.0);
+            text(fit_show.s, theme.FONT_SERIF, fit_show.size, theme.fade(theme.COLOR_INK, a), 58);
+            const ep_line = if (q.episode_title.len > 0)
+                self.fmt("S{d} · E{d} · {s}", .{ q.current_season, q.current_episode, q.episode_title })
+            else
+                self.fmt("S{d} · E{d}", .{ q.current_season, q.current_episode });
+            const badge = app.playback.badge();
+            if (badge.len > 0) {
+                const badge_w = self.measure(badge, theme.FONT_REGULAR, theme.SIZE_HINT + 2);
+                const max_ep_w = @max(320.0, 1320.0 - badge_w - 40.0);
+                const fit_ep = self.fitText(ep_line, theme.FONT_BOLD, theme.SIZE_HINT + 2, 20, max_ep_w);
+                open(.{ .layout = .{
+                    .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
+                    .childGap = 12,
+                    .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                } });
+                text(fit_ep.s, theme.FONT_BOLD, fit_ep.size, theme.fade(theme.COLOR_ACCENT, a), 30);
+                dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_HINT + 2);
+                text(badge, theme.FONT_REGULAR, theme.SIZE_HINT + 2, theme.fade(theme.COLOR_STONE, a), 30);
+                close();
+            } else {
+                const fit_ep = self.fitText(ep_line, theme.FONT_BOLD, theme.SIZE_HINT + 2, 20, 1320.0);
+                text(fit_ep.s, theme.FONT_BOLD, fit_ep.size, theme.fade(theme.COLOR_ACCENT, a), 30);
+            }
+        } else {
+            const play_title = if (app.playback.title().len > 0) app.playback.title() else "Now Playing";
+            const fit_title = self.fitText(play_title, theme.FONT_SERIF, theme.SIZE_WORDMARK + 4, 28, 1320.0);
+            text(fit_title.s, theme.FONT_SERIF, fit_title.size, theme.fade(theme.COLOR_INK, a), 58);
+            if (app.playback.badge().len > 0) text(app.playback.badge(), theme.FONT_REGULAR, theme.SIZE_HINT + 2, theme.fade(theme.COLOR_STONE, a), 30);
+        }
         close();
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() }, .padding = .{ .top = 12 }, .childGap = 10, .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT }, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
         var now_buf: [24]u8 = undefined;
@@ -2786,11 +2838,575 @@ pub const VelvetUi = struct {
         self.osdButton("Audio", app.playback.audio_track_label, .audio, app.playback.osd_control == .audio, a);
         self.osdButton("Subtitles", app.playback.subtitle_label, .subtitles, app.playback.osd_control == .subtitles, a);
         self.osdButton("Sources", "", .sources, app.playback.osd_control == .sources, a);
+        if (app.playback_queue.active()) {
+            self.osdButton("Episodes", "", .episodes, app.playback.osd_control == .episodes, a);
+        }
         growX();
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(60) }, .childGap = 12, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
+        if (app.playback_queue.active() and !app.playback.paused) {
+            text("Down", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+            text("Episodes", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, a), 28);
+            text("·", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, a), 28);
+        }
         text("Back", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
         text(if (app.playback.paused) "Resume" else "Hide", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, a), 28);
         close();
+        close();
+    }
+
+    fn buildPlaybackUpNext(self: *VelvetUi, app: *const core.AppState) void {
+        const q = if (app.playback_queue.payload) |*p| (if (p.active) p else return) else return;
+        const nxt = if (q.next_episode) |*n| n else return;
+        const a = app.up_next_alpha.value;
+        if (a <= 0.01) return;
+
+        const slide: f32 = if (app.reduced_motion) 0.0 else (1.0 - a) * 20.0;
+        const card_w: f32 = 644.0;
+        const card_h: f32 = 228.0;
+        const still_w: f32 = 248.0;
+        const still_h: f32 = 140.0;
+
+        open(.{
+            .layout = .{
+                .sizing = fixed(card_w, card_h),
+                .padding = .{ .left = 20, .right = 22, .top = 20, .bottom = 20 },
+                .childGap = 22,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = theme.rgba(18, 16, 14, 240.0 * a),
+            .cornerRadius = clay_wrap.cornerRadius(18),
+            .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 38.0 * a), .width = clay_wrap.borderAll(1) },
+            .floating = rootFloat(theme.VIRTUAL_WIDTH - PAD_X - card_w, 792.0 + slide, 25),
+        });
+
+        // Left: 16:9 next-episode still
+        open(.{
+            .layout = .{ .sizing = fixed(still_w, still_h) },
+            .cornerRadius = clay_wrap.cornerRadius(10),
+            .clip = .{ .horizontal = true, .vertical = true },
+            .custom = .{ .customData = self.allocCustom(.{ .kind = .media_card, .payload = .{ .media_card = .{
+                .art_key = nxt.still_path orelse q.backdrop_path orelse "",
+                .fallback_title = "",
+                .fallback_title_size = 0,
+                .seed = core.state.hashSeed(q.series_id) +% nxt.episode,
+                .is_landscape = true,
+                .scale = 1.0,
+                .luminance = 0.96 * a,
+                .halo = 0.0,
+                .focus_rgb = core.Rgb.fromU8(.{ 233, 218, 187 }),
+                .ambient_rgb = app.palette.ambient.current,
+                .corner_radius = 10.0,
+                .elapsed_secs = app.elapsed_secs,
+                .reduced_motion = app.reduced_motion,
+                .bottom_scrim = 0.0,
+                .progress = -1.0,
+                .hairline = true,
+                .anchor = .center,
+            } } }) },
+        });
+        close();
+
+        // Right: Metadata + solid Warm Ivory primary button
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(188) },
+            .childGap = 0,
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+        } });
+        microCaps(self.fmt("UP NEXT  ·  S{d} E{d}", .{ nxt.season, nxt.episode }), theme.fade(theme.COLOR_ACCENT, a));
+        space(1, 6);
+        const clamped_title = self.clampLines(nxt.title, theme.FONT_SERIF, 28, 330.0, 2);
+        textWrap(clamped_title, theme.FONT_SERIF, 28, theme.fade(theme.COLOR_INK, a), 34);
+        if (nxt.runtime_mins) |m| {
+            space(1, 4);
+            text(self.fmt("{d} min", .{m}), theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_STONE, a), 24);
+        }
+        growY();
+
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(48) },
+            .childGap = 16,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        const glow = self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
+            .fill_top = .{ 0.965, 0.953, 0.937, a },
+            .fill_bottom = .{ 0.925, 0.910, 0.886, a },
+            .border_color = .{ 0, 0, 0, 0 },
+            .border_width = 0.0,
+            .glow_color = theme.RGB_ACCENT,
+            .glow_strength = 0.16 * a,
+            .glow_spread = 16.0,
+            .corner_radius = 11.0,
+            .fill_fraction = 0.0,
+            .fill_accent = .{ 0, 0, 0, 0 },
+        } } });
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(48) },
+                .padding = .{ .left = 20, .right = 22 },
+                .childGap = 10,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .cornerRadius = clay_wrap.cornerRadius(11),
+            .custom = .{ .customData = glow },
+        });
+        self.icon(.play, 16, theme.norm(theme.fade(theme.COLOR_ON_ACCENT, a)));
+        text("Play Next", theme.FONT_BOLD, theme.SIZE_BODY, theme.fade(theme.COLOR_ON_ACCENT, a), 28);
+        close();
+        growX();
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(48) },
+            .childGap = 6,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        text("Back", theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_INK, a), 26);
+        text("Dismiss", theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_STONE, a), 26);
+        close();
+        close();
+        close();
+        close();
+    }
+
+    fn buildPlaybackEpisodeTray(self: *VelvetUi, app: *const core.AppState) void {
+        const q = if (app.playback_queue.payload) |*p| (if (p.active) p else return) else return;
+        const a = app.episode_tray.overlay_alpha.value;
+        if (a <= 0.01) return;
+
+        const slide: f32 = if (app.reduced_motion) 0.0 else (1.0 - a) * 28.0;
+        const tray_h: f32 = 356.0;
+        const tray_y: f32 = theme.VIRTUAL_HEIGHT - tray_h + slide;
+
+        // Soft upper veil so live 16:9 picture above settles gently into Smoked Espresso tray
+        self.scrim(0, tray_y - 68.0, theme.VIRTUAL_WIDTH, 69.0, .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 0.0 }, .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, 0.90 * a }, false, 29);
+
+        open(.{
+            .layout = .{
+                .sizing = fixed(theme.VIRTUAL_WIDTH, tray_h),
+                .padding = .{ .left = 0, .right = 0, .top = 18, .bottom = 18 },
+                .childGap = 12,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .backgroundColor = theme.rgba(14, 12, 10, 240.0 * a),
+            .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 28.0 * a), .width = .{ .top = 1 } },
+            .floating = rootFloat(0, tray_y, 30),
+        });
+
+        // Header row: Multi-season word strip (when > 1 season) or single-season title + hints
+        open(.{ .layout = .{
+            .sizing = fixed(theme.VIRTUAL_WIDTH, 42),
+            .padding = .{ .left = PAD_X, .right = PAD_X },
+            .childGap = 24,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        const seasons_focused = app.focus_zone == .playback_tray_seasons;
+        if (q.seasons.len > 1) {
+            const max_tabs: usize = 7;
+            const win_start: usize = if (q.seasons.len > max_tabs and app.episode_tray.season_idx >= max_tabs / 2)
+                @min(app.episode_tray.season_idx - max_tabs / 2, q.seasons.len - max_tabs)
+            else
+                0;
+            const win_end: usize = @min(q.seasons.len, win_start + max_tabs);
+            open(.{ .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(42) },
+                .childGap = 28,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            } });
+            for (q.seasons[win_start..win_end], win_start..) |s, si| {
+                const selected = si == app.episode_tray.season_idx;
+                const loaded = s.season_number == q.loaded_season;
+                const s_label = if (s.season_number == 0) "Specials" else self.fmt("Season {d}", .{s.season_number});
+                const col = if (selected and seasons_focused)
+                    theme.fade(theme.COLOR_ACCENT, a)
+                else if (selected or loaded)
+                    theme.fade(theme.COLOR_INK, a)
+                else
+                    theme.fade(theme.COLOR_STONE, a);
+                const ul = if (selected and seasons_focused)
+                    theme.fade(theme.COLOR_ACCENT, a)
+                else if (loaded)
+                    theme.withAlpha(theme.COLOR_INK, 200.0 * a)
+                else
+                    theme.COLOR_TRANSPARENT;
+                open(.{ .layout = .{
+                    .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(40) },
+                    .childGap = 6,
+                    .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
+                    .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+                } });
+                text(s_label, if (selected or loaded) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, col, 30);
+                open(.{
+                    .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(3) } },
+                    .backgroundColor = ul,
+                    .cornerRadius = clay_wrap.cornerRadius(1.5),
+                });
+                close();
+                close();
+            }
+            close();
+        } else {
+            const fit_show = self.fitText(q.show_title, theme.FONT_SERIF, 28, 22, 680.0);
+            text(fit_show.s, theme.FONT_SERIF, fit_show.size, theme.fade(theme.COLOR_INK, a), 36);
+            text(self.fmt("S{d}  ·  {d} episodes", .{ q.loaded_season, q.episodes.len }), theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_STONE, a), 28);
+        }
+        growX();
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(40) },
+            .childGap = 14,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        text("OK", theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_INK, a), 26);
+        text("Play", theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_STONE, a), 26);
+        text("·", theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_PEWTER, a), 26);
+        text("Hold OK", theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_INK, a), 26);
+        text("Sources", theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_STONE, a), 26);
+        text("·", theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_PEWTER, a), 26);
+        text("Back", theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_INK, a), 26);
+        text("Close", theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_STONE, a), 26);
+        close();
+        close();
+
+        // Horizontally virtualized 16:9 card strip
+        const strip_x_pad: f32 = 16.0;
+        if (app.episode_tray.loading_season) |ls| {
+            open(.{ .layout = .{
+                .sizing = fixed(theme.VIRTUAL_WIDTH, 256),
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+            } });
+            text(self.fmt("Loading Season {d}…", .{ls}), theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.fade(theme.COLOR_STONE, a), 34);
+            close();
+            close();
+            return;
+        }
+        if (q.episodes.len == 0) {
+            open(.{ .layout = .{
+                .sizing = fixed(theme.VIRTUAL_WIDTH, 256),
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+            } });
+            text("No episodes listed for this season", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_PEWTER, a), 32);
+            close();
+            close();
+            return;
+        }
+
+        const pitch = core.state.TRAY_CARD_PITCH;
+        const scroll = @max(0.0, app.episode_tray.scroll_x.value);
+        const raw_first: usize = @intFromFloat(@floor(scroll / pitch));
+        const first: usize = if (raw_first > 0) raw_first - 1 else 0;
+        const last: usize = @min(q.episodes.len, first + 9);
+        const leading_x: f32 = @as(f32, @floatFromInt(first)) * pitch - scroll;
+        const ep_zone_focused = app.focus_zone == .playback_tray_episodes;
+
+        open(.{ .layout = .{
+            .sizing = fixed(theme.VIRTUAL_WIDTH, 260),
+            .padding = .{ .left = @intFromFloat(PAD_X - strip_x_pad), .right = @intFromFloat(PAD_X - strip_x_pad) },
+        } });
+        open(.{
+            .layout = .{
+                .sizing = fixed(core.state.TRAY_STRIP_WIDTH + strip_x_pad * 2.0, 260),
+                .padding = .{ .top = 8 },
+                .childGap = @intFromFloat(core.state.TRAY_CARD_GAP),
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .clip = .{ .horizontal = true, .vertical = false, .childOffset = .{ .x = leading_x + strip_x_pad, .y = 0 } },
+        });
+        for (q.episodes[first..last], first..) |*ep, ei| {
+            const focused = ep_zone_focused and ei == app.episode_tray.episode_idx;
+            const is_playing_ep = q.loaded_season == q.current_season and ep.episode == q.current_episode;
+            const prog_frac: f32 = if (ep.progress) |pr| (if (pr.watched) 1.0 else std.math.clamp(pr.percent / 100.0, 0.0, 1.0)) else -1.0;
+
+            open(.{ .layout = .{
+                .sizing = fixed(core.state.TRAY_CARD_W, 250),
+                .childGap = 8,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            } });
+
+            // 16:9 still card
+            open(.{
+                .layout = .{ .sizing = fixed(core.state.TRAY_CARD_W, core.state.TRAY_CARD_H) },
+                .cornerRadius = clay_wrap.cornerRadius(12),
+                .custom = .{ .customData = self.allocCustom(.{ .kind = .media_card, .payload = .{ .media_card = .{
+                    .art_key = ep.still_path orelse q.backdrop_path orelse "",
+                    .fallback_title = "",
+                    .fallback_title_size = 0,
+                    .seed = core.state.hashSeed(q.series_id) +% ep.season *% 97 +% ep.episode,
+                    .is_landscape = true,
+                    .scale = if (focused) 1.03 else 1.0,
+                    .luminance = @as(f32, if (focused) 1.0 else if (is_playing_ep) 0.88 else 0.72) * a,
+                    .halo = if (focused) a else 0.0,
+                    .focus_rgb = core.Rgb.fromU8(.{ 233, 218, 187 }),
+                    .ambient_rgb = app.palette.ambient.current,
+                    .corner_radius = 12.0,
+                    .elapsed_secs = app.elapsed_secs,
+                    .reduced_motion = app.reduced_motion,
+                    .bottom_scrim = if (prog_frac >= 0.0) 0.25 else 0.0,
+                    .progress = prog_frac,
+                    .hairline = true,
+                    .anchor = .center,
+                    .bar_inset = 16.0,
+                } } }) },
+            });
+            close();
+
+            // Episode metadata row with 8px Quiet Champagne active dot
+            open(.{ .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFixed(core.state.TRAY_CARD_W), .height = clay_wrap.sizingFixed(24) },
+                .childGap = 8,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            } });
+            if (is_playing_ep) {
+                rect(8, 8, theme.fade(theme.COLOR_ACCENT, a), 4);
+            }
+            const meta_col = if (is_playing_ep or focused) theme.fade(theme.COLOR_ACCENT, a) else theme.fade(theme.COLOR_STONE, a);
+            text(self.fmt("E{d}", .{ep.episode}), if (is_playing_ep or focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, meta_col, 24);
+            if (is_playing_ep) {
+                text("Now playing", theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_ACCENT, a), 24);
+            } else if (ep.runtime_mins) |m| {
+                text(self.fmt("·  {d}m", .{m}), theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_PEWTER, a), 24);
+            }
+            if (ep.progress) |pr| {
+                if (pr.watched and !is_playing_ep) {
+                    growX();
+                    text("Watched", theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_PEWTER, a), 24);
+                }
+            }
+            close();
+
+            // Episode title
+            const fit_t = self.fitText(ep.title, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, 20, core.state.TRAY_CARD_W);
+            text(fit_t.s, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, fit_t.size, theme.fade(if (focused or is_playing_ep) theme.COLOR_INK else theme.COLOR_STONE, a), 28);
+            close();
+        }
+        close();
+        close();
+        close();
+
+        // Soft Smoked Espresso edge masks so partial off-screen cards melt smoothly at both borders
+        const total_w = @as(f32, @floatFromInt(q.episodes.len)) * core.state.TRAY_CARD_PITCH - core.state.TRAY_CARD_GAP;
+        if (scroll > 2.0) {
+            self.scrim(0, tray_y + 70.0, PAD_X, tray_h - 70.0, .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, 0.98 * a }, .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, 0.98 * a }, true, 32);
+            self.scrim(PAD_X, tray_y + 70.0, 62.0, tray_h - 70.0, .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, 0.98 * a }, .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, 0.0 }, true, 32);
+        }
+        if (scroll + core.state.TRAY_STRIP_WIDTH < total_w - 2.0) {
+            const rx = theme.VIRTUAL_WIDTH - PAD_X - 62.0;
+            self.scrim(rx, tray_y + 70.0, 62.0, tray_h - 70.0, .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, 0.0 }, .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, 0.98 * a }, true, 32);
+            self.scrim(theme.VIRTUAL_WIDTH - PAD_X, tray_y + 70.0, PAD_X, tray_h - 70.0, .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, 0.98 * a }, .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, 0.98 * a }, true, 32);
+        }
+    }
+
+    fn buildPostEpisodeSlate(self: *VelvetUi, app: *const core.AppState) void {
+        const pe = &app.post_episode;
+        const a = if (pe.active and app.reduced_motion) 1.0 else pe.alpha.value;
+        if (a <= 0.01) return;
+
+        // Mineral Obsidian + dimmed still backdrop
+        open(.{
+            .layout = .{ .sizing = fixed(theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT) },
+            .backgroundColor = theme.rgba(10, 9, 8, 255.0 * a),
+            .floating = rootFloat(0, 0, 18),
+        });
+        const art_key = pe.stillPath() orelse pe.backdropPath() orelse "";
+        open(.{
+            .layout = .{ .sizing = fixed(theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT) },
+            .floating = rootFloat(0, 0, 19),
+            .custom = .{ .customData = self.allocCustom(.{ .kind = .ambient_backdrop, .payload = .{ .ambient_backdrop = .{
+                .prev_key = art_key,
+                .curr_key = art_key,
+                .prev_seed = core.state.hashSeed(pe.seriesId()),
+                .curr_seed = core.state.hashSeed(pe.seriesId()),
+                .crossfade = 1.0,
+                .ambient_rgb = app.palette.ambient.current,
+                .focus_rgb = app.palette.focus.current,
+                .mode = .calm,
+                .hero_height = 680.0,
+            } } }) },
+        });
+        close();
+        self.scrim(0, 0, theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT, .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 0.72 * a }, .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 0.94 * a }, false, 20);
+        close();
+
+        // Clock quietly top-right
+        var clk_buf: [16]u8 = undefined;
+        open(.{
+            .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(40) }, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } },
+            .floating = rootFloat(theme.VIRTUAL_WIDTH - PAD_X - 130, 52, 22),
+        });
+        text(self.dupeStr(app.clock.formatNow(&clk_buf)), theme.FONT_REGULAR, theme.SIZE_CLOCK, theme.fade(theme.COLOR_STONE, a), 34);
+        close();
+
+        // Editorial center-left hero + right preview still
+        open(.{
+            .layout = .{
+                .sizing = fixed(1680, 400),
+                .childGap = 72,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .floating = rootFloat(120, 210, 22),
+        });
+        open(.{ .layout = .{
+            .sizing = fixed(968, 380),
+            .childGap = 0,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+        } });
+        growY();
+        const kicker = if (pe.showTitle().len > 0)
+            self.fmt("EPISODE COMPLETE  ·  {s}  ·  S{d} E{d}", .{ pe.showTitle(), pe.completed_season, pe.completed_episode })
+        else
+            self.fmt("EPISODE COMPLETE  ·  S{d} E{d}", .{ pe.completed_season, pe.completed_episode });
+        const fit_k = self.fitText(kicker, theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, 20, 940.0);
+        microCaps(fit_k.s, theme.fade(theme.COLOR_ACCENT, a));
+        space(1, 20);
+
+        if (pe.has_next) {
+            const headline = self.clampLines(pe.nextTitle(), theme.FONT_SERIF, 54, 940.0, 2);
+            textWrap(headline, theme.FONT_SERIF, 54, theme.fade(theme.COLOR_INK, a), 62);
+            space(1, 14);
+            const sub = if (pe.next_runtime_mins) |m|
+                self.fmt("Up Next  ·  Season {d}  ·  Episode {d}  ·  {d} min", .{ pe.next_season, pe.next_episode, m })
+            else
+                self.fmt("Up Next  ·  Season {d}  ·  Episode {d}", .{ pe.next_season, pe.next_episode });
+            text(sub, theme.FONT_BOLD, theme.SIZE_METADATA, theme.fade(theme.COLOR_ACCENT, a), 34);
+            if (pe.nextOverview().len > 0) {
+                space(1, 22);
+                textWrap(self.clampLines(pe.nextOverview(), theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, 860.0, 3), theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.fade(theme.COLOR_BODY, a), 34);
+            }
+        } else {
+            const headline_raw = if (pe.showTitle().len > 0)
+                self.fmt("All caught up on {s}", .{pe.showTitle()})
+            else
+                "All caught up";
+            textWrap(self.clampLines(headline_raw, theme.FONT_SERIF, 54, 940.0, 2), theme.FONT_SERIF, 54, theme.fade(theme.COLOR_INK, a), 62);
+            space(1, 14);
+            const sub = if (pe.completedTitle().len > 0)
+                self.fmt("Season {d}  ·  Episode {d}  ·  {s} complete", .{ pe.completed_season, pe.completed_episode, pe.completedTitle() })
+            else
+                self.fmt("Season {d}  ·  Episode {d} complete", .{ pe.completed_season, pe.completed_episode });
+            text(self.fitText(sub, theme.FONT_REGULAR, theme.SIZE_METADATA, 20, 940.0).s, theme.FONT_REGULAR, theme.SIZE_METADATA, theme.fade(theme.COLOR_STONE, a), 34);
+        }
+        growY();
+        close();
+
+        // Right 16:9 still frame
+        open(.{
+            .layout = .{ .sizing = fixed(640, 360) },
+            .cornerRadius = clay_wrap.cornerRadius(18),
+            .clip = .{ .horizontal = true, .vertical = true },
+            .custom = .{ .customData = self.allocCustom(.{ .kind = .media_card, .payload = .{ .media_card = .{
+                .art_key = art_key,
+                .fallback_title = "",
+                .fallback_title_size = 0,
+                .seed = core.state.hashSeed(pe.seriesId()) +% (if (pe.has_next) pe.next_episode else pe.completed_episode),
+                .is_landscape = true,
+                .scale = 1.0,
+                .luminance = 0.94 * a,
+                .halo = 0.0,
+                .focus_rgb = core.Rgb.fromU8(.{ 233, 218, 187 }),
+                .ambient_rgb = app.palette.ambient.current,
+                .corner_radius = 18.0,
+                .elapsed_secs = app.elapsed_secs,
+                .reduced_motion = app.reduced_motion,
+                .bottom_scrim = 0.14,
+                .progress = -1.0,
+                .hairline = true,
+                .anchor = .center,
+            } } }) },
+        });
+        close();
+        close();
+
+        // Action row (y = 740)
+        const actions_focused = app.focus_zone == .post_episode_actions and !app.episode_tray.open and !app.source_picker.open;
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(64) },
+                .childGap = 20,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .floating = rootFloat(120, 736, 22),
+        });
+        if (pe.has_next) {
+            const focused = actions_focused and pe.action == .play_next;
+            const counting = pe.countdown_active;
+            const lbl = if (counting)
+                self.fmt("Play S{d} · E{d}  ·  {d}s", .{ pe.next_season, pe.next_episode, @as(u32, @intFromFloat(@ceil(pe.countdown_secs))) })
+            else
+                self.fmt("Play S{d} · E{d}", .{ pe.next_season, pe.next_episode });
+            const frac: f32 = if (counting)
+                std.math.clamp(pe.countdown_secs / core.state.POST_EPISODE_COUNTDOWN_SECS, 0.0, 1.0)
+            else
+                0.0;
+            self.postEpisodeButton(lbl, .play, focused, counting, frac, a);
+        }
+        if (pe.has_seasons_or_episodes) {
+            self.postEpisodeButton("Episodes", .episodes, actions_focused and pe.action == .episodes, false, 0.0, a);
+        }
+        self.postEpisodeButton("Back to Show", .arrow_left, actions_focused and pe.action == .back_to_show, false, 0.0, a);
+        close();
+
+        // Bottom hint
+        open(.{
+            .layout = .{
+                .sizing = fixed(1680, 34),
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .floating = rootFloat(120, 964, 22),
+        });
+        if (pe.countdown_active) {
+            text("Auto-playing next episode  ·  Press any directional key or Back to cancel", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, a), 30);
+        } else {
+            text("OK", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 30);
+            space(10, 1);
+            text("Select", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, a), 30);
+            space(24, 1);
+            text("Back", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 30);
+            space(10, 1);
+            text("Return", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, a), 30);
+        }
+        close();
+    }
+
+    fn postEpisodeButton(self: *VelvetUi, label: []const u8, ic: custom.IconKind, focused: bool, countdown: bool, fill_frac: f32, a: f32) void {
+        const bg: ?*anyopaque = if (focused)
+            self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
+                .fill_top = if (countdown) .{ 0.78, 0.74, 0.68, a } else .{ 0.965, 0.953, 0.937, a },
+                .fill_bottom = if (countdown) .{ 0.73, 0.69, 0.63, a } else .{ 0.925, 0.910, 0.886, a },
+                .border_color = .{ 0, 0, 0, 0 },
+                .border_width = 0.0,
+                .glow_color = theme.RGB_ACCENT,
+                .glow_strength = 0.20 * a,
+                .glow_spread = 22.0,
+                .corner_radius = 14.0,
+                .fill_fraction = fill_frac,
+                .fill_accent = if (countdown) .{ 0.97, 0.94, 0.87, a } else .{ 0, 0, 0, 0 },
+            } } })
+        else
+            null;
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(64) },
+                .padding = .{ .left = 26, .right = 28 },
+                .childGap = 12,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.rgba(24, 20, 17, 224.0 * a),
+            .cornerRadius = clay_wrap.cornerRadius(14),
+            .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else theme.withAlpha(theme.COLOR_INK, 44.0 * a), .width = clay_wrap.borderAll(1) },
+            .custom = .{ .customData = bg },
+        });
+        const fg_c = if (focused) theme.fade(theme.COLOR_ON_ACCENT, a) else theme.fade(theme.COLOR_INK, a);
+        self.icon(ic, 22, theme.norm(fg_c));
+        text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, fg_c, 34);
         close();
     }
 

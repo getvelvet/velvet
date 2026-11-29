@@ -116,6 +116,9 @@ object VelvetNativeBridge {
     /** A `PairingInfo` JSON payload, or empty string on fetch failure. */
     external fun nativeSetPairingJson(json: String)
 
+    /** Active episodic playback queue + tray state JSON, or `{"active":false}`. */
+    external fun nativeSetPlaybackQueueJson(json: String)
+
     external fun nativeSetPlaybackState(
         playing: Boolean,
         paused: Boolean,

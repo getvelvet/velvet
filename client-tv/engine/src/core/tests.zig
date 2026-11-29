@@ -1314,6 +1314,13 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(app.instant_trailer_enabled);
     try expectCmd(&app, "\"instant_trailer\":true");
 
+    app.onDpad(.down); // auto_play_next (default true -> false)
+    try std.testing.expectEqual(types.SettingsRowId.auto_play_next, app.focusedSettingsRow());
+    try std.testing.expect(app.auto_play_next_enabled);
+    app.onDpad(.select);
+    try std.testing.expect(!app.auto_play_next_enabled);
+    try expectCmd(&app, "\"auto_play_next\":false");
+
     app.onDpad(.down); // reduced_motion
     app.onDpad(.select);
     try std.testing.expect(app.reduced_motion);
@@ -1370,6 +1377,7 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(!app.settings_reset_armed);
     try std.testing.expect(!app.reduced_motion);
     try std.testing.expect(!app.instant_trailer_enabled);
+    try std.testing.expect(app.auto_play_next_enabled);
     try std.testing.expectEqual(types.SeekStep.s15, app.seek_step);
     try expectCmd(&app, "{\"cmd\":\"reset_settings\"}");
     drainCmds(&app);
@@ -1451,13 +1459,14 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
 
     try app.setSettingsJson(
-        \\{"audio_output":"hdmi_earc","resolved_audio_output":"hdmi_earc","audio_lang":"ja","nav_sound":"smoked_glass","seek_step_secs":30,"instant_trailer":true,"reduced_motion":true,"sub_default":"forced_only","sub_lang":"en","sub_style":"glass","sub_opacity":"solid","sub_size":"default","sub_position":"raised","sub_stream_styling":"velvet","sub_speaker_sfx":false,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","app_version":"0.2.0"}
+        \\{"audio_output":"hdmi_earc","resolved_audio_output":"hdmi_earc","audio_lang":"ja","nav_sound":"smoked_glass","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true,"sub_default":"forced_only","sub_lang":"en","sub_style":"glass","sub_opacity":"solid","sub_size":"default","sub_position":"raised","sub_stream_styling":"velvet","sub_speaker_sfx":false,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","app_version":"0.2.0"}
     );
     try std.testing.expectEqual(types.AudioOutputSetting.hdmi_earc, app.audio_output);
     try std.testing.expectEqual(types.AudioLanguagePref.ja, app.audio_lang);
     try std.testing.expectEqual(types.NavSound.smoked_glass, app.nav_sound);
     try std.testing.expectEqual(types.SeekStep.s30, app.seek_step);
     try std.testing.expect(app.instant_trailer_enabled);
+    try std.testing.expect(!app.auto_play_next_enabled);
     try std.testing.expect(app.reduced_motion);
     try std.testing.expectEqual(types.SubtitleDefaultMode.forced_only, app.subtitle_default);
     try std.testing.expectEqual(types.SubtitleOpacity.solid, app.subtitle_opacity);
@@ -1739,3 +1748,280 @@ test "trailer key opens framed Detail cinema trailer stage unmuted and restores 
     try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
     try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
 }
+
+const SAMPLE_QUEUE_JSON =
+    \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+    \\ "current_season":1,"current_episode":6,"episode_title":"What the Water Keeps",
+    \\ "credits_window_secs":300.0,"ended":false,
+    \\ "current_still_path":"/sim/still/6","backdrop_path":"/sim/backdrop/glasscoast",
+    \\ "seasons":[
+    \\  {"season_number":1,"name":"Season 1","overview":"","episode_count":8,"poster_path":null},
+    \\  {"season_number":2,"name":"Season 2","overview":"","episode_count":6,"poster_path":null}
+    \\ ],
+    \\ "loaded_season":1,
+    \\ "episodes":[
+    \\  {"season":1,"episode":4,"title":"Foghorn","overview":"","runtime_mins":50,"still_path":"/sim/still/4","progress":{"percent":100.0,"watched":true}},
+    \\  {"season":1,"episode":5,"title":"Undertow","overview":"","runtime_mins":49,"still_path":"/sim/still/5","progress":{"percent":100.0,"watched":true}},
+    \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"percent":45.0,"watched":false}},
+    \\  {"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","runtime_mins":53,"still_path":"/sim/still/7","progress":null},
+    \\  {"season":1,"episode":8,"title":"High Water Mark","overview":"","runtime_mins":58,"still_path":"/sim/still/8","progress":null}
+    \\ ],
+    \\ "next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","still_path":"/sim/still/7","runtime_mins":53,"pre_resolved":true}}
+;
+
+const SAMPLE_QUEUE_S2_JSON =
+    \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+    \\ "current_season":1,"current_episode":6,"episode_title":"What the Water Keeps",
+    \\ "credits_window_secs":300.0,"ended":false,
+    \\ "seasons":[
+    \\  {"season_number":1,"name":"Season 1","overview":"","episode_count":8,"poster_path":null},
+    \\  {"season_number":2,"name":"Season 2","overview":"","episode_count":6,"poster_path":null}
+    \\ ],
+    \\ "loaded_season":2,
+    \\ "episodes":[
+    \\  {"season":2,"episode":1,"title":"New Harbor","overview":"","runtime_mins":50,"still_path":"/sim/still/1","progress":null},
+    \\  {"season":2,"episode":2,"title":"Low Shoals","overview":"","runtime_mins":48,"still_path":"/sim/still/2","progress":null}
+    \\ ],
+    \\ "next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"","still_path":"/sim/still/7","runtime_mins":53,"pre_resolved":true}}
+;
+
+const SAMPLE_QUEUE_ENDED_JSON =
+    \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+    \\ "current_season":1,"current_episode":6,"episode_title":"What the Water Keeps",
+    \\ "credits_window_secs":300.0,"ended":true,
+    \\ "current_still_path":"/sim/still/6","backdrop_path":"/sim/backdrop/glasscoast",
+    \\ "seasons":[
+    \\  {"season_number":1,"name":"Season 1","overview":"","episode_count":8,"poster_path":null},
+    \\  {"season_number":2,"name":"Season 2","overview":"","episode_count":6,"poster_path":null}
+    \\ ],
+    \\ "loaded_season":1,
+    \\ "episodes":[
+    \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"percent":100.0,"watched":true}},
+    \\  {"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","runtime_mins":53,"still_path":"/sim/still/7","progress":null}
+    \\ ],
+    \\ "next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","still_path":"/sim/still/7","runtime_mins":53,"pre_resolved":true}}
+;
+
+const SAMPLE_QUEUE_FINALE_JSON =
+    \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+    \\ "current_season":2,"current_episode":6,"episode_title":"Last Light",
+    \\ "credits_window_secs":300.0,"ended":true,
+    \\ "current_still_path":"/sim/still/8","backdrop_path":"/sim/backdrop/glasscoast",
+    \\ "seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":8,"poster_path":null},{"season_number":2,"name":"Season 2","overview":"","episode_count":6,"poster_path":null}],
+    \\ "loaded_season":2,
+    \\ "episodes":[{"season":2,"episode":6,"title":"Last Light","overview":"","runtime_mins":55,"still_path":"/sim/still/8","progress":{"percent":100.0,"watched":true}}],
+    \\ "next_episode":null}
+;
+
+test "episodic OSD exposes Episodes pill only when queue active and opens tray on Down" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    app.setPlaybackState(true, false, 100.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
+    drainCmds(&app);
+
+    app.onDpad(.down); // play_pause
+    var steps: usize = 0;
+    while (steps < 8) : (steps += 1) app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.episodes, app.playback.osd_control);
+    app.onDpad(.select);
+    try std.testing.expect(app.episode_tray.open);
+    try std.testing.expectEqual(types.FocusZone.playback_tray_episodes, app.focus_zone);
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":688");
+    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\",\"tray_open\":true");
+
+    // Closing tray restores transparent OSD state after fade
+    app.onDpad(.back);
+    try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+
+    // Down when OSD is hidden opens Episode Tray immediately
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.onDpad(.down);
+    try std.testing.expect(app.episode_tray.open);
+    try std.testing.expectEqual(types.FocusZone.playback_tray_episodes, app.focus_zone);
+}
+
+test "peripheral Up Next appears only in credits window, yields to OSD, dismisses on Back, and plays on OK" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 1200.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
+    for (0..90) |_| app.update(0.05); // OSD auto-hides after 4s
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expect(!app.isUpNextVisible());
+
+    // Heartbeat entering credits window (3000 - 2850 = 150s <= 300s) wakes Up Next
+    app.setPlaybackState(true, false, 2850.0, 3000.0, "The Glass Coast", "4K");
+    for (0..12) |_| app.update(0.05);
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
+
+    // Heartbeat ticks while in Up Next never steal focus back to OSD or wake OSD
+    app.setPlaybackState(true, false, 2852.0, 3000.0, "The Glass Coast", "4K");
+    try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
+    try std.testing.expect(!app.isOsdVisible());
+
+    // Pressing Left yields to OSD cleanly
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expect(!app.isUpNextVisible());
+
+    // Let OSD hide again -> Up Next returns; Back dismisses Up Next without stopping playback
+    for (0..90) |_| app.update(0.05);
+    try std.testing.expect(app.isUpNextVisible());
+    drainCmds(&app);
+    app.onDpad(.back);
+    try std.testing.expect(app.playback.active);
+    try std.testing.expect(!app.isUpNextVisible());
+    try std.testing.expect(app.up_next_dismissed);
+
+    // Same episode keeps dismissal; advancing to a new episode resets dismissal automatically
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
+    try std.testing.expect(app.up_next_dismissed);
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","current_season":1,"current_episode":7,"episode_title":"Lamp Room","credits_window_secs":300.0,"seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":8}],"loaded_season":1,"episodes":[],"next_episode":{"season":1,"episode":8,"title":"High Water Mark","overview":""}}
+    );
+    try std.testing.expect(!app.up_next_dismissed);
+    app.syncUpNextVisibility(true);
+    try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":1,\"episode\":8,\"mark_current_watched\":true");
+}
+
+test "Episode Tray handles season switching, source picker handoff, playback jump, and transparent render policy" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 600.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    try std.testing.expect(app.transparentPlayback());
+
+    // Open tray anchored on E6 (idx 2 in SAMPLE_QUEUE_JSON)
+    app.onDpad(.down);
+    try std.testing.expect(app.episode_tray.open);
+    try std.testing.expectEqual(@as(usize, 2), app.episode_tray.episode_idx);
+    app.update(0.25);
+    try std.testing.expect(!app.transparentPlayback());
+
+    // Pause while tray is open does NOT force OSD open over tray
+    app.onDpad(.play_pause);
+    try std.testing.expect(app.playback.paused);
+    app.update(0.05);
+    try std.testing.expect(!app.isOsdVisible());
+    app.onDpad(.play_pause);
+
+    // Select on current episode closes tray
+    app.onDpad(.select);
+    try std.testing.expect(!app.episode_tray.open);
+
+    // Reopen, switch season (Up -> Right emits load_playback_season)
+    app.onDpad(.down);
+    drainCmds(&app);
+    app.onDpad(.up);
+    try std.testing.expectEqual(types.FocusZone.playback_tray_seasons, app.focus_zone);
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(?u16, 2), app.episode_tray.loading_season);
+    try expectCmd(&app, "{\"cmd\":\"load_playback_season\",\"media_id\":\"series:77001\",\"season\":2}");
+
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_S2_JSON);
+    try std.testing.expectEqual(@as(?u16, null), app.episode_tray.loading_season);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.playback_tray_episodes, app.focus_zone);
+
+    // Hold OK opens Source Picker for S2E2 and Back returns to tray
+    app.onDpad(.right);
+    drainCmds(&app);
+    app.onDpad(.long_select);
+    try std.testing.expect(app.source_picker.open);
+    try expectCmd(&app, "\"hidden\":true");
+    try expectCmd(&app, "\"cmd\":\"fetch_streams\",\"media_id\":\"series:77001\",\"season\":2,\"episode\":2");
+    app.onDpad(.back);
+    try std.testing.expect(!app.source_picker.open);
+    try std.testing.expect(app.episode_tray.open);
+    try std.testing.expectEqual(types.FocusZone.playback_tray_episodes, app.focus_zone);
+
+    // Select S2E2 emits play_next_episode with mark_current_watched=false
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.episode_tray.open);
+    try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":2,\"episode\":2,\"mark_current_watched\":false");
+}
+
+test "Post-Episode Waiting Slate counts down 8s, cancels on input, handles finale, and skips manual stop" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+    app.focus_zone = .content_grid;
+
+    app.setPlaybackState(true, false, 2990.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_ENDED_JSON);
+    drainCmds(&app);
+    app.setPlaybackState(false, false, 3000.0, 3000.0, "", "");
+    try std.testing.expect(app.post_episode.active);
+    try std.testing.expect(app.post_episode.countdown_active);
+    try std.testing.expectEqual(types.FocusZone.post_episode_actions, app.focus_zone);
+    try std.testing.expect(app.needsNextFrame());
+
+    // Any directional key cancels countdown without leaving slate
+    app.onDpad(.right);
+    try std.testing.expect(!app.post_episode.countdown_active);
+    try std.testing.expectEqual(state.PostEpisodeAction.episodes, app.post_episode.action);
+
+    // Episodes opens tray over waiting slate and Back returns to slate
+    app.onDpad(.select);
+    try std.testing.expect(app.episode_tray.open);
+    app.onDpad(.back);
+    try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expectEqual(types.FocusZone.post_episode_actions, app.focus_zone);
+
+    // Natural countdown expiration auto-fires play_next_episode once
+    app.post_episode.countdown_active = true;
+    app.post_episode.countdown_secs = 0.25;
+    app.post_episode.countdown_emitted = false;
+    drainCmds(&app);
+    for (0..6) |_| app.update(0.05);
+    try std.testing.expect(!app.post_episode.countdown_active);
+    try std.testing.expect(app.post_episode.countdown_emitted);
+    try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":1,\"episode\":7,\"mark_current_watched\":true");
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
+
+    // First Back stops countdown; second Back returns to pre-playback browse zone
+    app.post_episode.countdown_active = true;
+    app.onDpad(.back);
+    try std.testing.expect(app.post_episode.active);
+    try std.testing.expect(!app.post_episode.countdown_active);
+    app.onDpad(.back);
+    try std.testing.expect(!app.post_episode.active);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Series finale omits Play Next and countdown
+    app.setPlaybackState(true, false, 3000.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_FINALE_JSON);
+    app.setPlaybackState(false, false, 3000.0, 3000.0, "", "");
+    try std.testing.expect(app.post_episode.active);
+    try std.testing.expect(!app.post_episode.has_next);
+    try std.testing.expect(!app.post_episode.countdown_active);
+    try std.testing.expectEqual(state.PostEpisodeAction.episodes, app.post_episode.action);
+
+    // Manual stop never shows Post-Episode Slate
+    app.setPlaybackState(true, false, 100.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
+    app.onDpad(.down);
+    app.onDpad(.right); // stop pill
+    app.onDpad(.select);
+    try std.testing.expect(!app.post_episode.active);
+}
+

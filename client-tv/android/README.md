@@ -221,6 +221,7 @@ All three calls get the brain's response unchanged.
 | `nativeSetDiscoveryJson` | `DiscoveryCatalog` | On connect, retried on the next live Home if that failed. Switching brains sends `{"categories":[]}` first |
 | `nativeSetFeedJson(json, append)` | `FeedPageResponse` | Answers `load_feed`, echoing its `append` |
 | `nativeSetSeriesJson` | `SeriesDetailResponse` or `SeasonEpisodesResponse` | Answers `load_series` or `load_season` |
+| `nativeSetPlaybackQueueJson` | Active episodic queue JSON (`{"active":false}` when idle/stopped) | Tracks active show/season/episode, Bottom Episode Tray season list, credits Up Next target, and `ended` slate handoff |
 
 - A `load_feed` with `append: false` drops every feed request still in flight. A newer append drops an older one, but never a first page.
 - A newer `load_series` drops older series and season requests. A newer `load_season` drops older seasons.
@@ -257,7 +258,7 @@ The required set works as specified, with these details:
 - `set_trailer_muted` takes a required `muted` boolean. It also applies to a trailer that's still loading, if it arrives after that `play_trailer`.
 - Trailers are ignored while a feature is playing. While one is starting, or the activity is paused, they're refused with `"TRAILER_STOPPED"`.
 - For `play_stream`, the shell shows its own badge when it knows the candidate (it adds optical compatibility) and uses your `badge` otherwise.
-- Optional extras: `fetch_pairing`, `load_art` (`key`), `playback_play`, `set_subtitle_settings`, `set_nav_sound` (`sound`), `caption_safe_rect`, `stop` and `exit`. Back is always forwarded while browsing, so send `exit` from the root screen if Back should leave the app.
+- Optional extras: `fetch_pairing`, `load_art` (`key`), `playback_play`, `play_next_episode` (`media_id`, `season`, `episode`, `mark_current_watched`), `load_playback_season` (`media_id`, `season`), `playback_overlay_state` (`tray_open`, `up_next_visible`, `post_episode_active`), `set_playback_settings` (`auto_play_next`), `set_subtitle_settings`, `set_nav_sound` (`sound`), `caption_safe_rect`, `stop` and `exit`. Back is always forwarded while browsing, so send `exit` from the root screen if Back should leave the app.
 
 During playback the shell forwards Back to the engine (cancelling a loading `fetch_streams` first) so the engine can close the source picker, dismiss the OSD and resume if paused (`playback_play`), or emit `stop` when nothing is on screen. The picker stays yours after a failed lookup, so Back closes it without dismissing the OSD underneath or stopping playback.
 
@@ -268,7 +269,7 @@ During playback the shell forwards Back to the engine (cancelling a loading `fet
 - **`POST /api/v1/streams/play`** gets `media_id`, `device_id`, `stream_id`, `season`, `episode`, `info_hash`, `file_idx`, `provider`, `debrid_provider` and the full `candidate`. Empty optional fields are left out. The shell reads `url`, `direct_url` or `stream_url` from the response.
 - **`/ws/remote`:** the TV only acts on events whose `target_device_id` matches its own. It sends `register_device` on connect, and `device_state` every second during playback, every 10 s otherwise, and on changes.
 - **`GET /api/v1/media/{id}`** returns a `MediaItem`, either at the top level or under `item` or `media`.
-- **Progress** is posted every 15 s, on pause and on stop. 90% counts as watched.
+- **Progress** is posted every 15 s, on pause and on stop. 90% counts as watched for movies/series and 88% for anime.
 
 ## What still needs hardware
 

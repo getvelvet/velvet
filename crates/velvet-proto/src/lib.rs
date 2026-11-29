@@ -488,6 +488,7 @@ pub enum PlaybackAction {
     Stop,
     AudioTrackNext,
     SubtitleTrackNext,
+    NextEpisode,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -499,6 +500,8 @@ pub struct NowPlayingState {
     pub duration_secs: f64,
     pub paused: bool,
     pub stream_badge: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_episode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

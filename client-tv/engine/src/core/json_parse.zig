@@ -478,6 +478,59 @@ pub fn parsePairingInfo(allocator: std.mem.Allocator, json_bytes: []const u8) !t
     return info;
 }
 
+/// Parses active episodic playback queue + tray state from the Android shell.
+pub fn parsePlaybackQueuePayload(allocator: std.mem.Allocator, json_bytes: []const u8) !types.PlaybackQueuePayload {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return error.InvalidPlaybackQueuePayload;
+    const root = parsed.value.object;
+
+    const current_season: u16 = if (getU64(root, "current_season")) |n| @intCast(@min(n, 65535)) else 1;
+    var payload = types.PlaybackQueuePayload{
+        .active = getBool(root, "active"),
+        .series_id = &.{},
+        .show_title = &.{},
+        .is_anime = getBool(root, "is_anime"),
+        .current_season = current_season,
+        .current_episode = if (getU64(root, "current_episode")) |n| @intCast(@min(n, 65535)) else 1,
+        .episode_title = &.{},
+        .credits_window_secs = if (getF64(root, "credits_window_secs")) |f| @max(0.0, @as(f32, @floatCast(f))) else 0.0,
+        .ended = getBool(root, "ended"),
+        .loaded_season = if (getU64(root, "loaded_season")) |n| @intCast(@min(n, 65535)) else current_season,
+    };
+    errdefer payload.deinit(allocator);
+
+    payload.series_id = try allocator.dupe(u8, getStrRaw(root, "series_id"));
+    payload.show_title = try allocator.dupe(u8, getStrRaw(root, "show_title"));
+    payload.episode_title = try allocator.dupe(u8, getStrRaw(root, "episode_title"));
+    payload.current_still_path = try types.dupeOpt(allocator, getStr(root, "current_still_path"));
+    payload.backdrop_path = try types.dupeOpt(allocator, getStr(root, "backdrop_path"));
+    payload.seasons = try parseSeasons(allocator, root.get("seasons"));
+    payload.episodes = try parseEpisodes(allocator, root.get("episodes"));
+
+    if (root.get("next_episode")) |nv| {
+        if (nv == .object) {
+            const no = nv.object;
+            var next = types.NextEpisodeInfo{
+                .season = if (getU64(no, "season")) |n| @intCast(@min(n, 65535)) else 1,
+                .episode = if (getU64(no, "episode")) |n| @intCast(@min(n, 65535)) else 1,
+                .title = &.{},
+                .overview = &.{},
+                .runtime_mins = if (getU64(no, "runtime_mins")) |n| @intCast(@min(n, 65535)) else null,
+                .pre_resolved = getBool(no, "pre_resolved"),
+            };
+            errdefer next.deinit(allocator);
+            next.title = try allocator.dupe(u8, getStr(no, "title") orelse "Next Episode");
+            next.overview = try allocator.dupe(u8, getStrRaw(no, "overview"));
+            next.still_path = try types.dupeOpt(allocator, getStr(no, "still_path"));
+            payload.next_episode = next;
+        }
+    }
+
+    return payload;
+}
+
 pub const SettingsPatch = struct {
     audio_output: ?types.AudioOutputSetting = null,
     resolved_audio_output: ?types.AudioOutputSetting = null,
@@ -485,6 +538,7 @@ pub const SettingsPatch = struct {
     nav_sound: ?types.NavSound = null,
     seek_step: ?types.SeekStep = null,
     instant_trailer: ?bool = null,
+    auto_play_next: ?bool = null,
     reduced_motion: ?bool = null,
 
     sub_default: ?types.SubtitleDefaultMode = null,
@@ -526,6 +580,7 @@ pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) 
     if (getStr(o, "nav_sound")) |s| patch.nav_sound = types.NavSound.fromWire(s);
     if (getU64(o, "seek_step_secs")) |n| patch.seek_step = types.SeekStep.fromSecs(n);
     patch.instant_trailer = getBoolOpt(o, "instant_trailer");
+    patch.auto_play_next = getBoolOpt(o, "auto_play_next");
     patch.reduced_motion = getBoolOpt(o, "reduced_motion");
 
     if (getStr(o, "sub_default")) |s| patch.sub_default = types.SubtitleDefaultMode.fromWire(s);

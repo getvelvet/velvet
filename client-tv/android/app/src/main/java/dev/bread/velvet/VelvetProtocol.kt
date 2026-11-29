@@ -145,7 +145,20 @@ sealed interface EngineCommand {
         val audioLang: AudioLanguagePref,
         val seekStep: SeekStep,
         val instantTrailer: Boolean,
+        val autoPlayNext: Boolean = true,
         val reducedMotion: Boolean,
+    ) : EngineCommand
+    data class LoadPlaybackSeason(val mediaId: String, val season: Int) : EngineCommand
+    data class PlayNextEpisode(
+        val mediaId: String,
+        val season: Int,
+        val episode: Int,
+        val markCurrentWatched: Boolean = false,
+    ) : EngineCommand
+    data class PlaybackOverlayState(
+        val trayOpen: Boolean,
+        val upNextVisible: Boolean,
+        val postEpisodeActive: Boolean,
     ) : EngineCommand
     data class SetNavSound(val sound: NavSound) : EngineCommand
     data object ReconnectBrain : EngineCommand
@@ -231,7 +244,25 @@ sealed interface EngineCommand {
                     audioLang = AudioLanguagePref.fromWire(o.str("audio_lang")) ?: AudioLanguagePref.DEVICE_DEFAULT,
                     seekStep = SeekStep.fromSecs(o.intOrNull("seek_step_secs")) ?: SeekStep.DEFAULT,
                     instantTrailer = o.optBoolean("instant_trailer", false),
+                    autoPlayNext = o.optBoolean("auto_play_next", true),
                     reducedMotion = o.optBoolean("reduced_motion", false),
+                )
+                "load_playback_season" -> {
+                    val id = o.str("media_id")?.takeIf { it.isNotEmpty() }
+                    if (id == null || season == null || season < 0) null else LoadPlaybackSeason(id, season)
+                }
+                "play_next_episode" -> {
+                    val id = o.str("media_id")?.takeIf { it.isNotEmpty() }
+                    if (id == null || season == null || season < 0 || episode == null || episode <= 0) {
+                        null
+                    } else {
+                        PlayNextEpisode(id, season, episode, o.optBoolean("mark_current_watched", false))
+                    }
+                }
+                "playback_overlay_state" -> PlaybackOverlayState(
+                    trayOpen = o.optBoolean("tray_open", false),
+                    upNextVisible = o.optBoolean("up_next_visible", false),
+                    postEpisodeActive = o.optBoolean("post_episode_active", false),
                 )
                 "set_nav_sound" -> SetNavSound(
                     sound = NavSound.fromWire(o.str("sound")) ?: NavSound.DEFAULT,
@@ -265,7 +296,8 @@ enum class PlaybackAction(val wire: String) {
     SEEK("seek"),
     STOP("stop"),
     AUDIO_TRACK_NEXT("audio_track_next"),
-    SUBTITLE_TRACK_NEXT("subtitle_track_next");
+    SUBTITLE_TRACK_NEXT("subtitle_track_next"),
+    NEXT_EPISODE("next_episode");
 
     companion object {
         fun fromWire(value: String?): PlaybackAction? = entries.firstOrNull { it.wire == value }
@@ -618,7 +650,8 @@ class EpisodeProgress {
 }
 
 object ProgressReports {
-    private const val WATCHED_PERCENT = 90.0
+    private const val WATCHED_PERCENT_TV = 90.0
+    private const val WATCHED_PERCENT_ANIME = 88.0
 
     /** `velvet_proto::WatchProgress`, or null when there is nothing worth saving. */
     fun build(
@@ -627,10 +660,12 @@ object ProgressReports {
         durationSecs: Double,
         ended: Boolean = false,
         now: Instant = Instant.now(),
+        forceWatched: Boolean = false,
     ): JSONObject? {
-        if (durationSecs <= 0 || (!ended && positionSecs < 5)) return null
-        val position = if (ended) durationSecs else positionSecs.coerceAtMost(durationSecs)
+        if (durationSecs <= 0 || (!ended && !forceWatched && positionSecs < 5)) return null
+        val position = if (ended) durationSecs else positionSecs.coerceIn(0.0, durationSecs)
         val percent = (position / durationSecs * 100).coerceIn(0.0, 100.0)
+        val threshold = if (context.kind == "anime") WATCHED_PERCENT_ANIME else WATCHED_PERCENT_TV
         return JSONObject()
             .put("media_id", context.mediaId)
             .put("kind", context.kind)
@@ -640,7 +675,7 @@ object ProgressReports {
             .put("position_secs", position)
             .put("duration_secs", durationSecs)
             .put("percent", percent)
-            .put("watched", percent >= WATCHED_PERCENT)
+            .put("watched", forceWatched || percent >= threshold)
             .put("last_played", now.truncatedTo(ChronoUnit.MILLIS).toString())
     }
 }
@@ -788,6 +823,7 @@ object DeviceStates {
         durationSecs: Double,
         paused: Boolean,
         badge: String,
+        nextEpisode: String? = null,
     ): JSONObject = JSONObject()
         .put("media_id", mediaId)
         .put("title", title)
@@ -796,6 +832,9 @@ object DeviceStates {
         .put("duration_secs", durationSecs)
         .put("paused", paused)
         .put("stream_badge", badge)
+        .apply {
+            if (!nextEpisode.isNullOrBlank()) put("next_episode", nextEpisode)
+        }
 
     /** A change in any of these goes out at once; otherwise the periodic tick carries it. */
     fun changeKey(
@@ -805,7 +844,8 @@ object DeviceStates {
         badge: String,
         durationSecs: Double,
         telemetry: PlaybackTelemetry?,
-    ): String = "$screen|$paused|$title|$badge|${durationSecs.toInt()}|${telemetry?.changeKey}"
+        nextEpisode: String? = null,
+    ): String = "$screen|$paused|$title|$badge|${durationSecs.toInt()}|${telemetry?.changeKey}|${nextEpisode.orEmpty()}"
 }
 
 /**
