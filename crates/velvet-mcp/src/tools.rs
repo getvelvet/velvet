@@ -309,3 +309,32 @@ fn setup_tool(slot: &str) -> &'static str {
         "velvet_get_setup_url"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_steps_report_addons_by_id_and_flag_missing_scrapers() {
+        let report = json!({
+            "slots": [], "plugins": [], "needs_setup": false, "devices": [{}],
+            "builtin_scrapers": false,
+            "addons": [
+                {"id": "aio", "status": "invalid", "origin": "https://aio.example.com"},
+                {"id": "home", "status": "unreachable", "origin": "http://192.168.1.2:8000"},
+            ],
+        });
+        let steps = next_steps(&report).unwrap();
+        assert!(steps.iter().any(|s| s.starts_with("Custom addon aio is misconfigured")));
+        assert!(steps.iter().any(|s| s.starts_with("Check that custom addon home is online")));
+        // An unreachable addon is still a configured source (often transient).
+        assert!(!steps.iter().any(|s| s.starts_with("No stream scrapers are enabled")));
+        let none = json!({
+            "slots": [], "plugins": [], "devices": [{}], "builtin_scrapers": false,
+            "addons": [{"id": "aio", "status": "invalid"}],
+        });
+        assert!(next_steps(&none).unwrap().iter().any(|s| s.starts_with("No stream scrapers are enabled")));
+        let healthy = json!({"slots": [], "plugins": [], "devices": [{}], "builtin_scrapers": true});
+        assert!(next_steps(&healthy).unwrap().is_empty(), "older brains without addon fields still work");
+    }
+}
