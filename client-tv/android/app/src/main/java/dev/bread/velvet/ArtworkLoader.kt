@@ -327,8 +327,8 @@ class ArtworkLoader(
         const val WORKERS = 4
         const val WORKER_KEEP_ALIVE_SECS = 30L
 
-        /** Decoded bytes of home art. An HD backdrop alone is 3.5 MiB. */
-        const val PREFETCH_BUDGET_BYTES = 64L * 1024 * 1024
+        /** Decoded bytes of home art. Covers visible home wall + next screens without spiking ART heap. */
+        const val PREFETCH_BUDGET_BYTES = 32L * 1024 * 1024
 
         /** Plans list the most visible art first. */
         const val PRIORITY_PLAN_ENTRIES = 8

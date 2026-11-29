@@ -4,9 +4,9 @@ const core = @import("../core/core.zig");
 
 /// Browse + Continue Watching + Popular + Genres + Episodes stay resident together (no evict/pop-in).
 pub const MAX_TEXTURES: usize = 160;
-/// Logical texture byte ceiling (~96 MiB logical -> ~130 MB Mali GL mtrack) so 1280x720 HD backdrops
-/// never crowd out 4K Dolby Vision decode buffers on 1.7 GB Fire TVs.
-pub const MAX_VRAM_BYTES: usize = 64 * 1024 * 1024;
+/// Logical texture byte ceiling including mipmaps (~48 MiB logical -> ~90–100 MB Mali GL mtrack)
+/// so 1280x720 HD backdrops never crowd out 4K Dolby Vision decode buffers on 1.7 GB Fire TVs.
+pub const MAX_VRAM_BYTES: usize = 48 * 1024 * 1024;
 /// Max texture edge accepted from the host (GLES 3.0 guarantees 2048; TV GPUs report 4096+).
 pub const MAX_TEXTURE_EDGE: i32 = 4096;
 /// A visible art miss that has not been satisfied re-requests after this many frames (~6 s at 60 fps).

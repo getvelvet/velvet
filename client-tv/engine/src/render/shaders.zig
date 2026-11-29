@@ -28,53 +28,53 @@ pub const QUAD_VERT_SRC =
 /// Interleaved gradient noise dither (+-1 LSB) — kills 8-bit banding on obsidian ramps — and a static
 /// warm film grain hash for atmospheric surfaces. Spliced into fragment shaders after the precision line.
 pub const DITHER_GLSL =
-    \\float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
-    \\float grainHash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
-    \\vec3 dither8(vec3 c) { return c + (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0); }
+    \\mediump float ign(highp vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+    \\mediump float grainHash(highp vec2 p) { highp vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+    \\mediump vec3 dither8(mediump vec3 c) { return c + (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0); }
     \\
 ;
 
 fn withDither(comptime body: []const u8) []const u8 {
-    const head = "#version 300 es\nprecision highp float;\n";
+    const head = "#version 300 es\nprecision mediump float;\n";
     return head ++ DITHER_GLSL ++ body;
 }
 
 /// 1. SDF Rounded Rectangle + Vertical Gradient + Inset Border + Soft Optical Focus Halo + Optional Fill Bar
 pub const SDF_RECT_FRAG_SRC = withDither(
-    \\in vec2 vUv;
-    \\in vec2 vLocalPx;
+    \\in highp vec2 vUv;
+    \\in highp vec2 vLocalPx;
     \\
-    \\uniform vec2 uBoxSize;     // inner box width, height (excluding glow margin)
-    \\uniform float uGlowMargin; // extra pixels around box for soft outer halo
+    \\uniform highp vec2 uBoxSize;     // inner box width, height (excluding glow margin)
+    \\uniform highp float uGlowMargin; // extra pixels around box for soft outer halo
     \\uniform vec4 uColorTop;
     \\uniform vec4 uColorBottom;
     \\uniform vec4 uBorderColor;
-    \\uniform float uBorderWidth;
+    \\uniform highp float uBorderWidth;
     \\uniform vec3 uGlowColor;
     \\uniform float uGlowStrength;
-    \\uniform float uGlowSpread;
-    \\uniform vec4 uRadii;       // tl, tr, br, bl
+    \\uniform highp float uGlowSpread;
+    \\uniform highp vec4 uRadii;       // tl, tr, br, bl
     \\uniform float uFillFrac;   // 0..1 optional horizontal progress fill inside pill
     \\uniform vec4 uFillAccent;
     \\
     \\out vec4 fragColor;
     \\
-    \\float sdRoundedBox(vec2 p, vec2 b, vec4 r) {
+    \\highp float sdRoundedBox(highp vec2 p, highp vec2 b, highp vec4 r) {
     \\    // Flat rails and hairlines skip corner selection while keeping the same outside AA.
-    \\    float rad = 0.0;
+    \\    highp float rad = 0.0;
     \\    if (any(notEqual(r, vec4(0.0)))) {
-    \\        float corner = p.x > 0.0 ? (p.y > 0.0 ? r.z : r.y) : (p.y > 0.0 ? r.w : r.x);
+    \\        highp float corner = p.x > 0.0 ? (p.y > 0.0 ? r.z : r.y) : (p.y > 0.0 ? r.w : r.x);
     \\        rad = min(corner, min(b.x, b.y));
     \\    }
-    \\    vec2 q = abs(p) - b + vec2(rad);
+    \\    highp vec2 q = abs(p) - b + vec2(rad);
     \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
     \\}
     \\
     \\void main() {
-    \\    vec2 halfSize = uBoxSize * 0.5;
-    \\    vec2 center = vec2(uGlowMargin) + halfSize;
-    \\    vec2 p = vLocalPx - center;
-    \\    float d = sdRoundedBox(p, halfSize, uRadii);
+    \\    highp vec2 halfSize = uBoxSize * 0.5;
+    \\    highp vec2 center = vec2(uGlowMargin) + halfSize;
+    \\    highp vec2 p = vLocalPx - center;
+    \\    highp float d = sdRoundedBox(p, halfSize, uRadii);
     \\
     \\    float aa = 1.1;
     \\    float fillMask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
@@ -121,21 +121,21 @@ pub const SDF_RECT_FRAG_SRC = withDither(
 /// Taps are accumulated in linear light (square on read, sqrt on write) so blurs never darken.
 pub const BLUR_FRAG_SRC =
     \\#version 300 es
-    \\precision highp float;
+    \\precision mediump float;
     \\
-    \\in vec2 vUv;
+    \\in highp vec2 vUv;
     \\
     \\uniform sampler2D uTex0;
     \\uniform sampler2D uTex1;
     \\uniform float uCrossfade; // >= 0: blend uTex0 -> uTex1 (pass 0); < 0: pure blur uTex0
-    \\uniform vec2 uDirection;  // (stepX, 0) or (0, stepY) in uv units
+    \\uniform highp vec2 uDirection;  // (stepX, 0) or (0, stepY) in uv units
     \\
     \\out vec4 fragColor;
     \\
     \\vec3 lin(vec3 c) { return c * c; }
     \\
     \\void main() {
-    \\    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+    \\    highp vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
     \\    if (uCrossfade >= 0.0) {
     \\        vec3 a = lin(texture(uTex0, uv).rgb);
     \\        vec3 b = lin(texture(uTex1, uv).rgb);
@@ -156,7 +156,7 @@ pub const BLUR_FRAG_SRC =
 /// mode 1: calm obsidian with a whisper of blurred art, mode 2: editorial umber left column.
 /// The item's ambient palette lifts the floor by at most ~8% (desaturated), the mineral floor stays dominant.
 pub const BACKDROP_COMP_FRAG_SRC = withDither(
-    \\in vec2 vUv;
+    \\in highp vec2 vUv;
     \\
     \\uniform sampler2D uBlurTex;
     \\uniform sampler2D uSharpTex0;
@@ -220,13 +220,13 @@ pub const BACKDROP_COMP_FRAG_SRC = withDither(
 /// 3. Textured Rounded Media Card — luminance dimming, crisp 2px champagne focus ring (4px gap),
 /// warm lamp bloom tinted toward the title's palette, optional Continue Watching scrim + inset progress pill.
 pub const MEDIA_CARD_FRAG_SRC = withDither(
-    \\in vec2 vUv;
-    \\in vec2 vLocalPx;
+    \\in highp vec2 vUv;
+    \\in highp vec2 vLocalPx;
     \\
     \\uniform sampler2D uTex;
-    \\uniform vec2 uBoxSize;
-    \\uniform float uGlowMargin;
-    \\uniform float uRadius;
+    \\uniform highp vec2 uBoxSize;
+    \\uniform highp float uGlowMargin;
+    \\uniform highp float uRadius;
     \\uniform float uLuminance;   // 0.80 unfocused -> 1.0 focused
     \\uniform float uHalo;        // 0..1 focus ring + bloom
     \\uniform float uBreath;
@@ -234,7 +234,7 @@ pub const MEDIA_CARD_FRAG_SRC = withDither(
     \\uniform float uProgress;    // < 0 none
     \\uniform float uHairline;
     \\uniform vec3 uFocusRgb;     // item palette (bloom tint only)
-    \\uniform float uBarInset;    // progress pill side inset (px)
+    \\uniform highp float uBarInset;    // progress pill side inset (px)
     \\
     \\out vec4 fragColor;
     \\
@@ -242,24 +242,24 @@ pub const MEDIA_CARD_FRAG_SRC = withDither(
     \\const vec3 INK = vec3(242.0, 239.0, 234.0) / 255.0;
     \\const vec3 CANVAS = vec3(10.0, 9.0, 8.0) / 255.0;
     \\
-    \\float sdRound(vec2 p, vec2 b, float r) {
-    \\    vec2 q = abs(p) - b + vec2(r);
+    \\highp float sdRound(highp vec2 p, highp vec2 b, highp float r) {
+    \\    highp vec2 q = abs(p) - b + vec2(r);
     \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
     \\}
     \\
     \\void main() {
-    \\    vec2 halfSize = uBoxSize * 0.5;
-    \\    vec2 center = vec2(uGlowMargin) + halfSize;
-    \\    vec2 p = vLocalPx - center;
-    \\    float d = sdRound(p, halfSize, uRadius);
+    \\    highp vec2 halfSize = uBoxSize * 0.5;
+    \\    highp vec2 center = vec2(uGlowMargin) + halfSize;
+    \\    highp vec2 p = vLocalPx - center;
+    \\    highp float d = sdRound(p, halfSize, uRadius);
     \\    float aa = 1.0;
     \\    float cardMask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
     \\
-    \\    vec2 local = vLocalPx - vec2(uGlowMargin);
-    \\    vec2 cardUv = clamp(local / max(uBoxSize, vec2(1.0)), 0.0, 1.0);
+    \\    highp vec2 local = vLocalPx - vec2(uGlowMargin);
+    \\    highp vec2 cardUv = clamp(local / max(uBoxSize, vec2(1.0)), 0.0, 1.0);
     \\    // Derivatives must be taken before branching on coverage. Scale them to retain the -0.5 mip bias.
-    \\    vec2 dx = dFdx(cardUv) * 0.70710678;
-    \\    vec2 dy = dFdy(cardUv) * 0.70710678;
+    \\    highp vec2 dx = dFdx(cardUv) * 0.70710678;
+    \\    highp vec2 dy = dFdy(cardUv) * 0.70710678;
     \\    vec3 rgb = vec3(0.0);
     \\    if (cardMask > 0.001) {
     \\        rgb = textureGrad(uTex, cardUv, dx, dy).rgb * uLuminance;
@@ -621,9 +621,9 @@ pub const TEXT_VERT_SRC =
 
 pub const TEXT_FRAG_SRC =
     \\#version 300 es
-    \\precision highp float;
+    \\precision mediump float;
     \\
-    \\in vec2 vUv;
+    \\in highp vec2 vUv;
     \\
     \\uniform sampler2D uAtlas;
     \\flat in vec4 vColor;
@@ -639,7 +639,7 @@ pub const TEXT_FRAG_SRC =
 
 /// 8. Linear Scrim Gradient Shader (Top/Bottom transparent HUD fade)
 pub const SCRIM_FRAG_SRC = withDither(
-    \\in vec2 vUv;
+    \\in highp vec2 vUv;
     \\
     \\uniform vec4 uColorA;
     \\uniform vec4 uColorB;
@@ -661,9 +661,9 @@ pub const SCRIM_FRAG_SRC = withDither(
 /// knock-outs and depth; dark studio wordmarks are inverted so they glow instead of vanishing.
 pub const CLEARLOGO_FRAG_SRC =
     \\#version 300 es
-    \\precision highp float;
+    \\precision mediump float;
     \\
-    \\in vec2 vUv;
+    \\in highp vec2 vUv;
     \\
     \\uniform sampler2D uTex;
     \\uniform float uTint;
@@ -693,19 +693,19 @@ pub const CLEARLOGO_FRAG_SRC =
 
 /// 11. Smoked-espresso glass panel: samples the cached backdrop blur behind it, tinted toward espresso.
 pub const GLASS_FRAG_SRC = withDither(
-    \\in vec2 vUv;
-    \\in vec2 vLocalPx;
+    \\in highp vec2 vUv;
+    \\in highp vec2 vLocalPx;
     \\
     \\uniform sampler2D uBlurTex;
-    \\uniform vec4 uRect;
-    \\uniform vec2 uVirtualRes;
+    \\uniform highp vec4 uRect;
+    \\uniform highp vec2 uVirtualRes;
     \\uniform vec4 uTint;  // rgb + mix amount toward tint
     \\uniform float uAlpha;
     \\
     \\out vec4 fragColor;
     \\
     \\void main() {
-    \\    vec2 screenUv = (uRect.xy + vLocalPx) / uVirtualRes;
+    \\    highp vec2 screenUv = (uRect.xy + vLocalPx) / uVirtualRes;
     \\    vec3 behind = texture(uBlurTex, screenUv).rgb;
     \\    vec3 col = mix(behind, uTint.rgb, uTint.a);
     \\    // Faint top sheen so the glass reads as a material, not a slab
@@ -718,7 +718,7 @@ pub const GLASS_FRAG_SRC = withDither(
 /// 10. Video hole: writes transparent black (alpha = 0) with blending disabled
 pub const VIDEO_HOLE_FRAG_SRC =
     \\#version 300 es
-    \\precision highp float;
+    \\precision mediump float;
     \\
     \\out vec4 fragColor;
     \\

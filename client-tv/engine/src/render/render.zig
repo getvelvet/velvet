@@ -13,6 +13,8 @@ const theme = @import("../ui/theme.zig");
 pub const BLUR_W: i32 = 240;
 pub const BLUR_H: i32 = 135;
 const SCISSOR_STACK_MAX: usize = 32;
+const TEXT_RING_SLOTS: usize = 3;
+const TEXT_VBO_INIT_BYTES: usize = 64 * 1024;
 
 const BlurLocs = struct {
     uRect: gl.GLint = -1,
@@ -154,13 +156,15 @@ pub const GlesRenderer = struct {
     loc_hole: HoleLocs = .{},
     loc_glass: GlassLocs = .{},
 
-    // Geometry buffers
+    // Geometry buffers (triple-buffered append-only ring VBO for text batches to avoid Mali glBufferSubData stalls)
     quad_vao: gl.GLuint = 0,
     quad_vbo: gl.GLuint = 0,
-    text_vao: gl.GLuint = 0,
-    text_vbo: gl.GLuint = 0,
+    text_vaos: [TEXT_RING_SLOTS]gl.GLuint = .{0} ** TEXT_RING_SLOTS,
+    text_vbos: [TEXT_RING_SLOTS]gl.GLuint = .{0} ** TEXT_RING_SLOTS,
+    text_vbo_caps: [TEXT_RING_SLOTS]usize = .{TEXT_VBO_INIT_BYTES} ** TEXT_RING_SLOTS,
+    text_ring_idx: usize = 0,
+    text_vbo_cursor_verts: usize = 0,
     text_verts: std.ArrayList(text.ColoredVertex),
-    text_vbo_bytes: usize = 128 * 1024,
 
     bound_program: gl.GLuint = 0,
     bound_vao: gl.GLuint = 0,
@@ -273,19 +277,21 @@ pub const GlesRenderer = struct {
         gl.glEnableVertexAttribArray(0);
         gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, 2 * @sizeOf(f32), null);
 
-        // Persistent dynamic text buffer, with a flat RGBA color per glyph vertex.
-        gl.glGenVertexArrays(1, &self.text_vao);
-        gl.glGenBuffers(1, &self.text_vbo);
-        gl.glBindVertexArray(self.text_vao);
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.text_vbo);
-        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(self.text_vbo_bytes), null, gl.GL_DYNAMIC_DRAW);
+        // Persistent triple-buffered append-only dynamic text ring buffers (flat RGBA color per glyph vertex).
+        gl.glGenVertexArrays(TEXT_RING_SLOTS, &self.text_vaos);
+        gl.glGenBuffers(TEXT_RING_SLOTS, &self.text_vbos);
         const stride = @sizeOf(text.ColoredVertex);
-        gl.glEnableVertexAttribArray(0);
-        gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, null);
-        gl.glEnableVertexAttribArray(1);
-        gl.glVertexAttribPointer(1, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(@offsetOf(text.ColoredVertex, "uv")));
-        gl.glEnableVertexAttribArray(2);
-        gl.glVertexAttribPointer(2, 4, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(@offsetOf(text.ColoredVertex, "color")));
+        for (0..TEXT_RING_SLOTS) |slot| {
+            gl.glBindVertexArray(self.text_vaos[slot]);
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.text_vbos[slot]);
+            gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(self.text_vbo_caps[slot]), null, gl.GL_STREAM_DRAW);
+            gl.glEnableVertexAttribArray(0);
+            gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, null);
+            gl.glEnableVertexAttribArray(1);
+            gl.glVertexAttribPointer(1, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(@offsetOf(text.ColoredVertex, "uv")));
+            gl.glEnableVertexAttribArray(2);
+            gl.glVertexAttribPointer(2, 4, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(@offsetOf(text.ColoredVertex, "color")));
+        }
         gl.glBindVertexArray(0);
 
         // The shell leaves its render target bound before initializing the engine.
@@ -350,8 +356,8 @@ pub const GlesRenderer = struct {
             }
             if (self.quad_vao != 0) gl.glDeleteVertexArrays(1, &self.quad_vao);
             if (self.quad_vbo != 0) gl.glDeleteBuffers(1, &self.quad_vbo);
-            if (self.text_vao != 0) gl.glDeleteVertexArrays(1, &self.text_vao);
-            if (self.text_vbo != 0) gl.glDeleteBuffers(1, &self.text_vbo);
+            if (self.text_vaos[0] != 0) gl.glDeleteVertexArrays(TEXT_RING_SLOTS, &self.text_vaos);
+            if (self.text_vbos[0] != 0) gl.glDeleteBuffers(TEXT_RING_SLOTS, &self.text_vbos);
             if (self.blur_fbo[0] != 0) gl.glDeleteFramebuffers(2, &self.blur_fbo);
             if (self.blur_tex[0] != 0) gl.glDeleteTextures(2, &self.blur_tex);
             if (self.qr_tex != 0) gl.glDeleteTextures(1, &self.qr_tex);
@@ -435,6 +441,8 @@ pub const GlesRenderer = struct {
 
     /// Consumes Clay commands in paint order. Text is flushed before a state or layer boundary.
     pub fn render(self: *GlesRenderer, cmds: clay.Clay_RenderCommandArray, transparent_clear: bool) void {
+        self.text_ring_idx = (self.text_ring_idx + 1) % TEXT_RING_SLOTS;
+        self.text_vbo_cursor_verts = 0;
         self.textures.nextFrame();
         self.clear(transparent_clear);
         self.setBlend(true);
@@ -1017,18 +1025,39 @@ pub const GlesRenderer = struct {
     fn flushText(self: *GlesRenderer) void {
         if (self.text_verts.items.len == 0) return;
         defer self.text_verts.clearRetainingCapacity();
-        self.useProgram(self.prog_text);
-        self.bindVao(self.text_vao);
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.text_vbo);
+        const slot = self.text_ring_idx;
+        const vert_size = @sizeOf(text.ColoredVertex);
+        const vert_count = self.text_verts.items.len;
         const bytes = std.mem.sliceAsBytes(self.text_verts.items);
-        if (bytes.len > self.text_vbo_bytes) {
-            self.text_vbo_bytes = std.math.ceilPowerOfTwo(usize, bytes.len) catch bytes.len;
-            gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(self.text_vbo_bytes), null, gl.GL_DYNAMIC_DRAW);
+        self.useProgram(self.prog_text);
+        self.bindVao(self.text_vaos[slot]);
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.text_vbos[slot]);
+
+        const offset_bytes = self.text_vbo_cursor_verts * vert_size;
+        if (offset_bytes + bytes.len > self.text_vbo_caps[slot]) {
+            const needed = offset_bytes + bytes.len;
+            self.text_vbo_caps[slot] = std.math.ceilPowerOfTwo(usize, needed) catch needed;
+            // Orphan and grow this ring slot; earlier draws in this frame keep the old storage alive.
+            gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(self.text_vbo_caps[slot]), null, gl.GL_STREAM_DRAW);
+            self.text_vbo_cursor_verts = 0;
+        } else if (self.text_vbo_cursor_verts == 0) {
+            // Discard previous cycle's contents once per frame so unsynchronized range maps never alias in-flight GPU reads.
+            gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(self.text_vbo_caps[slot]), null, gl.GL_STREAM_DRAW);
         }
-        gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, @intCast(bytes.len), bytes.ptr);
+        const write_offset = self.text_vbo_cursor_verts * vert_size;
+        const map_flags: gl.GLbitfield = gl.GL_MAP_WRITE_BIT | gl.GL_MAP_UNSYNCHRONIZED_BIT;
+        if (gl.glMapBufferRange(gl.GL_ARRAY_BUFFER, @intCast(write_offset), @intCast(bytes.len), map_flags)) |mapped| {
+            const dst: [*]u8 = @ptrCast(mapped);
+            @memcpy(dst[0..bytes.len], bytes);
+            _ = gl.glUnmapBuffer(gl.GL_ARRAY_BUFFER);
+        } else {
+            gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(write_offset), @intCast(bytes.len), bytes.ptr);
+        }
         self.bindTexture(0, self.text_atlas.tex_id);
-        self.drawTriangles(@intCast(self.text_verts.items.len));
+        gl.glDrawArrays(gl.GL_TRIANGLES, @intCast(self.text_vbo_cursor_verts), @intCast(vert_count));
+        self.draws += 1;
         self.text_draws += 1;
+        self.text_vbo_cursor_verts += vert_count;
     }
 
     fn cacheUniformLocations(self: *GlesRenderer) void {

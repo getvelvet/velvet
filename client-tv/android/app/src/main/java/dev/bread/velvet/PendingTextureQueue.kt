@@ -83,11 +83,11 @@ class DirectBufferPool(
         const val BUCKET_SMALL = 640 * 1024
         const val BUCKET_MEDIUM = 1024 * 1024
         const val BUCKET_LARGE = 4 * 1024 * 1024
-        const val DEFAULT_MAX_POOLED_BYTES = 16L * 1024 * 1024
+        const val DEFAULT_MAX_POOLED_BYTES = 8L * 1024 * 1024
 
-        private const val MAX_SMALL_BUFFERS = 6
-        private const val MAX_MEDIUM_BUFFERS = 6
-        private const val MAX_LARGE_BUFFERS = 3
+        private const val MAX_SMALL_BUFFERS = 4
+        private const val MAX_MEDIUM_BUFFERS = 3
+        private const val MAX_LARGE_BUFFERS = 1
     }
 }
 
@@ -222,6 +222,6 @@ class PendingTextureQueue(
 
     companion object {
         const val DEFAULT_CAPACITY = 40
-        const val DEFAULT_BYTE_CAPACITY = 48L * 1024 * 1024
+        const val DEFAULT_BYTE_CAPACITY = 24L * 1024 * 1024
     }
 }
