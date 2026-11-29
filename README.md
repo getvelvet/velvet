@@ -34,6 +34,53 @@ It doesn't transcode video. 4K HDR and Dolby Vision streams flow straight from D
 - **Phone Pairing & Web Remote (`web-remote/`)** — Pure-Zig QR modal and 6-digit code in TV Settings, paired with a self-hosted, zero-install mobile PWA served directly from the brain at `/remote` (device switching, live Now Playing + scrub, D-pad, phone-keyboard search, send-to-TV, and a built-in `/remote#setup` wizard & live Diagnostics sheet).
 - **Brand Identity (`assets/brand/` + `docs/BRAND-LANGUAGE.md`)** — **Parted Curtain** identity system (`velvet` lowercase Newsreader wordmark on wide/UI surfaces; standalone Parted Curtain `V` on icons, favicons, and title cards).
 
+## Compatibility, scope & roadmap
+
+Velvet is deliberately narrow. Here's what it runs on, what it does and doesn't do today, and what's next.
+
+### TV hardware
+
+- **Android TV, Google TV or Fire TV on Android 9 or newer** (`minSdk 28`), with a GPU that does OpenGL ES 3.0 or newer (3.0 is the floor; 3.2 isn't required). On Fire TV that means Fire OS 7 or later. Fire TVs on Amazon's Linux-based Vega OS don't run Android apps at all.
+- **Tuned presets** cover the Insignia Fire TV (`AFTDCT31`) and Chromecast with Google TV 4K (`sabrina`). Any other box that meets the floor gets a generic profile: codecs probed from its decoders, HDR10 from the display, stereo PCM audio, and a strong preference for 1080p releases even if it can do 4K. You can raise its resolution and bitrate limits per TV with the brain's [device profile API](docs/AGENT-SETUP.md#discovery-and-diagnostics).
+- **"Chromecast" means Chromecast with Google TV**, the one that comes with a remote. Classic Cast-only dongles don't run Android apps, so there's nothing to install.
+- **Too old:** Android 8 and earlier won't install the APK. A GPU without GLES 3.0 can't run the UI even if the APK installs, and that includes the Mali-450 in the 2018 Mi TV 4A.
+
+### What Velvet is (and isn't)
+
+- **Debrid streaming, and only that, today.** Scrapers (Torrentio, Comet, Torz) find releases, and Real-Debrid or Premiumize turn them into direct HTTPS links, so you need one of those accounts. Real-Debrid signs in with a device code; Premiumize takes an API key on the brain's setup page. The setup page also accepts TorBox and AllDebrid keys, but nothing streams through them yet.
+- **Not a Plex or Jellyfin replacement.** No local library, NAS scanner or SMB/NFS shares, and no Plex, Jellyfin, Radarr, Sonarr or Usenet integration. The brain never serves or proxies video, and the TV player won't open stream URLs on your own network ([network limits](client-tv/android/README.md#network-limits)).
+
+### Playback & audio
+
+- **Video** goes from the Debrid CDN straight into the box's `MediaCodec` decoder and onto a `SurfaceView`, with no transcoding and no trip through the UI's GL layer. 4K HEVC, AV1, HDR10 and single-layer Dolby Vision (Profiles 5 and 8) take that path when the box's decoder supports them, and the ranker pushes down releases a TV can't decode.
+- **Subtitles:** text formats and PGS bitmaps, drawn by Velvet's own [Projection Glass](docs/SUBTITLES.md) renderer. VobSub isn't supported yet, because Media3 1.4.1 can't parse it.
+- **No Dolby Vision Profile 7 FEL.** The Android client plays through `MediaCodec`, and Android TV decoders generally don't rebuild P7's full enhancement layer. Depending on the box, a P7 file plays without it or fails (Media3 won't fall back to plain HEVC for P7). The ranker can't tell DV profiles apart yet, so a P7 remux can still top the list. When one fails, autoplay tries the next ranked source, up to four; a source you picked by hand just shows the error. FEL would need a non-Android client (see the [roadmap](#roadmap)).
+- **Audio passthrough:** each TV uses an optical S/PDIF, HDMI eARC or stereo PCM profile, set in the TV's Settings or over ADB. Optical puts AC-3, DTS and PCM first, since S/PDIF carries those untouched. HDMI eARC prefers TrueHD and DTS-HD MA, but Media3 only picks formats the box says it can output, so lossless bitstreaming comes down to the box's audio driver (its Android audio HAL). One gotcha: the phone remote's audio switch only changes how the brain ranks sources, and once set, it wins over the TV's own setting for ranking.
+
+Unit tests cover the wire format and boot path, not real playback. Decode, HDR switching, and optical and eARC passthrough still need checking on real TVs; see [what still needs hardware](client-tv/android/README.md#what-still-needs-hardware).
+
+### Docker networking (Synology, macOS, Windows)
+
+TVs find the brain over mDNS, which only works when the brain's multicast reaches your LAN. (Guest Wi-Fi, AP isolation and VLAN splits block it too.) And running the brain on a NAS doesn't turn it into a media server: it still streams from Debrid only.
+
+- **Linux Docker:** the compose file uses `network_mode: host`, so discovery just works. That includes a NAS like Synology, as long as the container keeps host networking in Container Manager.
+- **Docker Desktop (macOS/Windows), or a NAS container on a bridge network with published ports:** multicast doesn't get out, so TVs won't find the brain on their own. On an Apple silicon Mac, the prebuilt binary avoids this. Otherwise, switch to the commented `ports:` mapping, set `VELVET_LAN_URL` (say, `http://192.168.1.50:7420`), and point each TV at the brain once over ADB:
+
+  ```bash
+  velvet-brain tv sideload <tv-ip> --apk ./velvet-tv.apk --brain-url http://<brain-lan-ip>:7420
+  ```
+
+  Run that where you have both `adb` and the `velvet-brain` binary (Linux, or an Apple silicon Mac); the Docker image has no `adb`. On Windows, send the [provisioning broadcast](client-tv/android/README.md#provisioning) with plain `adb` instead.
+
+### Roadmap
+
+What's next, with no dates attached:
+
+- **Bring your own Stremio addons.** Scraper URLs are baked into the plugins today. Making them configurable would let you point Velvet at AIOStreams, MediaFusion or your own Comet without rebuilding a plugin. Plugins can only reach public HTTPS hostnames, so a self-hosted instance needs a public address.
+- **A ranker that tells DV profiles apart**, so Profile 7 releases stop landing on top.
+- **Real-TV testing** of decode and passthrough on the Insignia Fire TV and Chromecast with Google TV.
+- **Thin clients beyond Android.** The brain doesn't care what draws the UI, so a CoreELEC/mpv or tvOS client could talk to the same brain, and a CoreELEC one is the likely route to DV Profile 7 FEL. Nothing's built yet.
+
 ## Getting started
 
 You need one always-on machine for the brain: a Linux box, a Raspberry Pi 4/5, a NAS that runs Docker, or a Mac. You also need the TVs you want to watch on. The brain does the heavy lifting, and the TV app finds it on your network by itself.

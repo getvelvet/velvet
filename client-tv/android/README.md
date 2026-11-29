@@ -276,6 +276,7 @@ The tests cover the wire format, input handling and the standalone boot path. Th
 
 - 4K HEVC, AV1 and Dolby Vision decode, plus HDR switching
 - what actually comes out of optical SPDIF, including AC-3 and DTS passthrough
+- HDMI eARC bitstreaming of TrueHD, DTS-HD MA and DD+ Atmos, which depends on what each box's audio HAL reports (not yet tried on eARC/AVR gear)
 - layering of the video and engine surfaces, and subtitles above them
 - audio and subtitle track cycling on real multi-track files
 - remote key codes and long-press feel, cold boot time and memory use
