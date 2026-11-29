@@ -1484,7 +1484,7 @@ mod tests {
 
         // Fonts/icons: immutable for a year, fonts never re-compressed.
         let font = raw
-            .get(format!("{base}/remote/fonts/newsreader-display.woff2"))
+            .get(format!("{base}/remote/fonts/newsreader-regular.woff2"))
             .header(header::ACCEPT_ENCODING, "gzip")
             .send()
             .await
@@ -1543,7 +1543,7 @@ mod tests {
         assert!(index.contains("class=\"wordmark-svg\""));
         assert!(index.contains("icons/favicon.svg"));
         assert!(index.contains("icons/apple-touch-icon.png"));
-        assert!(index.contains("fonts/newsreader-display.woff2"));
+        assert!(index.contains("fonts/newsreader-regular.woff2"));
         assert!(index.contains("id=\"pair-form\""));
         assert!(index.contains("id=\"pair-input\""));
         assert!(index.contains("id=\"pair-code-panel\""));
@@ -1561,7 +1561,7 @@ mod tests {
         assert!(css.contains("#0a0908"));
         assert!(css.contains("#e9dabb"));
         assert!(css.contains("@font-face"));
-        assert!(css.contains("newsreader-display.woff2"));
+        assert!(css.contains("newsreader-regular.woff2"));
         assert!(css.contains("rgb(78 18 29"));
         assert!(!css.contains("#8b7cff"));
 
@@ -1580,7 +1580,7 @@ mod tests {
         assert!(manifest.contains("icon-maskable-512.png"));
 
         let font_resp = client
-            .get(format!("{base}/remote/fonts/newsreader-display.woff2"))
+            .get(format!("{base}/remote/fonts/newsreader-regular.woff2"))
             .send()
             .await
             .unwrap();

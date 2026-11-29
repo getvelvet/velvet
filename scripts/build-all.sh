@@ -33,9 +33,9 @@ cp "$ROOT/client-tv/engine/zig-out/android-armv7/libvelvet_engine.so" \
 cp "$ROOT/client-tv/engine/zig-out/android-arm64/libvelvet_engine.so" \
    "$ROOT/client-tv/android/app/src/main/jniLibs/arm64-v8a/libvelvet_engine.so"
 
-echo "==> [4/4] Building multi-ABI zero-GMS Android TV / Fire TV APK..."
-(cd "$ROOT/client-tv/android" && ./gradlew assembleDebug)
+echo "==> [4/4] Building multi-ABI zero-GMS Android TV / Fire TV release APK (R8 + resource shrink)..."
+(cd "$ROOT/client-tv/android" && ./gradlew assembleRelease)
 
 echo "==> Build complete:"
 ls -lh "$ROOT/target/release/velvet-brain" \
-       "$ROOT/client-tv/android/app/build/outputs/apk/debug/app-debug.apk"
+       "$ROOT/client-tv/android/app/build/outputs/apk/release/app-release.apk"

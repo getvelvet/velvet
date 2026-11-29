@@ -8,7 +8,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APK="${1:-$ROOT/client-tv/android/app/build/outputs/apk/debug/app-debug.apk}"
+APK="${1:-$ROOT/client-tv/android/app/build/outputs/apk/release/app-release.apk}"
 BRAIN_URL="${BRAIN_URL:-}"
 TV_HOST="${VELVET_TV_HOST:-}"
 TARGETS=("${@:2}")
