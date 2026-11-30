@@ -1862,12 +1862,29 @@ mod tests {
         ticker.stop();
     }
 
+    // Pre-encoded minimal WebAssembly binary modules so unit tests do not pull in
+    // wasmtime's `wat` feature (which previously forced a second full wasmtime build).
+    const WASM_OK_MEM1_TAB10: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x04, 0x04, 0x01, 0x70, 0x00, 0x0a,
+        0x05, 0x03, 0x01, 0x00, 0x01,
+    ]; // (module (memory 1) (table 10 funcref))
+    const WASM_BIG_MEM_2064: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x04, 0x01, 0x00, 0x90, 0x10,
+    ]; // (module (memory 2064))
+    const WASM_TWO_MEMS: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x05, 0x02, 0x00, 0x01, 0x00, 0x01,
+    ]; // (module (memory 1) (memory 1))
+    const WASM_HUGE_TABLE_20000: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x04, 0x06, 0x01, 0x70, 0x00, 0xa0,
+        0x9c, 0x01,
+    ]; // (module (table 20000 funcref))
+
     #[test]
     fn pooling_engine_builds_and_instantiates() {
         let engine = build_engine().unwrap();
         let mut store = Store::new(&engine, plugin_store_limits());
         store.limiter(|l| l);
-        let module = wasmtime::Module::new(&engine, "(module (memory 1) (table 10 funcref))").unwrap();
+        let module = wasmtime::Module::new(&engine, WASM_OK_MEM1_TAB10).unwrap();
         // Repeated instantiate/drop cycles reuse pool slots instead of leaking them.
         for _ in 0..(POOL_SLOTS * 3) {
             let mut store = Store::new(&engine, plugin_store_limits());
@@ -1876,7 +1893,7 @@ mod tests {
         }
         // A memory above the per-plugin cap is refused by the pool as well
         // (already when the module is validated against the pool).
-        let refused = wasmtime::Module::new(&engine, "(module (memory 2064))")
+        let refused = wasmtime::Module::new(&engine, WASM_BIG_MEM_2064)
             .map_or(true, |m| wasmtime::Instance::new(&mut store, &m, &[]).is_err());
         assert!(refused);
     }
@@ -1889,22 +1906,22 @@ mod tests {
         let mut store = Store::new(&engine, plugin_store_limits());
         store.limiter(|l| l);
         // Two memories in one module exceed `memories(1)`.
-        let two = wasmtime::Module::new(&engine, "(module (memory 1) (memory 1))");
+        let two = wasmtime::Module::new(&engine, WASM_TWO_MEMS);
         if let Ok(module) = two {
             assert!(wasmtime::Instance::new(&mut store, &module, &[]).is_err());
         }
         let mut store = Store::new(&engine, plugin_store_limits());
         store.limiter(|l| l);
-        let huge_table = wasmtime::Module::new(&engine, "(module (table 20000 funcref))").unwrap();
+        let huge_table = wasmtime::Module::new(&engine, WASM_HUGE_TABLE_20000).unwrap();
         assert!(wasmtime::Instance::new(&mut store, &huge_table, &[]).is_err());
         let mut store = Store::new(&engine, plugin_store_limits());
         store.limiter(|l| l);
         // 129 MiB initial memory (2064 pages) exceeds the 128 MiB cap.
-        let big_mem = wasmtime::Module::new(&engine, "(module (memory 2064))").unwrap();
+        let big_mem = wasmtime::Module::new(&engine, WASM_BIG_MEM_2064).unwrap();
         assert!(wasmtime::Instance::new(&mut store, &big_mem, &[]).is_err());
         let mut store = Store::new(&engine, plugin_store_limits());
         store.limiter(|l| l);
-        let ok = wasmtime::Module::new(&engine, "(module (memory 1) (table 10 funcref))").unwrap();
+        let ok = wasmtime::Module::new(&engine, WASM_OK_MEM1_TAB10).unwrap();
         assert!(wasmtime::Instance::new(&mut store, &ok, &[]).is_ok());
     }
 }

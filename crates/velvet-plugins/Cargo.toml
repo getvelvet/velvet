@@ -24,5 +24,3 @@ wasmtime.workspace = true
 serde_json.workspace = true
 # Captures logs in tests to prove addon URLs never reach them.
 tracing-subscriber.workspace = true
-# Tests build tiny modules from WAT text.
-wasmtime = { workspace = true, features = ["wat"] }

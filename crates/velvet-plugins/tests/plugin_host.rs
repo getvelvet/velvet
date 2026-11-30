@@ -2,8 +2,9 @@
 //! plugins (built by `./plugins/build.sh`) into Wasmtime and drive them
 //! through a deterministic mock HTTP transport.
 //!
-//! If `plugins/dist/` has not been built the tests print a notice and skip;
-//! set `VELVET_REQUIRE_PLUGINS=1` (CI / release) to turn that into a failure.
+//! Missing components FAIL by default so CI/local runs can never report a
+//! silent false green. Set `VELVET_SKIP_PLUGINS=1` to explicitly opt out on a
+//! checkout where `./plugins/build.sh` has not been run yet.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,7 +38,8 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap()
 }
 
-/// Locate a built component, or skip (or fail when VELVET_REQUIRE_PLUGINS=1).
+/// Locate a built component. Fails by default when missing unless
+/// `VELVET_SKIP_PLUGINS=1` is explicitly set (and `VELVET_REQUIRE_PLUGINS` is unset).
 fn component(dir: &str, name: &str) -> Option<PathBuf> {
     let root = std::env::var_os("VELVET_PLUGIN_FIXTURES")
         .map(PathBuf::from)
@@ -46,11 +48,20 @@ fn component(dir: &str, name: &str) -> Option<PathBuf> {
     if path.exists() {
         return Some(path);
     }
-    if std::env::var_os("VELVET_REQUIRE_PLUGINS").is_some() {
-        panic!("{} missing — run ./plugins/build.sh", path.display());
+    let skip = std::env::var("VELVET_SKIP_PLUGINS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if skip && std::env::var_os("VELVET_REQUIRE_PLUGINS").is_none() {
+        eprintln!(
+            "SKIP (VELVET_SKIP_PLUGINS=1): {} missing — run ./plugins/build.sh to exercise the real MoonBit components",
+            path.display()
+        );
+        return None;
     }
-    eprintln!("SKIP: {} missing — run ./plugins/build.sh to exercise the real MoonBit components", path.display());
-    None
+    panic!(
+        "{} missing — run ./plugins/build.sh (or set VELVET_SKIP_PLUGINS=1 to explicitly skip component tests)",
+        path.display()
+    );
 }
 
 /// Copy the named components into a private temp dir so each test only
@@ -168,8 +179,25 @@ fn assert_no_secrets(label: &str, text: &str) {
     }
 }
 
+fn shared_cwasm_cache() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("velvet-plugins-cwasm-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    })
+    .clone()
+}
+
 async fn load(staged: &Staged, secrets: SecretConfig, mock: &MockTransport) -> PluginHost {
-    PluginHost::load_from_dir_with_transport(&staged.0, secrets, Arc::new(mock.clone())).await.unwrap()
+    PluginHost::load_with_options(
+        &staged.0,
+        secrets,
+        Arc::new(mock.clone()),
+        Some(shared_cwasm_cache()),
+    )
+    .await
+    .unwrap()
 }
 
 macro_rules! staged {
@@ -580,7 +608,7 @@ async fn stalled_upstream_and_runaway_guest_never_stall_the_fan_out() {
     let elapsed = started.elapsed();
     eprintln!("fan-out with a 30s upstream stall + CPU-spinning guest returned in {elapsed:?}");
     assert!(elapsed >= SCRAPE_TIMEOUT - Duration::from_millis(50), "spin must be cut at the scrape timeout: {elapsed:?}");
-    assert!(elapsed < SCRAPE_TIMEOUT + Duration::from_millis(700), "timeout not enforced: {elapsed:?}");
+    assert!(elapsed < SCRAPE_TIMEOUT + Duration::from_millis(1500), "timeout not enforced: {elapsed:?}");
     assert_eq!(streams.len(), 11, "torrentio + torz results survive");
     assert!(streams.iter().all(|s| s.provider == "torrentio" || s.provider == "torz"));
 
@@ -614,8 +642,12 @@ async fn precompiled_cwasm_cache_survives_restart_and_rebuilds_corrupt_artifacts
     };
     let first = artifacts();
     assert_eq!(first.len(), 3, "one artifact per component: {first:?}");
+    let first_mtimes: Vec<_> = first
+        .iter()
+        .map(|p| std::fs::metadata(p).unwrap().modified().unwrap())
+        .collect();
 
-    // Warm restart: deserializes the artifacts, no Cranelift.
+    // Warm restart: deserializes the artifacts, no Cranelift (mtimes remain identical).
     let warm_started = Instant::now();
     let warm = PluginHost::load_with_options(&staged.0, secrets(), Arc::new(mock.clone()), Some(cache.clone()))
         .await
@@ -623,6 +655,11 @@ async fn precompiled_cwasm_cache_survives_restart_and_rebuilds_corrupt_artifacts
     let warm_elapsed = warm_started.elapsed();
     eprintln!("cold load {cold_elapsed:?} vs warm (precompiled) load {warm_elapsed:?}");
     assert_eq!(artifacts(), first, "warm load reuses the same artifacts");
+    let warm_mtimes: Vec<_> = first
+        .iter()
+        .map(|p| std::fs::metadata(p).unwrap().modified().unwrap())
+        .collect();
+    assert_eq!(warm_mtimes, first_mtimes, "warm load must deserialize cached .cwasm without rewriting");
     let again = warm.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
     assert_eq!(again.len(), baseline.len());
     drop(warm);

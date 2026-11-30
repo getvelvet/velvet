@@ -4102,6 +4102,16 @@
 
   /* ---------- Start ---------- */
 
+  if (typeof globalThis !== "undefined" && globalThis.__VELVET_TEST_HOOK__) {
+    globalThis.__VELVET_TEST_HOOK__({
+      parseLocationIntent,
+      safeExternalUrl,
+      clock,
+      exchangePairCode,
+    });
+    return;
+  }
+
   render();
   applyLocationIntent({ fromHashChange: false }).then((intent) => {
     connect();
