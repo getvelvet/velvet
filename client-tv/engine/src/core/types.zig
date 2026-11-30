@@ -1794,10 +1794,10 @@ pub const SkipSegmentsMode = enum(u8) {
 
     pub fn shortCaption(self: SkipSegmentsMode) []const u8 {
         return switch (self) {
-            .ask => "Offer Skip chip on intros and recaps",
-            .auto_intros => "Skip exact intro chapters; ask on recaps",
-            .auto_all => "Skip exact intro & recap chapters",
-            .off => "Never show Skip chips during playback",
+            .ask => "Offer to skip intros and recaps",
+            .auto_intros => "Skip intros; offer on recaps",
+            .auto_all => "Skip intros and recaps",
+            .off => "Never offer to skip",
         };
     }
 

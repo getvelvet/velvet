@@ -495,22 +495,24 @@ class CaptionNormalizer {
      */
     private fun stitchHorizontalRuns(items: List<WorkingRegion>): List<WorkingRegion> {
         if (items.size <= 1) return items
-        val consumed = BooleanArray(items.size)
-        val out = ArrayList<WorkingRegion>(items.size)
+        val processed = BooleanArray(items.size)
+        val emittedByIndex = arrayOfNulls<WorkingRegion>(items.size)
 
         for (i in items.indices) {
-            if (consumed[i]) continue
+            if (processed[i]) continue
             val seed = items[i]
             if (!isStitchableFragment(seed)) {
-                out += seed
+                processed[i] = true
+                emittedByIndex[i] = seed
                 continue
             }
 
-            // Collect all unconsumed stitchable short fragments on the same horizontal row.
+            // Collect all unprocessed stitchable short fragments on the same horizontal row once,
+            // sort once, and resolve every contiguous gap cluster on that row in a single pass.
             val rowEntries = ArrayList<Pair<Int, WorkingRegion>>(6)
             rowEntries += i to seed
             for (j in i + 1 until items.size) {
-                if (consumed[j]) continue
+                if (processed[j]) continue
                 val other = items[j]
                 if (!isStitchableFragment(other)) continue
                 if (kotlin.math.abs(other.rawY - seed.rawY) <= HORIZ_ROW_Y_TOLERANCE) {
@@ -519,37 +521,44 @@ class CaptionNormalizer {
             }
 
             if (rowEntries.size < 2) {
-                out += seed
+                processed[i] = true
+                emittedByIndex[i] = seed
                 continue
             }
 
-            val sorted = rowEntries.sortedBy { it.second.rawX }
-            // Split sorted row entries into contiguous gap clusters so a distant cue doesn't
-            // break stitching of a tight karaoke cluster.
+            rowEntries.sortBy { it.second.rawX }
             var cStart = 0
-            while (cStart < sorted.size) {
+            while (cStart < rowEntries.size) {
                 var cEnd = cStart + 1
-                while (cEnd < sorted.size) {
-                    val dx = sorted[cEnd].second.rawX - sorted[cEnd - 1].second.rawX
+                while (cEnd < rowEntries.size) {
+                    val dx = rowEntries[cEnd].second.rawX - rowEntries[cEnd - 1].second.rawX
                     if (dx in HORIZ_MIN_DX..HORIZ_MAX_DX_MULTI) {
                         cEnd++
                     } else {
                         break
                     }
                 }
-                val cluster = sorted.subList(cStart, cEnd)
-                if (cluster.any { it.first == i }) {
-                    val run = cluster.map { it.second }
-                    if (isHorizontalSplitCluster(run)) {
-                        for ((idx, _) in cluster) consumed[idx] = true
-                        out += joinHorizontalRun(run)
-                    } else {
-                        out += seed
+                val cluster = rowEntries.subList(cStart, cEnd)
+                val run = cluster.map { it.second }
+                if (isHorizontalSplitCluster(run)) {
+                    var earliestIdx = Int.MAX_VALUE
+                    for ((idx, _) in cluster) {
+                        processed[idx] = true
+                        if (idx < earliestIdx) earliestIdx = idx
                     }
-                    break
+                    emittedByIndex[earliestIdx] = joinHorizontalRun(run)
+                } else {
+                    for ((idx, region) in cluster) {
+                        processed[idx] = true
+                        emittedByIndex[idx] = region
+                    }
                 }
                 cStart = cEnd
             }
+        }
+        val out = ArrayList<WorkingRegion>(items.size)
+        for (region in emittedByIndex) {
+            if (region != null) out += region
         }
         return out
     }

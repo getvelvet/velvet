@@ -4585,3 +4585,70 @@ test "remove_history with removed_rows == 0 clears progress without offering a b
     try std.testing.expect(app.detail_action_idx < after.len);
     for (after) |act| try std.testing.expect(act != .remove_history);
 }
+
+test "cross-PR: cold-open resume still auto-skips later intro and fallback dur=0 suppresses phantom skip chip" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    const q_cold_open =
+        \\{"active":true,"series_id":"series:42","show_title":"Beacon","current_season":1,"current_episode":2,"episode_title":"E2",
+        \\ "playback_id":"pb-cold","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":120.0,"end":210.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":true}
+    ;
+    app.skip_segments_mode = .auto_intros;
+    // Resumed at 40s in a cold open (before intro at 120s).
+    app.setPlaybackState(true, false, 40.0, 1440.0, "Beacon", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    try app.setPlaybackQueueJson(q_cold_open);
+    drainCmds(&app);
+
+    // Advancing into the 120s intro MUST still auto-skip and tag the seek with source="skip_segment".
+    app.setPlaybackState(true, false, 122.0, 1440.0, "Beacon", "4K");
+    try std.testing.expect(app.seg_undo_active);
+    try expectCmd(&app, "\"source\":\"skip_segment\"");
+
+    // Fallback hold pushes pos=0, dur=0: must NOT show a phantom chip or re-arm consumed segments.
+    app.setPlaybackState(true, false, 0.0, 0.0, "Beacon", "4K");
+    try std.testing.expect(app.activeSkipSegment(true) == null);
+    try std.testing.expect((app.seg_consumed_mask & types.SegmentKind.intro.bit()) != 0);
+}
+
+test "cross-PR: Detail Undo defers History refresh until close and local removal reloads page 1 on scroll" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.onDpad(.right); // trending
+    app.onDpad(.right); // popular
+    app.onDpad(.right); // genres
+    app.onDpad(.right); // lists
+    app.onDpad(.right); // history
+    drainCmds(&app);
+
+    try app.setFeedJson(
+        \\{"feed":"history_movies","title":"History","section":"movies","page":1,"has_more":true,"items":[
+        \\  {"id":"movie:10","kind":"movie","title":"First","overview":"","progress":{"percent":100.0,"watched":true}},
+        \\  {"id":"movie:20","kind":"movie","title":"Second","overview":"","progress":{"percent":100.0,"watched":true}}
+        \\]}
+    , false);
+    app.onDpad(.down);
+    app.onDpad(.long_select);
+    app.onDpad(.down); // remove_history
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:10\",\"removal_id\":\"rm-10\",\"removed_rows\":1}");
+    try std.testing.expect(app.history_spliced_dirty);
+
+    // Undo while Detail is open must NOT fire load_feed mid-Detail; it fires when Detail closes.
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"restore\",\"ok\":true,\"media_id\":\"movie:10\",\"removal_id\":\"rm-10\",\"restored_rows\":1}");
+    try std.testing.expect(app.popCommand() == null);
+    try std.testing.expect(app.history_needs_refresh_on_detail_close);
+
+    app.onDpad(.back);
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
+}

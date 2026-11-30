@@ -71,7 +71,15 @@ class VelvetPlaybackController(
          * fresh start followed by Back does not wipe the saved resume point.
          */
         val protectedBookmarkSecs: Double = 0.0,
-    )
+    ) {
+        /**
+         * Cumulative seconds jumped forward via Skip Intro / Skip Recap in this session.
+         * Added to the 2-minute Start Fresh bookmark-protection window (capped at
+         * [protectedBookmarkSecs]) so auto-skipping a long intro does not immediately
+         * overwrite a saved bookmark before the viewer has watched 2 minutes of content.
+         */
+        @Volatile var protectedSkipOffsetSecs: Double = 0.0
+    }
 
     data class Snapshot(
         val mode: Mode,

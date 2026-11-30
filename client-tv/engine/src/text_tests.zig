@@ -473,7 +473,7 @@ test "detail sheet worst-case 6-action episodic layout fits cleanly within left 
             const t = c.*.renderData.text.stringContents;
             const s = t.chars[0..@intCast(t.length)];
             if (std.mem.eql(u8, s, "Undo")) saw_undo = true;
-            if (std.mem.eql(u8, s, "Removed from History · 12 episodes cleared.")) saw_removed_rows = true;
+            if (std.mem.eql(u8, s, "Removed from History · 12 episodes cleared")) saw_removed_rows = true;
         }
     }
     try std.testing.expect(saw_undo);

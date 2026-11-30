@@ -290,5 +290,17 @@ class ProtocolTest {
             listOf("torz:bbbb", "torz:aaaa:rd", "direct-1"),
             picked.map { it.getString("id") },
         )
+
+        // Distinct explicit file_idx entries in a multi-file torrent must NOT be dropped as duplicates.
+        val packPrimary = JSONObject(
+            """{"id":"torrentio:pack:1","info_hash":"packhash","file_idx":1,"debrid_provider":"realdebrid"}""",
+        )
+        val packCandidates = listOf(
+            packPrimary,
+            JSONObject("""{"id":"comet:pack:1","info_hash":"PACKHASH","file_idx":1,"debrid_provider":"realdebrid"}"""),
+            JSONObject("""{"id":"torrentio:pack:2","info_hash":"packhash","file_idx":2,"debrid_provider":"realdebrid"}"""),
+        )
+        val packPicked = StreamPayloads.selectAutoPlayFallbacks(packPrimary, packCandidates, maxFallbacks = 3)
+        assertEquals(listOf("torrentio:pack:2"), packPicked.map { it.getString("id") })
     }
 }

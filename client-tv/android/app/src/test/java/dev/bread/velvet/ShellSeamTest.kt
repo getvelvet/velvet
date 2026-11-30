@@ -1722,6 +1722,87 @@ class ShellSeamTest {
         assertEquals(1, resolveBody.getInt("episode"))
     }
 
+    @Test
+    fun skipSegmentAfterStartFreshExtendsTwoMinuteBookmarkProtection() {
+        val homeWithProgress = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
+            {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Constantine","runtime_mins":121,
+             "progress":{"position_secs":1846.0,"duration_secs":7260.0,"percent":25.4,"watched":false}}
+        ]}]}"""
+        activity.onHome(homeWithProgress, JSONObject(homeWithProgress), false)
+        resolveReply = {
+            json("""{"elapsed_ms":10,"candidates":[{"id":"st-1","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}],"auto_play":{"id":"st-1","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}}""")
+        }
+        command("""{"cmd":"play_media","media_id":"movie:9001","start_from_beginning":true}""")
+        await("playback started from beginning") { activity.playbackMode == VelvetPlaybackController.Mode.MEDIA }
+
+        // Engine emits an intro skip seek from ~0s -> 140s (past the raw 120s playhead gate).
+        command("""{"cmd":"seek","secs":140.0,"relative":false,"source":"skip_segment"}""")
+        val activeSession = playback.session!!
+        assertTrue("skip offset recorded", activeSession.protectedSkipOffsetSecs >= 135.0)
+
+        // Closing at 150s (only ~10s of real viewing after skipping intro) must NOT overwrite the 30:46 bookmark.
+        requests.clear()
+        activity.onMediaClosing(activeSession, 150.0, 7260.0, ended = false)
+        settle()
+        assertFalse("bookmark must stay protected after intro skip", saw("POST /api/v1/progress"))
+
+        // Watching past 120s + 140s = 260s saves normally.
+        activity.onMediaClosing(activeSession, 270.0, 7260.0, ended = false)
+        await("progress reported once 2m watched post-skip") { saw("POST /api/v1/progress") }
+    }
+
+    @Test
+    fun historyFeedReloadWaitsForInFlightProgressPostAndReconnectUnblocksRemovals() {
+        val progressGateLatch = CountDownLatch(1)
+        val progressArrived = CountDownLatch(1)
+        val historySawProgressDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        val progressDone = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        progressReply = {
+            progressArrived.countDown()
+            progressGateLatch.await(5, TimeUnit.SECONDS)
+            progressDone.set(true)
+            json("{}")
+        }
+        feedReply = { path ->
+            historySawProgressDone.set(progressDone.get())
+            json("""{"feed":"$path","title":"History","section":"movies","page":1,"has_more":false,"items":[]}""")
+        }
+
+        val context = PlayContext("movie:9", "movie", "Nine", null, null, null)
+        val session = VelvetPlaybackController.Session("https://cdn.example/a.mkv", "Nine", "", context)
+        activity.onMediaClosing(session, 600.0, 1200.0, ended = false)
+        assertTrue("progress POST started", progressArrived.await(5, TimeUnit.SECONDS))
+
+        // Immediately request history_movies (as Zig does on stopPlayback): must wait for POST /progress.
+        engine.feeds.clear()
+        command("""{"cmd":"load_feed","feed":"history_movies","page":1,"append":false}""")
+        progressGateLatch.countDown()
+        await("history feed arrived after progress") { engine.feeds.isNotEmpty() }
+        assertTrue("GET /feed/history_movies must wait for in-flight POST /progress", historySawProgressDone.get())
+
+        // Now stall a progress POST, trigger reconnect_brain, and verify remove_history is NOT deadlocked.
+        val hungProgress = CountDownLatch(1)
+        val hungArrived = CountDownLatch(1)
+        progressReply = {
+            hungArrived.countDown()
+            hungProgress.await(5, TimeUnit.SECONDS)
+            json("{}")
+        }
+        historyRemoveReply = { json("""{"removal_id":"rem-9","media_id":"movie:9","removed_rows":1}""") }
+        activity.onMediaClosing(session, 700.0, 1200.0, ended = false)
+        assertTrue("second progress POST in flight", hungArrived.await(5, TimeUnit.SECONDS))
+
+        requests.clear()
+        command("""{"cmd":"reconnect_brain"}""")
+        await("reconnected Brain verified") { saw("GET /api/v1/home") }
+        engine.historyActions.clear()
+        command("""{"cmd":"remove_history","media_id":"movie:9"}""")
+        await("remove_history proceeds after reconnect") { engine.historyActions.isNotEmpty() }
+        assertEquals(true, engine.historyActions.single().getBoolean("ok"))
+        hungProgress.countDown()
+    }
+
     private companion object {
         const val HOME = """{"brain_name":"b","rails":[{"id":"popular","section":"movies","title":"Popular","items":[]}]}"""
         const val SERIES = """{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show"},

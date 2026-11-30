@@ -191,16 +191,20 @@ object MkvChapterReader {
      * Fetches MKV chapters from [url] using bounded HTTP Range requests through [callFactory].
      * Returns an empty list for non-MKV containers, missing chapters, or any I/O error.
      */
-    fun fetchChapters(url: String, callFactory: Call.Factory): List<Chapter> {
+    fun fetchChapters(
+        url: String,
+        callFactory: Call.Factory,
+        onCallCreated: ((Call) -> Unit)? = null,
+    ): List<Chapter> {
         val pathPart = url.substringBefore('?').substringBefore('#')
         val ext = pathPart.substringAfterLast('/', "").substringAfterLast('.', "").lowercase()
         if (ext in NON_MKV_EXTENSIONS) return emptyList()
-        val head = fetchRange(url, callFactory, 0L, HEADER_PROBE_BYTES - 1L) ?: return emptyList()
+        val head = fetchRange(url, callFactory, 0L, HEADER_PROBE_BYTES - 1L, onCallCreated) ?: return emptyList()
         val parsed = parseHeader(head)
         if (parsed.chapters.isNotEmpty()) return parsed.chapters
         val offset = parsed.chaptersAbsoluteOffset ?: return emptyList()
         if (offset < 0L) return emptyList()
-        val slice = fetchRange(url, callFactory, offset, offset + CHAPTERS_PROBE_BYTES - 1L) ?: return emptyList()
+        val slice = fetchRange(url, callFactory, offset, offset + CHAPTERS_PROBE_BYTES - 1L, onCallCreated) ?: return emptyList()
         return parseChaptersElement(slice)
     }
 
@@ -582,16 +586,31 @@ object MkvChapterReader {
         }
     }
 
-    private fun fetchRange(url: String, callFactory: Call.Factory, from: Long, to: Long): ByteArray? = runCatching {
+    private fun fetchRange(
+        url: String,
+        callFactory: Call.Factory,
+        from: Long,
+        to: Long,
+        onCallCreated: ((Call) -> Unit)? = null,
+    ): ByteArray? = runCatching {
         val req = Request.Builder()
             .url(url)
             .header("Range", "bytes=$from-$to")
             .get()
             .build()
-        callFactory.newCall(req).execute().use { resp ->
+        val call = callFactory.newCall(req)
+        onCallCreated?.invoke(call)
+        call.execute().use { resp ->
             if (!resp.isSuccessful && resp.code != 206) return null
-            // If server ignored Range on a non-zero offset (returned 200), do not read the whole file.
-            if (from > 0L && resp.code != 206) return null
+            // If server ignored Range on a non-zero offset (returned 200), or returned a
+            // different byte range than requested, do not parse mismatched bytes.
+            if (from > 0L) {
+                if (resp.code != 206) return null
+                val contentRange = resp.header("Content-Range")?.trim()
+                if (contentRange != null && !contentRange.startsWith("bytes $from-", ignoreCase = true)) {
+                    return null
+                }
+            }
             val body = resp.body ?: return null
             val maxBytes = (to - from + 1L).coerceAtMost(HEADER_PROBE_BYTES.toLong()).toInt()
             val stream = body.byteStream()

@@ -726,6 +726,12 @@ pub const AppState = struct {
     detail_history_error: ?DetailHistoryError = null,
     detail_history_pending_secs: f32 = 0.0,
     detail_history_saved_progress: ?types.WatchProgress = null,
+    /// Latches Detail's dense layout across Remove -> Undo so the focused button never jumps vertically.
+    detail_dense_latched: bool = false,
+    /// Set when an item was locally spliced out of an active `history_*` feed so next-page fetches reload cleanly instead of skipping an offset boundary item.
+    history_spliced_dirty: bool = false,
+    /// Deferred `history_*` reload after an in-place Undo while Detail is still open.
+    history_needs_refresh_on_detail_close: bool = false,
 
     // Seasons & Episodes
     series: SeriesState = .{},
@@ -830,6 +836,7 @@ pub const AppState = struct {
     seg_consumed_mask: u8 = 0,
     seg_auto_fired_mask: u8 = 0,
     seg_retired_mask: u8 = 0,
+    seg_resume_suppress_applied: bool = false,
     seg_pill_tween: motion.Tween = motion.Tween.init(0.24, 0.16),
     seg_pill_kind: ?types.SegmentKind = null,
     seg_pill_visible_secs: f32 = 0.0,
@@ -849,6 +856,8 @@ pub const AppState = struct {
     last_overlay_undo_kind: u8 = 0,
     last_overlay_consumed_mask: u8 = 0,
     last_overlay_undo_seq: u32 = 0,
+    last_overlay_playback_id_buf: [64]u8 = .{0} ** 64,
+    last_overlay_playback_id_len: usize = 0,
     nav_sound: types.NavSound = .velvet_felt,
     /// Pending tile-navigation sound cue polled by the platform host once per frame (`off` = none).
     pending_nav_sound: types.NavSound = .off,
@@ -1198,6 +1207,13 @@ pub const AppState = struct {
         if (append) {
             const feed: *types.HomeRail = if (self.feed) |*f| f else return;
             if (!std.mem.eql(u8, feed.id, page.feed)) return;
+            if (self.history_spliced_dirty and std.mem.startsWith(u8, feed.id, "history_")) {
+                // A local removal shifted offsets while this append was in flight; drop the
+                // offset-shifted page and reload from page 1 so no title is skipped.
+                self.feed_loading = false;
+                self.requestFeed(1, false);
+                return;
+            }
             var fresh: usize = 0;
             for (page.items, 0..) |*it, i| {
                 if (!railContains(feed.items, it.id) and !railContains(page.items[0..i], it.id)) fresh += 1;
@@ -1242,6 +1258,7 @@ pub const AppState = struct {
         self.feed_page = page.page;
         self.feed_has_more = page.has_more;
         self.feed_loading = false;
+        self.history_spliced_dirty = false;
         self.clampSelection();
         self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
@@ -1489,6 +1506,7 @@ pub const AppState = struct {
         self.detail_history_error = null;
         self.detail_history_pending_secs = 0.0;
         self.detail_history_saved_progress = null;
+        self.detail_dense_latched = false;
     }
 
     fn focusDetailRemoveAction(self: *AppState) void {
@@ -1533,7 +1551,10 @@ pub const AppState = struct {
                     }
                 }
                 const rem = spliceMatchingFromRail(self.allocator, f, media_id);
-                if (active_is_feed and rem != null) active_removed_idx = rem;
+                if (rem != null) {
+                    self.history_spliced_dirty = true;
+                    if (active_is_feed) active_removed_idx = rem;
+                }
             } else {
                 for (f.items) |*it| {
                     if (mediaIdsMatch(it.id, media_id)) it.progress = null;
@@ -1606,6 +1627,9 @@ pub const AppState = struct {
                             self.detail_history_removed_rows = payload.removed_rows;
                             self.detail_history_state = .removed;
                             self.focusDetailRemoveAction();
+                        } else if (self.detail_history_state == .removed and self.detail_history_removal_id_len > 0) {
+                            // A retried removal arrived after an earlier removal already succeeded;
+                            // preserve the existing Undo token instead of discarding it.
                         } else {
                             // Server had no rows to snapshot (already removed elsewhere or stale progress):
                             // never show an Undo button that can only 404.
@@ -1613,6 +1637,7 @@ pub const AppState = struct {
                             self.detail_history_saved_progress = null;
                             self.detail_history_removed_rows = 0;
                             self.detail_history_removal_id_len = 0;
+                            self.detail_dense_latched = false;
                             var abuf: [6]types.DetailAction = undefined;
                             const actions = self.detailActions(&abuf);
                             if (actions.len == 0) {
@@ -1647,6 +1672,7 @@ pub const AppState = struct {
                         self.detail_history_error = null;
                         self.detail_history_pending_secs = 0.0;
                         self.detail_history_saved_progress = null;
+                        self.detail_dense_latched = false;
                         self.focusDetailRemoveAction();
                         if (restored_prog) |rp| {
                             if (self.feed) |*f| {
@@ -1664,7 +1690,11 @@ pub const AppState = struct {
                         }
                     }
                     if (self.tab == .history and self.section.isBrowsable()) {
-                        self.requestFeed(1, false);
+                        if (self.screen_mode == .detail) {
+                            self.history_needs_refresh_on_detail_close = true;
+                        } else {
+                            self.requestFeed(1, false);
+                        }
                     }
                 } else {
                     if (detail_matches and self.detail_history_state == .restoring) {
@@ -1838,6 +1868,7 @@ pub const AppState = struct {
             self.seg_consumed_mask = 0;
             self.seg_auto_fired_mask = 0;
             self.seg_retired_mask = 0;
+            self.seg_resume_suppress_applied = false;
         }
         if (self.focus_zone == .playback_skip_segment) {
             self.focus_zone = .playback_osd;
@@ -1857,6 +1888,7 @@ pub const AppState = struct {
 
     pub fn activeSkipSegment(self: *const AppState, allow_retired: bool) ?types.SkipSegment {
         if (!self.playback.active or self.skip_segments_mode == .off) return null;
+        if (self.playback.dur_secs < 120.0) return null;
         const q = if (self.playback_queue.payload) |*p| p else return null;
         if (!q.active or !q.seekable or self.inCreditsWindow()) return null;
         const p = self.playback.displayPosSecs(self.seek_step);
@@ -1893,14 +1925,18 @@ pub const AppState = struct {
             self.seg_press_flash_secs > 0.0 or self.isSkipUndoVisible();
     }
 
-    fn emitAbsoluteSeek3(self: *AppState, target: f32) void {
+    fn emitAbsoluteSeek3(self: *AppState, target: f32, source: ?[]const u8) void {
         self.playback.pos_secs = target;
         self.playback.seek_settle_target_secs = target;
         self.playback.seek_settle_secs = SEEK_SETTLE_SECS;
         const pid = if (self.playback_queue.payload) |*q| q.playbackId() else "";
-        var buf: [160]u8 = undefined;
-        const cmd = if (pid.len > 0)
+        var buf: [224]u8 = undefined;
+        const cmd = if (pid.len > 0 and source != null)
+            std.fmt.bufPrint(&buf, "{{\"cmd\":\"seek\",\"secs\":{d:.3},\"relative\":false,\"playback_id\":\"{s}\",\"source\":\"{s}\"}}", .{ target, pid, source.? }) catch return
+        else if (pid.len > 0)
             std.fmt.bufPrint(&buf, "{{\"cmd\":\"seek\",\"secs\":{d:.3},\"relative\":false,\"playback_id\":\"{s}\"}}", .{ target, pid }) catch return
+        else if (source != null)
+            std.fmt.bufPrint(&buf, "{{\"cmd\":\"seek\",\"secs\":{d:.3},\"relative\":false,\"source\":\"{s}\"}}", .{ target, source.? }) catch return
         else
             std.fmt.bufPrint(&buf, "{{\"cmd\":\"seek\",\"secs\":{d:.3},\"relative\":false}}", .{target}) catch return;
         self.pushCommand(cmd);
@@ -1967,7 +2003,7 @@ pub const AppState = struct {
             }
         }
 
-        self.emitAbsoluteSeek3(target);
+        self.emitAbsoluteSeek3(target, "skip_segment");
         self.syncPlaybackOverlayState();
     }
 
@@ -1985,7 +2021,7 @@ pub const AppState = struct {
             self.focus_zone = .playback_osd;
         }
         if (seekable) {
-            self.emitAbsoluteSeek3(target);
+            self.emitAbsoluteSeek3(target, "skip_undo");
         }
         self.syncPlaybackOverlayState();
     }
@@ -2083,9 +2119,26 @@ pub const AppState = struct {
             return;
         }
 
+        if (self.playback_queue.payload) |*q| {
+            // When resuming mid-episode, suppress auto-skip only for segments the resume
+            // playhead actually landed inside (or already passed), so a cold-open resume
+            // still auto-skips a later intro while resuming mid-intro stays manual.
+            if (q.active and q.segments_settled and q.suppress_auto_skip and
+                !self.seg_resume_suppress_applied and self.playback.dur_secs >= 120.0)
+            {
+                self.seg_resume_suppress_applied = true;
+                const pos = self.playback.displayPosSecs(self.seek_step);
+                for (q.activeSegments()) |seg| {
+                    if (pos >= seg.start_secs) {
+                        self.seg_auto_fired_mask |= seg.kind.bit();
+                    }
+                }
+            }
+        }
+
         if (self.activeSkipSegment(false)) |seg| {
             const q = &self.playback_queue.payload.?;
-            if (q.segments_settled and !q.suppress_auto_skip and seg.exact and
+            if (q.segments_settled and seg.exact and
                 self.skip_segments_mode.allowsAutoSkip(seg.kind) and
                 (self.seg_auto_fired_mask & seg.kind.bit()) == 0 and
                 !self.playback.paused and self.playback.seek_settle_secs <= 0.0)
@@ -2155,35 +2208,58 @@ pub const AppState = struct {
             0;
         const undo_seq: u32 = if (undo_code != 0) self.seg_undo_seq else 0;
         const consumed = self.seg_consumed_mask;
+        const pid = if (self.playback_queue.payload) |*q| q.playbackId() else "";
         const flags = tray_bit | up_next_bit | post_bit | prompt_bit | skip_bit;
+        const same_pid = std.mem.eql(u8, self.last_overlay_playback_id_buf[0..self.last_overlay_playback_id_len], pid);
         if (flags == self.last_overlay_flags and
             undo_code == self.last_overlay_undo_kind and
             consumed == self.last_overlay_consumed_mask and
-            undo_seq == self.last_overlay_undo_seq) return;
+            undo_seq == self.last_overlay_undo_seq and
+            same_pid) return;
         self.last_overlay_flags = flags;
         self.last_overlay_undo_kind = undo_code;
         self.last_overlay_consumed_mask = consumed;
         self.last_overlay_undo_seq = undo_seq;
+        const pid_copy = @min(pid.len, self.last_overlay_playback_id_buf.len);
+        @memcpy(self.last_overlay_playback_id_buf[0..pid_copy], pid[0..pid_copy]);
+        self.last_overlay_playback_id_len = pid_copy;
         const undo_json: []const u8 = switch (undo_code) {
             1 => "\"recap\"",
             2 => "\"intro\"",
             else => "null",
         };
-        var buf: [360]u8 = undefined;
-        const msg = std.fmt.bufPrint(
-            &buf,
-            "{{\"cmd\":\"playback_overlay_state\",\"tray_open\":{s},\"up_next_visible\":{s},\"post_episode_active\":{s},\"resume_prompt_open\":{s},\"skip_visible\":{s},\"skip_undo_kind\":{s},\"skip_undo_seq\":{d},\"skip_consumed_mask\":{d}}}",
-            .{
-                if (tray_bit != 0) "true" else "false",
-                if (up_next_bit != 0) "true" else "false",
-                if (post_bit != 0) "true" else "false",
-                if (prompt_bit != 0) "true" else "false",
-                if (skip_bit != 0) "true" else "false",
-                undo_json,
-                undo_seq,
-                consumed,
-            },
-        ) catch return;
+        var buf: [448]u8 = undefined;
+        const msg = if (pid.len > 0)
+            std.fmt.bufPrint(
+                &buf,
+                "{{\"cmd\":\"playback_overlay_state\",\"tray_open\":{s},\"up_next_visible\":{s},\"post_episode_active\":{s},\"resume_prompt_open\":{s},\"skip_visible\":{s},\"skip_undo_kind\":{s},\"skip_undo_seq\":{d},\"skip_consumed_mask\":{d},\"playback_id\":\"{s}\"}}",
+                .{
+                    if (tray_bit != 0) "true" else "false",
+                    if (up_next_bit != 0) "true" else "false",
+                    if (post_bit != 0) "true" else "false",
+                    if (prompt_bit != 0) "true" else "false",
+                    if (skip_bit != 0) "true" else "false",
+                    undo_json,
+                    undo_seq,
+                    consumed,
+                    pid,
+                },
+            ) catch return
+        else
+            std.fmt.bufPrint(
+                &buf,
+                "{{\"cmd\":\"playback_overlay_state\",\"tray_open\":{s},\"up_next_visible\":{s},\"post_episode_active\":{s},\"resume_prompt_open\":{s},\"skip_visible\":{s},\"skip_undo_kind\":{s},\"skip_undo_seq\":{d},\"skip_consumed_mask\":{d}}}",
+                .{
+                    if (tray_bit != 0) "true" else "false",
+                    if (up_next_bit != 0) "true" else "false",
+                    if (post_bit != 0) "true" else "false",
+                    if (prompt_bit != 0) "true" else "false",
+                    if (skip_bit != 0) "true" else "false",
+                    undo_json,
+                    undo_seq,
+                    consumed,
+                },
+            ) catch return;
         self.pushCommand(msg);
     }
 
@@ -2495,7 +2571,7 @@ pub const AppState = struct {
         // pushes, so only backward jumps re-arm consumed segments, while Undo checks its expected
         // post-skip playback envelope.
         if (playing and was_active and !was_settling and self.playback.seek_settle_secs <= 0.0) {
-            if (self.playback.pos_secs < prev_pos - 2.0) {
+            if (self.playback.dur_secs >= 120.0 and self.playback.pos_secs < prev_pos - 2.0) {
                 self.rearmSegmentsOnUserSeek(self.playback.pos_secs);
             } else if (self.seg_undo_active and self.seg_undo_skip_end_secs > 0.0) {
                 const elapsed = @max(0.0, SEG_UNDO_WINDOW_SECS - self.seg_undo_remaining_secs);
@@ -2536,6 +2612,7 @@ pub const AppState = struct {
             if (!was_active) {
                 self.playback.clearSkip();
                 self.resetSkipSegmentState(true);
+                if (self.detail_history_state != .idle) self.resetDetailHistory();
                 self.playback.osd_control = .scrub;
                 self.playback_rail.open = false;
                 self.playback_rail.slide.set(false, true);
@@ -3511,7 +3588,12 @@ pub const AppState = struct {
         const rows = (count + cols - 1) / cols;
         const row = self.focused_item_idx / cols;
         if (rows - 1 - @min(row, rows - 1) <= 2) {
-            self.requestFeed(self.feed_page + 1, true);
+            if (self.history_spliced_dirty and self.tab == .history) {
+                // Local removals shifted server offsets; reload page 1 cleanly so no title is skipped.
+                self.requestFeed(1, false);
+            } else {
+                self.requestFeed(self.feed_page + 1, true);
+            }
         }
     }
 
@@ -4362,6 +4444,10 @@ pub const AppState = struct {
         self.focus_zone = self.detail_return_zone;
         self.clampSelection();
         self.ensureValidBrowseFocus();
+        if (self.history_needs_refresh_on_detail_close and self.tab == .history and self.section.isBrowsable()) {
+            self.history_needs_refresh_on_detail_close = false;
+            self.requestFeed(1, false);
+        }
         self.syncFocusTargets(false);
     }
 
@@ -4448,6 +4534,12 @@ pub const AppState = struct {
             .remove_history => {
                 switch (self.detail_history_state) {
                     .idle => {
+                        var abuf: [6]types.DetailAction = undefined;
+                        const cur_actions = self.detailActions(&abuf);
+                        const has_rem = cur_actions.len > 0 and cur_actions[cur_actions.len - 1] == .remove_history;
+                        const grid_cnt = if (has_rem) cur_actions.len - 1 else cur_actions.len;
+                        const grid_rows = (grid_cnt + 1) / 2;
+                        self.detail_dense_latched = has_rem and grid_rows >= 3;
                         self.detail_history_state = .removing;
                         self.detail_history_error = null;
                         self.detail_history_pending_secs = 0.0;

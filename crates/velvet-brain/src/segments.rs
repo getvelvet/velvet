@@ -32,6 +32,7 @@ pub(crate) struct SegmentService {
 #[derive(Default)]
 struct Requests {
     in_flight: HashMap<String, watch::Receiver<Option<EpisodeSegmentsResponse>>>,
+    episode_in_flight: HashMap<(u64, u16, u16), watch::Receiver<Option<EpisodeSegmentsResponse>>>,
     failures: HashMap<String, Instant>,
     cooldown: Option<Instant>,
 }
@@ -174,6 +175,25 @@ impl SegmentService {
             }
         }
     }
+    fn begin_episode(
+        &self,
+        key: (u64, u16, u16),
+        start: impl FnOnce(watch::Sender<Option<EpisodeSegmentsResponse>>),
+    ) -> watch::Receiver<Option<EpisodeSegmentsResponse>> {
+        let mut requests = self.requests.lock().unwrap();
+        if let Some(active) = requests.episode_in_flight.get(&key) {
+            return active.clone();
+        }
+        let (sender, receiver) = watch::channel(None);
+        requests.episode_in_flight.insert(key, receiver.clone());
+        start(sender);
+        receiver
+    }
+
+    fn finish_episode(&self, key: (u64, u16, u16)) {
+        let mut requests = self.requests.lock().unwrap();
+        requests.episode_in_flight.remove(&key);
+    }
 }
 
 pub(crate) async fn episode_segments(
@@ -186,18 +206,37 @@ pub(crate) async fn episode_segments(
         return EpisodeSegmentsResponse::default();
     }
     let deadline = Instant::now() + LOOKUP_TIMEOUT;
-    let resolved = timeout_at(deadline, async {
-        let imdb_id = series_imdb_id(state, tmdb_id).await?;
-        let mapped =
-            episode_map::resolve_episode_for_segments(state, &imdb_id, tmdb_id, season, episode)
-                .await?;
-        Some((imdb_id, mapped))
-    })
-    .await;
-    let Ok(Some((imdb_id, mapped))) = resolved else {
-        return EpisodeSegmentsResponse::default();
-    };
-    cached_segments(state, imdb_id, mapped.season, mapped.episode, deadline).await
+    let ep_key = (tmdb_id, season, episode);
+    let worker = state.clone();
+    // Coalesce concurrent cold lookups by (tmdb_id, season, episode) before
+    // TMDb external_ids and Cinemeta episode mapping run.
+    let mut rx = state.segments.begin_episode(ep_key, |sender| {
+        tokio::spawn(async move {
+            let result = async {
+                let resolved = timeout_at(deadline, async {
+                    let imdb_id = series_imdb_id(&worker, tmdb_id).await?;
+                    let mapped = episode_map::resolve_episode_for_segments(
+                        &worker, &imdb_id, tmdb_id, season, episode,
+                    )
+                    .await?;
+                    Some((imdb_id, mapped))
+                })
+                .await;
+                let Ok(Some((imdb_id, mapped))) = resolved else {
+                    return EpisodeSegmentsResponse::default();
+                };
+                cached_segments(&worker, imdb_id, mapped.season, mapped.episode, deadline).await
+            }
+            .await;
+            let _ = sender.send(Some(result));
+            worker.segments.finish_episode(ep_key);
+        });
+    });
+    if let Some(existing) = rx.borrow().clone() {
+        return existing;
+    }
+    let _ = timeout_at(deadline, rx.changed()).await;
+    rx.borrow().clone().unwrap_or_default()
 }
 
 async fn series_imdb_id(state: &BrainState, tmdb_id: u64) -> Option<String> {
@@ -283,10 +322,14 @@ async fn cached_segments(
             .unwrap_or(Err(FetchError::Transient));
             let outcome = match fetched {
                 Ok((entry, from_upstream)) => {
+                    // Publish the fetched response to waiting callers before
+                    // persisting to SQLite so DB lock contention cannot push
+                    // an already-resolved lookup past the caller deadline.
+                    let response = entry.response.clone();
+                    let _ = sender.send(Some(response));
                     if from_upstream && let Ok(raw) = serde_json::to_string(&entry) {
                         let _ = worker.db.kv_set(&key, &raw).await;
                     }
-                    let _ = sender.send(Some(entry.response));
                     Ok(())
                 }
                 Err(error) => Err(error),

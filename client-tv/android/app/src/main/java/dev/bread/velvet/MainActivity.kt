@@ -187,6 +187,7 @@ class MainActivity :
     private val autoPlayFallbacks = ArrayDeque<JSONObject>()
     private var autoPlayContext: PlayContext? = null
     private var autoPlayStartSecs = 0.0
+    private var autoPlayStartedFromResume = false
     private var autoPlayProtectedBookmarkSecs = 0.0
     private var autoPlayFallbackGen = -1
 
@@ -254,14 +255,21 @@ class MainActivity :
     private val chapterExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "velvet-chapters").apply { isDaemon = true }
     }
+    @Volatile private var activeChapterCall: okhttp3.Call? = null
     private val chapterHttp by lazy {
         PlaybackHttp.callFactory(
             brainUrl = { brainUrl },
             base = OkHttpClient.Builder()
                 .connectTimeout(5, TimeUnit.SECONDS)
                 .readTimeout(5, TimeUnit.SECONDS)
+                .callTimeout(5, TimeUnit.SECONDS)
                 .build(),
         )
+    }
+
+    private fun cancelActiveChapterProbe() {
+        activeChapterCall?.cancel()
+        activeChapterCall = null
     }
 
     /** The engine is showing a source picker over the video, so Back belongs to it. */
@@ -463,15 +471,9 @@ class MainActivity :
         playback.release()
         syncPlayback()
         main.removeCallbacks(ticker)
+        cancelActiveChapterProbe()
         brain.stop()
-        progressGate.clear()
-        if (inFlightHistoryRemovals.isNotEmpty()) {
-            val cancelled = inFlightHistoryRemovals.values.toList()
-            inFlightHistoryRemovals.clear()
-            for (mediaId in cancelled) {
-                engine?.setHistoryActionJson(EnginePayloads.historyRemoveFailure(mediaId))
-            }
-        }
+        resetHistoryInFlight()
         super.onStop()
     }
 
@@ -866,7 +868,22 @@ class MainActivity :
             View.SYSTEM_UI_FLAG_LAYOUT_STABLE
     }
 
+    private fun resetHistoryInFlight() {
+        historyGeneration++
+        progressGate.clear()
+        if (inFlightHistoryRemovals.isNotEmpty()) {
+            val cancelled = inFlightHistoryRemovals.values.toList()
+            inFlightHistoryRemovals.clear()
+            for (mediaId in cancelled) {
+                engine?.setHistoryActionJson(EnginePayloads.historyRemoveFailure(mediaId))
+            }
+        }
+    }
+
     private fun connect() {
+        // brain.start() bumps the client epoch and drops prior callbacks (including postProgress
+        // onFinally), so clear any gated history actions before reconnecting.
+        resetHistoryInFlight()
         if (artworkBase != brainUrl) {
             artworkBase = brainUrl
             artwork.reset(brainUrl)
@@ -905,10 +922,9 @@ class MainActivity :
         browsedItems.clear()
         episodeProgress.clear()
         responses.clear()
-        progressGate.clear()
+        resetHistoryInFlight()
         shownSeries = null
         seriesRefreshGeneration++
-        historyGeneration++
         detailNavGeneration++
         discoveryLoaded = false
         feedGeneration++
@@ -1410,6 +1426,21 @@ class MainActivity :
             EngineCommand.PlaybackPlay -> playback.play()
             is EngineCommand.Seek -> {
                 if (command.playbackId == null || command.playbackId == playbackSessionId) {
+                    val snapBefore = if (!command.relative && (command.source == "skip_segment" || command.source == "skip_undo")) {
+                        playback.snapshot()
+                    } else {
+                        null
+                    }
+                    val sess = snapBefore?.session
+                    if (sess != null && sess.protectedBookmarkSecs > 0.0) {
+                        if (command.source == "skip_segment") {
+                            val jumped = (command.secs - snapBefore.positionSecs).coerceAtLeast(0.0)
+                            sess.protectedSkipOffsetSecs += jumped
+                        } else if (command.source == "skip_undo") {
+                            val rewound = (snapBefore.positionSecs - command.secs).coerceAtLeast(0.0)
+                            sess.protectedSkipOffsetSecs = (sess.protectedSkipOffsetSecs - rewound).coerceAtLeast(0.0)
+                        }
+                    }
                     if (command.relative) playback.seekBy(command.secs) else playback.seekTo(command.secs)
                 } else {
                     Log.d(TAG, "Ignoring stale seek for playback_id=${command.playbackId} (current $playbackSessionId)")
@@ -1801,24 +1832,35 @@ class MainActivity :
         // A new feed also orphans the old one's next page. An append never orphans a first page.
         val appendGeneration = ++feedAppendGeneration
         val replaceGeneration = if (command.append) feedGeneration else ++feedGeneration
-        cachedFetch(
-            key = ResponseCache.feedCacheKey(command.feed, command.page, command.append),
-            fetch = { brain.fetchFeed(command.feed, command.page, it) },
-            titles = { payload -> payload.titleTags },
-            artPlanForHit = ArtworkPlan::forFeedPage,
-        ) { result ->
-            if (replaceGeneration != feedGeneration) return@cachedFetch
-            if (command.append && appendGeneration != feedAppendGeneration) return@cachedFetch
-            result.onSuccess { payload ->
-                payload.json.optJSONArray("items")?.objects()?.forEach(::indexBrowsed)
-                engine?.setFeedJson(payload.raw, command.append)
-                if (engine != null) {
-                    artwork.prefetchNext(payload.artPlan, newScreen = !command.append)
+        fun executeFetch() {
+            if (replaceGeneration != feedGeneration) return
+            if (command.append && appendGeneration != feedAppendGeneration) return
+            cachedFetch(
+                key = ResponseCache.feedCacheKey(command.feed, command.page, command.append),
+                fetch = { brain.fetchFeed(command.feed, command.page, it) },
+                titles = { payload -> payload.titleTags },
+                artPlanForHit = ArtworkPlan::forFeedPage,
+            ) { result ->
+                if (replaceGeneration != feedGeneration) return@cachedFetch
+                if (command.append && appendGeneration != feedAppendGeneration) return@cachedFetch
+                result.onSuccess { payload ->
+                    payload.json.optJSONArray("items")?.objects()?.forEach(::indexBrowsed)
+                    engine?.setFeedJson(payload.raw, command.append)
+                    if (engine != null) {
+                        artwork.prefetchNext(payload.artPlan, newScreen = !command.append)
+                    }
+                }.onFailure {
+                    engine?.setFeedJson(EnginePayloads.REQUEST_FAILED, command.append)
+                    showNotice("Could not load titles: ${it.message}")
                 }
-            }.onFailure {
-                engine?.setFeedJson(EnginePayloads.REQUEST_FAILED, command.append)
-                showNotice("Could not load titles: ${it.message}")
             }
+        }
+        // Serialize live History feed loads behind any in-flight POST /api/v1/progress so exiting
+        // playback while on the History tab always observes the newly committed progress row.
+        if (command.feed.startsWith("history_") && progressGate.hasAnyInFlight()) {
+            progressGate.runAfterAllProgress { executeFetch() }
+        } else {
+            executeFetch()
         }
     }
 
@@ -1962,6 +2004,17 @@ class MainActivity :
             return
         }
         val target = clearLocalProgress(mediaId)
+        val preparedMatches = preparedPlay?.key?.let {
+            MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey
+        } == true || prepareInFlightKey?.let {
+            MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey
+        } == true
+        if (preparedMatches) {
+            clearPreparedPlay()
+            if (resumePromptOpen) closeResumePromptOverlay()
+        } else if (resumePromptOpen) {
+            closeResumePromptOverlay()
+        }
         engine?.setHistoryActionJson(EnginePayloads.historyExternalRemove(mediaId))
         brain.refreshHome()
         refreshShownSeriesIfMatching(target.kind, target.tmdbId)
@@ -1972,6 +2025,7 @@ class MainActivity :
         val navGeneration = detailNavGeneration
         val searchItems = searchResults?.second?.objects().orEmpty()
         val target = LocalHistoryCleaner.resolveTarget(command.mediaId, mediaIndex, browsedItems, searchItems)
+        if (target.canonicalKey in inFlightHistoryRemovals) return
         val titleAtStart = resolveTitleName(command.mediaId)
         inFlightHistoryRemovals[target.canonicalKey] = command.mediaId
         recentSelfRemovals[target.canonicalKey] = SystemClock.elapsedRealtime()
@@ -2098,7 +2152,13 @@ class MainActivity :
     ) {
         val pbPrefs = loadPlaybackSettings()
         val localeLang = java.util.Locale.getDefault().language
-        val prefAudio = pbPrefs.audioLang.preferredLanguages(localeLang, context.originalLanguage).firstOrNull()
+        // In Original mode, leave preferred_audio_lang unset so Brain ranks using authoritative
+        // hydrated/catalog original_language rather than a sparse client guess.
+        val prefAudio = if (pbPrefs.audioLang == AudioLanguagePref.ORIGINAL) {
+            null
+        } else {
+            pbPrefs.audioLang.preferredLanguages(localeLang, context.originalLanguage).firstOrNull()
+        }
         val prefSub = captionSettings.language.preferredLanguages(localeLang).firstOrNull()
         val resolveId = ++nextResolveId
         val resumeSecs = if (!unsolicited && !overVideo) context.resumeSecs().takeIf { it > 0.0 } else null
@@ -2317,12 +2377,20 @@ class MainActivity :
             }
             autoPlayContext = context
             autoPlayStartSecs = startSecs
+            autoPlayStartedFromResume = startSecs > 0.0
             autoPlayProtectedBookmarkSecs = protectedBookmarkSecs
             autoPlayFallbackGen = generation
             primary
         }
         if (chosen != null) {
-            playCandidate(chosen, context, generation, startSecs, protectedBookmarkSecs = protectedBookmarkSecs)
+            playCandidate(
+                chosen,
+                context,
+                generation,
+                startSecs,
+                protectedBookmarkSecs = protectedBookmarkSecs,
+                suppressAutoSkip = startSecs > 0.0,
+            )
         } else {
             finishPendingPlay()
             closeResumePromptOverlay()
@@ -2493,6 +2561,7 @@ class MainActivity :
         title: String = "",
         badge: String = "",
         protectedBookmarkSecs: Double = 0.0,
+        suppressAutoSkip: Boolean = startAtSecs > 0.0,
     ) {
         fun start(url: String, playResponse: JSONObject? = null) {
             if (!resumed) {
@@ -2508,7 +2577,7 @@ class MainActivity :
                 releaseFilename = StreamPayloads.releaseFilename(candidate, playResponse),
                 protectedBookmarkSecs = protectedBookmarkSecs,
             )
-            if (!startPlayback(session, startAtSecs) && !tryNextAutoFallback(generation)) {
+            if (!startPlayback(session, startAtSecs, suppressAutoSkip = suppressAutoSkip) && !tryNextAutoFallback(generation)) {
                 finishPendingPlay()
                 closeResumePromptOverlay()
                 releaseHeldFallbackPlayback()
@@ -2554,11 +2623,16 @@ class MainActivity :
             generation,
             autoPlayStartSecs,
             protectedBookmarkSecs = autoPlayProtectedBookmarkSecs,
+            suppressAutoSkip = autoPlayStartedFromResume,
         )
         return true
     }
 
-    private fun startPlayback(session: VelvetPlaybackController.Session, startAtSecs: Double): Boolean {
+    private fun startPlayback(
+        session: VelvetPlaybackController.Session,
+        startAtSecs: Double,
+        suppressAutoSkip: Boolean = startAtSecs > 0.0,
+    ): Boolean {
         val wasPlaying = playback.mode == VelvetPlaybackController.Mode.MEDIA
         if (!resumed || !playback.playMedia(session, startAtSecs)) return false
         finishPendingPlay()
@@ -2599,8 +2673,8 @@ class MainActivity :
         wasPaused = false
         val ctx = session.context
         if (ctx != null && ctx.season != null && ctx.episode != null) {
-            // Resume never auto-skips (the viewer chose to land here); Start Fresh crosses from 0.
-            setupEpisodicPlaybackQueue(ctx, session.url, suppressAutoSkip = startAtSecs > 0.0)
+            // Resume suppresses auto-skip for the resumed segment; Start Fresh (even after a fallback) stays armed.
+            setupEpisodicPlaybackQueue(ctx, session.url, suppressAutoSkip = suppressAutoSkip)
             loadEpisodeSegments(session.url, playbackQueue, playbackQueueGeneration)
         } else {
             playbackQueue = null
@@ -2634,13 +2708,29 @@ class MainActivity :
 
     private fun probeStreamChapters(url: String, queue: PlaybackSeriesQueue?, generation: Int) {
         if (queue == null || queue.chaptersSettled) return
+        cancelActiveChapterProbe()
         if (PlaybackUrlGuard.sanitize(url, brainUrl) == null) {
             queue.markChaptersSettled()
             pushPlaybackQueueJson(queue)
             return
         }
         chapterExecutor.execute {
-            val chapters = runCatching { MkvChapterReader.fetchChapters(url, chapterHttp) }.getOrDefault(emptyList())
+            if (isDestroyed || generation != playbackQueueGeneration) return@execute
+            var myCall: okhttp3.Call? = null
+            val chapters = try {
+                runCatching {
+                    MkvChapterReader.fetchChapters(url, chapterHttp) { call ->
+                        myCall = call
+                        if (isDestroyed || generation != playbackQueueGeneration) {
+                            call.cancel()
+                        } else {
+                            activeChapterCall = call
+                        }
+                    }
+                }.getOrDefault(emptyList())
+            } finally {
+                if (myCall != null && activeChapterCall === myCall) activeChapterCall = null
+            }
             main.post {
                 if (isDestroyed || generation != playbackQueueGeneration || playbackQueue !== queue) return@post
                 if (chapters.isEmpty()) queue.markChaptersSettled() else queue.setStreamChapters(chapters)
@@ -2679,39 +2769,33 @@ class MainActivity :
     }
 
     /**
-     * Fetches the pre-resolved next episode's segment markers ahead of time. Chapters are
-     * only probed for a direct URL, and only reused if that exact URL ends up playing.
+     * Prefetches the Brain's side-effect-free external segment markers for the next episode.
+     * Deliberately avoids speculative HTTP Range reads against `auto_play.direct_url` so debrid
+     * resolve links are never touched until the viewer actually starts the next episode.
      */
     private fun prefetchNextSegments(
         queue: PlaybackSeriesQueue,
         season: Int,
         episode: Int,
-        resolved: VelvetBrainClient.ResolvedStreams,
+        @Suppress("UNUSED_PARAMETER") resolved: VelvetBrainClient.ResolvedStreams,
         generation: Int,
     ) {
         if (queue.hasSegmentPrefetch(season, episode)) return
-        val directUrl = resolved.json.optJSONObject("auto_play")?.str("direct_url")
-            ?.takeIf { BrainUrls.isHttp(it) && PlaybackUrlGuard.sanitize(it, brainUrl) != null }
-        queue.beginSegmentPrefetch(season, episode, directUrl)
+        queue.beginSegmentPrefetch(season, episode, null)
         fun current() = !isDestroyed && generation == playbackQueueGeneration && playbackQueue === queue
         if (queue.tmdbId > 0L && season > 0 && episode > 0) {
             brain.fetchEpisodeSegments(queue.tmdbId, season, episode) { segments ->
                 if (current()) queue.storePrefetchedExternal(season, episode, segments)
             }
         }
-        if (directUrl != null) {
-            chapterExecutor.execute {
-                val chapters = runCatching { MkvChapterReader.fetchChapters(directUrl, chapterHttp) }.getOrDefault(emptyList())
-                main.post {
-                    if (current()) queue.storePrefetchedChapters(season, episode, directUrl, chapters)
-                }
-            }
-        }
     }
 
     /** What the phone remote may accept right now: an undo, the active segment's skip, or nothing. */
     private fun currentSkipOffer(snapshot: VelvetPlaybackController.Snapshot): SkipOffer? {
-        if (snapshot.mode != VelvetPlaybackController.Mode.MEDIA || playbackSessionId.isEmpty()) {
+        if (snapshot.mode != VelvetPlaybackController.Mode.MEDIA ||
+            playback.isHoldingMediaForFallback ||
+            playbackSessionId.isEmpty()
+        ) {
             lastSkipOffer = null
             return null
         }
@@ -2912,14 +2996,20 @@ class MainActivity :
     private fun handlePlaybackOverlayState(command: EngineCommand.PlaybackOverlayState) {
         // The skip chip is not an overlay: it never needs art, and showing or dismissing it
         // must not wake or hide the OSD. It only changes what the phone remote is offered.
-        val skipChanged = command.skipVisible != playbackOverlaySkipVisible ||
-            command.skipUndoKind != playbackOverlaySkipUndoKind ||
-            command.skipUndoSeq != playbackOverlaySkipUndoSeq ||
-            command.skipConsumedMask != playbackOverlaySkipConsumedMask
-        playbackOverlaySkipVisible = command.skipVisible
-        playbackOverlaySkipUndoKind = command.skipUndoKind
-        playbackOverlaySkipUndoSeq = command.skipUndoSeq
-        playbackOverlaySkipConsumedMask = command.skipConsumedMask
+        // Drop skip fields from a replaced playback stream so a stale Undo can never linger.
+        val skipMatchesSession = command.playbackId == null || command.playbackId == playbackSessionId
+        val skipChanged = skipMatchesSession && (
+            command.skipVisible != playbackOverlaySkipVisible ||
+                command.skipUndoKind != playbackOverlaySkipUndoKind ||
+                command.skipUndoSeq != playbackOverlaySkipUndoSeq ||
+                command.skipConsumedMask != playbackOverlaySkipConsumedMask
+            )
+        if (skipMatchesSession) {
+            playbackOverlaySkipVisible = command.skipVisible
+            playbackOverlaySkipUndoKind = command.skipUndoKind
+            playbackOverlaySkipUndoSeq = command.skipUndoSeq
+            playbackOverlaySkipConsumedMask = command.skipConsumedMask
+        }
         val openedTray = !playbackOverlayTrayOpen && command.trayOpen
         val closedOverlay = (playbackOverlayTrayOpen && !command.trayOpen) ||
             (playbackOverlayUpNext && !command.upNextVisible)
@@ -3014,7 +3104,7 @@ class MainActivity :
         lastPushedCreditsSuppressed = suppressCredits
         if (syncPositionFirst) {
             val snap = playback.snapshot()
-            if (snap.mode == VelvetPlaybackController.Mode.MEDIA) {
+            if (snap.mode == VelvetPlaybackController.Mode.MEDIA && snap.session != null) {
                 val now = SystemClock.elapsedRealtime()
                 val badge = if (now < trackNoteUntil) trackNote ?: snap.badge else snap.badge
                 engine?.setPlaybackState(
@@ -3274,11 +3364,17 @@ class MainActivity :
     }
 
     private fun clearPlaybackQueueOverlay() {
+        cancelActiveChapterProbe()
         playbackQueue = null
         playbackQueueGeneration++
         playbackOverlayTrayOpen = false
         playbackOverlayUpNext = false
         playbackOverlayPostEpisode = false
+        playbackOverlaySkipVisible = false
+        playbackOverlaySkipUndoKind = null
+        playbackOverlaySkipUndoSeq = 0
+        playbackOverlaySkipConsumedMask = 0
+        lastSkipOffer = null
         engine?.setPlaybackOverlayNeedsArt(false)
         engine?.setPlaybackQueueJson(PlaybackSeriesQueue.INACTIVE_JSON)
     }
@@ -3293,12 +3389,20 @@ class MainActivity :
         if (playGeneration != autoPlayFallbackGen || autoPlayContext == null || autoPlayFallbacks.isEmpty()) {
             return false
         }
+        cancelActiveChapterProbe()
+        playbackQueueGeneration++
+        playbackOverlaySkipVisible = false
+        playbackOverlaySkipUndoKind = null
+        playbackOverlaySkipUndoSeq = 0
+        playbackOverlaySkipConsumedMask = 0
+        lastSkipOffer = null
         val snap = playback.snapshot()
         val sess = snap.session
         if (sess != null && snap.durationSecs > 0.0 && snap.positionSecs >= 5.0) {
             autoPlayStartSecs = maxOf(autoPlayStartSecs, snap.positionSecs)
             reportProgress(sess, snap.positionSecs, snap.durationSecs, ended = false, refreshAfter = false)
         }
+        sendDeviceStateIfActive()
         return true
     }
 
@@ -3327,7 +3431,10 @@ class MainActivity :
         forceWatched: Boolean = false,
     ) {
         val context = session.context ?: return
-        val protectUntil = minOf(session.protectedBookmarkSecs, BOOKMARK_PROTECT_SECS)
+        val protectUntil = minOf(
+            session.protectedBookmarkSecs,
+            BOOKMARK_PROTECT_SECS + session.protectedSkipOffsetSecs,
+        )
         if (protectUntil > 0.0 && !ended && !forceWatched && positionSecs < protectUntil) {
             Log.d(
                 TAG,

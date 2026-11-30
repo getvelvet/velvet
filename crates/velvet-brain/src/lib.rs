@@ -1245,10 +1245,14 @@ impl BrainState {
         mut request: StreamResolveRequest,
         started: Instant,
     ) -> Result<StreamResolveResponse> {
-        let mut original_language = request
+        // Prefer authoritative hydrated/catalog original_language over any
+        // client-supplied hint (e.g. a sparse History card) so a guessed
+        // language never overrides TMDb/Trakt metadata.
+        let request_original_language = request
             .original_language
             .as_deref()
             .and_then(subtitles::normalize_lang_code);
+        let mut original_language: Option<String> = None;
 
         // Scrapers (Torrentio, Comet, Torz) resolve by IMDb ID. Catalog feed items #4..20
         // don't include IMDb IDs until details are fetched, so hydrate on demand and cache.
@@ -1298,6 +1302,9 @@ impl BrainState {
         }
         if original_language.is_none() {
             original_language = self.original_language_for_media(&request.media_id).await;
+        }
+        if original_language.is_none() {
+            original_language = request_original_language;
         }
         if original_language.is_none() && request.kind == MediaKind::Anime {
             original_language = Some("ja".to_string());
@@ -1656,13 +1663,17 @@ impl BrainState {
     }
 
     pub async fn restore_history(&self, removal_id: &str) -> Result<Option<HistoryRestoreResponse>> {
-        let response = self.db.restore_history(removal_id).await?;
-        if let Some(ref restored) = response
+        let Some((restored, freshly_restored)) =
+            self.db.restore_history_checked(removal_id).await?
+        else {
+            return Ok(None);
+        };
+        if freshly_restored
             && let Some(ref progress) = restored.latest_progress
         {
             self.hub.broadcast_progress(progress);
         }
-        Ok(response)
+        Ok(Some(restored))
     }
 }
 

@@ -145,6 +145,7 @@ sealed interface EngineCommand {
         val secs: Double,
         val relative: Boolean,
         val playbackId: String? = null,
+        val source: String? = null,
     ) : EngineCommand
     data object CycleAudio : EngineCommand
     data object CycleSubtitle : EngineCommand
@@ -200,6 +201,8 @@ sealed interface EngineCommand {
         val skipUndoSeq: Int = 0,
         /** Bitmask of segment kinds (`1 << kind.ordinal`) currently consumed/dismissed in the engine. */
         val skipConsumedMask: Int = 0,
+        /** Playback session ID this overlay snapshot belongs to, when reported by the engine. */
+        val playbackId: String? = null,
     ) : EngineCommand
     data class SetNavSound(val sound: NavSound) : EngineCommand
     data object ReconnectBrain : EngineCommand
@@ -284,7 +287,12 @@ sealed interface EngineCommand {
                 "playback_play" -> PlaybackPlay
                 "seek" -> o.doubleOrNull("secs")?.let {
                     // Absolute by default. A negative position is meaningless, so it is a skip.
-                    Seek(it, o.optBoolean("relative", false) || it < 0, o.str("playback_id")?.takeIf { p -> p.isNotEmpty() })
+                    Seek(
+                        secs = it,
+                        relative = o.optBoolean("relative", false) || it < 0,
+                        playbackId = o.str("playback_id")?.takeIf { p -> p.isNotEmpty() },
+                        source = o.str("source")?.takeIf { s -> s.isNotEmpty() },
+                    )
                 }
                 "cycle_audio" -> CycleAudio
                 "cycle_subtitle" -> CycleSubtitle
@@ -346,6 +354,7 @@ sealed interface EngineCommand {
                         ?.takeIf { MkvChapterReader.SegmentKind.fromWire(it) != null },
                     skipUndoSeq = o.intOrNull("skip_undo_seq") ?: 0,
                     skipConsumedMask = o.intOrNull("skip_consumed_mask") ?: 0,
+                    playbackId = o.str("playback_id")?.takeIf { p -> p.isNotEmpty() },
                 )
                 "set_nav_sound" -> SetNavSound(
                     sound = NavSound.fromWire(o.str("sound")) ?: NavSound.DEFAULT,
@@ -814,9 +823,10 @@ object StreamPayloads {
         if (maxFallbacks <= 0) return emptyList()
         val seenIds = HashSet<String>()
         val seenUrls = HashSet<String>()
-        val seenHashes = HashSet<String>()
+        val seenBareHashes = HashSet<String>()
+        val seenHashFileIndices = HashMap<String, MutableSet<Int>>()
 
-        fun contentHashKey(candidate: JSONObject): String? {
+        fun baseHashKey(candidate: JSONObject): String? {
             val hash = candidate.str("info_hash")?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
                 ?: return null
             val debrid = candidate.str("debrid_provider")?.trim()?.lowercase(Locale.ROOT).orEmpty()
@@ -826,10 +836,31 @@ object StreamPayloads {
         fun directUrlKey(candidate: JSONObject): String? =
             candidate.str("direct_url")?.trim()?.takeIf { it.isNotEmpty() }
 
+        fun isDuplicateHash(candidate: JSONObject): Boolean {
+            val base = baseHashKey(candidate) ?: return false
+            val fileIdx = candidate.intOrNull("file_idx")
+            if (fileIdx == null) {
+                // An untargeted candidate duplicates any earlier untargeted candidate or
+                // default-file (`file_idx == 0`) candidate on the same (debrid, info_hash).
+                return base in seenBareHashes || (seenHashFileIndices[base]?.contains(0) == true)
+            }
+            if (seenHashFileIndices[base]?.contains(fileIdx) == true) return true
+            // Cross-scraper duplicates on single-file torrents commonly pair one scraper with no
+            // `file_idx` and another with `file_idx == 0`; distinct explicit non-zero indices in a
+            // multi-file torrent refer to different files and must NOT be dropped.
+            return fileIdx == 0 && base in seenBareHashes
+        }
+
         fun record(candidate: JSONObject) {
             candidate.str("id")?.let { seenIds.add(it) }
             directUrlKey(candidate)?.let { seenUrls.add(it) }
-            contentHashKey(candidate)?.let { seenHashes.add(it) }
+            val base = baseHashKey(candidate) ?: return
+            val fileIdx = candidate.intOrNull("file_idx")
+            if (fileIdx == null) {
+                seenBareHashes.add(base)
+            } else {
+                seenHashFileIndices.getOrPut(base) { HashSet() }.add(fileIdx)
+            }
         }
 
         if (primary != null) record(primary)
@@ -839,8 +870,7 @@ object StreamPayloads {
             if (picked.size >= maxFallbacks) break
             val id = candidate.str("id") ?: continue
             val url = directUrlKey(candidate)
-            val hashKey = contentHashKey(candidate)
-            if (id in seenIds || (url != null && url in seenUrls) || (hashKey != null && hashKey in seenHashes)) {
+            if (id in seenIds || (url != null && url in seenUrls) || isDuplicateHash(candidate)) {
                 continue
             }
             record(candidate)
@@ -1155,6 +1185,7 @@ object LocalHistoryCleaner {
 class ProgressRemovalGate {
     private val inFlightCounts = HashMap<String, Int>()
     private val pendingRemovals = HashMap<String, ArrayDeque<() -> Unit>>()
+    private val pendingAllWaiters = ArrayDeque<() -> Unit>()
 
     fun onProgressStarted(canonicalKey: String) {
         inFlightCounts[canonicalKey] = (inFlightCounts[canonicalKey] ?: 0) + 1
@@ -1164,12 +1195,19 @@ class ProgressRemovalGate {
         val current = inFlightCounts[canonicalKey] ?: return
         if (current <= 1) {
             inFlightCounts.remove(canonicalKey)
-            val waiters = pendingRemovals.remove(canonicalKey) ?: return
-            while (waiters.isNotEmpty()) {
-                waiters.removeFirst().invoke()
+            val waiters = pendingRemovals.remove(canonicalKey)
+            if (waiters != null) {
+                while (waiters.isNotEmpty()) {
+                    waiters.removeFirst().invoke()
+                }
             }
         } else {
             inFlightCounts[canonicalKey] = current - 1
+        }
+        if (inFlightCounts.isEmpty() && pendingAllWaiters.isNotEmpty()) {
+            val allWaiters = ArrayList(pendingAllWaiters)
+            pendingAllWaiters.clear()
+            for (action in allWaiters) action()
         }
     }
 
@@ -1181,7 +1219,21 @@ class ProgressRemovalGate {
         }
     }
 
+    /**
+     * Runs [action] immediately if no progress write is in flight, or once all currently in-flight
+     * progress writes finish (used to prevent `history_*` feed reloads from racing `POST /progress`).
+     */
+    fun runAfterAllProgress(action: () -> Unit) {
+        if (inFlightCounts.isEmpty()) {
+            action()
+        } else {
+            pendingAllWaiters.addLast(action)
+        }
+    }
+
     fun hasInFlight(canonicalKey: String): Boolean = (inFlightCounts[canonicalKey] ?: 0) > 0
+
+    fun hasAnyInFlight(): Boolean = inFlightCounts.isNotEmpty()
 
     fun hasPendingRemoval(canonicalKey: String): Boolean =
         pendingRemovals[canonicalKey]?.isNotEmpty() == true
@@ -1189,6 +1241,7 @@ class ProgressRemovalGate {
     fun clear() {
         inFlightCounts.clear()
         pendingRemovals.clear()
+        pendingAllWaiters.clear()
     }
 }
 

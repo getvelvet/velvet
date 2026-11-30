@@ -98,7 +98,7 @@ impl DbCache {
 
     /// Latest progress for one requested id: movies use their single
     /// `season = -1` row; TV/Anime pick the newest row across the exact id
-    /// and its `series:` / `anime:` aliases (ties: exact, series, anime).
+    /// and its `series:` / `anime:` / `tv:` aliases (ties: exact, series, anime, tv).
     fn latest_progress(&self, map: &HashMap<String, Vec<WatchProgress>>, id: &str, kind: MediaKind) -> Option<WatchProgress> {
         if kind == MediaKind::Movie {
             let mut progress = map.get(id)?.iter().find(|r| r.season.is_none() && r.episode.is_none())?.clone();
@@ -108,8 +108,9 @@ impl DbCache {
         let raw = id.split_once(':').map(|(_, r)| r).unwrap_or(id);
         let s_alias = format!("series:{raw}");
         let a_alias = format!("anime:{raw}");
+        let t_alias = format!("tv:{raw}");
         let mut best: Option<&WatchProgress> = None;
-        for key in [id, s_alias.as_str(), a_alias.as_str()] {
+        for key in [id, s_alias.as_str(), a_alias.as_str(), t_alias.as_str()] {
             for row in map.get(key).into_iter().flatten() {
                 if best.is_none_or(|b| row.last_played > b.last_played) {
                     best = Some(row);
@@ -291,7 +292,8 @@ impl VelvetDb {
 
                 CREATE TABLE IF NOT EXISTS history_tombstones (
                     title_key TEXT PRIMARY KEY,
-                    cleared_through TEXT NOT NULL
+                    cleared_through TEXT NOT NULL,
+                    removal_id TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS history_removals (
@@ -337,6 +339,23 @@ impl VelvetDb {
             (),
         )
         .await?;
+        let mut tombstone_cols = conn
+            .query("PRAGMA table_info(history_tombstones)", ())
+            .await?;
+        let mut has_tombstone_removal_id = false;
+        while let Some(row) = tombstone_cols.next().await? {
+            if row.get::<String>(1)?.as_str() == "removal_id" {
+                has_tombstone_removal_id = true;
+            }
+        }
+        drop(tombstone_cols);
+        if !has_tombstone_removal_id {
+            conn.execute(
+                "ALTER TABLE history_tombstones ADD COLUMN removal_id TEXT",
+                (),
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -1136,134 +1155,162 @@ impl VelvetDb {
         Ok(out)
     }
 
-    /// All qualifying history titles across movies, TV, and anime, collapsed by
-    /// canonical title key (`series:` / `anime:` aliases unified) and ordered by
-    /// `last_played DESC`, tie-broken by `item.id ASC`.
-    async fn build_history_entries(&self) -> Result<Vec<MediaItem>> {
-        let grouped: HashMap<String, Vec<WatchProgress>> = {
-            let map = read(&self.cache.progress);
-            let mut groups: HashMap<String, Vec<WatchProgress>> = HashMap::new();
-            for rows in map.values() {
-                for row in rows {
-                    groups
-                        .entry(canonical_history_key(&row.media_id))
-                        .or_default()
-                        .push(row.clone());
+    /// Snapshot qualifying history groups from the in-memory progress cache,
+    /// serialized behind any active DB write so a history fetch immediately
+    /// after `upsert_watch_progress` observes the newly committed row.
+    async fn snapshot_qualifying_history_groups(
+        &self,
+        filter_movies: Option<bool>,
+    ) -> Vec<(String, WatchProgress, bool)> {
+        // Brief lock acquires happens-after ordering with any in-flight write
+        // transaction before reading `cache.progress`.
+        {
+            let _conn = self.conn.lock().await;
+        }
+        let map = read(&self.cache.progress);
+        let mut groups: HashMap<String, (Option<WatchProgress>, bool)> = HashMap::new();
+        for rows in map.values() {
+            for row in rows {
+                let key = canonical_history_key(&row.media_id);
+                let is_anime_row =
+                    row.kind == MediaKind::Anime || row.media_id.starts_with("anime:");
+                let entry = groups.entry(key).or_insert((None, false));
+                entry.1 |= is_anime_row;
+                if row.watched || row.percent >= 1.0 {
+                    let replace = entry
+                        .0
+                        .as_ref()
+                        .is_none_or(|cur| progress_recency_cmp(row, cur).is_gt());
+                    if replace {
+                        entry.0 = Some(row.clone());
+                    }
                 }
             }
-            groups
-        };
-        if grouped.is_empty() {
-            return Ok(Vec::new());
         }
+        let mut out: Vec<(String, WatchProgress, bool)> = groups
+            .into_iter()
+            .filter_map(|(key, (winning, any_anime_row))| {
+                let winning = winning?;
+                let is_movie = !key.starts_with("show:") && winning.kind == MediaKind::Movie;
+                if let Some(want_movie) = filter_movies
+                    && is_movie != want_movie
+                {
+                    return None;
+                }
+                Some((key, winning, any_anime_row))
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.1.last_played
+                .cmp(&a.1.last_played)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        out
+    }
 
-        let mut candidate_ids = Vec::with_capacity(grouped.len() * 2);
-        let mut unique = HashSet::with_capacity(grouped.len() * 2);
-        for key in grouped.keys() {
+    async fn fetch_catalog_payloads_for_keys(
+        &self,
+        keys: &[&str],
+    ) -> Result<HashMap<String, String>> {
+        let mut candidate_ids = Vec::with_capacity(keys.len() * 3);
+        let mut unique = HashSet::with_capacity(keys.len() * 3);
+        for key in keys {
             if let Some(raw) = key.strip_prefix("show:") {
-                for alias in [format!("anime:{raw}"), format!("series:{raw}")] {
+                for alias in [
+                    format!("anime:{raw}"),
+                    format!("series:{raw}"),
+                    format!("tv:{raw}"),
+                ] {
                     if unique.insert(alias.clone()) {
                         candidate_ids.push(alias);
                     }
                 }
-            } else if unique.insert(key.clone()) {
-                candidate_ids.push(key.clone());
+            } else if unique.insert((*key).to_string()) {
+                candidate_ids.push((*key).to_string());
             }
         }
-
         let mut payloads: HashMap<String, String> = HashMap::with_capacity(candidate_ids.len());
-        {
-            let conn = self.conn.lock().await;
-            for chunk in candidate_ids.chunks(500) {
-                let sql = format!(
-                    "SELECT id, payload FROM catalog_items WHERE id {}",
-                    in_clause(chunk.len())
-                );
-                let params: Vec<TursoValue> =
-                    chunk.iter().cloned().map(TursoValue::Text).collect();
-                let mut rows = conn
-                    .query(&sql, params)
-                    .await
-                    .context("failed to read history catalog rows")?;
-                while let Some(row) = rows.next().await? {
-                    let id: String = row.get(0)?;
-                    if let Some(payload) = nullable_text(row.get_value(1)?) {
-                        payloads.insert(id, payload);
-                    }
+        if candidate_ids.is_empty() {
+            return Ok(payloads);
+        }
+        let conn = self.conn.lock().await;
+        for chunk in candidate_ids.chunks(500) {
+            let sql = format!(
+                "SELECT id, payload FROM catalog_items WHERE id {}",
+                in_clause(chunk.len())
+            );
+            let params: Vec<TursoValue> = chunk.iter().cloned().map(TursoValue::Text).collect();
+            let mut rows = conn
+                .query(&sql, params)
+                .await
+                .context("failed to read history catalog rows")?;
+            while let Some(row) = rows.next().await? {
+                let id: String = row.get(0)?;
+                if let Some(payload) = nullable_text(row.get_value(1)?) {
+                    payloads.insert(id, payload);
                 }
             }
         }
+        Ok(payloads)
+    }
 
-        let mut entries = Vec::with_capacity(grouped.len());
-        for (title_key, mut rows) in grouped {
-            let catalog_entry = if let Some(raw) = title_key.strip_prefix("show:") {
-                let anime_id = format!("anime:{raw}");
-                let series_id = format!("series:{raw}");
-                payloads
-                    .get(&anime_id)
-                    .map(|p| (anime_id, p))
-                    .or_else(|| payloads.get(&series_id).map(|p| (series_id, p)))
-            } else {
-                payloads.get(&title_key).map(|p| (title_key.clone(), p))
-            };
-            let catalog_item = match catalog_entry {
-                Some((id, payload)) => Some(
-                    serde_json::from_str::<MediaItem>(payload)
-                        .with_context(|| format!("catalog item {id} contains invalid JSON"))?,
-                ),
-                None => None,
-            };
-
-            let any_anime_row = rows
-                .iter()
-                .any(|r| r.kind == MediaKind::Anime || r.media_id.starts_with("anime:"));
-            let kind_hint = match &catalog_item {
-                Some(item) => {
-                    if item_is_anime(item) || (item.kind != MediaKind::Movie && any_anime_row) {
-                        MediaKind::Anime
-                    } else {
-                        item.kind
-                    }
+    fn materialize_history_entry(
+        title_key: &str,
+        mut winning_row: WatchProgress,
+        any_anime_row: bool,
+        payloads: &HashMap<String, String>,
+    ) -> MediaItem {
+        let catalog_entry = if let Some(raw) = title_key.strip_prefix("show:") {
+            let anime_id = format!("anime:{raw}");
+            let series_id = format!("series:{raw}");
+            let tv_id = format!("tv:{raw}");
+            payloads
+                .get(&anime_id)
+                .map(|p| (anime_id, p))
+                .or_else(|| payloads.get(&series_id).map(|p| (series_id, p)))
+                .or_else(|| payloads.get(&tv_id).map(|p| (tv_id, p)))
+        } else {
+            payloads.get(title_key).map(|p| (title_key.to_string(), p))
+        };
+        let catalog_item = catalog_entry.and_then(|(id, payload)| {
+            match serde_json::from_str::<MediaItem>(payload) {
+                Ok(item) => Some(item),
+                Err(err) => {
+                    tracing::warn!(
+                        id = %id,
+                        error = %err,
+                        "skipping malformed catalog_items payload in Watch History"
+                    );
+                    None
                 }
-                None => {
-                    let newest_kind = rows
-                        .iter()
-                        .max_by(|a, b| progress_recency_cmp(a, b))
-                        .map(|r| r.kind)
-                        .unwrap_or(MediaKind::Movie);
-                    if newest_kind != MediaKind::Movie && any_anime_row {
-                        MediaKind::Anime
-                    } else {
-                        newest_kind
-                    }
-                }
-            };
-
-            for r in &mut rows {
-                normalize_watched(r, Some(kind_hint));
             }
-            let Some(winning_row) = rows
-                .into_iter()
-                .filter(|r| r.watched || r.percent >= 1.0)
-                .max_by(|a, b| progress_recency_cmp(a, b))
-            else {
-                continue;
-            };
-
-            let mut item = catalog_item.unwrap_or_else(|| fallback_item_for_progress(&winning_row));
-            if item.kind != MediaKind::Movie && any_anime_row {
-                item.kind = MediaKind::Anime;
-            }
-            item.progress = Some(winning_row);
-            entries.push(item);
-        }
-
-        entries.sort_by(|a, b| {
-            let a_ts = a.progress.as_ref().map(|p| p.last_played);
-            let b_ts = b.progress.as_ref().map(|p| p.last_played);
-            b_ts.cmp(&a_ts).then_with(|| a.id.cmp(&b.id))
         });
-        Ok(entries)
+
+        let kind_hint = match &catalog_item {
+            Some(item) => {
+                if item_is_anime(item) || (item.kind != MediaKind::Movie && any_anime_row) {
+                    MediaKind::Anime
+                } else {
+                    item.kind
+                }
+            }
+            None => {
+                if winning_row.kind != MediaKind::Movie && any_anime_row {
+                    MediaKind::Anime
+                } else {
+                    winning_row.kind
+                }
+            }
+        };
+
+        normalize_watched(&mut winning_row, Some(kind_hint));
+
+        let mut item = catalog_item.unwrap_or_else(|| fallback_item_for_progress(&winning_row));
+        if item.kind != MediaKind::Movie && any_anime_row {
+            item.kind = MediaKind::Anime;
+        }
+        item.progress = Some(winning_row);
+        item
     }
 
     /// Paginated Watch History for one section (`"movies"`, `"tv"`, or `"anime"`),
@@ -1274,22 +1321,94 @@ impl VelvetDb {
         page: u32,
         page_size: usize,
     ) -> Result<(Vec<MediaItem>, bool)> {
-        if page_size == 0 {
+        if page_size == 0 || !matches!(section, "movies" | "tv" | "anime") {
             return Ok((Vec::new(), false));
         }
-        let mut matched: Vec<MediaItem> = self
-            .build_history_entries()
-            .await?
-            .into_iter()
-            .filter(|item| match section {
-                "movies" => item.kind == MediaKind::Movie,
-                "anime" => item.kind != MediaKind::Movie && item_is_anime(item),
-                "tv" => item.kind != MediaKind::Movie && !item_is_anime(item),
-                _ => false,
-            })
-            .collect();
-        let total = matched.len();
+        let filter_movies = Some(section == "movies");
+        let groups = self.snapshot_qualifying_history_groups(filter_movies).await;
+        if groups.is_empty() {
+            return Ok((Vec::new(), false));
+        }
         let offset = (page.saturating_sub(1) as usize).saturating_mul(page_size);
+        let needed = offset.saturating_add(page_size).saturating_add(1);
+
+        // Fast path for movies: section membership is already exact in memory,
+        // so we only fetch catalog rows for the single requested page (+1 tie window).
+        if section == "movies" {
+            if offset >= groups.len() {
+                return Ok((Vec::new(), false));
+            }
+            let page_end = offset.saturating_add(page_size).min(groups.len());
+            let has_more = page_end < groups.len();
+            // Expand slice across any timestamp ties at both boundaries so
+            // `item.id` tie-breaking stays exact.
+            let mut lo = offset;
+            let lo_ts = groups[offset].1.last_played;
+            while lo > 0 && groups[lo - 1].1.last_played == lo_ts {
+                lo -= 1;
+            }
+            let mut hi = page_end;
+            let hi_ts = groups[page_end - 1].1.last_played;
+            while hi < groups.len() && groups[hi].1.last_played == hi_ts {
+                hi += 1;
+            }
+            let slice = &groups[lo..hi];
+            let keys: Vec<&str> = slice.iter().map(|(k, _, _)| k.as_str()).collect();
+            let payloads = self.fetch_catalog_payloads_for_keys(&keys).await?;
+            let mut entries: Vec<MediaItem> = slice
+                .iter()
+                .map(|(k, row, any_anime)| {
+                    Self::materialize_history_entry(k, row.clone(), *any_anime, &payloads)
+                })
+                .collect();
+            entries.sort_by(|a, b| {
+                let a_ts = a.progress.as_ref().map(|p| p.last_played);
+                let b_ts = b.progress.as_ref().map(|p| p.last_played);
+                b_ts.cmp(&a_ts).then_with(|| a.id.cmp(&b.id))
+            });
+            let rel_start = offset - lo;
+            let rel_end = (rel_start + page_size).min(entries.len());
+            return Ok((entries.drain(rel_start..rel_end).collect(), has_more));
+        }
+
+        // TV / Anime: walk sorted show groups in bounded batches and stop once we
+        // have collected `offset + page_size + 1` matching entries (plus any ties
+        // at the boundary timestamp).
+        const BATCH: usize = 64;
+        let mut matched: Vec<MediaItem> = Vec::with_capacity(needed.min(groups.len()));
+        let mut idx = 0;
+        while idx < groups.len() {
+            let mut end = (idx + BATCH).min(groups.len());
+            // Keep equal-timestamp groups together in one batch for exact tie-breaking.
+            let boundary_ts = groups[end - 1].1.last_played;
+            while end < groups.len() && groups[end].1.last_played == boundary_ts {
+                end += 1;
+            }
+            let chunk = &groups[idx..end];
+            let keys: Vec<&str> = chunk.iter().map(|(k, _, _)| k.as_str()).collect();
+            let payloads = self.fetch_catalog_payloads_for_keys(&keys).await?;
+            for (k, row, any_anime) in chunk {
+                let item = Self::materialize_history_entry(k, row.clone(), *any_anime, &payloads);
+                let keep = match section {
+                    "anime" => item.kind != MediaKind::Movie && item_is_anime(&item),
+                    "tv" => item.kind != MediaKind::Movie && !item_is_anime(&item),
+                    _ => false,
+                };
+                if keep {
+                    matched.push(item);
+                }
+            }
+            idx = end;
+            if matched.len() >= needed {
+                break;
+            }
+        }
+        matched.sort_by(|a, b| {
+            let a_ts = a.progress.as_ref().map(|p| p.last_played);
+            let b_ts = b.progress.as_ref().map(|p| p.last_played);
+            b_ts.cmp(&a_ts).then_with(|| a.id.cmp(&b.id))
+        });
+        let total = matched.len();
         if offset >= total {
             return Ok((Vec::new(), false));
         }
@@ -1308,26 +1427,53 @@ impl VelvetDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let entries = self.build_history_entries().await?;
+        let groups = self.snapshot_qualifying_history_groups(None).await;
+        if groups.is_empty() {
+            return Ok(Vec::new());
+        }
+        const BATCH: usize = 64;
         let mut seen = HashSet::new();
-        let mut out = Vec::with_capacity(limit.min(entries.len()));
-        for item in entries {
-            if item.poster_path.is_some() || item.backdrop_path.is_some() {
-                continue;
+        let mut out = Vec::with_capacity(limit.min(groups.len()));
+        let mut idx = 0;
+        while idx < groups.len() && out.len() < limit {
+            let mut end = (idx + BATCH).min(groups.len());
+            let boundary_ts = groups[end - 1].1.last_played;
+            while end < groups.len() && groups[end].1.last_played == boundary_ts {
+                end += 1;
             }
-            let Some(tmdb_id) = item.ids.tmdb.or_else(|| {
-                item.id
-                    .split_once(':')
-                    .and_then(|(_, raw)| raw.parse::<u64>().ok())
-            }) else {
-                continue;
-            };
-            if seen.insert(item.id.clone()) {
-                out.push((item.id, item.kind, tmdb_id));
-                if out.len() >= limit {
-                    break;
+            let chunk = &groups[idx..end];
+            let keys: Vec<&str> = chunk.iter().map(|(k, _, _)| k.as_str()).collect();
+            let payloads = self.fetch_catalog_payloads_for_keys(&keys).await?;
+            let mut batch_entries: Vec<MediaItem> = chunk
+                .iter()
+                .map(|(k, row, any_anime)| {
+                    Self::materialize_history_entry(k, row.clone(), *any_anime, &payloads)
+                })
+                .collect();
+            batch_entries.sort_by(|a, b| {
+                let a_ts = a.progress.as_ref().map(|p| p.last_played);
+                let b_ts = b.progress.as_ref().map(|p| p.last_played);
+                b_ts.cmp(&a_ts).then_with(|| a.id.cmp(&b.id))
+            });
+            for item in batch_entries {
+                if item.poster_path.is_some() || item.backdrop_path.is_some() {
+                    continue;
+                }
+                let Some(tmdb_id) = item.ids.tmdb.or_else(|| {
+                    item.id
+                        .split_once(':')
+                        .and_then(|(_, raw)| raw.parse::<u64>().ok())
+                }) else {
+                    continue;
+                };
+                if seen.insert(item.id.clone()) {
+                    out.push((item.id, item.kind, tmdb_id));
+                    if out.len() >= limit {
+                        break;
+                    }
                 }
             }
+            idx = end;
         }
         Ok(out)
     }
@@ -1414,11 +1560,13 @@ impl VelvetDb {
             }
             conn.execute(
                 r#"
-                INSERT INTO history_tombstones(title_key, cleared_through)
-                VALUES (?1, ?2)
-                ON CONFLICT(title_key) DO UPDATE SET cleared_through = excluded.cleared_through
+                INSERT INTO history_tombstones(title_key, cleared_through, removal_id)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(title_key) DO UPDATE SET
+                    cleared_through = excluded.cleared_through,
+                    removal_id = excluded.removal_id
                 "#,
-                (title_key.clone(), effective_str),
+                (title_key.clone(), effective_str, removal_id.clone()),
             )
             .await
             .context("failed to upsert history tombstone")?;
@@ -1450,19 +1598,27 @@ impl VelvetDb {
     }
 
     /// Restore a previously removed title's progress snapshot by `removal_id`.
-    /// Returns `Ok(None)` if no snapshot exists or the 24-hour undo window has
-    /// expired; repeated calls for an already restored `removal_id` return
-    /// `Ok(Some(...))` idempotently.
+    /// Returns `Ok(None)` if no snapshot exists, the 24-hour undo window has
+    /// expired, or a newer removal of the same title has superseded this token.
     pub async fn restore_history(
         &self,
         removal_id: &str,
     ) -> Result<Option<HistoryRestoreResponse>> {
+        Ok(self.restore_history_checked(removal_id).await?.map(|(r, _)| r))
+    }
+
+    /// Like [`Self::restore_history`], also returning whether this call freshly
+    /// applied the restore (`true`) vs replayed an already-restored token (`false`).
+    pub async fn restore_history_checked(
+        &self,
+        removal_id: &str,
+    ) -> Result<Option<(HistoryRestoreResponse, bool)>> {
         let conn = self.conn.lock().await;
         let now = Utc::now();
         let cutoff = now - chrono::Duration::hours(24);
         let mut query_rows = conn
             .query(
-                "SELECT title_key, media_id, rows_json, restored, removed_at FROM history_removals WHERE removal_id = ?1",
+                "SELECT rowid, title_key, media_id, rows_json, restored, removed_at FROM history_removals WHERE removal_id = ?1",
                 (removal_id.to_string(),),
             )
             .await
@@ -1470,11 +1626,12 @@ impl VelvetDb {
         let Some(row) = query_rows.next().await? else {
             return Ok(None);
         };
-        let title_key: String = row.get(0)?;
-        let media_id: String = row.get(1)?;
-        let rows_json: String = row.get(2)?;
-        let restored: i64 = row.get(3)?;
-        let removed_at_str: String = row.get(4)?;
+        let this_rowid: i64 = row.get(0)?;
+        let title_key: String = row.get(1)?;
+        let media_id: String = row.get(2)?;
+        let rows_json: String = row.get(3)?;
+        let restored: i64 = row.get(4)?;
+        let removed_at_str: String = row.get(5)?;
         drop(query_rows);
 
         if restored == 0 && parse_timestamp(&removed_at_str) < cutoff {
@@ -1484,6 +1641,45 @@ impl VelvetDb {
                     (cutoff.to_rfc3339(),),
                 )
                 .await;
+            return Ok(None);
+        }
+
+        // Guard against superseded Undo tokens: if a newer removal of the same
+        // title occurred after this snapshot (either recorded on the active
+        // tombstone or as a newer `history_removals` row), refuse to restore or
+        // replay stale progress.
+        let mut tomb_rows = conn
+            .query(
+                "SELECT removal_id FROM history_tombstones WHERE title_key = ?1",
+                (title_key.clone(),),
+            )
+            .await
+            .context("failed to check active history tombstone")?;
+        let active_tombstone_id: Option<Option<String>> = match tomb_rows.next().await? {
+            Some(r) => Some(nullable_text(r.get_value(0)?)),
+            None => None,
+        };
+        drop(tomb_rows);
+        if let Some(Some(ref current_id)) = active_tombstone_id
+            && current_id != removal_id
+        {
+            return Ok(None);
+        }
+        let mut newer_rows = conn
+            .query(
+                "SELECT 1 FROM history_removals WHERE title_key = ?1 AND removal_id != ?2 AND (removed_at > ?3 OR (removed_at = ?3 AND rowid > ?4)) LIMIT 1",
+                (
+                    title_key.clone(),
+                    removal_id.to_string(),
+                    removed_at_str.clone(),
+                    this_rowid,
+                ),
+            )
+            .await
+            .context("failed to check for newer history removals")?;
+        let has_newer_removal = newer_rows.next().await?.is_some();
+        drop(newer_rows);
+        if has_newer_removal {
             return Ok(None);
         }
 
@@ -1515,13 +1711,21 @@ impl VelvetDb {
         };
 
         if restored != 0 {
+            // If the title was tombstoned again after this restore, do not replay
+            // stale snapshot progress.
+            if active_tombstone_id.is_some() {
+                return Ok(None);
+            }
             let latest_progress = latest_for_title();
-            return Ok(Some(HistoryRestoreResponse {
-                removal_id: removal_id.to_string(),
-                media_id,
-                restored_rows: rows.len(),
-                latest_progress,
-            }));
+            return Ok(Some((
+                HistoryRestoreResponse {
+                    removal_id: removal_id.to_string(),
+                    media_id,
+                    restored_rows: rows.len(),
+                    latest_progress,
+                },
+                false,
+            )));
         }
 
         let prune_cutoff = cutoff.to_rfc3339();
@@ -1566,12 +1770,15 @@ impl VelvetDb {
                     self.cache.store_progress(progress);
                 }
                 let latest_progress = latest_for_title();
-                Ok(Some(HistoryRestoreResponse {
-                    removal_id: removal_id.to_string(),
-                    media_id,
-                    restored_rows: rows.len(),
-                    latest_progress,
-                }))
+                Ok(Some((
+                    HistoryRestoreResponse {
+                        removal_id: removal_id.to_string(),
+                        media_id,
+                        restored_rows: rows.len(),
+                        latest_progress,
+                    },
+                    true,
+                )))
             }
             Err(err) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
@@ -1582,11 +1789,12 @@ impl VelvetDb {
 }
 
 /// Canonical per-title key used for Watch History collapsing and tombstones.
-/// Unifies `series:<raw>` and `anime:<raw>` under `show:<raw>`.
+/// Unifies `series:<raw>`, `anime:<raw>`, and legacy `tv:<raw>` under `show:<raw>`.
 pub fn canonical_history_key(media_id: &str) -> String {
     if let Some(raw) = media_id
         .strip_prefix("series:")
         .or_else(|| media_id.strip_prefix("anime:"))
+        .or_else(|| media_id.strip_prefix("tv:"))
     {
         format!("show:{raw}")
     } else {
@@ -1599,8 +1807,13 @@ pub fn progress_alias_ids(media_id: &str) -> Vec<String> {
     if let Some(raw) = media_id
         .strip_prefix("series:")
         .or_else(|| media_id.strip_prefix("anime:"))
+        .or_else(|| media_id.strip_prefix("tv:"))
     {
-        vec![format!("series:{raw}"), format!("anime:{raw}")]
+        vec![
+            format!("series:{raw}"),
+            format!("anime:{raw}"),
+            format!("tv:{raw}"),
+        ]
     } else {
         vec![media_id.to_string()]
     }
@@ -1630,8 +1843,12 @@ async fn kind_hint_for_title(
     if let Some(raw) = title_key.strip_prefix("show:")
         && let Ok(mut db_rows) = conn
             .query(
-                "SELECT payload FROM catalog_items WHERE id IN (?1, ?2)",
-                (format!("anime:{raw}"), format!("series:{raw}")),
+                "SELECT payload FROM catalog_items WHERE id IN (?1, ?2, ?3)",
+                (
+                    format!("anime:{raw}"),
+                    format!("series:{raw}"),
+                    format!("tv:{raw}"),
+                ),
             )
             .await
     {
@@ -1784,7 +2001,10 @@ fn fallback_item_for_progress(progress: &WatchProgress) -> MediaItem {
         backdrop_path: None,
         clearlogo_path: None,
         trailer_youtube_key: None,
-        original_language: (progress.kind == MediaKind::Anime).then(|| "ja".into()),
+        // Leave original_language unset on unhydrated fallbacks so authoritative
+        // catalog/TMDb metadata wins during stream resolution (anime still falls
+        // back to "ja" in Brain only after authoritative lookup has no answer).
+        original_language: None,
         palette: Default::default(),
         progress: Some(progress.clone()),
     }
@@ -3306,6 +3526,129 @@ mod tests {
         assert_eq!(rows[0].episode, Some(3));
         assert_eq!(rows[1].episode, Some(4));
 
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn superseded_undo_token_cannot_reverse_newer_removal_and_tv_aliases_collapse() {
+        let (db, path) = test_db("history-superseded-undo-and-tv-alias").await;
+        let base = Utc::now();
+
+        // Seed both legacy `tv:42` and `series:42` progress rows: History must collapse them into 1 card,
+        // and removing `series:42` must delete both spellings.
+        db.upsert_watch_progress(&WatchProgress {
+            media_id: "tv:42".into(),
+            kind: MediaKind::Series,
+            title: "Legacy Alias Show".into(),
+            season: Some(1),
+            episode: Some(1),
+            position_secs: 900.0,
+            duration_secs: Some(1800.0),
+            percent: 50.0,
+            watched: false,
+            last_played: base - chrono::Duration::minutes(20),
+        })
+        .await
+        .unwrap();
+        db.upsert_watch_progress(&WatchProgress {
+            media_id: "series:42".into(),
+            kind: MediaKind::Series,
+            title: "Legacy Alias Show".into(),
+            season: Some(1),
+            episode: Some(2),
+            position_secs: 600.0,
+            duration_secs: Some(1800.0),
+            percent: 33.0,
+            watched: false,
+            last_played: base - chrono::Duration::minutes(10),
+        })
+        .await
+        .unwrap();
+
+        let (tv_hist, _) = db.history_items("tv", 1, 30).await.unwrap();
+        assert_eq!(tv_hist.len(), 1, "tv:42 and series:42 must collapse to one History card");
+
+        let removal_a = db.remove_history("series:42").await.unwrap();
+        assert_eq!(removal_a.removed_rows, 2, "must remove both tv:42 and series:42 rows");
+        let (tv_after_a, _) = db.history_items("tv", 1, 30).await.unwrap();
+        assert!(tv_after_a.is_empty());
+
+        // Title is played again, then removed a second time (removal B).
+        db.upsert_watch_progress(&WatchProgress {
+            media_id: "series:42".into(),
+            kind: MediaKind::Series,
+            title: "Legacy Alias Show".into(),
+            season: Some(1),
+            episode: Some(3),
+            position_secs: 1200.0,
+            duration_secs: Some(1800.0),
+            percent: 66.0,
+            watched: false,
+            last_played: base + chrono::Duration::minutes(5),
+        })
+        .await
+        .unwrap();
+        let removal_b = db.remove_history("series:42").await.unwrap();
+        assert_eq!(removal_b.removed_rows, 1);
+
+        // Older Undo token A MUST be rejected and must NOT delete removal B's tombstone or restore old rows.
+        assert!(
+            db.restore_history(&removal_a.removal_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "superseded Undo token A must not reverse newer removal B"
+        );
+        let (tv_still_empty, _) = db.history_items("tv", 1, 30).await.unwrap();
+        assert!(tv_still_empty.is_empty());
+
+        // Newer Undo token B succeeds on first call (freshly_restored = true) and replays cleanly
+        // with freshly_restored = false, then is rejected if a third removal C occurs.
+        let (restored_b, fresh1) = db
+            .restore_history_checked(&removal_b.removal_id)
+            .await
+            .unwrap()
+            .expect("latest removal B must restore");
+        assert!(fresh1);
+        assert_eq!(restored_b.restored_rows, 1);
+        let (_, fresh2) = db
+            .restore_history_checked(&removal_b.removal_id)
+            .await
+            .unwrap()
+            .expect("idempotent replay while not superseded");
+        assert!(!fresh2, "replay must not re-broadcast");
+
+        let _removal_c = db.remove_history("series:42").await.unwrap();
+        assert!(
+            db.restore_history(&removal_b.removal_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "already-restored token B must not replay after later removal C"
+        );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn history_items_falls_back_cleanly_on_malformed_catalog_payload() {
+        let (db, path) = test_db("history-malformed-catalog").await;
+        db.upsert_watch_progress(&movie_progress_at("movie:777", 50.0, false, 15))
+            .await
+            .unwrap();
+        {
+            let conn = db.conn.lock().await;
+            conn.execute(
+                "INSERT OR REPLACE INTO catalog_items(id, kind, payload, updated_at) VALUES (?1, 'movie', '{not valid json', ?2)",
+                ("movie:777".to_string(), Utc::now().to_rfc3339()),
+            )
+            .await
+            .unwrap();
+        }
+        let (items, _) = db.history_items("movies", 1, 30).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "movie:777");
+        assert!(items[0].original_language.is_none());
         let _ = std::fs::remove_file(path);
     }
 }

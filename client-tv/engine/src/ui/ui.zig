@@ -752,7 +752,7 @@ pub const VelvetUi = struct {
                 else if (app.feed_failed)
                     "Press Down to try again."
                 else
-                    "Everything you play lands here, newest first. Press Left to find something.")
+                    "Everything you play lands here, newest first.")
             else if (waiting)
                 "Fresh picks arrive from your Velvet Brain in a moment."
             else if (app.feed_failed)
@@ -2058,7 +2058,7 @@ pub const VelvetUi = struct {
                 settingsInspectorHeader(
                     "EPISODE FLOW",
                     "Skip Intros & Recaps",
-                    "Shows a quiet Skip chip during intros and recaps, or skips exact chapter markers automatically with 5s Undo.",
+                    "Offers a Skip button during intros and recaps, or skips them for you with a 5-second undo.",
                     false,
                 );
                 const opts = [_]core.types.SkipSegmentsMode{ .ask, .auto_intros, .auto_all, .off };
@@ -2073,7 +2073,7 @@ pub const VelvetUi = struct {
                     );
                     if (oi + 1 < opts.len) space(1, 4);
                 }
-                settingsInspectorFooter("Auto-skip runs only on exact chapter markers. Community timings always ask first.");
+                settingsInspectorFooter("Auto-skip runs only when chapters are marked in the file. Other timings always ask first.");
             },
             .instant_trailer => {
                 settingsInspectorHeader(
@@ -2717,7 +2717,8 @@ pub const VelvetUi = struct {
         const grid_rows = (grid_count + 1) / 2;
         // 5-button playback grid (3 rows) + full-width Remove + 2-line caption + progress bar + genres:
         // gently trim logo/synopsis so every item fits cleanly inside the 830px vertical budget (y=150..980).
-        const is_dense = has_remove and grid_rows >= 3;
+        // Latch `is_dense` while Remove/Undo is active so the column never jumps when "From Beginning" hides.
+        const is_dense = (has_remove and grid_rows >= 3) or (app.detail_history_state != .idle and app.detail_dense_latched);
         const sel = @min(app.detail_action_idx, actions.len -| 1);
 
         const left_w: f32 = 540.0;
@@ -2732,14 +2733,18 @@ pub const VelvetUi = struct {
         close();
 
         if (app.detail_history_state == .removed) {
-            space(1, if (is_dense) 18 else 22);
+            const had_resume = if (app.detail_history_saved_progress) |sp| (!sp.watched and sp.percent >= 1.0) else false;
+            // Reserve the exact height of the progress block it replaced so the focused Undo button stays put.
+            const top_gap: f32 = if (had_resume) (if (is_dense) 18 else 26) else (if (is_dense) 18 else 22);
+            const block_h: f32 = if (had_resume) (if (is_dense) 42 else 44) else 30;
+            space(1, top_gap);
             open(.{ .layout = .{
-                .sizing = fixed(left_w, 30),
+                .sizing = fixed(left_w, block_h),
                 .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             } });
             const removed_msg: []const u8 = if (item.isEpisodic() and app.detail_history_removed_rows > 1)
-                self.fmt("Removed from History · {d} episodes cleared.", .{app.detail_history_removed_rows})
+                self.fmt("Removed from History · {d} episodes cleared", .{app.detail_history_removed_rows})
             else
                 "Removed from History";
             text(removed_msg, theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_ACCENT, 30);
@@ -2803,15 +2808,14 @@ pub const VelvetUi = struct {
             self.detailButton(app, item, .remove_history, remove_focused, left_w);
             space(1, 8);
             open(.{ .layout = .{ .sizing = fixed(left_w, 56) }, .clip = .{ .vertical = true } });
-            const dusty_rose = theme.rgba(229, 160, 154, 255);
             if (app.detail_history_error) |err| {
                 const err_msg: []const u8 = switch (err) {
                     .remove_failed => "Couldn’t reach your Velvet Brain — press OK to try again.",
                     .restore_failed => "Couldn’t restore history — press OK to try again.",
                 };
-                textWrap(err_msg, theme.FONT_REGULAR, theme.SIZE_BODY, dusty_rose, 28);
+                textWrap(err_msg, theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_ERROR, 28);
             } else if (app.detail_history_state == .removed) {
-                textWrap("Press OK to undo, or Back to return.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_STONE, 28);
+                textWrap("Press OK to undo. Leaving this page keeps it removed.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 28);
             } else if (remove_focused and app.detail_history_state == .idle) {
                 const cap: []const u8 = if (item.isEpisodic())
                     "Clears every watched episode and takes this off Continue Watching."
@@ -2819,11 +2823,11 @@ pub const VelvetUi = struct {
                     "Clears your progress and takes this off Continue Watching."
                 else
                     "Removes this title from your watch history.";
-                textWrap(cap, theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_STONE, 28);
+                textWrap(cap, theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 28);
             }
             close();
         }
-        space(1, if (has_remove) 14 else 22);
+        space(1, if (has_remove) 18 else 22);
         if (item.genres.len > 0) {
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(30) }, .childGap = 12, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
             for (item.genres[0..@min(item.genres.len, 4)], 0..) |g, gi| {

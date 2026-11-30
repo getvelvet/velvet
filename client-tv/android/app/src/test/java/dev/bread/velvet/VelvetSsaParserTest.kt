@@ -196,7 +196,7 @@ class VelvetSsaParserTest {
             Dialogue: 2,0:00:10.00,0:00:14.00,Sign,,0,0,0,,{\an5\pos(960,540)\clip(0,520,1920,540)\c&HAA0000&}JUJUTSU KAISEN
             Dialogue: 2,0:00:10.00,0:00:14.00,Sign,,0,0,0,,{\an5\pos(960,540)\clip(0,540,1920,580)\c&H550000&}JUJUTSU KAISEN
             Dialogue: 0,0:00:10.00,0:00:14.00,OP,,0,0,0,,{\pos(660,90)}Kai
-            Dialogue: 0,0:00:10.00,0:00:14.00,OP,,0,0,0,,{\pos(760,90)}kai 
+            Dialogue: 0,0:00:10.00,0:00:14.00,OP,,0,0,0,,{\pos(760,90)}kai${" "}
             Dialogue: 0,0:00:10.00,0:00:14.00,OP,,0,0,0,,{\pos(890,90)}Ki
             Dialogue: 0,0:00:10.00,0:00:14.00,OP,,0,0,0,,{\pos(980,90)}tan
             Dialogue: 0,0:00:10.00,0:00:14.00,Default,,0,0,0,,Episode 1: Ryomen Sukuna
