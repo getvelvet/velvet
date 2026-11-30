@@ -393,4 +393,34 @@ class VelvetSubtitleViewTest {
             activeRows.isNotEmpty() && (activeRows.last() - activeRows.first()) > 80,
         )
     }
+
+    @Test
+    fun minimalMultiLineItalicSubtitleDrawsUniformDarkOutlineOnBothRows() {
+        val text = SpannableString("However, his maximum output is\nslightly inferior to Ishigori's.").apply {
+            setSpan(android.text.style.StyleSpan(android.graphics.Typeface.ITALIC), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val bmp = render(
+            CaptionStyle.MINIMAL,
+            cues = listOf(Cue.Builder().setText(text).build()),
+            backgroundColor = Color.WHITE,
+        )
+        val rows = (750 until 1000).filter { y ->
+            (500 until 1420 step 2).any { x -> Color.red(bmp.getPixel(x, y)) < 120 }
+        }
+        assertTrue("Expected dark Minimal contour pixels on both italic rows", rows.size > 40)
+        val mid = (rows.first() + rows.last()) / 2
+        fun darkest(yRange: IntRange): Int {
+            var minRed = 255
+            for (y in yRange) for (x in 500 until 1420) minRed = minOf(minRed, Color.red(bmp.getPixel(x, y)))
+            return minRed
+        }
+        val topRow = darkest(rows.first()..mid)
+        val botRow = darkest(mid + 1..rows.last())
+        assertTrue("Top italic row must have dark contour (topRow=$topRow)", topRow < 90)
+        assertTrue("Bottom italic row must have dark contour (botRow=$botRow)", botRow < 90)
+        assertTrue(
+            "Both italic rows must have uniform outline darkness (topRow=$topRow botRow=$botRow)",
+            abs(topRow - botRow) <= 6,
+        )
+    }
 }

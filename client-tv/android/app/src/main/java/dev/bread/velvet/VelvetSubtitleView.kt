@@ -15,8 +15,6 @@ import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffColorFilter
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
@@ -70,6 +68,8 @@ open class VelvetSubtitleView @JvmOverloads constructor(
 
     private data class CachedLayout(
         val layout: StaticLayout,
+        /** Identical metrics/typefaces as [layout] with [ForegroundColorSpan] removed so Minimal's stroke never picks up white/tinted span colors on HWUI. */
+        val outlineLayout: StaticLayout,
         val textWidth: Float,
         val layoutOffsetX: Float,
         val contourPath: Path,
@@ -78,6 +78,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
     private data class PreparedRegion(
         val region: NormalizedRegion,
         val layout: StaticLayout?,
+        val outlineLayout: StaticLayout?,
         val textWidth: Float,
         val textHeight: Float,
         val layoutOffsetX: Float,
@@ -132,10 +133,6 @@ open class VelvetSubtitleView @JvmOverloads constructor(
     // Rebuilt only when "Plate opacity" changes, so onDraw() stays allocation-free.
     private var glassPlateFillShader: LinearGradient? = null
     private var glassPlateFillOpacity = Float.NaN
-    // Last-used SRC_IN filter so Minimal's dark hairline stroke overrides ForegroundColorSpan tints.
-    // Steady-state frames reuse it; each distinct fade alpha step rebuilds it (one small alloc).
-    private var cachedOutlineFilter: PorterDuffColorFilter? = null
-    private var cachedOutlineColor = 0
     private val glassHairlineShader: LinearGradient by lazy {
         LinearGradient(
             0f,
@@ -494,6 +491,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
             drawCaptionText(
                 canvas,
                 layout,
+                item.outlineLayout ?: layout,
                 left + padH - item.layoutOffsetX,
                 top + padTop,
                 reg.isPositionedSign,
@@ -555,6 +553,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
     private fun drawCaptionText(
         canvas: Canvas,
         layout: StaticLayout,
+        outlineLayout: StaticLayout,
         x: Float,
         y: Float,
         isPositionedSign: Boolean,
@@ -580,37 +579,34 @@ open class VelvetSubtitleView @JvmOverloads constructor(
                 layout.draw(canvas)
             }
             settings.style == CaptionStyle.MINIMAL -> {
-                // 1. Soft directional ambient shadow down-left
+                // 1. Soft directional ambient shadow down-left (span-free layout avoids color-filter/HWUI quirks)
                 inkPaint.setShadowLayer(
                     VelvetCaptionTokens.MINIMAL_AMBIENT_RADIUS * s,
                     VelvetCaptionTokens.MINIMAL_AMBIENT_DX * s,
                     VelvetCaptionTokens.MINIMAL_AMBIENT_DY * s,
                     scaleAlpha(VelvetCaptionTokens.MINIMAL_AMBIENT_COLOR, contentAlpha),
                 )
-                layout.draw(canvas)
+                outlineLayout.draw(canvas)
 
-                // 2. Subtle dark obsidian hairline contour + tight directional drop shadow down-left
-                val outlineColor = scaleAlpha(VelvetCaptionTokens.MINIMAL_OUTLINE_COLOR, contentAlpha)
+                // 2. Subtle dark obsidian hairline contour + tight directional drop shadow down-left.
+                // Drawing [outlineLayout] (ForegroundColorSpan-free) avoids relying on PorterDuffColorFilter
+                // over Paint.Style.STROKE + shadowLayer, which Android HWUI can drop on multi-line
+                // spanned runs (causing white strokes on italic/colored lines).
                 inkPaint.style = Paint.Style.STROKE
                 inkPaint.strokeWidth = VelvetCaptionTokens.MINIMAL_OUTLINE_WIDTH * s
                 inkPaint.strokeJoin = Paint.Join.ROUND
                 inkPaint.strokeCap = Paint.Cap.ROUND
-                // Opaque base: SRC_IN multiplies the filter by the paint's alpha, so the filter
-                // alone must carry the outline alpha. Velvet's color spans are opaque too, so plain
-                // and colored text get the same single alpha (and fades don't square it).
-                inkPaint.color = MINIMAL_OUTLINE_BASE
-                inkPaint.colorFilter = minimalOutlineFilter(outlineColor)
+                inkPaint.color = scaleAlpha(VelvetCaptionTokens.MINIMAL_OUTLINE_COLOR, contentAlpha)
                 inkPaint.setShadowLayer(
                     VelvetCaptionTokens.MINIMAL_SHADOW_RADIUS * s,
                     VelvetCaptionTokens.MINIMAL_SHADOW_DX * s,
                     VelvetCaptionTokens.MINIMAL_SHADOW_DY * s,
                     scaleAlpha(VelvetCaptionTokens.MINIMAL_SHADOW_COLOR, contentAlpha),
                 )
-                layout.draw(canvas)
+                outlineLayout.draw(canvas)
 
-                // 3. Crisp ink fill pass on top
+                // 3. Crisp ink fill pass on top (with full semantic ForegroundColorSpans)
                 inkPaint.style = Paint.Style.FILL
-                inkPaint.colorFilter = null
                 inkPaint.clearShadowLayer()
                 inkPaint.color = scaleAlpha(baseInk, contentAlpha)
                 layout.draw(canvas)
@@ -749,7 +745,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         if (width <= 0 || height <= 0) {
             // Still normalize so unit/headless state reflects normalized regions before layout
             prepared = normalizer.normalize(rawCues, settings, sampleCues = sampleCues).map {
-                PreparedRegion(it, null, 0f, 0f, 0f, null)
+                PreparedRegion(it, null, null, 0f, 0f, 0f, null)
             }
             return
         }
@@ -763,7 +759,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         val result = ArrayList<PreparedRegion>(normalized.size)
         for (reg in normalized) {
             if (reg.bitmap != null || reg.text == null) {
-                result += PreparedRegion(reg, null, 0f, 0f, 0f, null)
+                result += PreparedRegion(reg, null, null, 0f, 0f, 0f, null)
                 continue
             }
             val spanSig = buildSpanSignature(reg.text)
@@ -773,6 +769,8 @@ open class VelvetSubtitleView @JvmOverloads constructor(
                 val align = if (reg.leftAlignedBlock) Layout.Alignment.ALIGN_NORMAL else Layout.Alignment.ALIGN_CENTER
                 // Single balanced layout pass: shift by minLineLeft during draw instead of rebuilding.
                 val built = buildStaticLayout(styledText, maxWInt, align, s)
+                val outlineText = stripForegroundColorSpans(styledText)
+                val outlineBuilt = if (outlineText === styledText) built else buildStaticLayout(outlineText, maxWInt, align, s)
                 var longestLine = 0f
                 var minLeft = if (built.lineCount > 0) Float.MAX_VALUE else 0f
                 for (i in 0 until built.lineCount) {
@@ -792,6 +790,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
                 )
                 CachedLayout(
                     layout = built,
+                    outlineLayout = outlineBuilt,
                     textWidth = textW,
                     layoutOffsetX = minLeft,
                     contourPath = contour,
@@ -801,6 +800,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
             result += PreparedRegion(
                 region = reg,
                 layout = entry.layout,
+                outlineLayout = entry.outlineLayout,
                 textWidth = entry.textWidth,
                 textHeight = entry.layout.height.toFloat(),
                 layoutOffsetX = entry.layoutOffsetX,
@@ -975,30 +975,17 @@ open class VelvetSubtitleView @JvmOverloads constructor(
 
         val highContrast = settings.style == CaptionStyle.HIGH_CONTRAST
         val ssb = SpannableStringBuilder(spanned)
+        val boldRanges = ArrayList<Pair<Int, Int>>(styleSpans.size)
 
-        // 1. Replace ItalicMarkerSpan (checking if overlapped by BOLD -> boldItalicTypeface).
-        for (marker in markers) {
-            val start = ssb.getSpanStart(marker)
-            val end = ssb.getSpanEnd(marker)
-            if (start < 0 || end < 0) continue
-            val boldHits = ssb.getSpans(start, end, StyleSpan::class.java)
-                .filter { it.style == Typeface.BOLD || it.style == Typeface.BOLD_ITALIC }
-            val tf = if (highContrast || boldHits.isNotEmpty()) boldItalicTypeface else mediumItalicTypeface
-            ssb.setSpan(VelvetTypefaceSpan(tf), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            ssb.removeSpan(marker)
-            // Remove exact-match BOLD StyleSpans so Android doesn't synthesize double-bold over boldItalicTypeface.
-            for (bh in boldHits) {
-                if (ssb.getSpanStart(bh) == start && ssb.getSpanEnd(bh) == end) {
-                    ssb.removeSpan(bh)
-                }
-            }
-        }
-
-        // 2. Replace remaining StyleSpan(BOLD / ITALIC / BOLD_ITALIC) with real bundled NotoSans cuts.
+        // 1. Replace StyleSpan(BOLD / ITALIC / BOLD_ITALIC) with real bundled NotoSans cuts first
+        // so a broader BOLD span cannot clobber a narrower ItalicMarkerSpan applied afterward.
         for (span in ssb.getSpans(0, ssb.length, StyleSpan::class.java)) {
             val start = ssb.getSpanStart(span)
             val end = ssb.getSpanEnd(span)
             if (start < 0 || end < 0) continue
+            if (span.style == Typeface.BOLD || span.style == Typeface.BOLD_ITALIC) {
+                boldRanges += start to end
+            }
             val tf = when (span.style) {
                 Typeface.BOLD -> boldTypeface
                 Typeface.ITALIC -> if (highContrast) boldItalicTypeface else mediumItalicTypeface
@@ -1007,6 +994,17 @@ open class VelvetSubtitleView @JvmOverloads constructor(
             } ?: continue
             ssb.setSpan(VelvetTypefaceSpan(tf), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             ssb.removeSpan(span)
+        }
+
+        // 2. Replace ItalicMarkerSpan on top (promoting to boldItalicTypeface when overlapped by BOLD).
+        for (marker in markers) {
+            val start = ssb.getSpanStart(marker)
+            val end = ssb.getSpanEnd(marker)
+            if (start < 0 || end < 0) continue
+            val overlapsBold = boldRanges.any { (bs, be) -> bs < end && be > start }
+            val tf = if (highContrast || overlapsBold) boldItalicTypeface else mediumItalicTypeface
+            ssb.setSpan(VelvetTypefaceSpan(tf), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            ssb.removeSpan(marker)
         }
         return ssb
     }
@@ -1025,12 +1023,15 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         }
     }
 
-    private fun minimalOutlineFilter(color: Int): PorterDuffColorFilter {
-        cachedOutlineFilter?.let { if (cachedOutlineColor == color) return it }
-        return PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN).also {
-            cachedOutlineFilter = it
-            cachedOutlineColor = color
+    private fun stripForegroundColorSpans(source: CharSequence): CharSequence {
+        val spanned = source as? Spanned ?: return source
+        val fgSpans = spanned.getSpans(0, spanned.length, ForegroundColorSpan::class.java)
+        if (fgSpans.isEmpty()) return source
+        val ssb = SpannableStringBuilder(spanned)
+        for (span in ssb.getSpans(0, ssb.length, ForegroundColorSpan::class.java)) {
+            ssb.removeSpan(span)
         }
+        return ssb
     }
 
     private fun rebuildScrimShader() {
@@ -1130,7 +1131,6 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         const val SCRIM_FADE_OUT_MS = 400L
         const val SCRIM_HOLD_MS = 1_500L
         const val HIDDEN_FADE_MS = 140L
-        const val MINIMAL_OUTLINE_BASE = 0xFF000000.toInt()
 
         val LIFT_INTERPOLATOR = PathInterpolator(0.2f, 0f, 0f, 1f)
         val SETTLE_INTERPOLATOR = AccelerateInterpolator()

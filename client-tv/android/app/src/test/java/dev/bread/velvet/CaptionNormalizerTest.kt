@@ -341,4 +341,110 @@ class CaptionNormalizerTest {
         assertEquals(1, cjkStitched.size)
         assertEquals("廻廻奇譚", cjkStitched.single().text.toString())
     }
+
+    @Test
+    fun stripsWholeCueAssStyleBoldSoMergedTwoRowCuesStayUniformWhileKeepingInlineBoldAndItalics() {
+        // Simulates Crunchyroll/anime ASS where Style: Overlap has Bold=0 and Style: Default has Bold=-1
+        val topNormal = Cue.Builder().setText("Top row from normal style").build()
+        val bottomBold = SpannableString("Bottom row from Bold=-1 style").apply {
+            setSpan(StyleSpan(Typeface.BOLD), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val merged = CaptionNormalizer().normalize(
+            listOf(topNormal, Cue.Builder().setText(bottomBold).build()),
+            defaultSettings,
+        ).single()
+        val spanned = merged.text as Spanned
+        assertEquals("Top row from normal style\nBottom row from Bold=-1 style", spanned.toString())
+        assertEquals(
+            "Whole-cue ASS Bold=-1 must be stripped in Velvet mode so two-row cues never mix normal + bold",
+            0,
+            spanned.getSpans(0, spanned.length, StyleSpan::class.java).size,
+        )
+
+        // Whole-cue BOLD_ITALIC strips BOLD but preserves semantic italic
+        val wholeBoldItalic = SpannableString("Internal monologue").apply {
+            setSpan(StyleSpan(Typeface.BOLD_ITALIC), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val italicReg = CaptionNormalizer().normalize(
+            listOf(Cue.Builder().setText(wholeBoldItalic).build()),
+            defaultSettings,
+        ).single().text as Spanned
+        assertEquals(0, italicReg.getSpans(0, italicReg.length, StyleSpan::class.java).size)
+        assertEquals(1, italicReg.getSpans(0, italicReg.length, ItalicMarkerSpan::class.java).size)
+
+        // Inline partial-cue bold emphasis is still preserved
+        val inlineBold = SpannableString("I said never do that.").apply {
+            setSpan(StyleSpan(Typeface.BOLD), 7, 12, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val inlineReg = CaptionNormalizer().normalize(
+            listOf(Cue.Builder().setText(inlineBold).build()),
+            defaultSettings,
+        ).single().text as Spanned
+        val boldSpan = inlineReg.getSpans(0, inlineReg.length, StyleSpan::class.java).single()
+        assertEquals("never", inlineReg.subSequence(inlineReg.getSpanStart(boldSpan), inlineReg.getSpanEnd(boldSpan)).toString())
+
+        // AS_AUTHORED preserves whole-cue bold unchanged
+        val authored = CaptionNormalizer().normalize(
+            listOf(Cue.Builder().setText(bottomBold).build()),
+            CaptionSettings(streamStyling = StreamStyling.AS_AUTHORED),
+        ).single().text as Spanned
+        assertEquals(1, authored.getSpans(0, authored.length, StyleSpan::class.java).size)
+    }
+
+    @Test
+    fun singleSpeakerTwoRowSubtitlesStayCenteredWhileTrueMultiSpeakerDialoguesLeftAlign() {
+        // 1. Single speaker wrapped across two rows with a leading dash on line 1 only -> stays centered
+        val singleWrapped = Cue.Builder().setText("- I didn't think you'd\nactually show up here.").build()
+        val r1 = CaptionNormalizer().normalize(listOf(singleWrapped), defaultSettings).single()
+        assertFalse("Single-speaker line wrapped to 2 rows must stay centered", r1.leftAlignedBlock)
+
+        // 2. Continuation em-dash or wrapped honorific suffix on line 2 -> NOT treated as speaker dash
+        val emDashCont = Cue.Builder().setText("I thought he was dead\n—until right now.").build()
+        val r2 = CaptionNormalizer().normalize(listOf(emDashCont), defaultSettings).single()
+        assertFalse("Em-dash continuation must not trigger left-aligned speaker layout", r2.leftAlignedBlock)
+        assertEquals("I thought he was dead\n—until right now.", r2.text.toString())
+
+        val honorificWrap = Cue.Builder().setText("Itadori\n-kun, watch out!").build()
+        val r3 = CaptionNormalizer().normalize(listOf(honorificWrap), defaultSettings).single()
+        assertFalse("Wrapped hyphenated suffix must not trigger speaker dash", r3.leftAlignedBlock)
+        assertEquals("Itadori\n-kun, watch out!", r3.text.toString())
+
+        // 3. Merged cues where only the first line had a dash -> stays centered
+        val m1 = CaptionNormalizer().normalize(
+            listOf(Cue.Builder().setText("- Wait, what are you").build(), Cue.Builder().setText("talking about?").build()),
+            defaultSettings,
+        ).single()
+        assertFalse("First-cue-only dash merged with continuation stays centered", m1.leftAlignedBlock)
+
+        // 4. True two-speaker dialogue (speaker 2 dashed on line 2, or both dashed) -> left-aligns
+        val twoSpeakers = Cue.Builder().setText("Are you okay?\n- Yeah, I'm fine.").build()
+        val r4 = CaptionNormalizer().normalize(listOf(twoSpeakers), defaultSettings).single()
+        assertTrue("Second-line speaker dash must left-align two-speaker exchange", r4.leftAlignedBlock)
+
+        val mergedTwoSpeakers = CaptionNormalizer().normalize(
+            listOf(Cue.Builder().setText("Are you okay?").build(), Cue.Builder().setText("- Yeah, I'm fine.").build()),
+            defaultSettings,
+        ).single()
+        assertTrue("Merged cue with second speaker dash must left-align", mergedTwoSpeakers.leftAlignedBlock)
+    }
+
+    @Test
+    fun neutralGrayAssStylesDoNotTriggerBbcMultiSpeakerColorMapping() {
+        val g1 = SpannableString("First gray line").apply {
+            setSpan(ForegroundColorSpan(0xFFCCCCCC.toInt()), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val g2 = SpannableString("Second gray line").apply {
+            setSpan(ForegroundColorSpan(0xFFDCDCDC.toInt()), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val reg = CaptionNormalizer().normalize(
+            listOf(Cue.Builder().setText(g1).build(), Cue.Builder().setText(g2).build()),
+            defaultSettings,
+        ).single()
+        val spanned = reg.text as Spanned
+        assertEquals(
+            "Neutral gray ASS styles must not trigger multi-speaker champagne/slate recoloring",
+            0,
+            spanned.getSpans(0, spanned.length, ForegroundColorSpan::class.java).size,
+        )
+    }
 }

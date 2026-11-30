@@ -203,10 +203,14 @@ class CaptionNormalizer {
         val mapSpeakerColors = speakerSfxStyling && useSpeakerColorMapping() && !highContrast
 
         if (rawSpanned != null) {
+            val cleanedLen = collapsed.cleaned.length
             for (span in rawSpanned.getSpans(0, rawSpanned.length, Any::class.java)) {
                 val start = map[rawSpanned.getSpanStart(span).coerceIn(0, raw.length)]
                 val end = map[rawSpanned.getSpanEnd(span).coerceIn(0, raw.length)]
                 if (start >= end) continue
+                // Whole-cue BOLD comes from stream/ASS style definitions (e.g. Crunchyroll Bold=-1),
+                // not semantic emphasis; strip it in Velvet mode so merged cues never mix normal + bold rows.
+                val isWholeCue = start == 0 && end == cleanedLen
 
                 when (span) {
                     is StyleSpan -> when (span.style) {
@@ -222,7 +226,9 @@ class CaptionNormalizer {
                             }
                         }
                         Typeface.BOLD_ITALIC -> {
-                            builder.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            if (!isWholeCue) {
+                                builder.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            }
                             builder.setSpan(ItalicMarkerSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                             if (!highContrast) {
                                 builder.setSpan(
@@ -234,7 +240,9 @@ class CaptionNormalizer {
                             }
                         }
                         Typeface.BOLD -> {
-                            builder.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            if (!isWholeCue) {
+                                builder.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            }
                         }
                     }
                     is UnderlineSpan -> {
@@ -277,10 +285,12 @@ class CaptionNormalizer {
         var lineStart = 0
         var lineCount = 0
         var speakerDashCount = 0
+        var subsequentLineHasDash = false
 
         while (lineStart <= builder.length) {
             val nl = builder.indexOf('\n', lineStart)
             var lineEnd = if (nl == -1) builder.length else nl
+            val lineIndex = lineCount
             lineCount++
 
             val lineStr = builder.substring(lineStart, lineEnd)
@@ -288,6 +298,7 @@ class CaptionNormalizer {
             val contentOffset: Int
             val updatedLine = if (dashMatch != null) {
                 speakerDashCount++
+                if (lineIndex >= 1) subsequentLineHasDash = true
                 val replaceEnd = lineStart + dashMatch.range.last + 1
                 builder.replace(lineStart, replaceEnd, "– ")
                 lineEnd = lineEnd - (replaceEnd - lineStart) + 2
@@ -350,8 +361,11 @@ class CaptionNormalizer {
             lineStart = lineEnd + 1
         }
 
+        // Left-align only genuine multi-speaker exchanges (2+ dashed lines, or a second/later line
+        // introducing a new speaker with a dash). A single leading dash on line 0 of a wrapped
+        // 2-row sentence is one speaker and should stay centered.
         return LineSemanticsResult(
-            leftAlignedBlock = lineCount >= 2 && speakerDashCount >= 1,
+            leftAlignedBlock = lineCount >= 2 && (speakerDashCount >= 2 || subsequentLineHasDash),
             hasSpeakerDash = speakerDashCount >= 1,
         )
     }
@@ -650,7 +664,7 @@ class CaptionNormalizer {
                 val anyDash = prev.hasSpeakerDash || item.hasSpeakerDash
                 merged[merged.lastIndex] = prev.copy(
                     text = combined,
-                    leftAlignedBlock = prev.leftAlignedBlock || item.leftAlignedBlock || anyDash,
+                    leftAlignedBlock = prev.leftAlignedBlock || item.leftAlignedBlock || item.hasSpeakerDash,
                     hasSpeakerDash = anyDash,
                     hasAuthoredBackground = prev.hasAuthoredBackground || item.hasAuthoredBackground,
                 )
@@ -824,7 +838,8 @@ class CaptionNormalizer {
         val b = Color.blue(color)
         val nearWhite = r > 235 && g > 235 && b > 235
         val nearBlack = r < 20 && g < 20 && b < 20
-        return !nearWhite && !nearBlack
+        val chroma = maxOf(r, g, b) - minOf(r, g, b)
+        return !nearWhite && !nearBlack && chroma >= 24
     }
 
     internal companion object {
@@ -838,7 +853,9 @@ class CaptionNormalizer {
         const val HORIZ_MAX_DX_MULTI = 0.22f
         const val HORIZ_MAX_DX_PAIR = 0.14f
 
-        val LEADING_DASH_RE = Regex("^[-–—]\\s*(?![-–—])")
+        // Match genuine speaker dashes (`- `, `– `, `— `, or `-Word`/`-[sfx]` starting with upper/opener),
+        // without hijacking continuation em-dashes (`—wait`) or wrapped hyphenated suffixes (`-kun`).
+        val LEADING_DASH_RE = Regex("^(?:[-–—]\\s+(?![-–—])|-(?=[A-Z\\[(\"'“‘♪]))")
         val SPEAKER_LABEL_RE = Regex("^[A-Z][A-Z0-9 .'-]{1,24}:")
 
         /**
