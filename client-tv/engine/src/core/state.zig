@@ -1411,6 +1411,10 @@ pub const AppState = struct {
                 };
             }
         }
+        const inherited_return_zone = if (self.resume_prompt.open)
+            self.resume_prompt.return_zone
+        else
+            self.focus_zone;
         if (self.resume_prompt.open) {
             // An unsolicited fallback picker arrived after confirming The Cue: close The Cue silently.
             self.resume_prompt.open = false;
@@ -1431,7 +1435,7 @@ pub const AppState = struct {
         self.source_picker.loading = false;
         self.source_picker.load_failed = false;
         if (!was_open) {
-            self.source_picker.return_zone = self.focus_zone;
+            self.source_picker.return_zone = inherited_return_zone;
         }
         self.source_picker.open = true;
         self.source_picker.selected_idx = 0;
@@ -1769,14 +1773,65 @@ pub const AppState = struct {
         };
     }
 
-    fn returnFocusFallback(self: *const AppState, z: types.FocusZone) types.FocusZone {
-        if (!isPlaybackZone(z)) return z;
-        if (!isPlaybackZone(self.playback_return_zone)) return self.playback_return_zone;
+    /// True when `z` belongs to the currently visible non-playback screen and can accept D-pad input.
+    fn isValidScreenZone(self: *const AppState, z: types.FocusZone) bool {
+        if (isPlaybackZone(z)) return false;
+        return switch (self.screen_mode) {
+            .series_detail => switch (z) {
+                .series_episodes => true,
+                .series_seasons => self.series.seasons.len > 0,
+                else => false,
+            },
+            .detail => z == .detail_actions,
+            .browse => if (self.drawer.open)
+                z == .drawer
+            else switch (self.section) {
+                .search => switch (z) {
+                    .search_keyboard, .search_filters => true,
+                    .search_results => self.gridCount() > 0,
+                    else => false,
+                },
+                .settings => switch (z) {
+                    .settings_tabs, .content_grid => true,
+                    .settings_options => self.focusedSettingsRow().optionCount() > 0,
+                    else => false,
+                },
+                .movies, .tv_shows, .anime => switch (z) {
+                    .top_tabs => true,
+                    .category_strip => self.tab.hasCategoryStrip(),
+                    .content_grid => self.gridCount() > 0,
+                    else => false,
+                },
+            },
+        };
+    }
+
+    fn defaultScreenZone(self: *const AppState) types.FocusZone {
         return switch (self.screen_mode) {
             .series_detail => .series_episodes,
             .detail => .detail_actions,
-            .browse => self.sectionHomeZone(),
+            .browse => if (self.drawer.open)
+                .drawer
+            else if (self.section.isBrowsable() and self.tab.hasCategoryStrip())
+                .category_strip
+            else
+                self.sectionHomeZone(),
         };
+    }
+
+    fn returnFocusFallback(self: *const AppState, z: types.FocusZone) types.FocusZone {
+        if (self.isValidScreenZone(z)) return z;
+        if (self.isValidScreenZone(self.playback_return_zone)) return self.playback_return_zone;
+        return self.defaultScreenZone();
+    }
+
+    fn restoreScreenFocus(self: *AppState, preferred: types.FocusZone) void {
+        self.focus_zone = self.returnFocusFallback(preferred);
+        self.clampSelection();
+        self.ensureValidBrowseFocus();
+        if (self.screen_mode == .browse) {
+            self.syncFocusTargets(false);
+        }
     }
 
     fn findSeasonIndex(seasons: []const types.SeasonSummary, season_number: u16) ?usize {
@@ -2396,7 +2451,7 @@ pub const AppState = struct {
         } else if (self.post_episode.active) {
             self.focus_zone = .post_episode_actions;
         } else {
-            self.focus_zone = self.returnFocusFallback(self.episode_tray.return_zone);
+            self.restoreScreenFocus(self.episode_tray.return_zone);
         }
         self.syncCaptionSafeRect();
         self.syncPlaybackOverlayState();
@@ -2416,7 +2471,7 @@ pub const AppState = struct {
         self.up_next_visible_secs = 0.0;
         self.resetSkipSegmentState(true);
         self.playback_queue.deinit(self.allocator);
-        self.focus_zone = self.returnFocusFallback(self.playback_return_zone);
+        self.restoreScreenFocus(self.playback_return_zone);
         self.syncCaptionSafeRect();
         self.syncPlaybackOverlayState();
     }
@@ -2545,11 +2600,17 @@ pub const AppState = struct {
         const was_active = self.playback.active;
         const was_paused = self.playback.paused;
         const was_trailer_live = self.trailer_surface_ready;
-        // Feature starting from idle (e.g. phone-remote auto-play) closes any open browse picker
-        // before `playback.active` flips so `closeSourcePicker` restores the underlying browse zone
-        // and `playback_return_zone` captures it cleanly.
-        if (playing and !was_active and self.source_picker.open) {
-            self.closeSourcePicker();
+        // Feature starting from idle closes any open pre-playback overlay (Source Picker, The Cue,
+        // Pairing) before `playback.active` flips so each modal restores the underlying screen zone
+        // and `playback_return_zone` captures it cleanly instead of inheriting a stale prior zone.
+        if (playing and !was_active) {
+            self.post_episode.active = false;
+            self.post_episode.countdown_active = false;
+            self.post_episode.countdown_emitted = false;
+            self.post_episode.tween.snap(false);
+            if (self.source_picker.open) self.closeSourcePicker();
+            if (self.resume_prompt.open) self.closeResumePromptInternal(false, false);
+            if (self.pairing.open) self.closePairingModal();
         }
         self.playback.active = playing;
         var suppress_wake = false;
@@ -2615,9 +2676,6 @@ pub const AppState = struct {
             self.post_episode.countdown_emitted = false;
             self.post_episode.tween.snap(false);
             if (self.pairing.open) self.closePairingModal();
-            if (!was_active and self.resume_prompt.open) {
-                self.closeResumePromptInternal(false, false);
-            }
             if (!was_active) {
                 self.playback.clearSkip();
                 self.resetSkipSegmentState(true);
@@ -2629,8 +2687,10 @@ pub const AppState = struct {
                 self.osd_dismissed_by_back = false;
                 self.osd_resume_pending = false;
                 self.osd_resume_pending_secs = 0.0;
-                if (!isPlaybackZone(self.focus_zone)) {
+                if (self.isValidScreenZone(self.focus_zone)) {
                     self.playback_return_zone = self.focus_zone;
+                } else if (!self.isValidScreenZone(self.playback_return_zone)) {
+                    self.playback_return_zone = self.defaultScreenZone();
                 }
             }
             if (!self.episode_tray.open and !self.playback_rail.open and !self.resume_prompt.open and (!was_active or (!suppress_wake and self.playback.paused != was_paused))) {
@@ -2682,8 +2742,7 @@ pub const AppState = struct {
                     self.focus_zone = .post_episode_actions;
                     self.post_episode.tween.open = true;
                 } else {
-                    self.focus_zone = self.returnFocusFallback(self.playback_return_zone);
-                    self.ensureValidBrowseFocus();
+                    self.restoreScreenFocus(self.playback_return_zone);
                 }
                 if (self.tab == .history and self.section.isBrowsable()) {
                     self.requestFeed(1, false);
@@ -2770,8 +2829,7 @@ pub const AppState = struct {
         self.post_episode.countdown_emitted = false;
         self.post_episode.tween.snap(false);
         self.playback_queue.deinit(self.allocator);
-        self.focus_zone = self.returnFocusFallback(self.playback_return_zone);
-        self.ensureValidBrowseFocus();
+        self.restoreScreenFocus(self.playback_return_zone);
         if (self.tab == .history and self.section.isBrowsable()) {
             self.requestFeed(1, false);
         }
@@ -3237,6 +3295,9 @@ pub const AppState = struct {
             self.handleDrawerDpad(action);
             return;
         }
+        if (!self.isValidScreenZone(self.focus_zone)) {
+            self.restoreScreenFocus(self.focus_zone);
+        }
         switch (self.focus_zone) {
             .drawer => self.handleDrawerDpad(action),
             .top_tabs => self.handleTopTabsDpad(action),
@@ -3350,12 +3411,13 @@ pub const AppState = struct {
         };
     }
 
-    /// Never leave focus stranded inside an empty browsable grid (no cards = no focus indicator).
+    /// Never leave focus stranded on a zone that does not exist on the current screen.
     fn ensureValidBrowseFocus(self: *AppState) void {
-        if (self.screen_mode != .browse or self.drawer.open or self.playback.active or
+        if (self.playback.active or self.post_episode.active or
+            self.episode_tray.open or self.playback_rail.open or
             self.source_picker.open or self.pairing.open or self.resume_prompt.open) return;
-        if (self.section.isBrowsable() and self.focus_zone == .content_grid and self.gridCount() == 0) {
-            self.focus_zone = if (self.tab.hasCategoryStrip()) .category_strip else .top_tabs;
+        if (!self.isValidScreenZone(self.focus_zone)) {
+            self.focus_zone = self.defaultScreenZone();
         }
     }
 
@@ -4246,10 +4308,13 @@ pub const AppState = struct {
         self.pairing.loading_secs = 0.0;
         self.pairing.overlay_alpha.setTarget(0.0, self.reduced_motion);
         if (was_open) {
-            var z = self.pairing.return_zone;
-            z = self.returnFocusFallback(z);
-            self.focus_zone = z;
-            self.ensureValidBrowseFocus();
+            if (self.playback.active) {
+                self.focus_zone = .playback_osd;
+            } else if (self.post_episode.active) {
+                self.focus_zone = .post_episode_actions;
+            } else {
+                self.restoreScreenFocus(self.pairing.return_zone);
+            }
         }
         self.syncCaptionSafeRect();
     }
@@ -4429,7 +4494,9 @@ pub const AppState = struct {
         self.detail_item = copy;
         self.resetDetailHistory();
         self.detail_return_mode = return_mode;
-        if (return_mode == .browse and self.screen_mode == .browse) self.detail_return_zone = self.focus_zone;
+        if (return_mode == .browse and self.screen_mode == .browse and self.isValidScreenZone(self.focus_zone)) {
+            self.detail_return_zone = self.focus_zone;
+        }
         self.screen_mode = .detail;
         self.focus_zone = .detail_actions;
         self.detail_action_idx = 0;
@@ -4581,7 +4648,9 @@ pub const AppState = struct {
         self.series.loading = true;
         self.series.loading_secs = 0.0;
         self.series_return_mode = return_mode;
-        if (return_mode == .browse) self.series_return_zone = self.focus_zone;
+        if (return_mode == .browse and self.screen_mode == .browse and self.isValidScreenZone(self.focus_zone)) {
+            self.series_return_zone = self.focus_zone;
+        }
         self.screen_mode = .series_detail;
         self.focus_zone = .series_episodes;
         self.season_idx = 0;
@@ -5921,8 +5990,7 @@ pub const AppState = struct {
         } else if (self.post_episode.active) {
             self.focus_zone = .post_episode_actions;
         } else if (was_open) {
-            self.focus_zone = self.returnFocusFallback(self.source_picker.return_zone);
-            self.ensureValidBrowseFocus();
+            self.restoreScreenFocus(self.source_picker.return_zone);
         }
         self.syncCaptionSafeRect();
     }
@@ -6542,8 +6610,7 @@ pub const AppState = struct {
             } else if (self.post_episode.active) {
                 self.focus_zone = .post_episode_actions;
             } else {
-                self.focus_zone = self.returnFocusFallback(self.resume_prompt.return_zone);
-                self.ensureValidBrowseFocus();
+                self.restoreScreenFocus(self.resume_prompt.return_zone);
             }
         }
         self.syncCaptionSafeRect();
