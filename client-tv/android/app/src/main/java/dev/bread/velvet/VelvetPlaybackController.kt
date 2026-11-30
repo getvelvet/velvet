@@ -389,7 +389,7 @@ class VelvetPlaybackController(
         message: String = "",
         autoActivate: Boolean = false,
     ) {
-        if (mode != Mode.MEDIA) return
+        if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
         externalSubtitles = tracks
         externalStatus = status
         externalMessage = message
@@ -663,35 +663,36 @@ class VelvetPlaybackController(
     }
 
     /**
-     * Attaches external sidecar subtitles to the active `MediaItem` via `SubtitleConfiguration`
-     * while preserving exact playback position, `playWhenReady`, and active audio override.
+     * Attaches only the selected external sidecar subtitle to the active `MediaItem` via
+     * `SubtitleConfiguration` while preserving exact playback position, `playWhenReady`, and
+     * active audio override. Attaching a single track avoids Media3 1.4.1 eagerly fetching
+     * every unselected search result (where an HTTP error on any unselected sidecar would abort
+     * playback of a healthy video stream).
      */
     private fun attachExternalSubtitles(activateId: String) {
         val p = player?.takeIf { mode == Mode.MEDIA } ?: return
         val url = currentMediaUrl ?: return
-        val configs = externalSubtitles.mapNotNull { ext ->
-            val allowed = allowedUrl(ext.url) ?: return@mapNotNull null
-            MediaItem.SubtitleConfiguration.Builder(Uri.parse(allowed))
-                .setId("ext:${ext.id}")
-                .setMimeType(ext.mimeType)
-                .setLanguage(ext.language)
-                .setLabel(ext.label)
-                .setSelectionFlags(if (ext.forced) C.SELECTION_FLAG_FORCED else 0)
-                .setRoleFlags(if (ext.hearingImpaired) C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND else 0)
-                .build()
-        }
-        if (configs.isEmpty()) return
+        val chosen = externalSubtitles.firstOrNull { "ext:${it.id}" == activateId } ?: return
+        val allowed = allowedUrl(chosen.url) ?: return
+        val config = MediaItem.SubtitleConfiguration.Builder(Uri.parse(allowed))
+            .setId("ext:${chosen.id}")
+            .setMimeType(chosen.mimeType)
+            .setLanguage(chosen.language)
+            .setLabel(chosen.label)
+            .setSelectionFlags(if (chosen.forced) C.SELECTION_FLAG_FORCED else 0)
+            .setRoleFlags(if (chosen.hearingImpaired) C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND else 0)
+            .build()
 
         val resumePosMs = p.currentPosition.coerceAtLeast(0L)
         val wasPlaying = p.playWhenReady
-        attachedExternalIds = configs.mapNotNull { it.id }.toSet()
+        attachedExternalIds = setOfNotNull(config.id)
         pendingSelectSubtitleId = activateId
         resetSubtitlesForTrackSwitch()
 
         val item = MediaItem.Builder()
             .setUri(url)
             .apply { currentMediaMimeType?.let { setMimeType(it) } }
-            .setSubtitleConfigurations(configs)
+            .setSubtitleConfigurations(listOf(config))
             .build()
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)

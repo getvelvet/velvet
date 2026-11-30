@@ -115,6 +115,67 @@ class VolumeLevelingControllerTest {
     }
 
     @Test
+    fun attachingExternalSubtitleOnlyAttachesChosenTrackWhileKeepingOthersSelectable() {
+        val playback = PlaybackFixture()
+        playback.load()
+        playback.controller.updateExternalSubtitles(
+            tracks = listOf(
+                TrackCatalog.ExternalTrack(
+                    id = "first",
+                    provider = "OpenSubtitles",
+                    language = "en",
+                    languageName = "English",
+                    label = "English #1",
+                    format = "srt",
+                    mimeType = MimeTypes.APPLICATION_SUBRIP,
+                    url = "$BRAIN_URL/first.srt",
+                    hearingImpaired = false,
+                    forced = false,
+                ),
+                TrackCatalog.ExternalTrack(
+                    id = "second",
+                    provider = "OpenSubtitles",
+                    language = "en",
+                    languageName = "English",
+                    label = "English #2",
+                    format = "srt",
+                    mimeType = MimeTypes.APPLICATION_SUBRIP,
+                    url = "$BRAIN_URL/second.srt",
+                    hearingImpaired = false,
+                    forced = false,
+                ),
+                TrackCatalog.ExternalTrack(
+                    id = "third",
+                    provider = "OpenSubtitles",
+                    language = "es",
+                    languageName = "Spanish",
+                    label = "Spanish",
+                    format = "srt",
+                    mimeType = MimeTypes.APPLICATION_SUBRIP,
+                    url = "$BRAIN_URL/third.srt",
+                    hearingImpaired = false,
+                    forced = false,
+                ),
+            ),
+            status = "loaded",
+        )
+
+        assertNotNull(playback.controller.selectSubtitle("ext:second"))
+        val attachedIds = playback.item?.localConfiguration?.subtitleConfigurations?.mapNotNull { it.id }
+        assertEquals(listOf("ext:second"), attachedIds)
+
+        // All 3 online tracks remain visible in the track catalog so the viewer can switch later.
+        playback.deliverTracks(subtitleGroup("ext:second"))
+        val catalogIds = playback.controller.currentTrackCatalog().subtitleTracks.map { it.id }
+        assertTrue(catalogIds.containsAll(listOf("ext:first", "ext:second", "ext:third")))
+
+        // Switching to a different online track replaces the single attached configuration.
+        assertNotNull(playback.controller.selectSubtitle("ext:third"))
+        val switchedIds = playback.item?.localConfiguration?.subtitleConfigurations?.mapNotNull { it.id }
+        assertEquals(listOf("ext:third"), switchedIds)
+    }
+
+    @Test
     fun audioDecoderFailureRetriesOnceAtSamePositionWithSelectionsAndPlaybackIntent() {
         val playback = PlaybackFixture()
         playback.controller.updateTrackPreferences(volumeLeveling = true)

@@ -3432,9 +3432,10 @@ class MainActivity :
     }
 
     override fun canFallbackFromMediaError(): Boolean {
-        if (playGeneration != autoPlayFallbackGen || autoPlayContext == null || autoPlayFallbacks.isEmpty()) {
+        if (playPending || playGeneration != autoPlayFallbackGen || autoPlayContext == null || autoPlayFallbacks.isEmpty()) {
             return false
         }
+        externalSubGeneration++
         cancelActiveChapterProbe()
         playbackQueueGeneration++
         playbackOverlaySkipVisible = false
