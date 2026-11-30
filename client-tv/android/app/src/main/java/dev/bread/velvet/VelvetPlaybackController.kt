@@ -60,6 +60,8 @@ class VelvetPlaybackController(
         val badge: String,
         /** Null for streams with no catalog identity; progress is not reported for those. */
         val context: PlayContext?,
+        /** Release filename for the active stream candidate (used for OpenSubtitles matching). */
+        val releaseFilename: String? = null,
     )
 
     data class Snapshot(

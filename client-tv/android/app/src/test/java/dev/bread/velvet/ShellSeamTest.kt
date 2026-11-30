@@ -782,6 +782,49 @@ class ShellSeamTest {
         assertTrue(engine.overlayNeedsArt.last())
     }
 
+    @Test
+    fun externalSubtitleSearchSendsCandidateFilenameAndOmitsWhenAbsent() {
+        resolveReply = {
+            json(
+                """{"elapsed_ms":5,"candidates":[{"id":"s1","provider":"t","filename":"The.Show.S01E01.2160p.WEB-DL.mkv","raw_title":"The Show S01E01","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}],"auto_play":{"id":"s1","provider":"t","filename":"The.Show.S01E01.2160p.WEB-DL.mkv","raw_title":"The Show S01E01","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}}""",
+            )
+        }
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":1}""")
+        await("playback active with candidate") {
+            activity.playbackMode == VelvetPlaybackController.Mode.MEDIA
+        }
+
+        requests.clear()
+        command("""{"cmd":"fetch_external_subtitles"}""")
+        await("subtitle search with filename") {
+            requests.any { it.first == "POST /api/v1/subtitles/search" }
+        }
+        val withFilenameBody = JSONObject(requests.last { it.first == "POST /api/v1/subtitles/search" }.second)
+        assertEquals("The.Show.S01E01.2160p.WEB-DL.mkv", withFilenameBody.getString("filename"))
+
+        // Playing a candidate with no filename and no raw_title omits "filename" from the request.
+        command("""{"cmd":"stop"}""")
+        await("playback stopped") {
+            activity.playbackMode == VelvetPlaybackController.Mode.IDLE
+        }
+        resolveReply = {
+            json(
+                """{"elapsed_ms":5,"candidates":[{"id":"s2","provider":"t","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}],"auto_play":{"id":"s2","provider":"t","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}}""",
+            )
+        }
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":1}""")
+        await("second playback active without candidate filename") {
+            activity.playbackMode == VelvetPlaybackController.Mode.MEDIA
+        }
+        requests.clear()
+        command("""{"cmd":"fetch_external_subtitles"}""")
+        await("subtitle search without filename") {
+            requests.any { it.first == "POST /api/v1/subtitles/search" }
+        }
+        val withoutFilenameBody = JSONObject(requests.last { it.first == "POST /api/v1/subtitles/search" }.second)
+        assertTrue("filename must be omitted when candidate has none", !withoutFilenameBody.has("filename"))
+    }
+
     private companion object {
         const val HOME = """{"brain_name":"b","rails":[{"id":"popular","section":"movies","title":"Popular","items":[]}]}"""
         const val SERIES = """{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show"},
