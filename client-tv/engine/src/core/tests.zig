@@ -1843,7 +1843,7 @@ const SAMPLE_QUEUE_FINALE_JSON =
     \\ "next_episode":null}
 ;
 
-test "episodic OSD shares 5-pill row, uses 2-tier Down to open tray, and retires hint after 2 uses" {
+test "episodic OSD shares 5-pill row, uses 3-step Down ladder to open tray, and retires hint after 2 uses" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);
     defer app.deinit();
@@ -1868,22 +1868,28 @@ test "episodic OSD shares 5-pill row, uses 2-tier Down to open tray, and retires
     try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":672");
     try expectCmd(&app, "\"cmd\":\"playback_overlay_state\",\"tray_open\":true");
 
-    // Back from tray escapes straight to bare video (OSD stays hidden)
+    // Back from tray escapes straight to bare video (OSD stays hidden and control resets to scrub)
     app.onDpad(.back);
     try std.testing.expect(!app.episode_tray.open);
     try std.testing.expect(!app.isOsdVisible());
     try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
 
-    // 2-tier Down when OSD is hidden:
-    // 1st Down wakes Tier 1 OSD on play_pause (does NOT jump straight to tray)
+    // 3-step Down ladder when OSD is hidden:
+    // 1st Down wakes Tier 1 OSD on scrub bar (progress bar)
     app.playback.osd_timer = 0.0;
     app.osd_alpha.snap(0.0);
     app.onDpad(.down);
     try std.testing.expect(!app.episode_tray.open);
     try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+
+    // 2nd Down steps onto control pills (play_pause)
+    app.onDpad(.down);
+    try std.testing.expect(!app.episode_tray.open);
     try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
 
-    // 2nd Down opens Tier 2 Episode Tray and retires the onboarding hint (uses == 2)
+    // 3rd Down opens Tier 2 Episode Tray and retires the onboarding hint (uses == 2)
     app.onDpad(.down);
     try std.testing.expect(app.episode_tray.open);
     try std.testing.expectEqual(@as(u8, 2), app.tray_hint_uses);
@@ -1939,11 +1945,11 @@ test "peripheral Up Next appears in credits window, guards OK for 0.6s, yields t
     try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
     try std.testing.expect(!app.isOsdVisible());
 
-    // Pressing Down from Up Next yields to Tier 1 OSD on play_pause (not straight to tray)
+    // Pressing Down from Up Next yields to Tier 1 OSD on scrub bar (not straight to tray)
     app.onDpad(.down);
     try std.testing.expect(!app.episode_tray.open);
     try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
-    try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
     try std.testing.expect(app.isOsdVisible());
     try std.testing.expect(!app.isUpNextVisible());
 
@@ -1995,8 +2001,10 @@ test "Episode Tray handles season switching, source picker handoff, Up-to-Tier-1
     app.osd_alpha.snap(0.0);
     try std.testing.expect(app.transparentPlayback());
 
-    // 2-tier Down opens tray anchored on E6 (idx 2 in SAMPLE_QUEUE_JSON)
-    app.onDpad(.down); // Tier 1 OSD (play_pause)
+    // 3-step Down opens tray anchored on E6 (idx 2 in SAMPLE_QUEUE_JSON)
+    app.onDpad(.down); // Tier 1 OSD (scrub)
+    try std.testing.expect(!app.episode_tray.open);
+    app.onDpad(.down); // Control pills (play_pause)
     try std.testing.expect(!app.episode_tray.open);
     app.onDpad(.down); // Tier 2 Episode Tray
     try std.testing.expect(app.episode_tray.open);
@@ -2016,7 +2024,8 @@ test "Episode Tray handles season switching, source picker handoff, Up-to-Tier-1
     try std.testing.expect(!app.episode_tray.open);
     try std.testing.expect(!app.isOsdVisible());
 
-    // Reopen via 2-tier Down, switch season (Up -> Right emits load_playback_season)
+    // Reopen via 3-step Down, switch season (Up -> Right emits load_playback_season)
+    app.onDpad(.down);
     app.onDpad(.down);
     app.onDpad(.down);
     drainCmds(&app);
@@ -2054,6 +2063,7 @@ test "Episode Tray handles season switching, source picker handoff, Up-to-Tier-1
     app.osd_alpha.snap(0.0);
     app.onDpad(.down);
     app.onDpad(.down);
+    app.onDpad(.down);
     try std.testing.expect(app.episode_tray.open);
     app.onDpad(.up); // episodes -> seasons
     try std.testing.expectEqual(types.FocusZone.playback_tray_seasons, app.focus_zone);
@@ -2073,6 +2083,7 @@ test "Episode Tray handles season switching, source picker handoff, Up-to-Tier-1
     try app.setPlaybackQueueJson(single_season_queue);
     app.playback.osd_timer = 0.0;
     app.osd_alpha.snap(0.0);
+    app.onDpad(.down);
     app.onDpad(.down);
     app.onDpad(.down);
     try std.testing.expect(app.episode_tray.open);
@@ -2652,9 +2663,10 @@ test "Projectionist Rail hydrates live tracks, shifts caption_safe_rect left, an
     try std.testing.expect(!app.playback_rail.open);
     try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":980,\"osd_visible\":false,\"hidden\":false");
 
-    // Reopen, switch to Off (idx 0) -> emits select_subtitle "off" and auto-closes.
-    app.onDpad(.down);
-    app.onDpad(.right);
+    // Reopen via 3-step OSD path (Down -> scrub, Down -> play_pause, Right -> subtitles, Select), switch to Off (idx 0) -> emits select_subtitle "off" and auto-closes.
+    app.onDpad(.down); // wake OSD on scrub
+    app.onDpad(.down); // pills (play_pause)
+    app.onDpad(.right); // subtitles
     app.onDpad(.select);
     app.onDpad(.up); // idx 1
     app.onDpad(.up); // idx 0 (Off)
@@ -2695,6 +2707,108 @@ test "Projectionist Rail hydrates live tracks, shifts caption_safe_rect left, an
     app.onDpad(.select);
     try expectCmd(&app, "\"cmd\":\"set_subtitle_settings\"");
     try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":48,\"top\":96,\"right\":1280,\"bottom\":936,\"osd_visible\":true,\"hidden\":false");
+}
+
+test "playback tray navigation: bare Up opens right rail, bare Down descends scrub -> pills -> tray, and OSD Up/Right never leak into rail" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 600.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
+    // Let OSD hide so we start on bare video
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    try std.testing.expect(!app.isOsdVisible());
+    drainCmds(&app);
+
+    // 1. Bare video + Up opens Projectionist Rail directly on Subtitles without waking OSD
+    app.onDpad(.up);
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expectEqual(types.PlaybackRailTab.subtitles, app.playback_rail.tab);
+    try std.testing.expectEqual(types.FocusZone.playback_rail_list, app.focus_zone);
+    try std.testing.expect(!app.isOsdVisible());
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":48,\"top\":96,\"right\":1280,\"bottom\":980,\"osd_visible\":true,\"hidden\":false");
+
+    // Left from rail closes cleanly to bare video (osd_control = .scrub, OSD hidden)
+    app.onDpad(.left);
+    try std.testing.expect(!app.playback_rail.open);
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+
+    // Key repeat on bare Up does not spuriously open the rail
+    app.onDpadRepeat(.up, true);
+    try std.testing.expect(!app.playback_rail.open);
+    try std.testing.expect(!app.isOsdVisible());
+
+    // 2. Bare video + Down wakes Tier 1 OSD on scrub bar; Right immediately seeks
+    app.onDpad(.down);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    try std.testing.expect(!app.playback_rail.open);
+    try std.testing.expect(!app.episode_tray.open);
+
+    app.onDpad(.right);
+    try std.testing.expect(app.playback.skip_active);
+    try std.testing.expectEqual(@as(i32, 15), app.playback.pendingDeltaSecs(app.seek_step));
+    try std.testing.expect(!app.playback_rail.open);
+
+    // Up while OSD is visible on scrub bar stays on scrub and NEVER opens the right rail
+    app.onDpad(.up);
+    try std.testing.expect(!app.playback_rail.open);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+
+    // 2nd Down steps onto control pills; stepping past Stop or pressing Up twice NEVER opens the right rail
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
+    for (0..6) |_| app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.stop, app.playback.osd_control);
+    try std.testing.expect(!app.playback_rail.open);
+
+    app.onDpad(.up); // pills -> scrub
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    app.onDpad(.up); // stays on scrub, never opens rail
+    try std.testing.expect(!app.playback_rail.open);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+
+    // Down to pills, then Audio pill opens the right rail on the Audio tab
+    app.onDpad(.down); // play_pause
+    app.onDpad(.right); // subtitles
+    app.onDpad(.right); // audio
+    app.onDpad(.select);
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expectEqual(types.PlaybackRailTab.audio, app.playback_rail.tab);
+    app.onDpad(.back);
+    try std.testing.expect(!app.playback_rail.open);
+    try std.testing.expect(!app.isOsdVisible());
+
+    // 3. Back from Episode Tray resets osd_control to .scrub so bare-video Right seeks
+    app.onDpad(.down); // scrub
+    app.onDpad(.down); // pills
+    app.onDpad(.down); // episode tray
+    try std.testing.expect(app.episode_tray.open);
+    app.onDpad(.back);
+    try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    app.onDpad(.right);
+    try std.testing.expect(app.playback.skip_active);
+    try std.testing.expectEqual(@as(i32, 15), app.playback.pendingDeltaSecs(app.seek_step));
+    try std.testing.expect(!app.playback_rail.open);
+
+    // 4. Up during credits Up Next dismisses Up Next and opens the right rail directly
+    app.playback.clearSkip();
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.setPlaybackState(true, false, 2850.0, 3000.0, "The Glass Coast", "4K");
+    for (0..15) |_| app.update(0.05);
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
+    app.onDpad(.up);
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expect(!app.isUpNextVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_rail_list, app.focus_zone);
 }
 
 test "projectionist rail subtitle style status distinguishes loading, text, bitmap, off, and burned-in/no-tracks" {

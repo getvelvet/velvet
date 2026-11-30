@@ -1384,6 +1384,7 @@ pub const AppState = struct {
                 self.playback.osd_control = .play_pause;
                 self.wakeOsd();
             } else {
+                self.playback.osd_control = .scrub;
                 self.syncUpNextVisibility(false);
             }
         } else if (self.post_episode.active) {
@@ -3438,17 +3439,22 @@ pub const AppState = struct {
             return;
         }
         const was_visible = self.isOsdVisible();
-        // Mirror the 2-tier Down stack in reverse: Up from the top row of Tier 1 OSD (scrub bar)
-        // dismisses the overlay back to full-screen video (fresh press only, so holding Up never strobes).
+        // Bare video + Up opens the right-edge Projectionist Rail directly (Subtitles/Audio/Style)
+        // without waking the bottom OSD. While the OSD is visible on the scrub bar, Up dismisses
+        // the overlay back to bare video (fresh press only, so holding Up never strobes or overshoots).
+        if (!was_visible and action == .up) {
+            if (!is_repeat) self.openPlaybackRail(.subtitles);
+            return;
+        }
         if (action == .up and was_visible and self.playback.osd_control == .scrub) {
             if (!is_repeat) self.dismissOsd();
             return;
         }
         self.wakeOsd();
-        // First Down from bare video wakes Tier 1 OSD on the control bar (Pause)
-        // so movies and episodic shows behave consistently and the second Down opens the Episode Tray.
+        // Bare video + Down wakes Tier 1 OSD on the progress/scrub bar so focus descends in visual
+        // top-to-bottom order: Scrub Bar -> Control Pills -> Bottom Episode Tray.
         if (!was_visible and action == .down) {
-            self.playback.osd_control = .play_pause;
+            self.playback.osd_control = .scrub;
             self.syncCaptionSafeRect();
             self.syncPlaybackOverlayState();
             return;
@@ -3556,10 +3562,11 @@ pub const AppState = struct {
                 self.syncPlaybackOverlayState();
             },
             .down => {
-                // Consistent 2-tier hierarchy: first Down wakes Tier 1 OSD on control bar, second Down opens tray.
+                // Consistent 3-step Down ladder: first Down wakes Tier 1 OSD on scrub bar,
+                // second Down moves to control pills, third Down opens Episode Tray.
                 self.focus_zone = .playback_osd;
+                self.playback.osd_control = .scrub;
                 self.wakeOsd();
-                if (self.playback_queue.active()) self.playback.osd_control = .play_pause;
                 self.syncCaptionSafeRect();
                 self.syncPlaybackOverlayState();
             },
@@ -3905,6 +3912,7 @@ pub const AppState = struct {
         self.playback_rail.slide.set(true, self.reduced_motion);
         // Hide bottom OSD so the movie stays clean while the right rail is open.
         self.playback.osd_timer = 0.0;
+        self.osd_dismissed_by_back = true;
         self.osd_alpha.setTarget(0.0, self.reduced_motion);
         self.focus_zone = .playback_rail_list;
 
@@ -3915,6 +3923,7 @@ pub const AppState = struct {
         self.focusActiveRailRow();
         self.playback_rail.scroll_y.snap(self.playback_rail.scroll_y.target);
         self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
     }
 
     fn setPlaybackRailTab(self: *AppState, tab: types.PlaybackRailTab) void {
@@ -3937,8 +3946,10 @@ pub const AppState = struct {
         self.osd_alpha.setTarget(0.0, self.reduced_motion);
         if (self.playback.active) {
             self.focus_zone = .playback_osd;
+            self.syncUpNextVisibility(false);
         }
         self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
     }
 
     fn focusActiveRailRow(self: *AppState) void {
