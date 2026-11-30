@@ -2086,30 +2086,23 @@ pub const AppState = struct {
         self.syncPlaybackOverlayState();
     }
 
-    fn applyResumeAutoSkipSuppression(self: *AppState) void {
+    fn latchResumeOrigin(self: *AppState) void {
         const q = if (self.playback_queue.payload) |*p| p else return;
         if (!self.playback.active or !q.active or !q.suppress_auto_skip) return;
         if (self.seg_resume_origin_secs == null and self.playback.dur_secs >= 120.0) {
             self.seg_resume_origin_secs = self.playback.pos_secs;
         }
-        const origin = self.seg_resume_origin_secs orelse return;
-        // Re-apply on every segment update so late-arriving MKV chapters covering the resume
-        // point never auto-skip, while intros strictly after the latched resume origin still do.
-        for (q.activeSegments()) |seg| {
-            if (origin >= seg.start_secs) {
-                self.seg_auto_fired_mask |= seg.kind.bit();
-            }
-        }
     }
 
     pub fn syncSkipSegmentVisibility(self: *AppState, snap: bool) void {
-        self.applyResumeAutoSkipSuppression();
-        const blocked = !self.playback.active or self.skip_segments_mode == .off or
+        self.latchResumeOrigin();
+        const dur_invalid = self.playback.dur_secs < 120.0;
+        const blocked = !self.playback.active or dur_invalid or self.skip_segments_mode == .off or
             self.episode_tray.open or self.playback_rail.open or self.playback.skip_active or
             self.source_picker.open or self.pairing.open or self.resume_prompt.open or
             self.isOsdVisible() or self.isUpNextVisible() or self.post_episode.active;
         if (blocked) {
-            if (snap) {
+            if (snap or dur_invalid) {
                 self.seg_pill_tween.snap(false);
                 self.seg_undo_tween.snap(false);
             } else {
@@ -2141,7 +2134,12 @@ pub const AppState = struct {
 
         if (self.activeSkipSegment(false)) |seg| {
             const q = &self.playback_queue.payload.?;
-            if (q.segments_settled and seg.exact and
+            // Evaluate resume suppression dynamically against the latched resume origin so a
+            // provisional IntroDB segment never permanently taints `seg_auto_fired_mask` if an
+            // exact MKV chapter later arrives at a later timestamp.
+            const resume_suppressed = q.suppress_auto_skip and
+                (self.seg_resume_origin_secs == null or self.seg_resume_origin_secs.? >= seg.start_secs);
+            if (q.segments_settled and !resume_suppressed and seg.exact and
                 self.skip_segments_mode.allowsAutoSkip(seg.kind) and
                 (self.seg_auto_fired_mask & seg.kind.bit()) == 0 and
                 !self.playback.paused and self.playback.seek_settle_secs <= 0.0)

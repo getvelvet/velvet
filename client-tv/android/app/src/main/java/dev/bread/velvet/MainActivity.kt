@@ -286,6 +286,8 @@ class MainActivity :
 
     /** The engine is showing the Resume / Start Fresh modal, so Back and Play/Pause belong to it. */
     private var resumePromptOpen = false
+    /** Canonical title key of the title currently shown in The Cue (survives failed pre-resolve). */
+    private var resumePromptCanonicalKey: String? = null
 
     /** The engine asked for a trailer and still believes it is loading or playing. */
     private var trailerRequested = false
@@ -1180,6 +1182,7 @@ class MainActivity :
                 // Zig restores the Episode Tray when Back dismisses its unconfirmed Cue.
                 clearPreparedPlay()
                 resumePromptOpen = false
+                resumePromptCanonicalKey = null
                 view.sendDpad(action)
             } else {
                 cancelPending()
@@ -1320,6 +1323,7 @@ class MainActivity :
     private fun closeResumePromptOverlay(evenIfUntracked: Boolean = false) {
         val wasOpen = resumePromptOpen
         resumePromptOpen = false
+        resumePromptCanonicalKey = null
         if (wasOpen || evenIfUntracked) engine?.setResumePromptJson(EnginePayloads.CLOSE_RESUME_PROMPT)
     }
 
@@ -1832,10 +1836,12 @@ class MainActivity :
         }
 
     private fun invalidateInFlightHistoryFeed() {
-        if (inFlightFeedKey?.startsWith("history_") == true) {
-            feedGeneration++
-            feedAppendGeneration++
+        val staleKey = inFlightFeedKey
+        if (staleKey != null && staleKey.startsWith("history_")) {
             inFlightFeedKey = null
+            // Discard the pre-removal response and immediately re-fetch fresh page 1 so
+            // the engine never stalls waiting out its 12s feed-loading timeout.
+            loadFeed(EngineCommand.LoadFeed(staleKey, page = 1, append = false))
         }
     }
 
@@ -2019,17 +2025,17 @@ class MainActivity :
         }
         val target = clearLocalProgress(mediaId)
         invalidateInFlightHistoryFeed()
-        val preparedMatches = preparedPlay?.key?.let {
-            MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey
-        } == true || prepareInFlightKey?.let {
-            MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey
-        } == true
-        if (preparedMatches) {
+        val cueMatches = resumePromptCanonicalKey == resolved.canonicalKey ||
+            preparedPlay?.key?.let { MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey } == true ||
+            prepareInFlightKey?.let { MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey } == true
+        if (cueMatches) {
             if (pendingPreparedAttach != null && playPending) {
                 cancelPendingPlay()
             }
             clearPreparedPlay()
-            if (resumePromptOpen) closeResumePromptOverlay()
+            if (resumePromptOpen || resumePromptCanonicalKey == resolved.canonicalKey) {
+                closeResumePromptOverlay(evenIfUntracked = true)
+            }
         }
         engine?.setHistoryActionJson(EnginePayloads.historyExternalRemove(mediaId))
         brain.refreshHome()
@@ -2214,6 +2220,7 @@ class MainActivity :
         PrepareKey(MediaIds.normalize(mediaId), season, episode)
 
     private fun preparePlay(mediaId: String, season: Int?, episode: Int?) {
+        resumePromptCanonicalKey = MediaIds.canonicalTitleKey(mediaId)
         if (!resumed || playPending) return
         val key = prepareKey(mediaId, season, episode)
         val existing = preparedPlay
@@ -2336,6 +2343,7 @@ class MainActivity :
                     if (engine?.setResumePromptJson(promptJson) == true) {
                         finishPendingPlay()
                         resumePromptOpen = true
+                        resumePromptCanonicalKey = MediaIds.canonicalTitleKey(mediaId)
                         main.removeCallbacks(hideNotice)
                         hideNotice.run()
                         preparePlay(mediaId, season, episode)
@@ -2683,6 +2691,7 @@ class MainActivity :
         pickerMayBeOpen = false
         val hadCueOpen = resumePromptOpen
         resumePromptOpen = false
+        resumePromptCanonicalKey = null
         if (hadCueOpen && wasPlaying) {
             engine?.setResumePromptJson(EnginePayloads.CLOSE_RESUME_PROMPT)
         }
@@ -3045,6 +3054,7 @@ class MainActivity :
         playbackOverlayPostEpisode = command.postEpisodeActive
         val cueClosedByEngine = resumePromptOpen && !command.resumePromptOpen
         resumePromptOpen = command.resumePromptOpen
+        if (!command.resumePromptOpen) resumePromptCanonicalKey = null
         // The Cue stood in for the pending-play notice; once it times out the wait needs one again.
         if (cueClosedByEngine && playPending) showNotice("Finding the best stream…", persist = true)
         if (openedTray && playback.mode == VelvetPlaybackController.Mode.MEDIA) {

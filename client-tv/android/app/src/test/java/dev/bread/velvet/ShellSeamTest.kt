@@ -1808,10 +1808,15 @@ class ShellSeamTest {
         await("websocket open") { serverSocket != null }
         val feedGate = CountDownLatch(1)
         val feedArrived = CountDownLatch(1)
+        val callCount = java.util.concurrent.atomic.AtomicInteger(0)
         feedReply = { path ->
-            feedArrived.countDown()
-            feedGate.await(5, TimeUnit.SECONDS)
-            json("""{"feed":"$path","title":"History","section":"movies","page":1,"has_more":false,"items":[{"id":"movie:9","kind":"movie","title":"Nine","ids":{"tmdb":9}}]}""")
+            if (callCount.incrementAndGet() == 1) {
+                feedArrived.countDown()
+                feedGate.await(5, TimeUnit.SECONDS)
+                json("""{"feed":"$path","title":"History","section":"movies","page":1,"has_more":false,"items":[{"id":"movie:9","kind":"movie","title":"Nine","ids":{"tmdb":9}}]}""")
+            } else {
+                json("""{"feed":"$path","title":"History","section":"movies","page":1,"has_more":false,"items":[]}""")
+            }
         }
         engine.feeds.clear()
         engine.historyActions.clear()
@@ -1819,14 +1824,19 @@ class ShellSeamTest {
         command("""{"cmd":"load_feed","feed":"history_movies","page":1,"append":false}""")
         assertTrue("history_movies request in flight", feedArrived.await(5, TimeUnit.SECONDS))
 
-        // External removal arrives BEFORE the delayed GET response finishes.
+        // External removal arrives BEFORE the delayed GET response finishes: it invalidates the stale
+        // page AND immediately re-fetches fresh page 1 so the engine never hangs on feed_loading.
         serverSocket!!.send("""{"type":"history_removed","media_id":"movie:9"}""")
-        await("external remove delivered") { engine.historyActions.isNotEmpty() }
+        await("fresh post-removal history feed delivered") {
+            engine.historyActions.isNotEmpty() && engine.feeds.size == 1
+        }
+        assertEquals(0, JSONObject(engine.feeds.single().first).getJSONArray("items").length())
 
-        // Release the stale GET response; it MUST be discarded instead of re-installing the removed card.
+        // Releasing the stale first GET response MUST NOT overwrite the fresh post-removal feed.
         feedGate.countDown()
         settle()
-        assertTrue("stale history_movies response must be discarded", engine.feeds.isEmpty())
+        assertEquals(1, engine.feeds.size)
+        assertEquals(0, JSONObject(engine.feeds.single().first).getJSONArray("items").length())
     }
 
     private companion object {

@@ -4610,10 +4610,11 @@ test "cross-PR: cold-open resume still auto-skips later intro and fallback dur=0
     try std.testing.expect(app.seg_undo_active);
     try expectCmd(&app, "\"source\":\"skip_segment\"");
 
-    // Fallback hold pushes pos=0, dur=0: must NOT show a phantom chip or re-arm consumed segments.
+    // Fallback hold pushes pos=0, dur=0: must NOT show a phantom chip, keep Undo tween open, or re-arm consumed segments.
     app.setPlaybackState(true, false, 0.0, 0.0, "Beacon", "4K");
     try std.testing.expect(app.activeSkipSegment(true) == null);
     try std.testing.expect(!app.isSkipUndoVisible());
+    try std.testing.expect(!app.seg_undo_tween.open and app.seg_undo_tween.progress == 0.0);
     try std.testing.expect((app.seg_consumed_mask & types.SegmentKind.intro.bit()) != 0);
 }
 
@@ -4658,6 +4659,27 @@ test "cross-PR: late MKV chapter never auto-skips mid-intro resume and startup O
     app.playback.osd_timer = 0.0;
     app.osd_alpha.snap(0.0);
     app.setPlaybackState(true, false, 123.0, 1440.0, "Beacon", "4K");
+    try std.testing.expect(app.seg_undo_active);
+
+    // Case 3: Provisional IntroDB intro at 40s (when resumed at 45s) must NOT taint mask when exact MKV arrives at 60s.
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    try app.setPlaybackQueueJson("{\"active\":false}");
+    app.setPlaybackState(true, false, 45.0, 1440.0, "Beacon", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:42","show_title":"Beacon","current_season":1,"current_episode":5,"episode_title":"E5",
+        \\ "playback_id":"pb-prov","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":40.0,"end":110.0,"exact":false}],
+        \\ "segments_settled":false,"seekable":true,"suppress_auto_skip":true}
+    );
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:42","show_title":"Beacon","current_season":1,"current_episode":5,"episode_title":"E5",
+        \\ "playback_id":"pb-prov","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":60.0,"end":140.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":true}
+    );
+    app.setPlaybackState(true, false, 62.0, 1440.0, "Beacon", "4K");
     try std.testing.expect(app.seg_undo_active);
 }
 
