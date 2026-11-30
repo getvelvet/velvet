@@ -124,9 +124,15 @@ pub(super) async fn run(
 
     eprintln!("Open {verification_url} and enter code {user_code}.");
     let deadline = Instant::now() + Duration::from_secs(expires_in_secs);
+    let poll_scale_ms = std::env::var("VELVET_TEST_AUTH_POLL_SCALE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0 && ms <= 1000)
+        .unwrap_or(1000);
     let mut delay = interval_secs;
     let status = loop {
-        let next = Instant::now() + Duration::from_secs(delay.clamp(1, 900));
+        let wait = Duration::from_millis(delay.clamp(1, 900).saturating_mul(poll_scale_ms));
+        let next = Instant::now() + wait;
         if next >= deadline {
             tokio::time::sleep_until(deadline).await;
             break DeviceAuthStatus::Expired;

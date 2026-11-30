@@ -1946,3 +1946,43 @@ test "empty Continue Watching at boot, on background refresh, on goHome, and aft
     app.onDpad(.back); // close detail
     try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
 }
+
+test "shared velvet-proto contract goldens parse cleanly" {
+    const alloc = std.testing.allocator;
+    const home_raw = @embedFile("contract_home");
+    var home = try json_parse.parseHomeSnapshot(alloc, home_raw);
+    defer home.deinit(alloc);
+    try std.testing.expectEqualStrings("Contract Brain", home.brain_name);
+    try std.testing.expectEqual(@as(usize, 1), home.rails.len);
+    try std.testing.expectEqualStrings("movie:693134", home.rails[0].items[0].id);
+
+    const feed_raw = @embedFile("contract_feed");
+    var feed = try json_parse.parseFeedPage(alloc, feed_raw);
+    defer feed.deinit(alloc);
+    try std.testing.expectEqualStrings("popular_movies", feed.feed);
+    try std.testing.expect(feed.has_more);
+    try std.testing.expectEqual(@as(usize, 1), feed.items.len);
+
+    const series_raw = @embedFile("contract_series");
+    var series_payload = try json_parse.parseSeriesPayload(alloc, series_raw);
+    defer series_payload.deinit(alloc);
+    const series = switch (series_payload) {
+        .detail => |d| d,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("series:105248", series.item.id);
+    try std.testing.expectEqual(@as(u16, 1), series.active_season);
+    try std.testing.expectEqual(@as(usize, 1), series.episodes.len);
+    try std.testing.expect(series.next_up != null);
+
+    const streams_raw = @embedFile("contract_streams");
+    var streams = try json_parse.parseStreamResolveResponse(alloc, streams_raw);
+    defer streams.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), streams.candidates.len);
+    try std.testing.expectEqual(types.OpticalAudioBadge.optical_native, streams.candidates[0].optical_badge);
+
+    const pairing_raw = @embedFile("contract_pairing");
+    var pairing = try json_parse.parsePairingInfo(alloc, pairing_raw);
+    defer pairing.deinit(alloc);
+    try std.testing.expectEqualStrings("482913", pairing.pair_code);
+}

@@ -11,6 +11,7 @@ fn main() -> std::io::Result<()> {
     let mut code =
         String::from("pub fn asset(path: &str) -> Option<&'static [u8]> { match path {\n");
     for (name, path) in entries {
+        println!("cargo:rerun-if-changed={}", path.display());
         writeln!(code, "{name:?} => Some(include_bytes!({path:?})),").unwrap();
     }
     code.push_str("_ => None,\n} }\n");

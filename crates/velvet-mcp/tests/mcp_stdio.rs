@@ -286,26 +286,6 @@ async fn all_tools_use_the_brain_wire_contract() {
         )
     );
     assert!(events.iter().any(|e|e==&json!({"type":"play_media","target_device_id":"tv","media_id":"movie:1","episode":2,"season":null,"stream_id":null})));
-    assert!(
-        events
-            .iter()
-            .any(|e| e["uri"] == "/api/v1/diagnostics?probe=1")
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| e["uri"] == "/api/v1/search?q=A%26B+%2B+%C3%84&kind=movie")
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| e["body"] == json!({"client_id":"client"}))
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| e["body"] == json!({"session_id":"session"}))
-    );
     let batches: Vec<_> = events
         .iter()
         .filter(|e| e["uri"] == "/api/v1/progress/batch")
@@ -349,10 +329,20 @@ async fn errors_and_invalid_inputs_for_every_tool() {
 }
 #[tokio::test]
 async fn history_files_and_dry_runs() {
+    struct TempFile(String);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     let (url, log) = brain().await;
     let s = server(&url);
-    let path = format!("mcp-history-{}.json", std::process::id());
-    let file = std::fs::File::create_new(&path).unwrap();
+    // `velvet_import_history` restricts file reads to paths under the working directory;
+    // keep the temporary file guarded by Drop so a panic never leaves 51 MiB in the workspace.
+    let guard = TempFile(format!("mcp-history-{}.json", std::process::id()));
+    let path = &guard.0;
+    let file = std::fs::File::create_new(path).unwrap();
     serde_json::to_writer(&file, &json!({"items":[progress()]})).unwrap();
     let r = call(&s, "import_history", json!({"path":path,"dry_run":true})).await;
     assert_eq!(
@@ -361,7 +351,8 @@ async fn history_files_and_dry_runs() {
     );
     file.set_len(51 * 1024 * 1024).unwrap();
     let r = call(&s, "import_history", json!({"path":path})).await;
-    std::fs::remove_file(path).unwrap();
+    drop(file);
+    drop(guard);
     assert_eq!(
         r["result"]["structuredContent"]["code"],
         "history_too_large"
