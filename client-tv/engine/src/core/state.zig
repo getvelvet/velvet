@@ -219,8 +219,44 @@ pub const SourcePickerState = struct {
     progress: ?types.WatchProgress = null,
     is_playback_switch: bool = false,
     skip_resume_prompt: bool = false,
+    /// Inline two-stop cue toggle inside Source Picker (Left = From Beginning, Right = Resume).
+    start_fresh: bool = false,
+    cue_lamp: motion.Spring = motion.Spring.init(0.0),
     subtitle_buf: [256]u8 = undefined,
     subtitle_len: usize = 0,
+
+    pub fn hasInlineCue(self: *const SourcePickerState) bool {
+        if (self.is_playback_switch or self.skip_resume_prompt) return false;
+        return if (self.progress) |p| p.isResumable() else false;
+    }
+
+    pub fn progressFraction(self: *const SourcePickerState) f32 {
+        const p = self.progress orelse return 0.0;
+        if (p.duration_secs) |d| {
+            if (d > 1.0 and p.position_secs > 0.0) {
+                return std.math.clamp(@as(f32, @floatCast(p.position_secs / d)), 0.0, 1.0);
+            }
+        }
+        return std.math.clamp(p.percent / 100.0, 0.0, 1.0);
+    }
+
+    pub fn remainingMins(self: *const SourcePickerState) ?u16 {
+        const p = self.progress orelse return null;
+        if (p.duration_secs) |d| {
+            if (d > p.position_secs and p.position_secs > 0.0) {
+                return @max(1, @as(u16, @intFromFloat(@ceil((d - p.position_secs) / 60.0))));
+            }
+        }
+        return null;
+    }
+
+    pub fn totalMins(self: *const SourcePickerState) ?u16 {
+        const p = self.progress orelse return null;
+        if (p.duration_secs) |d| {
+            if (d > 1.0) return @max(1, @as(u16, @intFromFloat(@ceil(d / 60.0))));
+        }
+        return null;
+    }
 
     pub fn mediaId(self: *const SourcePickerState) []const u8 {
         return self.media_id_buf[0..self.media_id_len];
@@ -273,6 +309,8 @@ pub const SourcePickerState = struct {
         self.progress = null;
         self.is_playback_switch = false;
         self.skip_resume_prompt = false;
+        self.start_fresh = false;
+        self.cue_lamp.snap(0.0);
     }
 
     pub fn clearData(self: *SourcePickerState, allocator: std.mem.Allocator) void {
@@ -298,14 +336,19 @@ pub const ResumePromptChoice = enum(usize) {
     start_fresh = 1,
 };
 
-/// Modal shown when starting a stream that already has resumable watch progress,
-/// letting the viewer pick between resuming where they left off or starting fresh.
+/// Lower-third "The Cue" timeline strip shown when starting a stream that already has
+/// resumable watch progress, letting the viewer pick From Beginning (Left) or Resume (Right).
 pub const ResumePromptState = struct {
     open: bool = false,
     target: ResumePromptTarget = .play_media,
     choice: ResumePromptChoice = .resume_play,
     return_zone: types.FocusZone = .content_grid,
+    tween: motion.Tween = motion.Tween.init(0.24, 0.18),
     overlay_alpha: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.22),
+    lamp_frac: motion.Spring = motion.Spring.init(0.0),
+    resolving: bool = false,
+    resolving_secs: f32 = 0.0,
+    reopen_episode_tray_on_cancel: bool = false,
 
     // Display context
     title_buf: [256]u8 = .{0} ** 256,
@@ -422,7 +465,17 @@ pub const ResumePromptState = struct {
         return null;
     }
 
+    pub fn totalMins(self: *const ResumePromptState) ?u16 {
+        if (self.duration_secs) |d| {
+            if (d > 1.0) return @max(1, @as(u16, @intFromFloat(@ceil(d / 60.0))));
+        }
+        return null;
+    }
+
     pub fn clearPayload(self: *ResumePromptState) void {
+        self.resolving = false;
+        self.resolving_secs = 0.0;
+        self.reopen_episode_tray_on_cancel = false;
         self.title_len = 0;
         self.subtitle_len = 0;
         self.position_secs = 0.0;
@@ -1272,6 +1325,17 @@ pub const AppState = struct {
                 };
             }
         }
+        if (self.resume_prompt.open) {
+            // An unsolicited fallback picker arrived after confirming The Cue: close The Cue silently.
+            self.resume_prompt.open = false;
+            self.resume_prompt.resolving = false;
+            self.resume_prompt.resolving_secs = 0.0;
+            self.resume_prompt.reopen_episode_tray_on_cancel = false;
+            self.resume_prompt.tween.snap(false);
+            self.resume_prompt.overlay_alpha.snap(0.0);
+        }
+        self.source_picker.start_fresh = false;
+        self.source_picker.cue_lamp.snap(if (self.source_picker.hasInlineCue()) self.source_picker.progressFraction() else 0.0);
 
         self.source_picker.dismissed_pending = false;
         self.source_picker.pending_request_id = 0;
@@ -1289,6 +1353,7 @@ pub const AppState = struct {
         self.source_picker.overlay_alpha.setTarget(1.0, self.reduced_motion);
         self.focus_zone = .source_picker;
         self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
     }
 
     /// Shell-triggered Resume / Start Fresh prompt (used for Phone Remote launches and stale local rails).
@@ -1297,7 +1362,7 @@ pub const AppState = struct {
         defer payload.deinit(self.allocator);
 
         if (payload.close) {
-            if (self.resume_prompt.open) self.closeResumePrompt();
+            if (self.resume_prompt.open) self.closeResumePromptInternal(false, false);
             return;
         }
         const media_id = payload.media_id orelse return;
@@ -1316,7 +1381,7 @@ pub const AppState = struct {
             self.resume_prompt.setSubtitle(sub);
         } else if (payload.season != null and payload.episode != null) {
             var sbuf: [64]u8 = undefined;
-            const sub = std.fmt.bufPrint(&sbuf, "S{d} E{d}", .{ payload.season.?, payload.episode.? }) catch "";
+            const sub = std.fmt.bufPrint(&sbuf, "S{d} · E{d}", .{ payload.season.?, payload.episode.? }) catch "";
             self.resume_prompt.setSubtitle(sub);
         }
         self.resume_prompt.season = payload.season;
@@ -1331,7 +1396,9 @@ pub const AppState = struct {
         else
             0.0;
         self.resume_prompt.open = true;
+        self.resume_prompt.tween.set(true, self.reduced_motion);
         self.resume_prompt.overlay_alpha.setTarget(1.0, self.reduced_motion);
+        self.resume_prompt.lamp_frac.snap(self.resume_prompt.progressFraction());
         self.focus_zone = .resume_prompt;
         self.syncCaptionSafeRect();
         self.syncPlaybackOverlayState();
@@ -1651,7 +1718,10 @@ pub const AppState = struct {
                 self.playback.dur_secs = 0.0;
                 self.playback.clearSkip();
                 if (self.playback_rail.open) self.closePlaybackRail();
-                if (self.playback.active and !next.ended and !self.episode_tray.open and !self.source_picker.open) {
+                if (self.resume_prompt.open and self.resume_prompt.resolving) {
+                    self.closeResumePromptInternal(false, false);
+                }
+                if (self.playback.active and !next.ended and !self.episode_tray.open and !self.source_picker.open and !self.resume_prompt.open) {
                     self.wakeOsd();
                 }
             }
@@ -1763,8 +1833,10 @@ pub const AppState = struct {
             self.post_episode.countdown_emitted = false;
             self.post_episode.tween.snap(false);
             if (self.pairing.open) self.closePairingModal();
+            if (!was_active and self.resume_prompt.open) {
+                self.closeResumePromptInternal(false, false);
+            }
             if (!was_active) {
-                if (self.resume_prompt.open) self.closeResumePrompt();
                 self.playback.clearSkip();
                 self.playback.osd_control = .scrub;
                 self.playback_rail.open = false;
@@ -2211,6 +2283,7 @@ pub const AppState = struct {
         settings_idx: usize,
         source_picker_open: bool,
         source_picker_idx: usize,
+        source_picker_start_fresh: bool,
         pairing_open: bool,
         pairing_action_idx: usize,
         resume_prompt_open: bool,
@@ -2242,6 +2315,7 @@ pub const AppState = struct {
             .settings_idx = self.settings_idx,
             .source_picker_open = self.source_picker.open,
             .source_picker_idx = self.source_picker.selected_idx,
+            .source_picker_start_fresh = self.source_picker.start_fresh,
             .pairing_open = self.pairing.open,
             .pairing_action_idx = self.pairing.action_idx,
             .resume_prompt_open = self.resume_prompt.open,
@@ -2276,7 +2350,20 @@ pub const AppState = struct {
     /// Dedicated Fast Forward / Rewind remote key input: wakes the OSD onto the scrub bar and
     /// applies progressive tap-to-skip (on taps) or continuous hold-to-scrub (on repeats).
     pub fn onSeekInput(self: *AppState, dir: i8, is_repeat: bool) void {
-        if (dir == 0 or !self.playback.active or self.source_picker.open or self.pairing.open or self.resume_prompt.open) return;
+        if (dir == 0 or self.source_picker.open or self.pairing.open) return;
+        if (self.resume_prompt.open) {
+            if (!self.resume_prompt.resolving) {
+                if (dir < 0) {
+                    self.resume_prompt.choice = .start_fresh;
+                    self.resume_prompt.lamp_frac.setTarget(0.0, self.reduced_motion);
+                } else {
+                    self.resume_prompt.choice = .resume_play;
+                    self.resume_prompt.lamp_frac.setTarget(self.resume_prompt.progressFraction(), self.reduced_motion);
+                }
+            }
+            return;
+        }
+        if (!self.playback.active) return;
         if (self.playback_rail.open) self.closePlaybackRail();
         if (self.episode_tray.open) self.closeEpisodeTrayEx(false);
         const step_dir: i8 = if (dir < 0) -1 else 1;
@@ -2298,7 +2385,7 @@ pub const AppState = struct {
             return;
         }
         if (self.resume_prompt.open) {
-            self.handleResumePromptDpad(action);
+            self.handleResumePromptDpad(action, is_repeat);
             return;
         }
         if (self.source_picker.open) {
@@ -2349,7 +2436,7 @@ pub const AppState = struct {
             .series_episodes => self.handleEpisodesDpad(action),
             .source_picker => self.handleSourcePickerDpad(action),
             .pairing_modal => self.handlePairingModalDpad(action),
-            .resume_prompt => self.handleResumePromptDpad(action),
+            .resume_prompt => self.handleResumePromptDpad(action, is_repeat),
             .playback_osd => self.handlePlaybackOsdDpad(action, is_repeat),
             .playback_rail_tabs, .playback_rail_list => self.handlePlaybackRailDpad(action),
             .playback_up_next => self.handleUpNextDpad(action, is_repeat),
@@ -2364,6 +2451,7 @@ pub const AppState = struct {
         self.closePairingModal();
         if (self.resume_prompt.open) {
             self.resume_prompt.open = false;
+            self.resume_prompt.tween.snap(false);
             self.resume_prompt.overlay_alpha.snap(0.0);
             self.resume_prompt.clearPayload();
         }
@@ -3551,19 +3639,27 @@ pub const AppState = struct {
                     self.updateSourcePickerScroll();
                 }
             },
+            .left => {
+                if (self.source_picker.hasInlineCue()) {
+                    self.source_picker.start_fresh = true;
+                    self.source_picker.cue_lamp.setTarget(0.0, self.reduced_motion);
+                }
+            },
+            .right => {
+                if (self.source_picker.hasInlineCue()) {
+                    self.source_picker.start_fresh = false;
+                    self.source_picker.cue_lamp.setTarget(self.source_picker.progressFraction(), self.reduced_motion);
+                }
+            },
             .select => {
                 if (self.source_picker.response) |resp| {
                     if (self.source_picker.selected_idx < resp.candidates.len) {
                         const cand = &resp.candidates[self.source_picker.selected_idx];
-                        const has_prog = !self.source_picker.is_playback_switch and
-                            !self.source_picker.skip_resume_prompt and
-                            if (self.source_picker.progress) |p| p.isResumable() else false;
-                        if (has_prog) {
-                            self.openResumePromptForStream(cand, self.source_picker.progress.?);
-                        } else {
-                            self.emitPlayStream(cand, false, false);
-                            self.closeSourcePicker();
-                        }
+                        const has_cue = self.source_picker.hasInlineCue();
+                        const from_beginning = has_cue and self.source_picker.start_fresh;
+                        const resume_confirmed = has_cue and !self.source_picker.start_fresh;
+                        self.emitPlayStream(cand, from_beginning, resume_confirmed);
+                        self.closeSourcePicker();
                     }
                 }
             },
@@ -4511,6 +4607,8 @@ pub const AppState = struct {
         self.source_picker.progress = progress;
         self.source_picker.is_playback_switch = is_playback_switch;
         self.source_picker.skip_resume_prompt = false;
+        self.source_picker.start_fresh = false;
+        self.source_picker.cue_lamp.snap(if (self.source_picker.hasInlineCue()) self.source_picker.progressFraction() else 0.0);
         self.source_picker.selected_idx = 0;
         self.source_picker.scroll_y.snap(0.0);
         if (self.source_picker.response) |*old| old.deinit(self.allocator);
@@ -4694,6 +4792,7 @@ pub const AppState = struct {
         self.backdrop_crossfade.step(dt, self.reduced_motion);
         self.source_picker.scroll_y.step(dt, self.reduced_motion);
         self.source_picker.overlay_alpha.step(dt, self.reduced_motion);
+        self.source_picker.cue_lamp.step(dt, self.reduced_motion);
         // Once the modal has fully faded past the draw cutoff, release stale target/response data.
         if (!self.source_picker.open and self.source_picker.overlay_alpha.value <= 0.02 and
             (self.source_picker.response != null or self.source_picker.title_len > 0 or
@@ -4704,8 +4803,17 @@ pub const AppState = struct {
             self.source_picker.clearData(self.allocator);
         }
         self.pairing.overlay_alpha.step(dt, self.reduced_motion);
+        self.resume_prompt.tween.stepFade(dt, self.reduced_motion);
         self.resume_prompt.overlay_alpha.step(dt, self.reduced_motion);
-        if (!self.resume_prompt.open and self.resume_prompt.overlay_alpha.value <= 0.02 and
+        self.resume_prompt.lamp_frac.step(dt, self.reduced_motion);
+        if (self.resume_prompt.open and self.resume_prompt.resolving) {
+            self.resume_prompt.resolving_secs += dt;
+            if (self.resume_prompt.resolving_secs >= REQUEST_TIMEOUT_SECS) {
+                self.closeResumePromptInternal(false, false);
+            }
+        }
+        if (!self.resume_prompt.open and self.resume_prompt.tween.progress <= 0.02 and
+            self.resume_prompt.overlay_alpha.value <= 0.02 and
             (self.resume_prompt.title_len > 0 or self.resume_prompt.media_id_len > 0 or self.resume_prompt.stream_id_len > 0))
         {
             self.resume_prompt.clearPayload();
@@ -4858,17 +4966,21 @@ pub const AppState = struct {
             self.up_next_tween.progress <= OVERLAY_VISIBLE_EPS and
             !self.source_picker.open and self.source_picker.overlay_alpha.value <= OVERLAY_VISIBLE_EPS and
             !self.pairing.open and self.pairing.overlay_alpha.value <= OVERLAY_VISIBLE_EPS and
-            !self.resume_prompt.open and self.resume_prompt.overlay_alpha.value <= OVERLAY_VISIBLE_EPS;
+            !self.resume_prompt.open and self.resume_prompt.tween.progress <= OVERLAY_VISIBLE_EPS and
+            self.resume_prompt.overlay_alpha.value <= OVERLAY_VISIBLE_EPS;
     }
 
     pub fn needsNextFrame(self: *const AppState) bool {
         if (self.feed_loading or self.series.loading or self.pairing.loading or
             self.episode_tray.loading_season != null or
             (self.trailer_active and !self.trailer_surface_ready) or self.trailer_dwelling or
-            self.osd_resume_pending or self.playback_stop_pending) return true;
+            self.osd_resume_pending or self.playback_stop_pending or
+            (self.resume_prompt.open and self.resume_prompt.resolving)) return true;
 
         if (!self.source_picker.scroll_y.isSettled() or !self.source_picker.overlay_alpha.isSettled() or
+            !self.source_picker.cue_lamp.isSettled() or
             !self.pairing.overlay_alpha.isSettled() or !self.resume_prompt.overlay_alpha.isSettled() or
+            !self.resume_prompt.tween.isSettled() or !self.resume_prompt.lamp_frac.isSettled() or
             !self.episode_tray.tween.isSettled() or !self.episode_tray.scroll_x.isSettled() or
             !self.up_next_tween.isSettled() or !self.post_episode.tween.isSettled() or
             (self.source_picker.open and self.source_picker.loading)) return true;
@@ -4943,7 +5055,7 @@ pub const AppState = struct {
         self.resume_prompt.episode = prog.episode;
         if (prog.season != null and prog.episode != null) {
             var sbuf: [64]u8 = undefined;
-            const sub = std.fmt.bufPrint(&sbuf, "S{d} E{d}", .{ prog.season.?, prog.episode.? }) catch "";
+            const sub = std.fmt.bufPrint(&sbuf, "S{d} · E{d}", .{ prog.season.?, prog.episode.? }) catch "";
             self.resume_prompt.setSubtitle(sub);
         }
         self.resume_prompt.position_secs = prog.position_secs;
@@ -4953,10 +5065,13 @@ pub const AppState = struct {
             null;
         self.resume_prompt.percent = prog.percent;
         self.resume_prompt.open = true;
+        self.resume_prompt.tween.set(true, self.reduced_motion);
         self.resume_prompt.overlay_alpha.setTarget(1.0, self.reduced_motion);
+        self.resume_prompt.lamp_frac.snap(self.resume_prompt.progressFraction());
         self.focus_zone = .resume_prompt;
         self.syncCaptionSafeRect();
         self.syncPlaybackOverlayState();
+        self.emitPreparePlay(item.id, prog.season, prog.episode);
     }
 
     fn openResumePromptForEpisode(self: *AppState, ep: *const types.EpisodeItem, prog: types.WatchProgress) void {
@@ -4969,9 +5084,9 @@ pub const AppState = struct {
         self.resume_prompt.setTitle(show_title);
         var sbuf: [256]u8 = undefined;
         const sub = if (ep.title.len > 0)
-            std.fmt.bufPrint(&sbuf, "S{d} E{d}  ·  {s}", .{ ep.season, ep.episode, ep.title }) catch ""
+            std.fmt.bufPrint(&sbuf, "S{d} · E{d}  ·  {s}", .{ ep.season, ep.episode, ep.title }) catch ""
         else
-            std.fmt.bufPrint(&sbuf, "S{d} E{d}", .{ ep.season, ep.episode }) catch "";
+            std.fmt.bufPrint(&sbuf, "S{d} · E{d}", .{ ep.season, ep.episode }) catch "";
         self.resume_prompt.setSubtitle(sub);
         self.resume_prompt.season = ep.season;
         self.resume_prompt.episode = ep.episode;
@@ -4982,44 +5097,13 @@ pub const AppState = struct {
             null;
         self.resume_prompt.percent = prog.percent;
         self.resume_prompt.open = true;
+        self.resume_prompt.tween.set(true, self.reduced_motion);
         self.resume_prompt.overlay_alpha.setTarget(1.0, self.reduced_motion);
+        self.resume_prompt.lamp_frac.snap(self.resume_prompt.progressFraction());
         self.focus_zone = .resume_prompt;
         self.syncCaptionSafeRect();
         self.syncPlaybackOverlayState();
-    }
-
-    fn openResumePromptForStream(self: *AppState, cand: *const types.StreamCandidate, prog: types.WatchProgress) void {
-        if (!self.resume_prompt.open) self.resume_prompt.return_zone = self.focus_zone;
-        self.resume_prompt.clearPayload();
-        self.resume_prompt.target = .play_stream;
-        self.resume_prompt.choice = .resume_play;
-        self.resume_prompt.setMediaId(self.source_picker.mediaId());
-        const picker_title = if (self.source_picker.title().len > 0) self.source_picker.title() else "Selected stream";
-        self.resume_prompt.setTitle(picker_title);
-        if (self.source_picker.subtitle().len > 0) {
-            self.resume_prompt.setSubtitle(self.source_picker.subtitle());
-        } else if (self.source_picker.season != null and self.source_picker.episode != null) {
-            var sbuf: [64]u8 = undefined;
-            const sub = std.fmt.bufPrint(&sbuf, "S{d} E{d}", .{ self.source_picker.season.?, self.source_picker.episode.? }) catch "";
-            self.resume_prompt.setSubtitle(sub);
-        }
-        self.resume_prompt.season = self.source_picker.season;
-        self.resume_prompt.episode = self.source_picker.episode;
-        self.resume_prompt.setStreamId(cand.id);
-        self.resume_prompt.setStreamUrl(cand.direct_url orelse "");
-        self.resume_prompt.setStreamTitle(self.source_picker.title());
-        var badge_buf: [160]u8 = undefined;
-        self.resume_prompt.setStreamBadge(formatStreamBadge(cand, &badge_buf));
-        self.resume_prompt.resolve_id = self.source_picker.resolve_id;
-        self.resume_prompt.position_secs = prog.position_secs;
-        self.resume_prompt.duration_secs = prog.duration_secs;
-        self.resume_prompt.percent = prog.percent;
-        self.resume_prompt.close_source_picker_on_confirm = true;
-        self.resume_prompt.open = true;
-        self.resume_prompt.overlay_alpha.setTarget(1.0, self.reduced_motion);
-        self.focus_zone = .resume_prompt;
-        self.syncCaptionSafeRect();
-        self.syncPlaybackOverlayState();
+        self.emitPreparePlay(self.series.mediaId(), ep.season, ep.episode);
     }
 
     fn openResumePromptForTrayEpisode(self: *AppState, q: *const types.PlaybackQueuePayload, ep: *const types.EpisodeItem, prog: types.WatchProgress) void {
@@ -5032,9 +5116,9 @@ pub const AppState = struct {
         self.resume_prompt.setTitle(show_title);
         var sbuf: [256]u8 = undefined;
         const sub = if (ep.title.len > 0)
-            std.fmt.bufPrint(&sbuf, "S{d} E{d}  ·  {s}", .{ q.loaded_season, ep.episode, ep.title }) catch ""
+            std.fmt.bufPrint(&sbuf, "S{d} · E{d}  ·  {s}", .{ q.loaded_season, ep.episode, ep.title }) catch ""
         else
-            std.fmt.bufPrint(&sbuf, "S{d} E{d}", .{ q.loaded_season, ep.episode }) catch "";
+            std.fmt.bufPrint(&sbuf, "S{d} · E{d}", .{ q.loaded_season, ep.episode }) catch "";
         self.resume_prompt.setSubtitle(sub);
         self.resume_prompt.season = q.loaded_season;
         self.resume_prompt.episode = ep.episode;
@@ -5045,19 +5129,42 @@ pub const AppState = struct {
             null;
         self.resume_prompt.percent = prog.percent;
         self.resume_prompt.close_episode_tray_on_confirm = true;
+        self.resume_prompt.reopen_episode_tray_on_cancel = self.episode_tray.open;
+        // Slide the Episode Tray out so The Cue takes the same lower-third band cleanly.
+        if (self.episode_tray.open) {
+            self.episode_tray.open = false;
+            self.episode_tray.tween.set(false, self.reduced_motion);
+        }
         self.resume_prompt.open = true;
+        self.resume_prompt.tween.set(true, self.reduced_motion);
         self.resume_prompt.overlay_alpha.setTarget(1.0, self.reduced_motion);
+        self.resume_prompt.lamp_frac.snap(self.resume_prompt.progressFraction());
         self.focus_zone = .resume_prompt;
         self.syncCaptionSafeRect();
         self.syncPlaybackOverlayState();
+        self.emitPreparePlay(q.series_id, q.loaded_season, ep.episode);
     }
 
     pub fn closeResumePrompt(self: *AppState) void {
+        self.closeResumePromptInternal(true, true);
+    }
+
+    fn closeResumePromptInternal(self: *AppState, restore_tray: bool, cancel_prepare: bool) void {
         const was_open = self.resume_prompt.open;
+        const should_restore_tray = restore_tray and self.resume_prompt.reopen_episode_tray_on_cancel;
         self.resume_prompt.open = false;
+        self.resume_prompt.resolving = false;
+        self.resume_prompt.resolving_secs = 0.0;
+        self.resume_prompt.reopen_episode_tray_on_cancel = false;
+        self.resume_prompt.tween.set(false, self.reduced_motion);
         self.resume_prompt.overlay_alpha.setTarget(0.0, self.reduced_motion);
         if (was_open) {
-            if (self.source_picker.open) {
+            if (cancel_prepare) self.emitCancelPreparePlay();
+            if (should_restore_tray) {
+                self.episode_tray.open = true;
+                self.episode_tray.tween.set(true, self.reduced_motion);
+                self.focus_zone = .playback_tray_episodes;
+            } else if (self.source_picker.open) {
                 self.focus_zone = .source_picker;
             } else if (self.episode_tray.open) {
                 self.focus_zone = .playback_tray_episodes;
@@ -5074,12 +5181,25 @@ pub const AppState = struct {
         self.syncPlaybackOverlayState();
     }
 
-    fn handleResumePromptDpad(self: *AppState, action: types.DpadAction) void {
+    fn handleResumePromptDpad(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
+        if (self.resume_prompt.resolving) {
+            if (action == .back) self.closeResumePromptInternal(true, true);
+            return;
+        }
         switch (action) {
-            .left, .up => self.resume_prompt.choice = .resume_play,
-            .right, .down => self.resume_prompt.choice = .start_fresh,
-            .select, .play_pause => self.confirmResumePrompt(),
-            .back => self.closeResumePrompt(),
+            // Timeline-true mapping: Left = head of reel (0:00), Right = saved mark. Up/Down ignored.
+            .left => {
+                self.resume_prompt.choice = .start_fresh;
+                self.resume_prompt.lamp_frac.setTarget(0.0, self.reduced_motion);
+            },
+            .right => {
+                self.resume_prompt.choice = .resume_play;
+                self.resume_prompt.lamp_frac.setTarget(self.resume_prompt.progressFraction(), self.reduced_motion);
+            },
+            .select, .play_pause => {
+                if (!is_repeat) self.confirmResumePrompt();
+            },
+            .back => self.closeResumePromptInternal(true, true),
             else => {},
         }
     }
@@ -5088,7 +5208,6 @@ pub const AppState = struct {
         const start_fresh = self.resume_prompt.choice == .start_fresh;
         const resume_confirmed = !start_fresh;
         const target = self.resume_prompt.target;
-        const close_picker = self.resume_prompt.close_source_picker_on_confirm;
         const close_tray = self.resume_prompt.close_episode_tray_on_confirm;
 
         var media_buf: [96]u8 = undefined;
@@ -5098,23 +5217,29 @@ pub const AppState = struct {
 
         var sid_buf: [256]u8 = undefined;
         const stream_id = sid_buf[0..copyClipped(&sid_buf, self.resume_prompt.streamId())];
-        var url_buf: [4096]u8 = undefined;
-        const stream_url = url_buf[0..copyClipped(&url_buf, self.resume_prompt.streamUrl())];
-        var stitle_buf: [256]u8 = undefined;
-        const stream_title = stitle_buf[0..copyClipped(&stitle_buf, self.resume_prompt.streamTitle())];
-        var badge_buf: [160]u8 = undefined;
-        const stream_badge = badge_buf[0..copyClipped(&badge_buf, self.resume_prompt.streamBadge())];
-        const resolve_id = self.resume_prompt.resolve_id;
 
-        self.closeResumePrompt();
+        // Keep The Cue strip mounted in its resolving state ("Finding the best stream…") so it
+        // hands off directly to the OSD scrub bar when playback starts (Back still cancels).
+        self.resume_prompt.resolving = true;
+        self.resume_prompt.resolving_secs = 0.0;
+        self.resume_prompt.reopen_episode_tray_on_cancel = false;
 
         switch (target) {
             .play_media => {
                 self.emitPlayMediaRaw(media_id, season, episode, start_fresh, resume_confirmed, if (stream_id.len > 0) stream_id else null);
             },
             .play_stream => {
+                // Source Picker now uses its inline cue row; keep fallback safe if ever reached.
+                var url_buf: [4096]u8 = undefined;
+                const stream_url = url_buf[0..copyClipped(&url_buf, self.resume_prompt.streamUrl())];
+                var stitle_buf: [256]u8 = undefined;
+                const stream_title = stitle_buf[0..copyClipped(&stitle_buf, self.resume_prompt.streamTitle())];
+                var badge_buf: [160]u8 = undefined;
+                const stream_badge = badge_buf[0..copyClipped(&badge_buf, self.resume_prompt.streamBadge())];
+                const resolve_id = self.resume_prompt.resolve_id;
+                self.closeResumePromptInternal(false, false);
                 self.emitPlayStreamRaw(media_id, season, episode, stream_id, stream_url, stream_title, stream_badge, resolve_id, start_fresh, resume_confirmed);
-                if (close_picker and self.source_picker.open) self.closeSourcePicker();
+                if (self.source_picker.open) self.closeSourcePicker();
             },
             .play_next_episode => {
                 if (season != null and episode != null) {
@@ -5129,6 +5254,23 @@ pub const AppState = struct {
                 self.syncPlaybackOverlayState();
             },
         }
+    }
+
+    fn emitPreparePlay(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16) void {
+        if (media_id.len == 0) return;
+        var buf: [512]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"prepare_play\",\"media_id\":") catch return;
+        std.json.encodeJsonString(media_id, .{}, w) catch return;
+        if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
+        if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
+    }
+
+    fn emitCancelPreparePlay(self: *AppState) void {
+        self.pushCommand("{\"cmd\":\"cancel_prepare_play\"}");
     }
 
     // =============================================================================

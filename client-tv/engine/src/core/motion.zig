@@ -14,6 +14,12 @@ pub const Spring = struct {
         return .{ .value = initial, .target = initial, .velocity = 0.0 };
     }
 
+    pub fn snap(self: *Spring, v: f32) void {
+        self.value = v;
+        self.target = v;
+        self.velocity = 0.0;
+    }
+
     pub fn setTarget(self: *Spring, new_target: f32, reduced_motion: bool) void {
         self.target = new_target;
         if (reduced_motion) {

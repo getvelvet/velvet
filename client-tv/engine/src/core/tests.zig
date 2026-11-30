@@ -583,16 +583,21 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     defer app.deinit();
     try app.setHomeJson(MULTI_SECTION_JSON);
 
-    // Continue Watching short OK opens Resume / Start Fresh prompt; confirming default Resume emits play_media
+    // Continue Watching short OK opens The Cue (and emits prepare_play); confirming default Resume enters resolving & emits play_media
     app.onDpad(.select);
     try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(!app.resume_prompt.resolving);
     try std.testing.expectEqual(types.FocusZone.resume_prompt, app.focus_zone);
     try std.testing.expectEqual(state.ResumePromptChoice.resume_play, app.resume_prompt.choice);
     drainCmds(&app);
     app.onDpad(.select);
-    try std.testing.expect(!app.resume_prompt.open);
-    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(app.resume_prompt.resolving);
     try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"movie:1\",\"resume_confirmed\":true}");
+    // Shell closes The Cue once launch completes or cancels
+    try app.setResumePromptJson("{\"close\":true}");
+    try std.testing.expect(!app.resume_prompt.open);
+    drainCmds(&app);
 
     // Long-press opens the Detail & Trailer sheet with a framed, muted auto-trailer
     app.onDpad(.long_select);
@@ -630,7 +635,7 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
 
-    // TV Continue Watching: OK prompts Resume vs Start Fresh for S2E1; detail "Episodes" opens the series and Back returns to the sheet
+    // TV Continue Watching: OK prompts Resume vs From Beginning for S2 · E1; detail "Episodes" opens the series and Back returns to the sheet
     app.onDpad(.left);
     app.onDpad(.down);
     app.onDpad(.select);
@@ -640,12 +645,14 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     app.onDpad(.select);
     try std.testing.expect(app.resume_prompt.open);
-    try std.testing.expectEqualStrings("S2 E1", app.resume_prompt.subtitle());
+    try std.testing.expectEqualStrings("S2 · E1", app.resume_prompt.subtitle());
     drainCmds(&app);
     app.onDpad(.select);
-    try std.testing.expect(!app.resume_prompt.open);
-    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(app.resume_prompt.resolving);
     try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"series:105248\",\"season\":2,\"episode\":1,\"resume_confirmed\":true}");
+    try app.setResumePromptJson("{\"close\":true}");
+    drainCmds(&app);
     app.onDpad(.long_select);
     drainCmds(&app);
     const tv_acts = app.detailActions(&abuf);
@@ -2946,42 +2953,72 @@ test "resume prompt: Browse/Continue Watching supports Resume, Start Fresh, Back
     ;
     try app.setHomeJson(home);
 
-    // 1. In-progress movie: OK opens prompt; Back cancels without emitting play_media
+    // 1. In-progress movie: OK opens The Cue and emits prepare_play; Back cancels and emits cancel_prepare_play without play_media
+    drainCmds(&app);
     app.onDpad(.select);
     try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(!app.resume_prompt.resolving);
     try std.testing.expectEqual(types.FocusZone.resume_prompt, app.focus_zone);
     try std.testing.expectEqual(state.ResumePromptChoice.resume_play, app.resume_prompt.choice);
     try std.testing.expectEqualStrings("In Progress", app.resume_prompt.title());
     try std.testing.expectEqual(@as(f64, 1846.0), app.resume_prompt.position_secs);
-    drainCmds(&app);
+    var saw_prepare = false;
+    while (app.popCommand()) |cmd| {
+        defer alloc.free(cmd);
+        if (std.mem.indexOf(u8, cmd, "{\"cmd\":\"prepare_play\",\"media_id\":\"movie:1\"}") != null) saw_prepare = true;
+    }
+    try std.testing.expect(saw_prepare);
+
     app.onDpad(.back);
     try std.testing.expect(!app.resume_prompt.open);
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
-    // Only overlay-state update emitted, no play_media
+    var saw_cancel_prepare = false;
     while (app.popCommand()) |cmd| {
         defer alloc.free(cmd);
         try std.testing.expect(std.mem.indexOf(u8, cmd, "\"cmd\":\"play_media\"") == null);
+        if (std.mem.indexOf(u8, cmd, "{\"cmd\":\"cancel_prepare_play\"}") != null) saw_cancel_prepare = true;
     }
+    try std.testing.expect(saw_cancel_prepare);
 
-    // 2. Re-open, toggle right -> Start Fresh -> emits start_from_beginning:true
+    // 2. Re-open, timeline-true Left -> From Beginning (Up/Down ignored), Rewind/FF work; OK enters resolving & emits start_from_beginning:true
     app.onDpad(.select);
     try std.testing.expect(app.resume_prompt.open);
-    app.onDpad(.right);
+    app.onDpad(.up);
+    app.onDpad(.down);
+    try std.testing.expectEqual(state.ResumePromptChoice.resume_play, app.resume_prompt.choice);
+    app.onDpad(.left);
+    try std.testing.expectEqual(state.ResumePromptChoice.start_fresh, app.resume_prompt.choice);
+    app.onSeekInput(1, false); // FF -> Resume
+    try std.testing.expectEqual(state.ResumePromptChoice.resume_play, app.resume_prompt.choice);
+    app.onSeekInput(-1, false); // Rewind -> From Beginning
     try std.testing.expectEqual(state.ResumePromptChoice.start_fresh, app.resume_prompt.choice);
     drainCmds(&app);
+    // Held repeat on Select is ignored so accidental key repeat never confirms
+    app.onDpadRepeat(.select, true);
+    try std.testing.expect(!app.resume_prompt.resolving);
     app.onDpad(.select);
-    try std.testing.expect(!app.resume_prompt.open);
-    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(app.resume_prompt.resolving);
     try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"movie:1\",\"start_from_beginning\":true}");
+    // Playback starting hands off cleanly and closes The Cue
+    app.setPlaybackState(true, false, 1.0, 6000.0, "In Progress", "4K");
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
 
-    // 3. Re-open via play_pause, confirm default Resume -> emits resume_confirmed:true
+    // 3. Re-open via play_pause, confirm default Resume -> emits resume_confirmed:true; Back during resolving cancels cleanly
     app.onDpad(.play_pause);
     try std.testing.expect(app.resume_prompt.open);
     drainCmds(&app);
     app.onDpad(.play_pause);
-    try std.testing.expect(!app.resume_prompt.open);
-    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(app.resume_prompt.resolving);
     try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"movie:1\",\"resume_confirmed\":true}");
+    app.onDpad(.back);
+    try std.testing.expect(!app.resume_prompt.open);
+    try expectCmd(&app, "{\"cmd\":\"cancel_prepare_play\"}");
+    drainCmds(&app);
 
     // 4. Barely started (<= 30s) skips prompt and plays immediately
     app.onDpad(.right);
@@ -3019,17 +3056,20 @@ test "resume prompt: Series episodes prompt for in-progress episode and skip wat
     // pickInitialEpisode selects S2 E2 (40% in progress)
     try std.testing.expectEqual(@as(usize, 1), app.episode_idx);
 
-    // Selecting S2 E2 opens Resume / Start Fresh modal with episode subtitle
+    // Selecting S2 E2 opens The Cue with canonical episode subtitle and emits prepare_play
     app.onDpad(.select);
     try std.testing.expect(app.resume_prompt.open);
-    try std.testing.expectEqualStrings("S2 E2  ·  Ep Two", app.resume_prompt.subtitle());
-    app.onDpad(.right); // Start Fresh
+    try std.testing.expectEqualStrings("S2 · E2  ·  Ep Two", app.resume_prompt.subtitle());
+    app.onDpad(.left); // Timeline-true Left -> From Beginning
     drainCmds(&app);
     app.onDpad(.select);
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(app.resume_prompt.resolving);
+    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"series:105248\",\"season\":2,\"episode\":2,\"start_from_beginning\":true}");
+    // Shell closes The Cue (e.g. after playback ends or fails) -> focus returns to series_episodes
+    try app.setResumePromptJson("{\"close\":true}");
     try std.testing.expect(!app.resume_prompt.open);
     try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
-    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
-    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"series:105248\",\"season\":2,\"episode\":2,\"start_from_beginning\":true}");
 
     // Moving to unwatched S2 E3 plays directly without prompting
     app.onDpad(.down);
@@ -3039,7 +3079,7 @@ test "resume prompt: Series episodes prompt for in-progress episode and skip wat
     try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"series:105248\",\"season\":2,\"episode\":3}");
 }
 
-test "resume prompt: Source Picker prompts for progress, Back returns to picker, OSD switch and unsolicited fallback skip prompt" {
+test "resume prompt: Source Picker uses inline two-stop cue row instead of stacking a second modal" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);
     defer app.deinit();
@@ -3057,44 +3097,46 @@ test "resume prompt: Source Picker prompts for progress, Back returns to picker,
         \\ "candidates":[{"id":"s-1","provider":"t","raw_title":"Film 4K","direct_url":"https://cdn/a.mkv","size_bytes":1000,"seeders":50,"cached":true,"parsed":{"resolution":2160,"codec":"HEVC","hdr":"DV","audio":"AC3","channels":"5.1"},"score":900,"optical_badge":"optical_native"}]}
     );
 
-    // Picking the source opens Resume Prompt over Source Picker
-    app.onDpad(.select);
-    try std.testing.expect(app.resume_prompt.open);
-    try std.testing.expect(app.source_picker.open);
-    try std.testing.expectEqual(types.FocusZone.resume_prompt, app.focus_zone);
-
-    // Back closes ONLY the Resume Prompt and returns to Source Picker
-    app.onDpad(.back);
-    try std.testing.expect(!app.resume_prompt.open);
-    try std.testing.expect(app.source_picker.open);
-    try std.testing.expectEqual(types.FocusZone.source_picker, app.focus_zone);
-
-    // Pick again -> Start Fresh -> emits play_stream with start_from_beginning:true and closes Source Picker
-    app.onDpad(.select);
+    // Inline cue row is active (defaulting to Resume); Left toggles to From Beginning, Right back to Resume
+    try std.testing.expect(app.source_picker.hasInlineCue());
+    try std.testing.expect(!app.source_picker.start_fresh);
+    app.onDpad(.left);
+    try std.testing.expect(app.source_picker.start_fresh);
     app.onDpad(.right);
+    try std.testing.expect(!app.source_picker.start_fresh);
+    app.onDpad(.left);
+    try std.testing.expect(app.source_picker.start_fresh);
+
+    // Selecting the source plays immediately with start_from_beginning:true (NO second modal stacked over picker)
     drainCmds(&app);
     app.onDpad(.select);
     try std.testing.expect(!app.resume_prompt.open);
     try std.testing.expect(!app.source_picker.open);
-    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
     const cmd = app.popCommand() orelse return error.ExpectedPlayStream;
     defer alloc.free(cmd);
     try std.testing.expect(std.mem.indexOf(u8, cmd, "\"cmd\":\"play_stream\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cmd, "\"start_from_beginning\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, cmd, "\"resolve_id\":11") != null);
 
-    // 2. Unsolicited play_media fallback picker skips Resume Prompt (choice was already made)
+    // 2. Unsolicited play_media fallback picker hides inline cue and silently closes a resolving Cue
+    app.onDpad(.back); // close Detail
+    app.onDpad(.select); // open The Cue on movie:1
+    app.onDpad(.select); // confirm -> resolving
+    try std.testing.expect(app.resume_prompt.open and app.resume_prompt.resolving);
     try app.setStreamsJson(
         \\{"media_id":"movie:1","title":"Continue Film","resolve_id":12,"unsolicited":true,"resume_secs":1800.0,"elapsed_ms":100,
         \\ "candidates":[{"id":"s-2","provider":"t","raw_title":"Film 4K","direct_url":"https://cdn/b.mkv","size_bytes":1000,"seeders":50,"cached":true,"parsed":{"resolution":2160,"codec":"HEVC","hdr":"SDR","audio":"AC3","channels":"5.1"},"score":800,"optical_badge":"optical_native"}]}
     );
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expect(app.source_picker.open);
+    try std.testing.expect(!app.source_picker.hasInlineCue());
     drainCmds(&app);
     app.onDpad(.select);
     try std.testing.expect(!app.resume_prompt.open);
     try std.testing.expect(!app.source_picker.open);
     try expectCmd(&app, "\"cmd\":\"play_stream\"");
 
-    // 3. Switching sources from Playback OSD skips Resume Prompt
+    // 3. Switching sources from Playback OSD hides inline cue
     app.setPlaybackState(true, false, 1800.0, 6000.0, "Continue Film", "4K");
     app.onDpad(.down); // play_pause
     app.onDpad(.right); // subtitles
@@ -3104,9 +3146,10 @@ test "resume prompt: Source Picker prompts for progress, Back returns to picker,
     try std.testing.expect(app.source_picker.open);
     try std.testing.expect(app.source_picker.is_playback_switch);
     try app.setStreamsJson(
-        \\{"media_id":"movie:1","title":"Continue Film","request_id":2,"resolve_id":13,"unsolicited":false,"elapsed_ms":90,
+        \\{"media_id":"movie:1","title":"Continue Film","request_id":2,"resolve_id":13,"unsolicited":false,"resume_secs":1800.0,"elapsed_ms":90,
         \\ "candidates":[{"id":"s-3","provider":"t","raw_title":"Film 4K Alt","direct_url":"https://cdn/c.mkv","size_bytes":1000,"seeders":50,"cached":true,"parsed":{"resolution":2160,"codec":"HEVC","hdr":"SDR","audio":"AC3","channels":"5.1"},"score":800,"optical_badge":"optical_native"}]}
     );
+    try std.testing.expect(!app.source_picker.hasInlineCue());
     drainCmds(&app);
     app.onDpad(.select);
     try std.testing.expect(!app.resume_prompt.open);
@@ -3114,7 +3157,7 @@ test "resume prompt: Source Picker prompts for progress, Back returns to picker,
     try expectCmd(&app, "\"cmd\":\"play_stream\"");
 }
 
-test "resume prompt: Episode Tray prompts for in-progress episode and periodic playback ticks preserve prompt focus" {
+test "resume prompt: Episode Tray slides out for The Cue, restores on Back, and hands off on new episode" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);
     defer app.deinit();
@@ -3132,30 +3175,59 @@ test "resume prompt: Episode Tray prompts for in-progress episode and periodic p
         \\ "next_episode":null}
     );
 
-    // Open Episode Tray (Down -> play_pause pill, Down -> Episode Tray) -> move left to Ep 6 (in progress) -> OK opens Resume Prompt
+    // Open Episode Tray -> move left to Ep 6 (in progress) -> OK slides Episode Tray out and opens The Cue
     app.onDpad(.down); // scrub -> play_pause
     app.onDpad(.down); // play_pause -> Episode Tray
     try std.testing.expect(app.episode_tray.open);
     app.onDpad(.left); // focus Ep 6
     app.onDpad(.select);
     try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(!app.episode_tray.open);
     try std.testing.expectEqual(types.FocusZone.resume_prompt, app.focus_zone);
     try std.testing.expect(!app.transparentPlayback());
 
-    // Periodic ExoPlayer state updates & seek keys must NOT hijack focus while prompt is open
+    // Back restores Episode Tray cleanly
+    app.onDpad(.back);
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expect(app.episode_tray.open);
+    try std.testing.expectEqual(types.FocusZone.playback_tray_episodes, app.focus_zone);
+
+    // Re-open The Cue on Ep 6: periodic ExoPlayer ticks must NOT hijack focus; FF/Rewind switch stops
+    app.onDpad(.select);
     app.setPlaybackState(true, false, 122.0, 3000.0, "The Salt Line", "4K");
+    app.onSeekInput(-1, false);
+    try std.testing.expectEqual(state.ResumePromptChoice.start_fresh, app.resume_prompt.choice);
     app.onSeekInput(1, false);
+    try std.testing.expectEqual(state.ResumePromptChoice.resume_play, app.resume_prompt.choice);
     try std.testing.expect(app.resume_prompt.open);
     try std.testing.expectEqual(types.FocusZone.resume_prompt, app.focus_zone);
 
-    // Confirm Resume -> emits play_next_episode with start_from_beginning:false, resume_confirmed:true
+    // Confirm Resume -> enters resolving and emits play_next_episode with start_from_beginning:false, resume_confirmed:true
     drainCmds(&app);
     app.onDpad(.select);
-    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(app.resume_prompt.resolving);
     try std.testing.expect(!app.episode_tray.open);
-    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\"");
-    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
     try expectCmd(&app, "{\"cmd\":\"play_next_episode\",\"media_id\":\"series:77\",\"season\":1,\"episode\":6,\"mark_current_watched\":false,\"start_from_beginning\":false,\"resume_confirmed\":true}");
+
+    // Periodic tick of old Ep 7 does NOT prematurely dismiss resolving Cue
+    app.setPlaybackState(true, false, 124.0, 3000.0, "The Salt Line", "4K");
+    try std.testing.expect(app.resume_prompt.open and app.resume_prompt.resolving);
+
+    // New Ep 6 queue arrives -> hands off cleanly and closes The Cue
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:77","show_title":"The Salt Line","is_anime":false,
+        \\ "current_season":1,"current_episode":6,"episode_title":"What the Water Keeps","credits_window_secs":75.0,"ended":false,
+        \\ "seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":2}],
+        \\ "loaded_season":1,
+        \\ "episodes":[
+        \\   {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"progress":{"position_secs":1200,"duration_secs":3060,"percent":39.2,"watched":false}},
+        \\   {"season":1,"episode":7,"title":"Lamp Room","overview":"","runtime_mins":53,"progress":null}
+        \\ ],
+        \\ "next_episode":null}
+    );
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
 }
 
 test "resume prompt: shell setResumePromptJson preserves stream_id and closes idempotently" {
@@ -3175,13 +3247,13 @@ test "resume prompt: shell setResumePromptJson preserves stream_id and closes id
     try std.testing.expect(!app.resume_prompt.open);
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
 
-    // Reopen and confirm Start Fresh -> echoes stream_id back to shell
+    // Reopen and confirm From Beginning (Left) -> echoes stream_id back to shell and stays resolving until closed
     try app.setResumePromptJson(
         \\{"media_id":"movie:99","title":"Remote Film","stream_id":"st-remote-7","position_secs":2400.0,"duration_secs":7200.0,"percent":33.3}
     );
-    app.onDpad(.right);
+    app.onDpad(.left);
     drainCmds(&app);
     app.onDpad(.select);
-    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try std.testing.expect(app.resume_prompt.open and app.resume_prompt.resolving);
     try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"movie:99\",\"stream_id\":\"st-remote-7\",\"start_from_beginning\":true}");
 }

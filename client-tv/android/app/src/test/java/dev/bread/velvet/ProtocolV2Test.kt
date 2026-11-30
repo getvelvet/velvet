@@ -239,6 +239,14 @@ class ProtocolV2Test {
             parse("""{"cmd":"play_media","media_id":"movie:1","resume_confirmed":true,"stream_id":"st-9"}"""),
         )
         assertEquals(
+            EngineCommand.PreparePlay("series:77", 1, 6),
+            parse("""{"cmd":"prepare_play","media_id":"series:77","season":1,"episode":6}"""),
+        )
+        assertEquals(
+            EngineCommand.CancelPreparePlay,
+            parse("""{"cmd":"cancel_prepare_play"}"""),
+        )
+        assertEquals(
             EngineCommand.PlayStream("http://x/v.mkv", "Film", "4K", "st-1", 42L, startFromBeginning = true, resumeConfirmed = false),
             parse("""{"cmd":"play_stream","url":"http://x/v.mkv","title":"Film","badge":"4K","stream_id":"st-1","resolve_id":42,"start_from_beginning":true}"""),
         )
@@ -261,6 +269,10 @@ class ProtocolV2Test {
         assertEquals("st-remote", prompt.getString("stream_id"))
         assertEquals(1846.0, prompt.getDouble("position_secs"), 0.001)
         assertEquals(7260.0, prompt.getDouble("duration_secs"), 0.001)
+
+        val epCtx = PlayContext("series:77", "series", "The Glass Coast", 1, 6, null)
+        val epPrompt = JSONObject(EnginePayloads.resumePrompt(epCtx))
+        assertEquals("S1 · E6", epPrompt.getString("subtitle"))
 
         val stamped = JSONObject(
             StreamPayloads.prepareForEngine(

@@ -469,7 +469,7 @@ pub const VelvetUi = struct {
         if (app.pairing.open or app.pairing.overlay_alpha.value > core.state.OVERLAY_VISIBLE_EPS) {
             self.buildPairingModal(app);
         }
-        if (app.resume_prompt.open or app.resume_prompt.overlay_alpha.value > core.state.OVERLAY_VISIBLE_EPS) {
+        if (app.resume_prompt.open or app.resume_prompt.tween.progress > core.state.OVERLAY_VISIBLE_EPS) {
             self.buildResumePromptModal(app);
         }
 
@@ -2707,6 +2707,8 @@ pub const VelvetUi = struct {
     // =========================================================================
     fn buildSourcePickerModal(self: *VelvetUi, app: *const core.AppState) void {
         const a = app.source_picker.overlay_alpha.value;
+        const has_cue = app.source_picker.hasInlineCue();
+        const list_h: f32 = 492.0;
         open(.{
             .layout = .{
                 .sizing = fixed(theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT),
@@ -2717,9 +2719,9 @@ pub const VelvetUi = struct {
         });
         open(.{
             .layout = .{
-                .sizing = fixed(1340, 710),
+                .sizing = fixed(1340, if (has_cue) 776 else 710),
                 .padding = .{ .left = 36, .right = 36, .top = 30, .bottom = 26 },
-                .childGap = 18,
+                .childGap = if (has_cue) 14 else 18,
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             },
             .backgroundColor = theme.rgba(24, 19, 16, 245.0 * a),
@@ -2741,10 +2743,15 @@ pub const VelvetUi = struct {
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } }, .backgroundColor = theme.fade(theme.COLOR_DIVIDER, a) });
         close();
 
-        // Ranked rows — strictly bounded & clipped (1268x492)
+        // Inline two-stop starting-point cue row (Fable 5.2): Left/Right picks From Beginning vs Resume without stacking a second modal
+        if (has_cue) {
+            self.buildSourcePickerCueRow(app, a);
+        }
+
+        // Ranked rows — strictly bounded & clipped
         open(.{
             .layout = .{
-                .sizing = fixed(1268, 492),
+                .sizing = fixed(1268, list_h),
                 .padding = .{ .left = 4, .right = 4, .top = 6, .bottom = 6 },
                 .childGap = 12,
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
@@ -2759,7 +2766,7 @@ pub const VelvetUi = struct {
             const pitch = S.SOURCE_ROW_PITCH;
             const scroll = app.source_picker.scroll_y.value;
             const first = @min(max_rows, @as(usize, @intFromFloat(@max(0.0, @floor(scroll / pitch) - 1.0))));
-            const last = @min(max_rows, @as(usize, @intFromFloat(@ceil((scroll + 492.0 - 6.0) / pitch) + 1.0)));
+            const last = @min(max_rows, @as(usize, @intFromFloat(@ceil((scroll + list_h - 6.0) / pitch) + 1.0)));
             if (first > 0) space(1, @as(f32, @floatFromInt(first)) * pitch - 12.0);
             for (resp.candidates[first..last], first..) |*cand, idx| self.sourceRow(cand, idx == app.source_picker.selected_idx, a);
         } else if (app.source_picker.load_failed) {
@@ -2769,137 +2776,385 @@ pub const VelvetUi = struct {
         }
         close();
 
-        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
-        text("Up / Down Choose   ·   OK Play   ·   Back Close", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, a), 28);
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() }, .childGap = 8, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
+        text("Up / Down", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+        text("Choose", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+        if (has_cue) {
+            dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_HINT);
+            text("Left / Right", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+            text("Starting point", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+        }
+        dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_HINT);
+        text("OK", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+        text("Play", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+        dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_HINT);
+        text("Back", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+        text("Close", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
         close();
         close();
         close();
     }
 
+    fn buildSourcePickerCueRow(self: *VelvetUi, app: *const core.AppState, a: f32) void {
+        const sp = &app.source_picker;
+        const p = sp.progress orelse return;
+        const fresh = sp.start_fresh;
+        const saved_frac = sp.progressFraction();
+        const lamp_frac = std.math.clamp(sp.cue_lamp.value, 0.0, 1.0);
+        const track_w: f32 = 440.0;
+
+        open(.{
+            .layout = .{
+                .sizing = fixed(1268, 56),
+                .padding = .{ .left = 20, .right = 20 },
+                .childGap = 16,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = theme.rgba(242, 239, 234, 14.0 * a),
+            .cornerRadius = clay_wrap.cornerRadius(12),
+            .border = .{ .color = theme.withAlpha(theme.COLOR_ACCENT, 58.0 * a), .width = clay_wrap.borderAll(1) },
+        });
+
+        microCaps("START", theme.fade(theme.COLOR_ACCENT, a));
+        text("0:00", if (fresh) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(if (fresh) theme.COLOR_INK else theme.COLOR_PEWTER, a), 28);
+
+        // Two-stop inline track (440x24)
+        open(.{ .layout = .{ .sizing = fixed(track_w, 24), .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
+        // Groove
+        open(.{
+            .layout = .{ .sizing = fixed(track_w, 4) },
+            .backgroundColor = theme.fade(theme.COLOR_BASALT, a),
+            .cornerRadius = clay_wrap.cornerRadius(2),
+        });
+        close();
+        // Ghost saved bar
+        const saved_w = @max(4.0, track_w * saved_frac);
+        open(.{
+            .layout = .{ .sizing = fixed(saved_w, 4) },
+            .floating = .{ .offset = .{ .x = 0, .y = 10 }, .zIndex = 62, .attachTo = clay.CLAY_ATTACH_TO_PARENT },
+            .backgroundColor = theme.withAlpha(theme.COLOR_ACCENT, 70.0 * a),
+            .cornerRadius = clay_wrap.cornerRadius(2),
+        });
+        close();
+        // Live champagne fill
+        if (lamp_frac > 0.005) {
+            const fill_w = @min(track_w, @max(4.0, track_w * lamp_frac));
+            open(.{
+                .layout = .{ .sizing = fixed(fill_w, 4) },
+                .floating = .{ .offset = .{ .x = 0, .y = 10 }, .zIndex = 63, .attachTo = clay.CLAY_ATTACH_TO_PARENT },
+                .backgroundColor = theme.fade(theme.COLOR_ACCENT, a),
+                .cornerRadius = clay_wrap.cornerRadius(2),
+            });
+            close();
+        }
+        // Head stop (0:00)
+        self.cueStopDot(0.0, 12.0, fresh, false, a, 64, true);
+        // Saved stop
+        self.cueStopDot(track_w * saved_frac, 12.0, !fresh, true, a, 64, true);
+        close();
+
+        // Active starting point readout + live Ends at
+        var pos_buf: [16]u8 = undefined;
+        var end_buf: [16]u8 = undefined;
+        const active_label: []const u8 = if (fresh)
+            "From Beginning"
+        else if (p.position_secs > 0.0)
+            self.fmt("Resume · {s}", .{self.dupeStr(core.clock.formatDurationSecs(@floatCast(p.position_secs), &pos_buf))})
+        else
+            self.fmt("Resume · {d}%", .{@as(u32, @intFromFloat(@round(std.math.clamp(p.percent, 0.0, 100.0))))});
+        text(active_label, theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_ACCENT, a), 28);
+
+        growX();
+        const mins_opt = if (fresh) sp.totalMins() else sp.remainingMins();
+        if (mins_opt) |mins| {
+            const ends_str = self.dupeStr(app.clock.formatEndsAt12(mins, &end_buf));
+            const dur_label = if (fresh)
+                (if (mins >= 60) self.fmt("{d}h {d}m", .{ mins / 60, mins % 60 }) else self.fmt("{d}m", .{mins}))
+            else
+                (if (mins >= 60) self.fmt("{d}h {d}m left", .{ mins / 60, mins % 60 }) else self.fmt("{d}m left", .{mins}));
+            text(dur_label, theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+            dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_HINT);
+            text(self.fmt("Ends at {s}", .{ends_str}), theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+        }
+        close();
+    }
+
+    /// SDF stop dot (solid champagne with lamp glow when lit; hollow obsidian ring when resting).
+    fn cueStopDot(self: *VelvetUi, cx: f32, cy: f32, lit: bool, champagne_ring: bool, a: f32, z: i16, attach_parent: bool) void {
+        const size: f32 = if (lit) 18.0 else 14.0;
+        const rad: f32 = size * 0.5;
+        const pill = custom.CustomElement{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
+            .fill_top = if (lit) .{ theme.RGB_ACCENT[0], theme.RGB_ACCENT[1], theme.RGB_ACCENT[2], a } else .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], a },
+            .fill_bottom = if (lit) .{ theme.RGB_ACCENT[0], theme.RGB_ACCENT[1], theme.RGB_ACCENT[2], a } else .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], a },
+            .border_color = if (lit) .{ 0, 0, 0, 0 } else if (champagne_ring) .{ theme.RGB_ACCENT[0], theme.RGB_ACCENT[1], theme.RGB_ACCENT[2], 0.90 * a } else .{ theme.N_PEWTER[0], theme.N_PEWTER[1], theme.N_PEWTER[2], 0.85 * a },
+            .border_width = if (lit) 0.0 else 2.0,
+            .glow_color = theme.RGB_ACCENT,
+            .glow_strength = if (lit) 0.22 * a else 0.0,
+            .glow_spread = 14.0,
+            .corner_radius = rad,
+            .fill_fraction = 0.0,
+            .fill_accent = .{ 0, 0, 0, 0 },
+        } } };
+        open(.{
+            .layout = .{ .sizing = fixed(size, size) },
+            .floating = .{
+                .offset = .{ .x = cx - rad, .y = cy - rad },
+                .zIndex = z,
+                .attachTo = if (attach_parent) clay.CLAY_ATTACH_TO_PARENT else clay.CLAY_ATTACH_TO_ROOT,
+            },
+            .custom = .{ .customData = self.allocCustom(pill) },
+        });
+        close();
+    }
+
     // =========================================================================
-    // RESUME / START FRESH MODAL (when starting a stream with saved progress)
+    // "THE CUE" — LOWER-THIRD TWO-STOP TIMELINE (Fable 5.2 + <18% stepped bridge)
     // =========================================================================
     fn buildResumePromptModal(self: *VelvetUi, app: *const core.AppState) void {
         const rp = &app.resume_prompt;
-        const a = rp.overlay_alpha.value;
-        const modal_w: f32 = 760.0;
-        const inner_w: f32 = modal_w - 84.0; // 42px horizontal padding each side
+        const t = rp.tween.eased();
+        if (t <= core.state.OVERLAY_VISIBLE_EPS) return;
+        const a = t;
+        const rise_y: f32 = if (app.reduced_motion) 0.0 else (1.0 - t) * 16.0;
+        const fresh = rp.choice == .start_fresh;
+        const saved_frac = rp.progressFraction();
+        const lamp_frac = std.math.clamp(rp.lamp_frac.value, 0.0, 1.0);
 
+        // Scrims: zero center-screen obstruction during live playback; soft 36% recession outside playback.
+        const top_alpha: f32 = if (app.playback.active) 0.0 else 0.36 * a;
+        if (top_alpha > 0.005) {
+            open(.{
+                .layout = .{ .sizing = fixed(theme.VIRTUAL_WIDTH, 580.0) },
+                .backgroundColor = theme.rgba(10, 9, 8, 255.0 * top_alpha),
+                .floating = rootFloat(0, 0, 68),
+            });
+            close();
+        }
+        self.scrim(
+            0,
+            580.0,
+            theme.VIRTUAL_WIDTH,
+            180.0,
+            .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], top_alpha },
+            .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.99 * a },
+            false,
+            68,
+        );
         open(.{
-            .layout = .{
-                .sizing = fixed(theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT),
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
-            },
-            .backgroundColor = theme.rgba(10, 9, 8, 214.0 * a),
-            .floating = rootFloat(0, 0, 70),
+            .layout = .{ .sizing = fixed(theme.VIRTUAL_WIDTH, 320.0) },
+            .backgroundColor = theme.rgba(10, 9, 8, 253.0 * a),
+            .floating = rootFloat(0, 760.0, 68),
         });
+        close();
+
+        // Header block (x = 88, y = 768 + rise_y, width = 1744)
         open(.{
             .layout = .{
-                .sizing = .{ .width = clay_wrap.sizingFixed(modal_w), .height = clay_wrap.sizingFit() },
-                .padding = .{ .left = 42, .right = 42, .top = 34, .bottom = 28 },
-                .childGap = 0,
+                .sizing = .{ .width = clay_wrap.sizingFixed(CONTENT_W), .height = clay_wrap.sizingFit() },
+                .childGap = 6,
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             },
-            .backgroundColor = theme.rgba(22, 18, 15, 250.0 * a),
-            .cornerRadius = clay_wrap.cornerRadius(20),
-            .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 48.0 * a), .width = clay_wrap.borderAll(1) },
+            .floating = rootFloat(PAD_X, 768.0 + rise_y, 70),
         });
+        microCaps("STARTING POINT", theme.fade(theme.COLOR_ACCENT, a));
 
-        // Eyebrow & title
-        microCaps("CONTINUE WATCHING", theme.fade(theme.COLOR_ACCENT, a));
-        space(1, 8);
-        const modal_title = if (rp.title().len > 0) rp.title() else "Saved Progress";
-        const title_fit = self.fitText(modal_title, theme.FONT_SERIF, theme.SIZE_SEASON, 28, inner_w);
-        text(title_fit.s, theme.FONT_SERIF, title_fit.size, theme.fade(theme.COLOR_INK, a), 50);
-        if (rp.subtitle().len > 0) {
-            space(1, 4);
-            const sub_fit = self.fitText(rp.subtitle(), theme.FONT_REGULAR, theme.SIZE_BODY, 20, inner_w);
-            text(sub_fit.s, theme.FONT_REGULAR, sub_fit.size, theme.fade(theme.COLOR_STONE, a), 30);
-        }
-
-        space(1, 22);
-
-        // Progress readout + bar
-        var pos_buf: [16]u8 = undefined;
-        var dur_buf: [16]u8 = undefined;
         open(.{ .layout = .{
             .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
-            .childGap = 8,
-            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .childGap = 18,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_BOTTOM },
             .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
         } });
-        if (rp.position_secs > 0.0) {
-            const pos_str = self.dupeStr(core.clock.formatDurationSecs(@floatCast(rp.position_secs), &pos_buf));
-            text(self.fmt("Stopped at {s}", .{pos_str}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
-            if (rp.duration_secs) |d| {
-                if (d > 1.0) {
-                    const dur_str = self.dupeStr(core.clock.formatDurationSecs(@floatCast(d), &dur_buf));
-                    text(self.fmt("/ {s}", .{dur_str}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, a), 28);
-                }
-            }
-        } else {
-            const pct_i: u32 = @intFromFloat(@round(std.math.clamp(rp.percent, 0.0, 100.0)));
-            text(self.fmt("{d}% watched", .{pct_i}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+        const modal_title = if (rp.title().len > 0) rp.title() else "Saved Progress";
+        const title_fit = self.fitText(modal_title, theme.FONT_SERIF, theme.SIZE_SEASON, 28, 760.0);
+        text(title_fit.s, theme.FONT_SERIF, title_fit.size, theme.fade(theme.COLOR_INK, a), 50);
+        if (rp.subtitle().len > 0) {
+            const sub_fit = self.fitText(rp.subtitle(), theme.FONT_REGULAR, theme.SIZE_BODY, 20, 520.0);
+            text(sub_fit.s, theme.FONT_REGULAR, sub_fit.size, theme.fade(theme.COLOR_STONE, a), 36);
         }
         growX();
-        if (rp.remainingMins()) |rem| {
-            const rem_label = if (rem >= 60)
-                self.fmt("{d}h {d}m left", .{ rem / 60, rem % 60 })
+
+        // Live wall-clock consequence readout ("30m left · Ends at 9:13 PM" vs "51m · Ends at 9:34 PM")
+        var end_buf: [16]u8 = undefined;
+        const mins_opt = if (fresh) rp.totalMins() else rp.remainingMins();
+        if (mins_opt) |mins| {
+            const dur_label = if (fresh)
+                (if (mins >= 60) self.fmt("{d}h {d}m", .{ mins / 60, mins % 60 }) else self.fmt("{d}m", .{mins}))
             else
-                self.fmt("{d}m left", .{rem});
-            text(rem_label, theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_ACCENT, a), 28);
-        } else if (rp.percent > 0.5) {
-            const pct_i: u32 = @intFromFloat(@round(std.math.clamp(rp.percent, 0.0, 100.0)));
-            text(self.fmt("{d}%", .{pct_i}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+                (if (mins >= 60) self.fmt("{d}h {d}m left", .{ mins / 60, mins % 60 }) else self.fmt("{d}m left", .{mins}));
+            const ends_str = self.dupeStr(app.clock.formatEndsAt12(mins, &end_buf));
+            open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() }, .childGap = 10, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
+            text(dur_label, theme.FONT_REGULAR, theme.SIZE_METADATA, theme.fade(theme.COLOR_STONE, a), 36);
+            dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_METADATA);
+            text(self.fmt("Ends at {s}", .{ends_str}), theme.FONT_BOLD, theme.SIZE_METADATA, theme.fade(theme.COLOR_INK, a), 36);
+            close();
         }
         close();
+        close();
 
-        space(1, 10);
-        const frac = rp.progressFraction();
+        // Two-stop timeline track at exact OSD scrub bar coordinates (x = 88, y = 898 + rise_y)
+        const track_x: f32 = PAD_X;
+        const track_y: f32 = 898.0 + rise_y;
+        const track_w: f32 = 1620.0;
+        const track_cy: f32 = track_y + 2.0;
+
+        // Groove
+        open(.{
+            .layout = .{ .sizing = fixed(track_w, 4.0) },
+            .floating = rootFloat(track_x, track_y, 70),
+            .backgroundColor = theme.fade(theme.COLOR_BASALT, a),
+            .cornerRadius = clay_wrap.cornerRadius(2),
+        });
+        close();
+        // Ghost bookmark bar (kept softly visible when rewound to 0:00)
+        const saved_w = @min(track_w, @max(4.0, track_w * saved_frac));
+        open(.{
+            .layout = .{ .sizing = fixed(saved_w, 4.0) },
+            .floating = rootFloat(track_x, track_y, 71),
+            .backgroundColor = theme.withAlpha(theme.COLOR_ACCENT, 64.0 * a),
+            .cornerRadius = clay_wrap.cornerRadius(2),
+        });
+        close();
+        // Active champagne fill tracking lamp_frac spring
+        if (lamp_frac > 0.005) {
+            const fill_w = @min(track_w, @max(4.0, track_w * lamp_frac));
+            open(.{
+                .layout = .{ .sizing = fixed(fill_w, 4.0) },
+                .floating = rootFloat(track_x, track_y, 72),
+                .backgroundColor = theme.fade(theme.COLOR_ACCENT, a),
+                .cornerRadius = clay_wrap.cornerRadius(2),
+            });
+            close();
+        }
+
+        // Total duration label right-aligned to x = 1832
+        var dur_buf: [16]u8 = undefined;
+        if (rp.duration_secs) |d| {
+            if (d > 1.0) {
+                const dur_str = self.dupeStr(core.clock.formatDurationSecs(@floatCast(d), &dur_buf));
+                open(.{
+                    .layout = .{
+                        .sizing = fixed(112.0, 28.0),
+                        .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT, .y = clay.CLAY_ALIGN_Y_CENTER },
+                    },
+                    .floating = rootFloat(track_x + track_w + 12.0, track_cy - 14.0, 72),
+                });
+                text(dur_str, theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+                close();
+            }
+        }
+
+        // Two SDF stops (head at 0:00, bookmark at saved_frac)
+        const stop_x = track_x + track_w * saved_frac;
+        if (!rp.resolving) {
+            self.cueStopDot(track_x, track_cy, fresh, false, a, 74, false);
+            self.cueStopDot(stop_x, track_cy, !fresh, true, a, 74, false);
+        } else {
+            // Resolving morph: keep active stop lit on the track as it hands off into OSD
+            self.cueStopDot(if (fresh) track_x else stop_x, track_cy, true, true, a, 74, false);
+        }
+
+        // Plates row (y = 936 + rise_y) — or calm resolving status during stream open
+        const plate_y: f32 = 936.0 + rise_y;
+        var pos_buf: [16]u8 = undefined;
+        if (rp.resolving) {
+            const status_lead = if (fresh)
+                "Starting from beginning…"
+            else if (rp.position_secs > 0.0)
+                self.fmt("Starting at {s}…", .{self.dupeStr(core.clock.formatDurationSecs(@floatCast(rp.position_secs), &pos_buf))})
+            else
+                "Resuming playback…";
+            open(.{
+                .layout = .{
+                    .sizing = .{ .width = clay_wrap.sizingFixed(CONTENT_W), .height = clay_wrap.sizingFixed(64) },
+                    .childGap = 16,
+                    .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                },
+                .floating = rootFloat(PAD_X, plate_y, 72),
+            });
+            text(status_lead, theme.FONT_BOLD, theme.SIZE_BUTTON, theme.fade(theme.COLOR_INK, a), 34);
+            dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_HINT);
+            text("Finding the best stream…", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+            close();
+        } else {
+            const from_w: f32 = 268.0;
+            const res_w: f32 = 286.0;
+            const from_x: f32 = PAD_X;
+            const min_res_x: f32 = from_x + from_w + 16.0;
+            const max_res_x: f32 = (PAD_X + CONTENT_W) - res_w;
+            const res_x: f32 = std.math.clamp(stop_x - res_w * 0.5, min_res_x, max_res_x);
+            const stem_top: f32 = track_cy + 9.0;
+            const stem_h: f32 = @max(4.0, plate_y - stem_top);
+            const stem_col = theme.withAlpha(theme.COLOR_ACCENT, 168.0 * a);
+
+            // Connecting 1px champagne stem from lit stop down to focused plate (with stepped bridge when < ~18% or at head)
+            if (fresh) {
+                const target_x = from_x + 20.0;
+                const mid_y = stem_top + @floor(stem_h * 0.45);
+                open(.{ .layout = .{ .sizing = fixed(1.0, mid_y - stem_top) }, .floating = rootFloat(track_x, stem_top, 72), .backgroundColor = stem_col });
+                close();
+                open(.{ .layout = .{ .sizing = fixed(target_x - track_x + 1.0, 1.0) }, .floating = rootFloat(track_x, mid_y, 72), .backgroundColor = stem_col });
+                close();
+                open(.{ .layout = .{ .sizing = fixed(1.0, plate_y - mid_y) }, .floating = rootFloat(target_x, mid_y, 72), .backgroundColor = stem_col });
+                close();
+            } else if (stop_x >= res_x + 16.0 and stop_x <= res_x + res_w - 16.0) {
+                open(.{ .layout = .{ .sizing = fixed(1.0, stem_h) }, .floating = rootFloat(stop_x, stem_top, 72), .backgroundColor = stem_col });
+                close();
+            } else {
+                const target_x = std.math.clamp(stop_x, res_x + 22.0, res_x + res_w - 22.0);
+                const mid_y = stem_top + @floor(stem_h * 0.45);
+                const bx0 = @min(stop_x, target_x);
+                const bx1 = @max(stop_x, target_x);
+                open(.{ .layout = .{ .sizing = fixed(1.0, mid_y - stem_top) }, .floating = rootFloat(stop_x, stem_top, 72), .backgroundColor = stem_col });
+                close();
+                open(.{ .layout = .{ .sizing = fixed(bx1 - bx0 + 1.0, 1.0) }, .floating = rootFloat(bx0, mid_y, 72), .backgroundColor = stem_col });
+                close();
+                open(.{ .layout = .{ .sizing = fixed(1.0, plate_y - mid_y) }, .floating = rootFloat(target_x, mid_y, 72), .backgroundColor = stem_col });
+                close();
+            }
+
+            // Left plate: From Beginning (x = 88)
+            open(.{
+                .layout = .{ .sizing = fixed(from_w, 64.0) },
+                .floating = rootFloat(from_x, plate_y, 73),
+            });
+            self.modalActionButton("From Beginning", .restart, fresh, from_w, a);
+            close();
+
+            // Right plate: Resume · MM:SS (clamped under saved stop)
+            const resume_label = if (rp.position_secs > 0.0)
+                self.fmt("Resume · {s}", .{self.dupeStr(core.clock.formatDurationSecs(@floatCast(rp.position_secs), &pos_buf))})
+            else
+                self.fmt("Resume · {d}%", .{@as(u32, @intFromFloat(@round(std.math.clamp(rp.percent, 0.0, 100.0))))});
+            open(.{
+                .layout = .{ .sizing = fixed(res_w, 64.0) },
+                .floating = rootFloat(res_x, plate_y, 73),
+            });
+            self.modalActionButton(resume_label, .play, !fresh, res_w, a);
+            close();
+        }
+
+        // Bottom-right couch hints (Bold Ivory keys + Stone labels)
         open(.{
             .layout = .{
-                .sizing = fixed(inner_w, 6),
+                .sizing = .{ .width = clay_wrap.sizingFixed(CONTENT_W), .height = clay_wrap.sizingFit() },
+                .childGap = 8,
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT, .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             },
-            .backgroundColor = theme.fade(theme.COLOR_BASALT, a),
-            .cornerRadius = clay_wrap.cornerRadius(3),
+            .floating = rootFloat(PAD_X, 1020.0 + rise_y, 72),
         });
-        const fill_w = @min(inner_w, @max(6.0, inner_w * frac));
-        open(.{
-            .layout = .{ .sizing = fixed(fill_w, 6) },
-            .backgroundColor = theme.fade(theme.COLOR_ACCENT, a),
-            .cornerRadius = clay_wrap.cornerRadius(3),
-        });
-        close();
-        close();
-
-        space(1, 26);
-        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } }, .backgroundColor = theme.fade(theme.COLOR_DIVIDER, a) });
-        close();
-        space(1, 24);
-
-        // Two primary choices: Resume (default focused) vs Start Fresh
-        const btn_gap: f32 = 16.0;
-        const btn_w: f32 = (inner_w - btn_gap) * 0.5;
-        const resume_label = if (rp.position_secs > 0.0)
-            self.fmt("Resume {s}", .{self.dupeStr(core.clock.formatDurationSecs(@floatCast(rp.position_secs), &pos_buf))})
-        else
-            "Resume";
-        open(.{ .layout = .{
-            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(64) },
-            .childGap = @intFromFloat(btn_gap),
-            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-        } });
-        self.modalActionButton(resume_label, .play, rp.choice == .resume_play, btn_w, a);
-        self.modalActionButton("Start Fresh", .restart, rp.choice == .start_fresh, btn_w, a);
-        close();
-
-        space(1, 20);
-        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
-        text("Left / Right  Choose   ·   OK  Select   ·   Back  Cancel", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, a), 28);
-        close();
-
-        close();
+        if (!rp.resolving) {
+            text("Left / Right", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+            text("Starting point", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+            dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_HINT);
+            text("OK", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+            text("Play", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+            dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_HINT);
+        }
+        text("Back", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+        text("Cancel", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
         close();
     }
 

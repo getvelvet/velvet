@@ -97,6 +97,14 @@ sealed interface EngineCommand {
         val streamId: String? = null,
     ) : EngineCommand
 
+    data class PreparePlay(
+        val mediaId: String,
+        val season: Int?,
+        val episode: Int?,
+    ) : EngineCommand
+
+    data object CancelPreparePlay : EngineCommand
+
     data class FetchStreams(
         val mediaId: String,
         val season: Int?,
@@ -204,6 +212,10 @@ sealed interface EngineCommand {
                         o.str("stream_id"),
                     )
                 }
+                "prepare_play" -> o.str("media_id")?.let {
+                    PreparePlay(it, season, episode)
+                }
+                "cancel_prepare_play" -> CancelPreparePlay
                 "fetch_streams" -> o.str("media_id")?.let {
                     FetchStreams(it, season, episode, o.intOrNull("request_id"))
                 }
@@ -471,7 +483,7 @@ object EnginePayloads {
         val pct = progress?.doubleOrNull("percent")
             ?: if (durSecs != null && durSecs > 1.0 && posSecs > 0.0) (posSecs / durSecs) * 100.0 else 0.0
         val resolvedSubtitle = subtitle
-            ?: if (context.season != null && context.episode != null) "S${context.season} E${context.episode}" else null
+            ?: if (context.season != null && context.episode != null) "S${context.season} · E${context.episode}" else null
         return JSONObject()
             .put("media_id", context.mediaId)
             .put("title", context.title)
