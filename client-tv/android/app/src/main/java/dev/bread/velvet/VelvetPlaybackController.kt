@@ -65,6 +65,12 @@ class VelvetPlaybackController(
         val context: PlayContext?,
         /** Release filename for the active stream candidate (used for OpenSubtitles matching). */
         val releaseFilename: String? = null,
+        /**
+         * Prior saved bookmark (seconds) when the viewer chose "From Beginning" on an in-progress title.
+         * Progress updates below `min(protectedBookmarkSecs, 120s)` are suppressed so an accidental
+         * fresh start followed by Back does not wipe the saved resume point.
+         */
+        val protectedBookmarkSecs: Double = 0.0,
     )
 
     data class Snapshot(

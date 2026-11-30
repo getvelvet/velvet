@@ -869,7 +869,8 @@ pub fn main() !void {
     sim.dpad(.back);
     sim.settle(10);
 
-    // 6. Detail & Auto-Trailer sheet: Movies -> Continue Watching -> long-press Constantine
+    // 6. Resume Cue (The Cue) over Browse + Detail & Auto-Trailer sheet:
+    //    Movies -> Continue Watching -> OK opens The Cue; Back returns to grid; long-press opens Detail.
     sim.dpad(.left);
     while (eng.state.focus_zone != .drawer) sim.dpad(.left);
     sim.dpad(.up);
@@ -878,6 +879,11 @@ pub fn main() !void {
     while (eng.state.tab != .continue_watching) sim.dpad(.left);
     sim.dpad(.down);
     sim.settle(10);
+    sim.dpad(.select); // Open The Cue on Constantine (25.4% in progress)
+    sim.settle(25);
+    try sim.shot("v2-resume-prompt.png", .none, null);
+    sim.dpad(.back); // Cancel cleanly back to Continue Watching grid
+    sim.settle(15);
     sim.dpad(.long_select);
     sim.settle(20);
     try sim.shot("v2-detail-loading.png", .none, null);
@@ -888,14 +894,14 @@ pub fn main() !void {
     const stage_center = [2]usize{ @intFromFloat(stage[0] + stage[2] * 0.5), @intFromFloat(stage[1] + stage[3] * 0.5) };
     try sim.shot("v2-detail-trailer.png", .cinema_still, stage_center);
 
-    // 7. Source Picker (Choose Source)
+    // 7. Source Picker (Choose Source) with inline two-stop Cue row
     sim.dpad(.right);
     sim.dpad(.select);
     eng.setStreamsJson(SIM_STREAMS_JSON);
     sim.settle(25);
     try sim.shot("v2-source-picker.png", .none, null);
 
-    // 8. Transparent Playback OSD
+    // 8. Transparent Playback OSD (selecting a source plays immediately from the inline Cue's chosen stop)
     sim.dpad(.select);
     eng.setPlaybackState(true, false, 3420.0, 7260.0, "Constantine", "4K  ·  Dolby Vision  ·  HEVC  ·  AC-3 5.1  ·  Optical native");
     sim.settle(20);
@@ -1127,8 +1133,8 @@ pub fn main() !void {
         \\  {"season":1,"episode":2,"title":"The Keeper's Log","overview":"","runtime_mins":48,"still_path":"/sim/still/2","progress":{"percent":100.0,"watched":true}},
         \\  {"season":1,"episode":3,"title":"Spring Tide","overview":"","runtime_mins":47,"still_path":"/sim/still/3","progress":{"percent":100.0,"watched":true}},
         \\  {"season":1,"episode":4,"title":"Foghorn","overview":"","runtime_mins":50,"still_path":"/sim/still/4","progress":{"percent":100.0,"watched":true}},
-        \\  {"season":1,"episode":5,"title":"Undertow","overview":"","runtime_mins":49,"still_path":"/sim/still/5","progress":{"percent":100.0,"watched":true}},
-        \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"percent":41.0,"watched":false}},
+        \\  {"season":1,"episode":5,"title":"Undertow","overview":"","runtime_mins":49,"still_path":"/sim/still/5","progress":{"position_secs":1250.0,"duration_secs":2940.0,"percent":42.5,"watched":false}},
+        \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"position_secs":1250.0,"duration_secs":3060.0,"percent":41.0,"watched":false}},
         \\  {"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","runtime_mins":53,"still_path":"/sim/still/7","progress":null},
         \\  {"season":1,"episode":8,"title":"High Water Mark","overview":"","runtime_mins":58,"still_path":"/sim/still/8","progress":null}
         \\ ],
@@ -1175,6 +1181,14 @@ pub fn main() !void {
     sim.dpad(.down); // opens Tier 2 Episode Tray
     sim.settle(25);
     try sim.shot("v2-playback-episode-tray.png", .cinema_still, .{ 960, 300 });
+
+    // 14b. The Cue over live video (selecting in-progress Ep 5 hides Episode Tray, leaves center clear)
+    sim.dpad(.left); // focus Ep 5 (42.5% in progress)
+    sim.dpad(.select); // opens The Cue over live video
+    sim.settle(25);
+    try sim.shot("v2-resume-prompt-video.png", .cinema_still, .{ 960, 540 });
+    sim.dpad(.back); // restores Episode Tray cleanly
+    sim.settle(15);
 
     // 15. Post-Episode Waiting Slate (draining 8s champagne countdown pill)
     eng.state.up_next_countdown_cancelled = false;

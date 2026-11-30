@@ -26,6 +26,7 @@ object VelvetNativeBridge {
     @Volatile private var directUploadSupported = true
     @Volatile private var dpadExSupported = true
     @Volatile private var seekInputSupported = true
+    @Volatile private var resumePromptSupported = true
 
     /** Null when the library loaded; otherwise why the shell is running its fallback canvas. */
     val loadError: String? = try {
@@ -129,6 +130,22 @@ object VelvetNativeBridge {
         }
     }
 
+    /** True while `nativeSetResumePromptJson` has not failed lookup on the loaded native library. */
+    fun resumePromptAvailable(): Boolean = loadError == null && resumePromptSupported
+
+    /** Triggers or closes the engine's Resume / Start Fresh modal; returns false if symbol is unexported. */
+    fun setResumePromptJson(json: String): Boolean {
+        if (!resumePromptSupported) return false
+        return try {
+            nativeSetResumePromptJson(json)
+            true
+        } catch (_: UnsatisfiedLinkError) {
+            resumePromptSupported = false
+            Log.d(TAG, "nativeSetResumePromptJson not exported by this lib$LIBRARY.so")
+            false
+        }
+    }
+
     /** See [DpadAction.code]. */
     external fun nativeOnDpad(actionCode: Int)
 
@@ -153,6 +170,9 @@ object VelvetNativeBridge {
 
     /** A `PairingInfo` JSON payload, or empty string on fetch failure. */
     external fun nativeSetPairingJson(json: String)
+
+    /** A Resume / Start Fresh prompt JSON payload, or `{"close":true}`. */
+    external fun nativeSetResumePromptJson(json: String)
 
     /** Active episodic playback queue + tray state JSON, or `{"active":false}`. */
     external fun nativeSetPlaybackQueueJson(json: String)

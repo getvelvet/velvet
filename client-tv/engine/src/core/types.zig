@@ -94,6 +94,16 @@ pub const WatchProgress = struct {
     duration_secs: ?f64 = null,
     percent: f32 = 0.0,
     watched: bool = false,
+
+    /// Matches Android `PlayContext.resumeSecs()` (> 30s) when `position_secs` is present,
+    /// falling back to `percent` for compact fixtures that omit `position_secs`.
+    pub fn isResumable(self: WatchProgress) bool {
+        if (self.watched) return false;
+        if (self.position_secs > 0.0) {
+            return self.position_secs > 30.0 and self.percent < 98.0;
+        }
+        return self.percent > 1.0 and self.percent < 98.0;
+    }
 };
 
 pub const MediaItem = struct {
@@ -183,7 +193,7 @@ pub const MediaItem = struct {
     }
 
     pub fn hasResume(self: *const MediaItem) bool {
-        if (self.progress) |p| return !p.watched and p.percent > 1.0 and p.percent < 98.0;
+        if (self.progress) |p| return p.isResumable();
         return false;
     }
 
@@ -291,6 +301,9 @@ pub const StreamResolveResponse = struct {
     request_id: ?u32 = null,
     resolve_id: ?u64 = null,
     unsolicited: ?bool = null,
+    resume_secs: ?f64 = null,
+    duration_secs: ?f64 = null,
+    percent: ?f32 = null,
     close: bool = false,
 
     pub fn deinit(self: *StreamResolveResponse, allocator: std.mem.Allocator) void {
@@ -298,6 +311,26 @@ pub const StreamResolveResponse = struct {
         if (self.candidates.len > 0) allocator.free(self.candidates);
         if (self.media_id) |s| allocator.free(s);
         if (self.title) |s| allocator.free(s);
+    }
+};
+
+pub const ResumePromptPayload = struct {
+    close: bool = false,
+    media_id: ?[]u8 = null,
+    title: ?[]u8 = null,
+    subtitle: ?[]u8 = null,
+    season: ?u16 = null,
+    episode: ?u16 = null,
+    stream_id: ?[]u8 = null,
+    position_secs: f64 = 0.0,
+    duration_secs: ?f64 = null,
+    percent: f32 = 0.0,
+
+    pub fn deinit(self: *ResumePromptPayload, allocator: std.mem.Allocator) void {
+        if (self.media_id) |s| allocator.free(s);
+        if (self.title) |s| allocator.free(s);
+        if (self.subtitle) |s| allocator.free(s);
+        if (self.stream_id) |s| allocator.free(s);
     }
 };
 
@@ -411,6 +444,7 @@ pub const FocusZone = enum {
     series_episodes,
     source_picker,
     pairing_modal,
+    resume_prompt,
     playback_osd,
     playback_rail_tabs,
     playback_rail_list,
@@ -663,7 +697,7 @@ pub const EpisodeItem = struct {
     }
 
     pub fn inProgress(self: *const EpisodeItem) bool {
-        if (self.progress) |p| return !p.watched and p.percent > 1.0 and p.percent < 98.0;
+        if (self.progress) |p| return p.isResumable();
         return false;
     }
 

@@ -162,6 +162,14 @@ pub const VelvetEngine = struct {
         };
     }
 
+    pub fn setResumePromptJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setResumePromptJson(json) catch |err| {
+            std.log.warn("Velvet setResumePromptJson failed: {}", .{err});
+            return;
+        };
+        self.frame_status |= 1;
+    }
+
     pub fn setPlaybackQueueJson(self: *VelvetEngine, json: []const u8) void {
         self.state.setPlaybackQueueJson(json) catch |err| {
             std.log.warn("Velvet setPlaybackQueueJson failed: {}", .{err});
