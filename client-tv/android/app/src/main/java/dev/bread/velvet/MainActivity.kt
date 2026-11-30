@@ -286,8 +286,6 @@ class MainActivity :
 
     /** The engine is showing the Resume / Start Fresh modal, so Back and Play/Pause belong to it. */
     private var resumePromptOpen = false
-    /** Canonical title key of the title currently shown in The Cue (survives failed pre-resolve). */
-    private var resumePromptCanonicalKey: String? = null
 
     /** The engine asked for a trailer and still believes it is loading or playing. */
     private var trailerRequested = false
@@ -1182,7 +1180,6 @@ class MainActivity :
                 // Zig restores the Episode Tray when Back dismisses its unconfirmed Cue.
                 clearPreparedPlay()
                 resumePromptOpen = false
-                resumePromptCanonicalKey = null
                 view.sendDpad(action)
             } else {
                 cancelPending()
@@ -1323,7 +1320,6 @@ class MainActivity :
     private fun closeResumePromptOverlay(evenIfUntracked: Boolean = false) {
         val wasOpen = resumePromptOpen
         resumePromptOpen = false
-        resumePromptCanonicalKey = null
         if (wasOpen || evenIfUntracked) engine?.setResumePromptJson(EnginePayloads.CLOSE_RESUME_PROMPT)
     }
 
@@ -2027,17 +2023,25 @@ class MainActivity :
         invalidateInFlightHistoryFeed()
         val preparedMatches = preparedPlay?.key?.let { MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey } == true ||
             prepareInFlightKey?.let { MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey } == true
-        val cueMatches = resumePromptCanonicalKey == resolved.canonicalKey || preparedMatches
-        if (cueMatches) {
-            if (preparedMatches && pendingPreparedAttach != null && playPending) {
+        if (preparedMatches) {
+            if (pendingPreparedAttach != null && playPending) {
                 cancelPendingPlay()
             }
-            if (preparedMatches) clearPreparedPlay()
-            if (resumePromptOpen || resumePromptCanonicalKey == resolved.canonicalKey) {
-                closeResumePromptOverlay(evenIfUntracked = true)
-            }
+            clearPreparedPlay()
         }
+        // Zig owns The Cue's open state and target ID on the GL thread, so forwarding
+        // external_remove closes The Cue atomically only when its target matches (no unscoped close race).
         engine?.setHistoryActionJson(EnginePayloads.historyExternalRemove(mediaId))
+        val tmdbAlias = target.tmdbId?.let { id ->
+            if (target.kind == "movie") "movie:$id" else "series:$id"
+        }
+        val alreadyTmdbPrefixed = mediaId.startsWith("movie:") ||
+            mediaId.startsWith("series:") ||
+            mediaId.startsWith("anime:") ||
+            mediaId.startsWith("tv:")
+        if (tmdbAlias != null && !alreadyTmdbPrefixed && tmdbAlias != mediaId) {
+            engine?.setHistoryActionJson(EnginePayloads.historyExternalRemove(tmdbAlias))
+        }
         brain.refreshHome()
         refreshShownSeriesIfMatching(target.kind, target.tmdbId)
     }
@@ -2220,7 +2224,6 @@ class MainActivity :
         PrepareKey(MediaIds.normalize(mediaId), season, episode)
 
     private fun preparePlay(mediaId: String, season: Int?, episode: Int?) {
-        resumePromptCanonicalKey = MediaIds.canonicalTitleKey(mediaId)
         if (!resumed || playPending) return
         val key = prepareKey(mediaId, season, episode)
         val existing = preparedPlay
@@ -2343,7 +2346,6 @@ class MainActivity :
                     if (engine?.setResumePromptJson(promptJson) == true) {
                         finishPendingPlay()
                         resumePromptOpen = true
-                        resumePromptCanonicalKey = MediaIds.canonicalTitleKey(mediaId)
                         main.removeCallbacks(hideNotice)
                         hideNotice.run()
                         preparePlay(mediaId, season, episode)
@@ -2691,7 +2693,6 @@ class MainActivity :
         pickerMayBeOpen = false
         val hadCueOpen = resumePromptOpen
         resumePromptOpen = false
-        resumePromptCanonicalKey = null
         if (hadCueOpen && wasPlaying) {
             engine?.setResumePromptJson(EnginePayloads.CLOSE_RESUME_PROMPT)
         }
@@ -3054,10 +3055,6 @@ class MainActivity :
         playbackOverlayPostEpisode = command.postEpisodeActive
         val cueClosedByEngine = resumePromptOpen && !command.resumePromptOpen
         resumePromptOpen = command.resumePromptOpen
-        // Do not clear resumePromptCanonicalKey here: when a remote launch replaces an open Cue,
-        // the old Cue's queued close event arrives after the replacement Cue has recorded its key,
-        // and the subsequent open event only restores resumePromptOpen. CLOSE_RESUME_PROMPT is an
-        // idempotent no-op in Zig if the Cue is already closed.
         // The Cue stood in for the pending-play notice; once it times out the wait needs one again.
         if (cueClosedByEngine && playPending) showNotice("Finding the best stream…", persist = true)
         if (openedTray && playback.mode == VelvetPlaybackController.Mode.MEDIA) {

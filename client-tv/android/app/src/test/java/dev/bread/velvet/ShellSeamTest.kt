@@ -1840,48 +1840,42 @@ class ShellSeamTest {
     }
 
     @Test
-    fun replacementCueKeepsCanonicalKeyAcrossQueuedCloseForHistoryRemoval() {
+    fun externalHistoryRemovedForwardsScopedRemovalWithoutUnscopedCueClose() {
         await("websocket open") { serverSocket != null }
         val homeWithTwo = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
-            {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"First","runtime_mins":120,
+            {"id":"movie:9001","ids":{"tmdb":9001,"imdb":"tt0009001"},"kind":"movie","title":"First","runtime_mins":120,
              "progress":{"position_secs":900.0,"duration_secs":7200.0,"percent":12.5,"watched":false}},
-            {"id":"movie:9002","ids":{"tmdb":9002},"kind":"movie","title":"Second","runtime_mins":120,
+            {"id":"movie:9002","ids":{"tmdb":9002,"imdb":"tt0009002"},"kind":"movie","title":"Second","runtime_mins":120,
              "progress":{"position_secs":1200.0,"duration_secs":7200.0,"percent":16.6,"watched":false}}
         ]}]}"""
         activity.onHome(homeWithTwo, JSONObject(homeWithTwo), false)
-        // Speculative resolve fails so neither preparedPlay nor prepareInFlightKey identifies the Cue.
         resolveReply = { MockResponse().setResponseCode(500).setBody("""{"error":"upstream failed"}""") }
         engine.resumePrompts.clear()
+        engine.historyActions.clear()
 
-        // 1. Open Cue A via remote launch.
+        // Open Cue A, close Cue A via engine state, then receive history_removed for A.
+        // Kotlin must NOT emit an unscoped CLOSE_RESUME_PROMPT (which could race and dismiss a newly
+        // opened Cue B on the GL thread); instead it forwards scoped external_remove for Zig to match
+        // atomically against resume_prompt.mediaId().
         requests.clear()
         activity.onRemoteCommand(RemoteCommand.PlayMedia("movie:9001", null, null, null))
         await("Cue A opened") {
             engine.resumePrompts.any { it.optString("media_id") == "movie:9001" } &&
                 requests.any { it.first == "POST /api/v1/streams/resolve" }
         }
-        command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false,"resume_prompt_open":true}""")
-
-        // 2. Replace Cue A with Cue B via remote launch.
+        command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false,"resume_prompt_open":false}""")
         engine.resumePrompts.clear()
-        requests.clear()
-        activity.onRemoteCommand(RemoteCommand.PlayMedia("movie:9002", null, null, null))
-        await("Cue B opened and speculative resolve failed") {
-            engine.resumePrompts.any { it.optString("media_id") == "movie:9002" } &&
-                requests.any { it.first == "POST /api/v1/streams/resolve" }
+        engine.historyActions.clear()
+
+        serverSocket!!.send("""{"type":"history_removed","media_id":"movie:9001"}""")
+        await("scoped external_remove forwarded for movie:9001") {
+            engine.historyActions.any { it.optString("action") == "external_remove" && it.optString("media_id") == "movie:9001" }
         }
         settle()
-
-        // 3. Old Cue A's queued close arrives, followed by Cue B's queued open.
-        command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false,"resume_prompt_open":false}""")
-        command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false,"resume_prompt_open":true}""")
-
-        // 4. External history_removed for movie:9002 MUST still close Cue B.
-        engine.resumePrompts.clear()
-        serverSocket!!.send("""{"type":"history_removed","media_id":"movie:9002"}""")
-        await("Cue B closed after history removal") {
-            engine.resumePrompts.any { it.optBoolean("close", false) }
-        }
+        assertTrue(
+            "handleExternalHistoryRemoved must not send an unscoped CLOSE_RESUME_PROMPT",
+            engine.resumePrompts.none { it.optBoolean("close", false) },
+        )
     }
 
     private companion object {

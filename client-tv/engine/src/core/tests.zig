@@ -4719,3 +4719,27 @@ test "cross-PR: Detail Undo defers History refresh until close and local removal
     app.onDpad(.back);
     try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
 }
+
+test "cross-PR: external_remove closes Resume Cue atomically only when media_id matches" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Open The Cue for series:42.
+    try app.setResumePromptJson(
+        \\{"media_id":"series:42","title":"Beacon","season":1,"episode":2,"position_secs":420.0,"duration_secs":1800.0,"percent":23.3}
+    );
+    try std.testing.expect(app.resume_prompt.open);
+    drainCmds(&app);
+
+    // Removal of a DIFFERENT title (movie:9001) MUST leave series:42's Cue untouched.
+    try app.setHistoryActionJson("{\"action\":\"external_remove\",\"ok\":true,\"media_id\":\"movie:9001\"}");
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(app.popCommand() == null);
+
+    // Removal of a matching episodic alias (tv:42) MUST close series:42's Cue and cancel prepare.
+    try app.setHistoryActionJson("{\"action\":\"external_remove\",\"ok\":true,\"media_id\":\"tv:42\"}");
+    try std.testing.expect(!app.resume_prompt.open);
+    try expectCmd(&app, "{\"cmd\":\"cancel_prepare_play\"}");
+    try expectCmd(&app, "{\"cmd\":\"playback_overlay_state\",\"tray_open\":false,\"up_next_visible\":false,\"post_episode_active\":false,\"resume_prompt_open\":false,\"skip_visible\":false,\"skip_undo_kind\":null,\"skip_undo_seq\":0,\"skip_consumed_mask\":0}");
+}

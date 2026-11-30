@@ -1605,6 +1605,12 @@ pub const AppState = struct {
             }
             self.syncFocusTargets(false);
         }
+
+        // Close The Cue atomically on the GL thread only when it targets the removed title;
+        // avoids cross-thread races with an unscoped close dismissing a newly opened Cue.
+        if (self.resume_prompt.open and mediaIdsMatch(self.resume_prompt.mediaId(), media_id)) {
+            self.closeResumePromptInternal(true, true);
+        }
     }
 
     /// Processes shell replies for remove/restore history and external (phone-remote) removals.
@@ -6840,6 +6846,7 @@ pub fn mediaIdsMatch(a: []const u8, b: []const u8) bool {
         fn call(s: []const u8) struct { group: Group, raw: []const u8 } {
             if (std.mem.startsWith(u8, s, "series:")) return .{ .group = .episodic, .raw = s["series:".len..] };
             if (std.mem.startsWith(u8, s, "anime:")) return .{ .group = .episodic, .raw = s["anime:".len..] };
+            if (std.mem.startsWith(u8, s, "tv:")) return .{ .group = .episodic, .raw = s["tv:".len..] };
             if (std.mem.startsWith(u8, s, "movie:")) return .{ .group = .movie, .raw = s["movie:".len..] };
             return .{ .group = .other, .raw = s };
         }
