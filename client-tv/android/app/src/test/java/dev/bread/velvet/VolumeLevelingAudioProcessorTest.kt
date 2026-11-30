@@ -11,6 +11,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import androidx.media3.exoplayer.audio.AudioOffloadSupport
 import androidx.media3.exoplayer.audio.AudioSink
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -34,6 +35,88 @@ class VolumeLevelingAudioProcessorTest {
         val out = processor.configure(AudioFormat(48_000, 6, C.ENCODING_PCM_16BIT))
         assertEquals(AudioFormat.NOT_SET, out)
         assertFalse(processor.isActive())
+    }
+
+    @Test
+    fun reconfigureDrainsStereoWithItsExistingGainBeforeInstallingSixChannelFormat() {
+        val processor = configuredProcessor(channels = 2, downmix = false)
+        val reference = configuredProcessor(channels = 2, downmix = false)
+        val quiet = makeMultiChannelSine(48_000, 0.5, 2, floatArrayOf(0.04f, 0.04f), 440.0)
+        processInChunks(processor, quiet, 960)
+        processInChunks(reference, quiet, 960)
+        assertTrue(processor.currentGainDbForTest > 0f)
+
+        val surround = AudioFormat(44_100, 6, C.ENCODING_PCM_16BIT)
+        assertEquals(surround, processor.configure(surround))
+        val stereoTail = shortArrayOf(500, -900, 1100, -1300)
+        assertArrayEquals(queuePcm(reference, pcm(stereoTail)), queuePcm(processor, pcm(stereoTail)))
+
+        // Leave part of the old frame pending and ensure it can't contaminate the new layout.
+        assertEquals(0, queuePcm(processor, ByteBuffer.wrap(byteArrayOf(0x55))).size)
+        processor.flush()
+        assertEquals(0f, processor.currentGainDbForTest, 0f)
+        val surroundFrame = shortArrayOf(100, -200, 0, 400, -500, 600)
+        assertArrayEquals(surroundFrame, queuePcm(processor, pcm(surroundFrame)))
+    }
+
+    @Test
+    fun fivePointOneDownmixRoutesEveryChannel() {
+        assertDownmixImpulses(
+            680 to 0, 0 to 680, 780 to 780, 200 to 200, 400 to 0, 0 to 400,
+        )
+    }
+
+    @Test
+    fun sixPointOneDownmixRoutesEveryChannel() {
+        assertDownmixImpulses(
+            680 to 0, 0 to 680, 780 to 780, 200 to 200, 300 to 0, 0 to 300, 300 to 300,
+        )
+    }
+
+    @Test
+    fun sevenPointOneDownmixRoutesEveryChannel() {
+        assertDownmixImpulses(
+            680 to 0, 0 to 680, 780 to 780, 200 to 200, 300 to 0, 0 to 300, 300 to 0, 0 to 300,
+        )
+    }
+
+    @Test
+    fun splitFramesMatchAlignedPcmAndEachInputIsConsumed() {
+        val samples = shortArrayOf(100, -200, 300, -400, 500, -600, 700, -800, 900, -1000, 1100, -1200)
+        val expected = queuePcm(configuredProcessor(channels = 6), pcm(samples))
+        val bytes = pcm(samples).array()
+        val singleBytes = configuredProcessor(channels = 6)
+        for (index in bytes.indices) {
+            val output = queuePcm(singleBytes, pcmBytes(bytes, index, 1))
+            val expectedFrame = when (index) {
+                11 -> expected.copyOfRange(0, 2)
+                23 -> expected.copyOfRange(2, 4)
+                else -> shortArrayOf()
+            }
+            assertArrayEquals("Output after PCM byte ${index + 1}", expectedFrame, output)
+        }
+
+        // A chunk can deliver a complete frame and also contain the next frame's prefix.
+        val split = configuredProcessor(channels = 6)
+        val first = queuePcm(split, pcmBytes(bytes, 0, 15))
+        val second = queuePcm(split, pcmBytes(bytes, 15, 9))
+        assertArrayEquals(expected, first + second)
+    }
+
+    @Test
+    fun endOfStreamDrainsCompleteFramesWithAnIncompleteTail() {
+        val processor = configuredProcessor(channels = 2)
+        val stereoFrame = shortArrayOf(410, -820)
+        val bytes = pcm(stereoFrame).array() + byteArrayOf(0x55, 0x22, 0x11)
+        val input = pcmBytes(bytes, 0, bytes.size)
+        processor.queueInput(input)
+        assertFalse(input.hasRemaining())
+
+        processor.queueEndOfStream()
+        assertFalse(processor.isEnded)
+        assertArrayEquals(stereoFrame, readPcm(processor.output))
+        assertTrue(processor.isEnded)
+        assertFalse(processor.output.hasRemaining())
     }
 
     @Test
@@ -214,6 +297,45 @@ class VolumeLevelingAudioProcessorTest {
         assertEquals(AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY, sink.getFormatSupport(dts))
         assertTrue("PCM audio/raw must always stay supported", sink.supportsFormat(pcm))
     }
+
+    private fun configuredProcessor(channels: Int, downmix: Boolean = true): VolumeLevelingAudioProcessor =
+        VolumeLevelingAudioProcessor().apply {
+            enabled = true
+            downmixToStereo = downmix
+            configure(AudioFormat(48_000, channels, C.ENCODING_PCM_16BIT))
+            flush()
+        }
+
+    private fun assertDownmixImpulses(vararg expected: Pair<Int, Int>) {
+        val processor = configuredProcessor(expected.size)
+        for ((channel, stereo) in expected.withIndex()) {
+            val impulse = ShortArray(expected.size)
+            impulse[channel] = 1000
+            assertArrayEquals(
+                "${expected.size}ch input, channel $channel",
+                shortArrayOf(stereo.first.toShort(), stereo.second.toShort()),
+                queuePcm(processor, pcm(impulse)),
+            )
+        }
+    }
+
+    private fun pcm(samples: ShortArray): ByteBuffer =
+        ByteBuffer.allocate(samples.size * 2).order(ByteOrder.nativeOrder()).apply {
+            for (sample in samples) putShort(sample)
+            flip()
+        }
+
+    private fun pcmBytes(bytes: ByteArray, offset: Int, size: Int): ByteBuffer =
+        ByteBuffer.wrap(bytes, offset, size).order(ByteOrder.nativeOrder())
+
+    private fun queuePcm(processor: VolumeLevelingAudioProcessor, input: ByteBuffer): ShortArray {
+        processor.queueInput(input)
+        assertEquals(input.limit(), input.position())
+        return readPcm(processor.output)
+    }
+
+    private fun readPcm(buffer: ByteBuffer): ShortArray =
+        ShortArray(buffer.remaining() / 2) { buffer.short }
 
     private fun makeMultiChannelSine(
         sampleRate: Int,

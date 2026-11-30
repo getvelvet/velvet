@@ -57,19 +57,28 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
     @Volatile
     var downmixToStereo: Boolean = true
 
-    private var activeDownmix = false
-    private var inChannels = 0
-    private var outChannels = 0
+    private class DspConfig(val input: AudioFormat, val output: AudioFormat) {
+        val downmix = input.channelCount != output.channelCount
+        private val sampleRate = input.sampleRate.toFloat()
+        val blockFrames = (sampleRate * BLOCK_SECONDS).roundToInt().coerceAtLeast(64)
+        private val dtBlock = blockFrames / sampleRate
+        private val dtSample = 1f / sampleRate
 
-    // Sample-rate derived DSP parameters (recomputed in onConfigure).
-    private var blockFrames = 960
-    private var hpfAlpha = 0.98f
-    private var agcAttackCoeff = 0.055f
-    private var agcReleaseCoeff = 0.01f
-    private var agcFastCoeff = 0.08f
-    private var gainSmoothCoeff = 0.0014f
-    private var compAttackCoeff = 0.0069f
-    private var compReleaseCoeff = 0.00017f
+        val hpfAlpha = 1f / (1f + (2.0 * PI * DETECTOR_HPF_HZ / sampleRate).toFloat())
+        val agcAttackCoeff = 1f - exp(-dtBlock / AGC_ATTACK_SECS)
+        val agcReleaseCoeff = 1f - exp(-dtBlock / AGC_RELEASE_SECS)
+        val agcFastCoeff = 1f - exp(-dtBlock / AGC_FAST_CONVERGE_SECS)
+        val gainSmoothCoeff = 1f - exp(-dtSample / GAIN_SMOOTH_SECS)
+        val compAttackCoeff = 1f - exp(-dtSample / COMP_ATTACK_SECS)
+        val compReleaseCoeff = 1f - exp(-dtSample / COMP_RELEASE_SECS)
+    }
+
+    // Media3 may still queue old-format audio between configure() and flush().
+    private var pendingConfig: DspConfig? = null
+    private var activeConfig: DspConfig? = null
+    private val partialFrameBuf = ByteArray(MAX_CHANNELS * BYTES_PER_SAMPLE)
+    private val partialFrameView = ByteBuffer.wrap(partialFrameBuf)
+    private var partialFrameLen = 0
 
     // Reusable zero-alloc per-channel scratch & detector state (up to 8ch / 7.1).
     private val frameBuf = FloatArray(MAX_CHANNELS)
@@ -90,9 +99,8 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
         get() = currentGainDb
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
-        if (!enabled) {
-            return AudioFormat.NOT_SET
-        }
+        pendingConfig = null
+        if (!enabled) return AudioFormat.NOT_SET
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
             throw UnhandledAudioFormatException(inputAudioFormat)
         }
@@ -100,122 +108,118 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
             return AudioFormat.NOT_SET
         }
 
-        inChannels = inputAudioFormat.channelCount
-        activeDownmix = downmixToStereo && inChannels > 2
-        outChannels = if (activeDownmix) 2 else inChannels
-
-        val sr = inputAudioFormat.sampleRate.toFloat()
-        blockFrames = (sr * BLOCK_SECONDS).roundToInt().coerceAtLeast(64)
-        val dtBlock = blockFrames / sr
-        val dtSample = 1f / sr
-
-        hpfAlpha = 1f / (1f + (2.0 * PI * DETECTOR_HPF_HZ / sr).toFloat())
-        agcAttackCoeff = 1f - exp(-dtBlock / AGC_ATTACK_SECS)
-        agcReleaseCoeff = 1f - exp(-dtBlock / AGC_RELEASE_SECS)
-        agcFastCoeff = 1f - exp(-dtBlock / AGC_FAST_CONVERGE_SECS)
-        gainSmoothCoeff = 1f - exp(-dtSample / GAIN_SMOOTH_SECS)
-        compAttackCoeff = 1f - exp(-dtSample / COMP_ATTACK_SECS)
-        compReleaseCoeff = 1f - exp(-dtSample / COMP_RELEASE_SECS)
-
-        resetDspState()
-        return AudioFormat(inputAudioFormat.sampleRate, outChannels, C.ENCODING_PCM_16BIT)
+        val outChannels = if (downmixToStereo && inputAudioFormat.channelCount > 2) 2 else inputAudioFormat.channelCount
+        val output = AudioFormat(inputAudioFormat.sampleRate, outChannels, C.ENCODING_PCM_16BIT)
+        pendingConfig = DspConfig(inputAudioFormat, output)
+        return output
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
-        val remaining = inputBuffer.remaining()
-        if (remaining == 0) return
+        if (!inputBuffer.hasRemaining()) return
+        val config = checkNotNull(activeConfig)
+        val bytesPerInFrame = config.input.bytesPerFrame
 
-        val bytesPerInFrame = inChannels * BYTES_PER_SAMPLE
-        val frameCount = remaining / bytesPerInFrame
-        if (frameCount == 0) return
-
-        val outputBuffer = replaceOutputBuffer(frameCount * outChannels * BYTES_PER_SAMPLE)
-        val inCh = inChannels
-        val outCh = outChannels
-        val downmix = activeDownmix
-        val powerNorm = if (outCh >= 2) 2.0 else 1.0
-
-        for (f in 0 until frameCount) {
-            // 1. Read 16-bit PCM frame normalized to [-1, 1] and apply stage-1 channel routing.
-            if (downmix) {
-                for (c in 0 until inCh) {
-                    frameBuf[c] = inputBuffer.short * INV_SHORT_MAX
-                }
-                downmixFrameToStereo(inCh)
-            } else {
-                for (c in 0 until outCh) {
-                    frameBuf[c] = inputBuffer.short * INV_SHORT_MAX
-                }
-                // Subtle dialogue trim on discrete 5.1/7.1 center channel (index 2).
-                if (outCh == 6 || outCh == 8) {
-                    frameBuf[2] *= DISCRETE_CENTER_LIFT
-                }
-            }
-
-            // 2. Sidechain detector (150 Hz HPF + ITU-style power sum, ignoring LFE on 5.1/7.1).
-            var framePower = 0.0
-            for (c in 0 until outCh) {
-                if ((outCh == 6 || outCh == 8) && c == 3) continue // skip LFE in loudness estimate
-                val x = frameBuf[c]
-                val y = hpfAlpha * (hpfPrevOut[c] + x - hpfPrevIn[c])
-                hpfPrevIn[c] = x
-                hpfPrevOut[c] = y
-                framePower += (y * y).toDouble()
-            }
-            blockPowerSum += framePower
-            blockFrameCount++
-
-            if (blockFrameCount >= blockFrames) {
-                val rms = sqrt(blockPowerSum / (blockFrameCount * powerNorm)).toFloat()
-                updateAgcBlock(rms)
-                blockPowerSum = 0.0
-                blockFrameCount = 0
-            }
-
-            // Smooth gain sample-by-sample so block updates never click or zipper.
-            smoothedLinearGain += (targetLinearGain - smoothedLinearGain) * gainSmoothCoeff
-            val agcGain = smoothedLinearGain
-
-            // 3. Apply AGC gain, measure linked peak, and apply soft-knee DRC + soft limiter.
-            var peak = 0f
-            for (c in 0 until outCh) {
-                val s = frameBuf[c] * agcGain
-                frameBuf[c] = s
-                val a = abs(s)
-                if (a > peak) peak = a
-            }
-
-            val envCoeff = if (peak > compEnvelope) compAttackCoeff else compReleaseCoeff
-            compEnvelope += (peak - compEnvelope) * envCoeff
-            val compGain = computeCompressorGain(compEnvelope)
-
-            for (c in 0 until outCh) {
-                val limited = softLimit(frameBuf[c] * compGain)
-                val pcm = (limited * SHORT_MAX_F).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                outputBuffer.putShort(pcm.toShort())
-            }
+        val frameCount = (inputBuffer.remaining() + partialFrameLen) / bytesPerInFrame
+        if (frameCount == 0) {
+            val added = inputBuffer.remaining()
+            inputBuffer.get(partialFrameBuf, partialFrameLen, added)
+            partialFrameLen += added
+            return
         }
 
-        // Consume any trailing partial frame bytes defensively (should never happen for aligned PCM).
-        val leftover = remaining - frameCount * bytesPerInFrame
-        if (leftover > 0) {
-            inputBuffer.position(inputBuffer.position() + leftover)
+        val outputBuffer = replaceOutputBuffer(frameCount * config.output.bytesPerFrame)
+        if (partialFrameLen > 0) {
+            inputBuffer.get(partialFrameBuf, partialFrameLen, bytesPerInFrame - partialFrameLen)
+            partialFrameView.clear()
+            partialFrameView.order(inputBuffer.order())
+            processFrame(partialFrameView, outputBuffer, config)
         }
+        while (inputBuffer.remaining() >= bytesPerInFrame) {
+            processFrame(inputBuffer, outputBuffer, config)
+        }
+        partialFrameLen = inputBuffer.remaining()
+        inputBuffer.get(partialFrameBuf, 0, partialFrameLen)
         outputBuffer.flip()
     }
 
+    private fun processFrame(input: ByteBuffer, output: ByteBuffer, config: DspConfig) {
+        val inCh = config.input.channelCount
+        val outCh = config.output.channelCount
+        val powerNorm = if (outCh >= 2) 2.0 else 1.0
+
+        // 1. Read 16-bit PCM frame normalized to [-1, 1] and apply stage-1 channel routing.
+        for (c in 0 until inCh) {
+            frameBuf[c] = input.short * INV_SHORT_MAX
+        }
+        if (config.downmix) {
+            downmixFrameToStereo(inCh)
+        } else if (outCh == 6 || outCh == 8) {
+            // Subtle dialogue trim on discrete 5.1/7.1 center channel (index 2).
+            frameBuf[2] *= DISCRETE_CENTER_LIFT
+        }
+
+        // 2. Sidechain detector (150 Hz HPF + ITU-style power sum, ignoring LFE on 5.1/7.1).
+        var framePower = 0.0
+        for (c in 0 until outCh) {
+            if ((outCh == 6 || outCh == 8) && c == 3) continue // skip LFE in loudness estimate
+            val x = frameBuf[c]
+            val y = config.hpfAlpha * (hpfPrevOut[c] + x - hpfPrevIn[c])
+            hpfPrevIn[c] = x
+            hpfPrevOut[c] = y
+            framePower += (y * y).toDouble()
+        }
+        blockPowerSum += framePower
+        blockFrameCount++
+
+        if (blockFrameCount >= config.blockFrames) {
+            val rms = sqrt(blockPowerSum / (blockFrameCount * powerNorm)).toFloat()
+            updateAgcBlock(rms, config)
+            blockPowerSum = 0.0
+            blockFrameCount = 0
+        }
+
+        // Smooth gain sample-by-sample so block updates never click or zipper.
+        smoothedLinearGain += (targetLinearGain - smoothedLinearGain) * config.gainSmoothCoeff
+        val agcGain = smoothedLinearGain
+
+        // 3. Apply AGC gain, measure linked peak, and apply soft-knee DRC + soft limiter.
+        var peak = 0f
+        for (c in 0 until outCh) {
+            val s = frameBuf[c] * agcGain
+            frameBuf[c] = s
+            val a = abs(s)
+            if (a > peak) peak = a
+        }
+
+        val envCoeff = if (peak > compEnvelope) config.compAttackCoeff else config.compReleaseCoeff
+        compEnvelope += (peak - compEnvelope) * envCoeff
+        val compGain = computeCompressorGain(compEnvelope)
+
+        for (c in 0 until outCh) {
+            val limited = softLimit(frameBuf[c] * compGain)
+            val pcm = (limited * SHORT_MAX_F).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            output.putShort(pcm.toShort())
+        }
+    }
+
+    override fun onQueueEndOfStream() {
+        // A truncated final frame has no remaining samples to complete it.
+        partialFrameLen = 0
+    }
+
     override fun onFlush() {
+        activeConfig = pendingConfig
         resetDspState()
     }
 
     override fun onReset() {
-        inChannels = 0
-        outChannels = 0
-        activeDownmix = false
+        pendingConfig = null
+        activeConfig = null
         resetDspState()
     }
 
     private fun resetDspState() {
+        partialFrameLen = 0
         hpfPrevIn.fill(0f)
         hpfPrevOut.fill(0f)
         blockPowerSum = 0.0
@@ -227,7 +231,7 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
         compEnvelope = 0f
     }
 
-    private fun updateAgcBlock(rms: Float) {
+    private fun updateAgcBlock(rms: Float, config: DspConfig) {
         if (rms < NOISE_GATE_LINEAR) {
             // Freeze gain during silence / pauses so room tone never swells.
             return
@@ -235,9 +239,9 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
         val rmsDb = linearToDb(rms)
         val desiredGainDb = (TARGET_RMS_DB - rmsDb).coerceIn(MIN_GAIN_DB, MAX_GAIN_DB)
         val coeff = when {
-            activeBlocks < FAST_CONVERGE_BLOCKS -> agcFastCoeff
-            desiredGainDb < currentGainDb -> agcAttackCoeff
-            else -> agcReleaseCoeff
+            activeBlocks < FAST_CONVERGE_BLOCKS -> config.agcFastCoeff
+            desiredGainDb < currentGainDb -> config.agcAttackCoeff
+            else -> config.agcReleaseCoeff
         }
         activeBlocks++
         currentGainDb += (desiredGainDb - currentGainDb) * coeff
@@ -265,17 +269,18 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
                 left = frameBuf[0] * DOWNMIX_FRONT + c + frameBuf[3] * DOWNMIX_SURROUND
                 right = frameBuf[1] * DOWNMIX_FRONT + c + frameBuf[4] * DOWNMIX_SURROUND
             }
-            // 5.1 (SMPTE / Android CHANNEL_OUT_5POINT1): L, R, C, LFE, Ls, Rs
+            // 5.1 (SMPTE / Android CHANNEL_OUT_5POINT1): L, R, C, LFE, BL, BR
             6 -> {
                 val centerAndLfe = frameBuf[2] * DOWNMIX_CENTER + frameBuf[3] * DOWNMIX_LFE
                 left = frameBuf[0] * DOWNMIX_FRONT + centerAndLfe + frameBuf[4] * DOWNMIX_SURROUND
                 right = frameBuf[1] * DOWNMIX_FRONT + centerAndLfe + frameBuf[5] * DOWNMIX_SURROUND
             }
-            // 6.1: L, R, C, LFE, BC, SL, SR
+            // 6.1 (Android CHANNEL_OUT_6POINT1): L, R, C, LFE, BL, BR, BC
             7 -> {
-                val centerAndLfe = frameBuf[2] * DOWNMIX_CENTER + frameBuf[3] * DOWNMIX_LFE + frameBuf[4] * DOWNMIX_71_SURROUND
-                left = frameBuf[0] * DOWNMIX_FRONT + centerAndLfe + frameBuf[5] * DOWNMIX_71_SURROUND
-                right = frameBuf[1] * DOWNMIX_FRONT + centerAndLfe + frameBuf[6] * DOWNMIX_71_SURROUND
+                val shared = frameBuf[2] * DOWNMIX_CENTER + frameBuf[3] * DOWNMIX_LFE +
+                    frameBuf[6] * DOWNMIX_71_SURROUND
+                left = frameBuf[0] * DOWNMIX_FRONT + shared + frameBuf[4] * DOWNMIX_71_SURROUND
+                right = frameBuf[1] * DOWNMIX_FRONT + shared + frameBuf[5] * DOWNMIX_71_SURROUND
             }
             // 7.1 (SMPTE / Android CHANNEL_OUT_7POINT1_SURROUND): L, R, C, LFE, BL, BR, SL, SR
             8 -> {
@@ -398,20 +403,29 @@ internal class PcmPreferringAudioSink(
         if (shouldDecodeToPcm(format)) AudioOffloadSupport.DEFAULT_UNSUPPORTED else super.getFormatOffloadSupport(format)
 
     internal companion object {
-        private val decoderCache = ConcurrentHashMap<String, Boolean>()
+        private data class DecoderKey(
+            val mime: String,
+            val sampleRate: Int,
+            val channelCount: Int,
+            val codecs: String?,
+        )
+
+        private val decoderCache = ConcurrentHashMap<DecoderKey, Boolean>()
 
         internal fun defaultHasPcmDecoder(format: Format): Boolean {
             val mime = format.sampleMimeType ?: return false
             if (mime == MimeTypes.AUDIO_RAW) return false
-            val cacheKey = "$mime|${format.codecs.orEmpty()}"
+            val cacheKey = DecoderKey(mime, format.sampleRate, format.channelCount, format.codecs)
             return decoderCache.getOrPut(cacheKey) {
                 runCatching {
-                    MediaCodecUtil.getDecoderInfosSoftMatch(
-                        MediaCodecSelector.DEFAULT,
-                        format,
-                        /* requiresSecureDecoder = */ false,
-                        /* requiresTunnelingDecoder = */ false,
-                    ).isNotEmpty()
+                    val decoders = MediaCodecUtil.getDecoderInfos(mime, /* secure = */ false, /* tunneling = */ false)
+                    decoders.any { it.isFormatSupported(format) } ||
+                        MediaCodecUtil.getAlternativeDecoderInfos(
+                            MediaCodecSelector.DEFAULT,
+                            format,
+                            /* requiresSecureDecoder = */ false,
+                            /* requiresTunnelingDecoder = */ false,
+                        ).any { it.isFormatSupported(format) }
                 }.getOrDefault(false)
             }
         }
