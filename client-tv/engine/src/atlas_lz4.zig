@@ -140,3 +140,47 @@ pub fn decompress(input: []const u8, output: []u8) !void {
     }
     return error.BadTextAtlas;
 }
+
+test "atlas_lz4 round-trips empty, literal, overlapping RLE, and extended-length blocks" {
+    const alloc = std.testing.allocator;
+    // Empty, tiny literal, offset==1 RLE, offset==3 overlapping repeat, and >300-byte extended match.
+    var rle = [_]u8{0x5A} ** 400;
+    var overlap: [320]u8 = undefined;
+    for (&overlap, 0..) |*b, idx| b.* = @intCast((idx % 3) + 1);
+    var mixed: [600]u8 = undefined;
+    for (&mixed, 0..) |*b, idx| {
+        b.* = if (idx < 64) @intCast(idx) else if (idx < 380) 0xAB else @intCast((idx * 17) & 0xff);
+    }
+
+    const cases = [_][]const u8{
+        "",
+        "short",
+        "0123456789abcdef0123456789abcdef",
+        &rle,
+        &overlap,
+        &mixed,
+    };
+    for (cases) |src| {
+        var compressed = try compress(alloc, src);
+        defer compressed.deinit();
+        const out = try alloc.alloc(u8, src.len);
+        defer alloc.free(out);
+        try decompress(compressed.items, out);
+        try std.testing.expectEqualSlices(u8, src, out);
+    }
+}
+
+test "atlas_lz4 rejects malformed offset, truncation, and output overrun" {
+    var out: [32]u8 = undefined;
+    // offset == 0 after 1 literal byte
+    try std.testing.expectError(error.BadTextAtlas, decompress(&.{ 0x10, 'A', 0x00, 0x00 }, &out));
+    // offset > dst (offset = 5 when dst = 1)
+    try std.testing.expectError(error.BadTextAtlas, decompress(&.{ 0x10, 'A', 0x05, 0x00 }, &out));
+    // truncated extended literal length (nibble 15, missing length byte)
+    try std.testing.expectError(error.BadTextAtlas, decompress(&.{0xF0}, &out));
+    // truncated match offset
+    try std.testing.expectError(error.BadTextAtlas, decompress(&.{ 0x10, 'A', 0x01 }, &out));
+    // output buffer too small for literals
+    var tiny: [2]u8 = undefined;
+    try std.testing.expectError(error.BadTextAtlas, decompress(&.{ 0x40, 'a', 'b', 'c', 'd' }, &tiny));
+}

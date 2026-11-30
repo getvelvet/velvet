@@ -90,5 +90,6 @@ data class PlaybackSettings(
     val audioLang: AudioLanguagePref = AudioLanguagePref.DEVICE_DEFAULT,
     val seekStep: SeekStep = SeekStep.DEFAULT,
     val instantTrailer: Boolean = false,
+    val autoPlayNext: Boolean = true,
     val reducedMotion: Boolean = false,
 )

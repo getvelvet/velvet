@@ -108,9 +108,10 @@ pub fn parse_streams(
       None
     }
     let sources = get_arr(s, "sources").filter_map(as_str)
+    let base_title = release.unwrap_or(first_line(name).unwrap_or(provider))
     out.push({
       provider,
-      title: release.unwrap_or(first_line(name).unwrap_or(provider)) + tag_suffix(name),
+      title: base_title + lang_suffix(title_field, desc_field) + tag_suffix(name),
       filename,
       info_hash,
       file_idx,
@@ -129,6 +130,87 @@ fn or_size(a : UInt64?, b : UInt64?) -> UInt64? {
   match a {
     Some(_) => a
     None => b
+  }
+}
+
+///|
+/// Preserve compact ASCII language tags from scraper metadata lines (flag
+/// emojis on lines 2+ of `title`/`description`, or Torz's `🎙️` audio line)
+/// so the Brain ranker can avoid picking foreign-only encodes over the
+/// viewer's preferred language, while keeping Latin-only TV UI text clean.
+fn lang_suffix(title_field : String?, desc_field : String?) -> String {
+  let meta_parts : Array[String] = []
+  match title_field {
+    Some(t) => {
+      let lines = split_lines(t)
+      if lines.length() > 1 {
+        meta_parts.push(lines.view(start=1).to_array().join(" "))
+      }
+    }
+    None => ()
+  }
+  match desc_field {
+    Some(d) =>
+      match line_with(d, "🎙️") {
+        Some(audio_line) => meta_parts.push(audio_line)
+        None => {
+          let lines = split_lines(d)
+          if lines.length() > 1 {
+            meta_parts.push(lines.view(start=1).to_array().join(" "))
+          }
+        }
+      }
+    None => ()
+  }
+  if meta_parts.is_empty() {
+    return ""
+  }
+  let meta = meta_parts.join(" ")
+  let lower = meta.to_lower()
+  if lower.contains("multi audio") || lower.contains("dual audio") || meta.contains("🌐") {
+    return " [MULTI]"
+  }
+  let langs : Array[String] = []
+  if meta.contains("🇬🇧") || meta.contains("🇺🇸") || meta.contains("🇦🇺") || meta.contains("🇨🇦") {
+    langs.push("en")
+  }
+  if meta.contains("🇨🇳") || meta.contains("🇹🇼") || meta.contains("🇭🇰") {
+    langs.push("zh")
+  }
+  if meta.contains("🇯🇵") {
+    langs.push("ja")
+  }
+  if meta.contains("🇰🇷") {
+    langs.push("ko")
+  }
+  if meta.contains("🇷🇺") {
+    langs.push("ru")
+  }
+  if meta.contains("🇫🇷") {
+    langs.push("fr")
+  }
+  if meta.contains("🇪🇸") || meta.contains("🇲🇽") {
+    langs.push("es")
+  }
+  if meta.contains("🇮🇹") {
+    langs.push("it")
+  }
+  if meta.contains("🇩🇪") {
+    langs.push("de")
+  }
+  if meta.contains("🇵🇹") || meta.contains("🇧🇷") {
+    langs.push("pt")
+  }
+  if meta.contains("🇵🇱") {
+    langs.push("pl")
+  }
+  if meta.contains("🇮🇳") {
+    langs.push("hi")
+  }
+  if langs.is_empty() {
+    ""
+  } else {
+    " [LANG:" + langs.join(",") + "]"
   }
 }
 

@@ -80,3 +80,148 @@ class SelectPressTracker(
         cancel(longPress)
     }
 }
+
+/**
+ * Kodi-style progressive tap-to-skip tracker (10s/15s/30s -> 30s -> 1m -> 3m -> 5m -> 10m -> 30m)
+ * paired with continuous hold-to-scrub on key repeats. Mirrors `client-tv/engine/src/core/state.zig`
+ * for fallback-canvas playback and legacy native libraries that lack `nativeOnSeekInput`.
+ */
+class ProgressiveSeekTracker(
+    private val schedule: (Runnable, Long) -> Unit,
+    private val cancel: (Runnable) -> Unit,
+    private val baseStepSecs: () -> Int,
+    private val positionAndDuration: () -> Pair<Double, Double>,
+    private val onPreview: (targetSecs: Double, deltaLabel: String) -> Unit,
+    private val onCommit: (targetSecs: Double) -> Unit,
+    private val onCleared: () -> Unit = {},
+    private val commitDelayMs: Long = COMMIT_DELAY_MS,
+) {
+    private var active = false
+    private var anchorSecs = 0.0
+    private var stepIdx = 0
+    private var holdTargetSecs: Double? = null
+
+    private val commitTask = Runnable { commit() }
+
+    val isActive: Boolean get() = active
+
+    fun tap(direction: Int) {
+        if (direction == 0) return
+        val dir = if (direction < 0) -1 else 1
+        val base = baseStepSecs()
+        val (pos, dur) = positionAndDuration()
+        if (!active) {
+            anchorSecs = holdTargetSecs ?: pos
+            holdTargetSecs = null
+            active = true
+            stepIdx = dir
+        } else {
+            val curDelta = deltaSecsForStep(base, stepIdx).toDouble()
+            val curRaw = anchorSecs + curDelta
+            val atMin = dir < 0 && stepIdx <= 0 && curRaw <= 0.0
+            val atMax = dir > 0 && stepIdx >= 0 && dur > 0.0 && curRaw >= dur
+            if (!atMin && !atMax) stepIdx += dir
+        }
+        val delta = deltaSecsForStep(base, stepIdx)
+        val target = clampPos(anchorSecs + delta, dur)
+        cancel(commitTask)
+        schedule(commitTask, commitDelayMs)
+        onPreview(target, formatDelta(delta))
+    }
+
+    fun holdRepeat(direction: Int) {
+        if (direction == 0) return
+        val dir = if (direction < 0) -1 else 1
+        val base = baseStepSecs().toDouble()
+        val (pos, dur) = positionAndDuration()
+        val basePos = if (active) {
+            val delta = deltaSecsForStep(baseStepSecs(), stepIdx)
+            cancel(commitTask)
+            active = false
+            stepIdx = 0
+            clampPos(anchorSecs + delta, dur)
+        } else {
+            holdTargetSecs ?: pos
+        }
+        val target = clampPos(basePos + dir * base, dur)
+        holdTargetSecs = target
+        onCleared()
+        onCommit(target)
+    }
+
+    fun commit() {
+        if (!active) return
+        cancel(commitTask)
+        val delta = deltaSecsForStep(baseStepSecs(), stepIdx)
+        val (_, dur) = positionAndDuration()
+        val target = clampPos(anchorSecs + delta, dur)
+        active = false
+        stepIdx = 0
+        holdTargetSecs = null
+        onCleared()
+        if (delta != 0) onCommit(target)
+    }
+
+    fun clearHoldAnchor() {
+        holdTargetSecs = null
+    }
+
+    fun reset() {
+        val wasActive = active
+        cancel(commitTask)
+        active = false
+        stepIdx = 0
+        holdTargetSecs = null
+        if (wasActive) onCleared()
+    }
+
+    companion object {
+        const val COMMIT_DELAY_MS = 750L
+
+        private val RUNGS_10 = intArrayOf(10, 30, 60, 180, 300, 600, 1800)
+        private val RUNGS_15 = intArrayOf(15, 30, 60, 180, 300, 600, 1800)
+        private val RUNGS_30 = intArrayOf(30, 60, 180, 300, 600, 1800)
+
+        fun deltaSecsForStep(baseSecs: Int, stepIdx: Int): Int {
+            if (stepIdx == 0) return 0
+            val sign = if (stepIdx < 0) -1 else 1
+            val mag = kotlin.math.abs(stepIdx)
+            val rungs = when (baseSecs) {
+                10 -> RUNGS_10
+                30 -> RUNGS_30
+                else -> RUNGS_15
+            }
+            val absDelta = if (mag <= rungs.size) {
+                rungs[mag - 1]
+            } else {
+                val extra = (mag - rungs.size + 1).toLong()
+                (extra * rungs.last()).coerceAtMost(86_400L).toInt()
+            }
+            return sign * absDelta
+        }
+
+        fun formatDelta(deltaSecs: Int): String {
+            if (deltaSecs == 0) return "0s"
+            val sign = if (deltaSecs < 0) "-" else "+"
+            val abs = kotlin.math.abs(deltaSecs)
+            return when {
+                abs < 60 -> "$sign${abs}s"
+                abs < 3600 -> {
+                    val m = abs / 60
+                    val rem = abs % 60
+                    if (rem == 0) "$sign${m}m" else "$sign${m}m ${rem}s"
+                }
+                else -> {
+                    val h = abs / 3600
+                    val m = (abs % 3600) / 60
+                    if (m == 0) "$sign${h}h" else "$sign${h}h ${m}m"
+                }
+            }
+        }
+
+        private fun clampPos(secs: Double, durSecs: Double): Double {
+            val nonNeg = secs.coerceAtLeast(0.0)
+            return if (durSecs > 0.0) nonNeg.coerceAtMost(durSecs) else nonNeg
+        }
+    }
+}

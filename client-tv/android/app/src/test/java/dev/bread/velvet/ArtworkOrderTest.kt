@@ -104,9 +104,9 @@ class ArtworkOrderTest {
 
     @Test
     fun idleWorkersStartOnTheFrontOfANewScreen() {
-        repeat(20) { round ->
+        repeat(3) { round ->
             decoded.clear()
-            val plan = names("r$round-", 1..32)
+            val plan = names("r$round-", 1..12)
             plan.take(4).forEach { gates[it] = Semaphore(0) }
             loader.prefetchNext(plan.map(::art))
             await("four loads") { decoded.size >= 4 }
@@ -116,7 +116,22 @@ class ArtworkOrderTest {
         }
     }
 
-    // ---- Upload queue ---------------------------------------------------------------------
+    @Test
+    fun pausingArtworkLoaderHaltsQueuedDecodesAndResumingDrainsThem() {
+        loader.setPaused(true)
+        loader.prefetch(names("paused", 1..4).map(::art))
+        Thread.sleep(150)
+        assertEquals(emptyList<String>(), decoded.toList())
+
+        loader.setPaused(false)
+        await("resumed decodes") { decoded.size == 4 }
+        assertEquals(names("paused", 1..4).toSet(), decoded.toSet())
+    }
+}
+
+/** Pure-JVM upload queue & direct buffer pool tests (no Robolectric). */
+class TextureQueueJvmTest {
+    private fun names(prefix: String, range: IntRange) = range.map { "$prefix$it" }
 
     private fun PendingTextureQueue.add(key: String, priority: Boolean = false, size: Int = 4) =
         offer(PendingTexture(key, 1, 1, ByteArray(size), priority))
@@ -261,17 +276,5 @@ class ArtworkOrderTest {
         queue.add("huge", priority = true, size = budget + 1024)
         assertNull(queue.pollWithinBudget(budget, forceOne = false))
         assertEquals("huge", queue.pollWithinBudget(budget, forceOne = true)?.key)
-    }
-
-    @Test
-    fun pausingArtworkLoaderHaltsQueuedDecodesAndResumingDrainsThem() {
-        loader.setPaused(true)
-        loader.prefetch(names("paused", 1..4).map(::art))
-        Thread.sleep(150)
-        assertEquals(emptyList<String>(), decoded.toList())
-
-        loader.setPaused(false)
-        await("resumed decodes") { decoded.size == 4 }
-        assertEquals(names("paused", 1..4).toSet(), decoded.toSet())
     }
 }

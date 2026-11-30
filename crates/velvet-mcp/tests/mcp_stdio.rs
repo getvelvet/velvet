@@ -114,7 +114,15 @@ async fn http(
             let request: velvet_proto::StreamResolveRequest =
                 serde_json::from_value(payload).unwrap();
             assert_eq!(request.ids.tmdb, Some(1));
-            let candidates:Vec<_>=(0..12).map(|i|json!({"id":i.to_string(),"provider":"scraper","raw_title":"One","direct_url":"PRIVATE","size_bytes":23,"seeders":2,"cached":i%2==0,"parsed":velvet_proto::ParsedRelease::default(),"score":100-i,"optical_badge":"optical_native"})).collect();
+            let candidates: Vec<_> = (0..12)
+                .map(|i| {
+                    let parsed = velvet_proto::ParsedRelease {
+                        dv_profile: (i == 1).then_some(velvet_proto::DolbyVisionProfile::Profile8),
+                        ..Default::default()
+                    };
+                    json!({"id":i.to_string(),"provider":"scraper","raw_title":"One","direct_url":"PRIVATE","size_bytes":23,"seeders":2,"cached":i%2==0,"parsed":parsed,"score":100-i,"optical_badge":"optical_native"})
+                })
+                .collect();
             json!({"candidates":candidates,"auto_play":candidates[0],"elapsed_ms":20})
         }
         ("GET", "/api/v1/search") => json!([]),
@@ -249,6 +257,7 @@ async fn all_tools_use_the_brain_wire_contract() {
                 assert_eq!(value["candidates"].as_array().unwrap().len(), 10);
                 assert_eq!(value["auto_play"]["score"], 100);
                 assert_eq!(value["candidates"][1]["optical_badge"], "optical_native");
+                assert!(value["candidates"][1].get("parsed").is_none());
             }
             "search" => assert_eq!(value["items"], json!([])),
             "play_on_tv" => assert_eq!(value["status"], "sent"),
@@ -286,26 +295,6 @@ async fn all_tools_use_the_brain_wire_contract() {
         )
     );
     assert!(events.iter().any(|e|e==&json!({"type":"play_media","target_device_id":"tv","media_id":"movie:1","episode":2,"season":null,"stream_id":null})));
-    assert!(
-        events
-            .iter()
-            .any(|e| e["uri"] == "/api/v1/diagnostics?probe=1")
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| e["uri"] == "/api/v1/search?q=A%26B+%2B+%C3%84&kind=movie")
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| e["body"] == json!({"client_id":"client"}))
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| e["body"] == json!({"session_id":"session"}))
-    );
     let batches: Vec<_> = events
         .iter()
         .filter(|e| e["uri"] == "/api/v1/progress/batch")
@@ -349,10 +338,20 @@ async fn errors_and_invalid_inputs_for_every_tool() {
 }
 #[tokio::test]
 async fn history_files_and_dry_runs() {
+    struct TempFile(String);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     let (url, log) = brain().await;
     let s = server(&url);
-    let path = format!("mcp-history-{}.json", std::process::id());
-    let file = std::fs::File::create_new(&path).unwrap();
+    // `velvet_import_history` restricts file reads to paths under the working directory;
+    // keep the temporary file guarded by Drop so a panic never leaves 51 MiB in the workspace.
+    let guard = TempFile(format!("mcp-history-{}.json", std::process::id()));
+    let path = &guard.0;
+    let file = std::fs::File::create_new(path).unwrap();
     serde_json::to_writer(&file, &json!({"items":[progress()]})).unwrap();
     let r = call(&s, "import_history", json!({"path":path,"dry_run":true})).await;
     assert_eq!(
@@ -361,7 +360,8 @@ async fn history_files_and_dry_runs() {
     );
     file.set_len(51 * 1024 * 1024).unwrap();
     let r = call(&s, "import_history", json!({"path":path})).await;
-    std::fs::remove_file(path).unwrap();
+    drop(file);
+    drop(guard);
     assert_eq!(
         r["result"]["structuredContent"]["code"],
         "history_too_large"

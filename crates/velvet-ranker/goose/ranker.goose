@@ -10,6 +10,14 @@ const HDR10_PLUS = 8;
 const DV = 16;
 const DV_HDR10 = 20;
 
+const PROFILE_5 = 5;
+const PROFILE_7 = 7;
+const PROFILE_8 = 8;
+const FEL = 9;
+const MEL = 10;
+const HYBRID = 11;
+const LIKELY_PROFILE_7 = 12;
+
 const AAC = 1;
 const PCM = 2;
 const AC3 = 3;
@@ -40,14 +48,16 @@ const HAS_AV1 = 2;
 const HAS_DV = 4;
 const HAS_HDR10 = 8;
 const CACHED = 16;
+const HAS_DV_FEL = 32;
 
 struct Release {
-    height:   u16,
-    codec:    u8,
-    hdr:      u8,
-    audio:    u8,
-    channels: u8,
-    source:   u8,
+    height:     u16,
+    codec:      u8,
+    hdr:        u8,
+    audio:      u8,
+    channels:   u8,
+    source:     u8,
+    dv_profile: u8,
 }
 
 struct Scored {
@@ -94,6 +104,71 @@ fn tag(text: const u8[:], start: i64, alias: const u8[:]) -> bool {
     return end >= 0 && boundary(text, end);
 }
 
+fn preceded_by_tag(text: const u8[:], pos: i64, alias: const u8[:]) -> bool {
+    let start = pos - alias.len - 1;
+    return start >= 0 && (start == 0 || boundary(text, start - 1)) && tag(text, start, alias);
+}
+
+fn profile_group(text: const u8[:], pos: i64, end: i64) -> bool {
+    if pos == 0 || text[pos - 1] != '-' { return false; }
+    // Preserve paired tags such as DV-P7 and P7-FEL. Otherwise a trailing
+    // hyphen suffix is generally a release group (for example -HYBRID).
+    if preceded_by_tag(text, pos, "dv") || preceded_by_tag(text, pos, "dovi") ||
+        preceded_by_tag(text, pos, "p7") || preceded_by_tag(text, pos, "dv7") {
+        return false;
+    }
+    if tag(text, end, ".mkv") || tag(text, end, ".mp4") || tag(text, end, ".m2ts") ||
+        tag(text, end, ".ts") { return true; }
+    var tail = end;
+    while tail < text.len && (text[tail] == ' ' || text[tail] == '\t') { tail++; }
+    return tail == text.len || text[tail] == '\n' || text[tail] == '\r' ||
+        (tail > end && (text[tail] >= 128 || text[tail] == '|' || text[tail] == '['));
+}
+
+fn resolution_tag(text: const u8[:], pos: i64) -> bool {
+    return tag(text, pos, "2160p") || tag(text, pos, "1080p") || tag(text, pos, "720p") ||
+        tag(text, pos, "480p") || tag(text, pos, "4k");
+}
+
+fn profile_tag(text: const u8[:], start: i64, alias: const u8[:], profile8: bool) -> bool {
+    var end = prefix_end(text, start, alias);
+    if end < 0 || !boundary(text, end) { return false; }
+    if profile8 && end + 1 < text.len && text[end] == '.' &&
+        (text[end + 1] == '1' || text[end + 1] == '4') && boundary(text, end + 2) {
+        end += 2;
+    }
+    // Don't mistake P8.10 or DV7.1 for a supported alias. A resolution or
+    // bit-depth tag starting with a digit is separate release metadata.
+    if end + 1 < text.len && text[end] == '.' && text[end + 1] >= '0' && text[end + 1] <= '9' {
+        return resolution_tag(text, end + 1) || tag(text, end + 1, "10bit") || tag(text, end + 1, "8bit");
+    }
+    return !profile_group(text, start, end);
+}
+
+fn numbered_profile(text: const u8[:], pos: i64) -> u8 {
+    if profile_tag(text, pos, "p7", false) || profile_tag(text, pos, "profile 7", false) { return PROFILE_7; }
+    if profile_tag(text, pos, "p8", true) || profile_tag(text, pos, "profile 8", true) { return PROFILE_8; }
+    if profile_tag(text, pos, "p5", false) || profile_tag(text, pos, "profile 5", false) { return PROFILE_5; }
+    return 0;
+}
+
+fn dv_numbered_profile(text: const u8[:], pos: i64) -> u8 {
+    if profile_tag(text, pos, "dv7", false) { return PROFILE_7; }
+    if profile_tag(text, pos, "dv8", true) { return PROFILE_8; }
+    if profile_tag(text, pos, "dv5", false) { return PROFILE_5; }
+    return 0;
+}
+
+fn profile_priority(profile: u8) -> u8 {
+    return match profile {
+        FEL => 6, MEL => 5, PROFILE_7 => 4, PROFILE_8 => 3, PROFILE_5 => 2, HYBRID => 1, _ => 0,
+    };
+}
+
+fn record_profile(result: Release&, profile: u8) {
+    if profile_priority(profile) > profile_priority(result.dv_profile) { result.dv_profile = profile; }
+}
+
 fn channel_at(text: const u8[:], pos: i64) -> u8 {
     if tag(text, pos, "7.1") { return SURROUND_71; }
     if tag(text, pos, "5.1") { return SURROUND_51; }
@@ -137,6 +212,9 @@ fn scan(text: const u8[:]) -> Release {
         let starts_word = !in_word && word_byte(c);
         in_word = word_byte(c);
         if !starts_word { continue; }
+        // Words in the title before any release metadata are ambiguous.
+        // Bare profile aliases also need DV evidence, checked after merging.
+        let metadata = result.height != 0 || result.source != 0 || result.codec != 0 || result.hdr != 0;
         match c {
             '2' => {
                 if tag(text, i, "2160p") || tag(text, i, "2160") {
@@ -179,7 +257,7 @@ fn scan(text: const u8[:]) -> Release {
                 }
             },
             'h' => {
-                if tag(text, i, "hdr10+") {
+                if tag(text, i, "hdr10+") || tag(text, i, "hdr10plus") {
                     result.hdr |= HDR10_PLUS;
                 } else if tag(text, i, "hdr10") {
                     result.hdr |= HDR10;
@@ -192,6 +270,8 @@ fn scan(text: const u8[:]) -> Release {
                     result.codec = HEVC;
                 } else if result.codec < AVC && (tag(text, i, "h264") || tag(text, i, "h.264")) {
                     result.codec = AVC;
+                } else if metadata && tag(text, i, "hybrid") && !profile_group(text, i, i + 6) {
+                    record_profile(result, HYBRID);
                 }
             },
             'x' => {
@@ -202,7 +282,11 @@ fn scan(text: const u8[:]) -> Release {
                 }
             },
             'd' => {
-                if tag(text, i, "dvdscr") {
+                let profile = dv_numbered_profile(text, i);
+                if profile != 0 {
+                    result.hdr |= DV;
+                    record_profile(result, profile);
+                } else if tag(text, i, "dvdscr") {
                     result.source = CAM;
                 } else if tag(text, i, "dv") || tag(text, i, "dovi") ||
                     tag(text, i, "dolby vision") || tag(text, i, "dolbyvision") {
@@ -221,9 +305,19 @@ fn scan(text: const u8[:]) -> Release {
                 }
             },
             'e' => { audio_tag(result, text, i, "eac3", EAC3); },
-            'f' => { audio_tag(result, text, i, "flac", PCM); },
+            'f' => {
+                if metadata && tag(text, i, "fel") && !profile_group(text, i, i + 3) { record_profile(result, FEL); }
+                else { audio_tag(result, text, i, "flac", PCM); }
+            },
             'l' => { audio_tag(result, text, i, "lpcm", PCM); },
-            'p' => { audio_tag(result, text, i, "pcm", PCM); },
+            'm' => {
+                if metadata && tag(text, i, "mel") && !profile_group(text, i, i + 3) { record_profile(result, MEL); }
+            },
+            'p' => {
+                if !audio_tag(result, text, i, "pcm", PCM) && metadata {
+                    record_profile(result, numbered_profile(text, i));
+                }
+            },
             't' => {
                 if tag(text, i, "ts") || tag(text, i, "telesync") {
                     result.source = CAM;
@@ -294,7 +388,7 @@ export fn velvet_parse(title: const u8[:], filename: const u8[:]) -> Release {
     if file.audio == 0 { file.audio = label.audio; }
     // A filename may omit the HDR10 layer advertised by the scraper.
     let hdr = file.hdr | label.hdr;
-    if (hdr & DV_HDR10) == DV_HDR10 { file.hdr = DV_HDR10; }
+    if (hdr & DV) != 0 && (hdr & (HDR10 | HDR10_PLUS)) != 0 { file.hdr = DV_HDR10; }
     else if (hdr & DV) != 0 { file.hdr = DV; }
     else if (hdr & HDR10_PLUS) != 0 { file.hdr = HDR10_PLUS; }
     else if (hdr & HDR10) != 0 { file.hdr = HDR10; }
@@ -302,6 +396,15 @@ export fn velvet_parse(title: const u8[:], filename: const u8[:]) -> Release {
     else { file.hdr = SDR; }
 
     if label.source == CAM || file.source == 0 { file.source = label.source; }
+    if (hdr & DV) == 0 { file.dv_profile = 0; }
+    else if file.dv_profile == 0 ||
+        (file.dv_profile == HYBRID && profile_priority(label.dv_profile) > profile_priority(HYBRID)) ||
+        (file.dv_profile == PROFILE_7 && (label.dv_profile == FEL || label.dv_profile == MEL)) {
+        file.dv_profile = label.dv_profile;
+    }
+    if (hdr & DV) != 0 && file.dv_profile == 0 && file.source == REMUX {
+        file.dv_profile = LIKELY_PROFILE_7;
+    }
     return file;
 }
 
@@ -326,13 +429,22 @@ export fn velvet_score(
         result.score -= 1800;
     }
 
-    if (release.hdr & DV) != 0 && (flags & HAS_DV) != 0 {
-        result.score += 110;
-    } else if (release.hdr & (HDR10 | HDR10_PLUS)) != 0 && (flags & HAS_HDR10) != 0 {
+    let dolby_vision = (release.hdr & DV) != 0;
+    let hdr10 = (release.hdr & (HDR10 | HDR10_PLUS)) != 0;
+    let can_use_hdr10 = hdr10 && (flags & HAS_HDR10) != 0;
+    let needs_fel_support = release.dv_profile == PROFILE_7 || release.dv_profile == FEL ||
+        release.dv_profile == LIKELY_PROFILE_7 || (release.dv_profile == 0 && release.source == REMUX);
+    if dolby_vision && (flags & HAS_DV) != 0 {
+        if needs_fel_support && (flags & HAS_DV_FEL) == 0 {
+            result.score += if can_use_hdr10 { 15 } else { -1800 };
+        } else {
+            result.score += 110;
+        }
+    } else if can_use_hdr10 {
         result.score += 75;
-    } else if (release.hdr & DV) != 0 {
+    } else if dolby_vision {
         result.score -= 1800;
-    } else if (release.hdr & (HDR10 | HDR10_PLUS)) != 0 {
+    } else if hdr10 {
         result.score -= 120;
     } else if release.hdr == HLG {
         result.score += 35;

@@ -76,10 +76,11 @@ pub const VelvetEngine = struct {
         self.state.update(dt_seconds);
         const update_ns = if (timer) |*t| t.lap() else 0;
         if (self.state.transparentPlayback()) {
-            if (!self.transparent_idle) {
-                self.renderer.clear(true);
-                self.transparent_idle = true;
-            }
+            // GLSurfaceView always calls eglSwapBuffers() after onDrawFrame(), so every
+            // back buffer swapped while transparent must be cleared to (0, 0, 0, 0) or
+            // stale triple-buffered overlay frames (tray / Up Next / OSD) will reappear.
+            self.renderer.clear(true);
+            self.transparent_idle = true;
         } else {
             self.transparent_idle = false;
             const cmds = self.ui.layout(&self.state);
@@ -109,10 +110,20 @@ pub const VelvetEngine = struct {
     }
 
     pub fn onDpad(self: *VelvetEngine, action_code: i32) void {
+        self.onDpadRepeat(action_code, false);
+    }
+
+    pub fn onDpadRepeat(self: *VelvetEngine, action_code: i32, is_repeat: bool) void {
         if (core.DpadAction.fromCode(action_code)) |action| {
-            self.state.onDpad(action);
+            self.state.onDpadRepeat(action, is_repeat);
             self.frame_status |= 1;
         }
+    }
+
+    pub fn onSeekInput(self: *VelvetEngine, direction: i32, is_repeat: bool) void {
+        if (direction == 0) return;
+        self.state.onSeekInput(if (direction < 0) -1 else 1, is_repeat);
+        self.frame_status |= 1;
     }
 
     pub fn setHomeJson(self: *VelvetEngine, json: []const u8) void {
@@ -151,6 +162,14 @@ pub const VelvetEngine = struct {
         };
     }
 
+    pub fn setPlaybackQueueJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setPlaybackQueueJson(json) catch |err| {
+            std.log.warn("Velvet setPlaybackQueueJson failed: {}", .{err});
+            return;
+        };
+        self.frame_status |= 1;
+    }
+
     pub fn setPlaybackState(
         self: *VelvetEngine,
         playing: bool,
@@ -180,6 +199,14 @@ pub const VelvetEngine = struct {
     pub fn setSettingsJson(self: *VelvetEngine, json: []const u8) void {
         self.state.setSettingsJson(json) catch |err| {
             std.log.warn("Velvet setSettingsJson failed: {}", .{err});
+            return;
+        };
+        self.frame_status |= 1;
+    }
+
+    pub fn setPlaybackTracksJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setPlaybackTracksJson(json) catch |err| {
+            std.log.warn("Velvet setPlaybackTracksJson failed: {}", .{err});
             return;
         };
         self.frame_status |= 1;
@@ -291,6 +318,14 @@ pub export fn velvet_frame(dt_seconds: f32) callconv(.C) void {
 
 pub export fn velvet_on_dpad(action_code: i32) callconv(.C) void {
     if (global_engine) |eng| eng.onDpad(action_code);
+}
+
+pub export fn velvet_on_dpad_ex(action_code: i32, is_repeat: bool) callconv(.C) void {
+    if (global_engine) |eng| eng.onDpadRepeat(action_code, is_repeat);
+}
+
+pub export fn velvet_on_seek_input(direction: i32, is_repeat: bool) callconv(.C) void {
+    if (global_engine) |eng| eng.onSeekInput(direction, is_repeat);
 }
 
 pub export fn velvet_destroy() callconv(.C) void {

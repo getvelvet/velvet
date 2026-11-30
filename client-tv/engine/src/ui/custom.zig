@@ -94,6 +94,7 @@ pub const MediaCard = struct {
     hairline: bool, // subtle 1px ivory rim when unfocused
     anchor: ScaleAnchor = .center, // focus-scale origin (edge columns grow inward)
     bar_inset: f32 = 14.0, // progress pill side inset (px)
+    alpha: f32 = 1.0, // unified overlay opacity (0..1)
 };
 
 pub const ScaleAnchor = enum(u8) { left, center, right };

@@ -439,6 +439,7 @@ mod tests {
             RemoteEvent::Dpad {
                 target_device_id: "tv".into(),
                 action: DpadAction::Select,
+                repeat: false,
             },
         );
         assert!(owner_rx.try_recv().unwrap().contains("\"type\":\"dpad\""));
@@ -504,6 +505,7 @@ mod tests {
             RemoteEvent::Dpad {
                 target_device_id: "tv-1".into(),
                 action: DpadAction::Select,
+                repeat: false,
             },
         );
         let mut routed = String::new();
@@ -521,6 +523,45 @@ mod tests {
             "unexpected routed message: {routed}"
         );
         assert!(routed.contains("tv-1"));
+    }
+
+    #[test]
+    fn dpad_repeat_defaults_false_and_round_trips() {
+        let legacy = r#"{"type":"dpad","target_device_id":"tv-1","action":"right"}"#;
+        let parsed: RemoteEvent = serde_json::from_str(legacy).unwrap();
+        match parsed {
+            RemoteEvent::Dpad {
+                target_device_id,
+                action,
+                repeat,
+            } => {
+                assert_eq!(target_device_id, "tv-1");
+                assert_eq!(action, DpadAction::Right);
+                assert!(!repeat);
+            }
+            other => panic!("expected Dpad, got {other:?}"),
+        }
+
+        let tap_json = serde_json::to_string(&RemoteEvent::Dpad {
+            target_device_id: "tv-1".into(),
+            action: DpadAction::Right,
+            repeat: false,
+        })
+        .unwrap();
+        assert!(!tap_json.contains("repeat"));
+
+        let hold_json = serde_json::to_string(&RemoteEvent::Dpad {
+            target_device_id: "tv-1".into(),
+            action: DpadAction::Right,
+            repeat: true,
+        })
+        .unwrap();
+        assert!(hold_json.contains("\"repeat\":true"));
+        let reparsed: RemoteEvent = serde_json::from_str(&hold_json).unwrap();
+        match reparsed {
+            RemoteEvent::Dpad { repeat, .. } => assert!(repeat),
+            other => panic!("expected Dpad, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -626,5 +667,76 @@ mod tests {
         );
         let device = hub.devices().into_iter().find(|d| d.device_id == "tv-9").unwrap();
         assert_eq!(device.screen.as_deref(), Some("detail"));
+    }
+
+    #[tokio::test]
+    async fn next_episode_playback_action_and_now_playing_field_round_trip() {
+        let hub = RemoteHub::default();
+        let (tv_conn, mut tv_rx) = hub.connect().unwrap();
+        let (remote_conn, mut remote_rx) = hub.connect().unwrap();
+        hub.register_device(tv_conn, DeviceProfile::fire_tv_aftdct31("tv-next"));
+        while tv_rx.try_recv().is_ok() {}
+        while remote_rx.try_recv().is_ok() {}
+
+        hub.handle_event(
+            tv_conn,
+            RemoteEvent::DeviceState {
+                device_id: "tv-next".into(),
+                device_name: "Living Room".into(),
+                screen: "player".into(),
+                now_playing: Some(velvet_proto::NowPlayingState {
+                    media_id: "series:77001".into(),
+                    title: "The Glass Coast".into(),
+                    subtitle: Some("S1 · E3 · Tide Gate".into()),
+                    position_secs: 180.0,
+                    duration_secs: 2880.0,
+                    paused: false,
+                    stream_badge: "4K · HEVC".into(),
+                    next_episode: Some("S1 · E4 · Night Ferry".into()),
+                    audio_track: None,
+                    subtitle_track: None,
+                }),
+                telemetry: None,
+            },
+        );
+        let list_msg = remote_rx.recv().await.unwrap();
+        assert!(list_msg.contains("\"next_episode\":\"S1 · E4 · Night Ferry\""));
+
+        // Movies/finales omit next_episode cleanly
+        hub.handle_event(
+            tv_conn,
+            RemoteEvent::DeviceState {
+                device_id: "tv-next".into(),
+                device_name: "Living Room".into(),
+                screen: "player".into(),
+                now_playing: Some(velvet_proto::NowPlayingState {
+                    media_id: "movie:9001".into(),
+                    title: "Constantine".into(),
+                    subtitle: None,
+                    position_secs: 60.0,
+                    duration_secs: 7260.0,
+                    paused: false,
+                    stream_badge: "4K · HEVC".into(),
+                    next_episode: None,
+                    audio_track: None,
+                    subtitle_track: None,
+                }),
+                telemetry: None,
+            },
+        );
+        let movie_msg = remote_rx.recv().await.unwrap();
+        assert!(!movie_msg.contains("\"next_episode\""));
+        while tv_rx.try_recv().is_ok() {}
+
+        hub.handle_event(
+            remote_conn,
+            RemoteEvent::PlaybackControl {
+                target_device_id: "tv-next".into(),
+                action: velvet_proto::PlaybackAction::NextEpisode,
+                seek_secs: None,
+            },
+        );
+        let routed = tv_rx.recv().await.unwrap();
+        assert!(routed.contains("\"action\":\"next_episode\""));
     }
 }

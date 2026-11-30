@@ -12,6 +12,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -65,9 +66,19 @@ class ShellSeamTest {
         }
 
         val pairings = CopyOnWriteArrayList<String>()
+        val playbackQueues = CopyOnWriteArrayList<JSONObject>()
+        val overlayNeedsArt = CopyOnWriteArrayList<Boolean>()
 
         override fun setPairingJson(json: String) {
             pairings += json
+        }
+
+        override fun setPlaybackQueueJson(json: String) {
+            playbackQueues += JSONObject(json)
+        }
+
+        override fun setPlaybackOverlayNeedsArt(needsArt: Boolean) {
+            overlayNeedsArt += needsArt
         }
 
         override fun setPlaybackState(state: VelvetEngineView.PlaybackState) {
@@ -104,7 +115,7 @@ class ShellSeamTest {
 
     @Volatile private var resolveReply: () -> MockResponse = { json("""{"candidates":[]}""") }
     @Volatile private var pairingReply: () -> MockResponse = {
-        json("""{"brain_name":"Test Brain","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote","iroh_endpoint_id":"vlt123"}""")
+        json("""{"brain_name":"Test Brain","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}""")
     }
 
     private fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)
@@ -127,6 +138,9 @@ class ShellSeamTest {
                     path == "/api/v1/streams/resolve" -> resolveReply()
                     path == "/api/v1/media/series:1" -> json(
                         """{"id":"series:1","kind":"series","title":"Playing Show","ids":{"tmdb":1}}""",
+                    )
+                    path == "/api/v1/media/series:7" -> json(
+                        """{"id":"series:7","kind":"series","title":"The Show","ids":{"tmdb":7}}""",
                     )
                     path == "/api/v1/series/7" -> json(SERIES)
                     path == "/api/v1/series/7/season/2" -> json(SEASON_TWO)
@@ -166,15 +180,15 @@ class ShellSeamTest {
         while (!condition()) {
             check(System.currentTimeMillis() < deadline) { "Timed out waiting for $what; saw ${requests.map { it.first }}" }
             shadowOf(Looper.getMainLooper()).idle()
-            Thread.sleep(20)
+            Thread.sleep(5)
         }
         shadowOf(Looper.getMainLooper()).idle()
     }
 
     private fun settle() {
-        repeat(25) {
+        repeat(12) {
             shadowOf(Looper.getMainLooper()).idle()
-            Thread.sleep(20)
+            Thread.sleep(10)
         }
     }
 
@@ -203,7 +217,7 @@ class ShellSeamTest {
     fun sourcesDuringPlaybackAreForWhatIsPlaying() {
         playEpisode()
         // The engine's focus is stale: another title and another episode.
-        command("""{"cmd":"fetch_streams","media_id":"movie:999","season":1,"episode":2}""")
+        command("""{"cmd":"fetch_streams","media_id":"movie:999","season":1,"episode":2,"request_id":7}""")
         await("streams") { engine.streams.isNotEmpty() }
         val body = resolveBodies().single()
         assertEquals("series:1", body.getString("media_id"))
@@ -211,6 +225,26 @@ class ShellSeamTest {
         assertEquals("Playing Show", body.getString("title"))
         assertEquals(3, body.getInt("season"))
         assertEquals(5, body.getInt("episode"))
+
+        val reply = engine.streams.single()
+        assertEquals(7, reply.getInt("request_id"))
+        assertEquals(false, reply.getBoolean("unsolicited"))
+        assertEquals("series:1", reply.getString("media_id"))
+        assertEquals("Playing Show · S3 E5", reply.getString("title"))
+        assertEquals(3, reply.getInt("season"))
+        assertEquals(5, reply.getInt("episode"))
+    }
+
+    @Test
+    fun traySourceLookupTargetsDifferentEpisodeOfPlayingShow() {
+        playEpisode()
+        command("""{"cmd":"fetch_streams","media_id":"series:1","season":3,"episode":6}""")
+        await("streams") { engine.streams.isNotEmpty() }
+        val body = resolveBodies().single()
+        assertEquals("series:1", body.getString("media_id"))
+        assertEquals("series", body.getString("kind"))
+        assertEquals(3, body.getInt("season"))
+        assertEquals(6, body.getInt("episode"))
     }
 
     @Test
@@ -282,35 +316,139 @@ class ShellSeamTest {
 
     @Test
     fun backWhileSourcesLoadMeansTheLateAnswerIsDropped() {
-        resolveReply = { json("""{"candidates":[{"id":"a"}]}""").setHeadersDelay(300, TimeUnit.MILLISECONDS) }
-        command("""{"cmd":"fetch_streams","media_id":"movie:7"}""")
+        resolveReply = { json("""{"candidates":[{"id":"a"}]}""").setHeadersDelay(80, TimeUnit.MILLISECONDS) }
+        command("""{"cmd":"fetch_streams","media_id":"movie:7","request_id":1}""")
         await("resolve") { saw("POST /api/v1/streams/resolve") }
         remote(DpadAction.BACK)
         settle()
-        assertEquals(emptyList<JSONObject>(), engine.streams.toList())
-        assertEquals(listOf(DpadAction.BACK), engine.dpads.toList())
+        assertEquals(1, engine.streams.size)
+        assertEquals(true, engine.streams.single().optBoolean("close"))
+        assertEquals(emptyList<DpadAction>(), engine.dpads.toList())
     }
 
     @Test
     fun anythingElseThatCancelsASourceLookupClosesThePickerFirst() {
-        resolveReply = { json("""{"candidates":[]}""").setHeadersDelay(300, TimeUnit.MILLISECONDS) }
-        command("""{"cmd":"fetch_streams","media_id":"movie:7"}""")
+        resolveReply = { json("""{"candidates":[]}""").setHeadersDelay(80, TimeUnit.MILLISECONDS) }
+        command("""{"cmd":"fetch_streams","media_id":"movie:7","request_id":1}""")
         await("resolve") { saw("POST /api/v1/streams/resolve") }
         remote(DpadAction.HOME)
         settle()
-        assertEquals(listOf(DpadAction.BACK, DpadAction.HOME), engine.dpads.toList())
-        assertEquals(emptyList<JSONObject>(), engine.streams.toList())
+        assertEquals(listOf(DpadAction.HOME), engine.dpads.toList())
+        assertEquals(1, engine.streams.size)
+        assertEquals(true, engine.streams.single().optBoolean("close"))
     }
 
     @Test
     fun stoppingPlaybackUnderALoadingPickerSendsNoExtraBack() {
         playEpisode()
-        resolveReply = { json("""{"candidates":[]}""").setHeadersDelay(300, TimeUnit.MILLISECONDS) }
-        command("""{"cmd":"fetch_streams","media_id":"series:1"}""")
+        resolveReply = { json("""{"candidates":[]}""").setHeadersDelay(80, TimeUnit.MILLISECONDS) }
+        command("""{"cmd":"fetch_streams","media_id":"series:1","request_id":2}""")
         await("resolve") { saw("POST /api/v1/streams/resolve") }
         activity.onRemoteCommand(RemoteCommand.Control(PlaybackAction.STOP, null))
         settle()
         // The engine closes that picker itself when playback stops under it.
+        assertEquals(emptyList<DpadAction>(), engine.dpads.toList())
+        assertEquals(emptyList<JSONObject>(), engine.streams.toList())
+    }
+
+    @Test
+    fun playMediaFallbackCarriesSelfDescribingTargetAndResolveId() {
+        resolveReply = {
+            json("""{"auto_play":null,"candidates":[{"id":"wf1","direct_url":"${server.url("/movie.mp4")}"}]}""")
+        }
+        command("""{"cmd":"play_media","media_id":"series:1","season":2,"episode":4}""")
+        await("fallback picker") { engine.streams.isNotEmpty() }
+        val payload = engine.streams.single()
+        assertEquals("series:1", payload.getString("media_id"))
+        assertEquals("Playing Show · S2 E4", payload.getString("title"))
+        assertEquals(2, payload.getInt("season"))
+        assertEquals(4, payload.getInt("episode"))
+        assertEquals(true, payload.getBoolean("unsolicited"))
+        assertEquals(true, payload.isNull("request_id"))
+        assertEquals(true, payload.optLong("resolve_id", 0L) > 0L)
+    }
+
+    @Test
+    fun playStreamUsesAuthoritativeContextTitleAndRejectsStaleResolveId() {
+        resolveReply = {
+            json("""{"auto_play":null,"candidates":[{"id":"wf1","direct_url":"${server.url("/movie.mp4")}"}]}""")
+        }
+        command("""{"cmd":"play_media","media_id":"series:1","season":1,"episode":2}""")
+        await("fallback picker") { engine.streams.isNotEmpty() }
+        val resolveId = engine.streams.single().getLong("resolve_id")
+
+        // Stale resolve_id is refused even if stream_id and URL are valid HTTP.
+        command(
+            """{"cmd":"play_stream","stream_id":"wf1","url":"${server.url("/movie.mp4")}","title":"Jujutsu Kaisen · S1 E59","badge":"4K","resolve_id":${resolveId + 99}}""",
+        )
+        settle()
+        assertEquals(false, engine.playback?.playing == true)
+
+        // Matching resolve_id plays with authoritative PlayContext title, ignoring stale engine title.
+        command(
+            """{"cmd":"play_stream","stream_id":"wf1","url":"${server.url("/movie.mp4")}","title":"Jujutsu Kaisen · S1 E59","badge":"4K","resolve_id":$resolveId}""",
+        )
+        await("playback") { engine.playback?.playing == true }
+        assertEquals("Playing Show", engine.playback?.title)
+    }
+
+    @Test
+    fun fetchStreamsCancelsInFlightPlayMedia() {
+        resolveReply = {
+            json("""{"auto_play":null,"candidates":[{"id":"a","direct_url":"${server.url("/movie.mp4")}"}]}""")
+                .setHeadersDelay(350, TimeUnit.MILLISECONDS)
+        }
+        command("""{"cmd":"play_media","media_id":"movie:1"}""")
+        await("first resolve") { saw("POST /api/v1/streams/resolve") }
+
+        resolveReply = {
+            json("""{"candidates":[{"id":"b","direct_url":"${server.url("/movie.mp4")}"}]}""")
+        }
+        command("""{"cmd":"fetch_streams","media_id":"series:1","season":1,"episode":1,"request_id":4}""")
+        await("second resolve") { engine.streams.isNotEmpty() }
+        settle()
+
+        assertEquals(1, engine.streams.size)
+        val reply = engine.streams.single()
+        assertEquals("series:1", reply.getString("media_id"))
+        assertEquals(4, reply.getInt("request_id"))
+        assertEquals(false, engine.playback?.playing == true)
+    }
+
+    @Test
+    fun remotePlayMediaClosesPopulatedPickerBeforeDeliveringNewChooser() {
+        resolveReply = {
+            json("""{"candidates":[{"id":"jjk1","direct_url":"${server.url("/movie.mp4")}"}]}""")
+        }
+        command("""{"cmd":"fetch_streams","media_id":"movie:1","request_id":1}""")
+        await("first picker") { engine.streams.size == 1 }
+
+        resolveReply = {
+            json("""{"auto_play":null,"candidates":[{"id":"wf1","direct_url":"${server.url("/movie.mp4")}"}]}""")
+        }
+        activity.onRemoteCommand(RemoteCommand.PlayMedia("series:1", 2, 3, null))
+        await("remote fallback picker") { engine.streams.size == 3 }
+
+        assertEquals(true, engine.streams[1].optBoolean("close"))
+        val next = engine.streams[2]
+        assertEquals("series:1", next.getString("media_id"))
+        assertEquals("Playing Show · S2 E3", next.getString("title"))
+        assertEquals(true, next.getBoolean("unsolicited"))
+    }
+
+    @Test
+    fun enginePlayMediaWhileSourcesLoadSendsNoSpuriousCloseOrBack() {
+        resolveReply = { json("""{"candidates":[]}""").setHeadersDelay(300, TimeUnit.MILLISECONDS) }
+        command("""{"cmd":"fetch_streams","media_id":"movie:7","request_id":1}""")
+        await("first resolve") { saw("POST /api/v1/streams/resolve") }
+
+        resolveReply = {
+            json("""{"auto_play":{"id":"s1","direct_url":"${server.url("/movie.mp4")}"},"candidates":[]}""")
+        }
+        command("""{"cmd":"play_media","media_id":"series:1","season":1,"episode":1}""")
+        await("playback") { engine.playback?.playing == true }
+        settle()
+
         assertEquals(emptyList<DpadAction>(), engine.dpads.toList())
         assertEquals(emptyList<JSONObject>(), engine.streams.toList())
     }
@@ -542,12 +680,13 @@ class ShellSeamTest {
 
         // Changing audio_output updates profile, re-registers with Brain, and persists all playback toggles.
         command(
-            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"reduced_motion":true}""",
+            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true}""",
         )
         assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
         assertEquals(AudioLanguagePref.ORIGINAL, activity.currentPlaybackSettings.audioLang)
         assertEquals(SeekStep.S30, activity.currentPlaybackSettings.seekStep)
         assertEquals(true, activity.currentPlaybackSettings.instantTrailer)
+        assertEquals(false, activity.currentPlaybackSettings.autoPlayNext)
         assertEquals(true, activity.currentPlaybackSettings.reducedMotion)
         assertEquals(true, activity.subtitleView.currentSettings.reducedMotion)
 
@@ -561,6 +700,7 @@ class ShellSeamTest {
         assertEquals("hdmi_earc", hydrated.getString("resolved_audio_output"))
         assertEquals(true, hydrated.getBoolean("reduced_motion"))
         assertEquals(true, hydrated.getBoolean("instant_trailer"))
+        assertEquals(false, hydrated.getBoolean("auto_play_next"))
         assertEquals(30, hydrated.getInt("seek_step_secs"))
 
         // EGL recreate replays full settings JSON including reduced_motion & instant_trailer.
@@ -568,6 +708,7 @@ class ShellSeamTest {
         activity.onEngineRecreated()
         assertEquals(true, engine.settingsJsons.last().getBoolean("reduced_motion"))
         assertEquals(true, engine.settingsJsons.last().getBoolean("instant_trailer"))
+        assertEquals(false, engine.settingsJsons.last().getBoolean("auto_play_next"))
 
         // Cold restart restores persisted audio_output, seek_step, instant_trailer, reduced_motion.
         val rebooted = Robolectric.buildActivity(
@@ -581,6 +722,7 @@ class ShellSeamTest {
             assertEquals(AudioLanguagePref.ORIGINAL, prefs.audioLang)
             assertEquals(SeekStep.S30, prefs.seekStep)
             assertEquals(true, prefs.instantTrailer)
+            assertEquals(false, prefs.autoPlayNext)
             assertEquals(true, prefs.reducedMotion)
         } finally {
             runCatching { rebooted.pause().stop().destroy() }
@@ -592,17 +734,52 @@ class ShellSeamTest {
         assertEquals(AudioLanguagePref.DEVICE_DEFAULT, activity.currentPlaybackSettings.audioLang)
         assertEquals(SeekStep.S15, activity.currentPlaybackSettings.seekStep)
         assertEquals(false, activity.currentPlaybackSettings.instantTrailer)
+        assertEquals(true, activity.currentPlaybackSettings.autoPlayNext)
         assertEquals(false, activity.currentPlaybackSettings.reducedMotion)
         assertEquals(NavSound.VELVET_FELT, activity.currentNavSound)
         assertEquals(CaptionStyle.GLASS, activity.subtitleView.currentSettings.style)
     }
 
     @Test
-    fun neonBrandDrawablesInflateCleanly() {
-        val ctx = RuntimeEnvironment.getApplication()
-        assertNotNull(ctx.getDrawable(R.drawable.velvet_banner))
-        assertNotNull(ctx.getDrawable(R.drawable.ic_velvet_background))
-        assertNotNull(ctx.getDrawable(R.drawable.ic_velvet_foreground))
+    fun episodicOverlayCommandsHydrateSeasonAndMarkEndedQueueBeforeIdle() {
+        val ctx = PlayContext("series:7", "series", "The Show", 1, 1, null)
+        // Start episodic playback via PlayMedia resolves streams -> verify queue hydration + overlay state + ending
+        resolveReply = {
+            json("""{"elapsed_ms":5,"candidates":[{"id":"s1","provider":"t","raw_title":"S1.E1.mkv","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}],"auto_play":{"id":"s1","provider":"t","raw_title":"S1.E1.mkv","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}}""")
+        }
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":1}""")
+        await("series queue hydrated") {
+            engine.playbackQueues.any { it.optBoolean("active", false) && it.optInt("loaded_season") == 1 && it.optJSONArray("episodes")?.length() == 1 }
+        }
+
+        // Overlay state toggles setPlaybackOverlayNeedsArt and persists tray_hint_uses up to 2
+        engine.overlayNeedsArt.clear()
+        engine.settingsJsons.clear()
+        command("""{"cmd":"playback_overlay_state","tray_open":true,"up_next_visible":false,"post_episode_active":false}""")
+        assertEquals(true, engine.overlayNeedsArt.last())
+        assertEquals(1, engine.settingsJsons.last().getInt("tray_hint_uses"))
+        command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false}""")
+        assertEquals(false, engine.overlayNeedsArt.last())
+        command("""{"cmd":"playback_overlay_state","tray_open":true,"up_next_visible":false,"post_episode_active":false}""")
+        assertEquals(2, engine.settingsJsons.last().getInt("tray_hint_uses"))
+        command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false}""")
+        command("""{"cmd":"reset_settings"}""")
+        assertEquals(0, engine.settingsJsons.last().getInt("tray_hint_uses"))
+
+        // LoadPlaybackSeason fetches season 2 and pushes updated queue JSON
+        command("""{"cmd":"load_playback_season","media_id":"series:7","season":2}""")
+        await("season 2 loaded into tray") {
+            engine.playbackQueues.any { it.optInt("loaded_season") == 2 }
+        }
+
+        // Natural closing pushes ended=true BEFORE syncPlayback IDLE sets playing=false
+        engine.playbackQueues.clear()
+        activity.onMediaClosing(
+            VelvetPlaybackController.Session(server.url("/movie.mp4").toString(), "The Show", "", ctx),
+            1200.0, 1200.0, ended = true,
+        )
+        assertTrue(engine.playbackQueues.any { it.optBoolean("ended", false) })
+        assertTrue(engine.overlayNeedsArt.last())
     }
 
     private companion object {

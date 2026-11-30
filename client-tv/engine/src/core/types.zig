@@ -284,10 +284,20 @@ pub const StreamCandidate = struct {
 pub const StreamResolveResponse = struct {
     elapsed_ms: u64 = 0,
     candidates: []StreamCandidate = &.{},
+    media_id: ?[]u8 = null,
+    title: ?[]u8 = null,
+    season: ?u16 = null,
+    episode: ?u16 = null,
+    request_id: ?u32 = null,
+    resolve_id: ?u64 = null,
+    unsolicited: ?bool = null,
+    close: bool = false,
 
     pub fn deinit(self: *StreamResolveResponse, allocator: std.mem.Allocator) void {
         for (self.candidates) |*c| c.deinit(allocator);
         if (self.candidates.len > 0) allocator.free(self.candidates);
+        if (self.media_id) |s| allocator.free(s);
+        if (self.title) |s| allocator.free(s);
     }
 };
 
@@ -401,6 +411,12 @@ pub const FocusZone = enum {
     source_picker,
     pairing_modal,
     playback_osd,
+    playback_rail_tabs,
+    playback_rail_list,
+    playback_up_next,
+    playback_tray_seasons,
+    playback_tray_episodes,
+    post_episode_actions,
 };
 
 pub const SettingsTab = enum(usize) {
@@ -428,6 +444,7 @@ pub const SettingsRowId = enum {
     nav_sound,
     seek_step,
     instant_trailer,
+    auto_play_next,
     reduced_motion,
     // Subtitles
     sub_default,
@@ -691,12 +708,112 @@ pub const SeriesPayload = union(enum) {
 pub const OsdControl = enum(usize) {
     scrub = 0,
     play_pause = 1,
-    stop = 2,
+    subtitles = 2,
     audio = 3,
-    subtitles = 4,
-    sources = 5,
+    sources = 4,
+    stop = 5,
 
     pub const count: usize = 6;
+};
+
+pub const PlaybackRailTab = enum(usize) {
+    subtitles = 0,
+    audio = 1,
+    style = 2,
+
+    pub const count: usize = 3;
+
+    pub fn label(self: PlaybackRailTab) []const u8 {
+        return switch (self) {
+            .subtitles => "Subtitles",
+            .audio => "Audio",
+            .style => "Style",
+        };
+    }
+};
+
+pub const ExternalSubStatus = enum(u8) {
+    idle = 0,
+    loading = 1,
+    loaded = 2,
+    empty = 3,
+    err = 4,
+    unavailable = 5,
+
+    pub fn fromWire(s: []const u8) ExternalSubStatus {
+        if (std.mem.eql(u8, s, "loading")) return .loading;
+        if (std.mem.eql(u8, s, "loaded")) return .loaded;
+        if (std.mem.eql(u8, s, "empty")) return .empty;
+        if (std.mem.eql(u8, s, "error")) return .err;
+        if (std.mem.eql(u8, s, "unavailable")) return .unavailable;
+        return .idle;
+    }
+};
+
+pub const SubtitleTrackInfo = struct {
+    id: []u8,
+    label: []u8,
+    detail: []u8,
+    format: []u8,
+    lang: []u8,
+    lang_name: []u8,
+    preferred: bool = false,
+    selected: bool = false,
+    forced: bool = false,
+    sdh: bool = false,
+    external: bool = false,
+    is_bitmap: bool = false,
+
+    pub fn deinit(self: *SubtitleTrackInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.label);
+        allocator.free(self.detail);
+        allocator.free(self.format);
+        allocator.free(self.lang);
+        allocator.free(self.lang_name);
+    }
+};
+
+pub const AudioTrackInfo = struct {
+    id: []u8,
+    label: []u8,
+    codec: []u8,
+    detail: []u8,
+    lang: []u8,
+    selected: bool = false,
+
+    pub fn deinit(self: *AudioTrackInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.label);
+        allocator.free(self.codec);
+        allocator.free(self.detail);
+        allocator.free(self.lang);
+    }
+};
+
+pub const PlaybackTracksPayload = struct {
+    audio_label: []u8,
+    subtitle_label: []u8,
+    text_disabled: bool = false,
+    active_is_bitmap: bool = false,
+    unsupported_sub_count: u16 = 0,
+    has_preferred_sub: bool = false,
+    preferred_lang_label: []u8,
+    external_status: ExternalSubStatus = .idle,
+    external_message: []u8,
+    subtitle_tracks: []SubtitleTrackInfo = &.{},
+    audio_tracks: []AudioTrackInfo = &.{},
+
+    pub fn deinit(self: *PlaybackTracksPayload, allocator: std.mem.Allocator) void {
+        allocator.free(self.audio_label);
+        allocator.free(self.subtitle_label);
+        allocator.free(self.preferred_lang_label);
+        allocator.free(self.external_message);
+        for (self.subtitle_tracks) |*t| t.deinit(allocator);
+        if (self.subtitle_tracks.len > 0) allocator.free(self.subtitle_tracks);
+        for (self.audio_tracks) |*t| t.deinit(allocator);
+        if (self.audio_tracks.len > 0) allocator.free(self.audio_tracks);
+    }
 };
 
 pub const SubtitleStyle = enum {
@@ -1059,6 +1176,62 @@ pub const SeekStep = enum(u16) {
             .s30 => .s10,
         };
     }
+
+    /// Kodi-style progressive tap-skip ladder starting from this base seek step.
+    pub fn tapRungs(self: SeekStep) []const i32 {
+        return switch (self) {
+            .s10 => &[_]i32{ 10, 30, 60, 180, 300, 600, 1800 },
+            .s15 => &[_]i32{ 15, 30, 60, 180, 300, 600, 1800 },
+            .s30 => &[_]i32{ 30, 60, 180, 300, 600, 1800 },
+        };
+    }
+
+    pub fn ladderSummary(self: SeekStep) []const u8 {
+        return switch (self) {
+            .s10 => "10s · 30s · 1m · 3m · 5m · 10m · 30m",
+            .s15 => "15s · 30s · 1m · 3m · 5m · 10m · 30m",
+            .s30 => "30s · 1m · 3m · 5m · 10m · 30m",
+        };
+    }
+
+    /// Signed jump delta in seconds for signed tap index `step_idx` (0 = origin, ±1..N = rungs,
+    /// beyond ±N repeats the top 30m step: 1h, 1h 30m, ...).
+    pub fn tapDeltaSecs(self: SeekStep, step_idx: i32) i32 {
+        if (step_idx == 0) return 0;
+        const sign: i32 = if (step_idx < 0) -1 else 1;
+        const mag: u32 = @abs(step_idx);
+        const rungs = self.tapRungs();
+        const abs_delta: i32 = if (mag <= rungs.len)
+            rungs[mag - 1]
+        else blk: {
+            const extra: i64 = @as(i64, mag) - @as(i64, @intCast(rungs.len)) + 1;
+            const top: i64 = rungs[rungs.len - 1];
+            const clamped: i64 = @min(extra * top, 86_400);
+            break :blk @intCast(clamped);
+        };
+        return sign * abs_delta;
+    }
+
+    /// Formats a signed skip delta as e.g. "+15s", "-1m", "+3m", "+30m", "+1h", "+1h 30m", "0s".
+    /// Uses ASCII '-' so every glyph is guaranteed present in the baked atlas.
+    pub fn formatDelta(delta_secs: i32, buf: []u8) []const u8 {
+        if (delta_secs == 0) return "0s";
+        const sign: u8 = if (delta_secs < 0) '-' else '+';
+        const abs_s: u32 = @abs(delta_secs);
+        if (abs_s < 60) {
+            return std.fmt.bufPrint(buf, "{c}{d}s", .{ sign, abs_s }) catch "0s";
+        }
+        if (abs_s < 3600) {
+            const m = abs_s / 60;
+            const rem = abs_s % 60;
+            if (rem == 0) return std.fmt.bufPrint(buf, "{c}{d}m", .{ sign, m }) catch "0s";
+            return std.fmt.bufPrint(buf, "{c}{d}m {d}s", .{ sign, m, rem }) catch "0s";
+        }
+        const h = abs_s / 3600;
+        const m = (abs_s % 3600) / 60;
+        if (m == 0) return std.fmt.bufPrint(buf, "{c}{d}h", .{ sign, h }) catch "0s";
+        return std.fmt.bufPrint(buf, "{c}{d}h {d}m", .{ sign, h, m }) catch "0s";
+    }
 };
 
 pub const SubtitleDefaultMode = enum {
@@ -1347,6 +1520,58 @@ pub const RuntimeInfo = struct {
     }
 };
 
+pub const NextEpisodeInfo = struct {
+    season: u16 = 1,
+    episode: u16 = 1,
+    title: []u8,
+    overview: []u8,
+    still_path: ?[]u8 = null,
+    runtime_mins: ?u16 = null,
+    pre_resolved: bool = false,
+
+    pub fn deinit(self: *NextEpisodeInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.title);
+        allocator.free(self.overview);
+        if (self.still_path) |p| allocator.free(p);
+        self.still_path = null;
+    }
+};
+
+pub const PlaybackQueuePayload = struct {
+    active: bool = false,
+    series_id: []u8,
+    show_title: []u8,
+    is_anime: bool = false,
+    current_season: u16 = 1,
+    current_episode: u16 = 1,
+    episode_title: []u8,
+    credits_window_secs: f32 = 0.0,
+    ended: bool = false,
+    current_still_path: ?[]u8 = null,
+    backdrop_path: ?[]u8 = null,
+    seasons: []SeasonSummary = &.{},
+    loaded_season: u16 = 1,
+    episodes: []EpisodeItem = &.{},
+    next_episode: ?NextEpisodeInfo = null,
+
+    pub fn deinit(self: *PlaybackQueuePayload, allocator: std.mem.Allocator) void {
+        allocator.free(self.series_id);
+        allocator.free(self.show_title);
+        allocator.free(self.episode_title);
+        if (self.current_still_path) |p| allocator.free(p);
+        self.current_still_path = null;
+        if (self.backdrop_path) |p| allocator.free(p);
+        self.backdrop_path = null;
+        for (self.seasons) |*s| s.deinit(allocator);
+        if (self.seasons.len > 0) allocator.free(self.seasons);
+        self.seasons = &.{};
+        freeEpisodes(allocator, self.episodes);
+        self.episodes = &.{};
+        if (self.next_episode) |*n| n.deinit(allocator);
+        self.next_episode = null;
+    }
+};
+
 pub const PlaybackState = struct {
     active: bool = false,
     paused: bool = false,
@@ -1358,8 +1583,31 @@ pub const PlaybackState = struct {
     badge_len: usize = 0,
     osd_timer: f32 = 0.0,
     osd_control: OsdControl = .scrub,
-    audio_track_label: []const u8 = "AC-3 5.1 Optical",
-    subtitle_label: []const u8 = "English (CC)",
+    audio_label_buf: [96]u8 = undefined,
+    audio_label_len: usize = 0,
+    subtitle_label_buf: [96]u8 = undefined,
+    subtitle_label_len: usize = 0,
+    tracks_hydrated: bool = false,
+    text_disabled: bool = false,
+    active_is_bitmap: bool = false,
+    unsupported_sub_count: u16 = 0,
+    has_preferred_sub: bool = false,
+    preferred_lang_buf: [48]u8 = undefined,
+    preferred_lang_len: usize = 0,
+    external_status: ExternalSubStatus = .idle,
+    external_msg_buf: [128]u8 = undefined,
+    external_msg_len: usize = 0,
+    subtitle_tracks: []SubtitleTrackInfo = &.{},
+    audio_tracks: []AudioTrackInfo = &.{},
+    // Progressive tap-to-skip (Kodi-style additive skip steps)
+    skip_active: bool = false,
+    skip_anchor_secs: f32 = 0.0,
+    skip_step_idx: i32 = 0,
+    skip_commit_timer: f32 = 0.0,
+    skip_linger_secs: f32 = 0.0,
+    skip_last_delta_secs: i32 = 0,
+    seek_settle_secs: f32 = 0.0,
+    seek_settle_target_secs: f32 = 0.0,
 
     pub fn title(self: *const PlaybackState) []const u8 {
         return self.title_buf[0..self.title_len];
@@ -1367,6 +1615,68 @@ pub const PlaybackState = struct {
 
     pub fn badge(self: *const PlaybackState) []const u8 {
         return self.badge_buf[0..self.badge_len];
+    }
+
+    pub fn audioLabel(self: *const PlaybackState) []const u8 {
+        if (self.audio_label_len > 0) return self.audio_label_buf[0..self.audio_label_len];
+        return "…";
+    }
+
+    pub fn subtitleLabel(self: *const PlaybackState) []const u8 {
+        if (self.subtitle_label_len > 0) return self.subtitle_label_buf[0..self.subtitle_label_len];
+        return "…";
+    }
+
+    pub fn preferredLangLabel(self: *const PlaybackState) []const u8 {
+        if (self.preferred_lang_len > 0) return self.preferred_lang_buf[0..self.preferred_lang_len];
+        return "English";
+    }
+
+    pub fn externalMessage(self: *const PlaybackState) []const u8 {
+        return self.external_msg_buf[0..self.external_msg_len];
+    }
+
+    pub fn setAudioLabel(self: *PlaybackState, s: []const u8) void {
+        const n = utf8FloorLen(s, self.audio_label_buf.len);
+        @memcpy(self.audio_label_buf[0..n], s[0..n]);
+        self.audio_label_len = n;
+    }
+
+    pub fn setSubtitleLabel(self: *PlaybackState, s: []const u8) void {
+        const n = utf8FloorLen(s, self.subtitle_label_buf.len);
+        @memcpy(self.subtitle_label_buf[0..n], s[0..n]);
+        self.subtitle_label_len = n;
+    }
+
+    pub fn setPreferredLangLabel(self: *PlaybackState, s: []const u8) void {
+        const n = utf8FloorLen(s, self.preferred_lang_buf.len);
+        @memcpy(self.preferred_lang_buf[0..n], s[0..n]);
+        self.preferred_lang_len = n;
+    }
+
+    pub fn setExternalMessage(self: *PlaybackState, s: []const u8) void {
+        const n = utf8FloorLen(s, self.external_msg_buf.len);
+        @memcpy(self.external_msg_buf[0..n], s[0..n]);
+        self.external_msg_len = n;
+    }
+
+    pub fn clearTracks(self: *PlaybackState, allocator: std.mem.Allocator) void {
+        for (self.subtitle_tracks) |*t| t.deinit(allocator);
+        if (self.subtitle_tracks.len > 0) allocator.free(self.subtitle_tracks);
+        self.subtitle_tracks = &.{};
+        for (self.audio_tracks) |*t| t.deinit(allocator);
+        if (self.audio_tracks.len > 0) allocator.free(self.audio_tracks);
+        self.audio_tracks = &.{};
+        self.audio_label_len = 0;
+        self.subtitle_label_len = 0;
+        self.tracks_hydrated = false;
+        self.text_disabled = false;
+        self.active_is_bitmap = false;
+        self.unsupported_sub_count = 0;
+        self.has_preferred_sub = false;
+        self.preferred_lang_len = 0;
+        self.external_status = .idle;
+        self.external_msg_len = 0;
     }
 
     pub fn setTitle(self: *PlaybackState, s: []const u8) void {
@@ -1379,6 +1689,50 @@ pub const PlaybackState = struct {
         const n = utf8FloorLen(s, self.badge_buf.len);
         @memcpy(self.badge_buf[0..n], s[0..n]);
         self.badge_len = n;
+    }
+
+    pub fn clampPos(self: *const PlaybackState, secs: f32) f32 {
+        const non_neg = @max(0.0, secs);
+        return if (self.dur_secs > 0.0) @min(self.dur_secs, non_neg) else non_neg;
+    }
+
+    pub fn pendingDeltaSecs(self: *const PlaybackState, seek_step: SeekStep) i32 {
+        if (!self.skip_active) return 0;
+        return seek_step.tapDeltaSecs(self.skip_step_idx);
+    }
+
+    pub fn displayPosSecs(self: *const PlaybackState, seek_step: SeekStep) f32 {
+        if (self.skip_active) {
+            const delta: f32 = @floatFromInt(seek_step.tapDeltaSecs(self.skip_step_idx));
+            return self.clampPos(self.skip_anchor_secs + delta);
+        }
+        if (self.seek_settle_secs > 0.0) {
+            return self.clampPos(self.seek_settle_target_secs);
+        }
+        return self.pos_secs;
+    }
+
+    pub fn displayProgressFraction(self: *const PlaybackState, seek_step: SeekStep) f32 {
+        if (self.dur_secs <= 0.001) return 0.0;
+        return std.math.clamp(self.displayPosSecs(seek_step) / self.dur_secs, 0.0, 1.0);
+    }
+
+    pub fn displayRemainingMins(self: *const PlaybackState, seek_step: SeekStep) u16 {
+        const pos = self.displayPosSecs(seek_step);
+        if (self.dur_secs <= pos) return 0;
+        const rem_secs = self.dur_secs - pos;
+        return floatToIntClamped(u16, @ceil(rem_secs / 60.0)) orelse 0;
+    }
+
+    pub fn clearSkip(self: *PlaybackState) void {
+        self.skip_active = false;
+        self.skip_anchor_secs = 0.0;
+        self.skip_step_idx = 0;
+        self.skip_commit_timer = 0.0;
+        self.skip_linger_secs = 0.0;
+        self.skip_last_delta_secs = 0;
+        self.seek_settle_secs = 0.0;
+        self.seek_settle_target_secs = 0.0;
     }
 
     pub fn progressFraction(self: *const PlaybackState) f32 {

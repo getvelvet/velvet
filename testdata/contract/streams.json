@@ -1,0 +1,55 @@
+{
+  "elapsed_ms": 142,
+  "auto_play": {
+    "id": "c-0",
+    "provider": "torrentio",
+    "debrid_provider": "premiumize",
+    "raw_title": "Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR10.HEVC.AC3.5.1",
+    "filename": "Dune.Part.Two.2024.2160p.mkv",
+    "info_hash": "0123456789abcdef0123456789abcdef01234567",
+    "file_idx": 0,
+    "direct_url": null,
+    "size_bytes": 18500000000,
+    "seeders": 120,
+    "cached": true,
+    "parsed": {
+      "resolution": 2160,
+      "codec": "HEVC",
+      "hdr": "DV+HDR10",
+      "audio": "AC3",
+      "channels": "5.1",
+      "is_remux": false,
+      "is_webdl": true,
+      "is_cam": false
+    },
+    "score": 1620,
+    "optical_badge": "optical_native"
+  },
+  "candidates": [
+    {
+      "id": "c-0",
+      "provider": "torrentio",
+      "debrid_provider": "premiumize",
+      "raw_title": "Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR10.HEVC.AC3.5.1",
+      "filename": "Dune.Part.Two.2024.2160p.mkv",
+      "info_hash": "0123456789abcdef0123456789abcdef01234567",
+      "file_idx": 0,
+      "direct_url": null,
+      "size_bytes": 18500000000,
+      "seeders": 120,
+      "cached": true,
+      "parsed": {
+        "resolution": 2160,
+        "codec": "HEVC",
+        "hdr": "DV+HDR10",
+        "audio": "AC3",
+        "channels": "5.1",
+        "is_remux": false,
+        "is_webdl": true,
+        "is_cam": false
+      },
+      "score": 1620,
+      "optical_badge": "optical_native"
+    }
+  ]
+}

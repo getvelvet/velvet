@@ -29,7 +29,7 @@ const FONT_BOLD_BYTES = @embedFile("font_bold");
 const SIM_HOME_JSON =
     \\{
     \\  "generated_at": "2026-11-28T02:27:00Z",
-    \\  "brain_name": "Velvet Brain · linux-host",
+    \\  "brain_name": "Velvet Brain",
     \\  "rails": [
     \\    { "id": "continue-movies", "section": "movies", "title": "Continue Watching", "card_style": "landscape", "items": [
     \\      { "id": "movie:9001", "ids": { "tmdb": 9001 }, "kind": "movie", "title": "Constantine", "year": 2005,
@@ -136,7 +136,7 @@ const SIM_SERIES_JSON =
 ;
 
 const SIM_SEARCH_HOME_JSON =
-    \\{"brain_name":"Velvet Brain · linux-host","rails":[{"id":"search","section":"search","title":"Search: sa","card_style":"poster","items":[
+    \\{"brain_name":"Velvet Brain","rails":[{"id":"search","section":"search","title":"Search: sa","card_style":"poster","items":[
     \\ {"id":"movie:9003","kind":"movie","title":"Salt Road","year":2026,"palette":{"focus_rgb":[214,196,160],"ambient_rgb":[40,34,26]}},
     \\ {"id":"movie:501","kind":"movie","title":"Saffron Dunes","year":2025,"palette":{"focus_rgb":[220,150,70],"ambient_rgb":[44,26,10]}},
     \\ {"id":"series:502","kind":"series","title":"Salt & Silver","year":2023,"palette":{"focus_rgb":[150,170,180],"ambient_rgb":[20,26,30]}},
@@ -323,10 +323,10 @@ pub const EglHeadless = struct {
 };
 fn resolveMediaDir(allocator: std.mem.Allocator) ![]u8 {
     // Support invoking from either repo root or client-tv/engine
-    if (std.fs.cwd().access(".local-design", .{})) |_| {
-        return allocator.dupe(u8, ".local-design/design/velvet/media");
+    if (std.fs.cwd().access("client-tv/engine", .{})) |_| {
+        return allocator.dupe(u8, "client-tv/engine/zig-out/sim-captures");
     } else |_| {}
-    return allocator.dupe(u8, "../../.local-design/design/velvet/media");
+    return allocator.dupe(u8, "zig-out/sim-captures");
 }
 
 fn buildMovieFeedJson(allocator: std.mem.Allocator, feed: []const u8, title: []const u8, first: usize, n: usize) ![]u8 {
@@ -716,15 +716,17 @@ const Sim = struct {
             found_command = found_command or std.mem.eql(u8, command, "{}");
         }
         if (!found_command) return error.MissingCommand;
+        // Second frame while transparent still clears any stale swapped back-buffer
+        // to alpha=0 without running Clay layout or issuing draw calls.
         gl.glClearColor(0, 0, 0, 1);
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
         self.eng.frame(1.0 / 60.0);
         gl.glReadPixels(0, 0, 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &pixel);
-        if (self.eng.frame_status != 4 or pixel[3] != 255) return error.TransparentIdleRenderedAgain;
+        if (self.eng.frame_status != 4 or self.eng.renderer.draws != 0 or pixel[3] != 0) return error.TransparentIdleRenderedAgain;
         self.eng.setPlaybackState(false, false, 0, 0, "", "");
         self.settle(1);
         if (self.eng.frame_status & 4 != 0) return error.TransparentIdleDidNotExit;
-        std.debug.print("[velvet-sim] Hidden playback cleared once and resumed drawing on exit\n", .{});
+        std.debug.print("[velvet-sim] Hidden playback cleared stale back buffers with 0 draws and resumed drawing on exit\n", .{});
     }
 
     fn shot(self: *Sim, name: []const u8, mode: Composite, probe: ?[2]usize) !void {
@@ -923,7 +925,7 @@ pub fn main() !void {
         \\{"brain_name":"Velvet Home Theater","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://velvet-brain.tailnet-9c2a.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
     ;
     const SIM_SETTINGS_JSON =
-        \\{"audio_output":"auto","resolved_audio_output":"optical_spdif","audio_lang":"device_default","nav_sound":"velvet_felt","seek_step_secs":15,"instant_trailer":false,"reduced_motion":false,"sub_default":"on","sub_lang":"en","sub_style":"glass","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","device_id":"aftdct31-9f2a1c44","max_resolution":"4K","max_bitrate_mbps":65,"codecs":"HEVC · AV1 · DV · HDR10","app_version":"0.1.0"}
+        \\{"audio_output":"auto","resolved_audio_output":"optical_spdif","audio_lang":"device_default","nav_sound":"velvet_felt","seek_step_secs":15,"instant_trailer":false,"auto_play_next":true,"reduced_motion":false,"sub_default":"on","sub_lang":"en","sub_style":"glass","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","device_id":"aftdct31-9f2a1c44","max_resolution":"4K","max_bitrate_mbps":65,"codecs":"HEVC · AV1 · DV · HDR10","app_version":"0.1.0"}
     ;
     eng.setPairingJson(SIM_PAIRING_JSON);
     eng.setSettingsJson(SIM_SETTINGS_JSON);
@@ -958,6 +960,144 @@ pub fn main() !void {
     sim.dpad(.down); // row 0 (Clear local cache)
     sim.settle(25);
     try sim.shot("v2-settings-system.png", .none, null);
+
+    // 11. Playback OSD + Projectionist Rail captures (hydrated labels, 30-track Remux, Chinese-only + Online Search, Live Style)
+    const SIM_REMUX_TRACKS_JSON =
+        \\{"audio_label":"English · AC-3 5.1","subtitle_label":"English · SDH","text_disabled":false,"active_is_bitmap":true,"unsupported_sub_count":2,"has_preferred_sub":true,"preferred_lang_label":"English","external_status":"idle","external_message":"","subtitle_tracks":[
+        \\  {"id":"0:0","label":"English","detail":"Full dialogue · Track 1","format":"SRT","lang":"en","lang_name":"English","preferred":true,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":false},
+        \\  {"id":"0:1","label":"English · Forced","detail":"Signs & Songs · Track 2","format":"ASS","lang":"en","lang_name":"English","preferred":true,"selected":false,"forced":true,"sdh":false,"external":false,"is_bitmap":false},
+        \\  {"id":"0:2","label":"English · SDH","detail":"Hearing impaired · Track 3","format":"PGS","lang":"en","lang_name":"English","preferred":true,"selected":true,"forced":false,"sdh":true,"external":false,"is_bitmap":true},
+        \\  {"id":"0:3","label":"English · Commentary","detail":"Director's Commentary · Track 4","format":"PGS","lang":"en","lang_name":"English","preferred":true,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:4","label":"Arabic","detail":"Track 5","format":"PGS","lang":"ar","lang_name":"Arabic","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:5","label":"Chinese (Simplified)","detail":"Track 6","format":"PGS","lang":"zh-Hans","lang_name":"Chinese (Simplified)","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:6","label":"Chinese (Traditional)","detail":"Track 7","format":"PGS","lang":"zh-Hant","lang_name":"Chinese (Traditional)","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:7","label":"French","detail":"Track 8","format":"PGS","lang":"fr","lang_name":"French","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:8","label":"German","detail":"Track 9","format":"PGS","lang":"de","lang_name":"German","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:9","label":"Italian","detail":"Track 10","format":"PGS","lang":"it","lang_name":"Italian","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:10","label":"Japanese","detail":"Track 11","format":"PGS","lang":"ja","lang_name":"Japanese","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:11","label":"Korean","detail":"Track 12","format":"PGS","lang":"ko","lang_name":"Korean","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:12","label":"Portuguese (Brazil)","detail":"Track 13","format":"PGS","lang":"pt-BR","lang_name":"Portuguese (Brazil)","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:13","label":"Spanish","detail":"Track 14","format":"PGS","lang":"es","lang_name":"Spanish","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true}
+        \\],"audio_tracks":[
+        \\  {"id":"1:0","label":"English","codec":"AC-3 5.1","detail":"Optical native · Track 1","lang":"en","selected":true},
+        \\  {"id":"1:1","label":"English","codec":"TrueHD 7.1","detail":"Heavy for optical · Track 2","lang":"en","selected":false},
+        \\  {"id":"1:2","label":"English · Commentary","codec":"AC-3 2.0","detail":"Optical native · Track 3","lang":"en","selected":false}
+        \\]}
+    ;
+    eng.setPlaybackState(true, false, 1842.0, 7260.0, "Constantine", "4K DV · HEVC · AC-3 5.1 · Optical native");
+    eng.setPlaybackTracksJson(SIM_REMUX_TRACKS_JSON);
+    sim.dpad(.down); // play_pause
+    sim.dpad(.right); // subtitles pill focused
+    sim.settle(20);
+    try sim.shot("v2-playback-osd-tracks.png", .none, null);
+
+    // Open Projectionist Rail on Subtitles tab
+    sim.dpad(.select);
+    sim.settle(25);
+    try sim.shot("v2-playback-rail-subs.png", .none, null);
+
+    // Switch to Style tab in Projectionist Rail
+    sim.dpad(.up); // idx 2
+    sim.dpad(.up); // idx 1
+    sim.dpad(.up); // idx 0
+    sim.dpad(.up); // tabs
+    sim.dpad(.right); // Audio
+    sim.dpad(.right); // Style
+    sim.dpad(.down); // Style row 0
+    sim.settle(20);
+    try sim.shot("v2-playback-rail-style.png", .none, null);
+
+    // Chinese-only stream case: auto-expanded with Online Search & Switch Source
+    const SIM_NO_ENGLISH_JSON =
+        \\{"audio_label":"English · AC-3 5.1","subtitle_label":"Chinese (Simplified)","text_disabled":false,"active_is_bitmap":false,"unsupported_sub_count":0,"has_preferred_sub":false,"preferred_lang_label":"English","external_status":"idle","external_message":"","subtitle_tracks":[
+        \\  {"id":"0:0","label":"Chinese (Simplified) #1","detail":"Full dialogue · Track 1","format":"SRT","lang":"zh-Hans","lang_name":"Chinese (Simplified)","preferred":false,"selected":true,"forced":false,"sdh":false,"external":false,"is_bitmap":false},
+        \\  {"id":"0:1","label":"Chinese (Simplified) #2","detail":"Bilingual · Track 2","format":"ASS","lang":"zh-Hans","lang_name":"Chinese (Simplified)","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":false},
+        \\  {"id":"0:2","label":"Chinese (Traditional)","detail":"Track 3","format":"SRT","lang":"zh-Hant","lang_name":"Chinese (Traditional)","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":false}
+        \\],"audio_tracks":[
+        \\  {"id":"1:0","label":"English","codec":"AC-3 5.1","detail":"Optical native · Track 1","lang":"en","selected":true}
+        \\]}
+    ;
+    eng.setPlaybackTracksJson(SIM_NO_ENGLISH_JSON);
+    eng.state.openPlaybackRail(.subtitles);
+    sim.settle(20);
+    try sim.shot("v2-playback-rail-no-english.png", .none, null);
+    eng.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    sim.settle(15);
+
+    // 12. Episodic Playback OSD (show + S·E·title header + Down Episodes hint)
+    const SIM_PLAYBACK_QUEUE_JSON =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\ "current_season":1,"current_episode":6,"episode_title":"What the Water Keeps",
+        \\ "credits_window_secs":300.0,"ended":false,
+        \\ "current_still_path":"/sim/still/6","backdrop_path":"/sim/backdrop/glasscoast",
+        \\ "seasons":[
+        \\  {"season_number":1,"name":"Season 1","overview":"","episode_count":8,"poster_path":null},
+        \\  {"season_number":2,"name":"Season 2","overview":"","episode_count":6,"poster_path":null}
+        \\ ],
+        \\ "loaded_season":1,
+        \\ "episodes":[
+        \\  {"season":1,"episode":1,"title":"Slack Water","overview":"","runtime_mins":52,"still_path":"/sim/still/1","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":2,"title":"The Keeper's Log","overview":"","runtime_mins":48,"still_path":"/sim/still/2","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":3,"title":"Spring Tide","overview":"","runtime_mins":47,"still_path":"/sim/still/3","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":4,"title":"Foghorn","overview":"","runtime_mins":50,"still_path":"/sim/still/4","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":5,"title":"Undertow","overview":"","runtime_mins":49,"still_path":"/sim/still/5","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"percent":41.0,"watched":false}},
+        \\  {"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","runtime_mins":53,"still_path":"/sim/still/7","progress":null},
+        \\  {"season":1,"episode":8,"title":"High Water Mark","overview":"","runtime_mins":58,"still_path":"/sim/still/8","progress":null}
+        \\ ],
+        \\ "next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","still_path":"/sim/still/7","runtime_mins":53,"pre_resolved":true}}
+    ;
+    const SIM_PLAYBACK_ENDED_JSON =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\ "current_season":1,"current_episode":6,"episode_title":"What the Water Keeps",
+        \\ "credits_window_secs":300.0,"ended":true,
+        \\ "current_still_path":"/sim/still/6","backdrop_path":"/sim/backdrop/glasscoast",
+        \\ "seasons":[
+        \\  {"season_number":1,"name":"Season 1","overview":"","episode_count":8,"poster_path":null},
+        \\  {"season_number":2,"name":"Season 2","overview":"","episode_count":6,"poster_path":null}
+        \\ ],
+        \\ "loaded_season":1,
+        \\ "episodes":[
+        \\  {"season":1,"episode":5,"title":"Undertow","overview":"","runtime_mins":49,"still_path":"/sim/still/5","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","runtime_mins":53,"still_path":"/sim/still/7","progress":null},
+        \\  {"season":1,"episode":8,"title":"High Water Mark","overview":"","runtime_mins":58,"still_path":"/sim/still/8","progress":null}
+        \\ ],
+        \\ "next_episode":{"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","still_path":"/sim/still/7","runtime_mins":53,"pre_resolved":true}}
+    ;
+    eng.setPlaybackState(true, false, 1250.0, 3060.0, "The Glass Coast", "4K  ·  Dolby Vision  ·  HEVC  ·  EAC-3 5.1");
+    eng.setPlaybackQueueJson(SIM_PLAYBACK_QUEUE_JSON);
+    sim.dpad(.down); // focus Pause on control bar so resting pills, self-retiring hint, and bottom pull bar all show
+    sim.settle(20);
+    try sim.shot("v2-playback-osd-episode.png", .cinema_still, .{ 960, 540 });
+
+    // 13. Peripheral Up Next card (credits window, OSD hidden)
+    eng.state.playback.osd_timer = 0.0;
+    eng.state.osd_alpha.snap(0.0);
+    eng.setPlaybackState(true, false, 2860.0, 3060.0, "The Glass Coast", "4K  ·  Dolby Vision  ·  HEVC  ·  EAC-3 5.1");
+    sim.settle(25);
+    try sim.shot("v2-playback-up-next.png", .cinema_still, .{ 960, 540 });
+
+    // 14. Minimal Bottom Episode Tray (2-tier Down: Tier 1 OSD -> Tier 2 Episode Tray)
+    sim.dpad(.down); // wakes Tier 1 OSD on play_pause
+    sim.dpad(.down); // opens Tier 2 Episode Tray
+    sim.settle(25);
+    try sim.shot("v2-playback-episode-tray.png", .cinema_still, .{ 960, 300 });
+
+    // 15. Post-Episode Waiting Slate (draining 8s champagne countdown pill)
+    eng.setPlaybackQueueJson(SIM_PLAYBACK_ENDED_JSON);
+    eng.setPlaybackState(false, false, 3060.0, 3060.0, "", "");
+    // Advance ~2.5s so countdown pill displays partial champagne drain clearly
+    var tick: usize = 0;
+    while (tick < 150) : (tick += 1) {
+        sim.eng.frame(1.0 / 60.0);
+    }
+    try sim.shot("v2-playback-post-episode.png", .none, null);
+
+    // Clean up playback queue before layout stress checks
+    eng.setPlaybackQueueJson("{\"active\":false}");
+    sim.dpad(.back);
+    sim.settle(5);
 
     std.debug.print("[velvet-sim] Clay peak across capture frames: {d} elements\n", .{sim.peak_elements});
     try sim.checkSettingsFrameStatus();

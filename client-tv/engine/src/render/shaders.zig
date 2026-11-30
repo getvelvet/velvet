@@ -235,6 +235,7 @@ pub const MEDIA_CARD_FRAG_SRC = withDither(
     \\uniform float uHairline;
     \\uniform vec3 uFocusRgb;     // item palette (bloom tint only)
     \\uniform highp float uBarInset;    // progress pill side inset (px)
+    \\uniform float uAlpha;       // 0..1 unified overlay opacity (body, rim, bar, ring, bloom)
     \\
     \\out vec4 fragColor;
     \\
@@ -308,6 +309,7 @@ pub const MEDIA_CARD_FRAG_SRC = withDither(
     \\        col = vec4(outRgb, clamp(col.a + ga, 0.0, 1.0));
     \\    }
     \\
+    \\    col.a *= uAlpha;
     \\    if (col.a < 0.002) discard;
     \\    col.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(col.a, 0.25);
     \\    fragColor = col;

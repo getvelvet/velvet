@@ -95,12 +95,19 @@ sealed interface EngineCommand {
         val startFromBeginning: Boolean = false,
     ) : EngineCommand
 
-    data class FetchStreams(val mediaId: String, val season: Int?, val episode: Int?) : EngineCommand
+    data class FetchStreams(
+        val mediaId: String,
+        val season: Int?,
+        val episode: Int?,
+        val requestId: Int? = null,
+    ) : EngineCommand
+
     data class PlayStream(
         val url: String,
         val title: String,
         val badge: String,
         val streamId: String?,
+        val resolveId: Long? = null,
     ) : EngineCommand
 
     /**
@@ -124,6 +131,9 @@ sealed interface EngineCommand {
     data class Seek(val secs: Double, val relative: Boolean) : EngineCommand
     data object CycleAudio : EngineCommand
     data object CycleSubtitle : EngineCommand
+    data class SelectSubtitle(val id: String) : EngineCommand
+    data class SelectAudio(val id: String) : EngineCommand
+    data object FetchExternalSubtitles : EngineCommand
     data class Search(val query: String) : EngineCommand
 
     // Optional extensions beyond the required set.
@@ -145,7 +155,20 @@ sealed interface EngineCommand {
         val audioLang: AudioLanguagePref,
         val seekStep: SeekStep,
         val instantTrailer: Boolean,
+        val autoPlayNext: Boolean = true,
         val reducedMotion: Boolean,
+    ) : EngineCommand
+    data class LoadPlaybackSeason(val mediaId: String, val season: Int) : EngineCommand
+    data class PlayNextEpisode(
+        val mediaId: String,
+        val season: Int,
+        val episode: Int,
+        val markCurrentWatched: Boolean = false,
+    ) : EngineCommand
+    data class PlaybackOverlayState(
+        val trayOpen: Boolean,
+        val upNextVisible: Boolean,
+        val postEpisodeActive: Boolean,
     ) : EngineCommand
     data class SetNavSound(val sound: NavSound) : EngineCommand
     data object ReconnectBrain : EngineCommand
@@ -165,14 +188,22 @@ sealed interface EngineCommand {
                 "play_media" -> o.str("media_id")?.let {
                     PlayMedia(it, season, episode, o.optBoolean("start_from_beginning", false))
                 }
-                "fetch_streams" -> o.str("media_id")?.let { FetchStreams(it, season, episode) }
+                "fetch_streams" -> o.str("media_id")?.let {
+                    FetchStreams(it, season, episode, o.intOrNull("request_id"))
+                }
                 "play_stream" -> {
                     val url = o.str("url")
                     val streamId = o.str("stream_id")
                     if (url == null && streamId == null) {
                         null
                     } else {
-                        PlayStream(url.orEmpty(), o.str("title").orEmpty(), o.str("badge").orEmpty(), streamId)
+                        PlayStream(
+                            url.orEmpty(),
+                            o.str("title").orEmpty(),
+                            o.str("badge").orEmpty(),
+                            streamId,
+                            o.longOrNull("resolve_id"),
+                        )
                     }
                 }
                 "play_trailer" -> {
@@ -211,6 +242,9 @@ sealed interface EngineCommand {
                 }
                 "cycle_audio" -> CycleAudio
                 "cycle_subtitle" -> CycleSubtitle
+                "select_subtitle" -> o.str("id")?.let { SelectSubtitle(it) }
+                "select_audio" -> o.str("id")?.let { SelectAudio(it) }
+                "fetch_external_subtitles" -> FetchExternalSubtitles
                 // An empty query is meaningful: it clears the results.
                 "search" -> if (o.isNull("query")) null else Search(o.optString("query"))
                 "fetch_pairing" -> FetchPairing
@@ -231,7 +265,25 @@ sealed interface EngineCommand {
                     audioLang = AudioLanguagePref.fromWire(o.str("audio_lang")) ?: AudioLanguagePref.DEVICE_DEFAULT,
                     seekStep = SeekStep.fromSecs(o.intOrNull("seek_step_secs")) ?: SeekStep.DEFAULT,
                     instantTrailer = o.optBoolean("instant_trailer", false),
+                    autoPlayNext = o.optBoolean("auto_play_next", true),
                     reducedMotion = o.optBoolean("reduced_motion", false),
+                )
+                "load_playback_season" -> {
+                    val id = o.str("media_id")?.takeIf { it.isNotEmpty() }
+                    if (id == null || season == null || season < 0) null else LoadPlaybackSeason(id, season)
+                }
+                "play_next_episode" -> {
+                    val id = o.str("media_id")?.takeIf { it.isNotEmpty() }
+                    if (id == null || season == null || season < 0 || episode == null || episode <= 0) {
+                        null
+                    } else {
+                        PlayNextEpisode(id, season, episode, o.optBoolean("mark_current_watched", false))
+                    }
+                }
+                "playback_overlay_state" -> PlaybackOverlayState(
+                    trayOpen = o.optBoolean("tray_open", false),
+                    upNextVisible = o.optBoolean("up_next_visible", false),
+                    postEpisodeActive = o.optBoolean("post_episode_active", false),
                 )
                 "set_nav_sound" -> SetNavSound(
                     sound = NavSound.fromWire(o.str("sound")) ?: NavSound.DEFAULT,
@@ -265,7 +317,8 @@ enum class PlaybackAction(val wire: String) {
     SEEK("seek"),
     STOP("stop"),
     AUDIO_TRACK_NEXT("audio_track_next"),
-    SUBTITLE_TRACK_NEXT("subtitle_track_next");
+    SUBTITLE_TRACK_NEXT("subtitle_track_next"),
+    NEXT_EPISODE("next_episode");
 
     companion object {
         fun fromWire(value: String?): PlaybackAction? = entries.firstOrNull { it.wire == value }
@@ -274,7 +327,7 @@ enum class PlaybackAction(val wire: String) {
 
 /** The subset of `velvet_proto::RemoteEvent` a TV acts on. */
 sealed interface RemoteCommand {
-    data class Dpad(val action: DpadAction) : RemoteCommand
+    data class Dpad(val action: DpadAction, val repeat: Boolean = false) : RemoteCommand
     data class PlayMedia(
         val mediaId: String,
         val season: Int?,
@@ -291,7 +344,7 @@ sealed interface RemoteCommand {
             val o = parseObject(json) ?: return null
             if (o.str("target_device_id") != deviceId) return null
             return when (o.str("type")) {
-                "dpad" -> DpadAction.fromWire(o.str("action"))?.let { Dpad(it) }
+                "dpad" -> DpadAction.fromWire(o.str("action"))?.let { Dpad(it, o.optBoolean("repeat", false)) }
                 "play_media" -> o.str("media_id")?.let {
                     PlayMedia(it, o.intOrNull("season"), o.intOrNull("episode"), o.str("stream_id"))
                 }
@@ -376,8 +429,24 @@ object EnginePayloads {
      */
     const val REQUEST_FAILED = ""
 
-    fun noStreams(mediaId: String): String = JSONObject()
+    /** Idempotent close for the engine's source picker; no-op when already closed. */
+    const val CLOSE_PICKER = """{"close":true}"""
+
+    fun noStreams(
+        mediaId: String,
+        title: String? = null,
+        season: Int? = null,
+        episode: Int? = null,
+        requestId: Int? = null,
+    ): String = JSONObject()
         .put("media_id", mediaId)
+        .apply {
+            if (title != null) put("title", title)
+            if (season != null) put("season", season)
+            if (episode != null) put("episode", episode)
+            if (requestId != null) put("request_id", requestId)
+        }
+        .put("unsolicited", false)
         .put("elapsed_ms", 0)
         .put("candidates", JSONArray())
         .toString()
@@ -398,22 +467,33 @@ object StreamPayloads {
 
     private const val MAX_ENGINE_CANDIDATES = 36
 
+    /** Authoritative target/correlation metadata stamped onto engine-bound stream payloads. */
+    data class EngineMeta(
+        val mediaId: String,
+        val title: String?,
+        val season: Int?,
+        val episode: Int?,
+        val requestId: Int?,
+        val resolveId: Long,
+        val unsolicited: Boolean,
+    )
+
     /**
      * Debrid candidates often have no `direct_url` until `/streams/play`. The engine only
      * echoes a URL back in `play_stream`, so give those a placeholder that names the candidate.
      * Also trims the list sent to the UI engine to the top ranked candidates so huge scrapes
      * (400-1000+ streams) stay instant and never overflow the TV layout arena.
      */
-    fun prepareForEngine(responseJson: String): String {
+    fun prepareForEngine(responseJson: String, meta: EngineMeta? = null): String {
         val root = parseObject(responseJson) ?: return responseJson
-        return prepareForEngine(root)
+        return prepareForEngine(root, meta)
     }
 
     /**
      * Same preparation from an already-parsed [JSONObject] without re-parsing the raw string
      * or mutating [root] (so caller lookups still see every candidate and real `direct_url`s).
      */
-    fun prepareForEngine(root: JSONObject): String {
+    fun prepareForEngine(root: JSONObject, meta: EngineMeta? = null): String {
         fun withPlaceholder(candidate: JSONObject): JSONObject {
             val id = candidate.str("id")
             if (id == null || candidate.str("direct_url") != null) return candidate
@@ -431,6 +511,15 @@ object StreamPayloads {
         while (keys.hasNext()) {
             val k = keys.next()
             out.put(k, root.get(k))
+        }
+        if (meta != null) {
+            out.put("media_id", meta.mediaId)
+            if (meta.title != null) out.put("title", meta.title) else out.remove("title")
+            if (meta.season != null) out.put("season", meta.season) else out.remove("season")
+            if (meta.episode != null) out.put("episode", meta.episode) else out.remove("episode")
+            if (meta.requestId != null) out.put("request_id", meta.requestId) else out.remove("request_id")
+            out.put("resolve_id", meta.resolveId)
+            out.put("unsolicited", meta.unsolicited)
         }
         root.optJSONObject("auto_play")?.let { out.put("auto_play", withPlaceholder(it)) }
         val orig = root.optJSONArray("candidates")
@@ -516,6 +605,14 @@ data class PlayContext(
     val subtitle: String?
         get() = if (season != null && episode != null) "S$season · E$episode" else null
 
+    /** True when the shell resolved a real display title from metadata rather than falling back to [mediaId]. */
+    val hasKnownTitle: Boolean
+        get() = item?.str("title") != null
+
+    /** Modal header label matching the Zig engine's episode format (`Show · S1 E59`). */
+    val pickerTitle: String
+        get() = if (season != null && episode != null) "$title · S$season E$episode" else title
+
     /** Saved position to resume from, or 0 for a fresh start. */
     fun resumeSecs(): Double {
         val progress = item?.optJSONObject("progress") ?: return 0.0
@@ -530,7 +627,11 @@ data class PlayContext(
     }
 
     /** Body for `POST /api/v1/streams/resolve` (`velvet_proto::StreamResolveRequest`). */
-    fun resolveRequest(deviceId: String): JSONObject {
+    fun resolveRequest(
+        deviceId: String,
+        preferredAudioLang: String? = null,
+        preferredSubtitleLang: String? = null,
+    ): JSONObject {
         val ids = item?.optJSONObject("ids")
             ?: JSONObject()
                 .put("tmdb", MediaRef.parse(mediaId).tmdbId ?: JSONObject.NULL)
@@ -545,6 +646,10 @@ data class PlayContext(
             .put("season", season ?: JSONObject.NULL)
             .put("episode", episode ?: JSONObject.NULL)
             .put("device_id", deviceId)
+            .apply {
+                if (!preferredAudioLang.isNullOrBlank()) put("preferred_audio_lang", preferredAudioLang)
+                if (!preferredSubtitleLang.isNullOrBlank()) put("preferred_subtitle_lang", preferredSubtitleLang)
+            }
     }
 
     companion object {
@@ -618,7 +723,8 @@ class EpisodeProgress {
 }
 
 object ProgressReports {
-    private const val WATCHED_PERCENT = 90.0
+    private const val WATCHED_PERCENT_TV = 90.0
+    private const val WATCHED_PERCENT_ANIME = 88.0
 
     /** `velvet_proto::WatchProgress`, or null when there is nothing worth saving. */
     fun build(
@@ -627,10 +733,12 @@ object ProgressReports {
         durationSecs: Double,
         ended: Boolean = false,
         now: Instant = Instant.now(),
+        forceWatched: Boolean = false,
     ): JSONObject? {
-        if (durationSecs <= 0 || (!ended && positionSecs < 5)) return null
-        val position = if (ended) durationSecs else positionSecs.coerceAtMost(durationSecs)
+        if (durationSecs <= 0 || (!ended && !forceWatched && positionSecs < 5)) return null
+        val position = if (ended) durationSecs else positionSecs.coerceIn(0.0, durationSecs)
         val percent = (position / durationSecs * 100).coerceIn(0.0, 100.0)
+        val threshold = if (context.kind == "anime") WATCHED_PERCENT_ANIME else WATCHED_PERCENT_TV
         return JSONObject()
             .put("media_id", context.mediaId)
             .put("kind", context.kind)
@@ -640,7 +748,7 @@ object ProgressReports {
             .put("position_secs", position)
             .put("duration_secs", durationSecs)
             .put("percent", percent)
-            .put("watched", percent >= WATCHED_PERCENT)
+            .put("watched", forceWatched || percent >= threshold)
             .put("last_played", now.truncatedTo(ChronoUnit.MILLIS).toString())
     }
 }
@@ -788,6 +896,9 @@ object DeviceStates {
         durationSecs: Double,
         paused: Boolean,
         badge: String,
+        nextEpisode: String? = null,
+        audioTrack: String? = null,
+        subtitleTrack: String? = null,
     ): JSONObject = JSONObject()
         .put("media_id", mediaId)
         .put("title", title)
@@ -796,6 +907,11 @@ object DeviceStates {
         .put("duration_secs", durationSecs)
         .put("paused", paused)
         .put("stream_badge", badge)
+        .apply {
+            if (!nextEpisode.isNullOrBlank()) put("next_episode", nextEpisode)
+            if (!audioTrack.isNullOrBlank()) put("audio_track", audioTrack)
+            if (!subtitleTrack.isNullOrBlank()) put("subtitle_track", subtitleTrack)
+        }
 
     /** A change in any of these goes out at once; otherwise the periodic tick carries it. */
     fun changeKey(
@@ -805,7 +921,10 @@ object DeviceStates {
         badge: String,
         durationSecs: Double,
         telemetry: PlaybackTelemetry?,
-    ): String = "$screen|$paused|$title|$badge|${durationSecs.toInt()}|${telemetry?.changeKey}"
+        nextEpisode: String? = null,
+        audioTrack: String? = null,
+        subtitleTrack: String? = null,
+    ): String = "$screen|$paused|$title|$badge|${durationSecs.toInt()}|${telemetry?.changeKey}|${nextEpisode.orEmpty()}|$audioTrack|$subtitleTrack"
 }
 
 /**

@@ -310,8 +310,10 @@ pub(crate) fn header_allowed(name: &str) -> bool {
 }
 
 /// Every configured secret (plus its percent-encoded form) that must never be
-/// reflected back into plugin memory.
+/// reflected back into plugin memory, including custom addon URLs and their
+/// secret paths.
 pub(crate) fn redaction_needles(secrets: &SecretConfig) -> Vec<Vec<u8>> {
+    let addon_values = crate::addons::redaction_values(&secrets.addons);
     let mut values: Vec<&str> = [
         secrets.tmdb_api_key.as_deref(),
         secrets.trakt_client_id.as_deref(),
@@ -322,6 +324,7 @@ pub(crate) fn redaction_needles(secrets: &SecretConfig) -> Vec<Vec<u8>> {
     .into_iter()
     .flatten()
     .chain(secrets.extra_slots.values().map(String::as_str))
+    .chain(addon_values.iter().map(String::as_str))
     .map(str::trim)
     .filter(|v| v.len() >= 4)
     .collect();
@@ -515,6 +518,21 @@ mod tests {
         let needles = redaction_needles(&s);
         let out = redact_str("echo abc def/123 and abc+def%2F123 end", &needles);
         assert_eq!(out, "echo [redacted] and [redacted] end");
+    }
+
+    #[test]
+    fn redaction_covers_custom_addon_urls() {
+        let mut s = SecretConfig::default();
+        s.addons.insert(
+            "aio".into(),
+            crate::AddonSecret {
+                url: "https://aio.example.com/stremio/u-1/SECRETBLOB/manifest.json".into(),
+                ..Default::default()
+            },
+        );
+        let needles = redaction_needles(&s);
+        let out = redact_str("see https://aio.example.com/stremio/u-1/SECRETBLOB/stream/x and /stremio/u-1/SECRETBLOB", &needles);
+        assert!(!out.contains("SECRETBLOB"), "{out}");
     }
 
     #[test]
