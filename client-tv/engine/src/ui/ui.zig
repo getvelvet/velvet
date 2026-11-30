@@ -449,6 +449,12 @@ pub const VelvetUi = struct {
                 self.buildPlaybackRail(app);
             }
             if (app.up_next_tween.progress > core.state.OVERLAY_VISIBLE_EPS) self.buildPlaybackUpNext(app);
+            if (app.seg_pill_tween.progress > core.state.OVERLAY_VISIBLE_EPS or app.seg_press_flash_secs > 0.0) {
+                self.buildPlaybackSkipChip(app);
+            }
+            if (app.seg_undo_tween.progress > core.state.OVERLAY_VISIBLE_EPS) {
+                self.buildPlaybackSkipUndo(app);
+            }
             if (app.episode_tray.open or app.episode_tray.tween.progress > core.state.OVERLAY_VISIBLE_EPS) {
                 self.buildPlaybackEpisodeTray(app);
             }
@@ -1288,6 +1294,7 @@ pub const VelvetUi = struct {
             .seek_step => "Seek step",
             .instant_trailer => "Instant trailer previews",
             .auto_play_next => "Auto-play next episode",
+            .skip_segments => "Skip intros & recaps",
             .reduced_motion => "Reduced motion",
             .sub_default => "Default subtitles",
             .sub_lang => "Preferred language",
@@ -1331,6 +1338,7 @@ pub const VelvetUi = struct {
             .seek_step => app.seek_step.label(),
             .instant_trailer => if (app.instant_trailer_enabled) "On" else "Off",
             .auto_play_next => if (app.auto_play_next_enabled) "On" else "Off",
+            .skip_segments => app.skip_segments_mode.label(),
             .reduced_motion => if (app.reduced_motion) "On" else "Off",
             .sub_default => app.subtitle_default.label(),
             .sub_lang => app.subtitle_lang.label(),
@@ -1983,6 +1991,27 @@ pub const VelvetUi = struct {
                 self.settingsSpecRow("During end credits", if (app.auto_play_next_enabled) "8 seconds · Auto-play" else "Off · Manual card only", app.auto_play_next_enabled, null);
                 self.settingsSpecRow("Post-episode slate", if (app.auto_play_next_enabled) "8 seconds · Auto-play" else "Off · Manual choice", app.auto_play_next_enabled, null);
                 settingsInspectorFooter("Press Back to cancel and dismiss, or any directional key to cancel.");
+            },
+            .skip_segments => {
+                settingsInspectorHeader(
+                    "EPISODE FLOW",
+                    "Skip Intros & Recaps",
+                    "Shows a quiet Skip chip during intros and recaps, or skips exact chapter markers automatically with 5s Undo.",
+                    false,
+                );
+                const opts = [_]core.types.SkipSegmentsMode{ .ask, .auto_intros, .auto_all, .off };
+                for (opts, 0..) |opt, oi| {
+                    self.settingsOptionItem(
+                        opt.label(),
+                        opt.shortCaption(),
+                        app.skip_segments_mode == opt,
+                        opts_focused and app.settings_option_idx == oi,
+                        null,
+                        48.0,
+                    );
+                    if (oi + 1 < opts.len) space(1, 4);
+                }
+                settingsInspectorFooter("Auto-skip runs only on exact chapter markers. Community timings always ask first.");
             },
             .instant_trailer => {
                 settingsInspectorHeader(
@@ -3723,6 +3752,18 @@ pub const VelvetUi = struct {
         });
         var pos_buf: [24]u8 = undefined;
         text(self.dupeStr(core.clock.formatDurationSecs(app.playback.displayPosSecs(app.seek_step), &pos_buf)), theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_INK, a), 28);
+        var skip_spans = [_][2]f32{.{ 0.0, 0.0 }} ** core.types.MAX_SKIP_SEGMENTS;
+        if (app.skip_segments_mode != .off and app.playback.dur_secs >= 120.0) {
+            if (app.playback_queue.payload) |*q| {
+                if (q.active) {
+                    for (q.activeSegments(), 0..) |seg, si| {
+                        const s = std.math.clamp(seg.start_secs / app.playback.dur_secs, 0.0, 1.0);
+                        const e = std.math.clamp(seg.end_secs / app.playback.dur_secs, 0.0, 1.0);
+                        if (e > s) skip_spans[si] = .{ s, e };
+                    }
+                }
+            }
+        }
         open(.{
             .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(40) } },
             .custom = .{ .customData = self.allocCustom(.{ .kind = .scrub_bar, .payload = .{ .scrub_bar = .{
@@ -3731,6 +3772,7 @@ pub const VelvetUi = struct {
                 .accent_rgb = .{ .r = theme.RGB_ACCENT[0], .g = theme.RGB_ACCENT[1], .b = theme.RGB_ACCENT[2] },
                 .alpha = a,
                 .thin = false,
+                .skip_spans = skip_spans,
             } } }) },
         });
         close();
@@ -3932,6 +3974,115 @@ pub const VelvetUi = struct {
             rect(fill_w, 4.0, theme.fade(theme.COLOR_ACCENT, a), 2.0);
             close();
         }
+        close();
+    }
+
+    /// Peripheral Skip Intro / Skip Recap chip anchored in the 252px right gutter (x <= 1832, clear of centered captions).
+    fn buildPlaybackSkipChip(self: *VelvetUi, app: *const core.AppState) void {
+        const flashing = app.seg_press_flash_secs > 0.0 and app.seg_press_kind != null;
+        const kind = (if (flashing) app.seg_press_kind else app.seg_pill_kind) orelse return;
+        const a: f32 = if (flashing)
+            std.math.clamp(app.seg_press_flash_secs / 0.06, 0.0, 1.0)
+        else
+            app.seg_pill_tween.eased();
+        if (a <= core.state.OVERLAY_VISIBLE_EPS) return;
+
+        const slide: f32 = if (app.reduced_motion or flashing) 0.0 else (1.0 - a) * 12.0;
+        const pill_bg = if (flashing)
+            self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
+                .fill_top = .{ 0.965, 0.953, 0.937, a },
+                .fill_bottom = .{ 0.925, 0.910, 0.886, a },
+                .border_color = .{ 0, 0, 0, 0 },
+                .border_width = 0.0,
+                .glow_color = theme.RGB_ACCENT,
+                .glow_strength = 0.18 * a,
+                .glow_spread = 16.0,
+                .corner_radius = 12.0,
+                .fill_fraction = 0.0,
+                .fill_accent = .{ 0, 0, 0, 0 },
+            } } })
+        else
+            self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
+                .fill_top = .{ 26.0 / 255.0, 22.0 / 255.0, 19.0 / 255.0, 0.92 * a },
+                .fill_bottom = .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, 0.96 * a },
+                .border_color = .{ theme.RGB_ACCENT[0], theme.RGB_ACCENT[1], theme.RGB_ACCENT[2], 0.96 * a },
+                .border_width = 2.0,
+                .glow_color = theme.RGB_ACCENT,
+                .glow_strength = 0.16 * a,
+                .glow_spread = 16.0,
+                .corner_radius = 12.0,
+                .fill_fraction = 0.0,
+                .fill_accent = .{ 0, 0, 0, 0 },
+            } } });
+
+        open(.{
+            .layout = .{
+                .sizing = fixed(CONTENT_W, 56),
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .floating = rootFloat(PAD_X, 836.0 + slide, 24),
+        });
+        growX();
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(56) },
+                .padding = .{ .left = 22, .right = 22 },
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .cornerRadius = clay_wrap.cornerRadius(12),
+            .custom = .{ .customData = pill_bg },
+        });
+        const ink = if (flashing) theme.fade(theme.COLOR_ON_ACCENT, a) else theme.fade(theme.COLOR_INK, a);
+        text(kind.skipLabel(), theme.FONT_BOLD, theme.SIZE_BUTTON, ink, 30);
+        close();
+        close();
+    }
+
+    /// Quiet 5-second grace-window Undo badge after an automatic chapter skip (`OK Watch Intro`).
+    fn buildPlaybackSkipUndo(self: *VelvetUi, app: *const core.AppState) void {
+        const kind = app.seg_undo_kind orelse return;
+        const a = app.seg_undo_tween.eased();
+        if (a <= core.state.OVERLAY_VISIBLE_EPS) return;
+
+        const slide: f32 = if (app.reduced_motion) 0.0 else (1.0 - a) * 10.0;
+        const badge_bg = self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
+            .fill_top = .{ 20.0 / 255.0, 17.0 / 255.0, 15.0 / 255.0, 0.88 * a },
+            .fill_bottom = .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, 0.90 * a },
+            .border_color = .{ theme.RGB_ACCENT[0], theme.RGB_ACCENT[1], theme.RGB_ACCENT[2], 0.47 * a },
+            .border_width = 1.0,
+            .glow_color = .{ 0, 0, 0 },
+            .glow_strength = 0.0,
+            .glow_spread = 0.0,
+            .corner_radius = 12.0,
+            .fill_fraction = 0.0,
+            .fill_accent = .{ 0, 0, 0, 0 },
+        } } });
+
+        open(.{
+            .layout = .{
+                .sizing = fixed(CONTENT_W, 44),
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .floating = rootFloat(PAD_X, 842.0 + slide, 24),
+        });
+        growX();
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(44) },
+                .padding = .{ .left = 18, .right = 18 },
+                .childGap = 8,
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .cornerRadius = clay_wrap.cornerRadius(12),
+            .custom = .{ .customData = badge_bg },
+        });
+        text("OK", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+        text(kind.watchLabel(), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+        close();
         close();
     }
 

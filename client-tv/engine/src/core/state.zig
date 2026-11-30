@@ -511,6 +511,15 @@ pub const UP_NEXT_COUNTDOWN_SECS: f32 = POST_EPISODE_COUNTDOWN_SECS;
 pub const UP_NEXT_HEURISTIC_AUTO_SECS: f32 = 18.0;
 pub const OVERLAY_VISIBLE_EPS: f32 = 0.01;
 pub const UP_NEXT_OK_GUARD_SECS: f32 = 0.60;
+pub const SEG_END_GUARD_SECS: f32 = 1.0;
+pub const SEG_SKIP_EPS_SECS: f32 = 0.25;
+pub const SEG_MIN_REMAINING_SECS: f32 = 2.0;
+pub const SEG_PILL_RETIRE_SECS: f32 = 8.0;
+pub const SEG_BACK_RETIRE_GUARD_SECS: f32 = 0.60;
+pub const SEG_PRESS_FLASH_SECS: f32 = 0.14;
+pub const SEG_UNDO_WINDOW_SECS: f32 = 5.0;
+pub const SEG_REARM_SECS: f32 = 5.0;
+pub const SEG_CHAIN_GAP_SECS: f32 = 3.0;
 pub const TRAY_HINT_RETIRE_USES: u8 = 2;
 pub const MAX_TRAY_ANIM: usize = 16;
 
@@ -780,6 +789,7 @@ pub const AppState = struct {
     seek_step: types.SeekStep = .s15,
     instant_trailer_enabled: bool = false,
     auto_play_next_enabled: bool = true,
+    skip_segments_mode: types.SkipSegmentsMode = .ask,
     tray_hint_uses: u8 = 0,
     playback_queue: PlaybackQueueState = .{},
     episode_tray: EpisodeTrayState = .{},
@@ -795,7 +805,31 @@ pub const AppState = struct {
     up_next_episode_number: u16 = 0,
     up_next_episode_id_len: usize = 0,
     up_next_episode_id_buf: [64]u8 = .{0} ** 64,
+    up_next_playback_id_len: usize = 0,
+    up_next_playback_id_buf: [64]u8 = .{0} ** 64,
+    // Skip Intro / Skip Recap state (per-kind masks survive same-session queue re-pushes)
+    seg_consumed_mask: u8 = 0,
+    seg_auto_fired_mask: u8 = 0,
+    seg_retired_mask: u8 = 0,
+    seg_pill_tween: motion.Tween = motion.Tween.init(0.24, 0.16),
+    seg_pill_kind: ?types.SegmentKind = null,
+    seg_pill_visible_secs: f32 = 0.0,
+    seg_pill_shown_secs: f32 = 0.0,
+    seg_back_retire_guard_secs: f32 = 0.0,
+    seg_press_flash_secs: f32 = 0.0,
+    seg_press_kind: ?types.SegmentKind = null,
+    seg_undo_active: bool = false,
+    seg_undo_kind: ?types.SegmentKind = null,
+    seg_undo_seq: u32 = 0,
+    seg_undo_return_secs: f32 = 0.0,
+    seg_undo_skip_end_secs: f32 = 0.0,
+    seg_undo_remaining_secs: f32 = 0.0,
+    seg_undo_tween: motion.Tween = motion.Tween.init(0.24, 0.16),
+    seg_undo_visible_secs: f32 = 0.0,
     last_overlay_flags: u8 = 0,
+    last_overlay_undo_kind: u8 = 0,
+    last_overlay_consumed_mask: u8 = 0,
+    last_overlay_undo_seq: u32 = 0,
     nav_sound: types.NavSound = .velvet_felt,
     /// Pending tile-navigation sound cue polled by the platform host once per frame (`off` = none).
     pending_nav_sound: types.NavSound = .off,
@@ -874,6 +908,7 @@ pub const AppState = struct {
         if (patch.seek_step) |v| self.seek_step = v;
         if (patch.instant_trailer) |v| self.instant_trailer_enabled = v;
         if (patch.auto_play_next) |v| self.auto_play_next_enabled = v;
+        if (patch.skip_segments) |v| self.skip_segments_mode = v;
         if (patch.tray_hint_uses) |v| self.tray_hint_uses = v;
         if (patch.reduced_motion) |v| self.setReducedMotion(v);
 
@@ -922,10 +957,10 @@ pub const AppState = struct {
     }
 
     fn emitPlaybackSettings(self: *AppState) void {
-        var buf: [384]u8 = undefined;
+        var buf: [448]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"auto_play_next\":{s},\"reduced_motion\":{s}}}",
+            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s}}}",
             .{
                 self.audio_output.wire(),
                 if (self.volume_leveling_enabled) "true" else "false",
@@ -933,6 +968,7 @@ pub const AppState = struct {
                 self.seek_step.secs(),
                 if (self.instant_trailer_enabled) "true" else "false",
                 if (self.auto_play_next_enabled) "true" else "false",
+                self.skip_segments_mode.wire(),
                 if (self.reduced_motion) "true" else "false",
             },
         ) catch return;
@@ -1441,6 +1477,7 @@ pub const AppState = struct {
             .playback_rail_tabs,
             .playback_rail_list,
             .playback_up_next,
+            .playback_skip_segment,
             .playback_tray_seasons,
             .playback_tray_episodes,
             .post_episode_actions,
@@ -1539,6 +1576,309 @@ pub const AppState = struct {
             self.up_next_countdown_active = false;
             self.up_next_countdown_secs = UP_NEXT_COUNTDOWN_SECS;
         }
+        self.syncSkipSegmentVisibility(snap);
+    }
+
+    pub fn resetSkipSegmentState(self: *AppState, clear_episode_masks: bool) void {
+        self.seg_pill_tween.snap(false);
+        self.seg_pill_kind = null;
+        self.seg_pill_visible_secs = 0.0;
+        self.seg_pill_shown_secs = 0.0;
+        self.seg_back_retire_guard_secs = 0.0;
+        self.seg_press_flash_secs = 0.0;
+        self.seg_press_kind = null;
+        self.seg_undo_active = false;
+        self.seg_undo_kind = null;
+        self.seg_undo_return_secs = 0.0;
+        self.seg_undo_skip_end_secs = 0.0;
+        self.seg_undo_remaining_secs = 0.0;
+        self.seg_undo_tween.snap(false);
+        self.seg_undo_visible_secs = 0.0;
+        if (clear_episode_masks) {
+            self.seg_consumed_mask = 0;
+            self.seg_auto_fired_mask = 0;
+            self.seg_retired_mask = 0;
+        }
+        if (self.focus_zone == .playback_skip_segment) {
+            self.focus_zone = .playback_osd;
+        }
+    }
+
+    fn hideSkipOverlaysSoft(self: *AppState) void {
+        self.seg_pill_tween.open = false;
+        self.seg_pill_visible_secs = 0.0;
+        self.seg_pill_shown_secs = 0.0;
+        self.seg_undo_tween.open = false;
+        self.seg_undo_visible_secs = 0.0;
+        if (self.focus_zone == .playback_skip_segment) {
+            self.focus_zone = .playback_osd;
+        }
+    }
+
+    pub fn activeSkipSegment(self: *const AppState, allow_retired: bool) ?types.SkipSegment {
+        if (!self.playback.active or self.skip_segments_mode == .off) return null;
+        const q = if (self.playback_queue.payload) |*p| p else return null;
+        if (!q.active or !q.seekable or self.inCreditsWindow()) return null;
+        const p = self.playback.displayPosSecs(self.seek_step);
+        for (q.activeSegments()) |seg| {
+            const bit = seg.kind.bit();
+            if ((self.seg_consumed_mask & bit) != 0) continue;
+            if (!allow_retired and (self.seg_retired_mask & bit) != 0) continue;
+            if (p >= seg.start_secs and p < seg.end_secs - SEG_END_GUARD_SECS and (seg.end_secs - p) >= SEG_MIN_REMAINING_SECS) {
+                return seg;
+            }
+        }
+        return null;
+    }
+
+    pub fn isSkipUndoVisible(self: *const AppState) bool {
+        if (!self.playback.active or self.episode_tray.open or self.playback_rail.open or
+            self.playback.skip_active or self.source_picker.open or self.pairing.open or
+            self.resume_prompt.open or self.isOsdVisible() or self.isUpNextVisible())
+        {
+            return false;
+        }
+        return self.seg_undo_active and self.seg_undo_kind != null and
+            (self.seg_undo_tween.open or self.seg_undo_tween.progress > OVERLAY_VISIBLE_EPS);
+    }
+
+    pub fn isSkipChipVisible(self: *const AppState) bool {
+        if (!self.playback.active or self.episode_tray.open or self.playback_rail.open or
+            self.playback.skip_active or self.source_picker.open or self.pairing.open or
+            self.resume_prompt.open or self.isOsdVisible() or self.isUpNextVisible())
+        {
+            return false;
+        }
+        return self.seg_pill_tween.open or self.seg_pill_tween.progress > OVERLAY_VISIBLE_EPS or
+            self.seg_press_flash_secs > 0.0 or self.isSkipUndoVisible();
+    }
+
+    fn emitAbsoluteSeek3(self: *AppState, target: f32) void {
+        self.playback.pos_secs = target;
+        self.playback.seek_settle_target_secs = target;
+        self.playback.seek_settle_secs = SEEK_SETTLE_SECS;
+        const pid = if (self.playback_queue.payload) |*q| q.playbackId() else "";
+        var buf: [160]u8 = undefined;
+        const cmd = if (pid.len > 0)
+            std.fmt.bufPrint(&buf, "{{\"cmd\":\"seek\",\"secs\":{d:.3},\"relative\":false,\"playback_id\":\"{s}\"}}", .{ target, pid }) catch return
+        else
+            std.fmt.bufPrint(&buf, "{{\"cmd\":\"seek\",\"secs\":{d:.3},\"relative\":false}}", .{target}) catch return;
+        self.pushCommand(cmd);
+    }
+
+    fn executeSkipSegment(self: *AppState, seg: types.SkipSegment, is_auto: bool) void {
+        const return_pos = self.playback.displayPosSecs(self.seek_step);
+        var target = seg.end_secs + SEG_SKIP_EPS_SECS;
+        var final_end = seg.end_secs;
+        if (self.playback.dur_secs > 1.0) {
+            target = @min(target, self.playback.dur_secs - 1.0);
+        }
+        self.seg_consumed_mask |= seg.kind.bit();
+        self.seg_retired_mask &= ~seg.kind.bit();
+        self.seg_back_retire_guard_secs = 0.0;
+
+        if (is_auto) {
+            self.seg_auto_fired_mask |= seg.kind.bit();
+            // Chain adjacent exact segments (e.g., Recap immediately followed by Intro within 3s) into one seek.
+            if (self.playback_queue.payload) |*q| {
+                for (q.activeSegments()) |other| {
+                    if (other.kind == seg.kind) continue;
+                    if (!other.exact or !self.skip_segments_mode.allowsAutoSkip(other.kind)) continue;
+                    if ((self.seg_consumed_mask & other.kind.bit()) != 0) continue;
+                    if (other.start_secs >= seg.end_secs - 1.0 and other.start_secs <= target + SEG_CHAIN_GAP_SECS) {
+                        self.seg_consumed_mask |= other.kind.bit();
+                        self.seg_auto_fired_mask |= other.kind.bit();
+                        final_end = other.end_secs;
+                        target = other.end_secs + SEG_SKIP_EPS_SECS;
+                        if (self.playback.dur_secs > 1.0) {
+                            target = @min(target, self.playback.dur_secs - 1.0);
+                        }
+                    }
+                }
+            }
+            self.seg_undo_seq +%= 1;
+            if (self.seg_undo_seq == 0) self.seg_undo_seq = 1;
+            self.seg_undo_return_secs = return_pos;
+            self.seg_undo_skip_end_secs = final_end;
+            self.seg_undo_active = true;
+            self.seg_undo_kind = seg.kind;
+            self.seg_undo_remaining_secs = SEG_UNDO_WINDOW_SECS;
+            self.seg_undo_visible_secs = 0.0;
+            self.seg_undo_tween.open = true;
+            self.seg_pill_tween.snap(false);
+            self.seg_pill_visible_secs = 0.0;
+            self.seg_pill_shown_secs = 0.0;
+            self.seg_press_flash_secs = 0.0;
+            self.seg_press_kind = null;
+            if (self.focus_zone == .playback_osd) {
+                self.focus_zone = .playback_skip_segment;
+            }
+        } else {
+            self.seg_undo_active = false;
+            self.seg_undo_kind = null;
+            self.seg_undo_tween.snap(false);
+            self.seg_press_kind = seg.kind;
+            self.seg_press_flash_secs = SEG_PRESS_FLASH_SECS;
+            self.seg_pill_tween.open = false;
+            self.seg_pill_visible_secs = 0.0;
+            self.seg_pill_shown_secs = 0.0;
+            if (self.focus_zone == .playback_skip_segment) {
+                self.focus_zone = .playback_osd;
+            }
+        }
+
+        self.emitAbsoluteSeek3(target);
+        self.syncPlaybackOverlayState();
+    }
+
+    pub fn undoAutoSkip(self: *AppState) void {
+        if (!self.seg_undo_active) return;
+        const seekable = if (self.playback_queue.payload) |*q| q.seekable else true;
+        const target = self.playback.clampPos(self.seg_undo_return_secs);
+        self.seg_undo_active = false;
+        self.seg_undo_kind = null;
+        self.seg_undo_remaining_secs = 0.0;
+        self.seg_undo_visible_secs = 0.0;
+        self.seg_undo_skip_end_secs = 0.0;
+        self.seg_undo_tween.snap(false);
+        if (self.focus_zone == .playback_skip_segment) {
+            self.focus_zone = .playback_osd;
+        }
+        if (seekable) {
+            self.emitAbsoluteSeek3(target);
+        }
+        self.syncPlaybackOverlayState();
+    }
+
+    /// Invoked from Android when the Web Remote sends a `skip_segment` action.
+    /// Validates both `playback_id` and `offer_id` at execution time on the GL thread so
+    /// a late remote tap can never jump inside a newer episode, source, or different segment.
+    pub fn triggerRemoteSkipSegment(self: *AppState, playback_id: []const u8, offer_id: []const u8) bool {
+        if (!self.playback.active) return false;
+        const q = if (self.playback_queue.payload) |*p| p else return false;
+        if (!q.active or !q.seekable) return false;
+        const cur_pid = q.playbackId();
+        if (cur_pid.len > 0 and !std.mem.eql(u8, cur_pid, playback_id)) return false;
+
+        if (self.seg_undo_active and self.seg_undo_kind != null and self.seg_undo_remaining_secs > 0.0) {
+            var expected_buf: [64]u8 = undefined;
+            const expected = std.fmt.bufPrint(&expected_buf, "undo:{s}:{d}", .{
+                self.seg_undo_kind.?.wire(),
+                self.seg_undo_seq,
+            }) catch return false;
+            if (std.mem.eql(u8, expected, offer_id)) {
+                self.undoAutoSkip();
+                return true;
+            }
+            return false;
+        }
+
+        const seg = self.activeSkipSegment(true) orelse return false;
+        const start_ms: u64 = @intFromFloat(@round(@max(0.0, seg.start_secs) * 1000.0));
+        const end_ms: u64 = @intFromFloat(@round(@max(0.0, seg.end_secs) * 1000.0));
+        var expected_buf: [80]u8 = undefined;
+        const expected = std.fmt.bufPrint(&expected_buf, "seg:{s}:{d}:{d}", .{
+            seg.kind.wire(),
+            start_ms,
+            end_ms,
+        }) catch return false;
+        if (!std.mem.eql(u8, expected, offer_id)) return false;
+        self.executeSkipSegment(seg, false);
+        return true;
+    }
+
+    fn rearmSegmentsOnUserSeek(self: *AppState, target: f32) void {
+        if (self.seg_undo_active) {
+            self.seg_undo_active = false;
+            self.seg_undo_kind = null;
+            self.seg_undo_remaining_secs = 0.0;
+            self.seg_undo_visible_secs = 0.0;
+            self.seg_undo_tween.snap(false);
+        }
+        const q = if (self.playback_queue.payload) |*p| p else return;
+        if (!q.active) return;
+        for (q.activeSegments()) |seg| {
+            if (target < seg.end_secs - SEG_REARM_SECS) {
+                // Re-arm the manual pill on deliberate rewind; never clear `seg_auto_fired_mask`.
+                self.seg_consumed_mask &= ~seg.kind.bit();
+                self.seg_retired_mask &= ~seg.kind.bit();
+            }
+        }
+        self.syncPlaybackOverlayState();
+    }
+
+    pub fn syncSkipSegmentVisibility(self: *AppState, snap: bool) void {
+        const blocked = !self.playback.active or self.skip_segments_mode == .off or
+            self.episode_tray.open or self.playback_rail.open or self.playback.skip_active or
+            self.source_picker.open or self.pairing.open or self.resume_prompt.open or
+            self.isOsdVisible() or self.isUpNextVisible() or self.post_episode.active;
+        if (blocked) {
+            if (snap) {
+                self.seg_pill_tween.snap(false);
+                self.seg_undo_tween.snap(false);
+            } else {
+                self.seg_pill_tween.open = false;
+                self.seg_undo_tween.open = false;
+            }
+            self.seg_pill_visible_secs = 0.0;
+            self.seg_undo_visible_secs = 0.0;
+            if (self.focus_zone == .playback_skip_segment) {
+                self.focus_zone = .playback_osd;
+            }
+            return;
+        }
+
+        if (self.seg_undo_active and self.seg_undo_kind != null) {
+            if (snap) {
+                self.seg_pill_tween.snap(false);
+                self.seg_undo_tween.snap(true);
+            } else {
+                self.seg_pill_tween.open = false;
+                self.seg_undo_tween.open = true;
+            }
+            if (self.focus_zone == .playback_osd) {
+                self.focus_zone = .playback_skip_segment;
+                self.seg_undo_visible_secs = 0.0;
+            }
+            return;
+        }
+
+        if (self.activeSkipSegment(false)) |seg| {
+            const q = &self.playback_queue.payload.?;
+            if (q.segments_settled and !q.suppress_auto_skip and seg.exact and
+                self.skip_segments_mode.allowsAutoSkip(seg.kind) and
+                (self.seg_auto_fired_mask & seg.kind.bit()) == 0 and
+                !self.playback.paused and self.playback.seek_settle_secs <= 0.0)
+            {
+                self.executeSkipSegment(seg, true);
+                return;
+            }
+            if (self.seg_pill_kind != seg.kind) {
+                self.seg_pill_kind = seg.kind;
+                self.seg_pill_visible_secs = 0.0;
+                self.seg_pill_shown_secs = 0.0;
+            }
+            if (snap) {
+                self.seg_pill_tween.snap(true);
+            } else {
+                self.seg_pill_tween.open = true;
+            }
+            if (self.focus_zone == .playback_osd) {
+                self.focus_zone = .playback_skip_segment;
+                self.seg_pill_visible_secs = 0.0;
+            }
+        } else {
+            if (snap) {
+                self.seg_pill_tween.snap(false);
+            } else {
+                self.seg_pill_tween.open = false;
+            }
+            self.seg_pill_visible_secs = 0.0;
+            self.seg_pill_shown_secs = 0.0;
+            if (self.focus_zone == .playback_skip_segment) {
+                self.focus_zone = .playback_osd;
+            }
+        }
     }
 
     pub fn trayAnimSlot(idx: usize) usize {
@@ -1568,18 +1908,40 @@ pub const AppState = struct {
         const up_next_bit: u8 = if (self.isUpNextVisible()) 2 else 0;
         const post_bit: u8 = if (self.post_episode.active) 4 else 0;
         const prompt_bit: u8 = if (self.resume_prompt.open) 8 else 0;
-        const flags = tray_bit | up_next_bit | post_bit | prompt_bit;
-        if (flags == self.last_overlay_flags) return;
+        const skip_bit: u8 = if (self.isSkipChipVisible()) 16 else 0;
+        const undo_code: u8 = if (self.seg_undo_active and self.seg_undo_kind != null and self.seg_undo_remaining_secs > 0.0)
+            (if (self.seg_undo_kind == .recap) 1 else 2)
+        else
+            0;
+        const undo_seq: u32 = if (undo_code != 0) self.seg_undo_seq else 0;
+        const consumed = self.seg_consumed_mask;
+        const flags = tray_bit | up_next_bit | post_bit | prompt_bit | skip_bit;
+        if (flags == self.last_overlay_flags and
+            undo_code == self.last_overlay_undo_kind and
+            consumed == self.last_overlay_consumed_mask and
+            undo_seq == self.last_overlay_undo_seq) return;
         self.last_overlay_flags = flags;
-        var buf: [224]u8 = undefined;
+        self.last_overlay_undo_kind = undo_code;
+        self.last_overlay_consumed_mask = consumed;
+        self.last_overlay_undo_seq = undo_seq;
+        const undo_json: []const u8 = switch (undo_code) {
+            1 => "\"recap\"",
+            2 => "\"intro\"",
+            else => "null",
+        };
+        var buf: [360]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"playback_overlay_state\",\"tray_open\":{s},\"up_next_visible\":{s},\"post_episode_active\":{s},\"resume_prompt_open\":{s}}}",
+            "{{\"cmd\":\"playback_overlay_state\",\"tray_open\":{s},\"up_next_visible\":{s},\"post_episode_active\":{s},\"resume_prompt_open\":{s},\"skip_visible\":{s},\"skip_undo_kind\":{s},\"skip_undo_seq\":{d},\"skip_consumed_mask\":{d}}}",
             .{
                 if (tray_bit != 0) "true" else "false",
                 if (up_next_bit != 0) "true" else "false",
                 if (post_bit != 0) "true" else "false",
                 if (prompt_bit != 0) "true" else "false",
+                if (skip_bit != 0) "true" else "false",
+                undo_json,
+                undo_seq,
+                consumed,
             },
         ) catch return;
         self.pushCommand(msg);
@@ -1652,6 +2014,7 @@ pub const AppState = struct {
         self.osd_alpha.setTarget(0.0, s);
         self.up_next_tween.open = false;
         self.up_next_visible_secs = 0.0;
+        self.hideSkipOverlaysSoft();
         if (self.up_next_countdown_active) {
             self.up_next_countdown_cancelled = true;
         }
@@ -1726,6 +2089,7 @@ pub const AppState = struct {
         self.episode_tray.loading_season = null;
         self.up_next_tween.snap(false);
         self.up_next_visible_secs = 0.0;
+        self.resetSkipSegmentState(true);
         self.playback_queue.deinit(self.allocator);
         self.focus_zone = self.returnFocusFallback(self.playback_return_zone);
         self.syncCaptionSafeRect();
@@ -1736,6 +2100,9 @@ pub const AppState = struct {
     pub fn setPlaybackQueueJson(self: *AppState, json_bytes: []const u8) !void {
         var next = try json_parse.parsePlaybackQueuePayload(self.allocator, json_bytes);
         const prev_active = self.playback_queue.active();
+        const next_pid = next.playbackId();
+        const same_pid = next_pid.len == 0 or
+            std.mem.eql(u8, self.up_next_playback_id_buf[0..self.up_next_playback_id_len], next_pid);
         const same_ep = next.active and
             self.up_next_episode_season == next.current_season and
             self.up_next_episode_number == next.current_episode and
@@ -1748,16 +2115,19 @@ pub const AppState = struct {
             self.up_next_visible_secs = 0.0;
             self.resetUpNextCountdown(true);
             self.up_next_episode_id_len = 0;
+            self.up_next_playback_id_len = 0;
             self.episode_tray.open = false;
             self.episode_tray.loading_season = null;
             self.episode_tray.loading_secs = 0.0;
             self.episode_tray.tween.snap(false);
             self.up_next_tween.snap(false);
+            self.resetSkipSegmentState(true);
         } else if (!prev_active or !same_ep) {
             self.up_next_dismissed = false;
             self.up_next_visible_secs = 0.0;
             self.resetUpNextCountdown(true);
             self.up_next_tween.snap(false);
+            self.resetSkipSegmentState(true);
             if (self.focus_zone == .playback_up_next) {
                 self.focus_zone = .playback_osd;
             }
@@ -1776,8 +2146,13 @@ pub const AppState = struct {
                 }
             }
             self.up_next_episode_id_len = copyClipped(&self.up_next_episode_id_buf, next.series_id);
+            self.up_next_playback_id_len = copyClipped(&self.up_next_playback_id_buf, next_pid);
             self.up_next_episode_season = next.current_season;
             self.up_next_episode_number = next.current_episode;
+        } else if (!same_pid) {
+            // Same episode switched to a new source/stream: reset segment masks & undo state cleanly.
+            self.resetSkipSegmentState(true);
+            self.up_next_playback_id_len = copyClipped(&self.up_next_playback_id_buf, next_pid);
         }
 
         if (next.active) {
@@ -1866,12 +2241,43 @@ pub const AppState = struct {
         } else {
             self.playback.paused = paused;
         }
+        const prev_pos = self.playback.pos_secs;
+        const was_settling = self.playback.seek_settle_secs > 0.0;
         self.playback.pos_secs = types.sanitizeSecs(pos_secs);
         self.playback.dur_secs = types.sanitizeSecs(dur_secs);
         if (self.playback.seek_settle_secs > 0.0 and
             @abs(self.playback.pos_secs - self.playback.seek_settle_target_secs) <= 5.0)
         {
             self.playback.seek_settle_secs = 0.0;
+        }
+        // External (e.g. phone-remote) scrub while Undo is active or an ignored auto-skip seek.
+        // Normal hidden-OSD forward playback may advance `pos_secs` by several seconds between
+        // pushes, so only backward jumps re-arm consumed segments, while Undo checks its expected
+        // post-skip playback envelope.
+        if (playing and was_active and !was_settling and self.playback.seek_settle_secs <= 0.0) {
+            if (self.playback.pos_secs < prev_pos - 2.0) {
+                self.rearmSegmentsOnUserSeek(self.playback.pos_secs);
+            } else if (self.seg_undo_active and self.seg_undo_skip_end_secs > 0.0) {
+                const elapsed = @max(0.0, SEG_UNDO_WINDOW_SECS - self.seg_undo_remaining_secs);
+                if (self.playback.pos_secs < self.seg_undo_skip_end_secs - 2.0) {
+                    // Seek never landed past the skipped segment: retract Undo and restore the manual offer.
+                    if (self.seg_undo_kind) |k| self.seg_consumed_mask &= ~k.bit();
+                    self.seg_undo_active = false;
+                    self.seg_undo_kind = null;
+                    self.seg_undo_remaining_secs = 0.0;
+                    self.seg_undo_skip_end_secs = 0.0;
+                    self.seg_undo_tween.snap(false);
+                    if (self.focus_zone == .playback_skip_segment) self.focus_zone = .playback_osd;
+                } else if (self.playback.pos_secs > self.seg_undo_skip_end_secs + elapsed + 3.0) {
+                    // Viewer scrubbed forward externally (e.g. phone remote) while Undo was open.
+                    self.seg_undo_active = false;
+                    self.seg_undo_kind = null;
+                    self.seg_undo_remaining_secs = 0.0;
+                    self.seg_undo_skip_end_secs = 0.0;
+                    self.seg_undo_tween.snap(false);
+                    if (self.focus_zone == .playback_skip_segment) self.focus_zone = .playback_osd;
+                }
+            }
         }
         self.playback.setTitle(title);
         self.playback.setBadge(badge);
@@ -1889,6 +2295,7 @@ pub const AppState = struct {
             }
             if (!was_active) {
                 self.playback.clearSkip();
+                self.resetSkipSegmentState(true);
                 self.playback.osd_control = .scrub;
                 self.playback_rail.open = false;
                 self.playback_rail.slide.set(false, true);
@@ -1903,7 +2310,7 @@ pub const AppState = struct {
             if (!self.episode_tray.open and !self.playback_rail.open and !self.resume_prompt.open and (!was_active or (!suppress_wake and self.playback.paused != was_paused))) {
                 self.wakeOsd();
             }
-            if (!self.source_picker.open and !self.episode_tray.open and !self.playback_rail.open and !self.resume_prompt.open and self.focus_zone != .playback_up_next) {
+            if (!self.source_picker.open and !self.episode_tray.open and !self.playback_rail.open and !self.resume_prompt.open and self.focus_zone != .playback_up_next and self.focus_zone != .playback_skip_segment) {
                 self.focus_zone = .playback_osd;
             }
             self.syncUpNextVisibility(false);
@@ -1937,6 +2344,7 @@ pub const AppState = struct {
                 self.up_next_tween.open = false;
                 self.up_next_visible_secs = 0.0;
                 self.resetUpNextCountdown(false);
+                self.resetSkipSegmentState(true);
                 self.episode_tray.open = false;
                 self.episode_tray.loading_season = null;
                 self.episode_tray.tween.snap(false);
@@ -1975,6 +2383,7 @@ pub const AppState = struct {
         self.osd_alpha.setTarget(1.0, self.reduced_motion);
         self.up_next_tween.open = false;
         self.up_next_visible_secs = 0.0;
+        self.hideSkipOverlaysSoft();
         if (self.up_next_countdown_active) {
             self.up_next_countdown_cancelled = true;
         }
@@ -1989,6 +2398,7 @@ pub const AppState = struct {
         self.playback.osd_timer = 0.0;
         self.playback.osd_control = .scrub;
         self.osd_dismissed_by_back = true;
+        self.seg_retired_mask = 0;
         self.osd_alpha.setTarget(0.0, self.reduced_motion);
         if (self.playback.paused) {
             self.playback.paused = false;
@@ -2025,6 +2435,7 @@ pub const AppState = struct {
         self.up_next_visible_secs = 0.0;
         self.up_next_dismissed = false;
         self.resetUpNextCountdown(true);
+        self.resetSkipSegmentState(true);
         self.post_episode.active = false;
         self.post_episode.countdown_active = false;
         self.post_episode.countdown_emitted = false;
@@ -2474,6 +2885,8 @@ pub const AppState = struct {
         if (self.playback.active) {
             if (self.focus_zone == .playback_up_next and self.isUpNextVisible()) {
                 self.handleUpNextDpad(action, is_repeat);
+            } else if (self.focus_zone == .playback_skip_segment and self.isSkipChipVisible()) {
+                self.handleSkipSegmentDpad(action, is_repeat);
             } else {
                 self.handlePlaybackOsdDpad(action, is_repeat);
             }
@@ -2508,6 +2921,7 @@ pub const AppState = struct {
             .playback_osd => self.handlePlaybackOsdDpad(action, is_repeat),
             .playback_rail_tabs, .playback_rail_list => self.handlePlaybackRailDpad(action),
             .playback_up_next => self.handleUpNextDpad(action, is_repeat),
+            .playback_skip_segment => self.handleSkipSegmentDpad(action, is_repeat),
             .playback_tray_seasons, .playback_tray_episodes => self.handleEpisodeTrayDpad(action),
             .post_episode_actions => self.handlePostEpisodeDpad(action),
         }
@@ -2548,6 +2962,7 @@ pub const AppState = struct {
         self.up_next_visible_secs = 0.0;
         self.up_next_dismissed = false;
         self.resetUpNextCountdown(true);
+        self.resetSkipSegmentState(true);
         self.post_episode.active = false;
         self.post_episode.countdown_active = false;
         self.post_episode.countdown_emitted = false;
@@ -2896,6 +3311,8 @@ pub const AppState = struct {
                 n += 1;
                 buf[n] = .auto_play_next;
                 n += 1;
+                buf[n] = .skip_segments;
+                n += 1;
                 buf[n] = .instant_trailer;
                 n += 1;
                 buf[n] = .reduced_motion;
@@ -2987,6 +3404,12 @@ pub const AppState = struct {
                 .s15 => 1,
                 .s30 => 2,
             },
+            .skip_segments => switch (self.skip_segments_mode) {
+                .ask => 0,
+                .auto_intros => 1,
+                .auto_all => 2,
+                .off => 3,
+            },
             .sub_default => switch (self.subtitle_default) {
                 .on => 0,
                 .forced_only => 1,
@@ -3063,6 +3486,13 @@ pub const AppState = struct {
                 const next = opts[@min(idx, opts.len - 1)];
                 if (next == self.seek_step) return;
                 self.seek_step = next;
+                self.emitPlaybackSettings();
+            },
+            .skip_segments => {
+                const opts = [_]types.SkipSegmentsMode{ .ask, .auto_intros, .auto_all, .off };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.skip_segments_mode) return;
+                self.skip_segments_mode = next;
                 self.emitPlaybackSettings();
             },
             .sub_default => {
@@ -3278,6 +3708,10 @@ pub const AppState = struct {
                 self.auto_play_next_enabled = !self.auto_play_next_enabled;
                 self.emitPlaybackSettings();
             },
+            .skip_segments => {
+                self.skip_segments_mode = self.skip_segments_mode.next();
+                self.emitPlaybackSettings();
+            },
             .reduced_motion => {
                 self.setReducedMotion(!self.reduced_motion);
                 self.emitPlaybackSettings();
@@ -3347,6 +3781,7 @@ pub const AppState = struct {
         self.seek_step = .s15;
         self.instant_trailer_enabled = false;
         self.auto_play_next_enabled = true;
+        self.skip_segments_mode = .ask;
         self.tray_hint_uses = 0;
         self.setReducedMotion(false);
         self.subtitle_default = .on;
@@ -4041,6 +4476,7 @@ pub const AppState = struct {
         self.playback.pos_secs = target;
         self.playback.seek_settle_target_secs = target;
         self.playback.seek_settle_secs = SEEK_SETTLE_SECS;
+        self.rearmSegmentsOnUserSeek(target);
         var buf: [64]u8 = undefined;
         const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"seek\",\"secs\":{d:.2},\"relative\":false}}", .{target}) catch return;
         self.pushCommand(cmd);
@@ -4061,6 +4497,7 @@ pub const AppState = struct {
         self.playback.pos_secs = target;
         self.playback.seek_settle_target_secs = target;
         self.playback.seek_settle_secs = SEEK_SETTLE_SECS;
+        self.rearmSegmentsOnUserSeek(target);
         self.playback.skip_last_delta_secs = delta;
         self.playback.skip_linger_secs = if (keep_linger) SKIP_LINGER_SECS else 0.0;
         var buf: [64]u8 = undefined;
@@ -4072,6 +4509,9 @@ pub const AppState = struct {
         if (action == .back) {
             if (self.isOsdVisible()) {
                 self.dismissOsd();
+            } else if (self.seg_back_retire_guard_secs > 0.0) {
+                // Brief 0.6s post-retire guard so a late dismiss right as Skip Intro fades never stops playback.
+                self.seg_back_retire_guard_secs = 0.0;
             } else {
                 self.stopPlayback();
             }
@@ -4228,6 +4668,75 @@ pub const AppState = struct {
                     self.up_next_countdown_cancelled = true;
                 }
                 self.resetUpNextCountdown(false);
+                self.openSourcePickerForPlayback();
+            },
+            else => {},
+        }
+    }
+
+    fn handleSkipSegmentDpad(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
+        switch (action) {
+            .select => {
+                if (self.seg_undo_active) {
+                    if (self.seg_undo_visible_secs < UP_NEXT_OK_GUARD_SECS) {
+                        self.hideSkipOverlaysSoft();
+                        self.handlePlaybackOsdDpad(.select, false);
+                        return;
+                    }
+                    self.undoAutoSkip();
+                    return;
+                }
+                if (self.seg_pill_visible_secs < UP_NEXT_OK_GUARD_SECS) {
+                    self.hideSkipOverlaysSoft();
+                    self.handlePlaybackOsdDpad(.select, false);
+                    return;
+                }
+                if (self.activeSkipSegment(false)) |seg| {
+                    self.executeSkipSegment(seg, false);
+                } else {
+                    self.focus_zone = .playback_osd;
+                }
+            },
+            .back => {
+                if (self.seg_undo_active) {
+                    self.seg_undo_active = false;
+                    self.seg_undo_kind = null;
+                    self.seg_undo_remaining_secs = 0.0;
+                    self.seg_undo_visible_secs = 0.0;
+                    self.seg_undo_tween.open = false;
+                } else {
+                    if (self.seg_pill_kind) |k| {
+                        self.seg_consumed_mask |= k.bit();
+                    }
+                    self.seg_pill_tween.open = false;
+                    self.seg_pill_visible_secs = 0.0;
+                    self.seg_pill_shown_secs = 0.0;
+                }
+                self.focus_zone = .playback_osd;
+                self.syncPlaybackOverlayState();
+            },
+            .down => {
+                // Consistent 3-step Down ladder (PR #35): first Down wakes Tier 1 OSD on scrub bar.
+                self.hideSkipOverlaysSoft();
+                self.playback.osd_control = .scrub;
+                self.wakeOsd();
+                self.syncCaptionSafeRect();
+                self.syncPlaybackOverlayState();
+            },
+            .left, .right, .up, .play_pause => {
+                if (action == .left or action == .right) {
+                    if (self.seg_undo_active) {
+                        self.seg_undo_active = false;
+                        self.seg_undo_kind = null;
+                        self.seg_undo_remaining_secs = 0.0;
+                        self.seg_undo_tween.snap(false);
+                    }
+                }
+                self.hideSkipOverlaysSoft();
+                self.handlePlaybackOsdDpad(action, is_repeat);
+            },
+            .long_select => {
+                self.hideSkipOverlaysSoft();
                 self.openSourcePickerForPlayback();
             },
             else => {},
@@ -4563,6 +5072,7 @@ pub const AppState = struct {
         if (self.episode_tray.open) self.closeEpisodeTrayEx(false);
         self.up_next_tween.open = false;
         self.up_next_visible_secs = 0.0;
+        self.hideSkipOverlaysSoft();
         if (self.up_next_countdown_active) {
             self.up_next_countdown_cancelled = true;
         }
@@ -4573,6 +5083,7 @@ pub const AppState = struct {
         // Hide bottom OSD so the movie stays clean while the right rail is open.
         self.playback.osd_timer = 0.0;
         self.osd_dismissed_by_back = true;
+        self.seg_retired_mask = 0;
         self.osd_alpha.setTarget(0.0, self.reduced_motion);
         self.focus_zone = .playback_rail_list;
 
@@ -5200,6 +5711,54 @@ pub const AppState = struct {
         } else {
             self.up_next_visible_secs = 0.0;
         }
+        self.seg_pill_tween.stepFade(dt, self.reduced_motion);
+        self.seg_undo_tween.stepFade(dt, self.reduced_motion);
+        if (self.seg_back_retire_guard_secs > 0.0) {
+            self.seg_back_retire_guard_secs = @max(0.0, self.seg_back_retire_guard_secs - dt);
+        }
+        if (self.seg_press_flash_secs > 0.0) {
+            self.seg_press_flash_secs = @max(0.0, self.seg_press_flash_secs - dt);
+            if (self.seg_press_flash_secs <= 0.0) self.seg_press_kind = null;
+        }
+        if (self.focus_zone == .playback_skip_segment and self.seg_pill_tween.open and !self.seg_undo_active) {
+            self.seg_pill_visible_secs += dt;
+            if (!self.playback.paused) {
+                self.seg_pill_shown_secs += dt;
+                if (self.seg_pill_shown_secs >= SEG_PILL_RETIRE_SECS) {
+                    if (self.seg_pill_kind) |k| self.seg_retired_mask |= k.bit();
+                    self.seg_pill_tween.open = false;
+                    self.seg_pill_visible_secs = 0.0;
+                    self.seg_pill_shown_secs = 0.0;
+                    self.seg_back_retire_guard_secs = SEG_BACK_RETIRE_GUARD_SECS;
+                    self.focus_zone = .playback_osd;
+                }
+            }
+        } else {
+            self.seg_pill_visible_secs = 0.0;
+        }
+        if (self.seg_undo_active) {
+            if (self.focus_zone == .playback_skip_segment and self.seg_undo_tween.open) {
+                self.seg_undo_visible_secs += dt;
+            } else {
+                self.seg_undo_visible_secs = 0.0;
+            }
+            // Monotonic 5s deadline regardless of OSD/rail/pause so Undo never resurrects later.
+            self.seg_undo_remaining_secs = @max(0.0, self.seg_undo_remaining_secs - dt);
+            if (self.seg_undo_remaining_secs <= 0.0) {
+                const was_open = self.seg_undo_tween.open;
+                self.seg_undo_active = false;
+                self.seg_undo_kind = null;
+                self.seg_undo_skip_end_secs = 0.0;
+                self.seg_undo_tween.open = false;
+                self.seg_undo_visible_secs = 0.0;
+                if (was_open) self.seg_back_retire_guard_secs = SEG_BACK_RETIRE_GUARD_SECS;
+                if (self.focus_zone == .playback_skip_segment) {
+                    self.focus_zone = .playback_osd;
+                }
+            }
+        } else {
+            self.seg_undo_visible_secs = 0.0;
+        }
         self.post_episode.tween.stepFade(dt, self.reduced_motion);
         self.playback_rail.slide.step(dt, self.reduced_motion);
         self.playback_rail.scroll_y.step(dt, self.reduced_motion);
@@ -5299,6 +5858,7 @@ pub const AppState = struct {
                     if (self.playback.osd_timer <= 0.0) {
                         self.playback.osd_timer = 0.0;
                         self.playback.osd_control = .scrub;
+                        self.seg_retired_mask = 0;
                         self.osd_alpha.setTarget(0.0, self.reduced_motion);
                     }
                 } else if (self.playback.paused) {
@@ -5355,6 +5915,9 @@ pub const AppState = struct {
             !self.playback_rail.open and self.playback_rail.slide.progress <= OVERLAY_VISIBLE_EPS and
             !self.episode_tray.open and self.episode_tray.tween.progress <= OVERLAY_VISIBLE_EPS and
             self.up_next_tween.progress <= OVERLAY_VISIBLE_EPS and
+            self.seg_pill_tween.progress <= OVERLAY_VISIBLE_EPS and
+            self.seg_undo_tween.progress <= OVERLAY_VISIBLE_EPS and
+            self.seg_press_flash_secs <= 0.0 and
             !self.source_picker.open and self.source_picker.overlay_alpha.value <= OVERLAY_VISIBLE_EPS and
             !self.pairing.open and self.pairing.overlay_alpha.value <= OVERLAY_VISIBLE_EPS and
             !self.resume_prompt.open and self.resume_prompt.tween.progress <= OVERLAY_VISIBLE_EPS and
@@ -5373,7 +5936,8 @@ pub const AppState = struct {
             !self.pairing.overlay_alpha.isSettled() or !self.resume_prompt.overlay_alpha.isSettled() or
             !self.resume_prompt.tween.isSettled() or !self.resume_prompt.lamp_frac.isSettled() or
             !self.episode_tray.tween.isSettled() or !self.episode_tray.scroll_x.isSettled() or
-            !self.up_next_tween.isSettled() or !self.post_episode.tween.isSettled() or
+            !self.up_next_tween.isSettled() or !self.seg_pill_tween.isSettled() or
+            !self.seg_undo_tween.isSettled() or !self.post_episode.tween.isSettled() or
             (self.source_picker.open and self.source_picker.loading)) return true;
 
         if (self.episode_tray.open) {
@@ -5390,7 +5954,11 @@ pub const AppState = struct {
                 !self.playback_rail.slide.isSettled() or
                 !self.playback_rail.scroll_y.isSettled() or
                 (self.episode_tray.open or self.episode_tray.tween.progress > OVERLAY_VISIBLE_EPS) or
-                (self.up_next_tween.open or self.up_next_tween.progress > OVERLAY_VISIBLE_EPS);
+                (self.up_next_tween.open or self.up_next_tween.progress > OVERLAY_VISIBLE_EPS) or
+                (self.seg_pill_tween.open or self.seg_pill_tween.progress > OVERLAY_VISIBLE_EPS) or
+                (self.seg_undo_tween.open or self.seg_undo_tween.progress > OVERLAY_VISIBLE_EPS) or
+                self.seg_press_flash_secs > 0.0 or
+                self.seg_back_retire_guard_secs > 0.0;
         }
 
         if (self.post_episode.active) {

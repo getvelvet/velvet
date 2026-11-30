@@ -187,6 +187,7 @@ There are 26, and `scripts/check-contracts.py` checks `VelvetNativeBridge.kt`, `
 | `nativeFrameStatus` | `()I` |
 | `nativeOnDpad` | `(I)V` |
 | `nativeOnDpadEx`, `nativeOnSeekInput` | `(IZ)V` |
+| `nativeRemoteSkipSegment` (optional; phone-remote Skip Intro/Recap or undo by `playbackId`/`offerId`, `1` handled / `0` rejected) | `(Ljava/lang/String;Ljava/lang/String;)I` |
 | `nativeSetHomeJson`, `nativeSetStreamsJson` | `(Ljava/lang/String;)V` |
 | `nativeSetDiscoveryJson`, `nativeSetSeriesJson`, `nativeSetPairingJson` | `(Ljava/lang/String;)V` |
 | `nativeSetPlaybackQueueJson`, `nativeSetPlaybackTracksJson` | `(Ljava/lang/String;)V` |

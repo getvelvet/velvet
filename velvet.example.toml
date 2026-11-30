@@ -25,6 +25,11 @@ prewarm_artwork = true
 # Env: VELVET_BUILTIN_SCRAPERS=true|false
 builtin = true
 
+[segments]
+# Contains data from IntroDB (introdb.app), available under the ODbL.
+# Set false to disable online episode timestamp lookups, including cached results.
+online = true
+
 [secrets]
 # Keep actual tokens in secrets.toml (gitignored) or VELVET_* env vars:
 # VELVET_TMDB_API_KEY, VELVET_TRAKT_CLIENT_ID, VELVET_TRAKT_CLIENT_SECRET,

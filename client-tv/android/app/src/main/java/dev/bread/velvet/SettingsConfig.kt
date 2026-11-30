@@ -85,6 +85,23 @@ enum class SubtitleLanguagePref(val wire: String, val label: String) {
     }
 }
 
+/**
+ * Skip Intro / Skip Recap behaviour. `ASK` shows a chip, `AUTO_INTROS` auto-skips exact
+ * (MKV-chapter) intros only, `AUTO_ALL` auto-skips exact intros and recaps, `OFF` hides both.
+ * Imprecise (external database) segments are never auto-skipped.
+ */
+enum class SkipSegmentsMode(val wire: String) {
+    ASK("ask"),
+    AUTO_INTROS("auto_intros"),
+    AUTO_ALL("auto_all"),
+    OFF("off");
+
+    companion object {
+        fun fromWire(raw: String?): SkipSegmentsMode =
+            entries.firstOrNull { it.wire.equals(raw?.trim(), ignoreCase = true) } ?: ASK
+    }
+}
+
 data class PlaybackSettings(
     val audioOutput: AudioOutputSetting = AudioOutputSetting.AUTO,
     val volumeLeveling: Boolean = false,
@@ -93,4 +110,5 @@ data class PlaybackSettings(
     val instantTrailer: Boolean = false,
     val autoPlayNext: Boolean = true,
     val reducedMotion: Boolean = false,
+    val skipSegments: SkipSegmentsMode = SkipSegmentsMode.ASK,
 )

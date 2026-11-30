@@ -31,6 +31,8 @@ pub struct BrainConfig {
     /// Run the bundled public scraper plugins (`[scrapers] builtin`).
     /// Custom Stremio addons from `secrets.toml` always run.
     pub builtin_scrapers: bool,
+    /// Allow online episode timestamp lookups through IntroDB.
+    pub segments_online: bool,
 }
 
 impl Default for BrainConfig {
@@ -50,6 +52,7 @@ impl Default for BrainConfig {
             require_auth: false,
             enable_mdns: None,
             builtin_scrapers: true,
+            segments_online: true,
         }
     }
 }
@@ -379,6 +382,11 @@ prewarm_artwork = true
 # your own Stremio addons ([addons.<id>] in secrets.toml).
 builtin = true
 
+[segments]
+# Contains data from IntroDB (introdb.app), available under the ODbL.
+# Set false to disable online episode timestamp lookups, including cached results.
+online = true
+
 [secrets]
 path = "./secrets.toml"
 "#;
@@ -463,7 +471,14 @@ struct FileConfig {
     #[serde(default)]
     scrapers: ScrapersSection,
     #[serde(default)]
+    segments: SegmentsSection,
+    #[serde(default)]
     secrets: SecretsPathSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SegmentsSection {
+    online: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -558,6 +573,9 @@ fn apply_brain_file(config: &mut BrainConfig, file: FileConfig) -> Result<()> {
     }
     if let Some(v) = file.catalog.prewarm_artwork {
         config.prewarm_artwork = v;
+    }
+    if let Some(v) = file.segments.online {
+        config.segments_online = v;
     }
     if let Some(v) = file.scrapers.builtin {
         config.builtin_scrapers = v;
@@ -1208,6 +1226,16 @@ url = "https://n.example.com/x"
         let mut config = BrainConfig::default();
         apply_brain_file(&mut config, toml::from_str(&example).unwrap()).unwrap();
         assert!(config.builtin_scrapers);
+    }
+
+    #[test]
+    fn online_segments_default_to_true_and_can_be_disabled() {
+        let mut config = BrainConfig::default();
+        apply_brain_file(&mut config, toml::from_str("[segments]\n").unwrap()).unwrap();
+        assert!(config.segments_online);
+        let disabled = toml::from_str("[segments]\nonline = false\n").unwrap();
+        apply_brain_file(&mut config, disabled).unwrap();
+        assert!(!config.segments_online);
     }
 
     #[test]

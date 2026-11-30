@@ -123,6 +123,7 @@ class ShellSeamTest {
 
     @Volatile private var staleMediaReply: () -> MockResponse = { json("{}") }
     @Volatile private var resolveReply: () -> MockResponse = { json("""{"candidates":[]}""") }
+    @Volatile private var segmentsReply: () -> MockResponse = { MockResponse().setResponseCode(404) }
     @Volatile private var pairingReply: () -> MockResponse = {
         json("""{"brain_name":"Test Brain","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}""")
     }
@@ -155,6 +156,7 @@ class ShellSeamTest {
                     )
                     path == "/api/v1/series/7" -> json(SERIES)
                     path == "/api/v1/series/7/season/2" -> json(SEASON_TWO)
+                    path.startsWith("/api/v1/series/") && path.endsWith("/segments") -> segmentsReply()
                     // A movie that stays buffering for as long as the test runs.
                     path == "/movie.mp4" -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
                     path.startsWith("/api/v1/feed/") || path == "/api/v1/series/500" ||
@@ -764,6 +766,58 @@ class ShellSeamTest {
         assertEquals(NavSound.VELVET_FELT, activity.currentNavSound)
         assertEquals(CaptionStyle.MINIMAL, activity.subtitleView.currentSettings.style)
         assertEquals(CaptionColor.WHITE, activity.subtitleView.currentSettings.color)
+    }
+
+    @Test
+    fun skipSegmentsSettingPersistsSyncsToEngineAndResets() {
+        engine.settingsJsons.clear()
+        activity.onEngineRecreated() // replays the full settings JSON
+        assertEquals("ask", engine.settingsJsons.last().getString("skip_segments"))
+        command(
+            """{"cmd":"set_playback_settings","audio_output":"auto","audio_lang":"device_default","seek_step_secs":15,"instant_trailer":false,"reduced_motion":false,"skip_segments":"auto_intros"}""",
+        )
+        assertEquals(SkipSegmentsMode.AUTO_INTROS, activity.currentPlaybackSettings.skipSegments)
+        assertEquals("auto_intros", engine.settingsJsons.last().getString("skip_segments"))
+
+        val rebooted = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
+        ).setup()
+        try {
+            assertEquals(SkipSegmentsMode.AUTO_INTROS, rebooted.get().currentPlaybackSettings.skipSegments)
+        } finally {
+            runCatching { rebooted.pause().stop().destroy() }
+        }
+
+        command("""{"cmd":"reset_settings"}""")
+        assertEquals(SkipSegmentsMode.ASK, activity.currentPlaybackSettings.skipSegments)
+        assertEquals("ask", engine.settingsJsons.last().getString("skip_segments"))
+    }
+
+    @Test
+    fun episodePlaybackLooksUpSegmentsAndSettlesEvenWhenTheBrainLacksTheEndpoint() {
+        resolveReply = {
+            json("""{"auto_play":{"id":"s1","direct_url":"${server.url("/movie.mp4")}"},"candidates":[]}""")
+        }
+        command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5}""")
+        await("playback") { engine.playback?.playing == true }
+        await("segment lookup") { saw("GET /api/v1/series/1/season/3/episode/5/segments") }
+        // A 404 from an older Brain plus a non-MKV stream: both sources settle without the timeout.
+        await("segments settled") {
+            engine.playbackQueues.lastOrNull()?.optBoolean("segments_settled", false) == true
+        }
+        val queue = engine.playbackQueues.last()
+        assertEquals(0, queue.getJSONArray("segments").length())
+        assertEquals(true, queue.getBoolean("seekable"))
+        assertEquals(false, queue.getBoolean("suppress_auto_skip")) // started from the beginning
+
+        // A tap on an offer this TV never made (or made for another playback) is ignored.
+        val before = playback.snapshot().positionSecs
+        activity.onRemoteCommand(RemoteCommand.SkipSegment("not-this-playback", "seg:intro:0:90000"))
+        settle()
+        assertEquals(before, playback.snapshot().positionSecs, 0.5)
+        assertEquals(true, engine.playback?.playing)
     }
 
     @Test

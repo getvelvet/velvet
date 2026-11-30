@@ -377,7 +377,8 @@ pub const RADIAL_PIE_FRAG_SRC =
     \\}
 ;
 
-/// 5. Scrub bar — slim ivory track, champagne fill, ivory thumb only when focused (thin mode: 3px, no thumb)
+/// 5. Scrub bar — slim ivory track, champagne fill, ivory thumb only when focused (thin mode: 3px, no thumb).
+/// Intro/recap spans mark by subtraction: thinning the track cleanly to a 2px centreline in the same ink.
 pub const SCRUB_BAR_FRAG_SRC =
     \\#version 300 es
     \\precision highp float;
@@ -390,6 +391,8 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\uniform vec3 uAccentRgb;
     \\uniform float uAlpha;
     \\uniform float uThin;
+    \\uniform vec4 uSkipSpan0; // (start0, end0, start1, end1) normalized 0..1
+    \\uniform vec4 uSkipSpan1; // (start2, end2, start3, end3) normalized 0..1
     \\
     \\out vec4 fragColor;
     \\
@@ -400,12 +403,28 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
     \\}
     \\
+    \\float spanMask(float u, float s, float e, float aa) {
+    \\    if (e <= s) return 0.0;
+    \\    return smoothstep(s - aa, s + aa, u) * (1.0 - smoothstep(e - aa, e + aa, u));
+    \\}
+    \\
     \\void main() {
     \\    float cy = uSize.y * 0.5;
-    \\    float trackH = (uThin > 0.5) ? 3.0 : mix(4.0, 6.0, uFocused);
-    \\    float trackR = trackH * 0.5;
+    \\    float baseH = (uThin > 0.5) ? 3.0 : mix(4.0, 6.0, uFocused);
     \\    float padX = (uThin > 0.5) ? 0.0 : 10.0;
     \\    float trackW = max(uSize.x - padX * 2.0, 10.0);
+    \\    float trackH = baseH;
+    \\    if (uThin < 0.5) {
+    \\        float u = (vLocalPx.x - padX) / trackW;
+    \\        float aa = 1.5 / trackW;
+    \\        float inSkip = 0.0;
+    \\        inSkip = max(inSkip, spanMask(u, uSkipSpan0.x, uSkipSpan0.y, aa));
+    \\        inSkip = max(inSkip, spanMask(u, uSkipSpan0.z, uSkipSpan0.w, aa));
+    \\        inSkip = max(inSkip, spanMask(u, uSkipSpan1.x, uSkipSpan1.y, aa));
+    \\        inSkip = max(inSkip, spanMask(u, uSkipSpan1.z, uSkipSpan1.w, aa));
+    \\        trackH = mix(baseH, 2.0, inSkip);
+    \\    }
+    \\    float trackR = trackH * 0.5;
     \\    vec2 tp = vLocalPx - vec2(padX + trackW * 0.5, cy);
     \\    float dTrack = sdRound(tp, vec2(trackW * 0.5, trackR), trackR);
     \\    float trackMask = 1.0 - smoothstep(-0.6, 0.6, dTrack);

@@ -67,6 +67,18 @@ interface EngineLink {
 
     fun setPlaybackQueueJson(json: String) = Unit
 
+    /**
+     * Phone-remote skip (or undo) routed through the engine with exact `(playbackId, offerId)`
+     * validation on the GL thread so its chip/undo state stays in step. Returns false when the
+     * engine symbol is known unavailable; [onUnsupported] runs on the main thread ONLY if the
+     * loaded `.so` lacks the symbol (never when the engine explicitly rejects a stale offer).
+     */
+    fun remoteSkipSegment(
+        playbackId: String,
+        offerId: String,
+        onUnsupported: () -> Unit = {},
+    ): Boolean = false
+
     fun setPlaybackOverlayNeedsArt(needsArt: Boolean) = Unit
 
     fun setPlaybackState(state: VelvetEngineView.PlaybackState)
@@ -248,6 +260,23 @@ class VelvetEngineView(
         return true
     }
 
+    override fun remoteSkipSegment(
+        playbackId: String,
+        offerId: String,
+        onUnsupported: () -> Unit,
+    ): Boolean {
+        if (!VelvetNativeBridge.remoteSkipSegmentAvailable()) return false
+        ops.add {
+            if (VelvetNativeBridge.remoteSkipSegment(playbackId, offerId) ==
+                VelvetNativeBridge.RemoteSkipResult.UNSUPPORTED
+            ) {
+                main.post(onUnsupported)
+            }
+        }
+        scheduleRender()
+        return true
+    }
+
     override fun setPlaybackQueueJson(json: String) {
         playbackQueueJson = json
         playbackQueueDirty = true
@@ -417,10 +446,8 @@ class VelvetEngineView(
                 homeDirty = false
                 homeJson?.let { VelvetNativeBridge.nativeSetHomeJson(it) }
             }
-            if (playbackQueueDirty) {
-                playbackQueueDirty = false
-                playbackQueueJson?.let { VelvetNativeBridge.nativeSetPlaybackQueueJson(it) }
-            }
+            // Apply playback state BEFORE queue JSON so newly arrived skip markers always
+            // evaluate against the live playhead rather than a stale hidden-OSD position.
             if (playbackDirty) {
                 playbackDirty = false
                 playback?.let {
@@ -428,6 +455,10 @@ class VelvetEngineView(
                         it.playing, it.paused, it.posSecs, it.durSecs, it.title, it.badge,
                     )
                 }
+            }
+            if (playbackQueueDirty) {
+                playbackQueueDirty = false
+                playbackQueueJson?.let { VelvetNativeBridge.nativeSetPlaybackQueueJson(it) }
             }
             if (subtitleSettingsDirty) {
                 subtitleSettingsDirty = false

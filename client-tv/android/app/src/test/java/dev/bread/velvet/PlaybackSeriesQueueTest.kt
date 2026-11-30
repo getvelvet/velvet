@@ -244,4 +244,205 @@ class PlaybackSeriesQueueTest {
         assertTrue(keys.size <= 16)
         assertTrue("/art/s1e7.webp" in keys)
     }
+
+    // ---- Skip Intro / Skip Recap ------------------------------------------------------------
+
+    private fun ext(kind: MkvChapterReader.SegmentKind, start: Double, end: Double) =
+        VelvetBrainClient.EpisodeSegment(kind, "intro_db", start, end)
+
+    private fun animeQueue(): PlaybackSeriesQueue =
+        PlaybackSeriesQueue(showContext(kind = "anime", season = 1, episode = 6), 77001L).apply {
+            mergeSeries(sampleSeries(kind = "anime"))
+        }
+
+    @Test
+    fun mkvChapterBeatsDatabasePerKindAndDatabaseSegmentsAreNeverExact() {
+        val q = animeQueue()
+        q.setStreamChapters(
+            listOf(
+                MkvChapterReader.Chapter(90.0, listOf("Opening")),
+                MkvChapterReader.Chapter(180.0, listOf("Part A")),
+            ),
+        )
+        q.setExternalSegments(
+            VelvetBrainClient.EpisodeSegments(
+                listOf(
+                    ext(MkvChapterReader.SegmentKind.INTRO, 100.0, 190.0), // loses to the MKV intro
+                    ext(MkvChapterReader.SegmentKind.RECAP, 2.0, 60.0),
+                ),
+                outroStartSecs = null,
+            ),
+        )
+        val segs = q.resolvedSegments(1440.0)
+        assertEquals(2, segs.size)
+        assertEquals(MkvChapterReader.SkipSegment(MkvChapterReader.SegmentKind.RECAP, 2.0, 60.0, exact = false), segs[0])
+        assertEquals(MkvChapterReader.SkipSegment(MkvChapterReader.SegmentKind.INTRO, 90.0, 180.0, exact = true), segs[1])
+        // Memoized: the same list instance until duration (whole seconds) or a source changes.
+        assertTrue(segs === q.resolvedSegments(1440.4))
+        q.markExternalSettled()
+        assertTrue(segs === q.resolvedSegments(1440.0))
+    }
+
+    @Test
+    fun databaseSegmentsAreValidatedAgainstBoundsAndMkvOverlap() {
+        val q = animeQueue()
+        q.setStreamChapters(
+            listOf(
+                MkvChapterReader.Chapter(0.0, listOf("Recap")),
+                MkvChapterReader.Chapter(50.0, listOf("Part A")),
+            ),
+        )
+        q.setExternalSegments(
+            VelvetBrainClient.EpisodeSegments(
+                listOf(
+                    ext(MkvChapterReader.SegmentKind.INTRO, 40.0, 130.0), // overlaps MKV recap by 10 s
+                    ext(MkvChapterReader.SegmentKind.INTRO, 600.0, 690.0), // starts too late
+                    ext(MkvChapterReader.SegmentKind.INTRO, 49.5, 140.0), // 0.5 s overlap is tolerated
+                ),
+                outroStartSecs = null,
+            ),
+        )
+        val segs = q.resolvedSegments(1440.0)
+        // The surviving database intro still clips the recap so the two never overlap.
+        assertEquals(listOf(0.0 to 49.5, 49.5 to 140.0), segs.map { it.startSecs to it.endSecs })
+        assertEquals(listOf(true, false), segs.map { it.exact })
+
+        val tail = animeQueue()
+        tail.setExternalSegments(
+            VelvetBrainClient.EpisodeSegments(listOf(ext(MkvChapterReader.SegmentKind.RECAP, 10.0, 290.0)), null),
+        )
+        assertTrue(tail.resolvedSegments(300.0).isEmpty()) // ends within 15 s of the end
+        assertTrue(tail.resolvedSegments(299.0).isEmpty()) // too short an episode
+    }
+
+    @Test
+    fun databaseOutroMovesCreditsWindowButNeverMakesItExact() {
+        val q = animeQueue()
+        q.setExternalSegments(VelvetBrainClient.EpisodeSegments(emptyList(), outroStartSecs = 1320.0))
+        assertEquals(120.0, q.creditsWindowSecs(1440.0), 0.01)
+        assertFalse(q.hasExactCreditsChapter(1440.0))
+        val json = JSONObject(q.toEngineJson(1440.0, "2026-11-29"))
+        assertEquals(120.0, json.getDouble("credits_window_secs"), 0.01)
+        assertFalse(json.getBoolean("credits_exact"))
+
+        // An MKV credits chapter still wins, and an out-of-bounds outro falls back to the heuristic.
+        q.setStreamChapters(listOf(MkvChapterReader.Chapter(1300.0, listOf("ED"))))
+        assertEquals(140.0, q.creditsWindowSecs(1440.0), 0.01)
+        assertTrue(q.hasExactCreditsChapter(1440.0))
+        val early = animeQueue()
+        early.setExternalSegments(VelvetBrainClient.EpisodeSegments(emptyList(), outroStartSecs = 400.0))
+        assertEquals(115.0, early.creditsWindowSecs(1440.0), 0.01)
+    }
+
+    @Test
+    fun segmentPhaseMirrorsEngineBoundariesSeekabilityAndCredits() {
+        val q = animeQueue()
+        q.setStreamChapters(
+            listOf(
+                MkvChapterReader.Chapter(90.0, listOf("OP")),
+                MkvChapterReader.Chapter(180.0, listOf("Part A")),
+            ),
+        )
+        assertEquals(-1, q.segmentPhase(89.9, 1440.0))
+        assertEquals(0, q.segmentPhase(90.0, 1440.0))
+        assertEquals(0, q.segmentPhase(177.9, 1440.0))
+        assertEquals(-1, q.segmentPhase(178.5, 1440.0)) // under 2 s left
+        assertEquals(-1, q.segmentPhase(179.0, 1440.0)) // within the last second
+        assertEquals(MkvChapterReader.SegmentKind.INTRO, q.activeSegment(120.0, 1440.0)?.kind)
+        assertNull(q.activeSegment(200.0, 1440.0))
+        q.seekable = false
+        assertEquals(-1, q.segmentPhase(120.0, 1440.0))
+        assertNull(q.activeSegment(120.0, 1440.0))
+
+        // A long recap that runs into the credits window is not offered there.
+        val short = animeQueue()
+        short.setStreamChapters(listOf(MkvChapterReader.Chapter(70.0, 285.0, listOf("Recap"))))
+        assertEquals(0, short.segmentPhase(100.0, 300.0))
+        assertEquals(-1, short.segmentPhase(270.0, 300.0))
+    }
+
+    @Test
+    fun engineJsonCarriesSegmentsSettledSeekableAndSuppressFlags() {
+        val q = animeQueue()
+        val pending = JSONObject(q.toEngineJson(1440.0, "2026-11-29"))
+        assertEquals(0, pending.getJSONArray("segments").length())
+        assertFalse(pending.getBoolean("segments_settled"))
+        assertTrue(pending.getBoolean("seekable"))
+        assertFalse(pending.getBoolean("suppress_auto_skip"))
+
+        q.setStreamChapters(
+            listOf(
+                MkvChapterReader.Chapter(0.0, listOf("Recap")),
+                MkvChapterReader.Chapter(34.123456, listOf("OP")),
+                MkvChapterReader.Chapter(124.0, listOf("Part A")),
+            ),
+        )
+        assertFalse(JSONObject(q.toEngineJson(1440.0, "2026-11-29")).getBoolean("segments_settled"))
+        q.markExternalSettled()
+        q.suppressAutoSkip = true
+        q.seekable = false
+        val json = JSONObject(q.toEngineJson(1440.0, "2026-11-29", playbackId = "pb-sess-42"))
+        assertEquals("pb-sess-42", json.getString("playback_id"))
+        assertTrue(json.getBoolean("segments_settled"))
+        assertTrue(json.getBoolean("suppress_auto_skip"))
+        assertFalse(json.getBoolean("seekable"))
+        val segs = json.getJSONArray("segments")
+        assertEquals(2, segs.length())
+        assertEquals("recap", segs.getJSONObject(0).getString("kind"))
+        assertEquals(0.0, segs.getJSONObject(0).getDouble("start"), 0.0)
+        assertEquals(34.123, segs.getJSONObject(0).getDouble("end"), 0.0)
+        assertTrue(segs.getJSONObject(0).getBoolean("exact"))
+        assertEquals("intro", segs.getJSONObject(1).getString("kind"))
+        assertEquals(34.123, segs.getJSONObject(1).getDouble("start"), 0.0)
+
+        // A forced settle flips both sources at once, once.
+        val timedOut = animeQueue()
+        assertTrue(timedOut.forceSegmentsSettled())
+        assertFalse(timedOut.forceSegmentsSettled())
+        assertTrue(timedOut.segmentsSettled)
+    }
+
+    @Test
+    fun advancingPromotesMatchingSegmentPrefetchAndClearsState() {
+        val q = animeQueue()
+        q.setStreamChapters(listOf(MkvChapterReader.Chapter(90.0, 180.0, listOf("OP"))))
+        q.markExternalSettled()
+        q.suppressAutoSkip = true
+        q.seekable = false
+
+        val url = "http://brain.local/next.mkv"
+        q.beginSegmentPrefetch(1, 7, url)
+        assertTrue(q.hasSegmentPrefetch(1, 7))
+        q.storePrefetchedExternal(1, 7, VelvetBrainClient.EpisodeSegments(listOf(ext(MkvChapterReader.SegmentKind.RECAP, 0.0, 40.0)), null))
+        q.storePrefetchedChapters(1, 7, url, listOf(MkvChapterReader.Chapter(40.0, 130.0, listOf("Opening"))))
+        q.storePrefetchedChapters(1, 7, "http://brain.local/other.mkv", emptyList()) // wrong URL ignored
+        assertEquals(1, q.segmentPrefetchFor(1, 7)!!.chapters!!.size)
+
+        q.advanceTo(showContext(kind = "anime", season = 1, episode = 7), streamUrl = url)
+        assertTrue(q.chaptersSettled)
+        assertTrue(q.externalSettled)
+        assertTrue(q.seekable)
+        assertFalse(q.suppressAutoSkip)
+        assertFalse(q.hasSegmentPrefetch(1, 7))
+        assertEquals(
+            listOf(MkvChapterReader.SegmentKind.RECAP to false, MkvChapterReader.SegmentKind.INTRO to true),
+            q.resolvedSegments(1440.0).map { it.kind to it.exact },
+        )
+
+        // A different stream URL reuses only the Brain's markers; chapters must be probed again.
+        q.beginSegmentPrefetch(1, 8, url)
+        q.storePrefetchedExternal(1, 8, VelvetBrainClient.EpisodeSegments.EMPTY)
+        q.storePrefetchedChapters(1, 8, url, listOf(MkvChapterReader.Chapter(40.0, 130.0, listOf("Opening"))))
+        q.advanceTo(showContext(kind = "anime", season = 1, episode = 8), streamUrl = "http://brain.local/picked.mkv")
+        assertFalse(q.chaptersSettled)
+        assertTrue(q.externalSettled)
+        assertTrue(q.resolvedSegments(1440.0).isEmpty())
+
+        // A prefetch for another episode is dropped on advance.
+        q.beginSegmentPrefetch(1, 9)
+        q.storePrefetchedExternal(1, 9, VelvetBrainClient.EpisodeSegments.EMPTY)
+        q.advanceTo(showContext(kind = "anime", season = 2, episode = 1))
+        assertFalse(q.externalSettled)
+        assertFalse(q.hasSegmentPrefetch(1, 9))
+    }
 }
