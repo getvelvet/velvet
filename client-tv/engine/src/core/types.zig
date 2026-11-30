@@ -440,6 +440,7 @@ pub const SettingsTab = enum(usize) {
 pub const SettingsRowId = enum {
     // Playback & Audio
     audio_output,
+    volume_leveling,
     audio_lang,
     nav_sound,
     seek_step,

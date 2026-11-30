@@ -101,7 +101,8 @@ run_tier1() {
       --tests 'dev.bread.velvet.ProvisioningParseTest' \
       --tests 'dev.bread.velvet.TextureQueueJvmTest' \
       --tests 'dev.bread.velvet.NetworkAndIdsJvmTest' \
-      --tests 'dev.bread.velvet.EngineRenderPolicyTest'
+      --tests 'dev.bread.velvet.EngineRenderPolicyTest' \
+      --tests 'dev.bread.velvet.VolumeLevelingAudioProcessorTest'
   )
 
   echo "==> Tier 1 passed in $(( $(date +%s) - t0 ))s"

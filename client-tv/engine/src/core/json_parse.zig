@@ -561,6 +561,7 @@ pub fn parsePlaybackQueuePayload(allocator: std.mem.Allocator, json_bytes: []con
 pub const SettingsPatch = struct {
     audio_output: ?types.AudioOutputSetting = null,
     resolved_audio_output: ?types.AudioOutputSetting = null,
+    volume_leveling: ?bool = null,
     audio_lang: ?types.AudioLanguagePref = null,
     nav_sound: ?types.NavSound = null,
     seek_step: ?types.SeekStep = null,
@@ -604,6 +605,7 @@ pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) 
             if (a != .auto) patch.resolved_audio_output = a;
         }
     }
+    patch.volume_leveling = getBoolOpt(o, "volume_leveling");
     if (getStr(o, "audio_lang")) |s| patch.audio_lang = types.AudioLanguagePref.fromWire(s);
     if (getStr(o, "nav_sound")) |s| patch.nav_sound = types.NavSound.fromWire(s);
     if (getU64(o, "seek_step_secs")) |n| patch.seek_step = types.SeekStep.fromSecs(n);

@@ -152,6 +152,7 @@ sealed interface EngineCommand {
     ) : EngineCommand
     data class SetPlaybackSettings(
         val audioOutput: AudioOutputSetting,
+        val volumeLeveling: Boolean = false,
         val audioLang: AudioLanguagePref,
         val seekStep: SeekStep,
         val instantTrailer: Boolean,
@@ -262,6 +263,7 @@ sealed interface EngineCommand {
                 )
                 "set_playback_settings" -> SetPlaybackSettings(
                     audioOutput = AudioOutputSetting.fromWire(o.str("audio_output")) ?: AudioOutputSetting.AUTO,
+                    volumeLeveling = o.optBoolean("volume_leveling", false),
                     audioLang = AudioLanguagePref.fromWire(o.str("audio_lang")) ?: AudioLanguagePref.DEVICE_DEFAULT,
                     seekStep = SeekStep.fromSecs(o.intOrNull("seek_step_secs")) ?: SeekStep.DEFAULT,
                     instantTrailer = o.optBoolean("instant_trailer", false),

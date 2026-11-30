@@ -30,6 +30,8 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -99,6 +101,9 @@ class VelvetPlaybackController(
     private var player: ExoPlayer? = null
     private var trailerTitle = ""
     private var videoVisible = false
+    private var volumeLeveling: Boolean = false
+    private val levelingProcessor = VolumeLevelingAudioProcessor()
+    private var audioSinkWrapper: PcmPreferringAudioSink? = null
     private var audioLang: AudioLanguagePref = AudioLanguagePref.DEVICE_DEFAULT
     private var subtitleDefaultMode: SubtitleDefaultMode = SubtitleDefaultMode.ON
     private var subtitleLang: SubtitleLanguagePref = SubtitleLanguagePref.DEVICE_DEFAULT
@@ -463,18 +468,26 @@ class VelvetPlaybackController(
             release()
         }
         player = null
+        audioSinkWrapper = null
     }
 
     /** Updates audio/subtitle track preferences live and for future titles. */
     fun updateTrackPreferences(
         audioOutput: AudioOutput = this.audioOutput,
+        volumeLeveling: Boolean = this.volumeLeveling,
         audioLang: AudioLanguagePref = this.audioLang,
         subtitleDefaultMode: SubtitleDefaultMode = this.subtitleDefaultMode,
         subtitleLang: SubtitleLanguagePref = this.subtitleLang,
     ) {
+        val prevDownmixToStereo = this.audioOutput != AudioOutput.HDMI_EARC
+        val nextDownmixToStereo = audioOutput != AudioOutput.HDMI_EARC
+        val levelingChanged = volumeLeveling != this.volumeLeveling
+        val audioPipelineChanged = levelingChanged || (volumeLeveling && nextDownmixToStereo != prevDownmixToStereo)
         val audioChanged = audioOutput != this.audioOutput || audioLang != this.audioLang
         val subChanged = subtitleDefaultMode != this.subtitleDefaultMode || subtitleLang != this.subtitleLang
         this.audioOutput = audioOutput
+        this.volumeLeveling = volumeLeveling
+        syncAudioPipelineState()
         telemetry.audioOutput = audioOutput.wire
         this.audioLang = audioLang
         this.subtitleDefaultMode = subtitleDefaultMode
@@ -489,14 +502,30 @@ class VelvetPlaybackController(
             resetSubtitlesForTrackSwitch()
         }
         p.trackSelectionParameters = applyPreferenceParams(builder, isTrailer = mode == Mode.TRAILER).build()
+        if (mode == Mode.MEDIA && audioPipelineChanged) {
+            val currentItem = p.currentMediaItem
+            if (currentItem != null) {
+                val resumePosMs = p.currentPosition.coerceAtLeast(0L)
+                val wasPlaying = p.playWhenReady
+                p.setMediaItem(currentItem, resumePosMs)
+                p.prepare()
+                p.playWhenReady = wasPlaying
+            }
+        }
         if (mode == Mode.MEDIA && subChanged && tracksLoaded) {
             applyDefaultSubtitleSelection(p.currentTracks)
             listener.onTracksUpdated(currentTrackCatalog())
             listener.onPlaybackChanged()
-        } else if (mode == Mode.MEDIA && audioChanged && tracksLoaded) {
+        } else if (mode == Mode.MEDIA && (audioChanged || audioPipelineChanged) && tracksLoaded) {
             listener.onTracksUpdated(currentTrackCatalog())
             listener.onPlaybackChanged()
         }
+    }
+
+    private fun syncAudioPipelineState() {
+        levelingProcessor.enabled = volumeLeveling
+        levelingProcessor.downmixToStereo = audioOutput != AudioOutput.HDMI_EARC
+        audioSinkWrapper?.preferPcmForLeveling = volumeLeveling
     }
 
     private fun prepare(url: String, mimeType: String?, startPositionMs: Long, muted: Boolean) {
@@ -873,7 +902,24 @@ class VelvetPlaybackController(
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
-        val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+        syncAudioPipelineState()
+        val renderers = object : DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink {
+                val baseSink = DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(arrayOf(levelingProcessor))
+                    .build()
+                return PcmPreferringAudioSink(baseSink).also {
+                    it.preferPcmForLeveling = volumeLeveling
+                    audioSinkWrapper = it
+                }
+            }
+        }.setEnableDecoderFallback(true)
         return ExoPlayer.Builder(context, renderers)
             .setTrackSelector(selector)
             .setLoadControl(loadControl)
@@ -937,6 +983,7 @@ class VelvetPlaybackController(
             "video_codec" to t.videoCodec,
             "audio_codec" to t.audioCodec,
             "audio_output" to t.audioOutput,
+            "volume_leveling" to volumeLeveling,
             "width" to t.width,
             "height" to t.height,
             "last_error" to t.lastError,
