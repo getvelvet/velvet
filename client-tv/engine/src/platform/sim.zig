@@ -1133,8 +1133,9 @@ pub fn main() !void {
     sim.settle(25);
     try sim.shot("v2-playback-up-next.png", .cinema_still, .{ 960, 540 });
 
-    // 14. Minimal Bottom Episode Tray (2-tier Down: Tier 1 OSD -> Tier 2 Episode Tray)
-    sim.dpad(.down); // wakes Tier 1 OSD on play_pause
+    // 14. Minimal Bottom Episode Tray (3-step Down: Scrub Bar -> Control Pills -> Episode Tray)
+    sim.dpad(.down); // wakes Tier 1 OSD on scrub bar
+    sim.dpad(.down); // moves to control pills (play_pause)
     sim.dpad(.down); // opens Tier 2 Episode Tray
     sim.settle(25);
     try sim.shot("v2-playback-episode-tray.png", .cinema_still, .{ 960, 300 });
