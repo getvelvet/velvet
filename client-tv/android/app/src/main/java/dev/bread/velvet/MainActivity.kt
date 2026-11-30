@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -483,7 +484,11 @@ class MainActivity :
             if (profile.supportsDolbyVision) add("DV")
             if (profile.supportsHdr10) add("HDR10")
         }.joinToString(" · ").ifEmpty { "H.264" }
-        val maxRes = if (profile.maxHeight >= 2160) "4K" else "${profile.maxHeight}p"
+        val maxRes = when {
+            profile.maxHeight >= 4320 -> "8K"
+            profile.maxHeight >= 2160 -> "4K"
+            else -> "${profile.maxHeight}p"
+        }
         return JSONObject()
             .put("audio_output", pb.audioOutput.wire)
             .put("resolved_audio_output", profile.audioOutput.wire)
@@ -613,7 +618,27 @@ class MainActivity :
         return DeviceProfiles.resolve(
             Build.MODEL.orEmpty(), Build.DEVICE.orEmpty(), deviceId, ::probeCodecs,
             prefs.getString(PREF_AUDIO_OUTPUT, null),
+            displayModes = ::probeDisplayModes,
         )
+    }
+
+    private fun profileDisplay(): Display? =
+        getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+
+    private fun probeDisplayModes(): List<DisplayResolution> {
+        val display = profileDisplay() ?: return emptyList()
+        // A TV can expose a 4K mode even when its UI runs at 1080p.
+        val supportedModes = display.supportedModes.orEmpty()
+        val activeMode = try {
+            display.mode
+        } catch (_: IllegalStateException) {
+            // Android can fail to look up the active mode ID. The advertised modes still help.
+            null
+        }
+        return buildList {
+            for (mode in supportedModes) add(DisplayResolution(mode.physicalWidth, mode.physicalHeight))
+            if (activeMode != null) add(DisplayResolution(activeMode.physicalWidth, activeMode.physicalHeight))
+        }
     }
 
     private fun probeCodecs(): CodecSupport {
@@ -623,12 +648,17 @@ class MainActivity :
             .map { it.lowercase() }
             .toSet()
         @Suppress("DEPRECATION")
-        val hdrTypes = windowManager.defaultDisplay.hdrCapabilities?.supportedHdrTypes ?: IntArray(0)
+        val hdrTypes = try {
+            profileDisplay()?.hdrCapabilities?.supportedHdrTypes
+        } catch (_: IllegalStateException) {
+            // Android can consult the active mode when reading HDR capabilities.
+            null
+        }
         return CodecSupport(
             hevc = MediaFormat.MIMETYPE_VIDEO_HEVC in types,
             av1 = "video/av01" in types,
             dolbyVision = "video/dolby-vision" in types,
-            hdr10 = Display.HdrCapabilities.HDR_TYPE_HDR10 in hdrTypes,
+            hdr10 = hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true,
         )
     }
 
@@ -1225,12 +1255,12 @@ class MainActivity :
     }
 
     private fun applyPlaybackSettings(updated: PlaybackSettings) {
-        val previousAudio = profile.audioOutput
+        val previousProfile = profile
         savePlaybackSettings(updated)
         seekStepSecs = updated.seekStep.secs.toDouble()
         profile = buildProfile()
-        if (profile.audioOutput != previousAudio) {
-            brain.updateProfile(profile)
+        if (profile != previousProfile) brain.updateProfile(profile)
+        if (profile.audioOutput != previousProfile.audioOutput) {
             updateFallback {
                 it.copy(deviceLine = "${profile.name} · ${profile.model} · ${profile.audioOutput.label} · ${profile.deviceId}")
             }

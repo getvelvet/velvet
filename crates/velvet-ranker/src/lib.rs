@@ -1,7 +1,8 @@
 use std::cmp::Reverse;
 
 use velvet_proto::{
-    AudioOutputProfile, DeviceProfile, OpticalAudioBadge, ParsedRelease, StreamCandidate,
+    AudioOutputProfile, DeviceProfile, DolbyVisionProfile, OpticalAudioBadge, ParsedRelease,
+    StreamCandidate,
 };
 
 const CODECS: [&str; 4] = ["UNKNOWN", "AVC", "HEVC", "AV1"];
@@ -17,6 +18,15 @@ const HDR: [(u8, &str); 6] = [
     (20, "DV+HDR10"),
 ];
 const CHANNELS: [(u8, &str); 3] = [(2, "2.0"), (5, "5.1"), (7, "7.1")];
+const DV_PROFILES: [(u8, DolbyVisionProfile); 7] = [
+    (5, DolbyVisionProfile::Profile5),
+    (7, DolbyVisionProfile::Profile7),
+    (8, DolbyVisionProfile::Profile8),
+    (9, DolbyVisionProfile::Fel),
+    (10, DolbyVisionProfile::Mel),
+    (11, DolbyVisionProfile::Hybrid),
+    (12, DolbyVisionProfile::LikelyProfile7),
+];
 
 const WEBRIP: u8 = 2;
 const WEBDL: u8 = 3;
@@ -32,7 +42,13 @@ struct KernelRelease {
     audio: u8,
     channels: u8,
     source: u8,
+    dv_profile: u8,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<KernelRelease>() == 8);
+    assert!(std::mem::offset_of!(KernelRelease, dv_profile) == 7);
+};
 
 unsafe extern "C" {
     fn velvet_kernel_parse(
@@ -94,7 +110,8 @@ impl KernelRelease {
             | (u8::from(device.supports_av1) << 1)
             | (u8::from(device.supports_dolby_vision) << 2)
             | (u8::from(device.supports_hdr10) << 3)
-            | (u8::from(cached) << 4);
+            | (u8::from(cached) << 4)
+            | (u8::from(device.supports_dv_fel) << 5);
         let mut badge = 0;
         // SAFETY: both pointers are valid during the call. The kernel reads
         // self, writes one byte to badge, and retains neither pointer.
@@ -129,6 +146,10 @@ impl From<&ParsedRelease> for KernelRelease {
                 .position(|&name| name == parsed.codec)
                 .unwrap_or(0) as u8,
             hdr: lookup_code(&HDR, &parsed.hdr),
+            dv_profile: DV_PROFILES
+                .iter()
+                .find(|&&(_, profile)| Some(profile) == parsed.dv_profile)
+                .map_or(0, |&(code, _)| code),
             audio: AUDIO
                 .iter()
                 .position(|&name| name == parsed.audio)
@@ -156,6 +177,10 @@ impl From<KernelRelease> for ParsedRelease {
                 .unwrap_or(&"UNKNOWN")
                 .to_string(),
             hdr: lookup_name(&HDR, parsed.hdr).unwrap_or("SDR").into(),
+            dv_profile: DV_PROFILES
+                .iter()
+                .find(|&&(code, _)| code == parsed.dv_profile)
+                .map(|&(_, profile)| profile),
             audio: AUDIO
                 .get(usize::from(parsed.audio))
                 .unwrap_or(&"UNKNOWN")

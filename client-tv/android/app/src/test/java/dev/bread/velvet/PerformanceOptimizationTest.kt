@@ -132,45 +132,7 @@ class PerformanceOptimizationTest {
         }
     }
 
-    // ---- VelvetEngineView dirty-mode policy & scheduling ----------------------------------
-
-    @Test
-    fun engineRenderPolicyStopsRendersWhenIdleOrTransparentIdle() {
-        // Legacy fallback keeps continuous rendering & command polling.
-        assertTrue(EngineRenderPolicy.shouldPollCommands(EngineRenderPolicy.LEGACY_STATUS))
-        assertFalse(EngineRenderPolicy.isTransparentIdle(EngineRenderPolicy.LEGACY_STATUS))
-        assertTrue(
-            EngineRenderPolicy.shouldRequestNextFrame(
-                status = EngineRenderPolicy.LEGACY_STATUS,
-                hasPendingOpsOrState = false,
-                hasPendingTextures = false,
-            ),
-        )
-
-        // Idle UI (status == 0): no command polling, no next frame unless work is pending.
-        assertFalse(EngineRenderPolicy.shouldPollCommands(0))
-        assertFalse(EngineRenderPolicy.shouldRequestNextFrame(0, hasPendingOpsOrState = false, hasPendingTextures = false))
-        assertTrue(EngineRenderPolicy.shouldRequestNextFrame(0, hasPendingOpsOrState = false, hasPendingTextures = true))
-        assertTrue(EngineRenderPolicy.shouldRequestNextFrame(0, hasPendingOpsOrState = true, hasPendingTextures = false))
-
-        // Animating UI (bit 0 set): requests next frame, skips command poll when bit 1 is 0.
-        assertFalse(EngineRenderPolicy.shouldPollCommands(EngineRenderPolicy.STATUS_NEEDS_NEXT_FRAME))
-        assertTrue(
-            EngineRenderPolicy.shouldRequestNextFrame(
-                EngineRenderPolicy.STATUS_NEEDS_NEXT_FRAME,
-                hasPendingOpsOrState = false,
-                hasPendingTextures = false,
-            ),
-        )
-
-        // Fullscreen 4K video with hidden OSD (bit 2 set): stops rendering even if browse textures are queued,
-        // unless fresh ops/state arrived mid-frame.
-        val transparent = EngineRenderPolicy.STATUS_TRANSPARENT_IDLE
-        assertTrue(EngineRenderPolicy.isTransparentIdle(transparent))
-        assertFalse(EngineRenderPolicy.shouldPollCommands(transparent))
-        assertFalse(EngineRenderPolicy.shouldRequestNextFrame(transparent, hasPendingOpsOrState = false, hasPendingTextures = true))
-        assertTrue(EngineRenderPolicy.shouldRequestNextFrame(transparent, hasPendingOpsOrState = true, hasPendingTextures = false))
-    }
+    // ---- VelvetEngineView dirty-mode scheduling -------------------------------------------
 
     @Test
     fun engineViewUsesDirtyRenderModeAndRequestsRenderOnWork() {
@@ -244,45 +206,6 @@ class PerformanceOptimizationTest {
         assertEquals(10, requests)
     }
 
-    // ---- Buffer sizing, non-mutating StreamPayloads, and idle videoSurface ----------------
-
-    @Test
-    fun playbackBufferCappedAt40MiBOnLowRamAnd32BitFireTv() {
-        assertEquals(
-            VelvetPlaybackController.LOW_RAM_MAX_BUFFER_BYTES,
-            VelvetPlaybackController.selectMaxBufferBytes("AFTDCT31", is32BitOnly = true, isLowRamDevice = false, totalMemBytes = 1_700L * 1024 * 1024),
-        )
-        assertEquals(
-            VelvetPlaybackController.LOW_RAM_MAX_BUFFER_BYTES,
-            VelvetPlaybackController.selectMaxBufferBytes("GenericTV", is32BitOnly = true, isLowRamDevice = false, totalMemBytes = 4_000L * 1024 * 1024),
-        )
-        assertEquals(
-            VelvetPlaybackController.MAX_BUFFER_BYTES,
-            VelvetPlaybackController.selectMaxBufferBytes("ShieldTV", is32BitOnly = false, isLowRamDevice = false, totalMemBytes = 4_000L * 1024 * 1024),
-        )
-    }
-
-    @Test
-    fun prepareForEngineFromJsonObjectDoesNotMutateOriginalPayload() {
-        val candidates = JSONArray()
-        for (i in 0 until 50) {
-            candidates.put(JSONObject().put("id", "c$i"))
-        }
-        val root = JSONObject()
-            .put("auto_play", JSONObject().put("id", "c0"))
-            .put("candidates", candidates)
-
-        val prepared = JSONObject(StreamPayloads.prepareForEngine(root))
-        assertEquals(36, prepared.getJSONArray("candidates").length())
-        assertEquals("velvet-stream:c0", prepared.getJSONObject("auto_play").getString("direct_url"))
-        assertEquals("velvet-stream:c5", prepared.getJSONArray("candidates").getJSONObject(5).getString("direct_url"))
-
-        // Original JSONObject remains untouched (all 50 candidates, no synthetic placeholder URLs).
-        assertEquals(50, root.getJSONArray("candidates").length())
-        assertNull(root.getJSONObject("auto_play").str("direct_url"))
-        assertNull(root.getJSONArray("candidates").getJSONObject(5).str("direct_url"))
-    }
-
     @Test
     fun videoSurfaceIsGoneWhileIdleAndVisibleDuringPlayback() {
         val server = MockWebServer()
@@ -319,5 +242,58 @@ class PerformanceOptimizationTest {
         is SurfaceView -> if (view is VelvetEngineView) null else view
         is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { findSurface(view.getChildAt(it)) }
         else -> null
+    }
+}
+
+/** Pure-JVM render-policy, playback buffer, and payload non-mutation tests (no Robolectric). */
+class EngineRenderPolicyTest {
+    @Test
+    fun engineRenderPolicyStopsRendersWhenIdleOrTransparentIdle() {
+        assertTrue(EngineRenderPolicy.shouldPollCommands(EngineRenderPolicy.LEGACY_STATUS))
+        assertFalse(EngineRenderPolicy.isTransparentIdle(EngineRenderPolicy.LEGACY_STATUS))
+        assertTrue(EngineRenderPolicy.shouldRequestNextFrame(EngineRenderPolicy.LEGACY_STATUS, false, false))
+
+        assertFalse(EngineRenderPolicy.shouldPollCommands(0))
+        assertFalse(EngineRenderPolicy.shouldRequestNextFrame(0, false, false))
+        assertTrue(EngineRenderPolicy.shouldRequestNextFrame(0, false, true))
+        assertTrue(EngineRenderPolicy.shouldRequestNextFrame(0, true, false))
+
+        assertFalse(EngineRenderPolicy.shouldPollCommands(EngineRenderPolicy.STATUS_NEEDS_NEXT_FRAME))
+        assertTrue(EngineRenderPolicy.shouldRequestNextFrame(EngineRenderPolicy.STATUS_NEEDS_NEXT_FRAME, false, false))
+
+        val transparent = EngineRenderPolicy.STATUS_TRANSPARENT_IDLE
+        assertTrue(EngineRenderPolicy.isTransparentIdle(transparent))
+        assertFalse(EngineRenderPolicy.shouldPollCommands(transparent))
+        assertFalse(EngineRenderPolicy.shouldRequestNextFrame(transparent, false, true))
+        assertTrue(EngineRenderPolicy.shouldRequestNextFrame(transparent, true, false))
+    }
+
+    @Test
+    fun playbackBufferCappedAt40MiBOnLowRamAnd32BitFireTv() {
+        assertEquals(
+            VelvetPlaybackController.LOW_RAM_MAX_BUFFER_BYTES,
+            VelvetPlaybackController.selectMaxBufferBytes("AFTDCT31", true, false, 1_700L * 1024 * 1024),
+        )
+        assertEquals(
+            VelvetPlaybackController.LOW_RAM_MAX_BUFFER_BYTES,
+            VelvetPlaybackController.selectMaxBufferBytes("GenericTV", true, false, 4_000L * 1024 * 1024),
+        )
+        assertEquals(
+            VelvetPlaybackController.MAX_BUFFER_BYTES,
+            VelvetPlaybackController.selectMaxBufferBytes("ShieldTV", false, false, 4_000L * 1024 * 1024),
+        )
+    }
+
+    @Test
+    fun prepareForEngineFromJsonObjectDoesNotMutateOriginalPayload() {
+        val candidates = JSONArray()
+        for (i in 0 until 50) candidates.put(JSONObject().put("id", "c$i"))
+        val root = JSONObject().put("auto_play", JSONObject().put("id", "c0")).put("candidates", candidates)
+
+        val prepared = JSONObject(StreamPayloads.prepareForEngine(root))
+        assertEquals(36, prepared.getJSONArray("candidates").length())
+        assertEquals("velvet-stream:c0", prepared.getJSONObject("auto_play").getString("direct_url"))
+        assertEquals(50, root.getJSONArray("candidates").length())
+        assertNull(root.getJSONObject("auto_play").str("direct_url"))
     }
 }

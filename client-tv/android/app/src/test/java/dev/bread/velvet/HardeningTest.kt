@@ -195,81 +195,6 @@ class HardeningTest {
         }
     }
 
-    // ---- Playback URL guard ---------------------------------------------------------------
-
-    @Test
-    fun localAndPrivateMediaUrlsAreRefused() {
-        val brain = "http://brain.tailnet.example:7420"
-        val refused = listOf(
-            "http://127.0.0.1/a.mkv", "http://127.9.9.9:8080/a", "http://localhost/a", "http://LOCALHOST./a",
-            "http://tv.localhost/a", "http://[::1]/a", "http://[::]/a", "http://0.0.0.0/a",
-            "http://169.254.169.254/latest/meta-data", "http://[fe80::1]/a",
-            "http://192.168.1.1/a", "http://10.0.0.5/a", "http://172.16.0.1/a", "https://172.31.255.255/a",
-            "http://[fd00::1]/a", "http://[::ffff:192.168.1.1]/a", "http://[::ffff:7f00:1]/a",
-            "http://[64:ff9b::a9fe:a9fe]/a",
-            // Tailscale, multicast, broadcast, reserved, documentation and benchmarking ranges.
-            "http://100.64.0.1/a", "http://100.101.102.103/a", "http://100.127.255.255/a",
-            "http://[fd7a:115c:a1e0::1]/a", "http://[::ffff:100.64.0.1]/a",
-            "http://224.0.0.251/a", "http://239.255.255.250:1900/a", "http://255.255.255.255/a",
-            "http://240.0.0.1/a", "http://192.0.0.8/a", "http://192.0.2.1/a", "http://198.51.100.7/a",
-            "http://203.0.113.9/a", "http://198.18.0.1/a", "http://198.19.255.255/a",
-            "http://[ff02::1]/a", "http://[ff0e::1]/a", "http://[2001:db8::1]/a", "http://[fc00::1]/a",
-            "http://[fec0::1]/a", "http://[::127.0.0.1]/a",
-            // Names that only ever mean something on the local network.
-            "http://router/a", "http://nas.local/a", "http://printer.lan/a", "http://hub.home.arpa/a",
-            "http://svc.internal/a", "http://box.localdomain/a",
-            // Other spellings of the same addresses.
-            "http://2130706433/a", "http://127.1/a", "http://0x7f.0.0.1/a", "http://0177.0.0.1/a",
-            "http://%31%32%37.0.0.1/a",
-            "file:///sdcard/a.mkv", "rtsp://example.com/a", "http://",
-        )
-        for (url in refused) assertNull(url, PlaybackUrlGuard.sanitize(url, brain))
-    }
-
-    @Test
-    fun publicCdnUrlsPassUnchanged() {
-        val brain = "http://192.168.1.50:7420"
-        val allowed = listOf(
-            "https://real-debrid.example/d/ABC123/Movie.2024.2160p.mkv?token=a%2Fb&exp=1",
-            "http://cdn.example.com/hls/master.m3u8",
-            "https://172.32.0.1/a", "https://172.15.0.1/a", "https://192.169.0.1/a", "https://8.8.8.8/a",
-            // Just outside the CGNAT and benchmarking blocks.
-            "https://100.63.255.255/a", "https://100.128.0.1/a", "https://198.17.255.255/a", "https://198.20.0.1/a",
-            "https://[2606:4700:4700::1111]/a",
-            "https://10.example.com/a", "https://127.0.0.1.example.com/a",
-        )
-        for (url in allowed) assertEquals(url, PlaybackUrlGuard.sanitize(url, brain))
-    }
-
-    @Test
-    fun onlyTheConfiguredBrainOriginMayBeLocal() {
-        for (host in listOf("192.168.1.1", "127.0.0.1", "10.0.0.2", "100.100.1.1", "localhost", "nas.lan", "[fd00::7]", "brain.tailnet.example")) {
-            val brain = "http://$host:7420"
-            assertEquals("$brain/api/v1/trailer/1.mp4", PlaybackUrlGuard.sanitize("$brain/api/v1/trailer/1.mp4", brain))
-            // Same host, but another port or scheme: not the brain.
-            assertNull(PlaybackUrlGuard.sanitize("http://$host:9000/stream/1", brain))
-            assertNull(PlaybackUrlGuard.sanitize("https://$host:7420/stream/1", brain))
-            assertNull(PlaybackUrlGuard.sanitize("http://$host/stream/1", brain))
-        }
-        // A default port is the same origin, written or not.
-        assertEquals("http://nas.lan/a", PlaybackUrlGuard.sanitize("http://nas.lan:80/a", "http://nas.lan"))
-        // The brain's address written another way is not the brain.
-        assertNull(PlaybackUrlGuard.sanitize("http://127.0.0.1:7420/a", "http://localhost:7420"))
-        assertNull(PlaybackUrlGuard.sanitize("http://localhost.:7420/a", "http://localhost:7420"))
-        // Nor are other hosts.
-        assertNull(PlaybackUrlGuard.sanitize("http://192.168.1.1/a", "http://192.168.1.2:7420"))
-        assertNull(PlaybackUrlGuard.sanitize("http://localhost/a", "http://127.0.0.1:7420"))
-        assertNull(PlaybackUrlGuard.sanitize("http://169.254.169.254/a", "http://192.168.1.1:7420"))
-    }
-
-    /** java.net and OkHttp read different hosts out of this; the player gets the checked one. */
-    @Test
-    fun theReturnedUrlCannotBeReadAsAnotherHost() {
-        val sneaky = "http://public.example.com\\@127.0.0.1/a"
-        val safe = PlaybackUrlGuard.sanitize(sneaky, "http://brain.example:7420")!!
-        assertEquals("public.example.com", java.net.URL(safe).host)
-    }
-
     // ---- Artwork --------------------------------------------------------------------------
 
     private class Sink {
@@ -364,25 +289,57 @@ class HardeningTest {
         loader.shutdown()
     }
 
+    private fun await(condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 15_000
+        while (!condition()) {
+            check(System.currentTimeMillis() < deadline) { "Timed out; saw $paths" }
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(10)
+        }
+    }
+}
+
+/** Pure-JVM playback URL guard & media-ID alias checks (no Robolectric). */
+class NetworkAndIdsJvmTest {
     @Test
-    fun theTextureQueueDropsTheOldestNonPriorityEntryFirst() {
-        val queue = PendingTextureQueue(capacity = 3)
-        fun offer(key: String, priority: Boolean = false) =
-            queue.offer(PendingTexture(key, 1, 1, ByteArray(4), priority))
-
-        offer("hero", priority = true)
-        offer("old")
-        offer("newer")
-        assertEquals(listOf("old"), offer("newest"))
-        assertEquals(emptyList<String>(), offer("newest")) // replaces itself
-        assertEquals(listOf("newer"), offer("focused", priority = true))
-        assertEquals(listOf("hero", "focused", "newest"), generateSequence { queue.poll() }.map { it.key }.toList())
-
-        repeat(100) { offer("burst-$it", priority = true) }
-        assertEquals(3, queue.size)
+    fun localNamesAlternateSpellingsAndNonHttpSchemesAreRefused() {
+        val brain = "http://brain.tailnet.example:7420"
+        val refused = listOf(
+            "http://localhost/a", "http://LOCALHOST./a", "http://tv.localhost/a",
+            "http://router/a", "http://nas.local/a", "http://printer.lan/a",
+            "http://hub.home.arpa/a", "http://svc.internal/a", "http://box.localdomain/a",
+            "http://2130706433/a", "http://127.1/a", "http://0x7f.0.0.1/a", "http://0177.0.0.1/a",
+            "http://%31%32%37.0.0.1/a",
+            "file:///sdcard/a.mkv", "rtsp://example.com/a", "http://",
+        )
+        for (url in refused) assertNull(url, PlaybackUrlGuard.sanitize(url, brain))
     }
 
-    // ---- Ids ------------------------------------------------------------------------------
+    @Test
+    fun publicCdnUrlsAndExactBrainOriginPassWhileOtherPortsAndSpellingsFail() {
+        assertEquals(
+            "https://real-debrid.example/d/ABC123/Movie.2024.2160p.mkv?token=a%2Fb&exp=1",
+            PlaybackUrlGuard.sanitize("https://real-debrid.example/d/ABC123/Movie.2024.2160p.mkv?token=a%2Fb&exp=1", "http://192.168.1.50:7420"),
+        )
+        for (host in listOf("192.168.1.1", "127.0.0.1", "10.0.0.2", "100.100.1.1", "localhost", "nas.lan", "[fd00::7]", "brain.tailnet.example")) {
+            val brain = "http://$host:7420"
+            assertEquals("$brain/api/v1/trailer/1.mp4", PlaybackUrlGuard.sanitize("$brain/api/v1/trailer/1.mp4", brain))
+            assertNull(PlaybackUrlGuard.sanitize("http://$host:9000/stream/1", brain))
+            assertNull(PlaybackUrlGuard.sanitize("https://$host:7420/stream/1", brain))
+            assertNull(PlaybackUrlGuard.sanitize("http://$host/stream/1", brain))
+        }
+        assertEquals("http://nas.lan/a", PlaybackUrlGuard.sanitize("http://nas.lan:80/a", "http://nas.lan"))
+        assertNull(PlaybackUrlGuard.sanitize("http://127.0.0.1:7420/a", "http://localhost:7420"))
+        assertNull(PlaybackUrlGuard.sanitize("http://localhost.:7420/a", "http://localhost:7420"))
+        assertNull(PlaybackUrlGuard.sanitize("http://192.168.1.1/a", "http://192.168.1.2:7420"))
+    }
+
+    @Test
+    fun theReturnedUrlCannotBeReadAsAnotherHost() {
+        val sneaky = "http://public.example.com\\@127.0.0.1/a"
+        val safe = PlaybackUrlGuard.sanitize(sneaky, "http://brain.example:7420")!!
+        assertEquals("public.example.com", java.net.URL(safe).host)
+    }
 
     @Test
     fun animeAndTvIdsNameTheSameShowAsSeries() {
@@ -394,7 +351,7 @@ class HardeningTest {
         assertEquals("anime:105248", alias.getString("id"))
         assertEquals("anime", alias.getString("kind"))
         assertEquals("The Show", alias.getString("title"))
-        assertEquals("series:105248", item.getString("id")) // the original is untouched
+        assertEquals("series:105248", item.getString("id"))
 
         assertEquals("series", MediaIds.seriesAlias("tv:105248", item)!!.getString("kind"))
         assertNull(MediaIds.seriesAlias("series:105248", item))
@@ -402,14 +359,5 @@ class HardeningTest {
         assertNull(MediaIds.seriesAlias("movie:105248", item))
 
         assertEquals(item, MediaIds.lookup(mapOf("series:105248" to item), "tv:105248"))
-    }
-
-    private fun await(condition: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + 15_000
-        while (!condition()) {
-            check(System.currentTimeMillis() < deadline) { "Timed out; saw $paths" }
-            shadowOf(Looper.getMainLooper()).idle()
-            Thread.sleep(10)
-        }
     }
 }

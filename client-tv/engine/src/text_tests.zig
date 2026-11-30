@@ -51,7 +51,7 @@ test "kerning tightens classic pairs in both measure and render" {
     const to_sep = a.measureText("T", text.trackedPx(text.FONT_ID_REGULAR, 0), 26, 0).width + a.measureText("o", text.trackedPx(text.FONT_ID_REGULAR, 0), 26, 0).width;
     try std.testing.expect(to < to_sep);
 
-    // Render quads use the same pen: the 'V' quad starts left of where an unkerned pen would place it.
+    // Render quads use the same pen: the 'V' quad starts strictly left of where an unkerned pen places it.
     var verts = std.ArrayList(f32).init(std.testing.allocator);
     defer verts.deinit();
     a.appendQuads(&verts, "AV", 0, 0, 80, f, 72, 0);
@@ -59,6 +59,13 @@ test "kerning tightens classic pairs in both measure and render" {
     for (verts.items, 0..) |v, idx| {
         if (idx % 4 == 0) try std.testing.expectEqual(@round(v), v); // glyph x origins snap to whole pixels
     }
+    const kerned_v_x = verts.items[24]; // first vertex x of the 2nd glyph ('V')
+    const unkerned_a_adv = a.measureText("A", f, 72, 0).width;
+    var single_v = std.ArrayList(f32).init(std.testing.allocator);
+    defer single_v.deinit();
+    a.appendQuads(&single_v, "V", unkerned_a_adv, 0, 80, f, 72, 0);
+    const unkerned_v_x = single_v.items[0];
+    try std.testing.expect(kerned_v_x < unkerned_v_x - 1.5);
 }
 
 test "tracking encodes through the font id and display serif tightens automatically" {
@@ -84,6 +91,14 @@ test "unbaked codepoints render a visible fallback glyph" {
     const cjk = a.measureText("鬼", text.FONT_ID_REGULAR, 22, 0).width;
     const q = a.measureText("?", text.FONT_ID_REGULAR, 22, 0).width;
     try std.testing.expectEqual(q, cjk);
+    var cjk_verts = std.ArrayList(f32).init(std.testing.allocator);
+    defer cjk_verts.deinit();
+    var q_verts = std.ArrayList(f32).init(std.testing.allocator);
+    defer q_verts.deinit();
+    a.appendQuads(&cjk_verts, "鬼", 0, 0, 32, text.FONT_ID_REGULAR, 22, 0);
+    a.appendQuads(&q_verts, "?", 0, 0, 32, text.FONT_ID_REGULAR, 22, 0);
+    try std.testing.expectEqual(@as(usize, 24), cjk_verts.items.len);
+    try std.testing.expectEqualSlices(f32, q_verts.items, cjk_verts.items);
 }
 
 // -----------------------------------------------------------------------------

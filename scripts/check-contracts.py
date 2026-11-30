@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Fast cross-layer contract, ABI, asset-budget, and toolchain-pin verifier.
+
+Checks:
+  1. Kotlin <-> Zig JNI export parity (VelvetNativeBridge.kt vs platform/jni.zig)
+     plus optional `nm -D` ELF symbol verification on built libvelvet_engine.so files.
+  2. Kotlin <-> Zig enum code & wire parity (DpadAction, NavSound).
+  3. Toolchain version & SHA-256 pin agreement across Dockerfile, release.yml, ci.yml,
+     client-tv/engine/build.zig, and client-tv/android/app/build.gradle.kts.
+  4. Web Remote subsetted font byte budgets.
+  5. Goose ranker source hash vs generated/ranker.goose.sha256.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import pathlib
+import re
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+KOTLIN_TO_JNI_PARAM = {
+    "Int": "jni.jint",
+    "Float": "jni.jfloat",
+    "Boolean": "jni.jboolean",
+    "String": "jni.jstring",
+    "ByteArray": "jni.jbyteArray",
+    "ByteBuffer": "jni.jobject",
+}
+
+KOTLIN_TO_JNI_RET = {
+    "Unit": "void",
+    "Int": "jni.jint",
+    "Boolean": "jni.jboolean",
+    "String": "jni.jstring",
+    "String?": "jni.jstring",
+}
+
+
+def strip_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def parse_kotlin_natives(path: pathlib.Path) -> dict[str, tuple[list[str], str]]:
+    text = strip_comments(path.read_text(encoding="utf-8"))
+    out: dict[str, tuple[list[str], str]] = {}
+    pat = re.compile(
+        r"external\s+fun\s+(\w+)\s*\(([^)]*)\)(?:\s*:\s*([A-Za-z0-9_?]+))?",
+        re.S,
+    )
+    for m in pat.finditer(text):
+        name = m.group(1)
+        raw_params = m.group(2).strip()
+        ret = (m.group(3) or "Unit").strip()
+        params: list[str] = []
+        if raw_params:
+            for item in raw_params.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                _, ty = item.split(":", 1)
+                ty = ty.strip()
+                if ty not in KOTLIN_TO_JNI_PARAM:
+                    raise AssertionError(f"Unsupported Kotlin JNI param type {ty!r} in {name}")
+                params.append(KOTLIN_TO_JNI_PARAM[ty])
+        if ret not in KOTLIN_TO_JNI_RET:
+            raise AssertionError(f"Unsupported Kotlin JNI return type {ret!r} in {name}")
+        out[name] = (params, KOTLIN_TO_JNI_RET[ret])
+    return out
+
+
+def parse_zig_jni_exports(path: pathlib.Path) -> dict[str, tuple[list[str], str]]:
+    text = strip_comments(path.read_text(encoding="utf-8"))
+    out: dict[str, tuple[list[str], str]] = {}
+    pat = re.compile(
+        r"pub\s+export\s+fn\s+Java_dev_bread_velvet_VelvetNativeBridge_(\w+)\s*\(([^)]*)\)\s*callconv\([^\)]+\)\s*([A-Za-z0-9_.]+)",
+        re.S,
+    )
+    for m in pat.finditer(text):
+        name = m.group(1)
+        raw_params = [p.strip() for p in m.group(2).split(",") if p.strip()]
+        ret = m.group(3).strip()
+        if len(raw_params) < 2:
+            raise AssertionError(f"Zig JNI export {name} has fewer than 2 prefix args (env, jobject/jclass)")
+        # Drop leading (env, jobject/jclass)
+        params = [p.split(":", 1)[1].strip() for p in raw_params[2:]]
+        out[name] = (params, ret)
+    return out
+
+
+def check_jni_parity(so_paths: list[pathlib.Path]) -> None:
+    kt_path = ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/VelvetNativeBridge.kt"
+    zig_path = ROOT / "client-tv/engine/src/platform/jni.zig"
+    kt = parse_kotlin_natives(kt_path)
+    zig = parse_zig_jni_exports(zig_path)
+    assert kt, "No external fun declarations found in VelvetNativeBridge.kt"
+    if set(kt.keys()) != set(zig.keys()):
+        only_kt = sorted(set(kt) - set(zig))
+        only_zig = sorted(set(zig) - set(kt))
+        raise AssertionError(f"JNI export set mismatch: only Kotlin={only_kt}, only Zig={only_zig}")
+    for name in sorted(kt):
+        if kt[name] != zig[name]:
+            raise AssertionError(f"JNI signature mismatch for {name}: Kotlin={kt[name]} vs Zig={zig[name]}")
+
+    for so in so_paths:
+        if not so.exists():
+            raise AssertionError(f"Expected built shared library missing: {so}")
+        res = subprocess.run(["nm", "-D", "--defined-only", str(so)], capture_output=True, text=True, check=True)
+        exported = {
+            line.split()[-1]
+            for line in res.stdout.splitlines()
+            if len(line.split()) >= 3
+        }
+        missing = [
+            f"Java_dev_bread_velvet_VelvetNativeBridge_{name}"
+            for name in sorted(kt)
+            if f"Java_dev_bread_velvet_VelvetNativeBridge_{name}" not in exported
+        ]
+        if missing:
+            raise AssertionError(f"{so} is missing exported JNI symbols: {missing}")
+    print(f"  [ok] JNI parity: {len(kt)} exports match VelvetNativeBridge.kt <-> jni.zig" + (f" + {len(so_paths)} .so ELF(s)" if so_paths else ""))
+
+
+def check_enum_parity() -> None:
+    proto_kt = (ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/VelvetProtocol.kt").read_text(encoding="utf-8")
+    nav_kt = (ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/NavSoundConfig.kt").read_text(encoding="utf-8")
+    types_zig = (ROOT / "client-tv/engine/src/core/types.zig").read_text(encoding="utf-8")
+
+    # DpadAction
+    dpad_block_kt = re.search(r"enum\s+class\s+DpadAction[^{]*\{([^}]*)\}", proto_kt, re.S)
+    assert dpad_block_kt, "DpadAction not found in VelvetProtocol.kt"
+    kt_dpad = {
+        m.group(2): int(m.group(1))
+        for m in re.finditer(r"[A-Z0-9_]+\(\s*(\d+)\s*,\s*\"([^\"]+)\"\s*\)", dpad_block_kt.group(1))
+    }
+    dpad_block_zig = re.search(r"pub\s+const\s+DpadAction\s*=\s*enum\(i32\)\s*\{(.*?)pub\s+fn", types_zig, re.S)
+    assert dpad_block_zig, "DpadAction not found in types.zig"
+    zig_dpad = {
+        m.group(1): int(m.group(2))
+        for m in re.finditer(r"([a-z0-9_]+)\s*=\s*(\d+)\s*,", dpad_block_zig.group(1))
+    }
+    if kt_dpad != zig_dpad:
+        raise AssertionError(f"DpadAction mismatch: Kotlin={kt_dpad} vs Zig={zig_dpad}")
+
+    # NavSound
+    nav_block_kt = re.search(r"enum\s+class\s+NavSound[^{]*\{(.*?)companion\s+object", nav_kt, re.S)
+    assert nav_block_kt, "NavSound not found in NavSoundConfig.kt"
+    kt_nav = {
+        m.group(2): int(m.group(1))
+        for m in re.finditer(r"[A-Z0-9_]+\(\s*(\d+)\s*,\s*\"([^\"]+)\"", nav_block_kt.group(1))
+    }
+    nav_block_zig = re.search(r"pub\s+const\s+NavSound\s*=\s*enum\(i32\)\s*\{(.*?)pub\s+fn", types_zig, re.S)
+    assert nav_block_zig, "NavSound not found in types.zig"
+    zig_nav = {
+        m.group(1): int(m.group(2))
+        for m in re.finditer(r"([a-z0-9_]+)\s*=\s*(\d+)\s*,", nav_block_zig.group(1))
+    }
+    if kt_nav != zig_nav:
+        raise AssertionError(f"NavSound mismatch: Kotlin={kt_nav} vs Zig={zig_nav}")
+    print(f"  [ok] Enum parity: DpadAction ({len(kt_dpad)}), NavSound ({len(kt_nav)}) match Kotlin <-> Zig")
+
+
+def extract_one(text: str, pattern: str, label: str) -> str:
+    m = re.search(pattern, text)
+    if not m:
+        raise AssertionError(f"Could not extract {label}")
+    return m.group(1)
+
+
+def check_toolchain_pins() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    release_yml = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    ci_yml = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    build_zig = (ROOT / "client-tv/engine/build.zig").read_text(encoding="utf-8")
+    gradle = (ROOT / "client-tv/android/app/build.gradle.kts").read_text(encoding="utf-8")
+
+    def eq(name: str, values: dict[str, str]) -> None:
+        uniq = set(values.values())
+        if len(uniq) != 1:
+            raise AssertionError(f"Toolchain pin drift for {name}: {values}")
+
+    eq("RUST_VERSION", {
+        "Dockerfile": extract_one(dockerfile, r"ARG\s+RUST_VERSION=([^\s]+)", "Dockerfile RUST_VERSION"),
+        "release.yml env": extract_one(release_yml, r'RUST_VERSION:\s*"([^"]+)"', "release.yml RUST_VERSION"),
+        "release.yml containers": extract_one(release_yml, r"container:\s*rust:([0-9.]+)-bookworm", "release.yml container"),
+        "ci.yml": extract_one(ci_yml, r'RUST_VERSION:\s*"([^"]+)"', "ci.yml RUST_VERSION"),
+    })
+    for key, df_key in [
+        ("MOONBIT_VERSION", "MOONBIT_VERSION"),
+        ("MOONBIT_SHA256", "MOONBIT_SHA256_X86_64"),
+        ("MOONBIT_CORE_SHA256", "MOONBIT_CORE_SHA256"),
+        ("WASM_TOOLS_VERSION", "WASM_TOOLS_VERSION"),
+        ("WASM_TOOLS_SHA256", "WASM_TOOLS_SHA256_X86_64"),
+        ("WIT_BINDGEN_VERSION", "WIT_BINDGEN_VERSION"),
+        ("WIT_BINDGEN_SHA256", "WIT_BINDGEN_SHA256_X86_64"),
+    ]:
+        eq(key, {
+            "Dockerfile": extract_one(dockerfile, rf"ARG\s+{df_key}=([^\s]+)", f"Dockerfile {df_key}"),
+            "release.yml": extract_one(release_yml, rf'{key}:\s*"([^"]+)"', f"release.yml {key}"),
+            "ci.yml": extract_one(ci_yml, rf'{key}:\s*"([^"]+)"', f"ci.yml {key}"),
+        })
+
+    eq("ZIG_VERSION", {
+        "release.yml": extract_one(release_yml, r'ZIG_VERSION:\s*"([^"]+)"', "release.yml ZIG_VERSION"),
+        "ci.yml": extract_one(ci_yml, r'ZIG_VERSION:\s*"([^"]+)"', "ci.yml ZIG_VERSION"),
+    })
+    eq("ZIG_SHA256", {
+        "release.yml": extract_one(release_yml, r'ZIG_SHA256:\s*"([^"]+)"', "release.yml ZIG_SHA256"),
+        "ci.yml": extract_one(ci_yml, r'ZIG_SHA256:\s*"([^"]+)"', "ci.yml ZIG_SHA256"),
+    })
+    eq("ANDROID_NDK_VERSION", {
+        "release.yml": extract_one(release_yml, r'ANDROID_NDK_VERSION:\s*"([^"]+)"', "release.yml NDK"),
+        "ci.yml": extract_one(ci_yml, r'ANDROID_NDK_VERSION:\s*"([^"]+)"', "ci.yml NDK"),
+        "build.zig": extract_one(build_zig, r'DEFAULT_NDK_VERSION\s*=\s*"([^"]+)"', "build.zig NDK"),
+        "build.gradle.kts": extract_one(gradle, r'ndkVersion\s*=\s*"([^"]+)"', "gradle NDK"),
+    })
+    eq("ANDROID_BUILD_TOOLS", {
+        "release.yml": extract_one(release_yml, r'ANDROID_BUILD_TOOLS:\s*"([^"]+)"', "release.yml build-tools"),
+        "ci.yml": extract_one(ci_yml, r'ANDROID_BUILD_TOOLS:\s*"([^"]+)"', "ci.yml build-tools"),
+        "build.gradle.kts": extract_one(gradle, r'buildToolsVersion\s*=\s*"([^"]+)"', "gradle build-tools"),
+    })
+    for wf_rel, wf_text in [(".github/workflows/ci.yml", ci_yml), (".github/workflows/release.yml", release_yml)]:
+        for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", wf_text, re.M):
+            ref = m.group(1)
+            if not re.search(r"@[0-9a-f]{40}$", ref):
+                raise AssertionError(f"{wf_rel} has non-40-char SHA pin in uses: {ref!r}")
+    print("  [ok] Toolchain pins and 40-char workflow action SHAs agree across Dockerfile, release.yml, ci.yml, build.zig, and build.gradle.kts")
+
+
+def check_web_font_budgets() -> None:
+    budgets = {
+        "web-remote/fonts/newsreader-regular.woff2": 48 * 1024,
+        "web-remote/fonts/inter-variable.woff2": 64 * 1024,
+    }
+    for rel, cap in budgets.items():
+        p = ROOT / rel
+        size = p.stat().st_size
+        if size >= cap:
+            raise AssertionError(f"{rel} is {size} bytes (budget < {cap} bytes)")
+    print("  [ok] Web remote subsetted font budgets within limits")
+
+
+def check_goose_freshness() -> None:
+    src = ROOT / "crates/velvet-ranker/goose/ranker.goose"
+    stamp = ROOT / "crates/velvet-ranker/generated/ranker.goose.sha256"
+    actual = hashlib.sha256(src.read_bytes()).hexdigest()
+    expected = stamp.read_text(encoding="utf-8").strip().split()[0]
+    if actual != expected:
+        raise AssertionError(
+            f"goose/ranker.goose changed ({actual[:12]} != {expected[:12]}); "
+            "run crates/velvet-ranker/goose/regenerate.sh to update generated/ranker_goose.c"
+        )
+    print("  [ok] Goose ranker source hash matches generated/ranker.goose.sha256")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify with nm -D")
+    args = ap.parse_args()
+    check_jni_parity([pathlib.Path(p) for p in args.so])
+    check_enum_parity()
+    check_toolchain_pins()
+    check_web_font_budgets()
+    check_goose_freshness()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

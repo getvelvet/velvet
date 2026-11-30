@@ -1,4 +1,4 @@
-/* Velvet web remote. Palette, type and motion follow .local-design/design/velvet/record.json. */
+/* Velvet web remote. Palette, type and motion follow docs/BRAND-LANGUAGE.md. */
 @font-face {
   font-family: "Newsreader";
   font-style: normal;
@@ -1123,6 +1123,11 @@ button {
   background: rgb(229 160 154 / 0.08);
   color: var(--error);
 }
+.slot-feedback[data-state="warn"] {
+  border-color: rgb(230 193 132 / 0.38);
+  background: rgb(230 193 132 / 0.08);
+  color: var(--warn);
+}
 .slot-feedback-hint {
   display: block;
   margin-top: 4px;
@@ -1237,6 +1242,12 @@ button {
 }
 .confirm-text { font-size: 13px; color: var(--text); }
 .confirm-actions { display: flex; gap: 6px; }
+
+/* Stream sources: user-named addons and their origins can be long unbroken strings */
+.addon-name { overflow-wrap: anywhere; }
+.addon-origin { font-family: var(--font-mono); overflow-wrap: anywhere; }
+.addon-help { display: flex; flex-direction: column; gap: 4px; }
+.addon-help .slot-desc { margin-top: 0; }
 
 /* ---------- Diagnostics tab ---------- */
 .diag-toolbar {

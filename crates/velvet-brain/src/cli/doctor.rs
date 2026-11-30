@@ -6,7 +6,9 @@ use anyhow::Result;
 use reqwest::Method;
 use serde::Serialize;
 use url::Url;
-use velvet_plugins::{KNOWN_SLOTS, PluginHost, SecretConfig, secret_for_slot};
+use velvet_plugins::{
+    AddonProber, KNOWN_SLOTS, PluginHost, SecretConfig, describe_addons, secret_for_slot,
+};
 use velvet_proto::{DiagnosticPlugin, DiagnosticsReport, ProviderSlotStatus, ProviderStatus};
 
 use super::{BrainClient, Output, config_path, init::advertise_urls, local_url, response_json};
@@ -144,6 +146,7 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
                 .any(|slot| &slot.role == role && slot.status == ProviderStatus::Ok)
         });
     }
+    let addons_ok = addon_steps(&diagnostics, probe, &mut steps);
     let plugins_ok = !diagnostics.plugins.is_empty();
     if got_diagnostics && !plugins_ok {
         steps.push(
@@ -156,7 +159,8 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         && secrets_ok
         && plugins_ok
         && !diagnostics.needs_setup
-        && probe_ok;
+        && probe_ok
+        && addons_ok;
     Output::new(Doctor {
         diagnostics,
         brain_reachable,
@@ -167,6 +171,48 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         next_steps: steps,
     })
     .map(|output| output.failed(!healthy))
+}
+
+/// Next steps for custom addons and scraper availability; `false` when an
+/// addon is misconfigured (or unreachable under `--probe`), or no scraper
+/// source is enabled at all. Only ids, labels, and origins are printed.
+fn addon_steps(diagnostics: &DiagnosticsReport, probe: bool, steps: &mut Vec<String>) -> bool {
+    let mut ok = true;
+    for addon in &diagnostics.addons {
+        match addon.status {
+            ProviderStatus::Invalid => {
+                ok = false;
+                steps.push(match &addon.problem {
+                    Some(problem) => format!("Fix custom addon {}: {problem}.", addon.id),
+                    None => format!(
+                        "Custom addon {} failed its manifest check; copy its manifest link again (velvet-brain addon add {}).",
+                        addon.id, addon.id
+                    ),
+                });
+            }
+            ProviderStatus::Unreachable if probe => {
+                ok = false;
+                steps.push(format!(
+                    "Check connectivity to custom addon {} ({}) and retry doctor --probe.",
+                    addon.id,
+                    addon.origin.as_deref().unwrap_or("unknown origin")
+                ));
+            }
+            _ => {}
+        }
+    }
+    let usable_addons = diagnostics
+        .addons
+        .iter()
+        .any(|a| a.status != ProviderStatus::Invalid);
+    if !diagnostics.builtin_scrapers && !usable_addons {
+        ok = false;
+        steps.push(
+            "No stream scrapers are enabled. Run velvet-brain config set scrapers.builtin true or add one with velvet-brain addon add."
+                .into(),
+        );
+    }
+    ok
 }
 
 async fn offline(
@@ -220,7 +266,17 @@ async fn offline(
             Err(_) => Vec::new(),
         }
     };
-    let (slots, plugins) = tokio::join!(slots, plugins);
+    let addons = async {
+        if probe {
+            match AddonProber::new() {
+                Ok(prober) => prober.probe_all(&secrets.addons).await,
+                Err(_) => describe_addons(&secrets.addons),
+            }
+        } else {
+            describe_addons(&secrets.addons)
+        }
+    };
+    let (slots, plugins, addons) = tokio::join!(slots, plugins, addons);
     if plugins.is_empty() {
         steps.push(format!(
             "Install the Velvet provider components in {}.",
@@ -242,6 +298,8 @@ async fn offline(
             slots,
             devices: Vec::new(),
             recent_resolves: Vec::new(),
+            builtin_scrapers: config.builtin_scrapers,
+            addons,
         },
         secrets_ok,
     ))
