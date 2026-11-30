@@ -1437,16 +1437,19 @@ impl BrainState {
             lookup_ids.push(format!("series:{rest}"));
             lookup_ids.push(format!("anime:{rest}"));
         }
+        // Scan every alias for an IMDb id before settling for a TMDb-only row:
+        // the item's own row may exist unhydrated while its `anime:`/`series:`
+        // alias already carries the IMDb id scrapers need.
+        let mut first_tmdb = None;
         for id in lookup_ids {
             if let Ok(Some(item)) = self.db.get_catalog_item(&id).await {
-                let imdb = item.ids.imdb.filter(|s| !s.trim().is_empty());
-                let tmdb = item.ids.tmdb.or(tmdb_from_id);
-                if imdb.is_some() || tmdb.is_some() {
-                    return (imdb, tmdb);
+                if let Some(imdb) = item.ids.imdb.filter(|s| !s.trim().is_empty()) {
+                    return (Some(imdb), item.ids.tmdb.or(tmdb_from_id));
                 }
+                first_tmdb = first_tmdb.or(item.ids.tmdb);
             }
         }
-        (None, tmdb_from_id)
+        (None, first_tmdb.or(tmdb_from_id))
     }
 
     /// The one metadata-hydration path shared by stream resolve, series detail

@@ -393,15 +393,16 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
     assert!(first.auto_play.is_some());
     assert_eq!(tmdb_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    // Wait for background hydration persistence to finish.
+    // Wait for background hydration persistence to finish: the `hydrated:`
+    // KV marker is written after the catalog row, so poll on the marker.
     for _ in 0..50 {
         if state
             .db
-            .get_catalog_item("anime:326247")
+            .kv_get("hydrated:anime:326247")
             .await
             .unwrap()
-            .and_then(|i| i.ids.imdb)
-            .is_some()
+            .as_deref()
+            == Some("v2:imdb")
         {
             break;
         }
@@ -456,7 +457,7 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
     };
     // Because `anime:326247` already has `tt32624700` in catalog_items, `series:326247`
     // also recovers via the series/anime alias fallback even when TMDb returns null!
-    let via_alias = state.resolve_streams(no_imdb_req).await.unwrap();
+    let via_alias = state.resolve_streams(no_imdb_req.clone()).await.unwrap();
     assert_eq!(via_alias.candidates.len(), 1, "alias fallback must recover cached IMDb ID");
     assert_eq!(tmdb_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
@@ -478,6 +479,21 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
         state.db.kv_get("hydrated:series:326247").await.unwrap().as_deref(),
         Some("v2:no_imdb")
     );
+    // `series:326247` now has its own catalog row (TMDb id, no IMDb id). A second
+    // resolve must still reach the hydrated `anime:326247` alias row instead of
+    // stopping at the item's own IMDb-less row.
+    let own_row = state.db.get_catalog_item("series:326247").await.unwrap();
+    assert!(
+        own_row.as_ref().is_some_and(|i| i.ids.imdb.is_none()),
+        "series row must exist without an IMDb id to exercise the alias scan"
+    );
+    let via_alias_again = state.resolve_streams(no_imdb_req).await.unwrap();
+    assert_eq!(
+        via_alias_again.candidates.len(),
+        1,
+        "alias fallback must still recover the IMDb ID once the series row exists"
+    );
+    assert_eq!(tmdb_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     // An immediate second hydrate on `series:326247` stays within the 10-minute
     // `v2:no_imdb` throttle window and does not call TMDb again.
     let _ = state

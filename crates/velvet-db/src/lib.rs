@@ -332,9 +332,8 @@ impl VelvetDb {
         .await;
         match result {
             Ok((changed, written)) => {
-                conn.execute("COMMIT", ())
-                    .await
-                    .context("failed to commit watch progress batch transaction")?;
+                commit_or_rollback(&conn, "failed to commit watch progress batch transaction")
+                    .await?;
                 // Applied in batch order after commit: later rows for the
                 // same key win, exactly as the sequential UPDATEs did.
                 for progress in written {
@@ -444,10 +443,11 @@ impl VelvetDb {
     /// Upsert a page of items under one lock and one transaction (feed pages
     /// write 20-100 rows per request), merging with any existing hydrated rows
     /// so bare feed/search entries never wipe IMDb IDs, logos, trailers, or
-    /// other enriched metadata.
-    pub async fn upsert_catalog_items(&self, items: &[MediaItem]) -> Result<()> {
+    /// other enriched metadata. Returns the merged items (as persisted) in
+    /// input order so callers can serve the enriched copies.
+    pub async fn upsert_catalog_items(&self, items: &[MediaItem]) -> Result<Vec<MediaItem>> {
         if items.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().await;
@@ -456,11 +456,9 @@ impl VelvetDb {
             .context("failed to begin catalog upsert")?;
         let result = upsert_catalog_items_conn(&conn, items, &now).await;
         match result {
-            Ok(_) => {
-                conn.execute("COMMIT", ())
-                    .await
-                    .context("failed to commit catalog upsert")?;
-                Ok(())
+            Ok(merged) => {
+                commit_or_rollback(&conn, "failed to commit catalog upsert").await?;
+                Ok(merged)
             }
             Err(err) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
@@ -566,11 +564,7 @@ impl VelvetDb {
         }
         .await;
         let outcome = match result {
-            Ok(()) => conn
-                .execute("COMMIT", ())
-                .await
-                .map(|_| ())
-                .context("failed to commit home rail transaction"),
+            Ok(()) => commit_or_rollback(&conn, "failed to commit home rail transaction").await,
             Err(err) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
                 Err(err)
@@ -633,11 +627,7 @@ impl VelvetDb {
         }
         .await;
         let outcome = match result {
-            Ok(()) => conn
-                .execute("COMMIT", ())
-                .await
-                .map(|_| ())
-                .context("failed to commit warm rail transaction"),
+            Ok(()) => commit_or_rollback(&conn, "failed to commit warm rail transaction").await,
             Err(err) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
                 Err(err)
@@ -1363,6 +1353,16 @@ pub fn merge_catalog_item(existing: MediaItem, mut incoming: MediaItem) -> Media
     incoming
 }
 
+/// `COMMIT` the open transaction; if that fails, `ROLLBACK` so the shared
+/// connection is never left inside a transaction, then return the error.
+async fn commit_or_rollback(conn: &Connection, context: &'static str) -> Result<()> {
+    if let Err(err) = conn.execute("COMMIT", ()).await {
+        let _ = conn.execute("ROLLBACK", ()).await;
+        return Err(anyhow::Error::new(err).context(context));
+    }
+    Ok(())
+}
+
 /// Upsert catalog items on an already-locked connection, merging each incoming
 /// item with any stored row (one batched `SELECT ... IN (...)` per chunk) and
 /// returning the merged items in input order.
@@ -1394,10 +1394,17 @@ async fn upsert_catalog_items_conn(
             .context("failed to read existing catalog items")?;
         while let Some(row) = rows.next().await? {
             let id: String = row.get(0)?;
-            if let Some(payload) = nullable_text(row.get_value(1)?)
-                && let Ok(parsed) = serde_json::from_str::<MediaItem>(&payload)
-            {
-                existing_map.insert(id, parsed);
+            if let Some(payload) = nullable_text(row.get_value(1)?) {
+                match serde_json::from_str::<MediaItem>(&payload) {
+                    Ok(parsed) => {
+                        existing_map.insert(id, parsed);
+                    }
+                    Err(err) => tracing::warn!(
+                        id = %id,
+                        error = %err,
+                        "stored catalog payload is invalid JSON; overwriting without merge"
+                    ),
+                }
             }
         }
     }
