@@ -105,8 +105,9 @@ open class VelvetSubtitleView @JvmOverloads constructor(
     private var contentAlpha = 1f
     private var videoAspectRatio = 0f
 
-    // Reusable positioned-cue vertical slots for collision avoidance (zero onDraw allocs).
-    private val positionedBottoms = ArrayList<Float>(4)
+    // Reusable 2D rects for positioned-cue collision avoidance (zero steady-state onDraw allocs).
+    private val positionedRects = ArrayList<RectF>(8)
+    private var positionedRectCount = 0
 
     private var safeAnimator: ValueAnimator? = null
     private var scrimAnimator: ValueAnimator? = null
@@ -413,7 +414,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         val minY = safeTop * s
         val maxY = safeBottom * s
         val stackGap = VelvetCaptionTokens.STACK_GAP * s
-        positionedBottoms.clear()
+        positionedRectCount = 0
 
         // Draw bottom-band cues bottom-up so multi-cue stacks never collide; top-band top-down.
         for (item in prepared) {
@@ -454,13 +455,34 @@ open class VelvetSubtitleView @JvmOverloads constructor(
                 }
                 CaptionBand.POSITIONED -> {
                     val frac = reg.positionedY ?: 0.5f
-                    var y = (height * frac - plateH * 0.5f).coerceIn(minY, max(minY, maxY - plateH))
-                    for (prevBot in positionedBottoms) {
-                        if (y < prevBot + stackGap && y + plateH > prevBot - plateH) {
-                            y = (prevBot + stackGap).coerceAtMost(max(minY, maxY - plateH))
+                    val maxTopY = max(minY, maxY - plateH)
+                    var y = (height * frac - plateH * 0.5f).coerceIn(minY, maxTopY)
+                    val right = left + plateW
+                    // Settle 2D collisions so side-by-side signs stay on the same row while
+                    // genuinely overlapping signs stack cleanly below each other.
+                    for (pass in 0 until positionedRectCount.coerceAtMost(8)) {
+                        var bumped = false
+                        for (rIdx in 0 until positionedRectCount) {
+                            val prev = positionedRects[rIdx]
+                            val overlapX = left < prev.right + stackGap && right + stackGap > prev.left
+                            val overlapY = y < prev.bottom + stackGap && y + plateH + stackGap > prev.top
+                            if (overlapX && overlapY) {
+                                val nextY = (prev.bottom + stackGap).coerceAtMost(maxTopY)
+                                if (nextY > y + 0.5f) {
+                                    y = nextY
+                                    bumped = true
+                                }
+                            }
                         }
+                        if (!bumped) break
                     }
-                    positionedBottoms += (y + plateH)
+                    val slot = if (positionedRectCount < positionedRects.size) {
+                        positionedRects[positionedRectCount]
+                    } else {
+                        RectF().also { positionedRects += it }
+                    }
+                    slot.set(left, y, right, y + plateH)
+                    positionedRectCount++
                     y
                 }
             }

@@ -7,6 +7,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.Looper
 import android.util.Log
 import android.view.Gravity
 import android.view.SurfaceView
@@ -30,10 +31,13 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import java.util.Locale
@@ -956,6 +960,7 @@ class VelvetPlaybackController(
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
+        val subtitleParserFactory = VelvetSubtitleParserFactory()
         val renderers = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
                 context: Context,
@@ -972,13 +977,24 @@ class VelvetPlaybackController(
                     syncAudioPipelineState()
                 }
             }
+
+            override fun buildTextRenderers(
+                context: Context,
+                output: TextOutput,
+                outputLooper: Looper,
+                extensionRendererMode: Int,
+                out: ArrayList<Renderer>,
+            ) {
+                out.add(TextRenderer(output, outputLooper, VelvetSubtitleDecoderFactory(subtitleParserFactory)))
+            }
         }.setEnableDecoderFallback(true)
         return ExoPlayer.Builder(context, renderers)
             .setTrackSelector(selector)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(
                 DefaultMediaSourceFactory(context)
-                    .setDataSourceFactory(streamingHttp),
+                    .setDataSourceFactory(streamingHttp)
+                    .setSubtitleParserFactory(subtitleParserFactory),
             )
             .setHandleAudioBecomingNoisy(true)
             .build()

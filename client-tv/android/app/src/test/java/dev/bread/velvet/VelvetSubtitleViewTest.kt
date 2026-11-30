@@ -336,4 +336,61 @@ class VelvetSubtitleViewTest {
         assertTrue("Expected rendered caption pixels inside left stage [48..1280]", leftInk > 50)
         assertEquals("Subtitles must never paint over the right Projectionist Rail (x >= 1320)", 0, railOverlap)
     }
+
+    @Test
+    fun sideBySidePositionedSignsShareRowWhileOverlappingSignsStackCleanly() {
+        val leftSign = Cue.Builder()
+            .setText("LEFT")
+            .setLine(0.50f, Cue.LINE_TYPE_FRACTION)
+            .setPosition(0.18f)
+            .build()
+        val rightSign = Cue.Builder()
+            .setText("RIGHT")
+            .setLine(0.50f, Cue.LINE_TYPE_FRACTION)
+            .setPosition(0.82f)
+            .build()
+        val bmp = render(CaptionStyle.MINIMAL, cues = listOf(leftSign, rightSign))
+
+        fun avgInkY(xRange: IntRange): Float {
+            var sumY = 0L
+            var count = 0L
+            for (y in 400 until 750) {
+                for (x in xRange step 2) {
+                    if (Color.alpha(bmp.getPixel(x, y)) > 180) {
+                        sumY += y
+                        count++
+                    }
+                }
+            }
+            assertTrue("Expected ink pixels in xRange=$xRange", count > 20)
+            return sumY.toFloat() / count
+        }
+
+        val leftY = avgInkY(200..500)
+        val rightY = avgInkY(1400..1750)
+        assertTrue(
+            "Side-by-side positioned signs should stay on the same row (leftY=$leftY rightY=$rightY)",
+            abs(leftY - rightY) < 8f,
+        )
+
+        // Two genuinely overlapping signs at the same (x, y) must still stack cleanly without colliding.
+        val stackedA = Cue.Builder()
+            .setText("FIRST SIGN")
+            .setLine(0.50f, Cue.LINE_TYPE_FRACTION)
+            .setPosition(0.50f)
+            .build()
+        val stackedB = Cue.Builder()
+            .setText("SECOND SIGN")
+            .setLine(0.50f, Cue.LINE_TYPE_FRACTION)
+            .setPosition(0.50f)
+            .build()
+        val stackedBmp = render(CaptionStyle.MINIMAL, cues = listOf(stackedA, stackedB))
+        val activeRows = (450 until 750).filter { y ->
+            (750 until 1170 step 2).any { x -> Color.alpha(stackedBmp.getPixel(x, y)) > 180 }
+        }
+        assertTrue(
+            "Two stacked signs should span taller than a single 58px row (span=${activeRows.last() - activeRows.first()})",
+            activeRows.isNotEmpty() && (activeRows.last() - activeRows.first()) > 80,
+        )
+    }
 }

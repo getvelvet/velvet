@@ -237,4 +237,108 @@ class CaptionNormalizerTest {
         val merged = CaptionNormalizer().normalize(listOf(dup1, dup2), CaptionSettings()).single()
         assertEquals("Hello", merged.text.toString())
     }
+
+    @Test
+    fun dropsRawAssVectorDrawingStringsInBothVelvetAndAsAuthoredModes() {
+        val boxMask = Cue.Builder().setText("m 0 0 l 1920 0 1920 1080 0 1080").build()
+        val bezier = Cue.Builder().setText("m -12.5 34 b 1 2 3 4 5 6 l 0 0 c").build()
+        val realDialogue = Cue.Builder().setText("m 10 20").build() // too short / not a drawing
+        val realNumbers = Cue.Builder().setText("Room 402 — 12 34 56 78").build()
+
+        val velvetRegs = CaptionNormalizer().normalize(listOf(boxMask, bezier, realDialogue, realNumbers), defaultSettings)
+        assertEquals(listOf("m 10 20\nRoom 402 — 12 34 56 78"), velvetRegs.map { it.text.toString() })
+
+        val authoredRegs = CaptionNormalizer().normalize(
+            listOf(boxMask, bezier, realNumbers),
+            CaptionSettings(streamStyling = StreamStyling.AS_AUTHORED),
+        )
+        assertEquals(listOf("Room 402 — 12 34 56 78"), authoredRegs.map { it.text.toString() })
+    }
+
+    @Test
+    fun deduplicatesLayeredPositionedSignsGradientsAndInterleavedLayers() {
+        // 1. Multi-layer positioned sign (shadow offset + 5 \clip gradient slices) + interleaved dialogue
+        val shadow = SpannableString("CURSED TECHNIQUE").apply {
+            setSpan(ForegroundColorSpan(Color.BLACK), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val fill = SpannableString("CURSED TECHNIQUE").apply {
+            setSpan(ForegroundColorSpan(Color.YELLOW), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val cues = listOf(
+            Cue.Builder().setText(shadow).setLine(0.452f, Cue.LINE_TYPE_FRACTION).setPosition(0.503f).build(),
+            Cue.Builder().setText("Watch out!").setLine(0.95f, Cue.LINE_TYPE_FRACTION).setPosition(0.5f).build(),
+            Cue.Builder().setText(shadow).setLine(0.450f, Cue.LINE_TYPE_FRACTION).setPosition(0.500f).build(),
+            Cue.Builder().setText(fill).setLine(0.450f, Cue.LINE_TYPE_FRACTION).setPosition(0.500f).build(),
+        )
+        val authored = CaptionNormalizer().normalize(cues, CaptionSettings(streamStyling = StreamStyling.AS_AUTHORED))
+        assertEquals(2, authored.size)
+        assertEquals("CURSED TECHNIQUE", authored[0].text.toString())
+        assertEquals("Watch out!", authored[1].text.toString())
+        // Kept foreground fill (last layer) instead of shadow (first layer)
+        val outSpanned = authored[0].text as Spanned
+        assertEquals(
+            Color.YELLOW,
+            outSpanned.getSpans(0, outSpanned.length, ForegroundColorSpan::class.java).single().foregroundColor,
+        )
+
+        // 2. Shadow straddling 0.25f TOP/POSITIONED boundary collapses to 1 cue
+        val topLayer = Cue.Builder().setText("SHIBUYA").setLine(0.248f, Cue.LINE_TYPE_FRACTION).setPosition(0.5f).build()
+        val posLayer = Cue.Builder().setText("SHIBUYA").setLine(0.252f, Cue.LINE_TYPE_FRACTION).setPosition(0.5f).build()
+        val straddled = CaptionNormalizer().normalize(listOf(topLayer, posLayer), defaultSettings)
+        assertEquals(1, straddled.size)
+        assertEquals("SHIBUYA", straddled.single().text.toString())
+
+        // 3. Same word on opposite sides of the frame (two distinct doors) stays separate
+        val leftExit = Cue.Builder().setText("EXIT").setLine(0.5f, Cue.LINE_TYPE_FRACTION).setPosition(0.15f).build()
+        val rightExit = Cue.Builder().setText("EXIT").setLine(0.5f, Cue.LINE_TYPE_FRACTION).setPosition(0.85f).build()
+        val distinct = CaptionNormalizer().normalize(listOf(leftExit, rightExit), defaultSettings)
+        assertEquals(2, distinct.size)
+    }
+
+    @Test
+    fun suppressesActiveKaraokeHighlightOverlayWhilePreservingNormalBottomDialogue() {
+        val fullLyric = Cue.Builder().setText("Kaikai Kitan").setLine(0.08f, Cue.LINE_TYPE_FRACTION).setPosition(0.50f).build()
+        val activeSyllable = Cue.Builder().setText("Kai").setLine(0.08f, Cue.LINE_TYPE_FRACTION).setPosition(0.38f).build()
+        val regs = CaptionNormalizer().normalize(listOf(fullLyric, activeSyllable), defaultSettings)
+        assertEquals(1, regs.size)
+        assertEquals("Kaikai Kitan", regs.single().text.toString())
+
+        // Default-centered bottom dialogue lines must NOT suppress substrings
+        val line1 = Cue.Builder().setText("Wait.").build()
+        val line2 = Cue.Builder().setText("Wait for me!").build()
+        val dialogue = CaptionNormalizer().normalize(listOf(line1, line2), defaultSettings).single()
+        assertEquals("Wait.\nWait for me!", dialogue.text.toString())
+    }
+
+    @Test
+    fun stitchesPerCharacterAndPerSyllableHorizontalKaraokeRunsIntoSingleLine() {
+        // Per-character karaoke across TOP row with a wider gap between words
+        val chars = listOf(
+            "K" to 0.350f, "a" to 0.364f, "i" to 0.377f, "k" to 0.390f, "a" to 0.404f, "i" to 0.417f,
+            "K" to 0.455f, "i" to 0.469f, "t" to 0.482f, "a" to 0.495f, "n" to 0.509f,
+        ).map { (ch, x) ->
+            Cue.Builder().setText(ch).setLine(0.08f, Cue.LINE_TYPE_FRACTION).setPosition(x).build()
+        }
+        val stitched = CaptionNormalizer().normalize(chars, defaultSettings)
+        assertEquals(1, stitched.size)
+        assertEquals("Kaikai Kitan", stitched.single().text.toString())
+        assertEquals(CaptionBand.TOP, stitched.single().band)
+
+        // Two genuinely far-apart signs on the same Y row must NOT be stitched together
+        val leftSign = Cue.Builder().setText("NORTH GATE").setLine(0.50f, Cue.LINE_TYPE_FRACTION).setPosition(0.15f).build()
+        val rightSign = Cue.Builder().setText("SOUTH GATE").setLine(0.50f, Cue.LINE_TYPE_FRACTION).setPosition(0.85f).build()
+        val separate = CaptionNormalizer().normalize(listOf(leftSign, rightSign), defaultSettings)
+        assertEquals(2, separate.size)
+
+        // Two-layer shadowed per-character CJK karaoke collapses shadow+fill and stitches cleanly without spaces
+        val cjk = listOf("廻" to 0.42f, "廻" to 0.45f, "奇" to 0.48f, "譚" to 0.51f).flatMap { (ch, x) ->
+            listOf(
+                Cue.Builder().setText(ch).setLine(0.062f, Cue.LINE_TYPE_FRACTION).setPosition(x + 0.002f).build(),
+                Cue.Builder().setText(ch).setLine(0.060f, Cue.LINE_TYPE_FRACTION).setPosition(x).build(),
+            )
+        }
+        val cjkStitched = CaptionNormalizer().normalize(cjk, defaultSettings)
+        assertEquals(1, cjkStitched.size)
+        assertEquals("廻廻奇譚", cjkStitched.single().text.toString())
+    }
 }
