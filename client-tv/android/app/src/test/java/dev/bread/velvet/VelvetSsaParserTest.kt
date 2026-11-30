@@ -125,21 +125,54 @@ class VelvetSsaParserTest {
             "Dialogue: 0:00:00:00,0:00:02:00,2,0,Default,,0,0,0,,{\\alpha&HFF&\\t(0,300,\\alpha&H00&)}Fades In",
             // Complex \fade(...) overrides \alpha MUST be kept
             "Dialogue: 0:00:00:00,0:00:02:00,3,0,Default,,0,0,0,,{\\alpha&HFF&\\fade(255,0,255,0,300,1700,2000)}Complex Fade",
-            // Far off-screen staging cue must be dropped
-            "Dialogue: 0:00:00:00,0:00:02:00,4,0,Default,,0,0,0,,{\\pos(-800,540)}Offscreen Left",
-            "Dialogue: 0:00:00:00,0:00:02:00,5,0,Default,,0,0,0,,{\\pos(2800,540)}Offscreen Right",
+            // Far off-screen staging cue (> 50% outside PlayRes) must be dropped
+            "Dialogue: 0:00:00:00,0:00:02:00,4,0,Default,,0,0,0,,{\\pos(-1200,540)}Offscreen Left",
+            "Dialogue: 0:00:00:00,0:00:02:00,5,0,Default,,0,0,0,,{\\pos(3200,540)}Offscreen Right",
             // Near-edge sign must be kept
             "Dialogue: 0:00:00:00,0:00:02:00,6,0,Default,,0,0,0,,{\\pos(60,540)}Edge Sign",
             // \move(...) starting off-screen must be kept
             "Dialogue: 0:00:00:00,0:00:02:00,7,0,Default,,0,0,0,,{\\move(-300,540,960,540)}Slides In",
+            // Channel alpha restore, style reset, and bare \alpha reset must be kept
+            "Dialogue: 0:00:00:00,0:00:02:00,8,0,Default,,0,0,0,,{\\alpha&HFF&\\1a&H00&}Restored Fill",
+            "Dialogue: 0:00:00:00,0:00:02:00,9,0,Default,,0,0,0,,{\\alpha&HFF&\\r}Style Reset",
+            "Dialogue: 0:00:00:00,0:00:02:00,10,0,Default,,0,0,0,,{\\alpha&HFF&}hidden{\\alpha}Bare Reset",
+            // ASS honors first \pos: in-frame first \pos stays visible even if a second \pos is off-screen
+            "Dialogue: 0:00:00:00,0:00:02:00,11,0,Default,,0,0,0,,{\\pos(960,540)\\pos(4000,540)}First Pos Wins",
+            "Dialogue: 0:00:00:00,0:00:02:00,12,0,Default,,0,0,0,,{\\pos(4000,540)\\pos(960,540)}First Pos Offscreen",
         )
 
         val groups = parseMkvSamples(header, samples)
         val texts = groups.flatMap { g -> g.cues.mapNotNull { it.text?.toString() } }
         assertEquals(
-            listOf("Fades In", "Complex Fade", "Edge Sign", "Slides In"),
+            listOf(
+                "Fades In",
+                "Complex Fade",
+                "Edge Sign",
+                "Slides In",
+                "Restored Fill",
+                "Style Reset",
+                "hiddenBare Reset",
+                "First Pos Wins",
+            ),
             texts,
         )
+    }
+
+    @Test
+    fun handlesCrOnlyAssLineEndingsWhenStrippingDrawings() {
+        val assCrOnly = listOf(
+            "[Script Info]",
+            "PlayResX: 1920",
+            "PlayResY: 1080",
+            "[Events]",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+            "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 0 100 50 0 50",
+            "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Visible CR line",
+        ).joinToString("\r")
+
+        val groups = parseStandalone(assCrOnly)
+        val texts = groups.flatMap { g -> g.cues.mapNotNull { it.text?.toString() } }
+        assertEquals(listOf("Visible CR line"), texts)
     }
 
     @Test
@@ -175,7 +208,8 @@ class VelvetSsaParserTest {
         // Vector drawing was already dropped before SsaParser!
         assertTrue(rawCues.none { it.text.toString().startsWith("m 0 0") })
 
-        val regions = CaptionNormalizer().normalize(rawCues, CaptionSettings())
+        val normalizer = CaptionNormalizer().apply { setTrackIsSsa(true) }
+        val regions = normalizer.normalize(rawCues, CaptionSettings())
         assertEquals(3, regions.size)
         assertEquals("JUJUTSU KAISEN", regions[0].text.toString())
         assertEquals(CaptionBand.POSITIONED, regions[0].band)

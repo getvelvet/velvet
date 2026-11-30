@@ -7,7 +7,6 @@ import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.Build
-import android.os.Looper
 import android.util.Log
 import android.view.Gravity
 import android.view.SurfaceView
@@ -31,13 +30,10 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.text.TextOutput
-import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import java.util.Locale
@@ -190,6 +186,9 @@ class VelvetPlaybackController(
                 applyDefaultSubtitleSelection(tracks)
             }
             val catalog = buildTrackCatalog(tracks)
+            catalog.subtitleTracks.firstOrNull { it.selected }?.let { active ->
+                subtitles.setTrackIsSsa(active.format == "ASS")
+            }
             logTracksLoaded(tracks, catalog)
             listener.onTracksUpdated(catalog)
             listener.onPlaybackChanged()
@@ -723,6 +722,8 @@ class VelvetPlaybackController(
         val textDisabled = C.TRACK_TYPE_TEXT in p.trackSelectionParameters.disabledTrackTypes
         if (textDisabled || !group.isTrackSelected(tIdx)) {
             resetSubtitlesForTrackSwitch()
+            val fmt = group.getTrackFormat(tIdx)
+            subtitles.setTrackIsSsa(TrackCatalog.subtitleFormat(fmt.sampleMimeType, fmt.codecs).first == "ASS")
             p.trackSelectionParameters = params
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                 .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
@@ -754,6 +755,8 @@ class VelvetPlaybackController(
         }
         val (group, tIdx) = target ?: return false
         resetSubtitlesForTrackSwitch()
+        val fmt = group.getTrackFormat(tIdx)
+        subtitles.setTrackIsSsa(TrackCatalog.subtitleFormat(fmt.sampleMimeType, fmt.codecs).first == "ASS")
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
@@ -976,16 +979,6 @@ class VelvetPlaybackController(
                     audioSinkWrapper = it
                     syncAudioPipelineState()
                 }
-            }
-
-            override fun buildTextRenderers(
-                context: Context,
-                output: TextOutput,
-                outputLooper: Looper,
-                extensionRendererMode: Int,
-                out: ArrayList<Renderer>,
-            ) {
-                out.add(TextRenderer(output, outputLooper, VelvetSubtitleDecoderFactory(subtitleParserFactory)))
             }
         }.setEnableDecoderFallback(true)
         return ExoPlayer.Builder(context, renderers)

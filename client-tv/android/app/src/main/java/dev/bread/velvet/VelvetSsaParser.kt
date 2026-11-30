@@ -5,24 +5,20 @@ package dev.bread.velvet
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.Consumer
-import androidx.media3.exoplayer.text.SubtitleDecoderFactory
 import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
-import androidx.media3.extractor.text.SimpleSubtitleDecoder
-import androidx.media3.extractor.text.Subtitle
-import androidx.media3.extractor.text.SubtitleDecoder
 import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.text.ssa.SsaParser
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 
 /**
- * Wraps Media3's [DefaultSubtitleParserFactory] to sanitize ASS/SSA (`text/x-ssa`) streams before
- * stock [SsaParser] strips override braces `{...}`:
+ * Wraps Media3's [DefaultSubtitleParserFactory] to sanitize ASS/SSA (`text/x-ssa`) streams during
+ * extraction before stock [SsaParser] strips override braces `{...}`:
  *
  * - Strips ASS vector drawing payloads (`\p1`, `\p2`, `\p4`, ... until `\p0`), which stock
  *   [SsaParser] otherwise emits as raw coordinate strings (`m 0 0 l 1920 0 ...`) filling the screen.
- * - Drops statically invisible lines (`\alpha&HFF&` with no `\t(...)` or `\fade(...)` animation).
+ * - Drops statically invisible lines (`\alpha&HFF&` with no channel override, style reset, or animation).
  * - Drops far off-screen `\pos(x, y)` staging lines that would otherwise be clamped onto the viewport.
  */
 class VelvetSubtitleParserFactory(
@@ -37,30 +33,6 @@ class VelvetSubtitleParserFactory(
             return VelvetSsaParser(format.initializationData)
         }
         return delegate.create(format)
-    }
-}
-
-/**
- * Legacy [SubtitleDecoderFactory] counterpart to [VelvetSubtitleParserFactory] so fallback
- * renderer-side text decoding uses the same ASS/SSA sanitizer.
- */
-class VelvetSubtitleDecoderFactory(
-    private val parserFactory: SubtitleParser.Factory = VelvetSubtitleParserFactory(),
-) : SubtitleDecoderFactory {
-    override fun supportsFormat(format: Format): Boolean =
-        format.sampleMimeType == MimeTypes.TEXT_SSA || SubtitleDecoderFactory.DEFAULT.supportsFormat(format)
-
-    override fun createDecoder(format: Format): SubtitleDecoder {
-        if (format.sampleMimeType == MimeTypes.TEXT_SSA) {
-            val parser = parserFactory.create(format)
-            return object : SimpleSubtitleDecoder("VelvetSsaDecoder") {
-                override fun decode(data: ByteArray, length: Int, reset: Boolean): Subtitle {
-                    if (reset) parser.reset()
-                    return parser.parseToLegacySubtitle(data, 0, length)
-                }
-            }
-        }
-        return SubtitleDecoderFactory.DEFAULT.createDecoder(format)
     }
 }
 
@@ -139,7 +111,8 @@ class VelvetSsaParser(
     internal companion object {
         private const val DIALOGUE_PREFIX = "Dialogue:"
         private const val FORMAT_PREFIX = "Format:"
-        private const val OFF_SCREEN_MARGIN_FRACTION = 0.25f
+        // Generous margin so wide edge-anchored banners never drop while far off-screen staging cues do.
+        private const val OFF_SCREEN_MARGIN_FRACTION = 0.5f
 
         private val POS_RE = Regex(
             """\\pos\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)""",
@@ -148,10 +121,12 @@ class VelvetSsaParser(
         private val MOVE_RE = Regex("""\\move\(""", RegexOption.IGNORE_CASE)
         private val TRANSFORM_RE = Regex("""\\t\(""", RegexOption.IGNORE_CASE)
         private val FADE_COMPLEX_RE = Regex("""\\fade\(""", RegexOption.IGNORE_CASE)
+        private val CHANNEL_ALPHA_OR_RESET_RE = Regex("""\\(?:1a|r(?![a-z]))""", RegexOption.IGNORE_CASE)
 
         /**
          * Returns a sanitized ASS payload if any `Dialogue:` line was modified or dropped,
          * or `null` if the payload is unchanged (allowing callers to reuse the original byte array).
+         * Handles LF, CRLF, and standalone CR line endings (matching Media3's `ParsableByteArray.readLine`).
          */
         internal fun sanitizeAssPayload(
             raw: String,
@@ -172,11 +147,16 @@ class VelvetSsaParser(
             val len = raw.length
 
             while (lineStart <= len) {
-                val nlIdx = raw.indexOf('\n', lineStart)
-                val lineEnd = if (nlIdx == -1) len else nlIdx
-                val hasCr = lineEnd > lineStart && raw[lineEnd - 1] == '\r'
-                val cleanEnd = if (hasCr) lineEnd - 1 else lineEnd
-                val line = raw.substring(lineStart, cleanEnd)
+                var lineEnd = lineStart
+                while (lineEnd < len && raw[lineEnd] != '\n' && raw[lineEnd] != '\r') lineEnd++
+                val hasLineBreak = lineEnd < len
+                val nextLineStart = when {
+                    !hasLineBreak -> len + 1
+                    raw[lineEnd] == '\r' && lineEnd + 1 < len && raw[lineEnd + 1] == '\n' -> lineEnd + 2
+                    else -> lineEnd + 1
+                }
+
+                val line = raw.substring(lineStart, lineEnd)
                 val trimmed = line.trim()
 
                 var emitLine: String? = line
@@ -205,11 +185,11 @@ class VelvetSsaParser(
 
                 if (emitLine != null) {
                     out.append(emitLine)
-                    if (nlIdx != -1) out.append('\n')
+                    if (hasLineBreak) out.append('\n')
                 }
 
-                if (nlIdx == -1) break
-                lineStart = nlIdx + 1
+                if (!hasLineBreak) break
+                lineStart = nextLineStart
             }
 
             return if (changed) out.toString() else null
@@ -234,11 +214,9 @@ class VelvetSsaParser(
 
         /**
          * Strips ASS vector-drawing runs (`\p1`, `\p2`, `\p4`, ... until `\p0`) and drops
-         * lines that are statically transparent (`\alpha&HFF&`), placed far off-screen, or
-         * empty of visible text once overrides and drawings are removed.
-         *
-         * Returns the original [text] reference when unchanged, a rewritten string when inline
-         * drawing segments were removed, or `null` when the entire `Dialogue:` line should be dropped.
+         * lines that are statically transparent (`\alpha&HFF&` without channel/style reset or
+         * animation), placed far off-screen, or empty of visible text once overrides and drawings
+         * are removed.
          */
         internal fun sanitizeAssDialogueText(
             text: String,
@@ -282,7 +260,6 @@ class VelvetSsaParser(
 
                 val close = text.indexOf('}', open + 1)
                 if (close == -1) {
-                    // Unclosed brace: treat remainder as plain text (matches SsaStyle.Overrides).
                     if (drawingScale == 0) {
                         rebuilt.append(text, open, n)
                         if (!hasVisibleText && containsVisibleAssText(text, open, n)) {
@@ -331,7 +308,6 @@ class VelvetSsaParser(
                             if (text[dStart] in '0'..'9') {
                                 var dEnd = dStart
                                 while (dEnd < end && text[dEnd] in '0'..'9') dEnd++
-                                // Only match `\p<digits>` not followed by a letter (excludes `\pos`, `\pbo`, etc.).
                                 if (dEnd == end || !text[dEnd].isLetter()) {
                                     result = text.substring(dStart, dEnd).toIntOrNull() ?: 0
                                     i = dEnd
@@ -349,7 +325,12 @@ class VelvetSsaParser(
 
         private fun isStaticallyTransparent(text: String): Boolean {
             if (!text.contains("\\alpha", ignoreCase = true)) return false
-            if (TRANSFORM_RE.containsMatchIn(text) || FADE_COMPLEX_RE.containsMatchIn(text)) return false
+            if (TRANSFORM_RE.containsMatchIn(text) ||
+                FADE_COMPLEX_RE.containsMatchIn(text) ||
+                CHANNEL_ALPHA_OR_RESET_RE.containsMatchIn(text)
+            ) {
+                return false
+            }
 
             var allVisibleRunsTransparent = true
             var sawAnyAlphaFF = false
@@ -380,6 +361,11 @@ class VelvetSsaParser(
             return sawAnyAlphaFF && allVisibleRunsTransparent
         }
 
+        /**
+         * Returns `true` if the last top-level `\alpha` tag sets `0xFF` (fully transparent),
+         * `false` if it sets a visible value OR is a bare `\alpha` style-default reset, or `null`
+         * if no `\alpha` tag appears in this override block.
+         */
         private fun parseLastAlphaTransparent(text: String, start: Int, end: Int): Boolean? {
             var depth = 0
             var result: Boolean? = null
@@ -410,6 +396,11 @@ class VelvetSsaParser(
                                 }
                                 i = p
                                 continue
+                            } else {
+                                // Bare `\alpha` resets alpha to the style default (visible).
+                                result = false
+                                i = i + 6
+                                continue
                             }
                         }
                         i++
@@ -424,35 +415,59 @@ class VelvetSsaParser(
             if (!playResX.isFinite() || !playResY.isFinite() || playResX <= 0f || playResY <= 0f) return false
             if (MOVE_RE.containsMatchIn(text)) return false
 
-            var lastX = Float.NaN
-            var lastY = Float.NaN
+            // ASS honors the first `\pos(x, y)` on a line; scan top-level tags outside `(...)`.
+            var firstX = Float.NaN
+            var firstY = Float.NaN
             var i = 0
             val n = text.length
-            while (i < n) {
+            while (i < n && !firstX.isFinite()) {
                 val open = text.indexOf('{', i)
                 if (open == -1) break
                 val close = text.indexOf('}', open + 1)
                 if (close == -1) break
-                val block = text.substring(open + 1, close)
-                val m = POS_RE.find(block)
+                val topLevel = stripParenthesizedTopLevelArgs(text, open + 1, close)
+                val m = POS_RE.find(topLevel)
                 if (m != null) {
                     val x = m.groupValues[1].toFloatOrNull()
                     val y = m.groupValues[2].toFloatOrNull()
                     if (x != null && y != null) {
-                        lastX = x
-                        lastY = y
+                        firstX = x
+                        firstY = y
                     }
                 }
                 i = close + 1
             }
-            if (!lastX.isFinite() || !lastY.isFinite()) return false
+            if (!firstX.isFinite() || !firstY.isFinite()) return false
 
-            val normX = lastX / playResX
-            val normY = lastY / playResY
+            val normX = firstX / playResX
+            val normY = firstY / playResY
             return normX < -OFF_SCREEN_MARGIN_FRACTION ||
                 normX > 1f + OFF_SCREEN_MARGIN_FRACTION ||
                 normY < -OFF_SCREEN_MARGIN_FRACTION ||
                 normY > 1f + OFF_SCREEN_MARGIN_FRACTION
+        }
+
+        /** Keeps `\pos(...)` intact while blanking nested tag blocks inside `\t(...)` so nested tags don't match. */
+        private fun stripParenthesizedTopLevelArgs(text: String, start: Int, end: Int): String {
+            if (!text.regionMatches(start, "", 0, 0) && text.indexOf("\\t(", start, ignoreCase = true).let { it == -1 || it >= end }) {
+                return text.substring(start, end)
+            }
+            val sb = StringBuilder(end - start)
+            var i = start
+            while (i < end) {
+                if (text.regionMatches(i, "\\t(", 0, 3, ignoreCase = true)) {
+                    var depth = 1
+                    i += 3
+                    while (i < end && depth > 0) {
+                        if (text[i] == '(') depth++ else if (text[i] == ')') depth--
+                        i++
+                    }
+                } else {
+                    sb.append(text[i])
+                    i++
+                }
+            }
+            return sb.toString()
         }
 
         private fun containsVisibleAssText(text: String, start: Int, end: Int): Boolean {

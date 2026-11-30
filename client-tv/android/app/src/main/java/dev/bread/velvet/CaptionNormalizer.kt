@@ -42,16 +42,27 @@ class CaptionNormalizer {
     private var sampledCues = 0
     private var sawBackgroundInSample = false
     private val speakerColorSlots = LinkedHashMap<Int, Int>()
+    private var isSsaTrack = false
+
+    fun setTrackIsSsa(isSsa: Boolean): Boolean {
+        if (isSsaTrack == isSsa) return false
+        isSsaTrack = isSsa
+        if (isSsa) {
+            speakerColorSlots.clear()
+        }
+        return true
+    }
 
     fun resetTrack() {
         sampledCues = 0
         sawBackgroundInSample = false
         speakerColorSlots.clear()
+        isSsaTrack = false
     }
 
     fun normalize(cues: List<Cue>, settings: CaptionSettings, sampleCues: Boolean = true): List<NormalizedRegion> {
         if (cues.isEmpty()) return emptyList()
-        if (sampleCues && settings.streamStyling == StreamStyling.VELVET && settings.speakerSfxStyling) {
+        if (sampleCues && !isSsaTrack && settings.streamStyling == StreamStyling.VELVET && settings.speakerSfxStyling) {
             sampleSpeakerColors(cues)
         }
 
@@ -140,10 +151,16 @@ class CaptionNormalizer {
             )
         }
 
-        val deduped = deduplicateRegions(items)
-        val noOverlays = suppressSubstringOverlays(deduped)
-        val stitched = deduplicateRegions(stitchHorizontalRuns(noOverlays))
-        return mergeRegions(stitched.map { it.region })
+        val isAuthored = settings.streamStyling == StreamStyling.AS_AUTHORED
+        val deduped = deduplicateRegions(items, isAuthored)
+        val processed = if (isSsaTrack && !isAuthored) {
+            val stitched = stitchHorizontalRuns(deduped)
+            val noOverlays = suppressSubstringOverlays(stitched)
+            deduplicateRegions(noOverlays, isAuthored = false)
+        } else {
+            deduped
+        }
+        return mergeRegions(processed.map { it.region })
     }
 
     private fun sampleSpeakerColors(cues: List<Cue>) {
@@ -208,9 +225,10 @@ class CaptionNormalizer {
                 val start = map[rawSpanned.getSpanStart(span).coerceIn(0, raw.length)]
                 val end = map[rawSpanned.getSpanEnd(span).coerceIn(0, raw.length)]
                 if (start >= end) continue
-                // Whole-cue BOLD comes from stream/ASS style definitions (e.g. Crunchyroll Bold=-1),
-                // not semantic emphasis; strip it in Velvet mode so merged cues never mix normal + bold rows.
-                val isWholeCue = start == 0 && end == cleanedLen
+                // On ASS/SSA tracks, whole-cue BOLD comes from `[V4+ Styles]` (e.g. Crunchyroll Bold=-1),
+                // not inline emphasis; strip it in Velvet mode so merged ASS cues never mix normal + bold
+                // rows while preserving SRT/VTT whole-cue `<b>Run!</b>`.
+                val stripAssWholeCueBold = isSsaTrack && start == 0 && end == cleanedLen
 
                 when (span) {
                     is StyleSpan -> when (span.style) {
@@ -226,7 +244,7 @@ class CaptionNormalizer {
                             }
                         }
                         Typeface.BOLD_ITALIC -> {
-                            if (!isWholeCue) {
+                            if (!stripAssWholeCueBold) {
                                 builder.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                             }
                             builder.setSpan(ItalicMarkerSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -240,7 +258,7 @@ class CaptionNormalizer {
                             }
                         }
                         Typeface.BOLD -> {
-                            if (!isWholeCue) {
+                            if (!stripAssWholeCueBold) {
                                 builder.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                             }
                         }
@@ -382,10 +400,10 @@ class CaptionNormalizer {
     /**
      * Collapses duplicate ASS sign/shadow/outline/gradient layers across ALL bands (including
      * [CaptionBand.POSITIONED] and non-adjacent interleaved layers) whenever two cues carry the
-     * same text within [DEDUP_POS_TOLERANCE]. Keeps the later layer in place so foreground fill
-     * wins over lower shadow/blur layers.
+     * same text within a tight position tolerance. Keeps the original representative's coordinates
+     * (preventing chain drift) while adopting the later layer's foreground spans.
      */
-    private fun deduplicateRegions(items: List<WorkingRegion>): List<WorkingRegion> {
+    private fun deduplicateRegions(items: List<WorkingRegion>, isAuthored: Boolean): List<WorkingRegion> {
         if (items.size <= 1) return items
         val kept = ArrayList<WorkingRegion>(items.size)
         for (item in items) {
@@ -393,10 +411,10 @@ class CaptionNormalizer {
                 kept += item
                 continue
             }
-            val posTolerance = if (item.canonicalText.length <= 2) {
-                DEDUP_SHORT_POS_TOLERANCE
-            } else {
-                DEDUP_POS_TOLERANCE
+            val posTolerance = when {
+                item.canonicalText.length <= 2 -> DEDUP_SHORT_POS_TOLERANCE
+                isAuthored || !isSsaTrack -> DEDUP_EXACT_POS_TOLERANCE
+                else -> DEDUP_POS_TOLERANCE
             }
             var dupIdx = -1
             for (i in kept.indices) {
@@ -411,8 +429,10 @@ class CaptionNormalizer {
                 }
             }
             if (dupIdx >= 0) {
-                // Keep later ASS layer (foreground fill) while preserving visual order.
-                kept[dupIdx] = item
+                // Keep later layer's foreground text/spans while preserving the original anchor coords
+                // so a chain of nearby cues cannot drift across the screen.
+                val anchor = kept[dupIdx]
+                kept[dupIdx] = item.copy(rawX = anchor.rawX, rawY = anchor.rawY)
             } else {
                 kept += item
             }
@@ -421,9 +441,9 @@ class CaptionNormalizer {
     }
 
     /**
-     * Suppresses redundant active-syllable karaoke highlight overlays that sit on the same
-     * horizontal row as the full lyric line they highlight. Never suppresses default-centered
-     * bottom dialogue pairs.
+     * Suppresses redundant active-syllable karaoke highlight overlays on ASS tracks that sit on
+     * the same horizontal row as the much longer lyric line they highlight. Never suppresses
+     * alignment-default dialogue cues in any band.
      */
     private fun suppressSubstringOverlays(items: List<WorkingRegion>): List<WorkingRegion> {
         if (items.size <= 1) return items
@@ -433,27 +453,22 @@ class CaptionNormalizer {
             if (cand.region.bitmap != null ||
                 cand.region.hasSpeakerDash ||
                 cand.canonicalText.isEmpty() ||
-                '\n' in cand.canonicalText
+                cand.canonicalText.length > HORIZ_MAX_FRAGMENT_LEN ||
+                '\n' in cand.canonicalText ||
+                isAlignmentDefaultPosition(cand.rawX, cand.rawY)
             ) {
                 out += cand
                 continue
             }
+            val minContainingLen = kotlin.math.max(6, cand.canonicalText.length * 3)
             var isRedundantOverlay = false
             for (j in items.indices) {
                 if (i == j) continue
                 val other = items[j]
                 if (other.region.bitmap != null) continue
-                if (other.canonicalText.length <= cand.canonicalText.length) continue
-                if (kotlin.math.abs(cand.rawY - other.rawY) > ROW_Y_TOLERANCE) continue
+                if (other.canonicalText.length < minContainingLen) continue
+                if (kotlin.math.abs(cand.rawY - other.rawY) > SUBSTRING_ROW_Y_TOLERANCE) continue
                 if (kotlin.math.abs(cand.rawX - other.rawX) > SUBSTRING_X_TOLERANCE) continue
-                // Never suppress normal default-centered bottom dialogue lines.
-                if (cand.region.band == CaptionBand.BOTTOM &&
-                    other.region.band == CaptionBand.BOTTOM &&
-                    kotlin.math.abs(cand.rawX - 0.5f) < 0.01f &&
-                    kotlin.math.abs(other.rawX - 0.5f) < 0.01f
-                ) {
-                    continue
-                }
                 if (other.canonicalText.contains(cand.canonicalText)) {
                     isRedundantOverlay = true
                     break
@@ -464,10 +479,19 @@ class CaptionNormalizer {
         return out
     }
 
+    private fun isAlignmentDefaultPosition(rawX: Float, rawY: Float): Boolean {
+        val defaultX = kotlin.math.abs(rawX - 0.5f) < 0.01f ||
+            kotlin.math.abs(rawX - 0.05f) < 0.01f ||
+            kotlin.math.abs(rawX - 0.95f) < 0.01f
+        val defaultY = kotlin.math.abs(rawY - 0.05f) < 0.01f ||
+            kotlin.math.abs(rawY - 0.95f) < 0.01f
+        return defaultX && defaultY
+    }
+
     /**
-     * Reassembles Aegisub per-character / per-syllable horizontal karaoke and split-title runs
-     * that share a horizontal row (`|dy| <= ROW_Y_TOLERANCE`) into a single centered line instead
-     * of stacking individual fragments vertically into columns.
+     * Reassembles Aegisub per-character / per-syllable horizontal karaoke runs on ASS tracks by
+     * clustering short same-row fragments (`<= 4` chars) by horizontal gap, so an unrelated sign
+     * elsewhere on the same row stays separate and normal name cards are never fused.
      */
     private fun stitchHorizontalRuns(items: List<WorkingRegion>): List<WorkingRegion> {
         if (items.size <= 1) return items
@@ -477,71 +501,74 @@ class CaptionNormalizer {
         for (i in items.indices) {
             if (consumed[i]) continue
             val seed = items[i]
-            if (seed.region.bitmap != null ||
-                seed.region.hasSpeakerDash ||
-                seed.canonicalText.isEmpty() ||
-                '\n' in seed.canonicalText
-            ) {
+            if (!isStitchableFragment(seed)) {
                 out += seed
                 continue
             }
 
-            // Collect all unconsumed single-line text items on the same horizontal row.
-            val rowIndices = ArrayList<Int>(4)
-            rowIndices += i
+            // Collect all unconsumed stitchable short fragments on the same horizontal row.
+            val rowEntries = ArrayList<Pair<Int, WorkingRegion>>(6)
+            rowEntries += i to seed
             for (j in i + 1 until items.size) {
                 if (consumed[j]) continue
                 val other = items[j]
-                if (other.region.bitmap != null ||
-                    other.region.hasSpeakerDash ||
-                    other.canonicalText.isEmpty() ||
-                    '\n' in other.canonicalText
-                ) {
-                    continue
-                }
+                if (!isStitchableFragment(other)) continue
                 if (kotlin.math.abs(other.rawY - seed.rawY) <= HORIZ_ROW_Y_TOLERANCE) {
-                    rowIndices += j
+                    rowEntries += j to other
                 }
             }
 
-            if (rowIndices.size < 2) {
+            if (rowEntries.size < 2) {
                 out += seed
                 continue
             }
 
-            val sorted = rowIndices.map { it to items[it] }.sortedBy { it.second.rawX }
-            val run = sorted.map { it.second }
-            if (!isHorizontalSplitRun(run)) {
-                out += seed
-                continue
+            val sorted = rowEntries.sortedBy { it.second.rawX }
+            // Split sorted row entries into contiguous gap clusters so a distant cue doesn't
+            // break stitching of a tight karaoke cluster.
+            var cStart = 0
+            while (cStart < sorted.size) {
+                var cEnd = cStart + 1
+                while (cEnd < sorted.size) {
+                    val dx = sorted[cEnd].second.rawX - sorted[cEnd - 1].second.rawX
+                    if (dx in HORIZ_MIN_DX..HORIZ_MAX_DX_MULTI) {
+                        cEnd++
+                    } else {
+                        break
+                    }
+                }
+                val cluster = sorted.subList(cStart, cEnd)
+                if (cluster.any { it.first == i }) {
+                    val run = cluster.map { it.second }
+                    if (isHorizontalSplitCluster(run)) {
+                        for ((idx, _) in cluster) consumed[idx] = true
+                        out += joinHorizontalRun(run)
+                    } else {
+                        out += seed
+                    }
+                    break
+                }
+                cStart = cEnd
             }
-
-            for ((idx, _) in sorted) consumed[idx] = true
-            out += joinHorizontalRun(run)
         }
         return out
     }
 
-    private fun isHorizontalSplitRun(run: List<WorkingRegion>): Boolean {
+    private fun isStitchableFragment(item: WorkingRegion): Boolean =
+        item.region.bitmap == null &&
+            !item.region.hasSpeakerDash &&
+            item.canonicalText.isNotEmpty() &&
+            item.canonicalText.length <= HORIZ_MAX_FRAGMENT_LEN &&
+            '\n' !in item.canonicalText
+
+    private fun isHorizontalSplitCluster(run: List<WorkingRegion>): Boolean {
         if (run.size < 2) return false
         val span = run.last().rawX - run.first().rawX
         if (span <= 0.01f) return false
-
-        var maxDx = 0f
-        for (i in 0 until run.size - 1) {
-            val dx = run[i + 1].rawX - run[i].rawX
-            // Stacked cues authored at the exact same (x, y) must never be glued sideways.
-            if (dx < HORIZ_MIN_DX) return false
-            if (dx > maxDx) maxDx = dx
-        }
-
-        if (run.size >= 3) {
-            return maxDx <= HORIZ_MAX_DX_MULTI
-        }
-        // Two fragments on the same row: stitch only if tightly spaced short syllables/fragments.
-        return maxDx <= HORIZ_MAX_DX_PAIR &&
-            run[0].canonicalText.length <= 8 &&
-            run[1].canonicalText.length <= 8
+        if (run.size >= 3) return true
+        // Two fragments on the same row: stitch only if tightly spaced.
+        val dx = run[1].rawX - run[0].rawX
+        return dx <= HORIZ_MAX_DX_PAIR
     }
 
     private fun joinHorizontalRun(run: List<WorkingRegion>): WorkingRegion {
@@ -626,7 +653,7 @@ class CaptionNormalizer {
         if (prevLast in "([{-–—") return false
         if (anyExplicitSpaces) return false
         if (allSingleChar) {
-            return medianDx > 0f && dx > medianDx * 1.65f && dx > 0.022f
+            return medianDx > 0f && dx > medianDx * 1.55f && dx > 0.014f
         }
         if (avgLen >= 3.0f) return true
         return dx > kotlin.math.max(0.025f, prev.canonicalText.length * 0.016f)
@@ -652,10 +679,9 @@ class CaptionNormalizer {
                 prev.band == item.band &&
                 kotlin.math.abs(prev.anchorX - item.anchorX) < 0.01f
             ) {
-                // Deduplicate identical layered ASS outline cues arriving in the same band.
                 val prevText = prev.text?.toString().orEmpty()
                 val nextText = item.text?.toString().orEmpty()
-                if (prevText == nextText || prevText.endsWith("\n$nextText")) {
+                if (prevText == nextText) {
                     continue
                 }
                 val combined = SpannableStringBuilder(prev.text)
@@ -844,18 +870,20 @@ class CaptionNormalizer {
 
     internal companion object {
         const val SPEAKER_SAMPLE_LIMIT = 40
-        const val DEDUP_POS_TOLERANCE = 0.08f
+        const val DEDUP_POS_TOLERANCE = 0.03f
+        const val DEDUP_EXACT_POS_TOLERANCE = 0.005f
         const val DEDUP_SHORT_POS_TOLERANCE = 0.004f
-        const val ROW_Y_TOLERANCE = 0.03f
+        const val SUBSTRING_ROW_Y_TOLERANCE = 0.02f
         const val HORIZ_ROW_Y_TOLERANCE = 0.025f
-        const val SUBSTRING_X_TOLERANCE = 0.45f
+        const val SUBSTRING_X_TOLERANCE = 0.25f
+        const val HORIZ_MAX_FRAGMENT_LEN = 4
         const val HORIZ_MIN_DX = 0.004f
-        const val HORIZ_MAX_DX_MULTI = 0.22f
-        const val HORIZ_MAX_DX_PAIR = 0.14f
+        const val HORIZ_MAX_DX_MULTI = 0.18f
+        const val HORIZ_MAX_DX_PAIR = 0.10f
 
-        // Match genuine speaker dashes (`- `, `– `, `— `, or `-Word`/`-[sfx]` starting with upper/opener),
+        // Match genuine speaker dashes (`- `, `– `, `— `, or `-Word`/`-[sfx]` starting with Unicode upper/opener),
         // without hijacking continuation em-dashes (`—wait`) or wrapped hyphenated suffixes (`-kun`).
-        val LEADING_DASH_RE = Regex("^(?:[-–—]\\s+(?![-–—])|-(?=[A-Z\\[(\"'“‘♪]))")
+        val LEADING_DASH_RE = Regex("^(?:[-–—]\\s+(?![-–—])|-(?=[\\p{Lu}\\[(\"'“‘¿¡«♪]))")
         val SPEAKER_LABEL_RE = Regex("^[A-Z][A-Z0-9 .'-]{1,24}:")
 
         /**
@@ -899,7 +927,7 @@ class CaptionNormalizer {
                 while (i < n && raw[i].isWhitespace()) i++
             }
 
-            return numbers >= 4 && (commands >= 2 || numbers >= 6)
+            return numbers >= 4 && commands >= 2
         }
 
         private fun isNumericToken(s: CharSequence, start: Int, end: Int): Boolean {
