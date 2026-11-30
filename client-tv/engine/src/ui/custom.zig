@@ -40,6 +40,8 @@ pub const IconKind = enum(u8) {
     stop = 19,
     phone = 20,
     chevron_right = 21,
+    remove = 22,
+    undo = 23,
 };
 
 pub const CustomElement = struct {
@@ -129,6 +131,8 @@ pub const ScrubBar = struct {
     accent_rgb: core.Rgb,
     alpha: f32,
     thin: bool, // 3px trailer scrub (no thumb)
+    /// Normalized [start, end] spans (0..1) where the full scrub track thins to a 2px centreline.
+    skip_spans: [core.types.MAX_SKIP_SEGMENTS][2]f32 = .{ .{ 0.0, 0.0 } } ** core.types.MAX_SKIP_SEGMENTS,
 };
 
 pub const NavIcon = struct {

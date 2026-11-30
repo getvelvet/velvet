@@ -432,6 +432,8 @@ button {
   white-space: nowrap;
 }
 
+.now-next-single { min-width: 0; flex: 1; }
+
 /* ---------- Thumb zone ---------- */
 .thumb-zone {
   margin-top: auto;

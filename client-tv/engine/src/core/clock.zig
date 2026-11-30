@@ -5,16 +5,79 @@ const c_time = if (builtin.link_libc) @cImport({
     @cInclude("time.h");
 }) else struct {};
 
+pub const CivilDate = struct {
+    year: i32,
+    month: u8, // 1..12
+    day: u8, // 1..31
+    wday: u8, // 0=Sunday..6=Saturday
+};
+
+/// Howard Hinnant's proleptic Gregorian civil-to-days algorithm (days since 1970-01-01).
+pub fn daysFromCivil(year: i32, month: u8, day: u8) i64 {
+    const y: i64 = @as(i64, year) - @as(i64, if (month <= 2) 1 else 0);
+    const era: i64 = @divFloor(y, 400);
+    const yoe: i64 = y - era * 400; // [0, 399]
+    const m: i64 = month;
+    const d: i64 = day;
+    const doy: i64 = @divTrunc(153 * (m + (if (m > 2) @as(i64, -3) else @as(i64, 9))) + 2, 5) + d - 1; // [0, 365]
+    const doe: i64 = yoe * 365 + @divTrunc(yoe, 4) - @divTrunc(yoe, 100) + doy; // [0, 146096]
+    return era * 146097 + doe - 719468;
+}
+
+/// Howard Hinnant's proleptic Gregorian days-to-civil algorithm (from days since 1970-01-01).
+pub fn civilFromDays(z_in: i64) CivilDate {
+    const z = z_in + 719468;
+    const era: i64 = @divFloor(z, 146097);
+    const doe: i64 = z - era * 146097; // [0, 146096]
+    const yoe: i64 = @divTrunc(doe - @divTrunc(doe, 1460) + @divTrunc(doe, 36524) - @divTrunc(doe, 146096), 365); // [0, 399]
+    const y: i64 = yoe + era * 400;
+    const doy: i64 = doe - (365 * yoe + @divTrunc(yoe, 4) - @divTrunc(yoe, 100)); // [0, 365]
+    const mp: i64 = @divTrunc(5 * doy + 2, 153); // [0, 11]
+    const d: i64 = doy - @divTrunc(153 * mp + 2, 5) + 1; // [1, 31]
+    const m: i64 = mp + (if (mp < 10) @as(i64, 3) else @as(i64, -9)); // [1, 12]
+    const year: i32 = @intCast(y + (if (m <= 2) @as(i64, 1) else @as(i64, 0)));
+    const wday: u8 = @intCast(@mod(z_in + 4, 7)); // 1970-01-01 was Thursday (4)
+    return .{
+        .year = year,
+        .month = @intCast(m),
+        .day = @intCast(d),
+        .wday = wday,
+    };
+}
+
+const WEEKDAYS = [_][]const u8{
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+};
+
+const MONTHS = [_][]const u8{
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+};
+
 pub const WallClock = struct {
     hour: u8 = 21, // 0..23
     minute: u8 = 15, // 0..59
+    year: i32 = 2026,
+    month: u8 = 11, // 1..12
+    day: u8 = 29, // 1..31
+    wday: u8 = 0, // 0=Sunday..6=Saturday
+    utc_offset_secs: i32 = 0,
     override_enabled: bool = false,
     accum_secs: f32 = 0.0,
     sync_accum_secs: f32 = 10.0,
 
     pub fn setFixed(self: *WallClock, hour: u8, minute: u8) void {
+        self.setFixedDate(hour, minute, 2026, 11, 29, 0);
+    }
+
+    pub fn setFixedDate(self: *WallClock, hour: u8, minute: u8, year: i32, month: u8, day: u8, wday: u8) void {
         self.hour = hour % 24;
         self.minute = minute % 60;
+        self.year = year;
+        self.month = std.math.clamp(month, 1, 12);
+        self.day = std.math.clamp(day, 1, 31);
+        self.wday = wday % 7;
+        self.utc_offset_secs = 0;
         self.override_enabled = true;
         self.accum_secs = 0.0;
     }
@@ -25,6 +88,13 @@ pub const WallClock = struct {
             while (self.accum_secs >= 60.0) {
                 self.accum_secs -= 60.0;
                 const total = @as(u32, self.hour) * 60 + @as(u32, self.minute) + 1;
+                if (total >= 24 * 60) {
+                    const next_day = civilFromDays(daysFromCivil(self.year, self.month, self.day) + 1);
+                    self.year = next_day.year;
+                    self.month = next_day.month;
+                    self.day = next_day.day;
+                    self.wday = next_day.wday;
+                }
                 self.hour = @intCast((total / 60) % 24);
                 self.minute = @intCast(total % 60);
             }
@@ -39,17 +109,57 @@ pub const WallClock = struct {
             var now: c_time.time_t = c_time.time(null);
             var tm_local: c_time.struct_tm = undefined;
             if (c_time.localtime_r(&now, &tm_local) != null) {
-                self.hour = @intCast(@mod(tm_local.tm_hour, 24));
-                self.minute = @intCast(@mod(tm_local.tm_min, 60));
+                const yr: i32 = @intCast(tm_local.tm_year + 1900);
+                const mo: u8 = @intCast(@mod(tm_local.tm_mon, 12) + 1);
+                const dy: u8 = @intCast(std.math.clamp(tm_local.tm_mday, 1, 31));
+                const wd: u8 = @intCast(@mod(tm_local.tm_wday, 7));
+                const hr: u8 = @intCast(@mod(tm_local.tm_hour, 24));
+                const mn: u8 = @intCast(@mod(tm_local.tm_min, 60));
+                const sc: u8 = @intCast(std.math.clamp(tm_local.tm_sec, 0, 59));
+                self.hour = hr;
+                self.minute = mn;
+                self.year = yr;
+                self.month = mo;
+                self.day = dy;
+                self.wday = wd;
+                const local_secs = daysFromCivil(yr, mo, dy) * 86400 + @as(i64, hr) * 3600 + @as(i64, mn) * 60 + @as(i64, sc);
+                const off = std.math.clamp(local_secs - @as(i64, now), -50400, 50400);
+                self.utc_offset_secs = @intCast(off);
                 return;
             }
         }
         const ts = std.time.timestamp();
         if (ts > 0) {
+            const days = @divFloor(ts, 86400);
+            const civil = civilFromDays(days);
             const secs_today: u64 = @intCast(@mod(ts, 86400));
             self.hour = @intCast((secs_today / 3600) % 24);
             self.minute = @intCast((secs_today / 60) % 60);
+            self.year = civil.year;
+            self.month = civil.month;
+            self.day = civil.day;
+            self.wday = civil.wday;
+            self.utc_offset_secs = 0;
         }
+    }
+
+    /// Formats a UTC epoch timestamp relative to the local calendar date:
+    /// "" (<=0), "today" (<=0d), "yesterday" (1d), weekday (2..6d), "Nov 12" (same year), "Nov 12, 2024" (prior year).
+    pub fn formatRelativeDate(self: *const WallClock, epoch_secs: i64, buf: []u8) []const u8 {
+        if (epoch_secs <= 0) return "";
+        const local_epoch = epoch_secs + @as(i64, self.utc_offset_secs);
+        const item_days = @divFloor(local_epoch, 86400);
+        const item_date = civilFromDays(item_days);
+        const today_days = daysFromCivil(self.year, self.month, self.day);
+        const day_diff = today_days - item_days;
+        if (day_diff <= 0) return "today";
+        if (day_diff == 1) return "yesterday";
+        if (day_diff <= 6) return WEEKDAYS[item_date.wday % 7];
+        const mon = MONTHS[std.math.clamp(item_date.month, 1, 12) - 1];
+        if (item_date.year == self.year) {
+            return std.fmt.bufPrint(buf, "{s} {d}", .{ mon, item_date.day }) catch "";
+        }
+        return std.fmt.bufPrint(buf, "{s} {d}, {d}", .{ mon, item_date.day, item_date.year }) catch "";
     }
 
     /// Formats e.g. "2:27 AM" or "9:15 PM" (matches 10-foot living-room reference captures).

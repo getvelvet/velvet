@@ -183,4 +183,208 @@ class MkvChapterReaderTest {
         val earlyOnly = listOf(MkvChapterReader.Chapter(60.0, listOf("Credits")))
         assertNull(MkvChapterReader.findCreditsStartSecs(earlyOnly, 1440.0))
     }
+
+    // ---- Skip Intro / Skip Recap ------------------------------------------------------------
+
+    private fun ns(secs: Double): ByteArray = uintBytes((secs * 1_000_000_000.0).toLong())
+
+    private fun atom(
+        start: Double,
+        title: String? = null,
+        end: Double? = null,
+        hidden: Boolean = false,
+        enabled: Boolean = true,
+        segmentUid: Boolean = false,
+        children: List<ByteArray> = emptyList(),
+    ): ByteArray {
+        val p = ByteArrayOutputStream()
+        p.write(elem(0x91, ns(start)))
+        if (end != null) p.write(elem(0x92, ns(end)))
+        if (hidden) p.write(elem(0x98, byteArrayOf(1)))
+        if (!enabled) p.write(elem(0x4598, byteArrayOf(0)))
+        if (segmentUid) p.write(elem(0x6E67, ByteArray(16) { 7 }))
+        if (title != null) p.write(elem(0x80, elem(0x85, title.toByteArray(StandardCharsets.UTF_8))))
+        children.forEach { p.write(it) }
+        return elem(0xB6, p.toByteArray())
+    }
+
+    private fun edition(
+        atoms: List<ByteArray>,
+        hidden: Boolean = false,
+        default: Boolean = false,
+        ordered: Boolean = false,
+    ): ByteArray {
+        val p = ByteArrayOutputStream()
+        if (hidden) p.write(elem(0x45BD, byteArrayOf(1)))
+        if (default) p.write(elem(0x45DB, byteArrayOf(1)))
+        if (ordered) p.write(elem(0x45DD, byteArrayOf(1)))
+        atoms.forEach { p.write(it) }
+        return elem(0x45B9, p.toByteArray())
+    }
+
+    private fun chapters(vararg editions: ByteArray): List<MkvChapterReader.Chapter> {
+        val payload = ByteArrayOutputStream().apply { editions.forEach { write(it) } }.toByteArray()
+        return MkvChapterReader.parseChaptersElement(elem(0x1043A770, payload))
+    }
+
+    @Test
+    fun picksDefaultUsableEditionAndSkipsHiddenOrderedAndForeignAtoms() {
+        val parsed = chapters(
+            edition(listOf(atom(0.0, "Ordered OP")), ordered = true, default = true),
+            edition(listOf(atom(0.0, "Hidden OP")), hidden = true),
+            edition(listOf(atom(0.0, "First usable"))),
+            edition(
+                listOf(
+                    atom(0.0, "Recap"),
+                    atom(10.0, "Hidden", hidden = true),
+                    atom(12.0, "Disabled", enabled = false),
+                    atom(14.0, "Linked", segmentUid = true),
+                    atom(40.0, "OP", end = 130.0),
+                    atom(130.0), // untitled, still bounds nothing here but is kept
+                    atom(700.0, "Part B"),
+                ),
+                default = true,
+            ),
+        )
+        assertEquals(listOf("Recap", "OP", "", "Part B"), parsed.map { it.titles.firstOrNull().orEmpty() })
+        // Recap ends where the next usable sibling starts; skipped atoms never bound it.
+        assertEquals(40.0, parsed[0].endSecs!!, 0.001)
+        assertEquals(130.0, parsed[1].endSecs!!, 0.001)
+        assertEquals(700.0, parsed[2].endSecs!!, 0.001)
+        assertNull(parsed[3].endSecs) // never the file duration
+    }
+
+    @Test
+    fun fallsBackToFirstUsableEditionAndResolvesNestedEndsFromParent() {
+        val parsed = chapters(
+            edition(listOf(atom(0.0, "Nope")), hidden = true, default = true),
+            edition(
+                listOf(
+                    atom(
+                        0.0,
+                        "Part A",
+                        end = 600.0,
+                        children = listOf(atom(0.0, "Cold open"), atom(95.0, "Opening")),
+                    ),
+                    atom(600.0, "Part B"),
+                    atom(600.0, "Part B"), // duplicate collapses
+                ),
+            ),
+        )
+        assertEquals(4, parsed.size)
+        val opening = parsed.single { it.titles == listOf("Opening") }
+        assertEquals(1, opening.depth)
+        assertEquals(600.0, opening.endSecs!!, 0.001) // parent's end
+        assertEquals(95.0, parsed.single { it.titles == listOf("Cold open") }.endSecs!!, 0.001)
+    }
+
+    @Test
+    fun allOrderedOrHiddenEditionsYieldNoChapters() {
+        assertTrue(chapters(edition(listOf(atom(0.0, "OP")), ordered = true)).isEmpty())
+        assertTrue(chapters(edition(listOf(atom(0.0, "OP")), hidden = true)).isEmpty())
+    }
+
+    @Test
+    fun segmentTitleClassifierMatchesIntrosRecapsAndRejectsLookalikes() {
+        val intro = MkvChapterReader.SegmentKind.INTRO
+        val recap = MkvChapterReader.SegmentKind.RECAP
+        listOf(
+            "OP", "op1", "OP 2", "Opening", "Opening Theme", "Opening Credits", "Main Titles",
+            "Intro", "Title Sequence", "Theme Song", "02. Opening", "[OP]", "ＯＰ", "オープニング",
+            "오프닝", "片头", "Vorspann", "Générique de début", "Apertura",
+            "OP - Unravel", "Opening: Gurenge", "OP1 | Blue Bird", "Opening — Again",
+        ).forEach { assertEquals(it, intro, MkvChapterReader.classifySegmentTitle(it)) }
+        listOf(
+            "Recap", "Previously", "Previously on...", "Previously on Breaking Bad", "Last Time",
+            "Last time on Dragon Ball Z", "前回のあらすじ", "あらすじ", "Rückblick", "Zuvor bei Dark",
+            "Résumé", "Anteriormente", "01 - Recap",
+        ).forEach { assertEquals(it, recap, MkvChapterReader.classifySegmentTitle(it)) }
+        listOf(
+            "Opening Night", "Intro to Chemistry", "Operation", "Opus", "Previously Owned",
+            "Recapture", "Prologue", "Avant", "Cold Open", "Teaser", "Preview", "Part A", "ED", "",
+        ).forEach { assertNull(it, MkvChapterReader.classifySegmentTitle(it)) }
+    }
+
+    @Test
+    fun findsEarliestValidSegmentsPerKindWithinBounds() {
+        val dur = 1440.0
+        val segs = MkvChapterReader.findSkipSegments(
+            listOf(
+                MkvChapterReader.Chapter(0.0, listOf("Recap")),
+                MkvChapterReader.Chapter(45.0, listOf("Opening")),
+                MkvChapterReader.Chapter(135.0, emptyList()), // untitled bounds the OP
+                MkvChapterReader.Chapter(700.0, listOf("OP")), // later duplicate kind ignored
+                MkvChapterReader.Chapter(790.0, listOf("Part B")),
+                MkvChapterReader.Chapter(1300.0, listOf("ED")),
+            ),
+            dur,
+        )
+        assertEquals(2, segs.size)
+        assertEquals(MkvChapterReader.SkipSegment(MkvChapterReader.SegmentKind.RECAP, 0.0, 45.0, true), segs[0])
+        assertEquals(MkvChapterReader.SkipSegment(MkvChapterReader.SegmentKind.INTRO, 45.0, 135.0, true), segs[1])
+
+        // Too short an episode, an over-long intro, a too-late intro, or no known end: nothing.
+        assertTrue(MkvChapterReader.findSkipSegments(listOf(MkvChapterReader.Chapter(0.0, 90.0, listOf("OP"))), 299.0).isEmpty())
+        assertTrue(MkvChapterReader.findSkipSegments(listOf(MkvChapterReader.Chapter(0.0, 200.0, listOf("OP"))), dur).isEmpty())
+        assertTrue(MkvChapterReader.findSkipSegments(listOf(MkvChapterReader.Chapter(600.0, 690.0, listOf("OP"))), dur).isEmpty())
+        assertTrue(MkvChapterReader.findSkipSegments(listOf(MkvChapterReader.Chapter(0.0, listOf("OP"))), dur).isEmpty())
+        // Intro must end a minute before the end; a recap 15 s.
+        assertTrue(MkvChapterReader.findSkipSegments(listOf(MkvChapterReader.Chapter(100.0, 245.0, listOf("OP"))), 300.0).isEmpty())
+        assertEquals(
+            1,
+            MkvChapterReader.findSkipSegments(listOf(MkvChapterReader.Chapter(10.0, 40.0, listOf("Recap"))), 300.0).size,
+        )
+    }
+
+    @Test
+    fun overlappingRecapIsClippedToIntroOrDropped() {
+        val intro = MkvChapterReader.SkipSegment(MkvChapterReader.SegmentKind.INTRO, 60.0, 150.0, true)
+        val clipped = MkvChapterReader.combineRecapAndIntro(
+            MkvChapterReader.SkipSegment(MkvChapterReader.SegmentKind.RECAP, 0.0, 90.0, true),
+            intro,
+        )
+        assertEquals(60.0, clipped[0].endSecs, 0.001)
+        assertEquals(intro, clipped[1])
+        val dropped = MkvChapterReader.combineRecapAndIntro(
+            MkvChapterReader.SkipSegment(MkvChapterReader.SegmentKind.RECAP, 57.0, 90.0, true),
+            intro,
+        )
+        assertEquals(listOf(intro), dropped)
+    }
+
+    @Test
+    fun zeroLengthMarkerNeverExpandsToNextSiblingAndTruncatedChaptersNeverInferEnds() {
+        // Explicit zero-length bookmark (start == end == 10s) must stay zero-length rather than
+        // borrowing the 90s sibling's start and becoming a false 80s auto-skip.
+        val zeroParsed = chapters(
+            edition(
+                listOf(
+                    atom(10.0, "Intro", end = 10.0),
+                    atom(90.0, "Part A"),
+                ),
+            ),
+        )
+        assertEquals(2, zeroParsed.size)
+        assertTrue(zeroParsed[0].hasExplicitEnd)
+        assertEquals(10.0, zeroParsed[0].endSecs!!, 0.001)
+        assertTrue(MkvChapterReader.findSkipSegments(zeroParsed, 1440.0).isEmpty())
+
+        // Truncated Chapters element (declared size extends past the buffer) must not infer
+        // sibling end times because an intervening atom may have been cut off.
+        val fullPayload = edition(
+            listOf(
+                atom(0.0, "Opening"),
+                atom(90.0, "Part A"),
+                atom(700.0, "Part B"),
+            ),
+        )
+        val fullElem = elem(0x1043A770, fullPayload)
+        // Truncate inside Part B while keeping Opening + Part A intact.
+        val truncatedElem = fullElem.copyOf(fullElem.size - 8)
+        val truncParsed = MkvChapterReader.parseChaptersElement(truncatedElem)
+        assertTrue(truncParsed.isNotEmpty())
+        assertFalse(truncParsed[0].completeBoundary)
+        assertNull(truncParsed[0].endSecs)
+        assertTrue(MkvChapterReader.findSkipSegments(truncParsed, 1440.0).isEmpty())
+    }
 }

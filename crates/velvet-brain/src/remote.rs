@@ -157,6 +157,7 @@ impl RemoteHub {
             RemoteEvent::DeviceList { .. } => {
                 self.send_to_connection(source, self.device_list_message());
             }
+            RemoteEvent::HistoryRemoved { .. } => {}
             targeted => {
                 let target = target_device_id(&targeted).map(str::to_string);
                 if let Some(target) = target {
@@ -310,6 +311,21 @@ impl RemoteHub {
         );
     }
 
+    /// Notify registered TV clients that a title was removed from watch history.
+    pub fn broadcast_history_removed(&self, media_id: &str) {
+        let message = serde_json::to_string(&RemoteEvent::HistoryRemoved {
+            media_id: media_id.to_string(),
+        })
+        .unwrap_or_else(|_| {
+            json!({
+                "type": "history_removed",
+                "media_id": media_id,
+            })
+            .to_string()
+        });
+        self.broadcast_where(message, |connection| connection.device_id.is_some());
+    }
+
     fn broadcast_device_list(&self) {
         if self.connection_count() != 0 {
             self.broadcast_raw(self.device_list_message());
@@ -407,6 +423,9 @@ fn target_device_id(event: &RemoteEvent) -> Option<&str> {
             target_device_id, ..
         }
         | RemoteEvent::PlaybackControl {
+            target_device_id, ..
+        }
+        | RemoteEvent::SkipSegment {
             target_device_id, ..
         }
         | RemoteEvent::SearchText {
@@ -670,6 +689,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skip_segment_routes_only_to_the_target_tv() {
+        let hub = RemoteHub::default();
+        let (target, mut target_rx) = hub.connect().unwrap();
+        let (other, mut other_rx) = hub.connect().unwrap();
+        let (remote, mut remote_rx) = hub.connect().unwrap();
+        hub.register_device(target, DeviceProfile::fire_tv_aftdct31("tv-skip"));
+        hub.register_device(other, DeviceProfile::fire_tv_aftdct31("tv-other"));
+        while target_rx.try_recv().is_ok() {}
+        while other_rx.try_recv().is_ok() {}
+        while remote_rx.try_recv().is_ok() {}
+
+        let message = serde_json::json!({
+            "type": "skip_segment", "target_device_id": "tv-skip",
+            "playback_id": "playback-1", "offer_id": "offer-1"
+        });
+        hub.handle_event(remote, serde_json::from_value(message.clone()).unwrap());
+        let routed: serde_json::Value = serde_json::from_str(&target_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(routed, message);
+        assert!(other_rx.try_recv().is_err());
+        assert!(remote_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn next_episode_playback_action_and_now_playing_field_round_trip() {
         let hub = RemoteHub::default();
         let (tv_conn, mut tv_rx) = hub.connect().unwrap();
@@ -692,7 +734,9 @@ mod tests {
                     duration_secs: 2880.0,
                     paused: false,
                     stream_badge: "4K · HEVC".into(),
+                    playback_id: None,
                     next_episode: Some("S1 · E4 · Night Ferry".into()),
+                    skip_offer: None,
                     audio_track: None,
                     subtitle_track: None,
                 }),
@@ -717,7 +761,9 @@ mod tests {
                     duration_secs: 7260.0,
                     paused: false,
                     stream_badge: "4K · HEVC".into(),
+                    playback_id: None,
                     next_episode: None,
+                    skip_offer: None,
                     audio_track: None,
                     subtitle_track: None,
                 }),
@@ -738,5 +784,34 @@ mod tests {
         );
         let routed = tv_rx.recv().await.unwrap();
         assert!(routed.contains("\"action\":\"next_episode\""));
+    }
+
+    #[tokio::test]
+    async fn history_removed_broadcasts_to_tvs_and_inbound_event_is_noop() {
+        let hub = RemoteHub::default();
+        let (tv, mut tv_rx) = hub.connect().unwrap();
+        let (phone, mut phone_rx) = hub.connect().unwrap();
+        hub.register_device(tv, DeviceProfile::fire_tv_aftdct31("tv-h"));
+        while tv_rx.try_recv().is_ok() {}
+        while phone_rx.try_recv().is_ok() {}
+
+        hub.broadcast_history_removed("series:42");
+        let msg = tv_rx.try_recv().unwrap();
+        let parsed: RemoteEvent = serde_json::from_str(&msg).unwrap();
+        match parsed {
+            RemoteEvent::HistoryRemoved { media_id } => assert_eq!(media_id, "series:42"),
+            other => panic!("expected HistoryRemoved, got {other:?}"),
+        }
+        assert!(phone_rx.try_recv().is_err(), "web remote should not receive history_removed");
+
+        // Inbound HistoryRemoved from a client is an explicit no-op.
+        hub.handle_event(
+            phone,
+            RemoteEvent::HistoryRemoved {
+                media_id: "movie:1".into(),
+            },
+        );
+        assert!(tv_rx.try_recv().is_err());
+        assert!(phone_rx.try_recv().is_err());
     }
 }

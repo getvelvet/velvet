@@ -377,7 +377,8 @@ pub const RADIAL_PIE_FRAG_SRC =
     \\}
 ;
 
-/// 5. Scrub bar — slim ivory track, champagne fill, ivory thumb only when focused (thin mode: 3px, no thumb)
+/// 5. Scrub bar — slim ivory track, champagne fill, ivory thumb only when focused (thin mode: 3px, no thumb).
+/// Intro/recap spans mark by subtraction: thinning the track cleanly to a 2px centreline in the same ink.
 pub const SCRUB_BAR_FRAG_SRC =
     \\#version 300 es
     \\precision highp float;
@@ -390,6 +391,8 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\uniform vec3 uAccentRgb;
     \\uniform float uAlpha;
     \\uniform float uThin;
+    \\uniform vec4 uSkipSpan0; // (start0, end0, start1, end1) normalized 0..1
+    \\uniform vec4 uSkipSpan1; // (start2, end2, start3, end3) normalized 0..1
     \\
     \\out vec4 fragColor;
     \\
@@ -400,12 +403,28 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
     \\}
     \\
+    \\float spanMask(float u, float s, float e, float aa) {
+    \\    if (e <= s) return 0.0;
+    \\    return smoothstep(s - aa, s + aa, u) * (1.0 - smoothstep(e - aa, e + aa, u));
+    \\}
+    \\
     \\void main() {
     \\    float cy = uSize.y * 0.5;
-    \\    float trackH = (uThin > 0.5) ? 3.0 : mix(4.0, 6.0, uFocused);
-    \\    float trackR = trackH * 0.5;
+    \\    float baseH = (uThin > 0.5) ? 3.0 : mix(4.0, 6.0, uFocused);
     \\    float padX = (uThin > 0.5) ? 0.0 : 10.0;
     \\    float trackW = max(uSize.x - padX * 2.0, 10.0);
+    \\    float trackH = baseH;
+    \\    if (uThin < 0.5) {
+    \\        float u = (vLocalPx.x - padX) / trackW;
+    \\        float aa = 1.5 / trackW;
+    \\        float inSkip = 0.0;
+    \\        inSkip = max(inSkip, spanMask(u, uSkipSpan0.x, uSkipSpan0.y, aa));
+    \\        inSkip = max(inSkip, spanMask(u, uSkipSpan0.z, uSkipSpan0.w, aa));
+    \\        inSkip = max(inSkip, spanMask(u, uSkipSpan1.x, uSkipSpan1.y, aa));
+    \\        inSkip = max(inSkip, spanMask(u, uSkipSpan1.z, uSkipSpan1.w, aa));
+    \\        trackH = mix(baseH, 2.0, inSkip);
+    \\    }
+    \\    float trackR = trackH * 0.5;
     \\    vec2 tp = vLocalPx - vec2(padX + trackW * 0.5, cy);
     \\    float dTrack = sdRound(tp, vec2(trackW * 0.5, trackR), trackR);
     \\    float trackMask = 1.0 - smoothstep(-0.6, 0.6, dTrack);
@@ -595,6 +614,20 @@ pub const ICON_FRAG_SRC =
     \\        float c1 = sdSeg(p, vec2(-0.22, -0.52), vec2(0.30, 0.0)) - 0.095;
     \\        float c2 = sdSeg(p, vec2(-0.22, 0.52), vec2(0.30, 0.0)) - 0.095;
     \\        d = min(c1, c2);
+    \\    } else if (uIcon == 22) {
+    \\        // Remove: crisp horizontal minus bar inside a thin circle
+    \\        float circle = abs(length(p) - 0.72) - 0.075;
+    \\        float bar = sdSeg(p, vec2(-0.34, 0.0), vec2(0.34, 0.0)) - 0.08;
+    \\        d = min(circle, bar);
+    \\    } else if (uIcon == 23) {
+    \\        // Undo: clean counter-clockwise hooked return arrow (distinct from Restart loop)
+    \\        float shaft = sdSeg(p, vec2(-0.58, -0.23), vec2(0.18, -0.23));
+    \\        float h1 = sdSeg(p, vec2(-0.58, -0.23), vec2(-0.24, -0.57));
+    \\        float h2 = sdSeg(p, vec2(-0.58, -0.23), vec2(-0.24, 0.11));
+    \\        float tail = sdSeg(p, vec2(-0.34, 0.57), vec2(0.18, 0.57));
+    \\        vec2 q = p - vec2(0.18, 0.17);
+    \\        float arc = (q.x >= 0.0) ? abs(length(q) - 0.40) : length(vec2(q.x, abs(q.y) - 0.40));
+    \\        d = min(min(shaft, min(h1, h2)), min(tail, arc)) - 0.08;
     \\    } else {
     \\        // Sources: 3 stacked horizontal layers
     \\        float l1 = sdBox(p - vec2(0.0, -0.46), vec2(0.68, 0.12), 0.06);

@@ -6,6 +6,7 @@ import org.json.JSONObject
 import java.time.Instant
 import java.time.format.DateTimeParseException
 import java.time.temporal.ChronoUnit
+import java.util.Locale
 import kotlin.math.roundToInt
 
 // Pure wire-format helpers (no Android types, so they run in JVM unit tests).
@@ -140,7 +141,12 @@ sealed interface EngineCommand {
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
     data object PlaybackToggle : EngineCommand
     data object PlaybackPlay : EngineCommand
-    data class Seek(val secs: Double, val relative: Boolean) : EngineCommand
+    data class Seek(
+        val secs: Double,
+        val relative: Boolean,
+        val playbackId: String? = null,
+        val source: String? = null,
+    ) : EngineCommand
     data object CycleAudio : EngineCommand
     data object CycleSubtitle : EngineCommand
     data class SelectSubtitle(val id: String) : EngineCommand
@@ -171,6 +177,7 @@ sealed interface EngineCommand {
         val instantTrailer: Boolean,
         val autoPlayNext: Boolean = true,
         val reducedMotion: Boolean,
+        val skipSegments: SkipSegmentsMode = SkipSegmentsMode.ASK,
     ) : EngineCommand
     data class LoadPlaybackSeason(val mediaId: String, val season: Int) : EngineCommand
     data class PlayNextEpisode(
@@ -186,6 +193,16 @@ sealed interface EngineCommand {
         val upNextVisible: Boolean,
         val postEpisodeActive: Boolean,
         val resumePromptOpen: Boolean = false,
+        /** The engine is showing a Skip Intro / Skip Recap chip. */
+        val skipVisible: Boolean = false,
+        /** `"intro"` / `"recap"` while the engine offers to undo an auto/manual skip; else null. */
+        val skipUndoKind: String? = null,
+        /** Monotonic Undo offer sequence from the engine, used to bind phone Undo taps. */
+        val skipUndoSeq: Int = 0,
+        /** Bitmask of segment kinds (`1 << kind.ordinal`) currently consumed/dismissed in the engine. */
+        val skipConsumedMask: Int = 0,
+        /** Playback session ID this overlay snapshot belongs to, when reported by the engine. */
+        val playbackId: String? = null,
     ) : EngineCommand
     data class SetNavSound(val sound: NavSound) : EngineCommand
     data object ReconnectBrain : EngineCommand
@@ -193,6 +210,8 @@ sealed interface EngineCommand {
     data object ClearCache : EngineCommand
     data object ResetSettings : EngineCommand
     data class CaptionSafeRect(val rect: dev.bread.velvet.CaptionSafeRect) : EngineCommand
+    data class RemoveHistory(val mediaId: String) : EngineCommand
+    data class RestoreHistory(val removalId: String, val mediaId: String) : EngineCommand
     data object StopPlayback : EngineCommand
     data object Exit : EngineCommand
 
@@ -268,7 +287,12 @@ sealed interface EngineCommand {
                 "playback_play" -> PlaybackPlay
                 "seek" -> o.doubleOrNull("secs")?.let {
                     // Absolute by default. A negative position is meaningless, so it is a skip.
-                    Seek(it, o.optBoolean("relative", false) || it < 0)
+                    Seek(
+                        secs = it,
+                        relative = o.optBoolean("relative", false) || it < 0,
+                        playbackId = o.str("playback_id")?.takeIf { p -> p.isNotEmpty() },
+                        source = o.str("source")?.takeIf { s -> s.isNotEmpty() },
+                    )
                 }
                 "cycle_audio" -> CycleAudio
                 "cycle_subtitle" -> CycleSubtitle
@@ -294,11 +318,12 @@ sealed interface EngineCommand {
                 "set_playback_settings" -> SetPlaybackSettings(
                     audioOutput = AudioOutputSetting.fromWire(o.str("audio_output")) ?: AudioOutputSetting.AUTO,
                     volumeLeveling = o.optBoolean("volume_leveling", false),
-                    audioLang = AudioLanguagePref.fromWire(o.str("audio_lang")) ?: AudioLanguagePref.DEVICE_DEFAULT,
+                    audioLang = AudioLanguagePref.fromWire(o.str("audio_lang")) ?: AudioLanguagePref.ORIGINAL,
                     seekStep = SeekStep.fromSecs(o.intOrNull("seek_step_secs")) ?: SeekStep.DEFAULT,
                     instantTrailer = o.optBoolean("instant_trailer", false),
                     autoPlayNext = o.optBoolean("auto_play_next", true),
                     reducedMotion = o.optBoolean("reduced_motion", false),
+                    skipSegments = SkipSegmentsMode.fromWire(o.str("skip_segments")),
                 )
                 "load_playback_season" -> {
                     val id = o.str("media_id")?.takeIf { it.isNotEmpty() }
@@ -324,6 +349,12 @@ sealed interface EngineCommand {
                     upNextVisible = o.optBoolean("up_next_visible", false),
                     postEpisodeActive = o.optBoolean("post_episode_active", false),
                     resumePromptOpen = o.optBoolean("resume_prompt_open", false),
+                    skipVisible = o.optBoolean("skip_visible", false),
+                    skipUndoKind = o.str("skip_undo_kind")?.trim()?.lowercase()
+                        ?.takeIf { MkvChapterReader.SegmentKind.fromWire(it) != null },
+                    skipUndoSeq = o.intOrNull("skip_undo_seq") ?: 0,
+                    skipConsumedMask = o.intOrNull("skip_consumed_mask") ?: 0,
+                    playbackId = o.str("playback_id")?.takeIf { p -> p.isNotEmpty() },
                 )
                 "set_nav_sound" -> SetNavSound(
                     sound = NavSound.fromWire(o.str("sound")) ?: NavSound.DEFAULT,
@@ -342,6 +373,12 @@ sealed interface EngineCommand {
                         hidden = o.optBoolean("hidden", false),
                     ),
                 )
+                "remove_history" -> o.str("media_id")?.let { RemoveHistory(it) }
+                "restore_history" -> {
+                    val removalId = o.str("removal_id")
+                    val mediaId = o.str("media_id")
+                    if (removalId == null || mediaId == null) null else RestoreHistory(removalId, mediaId)
+                }
                 "stop" -> StopPlayback
                 "exit" -> Exit
                 else -> null
@@ -377,13 +414,22 @@ sealed interface RemoteCommand {
 
     data class Control(val action: PlaybackAction, val seekSecs: Double?) : RemoteCommand
     data class SearchText(val query: String) : RemoteCommand
+    data class HistoryRemoved(val mediaId: String) : RemoteCommand
+
+    /** `velvet_proto::RemoteEvent::SkipSegment`: accept the TV's current [SkipOffer]. */
+    data class SkipSegment(val playbackId: String, val offerId: String) : RemoteCommand
 
     companion object {
         /** Returns null for other devices' commands and for events a TV only ever sends. */
         fun parse(json: String, deviceId: String): RemoteCommand? {
             val o = parseObject(json) ?: return null
+            val type = o.str("type")
+            // Broadcast event from the brain: applies to every connected TV, no target_device_id.
+            if (type == "history_removed") {
+                return o.str("media_id")?.let { HistoryRemoved(it) }
+            }
             if (o.str("target_device_id") != deviceId) return null
-            return when (o.str("type")) {
+            return when (type) {
                 "dpad" -> DpadAction.fromWire(o.str("action"))?.let { Dpad(it, o.optBoolean("repeat", false)) }
                 "play_media" -> o.str("media_id")?.let {
                     PlayMedia(it, o.intOrNull("season"), o.intOrNull("episode"), o.str("stream_id"))
@@ -392,6 +438,11 @@ sealed interface RemoteCommand {
                     Control(it, o.doubleOrNull("seek_secs"))
                 }
                 "search_text" -> if (o.isNull("query")) null else SearchText(o.optString("query"))
+                "skip_segment" -> {
+                    val playbackId = o.str("playback_id")
+                    val offerId = o.str("offer_id")
+                    if (playbackId == null || offerId == null) null else SkipSegment(playbackId, offerId)
+                }
                 else -> null
             }
         }
@@ -454,6 +505,57 @@ object MediaIds {
         // The brain may describe an anime as a plain series.
         if (requestedId.startsWith("anime:")) alias.put("kind", "anime")
         return alias
+    }
+
+    /**
+     * All local index keys that refer to the same title as [mediaId] (including `series:` /
+     * `anime:` / `tv:` aliases for episodic titles, and TMDb-id forms when known).
+     */
+    fun aliasKeys(mediaId: String, tmdbId: Long? = null): Set<String> {
+        val out = LinkedHashSet<String>()
+        val trimmed = mediaId.trim()
+        if (trimmed.isEmpty()) return out
+        out += trimmed
+        val normalized = normalize(trimmed)
+        out += normalized
+        val colon = normalized.indexOf(':')
+        val prefix = if (colon > 0) normalized.substring(0, colon) else null
+        val raw = if (colon > 0 && colon + 1 < normalized.length) normalized.substring(colon + 1) else null
+        val episodic = prefix == "series" || prefix == "anime"
+        if (episodic) {
+            if (raw != null) {
+                out += "series:$raw"
+                out += "anime:$raw"
+                out += "tv:$raw"
+            }
+            if (tmdbId != null && tmdbId > 0) {
+                out += "series:$tmdbId"
+                out += "anime:$tmdbId"
+                out += "tv:$tmdbId"
+            }
+        } else if (prefix == "movie") {
+            if (tmdbId != null && tmdbId > 0) {
+                out += "movie:$tmdbId"
+            }
+        }
+        return out
+    }
+
+    /**
+     * Canonical title key for serializing mutations (progress posts vs. history removal) on the
+     * same title: `movie:<raw>` for movies, `show:<raw>` for `series:` / `anime:` / `tv:`.
+     */
+    fun canonicalTitleKey(mediaId: String, tmdbId: Long? = null): String {
+        val normalized = normalize(mediaId.trim())
+        val ref = MediaRef.parse(normalized)
+        val resolvedTmdb = tmdbId?.takeIf { it > 0 } ?: ref.tmdbId
+        val raw = normalized.substringAfter(':', "").takeIf { it.isNotEmpty() }
+        return when {
+            ref.kind == "movie" -> "movie:${resolvedTmdb ?: raw ?: normalized}"
+            resolvedTmdb != null -> "show:$resolvedTmdb"
+            raw != null -> "show:$raw"
+            else -> normalized
+        }
     }
 }
 
@@ -527,6 +629,47 @@ object EnginePayloads {
             .put("active_season", season)
             .put("episodes", seasonResponse.optJSONArray("episodes") ?: JSONArray())
             .toString()
+
+    fun historyRemoveSuccess(mediaId: String, removalId: String, removedRows: Int): String = JSONObject()
+        .put("action", "remove")
+        .put("ok", true)
+        .put("media_id", mediaId)
+        .put("removal_id", removalId)
+        .put("removed_rows", removedRows)
+        .toString()
+
+    fun historyRemoveFailure(mediaId: String): String = JSONObject()
+        .put("action", "remove")
+        .put("ok", false)
+        .put("media_id", mediaId)
+        .toString()
+
+    fun historyRestoreSuccess(
+        mediaId: String,
+        removalId: String,
+        restoredRows: Int,
+        latestProgress: JSONObject?,
+    ): String = JSONObject()
+        .put("action", "restore")
+        .put("ok", true)
+        .put("media_id", mediaId)
+        .put("removal_id", removalId)
+        .put("restored_rows", restoredRows)
+        .put("latest_progress", latestProgress ?: JSONObject.NULL)
+        .toString()
+
+    fun historyRestoreFailure(mediaId: String, removalId: String): String = JSONObject()
+        .put("action", "restore")
+        .put("ok", false)
+        .put("media_id", mediaId)
+        .put("removal_id", removalId)
+        .toString()
+
+    fun historyExternalRemove(mediaId: String): String = JSONObject()
+        .put("action", "external_remove")
+        .put("ok", true)
+        .put("media_id", mediaId)
+        .toString()
 }
 
 object StreamPayloads {
@@ -666,6 +809,77 @@ object StreamPayloads {
             ?.takeIf { BrainUrls.isHttp(it) }
 
     /**
+     * Picks up to [maxFallbacks] ranked fallback candidates after [primary], skipping duplicates
+     * that resolve to the same stream (matching `id`, `direct_url`, or `(info_hash, debrid_provider)`).
+     * Different scrapers (`torz`, `torrentio`, `comet`) routinely return the exact same torrent hash
+     * under different candidate IDs (and with or without `file_idx`), so deduplicating only by `id`
+     * wastes fallback attempts retrying the same failing file.
+     */
+    fun selectAutoPlayFallbacks(
+        primary: JSONObject?,
+        candidates: List<JSONObject>,
+        maxFallbacks: Int,
+    ): List<JSONObject> {
+        if (maxFallbacks <= 0) return emptyList()
+        val seenIds = HashSet<String>()
+        val seenUrls = HashSet<String>()
+        val seenBareHashes = HashSet<String>()
+        val seenHashFileIndices = HashMap<String, MutableSet<Int>>()
+
+        fun baseHashKey(candidate: JSONObject): String? {
+            val hash = candidate.str("info_hash")?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+                ?: return null
+            val debrid = candidate.str("debrid_provider")?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            return "$debrid:$hash"
+        }
+
+        fun directUrlKey(candidate: JSONObject): String? =
+            candidate.str("direct_url")?.trim()?.takeIf { it.isNotEmpty() }
+
+        fun isDuplicateHash(candidate: JSONObject): Boolean {
+            val base = baseHashKey(candidate) ?: return false
+            val fileIdx = candidate.intOrNull("file_idx")
+            if (fileIdx == null) {
+                // An untargeted candidate duplicates any earlier untargeted candidate or
+                // default-file (`file_idx == 0`) candidate on the same (debrid, info_hash).
+                return base in seenBareHashes || (seenHashFileIndices[base]?.contains(0) == true)
+            }
+            if (seenHashFileIndices[base]?.contains(fileIdx) == true) return true
+            // Cross-scraper duplicates on single-file torrents commonly pair one scraper with no
+            // `file_idx` and another with `file_idx == 0`; distinct explicit non-zero indices in a
+            // multi-file torrent refer to different files and must NOT be dropped.
+            return fileIdx == 0 && base in seenBareHashes
+        }
+
+        fun record(candidate: JSONObject) {
+            candidate.str("id")?.let { seenIds.add(it) }
+            directUrlKey(candidate)?.let { seenUrls.add(it) }
+            val base = baseHashKey(candidate) ?: return
+            val fileIdx = candidate.intOrNull("file_idx")
+            if (fileIdx == null) {
+                seenBareHashes.add(base)
+            } else {
+                seenHashFileIndices.getOrPut(base) { HashSet() }.add(fileIdx)
+            }
+        }
+
+        if (primary != null) record(primary)
+
+        val picked = ArrayList<JSONObject>(maxFallbacks)
+        for (candidate in candidates) {
+            if (picked.size >= maxFallbacks) break
+            val id = candidate.str("id") ?: continue
+            val url = directUrlKey(candidate)
+            if (id in seenIds || (url != null && url in seenUrls) || isDuplicateHash(candidate)) {
+                continue
+            }
+            record(candidate)
+            picked.add(candidate)
+        }
+        return picked
+    }
+
+    /**
      * Best available release filename for subtitle matching: prefers the debrid-resolved file
      * name from `/api/v1/streams/play`, then the candidate's `filename`, then the first line
      * of `raw_title`. Returns null when none is non-blank.
@@ -688,7 +902,13 @@ data class PlayContext(
     val season: Int?,
     val episode: Int?,
     val item: JSONObject?,
+    val originalLanguage: String? = null,
 ) {
+    /** Upgrades [originalLanguage] when Brain hydration supplies a valid language tag. */
+    fun withOriginalLanguage(lang: String?): PlayContext {
+        val normalized = TrackCatalog.normalizeLanguageTag(lang) ?: return this
+        return if (normalized == originalLanguage) this else copy(originalLanguage = normalized)
+    }
     val subtitle: String?
         get() = if (season != null && episode != null) "S$season · E$episode" else null
 
@@ -736,6 +956,7 @@ data class PlayContext(
             .apply {
                 if (!preferredAudioLang.isNullOrBlank()) put("preferred_audio_lang", preferredAudioLang)
                 if (!preferredSubtitleLang.isNullOrBlank()) put("preferred_subtitle_lang", preferredSubtitleLang)
+                if (!originalLanguage.isNullOrBlank()) put("original_language", originalLanguage)
             }
     }
 
@@ -763,6 +984,8 @@ data class PlayContext(
             val kind = item?.str("kind") ?: MediaRef.parse(mediaId).kind
             val progress = item?.optJSONObject("progress")
             val episodic = kind != "movie"
+            val origLang = TrackCatalog.normalizeLanguageTag(item?.str("original_language"))
+                ?: if (kind == "anime" || mediaId.startsWith("anime:")) "ja" else null
             return PlayContext(
                 mediaId = mediaId,
                 kind = kind,
@@ -770,6 +993,7 @@ data class PlayContext(
                 season = season ?: if (episodic) progress?.intOrNull("season") ?: 1 else null,
                 episode = episode ?: if (episodic) progress?.intOrNull("episode") ?: 1 else null,
                 item = item,
+                originalLanguage = origLang,
             )
         }
     }
@@ -813,6 +1037,12 @@ class EpisodeProgress {
         return context.copy(item = item.put("progress", known))
     }
 
+    /** Purges all cached per-episode progress for a show. */
+    fun forget(tmdbId: Long?) {
+        if (tmdbId == null) return
+        byEpisode.keys.removeAll { it.first == tmdbId }
+    }
+
     fun clear() = byEpisode.clear()
 
     private fun playedAt(progress: JSONObject): Instant = try {
@@ -824,6 +1054,194 @@ class EpisodeProgress {
     companion object {
         fun tmdbIdOf(context: PlayContext): Long? =
             context.item?.optJSONObject("ids")?.longOrNull("tmdb") ?: MediaRef.parse(context.mediaId).tmdbId
+    }
+}
+
+/**
+ * Pure-JVM helper for keeping local title indexes, per-episode progress, and [ResponseCache]
+ * consistent when watch history is removed or restored, preventing stale progress resurrection
+ * across `series:` / `anime:` / `tv:` aliases.
+ */
+object LocalHistoryCleaner {
+    data class ResolvedTarget(
+        val kind: String,
+        val tmdbId: Long?,
+        val aliases: Set<String>,
+        val titleTag: String,
+        val canonicalKey: String,
+    )
+
+    fun resolveTarget(
+        mediaId: String,
+        mediaIndex: Map<String, JSONObject>,
+        browsedItems: Map<String, JSONObject>,
+        searchItems: List<JSONObject> = emptyList(),
+    ): ResolvedTarget {
+        val ref = MediaRef.parse(mediaId)
+        val initialAliases = MediaIds.aliasKeys(mediaId, ref.tmdbId)
+        val existing = initialAliases.firstNotNullOfOrNull { mediaIndex[it] ?: browsedItems[it] }
+            ?: searchItems.firstOrNull { item -> item.str("id")?.let { it in initialAliases } == true }
+        val kind = existing?.str("kind") ?: ref.kind
+        val tmdbId = existing?.optJSONObject("ids")?.longOrNull("tmdb") ?: ref.tmdbId
+        val aliases = MediaIds.aliasKeys(mediaId, tmdbId)
+        val titleTag = ResponseCache.titleTag(kind, tmdbId, mediaId)
+        val canonicalKey = MediaIds.canonicalTitleKey(mediaId, tmdbId)
+        return ResolvedTarget(kind, tmdbId, aliases, titleTag, canonicalKey)
+    }
+
+    private fun matchesItem(
+        key: String?,
+        item: JSONObject,
+        target: ResolvedTarget,
+    ): Boolean {
+        if (key != null && key in target.aliases) return true
+        val id = item.str("id")
+        if (id != null && (id in target.aliases || MediaIds.normalize(id) in target.aliases)) return true
+        val targetTmdb = target.tmdbId ?: return false
+        val itemRef = id?.let { MediaRef.parse(it) }
+        val itemKind = item.str("kind") ?: itemRef?.kind ?: return false
+        val sameCategory = (target.kind == "movie") == (itemKind == "movie")
+        if (!sameCategory) return false
+        val itemTmdb = item.optJSONObject("ids")?.longOrNull("tmdb") ?: itemRef?.tmdbId
+        return itemTmdb == targetTmdb
+    }
+
+    fun clearLocalProgress(
+        mediaId: String,
+        mediaIndex: MutableMap<String, JSONObject>,
+        browsedItems: MutableMap<String, JSONObject>,
+        searchResults: JSONArray?,
+        episodeProgress: EpisodeProgress,
+        responses: ResponseCache,
+    ): ResolvedTarget {
+        val searchItems = searchResults?.objects().orEmpty()
+        val target = resolveTarget(mediaId, mediaIndex, browsedItems, searchItems)
+        for ((key, item) in mediaIndex) {
+            if (matchesItem(key, item, target)) item.remove("progress")
+        }
+        for ((key, item) in browsedItems) {
+            if (matchesItem(key, item, target)) item.remove("progress")
+        }
+        for (item in searchItems) {
+            if (matchesItem(null, item, target)) item.remove("progress")
+        }
+        if (target.kind != "movie") {
+            episodeProgress.forget(target.tmdbId)
+        }
+        responses.invalidate(target.titleTag)
+        if (target.tmdbId == null && target.kind != "movie") {
+            for (alias in target.aliases) {
+                if (alias != target.titleTag) responses.invalidate(alias)
+            }
+        }
+        return target
+    }
+
+    fun restoreLocalProgress(
+        mediaId: String,
+        latestProgress: JSONObject?,
+        mediaIndex: MutableMap<String, JSONObject>,
+        browsedItems: MutableMap<String, JSONObject>,
+        searchResults: JSONArray?,
+        episodeProgress: EpisodeProgress,
+        responses: ResponseCache,
+    ): ResolvedTarget {
+        val searchItems = searchResults?.objects().orEmpty()
+        val target = resolveTarget(mediaId, mediaIndex, browsedItems, searchItems)
+        if (latestProgress != null) {
+            for ((key, item) in mediaIndex) {
+                if (matchesItem(key, item, target)) item.put("progress", latestProgress)
+            }
+            for ((key, item) in browsedItems) {
+                if (matchesItem(key, item, target)) item.put("progress", latestProgress)
+            }
+            for (item in searchItems) {
+                if (matchesItem(null, item, target)) item.put("progress", latestProgress)
+            }
+            if (target.kind != "movie") {
+                episodeProgress.remember(
+                    target.tmdbId,
+                    latestProgress.intOrNull("season"),
+                    latestProgress.intOrNull("episode"),
+                    latestProgress,
+                )
+            }
+        }
+        responses.invalidate(target.titleTag)
+        if (target.tmdbId == null && target.kind != "movie") {
+            for (alias in target.aliases) {
+                if (alias != target.titleTag) responses.invalidate(alias)
+            }
+        }
+        return target
+    }
+}
+
+/**
+ * Serializes history removal behind any in-flight `postProgress` for the same canonical title key
+ * (`movie:<raw>` or `show:<raw>`), so a late progress post can never race and resurrect a removal.
+ * Main thread only.
+ */
+class ProgressRemovalGate {
+    private val inFlightCounts = HashMap<String, Int>()
+    private val pendingRemovals = HashMap<String, ArrayDeque<() -> Unit>>()
+    private val pendingAllWaiters = ArrayDeque<() -> Unit>()
+
+    fun onProgressStarted(canonicalKey: String) {
+        inFlightCounts[canonicalKey] = (inFlightCounts[canonicalKey] ?: 0) + 1
+    }
+
+    fun onProgressFinished(canonicalKey: String) {
+        val current = inFlightCounts[canonicalKey] ?: return
+        if (current <= 1) {
+            inFlightCounts.remove(canonicalKey)
+            val waiters = pendingRemovals.remove(canonicalKey)
+            if (waiters != null) {
+                while (waiters.isNotEmpty()) {
+                    waiters.removeFirst().invoke()
+                }
+            }
+        } else {
+            inFlightCounts[canonicalKey] = current - 1
+        }
+        if (inFlightCounts.isEmpty() && pendingAllWaiters.isNotEmpty()) {
+            val allWaiters = ArrayList(pendingAllWaiters)
+            pendingAllWaiters.clear()
+            for (action in allWaiters) action()
+        }
+    }
+
+    fun runAfterProgress(canonicalKey: String, action: () -> Unit) {
+        if ((inFlightCounts[canonicalKey] ?: 0) > 0) {
+            pendingRemovals.getOrPut(canonicalKey) { ArrayDeque() }.addLast(action)
+        } else {
+            action()
+        }
+    }
+
+    /**
+     * Runs [action] immediately if no progress write is in flight, or once all currently in-flight
+     * progress writes finish (used to prevent `history_*` feed reloads from racing `POST /progress`).
+     */
+    fun runAfterAllProgress(action: () -> Unit) {
+        if (inFlightCounts.isEmpty()) {
+            action()
+        } else {
+            pendingAllWaiters.addLast(action)
+        }
+    }
+
+    fun hasInFlight(canonicalKey: String): Boolean = (inFlightCounts[canonicalKey] ?: 0) > 0
+
+    fun hasAnyInFlight(): Boolean = inFlightCounts.isNotEmpty()
+
+    fun hasPendingRemoval(canonicalKey: String): Boolean =
+        pendingRemovals[canonicalKey]?.isNotEmpty() == true
+
+    fun clear() {
+        inFlightCounts.clear()
+        pendingRemovals.clear()
+        pendingAllWaiters.clear()
     }
 }
 
@@ -975,6 +1393,25 @@ object PlaybackErrors {
             .trim()
 }
 
+/**
+ * `velvet_proto::SkipOffer`: what the phone remote may accept with a `skip_segment` event.
+ * [offerId] pins the exact segment (or undo) so a stale tap never skips the wrong thing.
+ */
+data class SkipOffer(
+    val playbackId: String,
+    val offerId: String,
+    val kind: String,
+    val label: String,
+    val isUndo: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("playback_id", playbackId)
+        .put("offer_id", offerId)
+        .put("kind", kind)
+        .put("label", label)
+        .apply { if (isUndo) put("is_undo", true) }
+}
+
 /** `velvet_proto::RemoteEvent::DeviceState` and the key that decides when it is resent. */
 object DeviceStates {
     fun build(
@@ -1004,6 +1441,8 @@ object DeviceStates {
         nextEpisode: String? = null,
         audioTrack: String? = null,
         subtitleTrack: String? = null,
+        skipOffer: SkipOffer? = null,
+        playbackId: String? = null,
     ): JSONObject = JSONObject()
         .put("media_id", mediaId)
         .put("title", title)
@@ -1013,9 +1452,11 @@ object DeviceStates {
         .put("paused", paused)
         .put("stream_badge", badge)
         .apply {
+            if (!playbackId.isNullOrBlank()) put("playback_id", playbackId)
             if (!nextEpisode.isNullOrBlank()) put("next_episode", nextEpisode)
             if (!audioTrack.isNullOrBlank()) put("audio_track", audioTrack)
             if (!subtitleTrack.isNullOrBlank()) put("subtitle_track", subtitleTrack)
+            if (skipOffer != null) put("skip_offer", skipOffer.toJson())
         }
 
     /** A change in any of these goes out at once; otherwise the periodic tick carries it. */
@@ -1029,7 +1470,10 @@ object DeviceStates {
         nextEpisode: String? = null,
         audioTrack: String? = null,
         subtitleTrack: String? = null,
-    ): String = "$screen|$paused|$title|$badge|${durationSecs.toInt()}|${telemetry?.changeKey}|${nextEpisode.orEmpty()}|$audioTrack|$subtitleTrack"
+        skipOffer: SkipOffer? = null,
+        playbackId: String? = null,
+    ): String = "$screen|$paused|$title|$badge|${durationSecs.toInt()}|${telemetry?.changeKey}|${playbackId.orEmpty()}|${nextEpisode.orEmpty()}|$audioTrack|$subtitleTrack" +
+        (if (skipOffer != null) "|${skipOffer.playbackId}|${skipOffer.offerId}" else "")
 }
 
 /**

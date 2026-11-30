@@ -401,3 +401,82 @@ test "settings screen and pairing modal emit balanced layout and QR element" {
     try std.testing.expect(saw_spaced_code);
     try std.testing.expect(saw_reload);
 }
+
+test "detail sheet worst-case 6-action episodic layout fits cleanly within left column vertical budget" {
+    const alloc = std.testing.allocator;
+    const a = try atlas();
+    defer a.deinit();
+    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
+    defer ui.deinit();
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    app.clock.setFixedDate(20, 42, 2026, 11, 29, 0);
+
+    var genres = [_][]u8{ @constCast("Drama"), @constCast("Mystery"), @constCast("Sci-Fi") };
+    var ep_item = core.types.MediaItem{
+        .id = @constCast("series:77001"),
+        .ids = .{ .tmdb = 77001 },
+        .kind = .series,
+        .title = @constCast("The Glass Coast"),
+        .year = 2024,
+        .certification = @constCast("TV-MA"),
+        .overview = @constCast("A lighthouse keeper's daughter returns to a coastal town where every low tide uncovers another piece of a decades-old mystery."),
+        .genres = &genres,
+        .director = @constCast("Elena Vance"),
+        .trailer_youtube_key = @constCast("yt1"),
+        .progress = .{ .season = 1, .episode = 6, .position_secs = 1200, .duration_secs = 2880, .percent = 41.0, .watched = false },
+    };
+    app.openDetail(&ep_item);
+    app.onDpad(.down); // From Beginning
+    app.onDpad(.down); // Trailer Sound
+    app.onDpad(.down); // Remove from History (index 5)
+
+    const cmds = ui.layout(&app);
+    try scissorBalance(cmds);
+
+    // Every left-column text element (above hints y=1004) must sit cleanly inside y <= 980.
+    var arr = cmds;
+    var i: i32 = 0;
+    var saw_remove_btn = false;
+    var saw_caption = false;
+    var saw_ok_remove_hint = false;
+    while (i < cmds.length) : (i += 1) {
+        const c = clay.Clay_RenderCommandArray_Get(&arr, i);
+        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_TEXT) {
+            const bb = c.*.boundingBox;
+            const t = c.*.renderData.text.stringContents;
+            const s = t.chars[0..@intCast(t.length)];
+            if (bb.x < 650 and bb.y < 1000) {
+                try std.testing.expect(bb.y + bb.height <= 982.0);
+            }
+            if (std.mem.eql(u8, s, "Remove from History")) saw_remove_btn = true;
+            if (std.mem.indexOf(u8, s, "Continue Watching") != null) saw_caption = true;
+            if (bb.y >= 1000 and std.mem.eql(u8, s, "Remove")) saw_ok_remove_hint = true;
+        }
+    }
+    try std.testing.expect(saw_remove_btn);
+    try std.testing.expect(saw_caption);
+    try std.testing.expect(saw_ok_remove_hint);
+
+    // Transition to in-place Undo state and verify balanced layout + Undo button + Champagne status line.
+    app.onDpad(.select);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"series:77001\",\"removal_id\":\"rm-7\",\"removed_rows\":12}");
+    const undo_cmds = ui.layout(&app);
+    try scissorBalance(undo_cmds);
+    var uarr = undo_cmds;
+    var j: i32 = 0;
+    var saw_undo = false;
+    var saw_removed_rows = false;
+    while (j < undo_cmds.length) : (j += 1) {
+        const c = clay.Clay_RenderCommandArray_Get(&uarr, j);
+        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_TEXT) {
+            const t = c.*.renderData.text.stringContents;
+            const s = t.chars[0..@intCast(t.length)];
+            if (std.mem.eql(u8, s, "Undo")) saw_undo = true;
+            if (std.mem.eql(u8, s, "Removed from History · 12 episodes cleared")) saw_removed_rows = true;
+        }
+    }
+    try std.testing.expect(saw_undo);
+    try std.testing.expect(saw_removed_rows);
+    while (app.popCommand()) |cmd| alloc.free(cmd);
+}

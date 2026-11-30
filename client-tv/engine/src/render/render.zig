@@ -73,6 +73,8 @@ const ScrubLocs = struct {
     uAccentRgb: gl.GLint = -1,
     uAlpha: gl.GLint = -1,
     uThin: gl.GLint = -1,
+    uSkipSpan0: gl.GLint = -1,
+    uSkipSpan1: gl.GLint = -1,
 };
 const IconLocs = struct {
     uRect: gl.GLint = -1,
@@ -985,6 +987,8 @@ pub const GlesRenderer = struct {
         setLoc3f(self.loc_scrub.uAccentRgb, sb.accent_rgb.r, sb.accent_rgb.g, sb.accent_rgb.b);
         setLoc1f(self.loc_scrub.uAlpha, sb.alpha);
         setLoc1f(self.loc_scrub.uThin, if (sb.thin) 1.0 else 0.0);
+        setLoc4f(self.loc_scrub.uSkipSpan0, sb.skip_spans[0][0], sb.skip_spans[0][1], sb.skip_spans[1][0], sb.skip_spans[1][1]);
+        setLoc4f(self.loc_scrub.uSkipSpan1, sb.skip_spans[2][0], sb.skip_spans[2][1], sb.skip_spans[3][0], sb.skip_spans[3][1]);
         self.drawTriangles(6);
     }
 

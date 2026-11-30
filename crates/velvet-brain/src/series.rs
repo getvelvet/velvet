@@ -43,6 +43,8 @@ pub(crate) struct CachedFeedPage {
 #[derive(Debug, Deserialize)]
 struct TmdbShowSummary {
     #[serde(default)]
+    original_language: Option<String>,
+    #[serde(default)]
     seasons: Vec<TmdbSeasonEntry>,
 }
 
@@ -159,6 +161,12 @@ fn cat(id: &str, label: &str, group: &str, section: &str) -> DiscoveryCategory {
 }
 
 pub fn feed_meta(feed: &str) -> (String, String) {
+    match feed {
+        "history_movies" => return ("History".into(), "movies".into()),
+        "history_tv" => return ("History".into(), "tv".into()),
+        "history_anime" => return ("History".into(), "anime".into()),
+        _ => {}
+    }
     if let Some(c) = discovery_catalog().categories.iter().find(|c| c.id == feed) {
         return (c.label.clone(), c.section.clone());
     }
@@ -179,6 +187,9 @@ pub async fn fetch_feed_page(
 ) -> Result<FeedPageResponse> {
     let page = page.max(1);
     let (title, section) = feed_meta(feed);
+    if matches!(feed, "history_movies" | "history_tv" | "history_anime") {
+        return fetch_history_feed_page(state, feed, &section, page).await;
+    }
     let is_boxoffice = feed.eq_ignore_ascii_case("boxoffice_movies");
     // Box office is a single top-10 list: later pages would repeat page 1.
     if is_boxoffice && page > 1 {
@@ -227,6 +238,80 @@ pub async fn fetch_feed_page(
         feed: feed.into(),
         title,
         section,
+        page,
+        has_more,
+        items,
+    })
+}
+
+const HISTORY_PAGE_SIZE: usize = 30;
+const HISTORY_SYNC_HYDRATE_LIMIT: usize = 12;
+
+/// Live per-user Watch History feed page. Never written to `brain_kv` or
+/// `remember_feed_page` so removes, restores, and plays reflect immediately.
+async fn fetch_history_feed_page(
+    state: &Arc<BrainState>,
+    feed: &str,
+    section: &str,
+    page: u32,
+) -> Result<FeedPageResponse> {
+    let (mut items, has_more) = state
+        .db
+        .history_items(section, page, HISTORY_PAGE_SIZE)
+        .await?;
+
+    let unhydrated: Vec<(usize, String, MediaKind, u64)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            if item.poster_path.is_none()
+                && let Some(tmdb_id) = item.ids.tmdb
+            {
+                Some((idx, item.id.clone(), item.kind, tmdb_id))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if !unhydrated.is_empty() {
+        let sync_count = unhydrated.len().min(HISTORY_SYNC_HYDRATE_LIMIT);
+        let has_remainder = unhydrated.len() > sync_count;
+        let sync_batch = unhydrated.into_iter().take(sync_count);
+        let hydrated = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            futures::stream::iter(sync_batch.map(|(idx, id, kind, tmdb_id)| async move {
+                (idx, state.hydrate_media_item(&id, kind, Some(tmdb_id)).await)
+            }))
+            .buffer_unordered(4)
+            .collect::<Vec<_>>(),
+        )
+        .await;
+        let timed_out = match hydrated {
+            Ok(results) => {
+                for (idx, maybe_item) in results {
+                    if let Some(mut fresh) = maybe_item {
+                        fresh.progress = items[idx].progress.clone();
+                        items[idx] = fresh;
+                    }
+                }
+                false
+            }
+            Err(_) => true,
+        };
+        if (has_remainder || timed_out) && state.try_begin_job("hydrate:history") {
+            let bg_state = state.clone();
+            tokio::spawn(async move {
+                bg_state.run_history_hydration().await;
+                bg_state.end_job("hydrate:history");
+            });
+        }
+    }
+
+    Ok(FeedPageResponse {
+        feed: feed.into(),
+        title: "History".into(),
+        section: section.into(),
         page,
         has_more,
         items,
@@ -320,6 +405,9 @@ async fn fill_missing_art(state: &Arc<BrainState>, items: Vec<MediaItem>) -> Vec
             if item.ids.imdb.is_none() {
                 item.ids.imdb = source.ids.imdb;
             }
+            if item.original_language.is_none() {
+                item.original_language = source.original_language;
+            }
         }
         item
     }))
@@ -337,7 +425,7 @@ pub async fn fetch_series_detail(
     }
 
     // 1. Hydrate show metadata (with IMDb ID, clearlogo, trailer) if needed
-    let item = load_or_fetch_show_item(state, tmdb_id).await?;
+    let mut item = load_or_fetch_show_item(state, tmdb_id).await?;
 
     // 2. Fetch TMDb show summary (seasons list), cached in brain_kv
     let show_raw = fetch_tmdb_cached(
@@ -350,6 +438,15 @@ pub async fn fetch_series_detail(
     .await?;
     let show: TmdbShowSummary =
         serde_json::from_str(&show_raw).context("failed to parse TMDb show seasons JSON")?;
+    if item.original_language.is_none()
+        && let Some(lang) = show
+            .original_language
+            .as_deref()
+            .and_then(crate::subtitles::normalize_lang_code)
+    {
+        item.original_language = Some(lang);
+        let _ = state.db.upsert_catalog_item(&item).await;
+    }
 
     // 3. Load all per-episode progress rows (anime finishes at 88%) and
     //    deduplicate across `series:<id>` / `anime:<id>` aliases once so
@@ -1181,6 +1278,7 @@ mod tests {
             backdrop_path: None,
             clearlogo_path: None,
             trailer_youtube_key: None,
+            original_language: None,
             palette: Default::default(),
             progress: None,
         };
@@ -1230,11 +1328,148 @@ mod tests {
             backdrop_path: None,
             clearlogo_path: None,
             trailer_youtube_key: None,
+            original_language: None,
             palette: Default::default(),
             progress: None,
         };
         let out = dedupe_by_id(vec![make("movie:1"), make("movie:2"), make("movie:1")]);
         let ids: Vec<&str> = out.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["movie:1", "movie:2"]);
+    }
+
+    #[tokio::test]
+    async fn history_feeds_bypass_brain_kv_and_memory_cache_and_paginate() {
+        use chrono::TimeZone;
+
+        assert_eq!(feed_meta("history_movies"), ("History".into(), "movies".into()));
+        assert_eq!(feed_meta("history_tv"), ("History".into(), "tv".into()));
+        assert_eq!(feed_meta("history_anime"), ("History".into(), "anime".into()));
+
+        let (state, dir) = test_state("history-feeds", None).await;
+
+        // Pre-seed a bogus cached page in both brain_kv and memory memo to prove history bypasses both.
+        let bogus_key = format!("{FEED_PAGE_CACHE_VERSION}:history_movies:1");
+        let bogus = CachedFeedPage {
+            has_more: false,
+            items: vec![MediaItem {
+                id: "movie:999999".into(),
+                ids: Default::default(),
+                kind: MediaKind::Movie,
+                title: "Stale Cache".into(),
+                year: None,
+                premiered: None,
+                overview: String::new(),
+                rating: None,
+                mdblist_score: None,
+                runtime_mins: None,
+                certification: None,
+                director: None,
+                original_language: None,
+                genres: Vec::new(),
+                poster_path: None,
+                landscape_path: None,
+                backdrop_path: None,
+                clearlogo_path: None,
+                trailer_youtube_key: None,
+                palette: Default::default(),
+                progress: None,
+            }],
+        };
+        state
+            .db
+            .kv_set(&bogus_key, &serde_json::to_string(&bogus).unwrap())
+            .await
+            .unwrap();
+        state.remember_feed_page(&bogus_key, Arc::new(bogus), Utc::now());
+
+        // Seed 32 qualifying movies + 1 TV show + 1 anime show.
+        let mut batch = Vec::new();
+        for i in 1..=32u32 {
+            let day = (i % 28) + 1;
+            let hour = i / 28;
+            batch.push(WatchProgress {
+                media_id: format!("movie:{i}"),
+                kind: MediaKind::Movie,
+                title: format!("Film {i}"),
+                season: None,
+                episode: None,
+                position_secs: 3000.0,
+                duration_secs: Some(6000.0),
+                percent: 50.0,
+                watched: false,
+                last_played: Utc.with_ymd_and_hms(2026, 10, day, hour, 0, 0).unwrap(),
+            });
+        }
+        batch.push(WatchProgress {
+            media_id: "series:501".into(),
+            kind: MediaKind::Series,
+            title: "Live Show".into(),
+            season: Some(1),
+            episode: Some(2),
+            position_secs: 600.0,
+            duration_secs: Some(2400.0),
+            percent: 25.0,
+            watched: false,
+            last_played: Utc.with_ymd_and_hms(2026, 10, 15, 12, 0, 0).unwrap(),
+        });
+        batch.push(WatchProgress {
+            media_id: "anime:601".into(),
+            kind: MediaKind::Anime,
+            title: "Anime Show".into(),
+            season: Some(1),
+            episode: Some(4),
+            position_secs: 1300.0,
+            duration_secs: Some(1440.0),
+            percent: 90.0,
+            watched: true,
+            last_played: Utc.with_ymd_and_hms(2026, 10, 16, 12, 0, 0).unwrap(),
+        });
+        state.db.upsert_watch_progress_batch(&batch).await.unwrap();
+
+        let page1 = fetch_feed_page(&state, "history_movies", 1).await.unwrap();
+        assert_eq!(page1.title, "History");
+        assert_eq!(page1.section, "movies");
+        assert_eq!(page1.items.len(), 30);
+        assert!(page1.has_more);
+        assert!(!page1.items.iter().any(|i| i.id == "movie:999999"));
+
+        let page2 = fetch_feed_page(&state, "history_movies", 2).await.unwrap();
+        assert_eq!(page2.items.len(), 2);
+        assert!(!page2.has_more);
+
+        let tv = fetch_feed_page(&state, "history_tv", 1).await.unwrap();
+        assert_eq!(tv.title, "History");
+        assert_eq!(tv.section, "tv");
+        assert_eq!(tv.items.len(), 1);
+        assert_eq!(tv.items[0].id, "series:501");
+
+        let anime = fetch_feed_page(&state, "history_anime", 1).await.unwrap();
+        assert_eq!(anime.title, "History");
+        assert_eq!(anime.section, "anime");
+        assert_eq!(anime.items.len(), 1);
+        assert_eq!(anime.items[0].id, "anime:601");
+
+        // Verify history_tv and history_anime were never written to brain_kv or feed_pages memo.
+        for key in [
+            format!("{FEED_PAGE_CACHE_VERSION}:history_tv:1"),
+            format!("{FEED_PAGE_CACHE_VERSION}:history_anime:1"),
+            format!("{FEED_PAGE_CACHE_VERSION}:history_movies:2"),
+        ] {
+            assert!(state.db.kv_get(&key).await.unwrap().is_none(), "{key} must not be cached in brain_kv");
+            assert!(state.cached_feed_page(&key).is_none(), "{key} must not be memoized");
+        }
+
+        // Remove immediately reflects on live history_tv fetch.
+        let removed = state.remove_history("series:501").await.unwrap();
+        let tv_after = fetch_feed_page(&state, "history_tv", 1).await.unwrap();
+        assert!(tv_after.items.is_empty());
+
+        // Restore immediately brings it back.
+        state.restore_history(&removed.removal_id).await.unwrap().unwrap();
+        let tv_restored = fetch_feed_page(&state, "history_tv", 1).await.unwrap();
+        assert_eq!(tv_restored.items.len(), 1);
+        assert_eq!(tv_restored.items[0].id, "series:501");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

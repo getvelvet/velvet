@@ -27,6 +27,7 @@ object VelvetNativeBridge {
     @Volatile private var dpadExSupported = true
     @Volatile private var seekInputSupported = true
     @Volatile private var resumePromptSupported = true
+    @Volatile private var remoteSkipSegmentSupported = true
 
     /** Null when the library loaded; otherwise why the shell is running its fallback canvas. */
     val loadError: String? = try {
@@ -146,6 +147,33 @@ object VelvetNativeBridge {
         }
     }
 
+    /** Outcome of [remoteSkipSegment], keeping "symbol missing" distinct from "engine declined". */
+    enum class RemoteSkipResult { HANDLED, REJECTED, UNSUPPORTED }
+
+    /** True while `nativeRemoteSkipSegment` has not failed lookup on the loaded native library. */
+    fun remoteSkipSegmentAvailable(): Boolean = loadError == null && remoteSkipSegmentSupported
+
+    /**
+     * Asks the engine to execute the phone remote's exact `(playbackId, offerId)` skip or undo
+     * on the GL thread. Returns [RemoteSkipResult.HANDLED] when taken, [RemoteSkipResult.REJECTED]
+     * when the engine declined a stale or mismatched offer (shell must NOT fall back to a raw
+     * seek), and [RemoteSkipResult.UNSUPPORTED] only when the loaded `.so` lacks the symbol.
+     */
+    fun remoteSkipSegment(playbackId: String, offerId: String): RemoteSkipResult {
+        if (!remoteSkipSegmentSupported) return RemoteSkipResult.UNSUPPORTED
+        return try {
+            if (nativeRemoteSkipSegment(playbackId, offerId) != 0) {
+                RemoteSkipResult.HANDLED
+            } else {
+                RemoteSkipResult.REJECTED
+            }
+        } catch (_: UnsatisfiedLinkError) {
+            remoteSkipSegmentSupported = false
+            Log.d(TAG, "nativeRemoteSkipSegment not exported by this lib$LIBRARY.so")
+            RemoteSkipResult.UNSUPPORTED
+        }
+    }
+
     /** See [DpadAction.code]. */
     external fun nativeOnDpad(actionCode: Int)
 
@@ -174,6 +202,9 @@ object VelvetNativeBridge {
     /** A Resume / Start Fresh prompt JSON payload, or `{"close":true}`. */
     external fun nativeSetResumePromptJson(json: String)
 
+    /** Phone-remote Skip Intro / Skip Recap (or its undo); `1` handled, `0` rejected. */
+    external fun nativeRemoteSkipSegment(playbackId: String, offerId: String): Int
+
     /** Active episodic playback queue + tray state JSON, or `{"active":false}`. */
     external fun nativeSetPlaybackQueueJson(json: String)
 
@@ -196,6 +227,9 @@ object VelvetNativeBridge {
 
     /** Live playback audio & subtitle tracks + OSD pill labels for the Projectionist Rail. */
     external fun nativeSetPlaybackTracksJson(json: String)
+
+    /** Watch history mutation result (remove/restore/external_remove) JSON for the engine. */
+    external fun nativeSetHistoryActionJson(json: String)
 
     /** Pending [NavSound.code] cue to play for this frame (`0` when silent). */
     external fun nativePollNavSound(): Int

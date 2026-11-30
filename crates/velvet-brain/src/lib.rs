@@ -3,6 +3,7 @@ pub mod config;
 pub mod demo;
 mod embed;
 pub(crate) mod episode_map;
+mod segments;
 pub mod http;
 mod identity;
 pub mod mdns;
@@ -33,10 +34,10 @@ use velvet_artwork::{
 use velvet_db::{EnrolledRole, VelvetDb};
 use velvet_plugins::{AddonSecret, KNOWN_SLOTS, MAX_ADDONS, PluginHost, SecretConfig, secret_for_slot};
 use velvet_proto::{
-    AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, HomeRail, HomeSnapshot,
-    MediaItem, MediaKind, PairingInfo, RemoteEvent, ResolveTrace, StreamCandidate,
-    StreamResolveRequest, StreamResolveResponse, SubtitleSearchRequest, SubtitleSearchResponse,
-    WatchProgress,
+    AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, HistoryRemoveResponse,
+    HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind, PairingInfo,
+    RemoteEvent, ResolveTrace, StreamCandidate, StreamResolveRequest, StreamResolveResponse,
+    SubtitleSearchRequest, SubtitleSearchResponse, WatchProgress,
 };
 
 pub struct BrainState {
@@ -55,6 +56,7 @@ pub struct BrainState {
     /// Public-IP-only client with per-hop redirect validation for artwork.
     pub artwork_http: reqwest::Client,
     pub subtitles: Arc<subtitles::SubtitleService>,
+    segments: segments::SegmentService,
     pub started: Instant,
     brain_id: String,
     admin_token: String,
@@ -308,6 +310,7 @@ impl BrainState {
             http,
             artwork_http,
             subtitles,
+            segments: segments::SegmentService::new()?,
             started: Instant::now(),
             brain_id,
             admin_token,
@@ -905,9 +908,10 @@ impl BrainState {
         if !inserted && self.db.catalog_rail_count().await? == 0 {
             demo::install_demo_catalog(&self.db, &self.config.data_dir).await?;
         }
-        // Hydrate any Continue Watching items (e.g. imported via `/api/v1/progress/batch`)
+        // Hydrate any Continue Watching and History items (e.g. imported via `/api/v1/progress/batch`)
         // that don't yet have TMDb artwork/metadata in catalog_items.
         self.hydrate_continue_watching_metadata().await;
+        self.hydrate_history_metadata().await;
         Ok(())
     }
 
@@ -927,6 +931,28 @@ impl BrainState {
             }
         }
         futures::stream::iter(missing.into_iter().map(|(id, kind, tmdb_id)| async move {
+            let _ = self.hydrate_media_item(&id, kind, Some(tmdb_id)).await;
+        }))
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await;
+    }
+
+    /// Hydrate metadata and artwork for up to 48 of the most recently played
+    /// unhydrated history titles, deduplicated via `"hydrate:history"`.
+    pub async fn hydrate_history_metadata(&self) {
+        if !self.try_begin_job("hydrate:history") {
+            return;
+        }
+        self.run_history_hydration().await;
+        self.end_job("hydrate:history");
+    }
+
+    pub(crate) async fn run_history_hydration(&self) {
+        let Ok(candidates) = self.db.unhydrated_history_candidates(48).await else {
+            return;
+        };
+        futures::stream::iter(candidates.into_iter().map(|(id, kind, tmdb_id)| async move {
             let _ = self.hydrate_media_item(&id, kind, Some(tmdb_id)).await;
         }))
         .buffer_unordered(4)
@@ -1219,6 +1245,15 @@ impl BrainState {
         mut request: StreamResolveRequest,
         started: Instant,
     ) -> Result<StreamResolveResponse> {
+        // Prefer authoritative hydrated/catalog original_language over any
+        // client-supplied hint (e.g. a sparse History card) so a guessed
+        // language never overrides TMDb/Trakt metadata.
+        let request_original_language = request
+            .original_language
+            .as_deref()
+            .and_then(subtitles::normalize_lang_code);
+        let mut original_language: Option<String> = None;
+
         // Scrapers (Torrentio, Comet, Torz) resolve by IMDb ID. Catalog feed items #4..20
         // don't include IMDb IDs until details are fetched, so hydrate on demand and cache.
         // Only the ids are needed here: artwork materialization for the
@@ -1237,6 +1272,12 @@ impl BrainState {
                 }
                 if request.year.is_none() {
                     request.year = item.year;
+                }
+                if original_language.is_none() {
+                    original_language = item
+                        .original_language
+                        .as_deref()
+                        .and_then(subtitles::normalize_lang_code);
                 }
             }
             // Fall back to `series:` / `anime:` / `tv:` aliases in the local catalog if
@@ -1258,6 +1299,15 @@ impl BrainState {
                     "no IMDb id available after hydration; Stremio scrapers require tt-prefixed IMDb ids"
                 );
             }
+        }
+        if original_language.is_none() {
+            original_language = self.original_language_for_media(&request.media_id).await;
+        }
+        if original_language.is_none() {
+            original_language = request_original_language;
+        }
+        if original_language.is_none() && request.kind == MediaKind::Anime {
+            original_language = Some("ja".to_string());
         }
 
         let device = match request.device_id.as_deref() {
@@ -1339,12 +1389,14 @@ impl BrainState {
             .preferred_subtitle_lang
             .as_deref()
             .or(request.preferred_audio_lang.as_deref());
-        let candidates = refine_ranked_candidates_for_lang(
+        let candidates = refine_ranked_candidates_with_languages(
             candidates,
             request.kind,
             &request.title,
             request.year,
             preferred_lang,
+            request.preferred_audio_lang.as_deref(),
+            original_language.as_deref(),
         );
         // Only auto-play a top pick that is instantly cached and scored positive
         // (never a CAM-only or penalized release).
@@ -1356,6 +1408,7 @@ impl BrainState {
             elapsed_ms: started.elapsed().as_millis() as u64,
             auto_play,
             candidates,
+            original_language,
         })
     }
 
@@ -1450,6 +1503,29 @@ impl BrainState {
             }
         }
         (None, first_tmdb.or(tmdb_from_id))
+    }
+
+    pub(crate) async fn original_language_for_media(&self, media_id: &str) -> Option<String> {
+        let mut lookup_ids = vec![media_id.to_owned()];
+        if let Some(rest) = media_id.strip_prefix("anime:") {
+            lookup_ids.push(format!("series:{rest}"));
+        } else if let Some(rest) = media_id.strip_prefix("series:") {
+            lookup_ids.push(format!("anime:{rest}"));
+        } else if let Some(rest) = media_id.strip_prefix("tv:") {
+            lookup_ids.push(format!("series:{rest}"));
+            lookup_ids.push(format!("anime:{rest}"));
+        }
+        for id in lookup_ids {
+            if let Ok(Some(item)) = self.db.get_catalog_item(&id).await
+                && let Some(lang) = item
+                    .original_language
+                    .as_deref()
+                    .and_then(subtitles::normalize_lang_code)
+            {
+                return Some(lang);
+            }
+        }
+        None
     }
 
     /// The one metadata-hydration path shared by stream resolve, series detail
@@ -1574,9 +1650,30 @@ impl BrainState {
     }
 
     pub async fn upsert_progress(&self, progress: WatchProgress) -> Result<()> {
-        self.db.upsert_watch_progress(&progress).await?;
-        self.hub.broadcast_progress(&progress);
+        if self.db.upsert_watch_progress(&progress).await? > 0 {
+            self.hub.broadcast_progress(&progress);
+        }
         Ok(())
+    }
+
+    pub async fn remove_history(&self, media_id: &str) -> Result<HistoryRemoveResponse> {
+        let response = self.db.remove_history(media_id).await?;
+        self.hub.broadcast_history_removed(media_id);
+        Ok(response)
+    }
+
+    pub async fn restore_history(&self, removal_id: &str) -> Result<Option<HistoryRestoreResponse>> {
+        let Some((restored, freshly_restored)) =
+            self.db.restore_history_checked(removal_id).await?
+        else {
+            return Ok(None);
+        };
+        if freshly_restored
+            && let Some(ref progress) = restored.latest_progress
+        {
+            self.hub.broadcast_progress(progress);
+        }
+        Ok(Some(restored))
     }
 }
 
@@ -1677,6 +1774,7 @@ fn needs_hydration(item: &MediaItem) -> bool {
         || item.runtime_mins.is_none()
         || item.certification.is_none()
         || item.trailer_youtube_key.is_none()
+        || !non_blank(item.original_language.as_deref())
 }
 
 fn is_local_artwork(path: Option<&str>) -> bool {
@@ -1694,9 +1792,15 @@ fn merge_hydrated(
 ) -> MediaItem {
     detailed.id = media_id.to_string();
     let requested_anime = kind == MediaKind::Anime || media_id.starts_with("anime:");
-    if requested_anime {
+    let detailed_anime = detailed.kind == MediaKind::Anime
+        || (detailed.kind != MediaKind::Movie
+            && detailed
+                .genres
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case("anime")));
+    if requested_anime || detailed_anime {
         detailed.kind = MediaKind::Anime;
-    } else if detailed.kind != MediaKind::Anime {
+    } else {
         detailed.kind = kind;
     }
     if detailed.landscape_path.is_none() {
@@ -1727,6 +1831,10 @@ fn merge_hydrated(
     detailed.runtime_mins = detailed.runtime_mins.or(existing.runtime_mins);
     detailed.certification = detailed.certification.or(existing.certification);
     detailed.trailer_youtube_key = detailed.trailer_youtube_key.or(existing.trailer_youtube_key);
+    detailed.original_language = detailed
+        .original_language
+        .filter(|s| !s.trim().is_empty())
+        .or(existing.original_language);
     detailed.year = detailed.year.or(existing.year);
     if detailed.genres.is_empty() {
         detailed.genres = existing.genres;
@@ -1759,11 +1867,31 @@ pub fn refine_ranked_candidates(
 }
 
 pub fn refine_ranked_candidates_for_lang(
+    candidates: Vec<StreamCandidate>,
+    kind: MediaKind,
+    title: &str,
+    year: Option<u16>,
+    preferred_lang: Option<&str>,
+) -> Vec<StreamCandidate> {
+    refine_ranked_candidates_with_languages(
+        candidates,
+        kind,
+        title,
+        year,
+        preferred_lang,
+        None,
+        None,
+    )
+}
+
+pub fn refine_ranked_candidates_with_languages(
     mut candidates: Vec<StreamCandidate>,
     kind: MediaKind,
     title: &str,
     year: Option<u16>,
     preferred_lang: Option<&str>,
+    preferred_audio_lang: Option<&str>,
+    original_lang: Option<&str>,
 ) -> Vec<StreamCandidate> {
     let title_tokens: HashSet<String> = release_tokens(title).collect();
     if kind == MediaKind::Movie {
@@ -1787,6 +1915,8 @@ pub fn refine_ranked_candidates_for_lang(
     let wanted_lang = preferred_lang
         .and_then(subtitles::normalize_lang_code)
         .unwrap_or_else(|| "en".to_string());
+    let audio_lang = preferred_audio_lang.and_then(subtitles::normalize_lang_code);
+    let native_lang = original_lang.and_then(subtitles::normalize_lang_code);
     let mut penalized = false;
     for candidate in &mut candidates {
         if is_legacy_release(&candidate.raw_title, candidate.filename.as_deref()) {
@@ -1798,6 +1928,8 @@ pub fn refine_ranked_candidates_for_lang(
             candidate.filename.as_deref(),
             kind,
             &wanted_lang,
+            audio_lang.as_deref(),
+            native_lang.as_deref(),
             &title_tokens,
         ) {
             candidate.score = candidate.score.saturating_sub(FOREIGN_ONLY_LANGUAGE_PENALTY);
@@ -1817,6 +1949,8 @@ fn is_foreign_only_release(
     filename: Option<&str>,
     kind: MediaKind,
     wanted_lang: &str,
+    preferred_audio_lang: Option<&str>,
+    original_lang: Option<&str>,
     title_tokens: &HashSet<String>,
 ) -> bool {
     let combined = match filename {
@@ -1930,6 +2064,16 @@ fn is_foreign_only_release(
         return false;
     }
     if kind == MediaKind::Anime && tagged_langs.iter().all(|&c| c == "ja") {
+        return false;
+    }
+    if let Some(native) = original_lang
+        && tagged_langs.iter().all(|&c| c == native)
+    {
+        return false;
+    }
+    if let Some(audio) = preferred_audio_lang
+        && tagged_langs.contains(&audio)
+    {
         return false;
     }
     !tagged_langs.contains(&wanted_lang)
@@ -2228,6 +2372,34 @@ mod tests {
             Some("fr"),
         );
         assert_eq!(french_pref[0].score, 1800);
+
+        // Native-language releases of foreign films are never penalized as foreign-only dubs,
+        // while unrelated dubs (e.g. Russian on a Japanese film) still get demoted.
+        let jp_film = refine_ranked_candidates_with_languages(
+            vec![
+                candidate("Godzilla.Minus.One.2023.2160p.BluRay.Japanese [LANG:ja]", None, 1900, true),
+                candidate("Godzilla.Minus.One.2023.2160p.BluRay.RUS [LANG:ru]", None, 1950, true),
+            ],
+            MediaKind::Movie,
+            "Godzilla Minus One",
+            Some(2023),
+            Some("en"),
+            Some("ja"),
+            Some("ja"),
+        );
+        assert_eq!(jp_film[0].score, 1900);
+        assert_eq!(jp_film[1].score, 1950 - FOREIGN_ONLY_LANGUAGE_PENALTY);
+
+        let kr_film = refine_ranked_candidates_with_languages(
+            vec![candidate("Parasite.2019.2160p.UHD.BluRay [LANG:ko]", None, 1850, true)],
+            MediaKind::Movie,
+            "Parasite",
+            Some(2019),
+            Some("en"),
+            None,
+            Some("ko"),
+        );
+        assert_eq!(kr_film[0].score, 1850);
     }
 
     fn item(id: &str, kind: MediaKind) -> MediaItem {
@@ -2250,6 +2422,7 @@ mod tests {
             backdrop_path: None,
             clearlogo_path: None,
             trailer_youtube_key: None,
+            original_language: None,
             palette: AdaptivePalette::default(),
             progress: None,
         }
@@ -2321,6 +2494,7 @@ mod tests {
                     device_id: None,
                     preferred_audio_lang: None,
                     preferred_subtitle_lang: None,
+                    original_language: None,
                 })
                 .await
                 .unwrap();
@@ -2484,6 +2658,88 @@ mod tests {
             .unwrap();
         let ids: Vec<&str> = movies.items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["movie:999999"], "demo-movies must not merge into warm-movies");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn merge_hydrated_promotes_anime_genre_for_shows_but_not_movies() {
+        let mut detailed_show = item("series:10", MediaKind::Series);
+        detailed_show.genres = vec!["Animation".into(), "Anime".into()];
+        let merged_show = merge_hydrated(None, detailed_show, "series:10", MediaKind::Series);
+        assert_eq!(merged_show.kind, MediaKind::Anime);
+
+        let mut detailed_movie = item("movie:10", MediaKind::Movie);
+        detailed_movie.genres = vec!["Animation".into(), "Anime".into()];
+        let merged_movie = merge_hydrated(None, detailed_movie, "movie:10", MediaKind::Movie);
+        assert_eq!(merged_movie.kind, MediaKind::Movie);
+    }
+
+    #[tokio::test]
+    async fn remove_restore_and_tombstoned_upsert_control_tv_broadcasts() {
+        use chrono::TimeZone;
+
+        let dir =
+            std::env::temp_dir().join(format!("velvet-history-hub-{}", uuid::Uuid::new_v4()));
+        let brain = Arc::new(
+            BrainState::new(
+                BrainConfig {
+                    data_dir: dir.clone(),
+                    plugins_dir: dir.join("plugins"),
+                    ..Default::default()
+                },
+                SecretConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let (tv_conn, mut tv_rx) = brain.hub.connect().unwrap();
+        brain
+            .hub
+            .register_device(tv_conn, DeviceProfile::fire_tv_aftdct31("tv-hist"));
+        while tv_rx.try_recv().is_ok() {}
+
+        let prog = WatchProgress {
+            media_id: "movie:500".into(),
+            kind: MediaKind::Movie,
+            title: "Solaris".into(),
+            season: None,
+            episode: None,
+            position_secs: 1200.0,
+            duration_secs: Some(6000.0),
+            percent: 20.0,
+            watched: false,
+            last_played: chrono::Utc.with_ymd_and_hms(2026, 10, 10, 12, 0, 0).unwrap(),
+        };
+        brain.upsert_progress(prog.clone()).await.unwrap();
+        assert!(tv_rx.try_recv().unwrap().contains("watch_progress"));
+
+        // Duplicate upsert (0 rows changed) must not rebroadcast.
+        brain.upsert_progress(prog.clone()).await.unwrap();
+        assert!(tv_rx.try_recv().is_err());
+
+        // Remove broadcasts history_removed.
+        let removed = brain.remove_history("movie:500").await.unwrap();
+        assert_eq!(removed.removed_rows, 1);
+        let removed_msg = tv_rx.try_recv().unwrap();
+        assert!(removed_msg.contains("\"type\":\"history_removed\""));
+        assert!(removed_msg.contains("movie:500"));
+
+        // Stale upsert blocked by tombstone must not broadcast.
+        brain.upsert_progress(prog.clone()).await.unwrap();
+        assert!(tv_rx.try_recv().is_err());
+
+        // Restore broadcasts latest_progress.
+        let restored = brain
+            .restore_history(&removed.removal_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.restored_rows, 1);
+        let restored_msg = tv_rx.try_recv().unwrap();
+        assert!(restored_msg.contains("watch_progress"));
+        assert!(restored_msg.contains("movie:500"));
+
+        drop(brain);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

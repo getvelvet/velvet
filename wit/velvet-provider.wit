@@ -57,6 +57,7 @@ interface types {
         backdrop-url: option<string>,
         clearlogo-url: option<string>,
         trailer-youtube-key: option<string>,
+        original-language: option<string>,
     }
 
     record episode-ref {

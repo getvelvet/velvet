@@ -605,11 +605,12 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     try std.testing.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
     try expectCmd(&app, "{\"cmd\":\"play_trailer\",\"media_id\":\"movie:1\",\"muted\":true,\"rect\":[750,150,1080,608]}");
 
-    var abuf: [5]types.DetailAction = undefined;
+    var abuf: [6]types.DetailAction = undefined;
     const acts = app.detailActions(&abuf);
-    try std.testing.expectEqual(@as(usize, 4), acts.len);
+    try std.testing.expectEqual(@as(usize, 5), acts.len);
     try std.testing.expectEqual(types.DetailAction.play_from_beginning, acts[2]);
     try std.testing.expectEqual(types.DetailAction.trailer_audio, acts[3]);
+    try std.testing.expectEqual(types.DetailAction.remove_history, acts[4]);
 
     // Shell reports the trailer surface live -> stage punches through
     app.setPlaybackState(false, false, 12.0, 138.0, "", "TRAILER");
@@ -1346,11 +1347,12 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(app.volume_leveling_enabled);
     try expectCmd(&app, "\"volume_leveling\":true");
 
-    // Row 2: Preferred audio; Row 3: Navigation sound.
+    // Row 2: Preferred audio (default original -> device_default); Row 3: Navigation sound.
     app.onDpad(.down);
-    app.onDpad(.select);
     try std.testing.expectEqual(types.AudioLanguagePref.original, app.audio_lang);
-    try expectCmd(&app, "\"audio_lang\":\"original\"");
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.AudioLanguagePref.device_default, app.audio_lang);
+    try expectCmd(&app, "\"audio_lang\":\"device_default\"");
 
     // Step left to Category Rail -> Playback category (index 1)
     app.onDpad(.left);
@@ -1372,6 +1374,13 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     app.onDpad(.select);
     try std.testing.expect(!app.auto_play_next_enabled);
     try expectCmd(&app, "\"auto_play_next\":false");
+
+    app.onDpad(.down); // skip_segments (default ask -> auto_intros)
+    try std.testing.expectEqual(types.SettingsRowId.skip_segments, app.focusedSettingsRow());
+    try std.testing.expectEqual(types.SkipSegmentsMode.ask, app.skip_segments_mode);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SkipSegmentsMode.auto_intros, app.skip_segments_mode);
+    try expectCmd(&app, "\"skip_segments\":\"auto_intros\"");
 
     app.onDpad(.down); // instant_trailer
     try std.testing.expectEqual(types.SettingsRowId.instant_trailer, app.focusedSettingsRow());
@@ -3881,4 +3890,857 @@ test "integration hardening: Settings option ladder drops back to list if extern
     try app.setSettingsJson("{\"sub_style\":\"minimal\"}");
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     try std.testing.expect(app.focusedSettingsRow() != .sub_opacity);
+}
+
+test "skip segments: parsing truncates to 4, drops invalid, and sorts chronologically" {
+    const alloc = std.testing.allocator;
+    const raw =
+        \\{"active":true,"series_id":"series:42","show_title":"Show","current_season":1,"current_episode":1,"episode_title":"Ep 1",
+        \\ "segments":[
+        \\   {"kind":"intro","start":90.0,"end":180.0,"exact":true},
+        \\   {"kind":"unknown","start":10.0,"end":20.0,"exact":true},
+        \\   {"kind":"recap","start":10.0,"end":10.5,"exact":true},
+        \\   {"kind":"recap","start":50.0,"end":40.0,"exact":true},
+        \\   {"kind":"recap","start":0.0,"end":32.5,"exact":false}
+        \\ ],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    var q = try json_parse.parsePlaybackQueuePayload(alloc, raw);
+    defer q.deinit(alloc);
+    try std.testing.expectEqual(@as(u8, 2), q.segment_count);
+    try std.testing.expectEqual(types.SegmentKind.recap, q.segments[0].kind);
+    try std.testing.expect(!q.segments[0].exact);
+    try std.testing.expectEqual(types.SegmentKind.intro, q.segments[1].kind);
+    try std.testing.expect(q.segments[1].exact);
+    try std.testing.expect(q.segments_settled);
+    try std.testing.expect(q.seekable);
+    try std.testing.expect(!q.suppress_auto_skip);
+}
+
+test "skip segments: manual pill guard, 3-decimal seek, snap protection, back dismiss & retire guard" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    const q_json =
+        \\{"active":true,"series_id":"series:77","show_title":"Glass","current_season":1,"current_episode":2,"episode_title":"E2",
+        \\ "playback_id":"pb-77-a","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"recap","start":0.0,"end":35.0,"exact":true},{"kind":"intro","start":90.0,"end":180.0,"exact":false}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    app.setPlaybackState(true, false, 95.0, 2400.0, "Glass", "4K");
+    try app.setPlaybackQueueJson(q_json);
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    drainCmds(&app);
+
+    try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
+    try std.testing.expect(app.seg_pill_tween.open);
+    try std.testing.expectEqual(types.SegmentKind.intro, app.seg_pill_kind.?);
+
+    // OK during 0.6s grace guard pauses instead of skipping
+    app.update(0.1);
+    app.update(0.1);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try expectCmd(&app, "\"cmd\":\"playback_toggle\"");
+    try std.testing.expect((app.seg_consumed_mask & types.SegmentKind.intro.bit()) == 0);
+
+    // Resume and hide OSD -> pill returns; after 0.7s OK executes 3-decimal seek >= 180.25 + press flash
+    app.setPlaybackState(true, false, 96.0, 2400.0, "Glass", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    for (0..8) |_| app.update(0.1);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":180.250,\"relative\":false,\"playback_id\":\"pb-77-a\"");
+    try std.testing.expect(app.seg_press_flash_secs > 0.0);
+    try std.testing.expect((app.seg_consumed_mask & types.SegmentKind.intro.bit()) != 0);
+
+    // Snap-back slightly before end (179.7) or unseekable reset to 0 never re-shows consumed intro
+    app.setPlaybackState(true, false, 179.7, 2400.0, "Glass", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    try std.testing.expect(!app.seg_pill_tween.open);
+
+    // Deliberate rewind into intro re-arms manual pill (never auto_fired)
+    app.onDpad(.left); // wakes OSD + tap skip -15s -> 164.7s (< 180 - 5)
+    for (0..8) |_| app.update(0.1); // commits tap skip
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    try std.testing.expect(app.seg_pill_tween.open);
+    try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
+
+    // 8s auto-retire activates 0.6s Back guard so a late Back never stops playback
+    for (0..82) |_| app.update(0.1);
+    try std.testing.expect(!app.seg_pill_tween.open);
+    try std.testing.expect(app.seg_back_retire_guard_secs > 0.0);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    drainCmds(&app);
+    app.onDpad(.back); // swallowed by post-retire guard!
+    try std.testing.expect(app.playback.active);
+
+    // Stale playback_id or offer_id is rejected; matching offer_id skips even after 8s TV auto-retire
+    try std.testing.expect(!app.triggerRemoteSkipSegment("pb-wrong", "seg:intro:90000:180000"));
+    try std.testing.expect(!app.triggerRemoteSkipSegment("pb-77-a", "seg:recap:0:35000"));
+    try std.testing.expect(app.triggerRemoteSkipSegment("pb-77-a", "seg:intro:90000:180000"));
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":180.250,\"relative\":false,\"playback_id\":\"pb-77-a\"");
+
+    // Same-episode source switch (new playback_id) resets consumed masks cleanly
+    const q_switched =
+        \\{"active":true,"series_id":"series:77","show_title":"Glass","current_season":1,"current_episode":2,"episode_title":"E2",
+        \\ "playback_id":"pb-77-b","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":90.0,"end":180.0,"exact":false}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    try app.setPlaybackQueueJson(q_switched);
+    try std.testing.expectEqual(@as(u8, 0), app.seg_consumed_mask);
+}
+
+test "skip segments: auto-skip gates on exact MKV chapters, chains adjacent recap+intro, and offers 5s Undo" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Exact MKV recap (0..30) + exact MKV intro (31..120) -> auto_all chains both into single seek to 120.250
+    const q_exact =
+        \\{"active":true,"series_id":"series:88","show_title":"Anime","current_season":1,"current_episode":3,"episode_title":"E3",
+        \\ "credits_window_secs":90.0,"ended":false,
+        \\ "segments":[{"kind":"recap","start":0.0,"end":30.0,"exact":true},{"kind":"intro","start":31.0,"end":120.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    app.skip_segments_mode = .auto_all;
+    app.setPlaybackState(true, false, 2.0, 1440.0, "Anime", "1080p");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    drainCmds(&app);
+    try app.setPlaybackQueueJson(q_exact);
+
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":120.250,\"relative\":false");
+    try std.testing.expect(app.seg_undo_active);
+    try std.testing.expectEqual(types.SegmentKind.recap, app.seg_undo_kind.?);
+    try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
+    try expectCmd(&app, "\"skip_undo_kind\":\"recap\"");
+
+    // OK after 0.6s guard triggers Undo back to 2.000 and keeps auto_fired set so it never loops
+    for (0..8) |_| app.update(0.1);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":2.000,\"relative\":false");
+    try std.testing.expect(!app.seg_undo_active);
+    for (0..6) |_| app.update(0.1);
+    try std.testing.expect(!app.seg_undo_active);
+    try std.testing.expect(!app.seg_pill_tween.open);
+
+    // External DB (exact=false) NEVER auto-skips even in auto_all mode; shows manual pill instead
+    const q_db =
+        \\{"active":true,"series_id":"series:89","show_title":"Drama","current_season":1,"current_episode":1,"episode_title":"Pilot",
+        \\ "credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":60.0,"end":130.0,"exact":false}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    try app.setPlaybackQueueJson(q_db);
+    app.setPlaybackState(true, false, 65.0, 2700.0, "Drama", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    try std.testing.expect(!app.seg_undo_active);
+    try std.testing.expect(app.seg_pill_tween.open);
+
+    // PR #37 Resume mid-intro (`suppress_auto_skip:true`) NEVER auto-skips exact chapter, offers manual pill instead
+    const q_resumed =
+        \\{"active":true,"series_id":"series:90","show_title":"SciFi","current_season":1,"current_episode":2,"episode_title":"E2",
+        \\ "credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":60.0,"end":130.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":true}
+    ;
+    try app.setPlaybackQueueJson(q_resumed);
+    app.setPlaybackState(true, false, 70.0, 2700.0, "SciFi", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    try std.testing.expect(!app.seg_undo_active);
+    try std.testing.expect(app.seg_pill_tween.open);
+
+    // Unseekable stream (`seekable:false`) never shows pill or auto-skips
+    const q_unseekable =
+        \\{"active":true,"series_id":"series:91","show_title":"Raw","current_season":1,"current_episode":1,"episode_title":"E1",
+        \\ "credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":60.0,"end":130.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":false,"suppress_auto_skip":false}
+    ;
+    try app.setPlaybackQueueJson(q_unseekable);
+    app.setPlaybackState(true, false, 70.0, 2700.0, "Raw", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    try std.testing.expect(!app.seg_pill_tween.open);
+    try std.testing.expect(!app.seg_undo_active);
+}
+
+test "skip segments: PR #32/#35 D-pad parity (Down -> scrub bar, Up -> rail) and Settings Column 3 ladder" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    const q_json =
+        \\{"active":true,"series_id":"series:95","show_title":"Coast","current_season":1,"current_episode":1,"episode_title":"E1",
+        \\ "credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":40.0,"end":120.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    app.setPlaybackState(true, false, 50.0, 2400.0, "Coast", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    try app.setPlaybackQueueJson(q_json);
+    try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
+
+    // Down wakes Tier 1 OSD on scrub bar (PR #35 3-step ladder) and hides skip pill
+    app.onDpad(.down);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    try std.testing.expect(!app.seg_pill_tween.open);
+
+    // Up from scrub bar dismisses OSD (PR #32 intact), restoring Skip pill cleanly
+    app.onDpad(.up);
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expect(app.seg_pill_tween.open);
+    try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
+
+    // Up while Skip pill is visible on bare video opens Projectionist Rail (PR #35)
+    app.onDpad(.up);
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expect(!app.seg_pill_tween.open);
+
+    // Settings Column 3 ladder for skip_segments (4 options: ask, auto_intros, auto_all, off)
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    app.section = .settings;
+    app.settings_tab = .playback;
+    app.focus_zone = .content_grid;
+    app.settings_idx = 2; // skip_segments
+    try std.testing.expectEqual(types.SettingsRowId.skip_segments, app.focusedSettingsRow());
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.FocusZone.settings_options, app.focus_zone);
+    app.onDpad(.down); // auto_intros
+    try std.testing.expectEqual(types.SkipSegmentsMode.auto_intros, app.skip_segments_mode);
+    app.onDpad(.down); // auto_all
+    try std.testing.expectEqual(types.SkipSegmentsMode.auto_all, app.skip_segments_mode);
+    app.onDpad(.down); // off
+    try std.testing.expectEqual(types.SkipSegmentsMode.off, app.skip_segments_mode);
+    app.resetAllSettings();
+    try std.testing.expectEqual(types.SkipSegmentsMode.ask, app.skip_segments_mode);
+}
+
+test "skip segments: Undo deadline ticks monotonically under OSD, cancels on external scrub, and retracts failed seeks" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    const q_exact =
+        \\{"active":true,"series_id":"series:99","show_title":"Beacon","current_season":1,"current_episode":1,"episode_title":"E1",
+        \\ "playback_id":"pb-99","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":10.0,"end":90.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    app.skip_segments_mode = .auto_intros;
+    app.setPlaybackState(true, false, 12.0, 1440.0, "Beacon", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    try app.setPlaybackQueueJson(q_exact);
+    try std.testing.expect(app.seg_undo_active);
+    try std.testing.expectEqual(@as(u32, 1), app.seg_undo_seq);
+
+    // Remote undo rejects wrong seq and accepts exact undo:intro:1
+    try std.testing.expect(!app.triggerRemoteSkipSegment("pb-99", "undo:intro:99"));
+    // Open OSD and advance 5.2s: Undo deadline expires monotonically even while OSD hides the badge
+    app.onDpad(.down);
+    try std.testing.expect(app.isOsdVisible());
+    for (0..52) |_| app.update(0.1);
+    try std.testing.expect(!app.seg_undo_active);
+
+    // New playback_id re-arms auto-skip; land past intro, then external forward scrub cancels Undo
+    const q_exact2 =
+        \\{"active":true,"series_id":"series:99","show_title":"Beacon","current_season":1,"current_episode":1,"episode_title":"E1",
+        \\ "playback_id":"pb-99-b","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":10.0,"end":90.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.setPlaybackState(true, false, 12.0, 1440.0, "Beacon", "4K");
+    try app.setPlaybackQueueJson(q_exact2);
+    try std.testing.expect(app.seg_undo_active);
+    // Player lands at 90.3s (clears seek_settle), normal progress at 91.5s keeps Undo alive
+    app.setPlaybackState(true, false, 90.3, 1440.0, "Beacon", "4K");
+    for (0..10) |_| app.update(0.1);
+    app.setPlaybackState(true, false, 91.5, 1440.0, "Beacon", "4K");
+    try std.testing.expect(app.seg_undo_active);
+    // External phone scrub forward to 160s cancels Undo immediately
+    app.setPlaybackState(true, false, 160.0, 1440.0, "Beacon", "4K");
+    try std.testing.expect(!app.seg_undo_active);
+
+    // Third session: auto-skip seek is ignored (player stays at 13s past settle window) -> retracts Undo & clears consumed mask
+    const q_exact3 =
+        \\{"active":true,"series_id":"series:99","show_title":"Beacon","current_season":1,"current_episode":1,"episode_title":"E1",
+        \\ "playback_id":"pb-99-c","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":10.0,"end":90.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.setPlaybackState(true, false, 12.0, 1440.0, "Beacon", "4K");
+    try app.setPlaybackQueueJson(q_exact3);
+    try std.testing.expect(app.seg_undo_active);
+    // Expire seek settle (1.5s) while player stays at 13.5s
+    for (0..16) |_| app.update(0.1);
+    app.setPlaybackState(true, false, 13.5, 1440.0, "Beacon", "4K");
+    try std.testing.expect(!app.seg_undo_active);
+    try std.testing.expectEqual(@as(u8, 0), app.seg_consumed_mask & types.SegmentKind.intro.bit());
+}
+
+test "RFC3339 parsing and WallClock.formatRelativeDate cover all boundaries and timezones" {
+    // Civil epoch checks (1970-01-01 = 0, 2026-11-29T00:00:00Z = 20786 * 86400)
+    const nov29_midnight = clock.daysFromCivil(2026, 11, 29) * 86400;
+    try std.testing.expectEqual(@as(?i64, 0), json_parse.parseRfc3339Epoch("1970-01-01T00:00:00Z"));
+    try std.testing.expectEqual(@as(?i64, nov29_midnight + 12 * 3600 + 34 * 60 + 56), json_parse.parseRfc3339Epoch("2026-11-29T12:34:56Z"));
+    try std.testing.expectEqual(@as(?i64, nov29_midnight + 12 * 3600 + 34 * 60 + 56), json_parse.parseRfc3339Epoch("2026-11-29T12:34:56.789123Z"));
+    // Positive & negative timezone offsets convert cleanly to UTC epoch
+    try std.testing.expectEqual(@as(?i64, nov29_midnight + 10 * 3600), json_parse.parseRfc3339Epoch("2026-11-29T12:00:00+02:00"));
+    try std.testing.expectEqual(@as(?i64, nov29_midnight + 20 * 3600), json_parse.parseRfc3339Epoch("2026-11-29T12:00:00-08:00"));
+    // Invalid timestamps rejected cleanly
+    try std.testing.expectEqual(@as(?i64, null), json_parse.parseRfc3339Epoch(""));
+    try std.testing.expectEqual(@as(?i64, null), json_parse.parseRfc3339Epoch("not-a-date"));
+    try std.testing.expectEqual(@as(?i64, null), json_parse.parseRfc3339Epoch("2026-13-01T00:00:00Z"));
+    try std.testing.expectEqual(@as(?i64, null), json_parse.parseRfc3339Epoch("2026-11-29T12:00:00"));
+
+    // Relative date formatting against Sunday 2026-11-29 UTC
+    var clk = clock.WallClock{};
+    clk.setFixedDate(20, 42, 2026, 11, 29, 0);
+    var buf: [32]u8 = undefined;
+
+    try std.testing.expectEqualStrings("", clk.formatRelativeDate(0, &buf));
+    try std.testing.expectEqualStrings("", clk.formatRelativeDate(-100, &buf));
+    // Future / same day -> "today"
+    try std.testing.expectEqualStrings("today", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-30T05:00:00Z").?, &buf));
+    try std.testing.expectEqualStrings("today", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-29T00:05:00Z").?, &buf));
+    // 1 day ago -> "yesterday"
+    try std.testing.expectEqualStrings("yesterday", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-28T23:59:59Z").?, &buf));
+    // 2..6 days ago -> weekday name (2026-11-27 is Friday, 2026-11-23 is Monday)
+    try std.testing.expectEqualStrings("Friday", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-27T18:00:00Z").?, &buf));
+    try std.testing.expectEqualStrings("Monday", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-23T18:00:00Z").?, &buf));
+    // >= 7 days same year -> "Nov 22" / "Nov 12"
+    try std.testing.expectEqualStrings("Nov 22", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-22T18:00:00Z").?, &buf));
+    try std.testing.expectEqualStrings("Nov 12", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-12T18:00:00Z").?, &buf));
+    // Prior year -> "Nov 12, 2024"
+    try std.testing.expectEqualStrings("Nov 12, 2024", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2024-11-12T18:00:00Z").?, &buf));
+
+    // Local timezone offset: UTC-8 shifts 2026-11-29T02:00:00Z into local Nov 28 -> "yesterday"
+    clk.utc_offset_secs = -8 * 3600;
+    try std.testing.expectEqualStrings("yesterday", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-29T02:00:00Z").?, &buf));
+
+    // Progress JSON parses last_played into last_played_epoch
+    const feed = try json_parse.parseFeedPage(
+        std.testing.allocator,
+        \\{"feed":"history_movies","title":"History","section":"movies","page":1,"has_more":false,"items":[
+        \\  {"id":"movie:1","kind":"movie","title":"One","overview":"","progress":{"percent":100.0,"watched":true,"last_played":"2026-11-28T21:15:00Z"}}
+        \\]}
+    );
+    defer {
+        var f = feed;
+        f.deinit(std.testing.allocator);
+    }
+    try std.testing.expect(feed.items[0].progress != null);
+    try std.testing.expectEqual(json_parse.parseRfc3339Epoch("2026-11-28T21:15:00Z"), feed.items[0].progress.?.last_played_epoch);
+    try std.testing.expect(feed.items[0].hasHistory());
+    try std.testing.expect(feed.items[0].isWatched());
+}
+
+test "History tab never flashes warm Trending rails, always refreshes on re-entry and playback end" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    drainCmds(&app);
+
+    // Move to top_tabs and right to History (index 5)
+    app.onDpad(.up);
+    for (0..4) |_| app.onDpad(.right); // trending, popular, genres, lists
+    drainCmds(&app);
+    app.onDpad(.right); // history
+    try std.testing.expectEqual(types.FilterTab.history, app.tab);
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
+
+    // CRITICAL: while history_movies is loading, activeRail() MUST be null (never warm Trending/Popular from home!)
+    try std.testing.expect(app.activeRail() == null);
+    try std.testing.expectEqual(@as(usize, 0), app.gridCount());
+
+    // Deliver history_movies feed
+    const hist_movies =
+        \\{"feed":"history_movies","title":"History","section":"movies","page":1,"has_more":false,"items":[
+        \\  {"id":"movie:1","kind":"movie","title":"Arrival","overview":"","runtime_mins":116,"progress":{"percent":100.0,"watched":true,"last_played":"2026-11-28T20:00:00Z"}}
+        \\]}
+    ;
+    try app.setFeedJson(hist_movies, false);
+    try std.testing.expect(app.activeRail() != null);
+    try std.testing.expectEqual(@as(usize, 1), app.gridCount());
+
+    // Leave to Lists and return to History while self.feed STILL holds history_movies: MUST re-request!
+    app.onDpad(.left); // lists
+    drainCmds(&app);
+    app.onDpad(.right); // history
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
+    try app.setFeedJson(hist_movies, false);
+    drainCmds(&app);
+
+    // Playback start -> end while on History MUST refresh history_movies
+    app.setPlaybackState(true, false, 100.0, 6000.0, "Arrival", "4K");
+    drainCmds(&app);
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
+
+    // Switching section to TV Shows while on History requests history_tv and never falls back to home TV rails
+    drainCmds(&app);
+    app.openDrawer();
+    app.onDpad(.down); // TV Shows
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_tv\",\"page\":1,\"append\":false}");
+    try std.testing.expect(app.activeRail() == null);
+
+    // Switching section to Anime while on History requests history_anime
+    app.openDrawer();
+    app.onDpad(.down); // Anime
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_anime\",\"page\":1,\"append\":false}");
+    try std.testing.expect(app.activeRail() == null);
+}
+
+test "6-action Detail D-pad navigation isolates full-width Remove row below 2-column playback grid" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Case 1: 5 playback buttons + Remove (in-progress episodic show with trailer) = 6 total actions
+    // Grid: [0:play, 1:choose_source], [2:play_from_beginning, 3:episodes], [4:trailer_audio] | Bottom: [5:remove_history]
+    var ep_item = types.MediaItem{
+        .id = @constCast("series:77001"),
+        .ids = .{ .tmdb = 77001 },
+        .kind = .series,
+        .title = @constCast("The Glass Coast"),
+        .overview = @constCast("Overview"),
+        .trailer_youtube_key = @constCast("yt1"),
+        .progress = .{ .season = 1, .episode = 4, .percent = 45.0, .watched = false },
+    };
+    app.openDetail(&ep_item);
+    drainCmds(&app);
+
+    var abuf: [6]types.DetailAction = undefined;
+    const acts = app.detailActions(&abuf);
+    try std.testing.expectEqual(@as(usize, 6), acts.len);
+    try std.testing.expectEqual(types.DetailAction.remove_history, acts[5]);
+
+    // Walk right column: 0 -> 1 -> 3 -> 4 (lone button in row 2) -> Right stays 4 -> Down lands on 5 (remove)
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 1), app.detail_action_idx);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 3), app.detail_action_idx);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+    app.onDpad(.right); // MUST NOT jump sideways onto bottom Remove row!
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    // Left/Right/Down on Remove row are no-ops
+    app.onDpad(.left);
+    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    // Up returns to last playback row (index 4)
+    app.onDpad(.up);
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+    app.closeDetail();
+
+    // Case 2: 4 playback buttons + Remove (in-progress movie with trailer): Down from right col (3) lands on 4, Up -> 2
+    var mov_item = types.MediaItem{
+        .id = @constCast("movie:50"),
+        .ids = .{ .tmdb = 50 },
+        .kind = .movie,
+        .title = @constCast("Arrival"),
+        .overview = @constCast("Overview"),
+        .trailer_youtube_key = @constCast("yt2"),
+        .progress = .{ .percent = 30.0, .watched = false },
+    };
+    app.openDetail(&mov_item);
+    drainCmds(&app);
+    try std.testing.expectEqual(@as(usize, 5), app.detailActions(&abuf).len);
+    app.onDpad(.right); // 1
+    app.onDpad(.down); // 3 (trailer_audio)
+    app.onDpad(.down); // 4 (remove_history)
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+    app.onDpad(.up); // returns to last playback row (2)
+    try std.testing.expectEqual(@as(usize, 2), app.detail_action_idx);
+    app.closeDetail();
+
+    // Case 3: Unwatched movie without progress has NO remove_history action
+    var unwatched = types.MediaItem{
+        .id = @constCast("movie:51"),
+        .kind = .movie,
+        .title = @constCast("Unwatched"),
+        .overview = @constCast(""),
+    };
+    app.openDetail(&unwatched);
+    const uw_acts = app.detailActions(&abuf);
+    try std.testing.expectEqual(@as(usize, 2), uw_acts.len);
+    try std.testing.expect(uw_acts[uw_acts.len - 1] != .remove_history);
+}
+
+test "Detail remove/undo re-targets action index on in-progress items, handles errors, timeouts, and canonical aliases" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Canonical alias helper checks
+    try std.testing.expect(state.mediaIdsMatch("movie:42", "movie:42"));
+    try std.testing.expect(!state.mediaIdsMatch("movie:42", "series:42"));
+    try std.testing.expect(state.mediaIdsMatch("series:105248", "anime:105248"));
+    try std.testing.expect(state.mediaIdsMatch("anime:105248", "series:105248"));
+
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    drainCmds(&app);
+
+    // Open Detail on Continue Watching movie:1 (in-progress 40%, has trailer -> 5 actions)
+    app.onDpad(.long_select);
+    drainCmds(&app);
+    var abuf: [6]types.DetailAction = undefined;
+    try std.testing.expectEqual(@as(usize, 5), app.detailActions(&abuf).len);
+
+    // Move focus to index 4 (.remove_history)
+    app.onDpad(.down); // 2 (play_from_beginning)
+    app.onDpad(.down); // 4 (remove_history)
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+
+    // Select Remove -> .removing + emit remove_history; second OK is ignored while in-flight
+    app.onDpad(.select);
+    try std.testing.expectEqual(state.DetailHistoryState.removing, app.detail_history_state);
+    try expectCmd(&app, "{\"cmd\":\"remove_history\",\"media_id\":\"movie:1\"}");
+    app.onDpad(.select);
+    try std.testing.expect(app.popCommand() == null);
+
+    // Failure reverts to .idle with .remove_failed and preserves progress
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":false,\"media_id\":\"movie:1\"}");
+    try std.testing.expectEqual(state.DetailHistoryState.idle, app.detail_history_state);
+    try std.testing.expectEqual(@as(?state.DetailHistoryError, .remove_failed), app.detail_history_error);
+    try std.testing.expect(app.detail_item.?.hasResume());
+
+    // Retry Remove -> succeed -> .play_from_beginning disappears (len 5 -> 4), focus re-targets to 3 (.remove_history = Undo!)
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:1\",\"removal_id\":\"rm-42\",\"removed_rows\":1}");
+    try std.testing.expectEqual(state.DetailHistoryState.removed, app.detail_history_state);
+    try std.testing.expectEqual(@as(?state.DetailHistoryError, null), app.detail_history_error);
+    try std.testing.expectEqualStrings("rm-42", app.detailHistoryRemovalId());
+    try std.testing.expect(app.detail_item.?.progress == null);
+    const after_rm = app.detailActions(&abuf);
+    try std.testing.expectEqual(@as(usize, 4), after_rm.len);
+    try std.testing.expectEqual(@as(usize, 3), app.detail_action_idx);
+    try std.testing.expectEqual(types.DetailAction.remove_history, after_rm[app.detail_action_idx]);
+    // movie:1 was also spliced out of Continue Watching rail in self.home
+    try std.testing.expectEqual(@as(usize, 0), app.home.?.rails[0].items.len);
+
+    // Press OK to Undo -> .restoring + emit restore_history
+    app.onDpad(.select);
+    try std.testing.expectEqual(state.DetailHistoryState.restoring, app.detail_history_state);
+    try expectCmd(&app, "{\"cmd\":\"restore_history\",\"removal_id\":\"rm-42\",\"media_id\":\"movie:1\"}");
+
+    // Restore failure reverts to .removed with .restore_failed
+    try app.setHistoryActionJson("{\"action\":\"restore\",\"ok\":false,\"media_id\":\"movie:1\",\"removal_id\":\"rm-42\"}");
+    try std.testing.expectEqual(state.DetailHistoryState.removed, app.detail_history_state);
+    try std.testing.expectEqual(@as(?state.DetailHistoryError, .restore_failed), app.detail_history_error);
+
+    // Retry Undo -> succeed with latest_progress: null -> falls back to saved progress, focus re-targets back to 4!
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"restore\",\"ok\":true,\"media_id\":\"movie:1\",\"removal_id\":\"rm-42\",\"restored_rows\":1,\"latest_progress\":null}");
+    try std.testing.expectEqual(state.DetailHistoryState.idle, app.detail_history_state);
+    try std.testing.expectEqual(@as(?state.DetailHistoryError, null), app.detail_history_error);
+    try std.testing.expect(app.detail_item.?.hasResume());
+    const after_undo = app.detailActions(&abuf);
+    try std.testing.expectEqual(@as(usize, 5), after_undo.len);
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+    try std.testing.expectEqual(types.DetailAction.remove_history, after_undo[app.detail_action_idx]);
+
+    // Timeout guard for .removing -> .idle + .remove_failed
+    app.onDpad(.select);
+    drainCmds(&app);
+    try std.testing.expectEqual(state.DetailHistoryState.removing, app.detail_history_state);
+    try std.testing.expect(app.needsNextFrame());
+    for (0..130) |_| app.update(0.1);
+    try std.testing.expectEqual(state.DetailHistoryState.idle, app.detail_history_state);
+    try std.testing.expectEqual(@as(?state.DetailHistoryError, .remove_failed), app.detail_history_error);
+
+    // Timeout guard for .restoring -> .removed + .restore_failed
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:1\",\"removal_id\":\"rm-99\",\"removed_rows\":1}");
+    app.onDpad(.select); // restoring
+    drainCmds(&app);
+    try std.testing.expectEqual(state.DetailHistoryState.restoring, app.detail_history_state);
+    for (0..130) |_| app.update(0.1);
+    try std.testing.expectEqual(state.DetailHistoryState.removed, app.detail_history_state);
+    try std.testing.expectEqual(@as(?state.DetailHistoryError, .restore_failed), app.detail_history_error);
+}
+
+test "History removal splices middle, last, sole items with clean focus clamping and handles external_remove" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Navigate to Movies -> History with 3 items
+    app.onDpad(.right); // trending
+    app.onDpad(.right); // popular
+    app.onDpad(.right); // genres
+    app.onDpad(.right); // lists
+    app.onDpad(.right); // history
+    drainCmds(&app);
+    const three_items =
+        \\{"feed":"history_movies","title":"History","section":"movies","page":1,"has_more":false,"items":[
+        \\  {"id":"movie:10","kind":"movie","title":"First","overview":"","progress":{"percent":100.0,"watched":true,"last_played":"2026-11-29T10:00:00Z"}},
+        \\  {"id":"movie:20","kind":"movie","title":"Second","overview":"","progress":{"percent":100.0,"watched":true,"last_played":"2026-11-28T10:00:00Z"}},
+        \\  {"id":"movie:30","kind":"movie","title":"Third","overview":"","progress":{"percent":100.0,"watched":true,"last_played":"2026-11-27T10:00:00Z"}}
+        \\]}
+    ;
+    try app.setFeedJson(three_items, false);
+    app.onDpad(.down); // focus index 0 (First)
+    app.onDpad(.right); // focus index 1 (Second)
+    try std.testing.expectEqual(@as(usize, 1), app.focused_item_idx);
+
+    // 1. Remove middle item (movie:20) from Detail -> close Detail -> focus stays at index 1 (Third)
+    app.onDpad(.long_select);
+    app.onDpad(.down); // remove_history (idx 2)
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:20\",\"removal_id\":\"rm-20\",\"removed_rows\":1}");
+    app.onDpad(.back);
+    try std.testing.expectEqual(@as(usize, 2), app.gridCount());
+    try std.testing.expectEqual(@as(usize, 1), app.focused_item_idx);
+    try std.testing.expectEqualStrings("movie:30", app.focusedItem().?.id);
+
+    // 2. External removal of earlier item (movie:10) while focused on index 1 (movie:30) -> focus shifts to 0 (still movie:30!)
+    try app.setHistoryActionJson("{\"action\":\"external_remove\",\"ok\":true,\"media_id\":\"movie:10\"}");
+    try std.testing.expectEqual(@as(usize, 1), app.gridCount());
+    try std.testing.expectEqual(@as(usize, 0), app.focused_item_idx);
+    try std.testing.expectEqualStrings("movie:30", app.focusedItem().?.id);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // 3. Re-populate 2 items, focus last item (index 1), remove via external_remove -> clamps to index 0
+    try app.setFeedJson(
+        \\{"feed":"history_movies","title":"History","section":"movies","page":1,"has_more":false,"items":[
+        \\  {"id":"movie:10","kind":"movie","title":"First","overview":"","progress":{"percent":100.0,"watched":true}},
+        \\  {"id":"movie:30","kind":"movie","title":"Third","overview":"","progress":{"percent":100.0,"watched":true}}
+        \\]}
+    , false);
+    app.focused_item_idx = 1;
+    try app.setHistoryActionJson("{\"action\":\"external_remove\",\"ok\":true,\"media_id\":\"movie:30\"}");
+    try std.testing.expectEqual(@as(usize, 1), app.gridCount());
+    try std.testing.expectEqual(@as(usize, 0), app.focused_item_idx);
+    try std.testing.expectEqualStrings("movie:10", app.focusedItem().?.id);
+
+    // 4. Remove sole remaining item from Detail -> close Detail -> focus returns safely to top_tabs
+    app.onDpad(.long_select);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:10\",\"removal_id\":\"rm-10\",\"removed_rows\":1}");
+    app.onDpad(.back);
+    try std.testing.expectEqual(@as(usize, 0), app.gridCount());
+    try std.testing.expectEqual(@as(usize, 0), app.focused_item_idx);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+}
+
+test "remove_history with removed_rows == 0 clears progress without offering a broken Undo" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+    app.onDpad(.long_select);
+    var abuf: [6]types.DetailAction = undefined;
+    const before = app.detailActions(&abuf);
+    try std.testing.expectEqual(types.DetailAction.remove_history, before[before.len - 1]);
+    app.detail_action_idx = before.len - 1;
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:9001\",\"removal_id\":\"rm-empty\",\"removed_rows\":0}");
+    try std.testing.expectEqual(state.DetailHistoryState.idle, app.detail_history_state);
+    try std.testing.expect(app.detail_item.?.progress == null);
+    const after = app.detailActions(&abuf);
+    try std.testing.expect(app.detail_action_idx < after.len);
+    for (after) |act| try std.testing.expect(act != .remove_history);
+}
+
+test "cross-PR: cold-open resume still auto-skips later intro and fallback dur=0 suppresses phantom skip chip" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    const q_cold_open =
+        \\{"active":true,"series_id":"series:42","show_title":"Beacon","current_season":1,"current_episode":2,"episode_title":"E2",
+        \\ "playback_id":"pb-cold","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":120.0,"end":210.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":true}
+    ;
+    app.skip_segments_mode = .auto_intros;
+    // Resumed at 40s in a cold open (before intro at 120s).
+    app.setPlaybackState(true, false, 40.0, 1440.0, "Beacon", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    try app.setPlaybackQueueJson(q_cold_open);
+    drainCmds(&app);
+
+    // Advancing into the 120s intro MUST still auto-skip and tag the seek with source="skip_segment".
+    app.setPlaybackState(true, false, 122.0, 1440.0, "Beacon", "4K");
+    try std.testing.expect(app.seg_undo_active);
+    try expectCmd(&app, "\"source\":\"skip_segment\"");
+
+    // Fallback hold pushes pos=0, dur=0: must NOT show a phantom chip, keep Undo tween open, or re-arm consumed segments.
+    app.setPlaybackState(true, false, 0.0, 0.0, "Beacon", "4K");
+    try std.testing.expect(app.activeSkipSegment(true) == null);
+    try std.testing.expect(!app.isSkipUndoVisible());
+    try std.testing.expect(!app.seg_undo_tween.open and app.seg_undo_tween.progress == 0.0);
+    try std.testing.expect((app.seg_consumed_mask & types.SegmentKind.intro.bit()) != 0);
+}
+
+test "cross-PR: late MKV chapter never auto-skips mid-intro resume and startup OSD preserves cold-open origin" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Case 1: Resume mid-intro at 30s; segments initially settle empty (2.5s timeout), then late MKV chapter arrives.
+    app.skip_segments_mode = .auto_intros;
+    app.setPlaybackState(true, false, 30.0, 1440.0, "Beacon", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:42","show_title":"Beacon","current_season":1,"current_episode":3,"episode_title":"E3",
+        \\ "playback_id":"pb-late","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[],"segments_settled":true,"seekable":true,"suppress_auto_skip":true}
+    );
+    drainCmds(&app);
+    // Late MKV chapter [10..90] arrives at 34s -> resume origin was 30s (>= 10s), so auto-skip MUST NOT fire!
+    app.setPlaybackState(true, false, 34.0, 1440.0, "Beacon", "4K");
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:42","show_title":"Beacon","current_season":1,"current_episode":3,"episode_title":"E3",
+        \\ "playback_id":"pb-late","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":10.0,"end":90.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":true}
+    );
+    try std.testing.expect(!app.seg_undo_active);
+    try std.testing.expect(app.activeSkipSegment(false) != null); // manual chip still offered!
+
+    // Case 2: Resume at 119s (1s before intro [120..210]) with startup OSD open; OSD clears at 123s -> MUST auto-skip!
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    try app.setPlaybackQueueJson("{\"active\":false}");
+    app.setPlaybackState(true, false, 119.0, 1440.0, "Beacon", "4K");
+    try std.testing.expect(app.isOsdVisible());
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:42","show_title":"Beacon","current_season":1,"current_episode":4,"episode_title":"E4",
+        \\ "playback_id":"pb-osd","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":120.0,"end":210.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":true}
+    );
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.setPlaybackState(true, false, 123.0, 1440.0, "Beacon", "4K");
+    try std.testing.expect(app.seg_undo_active);
+
+    // Case 3: Provisional IntroDB intro at 40s (when resumed at 45s) must NOT taint mask when exact MKV arrives at 60s.
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    try app.setPlaybackQueueJson("{\"active\":false}");
+    app.setPlaybackState(true, false, 45.0, 1440.0, "Beacon", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:42","show_title":"Beacon","current_season":1,"current_episode":5,"episode_title":"E5",
+        \\ "playback_id":"pb-prov","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":40.0,"end":110.0,"exact":false}],
+        \\ "segments_settled":false,"seekable":true,"suppress_auto_skip":true}
+    );
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:42","show_title":"Beacon","current_season":1,"current_episode":5,"episode_title":"E5",
+        \\ "playback_id":"pb-prov","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":60.0,"end":140.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":true}
+    );
+    app.setPlaybackState(true, false, 62.0, 1440.0, "Beacon", "4K");
+    try std.testing.expect(app.seg_undo_active);
+}
+
+test "cross-PR: Detail Undo defers History refresh until close and local removal reloads page 1 on scroll" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.onDpad(.right); // trending
+    app.onDpad(.right); // popular
+    app.onDpad(.right); // genres
+    app.onDpad(.right); // lists
+    app.onDpad(.right); // history
+    drainCmds(&app);
+
+    try app.setFeedJson(
+        \\{"feed":"history_movies","title":"History","section":"movies","page":1,"has_more":true,"items":[
+        \\  {"id":"movie:10","kind":"movie","title":"First","overview":"","progress":{"percent":100.0,"watched":true}},
+        \\  {"id":"movie:20","kind":"movie","title":"Second","overview":"","progress":{"percent":100.0,"watched":true}}
+        \\]}
+    , false);
+    app.onDpad(.down);
+    app.onDpad(.long_select);
+    app.onDpad(.down); // remove_history
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:10\",\"removal_id\":\"rm-10\",\"removed_rows\":1}");
+    try std.testing.expect(app.history_spliced_dirty);
+
+    // Undo while Detail is open must NOT fire load_feed mid-Detail; it fires when Detail closes.
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"restore\",\"ok\":true,\"media_id\":\"movie:10\",\"removal_id\":\"rm-10\",\"restored_rows\":1}");
+    try std.testing.expect(app.popCommand() == null);
+    try std.testing.expect(app.history_needs_refresh_on_detail_close);
+
+    app.onDpad(.back);
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
+}
+
+test "cross-PR: external_remove closes Resume Cue atomically only when media_id matches" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Open The Cue for series:42.
+    try app.setResumePromptJson(
+        \\{"media_id":"series:42","title":"Beacon","season":1,"episode":2,"position_secs":420.0,"duration_secs":1800.0,"percent":23.3}
+    );
+    try std.testing.expect(app.resume_prompt.open);
+    drainCmds(&app);
+
+    // Removal of a DIFFERENT title (movie:9001) MUST leave series:42's Cue untouched.
+    try app.setHistoryActionJson("{\"action\":\"external_remove\",\"ok\":true,\"media_id\":\"movie:9001\"}");
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(app.popCommand() == null);
+
+    // Removal of a matching episodic alias (tv:42) MUST close series:42's Cue without emitting an
+    // unscoped cancel_prepare_play (Kotlin cancels matching preparedPlay synchronously).
+    try app.setHistoryActionJson("{\"action\":\"external_remove\",\"ok\":true,\"media_id\":\"tv:42\"}");
+    try std.testing.expect(!app.resume_prompt.open);
+    try expectCmd(&app, "{\"cmd\":\"playback_overlay_state\",\"tray_open\":false,\"up_next_visible\":false,\"post_episode_active\":false,\"resume_prompt_open\":false,\"skip_visible\":false,\"skip_undo_kind\":null,\"skip_undo_seq\":0,\"skip_consumed_mask\":0}");
+    try std.testing.expect(app.popCommand() == null);
 }

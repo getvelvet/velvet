@@ -60,5 +60,43 @@
         "screen": "home"
       }
     ]
+  },
+  {
+    "type": "skip_segment",
+    "target_device_id": "tv-1",
+    "playback_id": "playback-1",
+    "offer_id": "intro-undo-1"
+  },
+  {
+    "type": "device_list",
+    "devices": [
+      {
+        "device_id": "tv-1",
+        "name": "Living Room Fire TV",
+        "model": "AFTDCT31",
+        "online": true,
+        "screen": "player",
+        "now_playing": {
+          "media_id": "series:1396",
+          "title": "Breaking Bad",
+          "subtitle": "S1 E1",
+          "position_secs": 58.0,
+          "duration_secs": 3480.0,
+          "paused": false,
+          "stream_badge": "1080p",
+          "skip_offer": {
+            "playback_id": "playback-1",
+            "offer_id": "intro-undo-1",
+            "kind": "intro",
+            "label": "Watch intro",
+            "is_undo": true
+          }
+        }
+      }
+    ]
+  },
+  {
+    "type": "history_removed",
+    "media_id": "movie:693134"
   }
 ]

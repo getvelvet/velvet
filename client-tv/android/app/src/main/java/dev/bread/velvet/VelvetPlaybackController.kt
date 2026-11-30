@@ -71,7 +71,15 @@ class VelvetPlaybackController(
          * fresh start followed by Back does not wipe the saved resume point.
          */
         val protectedBookmarkSecs: Double = 0.0,
-    )
+    ) {
+        /**
+         * Cumulative seconds jumped forward via Skip Intro / Skip Recap in this session.
+         * Added to the 2-minute Start Fresh bookmark-protection window (capped at
+         * [protectedBookmarkSecs]) so auto-skipping a long intro does not immediately
+         * overwrite a saved bookmark before the viewer has watched 2 minutes of content.
+         */
+        @Volatile var protectedSkipOffsetSecs: Double = 0.0
+    }
 
     data class Snapshot(
         val mode: Mode,
@@ -83,6 +91,8 @@ class VelvetPlaybackController(
         val session: Session?,
         /** True once the first video frame of the current item is on screen. */
         val videoVisible: Boolean,
+        /** False for live or otherwise unseekable items, so no Skip Intro is offered. */
+        val seekable: Boolean = true,
     )
 
     interface Listener {
@@ -96,6 +106,14 @@ class VelvetPlaybackController(
 
         fun onPlaybackError(mode: Mode, message: String)
 
+        /**
+         * True when a feature error can immediately retry another candidate without leaving
+         * playback. When true, the controller stops ExoPlayer and holds [Mode.MEDIA] (skipping
+         * [onMediaClosing] and an `IDLE` UI flash) until the host starts the fallback or calls
+         * [stop].
+         */
+        fun canFallbackFromMediaError(): Boolean = false
+
         /** A trailer played to its end. Errors arrive through [onPlaybackError]. */
         fun onTrailerFinished()
     }
@@ -105,16 +123,23 @@ class VelvetPlaybackController(
     var session: Session? = null
         private set
 
+    /** True while [Mode.MEDIA] is held across an automatic fallback lookup after a player error. */
+    var isHoldingMediaForFallback: Boolean = false
+        private set
+
     private var player: ExoPlayer? = null
     private var trailerTitle = ""
+    private var fallbackTitle = ""
+    private var fallbackBadge = ""
     private var videoVisible = false
     private var volumeLeveling: Boolean = false
     private var bypassVolumeLevelingForCurrentItem = false
     private val levelingProcessor = VolumeLevelingAudioProcessor()
     private var audioSinkWrapper: PcmPreferringAudioSink? = null
-    private var audioLang: AudioLanguagePref = AudioLanguagePref.DEVICE_DEFAULT
+    private var audioLang: AudioLanguagePref = AudioLanguagePref.ORIGINAL
     private var subtitleDefaultMode: SubtitleDefaultMode = SubtitleDefaultMode.ON
     private var subtitleLang: SubtitleLanguagePref = SubtitleLanguagePref.DEVICE_DEFAULT
+    private var manualAudioOverride = false
     private var manualSubtitleOverride = false
     private var tracksLoaded = false
     private var currentMediaUrl: String? = null
@@ -143,6 +168,7 @@ class VelvetPlaybackController(
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (isHoldingMediaForFallback) return
             if (playbackState == Player.STATE_READY && mode == Mode.MEDIA && !mediaReady) {
                 mediaReady = true
                 telemetry.onPlayingCleanly()
@@ -161,10 +187,12 @@ class VelvetPlaybackController(
             listener.onPlaybackChanged()
         }
 
-        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = listener.onPlaybackChanged()
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!isHoldingMediaForFallback) listener.onPlaybackChanged()
+        }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
-            if (videoSize.width == 0 || videoSize.height == 0) return
+            if (isHoldingMediaForFallback || videoSize.width == 0 || videoSize.height == 0) return
             val ratio = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
             videoFrame.setAspectRatio(ratio)
             subtitles.setVideoAspectRatio(ratio)
@@ -172,13 +200,17 @@ class VelvetPlaybackController(
         }
 
         override fun onRenderedFirstFrame() {
+            if (isHoldingMediaForFallback) return
             videoVisible = true
             listener.onPlaybackChanged()
         }
 
         override fun onTracksChanged(tracks: Tracks) {
-            if (mode != Mode.MEDIA) return
+            if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
             tracksLoaded = tracks.groups.isNotEmpty()
+            if (!manualAudioOverride && tracksLoaded) {
+                applyDefaultAudioSelection(tracks)
+            }
             val pendingId = pendingSelectSubtitleId
             if (pendingId != null && applyTrackSelectionById(tracks, pendingId)) {
                 pendingSelectSubtitleId = null
@@ -186,6 +218,9 @@ class VelvetPlaybackController(
                 applyDefaultSubtitleSelection(tracks)
             }
             val catalog = buildTrackCatalog(tracks)
+            catalog.subtitleTracks.firstOrNull { it.selected }?.let { active ->
+                subtitles.setTrackIsSsa(active.format == "ASS")
+            }
             logTracksLoaded(tracks, catalog)
             listener.onTracksUpdated(catalog)
             listener.onPlaybackChanged()
@@ -193,7 +228,7 @@ class VelvetPlaybackController(
 
         override fun onCues(cueGroup: CueGroup) {
             // Never paint captions over boxed trailers or fullscreen browse dwell trailers.
-            if (mode != Mode.MEDIA || stageBox != null) {
+            if (mode != Mode.MEDIA || isHoldingMediaForFallback || stageBox != null) {
                 subtitles.setCues(emptyList())
                 return
             }
@@ -211,6 +246,11 @@ class VelvetPlaybackController(
             if (failedMode == Mode.MEDIA) {
                 telemetry.onError(PlaybackErrors.describe(error.errorCodeName, error.message, error.cause?.message))
                 logMediaState("playback_error", "error_code" to error.errorCodeName)
+                if (listener.canFallbackFromMediaError()) {
+                    holdMediaForFallback()
+                    listener.onPlaybackError(failedMode, error.errorCodeName)
+                    return
+                }
             }
             close(ended = false)
             listener.onPlaybackError(failedMode, error.errorCodeName)
@@ -256,6 +296,9 @@ class VelvetPlaybackController(
         closeCurrentMedia()
         session = next
         mode = Mode.MEDIA
+        isHoldingMediaForFallback = false
+        fallbackTitle = ""
+        fallbackBadge = ""
         mediaReady = false
         telemetry.startItem()
         prepare(url, mimeType = null, (startPositionSecs * 1000).toLong(), muted = false)
@@ -307,21 +350,21 @@ class VelvetPlaybackController(
     }
 
     fun play() {
-        if (mode == Mode.MEDIA) player?.play()
+        if (mode == Mode.MEDIA && !isHoldingMediaForFallback) player?.play()
     }
 
     fun pause() {
-        if (mode == Mode.MEDIA) player?.pause()
+        if (mode == Mode.MEDIA && !isHoldingMediaForFallback) player?.pause()
     }
 
     fun toggle() {
         val p = player ?: return
-        if (mode == Mode.MEDIA) p.playWhenReady = !p.playWhenReady
+        if (mode == Mode.MEDIA && !isHoldingMediaForFallback) p.playWhenReady = !p.playWhenReady
     }
 
     fun seekTo(positionSecs: Double) {
         val p = player ?: return
-        if (mode != Mode.MEDIA) return
+        if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
         var target = (positionSecs * 1000).toLong().coerceAtLeast(0)
         if (p.duration != C.TIME_UNSET) target = target.coerceAtMost(p.duration)
         p.seekTo(target)
@@ -410,6 +453,7 @@ class VelvetPlaybackController(
         if (group.type != C.TRACK_TYPE_AUDIO || tIdx !in 0 until group.length || !group.isTrackSupported(tIdx)) {
             return null
         }
+        manualAudioOverride = true
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
             .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
             .build()
@@ -453,7 +497,7 @@ class VelvetPlaybackController(
 
     fun snapshot(): Snapshot {
         val p = player
-        val active = mode != Mode.IDLE && p != null
+        val active = mode != Mode.IDLE && !isHoldingMediaForFallback && p != null
         val duration = if (active && p!!.duration != C.TIME_UNSET) p.duration / 1000.0 else 0.0
         return Snapshot(
             mode = mode,
@@ -461,13 +505,15 @@ class VelvetPlaybackController(
             positionSecs = if (active) p!!.currentPosition / 1000.0 else 0.0,
             durationSecs = duration,
             title = when (mode) {
-                Mode.MEDIA -> session?.title.orEmpty()
+                Mode.MEDIA -> session?.title ?: fallbackTitle
                 Mode.TRAILER -> trailerTitle
                 Mode.IDLE -> ""
             },
-            badge = if (mode == Mode.MEDIA) session?.badge.orEmpty() else "",
+            badge = if (mode == Mode.MEDIA) session?.badge ?: fallbackBadge else "",
             session = session,
             videoVisible = videoVisible,
+            // Unknown until the timeline loads; assume seekable rather than flicker the chip off.
+            seekable = !active || p!!.duration == C.TIME_UNSET || p.isCurrentMediaItemSeekable,
         )
     }
 
@@ -508,7 +554,10 @@ class VelvetPlaybackController(
         val p = player ?: return
         if (audioChanged || subChanged) {
             val builder = p.trackSelectionParameters.buildUpon()
-            if (audioChanged) builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            if (audioChanged) {
+                builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                manualAudioOverride = false
+            }
             if (subChanged) {
                 builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 manualSubtitleOverride = false
@@ -524,11 +573,9 @@ class VelvetPlaybackController(
         if (mode == Mode.MEDIA && audioPipelineChanged) {
             p.currentMediaItem?.let { rebindForAudioPipelineChange(p, it) }
         }
-        if (mode == Mode.MEDIA && subChanged && tracksLoaded) {
-            applyDefaultSubtitleSelection(p.currentTracks)
-            listener.onTracksUpdated(currentTrackCatalog())
-            listener.onPlaybackChanged()
-        } else if (mode == Mode.MEDIA && (audioChanged || audioPipelineChanged) && tracksLoaded) {
+        if (mode == Mode.MEDIA && tracksLoaded && (audioChanged || subChanged || audioPipelineChanged)) {
+            if (audioChanged) applyDefaultAudioSelection(p.currentTracks)
+            if (subChanged) applyDefaultSubtitleSelection(p.currentTracks)
             listener.onTracksUpdated(currentTrackCatalog())
             listener.onPlaybackChanged()
         }
@@ -589,6 +636,7 @@ class VelvetPlaybackController(
         val isTrailer = mode == Mode.TRAILER
         videoVisible = false
         tracksLoaded = false
+        manualAudioOverride = false
         manualSubtitleOverride = false
         pendingSelectSubtitleId = null
         externalSubtitles = emptyList()
@@ -660,9 +708,10 @@ class VelvetPlaybackController(
         applySubtitleDefault: Boolean = true,
     ): androidx.media3.common.TrackSelectionParameters.Builder {
         val localeLang = Locale.getDefault().language
-        val audioLangs = audioLang.preferredLanguages(localeLang)
+        val originalLang = if (isTrailer) null else session?.context?.originalLanguage
+        val audioLangs = audioLang.preferredLanguages(localeLang, originalLang)
         val textLangs = subtitleLang.preferredLanguages(localeLang)
-        if (audioLang == AudioLanguagePref.ORIGINAL) {
+        if (audioLang == AudioLanguagePref.ORIGINAL && audioLangs.isEmpty()) {
             builder.setPreferredAudioMimeTypes()
         } else {
             builder.setPreferredAudioMimeTypes(*audioOutput.preferredAudioMimeTypes.toTypedArray())
@@ -677,6 +726,32 @@ class VelvetPlaybackController(
             .setPreferredTextLanguages(*textLangs)
         if (applySubtitleDefault) builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, disableText)
         return builder
+    }
+
+    private fun applyDefaultAudioSelection(tracks: Tracks) {
+        val p = player ?: return
+        val supported = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_AUDIO)
+        if (supported.isEmpty()) return
+        val inputs = supported.mapIndexed { idx, (gIdx, group, tIdx) ->
+            toAudioInput(gIdx, group, tIdx, idx + 1)
+        }
+        val localeLang = Locale.getDefault().language
+        val originalLang = session?.context?.originalLanguage
+        val preferredLangs = audioLang.preferredLanguages(localeLang, originalLang).toList()
+        val fallbackLangs = AudioLanguagePref.DEVICE_DEFAULT.preferredLanguages(localeLang).toList()
+        val chosenIdx = TrackCatalog.pickBestDefaultAudioIndex(
+            tracks = inputs,
+            preferredLangs = preferredLangs,
+            audioOutput = audioOutput,
+            preferContainerDefaultOnNoMatch = audioLang == AudioLanguagePref.ORIGINAL,
+            fallbackLangs = fallbackLangs,
+        ) ?: return
+        val (_, group, tIdx) = supported[chosenIdx]
+        if (!group.isTrackSelected(tIdx)) {
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
+                .build()
+        }
     }
 
     private fun applyDefaultSubtitleSelection(tracks: Tracks) {
@@ -719,6 +794,8 @@ class VelvetPlaybackController(
         val textDisabled = C.TRACK_TYPE_TEXT in p.trackSelectionParameters.disabledTrackTypes
         if (textDisabled || !group.isTrackSelected(tIdx)) {
             resetSubtitlesForTrackSwitch()
+            val fmt = group.getTrackFormat(tIdx)
+            subtitles.setTrackIsSsa(TrackCatalog.subtitleFormat(fmt.sampleMimeType, fmt.codecs).first == "ASS")
             p.trackSelectionParameters = params
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                 .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
@@ -750,6 +827,8 @@ class VelvetPlaybackController(
         }
         val (group, tIdx) = target ?: return false
         resetSubtitlesForTrackSwitch()
+        val fmt = group.getTrackFormat(tIdx)
+        subtitles.setTrackIsSsa(TrackCatalog.subtitleFormat(fmt.sampleMimeType, fmt.codecs).first == "ASS")
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
@@ -768,7 +847,7 @@ class VelvetPlaybackController(
         val textDisabled = p != null && C.TRACK_TYPE_TEXT in p.trackSelectionParameters.disabledTrackTypes
         val localeLang = Locale.getDefault().language
         val prefSubLangs = subtitleLang.preferredLanguages(localeLang).toList()
-        val prefAudioLangs = audioLang.preferredLanguages(localeLang).toList()
+        val prefAudioLangs = audioLang.preferredLanguages(localeLang, session?.context?.originalLanguage).toList()
 
         val supportedText = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_TEXT)
         val totalTextCount = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.sumOf { it.length }
@@ -828,19 +907,7 @@ class VelvetPlaybackController(
 
         val supportedAudio = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_AUDIO)
         val audioInputs = supportedAudio.mapIndexed { idx, (gIdx, group, tIdx) ->
-            val fmt = group.getTrackFormat(tIdx)
-            TrackCatalog.AudioInput(
-                id = "$gIdx:$tIdx",
-                containerIndex = idx + 1,
-                rawLanguage = fmt.language,
-                rawLabel = fmt.label,
-                sampleMimeType = fmt.sampleMimeType,
-                channelCount = fmt.channelCount,
-                defaultFlag = (fmt.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0,
-                commentaryRole = (fmt.roleFlags and C.ROLE_FLAG_COMMENTARY) != 0,
-                audioDescriptionRole = (fmt.roleFlags and C.ROLE_FLAG_DESCRIBES_VIDEO) != 0,
-                selected = group.isTrackSelected(tIdx),
-            )
+            toAudioInput(gIdx, group, tIdx, idx + 1)
         }
 
         return TrackCatalog.build(
@@ -854,6 +921,27 @@ class VelvetPlaybackController(
             tracksLoaded = tracksLoaded,
             externalStatus = externalStatus,
             externalMessage = externalMessage,
+        )
+    }
+
+    private fun toAudioInput(
+        gIdx: Int,
+        group: Tracks.Group,
+        tIdx: Int,
+        containerIndex: Int,
+    ): TrackCatalog.AudioInput {
+        val fmt = group.getTrackFormat(tIdx)
+        return TrackCatalog.AudioInput(
+            id = "$gIdx:$tIdx",
+            containerIndex = containerIndex,
+            rawLanguage = fmt.language,
+            rawLabel = fmt.label,
+            sampleMimeType = fmt.sampleMimeType,
+            channelCount = fmt.channelCount,
+            defaultFlag = (fmt.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0,
+            commentaryRole = (fmt.roleFlags and C.ROLE_FLAG_COMMENTARY) != 0,
+            audioDescriptionRole = (fmt.roleFlags and C.ROLE_FLAG_DESCRIBES_VIDEO) != 0,
+            selected = group.isTrackSelected(tIdx),
         )
     }
 
@@ -956,6 +1044,7 @@ class VelvetPlaybackController(
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
+        val subtitleParserFactory = VelvetSubtitleParserFactory()
         val renderers = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
                 context: Context,
@@ -978,7 +1067,8 @@ class VelvetPlaybackController(
             .setLoadControl(loadControl)
             .setMediaSourceFactory(
                 DefaultMediaSourceFactory(context)
-                    .setDataSourceFactory(streamingHttp),
+                    .setDataSourceFactory(streamingHttp)
+                    .setSubtitleParserFactory(subtitleParserFactory),
             )
             .setHandleAudioBecomingNoisy(true)
             .build()
@@ -996,15 +1086,7 @@ class VelvetPlaybackController(
         listener.onMediaClosing(closing, snapshot.positionSecs, snapshot.durationSecs, ended)
     }
 
-    private fun close(ended: Boolean) {
-        stage(null)
-        if (mode == Mode.MEDIA) {
-            closeCurrentMedia(ended)
-            telemetry.endItem()
-            mediaReady = false
-        }
-        // Leave IDLE before stop() so the callbacks it triggers see a closed controller.
-        mode = Mode.IDLE
+    private fun resetStreamState() {
         videoVisible = false
         tracksLoaded = false
         currentMediaUrl = null
@@ -1015,6 +1097,46 @@ class VelvetPlaybackController(
         attachedExternalIds = emptySet()
         pendingSelectSubtitleId = null
         trailerTitle = ""
+    }
+
+    /**
+     * Stops the failing ExoPlayer item while keeping [Mode.MEDIA] active so the UI stays in
+     * playback/loading rather than flashing back to browse while the next fallback URL resolves.
+     */
+    private fun holdMediaForFallback() {
+        stage(null)
+        val failedSession = session
+        fallbackTitle = failedSession?.title ?: fallbackTitle
+        fallbackBadge = failedSession?.badge ?: fallbackBadge
+        session = null
+        telemetry.endItem()
+        mediaReady = false
+        isHoldingMediaForFallback = true
+        resetStreamState()
+        player?.run {
+            stop()
+            clearMediaItems()
+        }
+        if (videoSurface.visibility != View.GONE) {
+            videoSurface.visibility = View.GONE
+        }
+        subtitles.resetTrack()
+        listener.onPlaybackChanged()
+    }
+
+    private fun close(ended: Boolean) {
+        stage(null)
+        if (mode == Mode.MEDIA) {
+            closeCurrentMedia(ended)
+            telemetry.endItem()
+            mediaReady = false
+        }
+        // Leave IDLE before stop() so the callbacks it triggers see a closed controller.
+        mode = Mode.IDLE
+        isHoldingMediaForFallback = false
+        fallbackTitle = ""
+        fallbackBadge = ""
+        resetStreamState()
         player?.run {
             stop()
             clearMediaItems()

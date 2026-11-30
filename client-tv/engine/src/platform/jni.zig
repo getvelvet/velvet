@@ -96,6 +96,25 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnSeekInput(
     engine.velvet_on_seek_input(direction, is_repeat != 0);
 }
 
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeRemoteSkipSegment(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    playback_id: jni.jstring,
+    offer_id: jni.jstring,
+) callconv(.C) jni.jint {
+    if (env == null or playback_id == null or offer_id == null) return 0;
+    const fns = env.*.*;
+    const get_fn = fns.GetStringUTFChars orelse return 0;
+    const rel_fn = fns.ReleaseStringUTFChars orelse return 0;
+    const pid_ptr = get_fn(env, playback_id, null) orelse return 0;
+    defer rel_fn(env, playback_id, pid_ptr);
+    const oid_ptr = get_fn(env, offer_id, null) orelse return 0;
+    defer rel_fn(env, offer_id, oid_ptr);
+    const pid = std.mem.span(pid_ptr);
+    const oid = std.mem.span(oid_ptr);
+    return engine.velvet_remote_skip_segment(pid.ptr, pid.len, oid.ptr, oid.len);
+}
+
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetHomeJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
@@ -295,6 +314,19 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackTracksJs
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
             e.setPlaybackTracksJson(s);
+        }
+    }.call);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetHistoryActionJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    withJString(env, json, eng, struct {
+        fn call(e: *engine.VelvetEngine, s: []const u8) void {
+            e.setHistoryActionJson(s);
         }
     }.call);
 }

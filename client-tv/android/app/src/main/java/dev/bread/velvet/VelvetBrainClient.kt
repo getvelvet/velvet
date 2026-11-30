@@ -51,6 +51,50 @@ class VelvetBrainClient(
         val engineJson: String,
     )
 
+    /** One `segments[]` entry of `GET /series/{id}/season/{s}/episode/{e}/segments`. */
+    data class EpisodeSegment(
+        val kind: MkvChapterReader.SegmentKind,
+        /** `"chapter"` or `"intro_db"`; informational only. */
+        val source: String,
+        val startSecs: Double,
+        val endSecs: Double,
+    )
+
+    /** The Brain's intro/recap spans and optional outro start for one episode. */
+    data class EpisodeSegments(
+        val segments: List<EpisodeSegment>,
+        val outroStartSecs: Double?,
+    ) {
+        companion object {
+            val EMPTY = EpisodeSegments(emptyList(), null)
+            private const val MAX_SEGMENTS = 8
+
+            /** Lenient: unknown kinds and malformed spans are dropped; a bad body is [EMPTY]. */
+            fun parse(raw: String): EpisodeSegments {
+                val root = try {
+                    JSONObject(raw)
+                } catch (_: JSONException) {
+                    return EMPTY
+                }
+                val out = ArrayList<EpisodeSegment>(2)
+                val arr = root.optJSONArray("segments")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        if (out.size >= MAX_SEGMENTS) break
+                        val o = arr.optJSONObject(i) ?: continue
+                        val kind = MkvChapterReader.SegmentKind.fromWire(o.str("kind")) ?: continue
+                        val startMs = o.doubleOrNull("start_ms") ?: continue
+                        val endMs = o.doubleOrNull("end_ms") ?: continue
+                        if (startMs < 0.0 || endMs <= startMs) continue
+                        out += EpisodeSegment(kind, o.str("source").orEmpty(), startMs / 1000.0, endMs / 1000.0)
+                    }
+                }
+                val outro = root.doubleOrNull("outro_start_ms")?.takeIf { it > 0.0 }?.let { it / 1000.0 }
+                return EpisodeSegments(out, outro)
+            }
+        }
+    }
+
     interface Listener {
         fun onHome(json: String, home: JSONObject, cached: Boolean)
 
@@ -483,7 +527,11 @@ class VelvetBrainClient(
                     raw = raw,
                     json = json,
                     artPlan = ArtworkPlan.forFeedPage(json),
-                    titleTags = ResponseCache.feedTitles(json).takeIf { it.isNotEmpty() },
+                    titleTags = if (feed.startsWith("history_")) {
+                        null
+                    } else {
+                        ResponseCache.feedTitles(json).takeIf { it.isNotEmpty() }
+                    },
                 )
             },
             done = onResult,
@@ -518,6 +566,27 @@ class VelvetBrainClient(
             },
             done = onResult,
         )
+    }
+
+    /**
+     * Intro / recap / outro markers for one episode. Never fails: a 404 (a Brain from before
+     * this endpoint), an I/O error, or a bad body all deliver [EpisodeSegments.EMPTY], and the
+     * outcome never touches this client's reachability status. [done] runs on the main thread
+     * (silently dropped if the brain changes meanwhile; callers keep their own timeout).
+     */
+    fun fetchEpisodeSegments(tmdbId: Long, season: Int, episode: Int, done: (EpisodeSegments) -> Unit) {
+        // IntroDB / Brain segment route requires season >= 1 (Season 0 specials use local chapters only).
+        if (tmdbId <= 0L || season <= 0 || episode <= 0) return done(EpisodeSegments.EMPTY)
+        val url = apiUrl("series", tmdbId.toString(), "season", season.toString(), "episode", episode.toString(), "segments")
+            ?: return done(EpisodeSegments.EMPTY)
+        if (!verified) return done(EpisodeSegments.EMPTY)
+        val token = bearer
+        val request = Request.Builder().url(url).apply {
+            if (token != null) header("Authorization", "Bearer $token")
+        }.build()
+        executeRequest(api, request, toBrain = false, parse = EpisodeSegments::parse) { result ->
+            done(result.getOrNull() ?: EpisodeSegments.EMPTY)
+        }
     }
 
     /** Parses `StreamResolveResponse` and prepares the trimmed engine JSON off the main thread. */
@@ -560,11 +629,25 @@ class VelvetBrainClient(
         execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, done = done)
     }
 
-    fun postProgress(progress: JSONObject, done: () -> Unit = {}) {
+    fun postProgress(progress: JSONObject, onFinally: () -> Unit = {}, done: () -> Unit = {}) {
         post(api, "/api/v1/progress", progress, parse = { it }) { result ->
-            result.onSuccess { done() }
-                .onFailure { Log.w(TAG, "Progress upsert failed: ${it.message}") }
+            try {
+                result.onSuccess { done() }
+                    .onFailure { Log.w(TAG, "Progress upsert failed: ${it.message}") }
+            } finally {
+                onFinally()
+            }
         }
+    }
+
+    fun removeHistory(mediaId: String, onResult: (Result<JSONObject>) -> Unit) {
+        val body = JSONObject().put("media_id", mediaId)
+        post(api, "/api/v1/history/remove", body, parse = ::JSONObject, done = onResult)
+    }
+
+    fun restoreHistory(removalId: String, onResult: (Result<JSONObject>) -> Unit) {
+        val body = JSONObject().put("removal_id", removalId)
+        post(api, "/api/v1/history/restore", body, parse = ::JSONObject, done = onResult)
     }
 
     private fun apiUrl(vararg segments: String): HttpUrl? {

@@ -19,16 +19,24 @@ enum class AudioOutputSetting(val wire: String, val label: String) {
 
 /** Preferred spoken audio track language. Wire values mirror `types.zig::AudioLanguagePref`. */
 enum class AudioLanguagePref(val wire: String, val label: String) {
-    DEVICE_DEFAULT("device_default", "Device default"),
     ORIGINAL("original", "Original"),
+    DEVICE_DEFAULT("device_default", "Device default"),
     EN("en", "English"),
     JA("ja", "Japanese"),
     ES("es", "Spanish"),
     FR("fr", "French");
 
-    fun preferredLanguages(defaultLocaleLang: String): Array<String> = when (this) {
+    fun preferredLanguages(
+        defaultLocaleLang: String,
+        originalLanguage: String? = null,
+    ): Array<String> = when (this) {
+        ORIGINAL -> when (val norm = TrackCatalog.baseLanguage(originalLanguage)) {
+            null -> emptyArray()
+            "yue" -> arrayOf("yue", "zh")
+            "zh" -> arrayOf("zh", "yue")
+            else -> arrayOf(norm)
+        }
         DEVICE_DEFAULT -> listOf(defaultLocaleLang, "en").filter { it.isNotBlank() }.distinct().toTypedArray()
-        ORIGINAL -> emptyArray()
         EN -> arrayOf("en")
         JA -> arrayOf("ja", "en")
         ES -> arrayOf("es", "en")
@@ -85,12 +93,30 @@ enum class SubtitleLanguagePref(val wire: String, val label: String) {
     }
 }
 
+/**
+ * Skip Intro / Skip Recap behaviour. `ASK` shows a chip, `AUTO_INTROS` auto-skips exact
+ * (MKV-chapter) intros only, `AUTO_ALL` auto-skips exact intros and recaps, `OFF` hides both.
+ * Imprecise (external database) segments are never auto-skipped.
+ */
+enum class SkipSegmentsMode(val wire: String) {
+    ASK("ask"),
+    AUTO_INTROS("auto_intros"),
+    AUTO_ALL("auto_all"),
+    OFF("off");
+
+    companion object {
+        fun fromWire(raw: String?): SkipSegmentsMode =
+            entries.firstOrNull { it.wire.equals(raw?.trim(), ignoreCase = true) } ?: ASK
+    }
+}
+
 data class PlaybackSettings(
     val audioOutput: AudioOutputSetting = AudioOutputSetting.AUTO,
     val volumeLeveling: Boolean = false,
-    val audioLang: AudioLanguagePref = AudioLanguagePref.DEVICE_DEFAULT,
+    val audioLang: AudioLanguagePref = AudioLanguagePref.ORIGINAL,
     val seekStep: SeekStep = SeekStep.DEFAULT,
     val instantTrailer: Boolean = false,
     val autoPlayNext: Boolean = true,
     val reducedMotion: Boolean = false,
+    val skipSegments: SkipSegmentsMode = SkipSegmentsMode.ASK,
 )
