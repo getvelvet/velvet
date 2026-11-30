@@ -132,6 +132,15 @@ impl Default for AdaptivePalette {
     }
 }
 
+/// Next aired, unwatched episode for an in-progress series in Continue Watching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpNextRef {
+    pub season: u16,
+    pub episode: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_date: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaItem {
     pub id: String, // e.g. "movie:474350" or "series:94404"
@@ -159,6 +168,8 @@ pub struct MediaItem {
     pub palette: AdaptivePalette,
     /// Optional watch progress for Continue Watching / watched badge.
     pub progress: Option<WatchProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_next: Option<UpNextRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -997,6 +1008,34 @@ pub struct DeviceProfilePatchRequest {
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    const LEGACY_MEDIA_ITEM: &str = r#"{
+        "id": "series:7", "ids": {"tmdb": 7}, "kind": "series", "title": "Show",
+        "overview": "", "genres": [], "palette": {
+            "ambient_rgb": [22, 22, 22], "accent_rgb": [255, 255, 255],
+            "on_focus_rgb": [0, 0, 0], "focus_rgb": [255, 100, 100]
+        }
+    }"#;
+
+    #[test]
+    fn legacy_media_item_omits_absent_up_next() {
+        let item: MediaItem = serde_json::from_str(LEGACY_MEDIA_ITEM).unwrap();
+        assert_eq!(item.up_next, None);
+        assert!(serde_json::to_value(item).unwrap().get("up_next").is_none());
+    }
+
+    #[test]
+    fn up_next_round_trips_on_media_item() {
+        let mut item: MediaItem = serde_json::from_str(LEGACY_MEDIA_ITEM).unwrap();
+        item.up_next = Some(UpNextRef {
+            season: 1,
+            episode: 4,
+            air_date: Some("2026-11-30".into()),
+        });
+        let restored: MediaItem =
+            serde_json::from_value(serde_json::to_value(&item).unwrap()).unwrap();
+        assert_eq!(restored.up_next, item.up_next);
+    }
 
     #[derive(Deserialize)]
     struct SsrfVectors {

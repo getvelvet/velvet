@@ -83,12 +83,21 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
     // Background, throttled: legacy lossless artwork -> JPEG q84 in place.
     state.spawn_maintenance();
 
+    let index_state = state.clone();
+    tokio::spawn(async move {
+        let interval = std::time::Duration::from_secs(velvet_brain::series::UP_NEXT_REFRESH_SECS);
+        loop {
+            velvet_brain::series::refresh_up_next_index(&index_state).await;
+            index_state.hydrate_continue_watching_metadata().await;
+            tokio::time::sleep(interval).await;
+        }
+    });
+
     if state.config.warm_interval_mins > 0 {
         let warm_state = state.clone();
         let interval =
             std::time::Duration::from_secs(state.config.warm_interval_mins.saturating_mul(60));
         tokio::spawn(async move {
-            warm_state.hydrate_continue_watching_metadata().await;
             warm_state.hydrate_history_metadata().await;
             loop {
                 tokio::time::sleep(interval).await;

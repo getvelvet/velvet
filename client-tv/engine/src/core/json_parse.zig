@@ -185,6 +185,18 @@ pub fn parseHistoryAction(allocator: std.mem.Allocator, json_bytes: []const u8) 
     };
 }
 
+fn parseUpNext(value: ?std.json.Value) ?types.UpNextRef {
+    const obj = value orelse return null;
+    if (obj != .object) return null;
+    const season = obj.object.get("season") orelse return null;
+    const episode = obj.object.get("episode") orelse return null;
+    if (season != .integer or episode != .integer) return null;
+    const s = std.math.cast(u16, season.integer) orelse return null;
+    const e = std.math.cast(u16, episode.integer) orelse return null;
+    if (s == 0 or e == 0) return null;
+    return .{ .season = s, .episode = e };
+}
+
 fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.MediaItem {
     // Owned fields start empty and cleanup is installed BEFORE the first allocation, so a failure on
     // any later allocation never leaks the earlier ones.
@@ -199,6 +211,7 @@ fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.
         .runtime_mins = if (getU64(obj, "runtime_mins")) |n| @intCast(@min(n, 65535)) else null,
         .palette = parsePalette(obj.get("palette")),
         .progress = parseProgress(obj.get("progress")),
+        .up_next = parseUpNext(obj.get("up_next")),
     };
     errdefer item.deinit(allocator);
     item.id = try allocator.dupe(u8, getStr(obj, "id") orelse "unknown");

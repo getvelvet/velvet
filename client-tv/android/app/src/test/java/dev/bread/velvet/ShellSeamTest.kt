@@ -1051,6 +1051,33 @@ class ShellSeamTest {
     }
 
     @Test
+    fun upNextPlaysTargetEpisodeFromZeroWithAStaleBookmark() {
+        val home = """{"rails":[{"id":"continue-tv","section":"tv","items":[
+            {"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show",
+             "progress":{"season":1,"episode":3,"position_secs":900,"duration_secs":900,"watched":true},
+             "up_next":{"season":1,"episode":4}}
+        ]}]}"""
+        homeReply = { json(home) }
+        val stale = PlayContext("series:7", "series", "The Show", 1, 4, null)
+        activity.onMediaClosing(
+            VelvetPlaybackController.Session("https://cdn.example/old.mkv", "The Show", "", stale),
+            300.0, 900.0, ended = false,
+        )
+        await("stale bookmark seeded") { saw("POST /api/v1/progress") }
+        activity.onHome(home, JSONObject(home), false)
+        resolveReply = ::playableResolve
+
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":4,"start_from_beginning":true}""")
+        await("Up Next episode playing") { playback.session != null }
+        val resolve = resolveBodies().single()
+        assertEquals(1, resolve.getInt("season"))
+        assertEquals(4, resolve.getInt("episode"))
+        assertEquals(300.0, playback.session!!.protectedBookmarkSecs, 0.001)
+        assertEquals(0.0, playback.snapshot().positionSecs, 0.001)
+        assertTrue(engine.resumePrompts.isEmpty())
+    }
+
+    @Test
     fun startFromBeginningProtectsPriorBookmarkForTwoMinutes() {
         val homeWithProgress = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
             {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Constantine","runtime_mins":121,

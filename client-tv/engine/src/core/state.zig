@@ -726,6 +726,7 @@ pub const AppState = struct {
     detail_history_error: ?DetailHistoryError = null,
     detail_history_pending_secs: f32 = 0.0,
     detail_history_saved_progress: ?types.WatchProgress = null,
+    detail_history_saved_up_next: ?types.UpNextRef = null,
     /// Latches Detail's dense layout across Remove -> Undo so the focused button never jumps vertically.
     detail_dense_latched: bool = false,
     /// Set when an item was locally spliced out of an active `history_*` feed so next-page fetches reload cleanly instead of skipping an offset boundary item.
@@ -1114,6 +1115,20 @@ pub const AppState = struct {
 
     pub fn setHomeJson(self: *AppState, json_bytes: []const u8) !void {
         const next = try json_parse.parseHomeSnapshot(self.allocator, json_bytes);
+        var focused_id_buf: [128]u8 = undefined;
+        var focused_id: []const u8 = "";
+        if (self.tab == .continue_watching and self.screen_mode == .browse) {
+            if (self.activeRail()) |rail| {
+                if (isContinueWatchingRail(rail)) {
+                    if (self.focusedItem()) |item| {
+                        if (item.id.len <= focused_id_buf.len) {
+                            @memcpy(focused_id_buf[0..item.id.len], item.id);
+                            focused_id = focused_id_buf[0..item.id.len];
+                        }
+                    }
+                }
+            }
+        }
         if (self.home) |*old| old.deinit(self.allocator);
         self.home = next;
 
@@ -1153,6 +1168,18 @@ pub const AppState = struct {
             self.focus_zone = .content_grid;
         }
         self.clampSelection();
+        if (focused_id.len > 0) {
+            if (self.activeRail()) |rail| {
+                if (isContinueWatchingRail(rail)) {
+                    for (rail.items, 0..) |item, idx| {
+                        if (std.mem.eql(u8, item.id, focused_id)) {
+                            self.focused_item_idx = idx;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         self.ensureValidBrowseFocus();
         if (self.section == .search and self.focus_zone == .search_results and self.gridCount() == 0) {
             // Results replaced: leave an emptied results grid.
@@ -1512,6 +1539,7 @@ pub const AppState = struct {
         self.detail_history_error = null;
         self.detail_history_pending_secs = 0.0;
         self.detail_history_saved_progress = null;
+        self.detail_history_saved_up_next = null;
         self.detail_dense_latched = false;
     }
 
@@ -1631,6 +1659,8 @@ pub const AppState = struct {
                 if (payload.ok) {
                     if (detail_matches) {
                         const prev_progress = self.detail_item.?.progress;
+                        if (self.detail_item.?.up_next) |up_next| self.detail_history_saved_up_next = up_next;
+                        self.detail_item.?.up_next = null;
                         const rid = payload.removal_id orelse "";
                         self.detail_item.?.progress = null;
                         self.detail_history_error = null;
@@ -1649,6 +1679,7 @@ pub const AppState = struct {
                             // never show an Undo button that can only 404.
                             self.detail_history_state = .idle;
                             self.detail_history_saved_progress = null;
+                            self.detail_history_saved_up_next = null;
                             self.detail_history_removed_rows = 0;
                             self.detail_history_removal_id_len = 0;
                             self.detail_dense_latched = false;
@@ -1665,6 +1696,8 @@ pub const AppState = struct {
                 } else {
                     if (detail_matches and self.detail_history_state == .removing) {
                         self.detail_history_state = .idle;
+                        self.detail_item.?.up_next = self.detail_history_saved_up_next;
+                        self.detail_history_saved_up_next = null;
                         self.detail_history_error = .remove_failed;
                         self.detail_history_pending_secs = 0.0;
                     }
@@ -1680,12 +1713,14 @@ pub const AppState = struct {
                         }
                         const restored_prog = payload.latest_progress orelse self.detail_history_saved_progress;
                         self.detail_item.?.progress = restored_prog;
+                        self.detail_item.?.up_next = self.detail_history_saved_up_next;
                         self.detail_history_state = .idle;
                         self.detail_history_removal_id_len = 0;
                         self.detail_history_removed_rows = 0;
                         self.detail_history_error = null;
                         self.detail_history_pending_secs = 0.0;
                         self.detail_history_saved_progress = null;
+                        self.detail_history_saved_up_next = null;
                         self.detail_dense_latched = false;
                         self.focusDetailRemoveAction();
                         if (restored_prog) |rp| {
@@ -1721,6 +1756,8 @@ pub const AppState = struct {
             .external_remove => {
                 if (payload.ok) {
                     if (detail_matches and self.detail_history_state == .idle) {
+                        self.detail_history_saved_up_next = self.detail_item.?.up_next;
+                        self.detail_item.?.up_next = null;
                         self.detail_item.?.progress = null;
                         var abuf: [6]types.DetailAction = undefined;
                         const actions = self.detailActions(&abuf);
@@ -4619,6 +4656,8 @@ pub const AppState = struct {
                         self.detail_history_state = .removing;
                         self.detail_history_error = null;
                         self.detail_history_pending_secs = 0.0;
+                        self.detail_history_saved_up_next = item.up_next;
+                        self.detail_item.?.up_next = null;
                         self.emitRemoveHistory(item.id);
                     },
                     .removed => {
@@ -5905,7 +5944,11 @@ pub const AppState = struct {
         var season: ?u16 = null;
         var episode: ?u16 = null;
         var prog = item.progress;
-        if (prog) |*p| {
+        if (item.up_next) |next| {
+            season = next.season;
+            episode = next.episode;
+            prog = null;
+        } else if (prog) |*p| {
             season = p.season;
             episode = p.episode;
             if (p.duration_secs == null) {
@@ -6266,6 +6309,8 @@ pub const AppState = struct {
                 self.detail_history_pending_secs = 0.0;
                 if (self.detail_history_state == .removing) {
                     self.detail_history_state = .idle;
+                    self.detail_item.?.up_next = self.detail_history_saved_up_next;
+                    self.detail_history_saved_up_next = null;
                     self.detail_history_error = .remove_failed;
                 } else {
                     self.detail_history_state = .removed;
@@ -6461,11 +6506,9 @@ pub const AppState = struct {
     // =============================================================================
 
     fn requestPlayMedia(self: *AppState, item: *const types.MediaItem) void {
-        if (item.progress) |p| {
-            if (p.isResumable()) {
-                self.openResumePromptForMedia(item, p);
-                return;
-            }
+        if (item.up_next == null and item.hasResume()) {
+            self.openResumePromptForMedia(item, item.progress.?);
+            return;
         }
         self.emitPlayMedia(item, false, false);
     }
@@ -6714,6 +6757,10 @@ pub const AppState = struct {
     // =============================================================================
 
     fn emitPlayMedia(self: *AppState, item: *const types.MediaItem, from_beginning: bool, resume_confirmed: bool) void {
+        if (item.up_next) |next| {
+            self.emitPlayMediaRaw(item.id, next.season, next.episode, true, false, null);
+            return;
+        }
         var season: ?u16 = null;
         var episode: ?u16 = null;
         if (item.progress) |p| {
