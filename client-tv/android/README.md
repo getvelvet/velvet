@@ -6,11 +6,10 @@ It targets the Insignia Fire TV (`AFTDCT31`, Fire OS 7 / API 28, 32-bit `armeabi
 
 ## Build
 
-You need JDK 17, `platforms;android-34`, `build-tools;34.0.0` and `ndk;27.2.12479018`.
+You need JDK 17 (set `JAVA_HOME` if `java` on your `PATH` is not JDK 17), `platforms;android-34`, `build-tools;34.0.0` and `ndk;27.2.12479018`.
 
 ```bash
-export JAVA_HOME=$(mise where java@temurin-17.0.21+9)
-export ANDROID_HOME=$HOME/Android/Sdk
+export ANDROID_HOME=$HOME/Android/Sdk          # Linux (macOS: $HOME/Library/Android/sdk)
 cd client-tv/android
 ./gradlew assembleRelease      # app/build/outputs/apk/release/app-release.apk (R8 + resource shrink)
 ./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk

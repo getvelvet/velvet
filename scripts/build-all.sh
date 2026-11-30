@@ -5,11 +5,32 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.local/bin:$HOME/.moon/bin:$PATH"
-export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
-if command -v mise >/dev/null 2>&1; then
-  JAVA_HOME="${JAVA_HOME:-$(mise where java@temurin-17.0.21+9 2>/dev/null || true)}"
+
+HOST_OS="$(uname -s)"
+if [ -z "${ANDROID_HOME:-}" ]; then
+  if [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+    ANDROID_HOME="$ANDROID_SDK_ROOT"
+  elif [ "$HOST_OS" = "Darwin" ]; then
+    ANDROID_HOME="$HOME/Library/Android/sdk"
+  else
+    ANDROID_HOME="$HOME/Android/Sdk"
+  fi
+fi
+export ANDROID_HOME
+
+if [ -z "${JAVA_HOME:-}" ]; then
+  if [ "$HOST_OS" = "Darwin" ] && [ -x /usr/libexec/java_home ]; then
+    JAVA_HOME="$(/usr/libexec/java_home -v 17 2>/dev/null || true)"
+  fi
+  if [ -z "${JAVA_HOME:-}" ] && ! java -version 2>&1 | grep -Eq 'version "17(\.|")'; then
+    if command -v mise >/dev/null 2>&1; then
+      JAVA_HOME="$(mise where java@temurin-17 2>/dev/null || mise where java@17 2>/dev/null || mise where java 2>/dev/null || true)"
+    fi
+  fi
+fi
+if [ -n "${JAVA_HOME:-}" ]; then
   export JAVA_HOME
-  [ -n "${JAVA_HOME:-}" ] && export PATH="$JAVA_HOME/bin:$PATH"
+  export PATH="$JAVA_HOME/bin:$PATH"
 fi
 
 WITH_SIM=0
@@ -32,7 +53,12 @@ echo "==> [3/4] Cross-compiling Zig + Clay + GLES 3.2 TV engine (armv7 + arm64).
 (
   cd "$ROOT/client-tv/engine"
   if [ "$WITH_SIM" -eq 1 ]; then
-    zig build android-armv7 android-arm64 install
+    if [ "$HOST_OS" = "Linux" ]; then
+      zig build android-armv7 android-arm64 install
+    else
+      echo "    (skipping Linux headless EGL desktop sim on $HOST_OS)"
+      zig build android-armv7 android-arm64
+    fi
   else
     zig build android-armv7 android-arm64
   fi

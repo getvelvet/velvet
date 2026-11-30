@@ -12,22 +12,45 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.local/bin:$HOME/.moon/bin:$PATH"
-export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
-if command -v mise >/dev/null 2>&1; then
-  JAVA_HOME="${JAVA_HOME:-$(mise where java@temurin-17.0.21+9 2>/dev/null || true)}"
+
+HOST_OS="$(uname -s)"
+if [ -z "${ANDROID_HOME:-}" ]; then
+  if [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+    ANDROID_HOME="$ANDROID_SDK_ROOT"
+  elif [ "$HOST_OS" = "Darwin" ]; then
+    ANDROID_HOME="$HOME/Library/Android/sdk"
+  else
+    ANDROID_HOME="$HOME/Android/Sdk"
+  fi
+fi
+export ANDROID_HOME
+
+if [ -z "${JAVA_HOME:-}" ]; then
+  if [ "$HOST_OS" = "Darwin" ] && [ -x /usr/libexec/java_home ]; then
+    JAVA_HOME="$(/usr/libexec/java_home -v 17 2>/dev/null || true)"
+  fi
+  if [ -z "${JAVA_HOME:-}" ] && ! java -version 2>&1 | grep -Eq 'version "17(\.|")'; then
+    if command -v mise >/dev/null 2>&1; then
+      JAVA_HOME="$(mise where java@temurin-17 2>/dev/null || mise where java@17 2>/dev/null || mise where java 2>/dev/null || true)"
+    fi
+  fi
+fi
+if [ -n "${JAVA_HOME:-}" ]; then
   export JAVA_HOME
-  [ -n "${JAVA_HOME:-}" ] && export PATH="$JAVA_HOME/bin:$PATH"
+  export PATH="$JAVA_HOME/bin:$PATH"
 fi
 
 TIER="${1:---tier1}"
 
 run_contracts_and_web() {
-  echo "==> [contracts] Shell syntax, web-remote JS, and cross-layer contracts"
+  echo "==> [contracts] Hygiene, shell syntax, web-remote JS, and cross-layer contracts"
   bash -n "$ROOT/plugins/build.sh" \
           "$ROOT/scripts/build-all.sh" \
-          "$ROOT/scripts/DEPLOY-LINUX.sh" \
+          "$ROOT/scripts/deploy-linux.sh" \
           "$ROOT/scripts/sideload-tv.sh" \
-          "$ROOT/scripts/verify.sh"
+          "$ROOT/scripts/verify.sh" \
+          "$ROOT/scripts/check-hygiene.sh"
+  bash "$ROOT/scripts/check-hygiene.sh"
   if [[ -f "$ROOT/scripts/check-contracts.py" ]]; then
     python3 "$ROOT/scripts/check-contracts.py" "$@"
   fi

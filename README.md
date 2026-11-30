@@ -16,13 +16,13 @@ Velvet is a split-brain, headless-first living-room streaming engine built to re
 
 It doesn't transcode video. 4K HDR and Dolby Vision streams flow straight from Debrid CDNs into your TV's native `MediaCodec` hardware decoder, while an always-on headless brain keeps catalogs warm, pre-sizes artwork, runs sandboxed scraper and Debrid plugins in parallel, ranks streams for each TV's real codec and optical/eARC audio path, and syncs watch state across every screen in the house.
 
-![Velvet TV home wall showing the Projection Room x Monolith browse view](.local-design/design/velvet/media/v2-real-01-browse.png)
+![Velvet TV home wall showing the Projection Room x Monolith browse view](docs/images/browse.webp)
 
 | Details & inline trailer | Optical-aware source picker |
 | :---: | :---: |
-| ![Title detail view with inline trailer](.local-design/design/velvet/media/v2-real-06-detail-trailer.png) | ![Optical-aware source picker modal](.local-design/design/velvet/media/v2-real-08-sources.png) |
+| ![Title detail view with inline trailer](docs/images/detail-trailer.webp) | ![Optical-aware source picker modal](docs/images/source-picker.webp) |
 | **60 fps transparent playback OSD** | **Settings phone pairing QR & code** |
-| ![Transparent playback OSD over video](.local-design/design/velvet/media/v2-real-09-osd.png) | ![Phone pairing modal with pure-Zig QR code and 6-digit pair code](.local-design/design/velvet/media/v2-pairing.png) |
+| ![Transparent playback OSD over video](docs/images/playback-osd.webp) | ![Phone pairing modal with pure-Zig QR code and 6-digit pair code](docs/images/pairing-modal.webp) |
 
 ## Architecture at a glance
 
@@ -68,9 +68,10 @@ Grab the tarball for your platform from [Releases](https://github.com/0xBreadguy
 
 ```bash
 cfg=~/.config/velvet/velvet.toml
-velvet-brain init --config $cfg                                      # scaffolds velvet.toml + secrets.toml (0600)
-velvet-brain config set brain.plugins_dir "$HOME/.local/share/velvet/plugins" --config $cfg
-velvet-brain service install --config $cfg                           # systemd on Linux, launchd on macOS
+velvet-brain init --config "$cfg"                                         # scaffolds velvet.toml + secrets.toml (0600)
+velvet-brain config set brain.plugins_dir "$HOME/.local/share/velvet/plugins" --config "$cfg"
+velvet-brain config set brain.data_dir "$HOME/.local/share/velvet/data" --config "$cfg"
+velvet-brain service install --config "$cfg"                              # systemd on Linux, launchd on macOS
 ```
 
 ### Then, by hand
@@ -80,11 +81,11 @@ Add `--config ~/.config/velvet/velvet.toml` for a binary install, or prefix with
 ```bash
 velvet-brain doctor --probe          # health, provider status, next steps (never prints secrets)
 velvet-brain auth realdebrid         # device-code sign-in (same for trakt)
-velvet-brain setup-url               # one-time /remote#setup link for TMDb, Premiumize, TorBox, AllDebrid, MDBList
+velvet-brain setup-url               # short-lived /remote#setup link for TMDb, Premiumize, TorBox, AllDebrid, MDBList
 ```
 
-- **TVs:** install [`velvet-tv.apk`](https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk). On Fire TV, the Downloader app can fetch that URL directly. Or let the brain sideload it over ADB with `velvet-brain tv discover` and `velvet-brain tv sideload <tv-ip>`. Open the app and it finds the brain on its own.
-- **Phone remote:** `http://<brain-lan-ip>:7420/remote` (works over Tailscale too), or open **Settings → Remote & Brain** on the TV to scan the QR code.
+- **TVs:** install [`velvet-tv.apk`](https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk). On Fire TV, the Downloader app can fetch that URL directly. Or download `velvet-tv.apk` and sideload it over ADB with `velvet-brain tv discover` and `velvet-brain tv sideload <tv-ip> --apk ./velvet-tv.apk`. Open the app and it finds the brain on its own.
+- **Phone remote:** `http://<brain-lan-ip>:7420/remote` (works over Tailscale too), or open **Settings → Remote & Brain → Phone Remote & Pairing** on the TV to scan the QR code.
 - **Kodi history:** `velvet-brain import redlight /path/to/watched.db --dry-run`, then drop `--dry-run`.
 
 ### Build from source (contributors)
@@ -117,10 +118,10 @@ Or build and test individual pieces:
 cargo test --workspace
 
 # Zig TV engine unit tests + headless Linux EGL / GLES 3.2 simulator
-cd client-tv/engine && zig build test && zig build && ./zig-out/bin/velvet-sim
+(cd client-tv/engine && zig build test && zig build && ./zig-out/bin/velvet-sim)
 
 # Android TV / Fire TV shell unit tests (protocol, artwork, captions, boot flow)
-cd client-tv/android && ./gradlew testDebugUnitTest
+(cd client-tv/android && ./gradlew testDebugUnitTest)
 ```
 
 Building the container image yourself: `docker build -t velvet-brain .` (see the build arguments at the top of the [Dockerfile](Dockerfile)). Tagging `v*` runs [`.github/workflows/release.yml`](.github/workflows/release.yml), which publishes the binaries, the APK, and the `ghcr.io` image.
@@ -152,6 +153,9 @@ BRAIN_URL="http://<brain-lan-ip>:7420" ./scripts/sideload-tv.sh
 | [Deploying on Linux](docs/DEPLOY-LINUX.md) | Always-on `velvet-brain` host setup, secrets, systemd user service, TV sideloading |
 | [Brand Language](docs/BRAND-LANGUAGE.md) | Unified palette, typography, materials, motion, surface playbooks, and voice |
 | [Brand Identity](assets/brand/BRAND.md) | Approved Parted Curtain rules, palette split, typography, and SVG asset inventory |
+| [Contributing](CONTRIBUTING.md) | Repository map, per-stack prerequisites, local tests, `velvet-sim`, and WIT plugin authoring |
+| [Security Policy](SECURITY.md) | Private vulnerability reporting, trust boundaries, and deployment caveats |
+| [Third-Party Notices](THIRD_PARTY_NOTICES.md) | Vendored library, Goose runtime, and bundled font attributions |
 
 ## License
 

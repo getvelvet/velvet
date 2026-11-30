@@ -8,7 +8,7 @@ const state = @import("state.zig");
 const SAMPLE_HOME_JSON =
     \\{
     \\  "generated_at": "2026-11-28T02:27:00Z",
-    \\  "brain_name": "linux-host-linux-host-9320",
+    \\  "brain_name": "Velvet Brain",
     \\  "rails": [
     \\    {
     \\      "id": "continue_watching",
@@ -164,7 +164,7 @@ test "JSON parsing for HomeSnapshot and StreamResolveResponse" {
     var snap = try json_parse.parseHomeSnapshot(alloc, SAMPLE_HOME_JSON);
     defer snap.deinit(alloc);
 
-    try std.testing.expectEqualStrings("linux-host-linux-host-9320", snap.brain_name);
+    try std.testing.expectEqualStrings("Velvet Brain", snap.brain_name);
     try std.testing.expectEqual(@as(usize, 2), snap.rails.len);
     try std.testing.expectEqual(types.CardStyle.landscape, snap.rails[0].card_style);
     try std.testing.expectEqual(@as(usize, 2), snap.rails[0].items.len);

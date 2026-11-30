@@ -399,7 +399,7 @@ For non-blocking agent shells, pair `velvet-brain auth <provider> --no-wait --js
 
 ```jsonc
 {
-  "version": "0.2.0",
+  "version": "0.1.0",
   "brain_name": "Velvet Brain",
   "uptime_secs": 8123,
   "require_auth": false,
@@ -431,7 +431,10 @@ For non-blocking agent shells, pair `velvet-brain auth <provider> --no-wait --js
       "selected_title": "Movie.2160p.DV.HDR.AC3.5.1…", "selected_score": 9120, "error": null
     }
   ]
-  // doctor adds: "next_steps": ["…", "…"]
+  // Additional fields serialized include lan_url, tailscale_url, slots[].{label,role},
+  // devices[].{model,online,now_playing}, and recent_resolves[].{media_id,title}.
+  // doctor --json also adds: brain_reachable, config_path, config_ok, secrets_path,
+  // secrets_permissions_ok, and next_steps.
 }
 ```
 
@@ -449,10 +452,10 @@ For non-blocking agent shells, pair `velvet-brain auth <provider> --no-wait --js
 HTTP errors use one JSON shape (`ApiErrorBody`):
 
 ```json
-{ "code": "snake_case_identifier", "error": "Human-readable explanation", "hint": "What to do next (optional)" }
+{ "code": "SCREAMING_SNAKE_CASE", "error": "Human-readable explanation", "hint": "What to do next (optional)" }
 ```
 
-- **Branch on `code`.** It's stable and machine-readable. `error` is for logs, and its wording can change.
+- **Branch on `code`.** It's stable and machine-readable (`SCREAMING_SNAKE_CASE` on HTTP routes such as `SETUP_TOKEN_REQUIRED` / `UNAUTHORIZED` / `RATE_LIMITED`; lowercase `snake_case` on CLI/MCP local errors such as `brain_unreachable` / `provision_failed`). `error` is for logs, and its wording can change.
 - **Show `hint` to the user** when it's present. It's written as the next action.
 - Errors never contain secret values, even when a credential was the problem.
 
@@ -473,7 +476,7 @@ How to handle each status class:
 
 ## Security model, briefly
 
-- `secrets.toml` is created `0600` and the brain warns if it's readable by others. Never commit it, and
+- `secrets.toml` is created `0600` and the brain warns and repairs permissions back to `0600` on startup if it's readable by others. Never commit it, and
   never read it into an agent's context.
 - `admin.token` and `first-run-setup.url` are `0600` files in the data directory. The CLI and MCP server
   read the admin token themselves, so agents never need to print it. The admin token rotates on every
@@ -485,5 +488,6 @@ How to handle each status class:
 - The brain is meant for your LAN or tailnet. Don't port-forward `7420` to the internet. Use Tailscale
   for remote access. Note: `brain.require_auth = true` requires a paired Bearer token (`VELVET_TOKEN` /
   `VELVET_BEARER_TOKEN`) for non-setup MCP tools (`velvet_search`, `velvet_test_resolve`,
-  `velvet_play_on_tv`, `velvet_import_history`) and is not yet supported by the Android TV / Fire TV
-  client (leave `require_auth = false` while using TV clients on a trusted LAN/tailnet).
+  `velvet_play_on_tv`, `velvet_import_history`). On TV clients, each TV enrolls once with the
+  eight-digit code in `<data_dir>/tv-pairing-code` on the Brain host and pins the Brain's P-256
+  identity fingerprint.

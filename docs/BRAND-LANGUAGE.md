@@ -11,7 +11,7 @@ disagree, **the code wins**. Fix whichever one is wrong, and log anything left u
 | Document | Owns |
 | :--- | :--- |
 | [`assets/brand/BRAND.md`](../assets/brand/BRAND.md) | The approved Parted Curtain identity: the either/or rule and the master asset inventory and wiring |
-| [`.local-design/design/velvet/record.json`](../.local-design/design/velvet/record.json) | Design direction provenance, references, review evidence (`media/` captures) |
+| [`docs/images/`](images/) | Curated simulator & web-remote showcase captures |
 | [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) | System design: why the TV UI floats over a hardware `SurfaceView` |
 | **This document** | The unified rules: tokens, type, materials, motion, surface playbooks, voice |
 
@@ -126,7 +126,7 @@ alone".
 | Brain "remote unavailable" page | **wordmark** | `<h1>velvet</h1>` in `remote_fallback()` |
 | Boot / pre-roll title card `16:9` | `V` | `assets/brand/velvet-titlecard-16x9.svg` (`1920×1080`) |
 | Theatrical teaser poster `2:3` | `V` | `assets/brand/velvet-poster-2x3.svg` (`1000×1500`) |
-| README / repo collateral | wordmark as ASCII banner, the word **Velvet** in prose | `README.md` |
+| README / repo collateral | outlined wordmark SVG (`<picture>` dark/light), the word **Velvet** in prose | `README.md` |
 
 ### 2.4 Parted Curtain construction
 
@@ -234,8 +234,8 @@ This is the full palette for the TV UI, the phone remote and the recovery screen
 | Quiet Champagne | `#E9DABB` | The accent: focus ring, lamp bloom, active markers, progress, secondary `V` fold | `COLOR_ACCENT`, `velvet_accent`, `--accent` / `--focus-ring` |
 | Ivory plate | `rgba(242,239,234,0.065)` | Resting tile and plate fill | `COLOR_PLATE` |
 | Divider | `rgba(242,239,234,0.14)` | Hairlines, card borders | `COLOR_DIVIDER`, `--divider` |
-| Glass | `rgba(24,19,16,0.84)` | Smoked-espresso glass panels (see §5.1) | `record.json` `palette.glass`, trailer pill |
-| Lamp | `rgba(233,218,187,0.18)` | Warm bloom around focus | `record.json` `palette.lamp`, shaders |
+| Glass | `rgba(24,19,16,0.84)` | Smoked-espresso glass panels (see §5.1) | `ui.zig`, trailer pill |
+| Lamp | `rgba(233,218,187,0.18)` | Warm bloom around focus | `ui.zig`, `render/shaders.zig` |
 
 Android's window theme (`values/styles.xml`) paints window, status bar and navigation bar
 `#0A0908` and sets `colorAccent` to `#E9DABB`. Nothing white ever flashes on boot.
@@ -268,7 +268,7 @@ uses `45%` height. At its brightest it lifts the canvas from `#0A0908` to about 
 test-locked: `web_remote_and_fallback_use_v2_branding_and_manual_pairing_ui` in
 `crates/velvet-brain/src/http.rs` asserts the champagne spill and the **absence** of the old
 oxblood glow (`rgb(78 18 29)`). These are in-app chrome, so oxblood doesn't belong here
-(BRAND.md §2; `record.json` `brand.paletteScope.inAppChrome`).
+(BRAND.md §2).
 
 ### 3.3 Functional state colors
 
@@ -277,10 +277,11 @@ These are the only non-palette hues allowed in chrome. Each one has a single job
 | Value | Job | Where |
 | :--- | :--- | :--- |
 | `#9AC8A2` sage | "Online / connected" status dot | CSS `--online`, `VelvetFallbackView.ONLINE` |
+| `#E6C184` warm amber | Warning / attention state in Setup & Diagnostics | CSS `--warn` |
 | `#E5A09A` dusty rose | Inline form error text | `.pair-feedback[data-state="error"]` |
 | `#C9D3D6` cool slate | Third speaker color in captions | `VelvetCaptionTokens.SPEAKER_PALETTE` |
 
-All three are muted on purpose. If you need a new state color, keep it muted and pass 4.5:1 on
+All four are muted on purpose. If you need a new state color, keep it muted and pass 4.5:1 on
 `#12100E` (§3.5). Never use pure red, green or blue.
 
 ### 3.4 Adaptive poster-matched palette
@@ -349,7 +350,7 @@ WCAG 2.x ratios, computed from the tokens:
 
 | Role | Family | Files |
 | :--- | :--- | :--- |
-| **Editorial display**: wordmark, section titles, hero fallbacks, drawer, modal titles, pair codes, Now Playing titles | **Newsreader** | Engine: `client-tv/engine/assets/Newsreader-Display.ttf` (static `opsz=72`), `Newsreader-Regular.ttf` (text cut). Android: `app/src/main/assets/fonts/Newsreader-Display.ttf`. Web: `web-remote/fonts/newsreader-display.woff2`, `newsreader-regular.woff2` |
+| **Editorial display**: wordmark, section titles, hero fallbacks, drawer, modal titles, pair codes, Now Playing titles | **Newsreader** | Engine: `client-tv/engine/assets/Newsreader-Display.ttf` (static `opsz=72`), `Newsreader-Regular.ttf` (text cut). Android: `app/src/main/assets/fonts/Newsreader-Display.ttf`. Web: `web-remote/fonts/newsreader-regular.woff2` |
 | **Functional UI (TV, Android)**: metadata, buttons, hints, micro-caps, captions, controls | **Noto Sans** | Engine: `NotoSans-Regular.ttf`, `NotoSans-Bold.ttf`. Android captions: `NotoSans-Medium`, `-MediumItalic`, `-Bold`, `-BoldItalic`, `-Regular` |
 | **Companion body (Web Remote)**: labels, buttons, status, sheets | **Inter** (BRAND.md §3), Noto Sans as glyph fallback | Web: `web-remote/fonts/inter-variable.woff2` (Inter 4.1 variable, subsetted `wght 400–700` / `opsz 14` Latin + UI glyphs, preloaded; OFL in `Inter-OFL.txt`). Fallback: `noto-sans-regular/medium/bold.woff2` |
 | Diagnostics only | System monospace | Brain URLs and `adb` lines in fallback/diagnostic panels, plus the remote's badges, timecodes and pair input |
@@ -421,7 +422,7 @@ From `web-remote/styles.css`:
 | Element | Spec |
 | :--- | :--- |
 | Body | `15px/1.4` Inter (bundled variable font, preloaded). Noto Sans covers any glyph Inter lacks |
-| Display headings | Newsreader. Weight `400` maps to the display cut, `500` to the text cut. Titles use `500` at 16–22px (`.now-title` 17px, `.sheet-head h2` 22px) |
+| Display headings | Newsreader (`newsreader-regular.woff2`, loaded at weight `500`). Titles use `500` at 16–22px (`.now-title` 17px, `.sheet-head h2` 22px) |
 | Pair code | Newsreader 500 `36px`, `+0.08em` |
 | OK key label | Inter 600 `15px`, `+0.14em` |
 | Panel labels | Inter 600 `13px`, Champagne |
@@ -443,7 +444,7 @@ From `web-remote/styles.css`:
 | **Projection Glass** (captions) | *Painted* glass. Nothing above a hardware `SurfaceView` can sample video pixels, so captions fake depth with a top-lit espresso gradient (`α 0.50 → 0.58 → 0.66`), a 1px top-lit ivory hairline (`α 0.18 → 0.04`), an outside-only `28px` shadow (`#000` at 30%, y+10), radius `16`, padding `13 / 30 / 15` | `VelvetSubtitleView.kt` |
 | **Ivory plate** | `rgba(242,239,234,0.065–0.08)` with an ivory rim at 16–40% | Resting buttons, chips |
 | **Cards** | Radius `10`, quiet ivory hairline rim at 10% that fades as focus arrives | Poster (`256×384`) and landscape (`552×310`) tiles |
-| **Web sheet** | Top radius `26px`, backdrop `rgb(10 9 8 / 0.78)` + `blur(6px)` | Search, pairing sheets |
+| **Web sheet** | Top radius `26px`, backdrop `rgb(10 9 8 / 0.84)` | Search, pairing, setup & diagnostics sheets |
 
 ### 5.2 Ambient backdrop & bokeh
 
@@ -646,7 +647,7 @@ Android/browser error look.
   outlined, tracked sans micro-caps in champagne/stone. **No wordmark.**
 - **Social / Open Graph:** use the title card for 16:9 slots and the poster for 2:3. For wide
   banners that need the name, use the wordmark on an oxblood drape, never the `V` alongside it.
-- **GitHub README:** a compact ASCII banner, then the plain-text name **Velvet**. Badges use
+- **GitHub README:** the outlined lowercase `velvet` wordmark SVG (`<picture>` switching between `velvet-wordmark-dark.svg` and `velvet-wordmark-light.svg`), with accessible `alt="Velvet"`. Badges use
   brand tokens only. Theatrical Oxblood `#5C1420` is the one seal (license), because a README is a
   brand/social surface. Then Smoked Espresso `#12100E` (brain), Warm Basalt `#1C1815` (ranker,
   plugins) and Quiet Champagne `#E9DABB` (TV client, where shields.io renders dark text). No
@@ -741,8 +742,10 @@ rsvg-convert -w 512 assets/brand/velvet-icon-1024.svg | cmp - web-remote/icons/i
 cmp web-remote/icons/favicon.svg assets/brand/velvet-favicon-32.svg # production favicon == master
 ```
 
-Visual evidence for the current direction lives in `.local-design/design/velvet/media/` (simulator
-captures `v2-*.png`, `v2-real-*.png`, `web-remote-*.png`).
+Curated visual evidence for the current direction lives in [`docs/images/`](images/) (WebP
+captures of the TV browse wall, detail trailer, source picker, playback OSD, pairing, settings,
+and companion Web Remote). Running `./zig-out/bin/velvet-sim` writes fresh PNG captures to
+`client-tv/engine/zig-out/sim-captures/` (gitignored).
 
 ---
 
@@ -753,12 +756,8 @@ canonical.
 
 | # | Drift | Resolution |
 | :--- | :--- | :--- |
-| 1 | Design record said focus spring stiffness **300**; `motion.zig` has always used **260** | **Fixed.** `record.json` revision 4 says 260 |
-| 2 | Record said unfocused tiles recede to **~0.58**; `UNFOCUSED_DIM` is **0.80** | **Fixed.** Record revision 4 says 0.80 |
-| 3 | Record `tenFootScalePx` and drawer `460px` predated `theme.zig` | **Fixed.** Record revision 4 mirrors the `SIZE_*` constants and the 450px drawer |
-| 4 | `colors.xml` `velvet_oxblood_deep` held `#22080D`, which BRAND.md calls Oxblood Shadow | **Fixed.** `velvet_oxblood_deep` = `#4E121D` and `velvet_oxblood_shadow` = `#22080D`, matching BRAND.md. `BrandResourcesTest` locks both |
-| 5 | Web Remote and brain fallback carried a `#4E121D` oxblood top glow in in-app chrome | **Fixed.** Replaced with the champagne lamp spill (§3.2). The test now asserts that oxblood is absent |
-| 6 | CSS listed `"Inter"` first but bundled only Noto Sans | **Fixed.** Inter 4.1 variable is bundled and preloaded (§4.4), per BRAND.md §3 |
-| 7 | `icon-maskable-512.png` was a flat composite with no SVG master | **Fixed.** Re-rendered from `velvet-icon-1024.svg`, which already sits inside the maskable safe circle (§2) |
-| 8 | `record.json` references `velvet-motion.mp4`, which isn't in Git | **By design.** `.gitignore` excludes `.local-design/design/*/media/*.mp4`, so the clip lives only in local checkouts (its hash still matches). Motion review remains `not_reviewed` until someone watches it |
-| 9 | README technology badges used ecosystem colors (`#E89B4F`, `#6C5CE7`, `#F7A41D`). `#6C5CE7` echoed the retired iris | **Fixed.** Re-tinted to brand tokens, as recommended by the Parted Curtain identity author (§6.6) |
+| 1 | `colors.xml` `velvet_oxblood_deep` held `#22080D`, which BRAND.md calls Oxblood Shadow | **Fixed.** `velvet_oxblood_deep` = `#4E121D` and `velvet_oxblood_shadow` = `#22080D`, matching BRAND.md. `BrandResourcesTest` locks both |
+| 2 | Web Remote and brain fallback carried a `#4E121D` oxblood top glow in in-app chrome | **Fixed.** Replaced with the champagne lamp spill (§3.2). The test now asserts that oxblood is absent |
+| 3 | CSS listed `"Inter"` first but bundled only Noto Sans | **Fixed.** Inter 4.1 variable is bundled and preloaded (§4.4), per BRAND.md §3 |
+| 4 | `icon-maskable-512.png` was a flat composite with no SVG master | **Fixed.** Re-rendered from `velvet-icon-1024.svg`, which already sits inside the maskable safe circle (§2) |
+| 5 | README technology badges used ecosystem colors (`#E89B4F`, `#6C5CE7`, `#F7A41D`). `#6C5CE7` echoed the retired iris | **Fixed.** Re-tinted to brand tokens, as recommended by the Parted Curtain identity author (§6.6) |

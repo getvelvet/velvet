@@ -104,7 +104,7 @@ class ShellSeamTest {
 
     @Volatile private var resolveReply: () -> MockResponse = { json("""{"candidates":[]}""") }
     @Volatile private var pairingReply: () -> MockResponse = {
-        json("""{"brain_name":"Test Brain","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote","iroh_endpoint_id":"vlt123"}""")
+        json("""{"brain_name":"Test Brain","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}""")
     }
 
     private fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)

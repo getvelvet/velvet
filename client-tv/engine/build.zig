@@ -2,21 +2,153 @@ const std = @import("std");
 
 const DEFAULT_NDK_VERSION = "27.2.12479018";
 
-fn resolveNdkSysroot(b: *std.Build) []const u8 {
+fn pathExists(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (std.fs.path.isAbsolute(path)) {
+        std.fs.accessAbsolute(path, .{}) catch return false;
+        return true;
+    }
+    std.fs.cwd().access(path, .{}) catch return false;
+    return true;
+}
+
+fn hasSysrootHeaders(b: *std.Build, sysroot: []const u8) bool {
+    return pathExists(b.fmt("{s}/usr/include", .{sysroot}));
+}
+
+fn parseNdkVersion(name: []const u8) ?[4]u64 {
+    if (name.len == 0) return null;
+    var parts = [_]u64{ 0, 0, 0, 0 };
+    var idx: usize = 0;
+    var it = std.mem.splitScalar(u8, name, '.');
+    while (it.next()) |part| {
+        if (part.len == 0 or idx >= parts.len) return null;
+        parts[idx] = std.fmt.parseInt(u64, part, 10) catch return null;
+        idx += 1;
+    }
+    return if (idx > 0) parts else null;
+}
+
+fn isNewerNdkName(candidate: []const u8, current: []const u8) bool {
+    const cand_ver = parseNdkVersion(candidate);
+    const curr_ver = parseNdkVersion(current);
+    if (cand_ver != null and curr_ver != null) {
+        for (cand_ver.?, curr_ver.?) |a, b_val| {
+            if (a != b_val) return a > b_val;
+        }
+        return false;
+    }
+    if (cand_ver != null) return true;
+    if (curr_ver != null) return false;
+    return std.mem.order(u8, candidate, current) == .gt;
+}
+
+fn resolveSysrootFromNdk(b: *std.Build, ndk_raw: []const u8, host_tag: []const u8) ?[]const u8 {
+    const ndk = std.mem.trimRight(u8, ndk_raw, "/\\");
+    if (ndk.len == 0) return null;
+    const candidate = b.fmt("{s}/toolchains/llvm/prebuilt/{s}/sysroot", .{ ndk, host_tag });
+    return if (hasSysrootHeaders(b, candidate)) candidate else null;
+}
+
+fn resolveSysrootFromSdk(b: *std.Build, sdk_raw: []const u8, host_tag: []const u8) ?[]const u8 {
+    const sdk = std.mem.trimRight(u8, sdk_raw, "/\\");
+    if (sdk.len == 0) return null;
+
+    const default_candidate = b.fmt("{s}/ndk/{s}/toolchains/llvm/prebuilt/{s}/sysroot", .{ sdk, DEFAULT_NDK_VERSION, host_tag });
+    if (hasSysrootHeaders(b, default_candidate)) return default_candidate;
+
+    const ndk_root = b.fmt("{s}/ndk", .{sdk});
+    var dir = (if (std.fs.path.isAbsolute(ndk_root))
+        std.fs.openDirAbsolute(ndk_root, .{ .iterate = true })
+    else
+        std.fs.cwd().openDir(ndk_root, .{ .iterate = true })) catch return null;
+    defer dir.close();
+
+    var best_name: ?[]const u8 = null;
+    var best_sysroot: ?[]const u8 = null;
+    var it = dir.iterate();
+    while (it.next() catch null) |entry| {
+        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+        if (entry.kind != .directory and entry.kind != .sym_link and entry.kind != .unknown) continue;
+        const candidate = b.fmt("{s}/{s}/toolchains/llvm/prebuilt/{s}/sysroot", .{ ndk_root, entry.name, host_tag });
+        if (!hasSysrootHeaders(b, candidate)) continue;
+        if (best_name == null or isNewerNdkName(entry.name, best_name.?)) {
+            best_name = b.dupe(entry.name);
+            best_sysroot = candidate;
+        }
+    }
+    return best_sysroot;
+}
+
+fn resolveNdkSysroot(b: *std.Build) ?[]const u8 {
     if (b.option([]const u8, "ndk-sysroot", "Path to Android NDK LLVM sysroot")) |opt| {
-        return opt;
+        const trimmed = std.mem.trimRight(u8, opt, "/\\");
+        if (trimmed.len > 0) return trimmed;
     }
-    const env_map = std.process.getEnvMap(b.allocator) catch return "";
-    if (env_map.get("ANDROID_NDK_HOME")) |ndk| {
-        return b.fmt("{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot", .{ndk});
+
+    const host_os = b.graph.host.result.os.tag;
+    const host_tag: []const u8 = switch (host_os) {
+        .linux => "linux-x86_64",
+        // Android NDK prebuilts use darwin-x86_64 on both Intel and Apple Silicon.
+        .macos => "darwin-x86_64",
+        .windows => "windows-x86_64",
+        else => return null,
+    };
+
+    var env_map = std.process.getEnvMap(b.allocator) catch return null;
+    defer env_map.deinit();
+
+    for ([_][]const u8{ "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT" }) |env_name| {
+        if (env_map.get(env_name)) |ndk| {
+            if (resolveSysrootFromNdk(b, ndk, host_tag)) |sysroot| return sysroot;
+        }
     }
-    if (env_map.get("ANDROID_HOME") orelse env_map.get("ANDROID_SDK_ROOT")) |sdk| {
-        return b.fmt("{s}/ndk/{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot", .{ sdk, DEFAULT_NDK_VERSION });
+
+    for ([_][]const u8{ "ANDROID_HOME", "ANDROID_SDK_ROOT" }) |env_name| {
+        if (env_map.get(env_name)) |sdk| {
+            if (resolveSysrootFromSdk(b, sdk, host_tag)) |sysroot| return sysroot;
+        }
     }
-    if (env_map.get("HOME")) |home| {
-        return b.fmt("{s}/Android/Sdk/ndk/{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot", .{ home, DEFAULT_NDK_VERSION });
+
+    switch (host_os) {
+        .linux => {
+            if (env_map.get("HOME")) |home| {
+                const trimmed = std.mem.trimRight(u8, home, "/\\");
+                if (trimmed.len > 0) {
+                    const sdk = b.fmt("{s}/Android/Sdk", .{trimmed});
+                    if (resolveSysrootFromSdk(b, sdk, host_tag)) |sysroot| return sysroot;
+                }
+            }
+        },
+        .macos => {
+            if (env_map.get("HOME")) |home| {
+                const trimmed = std.mem.trimRight(u8, home, "/\\");
+                if (trimmed.len > 0) {
+                    const sdk = b.fmt("{s}/Library/Android/sdk", .{trimmed});
+                    if (resolveSysrootFromSdk(b, sdk, host_tag)) |sysroot| return sysroot;
+                }
+            }
+        },
+        .windows => {
+            if (env_map.get("LOCALAPPDATA")) |local_app_data| {
+                const trimmed = std.mem.trimRight(u8, local_app_data, "/\\");
+                if (trimmed.len > 0) {
+                    const sdk = b.fmt("{s}/Android/Sdk", .{trimmed});
+                    if (resolveSysrootFromSdk(b, sdk, host_tag)) |sysroot| return sysroot;
+                }
+            }
+            if (env_map.get("USERPROFILE")) |user_profile| {
+                const trimmed = std.mem.trimRight(u8, user_profile, "/\\");
+                if (trimmed.len > 0) {
+                    const sdk = b.fmt("{s}/AppData/Local/Android/Sdk", .{trimmed});
+                    if (resolveSysrootFromSdk(b, sdk, host_tag)) |sysroot| return sysroot;
+                }
+            }
+        },
+        else => {},
     }
-    return "";
+
+    return null;
 }
 
 pub fn build(b: *std.Build) void {
@@ -157,7 +289,11 @@ const AndroidBuildSpec = struct {
     optimize: std.builtin.OptimizeMode,
 };
 
-fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot: []const u8, baked_atlas: std.Build.LazyPath, spec: AndroidBuildSpec) void {
+fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot_opt: ?[]const u8, baked_atlas: std.Build.LazyPath, spec: AndroidBuildSpec) void {
+    const ndk_sysroot = ndk_sysroot_opt orelse {
+        step.dependOn(&b.addFail("Android NDK sysroot not found. Set ANDROID_NDK_HOME, ANDROID_HOME (with ndk installed), or pass -Dndk-sysroot=<path>.").step);
+        return;
+    };
     const include_dir = b.fmt("{s}/usr/include", .{ndk_sysroot});
     const sys_include_dir = b.fmt("{s}/usr/include/{s}", .{ ndk_sysroot, spec.triple_dir });
     const crt_dir = b.fmt("{s}/usr/lib/{s}/28", .{ ndk_sysroot, spec.triple_dir });

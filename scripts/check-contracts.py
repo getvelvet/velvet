@@ -224,7 +224,12 @@ def check_toolchain_pins() -> None:
         "ci.yml": extract_one(ci_yml, r'ANDROID_BUILD_TOOLS:\s*"([^"]+)"', "ci.yml build-tools"),
         "build.gradle.kts": extract_one(gradle, r'buildToolsVersion\s*=\s*"([^"]+)"', "gradle build-tools"),
     })
-    print("  [ok] Toolchain pins agree across Dockerfile, release.yml, ci.yml, build.zig, and build.gradle.kts")
+    for wf_rel, wf_text in [(".github/workflows/ci.yml", ci_yml), (".github/workflows/release.yml", release_yml)]:
+        for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", wf_text, re.M):
+            ref = m.group(1)
+            if not re.search(r"@[0-9a-f]{40}$", ref):
+                raise AssertionError(f"{wf_rel} has non-40-char SHA pin in uses: {ref!r}")
+    print("  [ok] Toolchain pins and 40-char workflow action SHAs agree across Dockerfile, release.yml, ci.yml, build.zig, and build.gradle.kts")
 
 
 def check_web_font_budgets() -> None:

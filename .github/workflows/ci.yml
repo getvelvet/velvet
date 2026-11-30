@@ -9,6 +9,12 @@
 #   push:
 #     branches: [master]
 #   pull_request:
+#
+# Supply chain: every `uses:` is pinned to a full 40-char commit SHA (release tag in
+# the trailing comment), and every downloaded toolchain archive is fetched to a file
+# and SHA-256-verified before extraction; nothing is piped from the network into a shell.
+# Pins are checked against release.yml / Dockerfile / build.zig / Gradle by
+# scripts/check-contracts.py.
 
 name: CI
 
@@ -48,18 +54,20 @@ env:
 
 jobs:
   contracts-and-web:
-    name: Contracts, Scripts & Web Remote
+    name: Contracts, Hygiene, Scripts & Web Remote
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Check contracts, pins, shell syntax, and web-remote
+      - name: Check contracts, hygiene, pins, shell syntax, and web-remote
         run: |
           set -euo pipefail
+          bash scripts/check-hygiene.sh
           if [[ -f scripts/check-contracts.py ]]; then
             python3 scripts/check-contracts.py
           fi
-          bash -n plugins/build.sh scripts/build-all.sh scripts/DEPLOY-LINUX.sh scripts/sideload-tv.sh scripts/verify.sh
+          bash -n plugins/build.sh scripts/build-all.sh scripts/deploy-linux.sh \
+                  scripts/sideload-tv.sh scripts/verify.sh scripts/check-hygiene.sh
           node --check web-remote/app.js
           if [[ -f web-remote/app.test.mjs ]]; then
             node --test web-remote/app.test.mjs
@@ -81,7 +89,7 @@ jobs:
       - name: Format & clippy
         run: |
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tier 1 Rust tests (fast, plugin components skipped unless Tier 2)
         if: (inputs.tier || 'tier1') == 'tier1'
         env:
@@ -122,7 +130,7 @@ jobs:
         run: cargo test --release --workspace --locked -- --nocapture
 
   zig:
-    name: Zig TV Engine
+    name: Zig TV Engine (${{ inputs.tier || 'tier1' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -138,9 +146,17 @@ jobs:
           mkdir -p "$zig_home"
           tar -xJf "$archive" --no-same-owner --strip-components=1 -C "$zig_home"
           echo "$zig_home" >> "$GITHUB_PATH"
-      - name: Run Zig unit tests
+      - name: Run Zig unit tests (GL-free)
         working-directory: client-tv/engine
         run: zig build test --summary all
+      - name: Compile headless EGL simulator (Tier 2)
+        if: (inputs.tier || 'tier1') == 'tier2'
+        working-directory: client-tv/engine
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl-dev libgles-dev
+          zig build
 
   android:
     name: Android TV (${{ inputs.tier || 'tier1' }})
@@ -148,7 +164,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-java@cf277c60eb25467037889841efdb2551f06f6c3 # v4.9.1
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "17"

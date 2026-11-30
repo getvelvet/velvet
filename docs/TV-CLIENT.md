@@ -31,7 +31,7 @@ Video never takes a trip through OpenGL. During playback, the engine clears the 
 Shipping raw `.ttf` blobs and running `stb_truetype` rasterization and GPOS/kerning lookups on a 32-bit Fire TV burns startup time and RAM. Instead, [`client-tv/engine/src/bake_atlas.zig`](../client-tv/engine/src/bake_atlas.zig) runs on the build host during `zig build`:
 
 - Compiles `velvet-bake-atlas` (`ReleaseFast`) on the host against `NotoSans-Regular`, `NotoSans-Bold`, `Newsreader-Regular`, and `Newsreader-Display`.
-- Shelf-packs all required glyphs tallest-first into a single R8 bitmap atlas, precomputes ASCII kerning tables (accented letters fold onto base pairs at runtime), and compresses the bitmap with zlib into `velvet_atlas.bin`.
+- Shelf-packs all required glyphs tallest-first into a single R8 bitmap atlas, precomputes ASCII kerning tables (accented letters fold onto base pairs at runtime), and compresses the bitmap with LZ4 into `velvet_atlas.bin`.
 - Embeds `velvet_atlas.bin` into `libvelvet_engine.so` and `velvet-sim` as the `baked_atlas` module — Android builds define `-DVELVET_NO_STB_TRUETYPE` and never ship `.ttf` bytes for the GL engine.
 
 Zig regenerates the atlas automatically whenever the fonts or atlas code change. You can also run it explicitly:
@@ -58,14 +58,14 @@ cd client-tv/engine
 # Core state/motion/QR tests + CPU-only baked text atlas tests (no GL context required)
 zig build test
 
-# Build headless Linux EGL + GLES 3.2 simulator
+# Build headless Linux EGL + GLES 3.2 simulator (writes PNG captures to zig-out/sim-captures/)
 zig build
 ./zig-out/bin/velvet-sim
 
 # Capture real TMDb artwork fixtures through the simulator
 zig build sim -- --real-art /path/to/art-dir
 
-# Cross-compile native Android libraries (uses NDK 27.2.12479018 sysroot, API 28)
+# Cross-compile native Android libraries (auto-detects NDK from ANDROID_NDK_HOME / ANDROID_HOME, API 28)
 zig build android-armv7   # zig-out/android-armv7/libvelvet_engine.so (Fire TV AFTDCT31)
 zig build android-arm64   # zig-out/android-arm64/libvelvet_engine.so (Chromecast sabrina)
 ```
