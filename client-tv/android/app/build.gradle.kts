@@ -9,6 +9,32 @@ plugins {
 val defaultBrainUrl: String =
     (project.findProperty("velvetBrainUrl") as String?) ?: "http://127.0.0.1:7420"
 
+// Stage the repository-root license notices into APK assets without duplicating them under client-tv/android/.
+abstract class StageLicenseAssetsTask : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val licenseFile: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val noticesFile: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun stage() {
+        val out = outputDir.get().asFile
+        out.deleteRecursively()
+        val licensesDir = out.resolve("licenses")
+        licensesDir.mkdirs()
+        licenseFile.get().asFile.copyTo(licensesDir.resolve("LICENSE"), overwrite = true)
+        noticesFile.get().asFile.copyTo(licensesDir.resolve("THIRD_PARTY_NOTICES.md"), overwrite = true)
+    }
+}
+
+val repoRoot = rootProject.layout.projectDirectory.dir("../..")
+
 android {
     namespace = "dev.bread.velvet"
     compileSdk = 34
@@ -62,6 +88,20 @@ android {
             it.doFirst { scratch.mkdirs() }
             it.systemProperty("java.io.tmpdir", scratch.absolutePath)
         }
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        val taskName = "stage${variant.name.replaceFirstChar { it.uppercase() }}LicenseAssets"
+        val stageTask = tasks.register<StageLicenseAssetsTask>(taskName) {
+            licenseFile.set(repoRoot.file("LICENSE"))
+            noticesFile.set(repoRoot.file("THIRD_PARTY_NOTICES.md"))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            stageTask,
+            StageLicenseAssetsTask::outputDir,
+        )
     }
 }
 
