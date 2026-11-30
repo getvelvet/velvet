@@ -18,7 +18,7 @@ cd client-tv/android
 ./gradlew lintDebug
 ```
 
-`assembleRelease` is the default for `scripts/build-all.sh` and `scripts/sideload-tv.sh`. It's minified with R8, shrinks resources, and is signed with the local debug keystore so it sideloads. `proguard-rules.pro` keeps the 22 JNI entry points and the ADB `ProvisioningReceiver`; everything else on the wire is parsed by hand with `org.json`, so nothing needs reflection. GMS and Firebase are excluded from every configuration, transitively too.
+`assembleRelease` is the default for `scripts/build-all.sh` and `scripts/sideload-tv.sh`. It's minified with R8, shrinks resources, and is signed with the local debug keystore so it sideloads. `proguard-rules.pro` keeps the 26 JNI entry points and the ADB `ProvisioningReceiver`; everything else on the wire is parsed by hand with `org.json`, so nothing needs reflection. GMS and Firebase are excluded from every configuration, transitively too.
 
 To bundle the engine, copy it into `app/src/main/jniLibs/{armeabi-v7a,arm64-v8a}/libvelvet_engine.so` (`scripts/build-all.sh` does this). Those files are gitignored.
 
@@ -144,14 +144,27 @@ Keep `brain-identity.pk8` with the Brain data during a move or restore. To delib
 | D-pad | Sent to the engine | Sent to the engine |
 | OK / hold OK (500 ms) | Select / LongSelect | Sent to the engine |
 | Menu | LongSelect | LongSelect |
-| Back | Sent to the engine (cancels a pending play first) | Forwarded to the engine (cancels a pending `fetch_streams` first) so it closes the source picker, dismisses the OSD / resumes playback, or emits `stop` when nothing is on screen |
-| Play/Pause | Sent to the engine as `8` | Handled by the shell |
-| Fast forward / Rewind | Ignored | Skip 15 s |
+| Back | Sent to the engine (cancels a pending play first) | Forwarded to the engine (cancels a pending `fetch_streams` first) so it closes the source picker, Projectionist Rail or Episode Tray, dismisses the OSD / resumes playback, or emits `stop` when nothing is on screen |
+| Play/Pause | Sent to the engine as `8` | Handled by the shell (forwarded to the engine on the post-episode slate) |
+| Fast forward / Rewind | Ignored | Tap: progressive skip ladder starting at the Seek Step setting; hold: steady scrub by Seek Step |
 | `INFO`, `Y`, `T` | Trailer (`9`) | Sent to the engine |
+
+Playback overlays share one exclusive D-pad focus machine:
+
+| Playback state | Key behavior |
+| --- | --- |
+| Bare video | Left/Right tap-skip (or hold-scrub); OK pauses/wakes OSD; Up/Down wake Tier 1 OSD on `Pause/Resume`; Back stops playback |
+| Tier 1 OSD (scrub bar) | Left/Right tap-skip or hold-scrub; OK toggles pause; Down moves to the pill row; Back dismisses OSD |
+| Tier 1 OSD (pills: `Pause/Resume · Subtitles · Audio · Sources · Stop`) | Left/Right move across pills; OK activates the focused pill; Up returns to scrub bar; Down opens the Episode Tray on series/anime |
+| Projectionist Rail (Subtitles / Audio / Style) | Up/Down move rows; Left/Right switch rail tabs or style values; OK selects track / searches OpenSubtitles; FF/REW or Back closes the rail |
+| Episode Tray (series/anime) | Up/Down switch between season chips and episode cards; Left/Right browse; OK plays an episode; Menu/hold-OK opens its Source Picker; FF/REW or Back closes the tray |
+| Up Next card (end credits) | OK plays the next episode immediately; Down opens the Episode Tray; Back dismisses for the rest of this episode |
+| Post-episode slate | Left/Right between `Play Next` (with 8 s auto-play when enabled), `Episodes` and `Back to Show`; Back returns to the show |
+| Source Picker over video | Up/Down browse ranked candidates; OK plays the chosen release; Back closes the picker without stopping playback |
 
 Neither target remote has a trailer button, so the Trailer mappings cover CEC remotes, keyboards, the phone remote and `adb shell input keyevent KEYCODE_T`.
 
-In the fallback screen, OK reconnects. During playback, OK toggles pause, left/right skip 15 s, up cycles audio, down cycles subtitles, and Back dismisses the OSD (resuming if paused) or stops playback when the OSD is already hidden.
+In the fallback screen, OK reconnects. During playback, OK toggles pause, Left/Right and FF/REW tap through the progressive skip ladder (hold to scrub by Seek Step), Up cycles audio, Down cycles subtitles, and Back dismisses the OSD (resuming if paused) or stops playback when the OSD is already hidden. The fallback screen has no Projectionist Rail, Episode Tray or Up Next.
 
 ## Engine contract
 
@@ -161,7 +174,7 @@ This is what the shell does at the JNI boundary. The C signatures alone don't pi
 
 `VelvetNativeBridge` is a Kotlin `object` without `@JvmStatic`, so each export is `Java_dev_bread_velvet_VelvetNativeBridge_<name>(JNIEnv*, jobject, ...)`.
 
-There are 23, and `ProtocolV2Test` checks the list against this table.
+There are 26, and `scripts/check-contracts.py` checks `VelvetNativeBridge.kt`, `jni.zig`, and the compiled Android `.so` libraries against one another.
 
 | Method | JNI signature |
 | --- | --- |
@@ -171,14 +184,15 @@ There are 23, and `ProtocolV2Test` checks the list against this table.
 | `nativeFrame` | `(F)V` |
 | `nativeFrameStatus` | `()I` |
 | `nativeOnDpad` | `(I)V` |
+| `nativeOnDpadEx`, `nativeOnSeekInput` | `(IZ)V` |
 | `nativeSetHomeJson`, `nativeSetStreamsJson` | `(Ljava/lang/String;)V` |
 | `nativeSetDiscoveryJson`, `nativeSetSeriesJson`, `nativeSetPairingJson` | `(Ljava/lang/String;)V` |
+| `nativeSetPlaybackQueueJson`, `nativeSetPlaybackTracksJson` | `(Ljava/lang/String;)V` |
 | `nativeSetFeedJson` | `(Ljava/lang/String;Z)V` |
 | `nativeSetPlaybackState` | `(ZZFFLjava/lang/String;Ljava/lang/String;)V` |
 | `nativeSetSubtitleSettings` | `(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V` |
 | `nativeSetNavSound` | `(Ljava/lang/String;)V` |
 | `nativeSetSettingsJson` | `(Ljava/lang/String;)V` |
-| `nativeSetPlaybackTracksJson` | `(Ljava/lang/String;)V` |
 | `nativePollNavSound` | `()I` |
 | `nativePollCommand` | `()Ljava/lang/String;` |
 | `nativeUploadTextureRgba` | `(Ljava/lang/String;II[B)V` |
@@ -214,7 +228,7 @@ JNI strings are *modified* UTF-8. Emoji and other characters outside the BMP arr
 - `nativeSetHomeJson` gets a raw `HomeSnapshot`.
 - Search results arrive through the same call, as an extra poster rail with `id` and `section` both `"search"`. It's **first** only when the results are new, so that's your cue to move focus there. On later home refreshes it goes last. Home clears it, and so does `{"cmd":"search","query":""}`.
 - Every `fetch_streams` you don't cancel gets an answer echoing its optional `request_id`. If the lookup fails or finds nothing, it's `{"media_id":…,"unsolicited":false,"elapsed_ms":0,"candidates":[]}` (with optional `title`, `season`, `episode`, `request_id`). Back while it's loading, Home, or a phone-remote play that cancels an open/loading picker sends an idempotent `{"close":true}` payload through `nativeSetStreamsJson` and drops the late answer. If it's cancelled because playback is being stopped, no close payload is sent: close a picker over video yourself when playback stops.
-- While a feature plays, the shell resolves sources for **that** title and episode, whatever `fetch_streams` names, and includes the authoritative `media_id`, `title`, `season` and `episode` in the reply.
+- While a feature plays, the shell resolves sources for **that** title and episode (or another episode of the playing series when requested from the Episode Tray), and includes the authoritative `media_id`, `title`, `season` and `episode` in the reply.
 - `nativeSetStreamsJson` gets a `StreamResolveResponse` enriched with optional target and correlation fields (`media_id`, `title`, `season`, `episode`, `request_id`, `resolve_id`, `unsolicited`) or `{"close":true}`. A candidate with no `direct_url` gets a `velvet-stream:<id>` placeholder, so echo `direct_url` back as `play_stream.url` (along with `resolve_id` when present) and the shell does the rest. `stream_id` works too.
 - The shell also sends streams JSON with `"unsolicited": true` when `play_media` finds candidates but nothing to auto-play.
 
@@ -264,7 +278,7 @@ The required set works as specified, with these details:
 - `set_trailer_muted` takes a required `muted` boolean. It also applies to a trailer that's still loading, if it arrives after that `play_trailer`.
 - Trailers are ignored while a feature is playing. While one is starting, or the activity is paused, they're refused with `"TRAILER_STOPPED"`.
 - For `play_stream`, the shell shows its own badge when it knows the candidate (it adds optical compatibility) and uses your `badge` otherwise.
-- Optional extras: `fetch_pairing`, `load_art` (`key`), `playback_play`, `play_next_episode` (`media_id`, `season`, `episode`, `mark_current_watched`), `load_playback_season` (`media_id`, `season`), `playback_overlay_state` (`tray_open`, `up_next_visible`, `post_episode_active`), `set_playback_settings` (`auto_play_next`), `set_subtitle_settings`, `set_nav_sound` (`sound`), `caption_safe_rect`, `stop` and `exit`. Back is always forwarded while browsing, so send `exit` from the root screen if Back should leave the app.
+- Optional extras: `fetch_pairing`, `load_art` (`key`), `playback_play`, `select_subtitle` (`id`), `select_audio` (`id`), `fetch_external_subtitles`, `play_next_episode` (`media_id`, `season`, `episode`, `mark_current_watched`), `load_playback_season` (`media_id`, `season`), `playback_overlay_state` (`tray_open`, `up_next_visible`, `post_episode_active`), `set_playback_settings` (`auto_play_next`), `set_subtitle_settings`, `set_nav_sound` (`sound`), `caption_safe_rect`, `stop` and `exit`. Back is always forwarded while browsing, so send `exit` from the root screen if Back should leave the app.
 
 During playback the shell forwards Back to the engine (cancelling a loading `fetch_streams` first) so the engine can close the source picker, dismiss the OSD and resume if paused (`playback_play`), or emit `stop` when nothing is on screen. The picker stays yours after a failed lookup, so Back closes it without dismissing the OSD underneath or stopping playback.
 
@@ -282,10 +296,12 @@ During playback the shell forwards Back to the engine (cancelling a loading `fet
 The tests cover the wire format, input handling and the standalone boot path. They can't cover any of this, so check it on both TVs:
 
 - 4K HEVC, AV1 and Dolby Vision decode, plus HDR switching
+- the display-mode probe on non-preset boxes (does a 1080p-UI box report its 4K mode?)
 - what actually comes out of optical SPDIF, including AC-3 and DTS passthrough
 - HDMI eARC bitstreaming of TrueHD, DTS-HD MA and DD+ Atmos, which depends on what each box's audio HAL reports (not yet tried on eARC/AVR gear)
 - layering of the video and engine surfaces, and subtitles above them
-- audio and subtitle track cycling on real multi-track files
+- audio and subtitle track cycling on real multi-track files, plus online subtitle sidecars attached mid-playback without losing position or audio track
+- MKV-chapter credits detection that drives Up Next
 - remote key codes and long-press feel, cold boot time and memory use
 
 There's no frame-rate or display-mode switching for Fire OS 7, and no `MediaSession`, so don't expect Alexa or Assistant transport commands to work.
