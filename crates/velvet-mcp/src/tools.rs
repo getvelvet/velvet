@@ -279,6 +279,24 @@ fn next_steps(report: &Value) -> ToolResult<Vec<String>> {
     if slots.iter().any(|s| s["status"] == "unchecked") {
         steps.push("Run velvet_doctor with probe enabled to check configured providers.".into())
     }
+    // Custom Stremio addons: report by id only. Agents never handle addon
+    // URLs (they embed debrid keys); the user re-enters them in the browser.
+    let addons = report["addons"].as_array().map(Vec::as_slice).unwrap_or_default();
+    for addon in addons {
+        let Some(id) = addon["id"].as_str() else { continue };
+        match addon["status"].as_str() {
+            Some("invalid") => steps.push(format!(
+                "Custom addon {id} is misconfigured; ask the user to fix its URL via velvet_get_setup_url (LAN addons: velvet-brain addon add on the brain host)."
+            )),
+            Some("unreachable") => steps.push(format!(
+                "Check that custom addon {id} is online, then retry velvet_doctor with probe enabled."
+            )),
+            _ => {}
+        }
+    }
+    if report["builtin_scrapers"] == false && !addons.iter().any(|a| a["status"] != "invalid") {
+        steps.push("No stream scrapers are enabled: re-enable scrapers.builtin or add a custom addon via velvet_get_setup_url.".into())
+    }
     if report["devices"].as_array().is_some_and(Vec::is_empty) {
         steps.push("Open Velvet on the TV and connect it to this brain.".into())
     }
@@ -289,5 +307,34 @@ fn setup_tool(slot: &str) -> &'static str {
         "velvet_start_device_auth"
     } else {
         "velvet_get_setup_url"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_steps_report_addons_by_id_and_flag_missing_scrapers() {
+        let report = json!({
+            "slots": [], "plugins": [], "needs_setup": false, "devices": [{}],
+            "builtin_scrapers": false,
+            "addons": [
+                {"id": "aio", "status": "invalid", "origin": "https://aio.example.com"},
+                {"id": "home", "status": "unreachable", "origin": "http://192.168.1.2:8000"},
+            ],
+        });
+        let steps = next_steps(&report).unwrap();
+        assert!(steps.iter().any(|s| s.starts_with("Custom addon aio is misconfigured")));
+        assert!(steps.iter().any(|s| s.starts_with("Check that custom addon home is online")));
+        // An unreachable addon is still a configured source (often transient).
+        assert!(!steps.iter().any(|s| s.starts_with("No stream scrapers are enabled")));
+        let none = json!({
+            "slots": [], "plugins": [], "devices": [{}], "builtin_scrapers": false,
+            "addons": [{"id": "aio", "status": "invalid"}],
+        });
+        assert!(next_steps(&none).unwrap().iter().any(|s| s.starts_with("No stream scrapers are enabled")));
+        let healthy = json!({"slots": [], "plugins": [], "devices": [{}], "builtin_scrapers": true});
+        assert!(next_steps(&healthy).unwrap().is_empty(), "older brains without addon fields still work");
     }
 }

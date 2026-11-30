@@ -439,6 +439,7 @@ mod tests {
             RemoteEvent::Dpad {
                 target_device_id: "tv".into(),
                 action: DpadAction::Select,
+                repeat: false,
             },
         );
         assert!(owner_rx.try_recv().unwrap().contains("\"type\":\"dpad\""));
@@ -504,6 +505,7 @@ mod tests {
             RemoteEvent::Dpad {
                 target_device_id: "tv-1".into(),
                 action: DpadAction::Select,
+                repeat: false,
             },
         );
         let mut routed = String::new();
@@ -521,6 +523,45 @@ mod tests {
             "unexpected routed message: {routed}"
         );
         assert!(routed.contains("tv-1"));
+    }
+
+    #[test]
+    fn dpad_repeat_defaults_false_and_round_trips() {
+        let legacy = r#"{"type":"dpad","target_device_id":"tv-1","action":"right"}"#;
+        let parsed: RemoteEvent = serde_json::from_str(legacy).unwrap();
+        match parsed {
+            RemoteEvent::Dpad {
+                target_device_id,
+                action,
+                repeat,
+            } => {
+                assert_eq!(target_device_id, "tv-1");
+                assert_eq!(action, DpadAction::Right);
+                assert!(!repeat);
+            }
+            other => panic!("expected Dpad, got {other:?}"),
+        }
+
+        let tap_json = serde_json::to_string(&RemoteEvent::Dpad {
+            target_device_id: "tv-1".into(),
+            action: DpadAction::Right,
+            repeat: false,
+        })
+        .unwrap();
+        assert!(!tap_json.contains("repeat"));
+
+        let hold_json = serde_json::to_string(&RemoteEvent::Dpad {
+            target_device_id: "tv-1".into(),
+            action: DpadAction::Right,
+            repeat: true,
+        })
+        .unwrap();
+        assert!(hold_json.contains("\"repeat\":true"));
+        let reparsed: RemoteEvent = serde_json::from_str(&hold_json).unwrap();
+        match reparsed {
+            RemoteEvent::Dpad { repeat, .. } => assert!(repeat),
+            other => panic!("expected Dpad, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -652,6 +693,8 @@ mod tests {
                     paused: false,
                     stream_badge: "4K · HEVC".into(),
                     next_episode: Some("S1 · E4 · Night Ferry".into()),
+                    audio_track: None,
+                    subtitle_track: None,
                 }),
                 telemetry: None,
             },
@@ -675,6 +718,8 @@ mod tests {
                     paused: false,
                     stream_badge: "4K · HEVC".into(),
                     next_episode: None,
+                    audio_track: None,
+                    subtitle_track: None,
                 }),
                 telemetry: None,
             },

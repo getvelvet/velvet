@@ -1,4 +1,4 @@
-/* Velvet web remote. Palette, type and motion follow .local-design/design/velvet/record.json. */
+/* Velvet web remote. Palette, type and motion follow docs/BRAND-LANGUAGE.md. */
 @font-face {
   font-family: "Newsreader";
   font-style: normal;
@@ -350,6 +350,10 @@ button {
   color: var(--muted);
   margin: -2px 2px 10px;
 }
+.times [data-skip-active="true"] {
+  color: var(--media-accent);
+  font-weight: 600;
+}
 
 .transport { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .round-button {
@@ -366,19 +370,33 @@ button {
 .round-button.primary { width: 60px; height: 60px; background: var(--media-accent); color: var(--on-accent); }
 .round-button.primary .icon { width: 28px; height: 28px; }
 .chip-button {
+  flex: 1 1 0;
   min-width: 52px;
+  max-width: 96px;
   min-height: 52px;
+  padding: 2px 4px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 3px;
+  gap: 2px;
   border-radius: 14px;
   color: var(--muted);
   font-size: 11px;
   transition: transform var(--press) var(--ease-out), background-color var(--press);
 }
-.round-button:active { transform: scale(0.93); filter: brightness(1.2); }
+.chip-value {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 1.15;
+  color: var(--text);
+}
+.chip-value[hidden] { display: none; }
+.round-button:active,
+.round-button.held { transform: scale(0.93); filter: brightness(1.2); }
 .chip-button:active { transform: scale(0.95); background: var(--control); }
 .now-next {
   width: 100%;
@@ -1152,6 +1170,11 @@ button {
   background: rgb(229 160 154 / 0.08);
   color: var(--error);
 }
+.slot-feedback[data-state="warn"] {
+  border-color: rgb(230 193 132 / 0.38);
+  background: rgb(230 193 132 / 0.08);
+  color: var(--warn);
+}
 .slot-feedback-hint {
   display: block;
   margin-top: 4px;
@@ -1266,6 +1289,12 @@ button {
 }
 .confirm-text { font-size: 13px; color: var(--text); }
 .confirm-actions { display: flex; gap: 6px; }
+
+/* Stream sources: user-named addons and their origins can be long unbroken strings */
+.addon-name { overflow-wrap: anywhere; }
+.addon-origin { font-family: var(--font-mono); overflow-wrap: anywhere; }
+.addon-help { display: flex; flex-direction: column; gap: 4px; }
+.addon-help .slot-desc { margin-top: 0; }
 
 /* ---------- Diagnostics tab ---------- */
 .diag-toolbar {

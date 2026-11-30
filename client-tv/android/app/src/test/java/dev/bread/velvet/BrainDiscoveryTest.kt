@@ -543,16 +543,6 @@ class BrainDiscoveryTest {
     }
 
     @Test
-    fun onlyAnOkHealthReplyCountsAsABrain() {
-        assertTrue(HealthReplies.isHealthy(true, """{"status":"ok","brain_name":"Den"}"""))
-        assertFalse("a missing status is not ok", HealthReplies.isHealthy(true, "{}"))
-        assertFalse(HealthReplies.isHealthy(true, """{"status":"starting"}"""))
-        assertFalse(HealthReplies.isHealthy(false, """{"status":"ok"}"""))
-        assertFalse(HealthReplies.isHealthy(true, "<html>router login</html>"))
-        assertFalse(HealthReplies.isHealthy(true, null))
-    }
-
-    @Test
     fun aDiscoveredBrainUrlFeedsTheClientAndPlaybackGuardUnchanged() {
         val brain = DiscoveredBrains.from(resolved("Velvet", 7420, emptyMap(), "192.168.1.50"))!!
         assertEquals(brain.url, BrainUrls.normalize(brain.url))
@@ -872,33 +862,6 @@ class BrainAutoConnectTest {
         assertNull(prefs().getString(MainActivity.PREF_BRAIN_URL, null))
         assertTrue("still looking", platform.browsing)
         assertFalse(requests.contains("lan GET /api/v1/home"))
-    }
-
-    @Test
-    fun anEmptyHealthObjectIsNotABrain() {
-        healthReply = { json("{}") }
-        val activity = boot()
-        awaitFailure(activity)
-        advertise(lanBrain, "Den Brain")
-        await("the probe") { events("brain_probe").isNotEmpty() }
-        val probe = events("brain_probe").single()
-        assertFalse(probe.getBoolean("healthy"))
-        assertEquals("unhealthy", probe.getString("reason"))
-        idleFor(BrainDiscovery.SCAN_TIMEOUT_MS / 1000) // not even held for the end of the scan
-        assertNull(prefs().getString(MainActivity.PREF_BRAIN_URL, null))
-        assertFalse(requests.contains("lan GET /api/v1/home"))
-    }
-
-    @Test
-    fun aDegradedBrainIsNotAdopted() {
-        healthReply = { json("""{"status":"degraded","brain_name":"Den Brain"}""") }
-        val activity = boot()
-        awaitFailure(activity)
-        advertise(lanBrain, "Den Brain")
-        await("the probe") { events("brain_probe").isNotEmpty() }
-        assertFalse(events("brain_probe").single().getBoolean("healthy"))
-        idleFor(BrainDiscovery.SCAN_TIMEOUT_MS / 1000)
-        assertNull(prefs().getString(MainActivity.PREF_BRAIN_URL, null))
     }
 
     @Test

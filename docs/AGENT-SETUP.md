@@ -10,7 +10,7 @@ error format.
 1. **Secrets never transit the agent.** Credentials enter through an OAuth device code
    (`auth`, `velvet_start_device_auth`) or the brain's own setup page (`setup-url` →
    `/remote#setup?token=…`, with the token in the URL fragment only). No command, tool, or endpoint
-   returns a provider secret, and no CLI flag accepts one.
+   returns a provider secret or a custom addon URL, and no CLI flag accepts one.
 2. **JSON is additive.** New fields can appear in any object. Ignore unknown fields, and branch on
    documented fields and error `code`s, never on human-readable text.
 
@@ -79,8 +79,18 @@ config, and you pass `--brain URL`:
 | --- | --- | --- |
 | `VELVET_ADMIN_TOKEN` | CLI, `mcp` | Admin scope on a remote brain: the contents of that brain's `admin.token`. It changes whenever the brain restarts. |
 | `VELVET_BEARER_TOKEN` (or `VELVET_TOKEN`) | CLI, `mcp` | Durable paired bearer token. It's honored only when the brain has `brain.require_auth = true`. |
-| `VELVET_SETUP_TOKEN` | CLI, `mcp` | Setup token from `setup-url`: diagnostics, devices, device profiles, reload. It can't mint new setup tokens. |
+| `VELVET_SETUP_TOKEN` | CLI, `mcp` | Setup token from `setup-url`: diagnostics, devices, device profiles, custom addons, reload. It can't mint new setup tokens. |
 | `VELVET_TRAKT_CLIENT_SECRET` | brain, `auth trakt` | Secret for the user's own Trakt app (with `VELVET_TRAKT_CLIENT_ID`), when it isn't in `secrets.toml` |
+| `VELVET_BUILTIN_SCRAPERS` | brain | `true` / `false`. Overrides `[scrapers] builtin`; `false` runs only custom Stremio addons |
+| `VELVET_ADDON_<ID>_URL` | brain | A [custom Stremio addon](PLUGINS.md#custom-stremio-addons)'s URL (a secret). `<ID>` is the addon id upper-cased with `_` for `-`: `home-comet` → `VELVET_ADDON_HOME_COMET_URL` |
+| `VELVET_ADDON_<ID>_NAME` | brain | Optional label for that addon (defaults to the id) |
+| `VELVET_ADDON_<ID>_TIMEOUT_MS` | brain | Optional per-addon timeout, 500–15000 ms (default 5000) |
+| `VELVET_ADDON_<ID>_ALLOW_PRIVATE_NETWORK` | brain | `true` lets that addon use plain http and LAN/loopback/Tailscale addresses (host-only opt-in) |
+
+Addons defined through `VELVET_ADDON_*` are read-only over HTTP and never written to `secrets.toml`.
+Prefer `secrets.toml` (via [`addon add`](#addon-list--addon-add--addon-remove) or `setup-url`) for
+addon URLs anyway: environment values are visible to anyone who can read the systemd unit file or run
+`docker inspect`.
 
 ### `serve` (default)
 
@@ -114,9 +124,10 @@ detected `lan_url` / `tailscale_url`.
 velvet-brain doctor [--config PATH] [--brain URL] [--probe] [--json]
 ```
 
-A full health report: config and paths, the running brain, loaded plugins, provider slot status, and
-connected devices. `--probe` makes live, rate-limit-friendly calls to each configured provider so
-`status` becomes `ok`, `invalid`, or `unreachable` instead of `unchecked`. It never prints secret values.
+A full health report: config and paths, the running brain, loaded plugins, provider slot status,
+custom Stremio addons, and connected devices. `--probe` makes live, rate-limit-friendly calls to each
+configured provider, and fetches each addon's manifest, so `status` becomes `ok`, `invalid`, or
+`unreachable` instead of `unchecked`. It never prints secret values or addon URLs.
 
 JSON is the [diagnostics report](#diagnostics-schema) plus `next_steps`: an ordered list of
 human-readable suggestions such as which slot to configure or which command to run next. Agents should
@@ -143,8 +154,10 @@ whole effective config. Useful keys:
 | `brain.enable_web_remote` | `true` |
 | `catalog.warm_interval_mins` | `30` |
 | `catalog.prewarm_artwork` | `true` |
+| `scrapers.builtin` | `true` (bundled Torrentio/Comet/Torz). `false` scrapes only custom Stremio addons. Restart the brain to apply. |
 
 Use absolute paths. The brain doesn't expand `~`. Credentials are not config keys: use `auth` or
+`setup-url`. Neither are addon URLs: use [`addon add`](#addon-list--addon-add--addon-remove) or
 `setup-url`.
 
 ### `auth`
@@ -182,6 +195,40 @@ headers, and the page also sets `<meta name="referrer" content="no-referrer">`. 
 the token from the address bar as soon as it reads it. It ignores and scrubs legacy
 `?setup_token=…` query links, because by the time the page runs, that token has already been sent to
 the server.
+
+### `addon list` / `addon add` / `addon remove`
+
+```text
+velvet-brain addon list [--probe] [--config PATH]
+velvet-brain addon add <ID> [--name NAME] [--allow-private-network] [--timeout-ms N] [--no-validate] [--config PATH]
+velvet-brain addon remove <ID> [--config PATH]
+```
+
+Manages [custom Stremio addons](PLUGINS.md#custom-stremio-addons) (AIOStreams, self-hosted Comet,
+MediaFusion, your own Torrentio) in the local `secrets.toml`. Run it on the brain host as the brain's
+user. For Docker, that's `docker compose exec velvet velvet addon …`.
+
+- `list` shows each addon's id, label, origin (`scheme://host[:port]`), and status, never the URL.
+  `--probe` fetches each manifest so `status` becomes `ok`, `invalid`, or `unreachable`.
+- `add` reads the URL from stdin: a hidden prompt on a terminal, or piped input otherwise. It never
+  accepts the URL as an argument, because argv leaks through `ps` and shell history. It checks the
+  addon's manifest first unless you pass `--no-validate`, and warns when a sample scrape returns
+  nothing playable (no torrents and no debrid links). Adding an id that already exists replaces that
+  entry. `--timeout-ms` takes
+  500–15000 (default 5000). Ids are 1–32 lowercase letters, digits, or dashes, and can't reuse a
+  plugin id or credential slot.
+- `--allow-private-network` lets the addon use plain http and LAN, loopback, Tailscale, or ULA
+  addresses, for an addon running on your own network. It's a host-operator flag: the HTTP setup API
+  can never set it, and addons that have it are read-only over HTTP. Link-local and cloud-metadata
+  addresses stay blocked either way.
+- `remove` deletes the addon's entry from `secrets.toml`.
+
+After writing the file, the CLI asks the running local brain to reload (`POST /api/v1/admin/reload`).
+That step is best effort: if the brain isn't running or doesn't answer, the change applies the next
+time it starts. Addons defined through `VELVET_ADDON_*` live in the environment, so change them there.
+
+Agents: don't run `addon add` on the user's behalf, because the URL would pass through your context.
+Hand the user a `setup-url` link, or have them run `addon add` in their own terminal.
 
 ### `service install`
 
@@ -310,7 +357,7 @@ is for and which HTTP contract its result mirrors.
 | `velvet_doctor` | Health, slots, devices, `next_steps` | `probe` (bool) | [Diagnostics report](#diagnostics-schema) + `next_steps` |
 | `velvet_start_device_auth` | Begin OAuth device code for `realdebrid` / `trakt` | `provider` | `DeviceAuthStartResponse`: `session_id`, `user_code`, `verification_url`, `expires_in_secs`, `interval_secs` |
 | `velvet_poll_device_auth` | Check whether the user approved | `provider`, `session_id` | `DeviceAuthPollResponse`: `status` (`pending`/`authorized`/`expired`/`denied`), `retry_after_secs` |
-| `velvet_get_setup_url` | Browser handoff for API keys | none | `SetupTokenResponse`: `setup_url`, `expires_in_secs` |
+| `velvet_get_setup_url` | Browser handoff for API keys and custom addon URLs | none | `SetupTokenResponse`: `setup_url`, `expires_in_secs` |
 | `velvet_list_devices` | Connected TVs and remotes | none | `ConnectedDeviceSummary[]` with `profile` and `telemetry` |
 | `velvet_set_device_audio_profile` | Tune ranking for the audio path | `device_id`, `audio_output` (`optical_spdif`/`hdmi_earc`/`stereo_pcm`) | Updated `DeviceProfile` |
 | `velvet_test_resolve` | End-to-end scrape + debrid cache check + rank, no playback | `media_id`, `title`, `kind`, optional `tmdb_id`/`imdb_id`/`year`/`season`/`episode`/`device_id` | `StreamResolveResponse` summary: `elapsed_ms`, candidate counts, `auto_play`, top 10 ranked candidates |
@@ -319,6 +366,11 @@ is for and which HTTP contract its result mirrors.
 | `velvet_import_history` | Canonical JSON history migration (for Kodi Red Light SQLite, use `velvet-brain import redlight`) | `entries` or `path` (canonical JSON, ≤ 50 MiB), optional `dry_run` | Parsed / imported / skipped counts |
 
 `velvet_play_on_tv` starts playback on someone's TV. Call it only when the user asked for that.
+
+Custom Stremio addons have no MCP tool, on purpose. Their URLs carry the user's debrid key, so agents
+never handle them. Call `velvet_get_setup_url` and let the user paste the URL into the brain's page in
+their browser. `velvet_doctor` reports `builtin_scrapers` and each addon's status (`probe: true` fetches
+the manifests), so use it to confirm the addon landed.
 
 ---
 
@@ -338,7 +390,7 @@ enough, and requests carrying `Forwarded` / `X-Forwarded-For` are never treated 
 | Routes | Accepted credentials |
 | --- | --- |
 | `POST /api/v1/setup/token` | `X-Velvet-Admin-Token`, or a paired bearer token (`require_auth` brains only) |
-| `/api/v1/diagnostics`, `GET /api/v1/devices`, `POST /api/v1/devices/{id}/profile`, `/api/v1/admin/reload` | Admin token, `X-Velvet-Setup-Token`, or a paired bearer token (`require_auth` brains only) |
+| `/api/v1/diagnostics`, `GET /api/v1/devices`, `POST /api/v1/devices/{id}/profile`, `/api/v1/admin/reload`, `/api/v1/setup/addons`, `/api/v1/setup/addons/validate` | Admin token, `X-Velvet-Setup-Token`, or a paired bearer token (`require_auth` brains only) |
 | `/api/v1/setup/secrets`, `/api/v1/setup/validate`, `/api/v1/setup/auth/*` | Same, plus unauthenticated loopback/LAN access on an open brain until setup first completes |
 
 Without a valid credential these return `401`. Every route except `/api/v1/setup/token` uses code
@@ -348,7 +400,7 @@ Without a valid credential these return `401`. Every route except `/api/v1/setup
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/health` | `GET` | Liveness + uptime + plugin/ranker status (used by the Docker `HEALTHCHECK`) |
+| `/health` | `GET` | Liveness + uptime + plugin/ranker status + `custom_addon_count` (used by the Docker `HEALTHCHECK`). Public, so addons appear only as a count. |
 | `/api/v1` | `GET` | Endpoint index |
 | `/api/v1/diagnostics` | `GET` | [Diagnostics report](#diagnostics-schema); `?probe=1` adds live provider checks |
 | `/api/v1/devices` | `GET` | `ConnectedDeviceSummary[]` |
@@ -364,13 +416,92 @@ Without a valid credential these return `401`. Every route except `/api/v1/setup
 | `/api/v1/setup/validate` | `POST` | `SetupValidateRequest { slot, value? }` → `SetupValidateResponse { slot, valid, status }` |
 | `/api/v1/setup/auth/{provider}/start` | `POST` | `DeviceAuthStartRequest { client_id?, client_secret? }` → `DeviceAuthStartResponse` |
 | `/api/v1/setup/auth/{provider}/poll` | `POST` | `DeviceAuthPollRequest { session_id }` → `DeviceAuthPollResponse { status, retry_after_secs }` |
-| `/api/v1/admin/reload` | `POST` | Reload `secrets.toml` from disk and hot-swap plugin credentials without a restart |
+| `/api/v1/setup/addons` | `GET` | → `SetupAddonsResponse { builtin_scrapers, max_addons, addons: AddonInfo[] }` |
+| `/api/v1/setup/addons` | `POST` | `SetupAddonUpdateRequest { id?, name?, url?, timeout_ms?, clear, validate, persist }` → `SetupAddonUpdateResponse { id, addon, removed, persisted, validated?, warning? }` |
+| `/api/v1/setup/addons/validate` | `POST` | `SetupAddonValidateRequest { id }` or `{ url }` → `SetupAddonValidateResponse { id?, valid, status, problem?, manifest_name?, sample_streams?, sample_torrents?, warning? }` |
+| `/api/v1/admin/reload` | `POST` | Reload `secrets.toml` from disk and hot-swap plugin credentials and custom addons without a restart |
 | `/remote` | `GET` | Phone remote (embedded in the binary); `/remote#setup?token=…` is the secret-safe setup wizard |
 
 `/api/v1/setup/secrets` and `/api/v1/setup/validate` accept secret values. They exist for the
 `/remote#setup` page the **user** types into. Agents should not call them with real credentials.
 `SetupSlotInfo` is `{ slot, label, role, auth_mode, docs_url, configured }`, and `docs_url` tells the
 user where to get the key.
+
+### Custom addon endpoints
+
+The three `/api/v1/setup/addons*` routes back the addon section of `/remote#setup`. They use the
+setup-token scope from the table above, with no first-run exception. The addon `url` is a secret, just
+like a slot value: agents never send one. Listing addons, validating one by `id`, and removing one the
+user asked to remove don't involve the URL.
+
+`AddonInfo`, the only view of an addon any endpoint returns:
+
+```jsonc
+{
+  "id": "aiostreams",
+  "name": "AIOStreams",
+  "origin": "https://aio.example.com", // scheme://host[:port], never the path; null when the URL is invalid
+  "private_network": false,            // host-only allow_private_network opt-in
+  "from_env": false,                   // defined through VELVET_ADDON_* variables
+  "managed_on_host": false,            // private_network or from_env: read-only over HTTP
+  "timeout_ms": 5000,
+  "status": "unchecked",               // same values as slots[].status
+  "problem": "…"                       // optional; fixed text, never the URL
+}
+```
+
+`POST /api/v1/setup/addons`:
+
+- **Create or update:** `{ "name"?, "id"?, "url"?, "timeout_ms"?, "validate"?: true, "persist"?: true }`.
+  With an explicit `id`, that addon is updated (or created); `url` is optional for an existing id and
+  the stored URL is kept. Without `id`, the request only ever creates: the id is a slug of `name` (or
+  of the manifest's name), suffixed `-2`, `-3`, … when taken or reserved, so adding a second
+  "AIOStreams" never replaces the first one's URL. A URL sent over HTTP is always public scope (https,
+  public host). LAN addons are set up on the brain host only.
+- **Remove:** `{ "id": "aiostreams", "clear": true }`.
+- `persist: false` keeps the change in memory (until the next restart or reload) instead of writing
+  `secrets.toml`.
+- `validate` (default `true`) checks the manifest before saving and, for a new URL, runs the same
+  sample scrape as `/validate`; `warning` says when nothing in it is playable. A validating save takes one
+  slot of the 30-per-minute addon probe budget, which `/validate` and diagnostics `probe=1` (one slot
+  per addon checked; the rest stay `unchecked`) share.
+- Over HTTP, a hostname whose DNS answers are all private is reported exactly like one that doesn't
+  resolve (`unreachable`, "request failed"), so probes can't map internal names. The brain host's
+  `velvet-brain addon add` says precisely when a name resolves to a private address.
+- `timeout_ms` outside 500–15000 is rejected with `INVALID_ADDON` (values hand-written in
+  `secrets.toml` are clamped instead).
+
+`POST /api/v1/setup/addons/validate` takes `{ "id" }` for a configured addon or `{ "url" }` for a
+candidate. It fetches `<base>/manifest.json`, which must be a JSON object whose `resources` include
+`stream`, and runs one sample scrape of a well-known title. `sample_streams` counts what came back,
+`sample_torrents` the info-hash streams Velvet's debrid plugins resolve, and `sample_links` the
+debrid-mode playback links the brain can play for the addon. `manifest_name` can prefill the label.
+When the addon returns streams but none of either kind, `warning` says so.
+
+Debrid-mode streams reach clients as candidates with an opaque id (`<addon>:play:<ticket>`), no
+`info_hash`, and no `direct_url`. `POST /api/v1/streams/play` with that `stream_id`/candidate makes
+the brain request the addon's link (which embeds its debrid key) and return only the first
+cross-origin redirect target, the debrid file URL. Errors: `410 PLAYBACK_EXPIRED` (ticket older than
+6 hours, evicted, or its addon was changed or removed; resolve again), `502 ADDON_PLAYBACK_FAILED`
+(the addon failed, streams through its own proxy, or redirected somewhere Velvet won't hand out), and
+`503 ADDON_PLAYBACK_BUSY` (too many addon streams starting at once; retry). The id of a given stream is
+stable across resolves, so a `stream_id` from `velvet_test_resolve` still matches when the TV
+re-resolves.
+
+Addon error codes (same `ApiErrorBody` as [Errors](#errors); `error` is fixed text and never echoes the
+URL):
+
+| Status | `code` | Meaning | Agent action |
+| --- | --- | --- | --- |
+| `400` | `INVALID_ADDON` | Missing or malformed URL, bad id, or a private/LAN URL sent over HTTP | Have the user fix the input on the setup page |
+| `404` | `ADDON_NOT_FOUND` | No addon with that id | Re-list with `GET /api/v1/setup/addons` |
+| `409` | `ADDON_MANAGED_ON_HOST` | The addon is env-sourced or uses `allow_private_network` | Show `hint`: edit `secrets.toml` or `VELVET_ADDON_*` on the brain host |
+| `409` | `ADDON_MANAGED_ON_HOST` | Also returned for hand-edited entries that `secrets.toml` can't parse | Fix the entry on the brain host |
+| `409` | `ADDON_LIMIT` | Already at `max_addons` (16) | Remove one first |
+| `409` | `ADDON_EXISTS` | Two creates raced for the same derived id | Retry |
+| `422` | `VALIDATION_FAILED` | The manifest isn't a Stremio stream addon, or the addon rejected the request | Check the URL came from the addon's configure page |
+| `502` | `VALIDATION_FAILED` | The addon was unreachable or timed out | Treat as `unreachable`; retry later |
+| `429` | `RATE_LIMITED` | Addon probe budget spent (30 per minute) | Wait a minute, then retry |
 
 ### Provider slots
 
@@ -399,7 +530,7 @@ For non-blocking agent shells, pair `velvet-brain auth <provider> --no-wait --js
 
 ```jsonc
 {
-  "version": "0.2.0",
+  "version": "0.1.0",
   "brain_name": "Velvet Brain",
   "uptime_secs": 8123,
   "require_auth": false,
@@ -412,6 +543,14 @@ For non-blocking agent shells, pair `velvet-brain auth <provider> --no-wait --js
     { "slot": "tmdb",       "configured": true,  "status": "ok" },
     { "slot": "realdebrid", "configured": true,  "status": "ok" },
     { "slot": "premiumize", "configured": false, "status": "missing" }
+  ],
+  "builtin_scrapers": true,
+  "addons": [
+    {
+      "id": "aiostreams", "name": "AIOStreams", "origin": "https://aio.example.com",
+      "private_network": false, "from_env": false, "managed_on_host": false,
+      "timeout_ms": 5000, "status": "ok"
+    }
   ],
   "devices": [
     {
@@ -431,13 +570,18 @@ For non-blocking agent shells, pair `velvet-brain auth <provider> --no-wait --js
       "selected_title": "Movie.2160p.DV.HDR.AC3.5.1…", "selected_score": 9120, "error": null
     }
   ]
-  // doctor adds: "next_steps": ["…", "…"]
+  // Additional fields serialized include lan_url, tailscale_url, slots[].{label,role},
+  // devices[].{model,online,now_playing}, and recent_resolves[].{media_id,title}.
+  // doctor --json also adds: brain_reachable, config_path, config_ok, secrets_path,
+  // secrets_permissions_ok, and next_steps.
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
 | `slots[].status` | `missing` (not configured), `unchecked` (configured, not probed), `ok`, `invalid` (provider rejected it), `unreachable` (network/provider down; not proof the key is bad) |
+| `builtin_scrapers` | Whether the bundled Torrentio/Comet/Torz scrapers run (`[scrapers] builtin`). `false` means only custom addons scrape. |
+| `addons[]` | Custom Stremio addons as [`AddonInfo`](#custom-addon-endpoints): id, label, origin, flags, `timeout_ms`, `status`. `probe=1` turns `unchecked` into `ok`, `invalid`, or `unreachable` by fetching each manifest. An entry with `problem` is misconfigured and isn't scraped. Never includes the URL. |
 | `devices[].profile.audio_output` | `optical_spdif`, `hdmi_earc`, or `stereo_pcm` (Rust: `OpticalSpdif`, `HdmiEarc`, `StereoPcm`) |
 | `devices[].telemetry` | What the TV last reported from its player; `null` until it plays something |
 | `recent_resolves[]` | Newest first; `error` is set when a resolve failed |
@@ -449,10 +593,10 @@ For non-blocking agent shells, pair `velvet-brain auth <provider> --no-wait --js
 HTTP errors use one JSON shape (`ApiErrorBody`):
 
 ```json
-{ "code": "snake_case_identifier", "error": "Human-readable explanation", "hint": "What to do next (optional)" }
+{ "code": "SCREAMING_SNAKE_CASE", "error": "Human-readable explanation", "hint": "What to do next (optional)" }
 ```
 
-- **Branch on `code`.** It's stable and machine-readable. `error` is for logs, and its wording can change.
+- **Branch on `code`.** It's stable and machine-readable (`SCREAMING_SNAKE_CASE` on HTTP routes such as `SETUP_TOKEN_REQUIRED` / `UNAUTHORIZED` / `RATE_LIMITED`; lowercase `snake_case` on CLI/MCP local errors such as `brain_unreachable` / `provision_failed`). `error` is for logs, and its wording can change.
 - **Show `hint` to the user** when it's present. It's written as the next action.
 - Errors never contain secret values, even when a credential was the problem.
 
@@ -473,7 +617,7 @@ How to handle each status class:
 
 ## Security model, briefly
 
-- `secrets.toml` is created `0600` and the brain warns if it's readable by others. Never commit it, and
+- `secrets.toml` is created `0600` and the brain warns and repairs permissions back to `0600` on startup if it's readable by others. Never commit it, and
   never read it into an agent's context.
 - `admin.token` and `first-run-setup.url` are `0600` files in the data directory. The CLI and MCP server
   read the admin token themselves, so agents never need to print it. The admin token rotates on every
@@ -482,8 +626,12 @@ How to handle each status class:
   (`<meta name="referrer">`), so links don't leak through server logs or `Referer` headers.
 - Provider plugins are sandboxed WebAssembly components. The host injects a credential only for that
   slot's own domain and the plugin's declared role, and redacts echoes. Scrapers never see keys.
+- Custom Stremio addon URLs are secrets too. They live in `secrets.toml` (or `VELVET_ADDON_*`), a
+  host-side client calls them, and every surface shows only id, label, and origin. Over HTTP an addon
+  can only be https on a public host. LAN addons (`allow_private_network`) are a brain-host decision.
 - The brain is meant for your LAN or tailnet. Don't port-forward `7420` to the internet. Use Tailscale
   for remote access. Note: `brain.require_auth = true` requires a paired Bearer token (`VELVET_TOKEN` /
   `VELVET_BEARER_TOKEN`) for non-setup MCP tools (`velvet_search`, `velvet_test_resolve`,
-  `velvet_play_on_tv`, `velvet_import_history`) and is not yet supported by the Android TV / Fire TV
-  client (leave `require_auth = false` while using TV clients on a trusted LAN/tailnet).
+  `velvet_play_on_tv`, `velvet_import_history`). On TV clients, each TV enrolls once with the
+  eight-digit code in `<data_dir>/tv-pairing-code` on the Brain host and pins the Brain's P-256
+  identity fingerprint.

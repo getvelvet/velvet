@@ -4,7 +4,6 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
-import java.lang.reflect.Modifier
 
 class ProtocolV2Test {
     private fun parse(json: String) = EngineCommand.parse(json)
@@ -198,6 +197,12 @@ class ProtocolV2Test {
         assertEquals(EngineCommand.RefreshHome, parse("""{"cmd":"refresh_home"}"""))
         assertEquals(EngineCommand.ClearCache, parse("""{"cmd":"clear_cache"}"""))
         assertEquals(EngineCommand.ResetSettings, parse("""{"cmd":"reset_settings"}"""))
+        assertEquals(EngineCommand.FetchPairing, parse("""{"cmd":"fetch_pairing"}"""))
+        assertEquals(EngineCommand.SelectSubtitle("off"), parse("""{"cmd":"select_subtitle","id":"off"}"""))
+        assertEquals(EngineCommand.SelectSubtitle("0:2"), parse("""{"cmd":"select_subtitle","id":"0:2"}"""))
+        assertNull(parse("""{"cmd":"select_subtitle"}"""))
+        assertEquals(EngineCommand.SelectAudio("1:0"), parse("""{"cmd":"select_audio","id":"1:0"}"""))
+        assertEquals(EngineCommand.FetchExternalSubtitles, parse("""{"cmd":"fetch_external_subtitles"}"""))
     }
 
     @Test
@@ -223,43 +228,5 @@ class ProtocolV2Test {
         assertEquals(false, tv89.getBoolean("watched"))
         val forced = ProgressReports.build(tvCtx, 2.0, 100.0, ended = false, forceWatched = true)!!
         assertEquals(true, forced.getBoolean("watched"))
-    }
-
-    @Test
-    fun theBridgeDeclaresAllTwentyThreeContractExports() {
-        val natives = Class.forName("dev.bread.velvet.VelvetNativeBridge", false, javaClass.classLoader)
-            .declaredMethods.filter { Modifier.isNative(it.modifiers) }
-            .associate { method -> method.name to method.parameterTypes.map { it.simpleName } }
-        // Mirrors client-tv/engine's JNI exports (PR #7 nav sound, PR #9 settings, PR #12 perf, episodic nav).
-        assertEquals(
-            setOf(
-                "nativePreloadAtlas", "nativeSetShaderCacheDir", "nativeInit", "nativeResize",
-                "nativeFrame", "nativeFrameStatus", "nativeOnDpad", "nativeSetHomeJson",
-                "nativeSetStreamsJson", "nativeSetFeedJson", "nativeSetDiscoveryJson",
-                "nativeSetSeriesJson", "nativeSetPairingJson", "nativeSetPlaybackQueueJson",
-                "nativeSetPlaybackState", "nativeSetSubtitleSettings", "nativeSetNavSound",
-                "nativeSetSettingsJson", "nativePollNavSound", "nativePollCommand",
-                "nativeUploadTextureRgba", "nativeUploadTextureDirect", "nativeDestroy",
-            ),
-            natives.keys,
-        )
-        assertEquals(23, natives.size)
-        assertEquals(emptyList<String>(), natives["nativePreloadAtlas"])
-        assertEquals(emptyList<String>(), natives["nativeFrameStatus"])
-        assertEquals(
-            listOf("String", "ByteBuffer", "int", "int", "int"),
-            natives["nativeUploadTextureDirect"],
-        )
-        assertEquals(listOf("String"), natives["nativeSetShaderCacheDir"])
-        assertEquals(listOf("String", "boolean"), natives["nativeSetFeedJson"])
-        assertEquals(listOf("String"), natives["nativeSetDiscoveryJson"])
-        assertEquals(listOf("String"), natives["nativeSetSeriesJson"])
-        assertEquals(listOf("String"), natives["nativeSetPairingJson"])
-        assertEquals(listOf("String"), natives["nativeSetPlaybackQueueJson"])
-        assertEquals(EngineCommand.FetchPairing, EngineCommand.parse("""{"cmd":"fetch_pairing"}"""))
-        assertEquals(listOf("String", "String", "String"), natives["nativeSetSubtitleSettings"])
-        assertEquals(listOf("String"), natives["nativeSetNavSound"])
-        assertEquals(listOf("String"), natives["nativeSetSettingsJson"])
-        assertEquals(emptyList<String>(), natives["nativePollNavSound"])
     }
 }

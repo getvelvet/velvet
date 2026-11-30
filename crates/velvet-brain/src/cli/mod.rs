@@ -1,4 +1,5 @@
 //! Machine-readable command line entry points for the brain.
+mod addon;
 mod auth;
 mod config_cmd;
 mod doctor;
@@ -27,6 +28,7 @@ Commands:
   init                      Create local config and secrets files
   doctor                    Inspect setup, providers, and devices
   config get|set            Read effective config or edit velvet.toml
+  addon list|add|remove     Manage custom Stremio scraper addons (URL via stdin)
   auth realdebrid|trakt      Authorize a provider using a device code
   setup-url                 Mint a short-lived browser setup link
   service install           Install a per-user background service
@@ -49,6 +51,11 @@ pub enum Command {
     },
     ConfigGet(Option<config_cmd::Key>),
     ConfigSet(config_cmd::Key, toml_edit::Value),
+    AddonList {
+        probe: bool,
+    },
+    AddonAdd(addon::AddOptions),
+    AddonRemove(String),
     Auth {
         brain: Option<Url>,
         provider: String,
@@ -117,6 +124,12 @@ const SPECS: &[Spec] = &[
         usage: "config get [KEY]\n       velvet-brain config set KEY VALUE",
         options: &[],
         flags: &[],
+    },
+    Spec {
+        name: "addon",
+        usage: "addon list [--probe]\n       velvet-brain addon add ID [--name NAME] [--allow-private-network] [--timeout-ms N] [--no-validate] < url.txt\n       velvet-brain addon remove ID\n       The addon URL is a secret: it is read from stdin (hidden prompt on a terminal), never from arguments.",
+        options: &["--name", "--timeout-ms"],
+        flags: &["--probe", "--allow-private-network", "--no-validate"],
     },
     Spec {
         name: "auth",
@@ -264,6 +277,28 @@ impl Invocation {
                     let key: config_cmd::Key = key.parse()?;
                     Command::ConfigSet(key, key.parse_value(value)?)
                 }
+                ("addon", ["list"])
+                    if !options.keys().any(|k| *k != "--probe") =>
+                {
+                    Command::AddonList {
+                        probe: options.contains_key("--probe"),
+                    }
+                }
+                ("addon", ["add", id]) if !options.contains_key("--probe") => {
+                    Command::AddonAdd(addon::AddOptions {
+                        id: addon::checked_id(id)?,
+                        name: options.remove("--name"),
+                        allow_private_network: options.contains_key("--allow-private-network"),
+                        timeout_ms: options
+                            .remove("--timeout-ms")
+                            .map(|raw| addon::checked_timeout(&raw))
+                            .transpose()?,
+                        validate: !options.contains_key("--no-validate"),
+                    })
+                }
+                ("addon", ["remove", id]) if options.is_empty() => {
+                    Command::AddonRemove(addon::checked_id(id)?)
+                }
                 ("auth", [provider @ ("realdebrid" | "trakt")]) => Command::Auth {
                     brain: take_url(&mut options, "--brain")?,
                     provider: (*provider).into(),
@@ -354,6 +389,9 @@ impl Invocation {
             Command::Doctor { brain, probe } => doctor::run(&cli, brain, probe).await?,
             Command::ConfigGet(key) => config_cmd::get(&cli, key)?,
             Command::ConfigSet(key, value) => config_cmd::set(&cli, key, value)?,
+            Command::AddonList { probe } => addon::list(&cli, probe).await?,
+            Command::AddonAdd(options) => addon::add(&cli, options).await?,
+            Command::AddonRemove(id) => addon::remove(&cli, id).await?,
             Command::Auth {
                 brain,
                 provider,
@@ -764,6 +802,18 @@ mod tests {
         assert!(parse(&["--bind", "123", "doctor"]).is_err());
         assert!(parse(&["tv", "discover", "--apk", "app.apk"]).is_err());
         assert!(parse(&["auth", "tmdb"]).is_err());
+        // Addon URLs are secrets: no positional or flag accepts one.
+        assert!(parse(&["addon", "add", "aio", "https://aio.example.com/x"]).is_err());
+        assert!(parse(&["addon", "add", "aio", "--url", "https://aio.example.com/x"]).is_err());
+        assert!(parse(&["addon", "add", "Bad_Id"]).is_err());
+        assert!(parse(&["addon", "add", "aio", "--timeout-ms", "99999"]).is_err());
+        assert!(parse(&["addon", "list", "--allow-private-network"]).is_err());
+        assert!(parse(&["addon", "remove", "aio", "--probe"]).is_err());
+        assert!(matches!(
+            parse(&["addon", "add", "home", "--allow-private-network", "--timeout-ms", "8000", "--name", "Home Comet"]).unwrap().command,
+            Command::AddonAdd(addon::AddOptions { allow_private_network: true, timeout_ms: Some(8000), validate: true, .. })
+        ));
+        assert!(matches!(parse(&["addon", "list", "--probe"]).unwrap().command, Command::AddonList { probe: true }));
         assert!(parse(&["import", "json", "-", "--batch-size", "5001"]).is_err());
         let error = parse(&["config", "set", "catalog.warm_interval_mins", "-1"])
             .err()

@@ -1,0 +1,10 @@
+{
+  "video_codec": "video/hevc",
+  "audio_codec": "audio/ac3",
+  "audio_output": "optical_spdif",
+  "width": 3840,
+  "height": 2160,
+  "dropped_frames": 0,
+  "last_error": null,
+  "updated_at": "2026-11-28T18:00:00Z"
+}

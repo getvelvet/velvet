@@ -45,6 +45,11 @@ internal object EngineRenderPolicy {
 interface EngineLink {
     fun sendDpad(action: DpadAction)
 
+    fun sendDpad(action: DpadAction, repeat: Boolean) = sendDpad(action)
+
+    /** Dedicated Fast Forward (`+1`) / Rewind (`-1`) key routed into the engine's seek state machine. */
+    fun sendSeekInput(direction: Int, repeat: Boolean): Boolean = false
+
     fun setHomeJson(json: String)
 
     fun setStreamsJson(json: String)
@@ -68,6 +73,8 @@ interface EngineLink {
     fun setNavSound(sound: String) = Unit
 
     fun setSettingsJson(json: String) = Unit
+
+    fun setPlaybackTracksJson(json: String) = Unit
 
     /** A trailer the engine asked for is over, and it was not the engine that stopped it. */
     fun notifyTrailerStopped()
@@ -140,6 +147,8 @@ class VelvetEngineView(
     @Volatile private var playbackQueueJson: String? = null
     @Volatile private var playbackQueueDirty = false
     @Volatile private var playbackOverlayNeedsArt = false
+    @Volatile private var playbackTracksJson: String? = null
+    @Volatile private var playbackTracksDirty = false
 
     // GL thread only.
     private var initialised = false
@@ -170,9 +179,23 @@ class VelvetEngineView(
         scheduleRender()
     }
 
-    override fun sendDpad(action: DpadAction) {
-        ops.add { VelvetNativeBridge.nativeOnDpad(action.code) }
+    override fun sendDpad(action: DpadAction) = sendDpad(action, repeat = false)
+
+    override fun sendDpad(action: DpadAction, repeat: Boolean) {
+        ops.add { VelvetNativeBridge.onDpad(action.code, repeat) }
         scheduleRender()
+    }
+
+    override fun sendSeekInput(direction: Int, repeat: Boolean): Boolean {
+        if (!VelvetNativeBridge.seekInputAvailable()) return false
+        ops.add {
+            if (!VelvetNativeBridge.onSeekInput(direction, repeat)) {
+                val fallbackAction = if (direction < 0) DpadAction.LEFT else DpadAction.RIGHT
+                VelvetNativeBridge.onDpad(fallbackAction.code, repeat)
+            }
+        }
+        scheduleRender()
+        return true
     }
 
     override fun setHomeJson(json: String) {
@@ -252,6 +275,13 @@ class VelvetEngineView(
         if (json == settingsJson) return
         settingsJson = json
         settingsDirty = true
+        scheduleRender()
+    }
+
+    override fun setPlaybackTracksJson(json: String) {
+        if (json == playbackTracksJson) return
+        playbackTracksJson = json
+        playbackTracksDirty = true
         scheduleRender()
     }
 
@@ -355,6 +385,7 @@ class VelvetEngineView(
             subtitleSettingsDirty = subtitleSettings != null
             navSoundDirty = navSound != null
             settingsDirty = settingsJson != null
+            playbackTracksDirty = playbackTracksJson != null
             if (recreated) main.post { listener.onEngineRecreated() }
             scheduleRender()
         }
@@ -402,6 +433,10 @@ class VelvetEngineView(
                 settingsDirty = false
                 settingsJson?.let { VelvetNativeBridge.nativeSetSettingsJson(it) }
             }
+            if (playbackTracksDirty) {
+                playbackTracksDirty = false
+                playbackTracksJson?.let { VelvetNativeBridge.nativeSetPlaybackTracksJson(it) }
+            }
             while (true) (ops.poll() ?: break).invoke()
 
             val inMediaPlayback = playback?.playing == true
@@ -436,7 +471,7 @@ class VelvetEngineView(
 
             val hasPendingOpsOrState = !ops.isEmpty() || homeDirty || discoveryDirty ||
                 pairingDirty || playbackQueueDirty || playbackDirty || subtitleSettingsDirty ||
-                navSoundDirty || settingsDirty
+                navSoundDirty || settingsDirty || playbackTracksDirty
             val hasPendingTextures = allowTextureUploads && textures.isNotEmpty()
             if (EngineRenderPolicy.shouldRequestNextFrame(status, hasPendingOpsOrState, hasPendingTextures)) {
                 scheduleRender()

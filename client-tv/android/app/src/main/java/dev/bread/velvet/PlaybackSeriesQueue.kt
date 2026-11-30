@@ -30,6 +30,7 @@ class PlaybackSeriesQueue(
         val episode: Int,
         val context: PlayContext,
         val resolved: VelvetBrainClient.ResolvedStreams,
+        val resolveId: Long = 0L,
     )
 
     val seriesId: String = initialContext.mediaId
@@ -286,9 +287,10 @@ class PlaybackSeriesQueue(
         episode: Int,
         context: PlayContext,
         resolved: VelvetBrainClient.ResolvedStreams,
+        resolveId: Long = 0L,
     ) {
         clearPreResolveInFlight(season, episode)
-        preResolved = PreResolvedTarget(seriesId, season, episode, context, resolved)
+        preResolved = PreResolvedTarget(seriesId, season, episode, context, resolved, resolveId)
     }
 
     fun getPreResolved(mediaId: String, season: Int, episode: Int): PreResolvedTarget? {

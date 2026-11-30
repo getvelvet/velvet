@@ -47,6 +47,9 @@ data class CodecSupport(
     val hdr10: Boolean,
 )
 
+/** The physical width and height of one display mode, in pixels. */
+data class DisplayResolution(val width: Int, val height: Int)
+
 /** Mirrors `velvet_proto::DeviceProfile`. */
 data class VelvetDeviceProfile(
     val deviceId: String,
@@ -81,6 +84,7 @@ object DeviceProfiles {
      * @param device `Build.DEVICE`. Chromecast with Google TV reports MODEL "Chromecast" and
      *   DEVICE "sabrina", so both have to be checked.
      * @param audioOverride optional wire value, for a device wired differently than its preset.
+     * @param displayModes active and supported physical modes, probed only for unknown devices.
      */
     fun resolve(
         model: String,
@@ -88,6 +92,7 @@ object DeviceProfiles {
         deviceId: String,
         probe: () -> CodecSupport,
         audioOverride: String? = null,
+        displayModes: () -> List<DisplayResolution> = { emptyList() },
     ): VelvetDeviceProfile {
         val base = when {
             model.equals("AFTDCT31", ignoreCase = true) -> VelvetDeviceProfile(
@@ -105,16 +110,31 @@ object DeviceProfiles {
 
             else -> {
                 val codecs = probe()
+                val resolution = highestResolution(displayModes())
+                val bitrateMbps = when {
+                    resolution.height >= 2160 -> 65
+                    resolution.height >= 1080 -> 40
+                    else -> 25
+                }
                 VelvetDeviceProfile(
-                    deviceId, "Velvet TV ($model)", model, 1920, 1080,
+                    deviceId, "Velvet TV ($model)", model, resolution.width, resolution.height,
                     supportsHevc = codecs.hevc, supportsAv1 = codecs.av1,
                     supportsDolbyVision = codecs.dolbyVision, supportsHdr10 = codecs.hdr10,
                     // Stereo is the only output that is safe to assume on unknown hardware.
-                    audioOutput = AudioOutput.STEREO_PCM, maxBitrateMbps = 40,
+                    audioOutput = AudioOutput.STEREO_PCM, maxBitrateMbps = bitrateMbps,
                 )
             }
         }
         val override = AudioOutput.fromWire(audioOverride) ?: return base
         return base.copy(audioOutput = override)
     }
+
+    private fun highestResolution(modes: List<DisplayResolution>): DisplayResolution =
+        modes.asSequence()
+            .map { (width, height) -> DisplayResolution(maxOf(width, height), minOf(width, height)) }
+            // Accept TV modes from SD through 8K. Bogus or placeholder sizes use the legacy fallback.
+            .filter { it.width in 640..8192 && it.height in 480..4320 }
+            // The Brain ranks streams by height. Keep both dimensions from the same mode.
+            .maxWithOrNull(compareBy<DisplayResolution> { it.height }.thenBy { it.width })
+            ?: DisplayResolution(1920, 1080)
 }

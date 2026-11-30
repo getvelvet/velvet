@@ -45,6 +45,10 @@ on:
         description: "When a tag is given, also push the multi-arch image to ghcr.io"
         type: boolean
         default: true
+      verify_source_docker:
+        description: "Also run the full from-scratch Docker source build smoke (slow; skipped by default to save CI minutes)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -88,6 +92,7 @@ jobs:
       publish_image: ${{ steps.meta.outputs.publish_image }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       image: ${{ steps.meta.outputs.image }}
+      verify_source_docker: ${{ steps.meta.outputs.verify_source_docker }}
     steps:
       - id: meta
         shell: bash
@@ -96,6 +101,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PUBLISH_IMAGE: ${{ inputs.publish_image }}
+          INPUT_VERIFY_SOURCE_DOCKER: ${{ inputs.verify_source_docker }}
         run: |
           set -euo pipefail
           tag=""
@@ -120,6 +126,8 @@ jobs:
           prerelease=false
           [[ "$version" == *-* ]] && prerelease=true
 
+          verify_source_docker=false
+          [[ "${INPUT_VERIFY_SOURCE_DOCKER:-false}" == "true" ]] && verify_source_docker=true
           owner_lc="$(tr '[:upper:]' '[:lower:]' <<<"$GITHUB_REPOSITORY_OWNER")"
           {
             echo "ref=$ref"
@@ -129,6 +137,7 @@ jobs:
             echo "publish_image=$publish_image"
             echo "prerelease=$prerelease"
             echo "image=ghcr.io/$owner_lc/velvet-brain"
+            echo "verify_source_docker=$verify_source_docker"
           } | tee -a "$GITHUB_OUTPUT"
 
   plugins:
@@ -295,8 +304,16 @@ jobs:
             exit 1
           fi
           cat "$data/health.json"; echo
-          curl -fsS http://127.0.0.1:17420/api/v1 || echo "(GET /api/v1 not available in this revision)"
-          echo
+          python3 - "$data/health.json" $SHIPPED_PLUGINS <<'PY'
+          import json, sys
+          health = json.load(open(sys.argv[1]))
+          expected = sorted(sys.argv[2:])
+          loaded = sorted(p["id"] for p in health.get("plugins", []))
+          assert health.get("status") == "ok", health
+          assert health.get("ranker") == "goose-c", health
+          assert loaded == expected, f"expected plugins {expected}, got {loaded}"
+          PY
+          curl -fsS http://127.0.0.1:17420/remote | grep -q '<html'
           kill "$pid"
           wait "$pid" 2>/dev/null || true
 
@@ -312,7 +329,7 @@ jobs:
           chmod 0755 "$stage/velvet-brain"
           ln -s velvet-brain "$stage/velvet"
           cp dist/plugins/*.component.wasm "$stage/plugins/"
-          cp velvet.example.toml README.md LICENSE "$stage/"
+          cp velvet.example.toml README.md LICENSE THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
           echo "$VERSION" > "$stage/VERSION"
           (cd "$stage" && find . -type f | LC_ALL=C sort | sed 's|^\./||' \
             | while read -r f; do sha256 "$f"; done > ../SHA256SUMS.tmp)
@@ -476,6 +493,7 @@ jobs:
   docker-source:
     name: Container image (default source build, amd64 smoke)
     needs: meta
+    if: needs.meta.outputs.verify_source_docker == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -528,11 +546,33 @@ jobs:
             sleep 1
           done
           [[ "$ok" == 1 ]] || { echo "::error::$SMOKE_IMAGE did not become healthy"; docker logs "$SMOKE_NAME"; exit 1; }
-          docker exec "$SMOKE_NAME" velvet doctor --json || echo "(doctor not available in this revision)"
+          health_json="$(curl -fsS "http://127.0.0.1:$SMOKE_PORT/health")"
+          # `velvet doctor --json` exits 1 on a fresh container because credentials are unconfigured;
+          # capture output and verify reachability, config, and exact loaded plugin inventory.
+          doctor_json="$(docker exec "$SMOKE_NAME" velvet doctor --json || true)"
+          python3 - "$health_json" "$doctor_json" $SHIPPED_PLUGINS <<'PY'
+          import json, sys
+          health = json.loads(sys.argv[1])
+          doctor = json.loads(sys.argv[2])
+          expected = sorted(sys.argv[3:])
+          h_plugins = sorted(p["id"] for p in health.get("plugins", []))
+          d_plugins = sorted(p["id"] for p in doctor.get("plugins", []))
+          assert health.get("status") == "ok", health
+          assert health.get("ranker") == "goose-c", health
+          assert h_plugins == expected, f"health plugins {h_plugins} != {expected}"
+          assert doctor.get("brain_reachable") is True, doctor
+          assert doctor.get("config_ok") is True, doctor
+          assert d_plugins == expected, f"doctor plugins {d_plugins} != {expected}"
+          PY
+          curl -fsS "http://127.0.0.1:$SMOKE_PORT/remote" | grep -q '<html'
           docker exec "$SMOKE_NAME" ls -l /usr/share/velvet/plugins
           for p in $SHIPPED_PLUGINS; do
             docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/plugins/$p.component.wasm" \
               || { echo "::error::$SMOKE_IMAGE is missing plugin $p.component.wasm"; exit 1; }
+          done
+          for f in LICENSE THIRD_PARTY_NOTICES.md GOOSE-LICENSE; do
+            docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/$f" \
+              || { echo "::error::$SMOKE_IMAGE is missing /usr/share/velvet/$f"; exit 1; }
           done
 
   docker-smoke:
@@ -591,17 +631,46 @@ jobs:
             sleep 1
           done
           [[ "$ok" == 1 ]] || { echo "::error::$SMOKE_IMAGE did not become healthy"; docker logs "$SMOKE_NAME"; exit 1; }
-          docker exec "$SMOKE_NAME" velvet doctor --json || echo "(doctor not available in this revision)"
+          health_json="$(curl -fsS "http://127.0.0.1:$SMOKE_PORT/health")"
+          # `velvet doctor --json` exits 1 on a fresh container because credentials are unconfigured;
+          # capture output and verify reachability, config, and exact loaded plugin inventory.
+          doctor_json="$(docker exec "$SMOKE_NAME" velvet doctor --json || true)"
+          python3 - "$health_json" "$doctor_json" $SHIPPED_PLUGINS <<'PY'
+          import json, sys
+          health = json.loads(sys.argv[1])
+          doctor = json.loads(sys.argv[2])
+          expected = sorted(sys.argv[3:])
+          h_plugins = sorted(p["id"] for p in health.get("plugins", []))
+          d_plugins = sorted(p["id"] for p in doctor.get("plugins", []))
+          assert health.get("status") == "ok", health
+          assert health.get("ranker") == "goose-c", health
+          assert h_plugins == expected, f"health plugins {h_plugins} != {expected}"
+          assert doctor.get("brain_reachable") is True, doctor
+          assert doctor.get("config_ok") is True, doctor
+          assert d_plugins == expected, f"doctor plugins {d_plugins} != {expected}"
+          PY
+          curl -fsS "http://127.0.0.1:$SMOKE_PORT/remote" | grep -q '<html'
           docker exec "$SMOKE_NAME" ls -l /usr/share/velvet/plugins
           for p in $SHIPPED_PLUGINS; do
             docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/plugins/$p.component.wasm" \
               || { echo "::error::$SMOKE_IMAGE is missing plugin $p.component.wasm"; exit 1; }
           done
+          for f in LICENSE THIRD_PARTY_NOTICES.md GOOSE-LICENSE; do
+            docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/$f" \
+              || { echo "::error::$SMOKE_IMAGE is missing /usr/share/velvet/$f"; exit 1; }
+          done
 
   docker-publish:
     name: Container image (ghcr.io, linux/amd64 + linux/arm64)
     needs: [meta, plugins, brain, docker-source, docker-smoke]
-    if: needs.meta.outputs.publish_image == 'true'
+    if: >-
+      always()
+      && needs.meta.outputs.publish_image == 'true'
+      && needs.plugins.result == 'success'
+      && needs.brain.result == 'success'
+      && needs.docker-smoke.result == 'success'
+      && (needs.docker-source.result == 'success'
+          || (needs.docker-source.result == 'skipped' && needs.meta.outputs.verify_source_docker != 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -679,7 +748,8 @@ jobs:
       && needs.plugins.result == 'success'
       && needs.brain.result == 'success'
       && needs.apk.result == 'success'
-      && needs.docker-source.result == 'success'
+      && (needs.docker-source.result == 'success'
+          || (needs.docker-source.result == 'skipped' && needs.meta.outputs.verify_source_docker != 'true'))
       && needs.docker-smoke.result == 'success'
       && (needs.docker-publish.result == 'success'
           || (needs.docker-publish.result == 'skipped' && needs.meta.outputs.publish_image != 'true'))

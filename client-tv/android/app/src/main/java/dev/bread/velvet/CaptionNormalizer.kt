@@ -29,6 +29,8 @@ data class NormalizedRegion(
     val leftAlignedBlock: Boolean,
     val isPositionedSign: Boolean,
     val bitmapCue: Cue? = null,
+    val hasSpeakerDash: Boolean = false,
+    val hasAuthoredBackground: Boolean = false,
 )
 
 /**
@@ -47,9 +49,9 @@ class CaptionNormalizer {
         speakerColorSlots.clear()
     }
 
-    fun normalize(cues: List<Cue>, settings: CaptionSettings): List<NormalizedRegion> {
+    fun normalize(cues: List<Cue>, settings: CaptionSettings, sampleCues: Boolean = true): List<NormalizedRegion> {
         if (cues.isEmpty()) return emptyList()
-        if (settings.streamStyling == StreamStyling.VELVET && settings.speakerSfxStyling) {
+        if (sampleCues && settings.streamStyling == StreamStyling.VELVET && settings.speakerSfxStyling) {
             sampleSpeakerColors(cues)
         }
 
@@ -79,6 +81,10 @@ class CaptionNormalizer {
 
             if (settings.streamStyling == StreamStyling.AS_AUTHORED) {
                 if (raw.isBlank()) continue
+                val hasBgSpan = (raw as? Spanned)
+                    ?.getSpans(0, raw.length, BackgroundColorSpan::class.java)
+                    ?.isNotEmpty() == true
+                val hasWindow = cue.windowColorSet && Color.alpha(cue.windowColor) > 0
                 items += NormalizedRegion(
                     text = raw,
                     bitmap = null,
@@ -87,6 +93,7 @@ class CaptionNormalizer {
                     positionedY = positionedY,
                     leftAlignedBlock = false,
                     isPositionedSign = isSign,
+                    hasAuthoredBackground = hasBgSpan || hasWindow,
                 )
                 continue
             }
@@ -100,6 +107,7 @@ class CaptionNormalizer {
                 positionedY = positionedY,
                 leftAlignedBlock = built.leftAlignedBlock,
                 isPositionedSign = isSign,
+                hasSpeakerDash = built.hasSpeakerDash,
             )
         }
 
@@ -136,7 +144,16 @@ class CaptionNormalizer {
     private fun useSpeakerColorMapping(): Boolean =
         !sawBackgroundInSample && speakerColorSlots.size >= 2
 
-    private data class BuiltText(val text: CharSequence, val leftAlignedBlock: Boolean)
+    private data class BuiltText(
+        val text: CharSequence,
+        val leftAlignedBlock: Boolean,
+        val hasSpeakerDash: Boolean,
+    )
+
+    private data class LineSemanticsResult(
+        val leftAlignedBlock: Boolean,
+        val hasSpeakerDash: Boolean,
+    )
 
     private fun normalizeText(raw: CharSequence, style: CaptionStyle, speakerSfxStyling: Boolean): BuiltText? {
         val collapsed = collapseWhitespace(raw)
@@ -205,15 +222,15 @@ class CaptionNormalizer {
             }
         }
 
-        val leftAligned = applyLineSemantics(builder, style, speakerSfxStyling)
-        return BuiltText(builder, leftAligned)
+        val sem = applyLineSemantics(builder, style, speakerSfxStyling)
+        return BuiltText(builder, sem.leftAlignedBlock, sem.hasSpeakerDash)
     }
 
     private fun applyLineSemantics(
         builder: SpannableStringBuilder,
         style: CaptionStyle,
         speakerSfxStyling: Boolean,
-    ): Boolean {
+    ): LineSemanticsResult {
         val highContrast = style == CaptionStyle.HIGH_CONTRAST
         var lineStart = 0
         var lineCount = 0
@@ -226,6 +243,7 @@ class CaptionNormalizer {
 
             val lineStr = builder.substring(lineStart, lineEnd)
             val dashMatch = LEADING_DASH_RE.find(lineStr)
+            val contentOffset: Int
             val updatedLine = if (dashMatch != null) {
                 speakerDashCount++
                 val replaceEnd = lineStart + dashMatch.range.last + 1
@@ -239,41 +257,47 @@ class CaptionNormalizer {
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
                 }
+                contentOffset = 2
                 builder.substring(lineStart, lineEnd)
             } else {
+                contentOffset = 0
                 lineStr
             }
 
-            if (speakerSfxStyling && isSfxLine(updatedLine)) {
+            // Inspect content after any leading speaker dash (`– `) so `- HALE: Stay low.` and `- [sighs]` match.
+            val contentStart = lineStart + contentOffset
+            val contentStr = if (contentOffset < updatedLine.length) updatedLine.substring(contentOffset) else ""
+
+            if (speakerSfxStyling && isSfxLine(contentStr)) {
                 if (!highContrast) {
                     builder.setSpan(
                         ForegroundColorSpan(VelvetCaptionTokens.INK_SFX),
-                        lineStart,
+                        contentStart,
                         lineEnd,
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
                 }
                 builder.setSpan(
                     RelativeSizeSpan(VelvetCaptionTokens.SFX_SCALE),
-                    lineStart,
+                    contentStart,
                     lineEnd,
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                 )
             } else if (speakerSfxStyling) {
-                val speakerMatch = SPEAKER_LABEL_RE.find(updatedLine)
+                val speakerMatch = SPEAKER_LABEL_RE.find(contentStr)
                 if (speakerMatch != null) {
-                    val labelEnd = lineStart + speakerMatch.range.last + 1
+                    val labelEnd = contentStart + speakerMatch.range.last + 1
                     if (!highContrast) {
                         builder.setSpan(
                             ForegroundColorSpan(VelvetCaptionTokens.INK_SPEAKER),
-                            lineStart,
+                            contentStart,
                             labelEnd,
                             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                         )
                     }
                     builder.setSpan(
                         RelativeSizeSpan(VelvetCaptionTokens.SPEAKER_SCALE),
-                        lineStart,
+                        contentStart,
                         labelEnd,
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
@@ -284,7 +308,10 @@ class CaptionNormalizer {
             lineStart = lineEnd + 1
         }
 
-        return lineCount >= 2 && speakerDashCount >= 1
+        return LineSemanticsResult(
+            leftAlignedBlock = lineCount >= 2 && speakerDashCount >= 1,
+            hasSpeakerDash = speakerDashCount >= 1,
+        )
     }
 
     private fun mergeRegions(items: List<NormalizedRegion>): List<NormalizedRegion> {
@@ -299,12 +326,21 @@ class CaptionNormalizer {
                 prev.band == item.band &&
                 kotlin.math.abs(prev.anchorX - item.anchorX) < 0.01f
             ) {
+                // Deduplicate identical layered ASS outline cues arriving in the same band.
+                val prevText = prev.text?.toString().orEmpty()
+                val nextText = item.text?.toString().orEmpty()
+                if (prevText == nextText || prevText.endsWith("\n$nextText")) {
+                    continue
+                }
                 val combined = SpannableStringBuilder(prev.text)
                     .append('\n')
                     .append(item.text)
+                val anyDash = prev.hasSpeakerDash || item.hasSpeakerDash
                 merged[merged.lastIndex] = prev.copy(
                     text = combined,
-                    leftAlignedBlock = prev.leftAlignedBlock || item.leftAlignedBlock,
+                    leftAlignedBlock = prev.leftAlignedBlock || item.leftAlignedBlock || anyDash,
+                    hasSpeakerDash = anyDash,
+                    hasAuthoredBackground = prev.hasAuthoredBackground || item.hasAuthoredBackground,
                 )
             } else {
                 merged += item
@@ -316,11 +352,7 @@ class CaptionNormalizer {
     private fun resolveBand(cue: Cue): CaptionBand {
         val line = cue.line
         if (line == Cue.DIMEN_UNSET) return CaptionBand.BOTTOM
-        if (cue.lineType == Cue.LINE_TYPE_FRACTION &&
-            line in 0.25f..0.75f &&
-            cue.position != Cue.DIMEN_UNSET &&
-            (cue.position < 0.35f || cue.position > 0.65f)
-        ) {
+        if (cue.lineType == Cue.LINE_TYPE_FRACTION && line in 0.25f..0.75f) {
             return CaptionBand.POSITIONED
         }
         val isTop = when (cue.lineType) {
@@ -463,6 +495,6 @@ class CaptionNormalizer {
     private companion object {
         const val SPEAKER_SAMPLE_LIMIT = 40
         val LEADING_DASH_RE = Regex("^[-–—]\\s*(?![-–—])")
-        val SPEAKER_LABEL_RE = Regex("^[A-Z][A-Z .'-]{1,24}:")
+        val SPEAKER_LABEL_RE = Regex("^[A-Z][A-Z0-9 .'-]{1,24}:")
     }
 }

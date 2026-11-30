@@ -109,15 +109,15 @@
 
         <div class="transport">
           <button type="button" class="chip-button" data-playback="audio_track_next" aria-label="Next audio track">
-            <svg class="icon"><use href="#i-audio"/></svg><span>Audio</span>
+            <svg class="icon"><use href="#i-audio"/></svg><span>Audio</span><span class="chip-value" id="audio-track-value" hidden></span>
           </button>
-          <button type="button" class="round-button" data-skip="-15" aria-label="Skip back 15 seconds">−15</button>
+          <button type="button" class="round-button" data-skip="-15" aria-label="Skip back (tap for larger jumps, hold to scrub)">−15</button>
           <button type="button" class="round-button primary" id="play-pause" aria-label="Pause">
             <svg class="icon"><use href="#i-pause" id="play-pause-icon"/></svg>
           </button>
-          <button type="button" class="round-button" data-skip="15" aria-label="Skip forward 15 seconds">+15</button>
+          <button type="button" class="round-button" data-skip="15" aria-label="Skip forward (tap for larger jumps, hold to scrub)">+15</button>
           <button type="button" class="chip-button" data-playback="subtitle_track_next" aria-label="Next subtitle track">
-            <svg class="icon"><use href="#i-subs"/></svg><span>Subs</span>
+            <svg class="icon"><use href="#i-subs"/></svg><span>Subs</span><span class="chip-value" id="subtitle-track-value" hidden></span>
           </button>
         </div>
 
@@ -197,7 +197,7 @@
 
       <details class="panel pair-manual" id="pair-manual">
         <summary class="pair-manual-summary">Enter a TV code</summary>
-        <p class="pair-hint">Open Settings &#8250; Phone Remote &amp; Pairing on your TV and enter the 6-digit code.</p>
+        <p class="pair-hint">Open Settings &#8250; Remote &amp; Brain &#8250; Phone Remote &amp; Pairing on your TV and enter the 6-digit code.</p>
         <form class="pair-form" id="pair-form">
           <input
             id="pair-input"

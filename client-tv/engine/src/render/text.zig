@@ -413,6 +413,7 @@ pub const TextAtlas = struct {
     }
 
     pub fn uploadGl(self: *TextAtlas) void {
+        if (comptime @import("builtin").is_test) return;
         const bitmap = self.bitmap orelse return;
         var timer: ?std.time.Timer = std.time.Timer.start() catch null;
         gl.glGenTextures(1, &self.tex_id);
@@ -427,7 +428,9 @@ pub const TextAtlas = struct {
 
     /// `gl_valid == false` skips GL deletes (EGL context already lost/replaced).
     pub fn deinitEx(self: *TextAtlas, gl_valid: bool) void {
-        if (self.tex_id != 0 and gl_valid) gl.glDeleteTextures(1, &self.tex_id);
+        if (comptime !@import("builtin").is_test) {
+            if (self.tex_id != 0 and gl_valid) gl.glDeleteTextures(1, &self.tex_id);
+        }
         self.tex_id = 0;
         if (self.bitmap) |bitmap| {
             bitmap_allocator.free(bitmap);
