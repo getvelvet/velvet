@@ -1608,8 +1608,10 @@ pub const AppState = struct {
 
         // Close The Cue atomically on the GL thread only when it targets the removed title;
         // avoids cross-thread races with an unscoped close dismissing a newly opened Cue.
+        // Pass cancel_prepare=false because Kotlin already cancelled any matching preparedPlay
+        // synchronously, avoiding an unscoped cancel_prepare_play racing a newer remote launch.
         if (self.resume_prompt.open and mediaIdsMatch(self.resume_prompt.mediaId(), media_id)) {
-            self.closeResumePromptInternal(true, true);
+            self.closeResumePromptInternal(true, false);
         }
     }
 

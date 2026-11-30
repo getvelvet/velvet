@@ -4737,9 +4737,10 @@ test "cross-PR: external_remove closes Resume Cue atomically only when media_id 
     try std.testing.expect(app.resume_prompt.open);
     try std.testing.expect(app.popCommand() == null);
 
-    // Removal of a matching episodic alias (tv:42) MUST close series:42's Cue and cancel prepare.
+    // Removal of a matching episodic alias (tv:42) MUST close series:42's Cue without emitting an
+    // unscoped cancel_prepare_play (Kotlin cancels matching preparedPlay synchronously).
     try app.setHistoryActionJson("{\"action\":\"external_remove\",\"ok\":true,\"media_id\":\"tv:42\"}");
     try std.testing.expect(!app.resume_prompt.open);
-    try expectCmd(&app, "{\"cmd\":\"cancel_prepare_play\"}");
     try expectCmd(&app, "{\"cmd\":\"playback_overlay_state\",\"tray_open\":false,\"up_next_visible\":false,\"post_episode_active\":false,\"resume_prompt_open\":false,\"skip_visible\":false,\"skip_undo_kind\":null,\"skip_undo_seq\":0,\"skip_consumed_mask\":0}");
+    try std.testing.expect(app.popCommand() == null);
 }
