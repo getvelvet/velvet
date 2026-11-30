@@ -811,6 +811,10 @@ pub const AppState = struct {
     runtime: types.RuntimeInfo = .{},
     last_caption_safe_state: u8 = 0,
     last_caption_safe_bottom: i32 = 980,
+    /// Latched key whose subsequent auto-repeats are ignored until a fresh (non-repeat) press arrives.
+    repeat_latch: ?types.DpadAction = null,
+    /// The Settings row whose Column 3 option ladder is currently open (guards against external row hiding).
+    settings_options_row: ?types.SettingsRowId = null,
 
     // Outgoing JSON command queue for Kotlin/Platform host
     commands: std.ArrayList([:0]u8),
@@ -1376,6 +1380,7 @@ pub const AppState = struct {
         if (media_id.len == 0) return;
 
         self.stopTrailerIfActive();
+        if (self.playback_rail.open) self.closePlaybackRail();
         if (!self.resume_prompt.open) {
             self.resume_prompt.return_zone = self.focus_zone;
         }
@@ -1621,7 +1626,7 @@ pub const AppState = struct {
             pe.next_overview_len = copyClipped(&pe.next_overview_buf, nxt.overview);
             pe.next_runtime_mins = nxt.runtime_mins;
             pe.action = .play_next;
-            pe.countdown_active = self.auto_play_next_enabled and !self.up_next_countdown_cancelled;
+            pe.countdown_active = self.auto_play_next_enabled and !self.up_next_countdown_cancelled and !self.up_next_countdown_emitted;
             pe.countdown_secs = if (pe.countdown_active) POST_EPISODE_COUNTDOWN_SECS else 0.0;
         } else {
             pe.has_next = false;
@@ -2388,6 +2393,13 @@ pub const AppState = struct {
     }
 
     pub fn onDpadRepeat(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
+        if (is_repeat) {
+            if (self.repeat_latch) |latched| {
+                if (latched == action) return;
+            }
+        } else {
+            self.repeat_latch = null;
+        }
         const directional = action == .up or action == .down or action == .left or action == .right;
         const was_playing = self.playback.active;
         const before: ?FocusSnapshot = if (directional and !was_playing and self.nav_sound != .off)
@@ -3128,9 +3140,11 @@ pub const AppState = struct {
         const cur_row = self.focusedSettingsRow();
         if (self.focus_zone == .settings_options) {
             const count = cur_row.optionCount();
-            if (count == 0) {
+            const row_changed = if (self.settings_options_row) |r| r != cur_row else false;
+            if (count == 0 or row_changed) {
                 self.focus_zone = .content_grid;
                 self.settings_option_idx = 0;
+                self.settings_options_row = null;
             } else {
                 self.settings_option_idx = @min(self.settings_option_idx, count - 1);
             }
@@ -3142,13 +3156,36 @@ pub const AppState = struct {
         return if (row.isTucked()) SETTINGS_SUBROW_H else SETTINGS_ROW_H;
     }
 
+    fn settingsRowTopAndHeight(rows: []const types.SettingsRowId, idx: usize) struct { top: f32, height: f32 } {
+        var y: f32 = 0.0;
+        for (rows, 0..) |r, i| {
+            if (r.groupHeader() != null) {
+                if (i > 0) y += 22.0;
+                y += 28.0 + 6.0;
+            }
+            const rh = settingsRowHeight(r);
+            if (i == idx) return .{ .top = y, .height = rh };
+            y += rh;
+            if (i + 1 < rows.len and rows[i + 1].groupHeader() == null) {
+                y += SETTINGS_ROW_GAP;
+            }
+        }
+        return .{ .top = y, .height = 0.0 };
+    }
+
     pub fn settingsContentHeight(self: *const AppState) f32 {
         var buf: [SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
         const rows = self.settingsRows(&buf);
         var h: f32 = 0.0;
         for (rows, 0..) |r, i| {
-            if (i > 0) h += SETTINGS_ROW_GAP;
+            if (r.groupHeader() != null) {
+                if (i > 0) h += 22.0;
+                h += 28.0 + 6.0;
+            }
             h += settingsRowHeight(r);
+            if (i + 1 < rows.len and rows[i + 1].groupHeader() == null) {
+                h += SETTINGS_ROW_GAP;
+            }
         }
         return h;
     }
@@ -3163,9 +3200,9 @@ pub const AppState = struct {
             return;
         }
         const idx = @min(self.settings_idx, rows.len - 1);
-        var row_top: f32 = 0.0;
-        for (rows[0..idx]) |r| row_top += settingsRowHeight(r) + SETTINGS_ROW_GAP;
-        const row_bot = row_top + settingsRowHeight(rows[idx]);
+        const geom = settingsRowTopAndHeight(rows, idx);
+        const row_top = geom.top;
+        const row_bot = row_top + geom.height;
         var target = self.settings_scroll_y.target;
         const margin: f32 = 24.0;
         if (row_top < target + margin) {
@@ -3357,6 +3394,7 @@ pub const AppState = struct {
                     if (row.isChoice()) {
                         self.settings_reset_armed = false;
                         self.settings_option_idx = self.settingsActiveOptionIndex(row);
+                        self.settings_options_row = row;
                         self.focus_zone = .settings_options;
                     }
                 }
@@ -4044,11 +4082,17 @@ pub const AppState = struct {
         // without waking the bottom OSD. While the OSD is visible on the scrub bar, Up dismisses
         // the overlay back to bare video (fresh press only, so holding Up never strobes or overshoots).
         if (!was_visible and action == .up) {
-            if (!is_repeat) self.openPlaybackRail(.subtitles);
+            if (!is_repeat) {
+                self.openPlaybackRail(.subtitles);
+                self.repeat_latch = .up;
+            }
             return;
         }
         if (action == .up and was_visible and self.playback.osd_control == .scrub) {
-            if (!is_repeat) self.dismissOsd();
+            if (!is_repeat) {
+                self.dismissOsd();
+                self.repeat_latch = .up;
+            }
             return;
         }
         self.wakeOsd();
@@ -4661,6 +4705,7 @@ pub const AppState = struct {
                 self.setPlaybackRailTab(@enumFromInt(idx - 1));
             } else {
                 self.closePlaybackRail();
+                self.repeat_latch = .left;
             }
             return;
         }
@@ -5279,7 +5324,7 @@ pub const AppState = struct {
                         if (q.next_episode) |*nxt| {
                             var sid_buf: [64]u8 = undefined;
                             const sid = sid_buf[0..copyClipped(&sid_buf, q.series_id)];
-                            self.emitPlayNextEpisode(sid, nxt.season, nxt.episode, true);
+                            self.emitPlayNextEpisode(sid, nxt.season, nxt.episode, true, true, false);
                         }
                     }
                 }
@@ -5480,6 +5525,7 @@ pub const AppState = struct {
         if (self.episode_tray.open) {
             self.episode_tray.open = false;
             self.episode_tray.tween.set(false, self.reduced_motion);
+            self.playback.osd_control = .scrub;
         }
         self.resume_prompt.open = true;
         self.resume_prompt.tween.set(true, self.reduced_motion);

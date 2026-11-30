@@ -512,6 +512,23 @@ pub const SettingsRowId = enum {
         };
     }
 
+    pub fn groupHeader(self: SettingsRowId) ?[]const u8 {
+        return switch (self) {
+            .audio_output => "SIGNAL & TRACKS",
+            .nav_sound => "INTERFACE SOUND",
+            .seek_step => "WATCHING",
+            .instant_trailer => "BROWSING & MOTION",
+            .sub_default => "TRACK DEFAULTS",
+            .sub_style => "APPEARANCE",
+            .sub_stream_styling => "SEMANTICS",
+            .phone_pairing => "COMPANION",
+            .reconnect_brain => "VELVET BRAIN",
+            .device_codecs => "THIS TV",
+            .clear_cache => "MAINTENANCE",
+            else => null,
+        };
+    }
+
     pub fn isToggle(self: SettingsRowId) bool {
         return switch (self) {
             .volume_leveling, .instant_trailer, .auto_play_next, .reduced_motion, .sub_speaker_sfx => true,

@@ -448,6 +448,9 @@ class VelvetPlaybackController(
      */
     fun currentTelemetry(): PlaybackTelemetry = telemetry.current()
 
+    val isBuffering: Boolean
+        get() = player?.playbackState == Player.STATE_BUFFERING
+
     fun snapshot(): Snapshot {
         val p = player
         val active = mode != Mode.IDLE && p != null

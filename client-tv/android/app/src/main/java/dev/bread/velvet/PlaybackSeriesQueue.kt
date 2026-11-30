@@ -335,6 +335,7 @@ class PlaybackSeriesQueue(
     fun toEngineJson(
         durationSecs: Double,
         todayIso: String = LocalDate.now().toString(),
+        suppressCredits: Boolean = false,
     ): String {
         val next = nextEpisode(todayIso)
         val seasonsArr = JSONArray()
@@ -381,7 +382,7 @@ class PlaybackSeriesQueue(
             .put("current_season", currentSeason)
             .put("current_episode", currentEpisode)
             .put("episode_title", episodeTitle)
-            .put("credits_window_secs", creditsWindowSecs(durationSecs))
+            .put("credits_window_secs", if (suppressCredits) 0.0 else creditsWindowSecs(durationSecs))
             .put("credits_exact", hasExactCreditsChapter(durationSecs))
             .put("ended", ended)
             .put("current_still_path", currentStillPath ?: JSONObject.NULL)

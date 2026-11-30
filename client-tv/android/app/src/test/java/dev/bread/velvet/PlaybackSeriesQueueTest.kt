@@ -174,6 +174,18 @@ class PlaybackSeriesQueueTest {
     }
 
     @Test
+    fun suppressingCreditsKeepsEpisodeQueueAvailable() {
+        val queue = PlaybackSeriesQueue(showContext(season = 1, episode = 6), 77001L)
+        queue.mergeSeries(sampleSeries())
+        val suppressed = JSONObject(queue.toEngineJson(900.0, "2026-11-29", suppressCredits = true))
+        assertEquals(0.0, suppressed.getDouble("credits_window_secs"), 0.001)
+        assertTrue(suppressed.getBoolean("active"))
+        assertEquals(7, suppressed.getJSONObject("next_episode").getInt("episode"))
+        val restored = JSONObject(queue.toEngineJson(900.0, "2026-11-29"))
+        assertEquals(75.0, restored.getDouble("credits_window_secs"), 0.001)
+    }
+
+    @Test
     fun enforcesCreditsPreResolveWindowsAndBoundedArtPaths() {
         val tv = PlaybackSeriesQueue(showContext(kind = "series", season = 1, episode = 6), 77001L)
         tv.mergeSeries(sampleSeries())

@@ -2172,8 +2172,8 @@ test "Up from Tier 1 OSD scrub bar dismisses overlay back to video without strob
     defer app.deinit();
     try app.setHomeJson(SAMPLE_HOME_JSON);
 
-    // 1. Full round-trip on multi-season episodic show:
-    //    bare video -> Down -> Tier 1 (play_pause) -> Down -> Tier 2 (episodes)
+    // 1. Full round-trip on multi-season episodic show (3-step Down ladder + Up dismiss):
+    //    bare video -> Down (scrub) -> Down (play_pause) -> Down (Tier 2 episodes)
     //    -> Up (seasons) -> Up (Tier 1 play_pause) -> Up (Tier 1 scrub) -> Up (bare video)
     app.setPlaybackState(true, false, 600.0, 3000.0, "The Glass Coast", "4K");
     try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
@@ -2181,7 +2181,11 @@ test "Up from Tier 1 OSD scrub bar dismisses overlay back to video without strob
     app.osd_alpha.snap(0.0);
     drainCmds(&app);
 
+    app.onDpad(.down); // Tier 1 (scrub)
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
     app.onDpad(.down); // Tier 1 (play_pause)
+    try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
     app.onDpad(.down); // Tier 2 (episodes)
     try std.testing.expect(app.episode_tray.open);
     app.onDpad(.up); // episodes -> seasons
@@ -2207,24 +2211,30 @@ test "Up from Tier 1 OSD scrub bar dismisses overlay back to video without strob
     try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
     try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":980,\"osd_visible\":false,\"hidden\":false");
 
-    // Immediately pressing Down during the fade tail wakes Tier 1 OSD (not Tier 2 tray).
+    // Held repeat after Up-dismiss stays on bare video (never strobes OSD or overshoots into rail).
+    app.onDpadRepeat(.up, true);
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expect(!app.playback_rail.open);
+
+    // Immediately pressing Down during the fade tail wakes Tier 1 OSD on scrub (not Tier 2 tray).
     app.onDpad(.down);
     try std.testing.expect(!app.episode_tray.open);
     try std.testing.expect(app.isOsdVisible());
-    try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
 
-    // 2. Bare video -> Up wakes Tier 1 OSD on scrub; holding Up does not strobe; next fresh Up dismisses.
-    app.onDpad(.up); // play_pause -> scrub
+    // 2. Bare video -> Up opens Projectionist Rail (not OSD); holding Up does not walk rail rows; Back closes.
     app.onDpad(.up); // scrub -> bare video
     for (0..20) |_| app.update(0.05);
     try std.testing.expect(!app.isOsdVisible());
 
-    app.onDpad(.up); // bare video -> wake OSD on scrub
-    try std.testing.expect(app.isOsdVisible());
-    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
-    app.onDpadRepeat(.up, true); // holding Up stays on scrub
-    try std.testing.expect(app.isOsdVisible());
-    app.onDpad(.up); // fresh Up dismisses back to video
+    app.onDpad(.up); // bare video -> Projectionist Rail (Subtitles)
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expect(!app.isOsdVisible());
+    app.onDpadRepeat(.up, true); // latched repeat stays put inside rail
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expectEqual(types.FocusZone.playback_rail_list, app.focus_zone);
+    app.onDpad(.back); // close rail back to bare video
+    try std.testing.expect(!app.playback_rail.open);
     try std.testing.expect(!app.isOsdVisible());
     try std.testing.expect(app.playback.active);
 
@@ -2826,13 +2836,17 @@ test "playback tray navigation: bare Up opens right rail, bare Down descends scr
     try std.testing.expectEqual(@as(i32, 15), app.playback.pendingDeltaSecs(app.seek_step));
     try std.testing.expect(!app.playback_rail.open);
 
-    // Up while OSD is visible on scrub bar stays on scrub and NEVER opens the right rail
+    // Up while OSD is visible on scrub bar dismisses OSD back to bare video (commits pending skip)
+    // and NEVER leaks directly into the right rail.
     app.onDpad(.up);
+    try std.testing.expect(!app.isOsdVisible());
     try std.testing.expect(!app.playback_rail.open);
+    try std.testing.expect(!app.playback.skip_active);
     try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
 
-    // 2nd Down steps onto control pills; stepping past Stop or pressing Up twice NEVER opens the right rail
-    app.onDpad(.down);
+    // Wake OSD (scrub) then 2nd Down steps onto control pills; stepping past Stop NEVER opens the rail.
+    app.onDpad(.down); // scrub
+    app.onDpad(.down); // play_pause
     try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
     for (0..6) |_| app.onDpad(.right);
     try std.testing.expectEqual(types.OsdControl.stop, app.playback.osd_control);
@@ -2840,11 +2854,13 @@ test "playback tray navigation: bare Up opens right rail, bare Down descends scr
 
     app.onDpad(.up); // pills -> scrub
     try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
-    app.onDpad(.up); // stays on scrub, never opens rail
+    app.onDpad(.up); // scrub -> dismiss OSD (never opens rail on the dismiss press)
+    try std.testing.expect(!app.isOsdVisible());
     try std.testing.expect(!app.playback_rail.open);
     try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
 
-    // Down to pills, then Audio pill opens the right rail on the Audio tab
+    // Down -> Down to pills, then Audio pill opens the right rail on the Audio tab
+    app.onDpad(.down); // scrub
     app.onDpad(.down); // play_pause
     app.onDpad(.right); // subtitles
     app.onDpad(.right); // audio
@@ -3683,4 +3699,186 @@ test "resume prompt: shell setResumePromptJson preserves stream_id and closes id
     app.onDpad(.select);
     try std.testing.expect(app.resume_prompt.open and app.resume_prompt.resolving);
     try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"movie:99\",\"stream_id\":\"st-remote-7\",\"start_from_beginning\":true}");
+}
+
+test "integration hardening: repeat_latch blocks overshoot on rail Left-close, bare Up, and Up-dismiss during credits" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 600.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackTracksJson(
+        \\{"audio_label":"English · 5.1","subtitle_label":"English (SDH)","text_disabled":false,"active_is_bitmap":false,"unsupported_sub_count":0,"has_preferred_sub":true,"preferred_lang_label":"English","external_status":"idle","external_message":"","subtitle_tracks":[
+        \\  {"id":"0:0","label":"English","detail":"Track 1","format":"SRT","lang":"en","lang_name":"English","preferred":true,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":false},
+        \\  {"id":"0:1","label":"English (SDH)","detail":"Track 2","format":"SRT","lang":"en","lang_name":"English","preferred":true,"selected":true,"forced":false,"sdh":true,"external":false,"is_bitmap":false}
+        \\],"audio_tracks":[
+        \\  {"id":"1:0","label":"English","codec":"AC-3 5.1","detail":"Track 1","lang":"en","selected":true}
+        \\]}
+    );
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+
+    // 1. Holding Up on bare video opens rail on active subtitle row (idx 2: Off=0, English=1, SDH=2)
+    //    and latched repeats must NOT walk selection upward or into tabs.
+    app.onDpad(.up);
+    try std.testing.expect(app.playback_rail.open);
+    const start_idx = app.playback_rail.selected_idx;
+    try std.testing.expect(start_idx >= 1);
+    app.onDpadRepeat(.up, true);
+    app.onDpadRepeat(.up, true);
+    try std.testing.expectEqual(start_idx, app.playback_rail.selected_idx);
+    try std.testing.expectEqual(types.FocusZone.playback_rail_list, app.focus_zone);
+
+    // 2. Holding Left past Subtitles closes the rail cleanly and must NOT rewind playback on repeats.
+    app.onDpad(.right); // Subtitles -> Audio
+    try std.testing.expectEqual(types.PlaybackRailTab.audio, app.playback_rail.tab);
+    app.onDpad(.left); // Audio -> Subtitles
+    try std.testing.expectEqual(types.PlaybackRailTab.subtitles, app.playback_rail.tab);
+    app.onDpadRepeat(.left, true); // closes rail and latches .left
+    try std.testing.expect(!app.playback_rail.open);
+    app.onDpadRepeat(.left, true); // latched: must NOT start skip/rewind!
+    app.onDpadRepeat(.left, true);
+    try std.testing.expect(!app.playback.skip_active);
+    try std.testing.expect(!app.isOsdVisible());
+    // Fresh non-repeat Left still seeks normally.
+    app.onDpad(.left);
+    try std.testing.expect(app.playback.skip_active);
+    app.playback.clearSkip();
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+
+    // 3. Up-dismiss from scrub bar during exact credits brings back Up Next countdown,
+    //    and latched Up repeats must NOT cancel the countdown or open the rail.
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\ "current_season":1,"current_episode":6,"episode_title":"Tide","credits_window_secs":200.0,"credits_exact":true,"ended":false,
+        \\ "seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":7}],
+        \\ "loaded_season":1,"episodes":[],
+        \\ "next_episode":{"season":1,"episode":7,"title":"Finale","overview":"","runtime_mins":50}}
+    );
+    app.setPlaybackState(true, false, 2860.0, 3000.0, "The Glass Coast", "4K");
+    app.onDpad(.down); // wake OSD on scrub
+    try std.testing.expect(app.isOsdVisible());
+    app.up_next_countdown_cancelled = false;
+    app.onDpad(.up); // dismiss OSD and latch .up
+    try std.testing.expect(!app.isOsdVisible());
+    app.update(0.05);
+    try std.testing.expect(app.up_next_countdown_active);
+    app.onDpadRepeat(.up, true); // latched: must NOT cancel countdown or open rail!
+    try std.testing.expect(app.up_next_countdown_active);
+    try std.testing.expect(!app.up_next_countdown_cancelled);
+    try std.testing.expect(!app.playback_rail.open);
+}
+
+test "integration hardening: EOF after credits countdown dispatch suppresses duplicate Post-Episode Slate countdown" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\ "current_season":1,"current_episode":6,"episode_title":"Tide","credits_window_secs":200.0,"credits_exact":true,"ended":false,
+        \\ "seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":7}],
+        \\ "loaded_season":1,"episodes":[],
+        \\ "next_episode":{"season":1,"episode":7,"title":"Finale","overview":"","runtime_mins":50}}
+    );
+    app.setPlaybackState(true, false, 2860.0, 3000.0, "The Glass Coast", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.update(0.05);
+    try std.testing.expect(app.up_next_countdown_active);
+
+    // Expire the 8s credits countdown -> emits play_next_episode once and marks up_next_countdown_emitted.
+    drainCmds(&app);
+    app.up_next_countdown_secs = 0.05;
+    app.update(0.10);
+    try std.testing.expect(app.up_next_countdown_emitted);
+    try expectCmd(&app, "{\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":1,\"episode\":7,\"mark_current_watched\":true}");
+
+    // Old episode hits EOF before the next episode starts playing -> Post-Episode Slate must NOT start a second countdown.
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_ENDED_JSON);
+    app.setPlaybackState(false, false, 3000.0, 3000.0, "", "");
+    try std.testing.expect(app.post_episode.active);
+    try std.testing.expect(!app.post_episode.countdown_active);
+}
+
+test "integration hardening: Cue from Episode Tray resets osd_control to scrub and phone Cue closes open rail" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 600.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\ "current_season":1,"current_episode":6,"episode_title":"Tide","credits_window_secs":75.0,"ended":false,
+        \\ "seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":2}],
+        \\ "loaded_season":1,
+        \\ "episodes":[
+        \\   {"season":1,"episode":5,"title":"Salt","overview":"","runtime_mins":50,"progress":{"position_secs":1200,"duration_secs":3000,"percent":40.0,"watched":false}},
+        \\   {"season":1,"episode":6,"title":"Tide","overview":"","runtime_mins":50,"progress":null}
+        \\ ],"next_episode":null}
+    );
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+
+    // 3-step Down into Episode Tray, select Ep 5 (in-progress) -> opens The Cue and resets osd_control to .scrub
+    app.onDpad(.down); // scrub
+    app.onDpad(.down); // pills
+    app.onDpad(.down); // tray (focuses Ep 6)
+    try std.testing.expect(app.episode_tray.open);
+    app.onDpad(.left); // Ep 5
+    app.onDpad(.select); // opens The Cue
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    // Confirm, then Back while resolving -> bare video with osd_control = .scrub so Right seeks cleanly
+    app.onDpad(.select);
+    app.onDpad(.back);
+    try std.testing.expect(!app.resume_prompt.open);
+    app.onDpad(.right);
+    try std.testing.expect(app.playback.skip_active);
+    app.playback.clearSkip();
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+
+    // Phone remote Cue arriving while Projectionist Rail is open closes the rail cleanly
+    app.onDpad(.up); // open Projectionist Rail
+    try std.testing.expect(app.playback_rail.open);
+    try app.setResumePromptJson(
+        \\{"media_id":"movie:99","title":"Remote Film","position_secs":900.0,"duration_secs":3600.0,"percent":25.0}
+    );
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(!app.playback_rail.open);
+    app.onDpad(.back);
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expect(!app.playback_rail.open);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+}
+
+test "integration hardening: Settings option ladder drops back to list if external sync hides focused row" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+
+    // Navigate to Settings -> Subtitles -> Glass -> Plate opacity -> open Column 3 option ladder
+    app.section = .settings;
+    app.settings_tab = .subtitles;
+    app.subtitle_style = .glass;
+    app.focus_zone = .content_grid;
+    var rows_buf: [state.SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
+    const rows = app.settingsRows(&rows_buf);
+    var opacity_idx: ?usize = null;
+    for (rows, 0..) |r, i| {
+        if (r == .sub_opacity) opacity_idx = i;
+    }
+    try std.testing.expect(opacity_idx != null);
+    app.settings_idx = opacity_idx.?;
+    app.onDpad(.right); // enters Column 3 option ladder for sub_opacity
+    try std.testing.expectEqual(types.FocusZone.settings_options, app.focus_zone);
+
+    // External settings sync switches style to minimal, hiding sub_opacity -> ladder must exit cleanly
+    try app.setSettingsJson("{\"sub_style\":\"minimal\"}");
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expect(app.focusedSettingsRow() != .sub_opacity);
 }

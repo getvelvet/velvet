@@ -187,6 +187,7 @@ pub const GlesRenderer = struct {
     last_blur_curr: textures_mod.TexRef = .{ .tex_id = 0, .revision = 0 },
     last_blur_crossfade: f32 = -1.0,
     blur_valid: bool = false,
+    last_backdrop_mode: custom.BackdropMode = .hero,
 
     // Font atlas & RGBA texture cache
     text_atlas: *text_mod.TextAtlas,
@@ -604,6 +605,7 @@ pub const GlesRenderer = struct {
     }
 
     fn drawAmbientBackdrop(self: *GlesRenderer, bb: clay.Clay_BoundingBox, bg: *const custom.AmbientBackdrop) void {
+        self.last_backdrop_mode = bg.mode;
         if (bg.mode == .monolith) {
             self.setBlend(false);
             defer self.setBlend(true);
@@ -791,7 +793,8 @@ pub const GlesRenderer = struct {
         self.bindVao(self.quad_vao);
         self.bindTexture(0, self.blur_tex[0]);
         setLoc4f(self.loc_glass.uRect, bb.x, bb.y, bb.width, bb.height);
-        setLoc4f(self.loc_glass.uTint, gp.tint[0], gp.tint[1], gp.tint[2], if (self.blur_valid) gp.tint[3] else 1.0);
+        const use_blur = self.blur_valid and self.last_backdrop_mode != .monolith;
+        setLoc4f(self.loc_glass.uTint, gp.tint[0], gp.tint[1], gp.tint[2], if (use_blur) gp.tint[3] else 1.0);
         setLoc1f(self.loc_glass.uAlpha, gp.alpha);
         self.drawTriangles(6);
     }
@@ -1113,9 +1116,9 @@ pub const GlesRenderer = struct {
 
         // Tight rounded plates for Glass & High Contrast (matching Android VelvetSubtitleView).
         if (s.style == .glass or s.style == .high_contrast) {
-            const pad_x: f32 = if (s.draw_tile) 12.0 else 14.0;
+            const pad_x: f32 = 12.0;
             const pad_y: f32 = if (s.draw_tile) 3.0 else 4.0;
-            const p_rad: f32 = if (s.draw_tile) 8.0 else 9.0;
+            const p_rad: f32 = 8.0;
             const plate_bb = clay.Clay_BoundingBox{
                 .x = tx - pad_x,
                 .y = ty - pad_y,
@@ -1138,9 +1141,17 @@ pub const GlesRenderer = struct {
                 const op = s.opacity.alphaScale();
                 const top_a = std.math.clamp(0.56 * op, 0.38, 0.84) * a;
                 const bot_a = std.math.clamp(0.70 * op, 0.48, 0.92) * a;
+                const col_top: [4]f32 = if (s.draw_tile)
+                    .{ 28.0 / 255.0, 23.0 / 255.0, 19.0 / 255.0, top_a }
+                else
+                    .{ 20.0 / 255.0, 17.0 / 255.0, 15.0 / 255.0, top_a };
+                const col_bot: [4]f32 = if (s.draw_tile)
+                    .{ 16.0 / 255.0, 13.0 / 255.0, 11.0 / 255.0, bot_a }
+                else
+                    .{ 20.0 / 255.0, 17.0 / 255.0, 15.0 / 255.0, bot_a };
                 self.drawSdfRect(plate_bb, .{
-                    .col_top = .{ 28.0 / 255.0, 23.0 / 255.0, 19.0 / 255.0, top_a },
-                    .col_bot = .{ 16.0 / 255.0, 13.0 / 255.0, 11.0 / 255.0, bot_a },
+                    .col_top = col_top,
+                    .col_bot = col_bot,
                     .border_col = .{ theme.N_INK[0], theme.N_INK[1], theme.N_INK[2], 0.24 * a },
                     .border_w = 1.0,
                     .glow_col = .{ 0.0, 0.0, 0.0 },

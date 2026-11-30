@@ -1276,20 +1276,7 @@ pub const VelvetUi = struct {
     }
 
     fn settingsGroupHeader(row: core.SettingsRowId) ?[]const u8 {
-        return switch (row) {
-            .audio_output => "SIGNAL & TRACKS",
-            .nav_sound => "INTERFACE SOUND",
-            .seek_step => "WATCHING",
-            .instant_trailer => "BROWSING & MOTION",
-            .sub_default => "TRACK DEFAULTS",
-            .sub_style => "APPEARANCE",
-            .sub_stream_styling => "SEMANTICS",
-            .phone_pairing => "COMPANION",
-            .reconnect_brain => "VELVET BRAIN",
-            .device_codecs => "THIS TV",
-            .clear_cache => "MAINTENANCE",
-            else => null,
-        };
+        return row.groupHeader();
     }
 
     fn settingsRowLabel(row: core.SettingsRowId) []const u8 {
@@ -1365,11 +1352,7 @@ pub const VelvetUi = struct {
     }
 
     fn subtitleColorSwatch(color: core.types.SubtitleColor) clay.Clay_Color {
-        return switch (color) {
-            .white => theme.rgba(246, 246, 244, 255),
-            .ivory => theme.rgba(236, 230, 220, 255),
-            .gold => theme.rgba(244, 216, 123, 255),
-        };
+        return subtitleInkColor(color, false);
     }
 
     /// Warm-amber lamp for armed destructive actions (Reset settings confirmation).
@@ -1566,7 +1549,7 @@ pub const VelvetUi = struct {
         if (rail_focused) {
             self.buildHints("Menu", "Open", "Up / Down  Category", 10);
         } else if (opts_focused) {
-            self.buildHints("Settings", "Done", "Up / Down  Select", 10);
+            self.buildHints("Back", "Done", "Up / Down  Select", 10);
         } else if (focused_row.isChoice()) {
             self.buildHints("Categories", "Cycle", "Right  Choose", 10);
         } else if (focused_row.isToggle()) {
