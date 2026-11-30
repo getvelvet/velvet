@@ -51,10 +51,10 @@ pub const KEYBOARD_GRID_KEYS: usize = 36;
 pub const KEYBOARD_ACTIONS = [_][]const u8{ "SPACE", "DEL", "CLEAR" };
 pub const SEARCH_COLS: usize = 5;
 
-pub const SETTINGS_ROW_H: f32 = 64.0;
-pub const SETTINGS_SUBROW_H: f32 = 54.0;
-pub const SETTINGS_ROW_GAP: f32 = 10.0;
-pub const SETTINGS_LIST_HEIGHT: f32 = 696.0;
+pub const SETTINGS_ROW_H: f32 = 62.0;
+pub const SETTINGS_SUBROW_H: f32 = 52.0;
+pub const SETTINGS_ROW_GAP: f32 = 4.0;
+pub const SETTINGS_LIST_HEIGHT: f32 = 808.0;
 pub const SETTINGS_MAX_ROWS: usize = 9;
 pub const RAIL_STYLE_MAX_ROWS: usize = 7;
 
@@ -216,6 +216,47 @@ pub const SourcePickerState = struct {
     // Target of the pending/visible picker (used to play the chosen stream and for OSD context)
     season: ?u16 = null,
     episode: ?u16 = null,
+    progress: ?types.WatchProgress = null,
+    is_playback_switch: bool = false,
+    skip_resume_prompt: bool = false,
+    /// Inline two-stop cue toggle inside Source Picker (Left = From Beginning, Right = Resume).
+    start_fresh: bool = false,
+    cue_lamp: motion.Spring = motion.Spring.init(0.0),
+    subtitle_buf: [256]u8 = undefined,
+    subtitle_len: usize = 0,
+
+    pub fn hasInlineCue(self: *const SourcePickerState) bool {
+        if (self.is_playback_switch or self.skip_resume_prompt) return false;
+        return if (self.progress) |p| p.isResumable() else false;
+    }
+
+    pub fn progressFraction(self: *const SourcePickerState) f32 {
+        const p = self.progress orelse return 0.0;
+        if (p.duration_secs) |d| {
+            if (d > 1.0 and p.position_secs > 0.0) {
+                return std.math.clamp(@as(f32, @floatCast(p.position_secs / d)), 0.0, 1.0);
+            }
+        }
+        return std.math.clamp(p.percent / 100.0, 0.0, 1.0);
+    }
+
+    pub fn remainingMins(self: *const SourcePickerState) ?u16 {
+        const p = self.progress orelse return null;
+        if (p.duration_secs) |d| {
+            if (d > p.position_secs and p.position_secs > 0.0) {
+                return @max(1, @as(u16, @intFromFloat(@ceil((d - p.position_secs) / 60.0))));
+            }
+        }
+        return null;
+    }
+
+    pub fn totalMins(self: *const SourcePickerState) ?u16 {
+        const p = self.progress orelse return null;
+        if (p.duration_secs) |d| {
+            if (d > 1.0) return @max(1, @as(u16, @intFromFloat(@ceil(d / 60.0))));
+        }
+        return null;
+    }
 
     pub fn mediaId(self: *const SourcePickerState) []const u8 {
         return self.media_id_buf[0..self.media_id_len];
@@ -223,6 +264,10 @@ pub const SourcePickerState = struct {
 
     pub fn title(self: *const SourcePickerState) []const u8 {
         return self.title_buf[0..self.title_len];
+    }
+
+    pub fn subtitle(self: *const SourcePickerState) []const u8 {
+        return self.subtitle_buf[0..self.subtitle_len];
     }
 
     pub fn nextRequestId(self: *SourcePickerState) u32 {
@@ -243,6 +288,12 @@ pub const SourcePickerState = struct {
         self.title_len = tn;
     }
 
+    pub fn setSubtitle(self: *SourcePickerState, subtitle_str: []const u8) void {
+        const sn = utf8Floor(subtitle_str, self.subtitle_buf.len);
+        @memcpy(self.subtitle_buf[0..sn], subtitle_str[0..sn]);
+        self.subtitle_len = sn;
+    }
+
     pub fn setTargetMedia(self: *SourcePickerState, media_id: []const u8, title_str: []const u8) void {
         self.setMediaId(media_id);
         self.setTitle(title_str);
@@ -251,9 +302,15 @@ pub const SourcePickerState = struct {
     pub fn clearTarget(self: *SourcePickerState) void {
         self.media_id_len = 0;
         self.title_len = 0;
+        self.subtitle_len = 0;
         self.season = null;
         self.episode = null;
         self.resolve_id = null;
+        self.progress = null;
+        self.is_playback_switch = false;
+        self.skip_resume_prompt = false;
+        self.start_fresh = false;
+        self.cue_lamp.snap(0.0);
     }
 
     pub fn clearData(self: *SourcePickerState, allocator: std.mem.Allocator) void {
@@ -265,6 +322,175 @@ pub const SourcePickerState = struct {
 
     pub fn deinit(self: *SourcePickerState, allocator: std.mem.Allocator) void {
         self.clearData(allocator);
+    }
+};
+
+pub const ResumePromptTarget = enum {
+    play_media,
+    play_stream,
+    play_next_episode,
+};
+
+pub const ResumePromptChoice = enum(usize) {
+    resume_play = 0,
+    start_fresh = 1,
+};
+
+/// Lower-third "The Cue" timeline strip shown when starting a stream that already has
+/// resumable watch progress, letting the viewer pick From Beginning (Left) or Resume (Right).
+pub const ResumePromptState = struct {
+    open: bool = false,
+    target: ResumePromptTarget = .play_media,
+    choice: ResumePromptChoice = .resume_play,
+    return_zone: types.FocusZone = .content_grid,
+    tween: motion.Tween = motion.Tween.init(0.24, 0.18),
+    overlay_alpha: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.22),
+    lamp_frac: motion.Spring = motion.Spring.init(0.0),
+    resolving: bool = false,
+    resolving_secs: f32 = 0.0,
+    reopen_episode_tray_on_cancel: bool = false,
+
+    // Display context
+    title_buf: [256]u8 = .{0} ** 256,
+    title_len: usize = 0,
+    subtitle_buf: [256]u8 = .{0} ** 256,
+    subtitle_len: usize = 0,
+    position_secs: f64 = 0.0,
+    duration_secs: ?f64 = null,
+    percent: f32 = 0.0,
+
+    // Pending launch payload
+    media_id_buf: [96]u8 = .{0} ** 96,
+    media_id_len: usize = 0,
+    season: ?u16 = null,
+    episode: ?u16 = null,
+    stream_id_buf: [256]u8 = .{0} ** 256,
+    stream_id_len: usize = 0,
+    stream_url_buf: [4096]u8 = .{0} ** 4096,
+    stream_url_len: usize = 0,
+    stream_title_buf: [256]u8 = .{0} ** 256,
+    stream_title_len: usize = 0,
+    stream_badge_buf: [160]u8 = .{0} ** 160,
+    stream_badge_len: usize = 0,
+    resolve_id: ?u64 = null,
+    close_source_picker_on_confirm: bool = false,
+    close_episode_tray_on_confirm: bool = false,
+
+    pub fn title(self: *const ResumePromptState) []const u8 {
+        return self.title_buf[0..self.title_len];
+    }
+
+    pub fn subtitle(self: *const ResumePromptState) []const u8 {
+        return self.subtitle_buf[0..self.subtitle_len];
+    }
+
+    pub fn mediaId(self: *const ResumePromptState) []const u8 {
+        return self.media_id_buf[0..self.media_id_len];
+    }
+
+    pub fn streamId(self: *const ResumePromptState) []const u8 {
+        return self.stream_id_buf[0..self.stream_id_len];
+    }
+
+    pub fn streamUrl(self: *const ResumePromptState) []const u8 {
+        return self.stream_url_buf[0..self.stream_url_len];
+    }
+
+    pub fn streamTitle(self: *const ResumePromptState) []const u8 {
+        return self.stream_title_buf[0..self.stream_title_len];
+    }
+
+    pub fn streamBadge(self: *const ResumePromptState) []const u8 {
+        return self.stream_badge_buf[0..self.stream_badge_len];
+    }
+
+    pub fn setTitle(self: *ResumePromptState, s: []const u8) void {
+        const n = utf8Floor(s, self.title_buf.len);
+        @memcpy(self.title_buf[0..n], s[0..n]);
+        self.title_len = n;
+    }
+
+    pub fn setSubtitle(self: *ResumePromptState, s: []const u8) void {
+        const n = utf8Floor(s, self.subtitle_buf.len);
+        @memcpy(self.subtitle_buf[0..n], s[0..n]);
+        self.subtitle_len = n;
+    }
+
+    pub fn setMediaId(self: *ResumePromptState, s: []const u8) void {
+        const n = @min(s.len, self.media_id_buf.len);
+        @memcpy(self.media_id_buf[0..n], s[0..n]);
+        self.media_id_len = n;
+    }
+
+    pub fn setStreamId(self: *ResumePromptState, s: []const u8) void {
+        const n = @min(s.len, self.stream_id_buf.len);
+        @memcpy(self.stream_id_buf[0..n], s[0..n]);
+        self.stream_id_len = n;
+    }
+
+    pub fn setStreamUrl(self: *ResumePromptState, s: []const u8) void {
+        const n = @min(s.len, self.stream_url_buf.len);
+        @memcpy(self.stream_url_buf[0..n], s[0..n]);
+        self.stream_url_len = n;
+    }
+
+    pub fn setStreamTitle(self: *ResumePromptState, s: []const u8) void {
+        const n = utf8Floor(s, self.stream_title_buf.len);
+        @memcpy(self.stream_title_buf[0..n], s[0..n]);
+        self.stream_title_len = n;
+    }
+
+    pub fn setStreamBadge(self: *ResumePromptState, s: []const u8) void {
+        const n = utf8Floor(s, self.stream_badge_buf.len);
+        @memcpy(self.stream_badge_buf[0..n], s[0..n]);
+        self.stream_badge_len = n;
+    }
+
+    pub fn progressFraction(self: *const ResumePromptState) f32 {
+        if (self.duration_secs) |d| {
+            if (d > 1.0 and self.position_secs > 0.0) {
+                return std.math.clamp(@as(f32, @floatCast(self.position_secs / d)), 0.0, 1.0);
+            }
+        }
+        return std.math.clamp(self.percent / 100.0, 0.0, 1.0);
+    }
+
+    pub fn remainingMins(self: *const ResumePromptState) ?u16 {
+        if (self.duration_secs) |d| {
+            if (d > self.position_secs and self.position_secs > 0.0) {
+                const rem = d - self.position_secs;
+                return @max(1, @as(u16, @intFromFloat(@ceil(rem / 60.0))));
+            }
+        }
+        return null;
+    }
+
+    pub fn totalMins(self: *const ResumePromptState) ?u16 {
+        if (self.duration_secs) |d| {
+            if (d > 1.0) return @max(1, @as(u16, @intFromFloat(@ceil(d / 60.0))));
+        }
+        return null;
+    }
+
+    pub fn clearPayload(self: *ResumePromptState) void {
+        self.resolving = false;
+        self.resolving_secs = 0.0;
+        self.reopen_episode_tray_on_cancel = false;
+        self.title_len = 0;
+        self.subtitle_len = 0;
+        self.position_secs = 0.0;
+        self.duration_secs = null;
+        self.percent = 0.0;
+        self.media_id_len = 0;
+        self.season = null;
+        self.episode = null;
+        self.stream_id_len = 0;
+        self.stream_url_len = 0;
+        self.stream_title_len = 0;
+        self.stream_badge_len = 0;
+        self.resolve_id = null;
+        self.close_source_picker_on_confirm = false;
+        self.close_episode_tray_on_confirm = false;
     }
 };
 
@@ -281,6 +507,8 @@ pub const TRAY_CARD_GAP: f32 = 26.0;
 pub const TRAY_CARD_PITCH: f32 = TRAY_CARD_W + TRAY_CARD_GAP;
 pub const TRAY_STRIP_WIDTH: f32 = 1744.0;
 pub const POST_EPISODE_COUNTDOWN_SECS: f32 = 8.0;
+pub const UP_NEXT_COUNTDOWN_SECS: f32 = POST_EPISODE_COUNTDOWN_SECS;
+pub const UP_NEXT_HEURISTIC_AUTO_SECS: f32 = 18.0;
 pub const OVERLAY_VISIBLE_EPS: f32 = 0.01;
 pub const UP_NEXT_OK_GUARD_SECS: f32 = 0.60;
 pub const TRAY_HINT_RETIRE_USES: u8 = 2;
@@ -489,8 +717,9 @@ pub const AppState = struct {
     search_filter: types.SearchFilter = .all,
 
     // Settings
-    settings_tab: types.SettingsTab = .playback,
+    settings_tab: types.SettingsTab = .audio,
     settings_idx: usize = 0,
+    settings_option_idx: usize = 0,
     settings_scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
     settings_reset_armed: bool = false,
 
@@ -525,6 +754,9 @@ pub const AppState = struct {
     // Phone Pairing modal overlay
     pairing: PairingModalState = .{},
 
+    // Resume / Start Fresh modal overlay
+    resume_prompt: ResumePromptState = .{},
+
     // Transparent Playback OSD + Projectionist Rail
     playback: types.PlaybackState = .{},
     playback_rail: PlaybackRailState = .{},
@@ -555,6 +787,10 @@ pub const AppState = struct {
     up_next_tween: motion.Tween = motion.Tween.init(0.24, 0.16),
     up_next_visible_secs: f32 = 0.0,
     up_next_dismissed: bool = false,
+    up_next_countdown_active: bool = false,
+    up_next_countdown_secs: f32 = UP_NEXT_COUNTDOWN_SECS,
+    up_next_countdown_cancelled: bool = false,
+    up_next_countdown_emitted: bool = false,
     up_next_episode_season: u16 = 0,
     up_next_episode_number: u16 = 0,
     up_next_episode_id_len: usize = 0,
@@ -575,6 +811,10 @@ pub const AppState = struct {
     runtime: types.RuntimeInfo = .{},
     last_caption_safe_state: u8 = 0,
     last_caption_safe_bottom: i32 = 980,
+    /// Latched key whose subsequent auto-repeats are ignored until a fresh (non-repeat) press arrives.
+    repeat_latch: ?types.DpadAction = null,
+    /// The Settings row whose Column 3 option ladder is currently open (guards against external row hiding).
+    settings_options_row: ?types.SettingsRowId = null,
 
     // Outgoing JSON command queue for Kotlin/Platform host
     commands: std.ArrayList([:0]u8),
@@ -722,7 +962,7 @@ pub const AppState = struct {
 
     fn syncCaptionSafeRect(self: *AppState) void {
         const tray = self.playback.active and self.episode_tray.open;
-        const modal = self.source_picker.open or self.drawer.open or self.pairing.open;
+        const modal = self.source_picker.open or self.drawer.open or self.pairing.open or self.resume_prompt.open;
         const rail = self.playback_rail.open;
         const osd = self.isOsdVisible();
         const up_next = self.isUpNextVisible();
@@ -828,6 +1068,7 @@ pub const AppState = struct {
                 // drag the viewer back to Search after they left it.
                 if (from_remote and self.screen_mode == .browse and !self.playback.active and !self.source_picker.open and self.section != .search) {
                     if (self.pairing.open) self.closePairingModal();
+                    if (self.resume_prompt.open) self.closeResumePrompt();
                     self.section = .search;
                     self.drawer.set(false, self.reduced_motion);
                     self.focus_zone = .search_keyboard;
@@ -838,7 +1079,7 @@ pub const AppState = struct {
         const first_home = !self.initial_home_loaded;
         self.initial_home_loaded = true;
         if (first_home and self.screen_mode == .browse and !self.drawer.open and
-            !self.playback.active and !self.source_picker.open and !self.pairing.open and
+            !self.playback.active and !self.source_picker.open and !self.pairing.open and !self.resume_prompt.open and
             self.section == .movies and self.tab == .continue_watching and
             self.focus_zone == .top_tabs and self.gridCount() > 0)
         {
@@ -1065,8 +1306,12 @@ pub const AppState = struct {
         if (replacing_target) {
             // Unsolicited open or replacing an existing picker: never inherit stale header/target fields.
             self.source_picker.setTargetMedia(resp.media_id orelse "", resp.title orelse "");
+            self.source_picker.subtitle_len = 0;
             self.source_picker.season = resp.season;
             self.source_picker.episode = resp.episode;
+            self.source_picker.progress = null;
+            self.source_picker.is_playback_switch = false;
+            self.source_picker.skip_resume_prompt = (resp.unsolicited == true);
         } else {
             // Solicited reply answering our open loading picker: apply authoritative shell metadata when present.
             if (resp.media_id) |mid| self.source_picker.setMediaId(mid);
@@ -1075,7 +1320,33 @@ pub const AppState = struct {
                 self.source_picker.season = resp.season;
                 self.source_picker.episode = resp.episode;
             }
+            if (resp.unsolicited == true) self.source_picker.skip_resume_prompt = true;
         }
+        if (resp.resume_secs) |rs| {
+            if (rs > 30.0) {
+                const dur = resp.duration_secs;
+                const pct: f32 = resp.percent orelse if (dur) |d| (if (d > 1.0) @as(f32, @floatCast((rs / d) * 100.0)) else 0.0) else 0.0;
+                self.source_picker.progress = .{
+                    .season = self.source_picker.season,
+                    .episode = self.source_picker.episode,
+                    .position_secs = rs,
+                    .duration_secs = dur,
+                    .percent = pct,
+                    .watched = false,
+                };
+            }
+        }
+        if (self.resume_prompt.open) {
+            // An unsolicited fallback picker arrived after confirming The Cue: close The Cue silently.
+            self.resume_prompt.open = false;
+            self.resume_prompt.resolving = false;
+            self.resume_prompt.resolving_secs = 0.0;
+            self.resume_prompt.reopen_episode_tray_on_cancel = false;
+            self.resume_prompt.tween.snap(false);
+            self.resume_prompt.overlay_alpha.snap(0.0);
+        }
+        self.source_picker.start_fresh = false;
+        self.source_picker.cue_lamp.snap(if (self.source_picker.hasInlineCue()) self.source_picker.progressFraction() else 0.0);
 
         self.source_picker.dismissed_pending = false;
         self.source_picker.pending_request_id = 0;
@@ -1093,6 +1364,56 @@ pub const AppState = struct {
         self.source_picker.overlay_alpha.setTarget(1.0, self.reduced_motion);
         self.focus_zone = .source_picker;
         self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
+    }
+
+    /// Shell-triggered Resume / Start Fresh prompt (used for Phone Remote launches and stale local rails).
+    pub fn setResumePromptJson(self: *AppState, json_bytes: []const u8) !void {
+        var payload = try json_parse.parseResumePrompt(self.allocator, json_bytes);
+        defer payload.deinit(self.allocator);
+
+        if (payload.close) {
+            if (self.resume_prompt.open) self.closeResumePromptInternal(false, false);
+            return;
+        }
+        const media_id = payload.media_id orelse return;
+        if (media_id.len == 0) return;
+
+        self.stopTrailerIfActive();
+        if (self.playback_rail.open) self.closePlaybackRail();
+        if (!self.resume_prompt.open) {
+            self.resume_prompt.return_zone = self.focus_zone;
+        }
+        self.resume_prompt.clearPayload();
+        self.resume_prompt.target = .play_media;
+        self.resume_prompt.choice = .resume_play;
+        self.resume_prompt.setMediaId(media_id);
+        self.resume_prompt.setTitle(payload.title orelse media_id);
+        if (payload.subtitle) |sub| {
+            self.resume_prompt.setSubtitle(sub);
+        } else if (payload.season != null and payload.episode != null) {
+            var sbuf: [64]u8 = undefined;
+            const sub = std.fmt.bufPrint(&sbuf, "S{d} · E{d}", .{ payload.season.?, payload.episode.? }) catch "";
+            self.resume_prompt.setSubtitle(sub);
+        }
+        self.resume_prompt.season = payload.season;
+        self.resume_prompt.episode = payload.episode;
+        if (payload.stream_id) |sid| self.resume_prompt.setStreamId(sid);
+        self.resume_prompt.position_secs = payload.position_secs;
+        self.resume_prompt.duration_secs = payload.duration_secs;
+        self.resume_prompt.percent = if (payload.percent > 0.0)
+            payload.percent
+        else if (payload.duration_secs) |d|
+            (if (d > 1.0 and payload.position_secs > 0.0) @as(f32, @floatCast((payload.position_secs / d) * 100.0)) else 0.0)
+        else
+            0.0;
+        self.resume_prompt.open = true;
+        self.resume_prompt.tween.set(true, self.reduced_motion);
+        self.resume_prompt.overlay_alpha.setTarget(1.0, self.reduced_motion);
+        self.resume_prompt.lamp_frac.snap(self.resume_prompt.progressFraction());
+        self.focus_zone = .resume_prompt;
+        self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
     }
 
     pub fn setPairingJson(self: *AppState, json_bytes: []const u8) !void {
@@ -1125,6 +1446,7 @@ pub const AppState = struct {
             .post_episode_actions,
             .source_picker,
             .pairing_modal,
+            .resume_prompt,
             => true,
             else => false,
         };
@@ -1155,7 +1477,7 @@ pub const AppState = struct {
     }
 
     pub fn isUpNextVisible(self: *const AppState) bool {
-        if (!self.playback.active or self.up_next_dismissed or self.episode_tray.open or self.playback_rail.open or self.playback.skip_active or self.source_picker.open or self.pairing.open or self.isOsdVisible()) {
+        if (!self.playback.active or self.up_next_dismissed or self.episode_tray.open or self.playback_rail.open or self.playback.skip_active or self.source_picker.open or self.pairing.open or self.resume_prompt.open or self.isOsdVisible()) {
             return false;
         }
         return self.up_next_tween.open or self.up_next_tween.progress > OVERLAY_VISIBLE_EPS;
@@ -1170,10 +1492,28 @@ pub const AppState = struct {
         return remaining <= q.credits_window_secs;
     }
 
+    pub fn inUpNextAutoWindow(self: *const AppState) bool {
+        if (!self.auto_play_next_enabled) return false;
+        if (!self.inCreditsWindow()) return false;
+        const q = if (self.playback_queue.payload) |*p| p else return false;
+        if (q.credits_exact) return true;
+        const remaining = self.playback.dur_secs - self.playback.pos_secs;
+        return remaining <= UP_NEXT_HEURISTIC_AUTO_SECS;
+    }
+
+    fn resetUpNextCountdown(self: *AppState, clear_cancelled: bool) void {
+        self.up_next_countdown_active = false;
+        self.up_next_countdown_secs = UP_NEXT_COUNTDOWN_SECS;
+        if (clear_cancelled) {
+            self.up_next_countdown_cancelled = false;
+            self.up_next_countdown_emitted = false;
+        }
+    }
+
     pub fn syncUpNextVisibility(self: *AppState, snap: bool) void {
         const want = self.inCreditsWindow() and !self.up_next_dismissed and
             !self.episode_tray.open and !self.playback_rail.open and !self.playback.skip_active and
-            !self.source_picker.open and !self.pairing.open and !self.isOsdVisible();
+            !self.source_picker.open and !self.pairing.open and !self.resume_prompt.open and !self.isOsdVisible();
         if (snap) {
             self.up_next_tween.snap(want);
         } else {
@@ -1185,6 +1525,19 @@ pub const AppState = struct {
         } else if (!want and self.focus_zone == .playback_up_next) {
             self.focus_zone = .playback_osd;
             self.up_next_visible_secs = 0.0;
+        }
+        const want_countdown = want and !self.playback.paused and
+            self.focus_zone == .playback_up_next and
+            !self.up_next_countdown_cancelled and !self.up_next_countdown_emitted and
+            self.inUpNextAutoWindow();
+        if (want_countdown) {
+            if (!self.up_next_countdown_active) {
+                self.up_next_countdown_active = true;
+                self.up_next_countdown_secs = UP_NEXT_COUNTDOWN_SECS;
+            }
+        } else if (self.up_next_countdown_active) {
+            self.up_next_countdown_active = false;
+            self.up_next_countdown_secs = UP_NEXT_COUNTDOWN_SECS;
         }
     }
 
@@ -1214,17 +1567,19 @@ pub const AppState = struct {
         const tray_bit: u8 = if (self.episode_tray.open) 1 else 0;
         const up_next_bit: u8 = if (self.isUpNextVisible()) 2 else 0;
         const post_bit: u8 = if (self.post_episode.active) 4 else 0;
-        const flags = tray_bit | up_next_bit | post_bit;
+        const prompt_bit: u8 = if (self.resume_prompt.open) 8 else 0;
+        const flags = tray_bit | up_next_bit | post_bit | prompt_bit;
         if (flags == self.last_overlay_flags) return;
         self.last_overlay_flags = flags;
-        var buf: [160]u8 = undefined;
+        var buf: [224]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"playback_overlay_state\",\"tray_open\":{s},\"up_next_visible\":{s},\"post_episode_active\":{s}}}",
+            "{{\"cmd\":\"playback_overlay_state\",\"tray_open\":{s},\"up_next_visible\":{s},\"post_episode_active\":{s},\"resume_prompt_open\":{s}}}",
             .{
                 if (tray_bit != 0) "true" else "false",
                 if (up_next_bit != 0) "true" else "false",
                 if (post_bit != 0) "true" else "false",
+                if (prompt_bit != 0) "true" else "false",
             },
         ) catch return;
         self.pushCommand(msg);
@@ -1271,7 +1626,7 @@ pub const AppState = struct {
             pe.next_overview_len = copyClipped(&pe.next_overview_buf, nxt.overview);
             pe.next_runtime_mins = nxt.runtime_mins;
             pe.action = .play_next;
-            pe.countdown_active = self.auto_play_next_enabled;
+            pe.countdown_active = self.auto_play_next_enabled and !self.up_next_countdown_cancelled and !self.up_next_countdown_emitted;
             pe.countdown_secs = if (pe.countdown_active) POST_EPISODE_COUNTDOWN_SECS else 0.0;
         } else {
             pe.has_next = false;
@@ -1297,6 +1652,10 @@ pub const AppState = struct {
         self.osd_alpha.setTarget(0.0, s);
         self.up_next_tween.open = false;
         self.up_next_visible_secs = 0.0;
+        if (self.up_next_countdown_active) {
+            self.up_next_countdown_cancelled = true;
+        }
+        self.resetUpNextCountdown(false);
         if (self.tray_hint_uses < TRAY_HINT_RETIRE_USES) {
             self.tray_hint_uses += 1;
         }
@@ -1343,6 +1702,7 @@ pub const AppState = struct {
                 self.playback.osd_control = .play_pause;
                 self.wakeOsd();
             } else {
+                self.playback.osd_control = .scrub;
                 self.syncUpNextVisibility(false);
             }
         } else if (self.post_episode.active) {
@@ -1386,6 +1746,7 @@ pub const AppState = struct {
         if (!next.active) {
             self.up_next_dismissed = false;
             self.up_next_visible_secs = 0.0;
+            self.resetUpNextCountdown(true);
             self.up_next_episode_id_len = 0;
             self.episode_tray.open = false;
             self.episode_tray.loading_season = null;
@@ -1395,6 +1756,7 @@ pub const AppState = struct {
         } else if (!prev_active or !same_ep) {
             self.up_next_dismissed = false;
             self.up_next_visible_secs = 0.0;
+            self.resetUpNextCountdown(true);
             self.up_next_tween.snap(false);
             if (self.focus_zone == .playback_up_next) {
                 self.focus_zone = .playback_osd;
@@ -1406,7 +1768,10 @@ pub const AppState = struct {
                 self.playback.dur_secs = 0.0;
                 self.playback.clearSkip();
                 if (self.playback_rail.open) self.closePlaybackRail();
-                if (self.playback.active and !next.ended and !self.episode_tray.open and !self.source_picker.open) {
+                if (self.resume_prompt.open and self.resume_prompt.resolving) {
+                    self.closeResumePromptInternal(false, false);
+                }
+                if (self.playback.active and !next.ended and !self.episode_tray.open and !self.source_picker.open and !self.resume_prompt.open) {
                     self.wakeOsd();
                 }
             }
@@ -1453,6 +1818,7 @@ pub const AppState = struct {
             self.episode_tray.tween.snap(false);
             self.up_next_tween.open = false;
             self.up_next_visible_secs = 0.0;
+            self.resetUpNextCountdown(false);
             self.focus_zone = .post_episode_actions;
             self.post_episode.tween.open = true;
         }
@@ -1518,6 +1884,9 @@ pub const AppState = struct {
             self.post_episode.countdown_emitted = false;
             self.post_episode.tween.snap(false);
             if (self.pairing.open) self.closePairingModal();
+            if (!was_active and self.resume_prompt.open) {
+                self.closeResumePromptInternal(false, false);
+            }
             if (!was_active) {
                 self.playback.clearSkip();
                 self.playback.osd_control = .scrub;
@@ -1531,10 +1900,10 @@ pub const AppState = struct {
                     self.playback_return_zone = self.focus_zone;
                 }
             }
-            if (!self.episode_tray.open and !self.playback_rail.open and (!was_active or (!suppress_wake and self.playback.paused != was_paused))) {
+            if (!self.episode_tray.open and !self.playback_rail.open and !self.resume_prompt.open and (!was_active or (!suppress_wake and self.playback.paused != was_paused))) {
                 self.wakeOsd();
             }
-            if (!self.source_picker.open and !self.episode_tray.open and !self.playback_rail.open and self.focus_zone != .playback_up_next) {
+            if (!self.source_picker.open and !self.episode_tray.open and !self.playback_rail.open and !self.resume_prompt.open and self.focus_zone != .playback_up_next) {
                 self.focus_zone = .playback_osd;
             }
             self.syncUpNextVisibility(false);
@@ -1567,6 +1936,7 @@ pub const AppState = struct {
                 self.osd_alpha.setTarget(0.0, self.reduced_motion);
                 self.up_next_tween.open = false;
                 self.up_next_visible_secs = 0.0;
+                self.resetUpNextCountdown(false);
                 self.episode_tray.open = false;
                 self.episode_tray.loading_season = null;
                 self.episode_tray.tween.snap(false);
@@ -1588,8 +1958,9 @@ pub const AppState = struct {
     }
 
     /// True while the playback overlay is on screen (awake, paused, or still visibly fading from
-    /// auto-hide). Once explicitly dismissed with Back, returns false immediately so a second Back
-    /// stops playback without waiting out the ~200ms fade tail.
+    /// auto-hide). Once explicitly dismissed (Back, or Up from the scrub bar), returns false
+    /// immediately so a following Back stops playback and Down wakes Tier 1 without waiting out
+    /// the ~200ms fade tail.
     pub fn isOsdVisible(self: *const AppState) bool {
         if (self.osd_alpha.target > 0.01) return true;
         if (!self.osd_dismissed_by_back and self.osd_alpha.value > 0.01) return true;
@@ -1604,6 +1975,10 @@ pub const AppState = struct {
         self.osd_alpha.setTarget(1.0, self.reduced_motion);
         self.up_next_tween.open = false;
         self.up_next_visible_secs = 0.0;
+        if (self.up_next_countdown_active) {
+            self.up_next_countdown_cancelled = true;
+        }
+        self.resetUpNextCountdown(false);
         if (self.focus_zone == .playback_up_next) self.focus_zone = .playback_osd;
         self.syncPlaybackOverlayState();
     }
@@ -1649,6 +2024,7 @@ pub const AppState = struct {
         self.up_next_tween.snap(false);
         self.up_next_visible_secs = 0.0;
         self.up_next_dismissed = false;
+        self.resetUpNextCountdown(true);
         self.post_episode.active = false;
         self.post_episode.countdown_active = false;
         self.post_episode.countdown_emitted = false;
@@ -1963,10 +2339,14 @@ pub const AppState = struct {
         episode_idx: usize,
         settings_tab: types.SettingsTab,
         settings_idx: usize,
+        settings_option_idx: usize,
         source_picker_open: bool,
         source_picker_idx: usize,
+        source_picker_start_fresh: bool,
         pairing_open: bool,
         pairing_action_idx: usize,
+        resume_prompt_open: bool,
+        resume_prompt_choice: ResumePromptChoice,
         tray_open: bool,
         tray_season_idx: usize,
         tray_episode_idx: usize,
@@ -1992,10 +2372,14 @@ pub const AppState = struct {
             .episode_idx = self.episode_idx,
             .settings_tab = self.settings_tab,
             .settings_idx = self.settings_idx,
+            .settings_option_idx = self.settings_option_idx,
             .source_picker_open = self.source_picker.open,
             .source_picker_idx = self.source_picker.selected_idx,
+            .source_picker_start_fresh = self.source_picker.start_fresh,
             .pairing_open = self.pairing.open,
             .pairing_action_idx = self.pairing.action_idx,
+            .resume_prompt_open = self.resume_prompt.open,
+            .resume_prompt_choice = self.resume_prompt.choice,
             .tray_open = self.episode_tray.open,
             .tray_season_idx = self.episode_tray.season_idx,
             .tray_episode_idx = self.episode_tray.episode_idx,
@@ -2009,6 +2393,13 @@ pub const AppState = struct {
     }
 
     pub fn onDpadRepeat(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
+        if (is_repeat) {
+            if (self.repeat_latch) |latched| {
+                if (latched == action) return;
+            }
+        } else {
+            self.repeat_latch = null;
+        }
         const directional = action == .up or action == .down or action == .left or action == .right;
         const was_playing = self.playback.active;
         const before: ?FocusSnapshot = if (directional and !was_playing and self.nav_sound != .off)
@@ -2026,7 +2417,20 @@ pub const AppState = struct {
     /// Dedicated Fast Forward / Rewind remote key input: wakes the OSD onto the scrub bar and
     /// applies progressive tap-to-skip (on taps) or continuous hold-to-scrub (on repeats).
     pub fn onSeekInput(self: *AppState, dir: i8, is_repeat: bool) void {
-        if (dir == 0 or !self.playback.active or self.source_picker.open or self.pairing.open) return;
+        if (dir == 0 or self.source_picker.open or self.pairing.open) return;
+        if (self.resume_prompt.open) {
+            if (!self.resume_prompt.resolving) {
+                if (dir < 0) {
+                    self.resume_prompt.choice = .start_fresh;
+                    self.resume_prompt.lamp_frac.setTarget(0.0, self.reduced_motion);
+                } else {
+                    self.resume_prompt.choice = .resume_play;
+                    self.resume_prompt.lamp_frac.setTarget(self.resume_prompt.progressFraction(), self.reduced_motion);
+                }
+            }
+            return;
+        }
+        if (!self.playback.active) return;
         if (self.playback_rail.open) self.closePlaybackRail();
         if (self.episode_tray.open) self.closeEpisodeTrayEx(false);
         const step_dir: i8 = if (dir < 0) -1 else 1;
@@ -2045,6 +2449,10 @@ pub const AppState = struct {
     fn dispatchDpad(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
         if (action == .home) {
             self.goHome();
+            return;
+        }
+        if (self.resume_prompt.open) {
+            self.handleResumePromptDpad(action, is_repeat);
             return;
         }
         if (self.source_picker.open) {
@@ -2087,6 +2495,7 @@ pub const AppState = struct {
                 if (self.section == .settings) self.handleSettingsDpad(action) else self.handleContentGridDpad(action);
             },
             .settings_tabs => self.handleSettingsTabsDpad(action),
+            .settings_options => self.handleSettingsOptionsDpad(action),
             .search_keyboard => self.handleSearchKeyboardDpad(action),
             .search_filters => self.handleSearchFiltersDpad(action),
             .search_results => self.handleContentGridDpad(action),
@@ -2095,6 +2504,7 @@ pub const AppState = struct {
             .series_episodes => self.handleEpisodesDpad(action),
             .source_picker => self.handleSourcePickerDpad(action),
             .pairing_modal => self.handlePairingModalDpad(action),
+            .resume_prompt => self.handleResumePromptDpad(action, is_repeat),
             .playback_osd => self.handlePlaybackOsdDpad(action, is_repeat),
             .playback_rail_tabs, .playback_rail_list => self.handlePlaybackRailDpad(action),
             .playback_up_next => self.handleUpNextDpad(action, is_repeat),
@@ -2107,6 +2517,12 @@ pub const AppState = struct {
         self.stopTrailerIfActive();
         self.closeSourcePicker();
         self.closePairingModal();
+        if (self.resume_prompt.open) {
+            self.resume_prompt.open = false;
+            self.resume_prompt.tween.snap(false);
+            self.resume_prompt.overlay_alpha.snap(0.0);
+            self.resume_prompt.clearPayload();
+        }
         if (self.playback.active) {
             self.playback.clearSkip();
             self.pushCommand("{\"cmd\":\"stop\"}");
@@ -2131,6 +2547,7 @@ pub const AppState = struct {
         self.up_next_tween.snap(false);
         self.up_next_visible_secs = 0.0;
         self.up_next_dismissed = false;
+        self.resetUpNextCountdown(true);
         self.post_episode.active = false;
         self.post_episode.countdown_active = false;
         self.post_episode.countdown_emitted = false;
@@ -2183,7 +2600,7 @@ pub const AppState = struct {
     /// Never leave focus stranded inside an empty browsable grid (no cards = no focus indicator).
     fn ensureValidBrowseFocus(self: *AppState) void {
         if (self.screen_mode != .browse or self.drawer.open or self.playback.active or
-            self.source_picker.open or self.pairing.open) return;
+            self.source_picker.open or self.pairing.open or self.resume_prompt.open) return;
         if (self.section.isBrowsable() and self.focus_zone == .content_grid and self.gridCount() == 0) {
             self.focus_zone = if (self.tab.hasCategoryStrip()) .category_strip else .top_tabs;
         }
@@ -2213,8 +2630,9 @@ pub const AppState = struct {
         self.focused_item_idx = 0;
         self.genre_idx = 0;
         self.list_idx = 0;
-        self.settings_tab = .playback;
+        self.settings_tab = .audio;
         self.settings_idx = 0;
+        self.settings_option_idx = 0;
         self.settings_reset_armed = false;
         self.settings_scroll_y.snap(0.0);
         if (next.isBrowsable() and self.tab != .continue_watching) self.requestFeed(1, false);
@@ -2375,7 +2793,7 @@ pub const AppState = struct {
                     self.stopTrailerIfActive();
                     const from_cw = !in_search and self.tab == .continue_watching;
                     if (from_cw or !item.isEpisodic()) {
-                        self.emitPlayMedia(item, false);
+                        self.requestPlayMedia(item);
                     } else {
                         self.openSeries(item, .browse);
                     }
@@ -2384,7 +2802,7 @@ pub const AppState = struct {
             .play_pause => {
                 if (self.focusedItem()) |item| {
                     self.stopTrailerIfActive();
-                    self.emitPlayMedia(item, false);
+                    self.requestPlayMedia(item);
                 }
             },
             .long_select => {
@@ -2457,13 +2875,13 @@ pub const AppState = struct {
     }
 
     // ---------------------------------------------------------------- Settings
-    /// Builds the visible rows for the active Settings tab, tucking child options cleanly
+    /// Builds the visible rows for the active Settings category, tucking child options cleanly
     /// under their parent gate (`sub_lang` under `sub_default != off`, `sub_opacity` under
     /// `sub_style == glass`, and `sub_speaker_sfx` under `stream_styling == velvet`).
     pub fn settingsRows(self: *const AppState, buf: *[SETTINGS_MAX_ROWS]types.SettingsRowId) []const types.SettingsRowId {
         var n: usize = 0;
         switch (self.settings_tab) {
-            .playback => {
+            .audio => {
                 buf[n] = .audio_output;
                 n += 1;
                 buf[n] = .volume_leveling;
@@ -2472,11 +2890,13 @@ pub const AppState = struct {
                 n += 1;
                 buf[n] = .nav_sound;
                 n += 1;
+            },
+            .playback => {
                 buf[n] = .seek_step;
                 n += 1;
-                buf[n] = .instant_trailer;
-                n += 1;
                 buf[n] = .auto_play_next;
+                n += 1;
+                buf[n] = .instant_trailer;
                 n += 1;
                 buf[n] = .reduced_motion;
                 n += 1;
@@ -2516,13 +2936,13 @@ pub const AppState = struct {
                 n += 1;
             },
             .system => {
-                buf[n] = .clear_cache;
-                n += 1;
-                buf[n] = .reset_settings;
-                n += 1;
                 buf[n] = .device_codecs;
                 n += 1;
                 buf[n] = .about_velvet;
+                n += 1;
+                buf[n] = .clear_cache;
+                n += 1;
+                buf[n] = .reset_settings;
                 n += 1;
             },
         }
@@ -2536,6 +2956,179 @@ pub const AppState = struct {
         return rows[@min(self.settings_idx, rows.len - 1)];
     }
 
+    /// Returns the index of the currently active choice within Column 3's option ladder.
+    pub fn settingsActiveOptionIndex(self: *const AppState, row: types.SettingsRowId) usize {
+        return switch (row) {
+            .audio_output => switch (self.audio_output) {
+                .auto => 0,
+                .optical_spdif => 1,
+                .hdmi_earc => 2,
+                .stereo_pcm => 3,
+            },
+            .audio_lang => switch (self.audio_lang) {
+                .device_default => 0,
+                .original => 1,
+                .en => 2,
+                .ja => 3,
+                .es => 4,
+                .fr => 5,
+            },
+            .nav_sound => switch (self.nav_sound) {
+                .velvet_felt => 0,
+                .projection_click => 1,
+                .smoked_glass => 2,
+                .warm_marimba => 3,
+                .curtain_whisper => 4,
+                .champagne_pluck => 5,
+                .off => 6,
+            },
+            .seek_step => switch (self.seek_step) {
+                .s10 => 0,
+                .s15 => 1,
+                .s30 => 2,
+            },
+            .sub_default => switch (self.subtitle_default) {
+                .on => 0,
+                .forced_only => 1,
+                .off => 2,
+            },
+            .sub_lang => switch (self.subtitle_lang) {
+                .device_default => 0,
+                .en => 1,
+                .ja => 2,
+                .es => 3,
+                .fr => 4,
+            },
+            .sub_style => switch (self.subtitle_style) {
+                .minimal => 0,
+                .glass => 1,
+                .cinema => 2,
+                .high_contrast => 3,
+            },
+            .sub_opacity => switch (self.subtitle_opacity) {
+                .subtle => 0,
+                .default => 1,
+                .solid => 2,
+            },
+            .sub_color => switch (self.subtitle_color) {
+                .white => 0,
+                .ivory => 1,
+                .gold => 2,
+            },
+            .sub_size => switch (self.subtitle_size) {
+                .small => 0,
+                .default => 1,
+                .large => 2,
+            },
+            .sub_position => switch (self.subtitle_position) {
+                .low => 0,
+                .default => 1,
+                .raised => 2,
+            },
+            .sub_stream_styling => switch (self.stream_styling) {
+                .velvet => 0,
+                .as_authored => 1,
+            },
+            else => 0,
+        };
+    }
+
+    /// Applies an explicit choice index from Column 3's option ladder and emits the same command
+    /// as cycling, preserving live subtitle preview and live navigation-sound auditioning.
+    pub fn selectSettingsOption(self: *AppState, row: types.SettingsRowId, idx: usize) void {
+        switch (row) {
+            .audio_output => {
+                const opts = [_]types.AudioOutputSetting{ .auto, .optical_spdif, .hdmi_earc, .stereo_pcm };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.audio_output) return;
+                self.audio_output = next;
+                self.emitPlaybackSettings();
+            },
+            .audio_lang => {
+                const opts = [_]types.AudioLanguagePref{ .device_default, .original, .en, .ja, .es, .fr };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.audio_lang) return;
+                self.audio_lang = next;
+                self.emitPlaybackSettings();
+            },
+            .nav_sound => {
+                const opts = [_]types.NavSound{ .velvet_felt, .projection_click, .smoked_glass, .warm_marimba, .curtain_whisper, .champagne_pluck, .off };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.nav_sound) return;
+                self.nav_sound = next;
+                self.emitNavSoundSetting();
+            },
+            .seek_step => {
+                const opts = [_]types.SeekStep{ .s10, .s15, .s30 };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.seek_step) return;
+                self.seek_step = next;
+                self.emitPlaybackSettings();
+            },
+            .sub_default => {
+                const opts = [_]types.SubtitleDefaultMode{ .on, .forced_only, .off };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_default) return;
+                self.subtitle_default = next;
+                self.clampSettingsIdx();
+                self.emitSubtitleSettings();
+            },
+            .sub_lang => {
+                const opts = [_]types.SubtitleLanguagePref{ .device_default, .en, .ja, .es, .fr };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_lang) return;
+                self.subtitle_lang = next;
+                self.emitSubtitleSettings();
+            },
+            .sub_style => {
+                const opts = [_]types.SubtitleStyle{ .minimal, .glass, .cinema, .high_contrast };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_style) return;
+                self.subtitle_style = next;
+                self.clampSettingsIdx();
+                self.emitSubtitleSettings();
+            },
+            .sub_opacity => {
+                const opts = [_]types.SubtitleOpacity{ .subtle, .default, .solid };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_opacity) return;
+                self.subtitle_opacity = next;
+                self.emitSubtitleSettings();
+            },
+            .sub_color => {
+                const opts = [_]types.SubtitleColor{ .white, .ivory, .gold };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_color) return;
+                self.subtitle_color = next;
+                self.emitSubtitleSettings();
+            },
+            .sub_size => {
+                const opts = [_]types.SubtitleSize{ .small, .default, .large };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_size) return;
+                self.subtitle_size = next;
+                self.emitSubtitleSettings();
+            },
+            .sub_position => {
+                const opts = [_]types.SubtitlePosition{ .low, .default, .raised };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_position) return;
+                self.subtitle_position = next;
+                self.emitSubtitleSettings();
+                self.syncCaptionSafeRect();
+            },
+            .sub_stream_styling => {
+                const opts = [_]types.StreamStyling{ .velvet, .as_authored };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.stream_styling) return;
+                self.stream_styling = next;
+                self.clampSettingsIdx();
+                self.emitSubtitleSettings();
+            },
+            else => {},
+        }
+    }
+
     fn clampSettingsIdx(self: *AppState) void {
         var buf: [SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
         const rows = self.settingsRows(&buf);
@@ -2544,6 +3137,18 @@ pub const AppState = struct {
         } else if (self.settings_idx >= rows.len) {
             self.settings_idx = rows.len - 1;
         }
+        const cur_row = self.focusedSettingsRow();
+        if (self.focus_zone == .settings_options) {
+            const count = cur_row.optionCount();
+            const row_changed = if (self.settings_options_row) |r| r != cur_row else false;
+            if (count == 0 or row_changed) {
+                self.focus_zone = .content_grid;
+                self.settings_option_idx = 0;
+                self.settings_options_row = null;
+            } else {
+                self.settings_option_idx = @min(self.settings_option_idx, count - 1);
+            }
+        }
         self.updateSettingsScroll(false);
     }
 
@@ -2551,13 +3156,36 @@ pub const AppState = struct {
         return if (row.isTucked()) SETTINGS_SUBROW_H else SETTINGS_ROW_H;
     }
 
+    fn settingsRowTopAndHeight(rows: []const types.SettingsRowId, idx: usize) struct { top: f32, height: f32 } {
+        var y: f32 = 0.0;
+        for (rows, 0..) |r, i| {
+            if (r.groupHeader() != null) {
+                if (i > 0) y += 22.0;
+                y += 28.0 + 6.0;
+            }
+            const rh = settingsRowHeight(r);
+            if (i == idx) return .{ .top = y, .height = rh };
+            y += rh;
+            if (i + 1 < rows.len and rows[i + 1].groupHeader() == null) {
+                y += SETTINGS_ROW_GAP;
+            }
+        }
+        return .{ .top = y, .height = 0.0 };
+    }
+
     pub fn settingsContentHeight(self: *const AppState) f32 {
         var buf: [SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
         const rows = self.settingsRows(&buf);
         var h: f32 = 0.0;
         for (rows, 0..) |r, i| {
-            if (i > 0) h += SETTINGS_ROW_GAP;
+            if (r.groupHeader() != null) {
+                if (i > 0) h += 22.0;
+                h += 28.0 + 6.0;
+            }
             h += settingsRowHeight(r);
+            if (i + 1 < rows.len and rows[i + 1].groupHeader() == null) {
+                h += SETTINGS_ROW_GAP;
+            }
         }
         return h;
     }
@@ -2572,9 +3200,9 @@ pub const AppState = struct {
             return;
         }
         const idx = @min(self.settings_idx, rows.len - 1);
-        var row_top: f32 = 0.0;
-        for (rows[0..idx]) |r| row_top += settingsRowHeight(r) + SETTINGS_ROW_GAP;
-        const row_bot = row_top + settingsRowHeight(rows[idx]);
+        const geom = settingsRowTopAndHeight(rows, idx);
+        const row_top = geom.top;
+        const row_bot = row_top + geom.height;
         var target = self.settings_scroll_y.target;
         const margin: f32 = 24.0;
         if (row_top < target + margin) {
@@ -2590,30 +3218,31 @@ pub const AppState = struct {
         if (next == self.settings_tab) return;
         self.settings_tab = next;
         self.settings_idx = 0;
+        self.settings_option_idx = 0;
         self.settings_reset_armed = false;
         self.updateSettingsScroll(true);
     }
 
+    /// Column 1 (Left Category Rail): Up/Down switch category live; Right/OK enter Column 2;
+    /// Left/Back open the Velvet navigation drawer.
     fn handleSettingsTabsDpad(self: *AppState, action: types.DpadAction) void {
         const cur = @intFromEnum(self.settings_tab);
         switch (action) {
-            .left => {
+            .up => {
                 if (cur > 0) {
                     self.setSettingsTab(@enumFromInt(cur - 1));
-                } else {
-                    self.openDrawer();
                 }
             },
-            .right => {
+            .down => {
                 if (cur + 1 < types.SettingsTab.count) {
                     self.setSettingsTab(@enumFromInt(cur + 1));
                 }
             },
-            .down, .select => {
+            .right, .select => {
                 self.focus_zone = .content_grid;
                 self.clampSettingsIdx();
             },
-            .back, .long_select => self.openDrawer(),
+            .left, .back, .long_select => self.openDrawer(),
             else => {},
         }
     }
@@ -2737,6 +3366,9 @@ pub const AppState = struct {
         self.clampSettingsIdx();
     }
 
+    /// Column 2 (Settings Ledger): Up/Down move rows; Right enters Column 3 option ladder
+    /// on choice rows (never firing actions); OK cycles/toggles/runs immediately; Left/Back
+    /// step back one column to the Category Rail.
     fn handleSettingsDpad(self: *AppState, action: types.DpadAction) void {
         var buf: [SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
         const rows = self.settingsRows(&buf);
@@ -2747,8 +3379,6 @@ pub const AppState = struct {
                 if (self.settings_idx > 0) {
                     self.settings_idx -= 1;
                     self.updateSettingsScroll(false);
-                } else {
-                    self.focus_zone = .settings_tabs;
                 }
             },
             .down => {
@@ -2761,7 +3391,12 @@ pub const AppState = struct {
             .right => {
                 if (count > 0) {
                     const row = rows[@min(self.settings_idx, count - 1)];
-                    self.activateSettingsRow(row, false);
+                    if (row.isChoice()) {
+                        self.settings_reset_armed = false;
+                        self.settings_option_idx = self.settingsActiveOptionIndex(row);
+                        self.settings_options_row = row;
+                        self.focus_zone = .settings_options;
+                    }
                 }
             },
             .select => {
@@ -2770,11 +3405,41 @@ pub const AppState = struct {
                     self.activateSettingsRow(row, true);
                 }
             },
-            .back => {
+            .left, .back => {
                 self.settings_reset_armed = false;
                 self.focus_zone = .settings_tabs;
             },
-            .left, .long_select => self.openDrawer(),
+            .long_select => self.openDrawer(),
+            else => {},
+        }
+    }
+
+    /// Column 3 (Interactive Inspector Option Ladder): Up/Down step in both directions with
+    /// immediate live apply & audition; Left/Back/OK return cleanly to the parent row.
+    fn handleSettingsOptionsDpad(self: *AppState, action: types.DpadAction) void {
+        const row = self.focusedSettingsRow();
+        const opt_count = row.optionCount();
+        if (opt_count == 0) {
+            self.focus_zone = .content_grid;
+            return;
+        }
+        switch (action) {
+            .up => {
+                if (self.settings_option_idx > 0) {
+                    self.settings_option_idx -= 1;
+                    self.selectSettingsOption(row, self.settings_option_idx);
+                }
+            },
+            .down => {
+                if (self.settings_option_idx + 1 < opt_count) {
+                    self.settings_option_idx += 1;
+                    self.selectSettingsOption(row, self.settings_option_idx);
+                }
+            },
+            .left, .back, .select => {
+                self.focus_zone = .content_grid;
+            },
+            .long_select => self.openDrawer(),
             else => {},
         }
     }
@@ -3046,11 +3711,12 @@ pub const AppState = struct {
         switch (act) {
             .play => {
                 self.stopTrailerIfActive();
-                self.emitPlayMedia(item, false);
+                // Detail Sheet already exposes "Resume" alongside "From Beginning", so clicking "Resume" is an explicit choice.
+                self.emitPlayMedia(item, false, item.hasResume());
             },
             .play_from_beginning => {
                 self.stopTrailerIfActive();
-                self.emitPlayMedia(item, true);
+                self.emitPlayMedia(item, true, false);
             },
             .choose_source => {
                 self.stopTrailerIfActive();
@@ -3180,7 +3846,7 @@ pub const AppState = struct {
             },
             .select, .play_pause => {
                 if (self.focusedEpisode()) |ep| {
-                    self.emitPlayEpisode(ep);
+                    self.requestPlayEpisode(ep);
                 } else if (self.series.load_failed) {
                     self.retrySeriesLoad();
                 }
@@ -3190,7 +3856,18 @@ pub const AppState = struct {
                     const show = if (self.series.item) |*it| it.title else "";
                     var tbuf: [160]u8 = undefined;
                     const title = std.fmt.bufPrint(&tbuf, "{s} · S{d} E{d}", .{ show, ep.season, ep.episode }) catch show;
-                    self.openSourcePicker(self.series.mediaId(), title, ep.season, ep.episode);
+                    var sbuf: [256]u8 = undefined;
+                    const subtitle = if (ep.title.len > 0)
+                        std.fmt.bufPrint(&sbuf, "S{d} E{d}  ·  {s}", .{ ep.season, ep.episode, ep.title }) catch ""
+                    else
+                        std.fmt.bufPrint(&sbuf, "S{d} E{d}", .{ ep.season, ep.episode }) catch "";
+                    var prog = ep.progress;
+                    if (prog) |*p| {
+                        if (p.duration_secs == null) {
+                            if (ep.runtime_mins) |rm| p.duration_secs = @as(f64, @floatFromInt(rm)) * 60.0;
+                        }
+                    }
+                    self.openSourcePickerEx(self.series.mediaId(), title, subtitle, ep.season, ep.episode, prog, false);
                 }
             },
             .back => self.closeSeries(),
@@ -3279,11 +3956,26 @@ pub const AppState = struct {
                     self.updateSourcePickerScroll();
                 }
             },
+            .left => {
+                if (self.source_picker.hasInlineCue()) {
+                    self.source_picker.start_fresh = true;
+                    self.source_picker.cue_lamp.setTarget(0.0, self.reduced_motion);
+                }
+            },
+            .right => {
+                if (self.source_picker.hasInlineCue()) {
+                    self.source_picker.start_fresh = false;
+                    self.source_picker.cue_lamp.setTarget(self.source_picker.progressFraction(), self.reduced_motion);
+                }
+            },
             .select => {
                 if (self.source_picker.response) |resp| {
                     if (self.source_picker.selected_idx < resp.candidates.len) {
                         const cand = &resp.candidates[self.source_picker.selected_idx];
-                        self.emitPlayStream(cand);
+                        const has_cue = self.source_picker.hasInlineCue();
+                        const from_beginning = has_cue and self.source_picker.start_fresh;
+                        const resume_confirmed = has_cue and !self.source_picker.start_fresh;
+                        self.emitPlayStream(cand, from_beginning, resume_confirmed);
                         self.closeSourcePicker();
                     }
                 }
@@ -3386,11 +4078,28 @@ pub const AppState = struct {
             return;
         }
         const was_visible = self.isOsdVisible();
+        // Bare video + Up opens the right-edge Projectionist Rail directly (Subtitles/Audio/Style)
+        // without waking the bottom OSD. While the OSD is visible on the scrub bar, Up dismisses
+        // the overlay back to bare video (fresh press only, so holding Up never strobes or overshoots).
+        if (!was_visible and action == .up) {
+            if (!is_repeat) {
+                self.openPlaybackRail(.subtitles);
+                self.repeat_latch = .up;
+            }
+            return;
+        }
+        if (action == .up and was_visible and self.playback.osd_control == .scrub) {
+            if (!is_repeat) {
+                self.dismissOsd();
+                self.repeat_latch = .up;
+            }
+            return;
+        }
         self.wakeOsd();
-        // First Down from bare video wakes Tier 1 OSD on the control bar (Pause)
-        // so movies and episodic shows behave consistently and the second Down opens the Episode Tray.
+        // Bare video + Down wakes Tier 1 OSD on the progress/scrub bar so focus descends in visual
+        // top-to-bottom order: Scrub Bar -> Control Pills -> Bottom Episode Tray.
         if (!was_visible and action == .down) {
-            self.playback.osd_control = .play_pause;
+            self.playback.osd_control = .scrub;
             self.syncCaptionSafeRect();
             self.syncPlaybackOverlayState();
             return;
@@ -3457,6 +4166,10 @@ pub const AppState = struct {
             .select => {
                 // Brief 0.6s grace guard so pressing OK to pause right as credits roll never skips accidentally.
                 if (self.up_next_visible_secs < UP_NEXT_OK_GUARD_SECS) {
+                    if (self.up_next_countdown_active) {
+                        self.up_next_countdown_cancelled = true;
+                    }
+                    self.resetUpNextCountdown(false);
                     self.focus_zone = .playback_osd;
                     self.handlePlaybackOsdDpad(.select, false);
                     return;
@@ -3471,10 +4184,12 @@ pub const AppState = struct {
                     const ns = nxt.season;
                     const ne = nxt.episode;
                     self.up_next_dismissed = true;
+                    self.up_next_countdown_active = false;
+                    self.up_next_countdown_emitted = true;
                     self.up_next_tween.snap(false);
                     self.up_next_visible_secs = 0.0;
                     self.focus_zone = .playback_osd;
-                    self.emitPlayNextEpisode(sid, ns, ne, true);
+                    self.emitPlayNextEpisode(sid, ns, ne, true, true, false);
                     self.syncCaptionSafeRect();
                     self.syncPlaybackOverlayState();
                 } else {
@@ -3483,6 +4198,8 @@ pub const AppState = struct {
             },
             .back => {
                 self.up_next_dismissed = true;
+                self.up_next_countdown_cancelled = true;
+                self.resetUpNextCountdown(false);
                 self.up_next_tween.open = false;
                 self.up_next_visible_secs = 0.0;
                 self.focus_zone = .playback_osd;
@@ -3490,18 +4207,29 @@ pub const AppState = struct {
                 self.syncPlaybackOverlayState();
             },
             .down => {
-                // Consistent 2-tier hierarchy: first Down wakes Tier 1 OSD on control bar, second Down opens tray.
+                // Consistent 3-step Down ladder: first Down wakes Tier 1 OSD on scrub bar,
+                // second Down moves to control pills, third Down opens Episode Tray.
                 self.focus_zone = .playback_osd;
+                self.playback.osd_control = .scrub;
                 self.wakeOsd();
-                if (self.playback_queue.active()) self.playback.osd_control = .play_pause;
                 self.syncCaptionSafeRect();
                 self.syncPlaybackOverlayState();
             },
             .left, .right, .up, .play_pause => {
+                if (self.up_next_countdown_active) {
+                    self.up_next_countdown_cancelled = true;
+                }
+                self.resetUpNextCountdown(false);
                 self.focus_zone = .playback_osd;
                 self.handlePlaybackOsdDpad(action, is_repeat);
             },
-            .long_select => self.openSourcePickerForPlayback(),
+            .long_select => {
+                if (self.up_next_countdown_active) {
+                    self.up_next_countdown_cancelled = true;
+                }
+                self.resetUpNextCountdown(false);
+                self.openSourcePickerForPlayback();
+            },
             else => {},
         }
     }
@@ -3588,12 +4316,14 @@ pub const AppState = struct {
                 const ep = &q.episodes[@min(self.episode_tray.episode_idx, en - 1)];
                 if (self.playback.active and q.loaded_season == q.current_season and ep.episode == q.current_episode) {
                     self.closeEpisodeTrayEx(false);
+                } else if (ep.progress != null and ep.progress.?.isResumable()) {
+                    self.openResumePromptForTrayEpisode(q, ep, ep.progress.?);
                 } else {
                     var sid_buf: [64]u8 = undefined;
                     const sid = sid_buf[0..copyClipped(&sid_buf, q.series_id)];
                     const s_num = q.loaded_season;
                     const e_num = ep.episode;
-                    self.emitPlayNextEpisode(sid, s_num, e_num, false);
+                    self.emitPlayNextEpisode(sid, s_num, e_num, false, true, false);
                     self.closeEpisodeTrayEx(false);
                     self.post_episode.active = false;
                     self.post_episode.countdown_active = false;
@@ -3609,8 +4339,21 @@ pub const AppState = struct {
                 var sid_buf: [64]u8 = undefined;
                 const sid = sid_buf[0..copyClipped(&sid_buf, q.series_id)];
                 var title_buf: [160]u8 = undefined;
-                const ep_title = title_buf[0..copyClipped(&title_buf, ep.title)];
-                self.openSourcePicker(sid, ep_title, q.loaded_season, ep.episode);
+                const show = if (q.show_title.len > 0) q.show_title else ep.title;
+                const ep_title = formatPickerTitle(show, q.loaded_season, ep.episode, &title_buf);
+                var sub_buf: [256]u8 = undefined;
+                const sub = if (ep.title.len > 0)
+                    std.fmt.bufPrint(&sub_buf, "S{d} E{d}  ·  {s}", .{ q.loaded_season, ep.episode, ep.title }) catch ""
+                else
+                    std.fmt.bufPrint(&sub_buf, "S{d} E{d}", .{ q.loaded_season, ep.episode }) catch "";
+                const is_current = self.playback.active and q.loaded_season == q.current_season and ep.episode == q.current_episode;
+                var prog = ep.progress;
+                if (prog) |*p| {
+                    if (p.duration_secs == null) {
+                        if (ep.runtime_mins) |rm| p.duration_secs = @as(f64, @floatFromInt(rm)) * 60.0;
+                    }
+                }
+                self.openSourcePickerEx(sid, ep_title, sub, q.loaded_season, ep.episode, prog, is_current);
             },
             else => {},
         }
@@ -3649,7 +4392,7 @@ pub const AppState = struct {
                         var sid_buf: [64]u8 = undefined;
                         const sid = sid_buf[0..copyClipped(&sid_buf, self.post_episode.seriesId())];
                         self.post_episode.countdown_emitted = true;
-                        self.emitPlayNextEpisode(sid, self.post_episode.next_season, self.post_episode.next_episode, true);
+                        self.emitPlayNextEpisode(sid, self.post_episode.next_season, self.post_episode.next_episode, true, true, false);
                     },
                     .episodes => self.openEpisodeTray(),
                     .back_to_show => self.exitPostEpisode(),
@@ -3808,32 +4551,50 @@ pub const AppState = struct {
         };
     }
 
+    fn railNeedsOtherLangsExpanded(self: *const AppState) bool {
+        for (self.playback.subtitle_tracks) |t| {
+            if (t.selected and !t.preferred) return true;
+        }
+        return self.railPreferredSubCount() == 0 and self.playback.subtitle_tracks.len > 0;
+    }
+
     pub fn openPlaybackRail(self: *AppState, tab: types.PlaybackRailTab) void {
         self.commitPendingSkip(false);
         if (self.episode_tray.open) self.closeEpisodeTrayEx(false);
         self.up_next_tween.open = false;
         self.up_next_visible_secs = 0.0;
+        if (self.up_next_countdown_active) {
+            self.up_next_countdown_cancelled = true;
+        }
+        self.resetUpNextCountdown(false);
         self.playback_rail.open = true;
         self.playback_rail.tab = tab;
         self.playback_rail.slide.set(true, self.reduced_motion);
         // Hide bottom OSD so the movie stays clean while the right rail is open.
         self.playback.osd_timer = 0.0;
+        self.osd_dismissed_by_back = true;
         self.osd_alpha.setTarget(0.0, self.reduced_motion);
         self.focus_zone = .playback_rail_list;
 
-        if (tab == .subtitles) {
-            // Auto-expand Other languages if the active track lives there or if no preferred track exists.
-            var active_in_other = false;
-            for (self.playback.subtitle_tracks) |t| {
-                if (t.selected and !t.preferred) active_in_other = true;
-            }
-            self.playback_rail.other_langs_expanded = active_in_other or
-                (self.railPreferredSubCount() == 0 and self.playback.subtitle_tracks.len > 0);
-        }
+        // Auto-expand Other languages if the active track lives there or if no preferred track exists.
+        self.playback_rail.other_langs_expanded = self.railNeedsOtherLangsExpanded();
 
+        self.playback_rail.scroll_y.target = 0.0;
         self.focusActiveRailRow();
         self.playback_rail.scroll_y.snap(self.playback_rail.scroll_y.target);
         self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
+    }
+
+    fn setPlaybackRailTab(self: *AppState, tab: types.PlaybackRailTab) void {
+        if (self.playback_rail.tab == tab) return;
+        self.playback_rail.tab = tab;
+        if (tab == .subtitles and self.railNeedsOtherLangsExpanded()) {
+            self.playback_rail.other_langs_expanded = true;
+        }
+        self.playback_rail.scroll_y.target = 0.0;
+        self.focusActiveRailRow();
+        self.playback_rail.scroll_y.snap(self.playback_rail.scroll_y.target);
     }
 
     pub fn closePlaybackRail(self: *AppState) void {
@@ -3845,8 +4606,10 @@ pub const AppState = struct {
         self.osd_alpha.setTarget(0.0, self.reduced_motion);
         if (self.playback.active) {
             self.focus_zone = .playback_osd;
+            self.syncUpNextVisibility(false);
         }
         self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
     }
 
     fn focusActiveRailRow(self: *AppState) void {
@@ -3936,25 +4699,26 @@ pub const AppState = struct {
             self.pushCommand("{\"cmd\":\"playback_toggle\"}");
             return;
         }
+        if (action == .left) {
+            const idx = @intFromEnum(self.playback_rail.tab);
+            if (idx > 0) {
+                self.setPlaybackRailTab(@enumFromInt(idx - 1));
+            } else {
+                self.closePlaybackRail();
+                self.repeat_latch = .left;
+            }
+            return;
+        }
+        if (action == .right) {
+            const idx = @intFromEnum(self.playback_rail.tab);
+            if (idx + 1 < types.PlaybackRailTab.count) {
+                self.setPlaybackRailTab(@enumFromInt(idx + 1));
+            }
+            return;
+        }
 
         if (self.focus_zone == .playback_rail_tabs) {
             switch (action) {
-                .left => {
-                    const idx = @intFromEnum(self.playback_rail.tab);
-                    if (idx > 0) {
-                        self.playback_rail.tab = @enumFromInt(idx - 1);
-                        self.focusActiveRailRow();
-                    } else {
-                        self.closePlaybackRail();
-                    }
-                },
-                .right => {
-                    const idx = @intFromEnum(self.playback_rail.tab);
-                    if (idx + 1 < types.PlaybackRailTab.count) {
-                        self.playback_rail.tab = @enumFromInt(idx + 1);
-                        self.focusActiveRailRow();
-                    }
-                },
                 .down, .select => {
                     self.focus_zone = .playback_rail_list;
                     self.clampPlaybackRailSelection();
@@ -3979,12 +4743,6 @@ pub const AppState = struct {
                 if (count > 0 and self.playback_rail.selected_idx + 1 < count) {
                     self.playback_rail.selected_idx += 1;
                     self.updatePlaybackRailScroll();
-                }
-            },
-            .left => self.closePlaybackRail(),
-            .right => {
-                if (self.playback_rail.tab == .style) {
-                    self.activateRailStyleRow();
                 }
             },
             .select => self.activatePlaybackRailRow(),
@@ -4138,7 +4896,7 @@ pub const AppState = struct {
                 const base_title = if (q.show_title.len > 0) q.show_title else if (self.playback.title().len > 0) self.playback.title() else q.episode_title;
                 var tbuf: [160]u8 = undefined;
                 const ep_title = formatPickerTitle(base_title, q.current_season, q.current_episode, &tbuf);
-                self.openSourcePicker(sid, ep_title, q.current_season, q.current_episode);
+                self.openSourcePickerEx(sid, ep_title, "", q.current_season, q.current_episode, null, true);
                 return;
             }
         }
@@ -4149,7 +4907,7 @@ pub const AppState = struct {
             var mbuf: [96]u8 = undefined;
             const m = mbuf[0..self.last_play_media_len];
             @memcpy(m, self.lastPlayMediaId());
-            self.openSourcePicker(m, t, self.last_play_season, self.last_play_episode);
+            self.openSourcePickerEx(m, t, "", self.last_play_season, self.last_play_episode, null, true);
             return;
         }
         if (self.playback.active) {
@@ -4162,7 +4920,7 @@ pub const AppState = struct {
             var mbuf: [96]u8 = undefined;
             const mn = @min(fallback_id.len, mbuf.len);
             @memcpy(mbuf[0..mn], fallback_id[0..mn]);
-            self.openSourcePicker(mbuf[0..mn], t, null, null);
+            self.openSourcePickerEx(mbuf[0..mn], t, "", null, null, null, true);
             return;
         }
         if (self.contextItem()) |item| self.openSourcePickerFor(item);
@@ -4171,16 +4929,39 @@ pub const AppState = struct {
     pub fn openSourcePickerFor(self: *AppState, item: *const types.MediaItem) void {
         var season: ?u16 = null;
         var episode: ?u16 = null;
-        if (item.progress) |p| {
+        var prog = item.progress;
+        if (prog) |*p| {
             season = p.season;
             episode = p.episode;
+            if (p.duration_secs == null) {
+                if (item.runtime_mins) |rm| p.duration_secs = @as(f64, @floatFromInt(rm)) * 60.0;
+            }
         }
         var tbuf: [160]u8 = undefined;
         const title = formatPickerTitle(item.title, season, episode, &tbuf);
-        self.openSourcePicker(item.id, title, season, episode);
+        var sbuf: [64]u8 = undefined;
+        const subtitle = if (season != null and episode != null)
+            std.fmt.bufPrint(&sbuf, "S{d} E{d}", .{ season.?, episode.? }) catch ""
+        else
+            "";
+        self.openSourcePickerEx(item.id, title, subtitle, season, episode, prog, false);
     }
 
     pub fn openSourcePicker(self: *AppState, media_id: []const u8, title: []const u8, season: ?u16, episode: ?u16) void {
+        self.openSourcePickerEx(media_id, title, "", season, episode, null, false);
+    }
+
+    fn openSourcePickerEx(
+        self: *AppState,
+        media_id: []const u8,
+        title: []const u8,
+        subtitle: []const u8,
+        season: ?u16,
+        episode: ?u16,
+        progress: ?types.WatchProgress,
+        is_playback_switch: bool,
+    ) void {
+        if (self.resume_prompt.open) self.closeResumePrompt();
         if (!self.source_picker.open) self.source_picker.return_zone = self.focus_zone;
         const req_id = self.source_picker.nextRequestId();
         self.source_picker.open = true;
@@ -4191,11 +4972,17 @@ pub const AppState = struct {
         self.source_picker.resolve_id = null;
         self.source_picker.season = season;
         self.source_picker.episode = episode;
+        self.source_picker.progress = progress;
+        self.source_picker.is_playback_switch = is_playback_switch;
+        self.source_picker.skip_resume_prompt = false;
+        self.source_picker.start_fresh = false;
+        self.source_picker.cue_lamp.snap(if (self.source_picker.hasInlineCue()) self.source_picker.progressFraction() else 0.0);
         self.source_picker.selected_idx = 0;
         self.source_picker.scroll_y.snap(0.0);
         if (self.source_picker.response) |*old| old.deinit(self.allocator);
         self.source_picker.response = null;
         self.source_picker.setTargetMedia(media_id, title);
+        self.source_picker.setSubtitle(subtitle);
         self.source_picker.overlay_alpha.setTarget(1.0, self.reduced_motion);
         self.focus_zone = .source_picker;
         self.syncCaptionSafeRect();
@@ -4373,6 +5160,7 @@ pub const AppState = struct {
         self.backdrop_crossfade.step(dt, self.reduced_motion);
         self.source_picker.scroll_y.step(dt, self.reduced_motion);
         self.source_picker.overlay_alpha.step(dt, self.reduced_motion);
+        self.source_picker.cue_lamp.step(dt, self.reduced_motion);
         // Once the modal has fully faded past the draw cutoff, release stale target/response data.
         if (!self.source_picker.open and self.source_picker.overlay_alpha.value <= 0.02 and
             (self.source_picker.response != null or self.source_picker.title_len > 0 or
@@ -4383,6 +5171,21 @@ pub const AppState = struct {
             self.source_picker.clearData(self.allocator);
         }
         self.pairing.overlay_alpha.step(dt, self.reduced_motion);
+        self.resume_prompt.tween.stepFade(dt, self.reduced_motion);
+        self.resume_prompt.overlay_alpha.step(dt, self.reduced_motion);
+        self.resume_prompt.lamp_frac.step(dt, self.reduced_motion);
+        if (self.resume_prompt.open and self.resume_prompt.resolving) {
+            self.resume_prompt.resolving_secs += dt;
+            if (self.resume_prompt.resolving_secs >= REQUEST_TIMEOUT_SECS) {
+                self.closeResumePromptInternal(false, false);
+            }
+        }
+        if (!self.resume_prompt.open and self.resume_prompt.tween.progress <= 0.02 and
+            self.resume_prompt.overlay_alpha.value <= 0.02 and
+            (self.resume_prompt.title_len > 0 or self.resume_prompt.media_id_len > 0 or self.resume_prompt.stream_id_len > 0))
+        {
+            self.resume_prompt.clearPayload();
+        }
         self.osd_alpha.step(dt, self.reduced_motion);
         self.episode_tray.tween.stepFade(dt, self.reduced_motion);
         self.episode_tray.scroll_x.step(dt, self.reduced_motion);
@@ -4444,6 +5247,7 @@ pub const AppState = struct {
             !self.drawer.open and
             !self.playback.active and
             !self.source_picker.open and
+            !self.resume_prompt.open and
             self.focus_zone == .content_grid and
             self.section.isBrowsable() and
             !self.isLandscapeMode())
@@ -4502,8 +5306,31 @@ pub const AppState = struct {
                 }
             }
             self.syncUpNextVisibility(false);
+            if (self.up_next_countdown_active and !self.playback.paused and
+                self.up_next_tween.open and self.focus_zone == .playback_up_next and
+                !self.up_next_countdown_emitted)
+            {
+                if (self.up_next_countdown_secs > 0.0) {
+                    self.up_next_countdown_secs = @max(0.0, self.up_next_countdown_secs - dt);
+                }
+                if (self.up_next_countdown_secs <= 0.0) {
+                    self.up_next_countdown_active = false;
+                    self.up_next_countdown_emitted = true;
+                    self.up_next_dismissed = true;
+                    self.up_next_tween.snap(false);
+                    self.up_next_visible_secs = 0.0;
+                    self.focus_zone = .playback_osd;
+                    if (self.playback_queue.payload) |*q| {
+                        if (q.next_episode) |*nxt| {
+                            var sid_buf: [64]u8 = undefined;
+                            const sid = sid_buf[0..copyClipped(&sid_buf, q.series_id)];
+                            self.emitPlayNextEpisode(sid, nxt.season, nxt.episode, true, true, false);
+                        }
+                    }
+                }
+            }
         } else if (self.post_episode.active and self.post_episode.countdown_active and
-            !self.episode_tray.open and !self.source_picker.open and !self.pairing.open)
+            !self.episode_tray.open and !self.source_picker.open and !self.pairing.open and !self.resume_prompt.open)
         {
             if (self.post_episode.countdown_secs > 0.0) {
                 self.post_episode.countdown_secs = @max(0.0, self.post_episode.countdown_secs - dt);
@@ -4514,7 +5341,7 @@ pub const AppState = struct {
                 if (self.post_episode.has_next and self.post_episode.series_id_len > 0) {
                     var sid_buf: [64]u8 = undefined;
                     const sid = sid_buf[0..copyClipped(&sid_buf, self.post_episode.seriesId())];
-                    self.emitPlayNextEpisode(sid, self.post_episode.next_season, self.post_episode.next_episode, true);
+                    self.emitPlayNextEpisode(sid, self.post_episode.next_season, self.post_episode.next_episode, true, true, false);
                 }
             }
         }
@@ -4529,17 +5356,22 @@ pub const AppState = struct {
             !self.episode_tray.open and self.episode_tray.tween.progress <= OVERLAY_VISIBLE_EPS and
             self.up_next_tween.progress <= OVERLAY_VISIBLE_EPS and
             !self.source_picker.open and self.source_picker.overlay_alpha.value <= OVERLAY_VISIBLE_EPS and
-            !self.pairing.open and self.pairing.overlay_alpha.value <= OVERLAY_VISIBLE_EPS;
+            !self.pairing.open and self.pairing.overlay_alpha.value <= OVERLAY_VISIBLE_EPS and
+            !self.resume_prompt.open and self.resume_prompt.tween.progress <= OVERLAY_VISIBLE_EPS and
+            self.resume_prompt.overlay_alpha.value <= OVERLAY_VISIBLE_EPS;
     }
 
     pub fn needsNextFrame(self: *const AppState) bool {
         if (self.feed_loading or self.series.loading or self.pairing.loading or
             self.episode_tray.loading_season != null or
             (self.trailer_active and !self.trailer_surface_ready) or self.trailer_dwelling or
-            self.osd_resume_pending or self.playback_stop_pending) return true;
+            self.osd_resume_pending or self.playback_stop_pending or
+            (self.resume_prompt.open and self.resume_prompt.resolving)) return true;
 
         if (!self.source_picker.scroll_y.isSettled() or !self.source_picker.overlay_alpha.isSettled() or
-            !self.pairing.overlay_alpha.isSettled() or
+            !self.source_picker.cue_lamp.isSettled() or
+            !self.pairing.overlay_alpha.isSettled() or !self.resume_prompt.overlay_alpha.isSettled() or
+            !self.resume_prompt.tween.isSettled() or !self.resume_prompt.lamp_frac.isSettled() or
             !self.episode_tray.tween.isSettled() or !self.episode_tray.scroll_x.isSettled() or
             !self.up_next_tween.isSettled() or !self.post_episode.tween.isSettled() or
             (self.source_picker.open and self.source_picker.loading)) return true;
@@ -4562,7 +5394,7 @@ pub const AppState = struct {
         }
 
         if (self.post_episode.active) {
-            return (self.post_episode.countdown_active and !self.episode_tray.open and !self.source_picker.open and !self.pairing.open) or
+            return (self.post_episode.countdown_active and !self.episode_tray.open and !self.source_picker.open and !self.pairing.open and !self.resume_prompt.open) or
                 !self.post_episode.tween.isSettled();
         }
 
@@ -4580,21 +5412,275 @@ pub const AppState = struct {
     }
 
     // =============================================================================
+    // Resume / Start Fresh modal
+    // =============================================================================
+
+    fn requestPlayMedia(self: *AppState, item: *const types.MediaItem) void {
+        if (item.progress) |p| {
+            if (p.isResumable()) {
+                self.openResumePromptForMedia(item, p);
+                return;
+            }
+        }
+        self.emitPlayMedia(item, false, false);
+    }
+
+    fn requestPlayEpisode(self: *AppState, ep: *const types.EpisodeItem) void {
+        if (ep.progress) |p| {
+            if (p.isResumable()) {
+                self.openResumePromptForEpisode(ep, p);
+                return;
+            }
+        }
+        self.emitPlayEpisode(ep, false, false);
+    }
+
+    fn openResumePromptForMedia(self: *AppState, item: *const types.MediaItem, prog: types.WatchProgress) void {
+        if (!self.resume_prompt.open) self.resume_prompt.return_zone = self.focus_zone;
+        self.resume_prompt.clearPayload();
+        self.resume_prompt.target = .play_media;
+        self.resume_prompt.choice = .resume_play;
+        self.resume_prompt.setMediaId(item.id);
+        self.resume_prompt.setTitle(item.title);
+        self.resume_prompt.season = prog.season;
+        self.resume_prompt.episode = prog.episode;
+        if (prog.season != null and prog.episode != null) {
+            var sbuf: [64]u8 = undefined;
+            const sub = std.fmt.bufPrint(&sbuf, "S{d} · E{d}", .{ prog.season.?, prog.episode.? }) catch "";
+            self.resume_prompt.setSubtitle(sub);
+        }
+        self.resume_prompt.position_secs = prog.position_secs;
+        self.resume_prompt.duration_secs = prog.duration_secs orelse if (item.runtime_mins) |rm|
+            @as(f64, @floatFromInt(rm)) * 60.0
+        else
+            null;
+        self.resume_prompt.percent = prog.percent;
+        self.resume_prompt.open = true;
+        self.resume_prompt.tween.set(true, self.reduced_motion);
+        self.resume_prompt.overlay_alpha.setTarget(1.0, self.reduced_motion);
+        self.resume_prompt.lamp_frac.snap(self.resume_prompt.progressFraction());
+        self.focus_zone = .resume_prompt;
+        self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
+        self.emitPreparePlay(item.id, prog.season, prog.episode);
+    }
+
+    fn openResumePromptForEpisode(self: *AppState, ep: *const types.EpisodeItem, prog: types.WatchProgress) void {
+        if (!self.resume_prompt.open) self.resume_prompt.return_zone = self.focus_zone;
+        self.resume_prompt.clearPayload();
+        self.resume_prompt.target = .play_media;
+        self.resume_prompt.choice = .resume_play;
+        self.resume_prompt.setMediaId(self.series.mediaId());
+        const show_title = if (self.series.item) |*it| it.title else if (ep.title.len > 0) ep.title else "Episode";
+        self.resume_prompt.setTitle(show_title);
+        var sbuf: [256]u8 = undefined;
+        const sub = if (ep.title.len > 0)
+            std.fmt.bufPrint(&sbuf, "S{d} · E{d}  ·  {s}", .{ ep.season, ep.episode, ep.title }) catch ""
+        else
+            std.fmt.bufPrint(&sbuf, "S{d} · E{d}", .{ ep.season, ep.episode }) catch "";
+        self.resume_prompt.setSubtitle(sub);
+        self.resume_prompt.season = ep.season;
+        self.resume_prompt.episode = ep.episode;
+        self.resume_prompt.position_secs = prog.position_secs;
+        self.resume_prompt.duration_secs = prog.duration_secs orelse if (ep.runtime_mins) |rm|
+            @as(f64, @floatFromInt(rm)) * 60.0
+        else
+            null;
+        self.resume_prompt.percent = prog.percent;
+        self.resume_prompt.open = true;
+        self.resume_prompt.tween.set(true, self.reduced_motion);
+        self.resume_prompt.overlay_alpha.setTarget(1.0, self.reduced_motion);
+        self.resume_prompt.lamp_frac.snap(self.resume_prompt.progressFraction());
+        self.focus_zone = .resume_prompt;
+        self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
+        self.emitPreparePlay(self.series.mediaId(), ep.season, ep.episode);
+    }
+
+    fn openResumePromptForTrayEpisode(self: *AppState, q: *const types.PlaybackQueuePayload, ep: *const types.EpisodeItem, prog: types.WatchProgress) void {
+        if (!self.resume_prompt.open) self.resume_prompt.return_zone = self.focus_zone;
+        self.resume_prompt.clearPayload();
+        self.resume_prompt.target = .play_next_episode;
+        self.resume_prompt.choice = .resume_play;
+        self.resume_prompt.setMediaId(q.series_id);
+        const show_title = if (q.show_title.len > 0) q.show_title else if (ep.title.len > 0) ep.title else "Episode";
+        self.resume_prompt.setTitle(show_title);
+        var sbuf: [256]u8 = undefined;
+        const sub = if (ep.title.len > 0)
+            std.fmt.bufPrint(&sbuf, "S{d} · E{d}  ·  {s}", .{ q.loaded_season, ep.episode, ep.title }) catch ""
+        else
+            std.fmt.bufPrint(&sbuf, "S{d} · E{d}", .{ q.loaded_season, ep.episode }) catch "";
+        self.resume_prompt.setSubtitle(sub);
+        self.resume_prompt.season = q.loaded_season;
+        self.resume_prompt.episode = ep.episode;
+        self.resume_prompt.position_secs = prog.position_secs;
+        self.resume_prompt.duration_secs = prog.duration_secs orelse if (ep.runtime_mins) |rm|
+            @as(f64, @floatFromInt(rm)) * 60.0
+        else
+            null;
+        self.resume_prompt.percent = prog.percent;
+        self.resume_prompt.close_episode_tray_on_confirm = true;
+        self.resume_prompt.reopen_episode_tray_on_cancel = self.episode_tray.open;
+        // Slide the Episode Tray out so The Cue takes the same lower-third band cleanly.
+        if (self.episode_tray.open) {
+            self.episode_tray.open = false;
+            self.episode_tray.tween.set(false, self.reduced_motion);
+            self.playback.osd_control = .scrub;
+        }
+        self.resume_prompt.open = true;
+        self.resume_prompt.tween.set(true, self.reduced_motion);
+        self.resume_prompt.overlay_alpha.setTarget(1.0, self.reduced_motion);
+        self.resume_prompt.lamp_frac.snap(self.resume_prompt.progressFraction());
+        self.focus_zone = .resume_prompt;
+        self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
+        self.emitPreparePlay(q.series_id, q.loaded_season, ep.episode);
+    }
+
+    pub fn closeResumePrompt(self: *AppState) void {
+        self.closeResumePromptInternal(true, true);
+    }
+
+    fn closeResumePromptInternal(self: *AppState, restore_tray: bool, cancel_prepare: bool) void {
+        const was_open = self.resume_prompt.open;
+        const should_restore_tray = restore_tray and self.resume_prompt.reopen_episode_tray_on_cancel;
+        self.resume_prompt.open = false;
+        self.resume_prompt.resolving = false;
+        self.resume_prompt.resolving_secs = 0.0;
+        self.resume_prompt.reopen_episode_tray_on_cancel = false;
+        self.resume_prompt.tween.set(false, self.reduced_motion);
+        self.resume_prompt.overlay_alpha.setTarget(0.0, self.reduced_motion);
+        if (was_open) {
+            if (cancel_prepare) self.emitCancelPreparePlay();
+            if (should_restore_tray) {
+                self.episode_tray.open = true;
+                self.episode_tray.tween.set(true, self.reduced_motion);
+                self.focus_zone = .playback_tray_episodes;
+            } else if (self.source_picker.open) {
+                self.focus_zone = .source_picker;
+            } else if (self.episode_tray.open) {
+                self.focus_zone = .playback_tray_episodes;
+            } else if (self.playback.active) {
+                self.focus_zone = .playback_osd;
+            } else if (self.post_episode.active) {
+                self.focus_zone = .post_episode_actions;
+            } else {
+                self.focus_zone = self.returnFocusFallback(self.resume_prompt.return_zone);
+                self.ensureValidBrowseFocus();
+            }
+        }
+        self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
+    }
+
+    fn handleResumePromptDpad(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
+        if (self.resume_prompt.resolving) {
+            if (action == .back) self.closeResumePromptInternal(true, true);
+            return;
+        }
+        switch (action) {
+            // Timeline-true mapping: Left = head of reel (0:00), Right = saved mark. Up/Down ignored.
+            .left => {
+                self.resume_prompt.choice = .start_fresh;
+                self.resume_prompt.lamp_frac.setTarget(0.0, self.reduced_motion);
+            },
+            .right => {
+                self.resume_prompt.choice = .resume_play;
+                self.resume_prompt.lamp_frac.setTarget(self.resume_prompt.progressFraction(), self.reduced_motion);
+            },
+            .select, .play_pause => {
+                if (!is_repeat) self.confirmResumePrompt();
+            },
+            .back => self.closeResumePromptInternal(true, true),
+            else => {},
+        }
+    }
+
+    fn confirmResumePrompt(self: *AppState) void {
+        const start_fresh = self.resume_prompt.choice == .start_fresh;
+        const resume_confirmed = !start_fresh;
+        const target = self.resume_prompt.target;
+        const close_tray = self.resume_prompt.close_episode_tray_on_confirm;
+
+        var media_buf: [96]u8 = undefined;
+        const media_id = media_buf[0..copyClipped(&media_buf, self.resume_prompt.mediaId())];
+        const season = self.resume_prompt.season;
+        const episode = self.resume_prompt.episode;
+
+        var sid_buf: [256]u8 = undefined;
+        const stream_id = sid_buf[0..copyClipped(&sid_buf, self.resume_prompt.streamId())];
+
+        // Keep The Cue strip mounted in its resolving state ("Finding the best stream…") so it
+        // hands off directly to the OSD scrub bar when playback starts (Back still cancels).
+        self.resume_prompt.resolving = true;
+        self.resume_prompt.resolving_secs = 0.0;
+        self.resume_prompt.reopen_episode_tray_on_cancel = false;
+
+        switch (target) {
+            .play_media => {
+                self.emitPlayMediaRaw(media_id, season, episode, start_fresh, resume_confirmed, if (stream_id.len > 0) stream_id else null);
+            },
+            .play_stream => {
+                // Source Picker now uses its inline cue row; keep fallback safe if ever reached.
+                var url_buf: [4096]u8 = undefined;
+                const stream_url = url_buf[0..copyClipped(&url_buf, self.resume_prompt.streamUrl())];
+                var stitle_buf: [256]u8 = undefined;
+                const stream_title = stitle_buf[0..copyClipped(&stitle_buf, self.resume_prompt.streamTitle())];
+                var badge_buf: [160]u8 = undefined;
+                const stream_badge = badge_buf[0..copyClipped(&badge_buf, self.resume_prompt.streamBadge())];
+                const resolve_id = self.resume_prompt.resolve_id;
+                self.closeResumePromptInternal(false, false);
+                self.emitPlayStreamRaw(media_id, season, episode, stream_id, stream_url, stream_title, stream_badge, resolve_id, start_fresh, resume_confirmed);
+                if (self.source_picker.open) self.closeSourcePicker();
+            },
+            .play_next_episode => {
+                if (season != null and episode != null) {
+                    self.emitPlayNextEpisode(media_id, season.?, episode.?, false, start_fresh, resume_confirmed);
+                }
+                if (close_tray and self.episode_tray.open) self.closeEpisodeTrayEx(false);
+                self.post_episode.active = false;
+                self.post_episode.countdown_active = false;
+                self.post_episode.countdown_emitted = false;
+                self.post_episode.tween.snap(false);
+                self.syncCaptionSafeRect();
+                self.syncPlaybackOverlayState();
+            },
+        }
+    }
+
+    fn emitPreparePlay(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16) void {
+        if (media_id.len == 0) return;
+        var buf: [512]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"prepare_play\",\"media_id\":") catch return;
+        std.json.encodeJsonString(media_id, .{}, w) catch return;
+        if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
+        if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
+    }
+
+    fn emitCancelPreparePlay(self: *AppState) void {
+        self.pushCommand("{\"cmd\":\"cancel_prepare_play\"}");
+    }
+
+    // =============================================================================
     // Outbound commands
     // =============================================================================
 
-    fn emitPlayMedia(self: *AppState, item: *const types.MediaItem, from_beginning: bool) void {
+    fn emitPlayMedia(self: *AppState, item: *const types.MediaItem, from_beginning: bool, resume_confirmed: bool) void {
         var season: ?u16 = null;
         var episode: ?u16 = null;
         if (item.progress) |p| {
             season = p.season;
             episode = p.episode;
         }
-        self.emitPlayMediaRaw(item.id, season, episode, from_beginning);
+        self.emitPlayMediaRaw(item.id, season, episode, from_beginning, resume_confirmed, null);
     }
 
-    fn emitPlayEpisode(self: *AppState, ep: *const types.EpisodeItem) void {
-        self.emitPlayMediaRaw(self.series.mediaId(), ep.season, ep.episode, false);
+    fn emitPlayEpisode(self: *AppState, ep: *const types.EpisodeItem, from_beginning: bool, resume_confirmed: bool) void {
+        self.emitPlayMediaRaw(self.series.mediaId(), ep.season, ep.episode, from_beginning, resume_confirmed, null);
     }
 
     fn rememberPlay(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16) void {
@@ -4611,25 +5697,46 @@ pub const AppState = struct {
         self.rememberPlay(media_id, season, episode);
     }
 
-    fn emitPlayMediaRaw(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16, from_beginning: bool) void {
+    fn emitPlayMediaRaw(
+        self: *AppState,
+        media_id: []const u8,
+        season: ?u16,
+        episode: ?u16,
+        from_beginning: bool,
+        resume_confirmed: bool,
+        stream_id: ?[]const u8,
+    ) void {
         // Starting playback may trigger an unsolicited "choose a source" picker if no stream auto-plays.
         self.source_picker.dismissed_pending = false;
         self.playback_stop_pending = false;
         self.playback_stop_pending_secs = 0.0;
         self.rememberPlay(media_id, season, episode);
-        var buf: [512]u8 = undefined;
+        var buf: [768]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
         const w = fbs.writer();
         w.writeAll("{\"cmd\":\"play_media\",\"media_id\":") catch return;
         std.json.encodeJsonString(media_id, .{}, w) catch return;
         if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
         if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        if (stream_id) |sid| {
+            w.writeAll(",\"stream_id\":") catch return;
+            std.json.encodeJsonString(sid, .{}, w) catch return;
+        }
         if (from_beginning) w.writeAll(",\"start_from_beginning\":true") catch return;
+        if (resume_confirmed) w.writeAll(",\"resume_confirmed\":true") catch return;
         w.writeAll("}") catch return;
         self.pushCommand(fbs.getWritten());
     }
 
-    fn emitPlayNextEpisode(self: *AppState, media_id: []const u8, season: u16, episode: u16, mark_current_watched: bool) void {
+    fn emitPlayNextEpisode(
+        self: *AppState,
+        media_id: []const u8,
+        season: u16,
+        episode: u16,
+        mark_current_watched: bool,
+        start_from_beginning: bool,
+        resume_confirmed: bool,
+    ) void {
         self.source_picker.dismissed_pending = false;
         self.playback_stop_pending = false;
         self.playback_stop_pending_secs = 0.0;
@@ -4639,11 +5746,14 @@ pub const AppState = struct {
         const w = fbs.writer();
         w.writeAll("{\"cmd\":\"play_next_episode\",\"media_id\":") catch return;
         std.json.encodeJsonString(media_id, .{}, w) catch return;
-        std.fmt.format(w, ",\"season\":{d},\"episode\":{d},\"mark_current_watched\":{s}}}", .{
+        std.fmt.format(w, ",\"season\":{d},\"episode\":{d},\"mark_current_watched\":{s}", .{
             season,
             episode,
             if (mark_current_watched) "true" else "false",
         }) catch return;
+        if (!start_from_beginning) w.writeAll(",\"start_from_beginning\":false") catch return;
+        if (resume_confirmed) w.writeAll(",\"resume_confirmed\":true") catch return;
+        w.writeAll("}") catch return;
         self.pushCommand(fbs.getWritten());
     }
 
@@ -4657,26 +5767,55 @@ pub const AppState = struct {
         self.pushCommand(fbs.getWritten());
     }
 
-    fn emitPlayStream(self: *AppState, cand: *const types.StreamCandidate) void {
+    fn emitPlayStream(self: *AppState, cand: *const types.StreamCandidate, from_beginning: bool, resume_confirmed: bool) void {
+        var badge_buf: [160]u8 = undefined;
+        const badge = formatStreamBadge(cand, &badge_buf);
+        self.emitPlayStreamRaw(
+            self.source_picker.mediaId(),
+            self.source_picker.season,
+            self.source_picker.episode,
+            cand.id,
+            cand.direct_url orelse "",
+            self.source_picker.title(),
+            badge,
+            self.source_picker.resolve_id,
+            from_beginning,
+            resume_confirmed,
+        );
+    }
+
+    fn emitPlayStreamRaw(
+        self: *AppState,
+        media_id: []const u8,
+        season: ?u16,
+        episode: ?u16,
+        stream_id: []const u8,
+        url: []const u8,
+        title: []const u8,
+        badge: []const u8,
+        resolve_id: ?u64,
+        from_beginning: bool,
+        resume_confirmed: bool,
+    ) void {
         // 4 KB: signed Debrid URLs routinely exceed 1 KB and must never truncate.
-        var buf: [4096]u8 = undefined;
+        var buf: [4608]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
         const w = fbs.writer();
         w.writeAll("{\"cmd\":\"play_stream\",\"stream_id\":") catch return;
-        std.json.encodeJsonString(cand.id, .{}, w) catch return;
+        std.json.encodeJsonString(stream_id, .{}, w) catch return;
         w.writeAll(",\"url\":") catch return;
-        std.json.encodeJsonString(cand.direct_url orelse "", .{}, w) catch return;
+        std.json.encodeJsonString(url, .{}, w) catch return;
         w.writeAll(",\"title\":") catch return;
-        std.json.encodeJsonString(self.source_picker.title(), .{}, w) catch return;
-        var badge_buf: [160]u8 = undefined;
-        const badge = formatStreamBadge(cand, &badge_buf);
+        std.json.encodeJsonString(title, .{}, w) catch return;
         w.writeAll(",\"badge\":") catch return;
         std.json.encodeJsonString(badge, .{}, w) catch return;
-        if (self.source_picker.resolve_id) |rid| std.fmt.format(w, ",\"resolve_id\":{d}", .{rid}) catch return;
+        if (resolve_id) |rid| std.fmt.format(w, ",\"resolve_id\":{d}", .{rid}) catch return;
+        if (from_beginning) w.writeAll(",\"start_from_beginning\":true") catch return;
+        if (resume_confirmed) w.writeAll(",\"resume_confirmed\":true") catch return;
         w.writeAll("}") catch return;
         self.playback_stop_pending = false;
         self.playback_stop_pending_secs = 0.0;
-        self.rememberPlay(self.source_picker.mediaId(), self.source_picker.season, self.source_picker.episode);
+        self.rememberPlay(media_id, season, episode);
         self.pushCommand(fbs.getWritten());
     }
 

@@ -94,6 +94,16 @@ pub const WatchProgress = struct {
     duration_secs: ?f64 = null,
     percent: f32 = 0.0,
     watched: bool = false,
+
+    /// Matches Android `PlayContext.resumeSecs()` (> 30s) when `position_secs` is present,
+    /// falling back to `percent` for compact fixtures that omit `position_secs`.
+    pub fn isResumable(self: WatchProgress) bool {
+        if (self.watched) return false;
+        if (self.position_secs > 0.0) {
+            return self.position_secs > 30.0 and self.percent < 98.0;
+        }
+        return self.percent > 1.0 and self.percent < 98.0;
+    }
 };
 
 pub const MediaItem = struct {
@@ -183,7 +193,7 @@ pub const MediaItem = struct {
     }
 
     pub fn hasResume(self: *const MediaItem) bool {
-        if (self.progress) |p| return !p.watched and p.percent > 1.0 and p.percent < 98.0;
+        if (self.progress) |p| return p.isResumable();
         return false;
     }
 
@@ -291,6 +301,9 @@ pub const StreamResolveResponse = struct {
     request_id: ?u32 = null,
     resolve_id: ?u64 = null,
     unsolicited: ?bool = null,
+    resume_secs: ?f64 = null,
+    duration_secs: ?f64 = null,
+    percent: ?f32 = null,
     close: bool = false,
 
     pub fn deinit(self: *StreamResolveResponse, allocator: std.mem.Allocator) void {
@@ -298,6 +311,26 @@ pub const StreamResolveResponse = struct {
         if (self.candidates.len > 0) allocator.free(self.candidates);
         if (self.media_id) |s| allocator.free(s);
         if (self.title) |s| allocator.free(s);
+    }
+};
+
+pub const ResumePromptPayload = struct {
+    close: bool = false,
+    media_id: ?[]u8 = null,
+    title: ?[]u8 = null,
+    subtitle: ?[]u8 = null,
+    season: ?u16 = null,
+    episode: ?u16 = null,
+    stream_id: ?[]u8 = null,
+    position_secs: f64 = 0.0,
+    duration_secs: ?f64 = null,
+    percent: f32 = 0.0,
+
+    pub fn deinit(self: *ResumePromptPayload, allocator: std.mem.Allocator) void {
+        if (self.media_id) |s| allocator.free(s);
+        if (self.title) |s| allocator.free(s);
+        if (self.subtitle) |s| allocator.free(s);
+        if (self.stream_id) |s| allocator.free(s);
     }
 };
 
@@ -402,6 +435,7 @@ pub const FocusZone = enum {
     category_strip,
     content_grid,
     settings_tabs,
+    settings_options,
     search_keyboard,
     search_filters,
     search_results,
@@ -410,6 +444,7 @@ pub const FocusZone = enum {
     series_episodes,
     source_picker,
     pairing_modal,
+    resume_prompt,
     playback_osd,
     playback_rail_tabs,
     playback_rail_list,
@@ -420,16 +455,18 @@ pub const FocusZone = enum {
 };
 
 pub const SettingsTab = enum(usize) {
-    playback = 0,
-    subtitles = 1,
-    remote = 2,
-    system = 3,
+    audio = 0,
+    playback = 1,
+    subtitles = 2,
+    remote = 3,
+    system = 4,
 
-    pub const count: usize = 4;
+    pub const count: usize = 5;
 
     pub fn label(self: SettingsTab) []const u8 {
         return switch (self) {
-            .playback => "Playback & Audio",
+            .audio => "Audio",
+            .playback => "Playback",
             .subtitles => "Subtitles",
             .remote => "Remote & Brain",
             .system => "System",
@@ -438,14 +475,15 @@ pub const SettingsTab = enum(usize) {
 };
 
 pub const SettingsRowId = enum {
-    // Playback & Audio
+    // Audio
     audio_output,
     volume_leveling,
     audio_lang,
     nav_sound,
+    // Playback
     seek_step,
-    instant_trailer,
     auto_play_next,
+    instant_trailer,
     reduced_motion,
     // Subtitles
     sub_default,
@@ -462,15 +500,61 @@ pub const SettingsRowId = enum {
     reconnect_brain,
     refresh_library,
     // System
-    clear_cache,
-    reset_settings,
     device_codecs,
     about_velvet,
+    clear_cache,
+    reset_settings,
 
     pub fn isTucked(self: SettingsRowId) bool {
         return switch (self) {
             .sub_lang, .sub_opacity, .sub_speaker_sfx => true,
             else => false,
+        };
+    }
+
+    pub fn groupHeader(self: SettingsRowId) ?[]const u8 {
+        return switch (self) {
+            .audio_output => "SIGNAL & TRACKS",
+            .nav_sound => "INTERFACE SOUND",
+            .seek_step => "WATCHING",
+            .instant_trailer => "BROWSING & MOTION",
+            .sub_default => "TRACK DEFAULTS",
+            .sub_style => "APPEARANCE",
+            .sub_stream_styling => "SEMANTICS",
+            .phone_pairing => "COMPANION",
+            .reconnect_brain => "VELVET BRAIN",
+            .device_codecs => "THIS TV",
+            .clear_cache => "MAINTENANCE",
+            else => null,
+        };
+    }
+
+    pub fn isToggle(self: SettingsRowId) bool {
+        return switch (self) {
+            .volume_leveling, .instant_trailer, .auto_play_next, .reduced_motion, .sub_speaker_sfx => true,
+            else => false,
+        };
+    }
+
+    pub fn isChoice(self: SettingsRowId) bool {
+        return self.optionCount() > 0;
+    }
+
+    pub fn optionCount(self: SettingsRowId) usize {
+        return switch (self) {
+            .audio_output => 4,
+            .audio_lang => 6,
+            .nav_sound => 7,
+            .seek_step => 3,
+            .sub_default => 3,
+            .sub_lang => 5,
+            .sub_style => 4,
+            .sub_opacity => 3,
+            .sub_color => 3,
+            .sub_size => 3,
+            .sub_position => 3,
+            .sub_stream_styling => 2,
+            else => 0,
         };
     }
 
@@ -630,7 +714,7 @@ pub const EpisodeItem = struct {
     }
 
     pub fn inProgress(self: *const EpisodeItem) bool {
-        if (self.progress) |p| return !p.watched and p.percent > 1.0 and p.percent < 98.0;
+        if (self.progress) |p| return p.isResumable();
         return false;
     }
 
@@ -844,10 +928,19 @@ pub const SubtitleStyle = enum {
 
     pub fn description(self: SubtitleStyle) []const u8 {
         return switch (self) {
-            .minimal => "Frameless crisp text with a subtle dark hairline edge and down-left drop shadow.",
-            .glass => "Tight stepped smoked-espresso glass hugging each row with a 1px hairline.",
-            .cinema => "Floating bare text with a soft multi-pass halo and atmospheric bottom scrim.",
-            .high_contrast => "Bold larger text on a tight stepped basalt plate for maximum legibility.",
+            .minimal => "Bare text with a fine dark edge and drop shadow. Picture stays untouched.",
+            .glass => "Translucent smoked glass hugging each line with a fine 1px hairline.",
+            .cinema => "Bare text with a soft halo over a gently shaded lower frame.",
+            .high_contrast => "Larger bold text on a solid basalt plate for maximum legibility.",
+        };
+    }
+
+    pub fn shortCaption(self: SubtitleStyle) []const u8 {
+        return switch (self) {
+            .minimal => "Crisp inked edge, picture untouched",
+            .glass => "Smoked glass behind each line",
+            .cinema => "Soft halo, shaded lower frame",
+            .high_contrast => "Bold type on a solid plate",
         };
     }
 
@@ -1593,6 +1686,7 @@ pub const PlaybackQueuePayload = struct {
     current_episode: u16 = 1,
     episode_title: []u8,
     credits_window_secs: f32 = 0.0,
+    credits_exact: bool = false,
     ended: bool = false,
     current_still_path: ?[]u8 = null,
     backdrop_path: ?[]u8 = null,

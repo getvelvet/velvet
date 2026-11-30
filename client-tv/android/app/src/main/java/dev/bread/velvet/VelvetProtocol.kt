@@ -93,7 +93,17 @@ sealed interface EngineCommand {
         val season: Int?,
         val episode: Int?,
         val startFromBeginning: Boolean = false,
+        val resumeConfirmed: Boolean = false,
+        val streamId: String? = null,
     ) : EngineCommand
+
+    data class PreparePlay(
+        val mediaId: String,
+        val season: Int?,
+        val episode: Int?,
+    ) : EngineCommand
+
+    data object CancelPreparePlay : EngineCommand
 
     data class FetchStreams(
         val mediaId: String,
@@ -108,6 +118,8 @@ sealed interface EngineCommand {
         val badge: String,
         val streamId: String?,
         val resolveId: Long? = null,
+        val startFromBeginning: Boolean = false,
+        val resumeConfirmed: Boolean = false,
     ) : EngineCommand
 
     /**
@@ -166,11 +178,14 @@ sealed interface EngineCommand {
         val season: Int,
         val episode: Int,
         val markCurrentWatched: Boolean = false,
+        val startFromBeginning: Boolean = true,
+        val resumeConfirmed: Boolean = false,
     ) : EngineCommand
     data class PlaybackOverlayState(
         val trayOpen: Boolean,
         val upNextVisible: Boolean,
         val postEpisodeActive: Boolean,
+        val resumePromptOpen: Boolean = false,
     ) : EngineCommand
     data class SetNavSound(val sound: NavSound) : EngineCommand
     data object ReconnectBrain : EngineCommand
@@ -188,8 +203,19 @@ sealed interface EngineCommand {
             val episode = o.intOrNull("episode")
             return when (o.str("cmd")) {
                 "play_media" -> o.str("media_id")?.let {
-                    PlayMedia(it, season, episode, o.optBoolean("start_from_beginning", false))
+                    PlayMedia(
+                        it,
+                        season,
+                        episode,
+                        o.optBoolean("start_from_beginning", false),
+                        o.optBoolean("resume_confirmed", false),
+                        o.str("stream_id"),
+                    )
                 }
+                "prepare_play" -> o.str("media_id")?.let {
+                    PreparePlay(it, season, episode)
+                }
+                "cancel_prepare_play" -> CancelPreparePlay
                 "fetch_streams" -> o.str("media_id")?.let {
                     FetchStreams(it, season, episode, o.intOrNull("request_id"))
                 }
@@ -205,6 +231,8 @@ sealed interface EngineCommand {
                             o.str("badge").orEmpty(),
                             streamId,
                             o.longOrNull("resolve_id"),
+                            o.optBoolean("start_from_beginning", false),
+                            o.optBoolean("resume_confirmed", false),
                         )
                     }
                 }
@@ -281,13 +309,21 @@ sealed interface EngineCommand {
                     if (id == null || season == null || season < 0 || episode == null || episode <= 0) {
                         null
                     } else {
-                        PlayNextEpisode(id, season, episode, o.optBoolean("mark_current_watched", false))
+                        PlayNextEpisode(
+                            id,
+                            season,
+                            episode,
+                            o.optBoolean("mark_current_watched", false),
+                            o.optBoolean("start_from_beginning", true),
+                            o.optBoolean("resume_confirmed", false),
+                        )
                     }
                 }
                 "playback_overlay_state" -> PlaybackOverlayState(
                     trayOpen = o.optBoolean("tray_open", false),
                     upNextVisible = o.optBoolean("up_next_visible", false),
                     postEpisodeActive = o.optBoolean("post_episode_active", false),
+                    resumePromptOpen = o.optBoolean("resume_prompt_open", false),
                 )
                 "set_nav_sound" -> SetNavSound(
                     sound = NavSound.fromWire(o.str("sound")) ?: NavSound.DEFAULT,
@@ -436,6 +472,33 @@ object EnginePayloads {
     /** Idempotent close for the engine's source picker; no-op when already closed. */
     const val CLOSE_PICKER = """{"close":true}"""
 
+    /** Idempotent close for the engine's Resume / Start Fresh modal; no-op when already closed. */
+    const val CLOSE_RESUME_PROMPT = """{"close":true}"""
+
+    fun resumePrompt(context: PlayContext, streamId: String? = null, subtitle: String? = null): String {
+        val progress = context.item?.optJSONObject("progress")
+        val posSecs = context.resumeSecs()
+        val durSecs = progress?.doubleOrNull("duration_secs")?.takeIf { it > 0.0 }
+            ?: context.item?.intOrNull("runtime_mins")?.takeIf { it > 0 }?.let { it * 60.0 }
+        val pct = progress?.doubleOrNull("percent")
+            ?: if (durSecs != null && durSecs > 1.0 && posSecs > 0.0) (posSecs / durSecs) * 100.0 else 0.0
+        val resolvedSubtitle = subtitle
+            ?: if (context.season != null && context.episode != null) "S${context.season} · E${context.episode}" else null
+        return JSONObject()
+            .put("media_id", context.mediaId)
+            .put("title", context.title)
+            .apply {
+                if (resolvedSubtitle != null) put("subtitle", resolvedSubtitle)
+                if (context.season != null) put("season", context.season)
+                if (context.episode != null) put("episode", context.episode)
+                if (streamId != null) put("stream_id", streamId)
+                put("position_secs", posSecs)
+                if (durSecs != null) put("duration_secs", durSecs)
+                put("percent", pct)
+            }
+            .toString()
+    }
+
     fun noStreams(
         mediaId: String,
         title: String? = null,
@@ -480,6 +543,9 @@ object StreamPayloads {
         val requestId: Int?,
         val resolveId: Long,
         val unsolicited: Boolean,
+        val resumeSecs: Double? = null,
+        val durationSecs: Double? = null,
+        val percent: Double? = null,
     )
 
     /**
@@ -524,6 +590,9 @@ object StreamPayloads {
             if (meta.requestId != null) out.put("request_id", meta.requestId) else out.remove("request_id")
             out.put("resolve_id", meta.resolveId)
             out.put("unsolicited", meta.unsolicited)
+            if (meta.resumeSecs != null) out.put("resume_secs", meta.resumeSecs) else out.remove("resume_secs")
+            if (meta.durationSecs != null) out.put("duration_secs", meta.durationSecs) else out.remove("duration_secs")
+            if (meta.percent != null) out.put("percent", meta.percent) else out.remove("percent")
         }
         root.optJSONObject("auto_play")?.let { out.put("auto_play", withPlaceholder(it)) }
         val orig = root.optJSONArray("candidates")

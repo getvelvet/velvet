@@ -286,7 +286,45 @@ pub fn parseStreamResolveResponse(allocator: std.mem.Allocator, json_bytes: []co
         .request_id = if (getU64(root, "request_id")) |n| @intCast(@min(n, std.math.maxInt(u32))) else null,
         .resolve_id = getU64(root, "resolve_id"),
         .unsolicited = getOptBool(root, "unsolicited"),
+        .resume_secs = getF64(root, "resume_secs"),
+        .duration_secs = getF64(root, "duration_secs"),
+        .percent = if (getF64(root, "percent")) |p| @floatCast(p) else null,
         .close = false,
+    };
+}
+
+/// Parses a shell-triggered Resume / Start Fresh prompt payload (or `{"close":true}`).
+pub fn parseResumePrompt(allocator: std.mem.Allocator, json_bytes: []const u8) !types.ResumePromptPayload {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return error.InvalidResumePrompt;
+    const root = parsed.value.object;
+
+    if (getBool(root, "close")) {
+        return .{ .close = true };
+    }
+
+    const media_id = try types.dupeOpt(allocator, getStr(root, "media_id"));
+    errdefer if (media_id) |s| allocator.free(s);
+    const title = try types.dupeOpt(allocator, getStr(root, "title"));
+    errdefer if (title) |s| allocator.free(s);
+    const subtitle = try types.dupeOpt(allocator, getStr(root, "subtitle"));
+    errdefer if (subtitle) |s| allocator.free(s);
+    const stream_id = try types.dupeOpt(allocator, getStr(root, "stream_id"));
+    errdefer if (stream_id) |s| allocator.free(s);
+
+    return .{
+        .close = false,
+        .media_id = media_id,
+        .title = title,
+        .subtitle = subtitle,
+        .season = if (getU64(root, "season")) |n| @intCast(@min(n, std.math.maxInt(u16))) else null,
+        .episode = if (getU64(root, "episode")) |n| @intCast(@min(n, std.math.maxInt(u16))) else null,
+        .stream_id = stream_id,
+        .position_secs = getF64(root, "position_secs") orelse 0.0,
+        .duration_secs = getF64(root, "duration_secs"),
+        .percent = if (getF64(root, "percent")) |p| @floatCast(p) else 0.0,
     };
 }
 
@@ -523,6 +561,7 @@ pub fn parsePlaybackQueuePayload(allocator: std.mem.Allocator, json_bytes: []con
         .current_episode = if (getU64(root, "current_episode")) |n| @intCast(@min(n, 65535)) else 1,
         .episode_title = &.{},
         .credits_window_secs = if (getF64(root, "credits_window_secs")) |f| @max(0.0, @as(f32, @floatCast(f))) else 0.0,
+        .credits_exact = getBool(root, "credits_exact"),
         .ended = getBool(root, "ended"),
         .loaded_season = if (getU64(root, "loaded_season")) |n| @intCast(@min(n, 65535)) else current_season,
     };

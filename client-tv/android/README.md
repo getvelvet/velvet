@@ -155,12 +155,12 @@ Playback overlays share one exclusive D-pad focus machine:
 
 | Playback state | Key behavior |
 | --- | --- |
-| Bare video | Left/Right tap-skip (or hold-scrub); OK pauses/wakes OSD; Up/Down wake Tier 1 OSD on `Pause/Resume`; Back stops playback |
-| Tier 1 OSD (scrub bar) | Left/Right tap-skip or hold-scrub; OK toggles pause; Down moves to the pill row; Back dismisses OSD |
+| Bare video | Left/Right tap-skip (or hold-scrub); OK pauses/wakes OSD; Down wakes Tier 1 OSD on the scrub bar; Up opens the Projectionist Rail (`Subtitles`); Back stops playback |
+| Tier 1 OSD (scrub bar) | Left/Right tap-skip or hold-scrub; OK toggles pause; Down moves to the pill row; Up or Back dismisses OSD |
 | Tier 1 OSD (pills: `Pause/Resume · Subtitles · Audio · Sources · Stop`) | Left/Right move across pills; OK activates the focused pill; Up returns to scrub bar; Down opens the Episode Tray on series/anime |
-| Projectionist Rail (Subtitles / Audio / Style) | Up/Down move rows; Left/Right switch rail tabs or style values; OK selects track / searches OpenSubtitles; FF/REW or Back closes the rail |
+| Projectionist Rail (Subtitles / Audio / Style) | Up/Down move rows; Left/Right switch between Subtitles, Audio and Style (Left on Subtitles closes the rail); OK selects track, cycles style values, or searches OpenSubtitles; FF/REW or Back closes the rail |
 | Episode Tray (series/anime) | Up/Down switch between season chips and episode cards; Left/Right browse; OK plays an episode; Menu/hold-OK opens its Source Picker; FF/REW or Back closes the tray |
-| Up Next card (end credits) | OK plays the next episode immediately; Down opens the Episode Tray; Back dismisses for the rest of this episode |
+| Up Next card (end credits) | OK plays the next episode immediately; Down wakes Tier 1 OSD on the scrub bar (cancels countdown); Up opens the Projectionist Rail (cancels countdown); Back cancels and dismisses for the rest of this episode |
 | Post-episode slate | Left/Right between `Play Next` (with 8 s auto-play when enabled), `Episodes` and `Back to Show`; Back returns to the show |
 | Source Picker over video | Up/Down browse ranked candidates; OK plays the chosen release; Back closes the picker without stopping playback |
 

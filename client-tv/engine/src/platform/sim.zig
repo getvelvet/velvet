@@ -644,18 +644,20 @@ const Sim = struct {
         if (self.eng.frame_status & 1 == 0) return error.SettingsJsonDidNotMarkDirty;
         self.settle(1);
 
+        self.dpad(.down); // About Velvet
+        self.dpad(.down); // Clear local cache
         self.dpad(.down); // Reset settings
         self.settle(1);
         self.dpad(.select);
         if (self.eng.frame_status & 1 == 0 or !self.eng.state.settings_reset_armed)
             return error.ResetArmingDidNotMarkDirty;
         self.settle(1);
-        self.dpad(.back); // Settings tabs
-        self.dpad(.left); // Remote & Brain
-        self.dpad(.left); // Subtitles
+        self.dpad(.back); // Left Category Rail (settings_tabs)
+        self.dpad(.up); // Remote & Brain
+        self.dpad(.up); // Subtitles
         if (self.eng.frame_status & 1 == 0 or self.eng.state.settings_tab != .subtitles)
             return error.SettingsTabDidNotMarkDirty;
-        self.dpad(.down);
+        self.dpad(.right); // enter Subtitles list
         self.settle(1);
 
         // The current rows fit at 1080p. Seed an offset to exercise animated scrolling
@@ -867,7 +869,8 @@ pub fn main() !void {
     sim.dpad(.back);
     sim.settle(10);
 
-    // 6. Detail & Auto-Trailer sheet: Movies -> Continue Watching -> long-press Constantine
+    // 6. Resume Cue (The Cue) over Browse + Detail & Auto-Trailer sheet:
+    //    Movies -> Continue Watching -> OK opens The Cue; Back returns to grid; long-press opens Detail.
     sim.dpad(.left);
     while (eng.state.focus_zone != .drawer) sim.dpad(.left);
     sim.dpad(.up);
@@ -876,6 +879,11 @@ pub fn main() !void {
     while (eng.state.tab != .continue_watching) sim.dpad(.left);
     sim.dpad(.down);
     sim.settle(10);
+    sim.dpad(.select); // Open The Cue on Constantine (25.4% in progress)
+    sim.settle(25);
+    try sim.shot("v2-resume-prompt.png", .none, null);
+    sim.dpad(.back); // Cancel cleanly back to Continue Watching grid
+    sim.settle(15);
     sim.dpad(.long_select);
     sim.settle(20);
     try sim.shot("v2-detail-loading.png", .none, null);
@@ -886,14 +894,14 @@ pub fn main() !void {
     const stage_center = [2]usize{ @intFromFloat(stage[0] + stage[2] * 0.5), @intFromFloat(stage[1] + stage[3] * 0.5) };
     try sim.shot("v2-detail-trailer.png", .cinema_still, stage_center);
 
-    // 7. Source Picker (Choose Source)
+    // 7. Source Picker (Choose Source) with inline two-stop Cue row
     sim.dpad(.right);
     sim.dpad(.select);
     eng.setStreamsJson(SIM_STREAMS_JSON);
     sim.settle(25);
     try sim.shot("v2-source-picker.png", .none, null);
 
-    // 8. Transparent Playback OSD
+    // 8. Transparent Playback OSD (selecting a source plays immediately from the inline Cue's chosen stop)
     sim.dpad(.select);
     eng.setPlaybackState(true, false, 3420.0, 7260.0, "Constantine", "4K  ·  Dolby Vision  ·  HEVC  ·  AC-3 5.1  ·  Optical native");
     sim.settle(20);
@@ -917,10 +925,10 @@ pub fn main() !void {
     sim.settle(30);
     try sim.shot("v2-search.png", .none, null);
 
-    // 10. Settings screens (Playback & Audio, Subtitles live preview, Remote & Brain, System) + Phone Pairing modal
+    // 10. Settings screens (Audio, Options ladder, Playback, Subtitles live preview, Remote & Brain, System) + Phone Pairing modal
     while (eng.state.focus_zone != .drawer) sim.dpad(.left);
     while (eng.state.drawer_idx < 4) sim.dpad(.down);
-    sim.dpad(.select); // Settings -> Playback & Audio tab, Row 0 (Audio output)
+    sim.dpad(.select); // Settings -> Audio category, Row 0 (Audio output)
     const SIM_PAIRING_JSON =
         \\{"brain_name":"Velvet Home Theater","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://velvet-brain.tailnet-9c2a.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
     ;
@@ -932,8 +940,13 @@ pub fn main() !void {
     sim.settle(25);
     try sim.shot("v2-settings.png", .none, null);
 
-    // Volume leveling stage card: the two longest truthful "Audio path" values must fit the
-    // 480px spec row (Off -> bitstream passthrough; On + eARC -> multichannel PCM).
+    // Column 3 interactive option ladder focused (Audio output)
+    sim.dpad(.right);
+    sim.settle(15);
+    try sim.shot("v2-settings-options.png", .none, null);
+    sim.dpad(.left);
+
+    // Volume leveling inspector: verify both longest truthful "Audio path" values fit cleanly
     sim.dpad(.down); // Volume leveling (Off)
     sim.settle(20);
     try sim.shot("v2-settings-volume-leveling.png", .none, null);
@@ -944,31 +957,38 @@ pub fn main() !void {
     sim.settle(20);
     try sim.shot("v2-settings-volume-leveling-earc.png", .none, null);
     eng.setSettingsJson(SIM_SETTINGS_JSON);
-    sim.dpad(.up); // back to Audio output
-    sim.settle(20);
 
-    // Subtitles tab with live preview (Minimal default + tight stepped Glass)
-    sim.dpad(.up); // settings_tabs
-    sim.dpad(.right); // Subtitles
-    sim.dpad(.down); // row 0 (Default subtitles)
+    // Playback category (Seek step + watching/browsing controls)
+    sim.dpad(.left); // Category Rail (Audio)
+    sim.dpad(.down); // Playback
+    sim.dpad(.right); // row 0 (Seek step)
+    sim.settle(20);
+    try sim.shot("v2-settings-playback.png", .none, null);
+
+    // Subtitles category with true 16:9 calibrated live preview (Minimal default + tight stepped Glass)
+    sim.dpad(.left); // Category Rail (Playback)
+    sim.dpad(.down); // Subtitles
+    sim.dpad(.right); // row 0 (Default subtitles)
     sim.dpad(.down); // row 1 (Preferred language, tucked)
     sim.dpad(.down); // row 2 (Subtitle style = Minimal)
     sim.settle(25);
     try sim.shot("v2-settings-subtitles.png", .none, null);
 
-    // Cycle to Glass to also capture the tight per-row Glass preview & tucked Plate opacity
+    // Cycle to Glass and Cinema to capture tight per-row Glass & shaded Cinema previews
     sim.dpad(.select); // Minimal -> Glass
     sim.settle(20);
     try sim.shot("v2-settings-subtitles-glass.png", .none, null);
+    sim.dpad(.select); // Glass -> Cinema
+    sim.settle(20);
+    try sim.shot("v2-settings-subtitles-cinema.png", .none, null);
     // Return to Minimal default before continuing
-    sim.dpad(.select); // Cinema
     sim.dpad(.select); // High Contrast
     sim.dpad(.select); // Minimal
 
-    // Remote & Brain tab (Phone Remote companion card) + Phone Pairing modal with real QR code
-    sim.dpad(.back); // settings_tabs
-    sim.dpad(.right); // Remote & Brain
-    sim.dpad(.down); // row 0 (Phone Remote & Pairing)
+    // Remote & Brain category (inline live QR + pair code) + Phone Pairing modal
+    sim.dpad(.left); // Category Rail (Subtitles)
+    sim.dpad(.down); // Remote & Brain
+    sim.dpad(.right); // row 0 (Phone Remote & pairing)
     sim.settle(25);
     try sim.shot("v2-settings-remote.png", .none, null);
 
@@ -977,11 +997,14 @@ pub fn main() !void {
     sim.settle(30);
     try sim.shot("v2-pairing.png", .none, null);
 
-    // System tab (Device & Build telemetry + Clear cache / Reset)
+    // System category (THIS TV hardware sheet + Maintenance)
     sim.dpad(.back); // close pairing modal
-    sim.dpad(.back); // settings_tabs
-    sim.dpad(.right); // System
-    sim.dpad(.down); // row 0 (Clear local cache)
+    sim.settle(25); // let pairing overlay finish fading out
+    sim.dpad(.left); // Category Rail (Remote & Brain)
+    sim.dpad(.down); // System (Rail focused)
+    sim.settle(15);
+    try sim.shot("v2-settings-rail.png", .none, null);
+    sim.dpad(.right); // row 0 (Device & codecs)
     sim.settle(25);
     try sim.shot("v2-settings-system.png", .none, null);
 
@@ -1046,6 +1069,21 @@ pub fn main() !void {
     sim.settle(20);
     try sim.shot("v2-playback-rail-no-english.png", .none, null);
 
+    // Live text track: switch straight to Style via list-level Right/Right to capture the 2x2 specimen sheet
+    sim.dpad(.right); // Audio
+    sim.dpad(.right); // Style (Minimal)
+    sim.settle(20);
+    try sim.shot("v2-playback-rail-style-live.png", .none, null);
+    sim.dpad(.select); // Minimal -> Glass (7-row worst case with Plate opacity)
+    sim.settle(20);
+    try sim.shot("v2-playback-rail-style-live-glass.png", .none, null);
+    sim.dpad(.select); // Glass -> Cinema
+    sim.settle(20);
+    try sim.shot("v2-playback-rail-style-live-cinema.png", .none, null);
+    // Return to Minimal default before continuing
+    sim.dpad(.select); // High Contrast
+    sim.dpad(.select); // Minimal
+
     // Header worst case: no preferred tracks + active image (PGS) track + unsupported tracks.
     // The eyebrow and right-hand note must both stay inside the 528px rail row.
     const SIM_NO_ENGLISH_BITMAP_JSON =
@@ -1083,7 +1121,7 @@ pub fn main() !void {
     const SIM_PLAYBACK_QUEUE_JSON =
         \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
         \\ "current_season":1,"current_episode":6,"episode_title":"What the Water Keeps",
-        \\ "credits_window_secs":300.0,"ended":false,
+        \\ "credits_window_secs":300.0,"credits_exact":true,"ended":false,
         \\ "current_still_path":"/sim/still/6","backdrop_path":"/sim/backdrop/glasscoast",
         \\ "seasons":[
         \\  {"season_number":1,"name":"Season 1","overview":"","episode_count":8,"poster_path":null},
@@ -1095,8 +1133,8 @@ pub fn main() !void {
         \\  {"season":1,"episode":2,"title":"The Keeper's Log","overview":"","runtime_mins":48,"still_path":"/sim/still/2","progress":{"percent":100.0,"watched":true}},
         \\  {"season":1,"episode":3,"title":"Spring Tide","overview":"","runtime_mins":47,"still_path":"/sim/still/3","progress":{"percent":100.0,"watched":true}},
         \\  {"season":1,"episode":4,"title":"Foghorn","overview":"","runtime_mins":50,"still_path":"/sim/still/4","progress":{"percent":100.0,"watched":true}},
-        \\  {"season":1,"episode":5,"title":"Undertow","overview":"","runtime_mins":49,"still_path":"/sim/still/5","progress":{"percent":100.0,"watched":true}},
-        \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"percent":41.0,"watched":false}},
+        \\  {"season":1,"episode":5,"title":"Undertow","overview":"","runtime_mins":49,"still_path":"/sim/still/5","progress":{"position_secs":1250.0,"duration_secs":2940.0,"percent":42.5,"watched":false}},
+        \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"position_secs":1250.0,"duration_secs":3060.0,"percent":41.0,"watched":false}},
         \\  {"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","runtime_mins":53,"still_path":"/sim/still/7","progress":null},
         \\  {"season":1,"episode":8,"title":"High Water Mark","overview":"","runtime_mins":58,"still_path":"/sim/still/8","progress":null}
         \\ ],
@@ -1126,20 +1164,34 @@ pub fn main() !void {
     sim.settle(20);
     try sim.shot("v2-playback-osd-episode.png", .cinema_still, .{ 960, 540 });
 
-    // 13. Peripheral Up Next card (credits window, OSD hidden)
+    // 13. Peripheral Up Next card (exact credits window, OSD hidden, 8s champagne countdown bar)
     eng.state.playback.osd_timer = 0.0;
     eng.state.osd_alpha.snap(0.0);
     eng.setPlaybackState(true, false, 2860.0, 3060.0, "The Glass Coast", "4K  ·  Dolby Vision  ·  HEVC  ·  EAC-3 5.1");
-    sim.settle(25);
+    // Advance ~2.8s so the 4px Quiet Champagne progress bar shows a clear partial sweep
+    var up_tick: usize = 0;
+    while (up_tick < 168) : (up_tick += 1) {
+        sim.eng.frame(1.0 / 60.0);
+    }
     try sim.shot("v2-playback-up-next.png", .cinema_still, .{ 960, 540 });
 
-    // 14. Minimal Bottom Episode Tray (2-tier Down: Tier 1 OSD -> Tier 2 Episode Tray)
-    sim.dpad(.down); // wakes Tier 1 OSD on play_pause
+    // 14. Minimal Bottom Episode Tray (3-step Down: Scrub Bar -> Control Pills -> Episode Tray)
+    sim.dpad(.down); // wakes Tier 1 OSD on scrub bar (cancels credits countdown)
+    sim.dpad(.down); // moves to control pills (play_pause)
     sim.dpad(.down); // opens Tier 2 Episode Tray
     sim.settle(25);
     try sim.shot("v2-playback-episode-tray.png", .cinema_still, .{ 960, 300 });
 
+    // 14b. The Cue over live video (selecting in-progress Ep 5 hides Episode Tray, leaves center clear)
+    sim.dpad(.left); // focus Ep 5 (42.5% in progress)
+    sim.dpad(.select); // opens The Cue over live video
+    sim.settle(25);
+    try sim.shot("v2-resume-prompt-video.png", .cinema_still, .{ 960, 540 });
+    sim.dpad(.back); // restores Episode Tray cleanly
+    sim.settle(15);
+
     // 15. Post-Episode Waiting Slate (draining 8s champagne countdown pill)
+    eng.state.up_next_countdown_cancelled = false;
     eng.setPlaybackQueueJson(SIM_PLAYBACK_ENDED_JSON);
     eng.setPlaybackState(false, false, 3060.0, 3060.0, "", "");
     // Advance ~2.5s so countdown pill displays partial champagne drain clearly

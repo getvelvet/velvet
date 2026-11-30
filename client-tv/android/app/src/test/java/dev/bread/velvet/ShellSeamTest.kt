@@ -12,6 +12,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -23,6 +24,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
@@ -66,11 +68,17 @@ class ShellSeamTest {
         }
 
         val pairings = CopyOnWriteArrayList<String>()
+        val resumePrompts = CopyOnWriteArrayList<JSONObject>()
         val playbackQueues = CopyOnWriteArrayList<JSONObject>()
         val overlayNeedsArt = CopyOnWriteArrayList<Boolean>()
 
         override fun setPairingJson(json: String) {
             pairings += json
+        }
+
+        override fun setResumePromptJson(json: String): Boolean {
+            resumePrompts += JSONObject(json)
+            return true
         }
 
         override fun setPlaybackQueueJson(json: String) {
@@ -113,6 +121,7 @@ class ShellSeamTest {
     private lateinit var controller: ActivityController<MainActivity>
     private lateinit var activity: MainActivity
 
+    @Volatile private var staleMediaReply: () -> MockResponse = { json("{}") }
     @Volatile private var resolveReply: () -> MockResponse = { json("""{"candidates":[]}""") }
     @Volatile private var pairingReply: () -> MockResponse = {
         json("""{"brain_name":"Test Brain","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}""")
@@ -136,6 +145,8 @@ class ShellSeamTest {
                     path == "/api/v1/pairing" -> pairingReply()
                     path.startsWith("/api/v1/search") -> json("[]")
                     path == "/api/v1/streams/resolve" -> resolveReply()
+                    path == "/api/v1/streams/play" -> json("""{"url":"${server.url("/movie.mp4")}"}""")
+                    path == "/api/v1/media/movie:444" -> staleMediaReply()
                     path == "/api/v1/media/series:1" -> json(
                         """{"id":"series:1","kind":"series","title":"Playing Show","ids":{"tmdb":1}}""",
                     )
@@ -197,6 +208,12 @@ class ShellSeamTest {
     private fun command(json: String) = activity.onEngineCommand(json)
 
     private fun remote(action: DpadAction) = activity.onRemoteCommand(RemoteCommand.Dpad(action))
+
+    private val playback: VelvetPlaybackController
+        get() = MainActivity::class.java.getDeclaredField("playback").run {
+            isAccessible = true
+            get(activity) as VelvetPlaybackController
+        }
 
     private fun resolveBodies() =
         requests.filter { it.first == "POST /api/v1/streams/resolve" }.map { JSONObject(it.second) }
@@ -832,6 +849,427 @@ class ShellSeamTest {
         }
         val withoutFilenameBody = JSONObject(requests.last { it.first == "POST /api/v1/subtitles/search" }.second)
         assertTrue("filename must be omitted when candidate has none", !withoutFilenameBody.has("filename"))
+    }
+
+    @Test
+    fun remotePlayMediaWithProgressOpensResumePromptAndPreResolvesWithoutDuplicateResolve() {
+        // Hydrate a movie with saved progress into the shell's mediaIndex via home feed.
+        val homeWithProgress = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
+            {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Constantine","runtime_mins":121,
+             "progress":{"position_secs":1846.0,"duration_secs":7260.0,"percent":25.4,"watched":false}}
+        ]}]}"""
+        activity.onHome(homeWithProgress, JSONObject(homeWithProgress), false)
+        resolveReply = {
+            json("""{"candidates":[{"id":"st-remote","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}]}""")
+        }
+        requests.clear()
+        engine.resumePrompts.clear()
+
+        // Remote launch opens The Cue and immediately pre-resolves streams in the background (without starting playback).
+        activity.onRemoteCommand(RemoteCommand.PlayMedia("movie:9001", null, null, "st-remote"))
+        await("resume prompt sent and pre-resolved") {
+            engine.resumePrompts.isNotEmpty() && requests.count { it.first == "POST /api/v1/streams/resolve" } == 1
+        }
+        val prompt = engine.resumePrompts.single()
+        assertEquals("movie:9001", prompt.getString("media_id"))
+        assertEquals("Constantine", prompt.getString("title"))
+        assertEquals("st-remote", prompt.getString("stream_id"))
+        assertEquals(1846.0, prompt.getDouble("position_secs"), 0.001)
+        assertEquals(VelvetPlaybackController.Mode.IDLE, activity.playbackMode)
+
+        // Confirming Resume reuses the pre-resolved stream with ZERO second /streams/resolve request!
+        command("""{"cmd":"play_media","media_id":"movie:9001","stream_id":"st-remote","resume_confirmed":true}""")
+        await("playback started from pre-resolved stream") {
+            activity.playbackMode == VelvetPlaybackController.Mode.MEDIA
+        }
+        assertEquals(1, requests.count { it.first == "POST /api/v1/streams/resolve" })
+        assertEquals(1, engine.resumePrompts.size)
+    }
+
+    @Test
+    fun preparePlayPreResolvesForCueConfirmAndCancelPreparePlayDiscardsIt() {
+        val homeWithProgress = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
+            {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Constantine","runtime_mins":121,
+             "progress":{"position_secs":1846.0,"duration_secs":7260.0,"percent":25.4,"watched":false}}
+        ]}]}"""
+        activity.onHome(homeWithProgress, JSONObject(homeWithProgress), false)
+        resolveReply = {
+            json("""{"elapsed_ms":10,"candidates":[{"id":"st-1","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}],"auto_play":{"id":"st-1","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}}""")
+        }
+        requests.clear()
+
+        // Engine opens The Cue -> emits prepare_play -> shell pre-resolves in background.
+        command("""{"cmd":"prepare_play","media_id":"movie:9001"}""")
+        await("prepare_play resolved") {
+            requests.count { it.first == "POST /api/v1/streams/resolve" } == 1
+        }
+        assertEquals(VelvetPlaybackController.Mode.IDLE, activity.playbackMode)
+
+        // Back cancels the prepared result; a later play_media resolves fresh.
+        command("""{"cmd":"cancel_prepare_play"}""")
+        command("""{"cmd":"play_media","media_id":"movie:9001","resume_confirmed":true}""")
+        await("fresh resolve after cancel") {
+            activity.playbackMode == VelvetPlaybackController.Mode.MEDIA &&
+                requests.count { it.first == "POST /api/v1/streams/resolve" } == 2
+        }
+    }
+
+    @Test
+    fun resolveFailureClosesResolvingCueOverlay() {
+        val homeWithProgress = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
+            {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Constantine","runtime_mins":121,
+             "progress":{"position_secs":1846.0,"duration_secs":7260.0,"percent":25.4,"watched":false}}
+        ]}]}"""
+        activity.onHome(homeWithProgress, JSONObject(homeWithProgress), false)
+        resolveReply = { MockResponse().setResponseCode(500).setBody("boom") }
+        engine.resumePrompts.clear()
+
+        // Mark The Cue open on the shell side (as the engine does via playback_overlay_state), then confirm play_media.
+        command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false,"resume_prompt_open":true}""")
+        command("""{"cmd":"play_media","media_id":"movie:9001","resume_confirmed":true}""")
+        await("close_resume_prompt sent on failure") {
+            engine.resumePrompts.any { it.optBoolean("close", false) }
+        }
+    }
+
+    @Test
+    fun startFromBeginningProtectsPriorBookmarkForTwoMinutes() {
+        val homeWithProgress = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
+            {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Constantine","runtime_mins":121,
+             "progress":{"position_secs":1846.0,"duration_secs":7260.0,"percent":25.4,"watched":false}}
+        ]}]}"""
+        activity.onHome(homeWithProgress, JSONObject(homeWithProgress), false)
+        resolveReply = {
+            json("""{"elapsed_ms":10,"candidates":[{"id":"st-1","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}],"auto_play":{"id":"st-1","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}}""")
+        }
+        requests.clear()
+
+        // Start From Beginning on a movie with a 30:46 (1846s) bookmark.
+        command("""{"cmd":"play_media","media_id":"movie:9001","start_from_beginning":true}""")
+        await("playback started from beginning") { activity.playbackMode == VelvetPlaybackController.Mode.MEDIA }
+
+        val activeSession = playback.session!!
+        assertEquals(1846.0, activeSession.protectedBookmarkSecs, 0.001)
+
+        // Backing out at 15s (< 120s protection window) must NOT overwrite progress in brain or mediaIndex.
+        requests.clear()
+        activity.onMediaClosing(activeSession, 15.0, 7260.0, ended = false)
+        settle()
+        assertEquals(false, saw("POST /api/v1/progress"))
+
+        // Once the viewer watches past 2 minutes (130s >= 120s), progress updates normally!
+        activity.onMediaClosing(activeSession, 130.0, 7260.0, ended = false)
+        await("progress reported past protection window") { saw("POST /api/v1/progress") }
+        val reportedBody = JSONObject(requests.last { it.first == "POST /api/v1/progress" }.second)
+        assertEquals(130.0, reportedBody.getDouble("position_secs"), 0.001)
+    }
+
+    @Test
+    fun fetchStreamsStampsResumeMetadataForPickerAndPlayStreamHonorsStartFromBeginning() {
+        val homeWithProgress = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
+            {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Constantine","runtime_mins":121,
+             "progress":{"position_secs":1846.0,"duration_secs":7260.0,"percent":25.4,"watched":false}}
+        ]}]}"""
+        activity.onHome(homeWithProgress, JSONObject(homeWithProgress), false)
+        resolveReply = {
+            json("""{"elapsed_ms":10,"candidates":[{"id":"st-1","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}]}""")
+        }
+        engine.streams.clear()
+        command("""{"cmd":"fetch_streams","media_id":"movie:9001","request_id":5}""")
+        await("streams delivered") { engine.streams.isNotEmpty() }
+        val payload = engine.streams.last()
+        assertEquals(1846.0, payload.getDouble("resume_secs"), 0.001)
+        assertEquals(7260.0, payload.getDouble("duration_secs"), 0.001)
+        val resolveId = payload.getLong("resolve_id")
+
+        // Playing the picked stream with start_from_beginning=true starts playback without re-prompting.
+        engine.resumePrompts.clear()
+        command("""{"cmd":"play_stream","stream_id":"st-1","url":"${server.url("/movie.mp4")}","title":"Constantine","badge":"4K","resolve_id":$resolveId,"start_from_beginning":true}""")
+        await("playback started") { activity.playbackMode == VelvetPlaybackController.Mode.MEDIA }
+        assertEquals(0, engine.resumePrompts.size)
+    }
+
+    private fun openCue() {
+        command(
+            """{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false,"resume_prompt_open":true}""",
+        )
+    }
+
+    private fun playableResolve() =
+        json("""{"auto_play":{"id":"one","direct_url":"${server.url("/movie.mp4")}"},"candidates":[]}""")
+
+    @Test
+    fun manualSameEpisodeSwitchKeepsProtectedBookmarkForDirectAndBrainSources() {
+        val home = """{"rails":[{"id":"continue_watching","items":[
+            {"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show",
+             "progress":{"season":1,"episode":1,"position_secs":300,"duration_secs":900,"watched":false}}
+        ]}]}"""
+        activity.onHome(home, JSONObject(home), false)
+        resolveReply = ::playableResolve
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":1,"start_from_beginning":true}""")
+        await("start fresh") { playback.session != null }
+        val initial = playback.session!!
+        assertEquals(300.0, initial.protectedBookmarkSecs, 0.001)
+
+        command("""{"cmd":"play_stream","url":"${server.url("/movie.mp4?alternate")}","title":"The Show"}""")
+        await("direct source switch") { playback.session?.url?.endsWith("?alternate") == true }
+        assertEquals(300.0, playback.session!!.protectedBookmarkSecs, 0.001)
+
+        resolveReply = { json("""{"candidates":[{"id":"via-brain","provider":"test"}]}""") }
+        command("""{"cmd":"fetch_streams","media_id":"series:7","request_id":2}""")
+        await("source picker") { engine.streams.isNotEmpty() }
+        val resolveId = engine.streams.last().getLong("resolve_id")
+        command("""{"cmd":"play_stream","stream_id":"via-brain","resolve_id":$resolveId}""")
+        await("brain source switch") {
+            saw("POST /api/v1/streams/play") && playback.session?.url == initial.url
+        }
+        assertEquals(300.0, playback.session!!.protectedBookmarkSecs, 0.001)
+    }
+
+    @Test
+    fun backWhileCueIsIdleClosesItAndDiscardsItsPrepare() {
+        resolveReply = ::playableResolve
+        openCue()
+        command("""{"cmd":"prepare_play","media_id":"movie:9001"}""")
+        await("speculative resolve") { resolveBodies().size == 1 }
+
+        remote(DpadAction.BACK)
+        assertEquals(listOf(DpadAction.BACK), engine.dpads.toList())
+        command("""{"cmd":"play_media","media_id":"movie:9001","resume_confirmed":true}""")
+        await("fresh resolve starts playback") { playback.session != null }
+        assertEquals(2, resolveBodies().size)
+    }
+
+    @Test
+    fun backDuringCueConfirmationOverVideoCancelsThePlay() {
+        playEpisode()
+        val original = playback.session!!
+        val release = CountDownLatch(1)
+        resolveReply = {
+            release.await(5, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        try {
+            openCue()
+            command("""{"cmd":"play_media","media_id":"movie:9001","resume_confirmed":true}""")
+            await("confirmed resolve") { resolveBodies().size == 1 }
+            remote(DpadAction.BACK)
+            assertTrue(engine.resumePrompts.single().getBoolean("close"))
+        } finally {
+            release.countDown()
+        }
+        settle()
+        assertTrue(playback.session === original)
+    }
+
+    @Test
+    fun onStopDuringCueConfirmationClosesTheCue() {
+        val release = CountDownLatch(1)
+        resolveReply = {
+            release.await(5, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        try {
+            openCue()
+            command("""{"cmd":"prepare_play","media_id":"movie:9001"}""")
+            await("speculative resolve") { resolveBodies().size == 1 }
+            command("""{"cmd":"play_media","media_id":"movie:9001","resume_confirmed":true}""")
+            controller.pause().stop()
+            assertTrue(engine.resumePrompts.single().getBoolean("close"))
+        } finally {
+            release.countDown()
+        }
+        settle()
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+    }
+
+    @Test
+    fun duplicatePlayNextSubmissionsAfterEofShareOneAdvanceAndFailureAllowsRetry() {
+        playEpisode()
+        val release = CountDownLatch(1)
+        resolveReply = {
+            release.await(5, TimeUnit.SECONDS)
+            MockResponse().setResponseCode(500)
+        }
+        val next = """{"cmd":"play_next_episode","media_id":"series:1","season":3,"episode":6,"mark_current_watched":true}"""
+        try {
+            command(next)
+            await("first advance resolve") { resolveBodies().size == 1 }
+            // Match the controller's EOF ordering: report the ended queue before the idle state.
+            activity.onMediaClosing(playback.session!!, 1800.0, 1800.0, ended = true)
+            command(next)
+            settle()
+            assertEquals(1, resolveBodies().size)
+        } finally {
+            release.countDown()
+        }
+        openCue()
+        await("failed advance handled") { engine.resumePrompts.any { it.optBoolean("close") } }
+
+        resolveReply = ::playableResolve
+        command(next)
+        await("advance retry starts episode six") { playback.session?.context?.episode == 6 }
+        assertEquals(2, resolveBodies().size)
+    }
+
+    @Test
+    fun pickingAnotherEpisodeSupersedesAnAdvanceStillResolving() {
+        playEpisode()
+        val release = CountDownLatch(1)
+        resolveReply = {
+            release.await(5, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        try {
+            command("""{"cmd":"play_next_episode","media_id":"series:1","season":3,"episode":6,"mark_current_watched":true}""")
+            await("auto advance resolve") { resolveBodies().size == 1 }
+            resolveReply = ::playableResolve
+            command("""{"cmd":"play_next_episode","media_id":"series:1","season":3,"episode":8,"mark_current_watched":false}""")
+            await("picked episode starts") { playback.session?.context?.episode == 8 }
+        } finally {
+            release.countDown()
+        }
+        settle()
+        assertEquals(8, playback.session?.context?.episode)
+    }
+
+    @Test
+    fun cueTimingOutWhileItsPlayResolvesBringsTheNoticeBack() {
+        val release = CountDownLatch(1)
+        resolveReply = {
+            release.await(5, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        try {
+            openCue()
+            command("""{"cmd":"play_media","media_id":"movie:9001","resume_confirmed":true}""")
+            await("confirmed resolve") { resolveBodies().size == 1 }
+            assertNull(activity.noticeText)
+            command(
+                """{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false,"resume_prompt_open":false}""",
+            )
+            assertEquals("Finding the best stream…", activity.noticeText)
+        } finally {
+            release.countDown()
+        }
+        await("playback starts") { playback.session != null }
+    }
+
+    @Test
+    fun cancelPrepareDoesNotCancelConfirmedPhoneEpisodeWithImplicitPrepareKey() {
+        val home = """{"rails":[{"id":"continue_watching","items":[
+            {"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show",
+             "progress":{"season":2,"episode":4,"position_secs":300,"duration_secs":900,"watched":false}}
+        ]}]}"""
+        activity.onHome(home, JSONObject(home), false)
+        val release = CountDownLatch(1)
+        resolveReply = {
+            release.await(5, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        try {
+            activity.onRemoteCommand(RemoteCommand.PlayMedia("series:7", null, null, null))
+            await("phone Cue and implicit prepare") {
+                engine.resumePrompts.singleOrNull()?.optInt("episode") == 4 && resolveBodies().size == 1
+            }
+            command("""{"cmd":"play_media","media_id":"series:7","season":2,"episode":4,"resume_confirmed":true}""")
+            command("""{"cmd":"cancel_prepare_play"}""")
+        } finally {
+            release.countDown()
+        }
+        await("confirmed playback") { playback.session?.context?.episode == 4 }
+        assertEquals(1, resolveBodies().size)
+    }
+
+    @Test
+    fun cancelPrepareDoesNotCancelAnUnrelatedPhoneLaunch() {
+        val release = CountDownLatch(1)
+        resolveReply = {
+            release.await(5, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        try {
+            activity.onRemoteCommand(RemoteCommand.PlayMedia("movie:9002", null, null, null))
+            await("phone resolve") { resolveBodies().size == 1 }
+            command("""{"cmd":"cancel_prepare_play"}""")
+        } finally {
+            release.countDown()
+        }
+        await("unrelated playback") { playback.session?.context?.mediaId == "movie:9002" }
+    }
+
+    @Test
+    fun cancelledPrepareCannotReplaceNewerMediaMetadata() {
+        val release = CountDownLatch(1)
+        staleMediaReply = {
+            release.await(5, TimeUnit.SECONDS)
+            json("""{"id":"movie:444","kind":"movie","title":"Stale title"}""")
+        }
+        try {
+            command("""{"cmd":"prepare_play","media_id":"movie:444"}""")
+            await("speculative metadata request") { saw("GET /api/v1/media/movie:444") }
+            command("""{"cmd":"cancel_prepare_play"}""")
+            val home = """{"rails":[{"id":"popular","items":[
+                {"id":"movie:444","kind":"movie","title":"Current title"}
+            ]}]}"""
+            activity.onHome(home, JSONObject(home), false)
+        } finally {
+            release.countDown()
+        }
+        settle()
+
+        resolveReply = ::playableResolve
+        command("""{"cmd":"play_media","media_id":"movie:444","resume_confirmed":true}""")
+        await("current metadata used for playback") { playback.session != null }
+        assertEquals("Current title", resolveBodies().single().getString("title"))
+    }
+
+    @Test
+    fun speculativeResolveFailureAfterConfirmationRetriesNormally() {
+        val release = CountDownLatch(1)
+        resolveReply = {
+            release.await(5, TimeUnit.SECONDS)
+            MockResponse().setResponseCode(500)
+        }
+        try {
+            openCue()
+            command("""{"cmd":"prepare_play","media_id":"movie:9001"}""")
+            await("speculative resolve") { resolveBodies().size == 1 }
+            command("""{"cmd":"play_media","media_id":"movie:9001","resume_confirmed":true}""")
+            resolveReply = ::playableResolve
+        } finally {
+            release.countDown()
+        }
+        await("successful retry") { playback.session != null }
+        assertEquals(2, resolveBodies().size)
+    }
+
+    @Test
+    fun confirmedPlaybackCannotStartAfterPause() {
+        val release = CountDownLatch(1)
+        resolveReply = {
+            release.await(5, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        try {
+            openCue()
+            command("""{"cmd":"play_media","media_id":"movie:9001","resume_confirmed":true}""")
+            await("confirmed resolve") { resolveBodies().size == 1 }
+            controller.pause()
+        } finally {
+            release.countDown()
+        }
+        await("paused confirmation dismissed") { engine.resumePrompts.any { it.optBoolean("close") } }
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+    }
+
+    @Test
+    fun phoneSeekPublishesPositionWhileBufferingWithoutReportingPause() {
+        playEpisode()
+        await("video buffering") { playback.isBuffering }
+        activity.onRemoteCommand(RemoteCommand.Control(PlaybackAction.SEEK, 65.0))
+        assertEquals(65.0, engine.playback!!.posSecs.toDouble(), 0.01)
+        assertEquals(false, engine.playback!!.paused)
     }
 
     private companion object {

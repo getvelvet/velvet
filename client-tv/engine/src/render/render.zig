@@ -187,6 +187,7 @@ pub const GlesRenderer = struct {
     last_blur_curr: textures_mod.TexRef = .{ .tex_id = 0, .revision = 0 },
     last_blur_crossfade: f32 = -1.0,
     blur_valid: bool = false,
+    last_backdrop_mode: custom.BackdropMode = .hero,
 
     // Font atlas & RGBA texture cache
     text_atlas: *text_mod.TextAtlas,
@@ -599,10 +600,26 @@ pub const GlesRenderer = struct {
             .video_hole => self.drawVideoHole(bb, &elem.payload.video_hole),
             .glass_panel => self.drawGlassPanel(bb, &elem.payload.glass_panel),
             .qr_code => self.drawQrCode(bb, &elem.payload.qr_code),
+            .caption_sample => self.drawCaptionSample(bb, &elem.payload.caption_sample),
         }
     }
 
     fn drawAmbientBackdrop(self: *GlesRenderer, bb: clay.Clay_BoundingBox, bg: *const custom.AmbientBackdrop) void {
+        self.last_backdrop_mode = bg.mode;
+        if (bg.mode == .monolith) {
+            self.setBlend(false);
+            defer self.setBlend(true);
+            self.useProgram(self.prog_backdrop);
+            self.bindVao(self.quad_vao);
+            setLoc4f(self.loc_backdrop.uRect, bb.x, bb.y, bb.width, bb.height);
+            setLoc1f(self.loc_backdrop.uCrossfade, 1.0);
+            setLoc3f(self.loc_backdrop.uAmbientRgb, 0.0, 0.0, 0.0);
+            setLoc1f(self.loc_backdrop.uMode, @floatFromInt(@intFromEnum(bg.mode)));
+            setLoc1f(self.loc_backdrop.uHeroFrac, 0.0);
+            self.drawTriangles(6);
+            return;
+        }
+
         const curr = self.textures.getOrGenerateRef(bg.curr_key, bg.curr_seed, true, bg.focus_rgb, bg.ambient_rgb);
         const prev = if (bg.prev_key.len > 0 or bg.prev_seed != 0)
             self.textures.getOrGenerateRef(bg.prev_key, bg.prev_seed, true, bg.focus_rgb, bg.ambient_rgb)
@@ -776,7 +793,8 @@ pub const GlesRenderer = struct {
         self.bindVao(self.quad_vao);
         self.bindTexture(0, self.blur_tex[0]);
         setLoc4f(self.loc_glass.uRect, bb.x, bb.y, bb.width, bb.height);
-        setLoc4f(self.loc_glass.uTint, gp.tint[0], gp.tint[1], gp.tint[2], if (self.blur_valid) gp.tint[3] else 1.0);
+        const use_blur = self.blur_valid and self.last_backdrop_mode != .monolith;
+        setLoc4f(self.loc_glass.uTint, gp.tint[0], gp.tint[1], gp.tint[2], if (use_blur) gp.tint[3] else 1.0);
         setLoc1f(self.loc_glass.uAlpha, gp.alpha);
         self.drawTriangles(6);
     }
@@ -1008,6 +1026,226 @@ pub const GlesRenderer = struct {
         setLoc1f(self.loc_sdf_rect.uFillFrac, s.fill_frac);
         setLoc4f(self.loc_sdf_rect.uFillAccent, s.fill_accent[0], s.fill_accent[1], s.fill_accent[2], s.fill_accent[3]);
         self.drawTriangles(6);
+    }
+
+    fn drawCaptionSampleRuns(
+        self: *GlesRenderer,
+        s: *const custom.CaptionSample,
+        tx: f32,
+        ty: f32,
+        box_h: f32,
+        speaker_w: f32,
+        speaker_gap: f32,
+        body_font: u16,
+        body_size: u16,
+        speaker_size: u16,
+        dx: f32,
+        dy: f32,
+        override_col: ?[4]f32,
+    ) void {
+        if (s.speaker.len > 0) {
+            const spk_col = override_col orelse .{ s.speaker_color[0], s.speaker_color[1], s.speaker_color[2], s.speaker_color[3] * s.alpha };
+            self.drawText(s.speaker, tx + dx, ty + dy, box_h, text_mod.FONT_ID_BOLD, speaker_size, 0, spk_col);
+        }
+        const ink_col = override_col orelse .{ s.ink_color[0], s.ink_color[1], s.ink_color[2], s.ink_color[3] * s.alpha };
+        self.drawText(s.text, tx + speaker_w + speaker_gap + dx, ty + dy, box_h, body_font, body_size, 0, ink_col);
+    }
+
+    fn drawCaptionSample(self: *GlesRenderer, bb: clay.Clay_BoundingBox, s: *const custom.CaptionSample) void {
+        const a = s.alpha;
+        if (a <= 0.005) return;
+
+        const is_hc = s.style == .high_contrast;
+        const body_font: u16 = if (is_hc) text_mod.FONT_ID_BOLD else text_mod.FONT_ID_REGULAR;
+        const body_size: u16 = if (is_hc) s.font_size + 2 else s.font_size;
+        const speaker_size: u16 = if (s.speaker_font_size > 0)
+            (if (is_hc) s.speaker_font_size + 2 else s.speaker_font_size)
+        else
+            body_size;
+
+        const speaker_w: f32 = if (s.speaker.len > 0)
+            self.text_atlas.measureText(s.speaker, text_mod.FONT_ID_BOLD, speaker_size, 0).width
+        else
+            0.0;
+        const speaker_gap: f32 = if (s.speaker.len > 0) 8.0 else 0.0;
+        const text_w: f32 = self.text_atlas.measureText(s.text, body_font, body_size, 0).width;
+        const total_w: f32 = speaker_w + speaker_gap + text_w;
+
+        const tile_rad = clay.Clay_CornerRadius{ .topLeft = 10, .topRight = 10, .bottomRight = 10, .bottomLeft = 10 };
+
+        if (s.draw_tile) {
+            // Warm lit filmic tile: shadowed umber top for legible micro-caps header -> bright sunlit
+            // sandstone lower half so Minimal (untouched bright ground + dark hairline edge) and
+            // Cinema (shaded lower scrim + soft halo) separate unmistakably at 10 feet.
+            self.drawSdfRect(bb, .{
+                .col_top = .{ 88.0 / 255.0, 72.0 / 255.0, 56.0 / 255.0, a },
+                .col_bot = .{ 186.0 / 255.0, 165.0 / 255.0, 134.0 / 255.0, a },
+                .radii = tile_rad,
+            });
+
+            // Style-specific atmospheric bottom scrim (zero for Minimal).
+            const scrim_peak: f32 = switch (s.style) {
+                .minimal => 0.0,
+                .cinema => 0.66,
+                .glass, .high_contrast => 0.28,
+            };
+            if (scrim_peak > 0.001) {
+                const start_frac: f32 = if (s.style == .cinema) 0.24 else 0.40;
+                const sy = bb.y + bb.height * start_frac;
+                const scrim_bb = clay.Clay_BoundingBox{
+                    .x = bb.x,
+                    .y = sy,
+                    .width = bb.width,
+                    .height = bb.y + bb.height - sy,
+                };
+                self.drawSdfRect(scrim_bb, .{
+                    .col_top = .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 0.0 },
+                    .col_bot = .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, scrim_peak * a },
+                    .radii = .{ .topLeft = 0, .topRight = 0, .bottomRight = 10, .bottomLeft = 10 },
+                });
+            }
+        }
+
+        const header_h: f32 = if (s.draw_tile and s.tile_label.len > 0) 24.0 else 0.0;
+        const text_box_h: f32 = if (s.draw_tile) @floatFromInt(body_size + 6) else bb.height;
+        const tx: f32 = bb.x + (bb.width - total_w) * 0.5;
+        const ty: f32 = if (s.draw_tile)
+            bb.y + header_h + (bb.height - header_h - text_box_h) * 0.46
+        else
+            bb.y;
+
+        // Tight rounded plates for Glass & High Contrast (matching Android VelvetSubtitleView).
+        if (s.style == .glass or s.style == .high_contrast) {
+            const pad_x: f32 = 12.0;
+            const pad_y: f32 = if (s.draw_tile) 3.0 else 4.0;
+            const p_rad: f32 = 8.0;
+            const plate_bb = clay.Clay_BoundingBox{
+                .x = tx - pad_x,
+                .y = ty - pad_y,
+                .width = total_w + pad_x * 2.0,
+                .height = text_box_h + pad_y * 2.0,
+            };
+            const plate_radii = clay.Clay_CornerRadius{ .topLeft = p_rad, .topRight = p_rad, .bottomRight = p_rad, .bottomLeft = p_rad };
+            if (is_hc) {
+                self.drawSdfRect(plate_bb, .{
+                    .col_top = .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 0.88 * a },
+                    .col_bot = .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 0.88 * a },
+                    .border_col = .{ theme.N_INK[0], theme.N_INK[1], theme.N_INK[2], 0.34 * a },
+                    .border_w = 1.5,
+                    .glow_col = .{ 0.0, 0.0, 0.0 },
+                    .glow_str = 0.34 * a,
+                    .glow_spread = 10.0,
+                    .radii = plate_radii,
+                });
+            } else {
+                const op = s.opacity.alphaScale();
+                const top_a = std.math.clamp(0.56 * op, 0.38, 0.84) * a;
+                const bot_a = std.math.clamp(0.70 * op, 0.48, 0.92) * a;
+                const col_top: [4]f32 = if (s.draw_tile)
+                    .{ 28.0 / 255.0, 23.0 / 255.0, 19.0 / 255.0, top_a }
+                else
+                    .{ 20.0 / 255.0, 17.0 / 255.0, 15.0 / 255.0, top_a };
+                const col_bot: [4]f32 = if (s.draw_tile)
+                    .{ 16.0 / 255.0, 13.0 / 255.0, 11.0 / 255.0, bot_a }
+                else
+                    .{ 20.0 / 255.0, 17.0 / 255.0, 15.0 / 255.0, bot_a };
+                self.drawSdfRect(plate_bb, .{
+                    .col_top = col_top,
+                    .col_bot = col_bot,
+                    .border_col = .{ theme.N_INK[0], theme.N_INK[1], theme.N_INK[2], 0.24 * a },
+                    .border_w = 1.0,
+                    .glow_col = .{ 0.0, 0.0, 0.0 },
+                    .glow_str = 0.32 * a,
+                    .glow_spread = 10.0,
+                    .radii = plate_radii,
+                });
+            }
+        }
+
+        // Authentic text-effect passes (all batched into a single GPU text draw call).
+        switch (s.style) {
+            .minimal => {
+                // 1. Soft directional ambient shadow down-left
+                self.drawCaptionSampleRuns(s, tx, ty, text_box_h, speaker_w, speaker_gap, body_font, body_size, speaker_size, -3.0, 3.0, .{ 0.0, 0.0, 0.0, 0.30 * a });
+                // 2. Directional down-left drop shadow
+                self.drawCaptionSampleRuns(s, tx, ty, text_box_h, speaker_w, speaker_gap, body_font, body_size, speaker_size, -2.0, 2.0, .{ 0.0, 0.0, 0.0, 0.68 * a });
+                self.drawCaptionSampleRuns(s, tx, ty, text_box_h, speaker_w, speaker_gap, body_font, body_size, speaker_size, -1.0, 2.0, .{ 0.0, 0.0, 0.0, 0.52 * a });
+                // 3. Subtle dark obsidian hairline contour (cardinals stronger than diagonals for round joins)
+                const contour_card = [4]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 0.78 * a };
+                const contour_diag = [4]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 0.52 * a };
+                const card_ring = [_][2]f32{ .{ -1.0, 0.0 }, .{ 1.0, 0.0 }, .{ 0.0, -1.0 }, .{ 0.0, 1.0 } };
+                const diag_ring = [_][2]f32{ .{ -1.0, -1.0 }, .{ 1.0, -1.0 }, .{ -1.0, 1.0 }, .{ 1.0, 1.0 } };
+                for (card_ring) |o| {
+                    self.drawCaptionSampleRuns(s, tx, ty, text_box_h, speaker_w, speaker_gap, body_font, body_size, speaker_size, o[0], o[1], contour_card);
+                }
+                for (diag_ring) |o| {
+                    self.drawCaptionSampleRuns(s, tx, ty, text_box_h, speaker_w, speaker_gap, body_font, body_size, speaker_size, o[0], o[1], contour_diag);
+                }
+            },
+            .cinema => {
+                // No contour: wide centered soft diffuse halo + subtle grounding shadow.
+                const outer = [4]f32{ 0.0, 0.0, 0.0, 0.08 * a };
+                const outer_ring = [_][2]f32{
+                    .{ -5.0, 0.0 }, .{ 5.0, 0.0 }, .{ 0.0, -5.0 }, .{ 0.0, 5.0 },
+                    .{ -4.0, -3.0 }, .{ 4.0, -3.0 }, .{ -4.0, 3.0 }, .{ 4.0, 3.0 },
+                    .{ -3.0, -4.0 }, .{ 3.0, -4.0 }, .{ -3.0, 4.0 }, .{ 3.0, 4.0 },
+                };
+                for (outer_ring) |o| {
+                    self.drawCaptionSampleRuns(s, tx, ty, text_box_h, speaker_w, speaker_gap, body_font, body_size, speaker_size, o[0], o[1], outer);
+                }
+                const mid = [4]f32{ 0.0, 0.0, 0.0, 0.14 * a };
+                const mid_ring = [_][2]f32{
+                    .{ -3.0, 0.0 }, .{ 3.0, 0.0 }, .{ 0.0, -3.0 }, .{ 0.0, 3.0 },
+                    .{ -2.0, -2.0 }, .{ 2.0, -2.0 }, .{ -2.0, 2.0 }, .{ 2.0, 2.0 },
+                };
+                for (mid_ring) |o| {
+                    self.drawCaptionSampleRuns(s, tx, ty, text_box_h, speaker_w, speaker_gap, body_font, body_size, speaker_size, o[0], o[1], mid);
+                }
+                self.drawCaptionSampleRuns(s, tx, ty, text_box_h, speaker_w, speaker_gap, body_font, body_size, speaker_size, 0.0, 1.0, .{ 0.0, 0.0, 0.0, 0.44 * a });
+            },
+            .glass => {
+                self.drawCaptionSampleRuns(s, tx, ty, text_box_h, speaker_w, speaker_gap, body_font, body_size, speaker_size, 0.0, 1.0, .{ 0.0, 0.0, 0.0, 0.46 * a });
+            },
+            .high_contrast => {},
+        }
+        // Crisp foreground ink pass on top.
+        self.drawCaptionSampleRuns(s, tx, ty, text_box_h, speaker_w, speaker_gap, body_font, body_size, speaker_size, 0.0, 0.0, null);
+
+        // Tile header micro-caps label + optional right note.
+        if (s.draw_tile) {
+            if (s.tile_label.len > 0) {
+                const label_font = theme.tracked(theme.FONT_BOLD, 16, 0.11);
+                const label_col: [4]f32 = if (s.selected)
+                    .{ theme.N_ACCENT[0], theme.N_ACCENT[1], theme.N_ACCENT[2], a }
+                else
+                    .{ theme.N_INK[0], theme.N_INK[1], theme.N_INK[2], 0.80 * a };
+                self.drawText(s.tile_label, bb.x + 12.0, bb.y + 6.0, 20.0, label_font, 16, 0, label_col);
+            }
+            if (s.tile_note.len > 0) {
+                const note_w = self.text_atlas.measureText(s.tile_note, text_mod.FONT_ID_REGULAR, 18, 0).width;
+                const note_col = [4]f32{ theme.N_INK[0], theme.N_INK[1], theme.N_INK[2], 0.76 * a };
+                self.drawText(s.tile_note, bb.x + bb.width - 12.0 - note_w, bb.y + 5.0, 20.0, text_mod.FONT_ID_REGULAR, 18, 0, note_col);
+            }
+            self.flushText();
+
+            // Outer selection ring / quiet hairline border drawn last so scrim never bleeds over it.
+            if (s.selected) {
+                self.drawSdfRect(bb, .{
+                    .border_col = .{ theme.N_ACCENT[0], theme.N_ACCENT[1], theme.N_ACCENT[2], 0.86 * a },
+                    .border_w = 1.5,
+                    .glow_col = theme.RGB_ACCENT,
+                    .glow_str = 0.12 * a,
+                    .glow_spread = 8.0,
+                    .radii = tile_rad,
+                });
+            } else {
+                self.drawSdfRect(bb, .{
+                    .border_col = .{ theme.N_INK[0], theme.N_INK[1], theme.N_INK[2], 0.18 * a },
+                    .border_w = 1.0,
+                    .radii = tile_rad,
+                });
+            }
+        }
     }
 
     fn drawText(
