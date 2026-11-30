@@ -23,9 +23,7 @@ velvet.db-*
 data/
 cache/
 
-# Design engine scratch captures (referenced via .local-design/design/velvet/media when needed)
-.local-design/design/*/media/*.mp4
-.local-design/design/*/*.lock
+# Local design / agent scratch
 
 # OS / Editor
 .DS_Store

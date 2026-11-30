@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -235,6 +236,38 @@ class MainActivity :
         )
     }
 
+    /** Progressive tap-skip + hold-scrub tracker for fallback canvas / legacy native libs. */
+    private val fallbackSeek by lazy {
+        ProgressiveSeekTracker(
+            schedule = { task, delay -> main.postDelayed(task, delay) },
+            cancel = { main.removeCallbacks(it) },
+            baseStepSecs = { seekStepSecs.toInt() },
+            positionAndDuration = {
+                val snap = playback.snapshot()
+                snap.positionSecs to snap.durationSecs
+            },
+            onPreview = { targetSecs, deltaLabel ->
+                touchOsd()
+                updateFallback {
+                    it.copy(
+                        osdVisible = true,
+                        pendingSkipLabel = deltaLabel,
+                        pendingSkipPositionSecs = targetSecs,
+                    )
+                }
+            },
+            onCommit = { targetSecs ->
+                touchOsd()
+                playback.seekTo(targetSecs)
+            },
+            onCleared = {
+                updateFallback {
+                    it.copy(pendingSkipLabel = null, pendingSkipPositionSecs = null)
+                }
+            },
+        )
+    }
+
     private val ticker = object : Runnable {
         override fun run() {
             syncPlayback()
@@ -327,6 +360,7 @@ class MainActivity :
     override fun onPause() {
         resumed = false
         select.reset()
+        fallbackSeek.reset()
         endTrailer() // an audible trailer must not carry on behind another window
         playback.pause()
         engineView?.onPause()
@@ -363,7 +397,12 @@ class MainActivity :
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemBars() else select.reset()
+        if (hasFocus) {
+            hideSystemBars()
+        } else {
+            select.reset()
+            fallbackSeek.reset()
+        }
     }
 
     // ---- Setup ----------------------------------------------------------------------------
@@ -453,7 +492,11 @@ class MainActivity :
             if (profile.supportsDolbyVision) add("DV")
             if (profile.supportsHdr10) add("HDR10")
         }.joinToString(" · ").ifEmpty { "H.264" }
-        val maxRes = if (profile.maxHeight >= 2160) "4K" else "${profile.maxHeight}p"
+        val maxRes = when {
+            profile.maxHeight >= 4320 -> "8K"
+            profile.maxHeight >= 2160 -> "4K"
+            else -> "${profile.maxHeight}p"
+        }
         return JSONObject()
             .put("audio_output", pb.audioOutput.wire)
             .put("resolved_audio_output", profile.audioOutput.wire)
@@ -583,7 +626,27 @@ class MainActivity :
         return DeviceProfiles.resolve(
             Build.MODEL.orEmpty(), Build.DEVICE.orEmpty(), deviceId, ::probeCodecs,
             prefs.getString(PREF_AUDIO_OUTPUT, null),
+            displayModes = ::probeDisplayModes,
         )
+    }
+
+    private fun profileDisplay(): Display? =
+        getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+
+    private fun probeDisplayModes(): List<DisplayResolution> {
+        val display = profileDisplay() ?: return emptyList()
+        // A TV can expose a 4K mode even when its UI runs at 1080p.
+        val supportedModes = display.supportedModes.orEmpty()
+        val activeMode = try {
+            display.mode
+        } catch (_: IllegalStateException) {
+            // Android can fail to look up the active mode ID. The advertised modes still help.
+            null
+        }
+        return buildList {
+            for (mode in supportedModes) add(DisplayResolution(mode.physicalWidth, mode.physicalHeight))
+            if (activeMode != null) add(DisplayResolution(activeMode.physicalWidth, activeMode.physicalHeight))
+        }
     }
 
     private fun probeCodecs(): CodecSupport {
@@ -593,12 +656,17 @@ class MainActivity :
             .map { it.lowercase() }
             .toSet()
         @Suppress("DEPRECATION")
-        val hdrTypes = windowManager.defaultDisplay.hdrCapabilities?.supportedHdrTypes ?: IntArray(0)
+        val hdrTypes = try {
+            profileDisplay()?.hdrCapabilities?.supportedHdrTypes
+        } catch (_: IllegalStateException) {
+            // Android can consult the active mode when reading HDR capabilities.
+            null
+        }
         return CodecSupport(
             hevc = MediaFormat.MIMETYPE_VIDEO_HEVC in types,
             av1 = "video/av01" in types,
             dolbyVision = "video/dolby-vision" in types,
-            hdr10 = Display.HdrCapabilities.HDR_TYPE_HDR10 in hdrTypes,
+            hdr10 = hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true,
         )
     }
 
@@ -879,11 +947,11 @@ class MainActivity :
         val firstDown = down && event.repeatCount == 0
         when (key) {
             RemoteKey.SELECT -> if (down) select.down(event.repeatCount) else select.up(event.isCanceled)
-            // Arrows auto-repeat for fast scrolling.
-            RemoteKey.UP -> if (down) onInput(DpadAction.UP)
-            RemoteKey.DOWN -> if (down) onInput(DpadAction.DOWN)
-            RemoteKey.LEFT -> if (down) onInput(DpadAction.LEFT)
-            RemoteKey.RIGHT -> if (down) onInput(DpadAction.RIGHT)
+            // Arrows auto-repeat for fast scrolling; during playback, taps climb progressive skip steps while holds scrub steadily.
+            RemoteKey.UP -> if (down) onInput(DpadAction.UP, repeat = event.repeatCount > 0)
+            RemoteKey.DOWN -> if (down) onInput(DpadAction.DOWN, repeat = event.repeatCount > 0)
+            RemoteKey.LEFT -> if (down) onInput(DpadAction.LEFT, repeat = event.repeatCount > 0) else fallbackSeek.clearHoldAnchor()
+            RemoteKey.RIGHT -> if (down) onInput(DpadAction.RIGHT, repeat = event.repeatCount > 0) else fallbackSeek.clearHoldAnchor()
             // Act on release so the matching key-up cannot leak to whatever shows next.
             RemoteKey.BACK -> if (down) {
                 if (firstDown) backPressSeen = true
@@ -896,6 +964,7 @@ class MainActivity :
             RemoteKey.PLAY_PAUSE -> if (firstDown) {
                 if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
                     touchOsd()
+                    fallbackSeek.commit()
                     playback.toggle()
                 } else {
                     onInput(DpadAction.PLAY_PAUSE)
@@ -904,6 +973,7 @@ class MainActivity :
             RemoteKey.PLAY -> if (firstDown) {
                 if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
                     touchOsd()
+                    fallbackSeek.commit()
                     playback.play()
                 } else {
                     onInput(DpadAction.PLAY_PAUSE)
@@ -911,20 +981,33 @@ class MainActivity :
             }
             RemoteKey.PAUSE -> if (firstDown) {
                 touchOsd()
+                fallbackSeek.commit()
                 playback.pause()
             }
             RemoteKey.STOP -> if (firstDown) stopEverything()
-            // Holding scrubs, but not at the raw key-repeat rate.
-            RemoteKey.FAST_FORWARD -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(seekStepSecs)
-            RemoteKey.REWIND -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(-seekStepSecs)
+            // Taps climb the progressive skip ladder; holding scrubs steadily (throttled by SCRUB_REPEAT_STRIDE).
+            RemoteKey.FAST_FORWARD -> if (down) {
+                if (event.repeatCount == 0 || event.repeatCount % SCRUB_REPEAT_STRIDE == 0) {
+                    onSeekKey(1, repeat = event.repeatCount > 0)
+                }
+            } else {
+                fallbackSeek.clearHoldAnchor()
+            }
+            RemoteKey.REWIND -> if (down) {
+                if (event.repeatCount == 0 || event.repeatCount % SCRUB_REPEAT_STRIDE == 0) {
+                    onSeekKey(-1, repeat = event.repeatCount > 0)
+                }
+            } else {
+                fallbackSeek.clearHoldAnchor()
+            }
         }
         return true
     }
 
     /** One path for the physical remote and the phone remote. */
-    private fun onInput(action: DpadAction) {
+    private fun onInput(action: DpadAction, repeat: Boolean = false) {
         val fallbackOsdVisible = playback.mode == VelvetPlaybackController.Mode.MEDIA &&
-            (playback.snapshot().paused || SystemClock.elapsedRealtime() - lastInputAt < OSD_MS)
+            (playback.snapshot().paused || fallbackSeek.isActive || SystemClock.elapsedRealtime() - lastInputAt < OSD_MS)
         if (action != DpadAction.BACK) touchOsd()
         updateFallback { it.copy(lastInput = action.wire.replace('_', ' ')) }
         if (action == DpadAction.TRAILER) trailerKeyAt = SystemClock.elapsedRealtime()
@@ -948,7 +1031,10 @@ class MainActivity :
 
         if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
             when {
-                action == DpadAction.PLAY_PAUSE -> playback.toggle()
+                action == DpadAction.PLAY_PAUSE -> {
+                    fallbackSeek.commit()
+                    playback.toggle()
+                }
                 action == DpadAction.BACK && sourcePickerOpen -> {
                     sourcePickerOpen = false
                     pickerMayBeOpen = false
@@ -961,6 +1047,7 @@ class MainActivity :
                 }
                 action == DpadAction.BACK -> {
                     if (fallbackOsdVisible) {
+                        fallbackSeek.commit()
                         lastInputAt = Long.MIN_VALUE / 2
                         clearTrackNote()
                         if (playback.snapshot().paused) playback.play()
@@ -971,9 +1058,9 @@ class MainActivity :
                 }
                 view != null -> {
                     if (action != DpadAction.BACK) syncPlayback()
-                    view.sendDpad(action)
+                    view.sendDpad(action, repeat)
                 }
-                else -> fallbackPlaybackInput(action)
+                else -> fallbackPlaybackInput(action, repeat)
             }
             return
         }
@@ -985,7 +1072,7 @@ class MainActivity :
         }
         if (view != null) {
             if (action == DpadAction.BACK) pickerMayBeOpen = false
-            view.sendDpad(action)
+            view.sendDpad(action, repeat)
             return
         }
         when (action) {
@@ -996,20 +1083,29 @@ class MainActivity :
         }
     }
 
-    private fun fallbackPlaybackInput(action: DpadAction) {
+    private fun fallbackPlaybackInput(action: DpadAction, repeat: Boolean) {
         when (action) {
-            DpadAction.SELECT -> playback.toggle()
-            DpadAction.LEFT -> playback.seekBy(-seekStepSecs)
-            DpadAction.RIGHT -> playback.seekBy(seekStepSecs)
+            DpadAction.SELECT -> {
+                fallbackSeek.commit()
+                playback.toggle()
+            }
+            DpadAction.LEFT -> if (repeat) fallbackSeek.holdRepeat(-1) else fallbackSeek.tap(-1)
+            DpadAction.RIGHT -> if (repeat) fallbackSeek.holdRepeat(1) else fallbackSeek.tap(1)
             DpadAction.UP -> cycleAudio()
             DpadAction.DOWN -> cycleSubtitle()
             else -> Unit
         }
     }
 
-    private fun skip(deltaSecs: Double) {
+    private fun onSeekKey(direction: Int, repeat: Boolean) {
+        if (playback.mode != VelvetPlaybackController.Mode.MEDIA) return
         touchOsd()
-        playback.seekBy(deltaSecs)
+        val view = engine
+        if (view != null && view.sendSeekInput(direction, repeat)) {
+            syncPlayback()
+            return
+        }
+        if (repeat) fallbackSeek.holdRepeat(direction) else fallbackSeek.tap(direction)
     }
 
     private fun touchOsd() {
@@ -1017,6 +1113,7 @@ class MainActivity :
     }
 
     private fun stopEverything() {
+        fallbackSeek.reset()
         cancelForStop()
         playback.stop()
     }
@@ -1183,12 +1280,12 @@ class MainActivity :
     }
 
     private fun applyPlaybackSettings(updated: PlaybackSettings) {
-        val previousAudio = profile.audioOutput
+        val previousProfile = profile
         savePlaybackSettings(updated)
         seekStepSecs = updated.seekStep.secs.toDouble()
         profile = buildProfile()
-        if (profile.audioOutput != previousAudio) {
-            brain.updateProfile(profile)
+        if (profile != previousProfile) brain.updateProfile(profile)
+        if (profile.audioOutput != previousProfile.audioOutput) {
             updateFallback {
                 it.copy(deviceLine = "${profile.name} · ${profile.model} · ${profile.audioOutput.label} · ${profile.deviceId}")
             }
@@ -1364,7 +1461,7 @@ class MainActivity :
 
     override fun onRemoteCommand(command: RemoteCommand) {
         when (command) {
-            is RemoteCommand.Dpad -> onInput(command.action)
+            is RemoteCommand.Dpad -> onInput(command.action, command.repeat)
             is RemoteCommand.PlayMedia ->
                 playMedia(command.mediaId, command.season, command.episode, command.streamId)
             is RemoteCommand.SearchText -> search(command.query)

@@ -1,0 +1,108 @@
+# Contributing to Velvet
+
+Thanks for wanting to work on Velvet. The codebase spans a few languages, **but you only need the toolchain for the layer you're editing** — you don't need Android NDK to fix a brain endpoint, and you don't need MoonBit or Goose to tweak the TV UI.
+
+---
+
+## Repository Map
+
+| Path | Stack | What it owns |
+| :--- | :--- | :--- |
+| `crates/velvet-proto` | Rust | Canonical HTTP/WS wire structs, device profiles, and network helpers |
+| `crates/velvet-ranker` | Rust + C (Goose) | Zero-allocation release title parser and optical/HDR/codec stream scorer |
+| `crates/velvet-db` | Rust (Turso 0.8) | Embedded async database for watch progress, warm rails, palettes, devices, and tokens |
+| `crates/velvet-artwork` | Rust | Pre-sized artwork cache (JPEG q84 opaque + WebP clearlogo) and adaptive focus RGB extraction |
+| `crates/velvet-plugins` | Rust (Wasmtime 51) | Component Model plugin host, capability-gated HTTP, `auth-slot` injection, SSRF guards |
+| `crates/velvet-mcp` | Rust | Stdio MCP server exposing safe setup, diagnostics, and playback tools |
+| `crates/velvet-brain` | Rust (Axum) | Control plane on `:7420`, background warming, trailers, CLI, mDNS, `/ws/remote`, `/remote` |
+| `plugins/` | MoonBit → WIT | 7 provider plugins (`tmdb`, `trakt`, `torrentio`, `comet`, `torz`, `premiumize`, `realdebrid`) + 2 test fixtures (`fixtures/sandbox-probe`, `fixtures/spin`) |
+| `client-tv/engine` | Zig + Clay + GLES 3.2 | TV cinema UI engine, build-time pre-baked LZ4 font atlas, shader binary cache, headless EGL simulator |
+| `client-tv/android` | Kotlin + Media3 | Zero-GMS Android TV / Fire TV shell, JNI bridge, zero-copy `SurfaceView`, Projection Glass subtitles |
+| `web-remote/` | Vanilla HTML/CSS/JS | Self-hosted zero-install companion PWA and `/remote#setup` wizard |
+| `assets/brand/` | SVG / PNG | Parted Curtain brand identity assets and usage rules |
+
+---
+
+## Prerequisites (Only Install What You Touch)
+
+- **Rust workspace (`crates/`):**
+  - Rust `>= 1.97` (edition 2024; CI pins `1.99` because `wasmtime` 51 requires `>= 1.97`).
+  - A host C compiler (`cc`) for compiling `crates/velvet-ranker`.
+  - **Goose is NOT required** unless you are editing [`crates/velvet-ranker/goose/ranker.goose`](crates/velvet-ranker/goose/ranker.goose). The emitted C kernel ([`crates/velvet-ranker/generated/ranker_goose.c`](crates/velvet-ranker/generated/ranker_goose.c)) is checked in and compiled directly by `cc`. See [`crates/velvet-ranker/goose/BUILD.md`](crates/velvet-ranker/goose/BUILD.md) for regeneration steps.
+- **TV UI engine (`client-tv/engine`):**
+  - Zig `0.14.1`.
+  - On Linux, `libegl-dev` and `libgles-dev` (or distro equivalents) are only needed for `zig build` and the headless `velvet-sim` simulator (`zig build test` is GL-free).
+  - Android NDK `27.2.12479018` (or another NDK under `ANDROID_HOME/ndk/`) is only required when cross-compiling `zig build android-armv7` or `zig build android-arm64`.
+- **Android TV / Fire TV shell (`client-tv/android`):**
+  - JDK 17.
+  - Android SDK with `platforms;android-34`, `build-tools;34.0.0`, and `ndk;27.2.12479018`.
+  - **Zero-GMS rule:** Never introduce `com.google.android.gms` or `com.google.firebase` dependencies (directly or transitively). Velvet must run identically on Fire OS and de-Googled Android TV builds.
+- **Provider plugins (`plugins/`):**
+  - `moon`, `wit-bindgen` (with MoonBit support), and `wasm-tools`. Exact pinned versions and SHA-256 digests are kept in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/release.yml`](.github/workflows/release.yml).
+- **Web Remote (`web-remote/`):**
+  - No build step and no npm dependencies. Edit HTML, CSS, or JS directly and reload `/remote`.
+
+---
+
+## Running Tests Locally
+
+Run the checks that cover the layers you modified:
+
+```bash
+# Tiered local verification (fast PR gate vs full suite with compiled plugins + Android ABIs)
+./scripts/verify.sh --tier1
+./scripts/verify.sh --tier2
+
+# Or run individual stacks:
+# Rust workspace lint + tests (requires compiled plugins; set VELVET_SKIP_PLUGINS=1 to skip Wasm host tests)
+./plugins/build.sh && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
+
+# Zig TV engine unit tests (GL-free) + headless 1920x1080 EGL simulator (no TV hardware needed)
+(cd client-tv/engine && zig build test && zig build && ./zig-out/bin/velvet-sim --output-dir /tmp/velvet-sim-out)
+
+# Android TV / Fire TV shell unit tests + lint
+(cd client-tv/android && ./gradlew testDebugUnitTest lintDebug)
+```
+
+### Using `velvet-sim` Without TV Hardware
+
+`velvet-sim` renders every major TV surface (Continue Watching, Browse, Drawer, Genres, Series/Episodes, Detail, Source Picker, Playback OSD, Search, Settings tabs, and Phone Pairing QR) at 1920×1080 into `zig-out/sim-captures` (or `--output-dir`) and runs frame-status, Clay headroom, and EGL context-recreation assertions. Useful flags:
+
+- `--output-dir <dir>` — destination directory for captured PNGs.
+- `--real-art <dir>` — render using real artwork fixtures from `<dir>` instead of procedural stills.
+- `--preload-atlas` — verify the background font-atlas preload path used on Android startup.
+
+---
+
+## Writing a WIT Provider Plugin
+
+Every catalog, scraper, and Debrid integration is a WebAssembly Component targeting [`wit/velvet-provider.wit`](wit/velvet-provider.wit). Start with:
+
+- [`docs/PLUGINS.md`](docs/PLUGINS.md) — capability boundary, 4-way `auth-slot` credential injection, SSRF rules, and host limits.
+- [`plugins/README.md`](plugins/README.md) — MoonBit build flow, `plugins/common/` helpers, and wiring a new plugin into `plugins/build.sh`.
+
+Plugins never touch raw API keys, raw sockets, or the filesystem. Tag authenticated requests with a named `auth-slot`, declare the exact upstream hostnames in `meta().allowed-hosts`, and add tests covering hostile inputs.
+
+---
+
+## Design & Brand Rules
+
+If you're changing TV UI, subtitles, launcher assets, or Web Remote styling, read:
+
+- [`docs/BRAND-LANGUAGE.md`](docs/BRAND-LANGUAGE.md) — palette tokens, typography, materials, motion, and surface playbooks.
+- [`assets/brand/BRAND.md`](assets/brand/BRAND.md) — Parted Curtain identity rules.
+
+Two hard rules:
+1. **Either/Or mark rule:** Use either the lowercase `velvet` wordmark OR the standalone Parted Curtain `V` mark on a given surface — never both together.
+2. **Keep chrome quiet:** Never use neon colors or Theatrical Oxblood (`#5C1420`) inside in-app UI chrome. Oxblood is reserved strictly for external brand surfaces (app icon, TV launcher banner, title cards).
+
+---
+
+## Hygiene & Secrets
+
+Never commit credentials, local databases, personal LAN IPs, or scratch simulator renders. The following are gitignored and should stay local:
+
+- `secrets.toml`, `.env`, `*.local.toml`
+- `velvet.db`, `velvet.db-*`, `*.db-shm`, `*.db-wal`, `data/`, `cache/`
+
+If you find a security issue, please follow [`SECURITY.md`](SECURITY.md) instead of opening a public issue or pull request.

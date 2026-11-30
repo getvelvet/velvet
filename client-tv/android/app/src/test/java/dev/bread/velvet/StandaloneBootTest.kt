@@ -37,7 +37,6 @@ import java.util.concurrent.CopyOnWriteArrayList
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], qualifiers = "w960dp-h540dp-land-xhdpi")
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class StandaloneBootTest {
     private val server = MockWebServer()
     private val identity = TestBrainIdentity()
@@ -161,6 +160,7 @@ class StandaloneBootTest {
     }
 
     private fun snapshot(view: View, name: String) {
+        if (System.getProperty("velvet.dumpRenders") != "true") return
         val bitmap = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
         view.measure(
             View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY),

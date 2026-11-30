@@ -289,7 +289,7 @@ enum class PlaybackAction(val wire: String) {
 
 /** The subset of `velvet_proto::RemoteEvent` a TV acts on. */
 sealed interface RemoteCommand {
-    data class Dpad(val action: DpadAction) : RemoteCommand
+    data class Dpad(val action: DpadAction, val repeat: Boolean = false) : RemoteCommand
     data class PlayMedia(
         val mediaId: String,
         val season: Int?,
@@ -306,7 +306,7 @@ sealed interface RemoteCommand {
             val o = parseObject(json) ?: return null
             if (o.str("target_device_id") != deviceId) return null
             return when (o.str("type")) {
-                "dpad" -> DpadAction.fromWire(o.str("action"))?.let { Dpad(it) }
+                "dpad" -> DpadAction.fromWire(o.str("action"))?.let { Dpad(it, o.optBoolean("repeat", false)) }
                 "play_media" -> o.str("media_id")?.let {
                     PlayMedia(it, o.intOrNull("season"), o.intOrNull("episode"), o.str("stream_id"))
                 }

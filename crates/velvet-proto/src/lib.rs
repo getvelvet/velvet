@@ -88,14 +88,17 @@ pub mod net {
                     || v6.is_multicast()
                     || (seg[0] & 0xfe00) == 0xfc00 // Unique local (fc00::/7)
                     || (seg[0] & 0xffc0) == 0xfe80 // Link local (fe80::/10)
+                    || (seg[0] & 0xffc0) == 0xfec0 // Deprecated site-local (fec0::/10)
                     || (seg[0] == 0
                         && seg[1] == 0
                         && seg[2] == 0
                         && seg[3] == 0
                         && seg[4] == 0
                         && seg[5] == 0) // Deprecated IPv4-compatible (::/96)
-                    || (seg[0] == 0x64 && seg[1] == 0xff9b) // NAT64 well-known prefix
-                    || (seg[0] == 0x2001 && seg[1] == 0x0db8)) // Documentation
+                    || (seg[0] == 0x0064 && seg[1] == 0xff9b) // NAT64 (64:ff9b::/96 and 64:ff9b:1::/48)
+                    || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // Discard-only (100::/64)
+                    || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0) // Benchmarking (2001:2::/48)
+                    || (seg[0] == 0x2001 && seg[1] == 0x0db8)) // Documentation (2001:db8::/32)
             }
         }
     }
@@ -287,6 +290,9 @@ pub struct DeviceProfile {
     pub supports_hevc: bool,
     pub supports_av1: bool,
     pub supports_dolby_vision: bool,
+    /// Can decode and composite the Profile 7 Full Enhancement Layer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_dv_fel: bool,
     pub supports_hdr10: bool,
     pub audio_output: AudioOutputProfile,
     /// Preferred max bitrate in Mbps (e.g. 60 for Wi-Fi 5GHz living room)
@@ -316,6 +322,7 @@ impl DeviceProfile {
             supports_hevc: true,
             supports_av1: true,
             supports_dolby_vision: true,
+            supports_dv_fel: false,
             supports_hdr10: true,
             audio_output: AudioOutputProfile::OpticalSpdif,
             max_bitrate_mbps: 65,
@@ -332,6 +339,7 @@ impl DeviceProfile {
             supports_hevc: true,
             supports_av1: false,
             supports_dolby_vision: true,
+            supports_dv_fel: false,
             supports_hdr10: true,
             audio_output: AudioOutputProfile::OpticalSpdif,
             max_bitrate_mbps: 65,
@@ -371,11 +379,29 @@ pub enum OpticalAudioBadge {
     Unknown,
 }
 
+/// Dolby Vision profile or enhancement-layer evidence from release naming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DolbyVisionProfile {
+    Profile5,
+    /// Profile 7 with an unspecified enhancement layer.
+    Profile7,
+    Profile8,
+    Fel,
+    Mel,
+    /// A DV hybrid with no explicit profile number.
+    Hybrid,
+    /// A DV remux without an explicit profile or enhancement-layer tag.
+    LikelyProfile7,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ParsedRelease {
     pub resolution: u16, // 2160, 1080, 720, 480
     pub codec: String,   // "HEVC", "AV1", "AVC", "UNKNOWN"
     pub hdr: String,     // "DV", "DV+HDR10", "HDR10+", "HDR10", "HLG", "SDR"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dv_profile: Option<DolbyVisionProfile>,
     pub audio: String,   // "AC3", "DTS", "EAC3", "TRUEHD", "AAC", "PCM", "UNKNOWN"
     pub channels: String, // "5.1", "7.1", "2.0", ""
     pub is_remux: bool,
@@ -433,6 +459,9 @@ pub enum RemoteEvent {
     Dpad {
         target_device_id: String,
         action: DpadAction,
+        /// True for auto-repeat events while a button/key is held down (continuous hold-to-scrub).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        repeat: bool,
     },
     PlayMedia {
         target_device_id: String,
@@ -585,6 +614,115 @@ pub struct DiagnosticsReport {
     pub slots: Vec<ProviderSlotStatus>,
     pub devices: Vec<ConnectedDeviceSummary>,
     pub recent_resolves: Vec<ResolveTrace>,
+    /// Whether the bundled public scraper plugins run (`[scrapers] builtin`).
+    #[serde(default = "default_true")]
+    pub builtin_scrapers: bool,
+    /// User-configured Stremio addons (display-safe view, never the URL).
+    #[serde(default)]
+    pub addons: Vec<AddonInfo>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Display-safe view of a user-configured Stremio-protocol scraper addon.
+///
+/// Addon URLs routinely embed debrid API keys or private config blobs in the
+/// path, so this never carries the path, query, or any token: only the id,
+/// the user's label, and the `scheme://host[:port]` origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddonInfo {
+    pub id: String,
+    pub name: String,
+    /// `scheme://host[:port]`, or `None` when the configured URL is invalid.
+    pub origin: Option<String>,
+    /// Host-only opt-in that lets the addon reach LAN/loopback addresses.
+    pub private_network: bool,
+    /// Configured through `VELVET_ADDON_*` environment variables.
+    pub from_env: bool,
+    /// Only the brain host can change it (private-network or env addons).
+    pub managed_on_host: bool,
+    pub timeout_ms: u64,
+    pub status: ProviderStatus,
+    /// Fixed description of a configuration problem; never echoes the URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupAddonsResponse {
+    pub builtin_scrapers: bool,
+    pub max_addons: usize,
+    pub addons: Vec<AddonInfo>,
+}
+
+/// Create, update, or remove a custom addon. `url` is a secret: it is stored
+/// in `secrets.toml` and never returned by any endpoint.
+#[derive(Default, Deserialize, Serialize)]
+pub struct SetupAddonUpdateRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default = "default_true")]
+    pub validate: bool,
+    #[serde(default = "default_persist")]
+    pub persist: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupAddonUpdateResponse {
+    pub id: String,
+    pub addon: Option<AddonInfo>,
+    pub removed: bool,
+    pub persisted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validated: Option<bool>,
+    /// Non-fatal advice, e.g. none of the sampled streams are playable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Check a configured addon (`id`) or a candidate URL (`url`, a secret)
+/// by fetching its `manifest.json`.
+#[derive(Default, Deserialize, Serialize)]
+pub struct SetupAddonValidateRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupAddonValidateResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub valid: bool,
+    pub status: ProviderStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// Sanitized `name` from the addon manifest, to prefill a label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_name: Option<String>,
+    /// Streams in a sample scrape of a well-known title, and how many of
+    /// them are torrents (resolved by Velvet's debrid plugins).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_streams: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_torrents: Option<usize>,
+    /// Debrid-mode playback links in the sample (played through the brain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_links: Option<usize>,
+    /// Non-fatal advice, e.g. none of the sampled streams are playable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -717,7 +855,59 @@ pub struct DeviceProfilePatchRequest {
     pub supports_hevc: Option<bool>,
     pub supports_av1: Option<bool>,
     pub supports_dolby_vision: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_dv_fel: Option<bool>,
     pub supports_hdr10: Option<bool>,
     pub audio_output: Option<AudioOutputProfile>,
     pub max_bitrate_mbps: Option<u16>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[derive(Deserialize)]
+    struct SsrfVectors {
+        public: Vec<String>,
+        non_public: Vec<String>,
+    }
+
+    #[test]
+    fn shared_ssrf_vectors_match_is_public_ip() {
+        let raw = include_str!("../../../testdata/ssrf-vectors.json");
+        let vectors: SsrfVectors = serde_json::from_str(raw).unwrap();
+        for addr in &vectors.public {
+            let ip: IpAddr = addr.parse().unwrap_or_else(|e| panic!("bad ip {addr}: {e}"));
+            assert!(net::is_public_ip(ip), "expected public IP: {addr}");
+        }
+        for addr in &vectors.non_public {
+            let ip: IpAddr = addr.parse().unwrap_or_else(|e| panic!("bad ip {addr}: {e}"));
+            assert!(!net::is_public_ip(ip), "expected non-public IP: {addr}");
+        }
+    }
+
+    fn assert_round_trip<T: Serialize + for<'de> Deserialize<'de>>(name: &str, raw: &str) {
+        let expected: serde_json::Value =
+            serde_json::from_str(raw).unwrap_or_else(|e| panic!("{name}: invalid fixture JSON: {e}"));
+        let parsed: T = serde_json::from_value(expected.clone())
+            .unwrap_or_else(|e| panic!("{name}: failed to deserialize: {e}"));
+        let actual = serde_json::to_value(&parsed)
+            .unwrap_or_else(|e| panic!("{name}: failed to re-serialize: {e}"));
+        assert_eq!(actual, expected, "{name}: wire contract drifted");
+    }
+
+    #[test]
+    fn canonical_wire_contract_goldens_round_trip() {
+        assert_round_trip::<HomeSnapshot>("home.json", include_str!("../../../testdata/contract/home.json"));
+        assert_round_trip::<FeedPageResponse>("feed.json", include_str!("../../../testdata/contract/feed.json"));
+        assert_round_trip::<SeriesDetailResponse>("series.json", include_str!("../../../testdata/contract/series.json"));
+        assert_round_trip::<StreamResolveResponse>("streams.json", include_str!("../../../testdata/contract/streams.json"));
+        assert_round_trip::<PairingInfo>("pairing.json", include_str!("../../../testdata/contract/pairing.json"));
+        assert_round_trip::<DeviceTelemetry>("telemetry.json", include_str!("../../../testdata/contract/telemetry.json"));
+        assert_round_trip::<Vec<RemoteEvent>>(
+            "remote_events.json",
+            include_str!("../../../testdata/contract/remote_events.json"),
+        );
+    }
 }

@@ -31,6 +31,11 @@ Credentials reach the brain through exactly two channels, both of which keep the
 | --- | --- | --- |
 | OAuth device code (`realdebrid`, `trakt`) | User approves on the provider's site with a short code | `velvet-brain auth <provider> --json` |
 | API key (`tmdb`, `premiumize`, `torbox`, `alldebrid`, `mdblist`) | User pastes into the brain's own web page | `velvet-brain setup-url --json` → `/remote#setup?token=…` (token in the `#` fragment only) |
+| Custom Stremio addon URL (AIOStreams, Comet, MediaFusion, Torrentio) | Same web page ("Stream sources"), or the user runs `velvet-brain addon add <id>` and pastes into its hidden prompt | `velvet-brain setup-url --json` |
+
+Addon URLs are credentials too: they embed debrid keys in the path. Never ask for one, never run
+`addon add` with a URL you were given, and never echo one back. `doctor` reports each addon by id,
+label, origin, and status, which is all you need.
 
 Also:
 
@@ -87,29 +92,34 @@ Pick **one** install path:
 | Linux x86_64 / arm64 with Docker running | **Docker Compose** (host networking) | Isolated, one-command upgrades, mDNS works |
 | Linux x86_64 / arm64 without Docker | **Prebuilt binary** + systemd user service | Small, no daemon |
 | macOS Apple silicon | **Prebuilt binary** + launchd | Docker Desktop can't pass mDNS to the LAN, so TVs wouldn't auto-discover |
-| Windows | Docker Desktop with `ports: ["7420:7420"]`, or the Linux binary inside WSL2 | No native build; TVs need the brain URL entered once |
+| Windows | Docker Desktop with `ports: ["7420:7420"]`, or the Linux binary inside WSL2 | No native build; provision TVs over ADB with `velvet-brain tv sideload <tv-ip> --brain-url ...` |
 | Intel Mac, 32-bit ARM | Build from source (ask first) | No prebuilt binary |
 
 ### 1a. Prebuilt binary (Linux / macOS)
 
 ```bash
-case "$(uname -sm)" in
-  "Linux x86_64")  target=x86_64-unknown-linux-gnu ;;
-  "Linux aarch64") target=aarch64-unknown-linux-gnu ;;
-  "Darwin arm64")  target=aarch64-apple-darwin ;;
-  *) echo "no prebuilt binary for $(uname -sm)"; exit 1 ;;
-esac
-base=https://github.com/0xBreadguy/velvet/releases/latest/download
-tmp="$(mktemp -d)" && cd "$tmp"
-curl -fsSLO "$base/velvet-brain-$target.tar.gz"
-curl -fsSLO "$base/SHA256SUMS.txt"
-grep " velvet-brain-$target.tar.gz\$" SHA256SUMS.txt | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
-tar xzf "velvet-brain-$target.tar.gz"
-mkdir -p ~/.local/bin ~/.local/share/velvet/plugins ~/.config/velvet
-install -m 0755 "velvet-brain-$target/velvet-brain" ~/.local/bin/velvet-brain
-ln -sf velvet-brain ~/.local/bin/velvet
-cp "velvet-brain-$target"/plugins/*.component.wasm ~/.local/share/velvet/plugins/
-cp "velvet-brain-$target/velvet.example.toml" ~/.local/share/velvet/
+(
+  set -euo pipefail
+  case "$(uname -sm)" in
+    "Linux x86_64")  target=x86_64-unknown-linux-gnu ;;
+    "Linux aarch64") target=aarch64-unknown-linux-gnu ;;
+    "Darwin arm64")  target=aarch64-apple-darwin ;;
+    *) echo "no prebuilt binary for $(uname -sm)"; exit 1 ;;
+  esac
+  base=https://github.com/0xBreadguy/velvet/releases/latest/download
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  cd "$tmp"
+  curl -fsSLO "$base/velvet-brain-$target.tar.gz"
+  curl -fsSLO "$base/SHA256SUMS.txt"
+  grep " velvet-brain-$target.tar.gz\$" SHA256SUMS.txt | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+  tar xzf "velvet-brain-$target.tar.gz"
+  mkdir -p ~/.local/bin ~/.local/share/velvet/plugins ~/.config/velvet
+  install -m 0755 "velvet-brain-$target/velvet-brain" ~/.local/bin/velvet-brain
+  ln -sf velvet-brain ~/.local/bin/velvet
+  cp "velvet-brain-$target"/plugins/*.component.wasm ~/.local/share/velvet/plugins/
+  cp "velvet-brain-$target/velvet.example.toml" ~/.local/share/velvet/
+)
 ```
 
 Make sure `~/.local/bin` is on `PATH` (add it to the shell profile if not). Linux binaries need

@@ -45,6 +45,11 @@ internal object EngineRenderPolicy {
 interface EngineLink {
     fun sendDpad(action: DpadAction)
 
+    fun sendDpad(action: DpadAction, repeat: Boolean) = sendDpad(action)
+
+    /** Dedicated Fast Forward (`+1`) / Rewind (`-1`) key routed into the engine's seek state machine. */
+    fun sendSeekInput(direction: Int, repeat: Boolean): Boolean = false
+
     fun setHomeJson(json: String)
 
     fun setStreamsJson(json: String)
@@ -163,9 +168,23 @@ class VelvetEngineView(
         scheduleRender()
     }
 
-    override fun sendDpad(action: DpadAction) {
-        ops.add { VelvetNativeBridge.nativeOnDpad(action.code) }
+    override fun sendDpad(action: DpadAction) = sendDpad(action, repeat = false)
+
+    override fun sendDpad(action: DpadAction, repeat: Boolean) {
+        ops.add { VelvetNativeBridge.onDpad(action.code, repeat) }
         scheduleRender()
+    }
+
+    override fun sendSeekInput(direction: Int, repeat: Boolean): Boolean {
+        if (!VelvetNativeBridge.seekInputAvailable()) return false
+        ops.add {
+            if (!VelvetNativeBridge.onSeekInput(direction, repeat)) {
+                val fallbackAction = if (direction < 0) DpadAction.LEFT else DpadAction.RIGHT
+                VelvetNativeBridge.onDpad(fallbackAction.code, repeat)
+            }
+        }
+        scheduleRender()
+        return true
     }
 
     override fun setHomeJson(json: String) {

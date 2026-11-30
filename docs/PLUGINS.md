@@ -1,6 +1,6 @@
 # Provider Plugins (Wasmtime 51 + MoonBit WIT)
 
-Velvet never runs untrusted Python addons inside the TV process. Every catalog, stream scraper, and Debrid resolver is a WebAssembly Component targeting [`wit/velvet-provider.wit`](../wit/velvet-provider.wit), loaded and isolated by `crates/velvet-plugins` on **Wasmtime 51** (Component Model + async).
+Velvet never runs untrusted Python addons inside the TV process. Every catalog, stream scraper, and Debrid resolver is a WebAssembly Component targeting [`wit/velvet-provider.wit`](../wit/velvet-provider.wit), loaded and isolated by `crates/velvet-plugins` on **Wasmtime 51** (Component Model + async). The one exception is [your own Stremio addons](#custom-stremio-addons): their URLs are secrets, so a host-side client scrapes them next to the plugins.
 
 ## Shipped Plugins (`plugins/`)
 
@@ -33,6 +33,82 @@ The host policy lives in [`crates/velvet-plugins/src/policy.rs`](../crates/velve
 - **Response redaction:** Any accidental echo of a configured secret in an HTTP response is scrubbed before bytes reach the guest.
 - **Strict SSRF & host allowlisting:** Every request must use `https` on port `443`, carry no userinfo, target a hostname listed in the plugin's `meta().allowed-hosts`, and resolve exclusively to public IP addresses (IP literals, `localhost`/`.local` names, private/loopback DNS answers, and unsafe cross-host redirects are rejected).
 - **Per-call isolation & preemption:** Each plugin invocation runs in a fresh Wasmtime `Store` with memory caps and `epoch_deadline_async_yield_and_update(1)` so a stuck guest cancels cleanly when its timeout expires.
+
+## Custom Stremio addons
+
+Already run AIOStreams, a self-hosted Comet, MediaFusion, or your own Torrentio instance? Point Velvet at it. Velvet scrapes each configured addon next to the bundled scrapers and resolves what it finds through your own debrid account.
+
+### Why it isn't a Wasm plugin
+
+AIOStreams, Comet, MediaFusion, and Torrentio put your debrid key and config blob right in the addon URL path, so the URL is a secret. A small Rust client in [`crates/velvet-plugins/src/addons.rs`](../crates/velvet-plugins/src/addons.rs) calls these addons from the host instead of a parameterized plugin:
+
+- **The URL never enters plugin memory.** A guest would have to hold the URL to build its requests, breaking the "plugins never see secrets" rule above.
+- **No holes in the plugin URL policy.** LAN addons need plain http, private IPs, and custom ports, which `policy.rs` refuses for every plugin. The sandbox stays exactly as strict as it was.
+- **Same parsing as the bundled scrapers.** Stream parsing is a port of [`plugins/common/stremio.mbt`](../plugins/common/stremio.mbt), pinned by golden-fixture tests: `cargo test -p velvet-plugins --test plugin_host host_parser` checks the host parser against the committed MoonBit output in `tests/fixtures/stremio_golden.json`, and against the live MoonBit components once `./plugins/build.sh` has run.
+
+### Configure
+
+Pick one:
+
+| Where | How |
+| :--- | :--- |
+| `secrets.toml` | An `[addons.<id>]` table (below). The brain reads it at start and on `POST /api/v1/admin/reload`. |
+| Setup page | `velvet-brain setup-url`, open the link, paste the URL into the brain's own page |
+| CLI | `velvet-brain addon add <id>` reads the URL at a hidden prompt, never from argv ([reference](AGENT-SETUP.md#addon-list--addon-add--addon-remove)) |
+| Environment | `VELVET_ADDON_<ID>_URL`, plus optional `_NAME`, `_TIMEOUT_MS`, `_ALLOW_PRIVATE_NETWORK`. `<ID>` is the id upper-cased with `_` for `-` (`home-comet` → `VELVET_ADDON_HOME_COMET_URL`). Read-only over HTTP and never written to `secrets.toml`. |
+
+```toml
+# secrets.toml (0600)
+[addons.aiostreams]
+url = "https://aio.example.com/stremio/<uuid>/<config>/manifest.json"
+name = "AIOStreams"            # optional label; defaults to the id
+timeout_ms = 8000              # optional; 500..15000, default 5000
+
+[addons.homecomet]
+url = "http://192.168.1.20:8000/<config>/manifest.json"
+allow_private_network = true   # host-only opt-in for LAN addons (see below)
+```
+
+- **Ids** are 1–32 lowercase letters, digits, or dashes, starting with a letter or digit. They can't reuse a bundled or loaded plugin id (`torrentio`, `comet`, `torz`, …) or a credential slot (`realdebrid`, `tmdb`, …). The id is the provider name on stream candidates.
+- **Up to 16 addons.** Extras are listed with a `problem` but not scraped.
+- **A broken entry stays contained.** An unknown key, wrong type, or bad URL shows up in `velvet-brain doctor` as that addon's `problem`, and that addon isn't scraped. The rest of `secrets.toml` loads normally, and saving any other credential writes the broken entry back untouched. Define each addon once, as a top-level `[addons.<id>]` table: if the same id also appears under `[secrets]`, Velvet refuses to rewrite `secrets.toml` (credential saves fail) until you fix it, rather than drop a copy.
+- **Only your addons:** set `[scrapers] builtin = false` in `velvet.toml` (or `VELVET_BUILTIN_SCRAPERS=false`, or `velvet-brain config set scrapers.builtin false`) and restart. The bundled Torrentio, Comet, and Torz scrapers stop running.
+
+Env values are visible in systemd unit files and `docker inspect`, so prefer `secrets.toml` for anything real.
+
+### Accepted URL forms
+
+Paste whatever the addon's configure page gave you:
+
+- base URL: `https://aio.example.com/stremio/<uuid>/<config>`
+- manifest: `…/manifest.json`
+- configure page: `…/configure`
+- install link: `stremio://aio.example.com/…/manifest.json` (read as `https://`)
+
+Trailing slashes and `#fragments` are dropped. A `?query` string, a `user:password@` part, spaces or control characters, or more than 4096 bytes get the URL rejected.
+
+### Security model
+
+- **https and public addresses by default.** Any port works, but the host has to be a public name or a public IP. Plain http, private and loopback IPs, IPv6 transition forms that can carry another target (6to4 with a non-public IPv4 inside, Teredo, `fec0::/10`, `100::/64`), and local names (`localhost`, single-label names, `.local`, `.lan`, `.internal`, `.home.arpa`, `.localdomain`) are refused.
+- **DNS pinned to the scope.** The addon client's own resolver drops answers outside the allowed scope, so a public name that resolves or rebinds to a LAN address is refused. Proxy settings are bypassed so that resolver always gets the final say.
+- **Same-origin redirects only:** same scheme, host, and port, at most 3 hops. Any other redirect isn't followed, and the request fails.
+- **Narrow requests.** `GET` only, `accept: application/json`, no `Referer`, 3 s connect timeout, 8 MiB response cap (1 MiB for manifests), at most 500 streams per response.
+- **Bounded decoding.** Responses are decoded straight into the few fields the parser reads, never into a full JSON tree, so a hostile 8 MiB body costs roughly its own size in memory. At most 8 addon scrapes run at once across all resolves, and a lone UTF-16 surrogate in one title can't spoil the whole response.
+- **No DNS oracle over HTTP.** Setup and diagnostics report a name whose answers are all private the same way as a name that doesn't resolve. Addon checks share a 30-per-minute budget.
+- **Private-network opt-in is host-only.** `allow_private_network = true` allows http plus LAN, loopback, CGNAT/Tailscale, and ULA addresses. Only the brain host can set it: in `secrets.toml`, with `velvet-brain addon add --allow-private-network`, or through `VELVET_ADDON_<ID>_ALLOW_PRIVATE_NETWORK`. The HTTP setup API can never set it, and won't edit or remove addons that have it. Even with the opt-in, link-local and cloud-metadata addresses (`169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `fd00:ec2::254`), multicast, broadcast, and unspecified addresses stay blocked.
+- **The URL never shows up anywhere.** The API, `doctor`, and the setup page identify an addon by id, label, and origin (`scheme://host[:port]`), never the path. Labels are stripped of control and invisible formatting characters (bidi overrides, zero-width spaces). Logs carry the addon id and a fixed error message, and no error text echoes the URL. Addon URLs are also on the redaction list, so a plugin response that echoes one is scrubbed before the guest sees it.
+
+### Behaviour
+
+- **P2P/torrent mode: Velvet's debrid resolves.** Streams with an info hash are resolved through Velvet's own debrid plugins, exactly like the bundled scrapers. The addon's own cached markers (`[RD+]`, `⚡`) describe its debrid account, not Velvet's, so for these streams they're ignored and Velvet's cache check decides.
+- **Debrid mode: the brain plays the addon's link.** A debrid-mode addon returns playback links instead of hashes, and those links embed its debrid key. Velvet keeps each link in a brain-side ticket store and gives clients a candidate with an opaque id (`<addon>:play:<ticket>`), no hash, and no URL. When you press play, `/api/v1/streams/play` makes the brain request the link under the addon's network rules (same-origin hops only), take the first cross-origin redirect, the debrid file URL, and hand only that to the TV. Nothing at that URL is fetched by the brain. Here the addon's cached markers are meaningful (it's the account that plays them), so they count toward auto-play.
+  - Refused rather than leaked: a link that serves the video itself (the addon's own stream proxy — after the first such refusal that addon's debrid links are skipped until its URL changes), a redirect back to the addon's own host, a target that isn't public `https` (the TV only plays public URLs besides the brain), and a target that still carries the addon's config: any key-like token of the addon URL, compared percent-decoded and case-insensitively with the target's path, query and fragment, or a credential-named query parameter (`token`, `apikey`, `api_password`, …). Addons that encrypt their config (AIOStreams, MediaFusion) never show a plaintext key in their own URL, so for them only the parameter rule applies.
+  - A LAN addon's private-network opt-in covers only links on its own host and port; any other link it returns (an aggregator passing through an upstream addon's link) is held to the public rules.
+  - Ticket ids are an HMAC of the link under a per-boot key: stable across resolves (the same stream keeps its id, duplicates merge), unguessable, and one store entry per link. Tickets expire after 6 hours, are bounded in number, and stop working when the addon is changed or removed. A resolved file URL is reused for 10 minutes, and at most 4 playback resolutions run at once. Url-only entries without a size (addon notices) are skipped.
+  - Like in Stremio, pressing play may make the addon add the torrent to your debrid account.
+- **An IMDb id is required.** Each request is `GET <base>/stream/<movie|series>/<imdb>[:season:episode].json`. Titles without an IMDb id skip custom addons.
+- **Parallel, each on its own clock.** Addons run alongside the bundled scrapers. Each addon has its own timeout (`timeout_ms`, default 5000, range 500–15000). A late or failing addon is dropped and logged without touching the rest, but a resolve waits for the slowest source, up to its timeout. Keep `timeout_ms` as low as your addon allows.
+- **Duplicates merge.** The same info hash and file from two sources becomes one candidate.
 
 ## Building & Writing Plugins
 

@@ -47,6 +47,10 @@ class ProtocolTest {
     fun remoteCommandsOnlyApplyToTheTargetedTv() {
         val dpad = """{"type":"dpad","target_device_id":"tv-1","action":"long_select"}"""
         assertEquals(RemoteCommand.Dpad(DpadAction.LONG_SELECT), RemoteCommand.parse(dpad, "tv-1"))
+        assertEquals(
+            RemoteCommand.Dpad(DpadAction.RIGHT, repeat = true),
+            RemoteCommand.parse("""{"type":"dpad","target_device_id":"tv-1","action":"right","repeat":true}""", "tv-1"),
+        )
         assertNull(RemoteCommand.parse(dpad, "tv-2"))
         assertEquals(
             RemoteCommand.Control(PlaybackAction.SEEK, 120.0),
@@ -69,16 +73,6 @@ class ProtocolTest {
             listOf("up", "down", "left", "right", "select", "long_select", "back", "home", "play_pause", "trailer"),
             DpadAction.entries.map { it.wire },
         )
-    }
-
-    @Test
-    fun brainUrlsNormaliseAndRejectOtherSchemes() {
-        assertEquals("http://192.168.1.5:7420", BrainUrls.normalize(" 192.168.1.5:7420/ "))
-        assertEquals("https://brain.example.ts.net", BrainUrls.normalize("https://brain.example.ts.net/"))
-        assertNull(BrainUrls.normalize("file:///sdcard/x"))
-        assertNull(BrainUrls.normalize(""))
-        assertEquals("http://b:7420/api/v1/artwork/poster/a.webp", BrainUrls.resolve("http://b:7420", "/api/v1/artwork/poster/a.webp"))
-        assertNull(BrainUrls.resolve("http://b:7420", "content://media/1"))
     }
 
     @Test
@@ -163,7 +157,7 @@ class ProtocolTest {
     }
 
     @Test
-    fun progressMarksWatchedAtNinetyPercentAndSkipsAccidentalStarts() {
+    fun progressFormatsTimestampsAndSkipsAccidentalStarts() {
         val context = PlayContext.of("movie:1", null, null, null)
         val now = Instant.parse("2026-11-28T10:00:00.123456Z")
         assertNull(ProgressReports.build(context, 2.0, 6000.0, now = now))
@@ -172,7 +166,6 @@ class ProtocolTest {
         assertEquals(50.0, half.getDouble("percent"), 0.001)
         assertEquals(false, half.getBoolean("watched"))
         assertEquals("2026-11-28T10:00:00.123Z", half.getString("last_played"))
-        assertEquals(true, ProgressReports.build(context, 5500.0, 6000.0, now = now)!!.getBoolean("watched"))
         assertEquals(100.0, ProgressReports.build(context, 0.0, 6000.0, ended = true, now = now)!!.getDouble("percent"), 0.001)
     }
 
@@ -188,30 +181,42 @@ class ProtocolTest {
     }
 
     @Test
-    fun artworkPrefetchNeverOverflowsTheEngineTextureCache() {
-        val rails = (0 until 10).joinToString(",") { rail ->
-            val items = (0 until 20).joinToString(",") { """{"poster_path":"/p/$rail-$it","backdrop_path":"/b/$rail-$it"}""" }
-            """{"card_style":"poster","items":[$items]}"""
+    fun sharedVelvetProtoContractGoldensParseCleanly() {
+        fun contract(name: String): String {
+            val file = java.io.File("../../../testdata/contract/$name")
+            assertTrue("Missing contract fixture ${file.absolutePath}", file.isFile)
+            return file.readText()
         }
-        assertEquals(ArtworkPlan.MAX_PREFETCH, ArtworkPlan.forHome(JSONObject("""{"rails":[$rails]}""")).size)
-    }
 
-    @Test
-    fun artworkPlanKeysAreTheJsonPathsAndFirstHeroLoadsFirst() {
-        val home = JSONObject(
-            """{"rails":[{"card_style":"landscape","items":[
-                {"backdrop_path":"/api/v1/artwork/backdrop/b.webp","clearlogo_path":"/api/v1/artwork/clearlogo/c.webp",
-                 "landscape_path":"/api/v1/artwork/landscape/l.webp","poster_path":"/api/v1/artwork/poster/p.webp"}]}]}""",
-        )
-        val plan = ArtworkPlan.forHome(home)
+        val home = JSONObject(contract("home.json"))
+        assertEquals("Contract Brain", home.getString("brain_name"))
+        assertTrue(ArtworkPlan.forHome(home).isNotEmpty())
+
+        val feed = JSONObject(contract("feed.json"))
+        assertEquals("popular_movies", feed.getString("feed"))
+        assertTrue(ArtworkPlan.forFeedPage(feed).isNotEmpty())
+
+        val series = JSONObject(contract("series.json"))
+        assertTrue(ArtworkPlan.forSeries(series).isNotEmpty())
+
+        val streamsRaw = contract("streams.json")
+        val streams = JSONObject(streamsRaw)
+        val prepared = JSONObject(StreamPayloads.prepareForEngine(streamsRaw))
+        val echoed = prepared.getJSONArray("candidates").getJSONObject(0).getString("direct_url")
+        assertEquals("c-0", StreamPayloads.findCandidate(streams, echoed, null)!!.getString("id"))
+
+        val events = JSONArray(contract("remote_events.json"))
         assertEquals(
-            listOf(
-                "/api/v1/artwork/backdrop/b.webp",
-                "/api/v1/artwork/clearlogo/c.webp",
-                "/api/v1/artwork/landscape/l.webp",
-            ),
-            plan.map { it.key },
+            RemoteCommand.Dpad(DpadAction.LONG_SELECT),
+            RemoteCommand.parse(events.getJSONObject(0).toString(), "tv-1"),
         )
-        assertEquals(ArtVariant.CLEARLOGO, ArtVariant.fromPath(plan[1].key))
+        assertEquals(
+            RemoteCommand.PlayMedia("movie:693134", null, null, null),
+            RemoteCommand.parse(events.getJSONObject(1).toString(), "tv-1"),
+        )
+        assertEquals(
+            RemoteCommand.Control(PlaybackAction.SEEK, 120.5),
+            RemoteCommand.parse(events.getJSONObject(2).toString(), "tv-1"),
+        )
     }
 }

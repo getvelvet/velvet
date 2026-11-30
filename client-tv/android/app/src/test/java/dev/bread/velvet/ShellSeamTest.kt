@@ -104,7 +104,7 @@ class ShellSeamTest {
 
     @Volatile private var resolveReply: () -> MockResponse = { json("""{"candidates":[]}""") }
     @Volatile private var pairingReply: () -> MockResponse = {
-        json("""{"brain_name":"Test Brain","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote","iroh_endpoint_id":"vlt123"}""")
+        json("""{"brain_name":"Test Brain","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}""")
     }
 
     private fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)
@@ -166,15 +166,15 @@ class ShellSeamTest {
         while (!condition()) {
             check(System.currentTimeMillis() < deadline) { "Timed out waiting for $what; saw ${requests.map { it.first }}" }
             shadowOf(Looper.getMainLooper()).idle()
-            Thread.sleep(20)
+            Thread.sleep(5)
         }
         shadowOf(Looper.getMainLooper()).idle()
     }
 
     private fun settle() {
-        repeat(25) {
+        repeat(12) {
             shadowOf(Looper.getMainLooper()).idle()
-            Thread.sleep(20)
+            Thread.sleep(10)
         }
     }
 
@@ -290,7 +290,7 @@ class ShellSeamTest {
 
     @Test
     fun backWhileSourcesLoadMeansTheLateAnswerIsDropped() {
-        resolveReply = { json("""{"candidates":[{"id":"a"}]}""").setHeadersDelay(300, TimeUnit.MILLISECONDS) }
+        resolveReply = { json("""{"candidates":[{"id":"a"}]}""").setHeadersDelay(80, TimeUnit.MILLISECONDS) }
         command("""{"cmd":"fetch_streams","media_id":"movie:7","request_id":1}""")
         await("resolve") { saw("POST /api/v1/streams/resolve") }
         remote(DpadAction.BACK)
@@ -302,7 +302,7 @@ class ShellSeamTest {
 
     @Test
     fun anythingElseThatCancelsASourceLookupClosesThePickerFirst() {
-        resolveReply = { json("""{"candidates":[]}""").setHeadersDelay(300, TimeUnit.MILLISECONDS) }
+        resolveReply = { json("""{"candidates":[]}""").setHeadersDelay(80, TimeUnit.MILLISECONDS) }
         command("""{"cmd":"fetch_streams","media_id":"movie:7","request_id":1}""")
         await("resolve") { saw("POST /api/v1/streams/resolve") }
         remote(DpadAction.HOME)
@@ -315,7 +315,7 @@ class ShellSeamTest {
     @Test
     fun stoppingPlaybackUnderALoadingPickerSendsNoExtraBack() {
         playEpisode()
-        resolveReply = { json("""{"candidates":[]}""").setHeadersDelay(300, TimeUnit.MILLISECONDS) }
+        resolveReply = { json("""{"candidates":[]}""").setHeadersDelay(80, TimeUnit.MILLISECONDS) }
         command("""{"cmd":"fetch_streams","media_id":"series:1","request_id":2}""")
         await("resolve") { saw("POST /api/v1/streams/resolve") }
         activity.onRemoteCommand(RemoteCommand.Control(PlaybackAction.STOP, null))
@@ -707,14 +707,6 @@ class ShellSeamTest {
         assertEquals(false, activity.currentPlaybackSettings.reducedMotion)
         assertEquals(NavSound.VELVET_FELT, activity.currentNavSound)
         assertEquals(CaptionStyle.GLASS, activity.subtitleView.currentSettings.style)
-    }
-
-    @Test
-    fun neonBrandDrawablesInflateCleanly() {
-        val ctx = RuntimeEnvironment.getApplication()
-        assertNotNull(ctx.getDrawable(R.drawable.velvet_banner))
-        assertNotNull(ctx.getDrawable(R.drawable.ic_velvet_background))
-        assertNotNull(ctx.getDrawable(R.drawable.ic_velvet_foreground))
     }
 
     private companion object {

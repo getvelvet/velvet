@@ -38,6 +38,7 @@ const KEYS: &[Key] = &[
     Key::new("brain", "enable_mdns", Kind::Boolean),
     Key::new("catalog", "warm_interval_mins", Kind::Minutes),
     Key::new("catalog", "prewarm_artwork", Kind::Boolean),
+    Key::new("scrapers", "builtin", Kind::Boolean),
     Key::new("secrets", "path", Kind::Path),
 ];
 
@@ -121,6 +122,7 @@ pub(super) fn get(cli: &CliOptions, key: Option<Key>) -> Result<Output> {
             "warm_interval_mins": c.warm_interval_mins,
             "prewarm_artwork": c.prewarm_artwork,
         },
+        "scrapers": { "builtin": c.builtin_scrapers },
         "secrets": { "path": c.secrets_path },
     });
     match key {
@@ -163,5 +165,7 @@ pub(super) fn set(cli: &CliOptions, key: Key, value: toml_edit::Value) -> Result
         "config_path": path,
         "key": format!("{}.{}", key.section, key.name),
         "value": value,
+        // velvet.toml is read at startup; only secrets.toml hot-reloads.
+        "restart_required": true,
     }))
 }
