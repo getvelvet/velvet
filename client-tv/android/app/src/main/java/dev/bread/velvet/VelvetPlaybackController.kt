@@ -90,6 +90,14 @@ class VelvetPlaybackController(
 
         fun onPlaybackError(mode: Mode, message: String)
 
+        /**
+         * True when a feature error can immediately retry another candidate without leaving
+         * playback. When true, the controller stops ExoPlayer and holds [Mode.MEDIA] (skipping
+         * [onMediaClosing] and an `IDLE` UI flash) until the host starts the fallback or calls
+         * [stop].
+         */
+        fun canFallbackFromMediaError(): Boolean = false
+
         /** A trailer played to its end. Errors arrive through [onPlaybackError]. */
         fun onTrailerFinished()
     }
@@ -99,8 +107,14 @@ class VelvetPlaybackController(
     var session: Session? = null
         private set
 
+    /** True while [Mode.MEDIA] is held across an automatic fallback lookup after a player error. */
+    var isHoldingMediaForFallback: Boolean = false
+        private set
+
     private var player: ExoPlayer? = null
     private var trailerTitle = ""
+    private var fallbackTitle = ""
+    private var fallbackBadge = ""
     private var videoVisible = false
     private var volumeLeveling: Boolean = false
     private var bypassVolumeLevelingForCurrentItem = false
@@ -137,6 +151,7 @@ class VelvetPlaybackController(
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (isHoldingMediaForFallback) return
             if (playbackState == Player.STATE_READY && mode == Mode.MEDIA && !mediaReady) {
                 mediaReady = true
                 telemetry.onPlayingCleanly()
@@ -155,10 +170,12 @@ class VelvetPlaybackController(
             listener.onPlaybackChanged()
         }
 
-        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = listener.onPlaybackChanged()
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!isHoldingMediaForFallback) listener.onPlaybackChanged()
+        }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
-            if (videoSize.width == 0 || videoSize.height == 0) return
+            if (isHoldingMediaForFallback || videoSize.width == 0 || videoSize.height == 0) return
             val ratio = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
             videoFrame.setAspectRatio(ratio)
             subtitles.setVideoAspectRatio(ratio)
@@ -166,12 +183,13 @@ class VelvetPlaybackController(
         }
 
         override fun onRenderedFirstFrame() {
+            if (isHoldingMediaForFallback) return
             videoVisible = true
             listener.onPlaybackChanged()
         }
 
         override fun onTracksChanged(tracks: Tracks) {
-            if (mode != Mode.MEDIA) return
+            if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
             tracksLoaded = tracks.groups.isNotEmpty()
             val pendingId = pendingSelectSubtitleId
             if (pendingId != null && applyTrackSelectionById(tracks, pendingId)) {
@@ -187,7 +205,7 @@ class VelvetPlaybackController(
 
         override fun onCues(cueGroup: CueGroup) {
             // Never paint captions over boxed trailers or fullscreen browse dwell trailers.
-            if (mode != Mode.MEDIA || stageBox != null) {
+            if (mode != Mode.MEDIA || isHoldingMediaForFallback || stageBox != null) {
                 subtitles.setCues(emptyList())
                 return
             }
@@ -205,6 +223,11 @@ class VelvetPlaybackController(
             if (failedMode == Mode.MEDIA) {
                 telemetry.onError(PlaybackErrors.describe(error.errorCodeName, error.message, error.cause?.message))
                 logMediaState("playback_error", "error_code" to error.errorCodeName)
+                if (listener.canFallbackFromMediaError()) {
+                    holdMediaForFallback()
+                    listener.onPlaybackError(failedMode, error.errorCodeName)
+                    return
+                }
             }
             close(ended = false)
             listener.onPlaybackError(failedMode, error.errorCodeName)
@@ -250,6 +273,9 @@ class VelvetPlaybackController(
         closeCurrentMedia()
         session = next
         mode = Mode.MEDIA
+        isHoldingMediaForFallback = false
+        fallbackTitle = ""
+        fallbackBadge = ""
         mediaReady = false
         telemetry.startItem()
         prepare(url, mimeType = null, (startPositionSecs * 1000).toLong(), muted = false)
@@ -301,21 +327,21 @@ class VelvetPlaybackController(
     }
 
     fun play() {
-        if (mode == Mode.MEDIA) player?.play()
+        if (mode == Mode.MEDIA && !isHoldingMediaForFallback) player?.play()
     }
 
     fun pause() {
-        if (mode == Mode.MEDIA) player?.pause()
+        if (mode == Mode.MEDIA && !isHoldingMediaForFallback) player?.pause()
     }
 
     fun toggle() {
         val p = player ?: return
-        if (mode == Mode.MEDIA) p.playWhenReady = !p.playWhenReady
+        if (mode == Mode.MEDIA && !isHoldingMediaForFallback) p.playWhenReady = !p.playWhenReady
     }
 
     fun seekTo(positionSecs: Double) {
         val p = player ?: return
-        if (mode != Mode.MEDIA) return
+        if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
         var target = (positionSecs * 1000).toLong().coerceAtLeast(0)
         if (p.duration != C.TIME_UNSET) target = target.coerceAtMost(p.duration)
         p.seekTo(target)
@@ -444,7 +470,7 @@ class VelvetPlaybackController(
 
     fun snapshot(): Snapshot {
         val p = player
-        val active = mode != Mode.IDLE && p != null
+        val active = mode != Mode.IDLE && !isHoldingMediaForFallback && p != null
         val duration = if (active && p!!.duration != C.TIME_UNSET) p.duration / 1000.0 else 0.0
         return Snapshot(
             mode = mode,
@@ -452,11 +478,11 @@ class VelvetPlaybackController(
             positionSecs = if (active) p!!.currentPosition / 1000.0 else 0.0,
             durationSecs = duration,
             title = when (mode) {
-                Mode.MEDIA -> session?.title.orEmpty()
+                Mode.MEDIA -> session?.title ?: fallbackTitle
                 Mode.TRAILER -> trailerTitle
                 Mode.IDLE -> ""
             },
-            badge = if (mode == Mode.MEDIA) session?.badge.orEmpty() else "",
+            badge = if (mode == Mode.MEDIA) session?.badge ?: fallbackBadge else "",
             session = session,
             videoVisible = videoVisible,
         )
@@ -987,15 +1013,7 @@ class VelvetPlaybackController(
         listener.onMediaClosing(closing, snapshot.positionSecs, snapshot.durationSecs, ended)
     }
 
-    private fun close(ended: Boolean) {
-        stage(null)
-        if (mode == Mode.MEDIA) {
-            closeCurrentMedia(ended)
-            telemetry.endItem()
-            mediaReady = false
-        }
-        // Leave IDLE before stop() so the callbacks it triggers see a closed controller.
-        mode = Mode.IDLE
+    private fun resetStreamState() {
         videoVisible = false
         tracksLoaded = false
         currentMediaUrl = null
@@ -1006,6 +1024,46 @@ class VelvetPlaybackController(
         attachedExternalIds = emptySet()
         pendingSelectSubtitleId = null
         trailerTitle = ""
+    }
+
+    /**
+     * Stops the failing ExoPlayer item while keeping [Mode.MEDIA] active so the UI stays in
+     * playback/loading rather than flashing back to browse while the next fallback URL resolves.
+     */
+    private fun holdMediaForFallback() {
+        stage(null)
+        val failedSession = session
+        fallbackTitle = failedSession?.title ?: fallbackTitle
+        fallbackBadge = failedSession?.badge ?: fallbackBadge
+        session = null
+        telemetry.endItem()
+        mediaReady = false
+        isHoldingMediaForFallback = true
+        resetStreamState()
+        player?.run {
+            stop()
+            clearMediaItems()
+        }
+        if (videoSurface.visibility != View.GONE) {
+            videoSurface.visibility = View.GONE
+        }
+        subtitles.resetTrack()
+        listener.onPlaybackChanged()
+    }
+
+    private fun close(ended: Boolean) {
+        stage(null)
+        if (mode == Mode.MEDIA) {
+            closeCurrentMedia(ended)
+            telemetry.endItem()
+            mediaReady = false
+        }
+        // Leave IDLE before stop() so the callbacks it triggers see a closed controller.
+        mode = Mode.IDLE
+        isHoldingMediaForFallback = false
+        fallbackTitle = ""
+        fallbackBadge = ""
+        resetStreamState()
         player?.run {
             stop()
             clearMediaItems()

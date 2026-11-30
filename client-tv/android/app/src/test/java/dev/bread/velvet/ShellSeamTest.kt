@@ -3,6 +3,8 @@ package dev.bread.velvet
 import android.content.Intent
 import android.os.Looper
 import android.view.ViewGroup
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -23,6 +25,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
@@ -39,6 +42,7 @@ class ShellSeamTest {
         val series = CopyOnWriteArrayList<String>()
         val homes = CopyOnWriteArrayList<JSONObject>()
         @Volatile var playback: VelvetEngineView.PlaybackState? = null
+        val playbackStates = CopyOnWriteArrayList<VelvetEngineView.PlaybackState>()
         @Volatile var trailerStops = 0
         val subtitleSettings = CopyOnWriteArrayList<Triple<String, String, String>>()
         val navSounds = CopyOnWriteArrayList<String>()
@@ -83,6 +87,7 @@ class ShellSeamTest {
 
         override fun setPlaybackState(state: VelvetEngineView.PlaybackState) {
             playback = state
+            playbackStates += state
         }
 
         override fun setSubtitleSettings(style: String, size: String, streamStyling: String) {
@@ -114,6 +119,7 @@ class ShellSeamTest {
     private lateinit var activity: MainActivity
 
     @Volatile private var resolveReply: () -> MockResponse = { json("""{"candidates":[]}""") }
+    @Volatile private var playStreamReply: (String) -> MockResponse = { json("{}") }
     @Volatile private var pairingReply: () -> MockResponse = {
         json("""{"brain_name":"Test Brain","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}""")
     }
@@ -136,6 +142,7 @@ class ShellSeamTest {
                     path == "/api/v1/pairing" -> pairingReply()
                     path.startsWith("/api/v1/search") -> json("[]")
                     path == "/api/v1/streams/resolve" -> resolveReply()
+                    path == "/api/v1/streams/play" -> playStreamReply(requests.last().second)
                     path == "/api/v1/media/series:1" -> json(
                         """{"id":"series:1","kind":"series","title":"Playing Show","ids":{"tmdb":1}}""",
                     )
@@ -832,6 +839,129 @@ class ShellSeamTest {
         }
         val withoutFilenameBody = JSONObject(requests.last { it.first == "POST /api/v1/subtitles/search" }.second)
         assertTrue("filename must be omitted when candidate has none", !withoutFilenameBody.has("filename"))
+    }
+
+    @Test
+    fun autoPlayFallbackHoldsPlaybackActiveAndSkipsDuplicateHashes() {
+        val playGate = CountDownLatch(1)
+        val playArrived = CountDownLatch(1)
+        resolveReply = {
+            json(
+                """{"elapsed_ms":5,
+                    "auto_play":{"id":"torz:aaaa","info_hash":"aaaa","debrid_provider":"premiumize","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":1600},
+                    "candidates":[
+                        {"id":"torz:aaaa","info_hash":"aaaa","debrid_provider":"premiumize","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":1600},
+                        {"id":"torrentio:aaaa:0","info_hash":"AAAA","file_idx":0,"debrid_provider":"premiumize","cached":true,"score":1580},
+                        {"id":"torz:bbbb","info_hash":"bbbb","debrid_provider":"premiumize","cached":true,"score":1560}
+                    ]}""",
+            )
+        }
+        playStreamReply = {
+            playArrived.countDown()
+            playGate.await(5, TimeUnit.SECONDS)
+            json("""{"direct_url":"${server.url("/movie.mp4")}"}""")
+        }
+
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":1}""")
+        await("primary playback active") {
+            engine.playback?.playing == true && activity.playbackMode == VelvetPlaybackController.Mode.MEDIA
+        }
+
+        engine.playbackStates.clear()
+        engine.playbackQueues.clear()
+        requests.clear()
+
+        // Trigger a real ExoPlayer startup error on candidate #1.
+        val playbackController = MainActivity::class.java.getDeclaredField("playback")
+            .apply { isAccessible = true }.get(activity) as VelvetPlaybackController
+        val playerListener = VelvetPlaybackController::class.java.getDeclaredField("playerListener")
+            .apply { isAccessible = true }.get(playbackController) as Player.Listener
+        playerListener.onPlayerError(
+            PlaybackException("corrupt container", null, PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED),
+        )
+        settle()
+
+        // While POST /api/v1/streams/play is in flight for the fallback:
+        // 1. Duplicate hash torrentio:aaaa:0 was skipped; torz:bbbb was requested instead.
+        assertTrue("fallback play request arrived", playArrived.await(5, TimeUnit.SECONDS))
+        val playReq = JSONObject(requests.last { it.first == "POST /api/v1/streams/play" }.second)
+        assertEquals("torz:bbbb", playReq.getString("stream_id"))
+
+        // 2. The engine never received playing=false (no flash back to browse/landing page)
+        //    and the episodic playback queue was not torn down.
+        assertTrue("must keep playback active while fetching fallback", playbackController.isHoldingMediaForFallback)
+        assertTrue("engine must never drop playing=false during fallback", engine.playbackStates.none { !it.playing })
+        assertEquals(true, engine.playback?.playing)
+        assertTrue(
+            "playback queue must stay active during fallback",
+            engine.playbackQueues.none { !it.optBoolean("active", true) },
+        )
+
+        // Release the fallback URL and confirm playback resumes seamlessly without ever dropping to IDLE.
+        playGate.countDown()
+        await("fallback playback resumed") { !playbackController.isHoldingMediaForFallback && playbackController.session != null }
+        assertTrue("engine still never dropped playing=false", engine.playbackStates.none { !it.playing })
+        assertEquals(VelvetPlaybackController.Mode.MEDIA, activity.playbackMode)
+    }
+
+    @Test
+    fun autoPlayFallbackExitsCleanlyWhenExhaustedOrCancelledWithBack() {
+        // Case 1: Exhausting the held fallback via a 502 play_stream exits Mode.MEDIA back to IDLE.
+        resolveReply = {
+            json(
+                """{"elapsed_ms":5,
+                    "auto_play":{"id":"torz:1111","info_hash":"1111","debrid_provider":"premiumize","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":1600},
+                    "candidates":[
+                        {"id":"torz:1111","info_hash":"1111","debrid_provider":"premiumize","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":1600},
+                        {"id":"torz:2222","info_hash":"2222","debrid_provider":"premiumize","cached":true,"score":1500}
+                    ]}""",
+            )
+        }
+        playStreamReply = { MockResponse().setResponseCode(502).setBody("""{"error":"upstream failed"}""") }
+
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":1}""")
+        await("primary active") { engine.playback?.playing == true }
+
+        val playbackController = MainActivity::class.java.getDeclaredField("playback")
+            .apply { isAccessible = true }.get(activity) as VelvetPlaybackController
+        val playerListener = VelvetPlaybackController::class.java.getDeclaredField("playerListener")
+            .apply { isAccessible = true }.get(playbackController) as Player.Listener
+        playerListener.onPlayerError(
+            PlaybackException("bad stream", null, PlaybackException.ERROR_CODE_DECODING_FAILED),
+        )
+        await("exhausted fallback exits cleanly") {
+            activity.playbackMode == VelvetPlaybackController.Mode.IDLE &&
+                engine.playback?.playing == false &&
+                !playbackController.isHoldingMediaForFallback
+        }
+
+        // Case 2: Pressing BACK while a held fallback request is in flight cancels immediately and exits to IDLE.
+        val cancelGate = CountDownLatch(1)
+        val cancelArrived = CountDownLatch(1)
+        playStreamReply = {
+            cancelArrived.countDown()
+            cancelGate.await(5, TimeUnit.SECONDS)
+            json("""{"direct_url":"${server.url("/movie.mp4")}"}""")
+        }
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":1}""")
+        await("second primary active") { engine.playback?.playing == true }
+        playerListener.onPlayerError(
+            PlaybackException("bad stream", null, PlaybackException.ERROR_CODE_DECODING_FAILED),
+        )
+        assertTrue("fallback in flight", cancelArrived.await(5, TimeUnit.SECONDS))
+        assertTrue(playbackController.isHoldingMediaForFallback)
+
+        remote(DpadAction.BACK)
+        await("back cancels held fallback") {
+            activity.playbackMode == VelvetPlaybackController.Mode.IDLE &&
+                engine.playback?.playing == false &&
+                !playbackController.isHoldingMediaForFallback
+        }
+        cancelGate.countDown()
+        settle()
+        // Late response must not resurrect cancelled playback.
+        assertEquals(VelvetPlaybackController.Mode.IDLE, activity.playbackMode)
+        assertEquals(false, engine.playback?.playing)
     }
 
     private companion object {

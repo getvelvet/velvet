@@ -1081,6 +1081,13 @@ class MainActivity :
         }
 
         if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            if (playback.isHoldingMediaForFallback) {
+                if (action == DpadAction.BACK) {
+                    stopEverything()
+                    showNotice("Cancelled")
+                }
+                return
+            }
             when {
                 action == DpadAction.PLAY_PAUSE -> {
                     fallbackSeek.commit()
@@ -1190,6 +1197,7 @@ class MainActivity :
             playPending = false
             hideNotice.run()
         }
+        releaseHeldFallbackPlayback()
     }
 
     private fun cancelPending(closeEnginePicker: Boolean = true) {
@@ -1870,14 +1878,9 @@ class MainActivity :
             StreamPayloads.findCandidate(response, null, streamId)
         } else {
             val primary = response.optJSONObject("auto_play")
-            val primaryId = primary?.str("id")
             val all = response.optJSONArray("candidates")?.objects().orEmpty()
-            val seen = HashSet<String>()
-            if (primaryId != null) seen.add(primaryId)
-            for (cand in all) {
-                if (autoPlayFallbacks.size >= MAX_AUTO_FALLBACKS) break
-                val id = cand.str("id") ?: continue
-                if (seen.add(id)) autoPlayFallbacks.addLast(cand)
+            for (cand in StreamPayloads.selectAutoPlayFallbacks(primary, all, MAX_AUTO_FALLBACKS)) {
+                autoPlayFallbacks.addLast(cand)
             }
             autoPlayContext = context
             autoPlayStartSecs = startSecs
@@ -2042,6 +2045,7 @@ class MainActivity :
             )
             if (!startPlayback(session, startAtSecs) && !tryNextAutoFallback(generation)) {
                 playPending = false
+                releaseHeldFallbackPlayback()
                 showNotice(BLOCKED_SOURCE)
             }
         }
@@ -2060,6 +2064,7 @@ class MainActivity :
                 start(url, playResponse)
             } else if (!tryNextAutoFallback(generation)) {
                 playPending = false
+                releaseHeldFallbackPlayback()
                 showNotice("Could not open that source: ${result.exceptionOrNull()?.message ?: "no playable URL"}")
             }
         }
@@ -2572,14 +2577,37 @@ class MainActivity :
             pushPlaybackQueueJson(queue, durationSecs)
             requestQueueOverlayArt(queue)
         } else if (!ended && !replacingEpisodePlayback) {
-            playbackQueue = null
-            playbackQueueGeneration++
-            playbackOverlayTrayOpen = false
-            playbackOverlayUpNext = false
-            playbackOverlayPostEpisode = false
-            engine?.setPlaybackOverlayNeedsArt(false)
-            engine?.setPlaybackQueueJson(PlaybackSeriesQueue.INACTIVE_JSON)
+            clearPlaybackQueueOverlay()
         }
+    }
+
+    private fun clearPlaybackQueueOverlay() {
+        playbackQueue = null
+        playbackQueueGeneration++
+        playbackOverlayTrayOpen = false
+        playbackOverlayUpNext = false
+        playbackOverlayPostEpisode = false
+        engine?.setPlaybackOverlayNeedsArt(false)
+        engine?.setPlaybackQueueJson(PlaybackSeriesQueue.INACTIVE_JSON)
+    }
+
+    private fun releaseHeldFallbackPlayback() {
+        if (!playback.isHoldingMediaForFallback) return
+        playback.stop()
+        if (!replacingEpisodePlayback) clearPlaybackQueueOverlay()
+    }
+
+    override fun canFallbackFromMediaError(): Boolean {
+        if (playGeneration != autoPlayFallbackGen || autoPlayContext == null || autoPlayFallbacks.isEmpty()) {
+            return false
+        }
+        val snap = playback.snapshot()
+        val sess = snap.session
+        if (sess != null && snap.durationSecs > 0.0 && snap.positionSecs >= 5.0) {
+            autoPlayStartSecs = maxOf(autoPlayStartSecs, snap.positionSecs)
+            reportProgress(sess, snap.positionSecs, snap.durationSecs, ended = false, refreshAfter = false)
+        }
+        return true
     }
 
     override fun onTrailerFinished() = endTrailer()
@@ -2591,6 +2619,7 @@ class MainActivity :
         }
         if (mode == VelvetPlaybackController.Mode.MEDIA) {
             if (tryNextAutoFallback(playGeneration)) return
+            releaseHeldFallbackPlayback()
             replacingEpisodePlayback = false
             forcedWatchedSession = null
             showNotice("Playback failed ($message). Hold OK for other sources.")
