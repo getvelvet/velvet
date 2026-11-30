@@ -12,6 +12,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -65,9 +66,19 @@ class ShellSeamTest {
         }
 
         val pairings = CopyOnWriteArrayList<String>()
+        val playbackQueues = CopyOnWriteArrayList<JSONObject>()
+        val overlayNeedsArt = CopyOnWriteArrayList<Boolean>()
 
         override fun setPairingJson(json: String) {
             pairings += json
+        }
+
+        override fun setPlaybackQueueJson(json: String) {
+            playbackQueues += JSONObject(json)
+        }
+
+        override fun setPlaybackOverlayNeedsArt(needsArt: Boolean) {
+            overlayNeedsArt += needsArt
         }
 
         override fun setPlaybackState(state: VelvetEngineView.PlaybackState) {
@@ -127,6 +138,9 @@ class ShellSeamTest {
                     path == "/api/v1/streams/resolve" -> resolveReply()
                     path == "/api/v1/media/series:1" -> json(
                         """{"id":"series:1","kind":"series","title":"Playing Show","ids":{"tmdb":1}}""",
+                    )
+                    path == "/api/v1/media/series:7" -> json(
+                        """{"id":"series:7","kind":"series","title":"The Show","ids":{"tmdb":7}}""",
                     )
                     path == "/api/v1/series/7" -> json(SERIES)
                     path == "/api/v1/series/7/season/2" -> json(SEASON_TWO)
@@ -219,6 +233,18 @@ class ShellSeamTest {
         assertEquals("Playing Show · S3 E5", reply.getString("title"))
         assertEquals(3, reply.getInt("season"))
         assertEquals(5, reply.getInt("episode"))
+    }
+
+    @Test
+    fun traySourceLookupTargetsDifferentEpisodeOfPlayingShow() {
+        playEpisode()
+        command("""{"cmd":"fetch_streams","media_id":"series:1","season":3,"episode":6}""")
+        await("streams") { engine.streams.isNotEmpty() }
+        val body = resolveBodies().single()
+        assertEquals("series:1", body.getString("media_id"))
+        assertEquals("series", body.getString("kind"))
+        assertEquals(3, body.getInt("season"))
+        assertEquals(6, body.getInt("episode"))
     }
 
     @Test
@@ -654,12 +680,13 @@ class ShellSeamTest {
 
         // Changing audio_output updates profile, re-registers with Brain, and persists all playback toggles.
         command(
-            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"reduced_motion":true}""",
+            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true}""",
         )
         assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
         assertEquals(AudioLanguagePref.ORIGINAL, activity.currentPlaybackSettings.audioLang)
         assertEquals(SeekStep.S30, activity.currentPlaybackSettings.seekStep)
         assertEquals(true, activity.currentPlaybackSettings.instantTrailer)
+        assertEquals(false, activity.currentPlaybackSettings.autoPlayNext)
         assertEquals(true, activity.currentPlaybackSettings.reducedMotion)
         assertEquals(true, activity.subtitleView.currentSettings.reducedMotion)
 
@@ -673,6 +700,7 @@ class ShellSeamTest {
         assertEquals("hdmi_earc", hydrated.getString("resolved_audio_output"))
         assertEquals(true, hydrated.getBoolean("reduced_motion"))
         assertEquals(true, hydrated.getBoolean("instant_trailer"))
+        assertEquals(false, hydrated.getBoolean("auto_play_next"))
         assertEquals(30, hydrated.getInt("seek_step_secs"))
 
         // EGL recreate replays full settings JSON including reduced_motion & instant_trailer.
@@ -680,6 +708,7 @@ class ShellSeamTest {
         activity.onEngineRecreated()
         assertEquals(true, engine.settingsJsons.last().getBoolean("reduced_motion"))
         assertEquals(true, engine.settingsJsons.last().getBoolean("instant_trailer"))
+        assertEquals(false, engine.settingsJsons.last().getBoolean("auto_play_next"))
 
         // Cold restart restores persisted audio_output, seek_step, instant_trailer, reduced_motion.
         val rebooted = Robolectric.buildActivity(
@@ -693,6 +722,7 @@ class ShellSeamTest {
             assertEquals(AudioLanguagePref.ORIGINAL, prefs.audioLang)
             assertEquals(SeekStep.S30, prefs.seekStep)
             assertEquals(true, prefs.instantTrailer)
+            assertEquals(false, prefs.autoPlayNext)
             assertEquals(true, prefs.reducedMotion)
         } finally {
             runCatching { rebooted.pause().stop().destroy() }
@@ -704,9 +734,52 @@ class ShellSeamTest {
         assertEquals(AudioLanguagePref.DEVICE_DEFAULT, activity.currentPlaybackSettings.audioLang)
         assertEquals(SeekStep.S15, activity.currentPlaybackSettings.seekStep)
         assertEquals(false, activity.currentPlaybackSettings.instantTrailer)
+        assertEquals(true, activity.currentPlaybackSettings.autoPlayNext)
         assertEquals(false, activity.currentPlaybackSettings.reducedMotion)
         assertEquals(NavSound.VELVET_FELT, activity.currentNavSound)
         assertEquals(CaptionStyle.GLASS, activity.subtitleView.currentSettings.style)
+    }
+
+    @Test
+    fun episodicOverlayCommandsHydrateSeasonAndMarkEndedQueueBeforeIdle() {
+        val ctx = PlayContext("series:7", "series", "The Show", 1, 1, null)
+        // Start episodic playback via PlayMedia resolves streams -> verify queue hydration + overlay state + ending
+        resolveReply = {
+            json("""{"elapsed_ms":5,"candidates":[{"id":"s1","provider":"t","raw_title":"S1.E1.mkv","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}],"auto_play":{"id":"s1","provider":"t","raw_title":"S1.E1.mkv","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}}""")
+        }
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":1}""")
+        await("series queue hydrated") {
+            engine.playbackQueues.any { it.optBoolean("active", false) && it.optInt("loaded_season") == 1 && it.optJSONArray("episodes")?.length() == 1 }
+        }
+
+        // Overlay state toggles setPlaybackOverlayNeedsArt and persists tray_hint_uses up to 2
+        engine.overlayNeedsArt.clear()
+        engine.settingsJsons.clear()
+        command("""{"cmd":"playback_overlay_state","tray_open":true,"up_next_visible":false,"post_episode_active":false}""")
+        assertEquals(true, engine.overlayNeedsArt.last())
+        assertEquals(1, engine.settingsJsons.last().getInt("tray_hint_uses"))
+        command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false}""")
+        assertEquals(false, engine.overlayNeedsArt.last())
+        command("""{"cmd":"playback_overlay_state","tray_open":true,"up_next_visible":false,"post_episode_active":false}""")
+        assertEquals(2, engine.settingsJsons.last().getInt("tray_hint_uses"))
+        command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false}""")
+        command("""{"cmd":"reset_settings"}""")
+        assertEquals(0, engine.settingsJsons.last().getInt("tray_hint_uses"))
+
+        // LoadPlaybackSeason fetches season 2 and pushes updated queue JSON
+        command("""{"cmd":"load_playback_season","media_id":"series:7","season":2}""")
+        await("season 2 loaded into tray") {
+            engine.playbackQueues.any { it.optInt("loaded_season") == 2 }
+        }
+
+        // Natural closing pushes ended=true BEFORE syncPlayback IDLE sets playing=false
+        engine.playbackQueues.clear()
+        activity.onMediaClosing(
+            VelvetPlaybackController.Session(server.url("/movie.mp4").toString(), "The Show", "", ctx),
+            1200.0, 1200.0, ended = true,
+        )
+        assertTrue(engine.playbackQueues.any { it.optBoolean("ended", false) })
+        assertTrue(engine.overlayNeedsArt.last())
     }
 
     private companion object {

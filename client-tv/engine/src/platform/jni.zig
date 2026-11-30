@@ -176,6 +176,19 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPairingJson(
     }.call);
 }
 
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackQueueJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    withJString(env, json, eng, struct {
+        fn call(e: *engine.VelvetEngine, s: []const u8) void {
+            e.setPlaybackQueueJson(s);
+        }
+    }.call);
+}
+
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackState(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,

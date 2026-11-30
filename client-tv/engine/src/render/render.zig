@@ -41,6 +41,7 @@ const CardLocs = struct {
     uHairline: gl.GLint = -1,
     uFocusRgb: gl.GLint = -1,
     uBarInset: gl.GLint = -1,
+    uAlpha: gl.GLint = -1,
 };
 const LogoLocs = struct {
     uRect: gl.GLint = -1,
@@ -724,6 +725,7 @@ pub const GlesRenderer = struct {
         setLoc1f(self.loc_card.uHairline, if (card.hairline) 1.0 else 0.0);
         setLoc3f(self.loc_card.uFocusRgb, card.focus_rgb.r, card.focus_rgb.g, card.focus_rgb.b);
         setLoc1f(self.loc_card.uBarInset, card.bar_inset);
+        setLoc1f(self.loc_card.uAlpha, card.alpha);
         self.drawTriangles(6);
 
         // Placeholder-only serif title (real posters carry their own title art — zero redundant text bars)

@@ -4,7 +4,6 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
-import java.lang.reflect.Modifier
 
 class ProtocolV2Test {
     private fun parse(json: String) = EngineCommand.parse(json)
@@ -175,9 +174,24 @@ class ProtocolV2Test {
                 audioLang = AudioLanguagePref.ORIGINAL,
                 seekStep = SeekStep.S30,
                 instantTrailer = true,
+                autoPlayNext = false,
                 reducedMotion = true,
             ),
-            parse("""{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"reduced_motion":true}"""),
+            parse("""{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true}"""),
+        )
+        assertEquals(
+            EngineCommand.LoadPlaybackSeason("series:77001", 2),
+            parse("""{"cmd":"load_playback_season","media_id":"series:77001","season":2}"""),
+        )
+        assertNull(parse("""{"cmd":"load_playback_season","media_id":"","season":2}"""))
+        assertEquals(
+            EngineCommand.PlayNextEpisode("series:77001", 1, 7, markCurrentWatched = true),
+            parse("""{"cmd":"play_next_episode","media_id":"series:77001","season":1,"episode":7,"mark_current_watched":true}"""),
+        )
+        assertNull(parse("""{"cmd":"play_next_episode","media_id":"series:77001","season":1,"episode":0}"""))
+        assertEquals(
+            EngineCommand.PlaybackOverlayState(trayOpen = true, upNextVisible = false, postEpisodeActive = true),
+            parse("""{"cmd":"playback_overlay_state","tray_open":true,"up_next_visible":false,"post_episode_active":true}"""),
         )
         assertEquals(EngineCommand.ReconnectBrain, parse("""{"cmd":"reconnect_brain"}"""))
         assertEquals(EngineCommand.RefreshHome, parse("""{"cmd":"refresh_home"}"""))
@@ -189,5 +203,30 @@ class ProtocolV2Test {
         assertNull(parse("""{"cmd":"select_subtitle"}"""))
         assertEquals(EngineCommand.SelectAudio("1:0"), parse("""{"cmd":"select_audio","id":"1:0"}"""))
         assertEquals(EngineCommand.FetchExternalSubtitles, parse("""{"cmd":"fetch_external_subtitles"}"""))
+    }
+
+    @Test
+    fun parsesNextEpisodeRemoteAndAlignedWatchedThresholds() {
+        val remote = RemoteCommand.parse(
+            """{"type":"playback_control","target_device_id":"tv-1","action":"next_episode"}""",
+            "tv-1",
+        )
+        assertEquals(RemoteCommand.Control(PlaybackAction.NEXT_EPISODE, null), remote)
+
+        val np = DeviceStates.nowPlaying(
+            "series:77001", "The Glass Coast", "S1 · E6", 10.0, 3000.0, false, "4K", "S1 · E7 · Lamp Room",
+        )
+        assertEquals("S1 · E7 · Lamp Room", np.getString("next_episode"))
+        val movieNp = DeviceStates.nowPlaying("movie:9", "Constantine", null, 10.0, 7200.0, false, "4K")
+        assertEquals(false, movieNp.has("next_episode"))
+
+        val animeCtx = PlayContext("anime:10", "anime", "Frieren", 1, 4, null)
+        val anime89 = ProgressReports.build(animeCtx, 89.0, 100.0)!!
+        assertEquals(true, anime89.getBoolean("watched"))
+        val tvCtx = PlayContext("series:10", "series", "Show", 1, 4, null)
+        val tv89 = ProgressReports.build(tvCtx, 89.0, 100.0)!!
+        assertEquals(false, tv89.getBoolean("watched"))
+        val forced = ProgressReports.build(tvCtx, 2.0, 100.0, ended = false, forceWatched = true)!!
+        assertEquals(true, forced.getBoolean("watched"))
     }
 }

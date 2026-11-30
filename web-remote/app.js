@@ -22,6 +22,8 @@
   const timeEnds = $("time-ends");
   const playPauseButton = $("play-pause");
   const playPauseIcon = $("play-pause-icon");
+  const nextEpisodeButton = $("next-episode");
+  const nextEpisodeLabel = $("next-episode-label");
   const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
   /** device_id -> { id, name, model, online, screen, nowPlaying, receivedAt } */
@@ -1006,6 +1008,8 @@
     if (!playing) {
       scrubbing = false;
       clearSkipState(false);
+      nextEpisodeButton.hidden = true;
+      setText(nextEpisodeLabel, "");
       showArtwork(null);
       let title = "No TV connected";
       let detail = "Open Velvet on a TV and it appears here.";
@@ -1047,6 +1051,9 @@
     showArtwork(playing.media_id || null);
     setAttr(playPauseIcon, "href", playing.paused ? "#i-play" : "#i-pause");
     setAttr(playPauseButton, "aria-label", playing.paused ? "Play" : "Pause");
+    const nextEp = typeof playing.next_episode === "string" ? playing.next_episode.trim() : "";
+    nextEpisodeButton.hidden = nextEp.length === 0;
+    setText(nextEpisodeLabel, nextEp);
     renderTimes();
     syncTimesTimer();
   }
@@ -1134,7 +1141,9 @@
 
   for (const button of document.querySelectorAll("[data-playback]")) {
     button.addEventListener("click", () => {
-      if (button.dataset.playback === "stop") clearSkipState(false);
+      if (button.dataset.playback === "stop" || button.dataset.playback === "next_episode") {
+        clearSkipState(false);
+      }
       haptic();
       sendPlayback(button.dataset.playback);
     });

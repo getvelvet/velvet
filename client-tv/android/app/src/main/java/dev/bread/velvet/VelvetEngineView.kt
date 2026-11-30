@@ -62,6 +62,10 @@ interface EngineLink {
 
     fun setPairingJson(json: String)
 
+    fun setPlaybackQueueJson(json: String) = Unit
+
+    fun setPlaybackOverlayNeedsArt(needsArt: Boolean) = Unit
+
     fun setPlaybackState(state: VelvetEngineView.PlaybackState)
 
     fun setSubtitleSettings(style: String, size: String, streamStyling: String) = Unit
@@ -140,6 +144,9 @@ class VelvetEngineView(
     @Volatile private var navSoundDirty = false
     @Volatile private var settingsJson: String? = null
     @Volatile private var settingsDirty = false
+    @Volatile private var playbackQueueJson: String? = null
+    @Volatile private var playbackQueueDirty = false
+    @Volatile private var playbackOverlayNeedsArt = false
     @Volatile private var playbackTracksJson: String? = null
     @Volatile private var playbackTracksDirty = false
 
@@ -231,6 +238,17 @@ class VelvetEngineView(
         scheduleRender()
     }
 
+    override fun setPlaybackQueueJson(json: String) {
+        playbackQueueJson = json
+        playbackQueueDirty = true
+        scheduleRender()
+    }
+
+    override fun setPlaybackOverlayNeedsArt(needsArt: Boolean) {
+        playbackOverlayNeedsArt = needsArt
+        if (needsArt && textures.isNotEmpty()) scheduleRender()
+    }
+
     override fun setPlaybackState(state: PlaybackState) {
         if (state == playback) return
         playback = state
@@ -299,7 +317,7 @@ class VelvetEngineView(
                 onRelease = { art.release() },
             ),
         )
-        if (!transparentIdle && playback?.playing != true) {
+        if (!transparentIdle && (playback?.playing != true || playbackOverlayNeedsArt)) {
             scheduleRender()
         }
         return dropped
@@ -362,6 +380,7 @@ class VelvetEngineView(
             // viewer back to Search. onEngineRecreated republishes it without that.
             discoveryDirty = discoveryJson != null
             pairingDirty = pairingJson != null
+            playbackQueueDirty = playbackQueueJson != null
             playbackDirty = playback != null
             subtitleSettingsDirty = subtitleSettings != null
             navSoundDirty = navSound != null
@@ -387,6 +406,10 @@ class VelvetEngineView(
             if (homeDirty) {
                 homeDirty = false
                 homeJson?.let { VelvetNativeBridge.nativeSetHomeJson(it) }
+            }
+            if (playbackQueueDirty) {
+                playbackQueueDirty = false
+                playbackQueueJson?.let { VelvetNativeBridge.nativeSetPlaybackQueueJson(it) }
             }
             if (playbackDirty) {
                 playbackDirty = false
@@ -417,7 +440,8 @@ class VelvetEngineView(
             while (true) (ops.poll() ?: break).invoke()
 
             val inMediaPlayback = playback?.playing == true
-            if (!inMediaPlayback) {
+            val allowTextureUploads = !inMediaPlayback || playbackOverlayNeedsArt
+            if (allowTextureUploads) {
                 uploadWithinBudget()
             }
 
@@ -446,9 +470,9 @@ class VelvetEngineView(
             }
 
             val hasPendingOpsOrState = !ops.isEmpty() || homeDirty || discoveryDirty ||
-                pairingDirty || playbackDirty || subtitleSettingsDirty || navSoundDirty ||
-                settingsDirty || playbackTracksDirty
-            val hasPendingTextures = !inMediaPlayback && textures.isNotEmpty()
+                pairingDirty || playbackQueueDirty || playbackDirty || subtitleSettingsDirty ||
+                navSoundDirty || settingsDirty || playbackTracksDirty
+            val hasPendingTextures = allowTextureUploads && textures.isNotEmpty()
             if (EngineRenderPolicy.shouldRequestNextFrame(status, hasPendingOpsOrState, hasPendingTextures)) {
                 scheduleRender()
             } else {

@@ -319,7 +319,7 @@ impl SubtitleService {
             });
         }
 
-        scored.sort_by(|a, b| b.score.cmp(&a.score));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.score));
         scored.truncate(MAX_RESULTS_PER_SEARCH);
 
         let mut per_lang_counts: HashMap<String, usize> = HashMap::new();
@@ -464,12 +464,14 @@ pub fn normalize_subtitle_bytes(raw: &[u8]) -> Result<Vec<u8>> {
 
 fn decode_utf16(bytes: &[u8], big_endian: bool) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| {
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[a, b]| {
             if big_endian {
-                u16::from_be_bytes([c[0], c[1]])
+                u16::from_be_bytes([a, b])
             } else {
-                u16::from_le_bytes([c[0], c[1]])
+                u16::from_le_bytes([a, b])
             }
         })
         .collect();

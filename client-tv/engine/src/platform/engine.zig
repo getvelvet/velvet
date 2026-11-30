@@ -76,10 +76,11 @@ pub const VelvetEngine = struct {
         self.state.update(dt_seconds);
         const update_ns = if (timer) |*t| t.lap() else 0;
         if (self.state.transparentPlayback()) {
-            if (!self.transparent_idle) {
-                self.renderer.clear(true);
-                self.transparent_idle = true;
-            }
+            // GLSurfaceView always calls eglSwapBuffers() after onDrawFrame(), so every
+            // back buffer swapped while transparent must be cleared to (0, 0, 0, 0) or
+            // stale triple-buffered overlay frames (tray / Up Next / OSD) will reappear.
+            self.renderer.clear(true);
+            self.transparent_idle = true;
         } else {
             self.transparent_idle = false;
             const cmds = self.ui.layout(&self.state);
@@ -159,6 +160,14 @@ pub const VelvetEngine = struct {
         self.state.setPairingJson(json) catch |err| {
             std.log.warn("Velvet setPairingJson failed: {}", .{err});
         };
+    }
+
+    pub fn setPlaybackQueueJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setPlaybackQueueJson(json) catch |err| {
+            std.log.warn("Velvet setPlaybackQueueJson failed: {}", .{err});
+            return;
+        };
+        self.frame_status |= 1;
     }
 
     pub fn setPlaybackState(

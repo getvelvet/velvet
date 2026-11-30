@@ -1885,7 +1885,7 @@ fn is_foreign_only_release(
     if kind == MediaKind::Anime && tagged_langs.iter().all(|&c| c == "ja") {
         return false;
     }
-    !tagged_langs.iter().any(|&c| c == wanted_lang)
+    !tagged_langs.contains(&wanted_lang)
 }
 
 fn static_lang_code(code: &str) -> Option<&'static str> {

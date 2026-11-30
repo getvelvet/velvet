@@ -193,6 +193,11 @@ pub const Tween = struct {
         if (reduced_motion) self.progress = if (open) 1.0 else 0.0;
     }
 
+    pub fn snap(self: *Tween, open: bool) void {
+        self.open = open;
+        self.progress = if (open) 1.0 else 0.0;
+    }
+
     pub fn step(self: *Tween, dt: f32, reduced_motion: bool) void {
         const clamped = std.math.clamp(dt, 0.0, 0.1);
         if (reduced_motion) {
@@ -203,6 +208,22 @@ pub const Tween = struct {
             self.progress = @min(1.0, self.progress + clamped / @max(self.in_secs, 0.001));
         } else {
             self.progress = @max(0.0, self.progress - clamped / @max(self.out_secs, 0.001));
+        }
+    }
+
+    /// Bounded opacity fade (uses 80ms crossfade under reduced motion instead of hard snap).
+    pub fn stepFade(self: *Tween, dt: f32, reduced_motion: bool) void {
+        const clamped = std.math.clamp(dt, 0.0, 0.1);
+        const dur = if (reduced_motion)
+            0.08
+        else if (self.open)
+            self.in_secs
+        else
+            self.out_secs;
+        if (self.open) {
+            self.progress = @min(1.0, self.progress + clamped / @max(dur, 0.001));
+        } else {
+            self.progress = @max(0.0, self.progress - clamped / @max(dur, 0.001));
         }
     }
 

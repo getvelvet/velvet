@@ -413,6 +413,10 @@ pub const FocusZone = enum {
     playback_osd,
     playback_rail_tabs,
     playback_rail_list,
+    playback_up_next,
+    playback_tray_seasons,
+    playback_tray_episodes,
+    post_episode_actions,
 };
 
 pub const SettingsTab = enum(usize) {
@@ -440,6 +444,7 @@ pub const SettingsRowId = enum {
     nav_sound,
     seek_step,
     instant_trailer,
+    auto_play_next,
     reduced_motion,
     // Subtitles
     sub_default,
@@ -1512,6 +1517,58 @@ pub const RuntimeInfo = struct {
     }
     pub fn appVersion(self: *const RuntimeInfo) []const u8 {
         return if (self.app_version_len > 0) self.app_version_buf[0..self.app_version_len] else "0.1.0";
+    }
+};
+
+pub const NextEpisodeInfo = struct {
+    season: u16 = 1,
+    episode: u16 = 1,
+    title: []u8,
+    overview: []u8,
+    still_path: ?[]u8 = null,
+    runtime_mins: ?u16 = null,
+    pre_resolved: bool = false,
+
+    pub fn deinit(self: *NextEpisodeInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.title);
+        allocator.free(self.overview);
+        if (self.still_path) |p| allocator.free(p);
+        self.still_path = null;
+    }
+};
+
+pub const PlaybackQueuePayload = struct {
+    active: bool = false,
+    series_id: []u8,
+    show_title: []u8,
+    is_anime: bool = false,
+    current_season: u16 = 1,
+    current_episode: u16 = 1,
+    episode_title: []u8,
+    credits_window_secs: f32 = 0.0,
+    ended: bool = false,
+    current_still_path: ?[]u8 = null,
+    backdrop_path: ?[]u8 = null,
+    seasons: []SeasonSummary = &.{},
+    loaded_season: u16 = 1,
+    episodes: []EpisodeItem = &.{},
+    next_episode: ?NextEpisodeInfo = null,
+
+    pub fn deinit(self: *PlaybackQueuePayload, allocator: std.mem.Allocator) void {
+        allocator.free(self.series_id);
+        allocator.free(self.show_title);
+        allocator.free(self.episode_title);
+        if (self.current_still_path) |p| allocator.free(p);
+        self.current_still_path = null;
+        if (self.backdrop_path) |p| allocator.free(p);
+        self.backdrop_path = null;
+        for (self.seasons) |*s| s.deinit(allocator);
+        if (self.seasons.len > 0) allocator.free(self.seasons);
+        self.seasons = &.{};
+        freeEpisodes(allocator, self.episodes);
+        self.episodes = &.{};
+        if (self.next_episode) |*n| n.deinit(allocator);
+        self.next_episode = null;
     }
 };
 
