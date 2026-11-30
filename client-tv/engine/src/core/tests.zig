@@ -4613,7 +4613,52 @@ test "cross-PR: cold-open resume still auto-skips later intro and fallback dur=0
     // Fallback hold pushes pos=0, dur=0: must NOT show a phantom chip or re-arm consumed segments.
     app.setPlaybackState(true, false, 0.0, 0.0, "Beacon", "4K");
     try std.testing.expect(app.activeSkipSegment(true) == null);
+    try std.testing.expect(!app.isSkipUndoVisible());
     try std.testing.expect((app.seg_consumed_mask & types.SegmentKind.intro.bit()) != 0);
+}
+
+test "cross-PR: late MKV chapter never auto-skips mid-intro resume and startup OSD preserves cold-open origin" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Case 1: Resume mid-intro at 30s; segments initially settle empty (2.5s timeout), then late MKV chapter arrives.
+    app.skip_segments_mode = .auto_intros;
+    app.setPlaybackState(true, false, 30.0, 1440.0, "Beacon", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:42","show_title":"Beacon","current_season":1,"current_episode":3,"episode_title":"E3",
+        \\ "playback_id":"pb-late","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[],"segments_settled":true,"seekable":true,"suppress_auto_skip":true}
+    );
+    drainCmds(&app);
+    // Late MKV chapter [10..90] arrives at 34s -> resume origin was 30s (>= 10s), so auto-skip MUST NOT fire!
+    app.setPlaybackState(true, false, 34.0, 1440.0, "Beacon", "4K");
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:42","show_title":"Beacon","current_season":1,"current_episode":3,"episode_title":"E3",
+        \\ "playback_id":"pb-late","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":10.0,"end":90.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":true}
+    );
+    try std.testing.expect(!app.seg_undo_active);
+    try std.testing.expect(app.activeSkipSegment(false) != null); // manual chip still offered!
+
+    // Case 2: Resume at 119s (1s before intro [120..210]) with startup OSD open; OSD clears at 123s -> MUST auto-skip!
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    try app.setPlaybackQueueJson("{\"active\":false}");
+    app.setPlaybackState(true, false, 119.0, 1440.0, "Beacon", "4K");
+    try std.testing.expect(app.isOsdVisible());
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:42","show_title":"Beacon","current_season":1,"current_episode":4,"episode_title":"E4",
+        \\ "playback_id":"pb-osd","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":120.0,"end":210.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":true}
+    );
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.setPlaybackState(true, false, 123.0, 1440.0, "Beacon", "4K");
+    try std.testing.expect(app.seg_undo_active);
 }
 
 test "cross-PR: Detail Undo defers History refresh until close and local removal reloads page 1 on scroll" {

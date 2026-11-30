@@ -548,12 +548,18 @@ class CaptionNormalizer {
                     }
                     emittedByIndex[earliestIdx] = joinHorizontalRun(run)
                 } else {
-                    for ((idx, region) in cluster) {
-                        processed[idx] = true
-                        emittedByIndex[idx] = region
+                    // Only commit the current seed as unmatched; leave other row entries available
+                    // in case a later fragment with a slightly different Y pairs with them.
+                    if (cluster.any { it.first == i }) {
+                        processed[i] = true
+                        emittedByIndex[i] = seed
                     }
                 }
                 cStart = cEnd
+            }
+            if (!processed[i]) {
+                processed[i] = true
+                emittedByIndex[i] = seed
             }
         }
         val out = ArrayList<WorkingRegion>(items.size)

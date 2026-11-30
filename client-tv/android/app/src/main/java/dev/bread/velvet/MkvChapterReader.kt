@@ -607,7 +607,7 @@ object MkvChapterReader {
             if (from > 0L) {
                 if (resp.code != 206) return null
                 val contentRange = resp.header("Content-Range")?.trim()
-                if (contentRange != null && !contentRange.startsWith("bytes $from-", ignoreCase = true)) {
+                if (contentRange == null || !contentRange.startsWith("bytes $from-", ignoreCase = true)) {
                     return null
                 }
             }

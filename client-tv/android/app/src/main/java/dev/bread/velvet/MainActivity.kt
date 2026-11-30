@@ -189,7 +189,10 @@ class MainActivity :
     private var autoPlayStartSecs = 0.0
     private var autoPlayStartedFromResume = false
     private var autoPlayProtectedBookmarkSecs = 0.0
+    private var autoPlayProtectedSkipOffsetSecs = 0.0
     private var autoPlayFallbackGen = -1
+    /** Feed key of the latest in-flight `load_feed` request (used to drop stale History pages on removal). */
+    private var inFlightFeedKey: String? = null
 
     private data class PrepareKey(val mediaId: String, val season: Int?, val episode: Int?) {
         fun canShareResolveWith(target: PrepareKey): Boolean =
@@ -1325,6 +1328,7 @@ class MainActivity :
         autoPlayFallbacks.clear()
         autoPlayContext = null
         autoPlayProtectedBookmarkSecs = 0.0
+        autoPlayProtectedSkipOffsetSecs = 0.0
         autoPlayFallbackGen = -1
         pendingPreparedAttach = null
         retryPreparedResolve = null
@@ -1827,11 +1831,20 @@ class MainActivity :
             null
         }
 
+    private fun invalidateInFlightHistoryFeed() {
+        if (inFlightFeedKey?.startsWith("history_") == true) {
+            feedGeneration++
+            feedAppendGeneration++
+            inFlightFeedKey = null
+        }
+    }
+
     private fun loadFeed(command: EngineCommand.LoadFeed) {
         if (!command.append) detailNavGeneration++
         // A new feed also orphans the old one's next page. An append never orphans a first page.
         val appendGeneration = ++feedAppendGeneration
         val replaceGeneration = if (command.append) feedGeneration else ++feedGeneration
+        inFlightFeedKey = command.feed
         fun executeFetch() {
             if (replaceGeneration != feedGeneration) return
             if (command.append && appendGeneration != feedAppendGeneration) return
@@ -1843,6 +1856,7 @@ class MainActivity :
             ) { result ->
                 if (replaceGeneration != feedGeneration) return@cachedFetch
                 if (command.append && appendGeneration != feedAppendGeneration) return@cachedFetch
+                if (inFlightFeedKey == command.feed) inFlightFeedKey = null
                 result.onSuccess { payload ->
                     payload.json.optJSONArray("items")?.objects()?.forEach(::indexBrowsed)
                     engine?.setFeedJson(payload.raw, command.append)
@@ -2004,16 +2018,18 @@ class MainActivity :
             return
         }
         val target = clearLocalProgress(mediaId)
+        invalidateInFlightHistoryFeed()
         val preparedMatches = preparedPlay?.key?.let {
             MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey
         } == true || prepareInFlightKey?.let {
             MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey
         } == true
         if (preparedMatches) {
+            if (pendingPreparedAttach != null && playPending) {
+                cancelPendingPlay()
+            }
             clearPreparedPlay()
             if (resumePromptOpen) closeResumePromptOverlay()
-        } else if (resumePromptOpen) {
-            closeResumePromptOverlay()
         }
         engine?.setHistoryActionJson(EnginePayloads.historyExternalRemove(mediaId))
         brain.refreshHome()
@@ -2039,6 +2055,7 @@ class MainActivity :
                 if (generation != historyGeneration) return@removeHistory
                 result.onSuccess { response ->
                     recentSelfRemovals[target.canonicalKey] = SystemClock.elapsedRealtime()
+                    invalidateInFlightHistoryFeed()
                     val cleared = clearLocalProgress(command.mediaId)
                     val responseMediaId = response.str("media_id")
                     if (responseMediaId != null && responseMediaId != command.mediaId) {
@@ -2366,6 +2383,7 @@ class MainActivity :
         autoPlayFallbacks.clear()
         autoPlayContext = null
         autoPlayProtectedBookmarkSecs = 0.0
+        autoPlayProtectedSkipOffsetSecs = 0.0
         autoPlayFallbackGen = -1
         val chosen = if (streamId != null) {
             StreamPayloads.findCandidate(response, null, streamId)
@@ -2379,6 +2397,7 @@ class MainActivity :
             autoPlayStartSecs = startSecs
             autoPlayStartedFromResume = startSecs > 0.0
             autoPlayProtectedBookmarkSecs = protectedBookmarkSecs
+            autoPlayProtectedSkipOffsetSecs = 0.0
             autoPlayFallbackGen = generation
             primary
         }
@@ -2528,6 +2547,11 @@ class MainActivity :
             switching -> activeSession?.protectedBookmarkSecs ?: 0.0
             else -> 0.0
         }
+        val protectedSkipOffsetSecs = when {
+            startFresh -> 0.0
+            switching -> activeSession?.protectedSkipOffsetSecs ?: 0.0
+            else -> 0.0
+        }
 
         if (candidate != null && context != null) {
             playPending = true
@@ -2538,6 +2562,7 @@ class MainActivity :
                 startAt,
                 badge = command.badge,
                 protectedBookmarkSecs = protectedBookmarkSecs,
+                protectedSkipOffsetSecs = protectedSkipOffsetSecs,
             )
         } else if (BrainUrls.isHttp(command.url)) {
             val session = VelvetPlaybackController.Session(
@@ -2546,7 +2571,7 @@ class MainActivity :
                 command.badge,
                 context,
                 protectedBookmarkSecs = protectedBookmarkSecs,
-            )
+            ).apply { this.protectedSkipOffsetSecs = protectedSkipOffsetSecs }
             if (!startPlayback(session, startAt)) showNotice(BLOCKED_SOURCE)
         } else {
             showNotice("That source is no longer available")
@@ -2561,6 +2586,7 @@ class MainActivity :
         title: String = "",
         badge: String = "",
         protectedBookmarkSecs: Double = 0.0,
+        protectedSkipOffsetSecs: Double = 0.0,
         suppressAutoSkip: Boolean = startAtSecs > 0.0,
     ) {
         fun start(url: String, playResponse: JSONObject? = null) {
@@ -2576,7 +2602,7 @@ class MainActivity :
                 context,
                 releaseFilename = StreamPayloads.releaseFilename(candidate, playResponse),
                 protectedBookmarkSecs = protectedBookmarkSecs,
-            )
+            ).apply { this.protectedSkipOffsetSecs = protectedSkipOffsetSecs }
             if (!startPlayback(session, startAtSecs, suppressAutoSkip = suppressAutoSkip) && !tryNextAutoFallback(generation)) {
                 finishPendingPlay()
                 closeResumePromptOverlay()
@@ -2623,6 +2649,7 @@ class MainActivity :
             generation,
             autoPlayStartSecs,
             protectedBookmarkSecs = autoPlayProtectedBookmarkSecs,
+            protectedSkipOffsetSecs = autoPlayProtectedSkipOffsetSecs,
             suppressAutoSkip = autoPlayStartedFromResume,
         )
         return true
@@ -3138,7 +3165,11 @@ class MainActivity :
         val ctx = episodeProgress.apply(queue.buildContextFor(nxt.season, nxt.episode))
         val pbPrefs = loadPlaybackSettings()
         val localeLang = java.util.Locale.getDefault().language
-        val prefAudio = pbPrefs.audioLang.preferredLanguages(localeLang, ctx.originalLanguage).firstOrNull()
+        val prefAudio = if (pbPrefs.audioLang == AudioLanguagePref.ORIGINAL) {
+            null
+        } else {
+            pbPrefs.audioLang.preferredLanguages(localeLang, ctx.originalLanguage).firstOrNull()
+        }
         val prefSub = captionSettings.language.preferredLanguages(localeLang).firstOrNull()
         val resolveId = ++nextResolveId
         val engineMeta = StreamPayloads.EngineMeta(
@@ -3398,11 +3429,13 @@ class MainActivity :
         lastSkipOffer = null
         val snap = playback.snapshot()
         val sess = snap.session
-        if (sess != null && snap.durationSecs > 0.0 && snap.positionSecs >= 5.0) {
-            autoPlayStartSecs = maxOf(autoPlayStartSecs, snap.positionSecs)
-            reportProgress(sess, snap.positionSecs, snap.durationSecs, ended = false, refreshAfter = false)
+        if (sess != null) {
+            autoPlayProtectedSkipOffsetSecs = sess.protectedSkipOffsetSecs
+            if (snap.durationSecs > 0.0 && snap.positionSecs >= 5.0) {
+                autoPlayStartSecs = maxOf(autoPlayStartSecs, snap.positionSecs)
+                reportProgress(sess, snap.positionSecs, snap.durationSecs, ended = false, refreshAfter = false)
+            }
         }
-        sendDeviceStateIfActive()
         return true
     }
 

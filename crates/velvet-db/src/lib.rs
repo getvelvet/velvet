@@ -443,11 +443,15 @@ impl VelvetDb {
     }
 
     /// Returns all per-episode progress rows for a TV/Anime show by TMDb ID
-    /// (matching both `series:<id>` and `anime:<id>` so anime shows keep history),
-    /// ordered by season then episode.
+    /// (matching `series:<id>`, `anime:<id>`, and legacy `tv:<id>`), ordered by
+    /// season then episode.
     pub async fn series_watch_progress(&self, tmdb_id: u64) -> Result<Vec<WatchProgress>> {
         let map = read(&self.cache.progress);
-        let mut out: Vec<WatchProgress> = [format!("series:{tmdb_id}"), format!("anime:{tmdb_id}")]
+        let mut out: Vec<WatchProgress> = [
+            format!("series:{tmdb_id}"),
+            format!("anime:{tmdb_id}"),
+            format!("tv:{tmdb_id}"),
+        ]
             .iter()
             .filter_map(|id| map.get(id))
             .flatten()
@@ -1558,15 +1562,19 @@ impl VelvetDb {
                 .await
                 .context("failed to prune expired history removals")?;
             }
+            // Only bind a new tombstone removal_id when rows were actually snapshotted;
+            // a duplicate zero-row removal (retry or second TV) must NOT overwrite an
+            // existing tombstone's usable Undo token.
+            let tombstone_removal_id: Option<String> = (!rows.is_empty()).then(|| removal_id.clone());
             conn.execute(
                 r#"
                 INSERT INTO history_tombstones(title_key, cleared_through, removal_id)
                 VALUES (?1, ?2, ?3)
                 ON CONFLICT(title_key) DO UPDATE SET
                     cleared_through = excluded.cleared_through,
-                    removal_id = excluded.removal_id
+                    removal_id = COALESCE(excluded.removal_id, history_tombstones.removal_id)
                 "#,
-                (title_key.clone(), effective_str, removal_id.clone()),
+                (title_key.clone(), effective_str, tombstone_removal_id),
             )
             .await
             .context("failed to upsert history tombstone")?;
@@ -3567,11 +3575,28 @@ mod tests {
 
         let (tv_hist, _) = db.history_items("tv", 1, 30).await.unwrap();
         assert_eq!(tv_hist.len(), 1, "tv:42 and series:42 must collapse to one History card");
+        let ep_rows = db.series_watch_progress(42).await.unwrap();
+        assert_eq!(ep_rows.len(), 2, "series_watch_progress must include legacy tv:42 rows");
 
         let removal_a = db.remove_history("series:42").await.unwrap();
         assert_eq!(removal_a.removed_rows, 2, "must remove both tv:42 and series:42 rows");
         let (tv_after_a, _) = db.history_items("tv", 1, 30).await.unwrap();
         assert!(tv_after_a.is_empty());
+
+        // A duplicate zero-row removal (retry or second TV) must NOT invalidate usable Undo token A.
+        let dup_empty = db.remove_history("series:42").await.unwrap();
+        assert_eq!(dup_empty.removed_rows, 0);
+        let (restored_after_dup, fresh_after_dup) = db
+            .restore_history_checked(&removal_a.removal_id)
+            .await
+            .unwrap()
+            .expect("zero-row duplicate removal must not destroy Undo token A");
+        assert!(fresh_after_dup);
+        assert_eq!(restored_after_dup.restored_rows, 2);
+
+        // Remove again (fresh token A2), play again, then remove a second time (removal B).
+        let removal_a2 = db.remove_history("series:42").await.unwrap();
+        assert_eq!(removal_a2.removed_rows, 2);
 
         // Title is played again, then removed a second time (removal B).
         db.upsert_watch_progress(&WatchProgress {
@@ -3591,13 +3616,13 @@ mod tests {
         let removal_b = db.remove_history("series:42").await.unwrap();
         assert_eq!(removal_b.removed_rows, 1);
 
-        // Older Undo token A MUST be rejected and must NOT delete removal B's tombstone or restore old rows.
+        // Older Undo token A2 MUST be rejected and must NOT delete removal B's tombstone or restore old rows.
         assert!(
-            db.restore_history(&removal_a.removal_id)
+            db.restore_history(&removal_a2.removal_id)
                 .await
                 .unwrap()
                 .is_none(),
-            "superseded Undo token A must not reverse newer removal B"
+            "superseded Undo token A2 must not reverse newer removal B"
         );
         let (tv_still_empty, _) = db.history_items("tv", 1, 30).await.unwrap();
         assert!(tv_still_empty.is_empty());

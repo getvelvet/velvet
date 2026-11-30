@@ -1803,6 +1803,32 @@ class ShellSeamTest {
         hungProgress.countDown()
     }
 
+    @Test
+    fun delayedHistoryFeedResponseIsDroppedAfterExternalRemoval() {
+        await("websocket open") { serverSocket != null }
+        val feedGate = CountDownLatch(1)
+        val feedArrived = CountDownLatch(1)
+        feedReply = { path ->
+            feedArrived.countDown()
+            feedGate.await(5, TimeUnit.SECONDS)
+            json("""{"feed":"$path","title":"History","section":"movies","page":1,"has_more":false,"items":[{"id":"movie:9","kind":"movie","title":"Nine","ids":{"tmdb":9}}]}""")
+        }
+        engine.feeds.clear()
+        engine.historyActions.clear()
+
+        command("""{"cmd":"load_feed","feed":"history_movies","page":1,"append":false}""")
+        assertTrue("history_movies request in flight", feedArrived.await(5, TimeUnit.SECONDS))
+
+        // External removal arrives BEFORE the delayed GET response finishes.
+        serverSocket!!.send("""{"type":"history_removed","media_id":"movie:9"}""")
+        await("external remove delivered") { engine.historyActions.isNotEmpty() }
+
+        // Release the stale GET response; it MUST be discarded instead of re-installing the removed card.
+        feedGate.countDown()
+        settle()
+        assertTrue("stale history_movies response must be discarded", engine.feeds.isEmpty())
+    }
+
     private companion object {
         const val HOME = """{"brain_name":"b","rails":[{"id":"popular","section":"movies","title":"Popular","items":[]}]}"""
         const val SERIES = """{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show"},

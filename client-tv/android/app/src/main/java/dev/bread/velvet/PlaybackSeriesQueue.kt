@@ -149,7 +149,9 @@ class PlaybackSeriesQueue(
             context.item.str("title")?.takeIf { it.isNotEmpty() }?.let { showTitle = it }
             isAnime = isAnime || context.kind == "anime" || context.mediaId.startsWith("anime:") || hasAnimeGenre(context.item)
             backdropPath = context.item.str("backdrop_path") ?: context.item.str("landscape_path") ?: backdropPath
-            TrackCatalog.normalizeLanguageTag(context.item.str("original_language"))?.let { originalLanguage = it }
+            if (originalLanguage == null) {
+                TrackCatalog.normalizeLanguageTag(context.item.str("original_language"))?.let { originalLanguage = it }
+            }
         }
         refreshCurrentEpisodeMetadata()
         return this

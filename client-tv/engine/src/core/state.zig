@@ -836,7 +836,9 @@ pub const AppState = struct {
     seg_consumed_mask: u8 = 0,
     seg_auto_fired_mask: u8 = 0,
     seg_retired_mask: u8 = 0,
-    seg_resume_suppress_applied: bool = false,
+    /// Latched playhead position when a resumed playback starts (`suppress_auto_skip = true`),
+    /// so both startup OSD and late-arriving MKV chapters evaluate against the true resume point.
+    seg_resume_origin_secs: ?f32 = null,
     seg_pill_tween: motion.Tween = motion.Tween.init(0.24, 0.16),
     seg_pill_kind: ?types.SegmentKind = null,
     seg_pill_visible_secs: f32 = 0.0,
@@ -1868,7 +1870,7 @@ pub const AppState = struct {
             self.seg_consumed_mask = 0;
             self.seg_auto_fired_mask = 0;
             self.seg_retired_mask = 0;
-            self.seg_resume_suppress_applied = false;
+            self.seg_resume_origin_secs = null;
         }
         if (self.focus_zone == .playback_skip_segment) {
             self.focus_zone = .playback_osd;
@@ -1904,7 +1906,8 @@ pub const AppState = struct {
     }
 
     pub fn isSkipUndoVisible(self: *const AppState) bool {
-        if (!self.playback.active or self.episode_tray.open or self.playback_rail.open or
+        if (!self.playback.active or self.playback.dur_secs < 120.0 or
+            self.episode_tray.open or self.playback_rail.open or
             self.playback.skip_active or self.source_picker.open or self.pairing.open or
             self.resume_prompt.open or self.isOsdVisible() or self.isUpNextVisible())
         {
@@ -2083,7 +2086,24 @@ pub const AppState = struct {
         self.syncPlaybackOverlayState();
     }
 
+    fn applyResumeAutoSkipSuppression(self: *AppState) void {
+        const q = if (self.playback_queue.payload) |*p| p else return;
+        if (!self.playback.active or !q.active or !q.suppress_auto_skip) return;
+        if (self.seg_resume_origin_secs == null and self.playback.dur_secs >= 120.0) {
+            self.seg_resume_origin_secs = self.playback.pos_secs;
+        }
+        const origin = self.seg_resume_origin_secs orelse return;
+        // Re-apply on every segment update so late-arriving MKV chapters covering the resume
+        // point never auto-skip, while intros strictly after the latched resume origin still do.
+        for (q.activeSegments()) |seg| {
+            if (origin >= seg.start_secs) {
+                self.seg_auto_fired_mask |= seg.kind.bit();
+            }
+        }
+    }
+
     pub fn syncSkipSegmentVisibility(self: *AppState, snap: bool) void {
+        self.applyResumeAutoSkipSuppression();
         const blocked = !self.playback.active or self.skip_segments_mode == .off or
             self.episode_tray.open or self.playback_rail.open or self.playback.skip_active or
             self.source_picker.open or self.pairing.open or self.resume_prompt.open or
@@ -2117,23 +2137,6 @@ pub const AppState = struct {
                 self.seg_undo_visible_secs = 0.0;
             }
             return;
-        }
-
-        if (self.playback_queue.payload) |*q| {
-            // When resuming mid-episode, suppress auto-skip only for segments the resume
-            // playhead actually landed inside (or already passed), so a cold-open resume
-            // still auto-skips a later intro while resuming mid-intro stays manual.
-            if (q.active and q.segments_settled and q.suppress_auto_skip and
-                !self.seg_resume_suppress_applied and self.playback.dur_secs >= 120.0)
-            {
-                self.seg_resume_suppress_applied = true;
-                const pos = self.playback.displayPosSecs(self.seek_step);
-                for (q.activeSegments()) |seg| {
-                    if (pos >= seg.start_secs) {
-                        self.seg_auto_fired_mask |= seg.kind.bit();
-                    }
-                }
-            }
         }
 
         if (self.activeSkipSegment(false)) |seg| {

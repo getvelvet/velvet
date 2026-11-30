@@ -212,6 +212,19 @@ pub(crate) async fn episode_segments(
     // TMDb external_ids and Cinemeta episode mapping run.
     let mut rx = state.segments.begin_episode(ep_key, |sender| {
         tokio::spawn(async move {
+            struct EpisodeFlightGuard {
+                state: Arc<BrainState>,
+                key: (u64, u16, u16),
+            }
+            impl Drop for EpisodeFlightGuard {
+                fn drop(&mut self) {
+                    self.state.segments.finish_episode(self.key);
+                }
+            }
+            let _guard = EpisodeFlightGuard {
+                state: worker.clone(),
+                key: ep_key,
+            };
             let result = async {
                 let resolved = timeout_at(deadline, async {
                     let imdb_id = series_imdb_id(&worker, tmdb_id).await?;
@@ -229,7 +242,6 @@ pub(crate) async fn episode_segments(
             }
             .await;
             let _ = sender.send(Some(result));
-            worker.segments.finish_episode(ep_key);
         });
     });
     if let Some(existing) = rx.borrow().clone() {

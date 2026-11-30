@@ -2732,7 +2732,7 @@ pub const VelvetUi = struct {
         textWrap(self.clampLines(item.overview, theme.FONT_REGULAR, theme.SIZE_BODY, left_w, syn_lines), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 33);
         close();
 
-        if (app.detail_history_state == .removed) {
+        if (app.detail_history_state == .removed or app.detail_history_state == .restoring) {
             const had_resume = if (app.detail_history_saved_progress) |sp| (!sp.watched and sp.percent >= 1.0) else false;
             // Reserve the exact height of the progress block it replaced so the focused Undo button stays put.
             const top_gap: f32 = if (had_resume) (if (is_dense) 18 else 26) else (if (is_dense) 18 else 22);
