@@ -2011,6 +2011,17 @@ class MainActivity :
         return item?.str("title") ?: mediaId
     }
 
+    private fun cancelMatchingPreparedPlay(canonicalKey: String) {
+        val preparedMatches = preparedPlay?.key?.let { MediaIds.canonicalTitleKey(it.mediaId) == canonicalKey } == true ||
+            prepareInFlightKey?.let { MediaIds.canonicalTitleKey(it.mediaId) == canonicalKey } == true
+        if (preparedMatches) {
+            if (pendingPreparedAttach != null && playPending) {
+                cancelPendingPlay()
+            }
+            clearPreparedPlay()
+        }
+    }
+
     private fun handleExternalHistoryRemoved(mediaId: String) {
         val searchItems = searchResults?.second?.objects().orEmpty()
         val resolved = LocalHistoryCleaner.resolveTarget(mediaId, mediaIndex, browsedItems, searchItems)
@@ -2021,14 +2032,7 @@ class MainActivity :
         }
         val target = clearLocalProgress(mediaId)
         invalidateInFlightHistoryFeed()
-        val preparedMatches = preparedPlay?.key?.let { MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey } == true ||
-            prepareInFlightKey?.let { MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey } == true
-        if (preparedMatches) {
-            if (pendingPreparedAttach != null && playPending) {
-                cancelPendingPlay()
-            }
-            clearPreparedPlay()
-        }
+        cancelMatchingPreparedPlay(resolved.canonicalKey)
         // Zig owns The Cue's open state and target ID on the GL thread, so forwarding
         // external_remove closes The Cue atomically only when its target matches (no unscoped close race).
         engine?.setHistoryActionJson(EnginePayloads.historyExternalRemove(mediaId))
@@ -2066,6 +2070,7 @@ class MainActivity :
                 result.onSuccess { response ->
                     recentSelfRemovals[target.canonicalKey] = SystemClock.elapsedRealtime()
                     invalidateInFlightHistoryFeed()
+                    cancelMatchingPreparedPlay(target.canonicalKey)
                     val cleared = clearLocalProgress(command.mediaId)
                     val responseMediaId = response.str("media_id")
                     if (responseMediaId != null && responseMediaId != command.mediaId) {
