@@ -235,6 +235,11 @@ class PlaybackSeriesQueue(
         return "S${nxt.season} · E${nxt.episode} · ${nxt.title}"
     }
 
+    fun hasExactCreditsChapter(durationSecs: Double): Boolean {
+        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS) return false
+        return MkvChapterReader.findCreditsStartSecs(streamChapters, durationSecs) != null
+    }
+
     fun creditsWindowSecs(durationSecs: Double): Double {
         if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS) return 0.0
         val chapterStart = MkvChapterReader.findCreditsStartSecs(streamChapters, durationSecs)
@@ -377,6 +382,7 @@ class PlaybackSeriesQueue(
             .put("current_episode", currentEpisode)
             .put("episode_title", episodeTitle)
             .put("credits_window_secs", creditsWindowSecs(durationSecs))
+            .put("credits_exact", hasExactCreditsChapter(durationSecs))
             .put("ended", ended)
             .put("current_still_path", currentStillPath ?: JSONObject.NULL)
             .put("backdrop_path", backdropPath ?: JSONObject.NULL)

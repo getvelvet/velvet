@@ -523,6 +523,7 @@ pub fn parsePlaybackQueuePayload(allocator: std.mem.Allocator, json_bytes: []con
         .current_episode = if (getU64(root, "current_episode")) |n| @intCast(@min(n, 65535)) else 1,
         .episode_title = &.{},
         .credits_window_secs = if (getF64(root, "credits_window_secs")) |f| @max(0.0, @as(f32, @floatCast(f))) else 0.0,
+        .credits_exact = getBool(root, "credits_exact"),
         .ended = getBool(root, "ended"),
         .loaded_season = if (getU64(root, "loaded_season")) |n| @intCast(@min(n, 65535)) else current_season,
     };

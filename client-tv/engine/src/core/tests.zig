@@ -2211,7 +2211,13 @@ test "Post-Episode Waiting Slate counts down 8s, cancels on input, handles final
     try std.testing.expect(!app.post_episode.countdown_active);
     try std.testing.expect(app.post_episode.countdown_emitted);
     try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":1,\"episode\":7,\"mark_current_watched\":true");
-    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
+    // Extra frames must not emit a duplicate play_next_episode command
+    drainCmds(&app);
+    for (0..10) |_| app.update(0.05);
+    while (app.popCommand()) |cmd| {
+        defer alloc.free(cmd);
+        try std.testing.expect(std.mem.indexOf(u8, cmd, "play_next_episode") == null);
+    }
 
     // First Back stops countdown; second Back returns to pre-playback browse zone
     app.post_episode.countdown_active = true;
@@ -2286,6 +2292,104 @@ test "accepting Up Next and advancing to next episode clears popup and zeroes st
     for (0..100) |_| app.update(0.05);
     try std.testing.expect(!app.isUpNextVisible());
     try std.testing.expect(app.transparentPlayback());
+}
+
+test "Up Next 8s auto-countdown: confidence-gated for exact MKV chapters vs heuristic tail, yields on input, honors setting" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    const exact_queue =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\"current_season":1,"current_episode":6,"episode_title":"What the Water Keeps",
+        \\"credits_window_secs":90.0,"credits_exact":true,"ended":false,
+        \\"seasons":[{"season_number":1,"name":"Season 1","episode_count":8}],
+        \\"loaded_season":1,"episodes":[{"season":1,"episode":6,"title":"What the Water Keeps"}],
+        \\"next_episode":{"season":1,"episode":7,"title":"Lamp Room","runtime_mins":53}}
+    ;
+
+    // 1. Exact MKV credits chapter: arms 8s countdown immediately and auto-triggers once at 0s
+    app.setPlaybackState(true, false, 2920.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(exact_queue);
+    app.onDpad(.back); // dismiss OSD
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expect(app.up_next_countdown_active);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), app.up_next_countdown_secs, 0.001);
+
+    // Playback position heartbeats must not reset the active countdown
+    for (0..40) |_| app.update(0.05); // 2.0s elapsed -> 6.0s left
+    app.setPlaybackState(true, false, 2922.0, 3000.0, "The Glass Coast", "4K");
+    try std.testing.expect(app.up_next_countdown_active);
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), app.up_next_countdown_secs, 0.05);
+
+    drainCmds(&app);
+    for (0..122) |_| app.update(0.05); // >6.0s remaining -> hits 0 and fires once
+    try std.testing.expect(!app.up_next_countdown_active);
+    try std.testing.expect(app.up_next_countdown_emitted);
+    try std.testing.expect(!app.isUpNextVisible());
+    try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":1,\"episode\":7,\"mark_current_watched\":true");
+    // Extra frames must not emit a duplicate play_next_episode command
+    drainCmds(&app);
+    for (0..10) |_| app.update(0.05);
+    while (app.popCommand()) |cmd| {
+        defer alloc.free(cmd);
+        try std.testing.expect(std.mem.indexOf(u8, cmd, "play_next_episode") == null);
+    }
+
+    // 2. Heuristic credits (no MKV chapter): manual early in window, arms 8s countdown inside final 18s
+    const heuristic_ep7 =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\"current_season":1,"current_episode":7,"episode_title":"Lamp Room",
+        \\"credits_window_secs":75.0,"credits_exact":false,"ended":false,
+        \\"seasons":[{"season_number":1,"name":"Season 1","episode_count":8}],
+        \\"loaded_season":1,"episodes":[{"season":1,"episode":7,"title":"Lamp Room"}],
+        \\"next_episode":{"season":1,"episode":8,"title":"High Water Mark","runtime_mins":58}}
+    ;
+    try app.setPlaybackQueueJson(heuristic_ep7);
+    try std.testing.expect(!app.up_next_countdown_cancelled);
+    try std.testing.expect(!app.up_next_countdown_emitted);
+
+    app.setPlaybackState(true, false, 2945.0, 3000.0, "The Glass Coast", "4K"); // 55s left
+    app.onDpad(.back); // dismiss OSD
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expect(!app.up_next_countdown_active); // still manual outside final 18s
+
+    app.setPlaybackState(true, false, 2983.0, 3000.0, "The Glass Coast", "4K"); // 17s left <= 18s
+    try std.testing.expect(app.up_next_countdown_active);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), app.up_next_countdown_secs, 0.001);
+
+    // Directional input immediately yields and cancels auto-play without re-arming
+    app.onDpad(.down);
+    try std.testing.expect(!app.up_next_countdown_active);
+    try std.testing.expect(app.up_next_countdown_cancelled);
+    for (0..100) |_| app.update(0.05); // OSD auto-hides, Up Next returns manual only
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expect(!app.up_next_countdown_active);
+
+    // Back dismisses Up Next and keeps Post-Episode Slate manual (no second ambush)
+    app.onDpad(.back);
+    try std.testing.expect(!app.isUpNextVisible());
+    const heuristic_ep7_ended =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\"current_season":1,"current_episode":7,"episode_title":"Lamp Room",
+        \\"credits_window_secs":75.0,"credits_exact":false,"ended":true,
+        \\"seasons":[{"season_number":1,"name":"Season 1","episode_count":8}],
+        \\"loaded_season":1,"episodes":[{"season":1,"episode":7,"title":"Lamp Room"}],
+        \\"next_episode":{"season":1,"episode":8,"title":"High Water Mark","runtime_mins":58}}
+    ;
+    try app.setPlaybackQueueJson(heuristic_ep7_ended);
+    app.setPlaybackState(false, false, 3000.0, 3000.0, "", "");
+    try std.testing.expect(app.post_episode.active);
+    try std.testing.expect(!app.post_episode.countdown_active);
+
+    // 3. Auto-Play setting Off keeps exact-chapter Up Next strictly manual
+    app.auto_play_next_enabled = false;
+    try app.setPlaybackQueueJson(exact_queue);
+    app.setPlaybackState(true, false, 2920.0, 3000.0, "The Glass Coast", "4K");
+    app.onDpad(.back); // dismiss OSD
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expect(!app.up_next_countdown_active);
 }
 
 test "source picker: unsolicited play_media fallback replaces stale title, target, and play_stream context" {
