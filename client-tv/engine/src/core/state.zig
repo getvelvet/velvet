@@ -72,6 +72,19 @@ pub const RailSubRow = union(enum) {
     switch_source,
 };
 
+pub const SubtitleStyleStatus = enum {
+    /// Track inventory has not been hydrated by the player yet.
+    loading,
+    /// A selectable text subtitle track is active — style changes preview live.
+    live_text,
+    /// Active subtitle track is an image/bitmap track (e.g. PGS / DVB) — only position and HDR dimming apply.
+    bitmap_limited,
+    /// Selectable tracks exist, but subtitles are currently Off (or none selected).
+    subtitles_off,
+    /// Zero selectable tracks (e.g. burned-in/hardcoded subtitles or unsupported embedded formats).
+    no_tracks,
+};
+
 pub const RailStyleRow = enum {
     style,
     opacity,
@@ -3728,6 +3741,46 @@ pub const AppState = struct {
             n += 1;
         }
         return buf[0..n];
+    }
+
+    pub fn railSubtitleStyleStatus(self: *const AppState) SubtitleStyleStatus {
+        if (!self.playback.tracks_hydrated and self.playback.subtitle_tracks.len == 0) {
+            return .loading;
+        }
+        if (self.playback.subtitle_tracks.len == 0) {
+            return .no_tracks;
+        }
+        if (self.playback.text_disabled) {
+            return .subtitles_off;
+        }
+        var has_selected = false;
+        for (self.playback.subtitle_tracks) |t| {
+            if (t.selected) {
+                has_selected = true;
+                break;
+            }
+        }
+        if (!has_selected) return .subtitles_off;
+        if (self.playback.active_is_bitmap) return .bitmap_limited;
+        return .live_text;
+    }
+
+    /// Format tag (`"PGS"`, `"DVB"`, `"ASS"`, `"SRT"`, etc.) of the currently active subtitle track, or `""`.
+    pub fn railActiveSubtitleFormat(self: *const AppState) []const u8 {
+        if (self.playback.text_disabled) return "";
+        for (self.playback.subtitle_tracks) |t| {
+            if (t.selected) return t.format;
+        }
+        return "";
+    }
+
+    /// True when changing [row] visibly updates the currently active subtitle track on screen.
+    pub fn railStyleRowAppliesLive(self: *const AppState, row: RailStyleRow) bool {
+        return switch (self.railSubtitleStyleStatus()) {
+            .live_text => true,
+            .bitmap_limited => row == .position or row == .stream_styling,
+            .loading, .subtitles_off, .no_tracks => false,
+        };
     }
 
     pub fn openPlaybackRail(self: *AppState, tab: types.PlaybackRailTab) void {

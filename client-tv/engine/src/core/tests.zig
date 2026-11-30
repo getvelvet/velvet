@@ -2480,6 +2480,65 @@ test "Projectionist Rail hydrates live tracks, shifts caption_safe_rect left, an
     try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":48,\"top\":96,\"right\":1280,\"bottom\":936,\"osd_visible\":true,\"hidden\":false");
 }
 
+test "projectionist rail subtitle style status distinguishes loading, text, bitmap, off, and burned-in/no-tracks" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 90.0, 1440.0, "Frieren", "1080p · AAC 2.0");
+    // Before Media3 hydrates tracks: loading (never falsely claim burned-in/no tracks yet).
+    try std.testing.expectEqual(state.SubtitleStyleStatus.loading, app.railSubtitleStyleStatus());
+    try std.testing.expect(!app.railStyleRowAppliesLive(.style));
+
+    // Hydrated stream with zero selectable tracks (e.g. burned-in anime subtitles).
+    const NO_TRACKS_JSON =
+        \\{"audio_label":"Japanese · AAC 2.0","subtitle_label":"None","text_disabled":false,"active_is_bitmap":false,"unsupported_sub_count":0,"has_preferred_sub":false,"preferred_lang_label":"English","external_status":"idle","external_message":"","subtitle_tracks":[],"audio_tracks":[]}
+    ;
+    try app.setPlaybackTracksJson(NO_TRACKS_JSON);
+    try std.testing.expectEqual(state.SubtitleStyleStatus.no_tracks, app.railSubtitleStyleStatus());
+    try std.testing.expectEqualStrings("", app.railActiveSubtitleFormat());
+    try std.testing.expect(!app.railStyleRowAppliesLive(.style));
+    try std.testing.expect(!app.railStyleRowAppliesLive(.position));
+
+    // Hydrated stream with active PGS bitmap track + selectable ASS text track.
+    const MIXED_TRACKS_JSON =
+        \\{"audio_label":"Japanese · FLAC 2.0","subtitle_label":"English","text_disabled":false,"active_is_bitmap":true,"unsupported_sub_count":0,"has_preferred_sub":true,"preferred_lang_label":"English","external_status":"idle","external_message":"","subtitle_tracks":[
+        \\  {"id":"0:0","label":"English #1","detail":"Full dialogue · Track 1","format":"PGS","lang":"en","lang_name":"English","preferred":true,"selected":true,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:1","label":"English #2","detail":"Full dialogue · Track 2","format":"ASS","lang":"en","lang_name":"English","preferred":true,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":false}
+        \\],"audio_tracks":[]}
+    ;
+    try app.setPlaybackTracksJson(MIXED_TRACKS_JSON);
+    try std.testing.expectEqual(state.SubtitleStyleStatus.bitmap_limited, app.railSubtitleStyleStatus());
+    try std.testing.expectEqualStrings("PGS", app.railActiveSubtitleFormat());
+    // On image tracks, only Position and Stream styling (HDR dimming) apply live; plate/size/speaker don't.
+    try std.testing.expect(!app.railStyleRowAppliesLive(.style));
+    try std.testing.expect(!app.railStyleRowAppliesLive(.opacity));
+    try std.testing.expect(!app.railStyleRowAppliesLive(.size));
+    try std.testing.expect(!app.railStyleRowAppliesLive(.speaker_sfx));
+    try std.testing.expect(app.railStyleRowAppliesLive(.position));
+    try std.testing.expect(app.railStyleRowAppliesLive(.stream_styling));
+
+    // Switch live in Rail to the ASS text track -> full live preview unlocks immediately.
+    app.openPlaybackRail(.subtitles);
+    app.onDpad(.down); // idx 2 (English #2 ASS)
+    app.onDpad(.select);
+    try std.testing.expectEqual(state.SubtitleStyleStatus.live_text, app.railSubtitleStyleStatus());
+    try std.testing.expectEqualStrings("ASS", app.railActiveSubtitleFormat());
+    try std.testing.expect(app.railStyleRowAppliesLive(.style));
+    try std.testing.expect(app.railStyleRowAppliesLive(.opacity));
+    try std.testing.expect(app.railStyleRowAppliesLive(.size));
+    try std.testing.expect(app.railStyleRowAppliesLive(.speaker_sfx));
+
+    // Turn subtitles Off -> status flips to subtitles_off (no live preview).
+    app.onDpad(.up); // idx 1
+    app.onDpad(.up); // idx 0 (Off)
+    app.onDpad(.select);
+    try std.testing.expectEqual(state.SubtitleStyleStatus.subtitles_off, app.railSubtitleStyleStatus());
+    try std.testing.expectEqualStrings("", app.railActiveSubtitleFormat());
+    try std.testing.expect(!app.railStyleRowAppliesLive(.style));
+    try std.testing.expect(!app.railStyleRowAppliesLive(.position));
+}
+
 test "progressive tap-to-skip climbs ladder, recovers overshoot, and commits once after delay" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);

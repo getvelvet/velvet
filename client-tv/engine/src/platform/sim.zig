@@ -1021,6 +1021,21 @@ pub fn main() !void {
     eng.state.openPlaybackRail(.subtitles);
     sim.settle(20);
     try sim.shot("v2-playback-rail-no-english.png", .none, null);
+
+    // Zero selectable tracks case (e.g. anime stream with burned-in/hardcoded subtitles): Subtitles + Style notices
+    const SIM_NO_TRACKS_JSON =
+        \\{"audio_label":"Japanese · AAC 2.0","subtitle_label":"None","text_disabled":false,"active_is_bitmap":false,"unsupported_sub_count":0,"has_preferred_sub":false,"preferred_lang_label":"English","external_status":"idle","external_message":"","subtitle_tracks":[],"audio_tracks":[
+        \\  {"id":"1:0","label":"Japanese","codec":"AAC 2.0","detail":"Optical downmix · Track 1","lang":"ja","selected":true}
+        \\]}
+    ;
+    eng.setPlaybackTracksJson(SIM_NO_TRACKS_JSON);
+    eng.state.openPlaybackRail(.subtitles);
+    sim.settle(20);
+    try sim.shot("v2-playback-rail-no-tracks.png", .none, null);
+    eng.state.openPlaybackRail(.style);
+    sim.settle(20);
+    try sim.shot("v2-playback-rail-style-no-tracks.png", .none, null);
+
     eng.setPlaybackState(false, false, 0.0, 0.0, "", "");
     sim.settle(15);
 
