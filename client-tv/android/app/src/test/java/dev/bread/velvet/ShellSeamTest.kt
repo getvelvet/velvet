@@ -12,6 +12,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -1109,6 +1110,49 @@ class ShellSeamTest {
         command(next)
         await("advance retry starts episode six") { playback.session?.context?.episode == 6 }
         assertEquals(2, resolveBodies().size)
+    }
+
+    @Test
+    fun pickingAnotherEpisodeSupersedesAnAdvanceStillResolving() {
+        playEpisode()
+        val release = CountDownLatch(1)
+        resolveReply = {
+            release.await(5, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        try {
+            command("""{"cmd":"play_next_episode","media_id":"series:1","season":3,"episode":6,"mark_current_watched":true}""")
+            await("auto advance resolve") { resolveBodies().size == 1 }
+            resolveReply = ::playableResolve
+            command("""{"cmd":"play_next_episode","media_id":"series:1","season":3,"episode":8,"mark_current_watched":false}""")
+            await("picked episode starts") { playback.session?.context?.episode == 8 }
+        } finally {
+            release.countDown()
+        }
+        settle()
+        assertEquals(8, playback.session?.context?.episode)
+    }
+
+    @Test
+    fun cueTimingOutWhileItsPlayResolvesBringsTheNoticeBack() {
+        val release = CountDownLatch(1)
+        resolveReply = {
+            release.await(5, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        try {
+            openCue()
+            command("""{"cmd":"play_media","media_id":"movie:9001","resume_confirmed":true}""")
+            await("confirmed resolve") { resolveBodies().size == 1 }
+            assertNull(activity.noticeText)
+            command(
+                """{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false,"resume_prompt_open":false}""",
+            )
+            assertEquals("Finding the best stream…", activity.noticeText)
+        } finally {
+            release.countDown()
+        }
+        await("playback starts") { playback.session != null }
     }
 
     @Test

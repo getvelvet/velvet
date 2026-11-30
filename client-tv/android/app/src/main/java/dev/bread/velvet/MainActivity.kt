@@ -65,6 +65,7 @@ class MainActivity :
     private lateinit var root: FrameLayout
     private lateinit var subtitles: VelvetSubtitleView
     private lateinit var notice: TextView
+    internal val noticeText: String? get() = notice.text?.toString()?.takeIf { notice.visibility == View.VISIBLE }
 
     internal val subtitleView: VelvetSubtitleView get() = subtitles
     internal val playbackMode: VelvetPlaybackController.Mode get() = playback.mode
@@ -224,7 +225,7 @@ class MainActivity :
     private var lastPushedQueueDurationSecs = 0.0
     private var lastPushedCreditsSuppressed = false
     private var lastCreditsWindowEntered = false
-    private var episodeAdvanceInFlight = false
+    private var episodeAdvanceTarget: PrepareKey? = null
     private var replacingEpisodePlayback = false
     private var forcedWatchedSession: VelvetPlaybackController.Session? = null
     internal var todayProvider: () -> String = { LocalDate.now().toString() }
@@ -1249,12 +1250,15 @@ class MainActivity :
         pendingPreparedAttach = null
         retryPreparedResolve = null
         if (playPending) hideNotice.run()
+        // A cancelled advance leaves the episode marked watched; only a failed one reports normally again.
+        val forcedWatched = forcedWatchedSession
         finishPendingPlay()
+        forcedWatchedSession = forcedWatched
     }
 
     private fun finishPendingPlay() {
         playPending = false
-        episodeAdvanceInFlight = false
+        episodeAdvanceTarget = null
         replacingEpisodePlayback = false
         forcedWatchedSession = null
     }
@@ -1644,6 +1648,7 @@ class MainActivity :
                         val queue = playbackQueue
                         val next = queue?.nextEpisode(todayProvider())
                         if (queue != null && next != null) {
+                            closeEnginePicker()
                             advanceToEpisode(queue.seriesId, next.season, next.episode, markCurrentWatched = true)
                         }
                     }
@@ -1998,7 +2003,7 @@ class MainActivity :
         val isCurrent = { generation == playGeneration }
         playPending = true
         if (markPreviousEpisodeWatched != null) {
-            episodeAdvanceInFlight = true
+            episodeAdvanceTarget = key
             replacingEpisodePlayback = playback.mode == VelvetPlaybackController.Mode.MEDIA
             if (markPreviousEpisodeWatched) markPlayingEpisodeWatched(mediaId)
         }
@@ -2524,7 +2529,10 @@ class MainActivity :
         playbackOverlayTrayOpen = command.trayOpen
         playbackOverlayUpNext = command.upNextVisible
         playbackOverlayPostEpisode = command.postEpisodeActive
+        val cueClosedByEngine = resumePromptOpen && !command.resumePromptOpen
         resumePromptOpen = command.resumePromptOpen
+        // The Cue stood in for the pending-play notice; once it times out the wait needs one again.
+        if (cueClosedByEngine && playPending) showNotice("Finding the best stream…", persist = true)
         if (openedTray && playback.mode == VelvetPlaybackController.Mode.MEDIA) {
             val uses = loadTrayHintUses()
             if (uses < TRAY_HINT_RETIRE_USES) {
@@ -2559,7 +2567,8 @@ class MainActivity :
         markCurrentWatched: Boolean,
         startFromBeginning: Boolean = true,
     ) {
-        if (episodeAdvanceInFlight) return
+        // The slate can re-emit the countdown's advance; a pick of another episode supersedes it.
+        if (episodeAdvanceTarget == prepareKey(mediaId, season, episode)) return
         fallbackSeek.reset()
         playMedia(
             mediaId,
