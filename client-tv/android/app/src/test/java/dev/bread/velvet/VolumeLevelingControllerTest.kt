@@ -122,6 +122,55 @@ class VolumeLevelingControllerTest {
     }
 
     @Test
+    fun attachingExternalSubtitlesLazilySwitchesWithoutRePrepareAndIgnoresLateUpdatesDuringFallbackHold() {
+        val playback = PlaybackFixture()
+        playback.load()
+        playback.controller.updateExternalSubtitles(
+            tracks = listOf(
+                externalTrack("first", "en", "English #1"),
+                externalTrack("second", "en", "English #2"),
+                externalTrack("third", "es", "Spanish"),
+            ),
+            status = "loaded",
+        )
+
+        assertNotNull(playback.controller.selectSubtitle("ext:second"))
+        val attachedIds = playback.item?.localConfiguration?.subtitleConfigurations?.mapNotNull { it.id }
+        assertEquals(listOf("ext:first", "ext:second", "ext:third"), attachedIds)
+        assertTrue(C.TRACK_TYPE_TEXT in playback.parameters.disabledTrackTypes)
+        assertEquals(2, playback.prepares)
+
+        // Media3 1.6 prefixes merged sidecars ("1:ext:...", "2:ext:...", "3:ext:...").
+        playback.deliverTracks(
+            subtitleGroup("1:ext:first"),
+            subtitleGroup("2:ext:second"),
+            subtitleGroup("3:ext:third"),
+        )
+        val catalogIds = playback.controller.currentTrackCatalog().subtitleTracks.map { it.id }
+        assertTrue(catalogIds.containsAll(listOf("ext:first", "ext:second", "ext:third")))
+
+        // Switching to another already-attached sidecar selects it directly without re-preparing.
+        assertNotNull(playback.controller.selectSubtitle("ext:third"))
+        assertEquals(2, playback.prepares)
+
+        // Late external subtitle arrivals while holding a failed stream for fallback must not
+        // rebuild the MediaItem or clobber the hold state.
+        val holdField = VelvetPlaybackController::class.java.getDeclaredField("isHoldingMediaForFallback")
+            .apply { isAccessible = true }
+        holdField.setBoolean(playback.controller, true)
+        playback.controller.updateExternalSubtitles(
+            tracks = listOf(externalTrack("stale", "en", "Stale")),
+            status = "loaded",
+            autoActivate = true,
+        )
+        assertEquals(2, playback.prepares)
+        assertEquals(
+            listOf("ext:first", "ext:second", "ext:third"),
+            playback.item?.localConfiguration?.subtitleConfigurations?.mapNotNull { it.id },
+        )
+    }
+
+    @Test
     fun audioDecoderFailureRetriesOnceAtSamePositionWithSelectionsAndPlaybackIntent() {
         val playback = PlaybackFixture()
         playback.controller.updateTrackPreferences(volumeLeveling = true)

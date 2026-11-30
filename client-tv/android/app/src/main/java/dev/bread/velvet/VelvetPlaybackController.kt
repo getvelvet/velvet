@@ -459,7 +459,7 @@ class VelvetPlaybackController(
         message: String = "",
         autoActivate: Boolean = false,
     ) {
-        if (mode != Mode.MEDIA) return
+        if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
         externalSubtitles = tracks
         externalStatus = status
         externalMessage = message
@@ -762,6 +762,8 @@ class VelvetPlaybackController(
     /**
      * Attaches external sidecar subtitles to the active `MediaItem` via `SubtitleConfiguration`
      * while preserving exact playback position, `playWhenReady`, and active audio override.
+     * Media3 1.6 loads sidecars lazily (with text kept disabled across `prepare()`), so unselected
+     * tracks are not fetched and switching between online tracks avoids re-preparing playback.
      */
     private fun attachExternalSubtitles(activateId: String) {
         val p = player?.takeIf { mode == Mode.MEDIA } ?: return
