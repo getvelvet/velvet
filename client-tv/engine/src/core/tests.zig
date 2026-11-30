@@ -583,9 +583,16 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     defer app.deinit();
     try app.setHomeJson(MULTI_SECTION_JSON);
 
-    // Continue Watching short OK resumes immediately
+    // Continue Watching short OK opens Resume / Start Fresh prompt; confirming default Resume emits play_media
     app.onDpad(.select);
-    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"movie:1\"}");
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expectEqual(types.FocusZone.resume_prompt, app.focus_zone);
+    try std.testing.expectEqual(state.ResumePromptChoice.resume_play, app.resume_prompt.choice);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.resume_prompt.open);
+    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"movie:1\",\"resume_confirmed\":true}");
 
     // Long-press opens the Detail & Trailer sheet with a framed, muted auto-trailer
     app.onDpad(.long_select);
@@ -623,7 +630,7 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
 
-    // TV Continue Watching: OK resumes S2E1; detail "Episodes" opens the series and Back returns to the sheet
+    // TV Continue Watching: OK prompts Resume vs Start Fresh for S2E1; detail "Episodes" opens the series and Back returns to the sheet
     app.onDpad(.left);
     app.onDpad(.down);
     app.onDpad(.select);
@@ -632,7 +639,13 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     app.onDpad(.down);
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     app.onDpad(.select);
-    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"series:105248\",\"season\":2,\"episode\":1}");
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expectEqualStrings("S2 E1", app.resume_prompt.subtitle());
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.resume_prompt.open);
+    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"series:105248\",\"season\":2,\"episode\":1,\"resume_confirmed\":true}");
     app.onDpad(.long_select);
     drainCmds(&app);
     const tv_acts = app.detailActions(&abuf);
@@ -2909,4 +2922,266 @@ test "shared velvet-proto contract goldens parse cleanly" {
     var pairing = try json_parse.parsePairingInfo(alloc, pairing_raw);
     defer pairing.deinit(alloc);
     try std.testing.expectEqualStrings("482913", pairing.pair_code);
+}
+
+test "resume prompt: Browse/Continue Watching supports Resume, Start Fresh, Back, and skips non-resumable items" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    const home =
+        \\{
+        \\  "brain_name": "Test",
+        \\  "rails": [
+        \\    {"id":"continue_watching","section":"movies","title":"Continue Watching","card_style":"landscape","items":[
+        \\      {"id":"movie:1","ids":{"tmdb":1},"kind":"movie","title":"In Progress","overview":"","runtime_mins":120,
+        \\        "progress":{"position_secs":1846,"duration_secs":7200,"percent":25.6,"watched":false}},
+        \\      {"id":"movie:2","ids":{"tmdb":2},"kind":"movie","title":"Barely Started","overview":"","runtime_mins":100,
+        \\        "progress":{"position_secs":20,"duration_secs":6000,"percent":0.3,"watched":false}},
+        \\      {"id":"movie:3","ids":{"tmdb":3},"kind":"movie","title":"Already Watched","overview":"","runtime_mins":100,
+        \\        "progress":{"position_secs":5800,"duration_secs":6000,"percent":96.6,"watched":true}}
+        \\    ]}
+        \\  ]
+        \\}
+    ;
+    try app.setHomeJson(home);
+
+    // 1. In-progress movie: OK opens prompt; Back cancels without emitting play_media
+    app.onDpad(.select);
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expectEqual(types.FocusZone.resume_prompt, app.focus_zone);
+    try std.testing.expectEqual(state.ResumePromptChoice.resume_play, app.resume_prompt.choice);
+    try std.testing.expectEqualStrings("In Progress", app.resume_prompt.title());
+    try std.testing.expectEqual(@as(f64, 1846.0), app.resume_prompt.position_secs);
+    drainCmds(&app);
+    app.onDpad(.back);
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    // Only overlay-state update emitted, no play_media
+    while (app.popCommand()) |cmd| {
+        defer alloc.free(cmd);
+        try std.testing.expect(std.mem.indexOf(u8, cmd, "\"cmd\":\"play_media\"") == null);
+    }
+
+    // 2. Re-open, toggle right -> Start Fresh -> emits start_from_beginning:true
+    app.onDpad(.select);
+    try std.testing.expect(app.resume_prompt.open);
+    app.onDpad(.right);
+    try std.testing.expectEqual(state.ResumePromptChoice.start_fresh, app.resume_prompt.choice);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.resume_prompt.open);
+    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"movie:1\",\"start_from_beginning\":true}");
+
+    // 3. Re-open via play_pause, confirm default Resume -> emits resume_confirmed:true
+    app.onDpad(.play_pause);
+    try std.testing.expect(app.resume_prompt.open);
+    drainCmds(&app);
+    app.onDpad(.play_pause);
+    try std.testing.expect(!app.resume_prompt.open);
+    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"movie:1\",\"resume_confirmed\":true}");
+
+    // 4. Barely started (<= 30s) skips prompt and plays immediately
+    app.onDpad(.right);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.resume_prompt.open);
+    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"movie:2\"}");
+
+    // 5. Already watched skips prompt and plays immediately
+    app.onDpad(.right);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.resume_prompt.open);
+    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"movie:3\"}");
+}
+
+test "resume prompt: Series episodes prompt for in-progress episode and skip watched/unwatched" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select); // TV Shows
+    app.onDpad(.right); // Trending
+    drainCmds(&app);
+    const tv_feed = try feedJson(alloc, "trending_tv", 1, false, 105248, 1, "series");
+    defer alloc.free(tv_feed);
+    try app.setFeedJson(tv_feed, false);
+    app.onDpad(.down);
+    app.onDpad(.select); // open series
+    drainCmds(&app);
+    try app.setSeriesJson(SERIES_DETAIL_JSON);
+    // pickInitialEpisode selects S2 E2 (40% in progress)
+    try std.testing.expectEqual(@as(usize, 1), app.episode_idx);
+
+    // Selecting S2 E2 opens Resume / Start Fresh modal with episode subtitle
+    app.onDpad(.select);
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expectEqualStrings("S2 E2  ·  Ep Two", app.resume_prompt.subtitle());
+    app.onDpad(.right); // Start Fresh
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
+    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"series:105248\",\"season\":2,\"episode\":2,\"start_from_beginning\":true}");
+
+    // Moving to unwatched S2 E3 plays directly without prompting
+    app.onDpad(.down);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.resume_prompt.open);
+    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"series:105248\",\"season\":2,\"episode\":3}");
+}
+
+test "resume prompt: Source Picker prompts for progress, Back returns to picker, OSD switch and unsolicited fallback skip prompt" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+
+    // 1. Detail -> Choose Source for in-progress movie:1
+    app.onDpad(.long_select);
+    drainCmds(&app);
+    app.onDpad(.right); // Choose Source
+    app.onDpad(.select);
+    try std.testing.expect(app.source_picker.open);
+    drainCmds(&app);
+    try app.setStreamsJson(
+        \\{"media_id":"movie:1","title":"Continue Film","request_id":1,"resolve_id":11,"unsolicited":false,"resume_secs":1800.0,"duration_secs":6000.0,"percent":30.0,"elapsed_ms":120,
+        \\ "candidates":[{"id":"s-1","provider":"t","raw_title":"Film 4K","direct_url":"https://cdn/a.mkv","size_bytes":1000,"seeders":50,"cached":true,"parsed":{"resolution":2160,"codec":"HEVC","hdr":"DV","audio":"AC3","channels":"5.1"},"score":900,"optical_badge":"optical_native"}]}
+    );
+
+    // Picking the source opens Resume Prompt over Source Picker
+    app.onDpad(.select);
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(app.source_picker.open);
+    try std.testing.expectEqual(types.FocusZone.resume_prompt, app.focus_zone);
+
+    // Back closes ONLY the Resume Prompt and returns to Source Picker
+    app.onDpad(.back);
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expect(app.source_picker.open);
+    try std.testing.expectEqual(types.FocusZone.source_picker, app.focus_zone);
+
+    // Pick again -> Start Fresh -> emits play_stream with start_from_beginning:true and closes Source Picker
+    app.onDpad(.select);
+    app.onDpad(.right);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expect(!app.source_picker.open);
+    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    const cmd = app.popCommand() orelse return error.ExpectedPlayStream;
+    defer alloc.free(cmd);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "\"cmd\":\"play_stream\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "\"start_from_beginning\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "\"resolve_id\":11") != null);
+
+    // 2. Unsolicited play_media fallback picker skips Resume Prompt (choice was already made)
+    try app.setStreamsJson(
+        \\{"media_id":"movie:1","title":"Continue Film","resolve_id":12,"unsolicited":true,"resume_secs":1800.0,"elapsed_ms":100,
+        \\ "candidates":[{"id":"s-2","provider":"t","raw_title":"Film 4K","direct_url":"https://cdn/b.mkv","size_bytes":1000,"seeders":50,"cached":true,"parsed":{"resolution":2160,"codec":"HEVC","hdr":"SDR","audio":"AC3","channels":"5.1"},"score":800,"optical_badge":"optical_native"}]}
+    );
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expect(!app.source_picker.open);
+    try expectCmd(&app, "\"cmd\":\"play_stream\"");
+
+    // 3. Switching sources from Playback OSD skips Resume Prompt
+    app.setPlaybackState(true, false, 1800.0, 6000.0, "Continue Film", "4K");
+    app.onDpad(.down); // play_pause
+    app.onDpad(.right); // subtitles
+    app.onDpad(.right); // audio
+    app.onDpad(.right); // sources
+    app.onDpad(.select);
+    try std.testing.expect(app.source_picker.open);
+    try std.testing.expect(app.source_picker.is_playback_switch);
+    try app.setStreamsJson(
+        \\{"media_id":"movie:1","title":"Continue Film","request_id":2,"resolve_id":13,"unsolicited":false,"elapsed_ms":90,
+        \\ "candidates":[{"id":"s-3","provider":"t","raw_title":"Film 4K Alt","direct_url":"https://cdn/c.mkv","size_bytes":1000,"seeders":50,"cached":true,"parsed":{"resolution":2160,"codec":"HEVC","hdr":"SDR","audio":"AC3","channels":"5.1"},"score":800,"optical_badge":"optical_native"}]}
+    );
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expect(!app.source_picker.open);
+    try expectCmd(&app, "\"cmd\":\"play_stream\"");
+}
+
+test "resume prompt: Episode Tray prompts for in-progress episode and periodic playback ticks preserve prompt focus" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 120.0, 3000.0, "The Salt Line", "4K");
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:77","show_title":"The Salt Line","is_anime":false,
+        \\ "current_season":1,"current_episode":7,"episode_title":"Lamp Room","credits_window_secs":75.0,"ended":false,
+        \\ "seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":2}],
+        \\ "loaded_season":1,
+        \\ "episodes":[
+        \\   {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"progress":{"position_secs":1200,"duration_secs":3060,"percent":39.2,"watched":false}},
+        \\   {"season":1,"episode":7,"title":"Lamp Room","overview":"","runtime_mins":53,"progress":null}
+        \\ ],
+        \\ "next_episode":null}
+    );
+
+    // Open Episode Tray (Down -> play_pause pill, Down -> Episode Tray) -> move left to Ep 6 (in progress) -> OK opens Resume Prompt
+    app.onDpad(.down); // scrub -> play_pause
+    app.onDpad(.down); // play_pause -> Episode Tray
+    try std.testing.expect(app.episode_tray.open);
+    app.onDpad(.left); // focus Ep 6
+    app.onDpad(.select);
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expectEqual(types.FocusZone.resume_prompt, app.focus_zone);
+    try std.testing.expect(!app.transparentPlayback());
+
+    // Periodic ExoPlayer state updates & seek keys must NOT hijack focus while prompt is open
+    app.setPlaybackState(true, false, 122.0, 3000.0, "The Salt Line", "4K");
+    app.onSeekInput(1, false);
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expectEqual(types.FocusZone.resume_prompt, app.focus_zone);
+
+    // Confirm Resume -> emits play_next_episode with start_from_beginning:false, resume_confirmed:true
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expect(!app.episode_tray.open);
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\"");
+    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try expectCmd(&app, "{\"cmd\":\"play_next_episode\",\"media_id\":\"series:77\",\"season\":1,\"episode\":6,\"mark_current_watched\":false,\"start_from_beginning\":false,\"resume_confirmed\":true}");
+}
+
+test "resume prompt: shell setResumePromptJson preserves stream_id and closes idempotently" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+
+    try app.setResumePromptJson(
+        \\{"media_id":"movie:99","title":"Remote Film","stream_id":"st-remote-7","position_secs":2400.0,"duration_secs":7200.0,"percent":33.3}
+    );
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expectEqual(types.FocusZone.resume_prompt, app.focus_zone);
+
+    // Idempotent close
+    try app.setResumePromptJson("{\"close\":true}");
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Reopen and confirm Start Fresh -> echoes stream_id back to shell
+    try app.setResumePromptJson(
+        \\{"media_id":"movie:99","title":"Remote Film","stream_id":"st-remote-7","position_secs":2400.0,"duration_secs":7200.0,"percent":33.3}
+    );
+    app.onDpad(.right);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"movie:99\",\"stream_id\":\"st-remote-7\",\"start_from_beginning\":true}");
 }

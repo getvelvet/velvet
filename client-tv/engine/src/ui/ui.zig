@@ -469,6 +469,9 @@ pub const VelvetUi = struct {
         if (app.pairing.open or app.pairing.overlay_alpha.value > core.state.OVERLAY_VISIBLE_EPS) {
             self.buildPairingModal(app);
         }
+        if (app.resume_prompt.open or app.resume_prompt.overlay_alpha.value > core.state.OVERLAY_VISIBLE_EPS) {
+            self.buildResumePromptModal(app);
+        }
 
         close(); // VelvetRoot
         return clay.Clay_EndLayout();
@@ -2769,6 +2772,133 @@ pub const VelvetUi = struct {
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
         text("Up / Down Choose   ·   OK Play   ·   Back Close", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, a), 28);
         close();
+        close();
+        close();
+    }
+
+    // =========================================================================
+    // RESUME / START FRESH MODAL (when starting a stream with saved progress)
+    // =========================================================================
+    fn buildResumePromptModal(self: *VelvetUi, app: *const core.AppState) void {
+        const rp = &app.resume_prompt;
+        const a = rp.overlay_alpha.value;
+        const modal_w: f32 = 760.0;
+        const inner_w: f32 = modal_w - 84.0; // 42px horizontal padding each side
+
+        open(.{
+            .layout = .{
+                .sizing = fixed(theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT),
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+            .backgroundColor = theme.rgba(10, 9, 8, 214.0 * a),
+            .floating = rootFloat(0, 0, 70),
+        });
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFixed(modal_w), .height = clay_wrap.sizingFit() },
+                .padding = .{ .left = 42, .right = 42, .top = 34, .bottom = 28 },
+                .childGap = 0,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .backgroundColor = theme.rgba(22, 18, 15, 250.0 * a),
+            .cornerRadius = clay_wrap.cornerRadius(20),
+            .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 48.0 * a), .width = clay_wrap.borderAll(1) },
+        });
+
+        // Eyebrow & title
+        microCaps("CONTINUE WATCHING", theme.fade(theme.COLOR_ACCENT, a));
+        space(1, 8);
+        const modal_title = if (rp.title().len > 0) rp.title() else "Saved Progress";
+        const title_fit = self.fitText(modal_title, theme.FONT_SERIF, theme.SIZE_SEASON, 28, inner_w);
+        text(title_fit.s, theme.FONT_SERIF, title_fit.size, theme.fade(theme.COLOR_INK, a), 50);
+        if (rp.subtitle().len > 0) {
+            space(1, 4);
+            const sub_fit = self.fitText(rp.subtitle(), theme.FONT_REGULAR, theme.SIZE_BODY, 20, inner_w);
+            text(sub_fit.s, theme.FONT_REGULAR, sub_fit.size, theme.fade(theme.COLOR_STONE, a), 30);
+        }
+
+        space(1, 22);
+
+        // Progress readout + bar
+        var pos_buf: [16]u8 = undefined;
+        var dur_buf: [16]u8 = undefined;
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+            .childGap = 8,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        if (rp.position_secs > 0.0) {
+            const pos_str = self.dupeStr(core.clock.formatDurationSecs(@floatCast(rp.position_secs), &pos_buf));
+            text(self.fmt("Stopped at {s}", .{pos_str}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+            if (rp.duration_secs) |d| {
+                if (d > 1.0) {
+                    const dur_str = self.dupeStr(core.clock.formatDurationSecs(@floatCast(d), &dur_buf));
+                    text(self.fmt("/ {s}", .{dur_str}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, a), 28);
+                }
+            }
+        } else {
+            const pct_i: u32 = @intFromFloat(@round(std.math.clamp(rp.percent, 0.0, 100.0)));
+            text(self.fmt("{d}% watched", .{pct_i}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+        }
+        growX();
+        if (rp.remainingMins()) |rem| {
+            const rem_label = if (rem >= 60)
+                self.fmt("{d}h {d}m left", .{ rem / 60, rem % 60 })
+            else
+                self.fmt("{d}m left", .{rem});
+            text(rem_label, theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_ACCENT, a), 28);
+        } else if (rp.percent > 0.5) {
+            const pct_i: u32 = @intFromFloat(@round(std.math.clamp(rp.percent, 0.0, 100.0)));
+            text(self.fmt("{d}%", .{pct_i}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+        }
+        close();
+
+        space(1, 10);
+        const frac = rp.progressFraction();
+        open(.{
+            .layout = .{
+                .sizing = fixed(inner_w, 6),
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = theme.fade(theme.COLOR_BASALT, a),
+            .cornerRadius = clay_wrap.cornerRadius(3),
+        });
+        const fill_w = @min(inner_w, @max(6.0, inner_w * frac));
+        open(.{
+            .layout = .{ .sizing = fixed(fill_w, 6) },
+            .backgroundColor = theme.fade(theme.COLOR_ACCENT, a),
+            .cornerRadius = clay_wrap.cornerRadius(3),
+        });
+        close();
+        close();
+
+        space(1, 26);
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } }, .backgroundColor = theme.fade(theme.COLOR_DIVIDER, a) });
+        close();
+        space(1, 24);
+
+        // Two primary choices: Resume (default focused) vs Start Fresh
+        const btn_gap: f32 = 16.0;
+        const btn_w: f32 = (inner_w - btn_gap) * 0.5;
+        const resume_label = if (rp.position_secs > 0.0)
+            self.fmt("Resume {s}", .{self.dupeStr(core.clock.formatDurationSecs(@floatCast(rp.position_secs), &pos_buf))})
+        else
+            "Resume";
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(64) },
+            .childGap = @intFromFloat(btn_gap),
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        self.modalActionButton(resume_label, .play, rp.choice == .resume_play, btn_w, a);
+        self.modalActionButton("Start Fresh", .restart, rp.choice == .start_fresh, btn_w, a);
+        close();
+
+        space(1, 20);
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
+        text("Left / Right  Choose   ·   OK  Select   ·   Back  Cancel", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, a), 28);
+        close();
+
         close();
         close();
     }

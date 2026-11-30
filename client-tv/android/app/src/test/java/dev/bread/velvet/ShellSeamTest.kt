@@ -66,11 +66,17 @@ class ShellSeamTest {
         }
 
         val pairings = CopyOnWriteArrayList<String>()
+        val resumePrompts = CopyOnWriteArrayList<JSONObject>()
         val playbackQueues = CopyOnWriteArrayList<JSONObject>()
         val overlayNeedsArt = CopyOnWriteArrayList<Boolean>()
 
         override fun setPairingJson(json: String) {
             pairings += json
+        }
+
+        override fun setResumePromptJson(json: String): Boolean {
+            resumePrompts += JSONObject(json)
+            return true
         }
 
         override fun setPlaybackQueueJson(json: String) {
@@ -832,6 +838,61 @@ class ShellSeamTest {
         }
         val withoutFilenameBody = JSONObject(requests.last { it.first == "POST /api/v1/subtitles/search" }.second)
         assertTrue("filename must be omitted when candidate has none", !withoutFilenameBody.has("filename"))
+    }
+
+    @Test
+    fun remotePlayMediaWithProgressOpensResumePromptBeforeResolvingStreams() {
+        // Hydrate a movie with saved progress into the shell's mediaIndex via home feed.
+        val homeWithProgress = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
+            {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Constantine","runtime_mins":121,
+             "progress":{"position_secs":1846.0,"duration_secs":7260.0,"percent":25.4,"watched":false}}
+        ]}]}"""
+        activity.onHome(homeWithProgress, JSONObject(homeWithProgress), false)
+        requests.clear()
+        engine.resumePrompts.clear()
+
+        // Remote launch without an explicit choice triggers the TV's Resume / Start Fresh modal and skips resolving.
+        activity.onRemoteCommand(RemoteCommand.PlayMedia("movie:9001", null, null, "st-remote"))
+        await("resume prompt sent") { engine.resumePrompts.isNotEmpty() }
+        val prompt = engine.resumePrompts.single()
+        assertEquals("movie:9001", prompt.getString("media_id"))
+        assertEquals("Constantine", prompt.getString("title"))
+        assertEquals("st-remote", prompt.getString("stream_id"))
+        assertEquals(1846.0, prompt.getDouble("position_secs"), 0.001)
+        assertEquals(false, saw("POST /api/v1/streams/resolve"))
+
+        // Once the viewer confirms Resume (resume_confirmed=true), streams resolve immediately without re-prompting.
+        resolveReply = {
+            json("""{"candidates":[{"id":"st-remote","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}]}""")
+        }
+        command("""{"cmd":"play_media","media_id":"movie:9001","stream_id":"st-remote","resume_confirmed":true}""")
+        await("resolve after confirm") { saw("POST /api/v1/streams/resolve") }
+        assertEquals(1, engine.resumePrompts.size)
+    }
+
+    @Test
+    fun fetchStreamsStampsResumeMetadataForPickerAndPlayStreamHonorsStartFromBeginning() {
+        val homeWithProgress = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
+            {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Constantine","runtime_mins":121,
+             "progress":{"position_secs":1846.0,"duration_secs":7260.0,"percent":25.4,"watched":false}}
+        ]}]}"""
+        activity.onHome(homeWithProgress, JSONObject(homeWithProgress), false)
+        resolveReply = {
+            json("""{"elapsed_ms":10,"candidates":[{"id":"st-1","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}]}""")
+        }
+        engine.streams.clear()
+        command("""{"cmd":"fetch_streams","media_id":"movie:9001","request_id":5}""")
+        await("streams delivered") { engine.streams.isNotEmpty() }
+        val payload = engine.streams.last()
+        assertEquals(1846.0, payload.getDouble("resume_secs"), 0.001)
+        assertEquals(7260.0, payload.getDouble("duration_secs"), 0.001)
+        val resolveId = payload.getLong("resolve_id")
+
+        // Playing the picked stream with start_from_beginning=true starts playback without re-prompting.
+        engine.resumePrompts.clear()
+        command("""{"cmd":"play_stream","stream_id":"st-1","url":"${server.url("/movie.mp4")}","title":"Constantine","badge":"4K","resolve_id":$resolveId,"start_from_beginning":true}""")
+        await("playback started") { activity.playbackMode == VelvetPlaybackController.Mode.MEDIA }
+        assertEquals(0, engine.resumePrompts.size)
     }
 
     private companion object {

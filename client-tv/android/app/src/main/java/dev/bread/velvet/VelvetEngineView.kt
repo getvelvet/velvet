@@ -62,6 +62,9 @@ interface EngineLink {
 
     fun setPairingJson(json: String)
 
+    /** Opens or closes the Resume / Start Fresh modal; returns false when unsupported. */
+    fun setResumePromptJson(json: String): Boolean = false
+
     fun setPlaybackQueueJson(json: String) = Unit
 
     fun setPlaybackOverlayNeedsArt(needsArt: Boolean) = Unit
@@ -236,6 +239,13 @@ class VelvetEngineView(
         pairingJson = json
         pairingDirty = true
         scheduleRender()
+    }
+
+    override fun setResumePromptJson(json: String): Boolean {
+        if (!VelvetNativeBridge.resumePromptAvailable()) return false
+        ops.add { VelvetNativeBridge.setResumePromptJson(json) }
+        scheduleRender()
+        return true
     }
 
     override fun setPlaybackQueueJson(json: String) {

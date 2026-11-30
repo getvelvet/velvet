@@ -231,4 +231,56 @@ class ProtocolV2Test {
         val forced = ProgressReports.build(tvCtx, 2.0, 100.0, ended = false, forceWatched = true)!!
         assertEquals(true, forced.getBoolean("watched"))
     }
+
+    @Test
+    fun parsesResumePromptCommandsAndPayloads() {
+        assertEquals(
+            EngineCommand.PlayMedia("movie:1", null, null, startFromBeginning = false, resumeConfirmed = true, streamId = "st-9"),
+            parse("""{"cmd":"play_media","media_id":"movie:1","resume_confirmed":true,"stream_id":"st-9"}"""),
+        )
+        assertEquals(
+            EngineCommand.PlayStream("http://x/v.mkv", "Film", "4K", "st-1", 42L, startFromBeginning = true, resumeConfirmed = false),
+            parse("""{"cmd":"play_stream","url":"http://x/v.mkv","title":"Film","badge":"4K","stream_id":"st-1","resolve_id":42,"start_from_beginning":true}"""),
+        )
+        assertEquals(
+            EngineCommand.PlayNextEpisode("series:77", 1, 6, markCurrentWatched = false, startFromBeginning = false, resumeConfirmed = true),
+            parse("""{"cmd":"play_next_episode","media_id":"series:77","season":1,"episode":6,"mark_current_watched":false,"start_from_beginning":false,"resume_confirmed":true}"""),
+        )
+        assertEquals(
+            EngineCommand.PlaybackOverlayState(trayOpen = false, upNextVisible = false, postEpisodeActive = false, resumePromptOpen = true),
+            parse("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false,"resume_prompt_open":true}"""),
+        )
+
+        val item = JSONObject(
+            """{"id":"movie:1","kind":"movie","title":"Constantine","runtime_mins":121,"progress":{"position_secs":1846.0,"duration_secs":7260.0,"percent":25.4,"watched":false}}""",
+        )
+        val ctx = PlayContext.of("movie:1", item, null, null)
+        val prompt = JSONObject(EnginePayloads.resumePrompt(ctx, streamId = "st-remote"))
+        assertEquals("movie:1", prompt.getString("media_id"))
+        assertEquals("Constantine", prompt.getString("title"))
+        assertEquals("st-remote", prompt.getString("stream_id"))
+        assertEquals(1846.0, prompt.getDouble("position_secs"), 0.001)
+        assertEquals(7260.0, prompt.getDouble("duration_secs"), 0.001)
+
+        val stamped = JSONObject(
+            StreamPayloads.prepareForEngine(
+                """{"candidates":[]}""",
+                StreamPayloads.EngineMeta(
+                    mediaId = "movie:1",
+                    title = "Constantine",
+                    season = null,
+                    episode = null,
+                    requestId = 3,
+                    resolveId = 9L,
+                    unsolicited = false,
+                    resumeSecs = 1846.0,
+                    durationSecs = 7260.0,
+                    percent = 25.4,
+                ),
+            ),
+        )
+        assertEquals(1846.0, stamped.getDouble("resume_secs"), 0.001)
+        assertEquals(7260.0, stamped.getDouble("duration_secs"), 0.001)
+        assertEquals(25.4, stamped.getDouble("percent"), 0.001)
+    }
 }

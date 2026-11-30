@@ -886,15 +886,20 @@ pub fn main() !void {
     const stage_center = [2]usize{ @intFromFloat(stage[0] + stage[2] * 0.5), @intFromFloat(stage[1] + stage[3] * 0.5) };
     try sim.shot("v2-detail-trailer.png", .cinema_still, stage_center);
 
-    // 7. Source Picker (Choose Source)
+    // 7. Source Picker (Choose Source) + Resume / Start Fresh prompt
     sim.dpad(.right);
     sim.dpad(.select);
     eng.setStreamsJson(SIM_STREAMS_JSON);
     sim.settle(25);
     try sim.shot("v2-source-picker.png", .none, null);
 
-    // 8. Transparent Playback OSD
+    // Selecting a source for a title with saved progress opens the Resume / Start Fresh prompt
     sim.dpad(.select);
+    sim.settle(25);
+    try sim.shot("v2-resume-prompt.png", .none, null);
+
+    // 8. Transparent Playback OSD
+    sim.dpad(.select); // confirm Resume
     eng.setPlaybackState(true, false, 3420.0, 7260.0, "Constantine", "4K  ·  Dolby Vision  ·  HEVC  ·  AC-3 5.1  ·  Optical native");
     sim.settle(20);
     try sim.shot("v2-playback-osd.png", .cinema_still, .{ 960, 540 });

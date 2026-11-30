@@ -226,6 +226,9 @@ class MainActivity :
     /** The engine's picker was opened (loading or populated) and has not yet been closed by the shell. */
     private var pickerMayBeOpen = false
 
+    /** The engine is showing the Resume / Start Fresh modal, so Back and Play/Pause belong to it. */
+    private var resumePromptOpen = false
+
     /** The engine asked for a trailer and still believes it is loading or playing. */
     private var trailerRequested = false
     private var resumed = false
@@ -1082,9 +1085,16 @@ class MainActivity :
 
         if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
             when {
+                action == DpadAction.PLAY_PAUSE && resumePromptOpen && view != null -> {
+                    view.sendDpad(action)
+                }
                 action == DpadAction.PLAY_PAUSE -> {
                     fallbackSeek.commit()
                     playback.toggle()
+                }
+                action == DpadAction.BACK && resumePromptOpen && view != null -> {
+                    resumePromptOpen = false
+                    view.sendDpad(action)
                 }
                 action == DpadAction.BACK && sourcePickerOpen -> {
                     sourcePickerOpen = false
@@ -1123,7 +1133,13 @@ class MainActivity :
             return
         }
         if (view != null) {
-            if (action == DpadAction.BACK) pickerMayBeOpen = false
+            if (action == DpadAction.BACK) {
+                if (resumePromptOpen) {
+                    resumePromptOpen = false
+                } else {
+                    pickerMayBeOpen = false
+                }
+            }
             view.sendDpad(action, repeat)
             return
         }
@@ -1196,10 +1212,15 @@ class MainActivity :
         cancelPendingPlay()
         if (closeEnginePicker) {
             closeEnginePicker()
+            if (resumePromptOpen) {
+                resumePromptOpen = false
+                engine?.setResumePromptJson(EnginePayloads.CLOSE_RESUME_PROMPT)
+            }
         } else {
             forgetSources()
             sourcePickerOpen = false
             pickerMayBeOpen = false
+            resumePromptOpen = false
         }
         endTrailer()
         searchGeneration++
@@ -1211,6 +1232,7 @@ class MainActivity :
         forgetSources()
         sourcePickerOpen = false
         pickerMayBeOpen = false
+        resumePromptOpen = false
         if (shouldClose) engine?.setStreamsJson(EnginePayloads.CLOSE_PICKER)
     }
 
@@ -1243,7 +1265,13 @@ class MainActivity :
         }
         when (command) {
             is EngineCommand.PlayMedia -> playMedia(
-                command.mediaId, command.season, command.episode, null, command.startFromBeginning, fromEngine = true,
+                command.mediaId,
+                command.season,
+                command.episode,
+                command.streamId,
+                startFromBeginning = command.startFromBeginning,
+                resumeConfirmed = command.resumeConfirmed,
+                fromEngine = true,
             )
             is EngineCommand.FetchStreams -> fetchStreams(command)
             is EngineCommand.PlayStream -> playStream(command)
@@ -1325,6 +1353,7 @@ class MainActivity :
                 command.season,
                 command.episode,
                 command.markCurrentWatched,
+                startFromBeginning = command.startFromBeginning,
             )
             is EngineCommand.PlaybackOverlayState -> handlePlaybackOverlayState(command)
             is EngineCommand.SetNavSound -> {
@@ -1804,6 +1833,15 @@ class MainActivity :
         val prefAudio = pbPrefs.audioLang.preferredLanguages(localeLang).firstOrNull()
         val prefSub = captionSettings.language.preferredLanguages(localeLang).firstOrNull()
         val resolveId = ++nextResolveId
+        val resumeSecs = if (!unsolicited && !overVideo) context.resumeSecs().takeIf { it > 0.0 } else null
+        val progress = if (resumeSecs != null) context.item?.optJSONObject("progress") else null
+        val durationSecs = if (resumeSecs != null) {
+            progress?.doubleOrNull("duration_secs")?.takeIf { it > 0.0 }
+                ?: context.item?.intOrNull("runtime_mins")?.takeIf { it > 0 }?.let { it * 60.0 }
+        } else {
+            null
+        }
+        val percent = if (resumeSecs != null) progress?.doubleOrNull("percent") else null
         val engineMeta = StreamPayloads.EngineMeta(
             mediaId = context.mediaId,
             title = if (unsolicited || overVideo || context.hasKnownTitle) context.pickerTitle else null,
@@ -1812,6 +1850,9 @@ class MainActivity :
             requestId = requestId,
             resolveId = resolveId,
             unsolicited = unsolicited,
+            resumeSecs = resumeSecs,
+            durationSecs = durationSecs,
+            percent = percent,
         )
         brain.resolveStreams(context.resolveRequest(profile.deviceId, prefAudio, prefSub), engineMeta) { result ->
             if (!isCurrent()) return@resolveStreams
@@ -1827,29 +1868,48 @@ class MainActivity :
         episode: Int?,
         streamId: String?,
         startFromBeginning: Boolean = false,
+        resumeConfirmed: Boolean = false,
         fromEngine: Boolean = false,
     ) {
         cancelPending(closeEnginePicker = !fromEngine)
         val generation = playGeneration
         playPending = true
-        showNotice("Finding the best stream…", persist = true)
-        resolve(
-            mediaId, season, episode,
-            requestId = null,
-            unsolicited = true,
-            overVideo = playback.mode == VelvetPlaybackController.Mode.MEDIA,
-            isCurrent = { generation == playGeneration },
-            done = { resolveId, context, resolved ->
-                val startSecs = if (startFromBeginning) 0.0 else context.resumeSecs()
-                launchFromResolved(resolveId, context, resolved, generation, startSecs, streamId, startFromBeginning)
-            },
-            failed = {
-                playPending = false
-                replacingEpisodePlayback = false
-                forcedWatchedSession = null
-                showNotice("Could not resolve streams: $it")
-            },
-        )
+        val canPrompt = !startFromBeginning && !resumeConfirmed && engine != null
+        if (!canPrompt) showNotice("Finding the best stream…", persist = true)
+        withMedia(mediaId) { item ->
+            if (generation != playGeneration) return@withMedia
+            val context = episodeProgress.apply(PlayContext.of(mediaId, item, season, episode))
+            if (canPrompt && context.resumeSecs() > 0.0) {
+                val promptJson = EnginePayloads.resumePrompt(context, streamId)
+                if (engine?.setResumePromptJson(promptJson) == true) {
+                    playPending = false
+                    replacingEpisodePlayback = false
+                    forcedWatchedSession = null
+                    resumePromptOpen = true
+                    main.removeCallbacks(hideNotice)
+                    hideNotice.run()
+                    return@withMedia
+                }
+            }
+            if (canPrompt) showNotice("Finding the best stream…", persist = true)
+            resolveContext(
+                context,
+                requestId = null,
+                unsolicited = true,
+                overVideo = playback.mode == VelvetPlaybackController.Mode.MEDIA,
+                isCurrent = { generation == playGeneration },
+                done = { resolveId, ctx, resolved ->
+                    val startSecs = if (startFromBeginning) 0.0 else ctx.resumeSecs()
+                    launchFromResolved(resolveId, ctx, resolved, generation, startSecs, streamId, startFromBeginning)
+                },
+                failed = {
+                    playPending = false
+                    replacingEpisodePlayback = false
+                    forcedWatchedSession = null
+                    showNotice("Could not resolve streams: $it")
+                },
+            )
+        }
     }
 
     private fun launchFromResolved(
@@ -2001,13 +2061,14 @@ class MainActivity :
         cancelPending(closeEnginePicker = false)
         val generation = playGeneration
 
-        // Switching sources mid-title keeps the viewer's place unless this picker came from
-        // an explicit "play from the beginning" fallback.
+        // Switching sources mid-title keeps the viewer's place unless the viewer explicitly asked
+        // to start from the beginning (via the Resume / Start Fresh prompt or fallback picker).
         val current = playback.session?.context
         val switching = context != null && current != null && current.mediaId == context.mediaId &&
             current.season == context.season && current.episode == context.episode
+        val startFresh = command.startFromBeginning || (candidate != null && fromBeginning)
         val startAt = when {
-            candidate != null && fromBeginning -> 0.0
+            startFresh -> 0.0
             switching -> playback.snapshot().positionSecs
             else -> context?.resumeSecs() ?: 0.0
         }
@@ -2095,6 +2156,7 @@ class MainActivity :
         playPending = false
         sourcePickerOpen = false
         pickerMayBeOpen = false
+        resumePromptOpen = false
         fallbackSeek.reset()
         externalSubGeneration++
         autoExternalSubsTried = false
@@ -2254,6 +2316,7 @@ class MainActivity :
         playbackOverlayTrayOpen = command.trayOpen
         playbackOverlayUpNext = command.upNextVisible
         playbackOverlayPostEpisode = command.postEpisodeActive
+        resumePromptOpen = command.resumePromptOpen
         if (openedTray && playback.mode == VelvetPlaybackController.Mode.MEDIA) {
             val uses = loadTrayHintUses()
             if (uses < TRAY_HINT_RETIRE_USES) {
@@ -2286,6 +2349,7 @@ class MainActivity :
         season: Int,
         episode: Int,
         markCurrentWatched: Boolean,
+        startFromBeginning: Boolean = true,
     ) {
         if (markCurrentWatched) {
             val active = playback.session
@@ -2313,17 +2377,27 @@ class MainActivity :
             val generation = playGeneration
             playPending = true
             showNotice("Starting next episode…", persist = true)
+            val ctx = episodeProgress.apply(pre.context)
+            val startSecs = if (startFromBeginning) 0.0 else ctx.resumeSecs()
             launchFromResolved(
                 pre.resolveId,
-                episodeProgress.apply(pre.context),
+                ctx,
                 pre.resolved,
                 generation,
-                startSecs = 0.0,
+                startSecs = startSecs,
                 streamId = null,
-                startFromBeginning = true,
+                startFromBeginning = startFromBeginning,
             )
         } else {
-            playMedia(mediaId, season, episode, null, startFromBeginning = true, fromEngine = true)
+            playMedia(
+                mediaId,
+                season,
+                episode,
+                null,
+                startFromBeginning = startFromBeginning,
+                resumeConfirmed = !startFromBeginning,
+                fromEngine = true,
+            )
         }
     }
 
@@ -2552,6 +2626,7 @@ class MainActivity :
         forgetSources()
         sourcePickerOpen = false
         pickerMayBeOpen = false
+        resumePromptOpen = false
         fallbackSeek.reset()
         externalSubGeneration++
         autoExternalSubsTried = false
@@ -2635,6 +2710,7 @@ class MainActivity :
             engineOsdVisible ||
                 snapshot.paused ||
                 sourcePickerOpen ||
+                resumePromptOpen ||
                 now - lastInputAt < OSD_MS ||
                 now < trackNoteUntil
             )
