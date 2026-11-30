@@ -128,4 +128,178 @@ class TrackCatalogTest {
         assertEquals(4, parsed.getJSONArray("subtitle_tracks").length())
         assertEquals("Optical native · Track 1", parsed.getJSONArray("audio_tracks").getJSONObject(0).getString("detail"))
     }
+
+    @Test
+    fun originalAudioPreferenceResolvesNativeLanguageAndBeatsEnglishDub() {
+        assertEquals(listOf("ja"), AudioLanguagePref.ORIGINAL.preferredLanguages("en", "ja").toList())
+        assertEquals(listOf("ko"), AudioLanguagePref.ORIGINAL.preferredLanguages("en", "ko").toList())
+        assertEquals(listOf("yue", "zh"), AudioLanguagePref.ORIGINAL.preferredLanguages("en", "cn").toList())
+        assertEquals(emptyList<String>(), AudioLanguagePref.ORIGINAL.preferredLanguages("en", null).toList())
+
+        // Dual-audio anime MKV where the English dub is Track 1 with default=true and AC-3 5.1,
+        // while the original Japanese track is Track 2 with AAC 2.0 and default=false.
+        val dualAnime = listOf(
+            TrackCatalog.AudioInput(
+                id = "1:0", containerIndex = 1, rawLanguage = "eng", rawLabel = "English Dub",
+                sampleMimeType = "audio/ac3", channelCount = 6, defaultFlag = true,
+                commentaryRole = false, audioDescriptionRole = false, selected = true,
+            ),
+            TrackCatalog.AudioInput(
+                id = "1:1", containerIndex = 2, rawLanguage = "jpn", rawLabel = "Japanese",
+                sampleMimeType = "audio/mp4a-latm", channelCount = 2, defaultFlag = false,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+            TrackCatalog.AudioInput(
+                id = "1:2", containerIndex = 3, rawLanguage = "jpn", rawLabel = "Director's Commentary",
+                sampleMimeType = "audio/ac3", channelCount = 2, defaultFlag = false,
+                commentaryRole = true, audioDescriptionRole = false, selected = false,
+            ),
+        )
+        assertEquals(
+            1,
+            TrackCatalog.pickBestDefaultAudioIndex(
+                tracks = dualAnime,
+                preferredLangs = AudioLanguagePref.ORIGINAL.preferredLanguages("en", "ja").toList(),
+                audioOutput = AudioOutput.OPTICAL_SPDIF,
+                preferContainerDefaultOnNoMatch = true,
+                fallbackLangs = listOf("en"),
+            ),
+        )
+
+        // When multiple native tracks exist, respect audioOutput codec priority (AC-3 on optical, TrueHD on eARC).
+        val multiJp = listOf(
+            TrackCatalog.AudioInput(
+                id = "1:0", containerIndex = 1, rawLanguage = "eng", rawLabel = null,
+                sampleMimeType = "audio/ac3", channelCount = 6, defaultFlag = true,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+            TrackCatalog.AudioInput(
+                id = "1:1", containerIndex = 2, rawLanguage = "jpn", rawLabel = null,
+                sampleMimeType = "audio/true-hd", channelCount = 6, defaultFlag = false,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+            TrackCatalog.AudioInput(
+                id = "1:2", containerIndex = 3, rawLanguage = "jpn", rawLabel = null,
+                sampleMimeType = "audio/ac3", channelCount = 6, defaultFlag = false,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+        )
+        assertEquals(
+            2,
+            TrackCatalog.pickBestDefaultAudioIndex(
+                tracks = multiJp,
+                preferredLangs = listOf("ja"),
+                audioOutput = AudioOutput.OPTICAL_SPDIF,
+                preferContainerDefaultOnNoMatch = true,
+            ),
+        )
+        assertEquals(
+            1,
+            TrackCatalog.pickBestDefaultAudioIndex(
+                tracks = multiJp,
+                preferredLangs = listOf("ja"),
+                audioOutput = AudioOutput.HDMI_EARC,
+                preferContainerDefaultOnNoMatch = true,
+            ),
+        )
+    }
+
+    @Test
+    fun originalAudioHandlesUntaggedFansubsUnknownMetadataAndDubOnlyReleases() {
+        // 1. Untagged ("und") track with label "Japanese 2.0" matches "ja" via label inference.
+        val labelOnly = listOf(
+            TrackCatalog.AudioInput(
+                id = "1:0", containerIndex = 1, rawLanguage = "und", rawLabel = "English Dub 5.1",
+                sampleMimeType = "audio/ac3", channelCount = 6, defaultFlag = true,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+            TrackCatalog.AudioInput(
+                id = "1:1", containerIndex = 2, rawLanguage = "und", rawLabel = "Japanese 2.0",
+                sampleMimeType = "audio/mp4a-latm", channelCount = 2, defaultFlag = false,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+        )
+        assertEquals(
+            1,
+            TrackCatalog.pickBestDefaultAudioIndex(
+                tracks = labelOnly,
+                preferredLangs = listOf("ja"),
+                audioOutput = AudioOutput.OPTICAL_SPDIF,
+                preferContainerDefaultOnNoMatch = true,
+                fallbackLangs = listOf("en"),
+            ),
+        )
+
+        // 2. Untagged ("und") default main track alongside a tagged English dub keeps the untagged default.
+        val untaggedFansub = listOf(
+            TrackCatalog.AudioInput(
+                id = "1:0", containerIndex = 1, rawLanguage = "und", rawLabel = "Stereo 2.0",
+                sampleMimeType = "audio/mp4a-latm", channelCount = 2, defaultFlag = true,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+            TrackCatalog.AudioInput(
+                id = "1:1", containerIndex = 2, rawLanguage = "eng", rawLabel = null,
+                sampleMimeType = "audio/ac3", channelCount = 6, defaultFlag = false,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+        )
+        assertEquals(
+            0,
+            TrackCatalog.pickBestDefaultAudioIndex(
+                tracks = untaggedFansub,
+                preferredLangs = listOf("ja"),
+                audioOutput = AudioOutput.OPTICAL_SPDIF,
+                preferContainerDefaultOnNoMatch = true,
+                fallbackLangs = listOf("en"),
+            ),
+        )
+
+        // 3. Dub-only release with no Japanese track falls back to viewer's locale language ("en").
+        val dubOnly = listOf(
+            TrackCatalog.AudioInput(
+                id = "1:0", containerIndex = 1, rawLanguage = "fre", rawLabel = null,
+                sampleMimeType = "audio/ac3", channelCount = 6, defaultFlag = true,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+            TrackCatalog.AudioInput(
+                id = "1:1", containerIndex = 2, rawLanguage = "eng", rawLabel = null,
+                sampleMimeType = "audio/ac3", channelCount = 6, defaultFlag = false,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+        )
+        assertEquals(
+            1,
+            TrackCatalog.pickBestDefaultAudioIndex(
+                tracks = dubOnly,
+                preferredLangs = listOf("ja"),
+                audioOutput = AudioOutput.OPTICAL_SPDIF,
+                preferContainerDefaultOnNoMatch = true,
+                fallbackLangs = listOf("en"),
+            ),
+        )
+
+        // 4. Unknown original language keeps the container's default non-commentary track instead of forcing English.
+        val unknownMeta = listOf(
+            TrackCatalog.AudioInput(
+                id = "1:0", containerIndex = 1, rawLanguage = "kor", rawLabel = null,
+                sampleMimeType = "audio/true-hd", channelCount = 6, defaultFlag = true,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+            TrackCatalog.AudioInput(
+                id = "1:1", containerIndex = 2, rawLanguage = "eng", rawLabel = null,
+                sampleMimeType = "audio/ac3", channelCount = 6, defaultFlag = false,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+        )
+        assertEquals(
+            0,
+            TrackCatalog.pickBestDefaultAudioIndex(
+                tracks = unknownMeta,
+                preferredLangs = emptyList(),
+                audioOutput = AudioOutput.OPTICAL_SPDIF,
+                preferContainerDefaultOnNoMatch = true,
+                fallbackLangs = listOf("en"),
+            ),
+        )
+    }
 }

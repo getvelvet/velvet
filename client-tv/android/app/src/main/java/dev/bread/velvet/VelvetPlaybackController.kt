@@ -126,9 +126,10 @@ class VelvetPlaybackController(
     private var bypassVolumeLevelingForCurrentItem = false
     private val levelingProcessor = VolumeLevelingAudioProcessor()
     private var audioSinkWrapper: PcmPreferringAudioSink? = null
-    private var audioLang: AudioLanguagePref = AudioLanguagePref.DEVICE_DEFAULT
+    private var audioLang: AudioLanguagePref = AudioLanguagePref.ORIGINAL
     private var subtitleDefaultMode: SubtitleDefaultMode = SubtitleDefaultMode.ON
     private var subtitleLang: SubtitleLanguagePref = SubtitleLanguagePref.DEVICE_DEFAULT
+    private var manualAudioOverride = false
     private var manualSubtitleOverride = false
     private var tracksLoaded = false
     private var currentMediaUrl: String? = null
@@ -197,6 +198,9 @@ class VelvetPlaybackController(
         override fun onTracksChanged(tracks: Tracks) {
             if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
             tracksLoaded = tracks.groups.isNotEmpty()
+            if (!manualAudioOverride && tracksLoaded) {
+                applyDefaultAudioSelection(tracks)
+            }
             val pendingId = pendingSelectSubtitleId
             if (pendingId != null && applyTrackSelectionById(tracks, pendingId)) {
                 pendingSelectSubtitleId = null
@@ -439,6 +443,7 @@ class VelvetPlaybackController(
         if (group.type != C.TRACK_TYPE_AUDIO || tIdx !in 0 until group.length || !group.isTrackSupported(tIdx)) {
             return null
         }
+        manualAudioOverride = true
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
             .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
             .build()
@@ -537,7 +542,10 @@ class VelvetPlaybackController(
         val p = player ?: return
         if (audioChanged || subChanged) {
             val builder = p.trackSelectionParameters.buildUpon()
-            if (audioChanged) builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            if (audioChanged) {
+                builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                manualAudioOverride = false
+            }
             if (subChanged) {
                 builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 manualSubtitleOverride = false
@@ -553,11 +561,9 @@ class VelvetPlaybackController(
         if (mode == Mode.MEDIA && audioPipelineChanged) {
             p.currentMediaItem?.let { rebindForAudioPipelineChange(p, it) }
         }
-        if (mode == Mode.MEDIA && subChanged && tracksLoaded) {
-            applyDefaultSubtitleSelection(p.currentTracks)
-            listener.onTracksUpdated(currentTrackCatalog())
-            listener.onPlaybackChanged()
-        } else if (mode == Mode.MEDIA && (audioChanged || audioPipelineChanged) && tracksLoaded) {
+        if (mode == Mode.MEDIA && tracksLoaded && (audioChanged || subChanged || audioPipelineChanged)) {
+            if (audioChanged) applyDefaultAudioSelection(p.currentTracks)
+            if (subChanged) applyDefaultSubtitleSelection(p.currentTracks)
             listener.onTracksUpdated(currentTrackCatalog())
             listener.onPlaybackChanged()
         }
@@ -618,6 +624,7 @@ class VelvetPlaybackController(
         val isTrailer = mode == Mode.TRAILER
         videoVisible = false
         tracksLoaded = false
+        manualAudioOverride = false
         manualSubtitleOverride = false
         pendingSelectSubtitleId = null
         externalSubtitles = emptyList()
@@ -689,9 +696,10 @@ class VelvetPlaybackController(
         applySubtitleDefault: Boolean = true,
     ): androidx.media3.common.TrackSelectionParameters.Builder {
         val localeLang = Locale.getDefault().language
-        val audioLangs = audioLang.preferredLanguages(localeLang)
+        val originalLang = if (isTrailer) null else session?.context?.originalLanguage
+        val audioLangs = audioLang.preferredLanguages(localeLang, originalLang)
         val textLangs = subtitleLang.preferredLanguages(localeLang)
-        if (audioLang == AudioLanguagePref.ORIGINAL) {
+        if (audioLang == AudioLanguagePref.ORIGINAL && audioLangs.isEmpty()) {
             builder.setPreferredAudioMimeTypes()
         } else {
             builder.setPreferredAudioMimeTypes(*audioOutput.preferredAudioMimeTypes.toTypedArray())
@@ -706,6 +714,32 @@ class VelvetPlaybackController(
             .setPreferredTextLanguages(*textLangs)
         if (applySubtitleDefault) builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, disableText)
         return builder
+    }
+
+    private fun applyDefaultAudioSelection(tracks: Tracks) {
+        val p = player ?: return
+        val supported = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_AUDIO)
+        if (supported.isEmpty()) return
+        val inputs = supported.mapIndexed { idx, (gIdx, group, tIdx) ->
+            toAudioInput(gIdx, group, tIdx, idx + 1)
+        }
+        val localeLang = Locale.getDefault().language
+        val originalLang = session?.context?.originalLanguage
+        val preferredLangs = audioLang.preferredLanguages(localeLang, originalLang).toList()
+        val fallbackLangs = AudioLanguagePref.DEVICE_DEFAULT.preferredLanguages(localeLang).toList()
+        val chosenIdx = TrackCatalog.pickBestDefaultAudioIndex(
+            tracks = inputs,
+            preferredLangs = preferredLangs,
+            audioOutput = audioOutput,
+            preferContainerDefaultOnNoMatch = audioLang == AudioLanguagePref.ORIGINAL,
+            fallbackLangs = fallbackLangs,
+        ) ?: return
+        val (_, group, tIdx) = supported[chosenIdx]
+        if (!group.isTrackSelected(tIdx)) {
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
+                .build()
+        }
     }
 
     private fun applyDefaultSubtitleSelection(tracks: Tracks) {
@@ -801,7 +835,7 @@ class VelvetPlaybackController(
         val textDisabled = p != null && C.TRACK_TYPE_TEXT in p.trackSelectionParameters.disabledTrackTypes
         val localeLang = Locale.getDefault().language
         val prefSubLangs = subtitleLang.preferredLanguages(localeLang).toList()
-        val prefAudioLangs = audioLang.preferredLanguages(localeLang).toList()
+        val prefAudioLangs = audioLang.preferredLanguages(localeLang, session?.context?.originalLanguage).toList()
 
         val supportedText = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_TEXT)
         val totalTextCount = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.sumOf { it.length }
@@ -861,19 +895,7 @@ class VelvetPlaybackController(
 
         val supportedAudio = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_AUDIO)
         val audioInputs = supportedAudio.mapIndexed { idx, (gIdx, group, tIdx) ->
-            val fmt = group.getTrackFormat(tIdx)
-            TrackCatalog.AudioInput(
-                id = "$gIdx:$tIdx",
-                containerIndex = idx + 1,
-                rawLanguage = fmt.language,
-                rawLabel = fmt.label,
-                sampleMimeType = fmt.sampleMimeType,
-                channelCount = fmt.channelCount,
-                defaultFlag = (fmt.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0,
-                commentaryRole = (fmt.roleFlags and C.ROLE_FLAG_COMMENTARY) != 0,
-                audioDescriptionRole = (fmt.roleFlags and C.ROLE_FLAG_DESCRIBES_VIDEO) != 0,
-                selected = group.isTrackSelected(tIdx),
-            )
+            toAudioInput(gIdx, group, tIdx, idx + 1)
         }
 
         return TrackCatalog.build(
@@ -887,6 +909,27 @@ class VelvetPlaybackController(
             tracksLoaded = tracksLoaded,
             externalStatus = externalStatus,
             externalMessage = externalMessage,
+        )
+    }
+
+    private fun toAudioInput(
+        gIdx: Int,
+        group: Tracks.Group,
+        tIdx: Int,
+        containerIndex: Int,
+    ): TrackCatalog.AudioInput {
+        val fmt = group.getTrackFormat(tIdx)
+        return TrackCatalog.AudioInput(
+            id = "$gIdx:$tIdx",
+            containerIndex = containerIndex,
+            rawLanguage = fmt.language,
+            rawLabel = fmt.label,
+            sampleMimeType = fmt.sampleMimeType,
+            channelCount = fmt.channelCount,
+            defaultFlag = (fmt.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0,
+            commentaryRole = (fmt.roleFlags and C.ROLE_FLAG_COMMENTARY) != 0,
+            audioDescriptionRole = (fmt.roleFlags and C.ROLE_FLAG_DESCRIBES_VIDEO) != 0,
+            selected = group.isTrackSelected(tIdx),
         )
     }
 

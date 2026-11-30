@@ -45,6 +45,8 @@ class PlaybackSeriesQueue(
         private set
     var seriesItem: JSONObject? = initialContext.item
         private set
+    var originalLanguage: String? = initialContext.originalLanguage
+        private set
 
     var currentSeason: Int = initialContext.season ?: 1
         private set
@@ -78,11 +80,15 @@ class PlaybackSeriesQueue(
         streamChapters = emptyList()
         preResolveInFlightKey = null
         preResolved = null
+        if (context.originalLanguage != null) {
+            originalLanguage = context.originalLanguage
+        }
         if (context.item != null) {
             seriesItem = context.item
             context.item.str("title")?.takeIf { it.isNotEmpty() }?.let { showTitle = it }
             isAnime = isAnime || context.kind == "anime" || context.mediaId.startsWith("anime:") || hasAnimeGenre(context.item)
             backdropPath = context.item.str("backdrop_path") ?: context.item.str("landscape_path") ?: backdropPath
+            TrackCatalog.normalizeLanguageTag(context.item.str("original_language"))?.let { originalLanguage = it }
         }
         refreshCurrentEpisodeMetadata()
         return this
@@ -98,6 +104,7 @@ class PlaybackSeriesQueue(
             item.str("title")?.takeIf { it.isNotEmpty() }?.let { showTitle = it }
             isAnime = isAnime || item.str("kind") == "anime" || hasAnimeGenre(item)
             backdropPath = item.str("backdrop_path") ?: item.str("landscape_path") ?: backdropPath
+            TrackCatalog.normalizeLanguageTag(item.str("original_language"))?.let { originalLanguage = it }
         }
         val parsedSeasons = detail.optJSONArray("seasons")?.objects().orEmpty()
             .sortedBy { s ->
@@ -308,7 +315,7 @@ class PlaybackSeriesQueue(
     }
 
     fun buildContextFor(season: Int, episode: Int): PlayContext =
-        PlayContext.of(seriesId, seriesItem, season, episode)
+        PlayContext.of(seriesId, seriesItem, season, episode).withOriginalLanguage(originalLanguage)
 
     /** Bounded set of art keys for active overlays so mega-seasons stay light on decode & GLRAM. */
     fun visibleArtPaths(

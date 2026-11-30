@@ -1516,9 +1516,27 @@ fn media_item_from_wit(item: wit_types::CatalogItem) -> MediaItem {
         backdrop_path: backdrop,
         clearlogo_path: cap_url(item.clearlogo_url),
         trailer_youtube_key: cap_opt_str(item.trailer_youtube_key),
+        original_language: normalize_original_language(item.original_language),
         palette: AdaptivePalette::default(),
         progress: None,
     }
+}
+
+fn normalize_original_language(raw: Option<String>) -> Option<String> {
+    let cleaned = raw?.trim().to_ascii_lowercase().replace('_', "-");
+    if cleaned.is_empty()
+        || cleaned.len() > 16
+        || matches!(cleaned.as_str(), "und" | "xx" | "zxx" | "mis" | "mul" | "unknown" | "none")
+    {
+        return None;
+    }
+    if !cleaned
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some(cleaned)
 }
 
 fn dedupe_key(item: &MediaItem) -> String {

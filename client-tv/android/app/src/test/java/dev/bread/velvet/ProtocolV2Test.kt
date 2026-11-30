@@ -208,6 +208,24 @@ class ProtocolV2Test {
     }
 
     @Test
+    fun playContextExtractsAndUpgradesOriginalLanguage() {
+        val koreanMovie = JSONObject("""{"id":"movie:496243","kind":"movie","title":"Parasite","original_language":"ko"}""")
+        val movieCtx = PlayContext.of("movie:496243", koreanMovie, null, null)
+        assertEquals("ko", movieCtx.originalLanguage)
+        assertEquals("ko", movieCtx.resolveRequest("tv-1", "ko", "en").getString("original_language"))
+
+        // Anime falls back to Japanese even when an older cached item omitted original_language.
+        val cachedAnime = JSONObject("""{"id":"anime:209867","kind":"anime","title":"Frieren"}""")
+        val animeCtx = PlayContext.of("anime:209867", cachedAnime, 1, 1)
+        assertEquals("ja", animeCtx.originalLanguage)
+
+        // Hydrated language upgrades a bare context.
+        val bare = PlayContext.of("movie:194", null, null, null)
+        assertNull(bare.originalLanguage)
+        assertEquals("fr", bare.withOriginalLanguage("fra").originalLanguage)
+    }
+
+    @Test
     fun parsesNextEpisodeRemoteAndAlignedWatchedThresholds() {
         val remote = RemoteCommand.parse(
             """{"type":"playback_control","target_device_id":"tv-1","action":"next_episode"}""",

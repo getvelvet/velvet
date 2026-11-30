@@ -1219,6 +1219,11 @@ impl BrainState {
         mut request: StreamResolveRequest,
         started: Instant,
     ) -> Result<StreamResolveResponse> {
+        let mut original_language = request
+            .original_language
+            .as_deref()
+            .and_then(subtitles::normalize_lang_code);
+
         // Scrapers (Torrentio, Comet, Torz) resolve by IMDb ID. Catalog feed items #4..20
         // don't include IMDb IDs until details are fetched, so hydrate on demand and cache.
         // Only the ids are needed here: artwork materialization for the
@@ -1237,6 +1242,12 @@ impl BrainState {
                 }
                 if request.year.is_none() {
                     request.year = item.year;
+                }
+                if original_language.is_none() {
+                    original_language = item
+                        .original_language
+                        .as_deref()
+                        .and_then(subtitles::normalize_lang_code);
                 }
             }
             // Fall back to `series:` / `anime:` / `tv:` aliases in the local catalog if
@@ -1258,6 +1269,12 @@ impl BrainState {
                     "no IMDb id available after hydration; Stremio scrapers require tt-prefixed IMDb ids"
                 );
             }
+        }
+        if original_language.is_none() {
+            original_language = self.original_language_for_media(&request.media_id).await;
+        }
+        if original_language.is_none() && request.kind == MediaKind::Anime {
+            original_language = Some("ja".to_string());
         }
 
         let device = match request.device_id.as_deref() {
@@ -1339,12 +1356,14 @@ impl BrainState {
             .preferred_subtitle_lang
             .as_deref()
             .or(request.preferred_audio_lang.as_deref());
-        let candidates = refine_ranked_candidates_for_lang(
+        let candidates = refine_ranked_candidates_with_languages(
             candidates,
             request.kind,
             &request.title,
             request.year,
             preferred_lang,
+            request.preferred_audio_lang.as_deref(),
+            original_language.as_deref(),
         );
         // Only auto-play a top pick that is instantly cached and scored positive
         // (never a CAM-only or penalized release).
@@ -1356,6 +1375,7 @@ impl BrainState {
             elapsed_ms: started.elapsed().as_millis() as u64,
             auto_play,
             candidates,
+            original_language,
         })
     }
 
@@ -1450,6 +1470,29 @@ impl BrainState {
             }
         }
         (None, first_tmdb.or(tmdb_from_id))
+    }
+
+    pub(crate) async fn original_language_for_media(&self, media_id: &str) -> Option<String> {
+        let mut lookup_ids = vec![media_id.to_owned()];
+        if let Some(rest) = media_id.strip_prefix("anime:") {
+            lookup_ids.push(format!("series:{rest}"));
+        } else if let Some(rest) = media_id.strip_prefix("series:") {
+            lookup_ids.push(format!("anime:{rest}"));
+        } else if let Some(rest) = media_id.strip_prefix("tv:") {
+            lookup_ids.push(format!("series:{rest}"));
+            lookup_ids.push(format!("anime:{rest}"));
+        }
+        for id in lookup_ids {
+            if let Ok(Some(item)) = self.db.get_catalog_item(&id).await
+                && let Some(lang) = item
+                    .original_language
+                    .as_deref()
+                    .and_then(subtitles::normalize_lang_code)
+            {
+                return Some(lang);
+            }
+        }
+        None
     }
 
     /// The one metadata-hydration path shared by stream resolve, series detail
@@ -1677,6 +1720,7 @@ fn needs_hydration(item: &MediaItem) -> bool {
         || item.runtime_mins.is_none()
         || item.certification.is_none()
         || item.trailer_youtube_key.is_none()
+        || !non_blank(item.original_language.as_deref())
 }
 
 fn is_local_artwork(path: Option<&str>) -> bool {
@@ -1727,6 +1771,10 @@ fn merge_hydrated(
     detailed.runtime_mins = detailed.runtime_mins.or(existing.runtime_mins);
     detailed.certification = detailed.certification.or(existing.certification);
     detailed.trailer_youtube_key = detailed.trailer_youtube_key.or(existing.trailer_youtube_key);
+    detailed.original_language = detailed
+        .original_language
+        .filter(|s| !s.trim().is_empty())
+        .or(existing.original_language);
     detailed.year = detailed.year.or(existing.year);
     if detailed.genres.is_empty() {
         detailed.genres = existing.genres;
@@ -1759,11 +1807,31 @@ pub fn refine_ranked_candidates(
 }
 
 pub fn refine_ranked_candidates_for_lang(
+    candidates: Vec<StreamCandidate>,
+    kind: MediaKind,
+    title: &str,
+    year: Option<u16>,
+    preferred_lang: Option<&str>,
+) -> Vec<StreamCandidate> {
+    refine_ranked_candidates_with_languages(
+        candidates,
+        kind,
+        title,
+        year,
+        preferred_lang,
+        None,
+        None,
+    )
+}
+
+pub fn refine_ranked_candidates_with_languages(
     mut candidates: Vec<StreamCandidate>,
     kind: MediaKind,
     title: &str,
     year: Option<u16>,
     preferred_lang: Option<&str>,
+    preferred_audio_lang: Option<&str>,
+    original_lang: Option<&str>,
 ) -> Vec<StreamCandidate> {
     let title_tokens: HashSet<String> = release_tokens(title).collect();
     if kind == MediaKind::Movie {
@@ -1787,6 +1855,8 @@ pub fn refine_ranked_candidates_for_lang(
     let wanted_lang = preferred_lang
         .and_then(subtitles::normalize_lang_code)
         .unwrap_or_else(|| "en".to_string());
+    let audio_lang = preferred_audio_lang.and_then(subtitles::normalize_lang_code);
+    let native_lang = original_lang.and_then(subtitles::normalize_lang_code);
     let mut penalized = false;
     for candidate in &mut candidates {
         if is_legacy_release(&candidate.raw_title, candidate.filename.as_deref()) {
@@ -1798,6 +1868,8 @@ pub fn refine_ranked_candidates_for_lang(
             candidate.filename.as_deref(),
             kind,
             &wanted_lang,
+            audio_lang.as_deref(),
+            native_lang.as_deref(),
             &title_tokens,
         ) {
             candidate.score = candidate.score.saturating_sub(FOREIGN_ONLY_LANGUAGE_PENALTY);
@@ -1817,6 +1889,8 @@ fn is_foreign_only_release(
     filename: Option<&str>,
     kind: MediaKind,
     wanted_lang: &str,
+    preferred_audio_lang: Option<&str>,
+    original_lang: Option<&str>,
     title_tokens: &HashSet<String>,
 ) -> bool {
     let combined = match filename {
@@ -1930,6 +2004,16 @@ fn is_foreign_only_release(
         return false;
     }
     if kind == MediaKind::Anime && tagged_langs.iter().all(|&c| c == "ja") {
+        return false;
+    }
+    if let Some(native) = original_lang
+        && tagged_langs.iter().all(|&c| c == native)
+    {
+        return false;
+    }
+    if let Some(audio) = preferred_audio_lang
+        && tagged_langs.contains(&audio)
+    {
         return false;
     }
     !tagged_langs.contains(&wanted_lang)
@@ -2228,6 +2312,34 @@ mod tests {
             Some("fr"),
         );
         assert_eq!(french_pref[0].score, 1800);
+
+        // Native-language releases of foreign films are never penalized as foreign-only dubs,
+        // while unrelated dubs (e.g. Russian on a Japanese film) still get demoted.
+        let jp_film = refine_ranked_candidates_with_languages(
+            vec![
+                candidate("Godzilla.Minus.One.2023.2160p.BluRay.Japanese [LANG:ja]", None, 1900, true),
+                candidate("Godzilla.Minus.One.2023.2160p.BluRay.RUS [LANG:ru]", None, 1950, true),
+            ],
+            MediaKind::Movie,
+            "Godzilla Minus One",
+            Some(2023),
+            Some("en"),
+            Some("ja"),
+            Some("ja"),
+        );
+        assert_eq!(jp_film[0].score, 1900);
+        assert_eq!(jp_film[1].score, 1950 - FOREIGN_ONLY_LANGUAGE_PENALTY);
+
+        let kr_film = refine_ranked_candidates_with_languages(
+            vec![candidate("Parasite.2019.2160p.UHD.BluRay [LANG:ko]", None, 1850, true)],
+            MediaKind::Movie,
+            "Parasite",
+            Some(2019),
+            Some("en"),
+            None,
+            Some("ko"),
+        );
+        assert_eq!(kr_film[0].score, 1850);
     }
 
     fn item(id: &str, kind: MediaKind) -> MediaItem {
@@ -2250,6 +2362,7 @@ mod tests {
             backdrop_path: None,
             clearlogo_path: None,
             trailer_youtube_key: None,
+            original_language: None,
             palette: AdaptivePalette::default(),
             progress: None,
         }
@@ -2321,6 +2434,7 @@ mod tests {
                     device_id: None,
                     preferred_audio_lang: None,
                     preferred_subtitle_lang: None,
+                    original_language: None,
                 })
                 .await
                 .unwrap();

@@ -70,6 +70,10 @@ fn parse_media(m : Json, is_movie : Bool, force_anime : Bool) -> @types.CatalogI
   } else {
     SERIES
   }
+  let original_language = match @common.get_str(m, "language") {
+    Some(lang) if !lang.is_empty() => Some(lang)
+    _ => if anime { Some("ja") } else { None }
+  }
   Some({
     ids: {
       tmdb: @common.get_u64(ids, "tmdb"),
@@ -92,6 +96,7 @@ fn parse_media(m : Json, is_movie : Bool, force_anime : Bool) -> @types.CatalogI
       None => None
     },
     trailer_youtube_key: @common.youtube_key(@common.get_str(m, "trailer")),
+    original_language,
   })
 }
 

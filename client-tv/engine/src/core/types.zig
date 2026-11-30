@@ -1221,8 +1221,8 @@ pub const AudioOutputSetting = enum {
 };
 
 pub const AudioLanguagePref = enum {
-    device_default,
     original,
+    device_default,
     en,
     ja,
     es,
@@ -1230,8 +1230,8 @@ pub const AudioLanguagePref = enum {
 
     pub fn wire(self: AudioLanguagePref) []const u8 {
         return switch (self) {
-            .device_default => "device_default",
             .original => "original",
+            .device_default => "device_default",
             .en => "en",
             .ja => "ja",
             .es => "es",
@@ -1241,8 +1241,8 @@ pub const AudioLanguagePref = enum {
 
     pub fn label(self: AudioLanguagePref) []const u8 {
         return switch (self) {
-            .device_default => "Device default",
             .original => "Original",
+            .device_default => "Device default",
             .en => "English",
             .ja => "Japanese",
             .es => "Spanish",
@@ -1252,8 +1252,8 @@ pub const AudioLanguagePref = enum {
 
     pub fn description(self: AudioLanguagePref) []const u8 {
         return switch (self) {
+            .original => "Plays each film or show in its native language (e.g. Japanese for anime), falling back to the stream default.",
             .device_default => "Matches your TV's system language, falling back to English.",
-            .original => "Keeps the stream's default original audio track without forcing a dub.",
             .en => "Prefers English audio tracks when multiple dubs are bundled.",
             .ja => "Prefers Japanese audio tracks first, ideal for anime and Japanese cinema.",
             .es => "Prefers Spanish audio tracks when available.",
@@ -1262,8 +1262,8 @@ pub const AudioLanguagePref = enum {
     }
 
     pub fn fromWire(s: []const u8) ?AudioLanguagePref {
-        if (std.mem.eql(u8, s, "device_default")) return .device_default;
         if (std.mem.eql(u8, s, "original")) return .original;
+        if (std.mem.eql(u8, s, "device_default")) return .device_default;
         if (std.mem.eql(u8, s, "en")) return .en;
         if (std.mem.eql(u8, s, "ja")) return .ja;
         if (std.mem.eql(u8, s, "es")) return .es;
@@ -1273,12 +1273,12 @@ pub const AudioLanguagePref = enum {
 
     pub fn next(self: AudioLanguagePref) AudioLanguagePref {
         return switch (self) {
-            .device_default => .original,
-            .original => .en,
+            .original => .device_default,
+            .device_default => .en,
             .en => .ja,
             .ja => .es,
             .es => .fr,
-            .fr => .device_default,
+            .fr => .original,
         };
     }
 };

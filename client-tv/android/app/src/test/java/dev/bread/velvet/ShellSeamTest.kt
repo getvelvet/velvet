@@ -705,11 +705,11 @@ class ShellSeamTest {
 
         // Changing audio_output updates profile, re-registers with Brain, and persists all playback toggles.
         command(
-            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true}""",
+            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"device_default","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true}""",
         )
         assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
         assertEquals(true, activity.currentPlaybackSettings.volumeLeveling)
-        assertEquals(AudioLanguagePref.ORIGINAL, activity.currentPlaybackSettings.audioLang)
+        assertEquals(AudioLanguagePref.DEVICE_DEFAULT, activity.currentPlaybackSettings.audioLang)
         assertEquals(SeekStep.S30, activity.currentPlaybackSettings.seekStep)
         assertEquals(true, activity.currentPlaybackSettings.instantTrailer)
         assertEquals(false, activity.currentPlaybackSettings.autoPlayNext)
@@ -738,7 +738,7 @@ class ShellSeamTest {
         assertEquals(true, engine.settingsJsons.last().getBoolean("instant_trailer"))
         assertEquals(false, engine.settingsJsons.last().getBoolean("auto_play_next"))
 
-        // Cold restart restores persisted audio_output, volume_leveling, seek_step, instant_trailer, reduced_motion.
+        // Cold restart restores persisted audio_output, volume_leveling, audio_lang, seek_step, instant_trailer, reduced_motion.
         val rebooted = Robolectric.buildActivity(
             MainActivity::class.java,
             Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
@@ -748,7 +748,7 @@ class ShellSeamTest {
             val prefs = rebooted.get().currentPlaybackSettings
             assertEquals(AudioOutputSetting.HDMI_EARC, prefs.audioOutput)
             assertEquals(true, prefs.volumeLeveling)
-            assertEquals(AudioLanguagePref.ORIGINAL, prefs.audioLang)
+            assertEquals(AudioLanguagePref.DEVICE_DEFAULT, prefs.audioLang)
             assertEquals(SeekStep.S30, prefs.seekStep)
             assertEquals(true, prefs.instantTrailer)
             assertEquals(false, prefs.autoPlayNext)
@@ -757,11 +757,11 @@ class ShellSeamTest {
             runCatching { rebooted.pause().stop().destroy() }
         }
 
-        // Reset restores all defaults cleanly.
+        // Reset restores all defaults cleanly (native Original audio language).
         command("""{"cmd":"reset_settings"}""")
         assertEquals(AudioOutputSetting.AUTO, activity.currentPlaybackSettings.audioOutput)
         assertEquals(false, activity.currentPlaybackSettings.volumeLeveling)
-        assertEquals(AudioLanguagePref.DEVICE_DEFAULT, activity.currentPlaybackSettings.audioLang)
+        assertEquals(AudioLanguagePref.ORIGINAL, activity.currentPlaybackSettings.audioLang)
         assertEquals(SeekStep.S15, activity.currentPlaybackSettings.seekStep)
         assertEquals(false, activity.currentPlaybackSettings.instantTrailer)
         assertEquals(true, activity.currentPlaybackSettings.autoPlayNext)
@@ -769,6 +769,27 @@ class ShellSeamTest {
         assertEquals(NavSound.VELVET_FELT, activity.currentNavSound)
         assertEquals(CaptionStyle.MINIMAL, activity.subtitleView.currentSettings.style)
         assertEquals(CaptionColor.WHITE, activity.subtitleView.currentSettings.color)
+    }
+
+    @Test
+    fun legacyDeviceDefaultAudioLangMigratesOnceToOriginal() {
+        val prefs = RuntimeEnvironment.getApplication()
+            .getSharedPreferences(MainActivity.PREFS, android.content.Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString("audio_lang", "device_default")
+            .remove(MainActivity.PREF_AUDIO_LANG_DEFAULT_V2)
+            .commit()
+
+        val upgraded = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
+        ).setup()
+        try {
+            assertEquals(AudioLanguagePref.ORIGINAL, upgraded.get().currentPlaybackSettings.audioLang)
+        } finally {
+            runCatching { upgraded.pause().stop().destroy() }
+        }
     }
 
     @Test

@@ -634,13 +634,18 @@ pub fn normalize_wanted_languages(langs: &[String]) -> Vec<String> {
 /// canonical 2-letter BCP-47 primary tags.
 pub fn normalize_lang_code(raw: &str) -> Option<String> {
     let cleaned = raw.trim().to_ascii_lowercase().replace('_', "-");
-    if cleaned.is_empty() || matches!(cleaned.as_str(), "und" | "unknown" | "zxx" | "mis" | "mul" | "device_default" | "original") {
+    if cleaned.is_empty()
+        || matches!(
+            cleaned.as_str(),
+            "und" | "xx" | "unknown" | "zxx" | "mis" | "mul" | "device_default" | "original"
+        )
+    {
         return None;
     }
     let primary = cleaned.split('-').next().unwrap_or("");
     let mapped = match primary {
         "en" | "eng" | "english" => "en",
-        "zh" | "chi" | "zho" | "zhs" | "zht" | "zhc" | "chinese" => "zh",
+        "zh" | "chi" | "zho" | "zhs" | "zht" | "zhc" | "cn" | "yue" | "cmn" | "chinese" => "zh",
         "ja" | "jpn" | "japanese" => "ja",
         "es" | "spa" | "spanish" => "es",
         "fr" | "fre" | "fra" | "french" => "fr",

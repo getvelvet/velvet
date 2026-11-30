@@ -145,9 +145,10 @@ object TrackCatalog {
     // ISO 639-2 (T & B) and common container aliases -> BCP-47 primary/script tags.
     private val ISO_MAP = mapOf(
         "eng" to "en", "en" to "en", "english" to "en",
-        "chi" to "zh", "zho" to "zh", "zh" to "zh", "chinese" to "zh",
+        "chi" to "zh", "zho" to "zh", "zh" to "zh", "cmn" to "zh", "chinese" to "zh", "mandarin" to "zh",
         "zhs" to "zh-Hans", "chs" to "zh-Hans",
         "zht" to "zh-Hant", "cht" to "zh-Hant",
+        "yue" to "yue", "cn" to "yue", "cantonese" to "yue",
         "jpn" to "ja", "ja" to "ja", "japanese" to "ja",
         "spa" to "es", "es" to "es", "spanish" to "es",
         "fre" to "fr", "fra" to "fr", "fr" to "fr", "french" to "fr",
@@ -165,7 +166,7 @@ object TrackCatalog {
         "heb" to "he", "he" to "he", "iw" to "he", "hebrew" to "he",
         "gre" to "el", "ell" to "el", "el" to "el", "greek" to "el",
         "swe" to "sv", "sv" to "sv", "swedish" to "sv",
-        "nor" to "no", "nob" to "no", "nno" to "no", "no" to "no", "norwegian" to "no",
+        "nor" to "no", "nob" to "no", "nno" to "no", "nb" to "no", "nn" to "no", "no" to "no", "norwegian" to "no",
         "dan" to "da", "da" to "da", "danish" to "da",
         "fin" to "fi", "fi" to "fi", "finnish" to "fi",
         "cze" to "cs", "ces" to "cs", "cs" to "cs", "czech" to "cs",
@@ -174,6 +175,22 @@ object TrackCatalog {
         "ukr" to "uk", "uk" to "uk", "ukrainian" to "uk",
         "ind" to "id", "id" to "id", "in" to "id", "indonesian" to "id",
         "hin" to "hi", "hi" to "hi", "hindi" to "hi",
+        "tam" to "ta", "ta" to "ta", "tamil" to "ta",
+        "tel" to "te", "te" to "te", "telugu" to "te",
+        "ben" to "bn", "bn" to "bn", "bengali" to "bn",
+        "mar" to "mr", "mr" to "mr", "marathi" to "mr",
+        "mal" to "ml", "ml" to "ml", "malayalam" to "ml",
+        "pan" to "pa", "pa" to "pa", "punjabi" to "pa",
+        "urd" to "ur", "ur" to "ur", "urdu" to "ur",
+        "per" to "fa", "fas" to "fa", "fa" to "fa", "persian" to "fa",
+        "ice" to "is", "isl" to "is", "is" to "is", "icelandic" to "is",
+        "cat" to "ca", "ca" to "ca", "catalan" to "ca",
+        "baq" to "eu", "eus" to "eu", "eu" to "eu", "basque" to "eu",
+        "glg" to "gl", "gl" to "gl", "galician" to "gl",
+        "est" to "et", "et" to "et", "estonian" to "et",
+        "lav" to "lv", "lv" to "lv", "latvian" to "lv",
+        "lit" to "lt", "lt" to "lt", "lithuanian" to "lt",
+        "slv" to "sl", "sl" to "sl", "slovenian" to "sl",
         "slo" to "sk", "slk" to "sk", "sk" to "sk", "slovak" to "sk",
         "bul" to "bg", "bg" to "bg", "bulgarian" to "bg",
         "hrv" to "hr", "hr" to "hr", "croatian" to "hr",
@@ -182,7 +199,22 @@ object TrackCatalog {
         "fil" to "fil", "tgl" to "tl", "tl" to "tl",
     )
 
-    private val UNDETERMINED = setOf("", "und", "zxx", "mis", "mul", "unknown", "none")
+    private val UNDETERMINED = setOf("", "und", "xx", "zxx", "mis", "mul", "unknown", "none")
+
+    private val LABEL_LANGUAGE_RULES: List<Pair<Regex, String>> = listOf(
+        Regex("""(\bjapanese\b|日本語)""", RegexOption.IGNORE_CASE) to "ja",
+        Regex("""\benglish\b""", RegexOption.IGNORE_CASE) to "en",
+        Regex("""(\bkorean\b|한국어)""", RegexOption.IGNORE_CASE) to "ko",
+        Regex("""(\bcantonese\b|粤语|粵語)""", RegexOption.IGNORE_CASE) to "yue",
+        Regex("""(\bmandarin\b|\bchinese\b|国语|國語|中文)""", RegexOption.IGNORE_CASE) to "zh",
+        Regex("""(\bfrench\b|fran[cç]ais)""", RegexOption.IGNORE_CASE) to "fr",
+        Regex("""(\bspanish\b|espa[nñ]ol|\blatino\b|\bcastellano\b)""", RegexOption.IGNORE_CASE) to "es",
+        Regex("""(\bgerman\b|\bdeutsch\b)""", RegexOption.IGNORE_CASE) to "de",
+        Regex("""(\bitalian\b|\bitaliano\b)""", RegexOption.IGNORE_CASE) to "it",
+        Regex("""(\bportuguese\b|portugu[eê]s)""", RegexOption.IGNORE_CASE) to "pt",
+        Regex("""(\brussian\b|русский)""", RegexOption.IGNORE_CASE) to "ru",
+        Regex("""\bhindi\b""", RegexOption.IGNORE_CASE) to "hi",
+    )
 
     private val FORCED_RE = Regex("""\b(forced|signs?\s*(&|and)\s*songs?|foreign\s+parts?)\b""", RegexOption.IGNORE_CASE)
     private val SDH_RE = Regex("""\b(sdh|cc|closed\s*captions?|hearing\s*impaired|hi)\b""", RegexOption.IGNORE_CASE)
@@ -225,12 +257,23 @@ object TrackCatalog {
         return tBase.equals(wBase, ignoreCase = true)
     }
 
+    /** Infers a language tag from an untagged track's human label (e.g. `"Japanese 2.0"`). */
+    fun inferLanguageFromLabel(rawLabel: String?): String? {
+        if (rawLabel.isNullOrBlank()) return null
+        return LABEL_LANGUAGE_RULES.firstOrNull { (re, _) -> re.containsMatchIn(rawLabel) }?.second
+    }
+
+    /** Normalized language from [rawLanguage], falling back to [rawLabel] when container tags are `"und"`. */
+    fun effectiveLanguage(rawLanguage: String?, rawLabel: String?): String? =
+        normalizeLanguageTag(rawLanguage) ?: inferLanguageFromLabel(rawLabel)
+
     /** Always renders in English so the TV engine's Latin font atlas never draws `?`. */
     fun displayLanguageName(code: String?): String? {
         val tag = normalizeLanguageTag(code) ?: return null
         return when (tag) {
             "zh-Hans" -> "Chinese (Simplified)"
             "zh-Hant" -> "Chinese (Traditional)"
+            "yue" -> "Cantonese"
             "pt-BR" -> "Portuguese (Brazil)"
             "pt-PT" -> "Portuguese (Portugal)"
             "es-419" -> "Spanish (Latin America)"
@@ -413,6 +456,106 @@ object TrackCatalog {
         return null
     }
 
+    fun isAudioDescriptionTrack(audioDescriptionRole: Boolean, rawLabel: String?): Boolean =
+        audioDescriptionRole || (!rawLabel.isNullOrBlank() && AUDIO_DESC_RE.containsMatchIn(rawLabel))
+
+    /**
+     * Picks the best default audio track index for [preferredLangs] and [audioOutput].
+     *
+     * Language always outranks codec and container flags so an English 5.1 dub never beats the
+     * film's native Japanese/Korean/French audio. When [preferContainerDefaultOnNoMatch] is true
+     * (used by [AudioLanguagePref.ORIGINAL]), an unknown native language or untagged default track
+     * keeps the container's default non-commentary track instead of letting Media3's device-locale
+     * tie-breaker switch to an English dub.
+     */
+    fun pickBestDefaultAudioIndex(
+        tracks: List<AudioInput>,
+        preferredLangs: List<String>,
+        audioOutput: AudioOutput,
+        preferContainerDefaultOnNoMatch: Boolean = false,
+        fallbackLangs: List<String> = emptyList(),
+    ): Int? {
+        if (tracks.isEmpty()) return null
+
+        fun roleTier(t: AudioInput): Int {
+            val commentary = isCommentaryTrack(t.commentaryRole, t.rawLabel)
+            val audioDesc = isAudioDescriptionTrack(t.audioDescriptionRole, t.rawLabel)
+            return when {
+                !commentary && !audioDesc -> 0
+                audioDesc && !commentary -> 1
+                else -> 2
+            }
+        }
+
+        fun mimeRank(t: AudioInput): Int {
+            val mime = t.sampleMimeType?.lowercase(Locale.ROOT).orEmpty()
+            val prefs = audioOutput.preferredAudioMimeTypes
+            val idx = prefs.indexOfFirst { pref ->
+                mime == pref || (pref == "audio/vnd.dts.hd" && mime.startsWith("audio/vnd.dts.hd"))
+            }
+            return if (idx >= 0) idx else prefs.size
+        }
+
+        fun bestQuality(candidates: List<IndexedValue<AudioInput>>): Int? =
+            candidates.minWithOrNull(
+                compareBy<IndexedValue<AudioInput>>(
+                    { roleTier(it.value) },
+                    { mimeRank(it.value) },
+                    { if (it.value.defaultFlag) 0 else 1 },
+                    { -it.value.channelCount.coerceAtLeast(0) },
+                    { it.value.containerIndex },
+                ),
+            )?.index
+
+        fun bestContainerDefault(candidates: List<IndexedValue<AudioInput>>): Int? =
+            candidates.minWithOrNull(
+                compareBy<IndexedValue<AudioInput>>(
+                    { roleTier(it.value) },
+                    { if (it.value.defaultFlag) 0 else 1 },
+                    { it.value.containerIndex },
+                ),
+            )?.index
+
+        // 1. Match preferred languages in priority order (e.g. title's original language under ORIGINAL).
+        for (lang in preferredLangs) {
+            val matching = tracks.withIndex().filter { (_, t) ->
+                matchesLanguage(effectiveLanguage(t.rawLanguage, t.rawLabel), lang)
+            }
+            if (matching.isNotEmpty()) return bestQuality(matching)
+        }
+
+        if (!preferContainerDefaultOnNoMatch) return null
+
+        val indexed = tracks.withIndex().toList()
+
+        // 2a. Unknown native language (`preferredLangs` empty): keep the container's default main track
+        // (or track 1) rather than letting ExoPlayer's system-locale tie-breaker pick an English dub.
+        if (preferredLangs.isEmpty()) {
+            return bestContainerDefault(indexed)
+        }
+
+        // 2b. Native language wasn't explicitly tagged on any track: if the container has an untagged
+        // (`und`) default main track (common on fansubs/rips alongside a tagged English dub), keep it.
+        val untaggedDefault = indexed.filter { (_, t) ->
+            effectiveLanguage(t.rawLanguage, t.rawLabel) == null &&
+                t.defaultFlag &&
+                roleTier(t) == 0
+        }
+        if (untaggedDefault.isNotEmpty()) {
+            return bestQuality(untaggedDefault)
+        }
+
+        // 2c. All tracks are explicitly tagged in other languages (e.g. a dub-only release with no
+        // original-language track): prefer the viewer's fallback language, else container default.
+        for (lang in fallbackLangs) {
+            val matching = indexed.filter { (_, t) ->
+                matchesLanguage(effectiveLanguage(t.rawLanguage, t.rawLabel), lang)
+            }
+            if (matching.isNotEmpty()) return bestQuality(matching)
+        }
+        return bestContainerDefault(indexed)
+    }
+
     fun build(
         subtitleInputs: List<SubtitleInput>,
         audioInputs: List<AudioInput>,
@@ -571,10 +714,11 @@ object TrackCatalog {
 
         // Audio tracks sorted by preferred language, then default, then container index.
         val audioItems = audioInputs.map { inp ->
-            val langTag = normalizeLanguageTag(inp.rawLanguage) ?: "und"
-            val langName = displayLanguageName(inp.rawLanguage) ?: "Track ${inp.containerIndex.coerceAtLeast(1)}"
+            val effLang = effectiveLanguage(inp.rawLanguage, inp.rawLabel)
+            val langTag = effLang ?: "und"
+            val langName = displayLanguageName(effLang) ?: "Track ${inp.containerIndex.coerceAtLeast(1)}"
             val commentary = isCommentaryTrack(inp.commentaryRole, inp.rawLabel)
-            val audioDesc = inp.audioDescriptionRole || (!inp.rawLabel.isNullOrBlank() && AUDIO_DESC_RE.containsMatchIn(inp.rawLabel))
+            val audioDesc = isAudioDescriptionTrack(inp.audioDescriptionRole, inp.rawLabel)
             val codec = describeAudioCodec(inp.sampleMimeType, inp.channelCount)
             val primary = buildString {
                 append(langName)
@@ -588,7 +732,7 @@ object TrackCatalog {
                 cleanTitle,
                 if (inp.containerIndex > 0) "Track ${inp.containerIndex}" else null,
             )
-            val prefRank = preferredAudioLangs.indexOfFirst { matchesLanguage(inp.rawLanguage, it) }
+            val prefRank = preferredAudioLangs.indexOfFirst { matchesLanguage(effLang, it) }
             val tier = when {
                 prefRank >= 0 -> prefRank
                 inp.defaultFlag -> 10

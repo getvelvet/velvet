@@ -1904,11 +1904,11 @@ pub const VelvetUi = struct {
             },
             .audio_lang => {
                 settingsInspectorHeader("TRACK SELECTION", "Preferred Audio", app.audio_lang.description(), false);
-                const opts = [_]core.types.AudioLanguagePref{ .device_default, .original, .en, .ja, .es, .fr };
+                const opts = [_]core.types.AudioLanguagePref{ .original, .device_default, .en, .ja, .es, .fr };
                 for (opts, 0..) |opt, oi| {
                     const detail: []const u8 = switch (opt) {
-                        .device_default => "TV system language",
                         .original => "Native original track",
+                        .device_default => "TV system language",
                         .en => "Prefer English dubs",
                         .ja => "Anime & Japanese cinema",
                         .es => "Prefer Spanish tracks",
