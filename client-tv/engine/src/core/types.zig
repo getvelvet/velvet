@@ -402,6 +402,7 @@ pub const FocusZone = enum {
     category_strip,
     content_grid,
     settings_tabs,
+    settings_options,
     search_keyboard,
     search_filters,
     search_results,
@@ -420,16 +421,18 @@ pub const FocusZone = enum {
 };
 
 pub const SettingsTab = enum(usize) {
-    playback = 0,
-    subtitles = 1,
-    remote = 2,
-    system = 3,
+    audio = 0,
+    playback = 1,
+    subtitles = 2,
+    remote = 3,
+    system = 4,
 
-    pub const count: usize = 4;
+    pub const count: usize = 5;
 
     pub fn label(self: SettingsTab) []const u8 {
         return switch (self) {
-            .playback => "Playback & Audio",
+            .audio => "Audio",
+            .playback => "Playback",
             .subtitles => "Subtitles",
             .remote => "Remote & Brain",
             .system => "System",
@@ -438,14 +441,15 @@ pub const SettingsTab = enum(usize) {
 };
 
 pub const SettingsRowId = enum {
-    // Playback & Audio
+    // Audio
     audio_output,
     volume_leveling,
     audio_lang,
     nav_sound,
+    // Playback
     seek_step,
-    instant_trailer,
     auto_play_next,
+    instant_trailer,
     reduced_motion,
     // Subtitles
     sub_default,
@@ -462,15 +466,44 @@ pub const SettingsRowId = enum {
     reconnect_brain,
     refresh_library,
     // System
-    clear_cache,
-    reset_settings,
     device_codecs,
     about_velvet,
+    clear_cache,
+    reset_settings,
 
     pub fn isTucked(self: SettingsRowId) bool {
         return switch (self) {
             .sub_lang, .sub_opacity, .sub_speaker_sfx => true,
             else => false,
+        };
+    }
+
+    pub fn isToggle(self: SettingsRowId) bool {
+        return switch (self) {
+            .volume_leveling, .instant_trailer, .auto_play_next, .reduced_motion, .sub_speaker_sfx => true,
+            else => false,
+        };
+    }
+
+    pub fn isChoice(self: SettingsRowId) bool {
+        return self.optionCount() > 0;
+    }
+
+    pub fn optionCount(self: SettingsRowId) usize {
+        return switch (self) {
+            .audio_output => 4,
+            .audio_lang => 6,
+            .nav_sound => 7,
+            .seek_step => 3,
+            .sub_default => 3,
+            .sub_lang => 5,
+            .sub_style => 4,
+            .sub_opacity => 3,
+            .sub_color => 3,
+            .sub_size => 3,
+            .sub_position => 3,
+            .sub_stream_styling => 2,
+            else => 0,
         };
     }
 

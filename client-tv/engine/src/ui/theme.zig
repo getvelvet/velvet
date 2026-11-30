@@ -21,6 +21,10 @@ pub const COLOR_PEWTER = rgba(142, 135, 125, 255); // #8E877D
 pub const COLOR_DIVIDER = rgba(242, 239, 234, 36); // 0.14
 pub const COLOR_ACCENT = rgba(233, 218, 187, 255); // #E9DABB quiet champagne
 pub const COLOR_ON_ACCENT = rgba(18, 16, 14, 255);
+// Functional state tokens (§3.3: muted, >= 4.5:1 on obsidian/espresso, single-job each)
+pub const COLOR_ONLINE = rgba(154, 200, 162, 255); // #9AC8A2 sage (online / connected)
+pub const COLOR_WARN = rgba(230, 193, 132, 255); // #E6C184 warm amber (warning / armed reset)
+pub const COLOR_ERROR = rgba(229, 160, 154, 255); // #E5A09A dusty rose (error / unreachable)
 pub const N_CANVAS = [4]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 };
 pub const COLOR_TRANSPARENT = rgba(0, 0, 0, 0);
 

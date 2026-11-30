@@ -603,6 +603,20 @@ pub const GlesRenderer = struct {
     }
 
     fn drawAmbientBackdrop(self: *GlesRenderer, bb: clay.Clay_BoundingBox, bg: *const custom.AmbientBackdrop) void {
+        if (bg.mode == .monolith) {
+            self.setBlend(false);
+            defer self.setBlend(true);
+            self.useProgram(self.prog_backdrop);
+            self.bindVao(self.quad_vao);
+            setLoc4f(self.loc_backdrop.uRect, bb.x, bb.y, bb.width, bb.height);
+            setLoc1f(self.loc_backdrop.uCrossfade, 1.0);
+            setLoc3f(self.loc_backdrop.uAmbientRgb, 0.0, 0.0, 0.0);
+            setLoc1f(self.loc_backdrop.uMode, @floatFromInt(@intFromEnum(bg.mode)));
+            setLoc1f(self.loc_backdrop.uHeroFrac, 0.0);
+            self.drawTriangles(6);
+            return;
+        }
+
         const curr = self.textures.getOrGenerateRef(bg.curr_key, bg.curr_seed, true, bg.focus_rgb, bg.ambient_rgb);
         const prev = if (bg.prev_key.len > 0 or bg.prev_seed != 0)
             self.textures.getOrGenerateRef(bg.prev_key, bg.prev_seed, true, bg.focus_rgb, bg.ambient_rgb)

@@ -440,7 +440,7 @@ From `web-remote/styles.css`:
 | **Obsidian canvas** | `#0A0908`, opaque | Every screen ground |
 | **Smoked-espresso glass** | Cached GPU backdrop blur behind the panel, tinted `rgba(14,12,10,0.84)`, crisp 1px right hairline, 56px cast shadow onto content | TV slide drawer (`450px`) |
 | **Modal plate** | Screen dim `rgba(10,9,8,0.84)`, plate `rgba(24,19,16,0.96)` | Pairing modal, source picker |
-| **Settings card** | `rgba(24,19,16,0.88)` | Companion Remote card |
+| **Settings canvas** | Pure Mineral Obsidian `#0A0908` + whisper-quiet overhead champagne throw (`0.042`), `1px` drafting hairlines (`rgba(242,239,234,0.08)`), unboxed resting rows & open inspector | Settings (`BackdropMode.monolith`) |
 | **Projection Glass** (captions) | *Painted* glass. Nothing above a hardware `SurfaceView` can sample video pixels, so captions fake depth with a top-lit espresso gradient (`α 0.50 → 0.58 → 0.66`), a 1px top-lit ivory hairline (`α 0.18 → 0.04`), an outside-only `28px` shadow (`#000` at 30%, y+10), radius `16`, padding `13 / 30 / 15` | `VelvetSubtitleView.kt` |
 | **Ivory plate** | `rgba(242,239,234,0.065–0.08)` with an ivory rim at 16–40% | Resting buttons, chips |
 | **Cards** | Radius `10`, quiet ivory hairline rim at 10% that fades as focus arrives | Poster (`256×384`) and landscape (`552×310`) tiles |

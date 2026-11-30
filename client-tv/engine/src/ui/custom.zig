@@ -38,6 +38,7 @@ pub const IconKind = enum(u8) {
     speaker_muted = 18,
     stop = 19,
     phone = 20,
+    chevron_right = 21,
 };
 
 pub const CustomElement = struct {
@@ -59,8 +60,9 @@ pub const CustomElement = struct {
 
 pub const BackdropMode = enum(u8) {
     hero = 0, // Browse: full-bleed sharp art right/top, obsidian fade left & bottom
-    calm = 1, // Search / Settings / Detail: obsidian with a whisper of blurred art
+    calm = 1, // Search / Detail: obsidian with a whisper of blurred art
     editorial = 2, // Seasons & Episodes: warm umber left column, faint art aura
+    monolith = 3, // Settings: pure Mineral Obsidian with one quiet overhead champagne throw
 };
 
 pub const AmbientBackdrop = struct {

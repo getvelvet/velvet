@@ -617,7 +617,8 @@ pub const VelvetUi = struct {
         const browse_trailer = browsable and app.trailer_surface_ready;
 
         if (!browse_trailer) {
-            self.buildBackdrop(app, if (browsable) .hero else .calm);
+            const bg_mode: custom.BackdropMode = if (browsable) .hero else if (app.section == .settings) .monolith else .calm;
+            self.buildBackdrop(app, bg_mode);
         } else {
             // Full-screen dwell/Trailer-key preview plays underneath: keep text legible with soft obsidian scrims.
             self.scrim(0, 0, 1100, 1080, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.86 }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 }, true, 1);
@@ -1230,8 +1231,20 @@ pub const VelvetUi = struct {
     }
 
     // -------------------------------------------------------------------------
-    // Settings (Option A: Underlined Category Tabs + Scrollable List + Live Stage)
+    // Settings (Projection Room Monolith Ledger: Rail + Hairline List + Open Inspector)
     // -------------------------------------------------------------------------
+    const SET_TOP: f32 = 148.0;
+    const SET_H: f32 = 808.0;
+    const SET_RAIL_X: f32 = 52.0; // lamp left edge (12px clear of x=36 pull); text starts at x=88 flush with wordmark
+    const SET_RAIL_W: f32 = 316.0; // ends at 368
+    const SET_DIV1_X: f32 = 404.0;
+    const SET_LIST_X: f32 = 436.0;
+    const SET_LIST_W: f32 = 612.0;
+    const SET_DIV2_X: f32 = 1076.0;
+    const SET_INSP_X: f32 = 1112.0;
+    const SET_INSP_W: f32 = 720.0; // ends at 1832 == PAD_X + CONTENT_W
+    const SET_INSP_OUTSET: f32 = 18.0; // symmetrical lamp outset so option text aligns flush at x=1112..1832
+
     fn settingsBrainName(app: *const core.AppState) []const u8 {
         const home_brain = if (app.home) |*h| h.brain_name else "Velvet Brain";
         if (app.pairing.info) |*p| {
@@ -1243,11 +1256,37 @@ pub const VelvetUi = struct {
     fn settingsBrainStatusLabel(app: *const core.AppState) []const u8 {
         if (app.runtime.brain_status_known) {
             if (app.runtime.brain_reachable and app.runtime.brain_socket_open) return "Connected";
-            if (app.runtime.brain_reachable) return "HTTP only";
+            if (app.runtime.brain_reachable) return "Catalog only";
             if (app.home != null) return "Cached offline";
             return "Disconnected";
         }
         return if (app.home != null) "Ready" else "Connecting…";
+    }
+
+    fn settingsBrainDotColor(app: *const core.AppState) clay.Clay_Color {
+        if (app.runtime.brain_status_known) {
+            if (app.runtime.brain_reachable and app.runtime.brain_socket_open) return theme.COLOR_ONLINE;
+            if (app.runtime.brain_reachable or app.home != null) return theme.COLOR_WARN;
+            return theme.COLOR_ERROR;
+        }
+        return if (app.home != null) theme.COLOR_ONLINE else theme.COLOR_PEWTER;
+    }
+
+    fn settingsGroupHeader(row: core.SettingsRowId) ?[]const u8 {
+        return switch (row) {
+            .audio_output => "SIGNAL & TRACKS",
+            .nav_sound => "INTERFACE SOUND",
+            .seek_step => "WATCHING",
+            .instant_trailer => "BROWSING & MOTION",
+            .sub_default => "TRACK DEFAULTS",
+            .sub_style => "APPEARANCE",
+            .sub_stream_styling => "SEMANTICS",
+            .phone_pairing => "COMPANION",
+            .reconnect_brain => "VELVET BRAIN",
+            .device_codecs => "THIS TV",
+            .clear_cache => "MAINTENANCE",
+            else => null,
+        };
     }
 
     fn settingsRowLabel(row: core.SettingsRowId) []const u8 {
@@ -1269,7 +1308,7 @@ pub const VelvetUi = struct {
             .sub_position => "Vertical position",
             .sub_stream_styling => "Stream styling",
             .sub_speaker_sfx => "Speaker & SFX styling",
-            .phone_pairing => "Phone Remote & Pairing",
+            .phone_pairing => "Phone Remote & pairing",
             .reconnect_brain => "Reconnect to Brain",
             .refresh_library => "Refresh library",
             .clear_cache => "Clear local cache",
@@ -1279,11 +1318,14 @@ pub const VelvetUi = struct {
         };
     }
 
-    fn settingsRowIcon(row: core.SettingsRowId) ?custom.IconKind {
+    fn settingsRowToggleState(app: *const core.AppState, row: core.SettingsRowId) bool {
         return switch (row) {
-            .phone_pairing => .phone,
-            .reconnect_brain, .refresh_library => .restart,
-            else => null,
+            .volume_leveling => app.volume_leveling_enabled,
+            .instant_trailer => app.instant_trailer_enabled,
+            .auto_play_next => app.auto_play_next_enabled,
+            .reduced_motion => app.reduced_motion,
+            .sub_speaker_sfx => app.speaker_sfx_styling,
+            else => false,
         };
     }
 
@@ -1311,76 +1353,146 @@ pub const VelvetUi = struct {
             .sub_speaker_sfx => if (app.speaker_sfx_styling) "On" else "Off",
             .phone_pairing => "Open pairing",
             .reconnect_brain => settingsBrainStatusLabel(app),
-            .refresh_library => "Refresh now",
-            .clear_cache => "Clear cache",
-            .reset_settings => if (app.settings_reset_armed) "Press OK to confirm" else "Restore defaults",
+            .refresh_library => "Refresh",
+            .clear_cache => "Clear",
+            .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Restore",
             .device_codecs => app.runtime.deviceModel(),
             .about_velvet => self.fmt("v{s}", .{app.runtime.appVersion()}),
         };
     }
 
+    fn subtitleColorSwatch(color: core.types.SubtitleColor) clay.Clay_Color {
+        return switch (color) {
+            .white => theme.rgba(246, 246, 244, 255),
+            .ivory => theme.rgba(236, 230, 220, 255),
+            .gold => theme.rgba(244, 216, 123, 255),
+        };
+    }
+
+    /// Warm-amber lamp for armed destructive actions (Reset settings confirmation).
+    fn warnLamp(self: *VelvetUi, radius: f32, spread: f32) ?*anyopaque {
+        const w = theme.norm(theme.COLOR_WARN);
+        return self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
+            .fill_top = .{ w[0], w[1], w[2], 0.13 },
+            .fill_bottom = .{ w[0], w[1], w[2], 0.07 },
+            .border_color = .{ w[0], w[1], w[2], 0.95 },
+            .border_width = 2.0,
+            .glow_color = .{ w[0], w[1], w[2] },
+            .glow_strength = 0.18,
+            .glow_spread = spread,
+            .corner_radius = radius,
+            .fill_fraction = 0.0,
+            .fill_accent = .{ 0, 0, 0, 0 },
+        } } });
+    }
+
     fn buildSettingsScreen(self: *VelvetUi, app: *const core.AppState) void {
-        const tabs_focused = app.focus_zone == .settings_tabs and !app.drawerOpen();
-        const rows_focused = app.focus_zone == .content_grid and !app.drawerOpen();
+        const drawer_open = app.drawerOpen();
+        const rail_focused = app.focus_zone == .settings_tabs and !drawer_open;
+        const rows_focused = app.focus_zone == .content_grid and !drawer_open;
+        const opts_focused = app.focus_zone == .settings_options and !drawer_open;
 
-        // Editorial header
-        openAbs(PAD_X, 118, CONTENT_W, 56, 10, clay.CLAY_LEFT_TO_RIGHT, 16);
-        text("Settings", theme.FONT_SERIF, 48, theme.COLOR_INK, 56);
-        growX();
-        const status_txt = self.fmt("{s}  ·  {s}", .{ settingsBrainName(app), settingsBrainStatusLabel(app) });
-        open(.{ .layout = .{
-            .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(56) },
-            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
-        } });
-        text(status_txt, theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 30);
-        close();
-        close();
-
-        // Underlined category tabs (same grammar as Browse)
-        const tab_y: f32 = 186.0;
+        // ---- Column 1: Left Editorial Category Rail (Newsreader Display, flush with wordmark at x=88)
+        const rail_pad_x: f32 = 14.0;
+        const rail_pad_y: f32 = 12.0;
         open(.{
             .layout = .{
-                .sizing = fixed(CONTENT_W, 47),
-                .childGap = 48,
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                .sizing = fixed(SET_RAIL_W + rail_pad_x * 2.0, SET_H + rail_pad_y * 2.0),
+                .padding = .{
+                    .left = @intFromFloat(rail_pad_x),
+                    .right = @intFromFloat(rail_pad_x),
+                    .top = @intFromFloat(rail_pad_y),
+                    .bottom = @intFromFloat(rail_pad_y),
+                },
+                .childGap = 0,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             },
-            .floating = rootFloat(PAD_X, tab_y, 10),
+            .floating = rootFloat(SET_RAIL_X - rail_pad_x, SET_TOP - rail_pad_y, 10),
         });
+        // Optical sightline: align Row 0 ("Audio") with Column 2 Row 0 and Column 3 Newsreader title
+        space(1, 30);
         for (0..core.SettingsTab.count) |i| {
             const t: core.SettingsTab = @enumFromInt(i);
             const active = (app.settings_tab == t);
-            const cell_w = self.measure(t.label(), theme.FONT_BOLD, theme.SIZE_TAB);
-            open(.{ .layout = .{
-                .sizing = fixed(cell_w, 47),
-                .childGap = 10,
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
-                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-            } });
-            const col = if (active and tabs_focused) theme.COLOR_ACCENT else if (active) theme.COLOR_INK else theme.COLOR_STONE;
-            text(t.label(), if (active) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_TAB, col, 34);
-            const ul = if (active and tabs_focused) theme.COLOR_ACCENT else if (active) theme.withAlpha(theme.COLOR_INK, 230) else theme.COLOR_TRANSPARENT;
+            const focused = rail_focused and active;
             open(.{
-                .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(3) } },
-                .backgroundColor = ul,
-                .cornerRadius = clay_wrap.cornerRadius(1.5),
+                .layout = .{
+                    .sizing = fixed(SET_RAIL_W, 66.0),
+                    .padding = .{ .left = 14, .right = 16 },
+                    .childGap = 14,
+                    .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                },
+                .custom = .{ .customData = if (focused) self.lamp(12, 16, 0.06, 1.0) else null },
             });
+            if (active) rect(8, 8, theme.COLOR_ACCENT, 4) else space(8, 8);
+            const col = if (focused or active)
+                theme.COLOR_INK
+            else if (rail_focused)
+                theme.COLOR_STONE
+            else
+                theme.COLOR_PEWTER;
+            text(t.label(), theme.FONT_SERIF, theme.SIZE_STRIP, col, 44);
             close();
-            close();
+            if (i + 1 < core.SettingsTab.count) space(1, 6);
         }
+
+        // Grounded Brain status ledger at foot of left rail (text aligned flush at x=88)
+        growY();
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) },
+            .padding = .{ .left = 36 },
+        } });
+        open(.{
+            .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } },
+            .backgroundColor = theme.rgba(242, 239, 234, 22),
+        });
+        close();
+        close();
+        space(1, 18);
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+            .padding = .{ .left = 14, .right = 8 },
+            .childGap = 4,
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+        } });
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(26) },
+            .childGap = 14,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        rect(8, 8, settingsBrainDotColor(app), 4);
+        const brain_fit = self.fitText(settingsBrainName(app), theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.SIZE_OPTICAL, SET_RAIL_W - 44.0);
+        text(brain_fit.s, theme.FONT_REGULAR, brain_fit.size, theme.COLOR_STONE, 26);
+        close();
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(24) },
+            .padding = .{ .left = 22 },
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+        } });
+        text(settingsBrainStatusLabel(app), theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_PEWTER, 24);
+        close();
+        close();
         close();
 
-        // Hairline divider under tabs
+        // Subtle architectural drafting hairlines (zero cards, zero boxes)
         open(.{
-            .layout = .{ .sizing = fixed(CONTENT_W, 1) },
-            .backgroundColor = theme.COLOR_DIVIDER,
-            .floating = rootFloat(PAD_X, tab_y + 47.0, 9),
+            .layout = .{ .sizing = fixed(1, SET_H) },
+            .backgroundColor = theme.rgba(242, 239, 234, 20),
+            .floating = rootFloat(SET_DIV1_X, SET_TOP, 9),
+        });
+        close();
+        open(.{
+            .layout = .{ .sizing = fixed(1, SET_H) },
+            .backgroundColor = theme.rgba(242, 239, 234, 20),
+            .floating = rootFloat(SET_DIV2_X, SET_TOP, 9),
         });
         close();
 
-        // Left column: clipped smooth-scrolling settings list (room for focus lamp bloom)
-        const stage_top: f32 = 264.0;
-        const pad_x: f32 = 24.0;
-        const pad_top: f32 = 16.0;
+        // ---- Column 2: Unboxed Hairline Settings Ledger
+        const list_pad_x: f32 = 22.0;
+        const list_pad_top: f32 = 12.0;
         var row_buf: [S.SETTINGS_MAX_ROWS]core.SettingsRowId = undefined;
         const rows = app.settingsRows(&row_buf);
         const total_h = app.settingsContentHeight();
@@ -1389,38 +1501,75 @@ pub const VelvetUi = struct {
 
         open(.{
             .layout = .{
-                .sizing = fixed(820.0 + pad_x * 2.0, S.SETTINGS_LIST_HEIGHT + pad_top),
-                .padding = .{ .left = @intFromFloat(pad_x), .right = @intFromFloat(pad_x), .top = @intFromFloat(pad_top) },
-                .childGap = @intFromFloat(S.SETTINGS_ROW_GAP),
+                .sizing = fixed(SET_LIST_W + list_pad_x * 2.0, SET_H + list_pad_top * 2.0),
+                .padding = .{
+                    .left = @intFromFloat(list_pad_x),
+                    .right = @intFromFloat(list_pad_x),
+                    .top = @intFromFloat(list_pad_top),
+                    .bottom = @intFromFloat(list_pad_top),
+                },
+                .childGap = 0,
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             },
-            .floating = rootFloat(PAD_X - pad_x, stage_top - pad_top, 10),
+            .floating = rootFloat(SET_LIST_X - list_pad_x, SET_TOP - list_pad_top, 10),
             .clip = .{ .horizontal = true, .vertical = true, .childOffset = .{ .x = 0, .y = -scroll } },
         });
         for (rows, 0..) |row, i| {
+            if (settingsGroupHeader(row)) |hdr| {
+                if (i > 0) space(1, 22);
+                open(.{ .layout = .{
+                    .sizing = fixed(SET_LIST_W, 28.0),
+                    .padding = .{ .left = 20, .right = 20 },
+                    .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                } });
+                microCaps(hdr, theme.COLOR_PEWTER);
+                close();
+                space(1, 6);
+            }
+
             const focused = rows_focused and app.settings_idx == i;
-            self.settingsRow(
-                settingsRowLabel(row),
-                self.settingsRowValue(app, row),
-                settingsRowIcon(row),
-                row.isTucked(),
-                row == .reset_settings and app.settings_reset_armed,
-                focused,
-            );
+            const anchored = opts_focused and app.settings_idx == i;
+            const armed = row == .reset_settings and app.settings_reset_armed;
+            self.settingsRow(app, row, focused, anchored, armed);
+
+            // Delicate hairline between sibling rows within the same group; hidden beside focus lamp
+            if (i + 1 < rows.len and settingsGroupHeader(rows[i + 1]) == null) {
+                const next_lit = (rows_focused or opts_focused) and app.settings_idx == i + 1;
+                const show_rule = !focused and !anchored and !next_lit;
+                open(.{ .layout = .{
+                    .sizing = fixed(SET_LIST_W, 4.0),
+                    .padding = .{ .left = if (rows[i + 1].isTucked()) 44 else 20, .right = 20 },
+                    .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                } });
+                open(.{
+                    .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } },
+                    .backgroundColor = if (show_rule) theme.rgba(242, 239, 234, 18) else theme.COLOR_TRANSPARENT,
+                });
+                close();
+                close();
+            }
         }
         close();
 
         if (total_h > S.SETTINGS_LIST_HEIGHT + 2.0) {
-            self.peekFade(stage_top + S.SETTINGS_LIST_HEIGHT - 84.0, stage_top + S.SETTINGS_LIST_HEIGHT);
+            self.peekFade(SET_TOP + S.SETTINGS_LIST_HEIGHT - 84.0, SET_TOP + S.SETTINGS_LIST_HEIGHT);
         }
 
-        // Right column: contextual preview & detail stage (852 x 696, aligned flush with row 0)
+        // ---- Column 3: Open Contextual Inspector / Live Stage (no card, no jumping edges)
         const focused_row = app.focusedSettingsRow();
-        self.buildSettingsStage(app, focused_row, stage_top);
+        self.buildSettingsStage(app, focused_row, opts_focused);
 
-        // Bottom remote hints
-        if (tabs_focused) {
-            self.buildHints("Menu", "Open section", "Left / Right  Switch category", 10);
+        // ---- Bottom remote hints (context-sensitive button legend)
+        if (rail_focused) {
+            self.buildHints("Menu", "Open", "Up / Down  Category", 10);
+        } else if (opts_focused) {
+            self.buildHints("Settings", "Done", "Up / Down  Select", 10);
+        } else if (focused_row.isChoice()) {
+            self.buildHints("Categories", "Cycle", "Right  Choose", 10);
+        } else if (focused_row.isToggle()) {
+            self.buildHints("Categories", "Toggle", "", 10);
+        } else if (focused_row.isReadOnly()) {
+            self.buildHints("Categories", "", "", 10);
         } else {
             const ok_hint: []const u8 = switch (focused_row) {
                 .phone_pairing => "Open pairing",
@@ -1428,54 +1577,79 @@ pub const VelvetUi = struct {
                 .refresh_library => "Refresh",
                 .clear_cache => "Clear cache",
                 .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Reset",
-                .device_codecs, .about_velvet => "",
-                .volume_leveling, .instant_trailer, .auto_play_next, .reduced_motion, .sub_speaker_sfx => "Toggle",
-                else => "Cycle",
+                else => "",
             };
-            self.buildHints("Menu", ok_hint, "Up / Back  Categories", 10);
+            self.buildHints("Categories", ok_hint, "", 10);
         }
+    }
+
+    fn settingsToggleSwitch(on: bool, focused: bool) void {
+        const track_bg = if (on) theme.rgba(233, 218, 187, 56) else theme.COLOR_BASALT;
+        const track_rim = if (on)
+            theme.withAlpha(theme.COLOR_ACCENT, if (focused) 230 else 175)
+        else
+            theme.withAlpha(theme.COLOR_PEWTER, if (focused) 180 else 120);
+        const knob_col = if (on) theme.COLOR_ACCENT else if (focused) theme.COLOR_INK else theme.COLOR_STONE;
+        open(.{
+            .layout = .{
+                .sizing = fixed(46.0, 24.0),
+                .padding = .{ .left = 3, .right = 3 },
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = track_bg,
+            .cornerRadius = clay_wrap.cornerRadius(12),
+            .border = .{ .color = track_rim, .width = clay_wrap.borderAll(1) },
+        });
+        if (on) growX();
+        rect(18, 18, knob_col, 9);
+        if (!on) growX();
+        close();
     }
 
     fn settingsRow(
         self: *VelvetUi,
-        label: []const u8,
-        value: []const u8,
-        ic: ?custom.IconKind,
-        tucked: bool,
-        armed: bool,
+        app: *const core.AppState,
+        row: core.SettingsRowId,
         focused: bool,
+        anchored: bool,
+        armed: bool,
     ) void {
+        const label = settingsRowLabel(row);
+        const value = self.settingsRowValue(app, row);
+        const tucked = row.isTucked();
+        const lit = focused or anchored;
+        const lamp_ptr: ?*anyopaque = if (focused and armed)
+            self.warnLamp(12, 18)
+        else if (focused)
+            self.lamp(if (tucked) 10 else 12, if (tucked) 14 else 18, 0.065, 1.0)
+        else if (anchored)
+            self.lamp(if (tucked) 10 else 12, 12, 0.04, 0.42)
+        else
+            null;
+
         if (tucked) {
-            // Indented child row with subtle vertical champagne/divider stem visually tying it to its parent
             open(.{ .layout = .{
-                .sizing = fixed(820, S.SETTINGS_SUBROW_H),
-                .padding = .{ .left = 10 },
-                .childGap = 16,
+                .sizing = fixed(SET_LIST_W, S.SETTINGS_SUBROW_H),
+                .padding = .{ .left = 18 },
+                .childGap = 12,
                 .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             } });
-            rect(2, 26, if (focused) theme.COLOR_ACCENT else theme.COLOR_DIVIDER, 1);
+            rect(2, 24, if (lit) theme.COLOR_ACCENT else theme.COLOR_DIVIDER, 1);
             open(.{
                 .layout = .{
-                    .sizing = fixed(792, S.SETTINGS_SUBROW_H),
-                    .padding = .{ .left = 24, .right = 26 },
-                    .childGap = 14,
+                    .sizing = fixed(SET_LIST_W - 32.0, S.SETTINGS_SUBROW_H),
+                    .padding = .{ .left = 16, .right = 20 },
+                    .childGap = 12,
                     .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
                     .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 },
-                .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.rgba(242, 239, 234, 12),
-                .cornerRadius = clay_wrap.cornerRadius(12),
-                .custom = .{ .customData = if (focused) self.lamp(12, 18, 0.08, 1.0) else null },
+                .custom = .{ .customData = lamp_ptr },
             });
-            text(label, theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, if (focused) theme.COLOR_INK else theme.COLOR_BODY, 30);
+            text(label, theme.FONT_REGULAR, theme.SIZE_BODY, if (lit) theme.COLOR_INK else theme.COLOR_BODY, 28);
             growX();
-            text(
-                value,
-                theme.FONT_REGULAR,
-                theme.SIZE_BODY,
-                if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE,
-                30,
-            );
+            self.settingsRowRightSlot(app, row, value, focused, anchored, armed);
             close();
             close();
             return;
@@ -1483,97 +1657,201 @@ pub const VelvetUi = struct {
 
         open(.{
             .layout = .{
-                .sizing = fixed(820, S.SETTINGS_ROW_H),
-                .padding = .{ .left = 28, .right = 28 },
-                .childGap = 16,
+                .sizing = fixed(SET_LIST_W, S.SETTINGS_ROW_H),
+                .padding = .{ .left = 20, .right = 20 },
+                .childGap = 14,
                 .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             },
-            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.COLOR_PLATE,
-            .cornerRadius = clay_wrap.cornerRadius(14),
-            .custom = .{ .customData = if (focused) self.lamp(14, 22, 0.08, 1.0) else null },
+            .custom = .{ .customData = lamp_ptr },
         });
-        if (ic) |kind| {
-            self.icon(kind, 24, if (focused) theme.N_ACCENT else theme.N_STONE);
-        }
-        text(label, theme.FONT_REGULAR, theme.SIZE_NAV, theme.COLOR_INK, 36);
+        const label_col = if (row.isReadOnly())
+            (if (lit) theme.COLOR_INK else theme.COLOR_STONE)
+        else
+            (if (lit) theme.COLOR_INK else theme.COLOR_BODY);
+        text(label, theme.FONT_REGULAR, theme.SIZE_BUTTON, label_col, 32);
         growX();
-        const val_color = if (armed or focused) theme.COLOR_ACCENT else theme.COLOR_STONE;
-        const val_font = if ((ic != null and focused) or armed) theme.FONT_BOLD else theme.FONT_REGULAR;
-        text(value, val_font, theme.SIZE_BUTTON, val_color, 34);
+        self.settingsRowRightSlot(app, row, value, focused, anchored, armed);
         close();
     }
 
-    fn settingsStageOpen(top: f32, h: f32) void {
+    fn settingsRowRightSlot(
+        self: *VelvetUi,
+        app: *const core.AppState,
+        row: core.SettingsRowId,
+        value: []const u8,
+        focused: bool,
+        anchored: bool,
+        armed: bool,
+    ) void {
+        if (row.isToggle()) {
+            settingsToggleSwitch(settingsRowToggleState(app, row), focused);
+            return;
+        }
+        if (row.isReadOnly()) {
+            text(value, theme.FONT_REGULAR, theme.SIZE_BODY, if (focused) theme.COLOR_STONE else theme.COLOR_PEWTER, 28);
+            return;
+        }
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
+            .childGap = 10,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        if (row == .sub_color) {
+            open(.{
+                .layout = .{ .sizing = fixed(14, 14) },
+                .backgroundColor = subtitleColorSwatch(app.subtitle_color),
+                .cornerRadius = clay_wrap.cornerRadius(7),
+                .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 70), .width = clay_wrap.borderAll(1) },
+            });
+            close();
+        } else if (row == .reconnect_brain) {
+            rect(8, 8, settingsBrainDotColor(app), 4);
+        }
+        const val_color = if (armed)
+            theme.COLOR_WARN
+        else if (focused)
+            theme.COLOR_ACCENT
+        else if (anchored)
+            theme.COLOR_INK
+        else
+            theme.COLOR_STONE;
+        const val_font = if (focused or armed) theme.FONT_BOLD else theme.FONT_REGULAR;
+        text(value, val_font, theme.SIZE_BODY, val_color, 28);
+        if (!armed) {
+            const chev_col = if (focused or anchored) theme.N_ACCENT else theme.N_PEWTER;
+            self.icon(.chevron_right, 14, chev_col);
+        }
+        close();
+    }
+
+    fn settingsInspectorOpen() void {
+        const pad_y: f32 = 12.0;
         open(.{
             .layout = .{
-                .sizing = fixed(852.0, h),
-                .padding = .{ .left = 36, .right = 36, .top = 30, .bottom = 28 },
+                .sizing = fixed(SET_INSP_W + SET_INSP_OUTSET * 2.0, SET_H + pad_y * 2.0),
+                .padding = .{
+                    .left = 0,
+                    .right = 0,
+                    .top = @intFromFloat(pad_y),
+                    .bottom = @intFromFloat(pad_y),
+                },
                 .childGap = 0,
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             },
-            .backgroundColor = theme.rgba(24, 19, 16, 228),
-            .cornerRadius = clay_wrap.cornerRadius(18),
-            .border = .{
-                .color = theme.COLOR_DIVIDER,
-                .width = clay_wrap.borderAll(1),
-            },
-            .floating = rootFloat(980, top, 10),
+            .floating = rootFloat(SET_INSP_X - SET_INSP_OUTSET, SET_TOP - pad_y, 10),
         });
     }
 
-    fn settingsStageHeader(title: []const u8, tag: []const u8) void {
+    fn settingsInspectorInsetOpen() void {
+        const pad: u16 = @intFromFloat(SET_INSP_OUTSET);
         open(.{ .layout = .{
-            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(42) },
-            .childGap = 16,
-            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
-            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+            .padding = .{ .left = pad, .right = pad },
+            .childGap = 0,
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
         } });
-        text(title, theme.FONT_SERIF, 32, theme.COLOR_INK, 42);
-        growX();
-        microCaps(tag, theme.COLOR_ACCENT);
-        close();
+    }
+
+    fn settingsInspectorHeader(kicker: []const u8, title: []const u8, lede: []const u8, warn: bool) void {
+        settingsInspectorInsetOpen();
+        microCaps(kicker, if (warn) theme.COLOR_WARN else theme.COLOR_ACCENT);
+        space(1, 8);
+        text(title, theme.FONT_SERIF, theme.SIZE_SEASON, theme.COLOR_INK, 48);
         space(1, 14);
-        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } }, .backgroundColor = theme.COLOR_DIVIDER });
+        textWrap(lede, theme.FONT_REGULAR, theme.SIZE_BODY, if (warn) theme.COLOR_WARN else theme.COLOR_BODY, 32);
+        space(1, 20);
+        open(.{
+            .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } },
+            .backgroundColor = theme.rgba(242, 239, 234, 28),
+        });
+        close();
+        close();
+        space(1, 18);
+    }
+
+    fn settingsInspectorFooter(msg: []const u8) void {
+        growY();
+        settingsInspectorInsetOpen();
+        textWrap(msg, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_PEWTER, 26);
         close();
     }
 
-    fn settingsSpecRow(self: *VelvetUi, label: []const u8, value: []const u8, accent: bool, max_val_w: f32) void {
+    fn settingsSpecRow(self: *VelvetUi, label: []const u8, value: []const u8, accent: bool, dot_col: ?clay.Clay_Color) void {
+        const pad: u16 = @intFromFloat(SET_INSP_OUTSET);
         open(.{ .layout = .{
-            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(36) },
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(42) },
+            .padding = .{ .left = pad, .right = pad },
             .childGap = 16,
             .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
             .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
         } });
-        text(label, theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+        text(label, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_PEWTER, 26);
         growX();
-        const fitted = self.fitText(value, if (accent) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, 18, max_val_w);
+        if (dot_col) |dc| rect(8, 8, dc, 4);
+        const fitted = self.fitText(value, if (accent) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, theme.SIZE_OPTICAL, 460.0);
         text(fitted.s, if (accent) theme.FONT_BOLD else theme.FONT_REGULAR, fitted.size, if (accent) theme.COLOR_ACCENT else theme.COLOR_INK, 28);
         close();
     }
 
-    fn buildSettingsStage(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, top: f32) void {
-        switch (app.settings_tab) {
-            .subtitles => self.buildSubtitlePreviewStage(app, focused_row, top),
-            .playback => self.buildPlaybackStage(app, focused_row, top),
-            .remote => self.buildRemoteStage(app, focused_row, top),
-            .system => self.buildSystemStage(app, focused_row, top),
+    fn settingsOptionItem(
+        self: *VelvetUi,
+        label: []const u8,
+        detail: []const u8,
+        active: bool,
+        focused: bool,
+        swatch: ?clay.Clay_Color,
+        row_h: f32,
+    ) void {
+        const pad: u16 = @intFromFloat(SET_INSP_OUTSET);
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(row_h) },
+                .padding = .{ .left = pad, .right = pad },
+                .childGap = 14,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .custom = .{ .customData = if (focused) self.lamp(10, 14, 0.065, 1.0) else null },
+        });
+        if (active) {
+            rect(8, 8, theme.COLOR_ACCENT, 4);
+        } else {
+            open(.{
+                .layout = .{ .sizing = fixed(8, 8) },
+                .cornerRadius = clay_wrap.cornerRadius(4),
+                .border = .{ .color = theme.withAlpha(theme.COLOR_PEWTER, 140), .width = clay_wrap.borderAll(1) },
+            });
+            close();
         }
+        if (swatch) |sw| {
+            open(.{
+                .layout = .{ .sizing = fixed(14, 14) },
+                .backgroundColor = sw,
+                .cornerRadius = clay_wrap.cornerRadius(7),
+                .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 70), .width = clay_wrap.borderAll(1) },
+            });
+            close();
+        }
+        const lbl_col = if (focused or active) theme.COLOR_INK else theme.COLOR_STONE;
+        text(label, if (active or focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, lbl_col, 28);
+        if (detail.len > 0) {
+            growX();
+            const fit_d = self.fitText(detail, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.SIZE_OPTICAL, 420.0);
+            text(fit_d.s, theme.FONT_REGULAR, fit_d.size, if (focused) theme.COLOR_ACCENT else if (active) theme.COLOR_BODY else theme.COLOR_PEWTER, 26);
+        }
+        close();
     }
 
-    fn settingsRowMicroCaps(row: core.SettingsRowId) []const u8 {
-        return switch (row) {
-            .sub_default => "DEFAULT SUBTITLES",
-            .sub_lang => "PREFERRED LANGUAGE",
-            .sub_style => "SUBTITLE STYLE",
-            .sub_opacity => "PLATE OPACITY",
-            .sub_color => "TEXT COLOR",
-            .sub_size => "SUBTITLE SIZE",
-            .sub_position => "VERTICAL POSITION",
-            .sub_stream_styling => "STREAM STYLING",
-            .sub_speaker_sfx => "SPEAKER & SFX STYLING",
-            else => "SUBTITLES",
-        };
+    fn buildSettingsStage(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, opts_focused: bool) void {
+        switch (app.settings_tab) {
+            .audio => self.buildAudioInspector(app, focused_row, opts_focused),
+            .playback => self.buildPlaybackInspector(app, focused_row, opts_focused),
+            .subtitles => self.buildSubtitleInspector(app, focused_row, opts_focused),
+            .remote => self.buildRemoteInspector(app, focused_row),
+            .system => self.buildSystemInspector(app, focused_row),
+        }
     }
 
     fn subtitleStyleCaps(style: core.types.SubtitleStyle) []const u8 {
@@ -1593,49 +1871,192 @@ pub const VelvetUi = struct {
         };
     }
 
-    fn buildSubtitlePreviewStage(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, top: f32) void {
-        settingsStageOpen(top, 696.0);
+    fn buildAudioInspector(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, opts_focused: bool) void {
+        settingsInspectorOpen();
+        switch (focused_row) {
+            .audio_output => {
+                const eff = app.effectiveAudioOutput();
+                settingsInspectorHeader("SIGNAL PROFILE", "Audio Output", app.audio_output.description(), false);
+                const opts = [_]core.types.AudioOutputSetting{ .auto, .optical_spdif, .hdmi_earc, .stereo_pcm };
+                for (opts, 0..) |opt, oi| {
+                    const detail: []const u8 = switch (opt) {
+                        .auto => self.fmt("Matched: {s}", .{eff.shortLabel()}),
+                        .optical_spdif => "AC-3 5.1 · DTS · PCM",
+                        .hdmi_earc => "TrueHD Atmos · DTS-HD · DD+",
+                        .stereo_pcm => "Clean 2.0 PCM · AAC",
+                    };
+                    self.settingsOptionItem(opt.label(), detail, app.audio_output == opt, opts_focused and app.settings_option_idx == oi, null, 50.0);
+                    if (oi + 1 < opts.len) space(1, 4);
+                }
+                settingsInspectorFooter("Updates playback track ranking and syncs with your Velvet Brain immediately.");
+            },
+            .volume_leveling => {
+                settingsInspectorHeader(
+                    "DYNAMIC RANGE",
+                    "Volume Leveling",
+                    "Evens out loudness between quiet theatrical films and louder shows, boosts center dialogue on downmix, and softens sudden peaks.",
+                    false,
+                );
+                const eff = app.effectiveAudioOutput();
+                const path_label: []const u8 = if (!app.volume_leveling_enabled)
+                    "Bitstream passthrough (when supported)"
+                else if (eff == .hdmi_earc)
+                    "Multichannel PCM · Passthrough fallback"
+                else
+                    "2.0 PCM · Dialogue downmix";
+                self.settingsSpecRow("Status", if (app.volume_leveling_enabled) "On · Even loudness" else "Off · Original dynamics", app.volume_leveling_enabled, null);
+                self.settingsSpecRow("Audio path", path_label, false, null);
+                settingsInspectorFooter("Leave off to preserve untouched AC-3, DTS, and TrueHD passthrough for dedicated AV receivers.");
+            },
+            .audio_lang => {
+                settingsInspectorHeader("TRACK SELECTION", "Preferred Audio", app.audio_lang.description(), false);
+                const opts = [_]core.types.AudioLanguagePref{ .device_default, .original, .en, .ja, .es, .fr };
+                for (opts, 0..) |opt, oi| {
+                    const detail: []const u8 = switch (opt) {
+                        .device_default => "TV system language",
+                        .original => "Native original track",
+                        .en => "Prefer English dubs",
+                        .ja => "Anime & Japanese cinema",
+                        .es => "Prefer Spanish tracks",
+                        .fr => "Prefer French tracks",
+                    };
+                    self.settingsOptionItem(opt.label(), detail, app.audio_lang == opt, opts_focused and app.settings_option_idx == oi, null, 46.0);
+                    if (oi + 1 < opts.len) space(1, 2);
+                }
+                settingsInspectorFooter("Language outranks codec during playback so a dub never replaces your preferred language.");
+            },
+            else => {
+                settingsInspectorHeader("LIVE AUDITION", "Navigation Sound", app.nav_sound.description(), false);
+                const presets = [_]core.NavSound{
+                    .velvet_felt,
+                    .projection_click,
+                    .smoked_glass,
+                    .warm_marimba,
+                    .curtain_whisper,
+                    .champagne_pluck,
+                    .off,
+                };
+                for (presets, 0..) |p, oi| {
+                    const detail: []const u8 = switch (p) {
+                        .velvet_felt => "Muted felt detent",
+                        .projection_click => "Analog cinema latch",
+                        .smoked_glass => "Dark glass tap",
+                        .warm_marimba => "Soft rosewood note",
+                        .curtain_whisper => "Cushioned brush",
+                        .champagne_pluck => "Muted kalimba step",
+                        .off => "Silent navigation",
+                    };
+                    self.settingsOptionItem(p.label(), detail, app.nav_sound == p, opts_focused and app.settings_option_idx == oi, null, 44.0);
+                    if (oi + 1 < presets.len) space(1, 2);
+                }
+                settingsInspectorFooter("Press Right to audition cues in either direction, or OK to step forward.");
+            },
+        }
+        close();
+    }
 
-        const tag = if (app.subtitle_default == .off)
-            "OFF BY DEFAULT"
-        else
-            self.fmt("{s}  ·  {s}", .{ subtitleStyleCaps(app.subtitle_style), subtitleSizeCaps(app.subtitle_size) });
-        settingsStageHeader("Projection Glass", tag);
-        space(1, 18);
+    fn buildPlaybackInspector(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, opts_focused: bool) void {
+        settingsInspectorOpen();
+        switch (focused_row) {
+            .seek_step => {
+                settingsInspectorHeader(
+                    "PLAYBACK SCRUB",
+                    "Seek Step",
+                    "Sets the first tap and hold-to-scrub interval. Rapid taps climb larger jumps before committing.",
+                    false,
+                );
+                const opts = [_]core.types.SeekStep{ .s10, .s15, .s30 };
+                for (opts, 0..) |opt, oi| {
+                    self.settingsOptionItem(
+                        self.fmt("±{s}", .{opt.label()}),
+                        opt.ladderSummary(),
+                        app.seek_step == opt,
+                        opts_focused and app.settings_option_idx == oi,
+                        null,
+                        50.0,
+                    );
+                    if (oi + 1 < opts.len) space(1, 4);
+                }
+                settingsInspectorFooter("Hold Left or Right to scrub steadily, or tap quickly to jump minutes; opposite taps step back down.");
+            },
+            .auto_play_next => {
+                settingsInspectorHeader(
+                    "EPISODE FLOW",
+                    "Auto-Play Next Episode",
+                    "Starts an 8-second countdown after an episode ends. End credits stay clear with a manual Play Next card.",
+                    false,
+                );
+                self.settingsSpecRow("Post-episode countdown", if (app.auto_play_next_enabled) "8 seconds · Auto-play" else "Off · Manual choice", app.auto_play_next_enabled, null);
+                self.settingsSpecRow("During end credits", "Manual Play Next card only", false, null);
+                settingsInspectorFooter("Pressing any directional key or Back cancels an active countdown.");
+            },
+            .instant_trailer => {
+                settingsInspectorHeader(
+                    "BROWSE STAGE",
+                    "Instant Trailer Previews",
+                    "When enabled, resting on a poster for 1.8 seconds begins a muted full-bleed trailer preview behind the wall.",
+                    false,
+                );
+                self.settingsSpecRow("Auto-dwell preview", if (app.instant_trailer_enabled) "Enabled (1.8s)" else "Off", app.instant_trailer_enabled, null);
+                self.settingsSpecRow("On-demand trailers", "Always available from Details", false, null);
+                settingsInspectorFooter("Keeping this off preserves instant poster browsing on older streaming sticks.");
+            },
+            else => {
+                settingsInspectorHeader(
+                    "ACCESSIBILITY",
+                    "Reduced Motion",
+                    "Replaces focus springs, drawer slides, and caption safe-area lifts with crisp instant snaps and brief fades.",
+                    false,
+                );
+                self.settingsSpecRow("Focus & drawer", if (app.reduced_motion) "Instant snap" else "Spring physics", app.reduced_motion, null);
+                self.settingsSpecRow("Subtitle lift", if (app.reduced_motion) "Instant" else "Smooth safe-area lift", app.reduced_motion, null);
+                settingsInspectorFooter("Persists across restarts for both the TV interface and on-screen subtitles.");
+            },
+        }
+        close();
+    }
 
-        // 16:9 Cinema Preview Frame (780 x 360)
-        const frame_w: f32 = 780.0;
-        const frame_h: f32 = 360.0;
+    fn buildSubtitleInspector(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, opts_focused: bool) void {
+        settingsInspectorOpen();
+
+        // Exact 16:9 Calibrated Cinema Preview Frame (720 x 405), borderless elegance with quiet 1px hairline
+        const frame_w: f32 = SET_INSP_W; // 720
+        const frame_h: f32 = 405.0; // exact 16:9
         const pos_pad_bottom: u16 = switch (app.subtitle_position) {
             .low => 16,
-            .default => 38,
-            .raised => 76,
+            .default => 42,
+            .raised => 84,
         };
+        // Faithful half-scale caption depiction respecting Velvet's strict 20px floor
         const preview_text_px: u16 = switch (app.subtitle_size) {
-            .small => 22,
-            .default => 26,
-            .large => 31,
+            .small => 20,
+            .default => 23,
+            .large => 27,
         };
         const preview_sfx_px: u16 = switch (app.subtitle_size) {
-            .small => 19,
-            .default => 22,
-            .large => 26,
+            .small => 20,
+            .default => 21,
+            .large => 24,
         };
-        const preview_line_h: u16 = preview_text_px + 8;
+        const preview_line_h: u16 = preview_text_px + 7;
 
-        // Resolve backdrop art from home or deterministic moody gradient
+        // Prefer real catalog backdrop (Continue Watching first, then Trending); nocturnal slate fallback (never brown/orange)
         var preview_art: []const u8 = "";
         var preview_seed: u32 = 4242;
         if (app.home) |*h| {
             for (h.rails) |*r| {
                 if (r.items.len > 0) {
-                    preview_art = r.items[0].backdrop_path orelse r.items[0].landscape_path orelse "";
-                    preview_seed = core.state.hashSeed(r.items[0].id);
-                    break;
+                    const art = r.items[0].backdrop_path orelse r.items[0].landscape_path orelse "";
+                    if (art.len > 0 or preview_art.len == 0) {
+                        preview_art = art;
+                        preview_seed = core.state.hashSeed(r.items[0].id);
+                        if (art.len > 0) break;
+                    }
                 }
             }
         }
 
+        settingsInspectorInsetOpen();
         open(.{
             .layout = .{
                 .sizing = fixed(frame_w, frame_h),
@@ -1644,9 +2065,9 @@ pub const VelvetUi = struct {
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_BOTTOM },
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             },
-            .backgroundColor = theme.rgba(14, 12, 11, 255),
-            .cornerRadius = clay_wrap.cornerRadius(14),
-            .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 38), .width = clay_wrap.borderAll(1) },
+            .backgroundColor = theme.rgba(16, 17, 19, 255),
+            .cornerRadius = clay_wrap.cornerRadius(10),
+            .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 30), .width = clay_wrap.borderAll(1) },
             .clip = .{ .horizontal = true, .vertical = true },
             .custom = .{ .customData = self.allocCustom(.{ .kind = .media_card, .payload = .{ .media_card = .{
                 .art_key = preview_art,
@@ -1655,11 +2076,11 @@ pub const VelvetUi = struct {
                 .seed = preview_seed,
                 .is_landscape = true,
                 .scale = 1.0,
-                .luminance = 0.68,
+                .luminance = 0.78,
                 .halo = 0.0,
-                .focus_rgb = core.Rgb.fromU8(.{ 226, 128, 58 }),
-                .ambient_rgb = core.Rgb.fromU8(.{ 36, 22, 14 }),
-                .corner_radius = 14.0,
+                .focus_rgb = core.Rgb.fromU8(.{ 122, 125, 130 }),
+                .ambient_rgb = core.Rgb.fromU8(.{ 18, 19, 21 }),
+                .corner_radius = 10.0,
                 .elapsed_secs = app.elapsed_secs,
                 .reduced_motion = true,
                 .bottom_scrim = switch (app.subtitle_style) {
@@ -1668,37 +2089,10 @@ pub const VelvetUi = struct {
                     .minimal => 0.0,
                 },
                 .progress = -1.0,
-                .hairline = true,
+                .hairline = false,
                 .anchor = .center,
             } } }) },
         });
-
-        // Top status pill inside the preview frame
-        open(.{ .layout = .{
-            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(30) },
-            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
-            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-        } });
-        growX();
-        open(.{
-            .layout = .{
-                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(30) },
-                .padding = .{ .left = 12, .right = 12 },
-                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
-            },
-            .backgroundColor = theme.rgba(10, 9, 8, 172),
-            .cornerRadius = clay_wrap.cornerRadius(8),
-            .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 30), .width = clay_wrap.borderAll(1) },
-        });
-        const badge_txt = if (app.subtitle_default == .off)
-            "Default: Off · OSD toggle"
-        else
-            self.fmt("Default: {s} · {s}", .{ app.subtitle_default.label(), app.subtitle_lang.label() });
-        text(badge_txt, theme.FONT_REGULAR, 18, theme.COLOR_STONE, 24);
-        close();
-        close();
-
-        growY();
 
         // Live Caption Preview (tight per-row plates for Glass / High Contrast, frameless for Minimal / Cinema)
         const has_plate = app.subtitle_style == .glass or app.subtitle_style == .high_contrast;
@@ -1706,7 +2100,7 @@ pub const VelvetUi = struct {
         const plate_bg = if (is_hc)
             theme.rgba(10, 9, 8, 232)
         else if (app.subtitle_style == .glass)
-            theme.rgba(22, 18, 15, std.math.clamp(166.0 * app.subtitle_opacity.alphaScale(), 108.0, 238.0))
+            theme.rgba(20, 17, 15, std.math.clamp(166.0 * app.subtitle_opacity.alphaScale(), 108.0, 238.0))
         else
             theme.COLOR_TRANSPARENT;
         const plate_border = if (is_hc)
@@ -1717,8 +2111,6 @@ pub const VelvetUi = struct {
             theme.COLOR_TRANSPARENT;
 
         const body_font = if (is_hc) theme.FONT_BOLD else theme.FONT_REGULAR;
-        // Uncolored text takes the chosen Text color in both Velvet and As authored modes,
-        // matching Android (authored span colors only override where the stream sets them).
         const ink_col = switch (app.subtitle_color) {
             .white => if (is_hc) theme.rgba(248, 248, 246, 255) else theme.rgba(246, 246, 244, 255),
             .ivory => if (is_hc) theme.COLOR_INK else theme.rgba(236, 230, 220, 255),
@@ -1734,16 +2126,14 @@ pub const VelvetUi = struct {
             .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
             .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
         } });
-
-        // Row 1 (short SFX row — hugs tight in Glass / High Contrast, zero dead shoulders)
         open(.{
             .layout = .{
                 .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
-                .padding = if (has_plate) .{ .left = 14, .right = 14, .top = 4, .bottom = 4 } else .{ .left = 4, .right = 4, .top = 0, .bottom = 0 },
+                .padding = if (has_plate) .{ .left = 12, .right = 12, .top = 3, .bottom = 3 } else .{ .left = 4, .right = 4, .top = 0, .bottom = 0 },
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
             },
             .backgroundColor = plate_bg,
-            .cornerRadius = clay_wrap.cornerRadius(9),
+            .cornerRadius = clay_wrap.cornerRadius(8),
             .border = .{ .color = plate_border, .width = clay_wrap.borderAll(if (has_plate) 1 else 0) },
         });
         text(
@@ -1755,17 +2145,16 @@ pub const VelvetUi = struct {
         );
         close();
 
-        // Row 2 (wider dialogue row)
         open(.{
             .layout = .{
                 .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
-                .padding = if (has_plate) .{ .left = 14, .right = 14, .top = 4, .bottom = 5 } else .{ .left = 4, .right = 4, .top = 0, .bottom = 0 },
+                .padding = if (has_plate) .{ .left = 12, .right = 12, .top = 4, .bottom = 4 } else .{ .left = 4, .right = 4, .top = 0, .bottom = 0 },
                 .childGap = 8,
                 .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             },
             .backgroundColor = plate_bg,
-            .cornerRadius = clay_wrap.cornerRadius(9),
+            .cornerRadius = clay_wrap.cornerRadius(8),
             .border = .{ .color = plate_border, .width = clay_wrap.borderAll(if (has_plate) 1 else 0) },
         });
         if (semantic_on) {
@@ -1775,14 +2164,34 @@ pub const VelvetUi = struct {
             text("MARA: Leave the lamp burning tonight.", body_font, preview_text_px, ink_col, preview_line_h);
         }
         close();
-
         close(); // caption stack
         close(); // 16:9 cinema frame
 
-        space(1, 18);
-        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } }, .backgroundColor = theme.COLOR_DIVIDER });
+        // Single clean meta strip beneath the 16:9 frame (honest half-scale + single Champagne kicker)
+        space(1, 12);
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(26) },
+            .childGap = 12,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        const frame_meta = if (app.subtitle_default == .off)
+            "Off by default · Half scale"
+        else
+            self.fmt("{s} · {s} · Half scale", .{ app.subtitle_default.label(), app.subtitle_lang.label() });
+        text(frame_meta, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_STONE, 26);
+        growX();
+        const style_tag = self.fmt("{s}  ·  {s}", .{ subtitleStyleCaps(app.subtitle_style), subtitleSizeCaps(app.subtitle_size) });
+        microCaps(style_tag, theme.COLOR_ACCENT);
         close();
-        space(1, 14);
+
+        space(1, 10);
+        open(.{
+            .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } },
+            .backgroundColor = theme.rgba(242, 239, 234, 24),
+        });
+        close();
+        space(1, 12);
 
         const desc: []const u8 = switch (focused_row) {
             .sub_default => app.subtitle_default.description(),
@@ -1790,248 +2199,262 @@ pub const VelvetUi = struct {
             .sub_style => app.subtitle_style.description(),
             .sub_opacity => app.subtitle_opacity.description(),
             .sub_color => app.subtitle_color.description(),
-            .sub_size => "10-foot caption text scale calibrated for 1080p & 4K living-room viewing.",
+            .sub_size => "10-foot caption scale calibrated for living-room viewing.",
             .sub_position => app.subtitle_position.description(),
             .sub_stream_styling => if (app.stream_styling == .velvet)
-                "Strips neon closed-caption colors and blocky boxes into Velvet styling on text tracks."
+                "Strips neon closed-caption paint and opaque boxes into Velvet styling on text tracks."
             else
                 "Preserves embedded stream colors, styling spans, and authored bitmap tints.",
             .sub_speaker_sfx => if (app.speaker_sfx_styling)
-                "Highlights speaker labels in quiet champagne and gently softens [SFX] lines."
+                "Highlights speaker labels in quiet champagne and gently softens [SFX] cues."
             else
-                "Renders all dialogue, speaker labels, and sound cues in one uniform text color.",
+                "Renders dialogue, speaker labels, and sound cues in one uniform text color.",
             else => app.subtitle_style.description(),
         };
-        microCaps(settingsRowMicroCaps(focused_row), theme.COLOR_ACCENT);
-        space(1, 6);
-        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(60) } }, .clip = .{ .vertical = true } });
         textWrap(desc, theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 30);
-        close();
-        space(1, 10);
-        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } }, .backgroundColor = theme.withAlpha(theme.COLOR_INK, 20) });
-        close();
-        space(1, 10);
-        textWrap(
-            "Applies to selectable text tracks. Image tracks (PGS) and burned-in video subtitles keep their native font and size.",
-            theme.FONT_REGULAR,
-            theme.SIZE_OPTICAL,
-            theme.COLOR_PEWTER,
-            25,
-        );
-        close();
-    }
+        close(); // end inset block wrapping cinema frame + meta + desc
+        space(1, 12);
 
-    fn buildPlaybackStage(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, top: f32) void {
-        const card_h: f32 = if (focused_row == .nav_sound) 564.0 else 448.0;
-        settingsStageOpen(top, card_h);
+        // Open interactive option ladder for the focused subtitle choice row
         switch (focused_row) {
-            .audio_output => {
-                settingsStageHeader("Audio Output", "SIGNAL PROFILE");
-                space(1, 18);
-                const eff = app.effectiveAudioOutput();
-                const mode_line = if (app.audio_output == .auto)
-                    self.fmt("Active: {s}  (Auto hardware preset)", .{eff.label()})
-                else
-                    self.fmt("Active: {s}  (Manual override)", .{eff.label()});
-                text(mode_line, theme.FONT_BOLD, theme.SIZE_BODY, theme.COLOR_ACCENT, 32);
-                space(1, 10);
-                textWrap(app.audio_output.description(), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 32);
-                space(1, 20);
-                microCaps("PROFILE PRIORITIES", theme.COLOR_PEWTER);
-                space(1, 10);
-                self.settingsSpecRow("Optical S/PDIF", "AC-3 5.1 · DTS · PCM native", eff == .optical_spdif, 520.0);
-                self.settingsSpecRow("HDMI eARC", "TrueHD Atmos · DTS-HD MA · DD+", eff == .hdmi_earc, 520.0);
-                self.settingsSpecRow("Stereo PCM", "Clean 2.0 PCM · AAC · AC-3", eff == .stereo_pcm, 520.0);
-                growY();
-                textWrap("Updates playback track selection and syncs with Velvet Brain immediately.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
-            },
-            .volume_leveling => {
-                settingsStageHeader("Volume Leveling", "DYNAMIC RANGE");
-                space(1, 20);
-                textWrap("Evens out loudness between quiet theatrical movies and louder shows, boosts center dialogue when downmixing, and softens sudden peaks.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
-                space(1, 24);
-                const eff = app.effectiveAudioOutput();
-                const path_label: []const u8 = if (!app.volume_leveling_enabled)
-                    "Bitstream passthrough (when supported)"
-                else if (eff == .hdmi_earc)
-                    "Multichannel PCM · Passthrough fallback"
-                else
-                    "2.0 PCM · Dialogue downmix";
-                self.settingsSpecRow("Leveling", if (app.volume_leveling_enabled) "On · Even loudness" else "Off · Original dynamics", app.volume_leveling_enabled, 480.0);
-                self.settingsSpecRow("Audio path", path_label, false, 480.0);
-                growY();
-                textWrap("Leave off to preserve untouched AC-3 / DTS / TrueHD passthrough for dedicated AV setups.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
-            },
-            .nav_sound => {
-                settingsStageHeader("Navigation Sound", "LIVE AUDITION");
-                space(1, 18);
-                textWrap(app.nav_sound.description(), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 32);
-                space(1, 22);
-                microCaps("PRESETS", theme.COLOR_PEWTER);
-                space(1, 10);
-                const presets = [_]core.NavSound{
-                    .velvet_felt,
-                    .projection_click,
-                    .smoked_glass,
-                    .warm_marimba,
-                    .curtain_whisper,
-                    .champagne_pluck,
-                    .off,
-                };
-                for (presets) |p| {
-                    const active = app.nav_sound == p;
-                    open(.{ .layout = .{
-                        .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(42) },
-                        .childGap = 14,
-                        .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
-                        .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                    } });
-                    if (active) rect(8, 8, theme.COLOR_ACCENT, 4) else space(8, 8);
-                    text(p.label(), if (active) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, if (active) theme.COLOR_ACCENT else theme.COLOR_STONE, 30);
-                    close();
+            .sub_default => {
+                const opts = [_]core.types.SubtitleDefaultMode{ .on, .forced_only, .off };
+                for (opts, 0..) |opt, oi| {
+                    const detail: []const u8 = switch (opt) {
+                        .on => "Auto-select preferred track",
+                        .forced_only => "Foreign dialogue & signs",
+                        .off => "Toggle from playback bar",
+                    };
+                    self.settingsOptionItem(opt.label(), detail, app.subtitle_default == opt, opts_focused and app.settings_option_idx == oi, null, 42.0);
                 }
-                growY();
-                text("Press OK or Right to cycle and audition each cue live.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
             },
-            .audio_lang => {
-                settingsStageHeader("Preferred Audio", "TRACK SELECTION");
-                space(1, 20);
-                textWrap(app.audio_lang.description(), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
-                space(1, 28);
-                self.settingsSpecRow("Selected preference", app.audio_lang.label(), true, 480.0);
-                self.settingsSpecRow("Audio output profile", app.effectiveAudioOutput().label(), false, 480.0);
-                growY();
-                text("Language outranks codec in Media3 so a dub never replaces your chosen language.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+            .sub_lang => {
+                const opts = [_]core.types.SubtitleLanguagePref{ .device_default, .en, .ja, .es, .fr };
+                for (opts, 0..) |opt, oi| {
+                    self.settingsOptionItem(opt.label(), "", app.subtitle_lang == opt, opts_focused and app.settings_option_idx == oi, null, 38.0);
+                }
             },
-            .seek_step => {
-                settingsStageHeader("Seek Step", "PLAYBACK SCRUB");
-                space(1, 20);
-                textWrap("Sets the first tap and hold-to-scrub interval. Rapid taps on Left / Right or Fast Forward / Rewind climb larger jumps before committing.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
-                space(1, 28);
-                self.settingsSpecRow("First tap & hold", self.fmt("±{s}", .{app.seek_step.label()}), true, 480.0);
-                self.settingsSpecRow("Rapid tap steps", app.seek_step.ladderSummary(), false, 480.0);
-                growY();
-                text("Hold to scrub steadily, or tap quickly to jump minutes; opposite taps step back down.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+            .sub_style => {
+                const opts = [_]core.types.SubtitleStyle{ .minimal, .glass, .cinema, .high_contrast };
+                for (opts, 0..) |opt, oi| {
+                    const detail: []const u8 = switch (opt) {
+                        .minimal => "Frameless · Hairline shadow",
+                        .glass => "Stepped smoked-glass plate",
+                        .cinema => "Bare text · Atmospheric scrim",
+                        .high_contrast => "Bold +4px · Dark plate",
+                    };
+                    self.settingsOptionItem(opt.label(), detail, app.subtitle_style == opt, opts_focused and app.settings_option_idx == oi, null, 40.0);
+                }
             },
-            .instant_trailer => {
-                settingsStageHeader("Instant Trailer Previews", "BROWSE STAGE");
-                space(1, 20);
-                textWrap("When enabled, dwelling on a poster for 1.8 seconds starts a muted full-bleed trailer preview behind the wall.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
-                space(1, 28);
-                self.settingsSpecRow("Auto-dwell preview", if (app.instant_trailer_enabled) "Enabled (1.8s)" else "Off", app.instant_trailer_enabled, 480.0);
-                self.settingsSpecRow("On-demand trailers", "Always available via Trailer key or Details", false, 480.0);
-                growY();
-                text("Keeping this off preserves instant poster browsing on older Fire TV sticks.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+            .sub_opacity => {
+                const opts = [_]core.types.SubtitleOpacity{ .subtle, .default, .solid };
+                for (opts, 0..) |opt, oi| {
+                    const detail: []const u8 = switch (opt) {
+                        .subtle => "Lighter tint",
+                        .default => "Balanced HDR contrast",
+                        .solid => "Deeper backdrop",
+                    };
+                    self.settingsOptionItem(opt.label(), detail, app.subtitle_opacity == opt, opts_focused and app.settings_option_idx == oi, null, 42.0);
+                }
             },
-            .auto_play_next => {
-                settingsStageHeader("Auto-Play Next Episode", "EPISODE FLOW");
-                space(1, 20);
-                textWrap("Starts an 8-second countdown after an episode finishes playing. End credits stay unobstructed with a manual Play Next card.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
-                space(1, 28);
-                self.settingsSpecRow("Post-episode countdown", if (app.auto_play_next_enabled) "8 seconds · Auto-play" else "Off · Manual choice", app.auto_play_next_enabled, 480.0);
-                self.settingsSpecRow("During end credits", "Manual Play Next card only", false, 480.0);
-                growY();
-                text("Pressing any directional key or Back cancels an active countdown.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+            .sub_color => {
+                const opts = [_]core.types.SubtitleColor{ .white, .ivory, .gold };
+                for (opts, 0..) |opt, oi| {
+                    const detail: []const u8 = switch (opt) {
+                        .white => "Neutral bright white",
+                        .ivory => "Warm paper ivory",
+                        .gold => "35mm theatrical gold",
+                    };
+                    self.settingsOptionItem(opt.label(), detail, app.subtitle_color == opt, opts_focused and app.settings_option_idx == oi, subtitleColorSwatch(opt), 42.0);
+                }
             },
-            else => {
-                settingsStageHeader("Reduced Motion", "ACCESSIBILITY");
-                space(1, 20);
-                textWrap("Replaces focus springs, drawer slides, and caption safe-area lifts with crisp instant snaps and quick fades.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
-                space(1, 28);
-                self.settingsSpecRow("UI springs & drawer", if (app.reduced_motion) "Instant snap" else "Spring physics", app.reduced_motion, 480.0);
-                self.settingsSpecRow("Subtitle animations", if (app.reduced_motion) "Reduced" else "Smooth lift & scrim", app.reduced_motion, 480.0);
-                growY();
-                text("Persists across restarts for both the GLES UI and Projection Glass captions.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+            .sub_size => {
+                const opts = [_]core.types.SubtitleSize{ .small, .default, .large };
+                for (opts, 0..) |opt, oi| {
+                    const detail: []const u8 = switch (opt) {
+                        .small => "Compact",
+                        .default => "Living-room standard",
+                        .large => "High legibility",
+                    };
+                    self.settingsOptionItem(opt.label(), detail, app.subtitle_size == opt, opts_focused and app.settings_option_idx == oi, null, 42.0);
+                }
             },
+            .sub_position => {
+                const opts = [_]core.types.SubtitlePosition{ .low, .default, .raised };
+                for (opts, 0..) |opt, oi| {
+                    const detail: []const u8 = switch (opt) {
+                        .low => "Near bottom edge",
+                        .default => "Standard lower-third",
+                        .raised => "Clears credits & soundbars",
+                    };
+                    self.settingsOptionItem(opt.label(), detail, app.subtitle_position == opt, opts_focused and app.settings_option_idx == oi, null, 42.0);
+                }
+            },
+            .sub_stream_styling => {
+                const opts = [_]core.types.StreamStyling{ .velvet, .as_authored };
+                for (opts, 0..) |opt, oi| {
+                    const detail: []const u8 = switch (opt) {
+                        .velvet => "Clean Velvet typography",
+                        .as_authored => "Keep stream paint",
+                    };
+                    self.settingsOptionItem(opt.label(), detail, app.stream_styling == opt, opts_focused and app.settings_option_idx == oi, null, 44.0);
+                }
+            },
+            else => {},
         }
+
+        settingsInspectorFooter("Applies to selectable text tracks. Image tracks (PGS) and burned-in video subtitles keep their native style.");
         close();
     }
 
-    fn buildRemoteStage(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, top: f32) void {
-        settingsStageOpen(top, if (focused_row == .phone_pairing) 388.0 else 448.0);
+    fn buildRemoteInspector(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId) void {
+        settingsInspectorOpen();
         const brain_name = settingsBrainName(app);
         if (focused_row == .phone_pairing) {
-            settingsStageHeader("Phone Remote", "COMPANION REMOTE");
-            space(1, 20);
-            textWrap("Use your phone as a living-room remote — browse, type searches fast, scrub playback, and cast titles straight to this TV.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
-            space(1, 26);
+            settingsInspectorHeader(
+                "COMPANION REMOTE",
+                "Phone Remote",
+                "Use your phone as a living-room remote — browse, type searches fast, scrub playback, and cast titles straight to this TV.",
+                false,
+            );
+            var qr_buf: [256]u8 = undefined;
+            const qr_url = app.pairingQrUrl(&qr_buf);
+            settingsInspectorInsetOpen();
             if (app.pairing.info) |*p| {
-                const url_line = self.fitText(p.remote_url, theme.FONT_REGULAR, theme.SIZE_BODY, 20, 770.0);
-                text(url_line.s, theme.FONT_REGULAR, url_line.size, theme.COLOR_INK, 32);
-                space(1, 8);
-                const tail = if (p.tailscale_url != null) "LAN & Tailscale" else "LAN ready";
-                text(self.fmt("{s}  ·  {s}", .{ brain_name, tail }), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 28);
+                // Inline pairing pedestal: real QR + 6-digit Newsreader pair code + LAN/Tailscale URL
+                open(.{ .layout = .{
+                    .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+                    .childGap = 28,
+                    .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                } });
+                if (qr_url.len > 0) {
+                    open(.{
+                        .layout = .{
+                            .sizing = fixed(204, 204),
+                            .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+                        },
+                        .backgroundColor = theme.COLOR_INK,
+                        .cornerRadius = clay_wrap.cornerRadius(14),
+                    });
+                    self.customBox(194, 194, .{ .kind = .qr_code, .payload = .{ .qr_code = .{
+                        .data = self.dupeStr(qr_url),
+                        .alpha = 1.0,
+                    } } });
+                    close();
+                }
+                open(.{ .layout = .{
+                    .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+                    .childGap = 8,
+                    .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+                } });
+                microCaps("PAIR CODE", theme.COLOR_PEWTER);
+                if (p.pair_code.len == 6) {
+                    text(
+                        self.fmt("{s} {s}", .{ p.pair_code[0..3], p.pair_code[3..6] }),
+                        theme.tracked(theme.FONT_SERIF, 54, 0.04),
+                        54,
+                        theme.COLOR_INK,
+                        64,
+                    );
+                } else if (p.pair_code.len > 0) {
+                    text(p.pair_code, theme.tracked(theme.FONT_SERIF, 54, 0.04), 54, theme.COLOR_INK, 64);
+                }
+                const url_line = self.fitText(p.remote_url, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.SIZE_OPTICAL, 460.0);
+                text(url_line.s, theme.FONT_REGULAR, url_line.size, theme.COLOR_STONE, 26);
+                const tail = if (p.tailscale_url != null) "LAN  ·  Tailscale" else "LAN ready";
+                text(self.fmt("{s}  ·  {s}", .{ brain_name, tail }), theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_PEWTER, 26);
+                close();
+                close();
             } else {
                 const url = if (app.runtime.brainUrl().len > 0)
                     self.fmt("{s}/remote", .{app.runtime.brainUrl()})
                 else
-                    "Open pairing to fetch your QR code and link";
-                const url_line = self.fitText(url, theme.FONT_REGULAR, theme.SIZE_BODY, 20, 770.0);
-                text(url_line.s, theme.FONT_REGULAR, url_line.size, theme.COLOR_INK, 32);
+                    "Press OK to generate a QR code and 6-digit pair code.";
+                const url_line = self.fitText(url, theme.FONT_REGULAR, theme.SIZE_BODY, theme.SIZE_OPTICAL, SET_INSP_W);
+                text(url_line.s, theme.FONT_REGULAR, url_line.size, theme.COLOR_INK, 30);
                 space(1, 8);
-                text(self.fmt("{s}  ·  {s}", .{ brain_name, settingsBrainStatusLabel(app) }), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 28);
+                text(self.fmt("{s}  ·  {s}", .{ brain_name, settingsBrainStatusLabel(app) }), theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_STONE, 26);
             }
-            growY();
-            text("No app install needed  ·  Works on iPhone & Android", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+            close();
+            settingsInspectorFooter("No app install needed · Works on iPhone & Android · Press OK for full-screen pairing.");
         } else {
             const live = app.runtime.brain_status_known and app.runtime.brain_reachable and app.runtime.brain_socket_open;
-            settingsStageHeader(brain_name, if (live) "CONNECTED" else "BRAIN LINK");
-            space(1, 20);
             const desc = if (focused_row == .reconnect_brain)
-                "Re-establishes the Velvet Brain HTTP session, remote WebSocket, and TV device profile registration."
+                "Reconnects this TV to your Velvet Brain, refreshing its catalog link, remote connection, and device profile."
             else
-                "Clears cached API responses and pulls a fresh home catalog and discovery categories from your Brain.";
-            textWrap(desc, theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
-            space(1, 26);
-            self.settingsSpecRow("Brain address", if (app.runtime.brainUrl().len > 0) app.runtime.brainUrl() else "Default local Brain", false, 520.0);
+                "Clears cached library snapshots and pulls fresh recommendations and discovery categories from your Brain.";
+            settingsInspectorHeader(if (live) "CONNECTED" else "BRAIN LINK", brain_name, desc, false);
+
+            self.settingsSpecRow("Brain address", if (app.runtime.brainUrl().len > 0) app.runtime.brainUrl() else "Default local Brain", false, null);
+            const http_dot = if (!app.runtime.brain_status_known) theme.COLOR_WARN else if (app.runtime.brain_reachable) theme.COLOR_ONLINE else theme.COLOR_ERROR;
             self.settingsSpecRow(
-                "HTTP catalog",
-                if (!app.runtime.brain_status_known) "Pending" else if (app.runtime.brain_reachable) "Reachable" else "Unreachable",
-                app.runtime.brain_reachable,
-                520.0,
+                "Library catalog",
+                if (!app.runtime.brain_status_known) "Connecting…" else if (app.runtime.brain_reachable) "Reachable" else "Unreachable",
+                false,
+                http_dot,
             );
+            const sock_dot = if (!app.runtime.brain_status_known) theme.COLOR_WARN else if (app.runtime.brain_socket_open) theme.COLOR_ONLINE else theme.COLOR_PEWTER;
             self.settingsSpecRow(
-                "Phone Remote socket",
-                if (!app.runtime.brain_status_known) "Pending" else if (app.runtime.brain_socket_open) "Live" else "Disconnected",
-                app.runtime.brain_socket_open,
-                520.0,
+                "Phone Remote link",
+                if (!app.runtime.brain_status_known) "Connecting…" else if (app.runtime.brain_socket_open) "Live" else "Disconnected",
+                false,
+                sock_dot,
             );
             if (app.runtime.brainError().len > 0) {
-                space(1, 14);
-                const err_fit = self.fitText(app.runtime.brainError(), theme.FONT_REGULAR, theme.SIZE_HINT, 18, 770.0);
-                text(err_fit.s, theme.FONT_REGULAR, err_fit.size, theme.COLOR_STONE, 28);
+                space(1, 12);
+                settingsInspectorInsetOpen();
+                const err_fit = self.fitText(app.runtime.brainError(), theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.SIZE_OPTICAL, SET_INSP_W);
+                text(err_fit.s, theme.FONT_REGULAR, err_fit.size, theme.COLOR_ERROR, 26);
+                close();
             }
-            growY();
-            textWrap("Provision or change Brain address over ADB with velvet-brain tv sideload.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+            settingsInspectorFooter("Change the Brain address from the host tool with velvet-brain tv sideload.");
         }
         close();
     }
 
-    fn buildSystemStage(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, top: f32) void {
-        settingsStageOpen(top, 464.0);
-        settingsStageHeader(app.runtime.deviceName(), app.runtime.deviceModel());
-        space(1, 18);
+    fn buildSystemInspector(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId) void {
+        settingsInspectorOpen();
+        const armed = focused_row == .reset_settings and app.settings_reset_armed;
+        const kicker: []const u8 = switch (focused_row) {
+            .device_codecs => "HARDWARE PROFILE",
+            .about_velvet => "ABOUT VELVET",
+            .clear_cache => "MAINTENANCE",
+            .reset_settings => if (armed) "CONFIRM RESET" else "MAINTENANCE",
+            else => "SYSTEM",
+        };
+        const title: []const u8 = switch (focused_row) {
+            .device_codecs => app.runtime.deviceName(),
+            .about_velvet => "Velvet",
+            .clear_cache => "Clear Local Cache",
+            .reset_settings => "Reset Settings",
+            else => app.runtime.deviceName(),
+        };
         const guidance: []const u8 = switch (focused_row) {
-            .clear_cache => "Evicts cached posters, API snapshots, and compiled GLES shaders on this TV. Your watch history lives on Velvet Brain and is never affected.",
-            .reset_settings => if (app.settings_reset_armed)
-                "Press OK once more to restore all playback, audio, navigation sound, and subtitle preferences to Velvet defaults."
+            .device_codecs => "Capabilities detected for this TV and shared with your Velvet Brain so streams are ranked for native playback.",
+            .about_velvet => "Private living-room cinema client paired with your Velvet Brain for direct, zero-transcode playback.",
+            .clear_cache => "Clears cached posters, library snapshots, and saved interface data on this TV. Your watch history stays on your Velvet Brain.",
+            .reset_settings => if (armed)
+                "Press OK once more to restore audio, playback, navigation sound, and subtitle preferences to Velvet defaults."
             else
                 "Restores all local TV preferences to defaults without disconnecting from your Velvet Brain.",
-            .device_codecs => "Hardware capabilities detected for this TV and registered with Velvet Brain for stream ranking.",
-            else => "Velvet 10-foot cinema engine — native Zig + Clay + OpenGL ES 3.2 paired with zero-copy Media3 HDR playback.",
+            else => "",
         };
-        textWrap(guidance, theme.FONT_REGULAR, theme.SIZE_BODY, if (focused_row == .reset_settings and app.settings_reset_armed) theme.COLOR_ACCENT else theme.COLOR_BODY, 32);
-        space(1, 24);
-        microCaps("HARDWARE & BUILD", theme.COLOR_PEWTER);
-        space(1, 10);
-        self.settingsSpecRow("Video & codecs", self.fmt("{s} · {s}", .{ app.runtime.maxResolution(), app.runtime.codecs() }), false, 520.0);
-        self.settingsSpecRow("Audio & bitrate", self.fmt("{s} · {d} Mbps cap", .{ app.effectiveAudioOutput().label(), app.runtime.max_bitrate_mbps }), false, 520.0);
+        settingsInspectorHeader(kicker, title, guidance, armed);
+
+        self.settingsSpecRow("Model", app.runtime.deviceModel(), false, null);
+        self.settingsSpecRow("Video & codecs", self.fmt("{s} · {s}", .{ app.runtime.maxResolution(), app.runtime.codecs() }), false, null);
+        self.settingsSpecRow("Audio & bitrate", self.fmt("{s} · {d} Mbps cap", .{ app.effectiveAudioOutput().label(), app.runtime.max_bitrate_mbps }), false, null);
         if (app.runtime.deviceId().len > 0) {
-            self.settingsSpecRow("Device ID", app.runtime.deviceId(), false, 520.0);
+            self.settingsSpecRow("Device ID", app.runtime.deviceId(), false, null);
         }
-        self.settingsSpecRow("Build", self.fmt("Velvet v{s} · GLES 3.2", .{app.runtime.appVersion()}), false, 520.0);
-        growY();
-        text("Zero Google Play Services  ·  Local-first LAN & Tailscale", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+        self.settingsSpecRow("Version", self.fmt("Velvet {s}", .{app.runtime.appVersion()}), false, null);
+
+        const foot: []const u8 = if (focused_row == .clear_cache or focused_row == .reset_settings)
+            "Local to this TV only · Watch history and Brain settings remain untouched."
+        else
+            "Synced with your Velvet Brain over LAN & Tailscale.";
+        settingsInspectorFooter(foot);
         close();
     }
 
