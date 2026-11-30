@@ -3,6 +3,9 @@ package dev.bread.velvet
 import android.content.Intent
 import android.os.Looper
 import android.view.ViewGroup
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -11,6 +14,7 @@ import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -98,6 +102,7 @@ class ShellSeamTest {
         }
 
         val settingsJsons = CopyOnWriteArrayList<JSONObject>()
+        val historyActions = CopyOnWriteArrayList<JSONObject>()
 
         override fun setNavSound(sound: String) {
             navSounds += sound
@@ -105,6 +110,10 @@ class ShellSeamTest {
 
         override fun setSettingsJson(json: String) {
             settingsJsons += JSONObject(json)
+        }
+
+        override fun setHistoryActionJson(json: String) {
+            historyActions += JSONObject(json)
         }
 
         override fun notifyTrailerStopped() {
@@ -122,10 +131,24 @@ class ShellSeamTest {
     private lateinit var activity: MainActivity
 
     @Volatile private var staleMediaReply: () -> MockResponse = { json("{}") }
+    @Volatile private var serverSocket: WebSocket? = null
     @Volatile private var resolveReply: () -> MockResponse = { json("""{"candidates":[]}""") }
     @Volatile private var pairingReply: () -> MockResponse = {
         json("""{"brain_name":"Test Brain","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}""")
     }
+    @Volatile private var homeReply: () -> MockResponse = { json(HOME) }
+    @Volatile private var series7Reply: () -> MockResponse = { json(SERIES) }
+    @Volatile private var seasonTwoReply: () -> MockResponse = { json(SEASON_TWO) }
+    @Volatile private var progressReply: () -> MockResponse = { json("{}") }
+    @Volatile private var historyRemoveReply: (String) -> MockResponse = { body ->
+        val mediaId = JSONObject(body).optString("media_id", "")
+        json("""{"removal_id":"rem-1","media_id":"$mediaId","removed_rows":5}""")
+    }
+    @Volatile private var historyRestoreReply: (String) -> MockResponse = { body ->
+        val removalId = JSONObject(body).optString("removal_id", "")
+        json("""{"removal_id":"$removalId","media_id":"series:7","restored_rows":5,"latest_progress":null}""")
+    }
+    @Volatile private var feedReply: ((String) -> MockResponse?)? = null
 
     private fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)
 
@@ -134,30 +157,45 @@ class ShellSeamTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
-                if (path == "/ws/remote") return websocketResponse()
+                if (path == "/ws/remote") {
+                    return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            serverSocket = webSocket
+                        }
+
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            webSocket.close(1000, null)
+                        }
+                    })
+                }
                 if (path == "/api/v1/identity/challenge") {
                     return identity.challenge(request.body.readUtf8(), requireAuth = false)
                 }
-                requests += "${request.method} $path" to request.body.readUtf8()
+                val bodyText = request.body.readUtf8()
+                requests += "${request.method} $path" to bodyText
                 return when {
                     path == "/api/v1/discovery" -> json("""{"categories":[]}""")
-                    path == "/api/v1/home" -> json(HOME)
+                    path == "/api/v1/home" -> homeReply()
                     path == "/api/v1/pairing" -> pairingReply()
                     path.startsWith("/api/v1/search") -> json("[]")
                     path == "/api/v1/streams/resolve" -> resolveReply()
                     path == "/api/v1/streams/play" -> json("""{"url":"${server.url("/movie.mp4")}"}""")
                     path == "/api/v1/media/movie:444" -> staleMediaReply()
+                    path == "/api/v1/progress" -> progressReply()
+                    path == "/api/v1/history/remove" -> historyRemoveReply(bodyText)
+                    path == "/api/v1/history/restore" -> historyRestoreReply(bodyText)
                     path == "/api/v1/media/series:1" -> json(
                         """{"id":"series:1","kind":"series","title":"Playing Show","ids":{"tmdb":1}}""",
                     )
                     path == "/api/v1/media/series:7" -> json(
                         """{"id":"series:7","kind":"series","title":"The Show","ids":{"tmdb":7}}""",
                     )
-                    path == "/api/v1/series/7" -> json(SERIES)
-                    path == "/api/v1/series/7/season/2" -> json(SEASON_TWO)
+                    path == "/api/v1/series/7" -> series7Reply()
+                    path == "/api/v1/series/7/season/2" -> seasonTwoReply()
                     // A movie that stays buffering for as long as the test runs.
                     path == "/movie.mp4" -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
-                    path.startsWith("/api/v1/feed/") || path == "/api/v1/series/500" ||
+                    path.startsWith("/api/v1/feed/") -> feedReply?.invoke(path) ?: MockResponse().setResponseCode(500)
+                    path == "/api/v1/series/500" ||
                         path.startsWith("/api/v1/series/500/") || path.startsWith("/api/v1/trailer/") ->
                         MockResponse().setResponseCode(500)
                     else -> json("{}")
@@ -1270,6 +1308,215 @@ class ShellSeamTest {
         activity.onRemoteCommand(RemoteCommand.Control(PlaybackAction.SEEK, 65.0))
         assertEquals(65.0, engine.playback!!.posSecs.toDouble(), 0.01)
         assertEquals(false, engine.playback!!.paused)
+    }
+
+    // ---- Watch history --------------------------------------------------------------------
+
+    @Test
+    fun historyFeedsBypassResponseCacheWhileRegularFeedsCachePageOne() {
+        feedReply = { path ->
+            json("""{"feed":"$path","title":"History","section":"movies","page":1,"has_more":false,"items":[{"id":"movie:9","kind":"movie","title":"Nine","ids":{"tmdb":9}}]}""")
+        }
+        requests.clear()
+        engine.feeds.clear()
+
+        command("""{"cmd":"load_feed","feed":"history_movies","page":1,"append":false}""")
+        await("first history_movies fetch") { engine.feeds.size == 1 }
+        command("""{"cmd":"load_feed","feed":"history_movies","page":1,"append":false}""")
+        await("second history_movies fetch") { engine.feeds.size == 2 }
+        assertEquals(2, requests.count { it.first == "GET /api/v1/feed/history_movies?page=1" })
+
+        command("""{"cmd":"load_feed","feed":"popular_movies","page":1,"append":false}""")
+        await("first popular_movies fetch") { engine.feeds.size == 3 }
+        command("""{"cmd":"load_feed","feed":"popular_movies","page":1,"append":false}""")
+        assertEquals(4, engine.feeds.size)
+        settle()
+        assertEquals(1, requests.count { it.first == "GET /api/v1/feed/popular_movies?page=1" })
+    }
+
+    @Test
+    fun removeHistoryPurgesAliasesPreventsResurrectionAndRefreshesShownSeries() {
+        val showProgress = """{"season":2,"episode":4,"position_secs":640,"watched":false,"last_played":"2026-11-01T10:00:00Z"}"""
+        val seriesWithProgress = """{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show","progress":$showProgress},
+          "seasons":[],"active_season":1,"episodes":[{"season":1,"episode":1,"title":"Pilot"}],"next_up":null}"""
+        val seasonTwoWithProgress = """{"media_id":"series:7","tmdb_id":7,"season":2,"name":"Season 2",
+          "episodes":[{"season":2,"episode":4,"title":"Fourth","progress":$showProgress}]}"""
+        val homeWithProgress = """{"brain_name":"b","rails":[{"id":"cw","section":"tv","title":"Continue Watching","items":[{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show","progress":$showProgress}]}]}"""
+
+        series7Reply = { json(seriesWithProgress) }
+        seasonTwoReply = { json(seasonTwoWithProgress) }
+        homeReply = { json(homeWithProgress) }
+
+        activity.onHome(homeWithProgress, JSONObject(homeWithProgress), false)
+        command("""{"cmd":"load_series","tmdb_id":7,"media_id":"anime:7"}""")
+        await("series loaded") { engine.series.size == 1 }
+        command("""{"cmd":"load_season","tmdb_id":7,"season":2}""")
+        await("season 2 loaded") { engine.series.size == 2 }
+
+        // Brain now returns clean data without progress after removal.
+        val homeClean = """{"brain_name":"b","rails":[{"id":"popular","section":"tv","title":"Popular","items":[{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show","progress":null}]}]}"""
+        homeReply = { json(homeClean) }
+        series7Reply = { json(SERIES) }
+        seasonTwoReply = { json(SEASON_TWO) }
+        historyRemoveReply = { json("""{"removal_id":"rem-77","media_id":"series:7","removed_rows":23}""") }
+
+        requests.clear()
+        engine.historyActions.clear()
+        engine.series.clear()
+        engine.homes.clear()
+
+        command("""{"cmd":"remove_history","media_id":"anime:7"}""")
+        await("remove_history action, home refresh, and series refresh") {
+            engine.historyActions.isNotEmpty() &&
+                engine.homes.isNotEmpty() &&
+                engine.series.isNotEmpty()
+        }
+
+        val removeReq = JSONObject(requests.first { it.first == "POST /api/v1/history/remove" }.second)
+        assertEquals("anime:7", removeReq.getString("media_id"))
+
+        val action = engine.historyActions.single()
+        assertEquals("remove", action.getString("action"))
+        assertEquals(true, action.getBoolean("ok"))
+        assertEquals("anime:7", action.getString("media_id"))
+        assertEquals("rem-77", action.getString("removal_id"))
+        assertEquals(23, action.getInt("removed_rows"))
+
+        val refreshedSeries = JSONObject(engine.series.last())
+        assertEquals(2, refreshedSeries.getInt("active_season"))
+
+        // Subsequent play_media for anime:7 must NOT resurrect S2E4 from browsedItems / onHome / EpisodeProgress.
+        requests.clear()
+        command("""{"cmd":"play_media","media_id":"anime:7"}""")
+        await("resolve after removal") { saw("POST /api/v1/streams/resolve") }
+        val resolveBody = resolveBodies().single()
+        assertEquals(1, resolveBody.getInt("season"))
+        assertEquals(1, resolveBody.getInt("episode"))
+    }
+
+    @Test
+    fun restoreHistoryReattachesLatestProgressAndReportsFailure() {
+        val restoredProgress = """{"season":2,"episode":4,"position_secs":640,"watched":false,"last_played":"2026-11-01T10:00:00Z"}"""
+        command("""{"cmd":"load_series","tmdb_id":7,"media_id":"anime:7"}""")
+        await("series loaded") { engine.series.size == 1 }
+
+        // Delay home refresh so we prove latest_progress attaches immediately before home lands.
+        homeReply = { json(HOME).setHeadersDelay(500, TimeUnit.MILLISECONDS) }
+        historyRestoreReply = {
+            json("""{"removal_id":"rem-77","media_id":"series:7","restored_rows":23,"latest_progress":$restoredProgress}""")
+        }
+
+        requests.clear()
+        engine.historyActions.clear()
+        command("""{"cmd":"restore_history","removal_id":"rem-77","media_id":"anime:7"}""")
+        await("restore action") { engine.historyActions.isNotEmpty() }
+
+        val restoreReq = JSONObject(requests.first { it.first == "POST /api/v1/history/restore" }.second)
+        assertEquals("rem-77", restoreReq.getString("removal_id"))
+
+        val okAction = engine.historyActions.single()
+        assertEquals("restore", okAction.getString("action"))
+        assertEquals(true, okAction.getBoolean("ok"))
+        assertEquals("anime:7", okAction.getString("media_id"))
+        assertEquals("rem-77", okAction.getString("removal_id"))
+        assertEquals(23, okAction.getInt("restored_rows"))
+        assertEquals(4, okAction.getJSONObject("latest_progress").getInt("episode"))
+
+        // Immediate Play before home refresh lands resolves the restored episode (S2E4).
+        command("""{"cmd":"play_media","media_id":"anime:7"}""")
+        await("resolve after restore") { saw("POST /api/v1/streams/resolve") }
+        val resolveBody = resolveBodies().single()
+        assertEquals(2, resolveBody.getInt("season"))
+        assertEquals(4, resolveBody.getInt("episode"))
+
+        // Restore failure forwards ok=false with removal_id and media_id.
+        engine.historyActions.clear()
+        historyRestoreReply = { MockResponse().setResponseCode(500) }
+        command("""{"cmd":"restore_history","removal_id":"rem-99","media_id":"anime:7"}""")
+        await("restore failure") { engine.historyActions.isNotEmpty() }
+        val failAction = engine.historyActions.single()
+        assertEquals("restore", failAction.getString("action"))
+        assertEquals(false, failAction.getBoolean("ok"))
+        assertEquals("anime:7", failAction.getString("media_id"))
+        assertEquals("rem-99", failAction.getString("removal_id"))
+    }
+
+    @Test
+    fun removeHistorySerializesBehindInFlightProgressAndRollsBackOnFailure() {
+        val progressFinished = java.util.concurrent.atomic.AtomicBoolean(false)
+        val removeSawProgressFinished = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        command("""{"cmd":"load_series","tmdb_id":7,"media_id":"series:7"}""")
+        await("series loaded") { engine.series.size == 1 }
+
+        progressReply = {
+            Thread.sleep(150)
+            progressFinished.set(true)
+            json("{}")
+        }
+        historyRemoveReply = {
+            removeSawProgressFinished.set(progressFinished.get())
+            MockResponse().setResponseCode(500)
+        }
+
+        requests.clear()
+        engine.historyActions.clear()
+
+        val context = PlayContext("series:7", "series", "The Show", 2, 3, null)
+        val session = VelvetPlaybackController.Session("https://cdn.example/a.mkv", "The Show", "", context)
+        activity.onMediaClosing(session, 600.0, 1200.0, ended = false)
+
+        // Immediately request removal for the anime alias while POST /api/v1/progress is in flight,
+        // then back out of Detail so the failure triggers the native notice.
+        command("""{"cmd":"remove_history","media_id":"anime:7"}""")
+        remote(DpadAction.BACK)
+
+        await("failed remove_history action") { engine.historyActions.isNotEmpty() }
+        assertTrue("POST /api/v1/history/remove must wait for in-flight POST /api/v1/progress", removeSawProgressFinished.get())
+
+        val failAction = engine.historyActions.single()
+        assertEquals("remove", failAction.getString("action"))
+        assertEquals(false, failAction.getBoolean("ok"))
+        assertEquals("anime:7", failAction.getString("media_id"))
+        assertEquals("Couldn’t remove “The Show” from history", activity.visibleNoticeText)
+
+        // Failure must NOT clear local progress: immediate Play still resolves S2E3.
+        requests.clear()
+        command("""{"cmd":"play_media","media_id":"series:7"}""")
+        await("resolve preserves progress on failed remove") { saw("POST /api/v1/streams/resolve") }
+        val resolveBody = resolveBodies().single()
+        assertEquals(2, resolveBody.getInt("season"))
+        assertEquals(3, resolveBody.getInt("episode"))
+    }
+
+    @Test
+    fun externalHistoryRemovedWebSocketEventPurgesLocalProgressAndRefreshesHome() {
+        await("websocket open") { serverSocket != null }
+        val showProgress = """{"season":2,"episode":4,"position_secs":640,"watched":false,"last_played":"2026-11-01T10:00:00Z"}"""
+        val homeWithProgress = """{"brain_name":"b","rails":[{"id":"cw","section":"tv","title":"Continue Watching","items":[{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show","progress":$showProgress}]}]}"""
+        activity.onHome(homeWithProgress, JSONObject(homeWithProgress), false)
+
+        homeReply = { json(HOME) }
+        requests.clear()
+        engine.historyActions.clear()
+
+        serverSocket!!.send("""{"type":"history_removed","media_id":"series:7"}""")
+        await("external_remove action and home refresh") {
+            engine.historyActions.isNotEmpty() && saw("GET /api/v1/home")
+        }
+
+        val action = engine.historyActions.single()
+        assertEquals("external_remove", action.getString("action"))
+        assertEquals(true, action.getBoolean("ok"))
+        assertEquals("series:7", action.getString("media_id"))
+
+        // Local progress was purged so Play starts at S1E1.
+        requests.clear()
+        command("""{"cmd":"play_media","media_id":"series:7"}""")
+        await("resolve after external remove") { saw("POST /api/v1/streams/resolve") }
+        val resolveBody = resolveBodies().single()
+        assertEquals(1, resolveBody.getInt("season"))
+        assertEquals(1, resolveBody.getInt("episode"))
     }
 
     private companion object {

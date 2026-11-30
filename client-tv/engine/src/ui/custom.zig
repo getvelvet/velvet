@@ -40,6 +40,8 @@ pub const IconKind = enum(u8) {
     stop = 19,
     phone = 20,
     chevron_right = 21,
+    remove = 22,
+    undo = 23,
 };
 
 pub const CustomElement = struct {

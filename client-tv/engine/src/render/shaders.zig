@@ -595,6 +595,20 @@ pub const ICON_FRAG_SRC =
     \\        float c1 = sdSeg(p, vec2(-0.22, -0.52), vec2(0.30, 0.0)) - 0.095;
     \\        float c2 = sdSeg(p, vec2(-0.22, 0.52), vec2(0.30, 0.0)) - 0.095;
     \\        d = min(c1, c2);
+    \\    } else if (uIcon == 22) {
+    \\        // Remove: crisp horizontal minus bar inside a thin circle
+    \\        float circle = abs(length(p) - 0.72) - 0.075;
+    \\        float bar = sdSeg(p, vec2(-0.34, 0.0), vec2(0.34, 0.0)) - 0.08;
+    \\        d = min(circle, bar);
+    \\    } else if (uIcon == 23) {
+    \\        // Undo: clean counter-clockwise hooked return arrow (distinct from Restart loop)
+    \\        float shaft = sdSeg(p, vec2(-0.58, -0.23), vec2(0.18, -0.23));
+    \\        float h1 = sdSeg(p, vec2(-0.58, -0.23), vec2(-0.24, -0.57));
+    \\        float h2 = sdSeg(p, vec2(-0.58, -0.23), vec2(-0.24, 0.11));
+    \\        float tail = sdSeg(p, vec2(-0.34, 0.57), vec2(0.18, 0.57));
+    \\        vec2 q = p - vec2(0.18, 0.17);
+    \\        float arc = (q.x >= 0.0) ? abs(length(q) - 0.40) : length(vec2(q.x, abs(q.y) - 0.40));
+    \\        d = min(min(shaft, min(h1, h2)), min(tail, arc)) - 0.08;
     \\    } else {
     \\        // Sources: 3 stacked horizontal layers
     \\        float l1 = sdBox(p - vec2(0.0, -0.46), vec2(0.68, 0.12), 0.06);

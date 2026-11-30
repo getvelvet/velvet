@@ -1,8 +1,11 @@
 package dev.bread.velvet
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProtocolV2Test {
@@ -294,5 +297,159 @@ class ProtocolV2Test {
         assertEquals(1846.0, stamped.getDouble("resume_secs"), 0.001)
         assertEquals(7260.0, stamped.getDouble("duration_secs"), 0.001)
         assertEquals(25.4, stamped.getDouble("percent"), 0.001)
+    }
+
+    @Test
+    fun parsesHistoryCommandsAndBroadcastEvents() {
+        assertEquals(
+            EngineCommand.RemoveHistory("movie:550"),
+            parse("""{"cmd":"remove_history","media_id":"movie:550"}"""),
+        )
+        assertNull(parse("""{"cmd":"remove_history"}"""))
+        assertNull(parse("""{"cmd":"remove_history","media_id":""}"""))
+
+        assertEquals(
+            EngineCommand.RestoreHistory("rem-42", "series:105248"),
+            parse("""{"cmd":"restore_history","removal_id":"rem-42","media_id":"series:105248"}"""),
+        )
+        assertNull(parse("""{"cmd":"restore_history","removal_id":"rem-42"}"""))
+        assertNull(parse("""{"cmd":"restore_history","media_id":"series:105248"}"""))
+        assertNull(parse("""{"cmd":"restore_history","removal_id":"","media_id":"series:105248"}"""))
+
+        // Broadcast WS event has no target_device_id and still parses for any TV device.
+        assertEquals(
+            RemoteCommand.HistoryRemoved("series:105248"),
+            RemoteCommand.parse("""{"type":"history_removed","media_id":"series:105248"}""", "tv-1"),
+        )
+        assertNull(RemoteCommand.parse("""{"type":"history_removed"}""", "tv-1"))
+
+        val removeOk = JSONObject(EnginePayloads.historyRemoveSuccess("anime:7", "rem-1", 23))
+        assertEquals("remove", removeOk.getString("action"))
+        assertEquals(true, removeOk.getBoolean("ok"))
+        assertEquals("anime:7", removeOk.getString("media_id"))
+        assertEquals("rem-1", removeOk.getString("removal_id"))
+        assertEquals(23, removeOk.getInt("removed_rows"))
+
+        val removeFail = JSONObject(EnginePayloads.historyRemoveFailure("anime:7"))
+        assertEquals("remove", removeFail.getString("action"))
+        assertEquals(false, removeFail.getBoolean("ok"))
+        assertEquals("anime:7", removeFail.getString("media_id"))
+
+        val restoreOk = JSONObject(
+            EnginePayloads.historyRestoreSuccess(
+                "anime:7",
+                "rem-1",
+                23,
+                JSONObject("""{"season":1,"episode":4,"position_secs":321}"""),
+            ),
+        )
+        assertEquals("restore", restoreOk.getString("action"))
+        assertEquals(true, restoreOk.getBoolean("ok"))
+        assertEquals(23, restoreOk.getInt("restored_rows"))
+        assertEquals(4, restoreOk.getJSONObject("latest_progress").getInt("episode"))
+
+        val restoreNull = JSONObject(EnginePayloads.historyRestoreSuccess("movie:5", "rem-2", 0, null))
+        assertTrue(restoreNull.isNull("latest_progress"))
+
+        val restoreFail = JSONObject(EnginePayloads.historyRestoreFailure("anime:7", "rem-1"))
+        assertEquals("restore", restoreFail.getString("action"))
+        assertEquals(false, restoreFail.getBoolean("ok"))
+        assertEquals("rem-1", restoreFail.getString("removal_id"))
+
+        val extRemove = JSONObject(EnginePayloads.historyExternalRemove("series:7"))
+        assertEquals("external_remove", extRemove.getString("action"))
+        assertEquals(true, extRemove.getBoolean("ok"))
+        assertEquals("series:7", extRemove.getString("media_id"))
+    }
+
+    @Test
+    fun episodeProgressForgetClearsOnlyTargetShow() {
+        val progress = EpisodeProgress()
+        progress.remember(5L, 1, 2, JSONObject("""{"season":1,"episode":2,"position_secs":200,"watched":false,"last_played":"2026-11-01T10:00:00Z"}"""))
+        progress.remember(5L, 2, 1, JSONObject("""{"season":2,"episode":1,"position_secs":400,"watched":false,"last_played":"2026-11-01T11:00:00Z"}"""))
+        progress.remember(9L, 1, 1, JSONObject("""{"season":1,"episode":1,"position_secs":500,"watched":false,"last_played":"2026-11-01T12:00:00Z"}"""))
+
+        progress.forget(null)
+        assertEquals(200.0, progress.apply(PlayContext.of("series:5", null, 1, 2)).resumeSecs(), 0.0)
+
+        progress.forget(5L)
+        assertEquals(0.0, progress.apply(PlayContext.of("series:5", null, 1, 2)).resumeSecs(), 0.0)
+        assertEquals(0.0, progress.apply(PlayContext.of("anime:5", null, 2, 1)).resumeSecs(), 0.0)
+        assertEquals(500.0, progress.apply(PlayContext.of("series:9", null, 1, 1)).resumeSecs(), 0.0)
+    }
+
+    @Test
+    fun localHistoryCleanerPurgesAcrossAliasesAndPreventsResurrection() {
+        val mediaIndex = HashMap<String, JSONObject>()
+        val browsedItems = LinkedHashMap<String, JSONObject>()
+        val prog = """{"season":2,"episode":4,"position_secs":640,"watched":false,"last_played":"2026-11-01T10:00:00Z"}"""
+        val seriesItem = JSONObject("""{"id":"series:7","kind":"series","title":"The Show","ids":{"tmdb":7},"progress":$prog}""")
+        val animeAlias = JSONObject("""{"id":"anime:7","kind":"anime","title":"The Show","ids":{"tmdb":7},"progress":$prog}""")
+        val otherShow = JSONObject("""{"id":"series:8","kind":"series","title":"Other","ids":{"tmdb":8},"progress":$prog}""")
+        val searchItem = JSONObject("""{"id":"series:7","kind":"series","title":"The Show","ids":{"tmdb":7},"progress":$prog}""")
+        val searchArray = JSONArray().put(searchItem)
+
+        mediaIndex["series:7"] = seriesItem
+        mediaIndex["anime:7"] = animeAlias
+        mediaIndex["series:8"] = otherShow
+        browsedItems["series:7"] = JSONObject(seriesItem.toString())
+        browsedItems["anime:7"] = JSONObject(animeAlias.toString())
+        browsedItems["series:8"] = JSONObject(otherShow.toString())
+
+        val ep = EpisodeProgress()
+        ep.remember(7L, 2, 4, JSONObject(prog))
+        ep.remember(8L, 2, 4, JSONObject(prog))
+        val cache = ResponseCache({ 0L })
+        cache.put(ResponseCache.seriesKey(7L), "{}", setOf(ResponseCache.showTag(7L)), cache.revision)
+        cache.put(ResponseCache.seriesKey(8L), "{}", setOf(ResponseCache.showTag(8L)), cache.revision)
+
+        val cleared = LocalHistoryCleaner.clearLocalProgress("anime:7", mediaIndex, browsedItems, searchArray, ep, cache)
+        assertEquals("show:7", cleared.titleTag)
+        assertEquals("show:7", cleared.canonicalKey)
+
+        assertTrue(mediaIndex["series:7"]!!.isNull("progress"))
+        assertTrue(mediaIndex["anime:7"]!!.isNull("progress"))
+        assertTrue(browsedItems["series:7"]!!.isNull("progress"))
+        assertTrue(browsedItems["anime:7"]!!.isNull("progress"))
+        assertTrue(searchArray.getJSONObject(0).isNull("progress"))
+        assertEquals(0.0, ep.apply(PlayContext.of("series:7", null, 2, 4)).resumeSecs(), 0.0)
+        assertNull(cache.get(ResponseCache.seriesKey(7L)))
+
+        // Other show is completely untouched.
+        assertFalse(mediaIndex["series:8"]!!.isNull("progress"))
+        assertFalse(browsedItems["series:8"]!!.isNull("progress"))
+        assertEquals(640.0, ep.apply(PlayContext.of("series:8", null, 2, 4)).resumeSecs(), 0.0)
+        assertEquals("{}", cache.get(ResponseCache.seriesKey(8L)))
+
+        // Restore re-attaches latest_progress across aliases and episodeProgress.
+        val restoredProg = JSONObject(prog)
+        LocalHistoryCleaner.restoreLocalProgress("series:7", restoredProg, mediaIndex, browsedItems, searchArray, ep, cache)
+        assertEquals(640.0, PlayContext.of("anime:7", mediaIndex["anime:7"], null, null).resumeSecs(), 0.0)
+        assertEquals(640.0, ep.apply(PlayContext.of("anime:7", null, 2, 4)).resumeSecs(), 0.0)
+    }
+
+    @Test
+    fun progressRemovalGateSerializesRemovalsBehindInFlightProgressByCanonicalKey() {
+        val gate = ProgressRemovalGate()
+        val events = mutableListOf<String>()
+
+        assertEquals("show:7", MediaIds.canonicalTitleKey("series:7"))
+        assertEquals("show:7", MediaIds.canonicalTitleKey("anime:7"))
+        assertEquals("show:7", MediaIds.canonicalTitleKey("tv:7"))
+        assertEquals("movie:7", MediaIds.canonicalTitleKey("movie:7"))
+
+        gate.onProgressStarted("show:7")
+        gate.onProgressStarted("show:7")
+        gate.runAfterProgress("show:7") { events += "remove:show:7" }
+        gate.runAfterProgress("movie:7") { events += "remove:movie:7" }
+        assertEquals(listOf("remove:movie:7"), events)
+        assertTrue(gate.hasPendingRemoval("show:7"))
+
+        gate.onProgressFinished("show:7")
+        assertEquals(listOf("remove:movie:7"), events)
+        gate.onProgressFinished("show:7")
+        assertEquals(listOf("remove:movie:7", "remove:show:7"), events)
+        assertFalse(gate.hasInFlight("show:7"))
+        assertFalse(gate.hasPendingRemoval("show:7"))
     }
 }

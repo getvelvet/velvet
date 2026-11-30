@@ -605,11 +605,12 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     try std.testing.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
     try expectCmd(&app, "{\"cmd\":\"play_trailer\",\"media_id\":\"movie:1\",\"muted\":true,\"rect\":[750,150,1080,608]}");
 
-    var abuf: [5]types.DetailAction = undefined;
+    var abuf: [6]types.DetailAction = undefined;
     const acts = app.detailActions(&abuf);
-    try std.testing.expectEqual(@as(usize, 4), acts.len);
+    try std.testing.expectEqual(@as(usize, 5), acts.len);
     try std.testing.expectEqual(types.DetailAction.play_from_beginning, acts[2]);
     try std.testing.expectEqual(types.DetailAction.trailer_audio, acts[3]);
+    try std.testing.expectEqual(types.DetailAction.remove_history, acts[4]);
 
     // Shell reports the trailer surface live -> stage punches through
     app.setPlaybackState(false, false, 12.0, 138.0, "", "TRAILER");
@@ -3881,4 +3882,386 @@ test "integration hardening: Settings option ladder drops back to list if extern
     try app.setSettingsJson("{\"sub_style\":\"minimal\"}");
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     try std.testing.expect(app.focusedSettingsRow() != .sub_opacity);
+}
+
+test "RFC3339 parsing and WallClock.formatRelativeDate cover all boundaries and timezones" {
+    // Civil epoch checks (1970-01-01 = 0, 2026-11-29T00:00:00Z = 20786 * 86400)
+    const nov29_midnight = clock.daysFromCivil(2026, 11, 29) * 86400;
+    try std.testing.expectEqual(@as(?i64, 0), json_parse.parseRfc3339Epoch("1970-01-01T00:00:00Z"));
+    try std.testing.expectEqual(@as(?i64, nov29_midnight + 12 * 3600 + 34 * 60 + 56), json_parse.parseRfc3339Epoch("2026-11-29T12:34:56Z"));
+    try std.testing.expectEqual(@as(?i64, nov29_midnight + 12 * 3600 + 34 * 60 + 56), json_parse.parseRfc3339Epoch("2026-11-29T12:34:56.789123Z"));
+    // Positive & negative timezone offsets convert cleanly to UTC epoch
+    try std.testing.expectEqual(@as(?i64, nov29_midnight + 10 * 3600), json_parse.parseRfc3339Epoch("2026-11-29T12:00:00+02:00"));
+    try std.testing.expectEqual(@as(?i64, nov29_midnight + 20 * 3600), json_parse.parseRfc3339Epoch("2026-11-29T12:00:00-08:00"));
+    // Invalid timestamps rejected cleanly
+    try std.testing.expectEqual(@as(?i64, null), json_parse.parseRfc3339Epoch(""));
+    try std.testing.expectEqual(@as(?i64, null), json_parse.parseRfc3339Epoch("not-a-date"));
+    try std.testing.expectEqual(@as(?i64, null), json_parse.parseRfc3339Epoch("2026-13-01T00:00:00Z"));
+    try std.testing.expectEqual(@as(?i64, null), json_parse.parseRfc3339Epoch("2026-11-29T12:00:00"));
+
+    // Relative date formatting against Sunday 2026-11-29 UTC
+    var clk = clock.WallClock{};
+    clk.setFixedDate(20, 42, 2026, 11, 29, 0);
+    var buf: [32]u8 = undefined;
+
+    try std.testing.expectEqualStrings("", clk.formatRelativeDate(0, &buf));
+    try std.testing.expectEqualStrings("", clk.formatRelativeDate(-100, &buf));
+    // Future / same day -> "today"
+    try std.testing.expectEqualStrings("today", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-30T05:00:00Z").?, &buf));
+    try std.testing.expectEqualStrings("today", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-29T00:05:00Z").?, &buf));
+    // 1 day ago -> "yesterday"
+    try std.testing.expectEqualStrings("yesterday", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-28T23:59:59Z").?, &buf));
+    // 2..6 days ago -> weekday name (2026-11-27 is Friday, 2026-11-23 is Monday)
+    try std.testing.expectEqualStrings("Friday", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-27T18:00:00Z").?, &buf));
+    try std.testing.expectEqualStrings("Monday", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-23T18:00:00Z").?, &buf));
+    // >= 7 days same year -> "Nov 22" / "Nov 12"
+    try std.testing.expectEqualStrings("Nov 22", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-22T18:00:00Z").?, &buf));
+    try std.testing.expectEqualStrings("Nov 12", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-12T18:00:00Z").?, &buf));
+    // Prior year -> "Nov 12, 2024"
+    try std.testing.expectEqualStrings("Nov 12, 2024", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2024-11-12T18:00:00Z").?, &buf));
+
+    // Local timezone offset: UTC-8 shifts 2026-11-29T02:00:00Z into local Nov 28 -> "yesterday"
+    clk.utc_offset_secs = -8 * 3600;
+    try std.testing.expectEqualStrings("yesterday", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-29T02:00:00Z").?, &buf));
+
+    // Progress JSON parses last_played into last_played_epoch
+    const feed = try json_parse.parseFeedPage(
+        std.testing.allocator,
+        \\{"feed":"history_movies","title":"History","section":"movies","page":1,"has_more":false,"items":[
+        \\  {"id":"movie:1","kind":"movie","title":"One","overview":"","progress":{"percent":100.0,"watched":true,"last_played":"2026-11-28T21:15:00Z"}}
+        \\]}
+    );
+    defer {
+        var f = feed;
+        f.deinit(std.testing.allocator);
+    }
+    try std.testing.expect(feed.items[0].progress != null);
+    try std.testing.expectEqual(json_parse.parseRfc3339Epoch("2026-11-28T21:15:00Z"), feed.items[0].progress.?.last_played_epoch);
+    try std.testing.expect(feed.items[0].hasHistory());
+    try std.testing.expect(feed.items[0].isWatched());
+}
+
+test "History tab never flashes warm Trending rails, always refreshes on re-entry and playback end" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    drainCmds(&app);
+
+    // Move to top_tabs and right to History (index 5)
+    app.onDpad(.up);
+    for (0..4) |_| app.onDpad(.right); // trending, popular, genres, lists
+    drainCmds(&app);
+    app.onDpad(.right); // history
+    try std.testing.expectEqual(types.FilterTab.history, app.tab);
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
+
+    // CRITICAL: while history_movies is loading, activeRail() MUST be null (never warm Trending/Popular from home!)
+    try std.testing.expect(app.activeRail() == null);
+    try std.testing.expectEqual(@as(usize, 0), app.gridCount());
+
+    // Deliver history_movies feed
+    const hist_movies =
+        \\{"feed":"history_movies","title":"History","section":"movies","page":1,"has_more":false,"items":[
+        \\  {"id":"movie:1","kind":"movie","title":"Arrival","overview":"","runtime_mins":116,"progress":{"percent":100.0,"watched":true,"last_played":"2026-11-28T20:00:00Z"}}
+        \\]}
+    ;
+    try app.setFeedJson(hist_movies, false);
+    try std.testing.expect(app.activeRail() != null);
+    try std.testing.expectEqual(@as(usize, 1), app.gridCount());
+
+    // Leave to Lists and return to History while self.feed STILL holds history_movies: MUST re-request!
+    app.onDpad(.left); // lists
+    drainCmds(&app);
+    app.onDpad(.right); // history
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
+    try app.setFeedJson(hist_movies, false);
+    drainCmds(&app);
+
+    // Playback start -> end while on History MUST refresh history_movies
+    app.setPlaybackState(true, false, 100.0, 6000.0, "Arrival", "4K");
+    drainCmds(&app);
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
+
+    // Switching section to TV Shows while on History requests history_tv and never falls back to home TV rails
+    drainCmds(&app);
+    app.openDrawer();
+    app.onDpad(.down); // TV Shows
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_tv\",\"page\":1,\"append\":false}");
+    try std.testing.expect(app.activeRail() == null);
+
+    // Switching section to Anime while on History requests history_anime
+    app.openDrawer();
+    app.onDpad(.down); // Anime
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_anime\",\"page\":1,\"append\":false}");
+    try std.testing.expect(app.activeRail() == null);
+}
+
+test "6-action Detail D-pad navigation isolates full-width Remove row below 2-column playback grid" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Case 1: 5 playback buttons + Remove (in-progress episodic show with trailer) = 6 total actions
+    // Grid: [0:play, 1:choose_source], [2:play_from_beginning, 3:episodes], [4:trailer_audio] | Bottom: [5:remove_history]
+    var ep_item = types.MediaItem{
+        .id = @constCast("series:77001"),
+        .ids = .{ .tmdb = 77001 },
+        .kind = .series,
+        .title = @constCast("The Glass Coast"),
+        .overview = @constCast("Overview"),
+        .trailer_youtube_key = @constCast("yt1"),
+        .progress = .{ .season = 1, .episode = 4, .percent = 45.0, .watched = false },
+    };
+    app.openDetail(&ep_item);
+    drainCmds(&app);
+
+    var abuf: [6]types.DetailAction = undefined;
+    const acts = app.detailActions(&abuf);
+    try std.testing.expectEqual(@as(usize, 6), acts.len);
+    try std.testing.expectEqual(types.DetailAction.remove_history, acts[5]);
+
+    // Walk right column: 0 -> 1 -> 3 -> 4 (lone button in row 2) -> Right stays 4 -> Down lands on 5 (remove)
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 1), app.detail_action_idx);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 3), app.detail_action_idx);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+    app.onDpad(.right); // MUST NOT jump sideways onto bottom Remove row!
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    // Left/Right/Down on Remove row are no-ops
+    app.onDpad(.left);
+    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    // Up returns to last playback row (index 4)
+    app.onDpad(.up);
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+    app.closeDetail();
+
+    // Case 2: 4 playback buttons + Remove (in-progress movie with trailer): Down from right col (3) lands on 4, Up -> 2
+    var mov_item = types.MediaItem{
+        .id = @constCast("movie:50"),
+        .ids = .{ .tmdb = 50 },
+        .kind = .movie,
+        .title = @constCast("Arrival"),
+        .overview = @constCast("Overview"),
+        .trailer_youtube_key = @constCast("yt2"),
+        .progress = .{ .percent = 30.0, .watched = false },
+    };
+    app.openDetail(&mov_item);
+    drainCmds(&app);
+    try std.testing.expectEqual(@as(usize, 5), app.detailActions(&abuf).len);
+    app.onDpad(.right); // 1
+    app.onDpad(.down); // 3 (trailer_audio)
+    app.onDpad(.down); // 4 (remove_history)
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+    app.onDpad(.up); // returns to last playback row (2)
+    try std.testing.expectEqual(@as(usize, 2), app.detail_action_idx);
+    app.closeDetail();
+
+    // Case 3: Unwatched movie without progress has NO remove_history action
+    var unwatched = types.MediaItem{
+        .id = @constCast("movie:51"),
+        .kind = .movie,
+        .title = @constCast("Unwatched"),
+        .overview = @constCast(""),
+    };
+    app.openDetail(&unwatched);
+    const uw_acts = app.detailActions(&abuf);
+    try std.testing.expectEqual(@as(usize, 2), uw_acts.len);
+    try std.testing.expect(uw_acts[uw_acts.len - 1] != .remove_history);
+}
+
+test "Detail remove/undo re-targets action index on in-progress items, handles errors, timeouts, and canonical aliases" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Canonical alias helper checks
+    try std.testing.expect(state.mediaIdsMatch("movie:42", "movie:42"));
+    try std.testing.expect(!state.mediaIdsMatch("movie:42", "series:42"));
+    try std.testing.expect(state.mediaIdsMatch("series:105248", "anime:105248"));
+    try std.testing.expect(state.mediaIdsMatch("anime:105248", "series:105248"));
+
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    drainCmds(&app);
+
+    // Open Detail on Continue Watching movie:1 (in-progress 40%, has trailer -> 5 actions)
+    app.onDpad(.long_select);
+    drainCmds(&app);
+    var abuf: [6]types.DetailAction = undefined;
+    try std.testing.expectEqual(@as(usize, 5), app.detailActions(&abuf).len);
+
+    // Move focus to index 4 (.remove_history)
+    app.onDpad(.down); // 2 (play_from_beginning)
+    app.onDpad(.down); // 4 (remove_history)
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+
+    // Select Remove -> .removing + emit remove_history; second OK is ignored while in-flight
+    app.onDpad(.select);
+    try std.testing.expectEqual(state.DetailHistoryState.removing, app.detail_history_state);
+    try expectCmd(&app, "{\"cmd\":\"remove_history\",\"media_id\":\"movie:1\"}");
+    app.onDpad(.select);
+    try std.testing.expect(app.popCommand() == null);
+
+    // Failure reverts to .idle with .remove_failed and preserves progress
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":false,\"media_id\":\"movie:1\"}");
+    try std.testing.expectEqual(state.DetailHistoryState.idle, app.detail_history_state);
+    try std.testing.expectEqual(@as(?state.DetailHistoryError, .remove_failed), app.detail_history_error);
+    try std.testing.expect(app.detail_item.?.hasResume());
+
+    // Retry Remove -> succeed -> .play_from_beginning disappears (len 5 -> 4), focus re-targets to 3 (.remove_history = Undo!)
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:1\",\"removal_id\":\"rm-42\",\"removed_rows\":1}");
+    try std.testing.expectEqual(state.DetailHistoryState.removed, app.detail_history_state);
+    try std.testing.expectEqual(@as(?state.DetailHistoryError, null), app.detail_history_error);
+    try std.testing.expectEqualStrings("rm-42", app.detailHistoryRemovalId());
+    try std.testing.expect(app.detail_item.?.progress == null);
+    const after_rm = app.detailActions(&abuf);
+    try std.testing.expectEqual(@as(usize, 4), after_rm.len);
+    try std.testing.expectEqual(@as(usize, 3), app.detail_action_idx);
+    try std.testing.expectEqual(types.DetailAction.remove_history, after_rm[app.detail_action_idx]);
+    // movie:1 was also spliced out of Continue Watching rail in self.home
+    try std.testing.expectEqual(@as(usize, 0), app.home.?.rails[0].items.len);
+
+    // Press OK to Undo -> .restoring + emit restore_history
+    app.onDpad(.select);
+    try std.testing.expectEqual(state.DetailHistoryState.restoring, app.detail_history_state);
+    try expectCmd(&app, "{\"cmd\":\"restore_history\",\"removal_id\":\"rm-42\",\"media_id\":\"movie:1\"}");
+
+    // Restore failure reverts to .removed with .restore_failed
+    try app.setHistoryActionJson("{\"action\":\"restore\",\"ok\":false,\"media_id\":\"movie:1\",\"removal_id\":\"rm-42\"}");
+    try std.testing.expectEqual(state.DetailHistoryState.removed, app.detail_history_state);
+    try std.testing.expectEqual(@as(?state.DetailHistoryError, .restore_failed), app.detail_history_error);
+
+    // Retry Undo -> succeed with latest_progress: null -> falls back to saved progress, focus re-targets back to 4!
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"restore\",\"ok\":true,\"media_id\":\"movie:1\",\"removal_id\":\"rm-42\",\"restored_rows\":1,\"latest_progress\":null}");
+    try std.testing.expectEqual(state.DetailHistoryState.idle, app.detail_history_state);
+    try std.testing.expectEqual(@as(?state.DetailHistoryError, null), app.detail_history_error);
+    try std.testing.expect(app.detail_item.?.hasResume());
+    const after_undo = app.detailActions(&abuf);
+    try std.testing.expectEqual(@as(usize, 5), after_undo.len);
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+    try std.testing.expectEqual(types.DetailAction.remove_history, after_undo[app.detail_action_idx]);
+
+    // Timeout guard for .removing -> .idle + .remove_failed
+    app.onDpad(.select);
+    drainCmds(&app);
+    try std.testing.expectEqual(state.DetailHistoryState.removing, app.detail_history_state);
+    try std.testing.expect(app.needsNextFrame());
+    for (0..130) |_| app.update(0.1);
+    try std.testing.expectEqual(state.DetailHistoryState.idle, app.detail_history_state);
+    try std.testing.expectEqual(@as(?state.DetailHistoryError, .remove_failed), app.detail_history_error);
+
+    // Timeout guard for .restoring -> .removed + .restore_failed
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:1\",\"removal_id\":\"rm-99\",\"removed_rows\":1}");
+    app.onDpad(.select); // restoring
+    drainCmds(&app);
+    try std.testing.expectEqual(state.DetailHistoryState.restoring, app.detail_history_state);
+    for (0..130) |_| app.update(0.1);
+    try std.testing.expectEqual(state.DetailHistoryState.removed, app.detail_history_state);
+    try std.testing.expectEqual(@as(?state.DetailHistoryError, .restore_failed), app.detail_history_error);
+}
+
+test "History removal splices middle, last, sole items with clean focus clamping and handles external_remove" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Navigate to Movies -> History with 3 items
+    app.onDpad(.right); // trending
+    app.onDpad(.right); // popular
+    app.onDpad(.right); // genres
+    app.onDpad(.right); // lists
+    app.onDpad(.right); // history
+    drainCmds(&app);
+    const three_items =
+        \\{"feed":"history_movies","title":"History","section":"movies","page":1,"has_more":false,"items":[
+        \\  {"id":"movie:10","kind":"movie","title":"First","overview":"","progress":{"percent":100.0,"watched":true,"last_played":"2026-11-29T10:00:00Z"}},
+        \\  {"id":"movie:20","kind":"movie","title":"Second","overview":"","progress":{"percent":100.0,"watched":true,"last_played":"2026-11-28T10:00:00Z"}},
+        \\  {"id":"movie:30","kind":"movie","title":"Third","overview":"","progress":{"percent":100.0,"watched":true,"last_played":"2026-11-27T10:00:00Z"}}
+        \\]}
+    ;
+    try app.setFeedJson(three_items, false);
+    app.onDpad(.down); // focus index 0 (First)
+    app.onDpad(.right); // focus index 1 (Second)
+    try std.testing.expectEqual(@as(usize, 1), app.focused_item_idx);
+
+    // 1. Remove middle item (movie:20) from Detail -> close Detail -> focus stays at index 1 (Third)
+    app.onDpad(.long_select);
+    app.onDpad(.down); // remove_history (idx 2)
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:20\",\"removal_id\":\"rm-20\",\"removed_rows\":1}");
+    app.onDpad(.back);
+    try std.testing.expectEqual(@as(usize, 2), app.gridCount());
+    try std.testing.expectEqual(@as(usize, 1), app.focused_item_idx);
+    try std.testing.expectEqualStrings("movie:30", app.focusedItem().?.id);
+
+    // 2. External removal of earlier item (movie:10) while focused on index 1 (movie:30) -> focus shifts to 0 (still movie:30!)
+    try app.setHistoryActionJson("{\"action\":\"external_remove\",\"ok\":true,\"media_id\":\"movie:10\"}");
+    try std.testing.expectEqual(@as(usize, 1), app.gridCount());
+    try std.testing.expectEqual(@as(usize, 0), app.focused_item_idx);
+    try std.testing.expectEqualStrings("movie:30", app.focusedItem().?.id);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // 3. Re-populate 2 items, focus last item (index 1), remove via external_remove -> clamps to index 0
+    try app.setFeedJson(
+        \\{"feed":"history_movies","title":"History","section":"movies","page":1,"has_more":false,"items":[
+        \\  {"id":"movie:10","kind":"movie","title":"First","overview":"","progress":{"percent":100.0,"watched":true}},
+        \\  {"id":"movie:30","kind":"movie","title":"Third","overview":"","progress":{"percent":100.0,"watched":true}}
+        \\]}
+    , false);
+    app.focused_item_idx = 1;
+    try app.setHistoryActionJson("{\"action\":\"external_remove\",\"ok\":true,\"media_id\":\"movie:30\"}");
+    try std.testing.expectEqual(@as(usize, 1), app.gridCount());
+    try std.testing.expectEqual(@as(usize, 0), app.focused_item_idx);
+    try std.testing.expectEqualStrings("movie:10", app.focusedItem().?.id);
+
+    // 4. Remove sole remaining item from Detail -> close Detail -> focus returns safely to top_tabs
+    app.onDpad(.long_select);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:10\",\"removal_id\":\"rm-10\",\"removed_rows\":1}");
+    app.onDpad(.back);
+    try std.testing.expectEqual(@as(usize, 0), app.gridCount());
+    try std.testing.expectEqual(@as(usize, 0), app.focused_item_idx);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+}
+
+test "remove_history with removed_rows == 0 clears progress without offering a broken Undo" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+    app.onDpad(.long_select);
+    var abuf: [6]types.DetailAction = undefined;
+    const before = app.detailActions(&abuf);
+    try std.testing.expectEqual(types.DetailAction.remove_history, before[before.len - 1]);
+    app.detail_action_idx = before.len - 1;
+    app.onDpad(.select);
+    drainCmds(&app);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:9001\",\"removal_id\":\"rm-empty\",\"removed_rows\":0}");
+    try std.testing.expectEqual(state.DetailHistoryState.idle, app.detail_history_state);
+    try std.testing.expect(app.detail_item.?.progress == null);
+    const after = app.detailActions(&abuf);
+    try std.testing.expect(app.detail_action_idx < after.len);
+    for (after) |act| try std.testing.expect(act != .remove_history);
 }

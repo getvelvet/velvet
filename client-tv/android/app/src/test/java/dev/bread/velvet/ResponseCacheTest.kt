@@ -67,4 +67,14 @@ class ResponseCacheTest {
         )
         assertEquals(setOf("movie:7", "show:9"), ResponseCache.feedTitles(feed))
     }
+
+    @Test
+    fun historyFeedsNeverReceiveACacheKey() {
+        assertEquals("feed:popular_movies", ResponseCache.feedCacheKey("popular_movies", page = 1, append = false))
+        assertNull(ResponseCache.feedCacheKey("popular_movies", page = 2, append = false))
+        assertNull(ResponseCache.feedCacheKey("popular_movies", page = 1, append = true))
+        for (feed in listOf("history_movies", "history_tv", "history_anime")) {
+            assertNull(feed, ResponseCache.feedCacheKey(feed, page = 1, append = false))
+        }
+    }
 }

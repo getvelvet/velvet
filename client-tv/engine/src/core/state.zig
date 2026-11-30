@@ -661,6 +661,18 @@ pub const SeriesState = struct {
     }
 };
 
+pub const DetailHistoryState = enum {
+    idle,
+    removing,
+    removed,
+    restoring,
+};
+
+pub const DetailHistoryError = enum {
+    remove_failed,
+    restore_failed,
+};
+
 /// Renderer-agnostic, Clay-agnostic TV client state machine.
 pub const AppState = struct {
     allocator: std.mem.Allocator,
@@ -698,6 +710,13 @@ pub const AppState = struct {
     detail_return_mode: types.ScreenMode = .browse,
     detail_return_zone: types.FocusZone = .content_grid,
     trailer_muted: bool = true,
+    detail_history_state: DetailHistoryState = .idle,
+    detail_history_removal_id_buf: [64]u8 = undefined,
+    detail_history_removal_id_len: usize = 0,
+    detail_history_removed_rows: u32 = 0,
+    detail_history_error: ?DetailHistoryError = null,
+    detail_history_pending_secs: f32 = 0.0,
+    detail_history_saved_progress: ?types.WatchProgress = null,
 
     // Seasons & Episodes
     series: SeriesState = .{},
@@ -838,6 +857,7 @@ pub const AppState = struct {
         self.discovery = null;
         if (self.detail_item) |*d| d.deinit(self.allocator);
         self.detail_item = null;
+        self.resetDetailHistory();
         self.series.clear(self.allocator);
         self.playback_queue.deinit(self.allocator);
         self.source_picker.deinit(self.allocator);
@@ -1416,6 +1436,226 @@ pub const AppState = struct {
         self.syncPlaybackOverlayState();
     }
 
+    pub fn detailHistoryRemovalId(self: *const AppState) []const u8 {
+        return self.detail_history_removal_id_buf[0..self.detail_history_removal_id_len];
+    }
+
+    fn setDetailHistoryRemovalId(self: *AppState, id: []const u8) void {
+        const n = @min(id.len, self.detail_history_removal_id_buf.len);
+        @memcpy(self.detail_history_removal_id_buf[0..n], id[0..n]);
+        self.detail_history_removal_id_len = n;
+    }
+
+    fn resetDetailHistory(self: *AppState) void {
+        self.detail_history_state = .idle;
+        self.detail_history_removal_id_len = 0;
+        self.detail_history_removed_rows = 0;
+        self.detail_history_error = null;
+        self.detail_history_pending_secs = 0.0;
+        self.detail_history_saved_progress = null;
+    }
+
+    fn focusDetailRemoveAction(self: *AppState) void {
+        var abuf: [6]types.DetailAction = undefined;
+        const actions = self.detailActions(&abuf);
+        for (actions, 0..) |act, i| {
+            if (act == .remove_history) {
+                self.detail_action_idx = i;
+                return;
+            }
+        }
+        if (actions.len == 0) {
+            self.detail_action_idx = 0;
+        } else if (self.detail_action_idx >= actions.len) {
+            self.detail_action_idx = actions.len - 1;
+        }
+    }
+
+    fn applyLocalHistoryRemoval(self: *AppState, media_id: []const u8) void {
+        const active_before = self.activeRail();
+        const active_is_feed = if (self.feed) |*f| (active_before != null and active_before.? == f) else false;
+        var active_home_rail_idx: ?usize = null;
+        if (!active_is_feed and active_before != null) {
+            if (self.home) |*h| {
+                for (h.rails, 0..) |*r, ri| {
+                    if (r == active_before.?) {
+                        active_home_rail_idx = ri;
+                        break;
+                    }
+                }
+            }
+        }
+        const old_grid_count = self.gridCount();
+        var active_removed_idx: ?usize = null;
+        var removed_before_focus: usize = 0;
+
+        if (self.feed) |*f| {
+            if (std.mem.startsWith(u8, f.id, "history_")) {
+                if (active_is_feed) {
+                    for (f.items, 0..) |*it, i| {
+                        if (i < self.focused_item_idx and mediaIdsMatch(it.id, media_id)) removed_before_focus += 1;
+                    }
+                }
+                const rem = spliceMatchingFromRail(self.allocator, f, media_id);
+                if (active_is_feed and rem != null) active_removed_idx = rem;
+            } else {
+                for (f.items) |*it| {
+                    if (mediaIdsMatch(it.id, media_id)) it.progress = null;
+                }
+            }
+        }
+
+        if (self.home) |*h| {
+            for (h.rails, 0..) |*r, ri| {
+                if (isContinueWatchingRail(r)) {
+                    const is_active = (active_home_rail_idx != null and active_home_rail_idx.? == ri);
+                    if (is_active) {
+                        for (r.items, 0..) |*it, i| {
+                            if (i < self.focused_item_idx and mediaIdsMatch(it.id, media_id)) removed_before_focus += 1;
+                        }
+                    }
+                    const rem = spliceMatchingFromRail(self.allocator, r, media_id);
+                    if (is_active and rem != null) active_removed_idx = rem;
+                } else {
+                    for (r.items) |*it| {
+                        if (mediaIdsMatch(it.id, media_id)) it.progress = null;
+                    }
+                }
+            }
+        }
+
+        if (active_removed_idx) |rem_idx| {
+            self.focused_item_idx -|= removed_before_focus;
+            self.clampSelection();
+            self.ensureValidBrowseFocus();
+            const in_grid = (self.focus_zone == .content_grid and self.section.isBrowsable()) or
+                self.focus_zone == .search_results;
+            const new_count = self.gridCount();
+            const focus_slot = cardSlot(self.focused_item_idx);
+            const landscape = self.isLandscapeMode();
+            const end_idx = @min(old_grid_count, rem_idx + MAX_CARD_ANIM);
+            for (rem_idx..end_idx) |k| {
+                const slot = cardSlot(k);
+                const is_focused = in_grid and new_count > 0 and slot == focus_slot;
+                const target_scale: f32 = if (!is_focused) 1.0 else if (landscape) FOCUS_SCALE_LANDSCAPE else FOCUS_SCALE_TARGET;
+                const target_lum: f32 = if (is_focused) 1.0 else if (in_grid) UNFOCUSED_DIM else OUT_OF_GRID_DIM;
+                const target_halo: f32 = if (is_focused) 1.0 else 0.0;
+                self.card_anims[slot].scale.setTarget(target_scale, true);
+                self.card_anims[slot].luminance.setTarget(target_lum, true);
+                self.card_anims[slot].halo.setTarget(target_halo, true);
+            }
+            self.syncFocusTargets(false);
+        }
+    }
+
+    /// Processes shell replies for remove/restore history and external (phone-remote) removals.
+    pub fn setHistoryActionJson(self: *AppState, json_bytes: []const u8) !void {
+        var payload = try json_parse.parseHistoryAction(self.allocator, json_bytes);
+        defer payload.deinit(self.allocator);
+
+        const detail_matches = if (self.detail_item) |*d| mediaIdsMatch(d.id, payload.media_id) else false;
+
+        switch (payload.action) {
+            .remove => {
+                if (payload.ok) {
+                    if (detail_matches) {
+                        const prev_progress = self.detail_item.?.progress;
+                        const rid = payload.removal_id orelse "";
+                        self.detail_item.?.progress = null;
+                        self.detail_history_error = null;
+                        self.detail_history_pending_secs = 0.0;
+                        if (payload.removed_rows > 0 and rid.len > 0) {
+                            self.detail_history_saved_progress = prev_progress;
+                            self.setDetailHistoryRemovalId(rid);
+                            self.detail_history_removed_rows = payload.removed_rows;
+                            self.detail_history_state = .removed;
+                            self.focusDetailRemoveAction();
+                        } else {
+                            // Server had no rows to snapshot (already removed elsewhere or stale progress):
+                            // never show an Undo button that can only 404.
+                            self.detail_history_state = .idle;
+                            self.detail_history_saved_progress = null;
+                            self.detail_history_removed_rows = 0;
+                            self.detail_history_removal_id_len = 0;
+                            var abuf: [6]types.DetailAction = undefined;
+                            const actions = self.detailActions(&abuf);
+                            if (actions.len == 0) {
+                                self.detail_action_idx = 0;
+                            } else if (self.detail_action_idx >= actions.len) {
+                                self.detail_action_idx = actions.len - 1;
+                            }
+                        }
+                    }
+                    self.applyLocalHistoryRemoval(payload.media_id);
+                } else {
+                    if (detail_matches and self.detail_history_state == .removing) {
+                        self.detail_history_state = .idle;
+                        self.detail_history_error = .remove_failed;
+                        self.detail_history_pending_secs = 0.0;
+                    }
+                }
+            },
+            .restore => {
+                if (payload.ok) {
+                    if (detail_matches) {
+                        if (payload.removal_id) |rid| {
+                            if (self.detail_history_removal_id_len > 0 and !std.mem.eql(u8, rid, self.detailHistoryRemovalId())) {
+                                return;
+                            }
+                        }
+                        const restored_prog = payload.latest_progress orelse self.detail_history_saved_progress;
+                        self.detail_item.?.progress = restored_prog;
+                        self.detail_history_state = .idle;
+                        self.detail_history_removal_id_len = 0;
+                        self.detail_history_removed_rows = 0;
+                        self.detail_history_error = null;
+                        self.detail_history_pending_secs = 0.0;
+                        self.detail_history_saved_progress = null;
+                        self.focusDetailRemoveAction();
+                        if (restored_prog) |rp| {
+                            if (self.feed) |*f| {
+                                for (f.items) |*it| {
+                                    if (mediaIdsMatch(it.id, payload.media_id)) it.progress = rp;
+                                }
+                            }
+                            if (self.home) |*h| {
+                                for (h.rails) |*r| {
+                                    for (r.items) |*it| {
+                                        if (mediaIdsMatch(it.id, payload.media_id)) it.progress = rp;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (self.tab == .history and self.section.isBrowsable()) {
+                        self.requestFeed(1, false);
+                    }
+                } else {
+                    if (detail_matches and self.detail_history_state == .restoring) {
+                        self.detail_history_state = .removed;
+                        self.detail_history_error = .restore_failed;
+                        self.detail_history_pending_secs = 0.0;
+                    }
+                }
+            },
+            .external_remove => {
+                if (payload.ok) {
+                    if (detail_matches and self.detail_history_state == .idle) {
+                        self.detail_item.?.progress = null;
+                        var abuf: [6]types.DetailAction = undefined;
+                        const actions = self.detailActions(&abuf);
+                        if (actions.len == 0) {
+                            self.detail_action_idx = 0;
+                        } else if (self.detail_action_idx >= actions.len) {
+                            self.detail_action_idx = actions.len - 1;
+                        }
+                    }
+                    self.applyLocalHistoryRemoval(payload.media_id);
+                }
+            },
+        }
+    }
+
     pub fn setPairingJson(self: *AppState, json_bytes: []const u8) !void {
         var parsed = json_parse.parsePairingInfo(self.allocator, json_bytes) catch |err| {
             self.pairing.loading = false;
@@ -1951,6 +2191,9 @@ pub const AppState = struct {
                     self.focus_zone = self.returnFocusFallback(self.playback_return_zone);
                     self.ensureValidBrowseFocus();
                 }
+                if (self.tab == .history and self.section.isBrowsable()) {
+                    self.requestFeed(1, false);
+                }
             }
         }
         self.syncCaptionSafeRect();
@@ -2032,6 +2275,9 @@ pub const AppState = struct {
         self.playback_queue.deinit(self.allocator);
         self.focus_zone = self.returnFocusFallback(self.playback_return_zone);
         self.ensureValidBrowseFocus();
+        if (self.tab == .history and self.section.isBrowsable()) {
+            self.requestFeed(1, false);
+        }
         self.syncCaptionSafeRect();
         self.syncPlaybackOverlayState();
     }
@@ -2066,6 +2312,7 @@ pub const AppState = struct {
             .continue_watching => "",
             .trending => std.fmt.bufPrint(buf, "trending_{s}", .{sec}) catch "",
             .popular => std.fmt.bufPrint(buf, "popular_{s}", .{sec}) catch "",
+            .history => std.fmt.bufPrint(buf, "history_{s}", .{sec}) catch "",
             .genres, .lists => blk: {
                 const cat = self.selectedCategory(self.tab) orelse break :blk "";
                 const n = @min(cat.id.len, buf.len);
@@ -2150,7 +2397,7 @@ pub const AppState = struct {
             if (self.feed) |*f| {
                 if (want.len > 0 and std.mem.eql(u8, f.id, want)) return f;
             }
-            if (self.tab.hasCategoryStrip()) return null; // awaiting the genre/list feed
+            if (self.tab.hasCategoryStrip() or self.tab == .history) return null; // awaiting feed; never fall through to warm Trending/Popular on History
         }
 
         const home = &(self.home orelse return null);
@@ -2272,7 +2519,7 @@ pub const AppState = struct {
         return self.focusedItem();
     }
 
-    pub fn detailActions(self: *const AppState, out: *[5]types.DetailAction) []const types.DetailAction {
+    pub fn detailActions(self: *const AppState, out: *[6]types.DetailAction) []const types.DetailAction {
         const item: *const types.MediaItem = if (self.detail_item) |*d| d else return out[0..0];
         var n: usize = 0;
         out[n] = .play;
@@ -2289,6 +2536,10 @@ pub const AppState = struct {
         }
         if (item.hasTrailer()) {
             out[n] = .trailer_audio;
+            n += 1;
+        }
+        if (item.hasHistory() or self.detail_history_state != .idle) {
+            out[n] = .remove_history;
             n += 1;
         }
         return out[0..n];
@@ -2555,6 +2806,7 @@ pub const AppState = struct {
         self.playback_queue.deinit(self.allocator);
         if (self.detail_item) |*d| d.deinit(self.allocator);
         self.detail_item = null;
+        self.resetDetailHistory();
         self.series.clear(self.allocator);
         self.screen_mode = .browse;
         self.drawer.set(false, self.reduced_motion);
@@ -2648,10 +2900,14 @@ pub const AppState = struct {
         self.tab = t;
         self.focused_item_idx = 0;
         if (t != .continue_watching) {
-            var key_buf: [96]u8 = undefined;
-            const want = self.desiredFeedKey(&key_buf);
-            const cached = if (self.feed) |*f| std.mem.eql(u8, f.id, want) else false;
-            if (!cached) self.requestFeed(1, false);
+            if (t == .history) {
+                self.requestFeed(1, false);
+            } else {
+                var key_buf: [96]u8 = undefined;
+                const want = self.desiredFeedKey(&key_buf);
+                const cached = if (self.feed) |*f| std.mem.eql(u8, f.id, want) else false;
+                if (!cached) self.requestFeed(1, false);
+            }
         }
         self.syncFocusTargets(false);
         self.snapGridScroll();
@@ -2852,7 +3108,7 @@ pub const AppState = struct {
         const want = self.desiredFeedKey(&key_buf);
         if (want.len == 0) return;
         const cached = if (self.feed) |*f| std.mem.eql(u8, f.id, want) else false;
-        if (!cached) self.requestFeed(1, false);
+        if (!cached or self.feed_failed) self.requestFeed(1, false);
     }
 
     fn requestFeed(self: *AppState, page: u32, append: bool) void {
@@ -3645,6 +3901,7 @@ pub const AppState = struct {
         const copy = item.clone(self.allocator) catch return;
         if (self.detail_item) |*old| old.deinit(self.allocator);
         self.detail_item = copy;
+        self.resetDetailHistory();
         self.detail_return_mode = return_mode;
         if (return_mode == .browse and self.screen_mode == .browse) self.detail_return_zone = self.focus_zone;
         self.screen_mode = .detail;
@@ -3659,6 +3916,7 @@ pub const AppState = struct {
         self.stopTrailerIfActive();
         if (self.detail_item) |*d| d.deinit(self.allocator);
         self.detail_item = null;
+        self.resetDetailHistory();
         if (self.detail_return_mode == .series_detail and self.series.item != null) {
             self.screen_mode = .series_detail;
             self.focus_zone = .series_episodes;
@@ -3673,29 +3931,44 @@ pub const AppState = struct {
     }
 
     fn handleDetailDpad(self: *AppState, action: types.DpadAction) void {
-        var abuf: [5]types.DetailAction = undefined;
+        var abuf: [6]types.DetailAction = undefined;
         const actions = self.detailActions(&abuf);
         if (actions.len == 0) {
             if (action == .back) self.closeDetail();
             return;
         }
         const idx = @min(self.detail_action_idx, actions.len - 1);
+        const has_remove = actions[actions.len - 1] == .remove_history;
+        const grid_count = if (has_remove) actions.len - 1 else actions.len;
+        const on_remove = has_remove and idx == grid_count;
         switch (action) {
             .left => {
-                if (idx % 2 == 1) self.detail_action_idx = idx - 1;
+                if (!on_remove and idx % 2 == 1) self.detail_action_idx = idx - 1;
             },
             .right => {
-                if (idx % 2 == 0 and idx + 1 < actions.len) self.detail_action_idx = idx + 1;
+                if (!on_remove and idx % 2 == 0 and idx + 1 < grid_count) self.detail_action_idx = idx + 1;
             },
             .up => {
-                if (idx >= 2) self.detail_action_idx = idx - 2;
+                if (on_remove) {
+                    if (grid_count > 0) {
+                        self.detail_action_idx = ((grid_count - 1) / 2) * 2;
+                    }
+                } else if (idx >= 2) {
+                    self.detail_action_idx = idx - 2;
+                }
             },
             .down => {
-                if (idx + 2 < actions.len) {
-                    self.detail_action_idx = idx + 2;
-                } else if (idx / 2 < (actions.len - 1) / 2) {
-                    // Last row has a single button: drop straight down into it.
-                    self.detail_action_idx = actions.len - 1;
+                if (!on_remove and grid_count > 0) {
+                    const last_grid_row = (grid_count - 1) / 2;
+                    if (idx + 2 < grid_count) {
+                        self.detail_action_idx = idx + 2;
+                    } else if (idx / 2 < last_grid_row) {
+                        // Last playback row has a single button: drop straight down into it.
+                        self.detail_action_idx = grid_count - 1;
+                    } else if (has_remove) {
+                        // Drop from the last playback row onto the full-width bottom Remove/Undo row.
+                        self.detail_action_idx = grid_count;
+                    }
                 }
             },
             .select => self.runDetailAction(actions[idx]),
@@ -3735,6 +4008,27 @@ pub const AppState = struct {
                     self.pushCommand(cmd);
                 } else {
                     self.emitPlayTrailer(item, self.trailer_muted, true);
+                }
+            },
+            .remove_history => {
+                switch (self.detail_history_state) {
+                    .idle => {
+                        self.detail_history_state = .removing;
+                        self.detail_history_error = null;
+                        self.detail_history_pending_secs = 0.0;
+                        self.emitRemoveHistory(item.id);
+                    },
+                    .removed => {
+                        if (self.detail_history_removal_id_len == 0) return;
+                        self.detail_history_state = .restoring;
+                        self.detail_history_error = null;
+                        self.detail_history_pending_secs = 0.0;
+                        var rid_buf: [64]u8 = undefined;
+                        const rid_len = self.detail_history_removal_id_len;
+                        @memcpy(rid_buf[0..rid_len], self.detail_history_removal_id_buf[0..rid_len]);
+                        self.emitRestoreHistory(rid_buf[0..rid_len], item.id);
+                    },
+                    .removing, .restoring => {},
                 }
             },
         }
@@ -5238,6 +5532,19 @@ pub const AppState = struct {
                 self.trailer_wait_secs = 0.0;
             }
         }
+        if (self.detail_history_state == .removing or self.detail_history_state == .restoring) {
+            self.detail_history_pending_secs += dt;
+            if (self.detail_history_pending_secs >= REQUEST_TIMEOUT_SECS) {
+                self.detail_history_pending_secs = 0.0;
+                if (self.detail_history_state == .removing) {
+                    self.detail_history_state = .idle;
+                    self.detail_history_error = .remove_failed;
+                } else {
+                    self.detail_history_state = .removed;
+                    self.detail_history_error = .restore_failed;
+                }
+            }
+        }
 
         // Instant Trailer dwell timer (Browse poster wall only)
         self.trailer_dwelling = false;
@@ -5364,6 +5671,7 @@ pub const AppState = struct {
     pub fn needsNextFrame(self: *const AppState) bool {
         if (self.feed_loading or self.series.loading or self.pairing.loading or
             self.episode_tray.loading_season != null or
+            self.detail_history_state == .removing or self.detail_history_state == .restoring or
             (self.trailer_active and !self.trailer_surface_ready) or self.trailer_dwelling or
             self.osd_resume_pending or self.playback_stop_pending or
             (self.resume_prompt.open and self.resume_prompt.resolving)) return true;
@@ -5839,7 +6147,84 @@ pub const AppState = struct {
         w.writeAll("}") catch return;
         self.pushCommand(fbs.getWritten());
     }
+
+    fn emitRemoveHistory(self: *AppState, media_id: []const u8) void {
+        var buf: [256]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"remove_history\",\"media_id\":") catch return;
+        std.json.encodeJsonString(media_id, .{}, w) catch return;
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
+    }
+
+    fn emitRestoreHistory(self: *AppState, removal_id: []const u8, media_id: []const u8) void {
+        var buf: [384]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"restore_history\",\"removal_id\":") catch return;
+        std.json.encodeJsonString(removal_id, .{}, w) catch return;
+        w.writeAll(",\"media_id\":") catch return;
+        std.json.encodeJsonString(media_id, .{}, w) catch return;
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
+    }
 };
+
+/// Matches two media IDs by canonical alias: identical `movie:<raw>` or identical `<raw>` across `series:`/`anime:`.
+pub fn mediaIdsMatch(a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    const Group = enum { movie, episodic, other };
+    const split = struct {
+        fn call(s: []const u8) struct { group: Group, raw: []const u8 } {
+            if (std.mem.startsWith(u8, s, "series:")) return .{ .group = .episodic, .raw = s["series:".len..] };
+            if (std.mem.startsWith(u8, s, "anime:")) return .{ .group = .episodic, .raw = s["anime:".len..] };
+            if (std.mem.startsWith(u8, s, "movie:")) return .{ .group = .movie, .raw = s["movie:".len..] };
+            return .{ .group = .other, .raw = s };
+        }
+    }.call;
+    const pa = split(a);
+    const pb = split(b);
+    return pa.group != .other and pa.group == pb.group and pa.raw.len > 0 and std.mem.eql(u8, pa.raw, pb.raw);
+}
+
+fn isContinueWatchingRail(r: *const types.HomeRail) bool {
+    return r.card_style == .landscape or
+        std.mem.indexOf(u8, r.id, "continue") != null or
+        std.mem.eql(u8, r.section, "continue");
+}
+
+fn spliceMatchingFromRail(allocator: std.mem.Allocator, rail: *types.HomeRail, media_id: []const u8) ?usize {
+    var first_removed: ?usize = null;
+    var keep: usize = 0;
+    for (rail.items, 0..) |*it, i| {
+        if (mediaIdsMatch(it.id, media_id)) {
+            if (first_removed == null) first_removed = i;
+        } else {
+            keep += 1;
+        }
+    }
+    if (first_removed == null) return null;
+    if (keep == 0) {
+        for (rail.items) |*it| it.deinit(allocator);
+        allocator.free(rail.items);
+        rail.items = &.{};
+        return first_removed;
+    }
+    const fresh = allocator.alloc(types.MediaItem, keep) catch return null;
+    var w: usize = 0;
+    for (rail.items) |*it| {
+        if (mediaIdsMatch(it.id, media_id)) {
+            it.deinit(allocator);
+        } else {
+            fresh[w] = it.*;
+            w += 1;
+        }
+    }
+    allocator.free(rail.items);
+    rail.items = fresh;
+    return first_removed;
+}
 
 fn railContains(items: []const types.MediaItem, id: []const u8) bool {
     for (items) |*it| {

@@ -69,6 +69,8 @@ class MainActivity :
 
     internal val subtitleView: VelvetSubtitleView get() = subtitles
     internal val playbackMode: VelvetPlaybackController.Mode get() = playback.mode
+    internal val visibleNoticeText: String?
+        get() = if (notice.visibility == View.VISIBLE) notice.text?.toString() else null
 
     /** Low-latency UI tile-navigation sound player; tests may replace it to observe cues. */
     internal var navSounds: NavSoundSink? = null
@@ -163,6 +165,10 @@ class MainActivity :
     }
     private val episodeProgress = EpisodeProgress()
     private val responses = ResponseCache(SystemClock::elapsedRealtime)
+    private val progressGate = ProgressRemovalGate()
+    /** Canonical title keys currently removing or removed on this TV (suppresses self-echo WS broadcasts). */
+    private val inFlightHistoryRemovals = LinkedHashMap<String, String>()
+    private val recentSelfRemovals = HashMap<String, Long>()
     private var discoveryLoaded = false
 
     private data class ResolvedSourceSet(
@@ -216,6 +222,8 @@ class MainActivity :
     private var seasonGeneration = 0
     private var seriesRefreshGeneration = 0
     private var playbackQueueGeneration = 0
+    private var historyGeneration = 0
+    private var detailNavGeneration = 0
     private var playPending = false
 
     private var playbackQueue: PlaybackSeriesQueue? = null
@@ -441,6 +449,14 @@ class MainActivity :
         syncPlayback()
         main.removeCallbacks(ticker)
         brain.stop()
+        progressGate.clear()
+        if (inFlightHistoryRemovals.isNotEmpty()) {
+            val cancelled = inFlightHistoryRemovals.values.toList()
+            inFlightHistoryRemovals.clear()
+            for (mediaId in cancelled) {
+                engine?.setHistoryActionJson(EnginePayloads.historyRemoveFailure(mediaId))
+            }
+        }
         super.onStop()
     }
 
@@ -856,8 +872,11 @@ class MainActivity :
         browsedItems.clear()
         episodeProgress.clear()
         responses.clear()
+        progressGate.clear()
         shownSeries = null
         seriesRefreshGeneration++
+        historyGeneration++
+        detailNavGeneration++
         discoveryLoaded = false
         feedGeneration++
         feedAppendGeneration++
@@ -1095,6 +1114,7 @@ class MainActivity :
         val view = engine
 
         if (action == DpadAction.HOME) {
+            detailNavGeneration++
             stopEverything()
             shownSeries = null
             searchResults = null
@@ -1169,7 +1189,10 @@ class MainActivity :
         }
 
         if (view != null) {
-            if (action == DpadAction.BACK) pickerMayBeOpen = false
+            if (action == DpadAction.BACK) {
+                pickerMayBeOpen = false
+                detailNavGeneration++
+            }
             view.sendDpad(action, repeat)
             return
         }
@@ -1437,6 +1460,8 @@ class MainActivity :
                     syncPlayback()
                 }
             }
+            is EngineCommand.RemoveHistory -> removeHistory(command)
+            is EngineCommand.RestoreHistory -> restoreHistory(command)
             EngineCommand.StopPlayback -> stopEverything()
             EngineCommand.Exit -> moveTaskToBack(true)
         }
@@ -1630,6 +1655,7 @@ class MainActivity :
             is RemoteCommand.PlayMedia ->
                 playMedia(command.mediaId, command.season, command.episode, command.streamId)
             is RemoteCommand.SearchText -> search(command.query)
+            is RemoteCommand.HistoryRemoved -> handleExternalHistoryRemoved(command.mediaId)
             is RemoteCommand.Control -> {
                 touchOsd()
                 when (command.action) {
@@ -1720,11 +1746,12 @@ class MainActivity :
         }
 
     private fun loadFeed(command: EngineCommand.LoadFeed) {
+        if (!command.append) detailNavGeneration++
         // A new feed also orphans the old one's next page. An append never orphans a first page.
         val appendGeneration = ++feedAppendGeneration
         val replaceGeneration = if (command.append) feedGeneration else ++feedGeneration
         cachedFetch(
-            key = ResponseCache.feedKey(command.feed).takeIf { command.page == 1 && !command.append },
+            key = ResponseCache.feedCacheKey(command.feed, command.page, command.append),
             fetch = { brain.fetchFeed(command.feed, command.page, it) },
             titles = { payload -> payload.titleTags },
             artPlanForHit = ArtworkPlan::forFeedPage,
@@ -1745,6 +1772,7 @@ class MainActivity :
     }
 
     private fun loadSeries(command: EngineCommand.LoadSeries) {
+        if (shownSeries?.tmdbId != command.tmdbId) detailNavGeneration++
         val generation = ++seriesGeneration
         seasonGeneration++ // a season still loading belongs to the previous show
         shownSeries = ShownSeries(command.tmdbId, command.mediaId, null)
@@ -1804,12 +1832,16 @@ class MainActivity :
 
     /**
      * Brings watched marks and progress bars up to date on the series screen after one of its
-     * episodes stops. A failure here leaves the screen as it is, and anything the viewer
-     * loads in the meantime wins.
+     * episodes stops or its watch history changes. A failure here leaves the screen as it is,
+     * and anything the viewer loads in the meantime wins.
      */
     private fun refreshShownSeries(played: PlayContext) {
+        refreshShownSeriesIfMatching(played.kind, EpisodeProgress.tmdbIdOf(played))
+    }
+
+    private fun refreshShownSeriesIfMatching(kind: String, tmdbId: Long?) {
         val shown = shownSeries ?: return
-        if (played.kind == "movie" || EpisodeProgress.tmdbIdOf(played) != shown.tmdbId) return
+        if (kind == "movie" || tmdbId == null || tmdbId != shown.tmdbId) return
         val refresh = ++seriesRefreshGeneration
         val series = seriesGeneration
         val season = seasonGeneration
@@ -1832,6 +1864,129 @@ class MainActivity :
                 val response = seasonResult.getOrNull()?.json ?: return@fetchSeason
                 episodeProgress.rememberAll(shown.tmdbId, response.optJSONArray("episodes"))
                 engine?.setSeriesJson(EnginePayloads.detailShowingSeason(detail, onScreen, response))
+            }
+        }
+    }
+
+    // ---- Watch history --------------------------------------------------------------------
+
+    internal fun clearLocalProgress(mediaId: String): LocalHistoryCleaner.ResolvedTarget =
+        LocalHistoryCleaner.clearLocalProgress(
+            mediaId = mediaId,
+            mediaIndex = mediaIndex,
+            browsedItems = browsedItems,
+            searchResults = searchResults?.second,
+            episodeProgress = episodeProgress,
+            responses = responses,
+        )
+
+    private fun restoreLocalProgress(
+        mediaId: String,
+        latestProgress: JSONObject?,
+    ): LocalHistoryCleaner.ResolvedTarget =
+        LocalHistoryCleaner.restoreLocalProgress(
+            mediaId = mediaId,
+            latestProgress = latestProgress,
+            mediaIndex = mediaIndex,
+            browsedItems = browsedItems,
+            searchResults = searchResults?.second,
+            episodeProgress = episodeProgress,
+            responses = responses,
+        )
+
+    private fun resolveTitleName(mediaId: String): String {
+        val searchItems = searchResults?.second?.objects().orEmpty()
+        val target = LocalHistoryCleaner.resolveTarget(mediaId, mediaIndex, browsedItems, searchItems)
+        val item = target.aliases.firstNotNullOfOrNull { mediaIndex[it] ?: browsedItems[it] }
+            ?: searchItems.firstOrNull { it.str("id")?.let { id -> id in target.aliases } == true }
+        return item?.str("title") ?: mediaId
+    }
+
+    private fun handleExternalHistoryRemoved(mediaId: String) {
+        val searchItems = searchResults?.second?.objects().orEmpty()
+        val resolved = LocalHistoryCleaner.resolveTarget(mediaId, mediaIndex, browsedItems, searchItems)
+        val now = SystemClock.elapsedRealtime()
+        val selfAt = recentSelfRemovals[resolved.canonicalKey]
+        if (resolved.canonicalKey in inFlightHistoryRemovals || (selfAt != null && now - selfAt < 15_000L)) {
+            return
+        }
+        val target = clearLocalProgress(mediaId)
+        engine?.setHistoryActionJson(EnginePayloads.historyExternalRemove(mediaId))
+        brain.refreshHome()
+        refreshShownSeriesIfMatching(target.kind, target.tmdbId)
+    }
+
+    private fun removeHistory(command: EngineCommand.RemoveHistory) {
+        val generation = historyGeneration
+        val navGeneration = detailNavGeneration
+        val searchItems = searchResults?.second?.objects().orEmpty()
+        val target = LocalHistoryCleaner.resolveTarget(command.mediaId, mediaIndex, browsedItems, searchItems)
+        val titleAtStart = resolveTitleName(command.mediaId)
+        inFlightHistoryRemovals[target.canonicalKey] = command.mediaId
+        recentSelfRemovals[target.canonicalKey] = SystemClock.elapsedRealtime()
+        progressGate.runAfterProgress(target.canonicalKey) {
+            if (generation != historyGeneration) {
+                inFlightHistoryRemovals.remove(target.canonicalKey)
+                return@runAfterProgress
+            }
+            brain.removeHistory(command.mediaId) { result ->
+                inFlightHistoryRemovals.remove(target.canonicalKey)
+                if (generation != historyGeneration) return@removeHistory
+                result.onSuccess { response ->
+                    recentSelfRemovals[target.canonicalKey] = SystemClock.elapsedRealtime()
+                    val cleared = clearLocalProgress(command.mediaId)
+                    val responseMediaId = response.str("media_id")
+                    if (responseMediaId != null && responseMediaId != command.mediaId) {
+                        clearLocalProgress(responseMediaId)
+                    }
+                    val removalId = response.str("removal_id").orEmpty()
+                    val removedRows = response.intOrNull("removed_rows") ?: 0
+                    engine?.setHistoryActionJson(
+                        EnginePayloads.historyRemoveSuccess(command.mediaId, removalId, removedRows),
+                    )
+                    brain.refreshHome()
+                    refreshShownSeriesIfMatching(cleared.kind, cleared.tmdbId)
+                }.onFailure { err ->
+                    recentSelfRemovals.remove(target.canonicalKey)
+                    Log.w(TAG, "Remove history failed for ${command.mediaId}: ${err.message}")
+                    engine?.setHistoryActionJson(EnginePayloads.historyRemoveFailure(command.mediaId))
+                    if (engine == null || detailNavGeneration != navGeneration) {
+                        val title = resolveTitleName(command.mediaId).ifEmpty { titleAtStart }
+                        showNotice("Couldn’t remove “$title” from history")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun restoreHistory(command: EngineCommand.RestoreHistory) {
+        val generation = historyGeneration
+        brain.restoreHistory(command.removalId) { result ->
+            if (generation != historyGeneration) return@restoreHistory
+            result.onSuccess { response ->
+                val latestProgress = response.optJSONObject("latest_progress")
+                val restored = restoreLocalProgress(command.mediaId, latestProgress)
+                val responseMediaId = response.str("media_id")
+                if (responseMediaId != null && responseMediaId != command.mediaId) {
+                    restoreLocalProgress(responseMediaId, latestProgress)
+                }
+                val removalId = response.str("removal_id") ?: command.removalId
+                val restoredRows = response.intOrNull("restored_rows") ?: 0
+                engine?.setHistoryActionJson(
+                    EnginePayloads.historyRestoreSuccess(
+                        mediaId = command.mediaId,
+                        removalId = removalId,
+                        restoredRows = restoredRows,
+                        latestProgress = latestProgress,
+                    ),
+                )
+                brain.refreshHome()
+                refreshShownSeriesIfMatching(restored.kind, restored.tmdbId)
+            }.onFailure { err ->
+                Log.w(TAG, "Restore history failed for ${command.mediaId}: ${err.message}")
+                engine?.setHistoryActionJson(
+                    EnginePayloads.historyRestoreFailure(command.mediaId, command.removalId),
+                )
             }
         }
     }
@@ -2356,6 +2511,7 @@ class MainActivity :
         val wasPlaying = playback.mode == VelvetPlaybackController.Mode.MEDIA
         if (!resumed || !playback.playMedia(session, startAtSecs)) return false
         finishPendingPlay()
+        detailNavGeneration++
         playbackOverlayTrayOpen = false
         playbackOverlayUpNext = false
         playbackOverlayPostEpisode = false
@@ -2902,10 +3058,15 @@ class MainActivity :
         episodeProgress.remember(tmdbId, context.season, context.episode, report)
         // Now, and again once the brain has it: an answer fetched in between may predate it.
         val title = ResponseCache.titleTag(context.kind, tmdbId, context.mediaId)
+        val canonicalKey = MediaIds.canonicalTitleKey(context.mediaId, tmdbId)
         responses.invalidate(title)
-        brain.postProgress(report) {
+        progressGate.onProgressStarted(canonicalKey)
+        brain.postProgress(
+            report,
+            onFinally = { progressGate.onProgressFinished(canonicalKey) },
+        ) {
             responses.invalidate(title)
-            if (refreshAfter) {
+            if (refreshAfter && !progressGate.hasPendingRemoval(canonicalKey)) {
                 brain.refreshHome()
                 refreshShownSeries(context)
             }

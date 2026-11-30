@@ -94,6 +94,7 @@ pub const WatchProgress = struct {
     duration_secs: ?f64 = null,
     percent: f32 = 0.0,
     watched: bool = false,
+    last_played_epoch: ?i64 = null,
 
     /// Matches Android `PlayContext.resumeSecs()` (> 30s) when `position_secs` is present,
     /// falling back to `percent` for compact fixtures that omit `position_secs`.
@@ -194,6 +195,16 @@ pub const MediaItem = struct {
 
     pub fn hasResume(self: *const MediaItem) bool {
         if (self.progress) |p| return p.isResumable();
+        return false;
+    }
+
+    pub fn hasHistory(self: *const MediaItem) bool {
+        if (self.progress) |p| return p.watched or p.percent >= 1.0;
+        return false;
+    }
+
+    pub fn isWatched(self: *const MediaItem) bool {
+        if (self.progress) |p| return p.watched;
         return false;
     }
 
@@ -404,8 +415,9 @@ pub const FilterTab = enum(usize) {
     popular = 2,
     genres = 3,
     lists = 4,
+    history = 5,
 
-    pub const count: usize = 5;
+    pub const count: usize = 6;
 
     pub fn label(self: FilterTab) []const u8 {
         return switch (self) {
@@ -414,6 +426,7 @@ pub const FilterTab = enum(usize) {
             .popular => "Popular",
             .genres => "Genres",
             .lists => "Lists",
+            .history => "History",
         };
     }
 
@@ -630,6 +643,36 @@ pub const DetailAction = enum {
     play_from_beginning,
     episodes,
     trailer_audio,
+    remove_history,
+};
+
+pub const HistoryActionKind = enum {
+    remove,
+    restore,
+    external_remove,
+
+    pub fn fromStr(s: []const u8) ?HistoryActionKind {
+        if (std.mem.eql(u8, s, "remove")) return .remove;
+        if (std.mem.eql(u8, s, "restore")) return .restore;
+        if (std.mem.eql(u8, s, "external_remove")) return .external_remove;
+        return null;
+    }
+};
+
+pub const HistoryActionPayload = struct {
+    action: HistoryActionKind,
+    ok: bool = false,
+    media_id: []u8,
+    removal_id: ?[]u8 = null,
+    removed_rows: u32 = 0,
+    restored_rows: u32 = 0,
+    latest_progress: ?WatchProgress = null,
+
+    pub fn deinit(self: *HistoryActionPayload, allocator: std.mem.Allocator) void {
+        allocator.free(self.media_id);
+        if (self.removal_id) |s| allocator.free(s);
+        self.removal_id = null;
+    }
 };
 
 pub const DiscoveryCategory = struct {
