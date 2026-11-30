@@ -9,7 +9,7 @@ use serde::Deserialize;
 use velvet_artwork::{public_artwork_client, sha256_hex};
 use velvet_proto::{ExternalSubtitle, MediaKind, SubtitleSearchRequest, SubtitleSearchResponse};
 
-const DEFAULT_OPENSUBTITLES_BASE: &str = "https://opensubtitles-v3.strem.fun";
+const DEFAULT_OPENSUBTITLES_BASE: &str = "https://opensubtitles-v3.strem.io";
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const SEARCH_CACHE_CAPACITY: usize = 128;
 const TOKEN_REGISTRY_CAPACITY: usize = 512;
@@ -1047,21 +1047,21 @@ mod tests {
 
         assert_eq!(
             build_search_url(
-                "https://opensubtitles-v3.strem.fun",
+                DEFAULT_OPENSUBTITLES_BASE,
                 "movie",
                 "tt0360486",
                 Some("Dune Part Two [2024] (2160p).mkv"),
             ),
-            "https://opensubtitles-v3.strem.fun/subtitles/movie/tt0360486/filename=Dune%20Part%20Two%20%5B2024%5D%20%282160p%29.mkv.json"
+            "https://opensubtitles-v3.strem.io/subtitles/movie/tt0360486/filename=Dune%20Part%20Two%20%5B2024%5D%20%282160p%29.mkv.json"
         );
         assert_eq!(
             build_search_url(
-                "https://opensubtitles-v3.strem.fun",
+                DEFAULT_OPENSUBTITLES_BASE,
                 "series",
                 "tt1234567:1:2",
                 None,
             ),
-            "https://opensubtitles-v3.strem.fun/subtitles/series/tt1234567:1:2.json"
+            "https://opensubtitles-v3.strem.io/subtitles/series/tt1234567:1:2.json"
         );
 
         let wanted = vec!["en".to_string()];
