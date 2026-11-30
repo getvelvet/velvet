@@ -336,4 +336,132 @@ class VelvetSubtitleViewTest {
         assertTrue("Expected rendered caption pixels inside left stage [48..1280]", leftInk > 50)
         assertEquals("Subtitles must never paint over the right Projectionist Rail (x >= 1320)", 0, railOverlap)
     }
+
+    @Test
+    fun sideBySidePositionedSignsShareRowWhileOverlappingSignsStackCleanly() {
+        val leftSign = Cue.Builder()
+            .setText("LEFT")
+            .setLine(0.50f, Cue.LINE_TYPE_FRACTION)
+            .setPosition(0.18f)
+            .build()
+        val rightSign = Cue.Builder()
+            .setText("RIGHT")
+            .setLine(0.50f, Cue.LINE_TYPE_FRACTION)
+            .setPosition(0.82f)
+            .build()
+        val bmp = render(CaptionStyle.MINIMAL, cues = listOf(leftSign, rightSign))
+
+        fun avgInkY(xRange: IntRange): Float {
+            var sumY = 0L
+            var count = 0L
+            for (y in 400 until 750) {
+                for (x in xRange step 2) {
+                    if (Color.alpha(bmp.getPixel(x, y)) > 180) {
+                        sumY += y
+                        count++
+                    }
+                }
+            }
+            assertTrue("Expected ink pixels in xRange=$xRange", count > 20)
+            return sumY.toFloat() / count
+        }
+
+        val leftY = avgInkY(200..500)
+        val rightY = avgInkY(1400..1750)
+        assertTrue(
+            "Side-by-side positioned signs should stay on the same row (leftY=$leftY rightY=$rightY)",
+            abs(leftY - rightY) < 8f,
+        )
+
+        // Two genuinely overlapping signs at the same (x, y) must still stack cleanly without colliding.
+        val stackedA = Cue.Builder()
+            .setText("FIRST SIGN")
+            .setLine(0.50f, Cue.LINE_TYPE_FRACTION)
+            .setPosition(0.50f)
+            .build()
+        val stackedB = Cue.Builder()
+            .setText("SECOND SIGN")
+            .setLine(0.50f, Cue.LINE_TYPE_FRACTION)
+            .setPosition(0.50f)
+            .build()
+        val stackedBmp = render(CaptionStyle.MINIMAL, cues = listOf(stackedA, stackedB))
+        val activeRows = (450 until 750).filter { y ->
+            (750 until 1170 step 2).any { x -> Color.alpha(stackedBmp.getPixel(x, y)) > 180 }
+        }
+        assertTrue(
+            "Two stacked signs should span taller than a single 58px row (span=${activeRows.last() - activeRows.first()})",
+            activeRows.isNotEmpty() && (activeRows.last() - activeRows.first()) > 80,
+        )
+    }
+
+    @Test
+    fun minimalMultiLineItalicSubtitleDrawsUniformDarkOutlineOnBothRows() {
+        val text = SpannableString("However, his maximum output is\nslightly inferior to Ishigori's.").apply {
+            setSpan(android.text.style.StyleSpan(android.graphics.Typeface.ITALIC), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val bmp = render(
+            CaptionStyle.MINIMAL,
+            cues = listOf(Cue.Builder().setText(text).build()),
+            backgroundColor = Color.WHITE,
+        )
+        val rows = (750 until 1000).filter { y ->
+            (500 until 1420 step 2).any { x -> Color.red(bmp.getPixel(x, y)) < 120 }
+        }
+        assertTrue("Expected dark Minimal contour pixels on both italic rows", rows.size > 40)
+        val mid = (rows.first() + rows.last()) / 2
+        fun darkest(yRange: IntRange): Int {
+            var minRed = 255
+            for (y in yRange) for (x in 500 until 1420) minRed = minOf(minRed, Color.red(bmp.getPixel(x, y)))
+            return minRed
+        }
+        val topRow = darkest(rows.first()..mid)
+        val botRow = darkest(mid + 1..rows.last())
+        assertTrue("Top italic row must have dark contour (topRow=$topRow)", topRow < 90)
+        assertTrue("Bottom italic row must have dark contour (botRow=$botRow)", botRow < 90)
+        assertTrue(
+            "Both italic rows must have uniform outline darkness (topRow=$topRow botRow=$botRow)",
+            abs(topRow - botRow) <= 6,
+        )
+    }
+
+    @Test
+    fun partialBoldInsideItalicOnlyBoldItalicsOverlappingSegmentAndBottomClampedSignPushesUp() {
+        // 1. Italic sentence with one bold word: the bold weight must stay confined to that word,
+        // verified by measuring stroke width / ink density of the non-bold italic segment vs bold segment.
+        val sentence = SpannableString("MMMM MMMM").apply {
+            setSpan(android.text.style.StyleSpan(android.graphics.Typeface.ITALIC), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 5, 9, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val bmp = render(
+            CaptionStyle.MINIMAL,
+            cues = listOf(Cue.Builder().setText(sentence).build()),
+            backgroundColor = Color.BLACK,
+        )
+        // Left word ("MMMM", medium italic) should have fewer bright ink pixels than right word ("MMMM", bold italic).
+        var leftBright = 0
+        var rightBright = 0
+        for (y in 880 until 985) {
+            for (x in 760 until 960) if (Color.red(bmp.getPixel(x, y)) > 180) leftBright++
+            for (x in 960 until 1160) if (Color.red(bmp.getPixel(x, y)) > 180) rightBright++
+        }
+        assertTrue("Expected bright ink on both halves (left=$leftBright right=$rightBright)", leftBright > 50 && rightBright > 50)
+        assertTrue(
+            "Bold word inside italic sentence must render heavier than medium-italic half (left=$leftBright right=$rightBright)",
+            rightBright > leftBright * 1.12,
+        )
+
+        // 2. Two overlapping positioned signs near the bottom edge of the safe rect:
+        // second sign cannot clear by pushing down into maxTopY, so it shifts upward cleanly.
+        val tightSafe = CaptionSafeRect(0f, 96f, 1920f, 820f, osdVisible = false, hidden = false)
+        val signA = Cue.Builder().setText("SIGN ONE").setLine(0.74f, Cue.LINE_TYPE_FRACTION).setPosition(0.50f).build()
+        val signB = Cue.Builder().setText("SIGN TWO").setLine(0.74f, Cue.LINE_TYPE_FRACTION).setPosition(0.50f).build()
+        val stackedBmp = render(CaptionStyle.MINIMAL, safeRect = tightSafe, cues = listOf(signA, signB))
+        val activeRows = (600 until 825).filter { y ->
+            (750 until 1170 step 2).any { x -> Color.alpha(stackedBmp.getPixel(x, y)) > 180 }
+        }
+        assertTrue(
+            "Bottom-clamped overlapping signs should separate upward into two distinct rows (span=${activeRows.last() - activeRows.first()})",
+            activeRows.isNotEmpty() && (activeRows.last() - activeRows.first()) > 80,
+        )
+    }
 }

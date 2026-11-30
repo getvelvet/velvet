@@ -186,6 +186,9 @@ class VelvetPlaybackController(
                 applyDefaultSubtitleSelection(tracks)
             }
             val catalog = buildTrackCatalog(tracks)
+            catalog.subtitleTracks.firstOrNull { it.selected }?.let { active ->
+                subtitles.setTrackIsSsa(active.format == "ASS")
+            }
             logTracksLoaded(tracks, catalog)
             listener.onTracksUpdated(catalog)
             listener.onPlaybackChanged()
@@ -719,6 +722,8 @@ class VelvetPlaybackController(
         val textDisabled = C.TRACK_TYPE_TEXT in p.trackSelectionParameters.disabledTrackTypes
         if (textDisabled || !group.isTrackSelected(tIdx)) {
             resetSubtitlesForTrackSwitch()
+            val fmt = group.getTrackFormat(tIdx)
+            subtitles.setTrackIsSsa(TrackCatalog.subtitleFormat(fmt.sampleMimeType, fmt.codecs).first == "ASS")
             p.trackSelectionParameters = params
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                 .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
@@ -750,6 +755,8 @@ class VelvetPlaybackController(
         }
         val (group, tIdx) = target ?: return false
         resetSubtitlesForTrackSwitch()
+        val fmt = group.getTrackFormat(tIdx)
+        subtitles.setTrackIsSsa(TrackCatalog.subtitleFormat(fmt.sampleMimeType, fmt.codecs).first == "ASS")
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
@@ -956,6 +963,7 @@ class VelvetPlaybackController(
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
+        val subtitleParserFactory = VelvetSubtitleParserFactory()
         val renderers = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
                 context: Context,
@@ -978,7 +986,8 @@ class VelvetPlaybackController(
             .setLoadControl(loadControl)
             .setMediaSourceFactory(
                 DefaultMediaSourceFactory(context)
-                    .setDataSourceFactory(streamingHttp),
+                    .setDataSourceFactory(streamingHttp)
+                    .setSubtitleParserFactory(subtitleParserFactory),
             )
             .setHandleAudioBecomingNoisy(true)
             .build()
