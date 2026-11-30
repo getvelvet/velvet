@@ -9,8 +9,8 @@ use chrono::TimeZone;
 use tokio::sync::Mutex;
 use turso::{Builder, Connection, Value as TursoValue};
 use velvet_proto::{
-    CardStyle, DeviceProfile, ExternalIds, HomeRail, HomeSnapshot, MediaItem, MediaKind,
-    TrailerResponse, WatchProgress,
+    AdaptivePalette, CardStyle, DeviceProfile, ExternalIds, HomeRail, HomeSnapshot, MediaItem,
+    MediaKind, TrailerResponse, WatchProgress,
 };
 
 const PROGRESS_COLS: &str = "media_id, kind, title, season, episode, position_secs, duration_secs, percent, watched, last_played";
@@ -435,69 +435,28 @@ impl VelvetDb {
     }
 
     pub async fn upsert_catalog_item(&self, item: &MediaItem) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().await;
-        conn
-            .execute(
-                r#"
-                INSERT INTO catalog_items(id, kind, payload, updated_at)
-                VALUES (?1, ?2, ?3, ?4)
-                ON CONFLICT(id) DO UPDATE SET
-                    kind = excluded.kind,
-                    payload = excluded.payload,
-                    updated_at = excluded.updated_at
-                "#,
-                (
-                    item.id.clone(),
-                    item.kind.as_str().to_string(),
-                    serde_json::to_string(item).context("failed to encode catalog item")?,
-                    Utc::now().to_rfc3339(),
-                ),
-            )
-            .await
-            .context("failed to upsert catalog item")?;
+        upsert_catalog_items_conn(&conn, std::slice::from_ref(item), &now).await?;
         Ok(())
     }
 
     /// Upsert a page of items under one lock and one transaction (feed pages
-    /// write 20-100 rows per request).
+    /// write 20-100 rows per request), merging with any existing hydrated rows
+    /// so bare feed/search entries never wipe IMDb IDs, logos, trailers, or
+    /// other enriched metadata.
     pub async fn upsert_catalog_items(&self, items: &[MediaItem]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
         }
         let now = Utc::now().to_rfc3339();
-        let mut encoded = Vec::with_capacity(items.len());
-        for item in items {
-            encoded.push((
-                item.id.clone(),
-                item.kind.as_str().to_string(),
-                serde_json::to_string(item).context("failed to encode catalog item")?,
-            ));
-        }
         let conn = self.conn.lock().await;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin catalog upsert")?;
-        let result: Result<()> = async {
-            for (id, kind, payload) in encoded {
-                conn.execute(
-                    r#"
-                    INSERT INTO catalog_items(id, kind, payload, updated_at)
-                    VALUES (?1, ?2, ?3, ?4)
-                    ON CONFLICT(id) DO UPDATE SET
-                        kind = excluded.kind,
-                        payload = excluded.payload,
-                        updated_at = excluded.updated_at
-                    "#,
-                    (id, kind, payload, now.clone()),
-                )
-                .await
-                .context("failed to upsert catalog item")?;
-            }
-            Ok(())
-        }
-        .await;
+        let result = upsert_catalog_items_conn(&conn, items, &now).await;
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 conn.execute("COMMIT", ())
                     .await
                     .context("failed to commit catalog upsert")?;
@@ -568,76 +527,17 @@ impl VelvetDb {
     }
 
     pub async fn upsert_home_rail(&self, rail: &HomeRail, position: i64) -> Result<()> {
-        self.upsert_catalog_items(&rail.items).await?;
-        let conn = self.conn.lock().await;
-        conn
-            .execute(
-                r#"
-                INSERT INTO catalog_rails(id, section, title, card_style, position, payload, updated_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                ON CONFLICT(id) DO UPDATE SET
-                    section = excluded.section,
-                    title = excluded.title,
-                    card_style = excluded.card_style,
-                    position = excluded.position,
-                    payload = excluded.payload,
-                    updated_at = excluded.updated_at
-                "#,
-                (
-                    rail.id.clone(),
-                    rail.section.clone(),
-                    rail.title.clone(),
-                    card_style_str(rail.card_style).to_string(),
-                    position,
-                    serde_json::to_string(rail).context("failed to encode home rail")?,
-                    Utc::now().to_rfc3339(),
-                ),
-            )
-            .await
-            .context("failed to upsert catalog rail")?;
-        self.cache.invalidate_rails();
-        Ok(())
-    }
-
-    pub async fn replace_demo_with_warm_rail(
-        &self,
-        rail: &HomeRail,
-        position: i64,
-        demo_rail_id: &str,
-    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let rail_payload = serde_json::to_string(rail).context("failed to encode home rail")?;
-        let encoded_items: Vec<(String, String, String)> = rail
-            .items
-            .iter()
-            .map(|item| {
-                Ok((
-                    item.id.clone(),
-                    item.kind.as_str().to_string(),
-                    serde_json::to_string(item).context("failed to encode catalog item")?,
-                ))
-            })
-            .collect::<Result<_>>()?;
         let conn = self.conn.lock().await;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
-            .context("failed to begin warm rail transaction")?;
+            .context("failed to begin home rail transaction")?;
         let result: Result<()> = async {
-            for (id, kind, payload) in encoded_items {
-                conn.execute(
-                    r#"
-                    INSERT INTO catalog_items(id, kind, payload, updated_at)
-                    VALUES (?1, ?2, ?3, ?4)
-                    ON CONFLICT(id) DO UPDATE SET
-                        kind = excluded.kind,
-                        payload = excluded.payload,
-                        updated_at = excluded.updated_at
-                    "#,
-                    (id, kind, payload, now.clone()),
-                )
-                .await
-                .context("failed to upsert catalog item")?;
-            }
+            let merged_items = upsert_catalog_items_conn(&conn, &rail.items, &now).await?;
+            let merged_rail = HomeRail {
+                items: merged_items,
+                ..rail.clone()
+            };
             conn.execute(
                 r#"
                 INSERT INTO catalog_rails(id, section, title, card_style, position, payload, updated_at)
@@ -651,10 +551,71 @@ impl VelvetDb {
                     updated_at = excluded.updated_at
                 "#,
                 (
-                    rail.id.clone(),
-                    rail.section.clone(),
-                    rail.title.clone(),
-                    card_style_str(rail.card_style).to_string(),
+                    merged_rail.id.clone(),
+                    merged_rail.section.clone(),
+                    merged_rail.title.clone(),
+                    card_style_str(merged_rail.card_style).to_string(),
+                    position,
+                    serde_json::to_string(&merged_rail).context("failed to encode home rail")?,
+                    now,
+                ),
+            )
+            .await
+            .context("failed to upsert catalog rail")?;
+            Ok(())
+        }
+        .await;
+        let outcome = match result {
+            Ok(()) => conn
+                .execute("COMMIT", ())
+                .await
+                .map(|_| ())
+                .context("failed to commit home rail transaction"),
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        };
+        self.cache.invalidate_rails();
+        outcome
+    }
+
+    pub async fn replace_demo_with_warm_rail(
+        &self,
+        rail: &HomeRail,
+        position: i64,
+        demo_rail_id: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().await;
+        conn.execute("BEGIN IMMEDIATE", ())
+            .await
+            .context("failed to begin warm rail transaction")?;
+        let result: Result<()> = async {
+            let merged_items = upsert_catalog_items_conn(&conn, &rail.items, &now).await?;
+            let merged_rail = HomeRail {
+                items: merged_items,
+                ..rail.clone()
+            };
+            let rail_payload =
+                serde_json::to_string(&merged_rail).context("failed to encode home rail")?;
+            conn.execute(
+                r#"
+                INSERT INTO catalog_rails(id, section, title, card_style, position, payload, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ON CONFLICT(id) DO UPDATE SET
+                    section = excluded.section,
+                    title = excluded.title,
+                    card_style = excluded.card_style,
+                    position = excluded.position,
+                    payload = excluded.payload,
+                    updated_at = excluded.updated_at
+                "#,
+                (
+                    merged_rail.id.clone(),
+                    merged_rail.section.clone(),
+                    merged_rail.title.clone(),
+                    card_style_str(merged_rail.card_style).to_string(),
                     position,
                     rail_payload,
                     now,
@@ -1341,12 +1302,142 @@ fn card_style_str(style: CardStyle) -> &'static str {
     }
 }
 
+fn non_blank_opt(value: Option<String>) -> Option<String> {
+    value.filter(|s| !s.trim().is_empty())
+}
+
+fn is_local_artwork_path(path: &str) -> bool {
+    path.starts_with("/api/v1/artwork/")
+}
+
+fn merge_artwork_path(existing: Option<String>, incoming: Option<String>) -> Option<String> {
+    let existing = non_blank_opt(existing);
+    let incoming = non_blank_opt(incoming);
+    match (existing, incoming) {
+        (Some(old), Some(new)) if is_local_artwork_path(&old) && !is_local_artwork_path(&new) => {
+            Some(old)
+        }
+        (old, new) => new.or(old),
+    }
+}
+
+/// Merge an incoming catalog item over a previously persisted copy so bare
+/// feed/search items never wipe hydrated fields (IMDb/Trakt IDs, clearlogos,
+/// trailers, runtime, certification, local artwork, palette, or Anime kind).
+pub fn merge_catalog_item(existing: MediaItem, mut incoming: MediaItem) -> MediaItem {
+    if existing.kind == MediaKind::Anime && incoming.kind == MediaKind::Series {
+        incoming.kind = MediaKind::Anime;
+    }
+    incoming.ids.tmdb = incoming.ids.tmdb.or(existing.ids.tmdb);
+    incoming.ids.imdb =
+        non_blank_opt(incoming.ids.imdb).or_else(|| non_blank_opt(existing.ids.imdb));
+    incoming.ids.trakt = incoming.ids.trakt.or(existing.ids.trakt);
+    if incoming.title.trim().is_empty() {
+        incoming.title = existing.title;
+    }
+    incoming.year = incoming.year.or(existing.year);
+    incoming.premiered =
+        non_blank_opt(incoming.premiered).or_else(|| non_blank_opt(existing.premiered));
+    if incoming.overview.trim().is_empty() {
+        incoming.overview = existing.overview;
+    }
+    incoming.rating = incoming.rating.or(existing.rating);
+    incoming.mdblist_score = incoming.mdblist_score.or(existing.mdblist_score);
+    incoming.runtime_mins = incoming.runtime_mins.or(existing.runtime_mins);
+    incoming.certification =
+        non_blank_opt(incoming.certification).or_else(|| non_blank_opt(existing.certification));
+    incoming.director =
+        non_blank_opt(incoming.director).or_else(|| non_blank_opt(existing.director));
+    if incoming.genres.is_empty() {
+        incoming.genres = existing.genres;
+    }
+    incoming.poster_path = merge_artwork_path(existing.poster_path, incoming.poster_path);
+    incoming.landscape_path = merge_artwork_path(existing.landscape_path, incoming.landscape_path);
+    incoming.backdrop_path = merge_artwork_path(existing.backdrop_path, incoming.backdrop_path);
+    incoming.clearlogo_path = merge_artwork_path(existing.clearlogo_path, incoming.clearlogo_path);
+    incoming.trailer_youtube_key = non_blank_opt(incoming.trailer_youtube_key)
+        .or_else(|| non_blank_opt(existing.trailer_youtube_key));
+    if incoming.palette == AdaptivePalette::default() {
+        incoming.palette = existing.palette;
+    }
+    incoming
+}
+
+/// Upsert catalog items on an already-locked connection, merging each incoming
+/// item with any stored row (one batched `SELECT ... IN (...)` per chunk) and
+/// returning the merged items in input order.
+async fn upsert_catalog_items_conn(
+    conn: &Connection,
+    items: &[MediaItem],
+    now: &str,
+) -> Result<Vec<MediaItem>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut unique_ids: Vec<String> = Vec::with_capacity(items.len());
+    let mut seen = HashSet::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.id.as_str()) {
+            unique_ids.push(item.id.clone());
+        }
+    }
+    let mut existing_map: HashMap<String, MediaItem> = HashMap::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(500) {
+        let sql = format!(
+            "SELECT id, payload FROM catalog_items WHERE id {}",
+            in_clause(chunk.len())
+        );
+        let params: Vec<TursoValue> = chunk.iter().cloned().map(TursoValue::Text).collect();
+        let mut rows = conn
+            .query(&sql, params)
+            .await
+            .context("failed to read existing catalog items")?;
+        while let Some(row) = rows.next().await? {
+            let id: String = row.get(0)?;
+            if let Some(payload) = nullable_text(row.get_value(1)?)
+                && let Ok(parsed) = serde_json::from_str::<MediaItem>(&payload)
+            {
+                existing_map.insert(id, parsed);
+            }
+        }
+    }
+
+    let mut merged_items = Vec::with_capacity(items.len());
+    for item in items {
+        let merged = match existing_map.remove(&item.id) {
+            Some(existing) => merge_catalog_item(existing, item.clone()),
+            None => item.clone(),
+        };
+        let payload = serde_json::to_string(&merged).context("failed to encode catalog item")?;
+        conn.execute(
+            r#"
+            INSERT INTO catalog_items(id, kind, payload, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(id) DO UPDATE SET
+                kind = excluded.kind,
+                payload = excluded.payload,
+                updated_at = excluded.updated_at
+            "#,
+            (
+                merged.id.clone(),
+                merged.kind.as_str().to_string(),
+                payload,
+                now.to_string(),
+            ),
+        )
+        .await
+        .context("failed to upsert catalog item")?;
+        existing_map.insert(merged.id.clone(), merged.clone());
+        merged_items.push(merged);
+    }
+    Ok(merged_items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
-    use velvet_proto::AdaptivePalette;
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -2078,6 +2169,121 @@ mod tests {
             "anime 88.5% normalizes to watched even when stored under series:42"
         );
         assert!(items[3].progress.is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn catalog_upserts_and_warm_rails_preserve_hydrated_metadata() {
+        let (db, path) = test_db("preserve-hydrated").await;
+        let palette = AdaptivePalette {
+            focus_rgb: [0x11, 0x22, 0x33],
+            ambient_rgb: [0x44, 0x55, 0x66],
+            on_focus_rgb: [0xee, 0xee, 0xee],
+        };
+        let hydrated = MediaItem {
+            id: "anime:326247".into(),
+            ids: ExternalIds {
+                tmdb: Some(326247),
+                imdb: Some("tt32624700".into()),
+                trakt: Some(9876),
+            },
+            kind: MediaKind::Anime,
+            title: "Fool Night".into(),
+            year: Some(2026),
+            premiered: Some("2026-11-26".into()),
+            overview: "A sunless future.".into(),
+            rating: Some(8.2),
+            mdblist_score: Some(84),
+            runtime_mins: Some(25),
+            certification: Some("TV-MA".into()),
+            director: Some("Atsushi Yukawa".into()),
+            genres: vec!["Animation".into(), "Sci-Fi".into(), "Anime".into()],
+            poster_path: Some("/api/v1/artwork/poster/abc.webp".into()),
+            landscape_path: Some("/api/v1/artwork/landscape/def.webp".into()),
+            backdrop_path: Some("/api/v1/artwork/backdrop/ghi.webp".into()),
+            clearlogo_path: Some("/api/v1/artwork/clearlogo/jkl.webp".into()),
+            trailer_youtube_key: Some("yt123".into()),
+            palette: palette.clone(),
+            progress: None,
+        };
+        db.upsert_catalog_item(&hydrated).await.unwrap();
+
+        // Bare feed item (positions #4..20 from TMDb feeds) arrives with no IMDb ID,
+        // no clearlogo/trailer/cert/runtime, raw remote poster URL, and plain Series kind.
+        let bare = MediaItem {
+            id: "anime:326247".into(),
+            ids: ExternalIds {
+                tmdb: Some(326247),
+                imdb: None,
+                trakt: None,
+            },
+            kind: MediaKind::Series,
+            title: "Fool Night".into(),
+            year: Some(2026),
+            premiered: None,
+            overview: "Updated synopsis.".into(),
+            rating: Some(8.5),
+            mdblist_score: None,
+            runtime_mins: None,
+            certification: None,
+            director: None,
+            genres: vec![],
+            poster_path: Some("https://image.tmdb.org/t/p/w500/remote.jpg".into()),
+            landscape_path: None,
+            backdrop_path: None,
+            clearlogo_path: None,
+            trailer_youtube_key: None,
+            palette: AdaptivePalette::default(),
+            progress: None,
+        };
+
+        // 1. Batch feed upsert preserves hydrated fields while applying non-empty updates.
+        db.upsert_catalog_items(std::slice::from_ref(&bare)).await.unwrap();
+        let after_batch = db.get_catalog_item("anime:326247").await.unwrap().unwrap();
+        assert_eq!(after_batch.ids.imdb.as_deref(), Some("tt32624700"));
+        assert_eq!(after_batch.ids.trakt, Some(9876));
+        assert_eq!(after_batch.kind, MediaKind::Anime);
+        assert_eq!(after_batch.clearlogo_path.as_deref(), Some("/api/v1/artwork/clearlogo/jkl.webp"));
+        assert_eq!(after_batch.poster_path.as_deref(), Some("/api/v1/artwork/poster/abc.webp"));
+        assert_eq!(after_batch.runtime_mins, Some(25));
+        assert_eq!(after_batch.certification.as_deref(), Some("TV-MA"));
+        assert_eq!(after_batch.trailer_youtube_key.as_deref(), Some("yt123"));
+        assert_eq!(after_batch.palette, palette);
+        assert_eq!(after_batch.overview, "Updated synopsis.");
+        assert_eq!(after_batch.rating, Some(8.5));
+
+        // 2. Warm rail replacement preserves hydrated fields in BOTH catalog_items and catalog_rails.
+        let warm_rail = HomeRail {
+            id: "warm-anime".into(),
+            section: "anime".into(),
+            title: "Anime".into(),
+            card_style: CardStyle::Poster,
+            items: vec![bare.clone()],
+        };
+        db.replace_demo_with_warm_rail(&warm_rail, 2, "demo-anime")
+            .await
+            .unwrap();
+        let after_warm = db.get_catalog_item("anime:326247").await.unwrap().unwrap();
+        assert_eq!(after_warm.ids.imdb.as_deref(), Some("tt32624700"));
+        assert_eq!(after_warm.trailer_youtube_key.as_deref(), Some("yt123"));
+
+        let snap = db.build_home_snapshot("Test").await.unwrap();
+        let anime_rail = snap
+            .rails
+            .iter()
+            .find(|r| r.id == "warm-anime")
+            .expect("warm-anime rail present");
+        assert_eq!(anime_rail.items[0].ids.imdb.as_deref(), Some("tt32624700"));
+        assert_eq!(
+            anime_rail.items[0].clearlogo_path.as_deref(),
+            Some("/api/v1/artwork/clearlogo/jkl.webp")
+        );
+
+        // 3. upsert_home_rail also preserves hydrated fields.
+        db.upsert_home_rail(&warm_rail, 2).await.unwrap();
+        let after_rail = db.get_catalog_item("anime:326247").await.unwrap().unwrap();
+        assert_eq!(after_rail.ids.imdb.as_deref(), Some("tt32624700"));
+
         let _ = std::fs::remove_file(path);
     }
 }

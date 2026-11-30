@@ -220,3 +220,264 @@ async fn resolve_ranks_optical_cached_winner_and_play_returns_debrid_url() {
     server.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+struct HydrationE2eTransport {
+    tmdb_calls: Arc<std::sync::atomic::AtomicUsize>,
+    return_imdb: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HttpTransport for HydrationE2eTransport {
+    fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let host = req.url.host_str().unwrap_or_default().to_owned();
+        let path = req.url.path().to_owned();
+        let query = req.url.query().unwrap_or_default().to_owned();
+        let tmdb_calls = self.tmdb_calls.clone();
+        let return_imdb = self.return_imdb.clone();
+        Box::pin(async move {
+            let body = if host == "api.themoviedb.org" && path == "/3/tv/326247" {
+                tmdb_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let imdb_val = if return_imdb.load(std::sync::atomic::Ordering::SeqCst) {
+                    json!("tt32624700")
+                } else {
+                    json!(null)
+                };
+                json!({
+                    "id": 326247,
+                    "name": "Fool Night",
+                    "first_air_date": "2026-11-26",
+                    "overview": "A sunless future.",
+                    "original_language": "ja",
+                    "genres": [{"id": 16, "name": "Animation"}],
+                    "external_ids": { "imdb_id": imdb_val },
+                    "videos": { "results": [] },
+                    "images": { "logos": [] },
+                    "content_ratings": { "results": [] }
+                })
+            } else if host.contains("torrentio") && path.contains("/stream/series/tt32624700:1:5") {
+                json!({
+                    "streams": [
+                        {
+                            "name": "Torrentio\n1080p",
+                            "title": "Fool.Night.S01E05.1080p.WEB-DL.HEVC.AC3.5.1\n👤 55 💾 2.1 GB ⚙️ NyaaSi",
+                            "infoHash": HASH_OPTICAL,
+                            "fileIdx": 0,
+                            "behaviorHints": {
+                                "filename": "Fool.Night.S01E05.1080p.WEB-DL.HEVC.AC3.5.1.mkv"
+                            }
+                        }
+                    ]
+                })
+            } else if host == "www.premiumize.me" && path == "/api/cache/check" {
+                let count = query.matches("items").count().max(1);
+                json!({ "status": "success", "response": vec![true; count] })
+            } else {
+                return Ok(OutboundResponse {
+                    status: 404,
+                    headers: vec![],
+                    body: format!("unexpected upstream {host}{path}").into_bytes(),
+                });
+            };
+            Ok(OutboundResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survives_warm_refresh() {
+    let Some(tmdb) = require_plugin("tmdb") else {
+        return;
+    };
+    let Some(torrentio) = require_plugin("torrentio") else {
+        return;
+    };
+    let Some(premiumize) = require_plugin("premiumize") else {
+        return;
+    };
+
+    let root = std::env::temp_dir().join(format!("velvet-e2e-hydrate-{}", uuid::Uuid::new_v4()));
+    let plugins_dir = root.join("plugins");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    std::fs::copy(&tmdb, plugins_dir.join("tmdb.component.wasm")).unwrap();
+    std::fs::copy(&torrentio, plugins_dir.join("torrentio.component.wasm")).unwrap();
+    std::fs::copy(&premiumize, plugins_dir.join("premiumize.component.wasm")).unwrap();
+
+    let tmdb_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let return_imdb = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let transport = Arc::new(HydrationE2eTransport {
+        tmdb_calls: tmdb_calls.clone(),
+        return_imdb: return_imdb.clone(),
+    });
+    let config = BrainConfig {
+        data_dir: data_dir.clone(),
+        plugins_dir,
+        secrets_path: root.join("secrets.toml"),
+        enable_mdns: Some(false),
+        require_auth: false,
+        prewarm_artwork: false,
+        ..Default::default()
+    };
+    let secrets = SecretConfig {
+        tmdb_api_key: Some("tmdb-test-key".into()),
+        premiumize_api_key: Some("pm-e2e-secret".into()),
+        ..Default::default()
+    };
+    let state = Arc::new(
+        BrainState::new_with_plugin_transport(config, secrets, transport)
+            .await
+            .unwrap(),
+    );
+
+    // Seed the exact broken state observed on live DBs: a bare feed item with
+    // `imdb: None` alongside a fresh legacy `"1"` hydration marker.
+    let bare_fool_night = velvet_proto::MediaItem {
+        id: "anime:326247".into(),
+        ids: ExternalIds {
+            tmdb: Some(326247),
+            imdb: None,
+            trakt: None,
+        },
+        kind: MediaKind::Anime,
+        title: "Fool Night".into(),
+        year: Some(2026),
+        premiered: None,
+        overview: String::new(),
+        rating: None,
+        mdblist_score: None,
+        runtime_mins: None,
+        certification: None,
+        director: None,
+        genres: vec!["Anime".into()],
+        poster_path: None,
+        landscape_path: None,
+        backdrop_path: None,
+        clearlogo_path: None,
+        trailer_youtube_key: None,
+        palette: velvet_proto::AdaptivePalette::default(),
+        progress: None,
+    };
+    state.db.upsert_catalog_item(&bare_fool_night).await.unwrap();
+    state.db.kv_set("hydrated:anime:326247", "1").await.unwrap();
+
+    let req = StreamResolveRequest {
+        media_id: "anime:326247".into(),
+        ids: ExternalIds {
+            tmdb: Some(326247),
+            imdb: None,
+            trakt: None,
+        },
+        kind: MediaKind::Anime,
+        title: "Fool Night".into(),
+        year: Some(2026),
+        season: Some(1),
+        episode: Some(5),
+        device_id: None,
+        preferred_audio_lang: None,
+        preferred_subtitle_lang: None,
+    };
+
+    // 1. First resolve must ignore the legacy `"1"` marker, re-hydrate from TMDb,
+    //    and find streams instead of returning 0 candidates.
+    let first = state.resolve_streams(req.clone()).await.unwrap();
+    assert_eq!(first.candidates.len(), 1, "must self-heal missing IMDb ID");
+    assert!(first.auto_play.is_some());
+    assert_eq!(tmdb_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Wait for background hydration persistence to finish.
+    for _ in 0..50 {
+        if state
+            .db
+            .get_catalog_item("anime:326247")
+            .await
+            .unwrap()
+            .and_then(|i| i.ids.imdb)
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let stored = state.db.get_catalog_item("anime:326247").await.unwrap().unwrap();
+    assert_eq!(stored.ids.imdb.as_deref(), Some("tt32624700"));
+    assert_eq!(
+        state.db.kv_get("hydrated:anime:326247").await.unwrap().as_deref(),
+        Some("v2:imdb")
+    );
+
+    // 2. Simulate the 30-minute warm catalog refresh writing a bare un-enriched item.
+    let warm_rail = velvet_proto::HomeRail {
+        id: "warm-anime".into(),
+        section: "anime".into(),
+        title: "Anime".into(),
+        card_style: velvet_proto::CardStyle::Poster,
+        items: vec![bare_fool_night],
+    };
+    state
+        .db
+        .replace_demo_with_warm_rail(&warm_rail, 2, "demo-anime")
+        .await
+        .unwrap();
+
+    // 3. Subsequent resolve with client-omitted IMDb ID still finds streams with
+    //    ZERO additional TMDb calls (IMDb ID survived the warm rail refresh and
+    //    cosmetic-only re-hydration stays throttled by `v2:imdb`).
+    let second = state.resolve_streams(req.clone()).await.unwrap();
+    assert_eq!(second.candidates.len(), 1);
+    assert_eq!(tmdb_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 4. When TMDb genuinely has no IMDb ID, `v2:no_imdb` is persisted and avoids
+    //    hammering TMDb on immediate retries.
+    return_imdb.store(false, std::sync::atomic::Ordering::SeqCst);
+    let no_imdb_req = StreamResolveRequest {
+        media_id: "series:326247".into(),
+        ids: ExternalIds {
+            tmdb: Some(326247),
+            imdb: None,
+            trakt: None,
+        },
+        kind: MediaKind::Series,
+        title: "Fool Night".into(),
+        year: Some(2026),
+        season: Some(1),
+        episode: Some(5),
+        device_id: None,
+        preferred_audio_lang: None,
+        preferred_subtitle_lang: None,
+    };
+    // Because `anime:326247` already has `tt32624700` in catalog_items, `series:326247`
+    // also recovers via the series/anime alias fallback even when TMDb returns null!
+    let via_alias = state.resolve_streams(no_imdb_req).await.unwrap();
+    assert_eq!(via_alias.candidates.len(), 1, "alias fallback must recover cached IMDb ID");
+    assert_eq!(tmdb_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Wait for `series:326247` background hydration to store `v2:no_imdb`.
+    for _ in 0..50 {
+        if state
+            .db
+            .kv_get("hydrated:series:326247")
+            .await
+            .unwrap()
+            .as_deref()
+            == Some("v2:no_imdb")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        state.db.kv_get("hydrated:series:326247").await.unwrap().as_deref(),
+        Some("v2:no_imdb")
+    );
+    // An immediate second hydrate on `series:326247` stays within the 10-minute
+    // `v2:no_imdb` throttle window and does not call TMDb again.
+    let _ = state
+        .hydrate_media_item("series:326247", MediaKind::Series, Some(326247))
+        .await;
+    assert_eq!(tmdb_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
