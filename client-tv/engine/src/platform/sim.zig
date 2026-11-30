@@ -29,7 +29,7 @@ const FONT_BOLD_BYTES = @embedFile("font_bold");
 const SIM_HOME_JSON =
     \\{
     \\  "generated_at": "2026-11-28T02:27:00Z",
-    \\  "brain_name": "Velvet Brain · linux-host",
+    \\  "brain_name": "Velvet Brain",
     \\  "rails": [
     \\    { "id": "continue-movies", "section": "movies", "title": "Continue Watching", "card_style": "landscape", "items": [
     \\      { "id": "movie:9001", "ids": { "tmdb": 9001 }, "kind": "movie", "title": "Constantine", "year": 2005,
@@ -136,7 +136,7 @@ const SIM_SERIES_JSON =
 ;
 
 const SIM_SEARCH_HOME_JSON =
-    \\{"brain_name":"Velvet Brain · linux-host","rails":[{"id":"search","section":"search","title":"Search: sa","card_style":"poster","items":[
+    \\{"brain_name":"Velvet Brain","rails":[{"id":"search","section":"search","title":"Search: sa","card_style":"poster","items":[
     \\ {"id":"movie:9003","kind":"movie","title":"Salt Road","year":2026,"palette":{"focus_rgb":[214,196,160],"ambient_rgb":[40,34,26]}},
     \\ {"id":"movie:501","kind":"movie","title":"Saffron Dunes","year":2025,"palette":{"focus_rgb":[220,150,70],"ambient_rgb":[44,26,10]}},
     \\ {"id":"series:502","kind":"series","title":"Salt & Silver","year":2023,"palette":{"focus_rgb":[150,170,180],"ambient_rgb":[20,26,30]}},
@@ -323,10 +323,10 @@ pub const EglHeadless = struct {
 };
 fn resolveMediaDir(allocator: std.mem.Allocator) ![]u8 {
     // Support invoking from either repo root or client-tv/engine
-    if (std.fs.cwd().access(".local-design", .{})) |_| {
-        return allocator.dupe(u8, ".local-design/design/velvet/media");
+    if (std.fs.cwd().access("client-tv/engine", .{})) |_| {
+        return allocator.dupe(u8, "client-tv/engine/zig-out/sim-captures");
     } else |_| {}
-    return allocator.dupe(u8, "../../.local-design/design/velvet/media");
+    return allocator.dupe(u8, "zig-out/sim-captures");
 }
 
 fn buildMovieFeedJson(allocator: std.mem.Allocator, feed: []const u8, title: []const u8, first: usize, n: usize) ![]u8 {
@@ -987,7 +987,7 @@ pub fn main() !void {
     sim.dpad(.down); // play_pause
     sim.dpad(.right); // subtitles pill focused
     sim.settle(20);
-    try sim.shot("v2-playback-osd.png", .none, null);
+    try sim.shot("v2-playback-osd-tracks.png", .none, null);
 
     // Open Projectionist Rail on Subtitles tab
     sim.dpad(.select);

@@ -109,10 +109,20 @@ pub const VelvetEngine = struct {
     }
 
     pub fn onDpad(self: *VelvetEngine, action_code: i32) void {
+        self.onDpadRepeat(action_code, false);
+    }
+
+    pub fn onDpadRepeat(self: *VelvetEngine, action_code: i32, is_repeat: bool) void {
         if (core.DpadAction.fromCode(action_code)) |action| {
-            self.state.onDpad(action);
+            self.state.onDpadRepeat(action, is_repeat);
             self.frame_status |= 1;
         }
+    }
+
+    pub fn onSeekInput(self: *VelvetEngine, direction: i32, is_repeat: bool) void {
+        if (direction == 0) return;
+        self.state.onSeekInput(if (direction < 0) -1 else 1, is_repeat);
+        self.frame_status |= 1;
     }
 
     pub fn setHomeJson(self: *VelvetEngine, json: []const u8) void {
@@ -299,6 +309,14 @@ pub export fn velvet_frame(dt_seconds: f32) callconv(.C) void {
 
 pub export fn velvet_on_dpad(action_code: i32) callconv(.C) void {
     if (global_engine) |eng| eng.onDpad(action_code);
+}
+
+pub export fn velvet_on_dpad_ex(action_code: i32, is_repeat: bool) callconv(.C) void {
+    if (global_engine) |eng| eng.onDpadRepeat(action_code, is_repeat);
+}
+
+pub export fn velvet_on_seek_input(direction: i32, is_repeat: bool) callconv(.C) void {
+    if (global_engine) |eng| eng.onSeekInput(direction, is_repeat);
 }
 
 pub export fn velvet_destroy() callconv(.C) void {

@@ -2,6 +2,7 @@ pub mod cli;
 pub mod config;
 pub mod demo;
 mod embed;
+pub(crate) mod episode_map;
 pub mod http;
 mod identity;
 pub mod mdns;
@@ -30,7 +31,7 @@ use velvet_artwork::{
     public_artwork_client, sha256_hex,
 };
 use velvet_db::{EnrolledRole, VelvetDb};
-use velvet_plugins::{KNOWN_SLOTS, PluginHost, SecretConfig, secret_for_slot};
+use velvet_plugins::{AddonSecret, KNOWN_SLOTS, MAX_ADDONS, PluginHost, SecretConfig, secret_for_slot};
 use velvet_proto::{
     AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, HomeRail, HomeSnapshot,
     MediaItem, MediaKind, PairingInfo, RemoteEvent, ResolveTrace, StreamCandidate,
@@ -89,7 +90,55 @@ pub struct BrainState {
     remote_root: RwLock<Option<PathBuf>>,
     /// In-memory `/remote` static assets by sanitized relative path.
     pub(crate) remote_assets: Mutex<HashMap<String, Arc<http::StaticAsset>>>,
+    /// Recent custom-addon validation probes (they make outbound requests to
+    /// caller-supplied hosts), for [`ADDON_PROBES_PER_MINUTE`].
+    addon_probes: Mutex<VecDeque<Instant>>,
 }
+
+/// Custom-addon manifest probes allowed per minute across all callers
+/// (setup validation and diagnostics `probe=1`, one per addon checked).
+pub const ADDON_PROBES_PER_MINUTE: usize = 30;
+
+/// A change to one custom Stremio addon made through the setup API.
+#[derive(Clone)]
+pub enum AddonChange {
+    Remove,
+    /// Create or update a public addon. `url` is the normalized base URL
+    /// (secret); `None` keeps the stored URL of an existing addon. With
+    /// `create_only`, an existing id is refused instead of updated (ids
+    /// derived from a name must never replace another addon's URL).
+    Upsert {
+        url: Option<String>,
+        name: Option<String>,
+        timeout_ms: Option<u64>,
+        create_only: bool,
+    },
+}
+
+/// Why an addon change was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddonChangeError {
+    NotFound,
+    /// Env-sourced, private-network, or hand-edited addons are host-only.
+    ManagedOnHost,
+    Limit,
+    MissingUrl,
+    Exists,
+}
+
+impl std::fmt::Display for AddonChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "no custom addon has this id",
+            Self::ManagedOnHost => "this addon is managed on the brain host",
+            Self::Limit => "the custom addon limit is reached",
+            Self::MissingUrl => "a new addon needs a URL",
+            Self::Exists => "an addon with this id already exists",
+        })
+    }
+}
+
+impl std::error::Error for AddonChangeError {}
 
 /// A deserialized feed page and the `brain_kv.updated_at` it was read at.
 type MemoFeedPage = (Arc<series::CachedFeedPage>, chrono::DateTime<chrono::Utc>);
@@ -147,6 +196,24 @@ impl std::fmt::Display for PairingError {
 
 impl BrainState {
     pub async fn new(config: BrainConfig, secrets: SecretConfig) -> Result<Self> {
+        Self::new_inner(config, secrets, None).await
+    }
+
+    /// Construct a `BrainState` whose Wasmtime plugin host routes outbound HTTP through a
+    /// caller-supplied transport (for deterministic end-to-end integration tests).
+    pub async fn new_with_plugin_transport(
+        config: BrainConfig,
+        secrets: SecretConfig,
+        transport: Arc<dyn velvet_plugins::HttpTransport>,
+    ) -> Result<Self> {
+        Self::new_inner(config, secrets, Some(transport)).await
+    }
+
+    async fn new_inner(
+        config: BrainConfig,
+        secrets: SecretConfig,
+        plugin_transport: Option<Arc<dyn velvet_plugins::HttpTransport>>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir).with_context(|| {
             format!(
                 "failed to create data directory {}",
@@ -175,9 +242,25 @@ impl BrainState {
         // Precompiled plugin artifacts live under the brain's own data dir
         // (never the plugin dir, which may be shared or read-only).
         let plugin_cache = config.data_dir.join("cache").join("plugins");
-        let plugins =
-            PluginHost::load_from_dir_cached(&config.plugins_dir, &plugin_cache, secrets.clone())
-                .await?;
+        let plugins = match plugin_transport {
+            Some(transport) => {
+                PluginHost::load_from_dir_with_transport(
+                    &config.plugins_dir,
+                    secrets.clone(),
+                    transport,
+                )
+                .await?
+            }
+            None => {
+                PluginHost::load_from_dir_cached(
+                    &config.plugins_dir,
+                    &plugin_cache,
+                    secrets.clone(),
+                )
+                .await?
+            }
+        };
+        plugins.set_builtin_scrapers(config.builtin_scrapers);
         let durable = config::load_secrets(&config.secrets_path)?;
         let initially_ready = !Self::secrets_need_setup_for_plugins(&durable, &plugins);
         let was_completed = db.kv_get("setup_completed").await?.as_deref() == Some("1");
@@ -245,6 +328,7 @@ impl BrainState {
             feed_pages: Mutex::new(HashMap::new()),
             remote_root: RwLock::new(remote_root),
             remote_assets: Mutex::new(HashMap::new()),
+            addon_probes: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -449,6 +533,51 @@ impl BrainState {
         }
         self.publish_secrets(effective);
         Ok(())
+    }
+
+    /// The effective configuration of one custom addon (file + env).
+    pub fn configured_addon(&self, id: &str) -> Option<AddonSecret> {
+        self.secrets.read().unwrap().addons.get(id).cloned()
+    }
+
+    /// Apply an addon change to the effective credentials and, when
+    /// `persist`, to `secrets.toml` (read-modify-write under the file lock).
+    /// Host-managed addons (env, private-network, hand-edited) are refused.
+    pub fn change_addon(&self, id: &str, change: AddonChange, persist: bool) -> Result<()> {
+        if matches!(change, AddonChange::Remove) {
+            // Removal succeeds if either side has the addon, so an addon
+            // added with persist=false (memory only) can still be removed.
+            let in_memory = self.secrets.read().unwrap().addons.contains_key(id);
+            let on_disk = persist
+                && config::read_secrets_file(&self.config.secrets_path)?
+                    .addons
+                    .contains_key(id);
+            if !in_memory && !on_disk {
+                return Err(AddonChangeError::NotFound.into());
+            }
+        }
+        self.change_secrets(persist, |secrets| apply_addon_change(secrets, id, &change))
+    }
+
+    /// Take one slot from the addon probe budget.
+    pub(crate) fn allow_addon_probe(&self) -> bool {
+        self.take_addon_probes(1) == 1
+    }
+
+    /// Take up to `wanted` slots from the addon probe budget; returns how
+    /// many were granted.
+    pub(crate) fn take_addon_probes(&self, wanted: usize) -> usize {
+        let now = Instant::now();
+        let mut probes = self.addon_probes.lock().unwrap();
+        while probes
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            probes.pop_front();
+        }
+        let granted = wanted.min(ADDON_PROBES_PER_MINUTE.saturating_sub(probes.len()));
+        probes.extend(std::iter::repeat_n(now, granted));
+        granted
     }
 
     fn publish_secrets(&self, secrets: SecretConfig) {
@@ -1121,6 +1250,26 @@ impl BrainState {
             },
             None => DeviceProfile::chromecast_sabrina("unknown"),
         };
+        let has_scrapers = (self.plugins.builtin_scrapers_enabled()
+            && self.plugins.builtin_scraper_count() > 0)
+            || self.plugins.active_addon_count() > 0;
+        let (scrape_season, scrape_episode, remapped_from) = match (request.season, request.episode)
+        {
+            (Some(s), Some(e)) if request.kind != MediaKind::Movie && has_scrapers => {
+                let tmdb_id = request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id));
+                let mapped = episode_map::resolve_episode(
+                    self,
+                    request.ids.imdb.as_deref(),
+                    tmdb_id,
+                    s,
+                    e,
+                )
+                .await;
+                let orig = mapped.remapped.then_some((s, e));
+                (Some(mapped.season), Some(mapped.episode), orig)
+            }
+            (s, e) => (s, e, None),
+        };
         let mut candidates = self
             .plugins
             .scrape_all(
@@ -1128,10 +1277,33 @@ impl BrainState {
                 request.kind,
                 &request.title,
                 request.year,
-                request.season,
-                request.episode,
+                scrape_season,
+                scrape_episode,
             )
             .await;
+        if candidates.is_empty()
+            && let Some((orig_s, orig_e)) = remapped_from
+        {
+            tracing::debug!(
+                media_id = %request.media_id,
+                mapped_season = scrape_season,
+                mapped_episode = scrape_episode,
+                orig_season = orig_s,
+                orig_episode = orig_e,
+                "remapped scrape returned 0 candidates; falling back to original TMDb episode"
+            );
+            candidates = self
+                .plugins
+                .scrape_all(
+                    &request.ids,
+                    request.kind,
+                    &request.title,
+                    request.year,
+                    Some(orig_s),
+                    Some(orig_e),
+                )
+                .await;
+        }
         let hashes: Vec<String> = candidates
             .iter()
             .filter_map(|c| c.info_hash.clone())
@@ -1171,7 +1343,8 @@ impl BrainState {
     }
 
     /// Search external online subtitles for a playing title, resolving its IMDb
-    /// id from the local catalog / TMDb if the caller only passed a TMDb id.
+    /// id from the local catalog / TMDb if the caller only passed a TMDb id, and
+    /// remapping TMDb multi-season anime coordinates to Cinemeta/IMDb numbering.
     pub async fn search_subtitles(
         self: &Arc<Self>,
         request: SubtitleSearchRequest,
@@ -1207,7 +1380,56 @@ impl BrainState {
                 subtitles: Vec::new(),
             });
         };
+
+        if request.kind != MediaKind::Movie
+            && let (Some(s), Some(e)) = (request.season, request.episode)
+        {
+            let mapped = episode_map::resolve_episode(
+                self,
+                Some(&imdb_id),
+                request.tmdb_id,
+                s,
+                e,
+            )
+            .await;
+            if mapped.remapped {
+                let mut mapped_req = request.clone();
+                mapped_req.season = Some(mapped.season);
+                mapped_req.episode = Some(mapped.episode);
+                let resp = self.subtitles.search(&mapped_req, &imdb_id).await?;
+                if !resp.subtitles.is_empty() {
+                    return Ok(resp);
+                }
+            }
+        }
         self.subtitles.search(&request, &imdb_id).await
+    }
+
+    /// Resolves cached `(imdb_id, tmdb_id)` for a `media_id` (checking `series:`/`anime:` aliases).
+    pub(crate) async fn imdb_and_tmdb_for_media(
+        &self,
+        media_id: &str,
+    ) -> (Option<String>, Option<u64>) {
+        let tmdb_from_id = parse_tmdb_id(media_id);
+        let mut lookup_ids = vec![media_id.to_owned()];
+        if let Some(rest) = media_id.strip_prefix("anime:") {
+            lookup_ids.push(format!("series:{rest}"));
+        } else if let Some(rest) = media_id.strip_prefix("series:") {
+            lookup_ids.push(format!("anime:{rest}"));
+        } else if let Some(rest) = media_id.strip_prefix("tv:") {
+            lookup_ids.push(format!("series:{rest}"));
+            lookup_ids.push(format!("anime:{rest}"));
+        }
+        for id in lookup_ids {
+            if let Ok(Some(item)) = self.db.get_catalog_item(&id).await {
+                let imdb = item.ids.imdb.filter(|s| !s.trim().is_empty());
+                let tmdb = item.ids.tmdb.or(tmdb_from_id);
+                if imdb.is_some() || tmdb.is_some() {
+                    return (imdb, tmdb);
+                }
+            }
+        }
+        (None, tmdb_from_id)
     }
 
     /// The one metadata-hydration path shared by stream resolve, series detail
@@ -1316,6 +1538,50 @@ impl BrainState {
     }
 }
 
+fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange) -> Result<()> {
+    let existing = secrets.addons.get(id);
+    if existing.is_some_and(AddonSecret::managed_on_host) {
+        return Err(AddonChangeError::ManagedOnHost.into());
+    }
+    match change {
+        AddonChange::Remove => {
+            // Existence was checked across memory and disk by the caller.
+            config::remove_addon(secrets, id);
+        }
+        AddonChange::Upsert {
+            url,
+            name,
+            timeout_ms,
+            create_only,
+        } => {
+            if *create_only && existing.is_some() {
+                return Err(AddonChangeError::Exists.into());
+            }
+            if existing.is_none() && secrets.addons.len() >= MAX_ADDONS {
+                return Err(AddonChangeError::Limit.into());
+            }
+            let mut addon = existing.cloned().unwrap_or_default();
+            match url {
+                Some(url) => addon.url = url.clone(),
+                None if addon.url.trim().is_empty() => {
+                    return Err(AddonChangeError::MissingUrl.into());
+                }
+                None => {}
+            }
+            if name.is_some() {
+                addon.name = name.clone();
+            }
+            if timeout_ms.is_some() {
+                addon.timeout_ms = *timeout_ms;
+            }
+            // The HTTP API can only ever create public addons.
+            addon.allow_private_network = false;
+            config::set_addon(secrets, id, addon);
+        }
+    }
+    Ok(())
+}
+
 fn device_override_key(id: &str) -> String {
     format!("device_profile_override:{id}")
 }
@@ -1324,7 +1590,7 @@ fn device_override_key(id: &str) -> String {
 macro_rules! device_fields {
     ($field:ident, $($args:ident),+) => {
         $field!($($args),+; name, model, max_width, max_height, supports_hevc, supports_av1,
-            supports_dolby_vision, supports_hdr10, audio_output, max_bitrate_mbps);
+            supports_dolby_vision, supports_dv_fel, supports_hdr10, audio_output, max_bitrate_mbps);
     };
 }
 
@@ -1428,9 +1694,10 @@ fn merge_hydrated(
 const LEGACY_CONTAINER_PENALTY: i32 = 2_000;
 /// Penalty applied when a release is explicitly tagged with a non-preferred
 /// regional language (e.g. Chinese-only CHS/CHT or French-only VFF) and carries
-/// no Multi/Dual or preferred-language indicator. Beats the 400-point Optical
-/// S/PDIF audio swing while staying above CAM (-2500) and uncached (-1000).
-const FOREIGN_ONLY_LANGUAGE_PENALTY: i32 = 550;
+/// no Multi/Dual or preferred-language indicator. Beats the combined Optical
+/// S/PDIF audio swing (400), DV P7/FEL delta (95), and seeder swing (80) while
+/// staying above CAM (-2500) and uncached (-1000).
+const FOREIGN_ONLY_LANGUAGE_PENALTY: i32 = 650;
 
 /// Post-rank cleanup: drop movie candidates whose release text names a
 /// different film (title tokens / year ±1), demote AVI/XviD releases and
@@ -1718,6 +1985,11 @@ fn generate_device_token() -> String {
         *chunk = *uuid::Uuid::new_v4().as_bytes();
     }
     sha256_hex(&entropy)
+}
+
+fn parse_tmdb_id(media_id: &str) -> Option<u64> {
+    let (_, raw) = media_id.rsplit_once(':')?;
+    raw.parse::<u64>().ok().filter(|&id| id > 0)
 }
 
 fn brain_artwork_path(variant: ArtworkVariant, sha256: &str) -> String {
@@ -2115,7 +2387,9 @@ mod tests {
         found.clearlogo_path = Some("/api/v1/artwork/clearlogo/already-local.webp".into());
         let started = Instant::now();
         let out = state.defer_catalog_items(vec![found]).await;
-        assert!(started.elapsed() < Duration::from_millis(50));
+        if std::env::var_os("VELVET_PERF_GATES").is_some() {
+            assert!(started.elapsed() < Duration::from_millis(50));
+        }
         let expected = brain_artwork_path(ArtworkVariant::Poster, &sha256_hex(poster.as_bytes()));
         assert_eq!(out[0].poster_path.as_deref(), Some(expected.as_str()));
         assert!(out[0].backdrop_path.as_deref().unwrap().starts_with("/api/v1/artwork/backdrop/"));

@@ -4,11 +4,16 @@ Velvet renders subtitles and closed captions natively on Android Canvas through 
 
 Because video decodes directly onto a zero-copy hardware `SurfaceView` to keep 4K HDR and Dolby Vision intact, nothing above that surface can sample video pixels for real backdrop blur. **Projection Glass** achieves the same calm, theater-room legibility cheaply: a smoked-espresso translucent glass plate with a top-lit 1 px warm ivory hairline, clipped outside-only drop shadow, HDR-safe warm ivory ink (`#ECE6DC` rather than blinding `#FFFFFF`), and a dynamic atmospheric bottom scrim that fades out when no cues are on screen.
 
-![Settings screen showing Subtitle style, size, and stream styling controls](../.local-design/design/velvet/media/v2-settings.png)
+![Velvet TV Settings Subtitles tab showing live Projection Glass preview and appearance controls](images/settings-subtitles.webp)
 
 ## Settings Appearance Controls
 
-Subtitle preferences live under **Settings → Subtitles** in the TV UI, persist locally on the device, and sync across the JNI boundary (`set_subtitle_settings` / `nativeSetSubtitleSettings`) in real time:
+Subtitle preferences live under **Settings → Subtitles** in the TV UI, persist locally on the device, and sync across the JNI boundary (`set_subtitle_settings` / `nativeSetSettingsJson`, plus the legacy 3-argument `nativeSetSubtitleSettings`) in real time:
+
+### Default Track & Language
+
+- **Default subtitles (`SubtitleDefaultMode`):** `On` (`on`, default), `Forced only` (`forced_only`), or `Off` (`off`).
+- **Preferred language (`SubtitleLanguagePref`):** `Device default` (`device_default`), `English` (`en`), `Japanese` (`ja`), `Spanish` (`es`), or `French` (`fr`).
 
 ### Style (`CaptionStyle`)
 
@@ -19,7 +24,9 @@ Subtitle preferences live under **Settings → Subtitles** in the TV UI, persist
 | **High Contrast** | `high_contrast` | Darker basalt plate (`86%` alpha), stronger hairline border, higher-contrast `#F2EFEA` ink, and `+4 px` text/line-height bump |
 | **No background** | `off` | Bare text with shadow only — no plate and no scrim |
 
-### Size (`CaptionSize`, in `1920x1080` virtual space)
+- **Plate opacity (`CaptionOpacity`, applies to `Glass`):** `Subtle` (`subtle`, `0.72×`), `Default` (`default`, `1.0×`), or `Solid` (`solid`, `1.32×`).
+
+### Size & Position (`CaptionSize` & `CaptionPosition`, in `1920x1080` virtual space)
 
 | Setting | Wire value | Text size | Line height |
 | :--- | :--- | :--- | :--- |
@@ -27,12 +34,13 @@ Subtitle preferences live under **Settings → Subtitles** in the TV UI, persist
 | **Default** | `default` | `46 px` (`50 px` in High Contrast) | `60 px` (`64 px` in High Contrast) |
 | **Large** | `large` | `54 px` (`58 px` in High Contrast) | `70 px` (`74 px` in High Contrast) |
 
+- **Vertical position (`CaptionPosition`):** `Low` (`low`, resting bottom `y = 1012`), `Default` (`default`, `y = 980`), or `Raised` (`raised`, `y = 936`).
+
 ### Stream Styling (`StreamStyling`)
 
 - **`Velvet` (`velvet`, default)** — Runs cues through [`CaptionNormalizer`](../client-tv/android/app/src/main/java/dev/bread/velvet/CaptionNormalizer.kt) to strip gaudy embedded stream paint (neon CEA-608/708 colors, opaque per-line black boxes, monospace/size jumps) while keeping real semantic structure:
   - True italic font (`NotoSans-MediumItalic.ttf`) and bold weights (`NotoSans-Bold.ttf`).
-  - Speaker labels (`#E9DABB` Quiet Champagne) and muted multi-speaker tinting (`#ECE6DC`, `#E9DABB`, `#C9D3D6`).
-  - Sound-effect / SDH cues (`#BDB6AB` slightly scaled down).
+  - Speaker labels (`#E9DABB` Quiet Champagne), muted multi-speaker tinting (`#ECE6DC`, `#E9DABB`, `#C9D3D6`), and sound-effect / SDH styling (`#BDB6AB` slightly scaled down) — toggleable via **Speaker & SFX styling** (`sub_speaker_sfx`, on by default).
   - CJK ruby annotations, line breaks, and top / bottom / positioned sign bands.
   - Bitmap subtitles (PGS / VobSub) tinted with a subtle warm-ivory `ColorMatrixColorFilter` so bright white Blu-ray bitmaps don't sear HDR scenes.
 - **`As authored` (`as_authored`)** — Preserves the stream's own colors, styling spans, and authored positions unchanged (useful for heavily styled anime ASS/SSA signs).
@@ -50,12 +58,12 @@ Captions never collide with the playback scrub bar, Projectionist Rail, or modal
 
 - **Brain subtitle proxy:** `POST /api/v1/subtitles/search` queries OpenSubtitles v3 (resolving IMDb IDs from the local catalog / TMDb when needed), ranks matches by language & filename overlap, and registers validated upstream URLs under opaque SHA-256 tokens served via `GET /api/v1/subtitles/file/{token}.{ext}` (auto-decompressing gzip and normalizing UTF-16 / Windows-1252 / Latin-1 to clean UTF-8).
 - **Automatic fallback & on-demand search:** When a stream has zero supported embedded tracks in the viewer's preferred language, Android automatically fetches online sidecar subtitles from Brain and attaches them via `MediaItem.SubtitleConfiguration` while preserving playback position and audio selection. Viewers can also trigger **Search online subtitles** from the Projectionist Rail at any time.
-- **Language-aware ranking:** Stremio scrapers preserve language markers from multi-line descriptions and `velvet-brain` penalizes explicitly foreign-only encodes (`-550`) when the viewer prefers another language, preventing Optical S/PDIF audio scoring from preferring Chinese-only encodes over Western English releases.
+- **Language-aware ranking:** Stremio scrapers preserve language markers from multi-line descriptions and `velvet-brain` penalizes explicitly foreign-only encodes (`-650`) when the viewer prefers another language, preventing Optical S/PDIF audio scoring from preferring Chinese-only encodes over Western English releases.
 
 ## Implementation Files
 
 - [`client-tv/android/app/src/main/java/dev/bread/velvet/TrackCatalog.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/TrackCatalog.kt) — ISO 639-1/2(B/T) + script normalization, Media3 `codecs` format detection, smart Remux sorting/disambiguation, Latin-safe sanitization, and `PlaybackTracksJson` serialization.
-- [`client-tv/android/app/src/main/java/dev/bread/velvet/CaptionConfig.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/CaptionConfig.kt) — Enums (`CaptionStyle`, `CaptionSize`, `StreamStyling`), `CaptionSafeRect`, and Projection Glass color/layout tokens.
+- [`client-tv/android/app/src/main/java/dev/bread/velvet/CaptionConfig.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/CaptionConfig.kt) — Enums (`CaptionStyle`, `CaptionSize`, `CaptionOpacity`, `CaptionPosition`, `StreamStyling`), `CaptionSafeRect`, and Projection Glass color/layout tokens.
 - [`client-tv/android/app/src/main/java/dev/bread/velvet/CaptionNormalizer.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/CaptionNormalizer.kt) — Semantic cue normalization, speaker-slot sampling, band resolution, and region merging.
 - [`client-tv/android/app/src/main/java/dev/bread/velvet/VelvetSubtitleView.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/VelvetSubtitleView.kt) — Native Canvas renderer, scrim/safe-rect animators, and bitmap ivory filter.
 - [`crates/velvet-brain/src/subtitles.rs`](../crates/velvet-brain/src/subtitles.rs) — Brain OpenSubtitles v3 search and UTF-8 normalizing subtitle file proxy.

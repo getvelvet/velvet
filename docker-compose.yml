@@ -30,10 +30,14 @@ services:
 
     # macOS / Windows Docker Desktop (no LAN multicast through the VM):
     # comment out `network_mode: host` above and use a port mapping instead.
-    # TVs then need the brain URL entered once (or sideloaded with it), and you
-    # should pin the advertised URL with VELVET_LAN_URL below.
+    # Provision each TV once over ADB (`velvet-brain tv sideload <tv-ip> --brain-url ...`),
+    # and pin the advertised URL with VELVET_LAN_URL below.
     # ports:
     #   - "7420:7420"
+    #
+    # Note: the slim container image does not bundle `yt-dlp`; inline trailers
+    # fall back to Piped/Invidious unless you run a native host install with
+    # `yt-dlp` on PATH.
 
     # Run as the owner of ./config and ./data. Override when your uid isn't 1000:
     #   VELVET_UID=$(id -u) VELVET_GID=$(id -g) docker compose up -d

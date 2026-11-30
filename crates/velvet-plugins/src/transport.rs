@@ -12,17 +12,51 @@ use futures::future::BoxFuture;
 use url::Url;
 use velvet_proto::net::is_public_ip;
 
+use crate::addons::{NetworkScope, scope_allows_ip};
+
 /// Maximum response body handed back to a plugin.
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// A fully authorized request (credentials already injected).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OutboundRequest {
     pub method: String,
     pub url: Url,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
     pub timeout: Duration,
+}
+
+/// Prints the origin and header names only: the path/query may carry an
+/// injected key or a custom addon's secret config, and header values may be
+/// credentials.
+impl std::fmt::Debug for OutboundRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboundRequest")
+            .field("method", &self.method)
+            .field("origin", &self.url.origin().ascii_serialization())
+            .field("headers", &self.headers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>())
+            .field("body_len", &self.body.as_ref().map(Vec::len))
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+/// Error text an addon transport returns when its DNS resolver refused every
+/// answer for the addon's network scope (a DNS-rebinding or split-horizon
+/// target), so callers can report "blocked" instead of a generic failure.
+pub const ADDON_POLICY_REFUSAL: &str = "address refused by the addon network policy";
+
+/// True when `err` or any of its sources is the scoped resolver's refusal.
+fn refused_by_policy(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(e) = current {
+        if e.to_string() == ADDON_POLICY_REFUSAL {
+            return true;
+        }
+        current = e.source();
+    }
+    false
 }
 
 #[derive(Debug, Clone, Default)]
@@ -36,6 +70,20 @@ pub struct OutboundResponse {
 /// supply a mock through [`crate::PluginHost::load_from_dir_with_transport`].
 pub trait HttpTransport: Send + Sync + 'static {
     fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>>;
+
+    /// Like [`HttpTransport::send`] but returns only the status and headers
+    /// (an empty body): used to read a redirect target without downloading
+    /// what an addon's playback endpoint might stream. The default sends
+    /// normally and discards the body.
+    fn send_headers_only(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let sent = self.send(req);
+        Box::pin(async move {
+            sent.await.map(|mut response| {
+                response.body = Vec::new();
+                response
+            })
+        })
+    }
 }
 
 /// Production transport: rustls reqwest client with a DNS resolver that
@@ -66,8 +114,36 @@ impl ReqwestTransport {
     }
 }
 
-impl HttpTransport for ReqwestTransport {
-    fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+impl ReqwestTransport {
+    /// Transport for user-configured Stremio addons under `scope`: DNS
+    /// answers are filtered by the scope (DNS-rebinding guard), proxies are
+    /// bypassed so the resolver is always the one deciding, and redirects are
+    /// only followed within the same origin (scheme, host and port).
+    pub fn for_addons(scope: NetworkScope) -> anyhow::Result<Self> {
+        Self::for_addons_with_lookup(scope, Arc::new(SystemLookup))
+    }
+
+    pub(crate) fn for_addons_with_lookup(scope: NetworkScope, lookup: Arc<dyn Lookup>) -> anyhow::Result<Self> {
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(3))
+            .dns_resolver(Arc::new(ScopedResolver { scope, lookup }))
+            .no_proxy()
+            .referer(false)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let allowed = attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|first| same_origin_hop_allowed(first, attempt.url(), attempt.previous().len()));
+                if allowed { attempt.follow() } else { attempt.stop() }
+            }))
+            .build()?;
+        Ok(Self { client })
+    }
+}
+
+impl ReqwestTransport {
+    fn start(&self, req: OutboundRequest) -> BoxFuture<'static, Result<reqwest::Response, String>> {
         let client = self.client.clone();
         Box::pin(async move {
             let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
@@ -78,14 +154,37 @@ impl HttpTransport for ReqwestTransport {
             if let Some(body) = req.body {
                 builder = builder.body(body);
             }
-            // Strip the URL from reqwest errors: it may carry an injected key.
-            let mut resp = builder.send().await.map_err(|e| e.without_url().to_string())?;
+            builder.send().await.map_err(|e| {
+                if refused_by_policy(&e) { ADDON_POLICY_REFUSAL.to_string() } else { e.without_url().to_string() }
+            })
+        })
+    }
+}
+
+fn response_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
+    resp.headers()
+        .iter()
+        .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string())))
+        .collect()
+}
+
+impl HttpTransport for ReqwestTransport {
+    fn send_headers_only(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let started = self.start(req);
+        Box::pin(async move {
+            // Dropping the response without reading it closes the body stream.
+            let resp = started.await?;
+            Ok(OutboundResponse { status: resp.status().as_u16(), headers: response_headers(&resp), body: Vec::new() })
+        })
+    }
+
+    fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        // Errors are URL-stripped in `start`: the URL may carry an injected key.
+        let started = self.start(req);
+        Box::pin(async move {
+            let mut resp = started.await?;
             let status = resp.status().as_u16();
-            let headers = resp
-                .headers()
-                .iter()
-                .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string())))
-                .collect();
+            let headers = response_headers(&resp);
             // Size the buffer once from Content-Length (capped) instead of
             // re-growing it chunk by chunk.
             let hint = resp.content_length().map_or(0, |n| n.min(MAX_RESPONSE_BYTES as u64) as usize);
@@ -124,6 +223,54 @@ pub(crate) fn redirect_hop_allowed(original: &Url, next: &Url, previous_hops: us
         && original.port_or_known_default() == next.port_or_known_default()
 }
 
+/// Addon redirects: within the hop budget, same scheme + host + port, no
+/// userinfo. Unlike [`redirect_hop_allowed`] this keeps `http` for
+/// private-network addons (the original URL already passed the scope check).
+pub(crate) fn same_origin_hop_allowed(original: &Url, next: &Url, previous_hops: usize) -> bool {
+    if previous_hops > MAX_REDIRECT_HOPS || !next.username().is_empty() || next.password().is_some() {
+        return false;
+    }
+    let host = |u: &Url| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+    original.scheme() == next.scheme()
+        && host(original).is_some()
+        && host(original) == host(next)
+        && original.port_or_known_default() == next.port_or_known_default()
+}
+
+/// Name lookup behind [`ScopedResolver`] (swappable in tests to simulate DNS
+/// rebinding without real DNS).
+pub(crate) trait Lookup: Send + Sync + 'static {
+    fn lookup(&self, host: String) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>>;
+}
+
+struct SystemLookup;
+
+impl Lookup for SystemLookup {
+    fn lookup(&self, host: String) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+        Box::pin(async move { Ok(tokio::net::lookup_host((host.as_str(), 0)).await?.collect()) })
+    }
+}
+
+/// Resolver that only returns addresses the addon's [`NetworkScope`] allows.
+struct ScopedResolver {
+    scope: NetworkScope,
+    lookup: Arc<dyn Lookup>,
+}
+
+impl reqwest::dns::Resolve for ScopedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let scope = self.scope;
+        let lookup = self.lookup.lookup(name.as_str().to_string());
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = lookup.await?.into_iter().filter(|a| scope_allows_ip(scope, a.ip())).collect();
+            if addrs.is_empty() {
+                return Err(ADDON_POLICY_REFUSAL.into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 struct PublicOnlyResolver;
 
 impl reqwest::dns::Resolve for PublicOnlyResolver {
@@ -146,31 +293,129 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
 mod tests {
     use super::*;
 
+    // Full IP-range classification lives in `velvet_proto::tests::shared_ssrf_vectors_match_is_public_ip`.
+
+    /// Minimal HTTP/1.1 server: answers each request with `respond(path)`.
+    async fn serve(respond: fn(&str, u16) -> String) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut len = 0;
+                    while !buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf[len..]).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => len += n,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..len]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let _ = socket.write_all(respond(&path, port).as_bytes()).await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    fn ok_json(path: &str, port: u16) -> String {
+        match path {
+            "/hop" => format!("HTTP/1.1 302 Found\r\nlocation: http://rebind.example.com:{port}/stream/movie/tt1.json\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+            "/cross" => "HTTP/1.1 302 Found\r\nlocation: http://other.example.com/x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(),
+            // Claims a huge body it never sends: only a headers-only read returns.
+            "/huge" => "HTTP/1.1 200 OK\r\ncontent-type: video/x-matroska\r\ncontent-length: 100000000\r\n\r\npartial".into(),
+            _ => "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".into(),
+        }
+    }
+
+    /// Resolves every name to loopback: simulates a DNS-rebinding attacker.
+    struct Rebind;
+
+    impl Lookup for Rebind {
+        fn lookup(&self, _host: String) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+            Box::pin(async { Ok(vec!["127.0.0.1:0".parse().unwrap()]) })
+        }
+    }
+
+    fn get(port: u16, path: &str) -> OutboundRequest {
+        OutboundRequest {
+            method: "GET".into(),
+            url: Url::parse(&format!("http://rebind.example.com:{port}{path}")).unwrap(),
+            headers: Vec::new(),
+            body: None,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn addon_transport_pins_dns_answers_to_the_scope() {
+        let (port, server) = serve(ok_json).await;
+        let public = ReqwestTransport::for_addons_with_lookup(NetworkScope::Public, Arc::new(Rebind)).unwrap();
+        let err = public.send(get(port, "/stream/movie/tt1.json")).await.unwrap_err();
+        assert_eq!(err, ADDON_POLICY_REFUSAL, "a rebinding answer is reported as a policy refusal");
+        let private = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        let resp = private.send(get(port, "/stream/movie/tt1.json")).await.unwrap();
+        assert_eq!((resp.status, resp.body.as_slice()), (200, &b"{}"[..]));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn addon_transport_follows_only_same_origin_redirects() {
+        let (port, server) = serve(ok_json).await;
+        let private = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        assert_eq!(private.send(get(port, "/hop")).await.unwrap().status, 200);
+        assert_eq!(private.send(get(port, "/cross")).await.unwrap().status, 302, "cross-origin redirect must stop");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn headers_only_reads_redirect_targets_without_downloading_bodies() {
+        let (port, server) = serve(ok_json).await;
+        let private = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        let redirect = private.send_headers_only(get(port, "/cross")).await.unwrap();
+        assert_eq!(redirect.status, 302, "a cross-origin redirect is returned, not followed");
+        assert!(redirect.headers.iter().any(|(k, v)| k == "location" && v == "http://other.example.com/x"));
+        let started = std::time::Instant::now();
+        let huge = private.send_headers_only(get(port, "/huge")).await.unwrap();
+        assert_eq!((huge.status, huge.body.len()), (200, 0));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(private.send(get(port, "/huge")).await.is_err(), "a full read of the truncated body fails");
+        server.abort();
+    }
+
     #[test]
-    fn private_ranges_rejected() {
-        for ip in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "192.168.1.10",
-            "172.16.0.1",
-            "169.254.169.254",
-            "100.100.1.1",
-            "192.0.0.1",
-            "240.0.0.1",
-            "::1",
-            "fe80::1",
-            "fd00::1",
-            "::ffff:127.0.0.1",
-            "::127.0.0.1",
-            "64:ff9b::1",
-            "2001:db8::1",
-            "0.0.0.0",
+    fn outbound_request_debug_hides_path_query_and_header_values() {
+        let req = OutboundRequest {
+            method: "GET".into(),
+            url: Url::parse("https://aio.example.com/stremio/SECRETBLOB/stream?apikey=KEY123").unwrap(),
+            headers: vec![("authorization".into(), "Bearer TOKEN456".into())],
+            body: Some(b"x".to_vec()),
+            timeout: Duration::from_secs(1),
+        };
+        let rendered = format!("{req:?}");
+        for secret in ["SECRETBLOB", "KEY123", "TOKEN456"] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+        assert!(rendered.contains("https://aio.example.com") && rendered.contains("authorization"));
+    }
+
+    #[test]
+    fn same_origin_hops_keep_scheme_host_and_port() {
+        let orig = Url::parse("http://192.168.1.20:8000/cfg/stream/movie/tt1.json").unwrap();
+        assert!(same_origin_hop_allowed(&orig, &Url::parse("http://192.168.1.20:8000/other").unwrap(), 1));
+        for bad in [
+            "https://192.168.1.20:8000/x",
+            "http://192.168.1.21:8000/x",
+            "http://192.168.1.20:8001/x",
+            "http://169.254.169.254/latest",
+            "http://u:p@192.168.1.20:8000/x",
         ] {
-            assert!(!is_public_ip(ip.parse().unwrap()), "{ip} must be rejected");
+            assert!(!same_origin_hop_allowed(&orig, &Url::parse(bad).unwrap(), 1), "{bad}");
         }
-        for ip in ["1.1.1.1", "104.16.0.1", "2606:4700::1111"] {
-            assert!(is_public_ip(ip.parse().unwrap()), "{ip} should be allowed");
-        }
+        assert!(!same_origin_hop_allowed(&orig, &orig, MAX_REDIRECT_HOPS + 1));
     }
 
     #[test]

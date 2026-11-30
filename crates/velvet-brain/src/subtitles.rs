@@ -383,11 +383,7 @@ impl SubtitleService {
         match url.host() {
             Some(url::Host::Domain(host)) => {
                 let h = host.trim_end_matches('.').to_ascii_lowercase();
-                !h.is_empty()
-                    && h != "localhost"
-                    && !h.ends_with(".localhost")
-                    && !h.ends_with(".local")
-                    && h.contains('.')
+                !h.is_empty() && !velvet_proto::net::is_local_hostname(&h)
             }
             _ => false,
         }

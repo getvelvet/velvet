@@ -284,10 +284,20 @@ pub const StreamCandidate = struct {
 pub const StreamResolveResponse = struct {
     elapsed_ms: u64 = 0,
     candidates: []StreamCandidate = &.{},
+    media_id: ?[]u8 = null,
+    title: ?[]u8 = null,
+    season: ?u16 = null,
+    episode: ?u16 = null,
+    request_id: ?u32 = null,
+    resolve_id: ?u64 = null,
+    unsolicited: ?bool = null,
+    close: bool = false,
 
     pub fn deinit(self: *StreamResolveResponse, allocator: std.mem.Allocator) void {
         for (self.candidates) |*c| c.deinit(allocator);
         if (self.candidates.len > 0) allocator.free(self.candidates);
+        if (self.media_id) |s| allocator.free(s);
+        if (self.title) |s| allocator.free(s);
     }
 };
 
@@ -1161,6 +1171,62 @@ pub const SeekStep = enum(u16) {
             .s30 => .s10,
         };
     }
+
+    /// Kodi-style progressive tap-skip ladder starting from this base seek step.
+    pub fn tapRungs(self: SeekStep) []const i32 {
+        return switch (self) {
+            .s10 => &[_]i32{ 10, 30, 60, 180, 300, 600, 1800 },
+            .s15 => &[_]i32{ 15, 30, 60, 180, 300, 600, 1800 },
+            .s30 => &[_]i32{ 30, 60, 180, 300, 600, 1800 },
+        };
+    }
+
+    pub fn ladderSummary(self: SeekStep) []const u8 {
+        return switch (self) {
+            .s10 => "10s · 30s · 1m · 3m · 5m · 10m · 30m",
+            .s15 => "15s · 30s · 1m · 3m · 5m · 10m · 30m",
+            .s30 => "30s · 1m · 3m · 5m · 10m · 30m",
+        };
+    }
+
+    /// Signed jump delta in seconds for signed tap index `step_idx` (0 = origin, ±1..N = rungs,
+    /// beyond ±N repeats the top 30m step: 1h, 1h 30m, ...).
+    pub fn tapDeltaSecs(self: SeekStep, step_idx: i32) i32 {
+        if (step_idx == 0) return 0;
+        const sign: i32 = if (step_idx < 0) -1 else 1;
+        const mag: u32 = @abs(step_idx);
+        const rungs = self.tapRungs();
+        const abs_delta: i32 = if (mag <= rungs.len)
+            rungs[mag - 1]
+        else blk: {
+            const extra: i64 = @as(i64, mag) - @as(i64, @intCast(rungs.len)) + 1;
+            const top: i64 = rungs[rungs.len - 1];
+            const clamped: i64 = @min(extra * top, 86_400);
+            break :blk @intCast(clamped);
+        };
+        return sign * abs_delta;
+    }
+
+    /// Formats a signed skip delta as e.g. "+15s", "-1m", "+3m", "+30m", "+1h", "+1h 30m", "0s".
+    /// Uses ASCII '-' so every glyph is guaranteed present in the baked atlas.
+    pub fn formatDelta(delta_secs: i32, buf: []u8) []const u8 {
+        if (delta_secs == 0) return "0s";
+        const sign: u8 = if (delta_secs < 0) '-' else '+';
+        const abs_s: u32 = @abs(delta_secs);
+        if (abs_s < 60) {
+            return std.fmt.bufPrint(buf, "{c}{d}s", .{ sign, abs_s }) catch "0s";
+        }
+        if (abs_s < 3600) {
+            const m = abs_s / 60;
+            const rem = abs_s % 60;
+            if (rem == 0) return std.fmt.bufPrint(buf, "{c}{d}m", .{ sign, m }) catch "0s";
+            return std.fmt.bufPrint(buf, "{c}{d}m {d}s", .{ sign, m, rem }) catch "0s";
+        }
+        const h = abs_s / 3600;
+        const m = (abs_s % 3600) / 60;
+        if (m == 0) return std.fmt.bufPrint(buf, "{c}{d}h", .{ sign, h }) catch "0s";
+        return std.fmt.bufPrint(buf, "{c}{d}h {d}m", .{ sign, h, m }) catch "0s";
+    }
 };
 
 pub const SubtitleDefaultMode = enum {
@@ -1476,6 +1542,15 @@ pub const PlaybackState = struct {
     external_msg_len: usize = 0,
     subtitle_tracks: []SubtitleTrackInfo = &.{},
     audio_tracks: []AudioTrackInfo = &.{},
+    // Progressive tap-to-skip (Kodi-style additive skip steps)
+    skip_active: bool = false,
+    skip_anchor_secs: f32 = 0.0,
+    skip_step_idx: i32 = 0,
+    skip_commit_timer: f32 = 0.0,
+    skip_linger_secs: f32 = 0.0,
+    skip_last_delta_secs: i32 = 0,
+    seek_settle_secs: f32 = 0.0,
+    seek_settle_target_secs: f32 = 0.0,
 
     pub fn title(self: *const PlaybackState) []const u8 {
         return self.title_buf[0..self.title_len];
@@ -1557,6 +1632,50 @@ pub const PlaybackState = struct {
         const n = utf8FloorLen(s, self.badge_buf.len);
         @memcpy(self.badge_buf[0..n], s[0..n]);
         self.badge_len = n;
+    }
+
+    pub fn clampPos(self: *const PlaybackState, secs: f32) f32 {
+        const non_neg = @max(0.0, secs);
+        return if (self.dur_secs > 0.0) @min(self.dur_secs, non_neg) else non_neg;
+    }
+
+    pub fn pendingDeltaSecs(self: *const PlaybackState, seek_step: SeekStep) i32 {
+        if (!self.skip_active) return 0;
+        return seek_step.tapDeltaSecs(self.skip_step_idx);
+    }
+
+    pub fn displayPosSecs(self: *const PlaybackState, seek_step: SeekStep) f32 {
+        if (self.skip_active) {
+            const delta: f32 = @floatFromInt(seek_step.tapDeltaSecs(self.skip_step_idx));
+            return self.clampPos(self.skip_anchor_secs + delta);
+        }
+        if (self.seek_settle_secs > 0.0) {
+            return self.clampPos(self.seek_settle_target_secs);
+        }
+        return self.pos_secs;
+    }
+
+    pub fn displayProgressFraction(self: *const PlaybackState, seek_step: SeekStep) f32 {
+        if (self.dur_secs <= 0.001) return 0.0;
+        return std.math.clamp(self.displayPosSecs(seek_step) / self.dur_secs, 0.0, 1.0);
+    }
+
+    pub fn displayRemainingMins(self: *const PlaybackState, seek_step: SeekStep) u16 {
+        const pos = self.displayPosSecs(seek_step);
+        if (self.dur_secs <= pos) return 0;
+        const rem_secs = self.dur_secs - pos;
+        return floatToIntClamped(u16, @ceil(rem_secs / 60.0)) orelse 0;
+    }
+
+    pub fn clearSkip(self: *PlaybackState) void {
+        self.skip_active = false;
+        self.skip_anchor_secs = 0.0;
+        self.skip_step_idx = 0;
+        self.skip_commit_timer = 0.0;
+        self.skip_linger_secs = 0.0;
+        self.skip_last_delta_secs = 0;
+        self.seek_settle_secs = 0.0;
+        self.seek_settle_target_secs = 0.0;
     }
 
     pub fn progressFraction(self: *const PlaybackState) f32 {

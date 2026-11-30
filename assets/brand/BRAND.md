@@ -1,6 +1,6 @@
 # Velvet Brand Identity — "The Parted Curtain"
 
-Approved brand system for **Velvet** (`brand/velvet-identity-neon` `c355cc8`), extending the v2 **"Projection Room x Monolith"** UI into a complete surface-level identity.
+Approved brand system for **Velvet**, extending the v2 **"Projection Room x Monolith"** UI into a complete surface-level identity.
 
 > This file is the approved identity record and asset inventory. The full cross-surface rules (palette scoping, type scale, materials, motion, surface playbooks and voice) live in [**docs/BRAND-LANGUAGE.md**](../../docs/BRAND-LANGUAGE.md).
 

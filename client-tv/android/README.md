@@ -6,11 +6,10 @@ It targets the Insignia Fire TV (`AFTDCT31`, Fire OS 7 / API 28, 32-bit `armeabi
 
 ## Build
 
-You need JDK 17, `platforms;android-34`, `build-tools;34.0.0` and `ndk;27.2.12479018`.
+You need JDK 17 (set `JAVA_HOME` if `java` on your `PATH` is not JDK 17), `platforms;android-34`, `build-tools;34.0.0` and `ndk;27.2.12479018`.
 
 ```bash
-export JAVA_HOME=$(mise where java@temurin-17.0.21+9)
-export ANDROID_HOME=$HOME/Android/Sdk
+export ANDROID_HOME=$HOME/Android/Sdk          # Linux (macOS: $HOME/Library/Android/sdk)
 cd client-tv/android
 ./gradlew assembleRelease      # app/build/outputs/apk/release/app-release.apk (R8 + resource shrink)
 ./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
@@ -24,6 +23,14 @@ cd client-tv/android
 To bundle the engine, copy it into `app/src/main/jniLibs/{armeabi-v7a,arm64-v8a}/libvelvet_engine.so` (`scripts/build-all.sh` does this). Those files are gitignored.
 
 The standalone boot test runs the real activity under Robolectric at API 28 against a fake brain, and writes frames of the fallback screen to `app/build/reports/velvet-frames/`.
+
+## Device profiles
+
+The Insignia Fire TV and Chromecast presets report 4K at 65 Mbps and default to optical SPDIF. At launch on other devices, Velvet probes the available decoders and uses the highest valid physical resolution Android reports for the attached display. That includes supported modes, so a box with a 1080p interface can still report 4K to the Brain for stream ranking.
+
+The ranking bitrate cap is 65 Mbps at 2160p and above, 25 Mbps below 1080p, and 40 Mbps in between. If Android reports no usable mode, Velvet falls back to 1920×1080 at 40 Mbps. The result depends on the modes exposed by the TV or HDMI connection.
+
+Unknown hardware defaults to stereo PCM. Change audio output in Settings or pass `audio_output` when provisioning.
 
 ## Point it at a brain
 
@@ -48,8 +55,6 @@ adb shell am broadcast -a dev.bread.velvet.ACTION_PROVISION -n dev.bread.velvet/
 ```
 
 The URL is remembered. An explicit URL always wins: discovery never replaces it. Without one, a release build relies on discovery, or on the build-time default. That default is `http://127.0.0.1:7420`, which pairs with `adb reverse tcp:7420 tcp:7420`; override it with `-PvelvetBrainUrl=...`. A loopback URL saved before discovery existed counts as unconfigured.
-
-Audio output comes from the device preset: both target devices default to optical SPDIF, and unknown hardware gets stereo PCM. `audio_output` overrides it.
 
 ### Provisioning
 
@@ -208,10 +213,10 @@ JNI strings are *modified* UTF-8. Emoji and other characters outside the BMP arr
 
 - `nativeSetHomeJson` gets a raw `HomeSnapshot`.
 - Search results arrive through the same call, as an extra poster rail with `id` and `section` both `"search"`. It's **first** only when the results are new, so that's your cue to move focus there. On later home refreshes it goes last. Home clears it, and so does `{"cmd":"search","query":""}`.
-- Every `fetch_streams` you don't cancel gets an answer. If the lookup fails or finds nothing, it's `{"media_id":…,"elapsed_ms":0,"candidates":[]}`. Back while it's loading is forwarded to you and the late answer is dropped. If something else cancels the lookup (Home or a phone-remote play), the shell sends you Back to close the picker. If it's cancelled because playback is being stopped, no Back is sent: close a picker over video yourself when playback stops.
-- While a feature plays, the shell resolves sources for **that** title and episode, whatever `fetch_streams` names.
-- `nativeSetStreamsJson` gets a `StreamResolveResponse`. A candidate with no `direct_url` gets a `velvet-stream:<id>` placeholder, so echo `direct_url` back as `play_stream.url` and the shell does the rest. `stream_id` works too.
-- The shell also sends streams JSON without being asked when `play_media` finds candidates but nothing to auto-play.
+- Every `fetch_streams` you don't cancel gets an answer echoing its optional `request_id`. If the lookup fails or finds nothing, it's `{"media_id":…,"unsolicited":false,"elapsed_ms":0,"candidates":[]}` (with optional `title`, `season`, `episode`, `request_id`). Back while it's loading, Home, or a phone-remote play that cancels an open/loading picker sends an idempotent `{"close":true}` payload through `nativeSetStreamsJson` and drops the late answer. If it's cancelled because playback is being stopped, no close payload is sent: close a picker over video yourself when playback stops.
+- While a feature plays, the shell resolves sources for **that** title and episode, whatever `fetch_streams` names, and includes the authoritative `media_id`, `title`, `season` and `episode` in the reply.
+- `nativeSetStreamsJson` gets a `StreamResolveResponse` enriched with optional target and correlation fields (`media_id`, `title`, `season`, `episode`, `request_id`, `resolve_id`, `unsolicited`) or `{"close":true}`. A candidate with no `direct_url` gets a `velvet-stream:<id>` placeholder, so echo `direct_url` back as `play_stream.url` (along with `resolve_id` when present) and the shell does the rest. `stream_id` works too.
+- The shell also sends streams JSON with `"unsolicited": true` when `play_media` finds candidates but nothing to auto-play.
 
 ### Discovery, feeds and series
 

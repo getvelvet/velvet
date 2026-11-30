@@ -78,6 +78,24 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnDpad(
     engine.velvet_on_dpad(action_code);
 }
 
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnDpadEx(
+    _: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    action_code: jni.jint,
+    is_repeat: jni.jboolean,
+) callconv(.C) void {
+    engine.velvet_on_dpad_ex(action_code, is_repeat != 0);
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnSeekInput(
+    _: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    direction: jni.jint,
+    is_repeat: jni.jboolean,
+) callconv(.C) void {
+    engine.velvet_on_seek_input(direction, is_repeat != 0);
+}
+
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetHomeJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,

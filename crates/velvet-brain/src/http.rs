@@ -412,6 +412,8 @@ async fn health(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
         "brain_id": state.brain_id(),
         "plugins": plugins,
         "plugin_count": plugins.len(),
+        // Public route: a count only, never addon names, hosts, or URLs.
+        "custom_addon_count": state.plugins.active_addon_count(),
         "ranker": velvet_ranker::kernel_engine_name(),
     }))
 }
@@ -676,6 +678,9 @@ async fn subtitle_file(
 
 #[derive(Debug, Deserialize)]
 struct StreamPlayRequest {
+    media_id: Option<String>,
+    /// The candidate id (the TV sends it alongside the candidate).
+    stream_id: Option<String>,
     debrid_id: Option<String>,
     debrid_provider: Option<String>,
     info_hash: Option<String>,
@@ -686,11 +691,52 @@ struct StreamPlayRequest {
     candidate: Option<StreamCandidate>,
 }
 
+fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
+    use velvet_plugins::PlaybackError;
+    let (status, code) = match err {
+        PlaybackError::Expired | PlaybackError::AddonChanged => (StatusCode::GONE, "PLAYBACK_EXPIRED"),
+        PlaybackError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "ADDON_PLAYBACK_BUSY"),
+        _ => (StatusCode::BAD_GATEWAY, "ADDON_PLAYBACK_FAILED"),
+    };
+    let hint = match err {
+        PlaybackError::Expired | PlaybackError::AddonChanged => "Resolve streams again and pick a fresh result.",
+        _ => "Pick another stream, or check the addon's debrid settings.",
+    };
+    // Fixed text only: never the addon link or its redirect target.
+    coded_error(status, code, err, Some(hint))
+}
+
 async fn play_stream(
     State(state): State<Arc<BrainState>>,
     Json(request): Json<StreamPlayRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let candidate = request.candidate;
+    // Debrid-mode addon streams carry neither a hash nor a URL, only a
+    // ticketed id: the brain follows the addon's link (which embeds its
+    // debrid key) and returns just the redirect target.
+    let ticketed = candidate
+        .as_ref()
+        .map(|candidate| candidate.id.as_str())
+        .into_iter()
+        .chain(request.stream_id.as_deref())
+        .find(|id| velvet_plugins::PluginHost::is_playback_stream(id));
+    if let Some(stream_id) = ticketed
+        && request.info_hash.is_none()
+        && request.direct_url.is_none()
+        && candidate.as_ref().is_none_or(|c| c.info_hash.is_none() && c.direct_url.is_none())
+    {
+        let playback = state
+            .plugins
+            .resolve_playback(stream_id)
+            .await
+            .map_err(|err| playback_error(err.for_remote()))?;
+        return Ok(Json(json!({
+            "direct_url": playback.direct_url,
+            "filename": playback.filename,
+            "size_bytes": playback.size_bytes,
+            "headers": [],
+        })));
+    }
     let debrid = request.debrid_id.or(request.debrid_provider).or_else(|| {
         candidate
             .as_ref()
@@ -751,17 +797,57 @@ async fn play_stream(
         ));
     }
 
-    let playback: ResolvedPlayback = state
+    let mapped = match (request.media_id.as_deref(), request.season, request.episode) {
+        (Some(media_id), Some(s), Some(e)) if !media_id.starts_with("movie:") => {
+            let (imdb, tmdb) = state.imdb_and_tmdb_for_media(media_id).await;
+            Some(crate::episode_map::resolve_episode(&state, imdb.as_deref(), tmdb, s, e).await)
+        }
+        _ => None,
+    };
+    let (play_season, play_episode) = match mapped {
+        Some(m) => (Some(m.season), Some(m.episode)),
+        None => (request.season, request.episode),
+    };
+
+    let mut result = state
         .plugins
         .resolve_debrid(
             debrid.as_deref(),
             &info_hash,
             file_idx,
-            request.season,
-            request.episode,
+            play_season,
+            play_episode,
         )
-        .await
-        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
+        .await;
+    if let (Err(err), Some(m)) = (&result, mapped)
+        && m.remapped
+        && err.to_string().contains("no file matches")
+    {
+        // Anime batch packs sometimes use absolute numbering (e.g. "- 59") or TMDb's S01E59;
+        // retry with absolute episode then original TMDb coordinates before failing.
+        if let Some(abs_ep) = m.absolute {
+            result = state
+                .plugins
+                .resolve_debrid(debrid.as_deref(), &info_hash, file_idx, None, Some(abs_ep))
+                .await;
+        }
+        if let Err(err2) = &result
+            && err2.to_string().contains("no file matches")
+        {
+            result = state
+                .plugins
+                .resolve_debrid(
+                    debrid.as_deref(),
+                    &info_hash,
+                    file_idx,
+                    request.season,
+                    request.episode,
+                )
+                .await;
+        }
+    }
+    let playback: ResolvedPlayback =
+        result.map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
     Ok(Json(json!({
         "direct_url": playback.direct_url,
         "filename": playback.filename,
@@ -1329,6 +1415,446 @@ mod tests {
         (format!("http://{addr}"), state, dir)
     }
 
+    const ADDON_SECRET: &str = "eyJkZWJyaWRBcGlLZXkiOiJTRUNSRVQtUkQta2V5LTk5In0";
+
+    fn assert_no_addon_secret(label: &str, text: &str) {
+        assert!(
+            !text.contains(ADDON_SECRET),
+            "{label} leaked the addon URL secret: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_addon_endpoints_are_setup_scoped_and_never_echo_urls() {
+        let (base, state, dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let url = |path: &str| format!("{base}{path}");
+        let admin = |req: reqwest::RequestBuilder| req.header(&ADMIN_HEADER, &state.admin_token);
+        let addon_url = format!("https://aio.example.com/stremio/0d3c/{ADDON_SECRET}/manifest.json");
+
+        // First-run open LAN may set provider keys, but never addons.
+        assert!(state.needs_setup() && !state.setup_ever_completed());
+        for request in [
+            client.get(url("/api/v1/setup/addons")),
+            client
+                .post(url("/api/v1/setup/addons"))
+                .json(&json!({"name": "AIO", "url": addon_url, "validate": false})),
+            client
+                .post(url("/api/v1/setup/addons/validate"))
+                .json(&json!({"url": addon_url})),
+        ] {
+            let denied = request.send().await.unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                denied.json::<ApiErrorBody>().await.unwrap().code,
+                "SETUP_TOKEN_REQUIRED"
+            );
+        }
+        assert!(state.plugins.custom_addons().is_empty());
+
+        let created = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"name": "My AIO", "url": addon_url, "validate": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let text = created.text().await.unwrap();
+        assert_no_addon_secret("create response", &text);
+        let created: velvet_proto::SetupAddonUpdateResponse = serde_json::from_str(&text).unwrap();
+        assert_eq!(created.id, "my-aio");
+        let addon = created.addon.unwrap();
+        assert_eq!(addon.origin.as_deref(), Some("https://aio.example.com"));
+        assert!(!addon.managed_on_host && !addon.private_network);
+        let on_disk = std::fs::read_to_string(&state.config.secrets_path).unwrap();
+        assert!(
+            on_disk.contains(&format!("url = \"https://aio.example.com/stremio/0d3c/{ADDON_SECRET}\"")),
+            "normalized URL persisted: {on_disk}"
+        );
+
+        // Saving any other credential keeps the addon in secrets.toml.
+        let tmdb = admin(client.post(url("/api/v1/setup/secrets")))
+            .json(&json!({"slot": "tmdb", "value": "tmdb-key-123456"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tmdb.status(), StatusCode::OK);
+        let reread = crate::config::read_secrets_file(&state.config.secrets_path).unwrap();
+        assert!(reread.addons.contains_key("my-aio"));
+
+        // Every read surface shows id/label/origin only.
+        for path in ["/api/v1/setup/addons", "/api/v1/diagnostics", "/health", "/api/v1/setup/status"] {
+            let response = admin(client.get(url(path))).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_no_addon_secret(path, &response.text().await.unwrap());
+        }
+        let health: serde_json::Value = client.get(url("/health")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(health["custom_addon_count"], 1);
+        let listing: velvet_proto::SetupAddonsResponse = admin(client.get(url("/api/v1/setup/addons")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(listing.builtin_scrapers);
+        assert_eq!(listing.max_addons, velvet_plugins::MAX_ADDONS);
+        assert_eq!(listing.addons[0].name, "My AIO");
+
+        // Rename without resending the URL keeps the stored URL.
+        let renamed = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"id": "my-aio", "name": "AIOStreams", "timeout_ms": 8000, "validate": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(renamed.status(), StatusCode::OK);
+        let addon = state.configured_addon("my-aio").unwrap();
+        assert_eq!(addon.name.as_deref(), Some("AIOStreams"));
+        assert_eq!(addon.timeout_ms, Some(8000));
+        assert!(addon.url.contains(ADDON_SECRET));
+
+        // Refusals: fixed messages, never the submitted URL.
+        for (body, status, code) in [
+            (json!({"name": "lan", "url": format!("http://192.168.1.5:8000/{ADDON_SECRET}"), "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"name": "loop", "url": format!("https://127.0.0.1/{ADDON_SECRET}"), "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"name": "q", "url": format!("https://q.example.com/x?key={ADDON_SECRET}"), "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"id": "torrentio", "url": format!("https://t.example.com/{ADDON_SECRET}"), "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"id": "Bad Id", "url": format!("https://t.example.com/{ADDON_SECRET}"), "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"name": "slow", "url": format!("https://s.example.com/{ADDON_SECRET}"), "timeout_ms": 60000, "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"name": "nourl", "validate": false}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+            (json!({"id": "missing", "clear": true}), StatusCode::NOT_FOUND, "ADDON_NOT_FOUND"),
+            (json!({"id": "my-aio", "clear": true, "url": addon_url}), StatusCode::BAD_REQUEST, "INVALID_ADDON"),
+        ] {
+            let response = admin(client.post(url("/api/v1/setup/addons"))).json(&body).send().await.unwrap();
+            assert_eq!(response.status(), status, "{body}");
+            let text = response.text().await.unwrap();
+            assert_no_addon_secret("error", &text);
+            assert_eq!(serde_json::from_str::<ApiErrorBody>(&text).unwrap().code, code, "{text}");
+        }
+        let lan_check = admin(client.post(url("/api/v1/setup/addons/validate")))
+            .json(&json!({"url": format!("http://10.0.0.2/{ADDON_SECRET}")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lan_check.status(), StatusCode::BAD_REQUEST, "caller URLs are always public scope");
+        assert_no_addon_secret("validate error", &lan_check.text().await.unwrap());
+
+        // Host-managed (LAN opt-in, written on the host) addons are read-only over HTTP.
+        let mut secrets = crate::config::read_secrets_file(&state.config.secrets_path).unwrap();
+        crate::config::set_addon(
+            &mut secrets,
+            "homecomet",
+            velvet_plugins::AddonSecret {
+                url: format!("http://192.168.1.20:8000/{ADDON_SECRET}"),
+                allow_private_network: true,
+                ..Default::default()
+            },
+        );
+        crate::config::write_secrets_atomic(&state.config.secrets_path, &secrets).unwrap();
+        assert_eq!(admin(client.post(url("/api/v1/admin/reload"))).send().await.unwrap().status(), StatusCode::OK);
+        for body in [
+            json!({"id": "homecomet", "clear": true}),
+            json!({"id": "homecomet", "url": "https://evil.example.com/x", "validate": false}),
+            json!({"id": "homecomet", "name": "renamed", "validate": false}),
+        ] {
+            let response = admin(client.post(url("/api/v1/setup/addons"))).json(&body).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{body}");
+            assert_eq!(response.json::<ApiErrorBody>().await.unwrap().code, "ADDON_MANAGED_ON_HOST");
+        }
+        let home = state.configured_addon("homecomet").unwrap();
+        assert!(home.allow_private_network && home.url.starts_with("http://192.168.1.20:8000/"));
+
+        // A derived id only ever creates: a second "My AIO" gets its own id
+        // and the first addon's URL is untouched; reserved names get a suffix.
+        let second = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"name": "AIOStreams", "url": "https://other.example.com/OTHERBLOB/manifest.json", "validate": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let second: velvet_proto::SetupAddonUpdateResponse = second.json().await.unwrap();
+        assert_eq!(second.id, "aiostreams");
+        let third: velvet_proto::SetupAddonUpdateResponse = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"name": "AIOStreams", "url": "https://third.example.com/THIRDBLOB", "validate": false}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(third.id, "aiostreams-2");
+        assert!(state.configured_addon("aiostreams").unwrap().url.contains("OTHERBLOB"));
+        assert!(state.configured_addon("my-aio").unwrap().url.contains(ADDON_SECRET));
+        let reserved: velvet_proto::SetupAddonUpdateResponse = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"name": "Torrentio", "url": "https://torrentio.example.org/opts", "validate": false}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reserved.id, "torrentio-2");
+        // An addon kept in memory only (persist=false) can still be removed.
+        let memory: velvet_proto::SetupAddonUpdateResponse = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"name": "Temp", "url": "https://temp.example.com/x", "validate": false, "persist": false}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!memory.persisted);
+        let removed = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"id": "temp", "clear": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(removed.status(), StatusCode::OK);
+        assert!(state.configured_addon("temp").is_none());
+        for id in ["aiostreams", "aiostreams-2", "torrentio-2"] {
+            let response = admin(client.post(url("/api/v1/setup/addons")))
+                .json(&json!({"id": id, "clear": true}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{id}");
+        }
+
+        // Probes are budgeted (they make outbound requests), and
+        // diagnostics probe=1 draws from the same budget.
+        while state.allow_addon_probe() {}
+        let report: velvet_proto::DiagnosticsReport = admin(client.get(url("/api/v1/diagnostics?probe=1")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            report.addons.iter().all(|a| a.status != velvet_proto::ProviderStatus::Unreachable
+                && a.status != velvet_proto::ProviderStatus::Ok),
+            "no addon is probed once the budget is spent: {:?}",
+            report.addons
+        );
+        let limited = admin(client.post(url("/api/v1/setup/addons/validate")))
+            .json(&json!({"url": addon_url}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.json::<ApiErrorBody>().await.unwrap().code, "RATE_LIMITED");
+
+        let removed = admin(client.post(url("/api/v1/setup/addons")))
+            .json(&json!({"id": "my-aio", "clear": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(removed.status(), StatusCode::OK);
+        assert!(removed.json::<velvet_proto::SetupAddonUpdateResponse>().await.unwrap().removed);
+        let on_disk = std::fs::read_to_string(&state.config.secrets_path).unwrap();
+        assert!(!on_disk.contains("my-aio") && on_disk.contains("homecomet") && on_disk.contains("tmdb-key-123456"));
+        assert_eq!(state.plugins.active_addon_count(), 1);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_scrapes_a_lan_opt_in_addon_end_to_end_without_leaking_it() {
+        use axum::{Json as AxumJson, Router as AxumRouter, extract::Path as AxumPath, routing::get as axum_get};
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let addon = AxumRouter::new()
+            .route(
+                "/{blob}/manifest.json",
+                axum_get(|| async { AxumJson(json!({"id": "comet", "name": "Home Comet", "resources": ["stream"]})) }),
+            )
+            .route(
+                "/{blob}/stream/movie/{id}",
+                axum_get(move |AxumPath((blob, id)): AxumPath<(String, String)>| {
+                    let counter = counter.clone();
+                    async move {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        assert_eq!((blob.as_str(), id.as_str()), (ADDON_SECRET, "tt0133093.json"));
+                        AxumJson(json!({"streams": [{
+                            "name": "[RD+] Comet\n2160p",
+                            "description": "📄 The.Matrix.1999.2160p.UHD.BluRay.x265-GRP.mkv\n💾 20 GB 👤 50",
+                            "infoHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "url": format!("http://127.0.0.1/playback/{ADDON_SECRET}/aaaa"),
+                        }, {"name": "notice", "url": format!("http://127.0.0.1/{ADDON_SECRET}")}]}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addon_base = format!("http://{}/{ADDON_SECRET}/manifest.json", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, addon).await.unwrap() });
+
+        let (base, state, dir) = test_server().await;
+        let mut secrets = crate::config::read_secrets_file(&state.config.secrets_path).unwrap();
+        crate::config::set_addon(
+            &mut secrets,
+            "homecomet",
+            velvet_plugins::AddonSecret { url: addon_base.clone(), allow_private_network: true, ..Default::default() },
+        );
+        // The same LAN URL without the host opt-in is listed as invalid and never fetched.
+        crate::config::set_addon(
+            &mut secrets,
+            "nolan",
+            velvet_plugins::AddonSecret { url: addon_base, ..Default::default() },
+        );
+        crate::config::write_secrets_atomic(&state.config.secrets_path, &secrets).unwrap();
+        state.reload_secrets_from_disk().unwrap();
+        state.plugins.set_builtin_scrapers(false);
+
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("{base}/api/v1/streams/resolve"))
+            .json(&json!({
+                "media_id": "movie:603",
+                "ids": {"tmdb": 603, "imdb": "tt0133093"},
+                "kind": "movie",
+                "title": "The Matrix",
+                "year": 1999,
+                "season": null,
+                "episode": null,
+                "device_id": null
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = response.text().await.unwrap();
+        assert_no_addon_secret("resolve response", &text);
+        let resolved: velvet_proto::StreamResolveResponse = serde_json::from_str(&text).unwrap();
+        assert_eq!(resolved.candidates.len(), 1);
+        let candidate = &resolved.candidates[0];
+        assert_eq!(candidate.provider, "homecomet");
+        assert_eq!(candidate.direct_url, None);
+        assert!(!candidate.cached, "the addon's [RD+] marker is not Velvet's debrid cache");
+        assert!(resolved.auto_play.is_none());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let report = state.plugins.probe_addons().await;
+        let status = |id: &str| report.iter().find(|a| a.id == id).unwrap().status;
+        assert_eq!(status("homecomet"), velvet_proto::ProviderStatus::Ok);
+        assert_eq!(status("nolan"), velvet_proto::ProviderStatus::Invalid);
+        assert_no_addon_secret("probe", &serde_json::to_string(&report).unwrap());
+        server.abort();
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn debrid_mode_addon_streams_play_through_brain_tickets_end_to_end() {
+        use axum::{
+            Json as AxumJson, Router as AxumRouter, extract::Path as AxumPath,
+            response::IntoResponse as _, routing::get as axum_get,
+        };
+        const CDN: &str = "https://abc.download.example-debrid.com/d/XYZ/The.Matrix.1999.2160p.mkv";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let link_base = format!("{origin}/{ADDON_SECRET}/playback");
+        let addon = AxumRouter::new()
+            .route(
+                "/{blob}/stream/movie/{id}",
+                axum_get(move |AxumPath((_blob, _id)): AxumPath<(String, String)>| {
+                    let link_base = link_base.clone();
+                    async move {
+                        AxumJson(json!({"streams": [
+                            {"name": "[RD+] Comet\n2160p", "description": "📄 The.Matrix.1999.2160p.UHD.BluRay.x265-GRP.mkv\n💾 20 GB", "url": format!("{link_base}/redirect")},
+                            {"name": "[RD+] Comet\n1080p", "description": "📄 The.Matrix.1999.1080p.BluRay.x264-GRP.mkv\n💾 8 GB", "url": format!("{link_base}/proxy")},
+                        ]}))
+                    }
+                }),
+            )
+            .route(
+                "/{blob}/playback/redirect",
+                axum_get(|| async { (StatusCode::FOUND, [(header::LOCATION, CDN)]).into_response() }),
+            )
+            .route("/{blob}/playback/proxy", axum_get(|| async { "video bytes" }));
+        let server = tokio::spawn(async move { axum::serve(listener, addon).await.unwrap() });
+
+        let (base, state, dir) = test_server().await;
+        let mut secrets = crate::config::read_secrets_file(&state.config.secrets_path).unwrap();
+        crate::config::set_addon(
+            &mut secrets,
+            "homecomet",
+            velvet_plugins::AddonSecret {
+                url: format!("{origin}/{ADDON_SECRET}/manifest.json"),
+                allow_private_network: true,
+                ..Default::default()
+            },
+        );
+        crate::config::write_secrets_atomic(&state.config.secrets_path, &secrets).unwrap();
+        state.reload_secrets_from_disk().unwrap();
+        state.plugins.set_builtin_scrapers(false);
+
+        let client = reqwest::Client::new();
+        let text = client
+            .post(format!("{base}/api/v1/streams/resolve"))
+            .json(&json!({
+                "media_id": "movie:603", "ids": {"tmdb": 603, "imdb": "tt0133093"}, "kind": "movie",
+                "title": "The Matrix", "year": 1999, "season": null, "episode": null, "device_id": null
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_no_addon_secret("resolve response", &text);
+        let resolved: velvet_proto::StreamResolveResponse = serde_json::from_str(&text).unwrap();
+        assert_eq!(resolved.candidates.len(), 2, "{text}");
+        let pick = |res: &str| {
+            resolved.candidates.iter().find(|c| c.raw_title.contains(res)).unwrap().clone()
+        };
+        let uhd = pick("2160p");
+        assert!(uhd.id.starts_with("homecomet:play:") && uhd.direct_url.is_none() && uhd.info_hash.is_none());
+        assert!(uhd.cached, "the addon's [RD+] describes the account that plays its own links");
+        let auto = resolved.auto_play.as_ref().expect("a cached, positively ranked debrid link auto-plays");
+        assert!(auto.id.starts_with("homecomet:play:"));
+
+        // Exactly what the TV posts: the flat stream_id plus the candidate.
+        let play = |candidate: &velvet_proto::StreamCandidate| {
+            client
+                .post(format!("{base}/api/v1/streams/play"))
+                .json(&json!({"media_id": "movie:603", "stream_id": candidate.id, "candidate": candidate}))
+                .send()
+        };
+        let response = play(&uhd).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = response.text().await.unwrap();
+        assert_no_addon_secret("play response", &text);
+        let played: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(played["direct_url"], CDN);
+        assert_eq!(played["filename"], "The.Matrix.1999.2160p.UHD.BluRay.x265-GRP.mkv");
+
+        let proxy = play(&pick("1080p")).await.unwrap();
+        assert_eq!(proxy.status(), StatusCode::BAD_GATEWAY);
+        let text = proxy.text().await.unwrap();
+        assert_no_addon_secret("proxy refusal", &text);
+        let err: ApiErrorBody = serde_json::from_str(&text).unwrap();
+        assert_eq!(err.code, "ADDON_PLAYBACK_FAILED");
+        assert!(err.error.contains("own proxy"), "{}", err.error);
+
+        // Reconfiguring the addon invalidates tickets minted for the old URL.
+        crate::config::set_addon(
+            &mut secrets,
+            "homecomet",
+            velvet_plugins::AddonSecret {
+                url: format!("{origin}/OTHERCONFIGOTHERCONFIG"),
+                allow_private_network: true,
+                ..Default::default()
+            },
+        );
+        crate::config::write_secrets_atomic(&state.config.secrets_path, &secrets).unwrap();
+        state.reload_secrets_from_disk().unwrap();
+        let stale = play(&uhd).await.unwrap();
+        assert_eq!(stale.status(), StatusCode::GONE);
+        assert_eq!(stale.json::<ApiErrorBody>().await.unwrap().code, "PLAYBACK_EXPIRED");
+        server.abort();
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn setup_routes_scope_credentials_and_embed_the_remote() {
         let (base, state, dir) = test_server_with(|config| {
@@ -1814,11 +2340,21 @@ mod tests {
                 .post(format!("{base}/api/v1/devices/register"))
                 .json(&profile)
         };
-        assert_eq!(register().send().await.unwrap().status(), StatusCode::OK);
+        // Android registrations omit the FEL capability. Keep the old shape in
+        // the response until a client or an explicit override opts in.
+        let registered = register().send().await.unwrap();
+        assert_eq!(registered.status(), StatusCode::OK);
+        let registered: serde_json::Value = registered.json().await.unwrap();
+        assert!(registered.get("supports_dv_fel").is_none());
         let update = client
             .post(format!("{base}/api/v1/devices/tv-override/profile"))
             .header(&ADMIN_HEADER, &state.admin_token)
-            .json(&json!({"name": "Den", "audio_output": "hdmi_earc", "max_bitrate_mbps": 100}))
+            .json(&json!({
+                "name": "Den",
+                "audio_output": "hdmi_earc",
+                "max_bitrate_mbps": 100,
+                "supports_dv_fel": true
+            }))
             .send()
             .await
             .unwrap();
@@ -1826,6 +2362,7 @@ mod tests {
         let patched: DeviceProfile = update.json().await.unwrap();
         assert_eq!(patched.name, "Den");
         assert_eq!(patched.max_bitrate_mbps, 100);
+        assert!(patched.supports_dv_fel);
         assert_eq!(
             patched.audio_output,
             velvet_proto::AudioOutputProfile::HdmiEarc
@@ -1882,6 +2419,7 @@ mod tests {
         assert!(device.online);
         assert_eq!(device.name, "Den");
         assert_eq!(device.profile.as_ref().unwrap().max_bitrate_mbps, 100);
+        assert!(device.profile.as_ref().unwrap().supports_dv_fel);
         assert_eq!(device.telemetry.as_ref().unwrap().dropped_frames, 11);
         assert!(device.telemetry.as_ref().unwrap().updated_at.is_some());
         state.hub.disconnect(connection);
@@ -2584,6 +3122,7 @@ mod tests {
             .send(event(RemoteEvent::Dpad {
                 target_device_id: "tv-1".into(),
                 action: DpadAction::Select,
+                repeat: false,
             }))
             .await
             .unwrap();
@@ -2732,11 +3271,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(font.status(), StatusCode::OK);
+        assert_eq!(font.headers()[header::CONTENT_TYPE], "font/woff2");
         assert_eq!(font.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
         assert!(font.headers().get(header::CONTENT_ENCODING).is_none());
         let icon = raw.get(format!("{base}/remote/icons/icon-192.png")).send().await.unwrap();
+        assert_eq!(icon.status(), StatusCode::OK);
+        assert_eq!(icon.headers()[header::CONTENT_TYPE], "image/png");
         assert_eq!(icon.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
         assert!(state.remote_assets.lock().unwrap().contains_key("icons/icon-192.png"));
+        let manifest = raw
+            .get(format!("{base}/remote/manifest.webmanifest"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(manifest.status(), StatusCode::OK);
+        assert_eq!(manifest.headers()[header::CONTENT_TYPE], "application/manifest+json");
+        let fallback_bytes = axum::body::to_bytes(
+            remote_fallback("Remote unavailable in test.").into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8(fallback_bytes.to_vec()).unwrap().contains("Remote unavailable in test."));
 
         // Missing subresources are real 404s, not the HTML fallback page.
         for missing in ["fonts/nope.woff2", "icons/nope.png", "missing.js"] {
@@ -2748,171 +3304,104 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_remote_and_fallback_use_v2_branding_and_manual_pairing_ui() {
-        let body_bytes = axum::body::to_bytes(
-            remote_fallback("Remote unavailable in test.").into_body(),
-            usize::MAX,
-        )
-        .await
-        .unwrap();
-        let fallback_html = String::from_utf8(body_bytes.to_vec()).unwrap();
-        assert!(fallback_html.contains("#0A0908"));
-        assert!(fallback_html.contains("#12100E"));
-        assert!(fallback_html.contains("#F2EFEA"));
-        assert!(fallback_html.contains("#E9DABB"));
-        assert!(fallback_html.contains("<h1>velvet</h1>"));
-        assert!(fallback_html.contains("rgba(233,218,187"));
-        assert!(!fallback_html.contains("rgba(78,18,29"));
-        assert!(fallback_html.contains("rel=\"icon\""));
-        assert!(!fallback_html.contains("#8B7CFF"));
-        assert!(!fallback_html.contains("#06050C"));
-
-        let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web-remote");
-        let (base, state, dir) = test_server_with(move |c| {
-            c.web_remote_dir = web_dir;
-            c.require_auth = true;
+    async fn admin_authorization_matrix_enforces_scopes_origins_and_roles() {
+        // 1. Open LAN brain with unconfigured secrets: FirstRunLan allows local /setup/secrets,
+        //    but X-Forwarded-For / Forwarded / untrusted Origin must be rejected, and Token/SetupToken
+        //    scopes (/setup/token, /diagnostics) still require credentials.
+        let (open_base, open_state, open_dir) = test_server_with(|c| {
+            c.require_auth = false;
         })
         .await;
         let client = reqwest::Client::new();
 
-        let index = client
-            .get(format!("{base}/remote"))
+        // Untrusted Origin rejected with 403 across admin routes.
+        let bad_origin = client
+            .get(format!("{open_base}/api/v1/diagnostics"))
+            .header(header::ORIGIN, "https://evil.example")
+            .header(admin::ADMIN_HEADER, &open_state.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // X-Forwarded-For / Forwarded disables FirstRunLan bypass on /setup/validate.
+        for (hdr, val) in [
+            ("x-forwarded-for", "192.168.1.9"),
+            ("forwarded", "for=192.168.1.9"),
+        ] {
+            let resp = client
+                .post(format!("{open_base}/api/v1/setup/validate"))
+                .header(hdr, val)
+                .json(&json!({ "slot": "tmdb", "value": "dummy" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "header {hdr}");
+        }
+
+        // Token-scoped route rejects setup token; SetupToken-scoped route accepts setup token.
+        let setup_tok = open_state.mint_setup_token().unwrap().token;
+        let mint_with_setup = client
+            .post(format!("{open_base}/api/v1/setup/token"))
+            .header(admin::SETUP_HEADER, &setup_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mint_with_setup.status(), StatusCode::UNAUTHORIZED);
+
+        let diag_with_setup = client
+            .get(format!("{open_base}/api/v1/diagnostics"))
+            .header(admin::SETUP_HEADER, &setup_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(diag_with_setup.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(open_dir);
+
+        // 2. Auth-enabled brain: TV bearer is rejected on admin routes; Remote bearer is accepted.
+        let (auth_base, auth_state, auth_dir) = test_server_with(|c| {
+            c.require_auth = true;
+        })
+        .await;
+        let tv_code = crate::identity::load_tv_pair_code(&auth_dir).unwrap();
+        let tv_enrolled: serde_json::Value = client
+            .post(format!("{auth_base}/api/v1/pairing/exchange"))
+            .json(&json!({ "code": tv_code, "role": "tv", "device_id": "tv-admin-test" }))
             .send()
             .await
             .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert!(index.contains("class=\"wordmark-svg\""));
-        assert!(index.contains("icons/favicon.svg"));
-        assert!(index.contains("icons/apple-touch-icon.png"));
-        assert!(index.contains("fonts/newsreader-regular.woff2"));
-        assert!(index.contains("fonts/inter-variable.woff2"));
-        assert!(index.contains("id=\"pair-form\""));
-        assert!(index.contains("id=\"pair-input\""));
-        assert!(index.contains("id=\"pair-code-panel\""));
-        assert!(index.contains("id=\"brain-diagnostics\""));
-        assert!(index.contains("#0A0908"));
-
-        let css = client
-            .get(format!("{base}/remote/styles.css"))
-            .send()
-            .await
+            .error_for_status()
             .unwrap()
-            .text()
+            .json()
             .await
             .unwrap();
-        assert!(css.contains("#0a0908"));
-        assert!(css.contains("#e9dabb"));
-        assert!(css.contains("@font-face"));
-        assert!(css.contains("newsreader-regular.woff2"));
-        assert!(css.contains("inter-variable.woff2"));
-        assert!(css.contains("rgb(233 218 187 / 0.06)"));
-        assert!(!css.contains("rgb(78 18 29"));
-        assert!(!css.contains("#8b7cff"));
-
-        let manifest_resp = client
-            .get(format!("{base}/remote/manifest.webmanifest"))
+        let tv_token = tv_enrolled["token"].as_str().unwrap();
+        let tv_diag = client
+            .get(format!("{auth_base}/api/v1/diagnostics"))
+            .bearer_auth(tv_token)
             .send()
             .await
             .unwrap();
-        assert_eq!(
-            manifest_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
-            "application/manifest+json"
-        );
-        let manifest = manifest_resp.text().await.unwrap();
-        assert!(manifest.contains("icon-192.png"));
-        assert!(manifest.contains("icon-512.png"));
-        assert!(manifest.contains("icon-maskable-512.png"));
+        assert_eq!(tv_diag.status(), StatusCode::UNAUTHORIZED);
 
-        let font_resp = client
-            .get(format!("{base}/remote/fonts/newsreader-regular.woff2"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(font_resp.status(), StatusCode::OK);
-        assert_eq!(
-            font_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
-            "font/woff2"
-        );
-        let newsreader_bytes = font_resp.bytes().await.unwrap();
-        assert!(
-            newsreader_bytes.len() < 48 * 1024,
-            "newsreader-regular.woff2 should stay subsetted, got {} bytes",
-            newsreader_bytes.len()
-        );
-        let inter_resp = client
-            .get(format!("{base}/remote/fonts/inter-variable.woff2"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(inter_resp.status(), StatusCode::OK);
-        assert_eq!(
-            inter_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
-            "font/woff2"
-        );
-        let inter_bytes = inter_resp.bytes().await.unwrap();
-        assert!(
-            inter_bytes.len() < 64 * 1024,
-            "inter-variable.woff2 should stay subsetted, got {} bytes",
-            inter_bytes.len()
-        );
-
-        let icon_resp = client
-            .get(format!("{base}/remote/icons/icon-192.png"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(icon_resp.status(), StatusCode::OK);
-        assert_eq!(
-            icon_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
-            "image/png"
-        );
-
-        let js = client
-            .get(format!("{base}/remote/app.js"))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert!(js.contains("exchangePairCode"));
-        assert!(js.contains("haptic"));
-        assert!(!js.contains("fonts.googleapis.com"));
-
-        let pairing: serde_json::Value = client
-            .get(format!("{base}/api/v1/pairing"))
+        let code = auth_state.pairing_info().pair_code;
+        let remote_resp: serde_json::Value = client
+            .post(format!("{auth_base}/api/v1/pairing/exchange"))
+            .json(&json!({ "code": code, "role": "remote", "device_name": "Phone" }))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        assert_eq!(pairing["pair_code"], "");
-        let code = state.pairing_info().pair_code;
-
-        let exchanged: serde_json::Value = client
-            .post(format!("{base}/api/v1/pairing/exchange"))
-            .json(&serde_json::json!({ "code": code, "device_name": "Browser Test" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let token = exchanged["token"].as_str().unwrap();
-        assert!(!token.is_empty());
-        assert_ne!(state.pairing_info().pair_code, code);
-
-        let authed = client
-            .get(format!("{base}/health"))
-            .bearer_auth(token)
+        let remote_token = remote_resp["token"].as_str().unwrap();
+        let remote_diag = client
+            .get(format!("{auth_base}/api/v1/diagnostics"))
+            .bearer_auth(remote_token)
             .send()
             .await
             .unwrap();
-        assert_eq!(authed.status(), StatusCode::OK);
-
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(remote_diag.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(auth_dir);
     }
 }

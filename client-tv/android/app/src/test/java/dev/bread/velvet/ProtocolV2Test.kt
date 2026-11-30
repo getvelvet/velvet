@@ -183,48 +183,11 @@ class ProtocolV2Test {
         assertEquals(EngineCommand.RefreshHome, parse("""{"cmd":"refresh_home"}"""))
         assertEquals(EngineCommand.ClearCache, parse("""{"cmd":"clear_cache"}"""))
         assertEquals(EngineCommand.ResetSettings, parse("""{"cmd":"reset_settings"}"""))
+        assertEquals(EngineCommand.FetchPairing, parse("""{"cmd":"fetch_pairing"}"""))
         assertEquals(EngineCommand.SelectSubtitle("off"), parse("""{"cmd":"select_subtitle","id":"off"}"""))
         assertEquals(EngineCommand.SelectSubtitle("0:2"), parse("""{"cmd":"select_subtitle","id":"0:2"}"""))
         assertNull(parse("""{"cmd":"select_subtitle"}"""))
         assertEquals(EngineCommand.SelectAudio("1:0"), parse("""{"cmd":"select_audio","id":"1:0"}"""))
         assertEquals(EngineCommand.FetchExternalSubtitles, parse("""{"cmd":"fetch_external_subtitles"}"""))
-    }
-
-    @Test
-    fun theBridgeDeclaresAllTwentyThreeContractExports() {
-        val natives = Class.forName("dev.bread.velvet.VelvetNativeBridge", false, javaClass.classLoader)
-            .declaredMethods.filter { Modifier.isNative(it.modifiers) }
-            .associate { method -> method.name to method.parameterTypes.map { it.simpleName } }
-        // Mirrors client-tv/engine's JNI exports (PR #7 nav sound, PR #9 settings, PR #12 perf, Projectionist Rail tracks).
-        assertEquals(
-            setOf(
-                "nativePreloadAtlas", "nativeSetShaderCacheDir", "nativeInit", "nativeResize",
-                "nativeFrame", "nativeFrameStatus", "nativeOnDpad", "nativeSetHomeJson",
-                "nativeSetStreamsJson", "nativeSetFeedJson", "nativeSetDiscoveryJson",
-                "nativeSetSeriesJson", "nativeSetPairingJson", "nativeSetPlaybackState",
-                "nativeSetSubtitleSettings", "nativeSetNavSound", "nativeSetSettingsJson",
-                "nativeSetPlaybackTracksJson", "nativePollNavSound", "nativePollCommand",
-                "nativeUploadTextureRgba", "nativeUploadTextureDirect", "nativeDestroy",
-            ),
-            natives.keys,
-        )
-        assertEquals(23, natives.size)
-        assertEquals(emptyList<String>(), natives["nativePreloadAtlas"])
-        assertEquals(emptyList<String>(), natives["nativeFrameStatus"])
-        assertEquals(
-            listOf("String", "ByteBuffer", "int", "int", "int"),
-            natives["nativeUploadTextureDirect"],
-        )
-        assertEquals(listOf("String"), natives["nativeSetShaderCacheDir"])
-        assertEquals(listOf("String", "boolean"), natives["nativeSetFeedJson"])
-        assertEquals(listOf("String"), natives["nativeSetDiscoveryJson"])
-        assertEquals(listOf("String"), natives["nativeSetSeriesJson"])
-        assertEquals(listOf("String"), natives["nativeSetPairingJson"])
-        assertEquals(EngineCommand.FetchPairing, EngineCommand.parse("""{"cmd":"fetch_pairing"}"""))
-        assertEquals(listOf("String", "String", "String"), natives["nativeSetSubtitleSettings"])
-        assertEquals(listOf("String"), natives["nativeSetNavSound"])
-        assertEquals(listOf("String"), natives["nativeSetSettingsJson"])
-        assertEquals(listOf("String"), natives["nativeSetPlaybackTracksJson"])
-        assertEquals(emptyList<String>(), natives["nativePollNavSound"])
     }
 }

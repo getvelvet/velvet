@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
-use velvet_plugins::SecretConfig;
+use velvet_plugins::{AddonSecret, SecretConfig};
 
 pub(crate) const ADMIN_TOKEN_FILE: &str = "admin.token";
 
@@ -28,6 +28,9 @@ pub struct BrainConfig {
     pub require_auth: bool,
     /// Override automatic mDNS advertisement on non-loopback listeners.
     pub enable_mdns: Option<bool>,
+    /// Run the bundled public scraper plugins (`[scrapers] builtin`).
+    /// Custom Stremio addons from `secrets.toml` always run.
+    pub builtin_scrapers: bool,
 }
 
 impl Default for BrainConfig {
@@ -46,6 +49,7 @@ impl Default for BrainConfig {
             secrets_path: PathBuf::from("./secrets.toml"),
             require_auth: false,
             enable_mdns: None,
+            builtin_scrapers: true,
         }
     }
 }
@@ -197,8 +201,65 @@ pub fn set_secret_slot(
 }
 
 pub fn write_secrets_atomic(path: &Path, secrets: &SecretConfig) -> Result<()> {
-    let text = toml::to_string_pretty(secrets).map_err(|_| anyhow!("could not encode secrets"))?;
+    let text = encode_secrets(secrets)?;
     write_atomic(path, text.as_bytes(), false).map(|_| ())
+}
+
+/// Encode secrets as TOML. Addon entries that failed to parse are written
+/// back verbatim from [`AddonSecret::preserved_toml`], so saving one
+/// credential never rewrites or drops a hand-edited addon. An entry whose
+/// original cannot be reproduced (an id defined in two sections, a
+/// non-table `addons` key) makes the write fail rather than lose it.
+///
+/// Env-sourced addons are skipped: every writer passes the file-only
+/// configuration from [`read_secrets_file`], never the env-merged one.
+fn encode_secrets(secrets: &SecretConfig) -> Result<String> {
+    let encode_error = || anyhow!("could not encode secrets");
+    let mut base = secrets.clone();
+    let addons = std::mem::take(&mut base.addons);
+    let mut table = toml::Table::try_from(&base).map_err(|_| encode_error())?;
+    if !addons.is_empty() {
+        let mut encoded = toml::Table::new();
+        for (id, addon) in addons {
+            if addon.from_env {
+                continue;
+            }
+            let value = match (&addon.preserved_toml, &addon.problem) {
+                (Some(raw), _) => restore_addon_value(raw).ok_or_else(encode_error)?,
+                (None, Some(_)) => bail!(
+                    "secrets.toml has an addon entry Velvet cannot rewrite without losing data; fix the [addons] section on the brain host"
+                ),
+                (None, None) => toml::Value::try_from(&addon).map_err(|_| encode_error())?,
+            };
+            encoded.insert(id, value);
+        }
+        table.insert("addons".into(), toml::Value::Table(encoded));
+    }
+    toml::to_string_pretty(&table).map_err(|_| encode_error())
+}
+
+const PRESERVED_KEY: &str = "value";
+
+/// Encode any TOML value losslessly (wrapped in a one-key table, so strings,
+/// arrays and arrays of tables survive too).
+fn preserve_addon_value(value: &toml::Value) -> Option<String> {
+    let mut wrapper = toml::Table::new();
+    wrapper.insert(PRESERVED_KEY.into(), value.clone());
+    toml::to_string(&wrapper).ok()
+}
+
+fn restore_addon_value(raw: &str) -> Option<toml::Value> {
+    toml::from_str::<toml::Table>(raw).ok()?.remove(PRESERVED_KEY)
+}
+
+/// Insert or replace an addon entry.
+pub fn set_addon(secrets: &mut SecretConfig, id: &str, addon: AddonSecret) {
+    secrets.addons.insert(id.to_string(), addon);
+}
+
+/// Remove an addon entry; `true` when it existed.
+pub fn remove_addon(secrets: &mut SecretConfig, id: &str) -> bool {
+    secrets.addons.remove(id).is_some()
 }
 
 pub fn write_brain_config_atomic(path: &Path, document: &toml_edit::DocumentMut) -> Result<()> {
@@ -313,6 +374,11 @@ require_auth = false
 warm_interval_mins = 30
 prewarm_artwork = true
 
+[scrapers]
+# Bundled public scrapers (Torrentio, Comet, Torz). Set to false to scrape only
+# your own Stremio addons ([addons.<id>] in secrets.toml).
+builtin = true
+
 [secrets]
 path = "./secrets.toml"
 "#;
@@ -395,7 +461,14 @@ struct FileConfig {
     #[serde(default)]
     catalog: CatalogSection,
     #[serde(default)]
+    scrapers: ScrapersSection,
+    #[serde(default)]
     secrets: SecretsPathSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ScrapersSection {
+    builtin: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -432,6 +505,11 @@ struct SecretKeySection {
     realdebrid_api_key: Option<String>,
     #[serde(default)]
     extra_slots: HashMap<String, String>,
+    /// Parsed per entry (see [`parse_addon_entry`]) so one malformed addon
+    /// (or a non-table `addons` key) cannot make the whole secrets file fail
+    /// to load.
+    #[serde(default)]
+    addons: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -481,6 +559,9 @@ fn apply_brain_file(config: &mut BrainConfig, file: FileConfig) -> Result<()> {
     if let Some(v) = file.catalog.prewarm_artwork {
         config.prewarm_artwork = v;
     }
+    if let Some(v) = file.scrapers.builtin {
+        config.builtin_scrapers = v;
+    }
     if let Some(v) = file.secrets.path {
         config.secrets_path = v;
     }
@@ -518,6 +599,71 @@ fn apply_secrets_file(secrets: &mut SecretConfig, file: SecretsFile) {
     secrets.extra_slots.extend(file.root.extra_slots);
     secrets.extra_slots.extend(file.secrets.extra_slots);
     secrets.extra_slots.extend(file.api_keys.extra_slots);
+    for section in [file.root.addons, file.secrets.addons, file.api_keys.addons]
+        .into_iter()
+        .flatten()
+    {
+        let toml::Value::Table(entries) = section else {
+            // `#` keeps this placeholder out of the valid id space; it has no
+            // preserved value, so writes refuse instead of dropping the key.
+            secrets.addons.insert(
+                "#addons".into(),
+                AddonSecret {
+                    problem: Some("`addons` must be a table of [addons.<id>] entries".into()),
+                    ..Default::default()
+                },
+            );
+            continue;
+        };
+        for (id, value) in entries {
+            match secrets.addons.get_mut(&id) {
+                // Writes keep a single [addons] table, so a second definition
+                // could not be written back: list it and refuse writes.
+                Some(existing) => {
+                    existing.problem = Some(
+                        "this addon id is defined in more than one section of secrets.toml".into(),
+                    );
+                    existing.preserved_toml = None;
+                }
+                None => {
+                    secrets.addons.insert(id, parse_addon_entry(value));
+                }
+            }
+        }
+    }
+}
+
+const ADDON_KEYS: &[&str] = &["url", "name", "allow_private_network", "timeout_ms"];
+
+/// Parse one `[addons.<id>]` entry leniently: problems (wrong types, unknown
+/// keys) are recorded on the entry, which keeps its original TOML so it is
+/// written back unchanged. Problem text never includes values.
+fn parse_addon_entry(value: toml::Value) -> AddonSecret {
+    let preserve = |value: &toml::Value, problem: String| AddonSecret {
+        problem: Some(problem),
+        preserved_toml: preserve_addon_value(value),
+        ..Default::default()
+    };
+    let toml::Value::Table(table) = &value else {
+        return preserve(&value, "each [addons.<id>] entry must be a table".into());
+    };
+    if let Some(key) = table.keys().find(|key| !ADDON_KEYS.contains(&key.as_str())) {
+        let shown = if key.len() <= 40 && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            format!("unknown key `{key}`")
+        } else {
+            "unknown key".to_string()
+        };
+        return preserve(&value, format!("{shown}; expected url, name, allow_private_network, timeout_ms"));
+    }
+    match AddonSecret::deserialize(value.clone()) {
+        Ok(addon) if addon.url.trim().is_empty() => preserve(&value, "addon url is missing".into()),
+        Ok(addon) => addon,
+        Err(_) => preserve(
+            &value,
+            "expected url and name as strings, allow_private_network as true/false, timeout_ms as an integer"
+                .into(),
+        ),
+    }
 }
 
 fn non_empty(value: String) -> Option<String> {
@@ -579,6 +725,9 @@ fn apply_brain_env(config: &mut BrainConfig) -> Result<()> {
     if let Some(v) = env_bool("VELVET_PREWARM_ARTWORK") {
         config.prewarm_artwork = v;
     }
+    if let Some(v) = env_bool("VELVET_BUILTIN_SCRAPERS") {
+        config.builtin_scrapers = v;
+    }
     Ok(())
 }
 
@@ -608,6 +757,54 @@ fn apply_secret_env(secrets: &mut SecretConfig) {
     ] {
         if let Some(value) = env_string(env) {
             secrets.extra_slots.insert(slot.into(), value);
+        }
+    }
+    let vars = std::env::vars_os().filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)));
+    apply_addon_env(secrets, vars);
+}
+
+/// Apply `VELVET_ADDON_<ID>_URL|_NAME|_ALLOW_PRIVATE_NETWORK|_TIMEOUT_MS`.
+/// `<ID>` is the addon id upper-cased with `_` for `-`. Touched addons are
+/// marked `from_env`: they are read-only over HTTP and never persisted.
+fn apply_addon_env(secrets: &mut SecretConfig, vars: impl IntoIterator<Item = (String, String)>) {
+    const SUFFIXES: &[&str] = &["_ALLOW_PRIVATE_NETWORK", "_TIMEOUT_MS", "_NAME", "_URL"];
+    let mut found: BTreeMap<String, Vec<(&'static str, String)>> = BTreeMap::new();
+    for (key, value) in vars {
+        let Some(rest) = key.strip_prefix("VELVET_ADDON_") else { continue };
+        let Some((suffix, raw_id)) = SUFFIXES.iter().find_map(|s| rest.strip_suffix(s).map(|id| (*s, id))) else {
+            continue;
+        };
+        let id = raw_id.to_ascii_lowercase().replace('_', "-");
+        if !velvet_plugins::valid_addon_id(&id) || raw_id.bytes().any(|b| b.is_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(value) = non_empty(value) {
+            found.entry(id).or_default().push((suffix, value));
+        }
+    }
+    for (id, values) in found {
+        let addon = secrets.addons.entry(id).or_default();
+        // An env override replaces whatever problem the file entry had.
+        addon.from_env = true;
+        addon.problem = None;
+        addon.preserved_toml = None;
+        for (suffix, value) in values {
+            match suffix {
+                "_URL" => addon.url = value,
+                "_NAME" => addon.name = Some(value),
+                "_ALLOW_PRIVATE_NETWORK" => match value.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => addon.allow_private_network = true,
+                    "0" | "false" | "no" | "off" => addon.allow_private_network = false,
+                    _ => addon.problem = Some("ALLOW_PRIVATE_NETWORK must be true or false".into()),
+                },
+                _ => match value.parse::<u64>() {
+                    Ok(ms) => addon.timeout_ms = Some(ms),
+                    Err(_) => addon.problem = Some("TIMEOUT_MS must be an integer".into()),
+                },
+            }
+        }
+        if addon.url.trim().is_empty() && addon.problem.is_none() {
+            addon.problem = Some("VELVET_ADDON_<ID>_URL is not set for this addon".into());
         }
     }
 }
@@ -851,6 +1048,166 @@ torz = "torz-test"
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn addons_round_trip_and_malformed_entries_are_preserved_verbatim() {
+        let dir = temp_path("addons");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.toml");
+        std::fs::write(
+            &path,
+            r#"tmdb_api_key = "tmdb-1"
+
+[addons.aio]
+url = "https://aio.example.com/stremio/u/SECRETBLOB/manifest.json"
+name = "AIOStreams"
+timeout_ms = 7000
+
+[addons.home]
+url = "http://192.168.1.20:8000/SECRETCFG"
+allow_private_network = true
+
+[addons.typo]
+url = "https://typo.example.com/SECRETTYPO"
+allow_private = true
+
+[addons.wrongtype]
+url = "https://w.example.com/SECRETW"
+timeout_ms = "5000"
+
+[secrets.addons.nested]
+url = "https://n.example.com/x"
+"#,
+        )
+        .unwrap();
+        let mut secrets = read_secrets_file(&path).unwrap();
+        assert_eq!(secrets.tmdb_api_key.as_deref(), Some("tmdb-1"));
+        let aio = &secrets.addons["aio"];
+        assert_eq!((aio.name.as_deref(), aio.timeout_ms, aio.problem.as_deref()), (Some("AIOStreams"), Some(7000), None));
+        assert!(secrets.addons["home"].allow_private_network);
+        assert!(secrets.addons.contains_key("nested"));
+        let typo = &secrets.addons["typo"];
+        assert!(typo.problem.as_deref().unwrap().contains("unknown key `allow_private`"));
+        assert!(typo.managed_on_host(), "malformed entries are host-only");
+        let wrong = &secrets.addons["wrongtype"];
+        assert!(wrong.problem.as_deref().unwrap().contains("timeout_ms as an integer"));
+        for addon in secrets.addons.values() {
+            assert!(!addon.problem.as_deref().unwrap_or_default().contains("SECRET"));
+        }
+        let listing = velvet_plugins::describe_addons(&secrets.addons);
+        assert!(!serde_json::to_string(&listing).unwrap().contains("SECRET"));
+
+        // Saving an unrelated credential rewrites the file without touching
+        // any addon, malformed ones included.
+        set_secret_slot(&mut secrets, "realdebrid", Some("rd-2".into())).unwrap();
+        write_secrets_atomic(&path, &secrets).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let again = read_secrets_file(&path).unwrap();
+        assert_eq!(again.realdebrid_api_key.as_deref(), Some("rd-2"));
+        assert_eq!(again.addons.len(), 5);
+        assert_eq!(again.addons["aio"].url, "https://aio.example.com/stremio/u/SECRETBLOB/manifest.json");
+        assert!(again.addons["typo"].problem.is_some() && text.contains("allow_private = true"), "{text}");
+        assert!(text.contains("timeout_ms = \"5000\""), "{text}");
+        assert!(remove_addon(&mut secrets, "typo"));
+        assert!(!remove_addon(&mut secrets, "typo"));
+        write_secrets_atomic(&path, &secrets).unwrap();
+        assert!(!read_secrets_file(&path).unwrap().addons.contains_key("typo"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_table_addon_entries_survive_saves_and_unsafe_rewrites_are_refused() {
+        let dir = temp_path("addon-shapes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.toml");
+        std::fs::write(
+            &path,
+            "[addons]\ninline = \"https://i.example.com/SECRETINLINE/manifest.json\"\n\n[[addons.arr]]\nurl = \"https://a.example.com/SECRETARR\"\n",
+        )
+        .unwrap();
+        let mut secrets = read_secrets_file(&path).unwrap();
+        assert!(secrets.addons["inline"].managed_on_host() && secrets.addons["arr"].managed_on_host());
+        set_secret_slot(&mut secrets, "realdebrid", Some("rd-3".into())).unwrap();
+        write_secrets_atomic(&path, &secrets).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("SECRETINLINE") && text.contains("SECRETARR"), "{text}");
+        let again = read_secrets_file(&path).unwrap();
+        assert_eq!(again.realdebrid_api_key.as_deref(), Some("rd-3"));
+        assert!(again.addons["inline"].problem.is_some() && again.addons["arr"].problem.is_some());
+
+        // The same id in two sections cannot be written back as one table:
+        // listed as a problem, and writes fail instead of dropping a copy.
+        let original = "[addons.dup]\nurl = \"https://root.example.com/SECRETROOT\"\n\n[secrets.addons.dup]\nurl = \"https://nested.example.com/SECRETNESTED\"\n";
+        std::fs::write(&path, original).unwrap();
+        let secrets = read_secrets_file(&path).unwrap();
+        let dup = &secrets.addons["dup"];
+        assert!(dup.problem.as_deref().unwrap().contains("more than one section") && dup.managed_on_host());
+        let err = write_secrets_atomic(&path, &secrets).unwrap_err().to_string();
+        assert!(err.contains("cannot rewrite") && !err.contains("SECRET"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        // A non-table `addons` key no longer fails the whole file.
+        std::fs::write(&path, "tmdb_api_key = \"t\"\naddons = \"oops\"\n").unwrap();
+        let secrets = read_secrets_file(&path).unwrap();
+        assert_eq!(secrets.tmdb_api_key.as_deref(), Some("t"));
+        let listing = velvet_plugins::describe_addons(&secrets.addons);
+        assert!(listing[0].problem.as_deref().unwrap().contains("must be a table"));
+        assert!(write_secrets_atomic(&path, &secrets).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn addon_env_overrides_mark_entries_host_managed_and_are_never_persisted() {
+        let mut secrets = SecretConfig::default();
+        set_addon(
+            &mut secrets,
+            "aio",
+            AddonSecret { url: "https://file.example.com/x".into(), ..Default::default() },
+        );
+        let vars = [
+            ("VELVET_ADDON_AIO_URL", "https://env.example.com/SECRETENV"),
+            ("VELVET_ADDON_HOME_COMET_URL", "http://comet:8000/cfg"),
+            ("VELVET_ADDON_HOME_COMET_ALLOW_PRIVATE_NETWORK", "true"),
+            ("VELVET_ADDON_HOME_COMET_TIMEOUT_MS", "9000"),
+            ("VELVET_ADDON_HOME_COMET_NAME", "Home Comet"),
+            ("VELVET_ADDON_NOURL_NAME", "No URL"),
+            ("VELVET_ADDON_BADFLAG_URL", "https://b.example.com/"),
+            ("VELVET_ADDON_BADFLAG_ALLOW_PRIVATE_NETWORK", "maybe"),
+            ("VELVET_ADDON_lower_URL", "https://ignored.example.com/"),
+            ("VELVET_ADDON__URL", "https://ignored.example.com/"),
+            ("VELVET_ADDON_URL", "https://ignored.example.com/"),
+            ("VELVET_TMDB_API_KEY", "unrelated"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        apply_addon_env(&mut secrets, vars);
+        let ids: Vec<&str> = secrets.addons.keys().map(String::as_str).collect();
+        assert_eq!(ids, ["aio", "badflag", "home-comet", "nourl"]);
+        let aio = &secrets.addons["aio"];
+        assert!(aio.from_env && aio.managed_on_host());
+        assert_eq!(aio.url, "https://env.example.com/SECRETENV");
+        let home = &secrets.addons["home-comet"];
+        assert!(home.allow_private_network && home.problem.is_none());
+        assert_eq!((home.timeout_ms, home.name.as_deref()), (Some(9000), Some("Home Comet")));
+        assert!(secrets.addons["nourl"].problem.as_deref().unwrap().contains("_URL is not set"));
+        assert!(secrets.addons["badflag"].problem.as_deref().unwrap().contains("true or false"));
+        let encoded = encode_secrets(&secrets).unwrap();
+        assert!(!encoded.contains("SECRETENV") && !encoded.contains("comet:8000"), "{encoded}");
+    }
+
+    #[test]
+    fn scrapers_builtin_parses_and_defaults_on() {
+        assert!(BrainConfig::default().builtin_scrapers);
+        let mut config = BrainConfig::default();
+        apply_brain_file(&mut config, toml::from_str("[scrapers]\nbuiltin = false\n").unwrap()).unwrap();
+        assert!(!config.builtin_scrapers);
+        let mut config = BrainConfig::default();
+        apply_brain_file(&mut config, toml::from_str(DEFAULT_CONFIG).unwrap()).unwrap();
+        assert!(config.builtin_scrapers);
+        let example = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../velvet.example.toml")).unwrap();
+        let mut config = BrainConfig::default();
+        apply_brain_file(&mut config, toml::from_str(&example).unwrap()).unwrap();
+        assert!(config.builtin_scrapers);
     }
 
     #[test]

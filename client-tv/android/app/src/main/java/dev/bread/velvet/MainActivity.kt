@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -158,11 +159,16 @@ class MainActivity :
     private val responses = ResponseCache(SystemClock::elapsedRealtime)
     private var discoveryLoaded = false
 
-    /** The most recent resolve, which `play_stream` commands pick from. */
-    private var sources: Pair<PlayContext, JSONObject>? = null
+    private data class ResolvedSourceSet(
+        val resolveId: Long,
+        val context: PlayContext,
+        val response: JSONObject,
+        val fromBeginning: Boolean,
+    )
 
-    /** [sources] answered a "play from the beginning", so a pick from it starts at zero too. */
-    private var sourcesFromBeginning = false
+    /** The most recent resolve, which `play_stream` commands pick from. */
+    private var sources: ResolvedSourceSet? = null
+    private var nextResolveId = 0L
 
     /** Remaining ranked candidates to auto-try if #1 is a fake/corrupt/unplayable container. */
     private val autoPlayFallbacks = ArrayDeque<JSONObject>()
@@ -188,6 +194,9 @@ class MainActivity :
 
     /** The engine's picker is on its loading state, waiting for a resolve. */
     private var sourcesPending = false
+
+    /** The engine's picker was opened (loading or populated) and has not yet been closed by the shell. */
+    private var pickerMayBeOpen = false
 
     /** The engine asked for a trailer and still believes it is loading or playing. */
     private var trailerRequested = false
@@ -228,6 +237,38 @@ class MainActivity :
             cancel = { main.removeCallbacks(it) },
             onSelect = { onInput(DpadAction.SELECT) },
             onLongSelect = { onInput(DpadAction.LONG_SELECT) },
+        )
+    }
+
+    /** Progressive tap-skip + hold-scrub tracker for fallback canvas / legacy native libs. */
+    private val fallbackSeek by lazy {
+        ProgressiveSeekTracker(
+            schedule = { task, delay -> main.postDelayed(task, delay) },
+            cancel = { main.removeCallbacks(it) },
+            baseStepSecs = { seekStepSecs.toInt() },
+            positionAndDuration = {
+                val snap = playback.snapshot()
+                snap.positionSecs to snap.durationSecs
+            },
+            onPreview = { targetSecs, deltaLabel ->
+                touchOsd()
+                updateFallback {
+                    it.copy(
+                        osdVisible = true,
+                        pendingSkipLabel = deltaLabel,
+                        pendingSkipPositionSecs = targetSecs,
+                    )
+                }
+            },
+            onCommit = { targetSecs ->
+                touchOsd()
+                playback.seekTo(targetSecs)
+            },
+            onCleared = {
+                updateFallback {
+                    it.copy(pendingSkipLabel = null, pendingSkipPositionSecs = null)
+                }
+            },
         )
     }
 
@@ -323,6 +364,7 @@ class MainActivity :
     override fun onPause() {
         resumed = false
         select.reset()
+        fallbackSeek.reset()
         endTrailer() // an audible trailer must not carry on behind another window
         playback.pause()
         engineView?.onPause()
@@ -359,7 +401,12 @@ class MainActivity :
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemBars() else select.reset()
+        if (hasFocus) {
+            hideSystemBars()
+        } else {
+            select.reset()
+            fallbackSeek.reset()
+        }
     }
 
     // ---- Setup ----------------------------------------------------------------------------
@@ -449,7 +496,11 @@ class MainActivity :
             if (profile.supportsDolbyVision) add("DV")
             if (profile.supportsHdr10) add("HDR10")
         }.joinToString(" · ").ifEmpty { "H.264" }
-        val maxRes = if (profile.maxHeight >= 2160) "4K" else "${profile.maxHeight}p"
+        val maxRes = when {
+            profile.maxHeight >= 4320 -> "8K"
+            profile.maxHeight >= 2160 -> "4K"
+            else -> "${profile.maxHeight}p"
+        }
         return JSONObject()
             .put("audio_output", pb.audioOutput.wire)
             .put("resolved_audio_output", profile.audioOutput.wire)
@@ -579,7 +630,27 @@ class MainActivity :
         return DeviceProfiles.resolve(
             Build.MODEL.orEmpty(), Build.DEVICE.orEmpty(), deviceId, ::probeCodecs,
             prefs.getString(PREF_AUDIO_OUTPUT, null),
+            displayModes = ::probeDisplayModes,
         )
+    }
+
+    private fun profileDisplay(): Display? =
+        getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+
+    private fun probeDisplayModes(): List<DisplayResolution> {
+        val display = profileDisplay() ?: return emptyList()
+        // A TV can expose a 4K mode even when its UI runs at 1080p.
+        val supportedModes = display.supportedModes.orEmpty()
+        val activeMode = try {
+            display.mode
+        } catch (_: IllegalStateException) {
+            // Android can fail to look up the active mode ID. The advertised modes still help.
+            null
+        }
+        return buildList {
+            for (mode in supportedModes) add(DisplayResolution(mode.physicalWidth, mode.physicalHeight))
+            if (activeMode != null) add(DisplayResolution(activeMode.physicalWidth, activeMode.physicalHeight))
+        }
     }
 
     private fun probeCodecs(): CodecSupport {
@@ -589,12 +660,17 @@ class MainActivity :
             .map { it.lowercase() }
             .toSet()
         @Suppress("DEPRECATION")
-        val hdrTypes = windowManager.defaultDisplay.hdrCapabilities?.supportedHdrTypes ?: IntArray(0)
+        val hdrTypes = try {
+            profileDisplay()?.hdrCapabilities?.supportedHdrTypes
+        } catch (_: IllegalStateException) {
+            // Android can consult the active mode when reading HDR capabilities.
+            null
+        }
         return CodecSupport(
             hevc = MediaFormat.MIMETYPE_VIDEO_HEVC in types,
             av1 = "video/av01" in types,
             dolbyVision = "video/dolby-vision" in types,
-            hdr10 = Display.HdrCapabilities.HDR_TYPE_HDR10 in hdrTypes,
+            hdr10 = hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true,
         )
     }
 
@@ -875,11 +951,11 @@ class MainActivity :
         val firstDown = down && event.repeatCount == 0
         when (key) {
             RemoteKey.SELECT -> if (down) select.down(event.repeatCount) else select.up(event.isCanceled)
-            // Arrows auto-repeat for fast scrolling.
-            RemoteKey.UP -> if (down) onInput(DpadAction.UP)
-            RemoteKey.DOWN -> if (down) onInput(DpadAction.DOWN)
-            RemoteKey.LEFT -> if (down) onInput(DpadAction.LEFT)
-            RemoteKey.RIGHT -> if (down) onInput(DpadAction.RIGHT)
+            // Arrows auto-repeat for fast scrolling; during playback, taps climb progressive skip steps while holds scrub steadily.
+            RemoteKey.UP -> if (down) onInput(DpadAction.UP, repeat = event.repeatCount > 0)
+            RemoteKey.DOWN -> if (down) onInput(DpadAction.DOWN, repeat = event.repeatCount > 0)
+            RemoteKey.LEFT -> if (down) onInput(DpadAction.LEFT, repeat = event.repeatCount > 0) else fallbackSeek.clearHoldAnchor()
+            RemoteKey.RIGHT -> if (down) onInput(DpadAction.RIGHT, repeat = event.repeatCount > 0) else fallbackSeek.clearHoldAnchor()
             // Act on release so the matching key-up cannot leak to whatever shows next.
             RemoteKey.BACK -> if (down) {
                 if (firstDown) backPressSeen = true
@@ -892,6 +968,7 @@ class MainActivity :
             RemoteKey.PLAY_PAUSE -> if (firstDown) {
                 if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
                     touchOsd()
+                    fallbackSeek.commit()
                     playback.toggle()
                 } else {
                     onInput(DpadAction.PLAY_PAUSE)
@@ -900,6 +977,7 @@ class MainActivity :
             RemoteKey.PLAY -> if (firstDown) {
                 if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
                     touchOsd()
+                    fallbackSeek.commit()
                     playback.play()
                 } else {
                     onInput(DpadAction.PLAY_PAUSE)
@@ -907,20 +985,33 @@ class MainActivity :
             }
             RemoteKey.PAUSE -> if (firstDown) {
                 touchOsd()
+                fallbackSeek.commit()
                 playback.pause()
             }
             RemoteKey.STOP -> if (firstDown) stopEverything()
-            // Holding scrubs, but not at the raw key-repeat rate.
-            RemoteKey.FAST_FORWARD -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(seekStepSecs)
-            RemoteKey.REWIND -> if (down && event.repeatCount % SCRUB_REPEAT_STRIDE == 0) skip(-seekStepSecs)
+            // Taps climb the progressive skip ladder; holding scrubs steadily (throttled by SCRUB_REPEAT_STRIDE).
+            RemoteKey.FAST_FORWARD -> if (down) {
+                if (event.repeatCount == 0 || event.repeatCount % SCRUB_REPEAT_STRIDE == 0) {
+                    onSeekKey(1, repeat = event.repeatCount > 0)
+                }
+            } else {
+                fallbackSeek.clearHoldAnchor()
+            }
+            RemoteKey.REWIND -> if (down) {
+                if (event.repeatCount == 0 || event.repeatCount % SCRUB_REPEAT_STRIDE == 0) {
+                    onSeekKey(-1, repeat = event.repeatCount > 0)
+                }
+            } else {
+                fallbackSeek.clearHoldAnchor()
+            }
         }
         return true
     }
 
     /** One path for the physical remote and the phone remote. */
-    private fun onInput(action: DpadAction) {
+    private fun onInput(action: DpadAction, repeat: Boolean = false) {
         val fallbackOsdVisible = playback.mode == VelvetPlaybackController.Mode.MEDIA &&
-            (playback.snapshot().paused || SystemClock.elapsedRealtime() - lastInputAt < OSD_MS)
+            (playback.snapshot().paused || fallbackSeek.isActive || SystemClock.elapsedRealtime() - lastInputAt < OSD_MS)
         if (action != DpadAction.BACK) touchOsd()
         updateFallback { it.copy(lastInput = action.wire.replace('_', ' ')) }
         if (action == DpadAction.TRAILER) trailerKeyAt = SystemClock.elapsedRealtime()
@@ -935,19 +1026,22 @@ class MainActivity :
             return
         }
 
-        // Back on a picker that is still loading closes it, wherever it was opened from, and
-        // the late answer must not bring it back.
+        // Back on a picker that is still loading closes it idempotently, wherever it was opened
+        // from, and the late answer must not bring it back.
         if (action == DpadAction.BACK && sourcesPending) {
-            sourcePickerOpen = false
-            abandonSources()
+            closeEnginePicker()
             return
         }
 
         if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
             when {
-                action == DpadAction.PLAY_PAUSE -> playback.toggle()
+                action == DpadAction.PLAY_PAUSE -> {
+                    fallbackSeek.commit()
+                    playback.toggle()
+                }
                 action == DpadAction.BACK && sourcePickerOpen -> {
                     sourcePickerOpen = false
+                    pickerMayBeOpen = false
                     sourcesGeneration++
                     view?.sendDpad(action)
                 }
@@ -957,6 +1051,7 @@ class MainActivity :
                 }
                 action == DpadAction.BACK -> {
                     if (fallbackOsdVisible) {
+                        fallbackSeek.commit()
                         lastInputAt = Long.MIN_VALUE / 2
                         clearTrackNote()
                         if (playback.snapshot().paused) playback.play()
@@ -967,9 +1062,9 @@ class MainActivity :
                 }
                 view != null -> {
                     if (action != DpadAction.BACK) syncPlayback()
-                    view.sendDpad(action)
+                    view.sendDpad(action, repeat)
                 }
-                else -> fallbackPlaybackInput(action)
+                else -> fallbackPlaybackInput(action, repeat)
             }
             return
         }
@@ -980,7 +1075,8 @@ class MainActivity :
             return
         }
         if (view != null) {
-            view.sendDpad(action)
+            if (action == DpadAction.BACK) pickerMayBeOpen = false
+            view.sendDpad(action, repeat)
             return
         }
         when (action) {
@@ -991,20 +1087,29 @@ class MainActivity :
         }
     }
 
-    private fun fallbackPlaybackInput(action: DpadAction) {
+    private fun fallbackPlaybackInput(action: DpadAction, repeat: Boolean) {
         when (action) {
-            DpadAction.SELECT -> playback.toggle()
-            DpadAction.LEFT -> playback.seekBy(-seekStepSecs)
-            DpadAction.RIGHT -> playback.seekBy(seekStepSecs)
+            DpadAction.SELECT -> {
+                fallbackSeek.commit()
+                playback.toggle()
+            }
+            DpadAction.LEFT -> if (repeat) fallbackSeek.holdRepeat(-1) else fallbackSeek.tap(-1)
+            DpadAction.RIGHT -> if (repeat) fallbackSeek.holdRepeat(1) else fallbackSeek.tap(1)
             DpadAction.UP -> cycleAudio()
             DpadAction.DOWN -> cycleSubtitle()
             else -> Unit
         }
     }
 
-    private fun skip(deltaSecs: Double) {
+    private fun onSeekKey(direction: Int, repeat: Boolean) {
+        if (playback.mode != VelvetPlaybackController.Mode.MEDIA) return
         touchOsd()
-        playback.seekBy(deltaSecs)
+        val view = engine
+        if (view != null && view.sendSeekInput(direction, repeat)) {
+            syncPlayback()
+            return
+        }
+        if (repeat) fallbackSeek.holdRepeat(direction) else fallbackSeek.tap(direction)
     }
 
     private fun touchOsd() {
@@ -1012,36 +1117,53 @@ class MainActivity :
     }
 
     private fun stopEverything() {
+        fallbackSeek.reset()
         cancelForStop()
         playback.stop()
     }
 
     /** [cancelPending] for when whatever is playing is about to be stopped too. */
     private fun cancelForStop() {
-        // The engine closes a picker over video itself when playback stops under it. A Back
-        // from here as well would act on the screen behind.
-        if (playback.mode == VelvetPlaybackController.Mode.MEDIA) forgetSources()
+        // The engine closes a picker over video itself when playback stops under it.
+        if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            forgetSources()
+            sourcePickerOpen = false
+            pickerMayBeOpen = false
+        }
         cancelPending()
     }
 
-    private fun cancelPending() {
+    private fun cancelPendingPlay() {
         playGeneration++
-        abandonSources()
-        sourcesGeneration++
-        endTrailer()
-        searchGeneration++
-        sourcePickerOpen = false
+        autoPlayFallbacks.clear()
+        autoPlayContext = null
+        autoPlayFallbackGen = -1
         if (playPending) {
             playPending = false
             hideNotice.run()
         }
     }
 
-    /** Drops a source lookup that is still in flight and closes the picker waiting on it. */
-    private fun abandonSources() {
-        if (!sourcesPending) return
+    private fun cancelPending(closeEnginePicker: Boolean = true) {
+        cancelPendingPlay()
+        if (closeEnginePicker) {
+            closeEnginePicker()
+        } else {
+            forgetSources()
+            sourcePickerOpen = false
+            pickerMayBeOpen = false
+        }
+        endTrailer()
+        searchGeneration++
+    }
+
+    /** Drops any in-flight source lookup and idempotently closes the engine's picker if it may be open. */
+    private fun closeEnginePicker() {
+        val shouldClose = sourcesPending || sourcePickerOpen || pickerMayBeOpen
         forgetSources()
-        engine?.sendDpad(DpadAction.BACK)
+        sourcePickerOpen = false
+        pickerMayBeOpen = false
+        if (shouldClose) engine?.setStreamsJson(EnginePayloads.CLOSE_PICKER)
     }
 
     private fun forgetSources() {
@@ -1073,7 +1195,7 @@ class MainActivity :
         }
         when (command) {
             is EngineCommand.PlayMedia -> playMedia(
-                command.mediaId, command.season, command.episode, null, command.startFromBeginning,
+                command.mediaId, command.season, command.episode, null, command.startFromBeginning, fromEngine = true,
             )
             is EngineCommand.FetchStreams -> fetchStreams(command)
             is EngineCommand.PlayStream -> playStream(command)
@@ -1177,12 +1299,12 @@ class MainActivity :
     }
 
     private fun applyPlaybackSettings(updated: PlaybackSettings) {
-        val previousAudio = profile.audioOutput
+        val previousProfile = profile
         savePlaybackSettings(updated)
         seekStepSecs = updated.seekStep.secs.toDouble()
         profile = buildProfile()
-        if (profile.audioOutput != previousAudio) {
-            brain.updateProfile(profile)
+        if (profile != previousProfile) brain.updateProfile(profile)
+        if (profile.audioOutput != previousProfile.audioOutput) {
             updateFallback {
                 it.copy(deviceLine = "${profile.name} · ${profile.model} · ${profile.audioOutput.label} · ${profile.deviceId}")
             }
@@ -1358,7 +1480,7 @@ class MainActivity :
 
     override fun onRemoteCommand(command: RemoteCommand) {
         when (command) {
-            is RemoteCommand.Dpad -> onInput(command.action)
+            is RemoteCommand.Dpad -> onInput(command.action, command.repeat)
             is RemoteCommand.PlayMedia ->
                 playMedia(command.mediaId, command.season, command.episode, command.streamId)
             is RemoteCommand.SearchText -> search(command.query)
@@ -1586,31 +1708,47 @@ class MainActivity :
         mediaId: String,
         season: Int?,
         episode: Int?,
+        requestId: Int?,
+        unsolicited: Boolean,
+        overVideo: Boolean,
         isCurrent: () -> Boolean,
-        done: (PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
+        done: (Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
         failed: (String) -> Unit,
     ) {
         withMedia(mediaId) { item ->
             if (!isCurrent()) return@withMedia
             val context = episodeProgress.apply(PlayContext.of(mediaId, item, season, episode))
-            resolveContext(context, isCurrent, done, failed)
+            resolveContext(context, requestId, unsolicited, overVideo, isCurrent, done, failed)
         }
     }
 
     private fun resolveContext(
         context: PlayContext,
+        requestId: Int?,
+        unsolicited: Boolean,
+        overVideo: Boolean,
         isCurrent: () -> Boolean,
-        done: (PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
+        done: (Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
         failed: (String) -> Unit,
     ) {
         val pbPrefs = loadPlaybackSettings()
         val localeLang = java.util.Locale.getDefault().language
         val prefAudio = pbPrefs.audioLang.preferredLanguages(localeLang).firstOrNull()
         val prefSub = captionSettings.language.preferredLanguages(localeLang).firstOrNull()
-        brain.resolveStreams(context.resolveRequest(profile.deviceId, prefAudio, prefSub)) { result ->
+        val resolveId = ++nextResolveId
+        val engineMeta = StreamPayloads.EngineMeta(
+            mediaId = context.mediaId,
+            title = if (unsolicited || overVideo || context.hasKnownTitle) context.pickerTitle else null,
+            season = context.season,
+            episode = context.episode,
+            requestId = requestId,
+            resolveId = resolveId,
+            unsolicited = unsolicited,
+        )
+        brain.resolveStreams(context.resolveRequest(profile.deviceId, prefAudio, prefSub), engineMeta) { result ->
             if (!isCurrent()) return@resolveStreams
             result
-                .onSuccess { resolved -> done(context, resolved) }
+                .onSuccess { resolved -> done(resolveId, context, resolved) }
                 .onFailure { failed(it.message ?: "unknown error") }
         }
     }
@@ -1621,19 +1759,22 @@ class MainActivity :
         episode: Int?,
         streamId: String?,
         startFromBeginning: Boolean = false,
+        fromEngine: Boolean = false,
     ) {
-        cancelPending()
+        cancelPending(closeEnginePicker = !fromEngine)
         val generation = playGeneration
         playPending = true
         showNotice("Finding the best stream…", persist = true)
         resolve(
             mediaId, season, episode,
+            requestId = null,
+            unsolicited = true,
+            overVideo = playback.mode == VelvetPlaybackController.Mode.MEDIA,
             isCurrent = { generation == playGeneration },
-            done = { context, resolved ->
+            done = { resolveId, context, resolved ->
                 val response = resolved.json
                 val startSecs = if (startFromBeginning) 0.0 else context.resumeSecs()
-                sources = context to response
-                sourcesFromBeginning = startFromBeginning
+                sources = ResolvedSourceSet(resolveId, context, response, startFromBeginning)
                 autoPlayFallbacks.clear()
                 autoPlayContext = null
                 autoPlayFallbackGen = -1
@@ -1660,10 +1801,12 @@ class MainActivity :
                 } else {
                     playPending = false
                     if (resolved.engineJson.isNotEmpty()) {
-                        engine?.setStreamsJson(resolved.engineJson)
+                        pickerMayBeOpen = true
                         sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
+                        engine?.setStreamsJson(resolved.engineJson)
                         showNotice("Choose a source")
                     } else {
+                        sources = null
                         showNotice("No streams found for ${context.title}")
                     }
                 }
@@ -1676,8 +1819,11 @@ class MainActivity :
     }
 
     private fun fetchStreams(command: EngineCommand.FetchStreams) {
+        // An explicit source lookup supersedes any in-flight play_media so it cannot hijack the picker.
+        cancelPendingPlay()
         val generation = ++sourcesGeneration
         sourcesPending = true
+        pickerMayBeOpen = true
         val overVideo = playback.mode == VelvetPlaybackController.Mode.MEDIA
         if (overVideo) sourcePickerOpen = true
         // Over video, "Sources" means sources for what is playing. The command is built from
@@ -1687,48 +1833,96 @@ class MainActivity :
         // Either way the engine's picker stays up, so Back is still its to handle.
         fun answered(json: String) {
             sourcesPending = false
+            pickerMayBeOpen = true
             sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
             engine?.setStreamsJson(json)
         }
 
         val isCurrent = { generation == sourcesGeneration }
-        val done = { context: PlayContext, resolved: VelvetBrainClient.ResolvedStreams ->
-            sources = context to resolved.json
-            sourcesFromBeginning = false
-            answered(if (resolved.engineJson.isEmpty()) EnginePayloads.noStreams(context.mediaId) else resolved.engineJson)
+        val done = { resolveId: Long, context: PlayContext, resolved: VelvetBrainClient.ResolvedStreams ->
+            if (resolved.engineJson.isEmpty()) {
+                sources = null
+                answered(
+                    EnginePayloads.noStreams(
+                        mediaId = context.mediaId,
+                        title = if (overVideo || context.hasKnownTitle) context.pickerTitle else null,
+                        season = context.season,
+                        episode = context.episode,
+                        requestId = command.requestId,
+                    ),
+                )
+            } else {
+                sources = ResolvedSourceSet(resolveId, context, resolved.json, fromBeginning = false)
+                answered(resolved.engineJson)
+            }
         }
         val failed = { reason: String ->
-            answered(EnginePayloads.noStreams(playing?.mediaId ?: command.mediaId))
+            sources = null
+            answered(
+                EnginePayloads.noStreams(
+                    mediaId = playing?.mediaId ?: command.mediaId,
+                    title = playing?.pickerTitle,
+                    season = playing?.season ?: command.season,
+                    episode = playing?.episode ?: command.episode,
+                    requestId = command.requestId,
+                ),
+            )
             showNotice("Could not load sources: $reason")
         }
 
         if (playing != null) {
-            resolveContext(episodeProgress.apply(playing), isCurrent, done, failed)
+            resolveContext(
+                episodeProgress.apply(playing),
+                requestId = command.requestId,
+                unsolicited = false,
+                overVideo = true,
+                isCurrent = isCurrent,
+                done = done,
+                failed = failed,
+            )
         } else {
-            resolve(command.mediaId, command.season, command.episode, isCurrent, done, failed)
+            resolve(
+                command.mediaId, command.season, command.episode,
+                requestId = command.requestId,
+                unsolicited = false,
+                overVideo = false,
+                isCurrent = isCurrent,
+                done = done,
+                failed = failed,
+            )
         }
     }
 
     private fun playStream(command: EngineCommand.PlayStream) {
         val resolved = sources
-        val candidate = StreamPayloads.findCandidate(resolved?.second, command.url, command.streamId)
-        val context = resolved?.first?.takeIf { candidate != null } ?: playback.session?.context
-        cancelPending()
+        if (command.resolveId != null && (resolved == null || resolved.resolveId != command.resolveId)) {
+            showNotice("That source is no longer available")
+            return
+        }
+        val candidate = StreamPayloads.findCandidate(resolved?.response, command.url, command.streamId)
+        if (command.resolveId != null && candidate == null) {
+            showNotice("That source is no longer available")
+            return
+        }
+        val context = resolved?.context?.takeIf { candidate != null } ?: playback.session?.context
+        val fromBeginning = resolved?.fromBeginning == true
+        cancelPending(closeEnginePicker = false)
         val generation = playGeneration
 
-        // Switching sources mid-title keeps the viewer's place.
+        // Switching sources mid-title keeps the viewer's place unless this picker came from
+        // an explicit "play from the beginning" fallback.
         val current = playback.session?.context
         val switching = context != null && current != null && current.mediaId == context.mediaId &&
             current.season == context.season && current.episode == context.episode
         val startAt = when {
+            candidate != null && fromBeginning -> 0.0
             switching -> playback.snapshot().positionSecs
-            candidate != null && sourcesFromBeginning -> 0.0
             else -> context?.resumeSecs() ?: 0.0
         }
 
         if (candidate != null && context != null) {
             playPending = true
-            playCandidate(candidate, context, generation, startAt, command.title, command.badge)
+            playCandidate(candidate, context, generation, startAt, badge = command.badge)
         } else if (BrainUrls.isHttp(command.url)) {
             val session = VelvetPlaybackController.Session(command.url, command.title, command.badge, context)
             if (!startPlayback(session, startAt)) showNotice(BLOCKED_SOURCE)
@@ -1793,6 +1987,8 @@ class MainActivity :
         artwork.setPaused(true)
         playPending = false
         sourcePickerOpen = false
+        pickerMayBeOpen = false
+        fallbackSeek.reset()
         externalSubGeneration++
         autoExternalSubsTried = false
         lastPushedTracksJson = ""
@@ -1985,7 +2181,10 @@ class MainActivity :
         durationSecs: Double,
         ended: Boolean,
     ) {
+        forgetSources()
         sourcePickerOpen = false
+        pickerMayBeOpen = false
+        fallbackSeek.reset()
         externalSubGeneration++
         autoExternalSubsTried = false
         lastPushedTracksJson = ""

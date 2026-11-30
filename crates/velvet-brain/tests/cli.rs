@@ -41,6 +41,8 @@ impl Scratch {
             .env("XDG_CONFIG_HOME", self.path(".config"))
             .env("RUST_LOG", "error")
             .env("TOKIO_WORKER_THREADS", "2")
+            .env("VELVET_NO_MDNS", "1")
+            .env("VELVET_TEST_AUTH_POLL_SCALE_MS", "50")
             .stdin(Stdio::null())
             .kill_on_drop(true);
         command
@@ -451,7 +453,8 @@ async fn auth_no_wait_and_wait_use_device_session_and_keep_secrets_out_of_output
         json!({"provider":"trakt","status":"authorized","configured":true})
     );
     let times = polls.lock().unwrap();
-    assert!(times[1].duration_since(times[0]) >= Duration::from_secs(2));
+    // 429 Retry-After=2 must wait at least 2 poll units (2 * 50ms under VELVET_TEST_AUTH_POLL_SCALE_MS=50).
+    assert!(times[1].duration_since(times[0]) >= Duration::from_millis(95));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("AA12") && err.contains("https://example.test/link"));
     for bytes in [&output.stdout, &output.stderr] {

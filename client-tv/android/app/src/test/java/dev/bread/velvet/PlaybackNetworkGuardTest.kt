@@ -126,6 +126,23 @@ class PlaybackNetworkGuardTest {
     // ---- Address classification -----------------------------------------------------------
 
     @Test
+    fun sharedSsrfVectorsMatchVelvetProto() {
+        val file = java.io.File("../../../testdata/ssrf-vectors.json")
+        assertTrue("Missing shared SSRF vectors at ${file.absolutePath}", file.isFile)
+        val root = org.json.JSONObject(file.readText())
+        val pub = root.getJSONArray("public")
+        for (i in 0 until pub.length()) {
+            val addr = pub.getString(i)
+            assertTrue("expected public: $addr", PublicIp.isPublic(ip(addr)))
+        }
+        val nonPub = root.getJSONArray("non_public")
+        for (i in 0 until nonPub.length()) {
+            val addr = nonPub.getString(i)
+            assertFalse("expected non-public: $addr", PublicIp.isPublic(ip(addr)))
+        }
+    }
+
+    @Test
     fun everyNonPublicRangeIsRejected() {
         val rejected = listOf(
             "0.0.0.0", "0.1.2.3", "10.0.0.1", "10.255.255.255", "100.64.0.1", "100.100.100.100",
