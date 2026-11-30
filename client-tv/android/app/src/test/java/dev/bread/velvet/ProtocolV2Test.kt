@@ -124,7 +124,7 @@ class ProtocolV2Test {
     fun parsesSubtitleSettingsAndSafeRect() {
         assertEquals(
             EngineCommand.SetSubtitleSettings(
-                CaptionStyle.OFF,
+                CaptionStyle.MINIMAL,
                 CaptionSize.LARGE,
                 StreamStyling.AS_AUTHORED,
                 reducedMotion = true,
@@ -133,7 +133,7 @@ class ProtocolV2Test {
         )
         assertEquals(
             EngineCommand.SetSubtitleSettings(
-                CaptionStyle.GLASS,
+                CaptionStyle.MINIMAL,
                 CaptionSize.DEFAULT,
                 StreamStyling.VELVET,
                 reducedMotion = false,
@@ -156,7 +156,7 @@ class ProtocolV2Test {
         )
         assertEquals(
             EngineCommand.SetSubtitleSettings(
-                CaptionStyle.OFF,
+                CaptionStyle.GLASS,
                 CaptionSize.LARGE,
                 StreamStyling.AS_AUTHORED,
                 reducedMotion = true,
@@ -165,19 +165,21 @@ class ProtocolV2Test {
                 opacity = CaptionOpacity.SOLID,
                 position = CaptionPosition.RAISED,
                 speakerSfxStyling = false,
+                color = CaptionColor.GOLD,
             ),
-            parse("""{"cmd":"set_subtitle_settings","style":"off","size":"large","stream_styling":"as_authored","reduced_motion":true,"default_mode":"forced_only","lang":"ja","opacity":"solid","position":"raised","speaker_sfx":false}"""),
+            parse("""{"cmd":"set_subtitle_settings","style":"glass","color":"gold","size":"large","stream_styling":"as_authored","reduced_motion":true,"default_mode":"forced_only","lang":"ja","opacity":"solid","position":"raised","speaker_sfx":false}"""),
         )
         assertEquals(
             EngineCommand.SetPlaybackSettings(
                 audioOutput = AudioOutputSetting.HDMI_EARC,
+                volumeLeveling = true,
                 audioLang = AudioLanguagePref.ORIGINAL,
                 seekStep = SeekStep.S30,
                 instantTrailer = true,
                 autoPlayNext = false,
                 reducedMotion = true,
             ),
-            parse("""{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true}"""),
+            parse("""{"cmd":"set_playback_settings","audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true}"""),
         )
         assertEquals(
             EngineCommand.LoadPlaybackSeason("series:77001", 2),

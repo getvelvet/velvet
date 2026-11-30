@@ -15,10 +15,14 @@ import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import kotlin.math.abs
+import kotlin.math.hypot
 import android.os.Handler
 import android.os.Looper
 import android.text.Layout
@@ -68,6 +72,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         val layout: StaticLayout,
         val textWidth: Float,
         val layoutOffsetX: Float,
+        val contourPath: Path,
     )
 
     private data class PreparedRegion(
@@ -76,6 +81,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         val textWidth: Float,
         val textHeight: Float,
         val layoutOffsetX: Float,
+        val contourPath: Path?,
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -125,6 +131,10 @@ open class VelvetSubtitleView @JvmOverloads constructor(
     // Rebuilt only when "Plate opacity" changes, so onDraw() stays allocation-free.
     private var glassPlateFillShader: LinearGradient? = null
     private var glassPlateFillOpacity = Float.NaN
+    // Last-used SRC_IN filter so Minimal's dark hairline stroke overrides ForegroundColorSpan tints.
+    // Steady-state frames reuse it; each distinct fade alpha step rebuilds it (one small alloc).
+    private var cachedOutlineFilter: PorterDuffColorFilter? = null
+    private var cachedOutlineColor = 0
     private val glassHairlineShader: LinearGradient by lazy {
         LinearGradient(
             0f,
@@ -457,7 +467,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
 
             plateRect.set(left, top, left + plateW, top + plateH)
             if (drawPlate) {
-                drawPlateChrome(canvas, plateRect, s)
+                drawPlateChrome(canvas, plateRect, item.contourPath, s)
             }
             drawCaptionText(
                 canvas,
@@ -471,16 +481,21 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         }
     }
 
-    private fun drawPlateChrome(canvas: Canvas, rect: RectF, s: Float) {
-        val radius = VelvetCaptionTokens.PLATE_RADIUS * s
-        platePath.reset()
-        platePath.addRoundRect(rect, radius, radius, Path.Direction.CW)
+    private fun drawPlateChrome(canvas: Canvas, rect: RectF, contourPath: Path?, s: Float) {
+        if (contourPath != null && !contourPath.isEmpty) {
+            platePath.set(contourPath)
+            platePath.offset(rect.left, rect.top)
+        } else {
+            val radius = VelvetCaptionTokens.PLATE_RADIUS * s
+            platePath.reset()
+            platePath.addRoundRect(rect, radius, radius, Path.Direction.CW)
+        }
 
         // Outside-only shadow so translucent espresso fill is never muddied
         canvas.save()
         canvas.clipOutPath(platePath)
         shadePaint.alpha = (contentAlpha * 255f).roundToInt().coerceIn(0, 255)
-        shadePaint.setShadowLayer(28f * s, 0f, 10f * s, scaleAlpha(VelvetCaptionTokens.PLATE_SHADOW_COLOR, contentAlpha))
+        shadePaint.setShadowLayer(22f * s, 0f, 8f * s, scaleAlpha(VelvetCaptionTokens.PLATE_SHADOW_COLOR, contentAlpha))
         canvas.drawPath(platePath, shadePaint)
         canvas.restore()
 
@@ -499,22 +514,20 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         }
         canvas.drawPath(platePath, fillPaint)
 
-        // 1px inset gradient hairline
-        val halfStroke = 0.5f * s
-        insetRect.set(rect.left + halfStroke, rect.top + halfStroke, rect.right - halfStroke, rect.bottom - halfStroke)
-        val insetRadius = max(0f, radius - halfStroke)
-        insetPath.reset()
-        insetPath.addRoundRect(insetRect, insetRadius, insetRadius, Path.Direction.CW)
-
-        hairPaint.strokeWidth = 1f * s
+        // Exact 1px inner gradient hairline along all straight edges, outer corners, and concave step fillets.
+        canvas.save()
+        canvas.clipPath(platePath)
+        hairPaint.strokeWidth = 2f * s
+        hairPaint.strokeJoin = Paint.Join.ROUND
         hairPaint.alpha = (contentAlpha * 255f).roundToInt().coerceIn(0, 255)
-        val hairH = (insetRect.bottom - insetRect.top).coerceAtLeast(1f)
+        val hairH = (rect.bottom - rect.top).coerceAtLeast(1f)
         shaderMatrix.setScale(1f, hairH)
-        shaderMatrix.postTranslate(0f, insetRect.top)
+        shaderMatrix.postTranslate(0f, rect.top)
         val hairShader = if (settings.style == CaptionStyle.HIGH_CONTRAST) hcHairlineShader else glassHairlineShader
         hairShader.setLocalMatrix(shaderMatrix)
         hairPaint.shader = hairShader
-        canvas.drawPath(insetPath, hairPaint)
+        canvas.drawPath(platePath, hairPaint)
+        canvas.restore()
     }
 
     private fun drawCaptionText(
@@ -527,10 +540,12 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         s: Float,
     ) {
         val baseInk = if (settings.style == CaptionStyle.HIGH_CONTRAST) {
-            VelvetCaptionTokens.INK_HIGH_CONTRAST
+            settings.color.highContrastInkColor
         } else {
-            VelvetCaptionTokens.INK_PRIMARY
+            settings.color.inkColor
         }
+        inkPaint.style = Paint.Style.FILL
+        inkPaint.colorFilter = null
         inkPaint.color = scaleAlpha(baseInk, contentAlpha)
 
         canvas.save()
@@ -542,6 +557,42 @@ open class VelvetSubtitleView @JvmOverloads constructor(
                 inkPaint.clearShadowLayer()
                 layout.draw(canvas)
             }
+            settings.style == CaptionStyle.MINIMAL -> {
+                // 1. Soft directional ambient shadow down-left
+                inkPaint.setShadowLayer(
+                    VelvetCaptionTokens.MINIMAL_AMBIENT_RADIUS * s,
+                    VelvetCaptionTokens.MINIMAL_AMBIENT_DX * s,
+                    VelvetCaptionTokens.MINIMAL_AMBIENT_DY * s,
+                    scaleAlpha(VelvetCaptionTokens.MINIMAL_AMBIENT_COLOR, contentAlpha),
+                )
+                layout.draw(canvas)
+
+                // 2. Subtle dark obsidian hairline contour + tight directional drop shadow down-left
+                val outlineColor = scaleAlpha(VelvetCaptionTokens.MINIMAL_OUTLINE_COLOR, contentAlpha)
+                inkPaint.style = Paint.Style.STROKE
+                inkPaint.strokeWidth = VelvetCaptionTokens.MINIMAL_OUTLINE_WIDTH * s
+                inkPaint.strokeJoin = Paint.Join.ROUND
+                inkPaint.strokeCap = Paint.Cap.ROUND
+                // Opaque base: SRC_IN multiplies the filter by the paint's alpha, so the filter
+                // alone must carry the outline alpha. Velvet's color spans are opaque too, so plain
+                // and colored text get the same single alpha (and fades don't square it).
+                inkPaint.color = MINIMAL_OUTLINE_BASE
+                inkPaint.colorFilter = minimalOutlineFilter(outlineColor)
+                inkPaint.setShadowLayer(
+                    VelvetCaptionTokens.MINIMAL_SHADOW_RADIUS * s,
+                    VelvetCaptionTokens.MINIMAL_SHADOW_DX * s,
+                    VelvetCaptionTokens.MINIMAL_SHADOW_DY * s,
+                    scaleAlpha(VelvetCaptionTokens.MINIMAL_SHADOW_COLOR, contentAlpha),
+                )
+                layout.draw(canvas)
+
+                // 3. Crisp ink fill pass on top
+                inkPaint.style = Paint.Style.FILL
+                inkPaint.colorFilter = null
+                inkPaint.clearShadowLayer()
+                inkPaint.color = scaleAlpha(baseInk, contentAlpha)
+                layout.draw(canvas)
+            }
             settings.style == CaptionStyle.CINEMA || isPositionedSign -> {
                 inkPaint.setShadowLayer(18f * s, 0f, 0f, scaleAlpha(0x73000000, contentAlpha))
                 layout.draw(canvas)
@@ -550,25 +601,20 @@ open class VelvetSubtitleView @JvmOverloads constructor(
                 inkPaint.setShadowLayer(2f * s, 0f, 1f * s, scaleAlpha(0xBF000000.toInt(), contentAlpha))
                 layout.draw(canvas)
             }
-            settings.style == CaptionStyle.OFF -> {
-                // Zero plate, zero scrim: crisp two-pass edge separation on bare ink
-                inkPaint.setShadowLayer(8f * s, 0f, 0f, scaleAlpha(0x8C000000.toInt(), contentAlpha))
-                layout.draw(canvas)
-                inkPaint.setShadowLayer(2f * s, 0f, 1f * s, scaleAlpha(0xCC000000.toInt(), contentAlpha))
-                layout.draw(canvas)
-            }
             settings.style == CaptionStyle.HIGH_CONTRAST -> {
                 inkPaint.clearShadowLayer()
                 layout.draw(canvas)
             }
-            else -> { // GLASS
-                inkPaint.setShadowLayer(12f * s, 0f, 0f, scaleAlpha(0x59000000, contentAlpha))
+            else -> { // GLASS (tight stepped plate)
+                inkPaint.setShadowLayer(10f * s, 0f, 0f, scaleAlpha(0x52000000, contentAlpha))
                 layout.draw(canvas)
                 inkPaint.setShadowLayer(2f * s, 0f, 1f * s, scaleAlpha(0x8C000000.toInt(), contentAlpha))
                 layout.draw(canvas)
             }
         }
 
+        inkPaint.style = Paint.Style.FILL
+        inkPaint.colorFilter = null
         inkPaint.clearShadowLayer()
         canvas.restore()
     }
@@ -681,7 +727,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         if (width <= 0 || height <= 0) {
             // Still normalize so unit/headless state reflects normalized regions before layout
             prepared = normalizer.normalize(rawCues, settings, sampleCues = sampleCues).map {
-                PreparedRegion(it, null, 0f, 0f, 0f)
+                PreparedRegion(it, null, 0f, 0f, 0f, null)
             }
             return
         }
@@ -695,11 +741,11 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         val result = ArrayList<PreparedRegion>(normalized.size)
         for (reg in normalized) {
             if (reg.bitmap != null || reg.text == null) {
-                result += PreparedRegion(reg, null, 0f, 0f, 0f)
+                result += PreparedRegion(reg, null, 0f, 0f, 0f, null)
                 continue
             }
             val spanSig = buildSpanSignature(reg.text)
-            val cacheKey = "${reg.text}|$spanSig|${reg.leftAlignedBlock}|${settings.style.wire}|${settings.size.wire}|${settings.streamStyling.wire}|${settings.speakerSfxStyling}|$maxWInt|$height"
+            val cacheKey = "${reg.text}|$spanSig|${reg.leftAlignedBlock}|${settings.style.wire}|${settings.color.wire}|${settings.size.wire}|${settings.streamStyling.wire}|${settings.speakerSfxStyling}|$maxWInt|$height"
             val entry = layoutCache[cacheKey] ?: run {
                 val styledText = attachTypefaceSpans(reg.text)
                 val align = if (reg.leftAlignedBlock) Layout.Alignment.ALIGN_NORMAL else Layout.Alignment.ALIGN_CENTER
@@ -711,10 +757,22 @@ open class VelvetSubtitleView @JvmOverloads constructor(
                     longestLine = max(longestLine, built.getLineWidth(i))
                     minLeft = min(minLeft, built.getLineLeft(i))
                 }
+                val textW = longestLine.coerceAtMost(built.width.toFloat())
+                val contour = buildSteppedContourPath(
+                    layout = built,
+                    layoutOffsetX = minLeft,
+                    textWidth = textW,
+                    padH = VelvetCaptionTokens.PAD_H * s,
+                    padTop = VelvetCaptionTokens.PAD_TOP * s,
+                    padBot = VelvetCaptionTokens.PAD_BOTTOM * s,
+                    radius = VelvetCaptionTokens.PLATE_RADIUS * s,
+                    snapThreshold = VelvetCaptionTokens.PLATE_STEP_SNAP * s,
+                )
                 CachedLayout(
                     layout = built,
-                    textWidth = longestLine.coerceAtMost(built.width.toFloat()),
+                    textWidth = textW,
                     layoutOffsetX = minLeft,
+                    contourPath = contour,
                 ).also { layoutCache[cacheKey] = it }
             }
 
@@ -724,9 +782,124 @@ open class VelvetSubtitleView @JvmOverloads constructor(
                 textWidth = entry.textWidth,
                 textHeight = entry.layout.height.toFloat(),
                 layoutOffsetX = entry.layoutOffsetX,
+                contourPath = entry.contourPath,
             )
         }
         prepared = result
+    }
+
+    /**
+     * Builds a single closed tight-hugging stepped silhouette around each row of [layout]
+     * in plate-local coordinates `(0..plateW, 0..plateH)`, with rounded outer corners and smooth
+     * concave quadratic fillets where narrower and wider rows meet. Cached per [StaticLayout].
+     */
+    private fun buildSteppedContourPath(
+        layout: StaticLayout,
+        layoutOffsetX: Float,
+        textWidth: Float,
+        padH: Float,
+        padTop: Float,
+        padBot: Float,
+        radius: Float,
+        snapThreshold: Float,
+    ): Path {
+        val totalW = textWidth + padH * 2f
+        val totalH = layout.height.toFloat() + padTop + padBot
+        val lineCount = layout.lineCount
+        if (lineCount <= 1) {
+            return Path().apply {
+                addRoundRect(RectF(0f, 0f, totalW, totalH), radius, radius, Path.Direction.CW)
+            }
+        }
+
+        val lefts = FloatArray(lineCount)
+        val rights = FloatArray(lineCount)
+        val tops = FloatArray(lineCount)
+        val bottoms = FloatArray(lineCount)
+
+        for (i in 0 until lineCount) {
+            val rawL = layout.getLineLeft(i)
+            val rawR = layout.getLineRight(i)
+            if (rawR > rawL) {
+                lefts[i] = (rawL - layoutOffsetX).coerceIn(0f, totalW)
+                rights[i] = ((rawR - layoutOffsetX) + padH * 2f).coerceIn(lefts[i] + 1f, totalW)
+            } else {
+                lefts[i] = 0f
+                rights[i] = totalW
+            }
+            tops[i] = if (i == 0) 0f else padTop + layout.getLineTop(i).toFloat()
+            bottoms[i] = if (i == lineCount - 1) totalH else padTop + layout.getLineBottom(i).toFloat()
+        }
+
+        snapPlateEdges(lefts, rights, snapThreshold)
+
+        // Fuse adjacent row vertical boundaries so the union forms one continuous polygon.
+        for (i in 0 until lineCount - 1) {
+            val mid = (bottoms[i] + tops[i + 1]) * 0.5f
+            bottoms[i] = mid
+            tops[i + 1] = mid
+        }
+
+        // Build clockwise orthogonal polygon vertices.
+        val xs = ArrayList<Float>(lineCount * 4 + 4)
+        val ys = ArrayList<Float>(lineCount * 4 + 4)
+        fun addPt(x: Float, y: Float) {
+            if (xs.isNotEmpty() && abs(xs.last() - x) < 0.25f && abs(ys.last() - y) < 0.25f) return
+            xs.add(x)
+            ys.add(y)
+        }
+
+        addPt(lefts[0], tops[0])
+        addPt(rights[0], tops[0])
+        for (i in 0 until lineCount - 1) {
+            if (abs(rights[i] - rights[i + 1]) > 0.5f) {
+                addPt(rights[i], bottoms[i])
+                addPt(rights[i + 1], bottoms[i])
+            }
+        }
+        addPt(rights[lineCount - 1], bottoms[lineCount - 1])
+        addPt(lefts[lineCount - 1], bottoms[lineCount - 1])
+        for (i in lineCount - 1 downTo 1) {
+            if (abs(lefts[i] - lefts[i - 1]) > 0.5f) {
+                addPt(lefts[i], tops[i])
+                addPt(lefts[i - 1], tops[i])
+            }
+        }
+
+        // Remove closing duplicate if it matches vertex 0.
+        if (xs.size > 2 && abs(xs.last() - xs[0]) < 0.25f && abs(ys.last() - ys[0]) < 0.25f) {
+            xs.removeAt(xs.lastIndex)
+            ys.removeAt(ys.lastIndex)
+        }
+
+        val path = Path()
+        val m = xs.size
+        if (m < 3) {
+            path.addRoundRect(RectF(0f, 0f, totalW, totalH), radius, radius, Path.Direction.CW)
+            return path
+        }
+
+        for (i in 0 until m) {
+            val prev = (i - 1 + m) % m
+            val next = (i + 1) % m
+            val cx = xs[i]
+            val cy = ys[i]
+            val v1x = xs[prev] - cx
+            val v1y = ys[prev] - cy
+            val v2x = xs[next] - cx
+            val v2y = ys[next] - cy
+            val len1 = hypot(v1x.toDouble(), v1y.toDouble()).toFloat()
+            val len2 = hypot(v2x.toDouble(), v2y.toDouble()).toFloat()
+            val r = min(radius, min(len1, len2) * 0.45f)
+            val p1x = cx + (v1x / max(1e-4f, len1)) * r
+            val p1y = cy + (v1y / max(1e-4f, len1)) * r
+            val p2x = cx + (v2x / max(1e-4f, len2)) * r
+            val p2y = cy + (v2y / max(1e-4f, len2)) * r
+            if (i == 0) path.moveTo(p1x, p1y) else path.lineTo(p1x, p1y)
+            path.quadTo(cx, cy, p2x, p2y)
+        }
+        path.close()
+        return path
     }
 
     private fun buildSpanSignature(source: CharSequence): String {
@@ -824,9 +997,17 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         inkPaint.textSize = settings.size.effectiveTextPx(settings.style) * s
         inkPaint.letterSpacing = VelvetCaptionTokens.TRACKING
         inkPaint.color = if (settings.style == CaptionStyle.HIGH_CONTRAST) {
-            VelvetCaptionTokens.INK_HIGH_CONTRAST
+            settings.color.highContrastInkColor
         } else {
-            VelvetCaptionTokens.INK_PRIMARY
+            settings.color.inkColor
+        }
+    }
+
+    private fun minimalOutlineFilter(color: Int): PorterDuffColorFilter {
+        cachedOutlineFilter?.let { if (cachedOutlineColor == color) return it }
+        return PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN).also {
+            cachedOutlineFilter = it
+            cachedOutlineColor = color
         }
     }
 
@@ -927,8 +1108,38 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         const val SCRIM_FADE_OUT_MS = 400L
         const val SCRIM_HOLD_MS = 1_500L
         const val HIDDEN_FADE_MS = 140L
+        const val MINIMAL_OUTLINE_BASE = 0xFF000000.toInt()
 
         val LIFT_INTERPOLATOR = PathInterpolator(0.2f, 0f, 0f, 1f)
         val SETTLE_INTERPOLATOR = AccelerateInterpolator()
     }
 }
+
+/**
+ * Snaps nearly-matching adjacent row edges outward (in place) so stepped plates have no tiny
+ * sub-character jaggies. Repeats until stable (capped at [MAX_SNAP_PASSES]) so a steadily
+ * widening 4+ line cascade cannot leave a residual sub-threshold step.
+ */
+internal fun snapPlateEdges(lefts: FloatArray, rights: FloatArray, snapThreshold: Float) {
+    val n = minOf(lefts.size, rights.size)
+    for (pass in 0 until MAX_SNAP_PASSES) {
+        var changed = false
+        for (i in 0 until n - 1) {
+            if (lefts[i] != lefts[i + 1] && abs(lefts[i] - lefts[i + 1]) < snapThreshold) {
+                val outer = min(lefts[i], lefts[i + 1])
+                lefts[i] = outer
+                lefts[i + 1] = outer
+                changed = true
+            }
+            if (rights[i] != rights[i + 1] && abs(rights[i] - rights[i + 1]) < snapThreshold) {
+                val outer = max(rights[i], rights[i + 1])
+                rights[i] = outer
+                rights[i + 1] = outer
+                changed = true
+            }
+        }
+        if (!changed) return
+    }
+}
+
+private const val MAX_SNAP_PASSES = 8

@@ -7,6 +7,9 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.os.Looper
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import androidx.media3.common.text.Cue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +22,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import kotlin.math.abs
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28])
@@ -29,44 +33,170 @@ class VelvetSubtitleViewTest {
         style: CaptionStyle,
         safeRect: CaptionSafeRect = CaptionSafeRect.RESTING,
         cues: List<Cue> = listOf(Cue.Builder().setText("Test caption line").build()),
+        color: CaptionColor = CaptionColor.WHITE,
+        speakerSfxStyling: Boolean = true,
+        backgroundColor: Int = Color.TRANSPARENT,
+        streamStyling: StreamStyling = StreamStyling.VELVET,
     ): Bitmap {
         val ctx = RuntimeEnvironment.getApplication()
         val view = VelvetSubtitleView(ctx)
         view.layout(0, 0, 1920, 1080)
-        view.setSettings(CaptionSettings(style = style, reducedMotion = true))
+        view.setSettings(
+            CaptionSettings(
+                style = style,
+                color = color,
+                speakerSfxStyling = speakerSfxStyling,
+                streamStyling = streamStyling,
+                reducedMotion = true,
+            ),
+        )
         view.setSafeRect(safeRect, animate = false)
         view.setCues(cues)
 
         val out = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
-        out.eraseColor(Color.TRANSPARENT)
+        out.eraseColor(backgroundColor)
         val canvas = Canvas(out)
         view.draw(canvas)
         return out
     }
 
     @Test
-    fun glassAndHighContrastDrawPlatesAndScrimsWhileOffHasZeroBackground() {
+    fun glassAndHighContrastDrawPlatesAndScrimsWhileMinimalHasZeroBackground() {
         val glass = render(CaptionStyle.GLASS)
         val cinema = render(CaptionStyle.CINEMA)
         val highContrast = render(CaptionStyle.HIGH_CONTRAST)
-        val off = render(CaptionStyle.OFF)
+        val minimal = render(CaptionStyle.MINIMAL)
 
-        // Bottom edge outside caption area (x=100, y=1060): GLASS & CINEMA have scrim alpha > 0; OFF has alpha == 0.
+        // Bottom edge outside caption area (x=100, y=1060): GLASS & CINEMA have scrim alpha > 0; MINIMAL has alpha == 0.
         assertTrue("GLASS should draw bottom scrim", Color.alpha(glass.getPixel(100, 1060)) > 0)
         assertTrue(
             "CINEMA scrim should be stronger than GLASS",
             Color.alpha(cinema.getPixel(100, 1060)) > Color.alpha(glass.getPixel(100, 1060)),
         )
-        assertEquals("OFF must draw zero scrim", 0, Color.alpha(off.getPixel(100, 1060)))
+        assertEquals("MINIMAL must draw zero scrim", 0, Color.alpha(minimal.getPixel(100, 1060)))
 
-        // Just beside text at plate padding area (near center-bottom resting y=945):
-        // GLASS & HIGH_CONTRAST draw a plate; OFF has no plate at margin edge.
+        // Just beside text at plate padding area (near center-bottom resting y=976):
+        // GLASS & HIGH_CONTRAST draw a plate; MINIMAL has no plate at margin edge.
         assertTrue("GLASS plate has non-zero alpha", Color.alpha(glass.getPixel(960, 976)) > 0)
         assertTrue(
             "HIGH_CONTRAST plate should be denser than GLASS",
             Color.alpha(highContrast.getPixel(960, 976)) > Color.alpha(glass.getPixel(960, 976)),
         )
-        assertEquals("OFF must draw no plate above/below text", 0, Color.alpha(off.getPixel(100, 945)))
+        assertEquals("MINIMAL must draw no plate outside text", 0, Color.alpha(minimal.getPixel(100, 945)))
+    }
+
+    @Test
+    fun tightSteppedGlassHugsShortTopRowWithoutDeadSideSpaceAndMinimalDrawsDownLeftShadow() {
+        val asymmetricCue = listOf(
+            Cue.Builder().setText("No way.\nThat’s not what he told us.").build(),
+        )
+        val steppedGlass = render(CaptionStyle.GLASS, cues = asymmetricCue)
+        val minimal = render(CaptionStyle.MINIMAL, cues = asymmetricCue)
+        val goldMinimal = render(CaptionStyle.MINIMAL, cues = asymmetricCue, color = CaptionColor.GOLD)
+
+        // Bottom row ("That's not what he told us.") is much wider than top row ("No way.").
+        // Find top-row y (around y=875..905) and bottom-row y (around y=935..965).
+        // At x=720 (well inside the wide bottom row, well outside the narrow top row "No way."):
+        // The bottom row has smoked-glass plate alpha, while the top-row shoulder has ZERO plate!
+        var bottomRowPlate = 0
+        for (y in 930 until 970) {
+            if (Color.alpha(steppedGlass.getPixel(740, y)) > 100) bottomRowPlate++
+        }
+        var topRowDeadShoulder = 0
+        for (y in 870 until 900) {
+            // Only scrim alpha (~0x24 = 36) is allowed outside the stepped silhouette; glass plate is > 120.
+            if (Color.alpha(steppedGlass.getPixel(740, y)) > 90) topRowDeadShoulder++
+        }
+        assertTrue("Wide bottom row must be covered by glass plate at x=740", bottomRowPlate > 15)
+        assertEquals("Short top row must have zero glass-plate dead space at x=740", 0, topRowDeadShoulder)
+
+        // Minimal renders crisp ink + dark hairline + shadow with zero background scrim/plate,
+        // and Gold ink shifts warm (R > B) vs Crisp White (R ≈ B).
+        var whiteInkFound = false
+        var goldInkFound = false
+        for (y in 880 until 975 step 2) {
+            for (x in 800 until 1120 step 2) {
+                val wp = minimal.getPixel(x, y)
+                if (Color.alpha(wp) > 230 && Color.red(wp) > 235 && Color.blue(wp) > 230) whiteInkFound = true
+                val gp = goldMinimal.getPixel(x, y)
+                if (Color.alpha(gp) > 230 && Color.red(gp) > 230 && Color.red(gp) - Color.blue(gp) > 80) goldInkFound = true
+            }
+        }
+        assertTrue("MINIMAL default must render crisp white ink", whiteInkFound)
+        assertTrue("MINIMAL with Cinema Gold must render warm gold ink", goldInkFound)
+
+        // Optional visual evidence capture when requested via VELVET_DUMP_SUBTITLE_EVIDENCE=<dir>.
+        val dumpDir = System.getenv("VELVET_DUMP_SUBTITLE_EVIDENCE")
+        if (!dumpDir.isNullOrBlank()) {
+            val dir = java.io.File(dumpDir).apply { mkdirs() }
+            fun save(name: String, bmp: Bitmap) {
+                java.io.FileOutputStream(java.io.File(dir, name)).use { out ->
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+            }
+            val sfxCue = listOf(Cue.Builder().setText("[distant rain]\nMARA: Leave the lamp burning tonight.").build())
+            save("android-minimal-dark.png", render(CaptionStyle.MINIMAL, cues = sfxCue, backgroundColor = 0xFF14110F.toInt()))
+            save("android-minimal-bright.png", render(CaptionStyle.MINIMAL, cues = asymmetricCue, backgroundColor = 0xFFE6EDF3.toInt()))
+            save("android-stepped-glass-dark.png", render(CaptionStyle.GLASS, cues = asymmetricCue, backgroundColor = 0xFF14110F.toInt()))
+            save("android-stepped-glass-bright.png", render(CaptionStyle.GLASS, cues = asymmetricCue, backgroundColor = 0xFFE6EDF3.toInt()))
+            save("android-stepped-glass-sfx.png", render(CaptionStyle.GLASS, cues = sfxCue, backgroundColor = 0xFF14110F.toInt()))
+        }
+    }
+
+    @Test
+    fun minimalOutlineAlphaIsUniformAcrossPlainAndColoredSpans() {
+        // Two identical lines; the second carries an explicit opaque span in the same ink color.
+        // The SRC_IN outline must reach the same darkness on both: a plain-text paint alpha
+        // multiplied into the filter alpha would make the plain line's contour visibly lighter.
+        val line = "MMMM HHHH"
+        val raw = SpannableString("$line\n$line")
+        raw.setSpan(
+            ForegroundColorSpan(CaptionColor.WHITE.inkColor),
+            line.length + 1,
+            raw.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        val bmp = render(
+            CaptionStyle.MINIMAL,
+            cues = listOf(Cue.Builder().setText(raw).build()),
+            backgroundColor = Color.WHITE,
+            streamStyling = StreamStyling.AS_AUTHORED,
+        )
+
+        // White ink is invisible on the white background, so locate the rows by their dark contour.
+        val rows = (700 until 1000).filter { y ->
+            (600 until 1320 step 2).any { x -> Color.red(bmp.getPixel(x, y)) < 120 }
+        }
+        assertTrue("Expected Minimal contour pixels", rows.size > 20)
+        val mid = (rows.first() + rows.last()) / 2
+        fun darkest(yRange: IntRange): Int {
+            var minRed = 255
+            for (y in yRange) for (x in 600 until 1320) minRed = minOf(minRed, Color.red(bmp.getPixel(x, y)))
+            return minRed
+        }
+        val plain = darkest(rows.first()..mid)
+        val colored = darkest(mid + 1..rows.last())
+        assertTrue("Outline should reach a dark contour (plain=$plain)", plain < 90)
+        assertTrue(
+            "Minimal outline alpha must match on plain vs colored text (plain=$plain colored=$colored)",
+            abs(plain - colored) <= 6,
+        )
+    }
+
+    @Test
+    fun steppedPlateSnapSettlesWideningCascadesWithoutResidualSteps() {
+        // Rights widen by 15px per row with a 20px threshold: a fixed 2-pass snap leaves a step.
+        val lefts = floatArrayOf(60f, 45f, 30f, 15f, 0f)
+        val rights = floatArrayOf(100f, 115f, 130f, 145f, 160f)
+        snapPlateEdges(lefts, rights, 20f)
+        for (i in 0 until lefts.size - 1) {
+            val dl = abs(lefts[i] - lefts[i + 1])
+            val dr = abs(rights[i] - rights[i + 1])
+            assertTrue("Residual left step $dl at row $i", dl == 0f || dl >= 20f)
+            assertTrue("Residual right step $dr at row $i", dr == 0f || dr >= 20f)
+        }
+        // Snapping only ever widens.
+        assertTrue(lefts.first() <= 60f && rights.last() >= 160f)
     }
 
     @Test

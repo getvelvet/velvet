@@ -250,7 +250,16 @@ async fn build_feed_page(
     for item in &mut items {
         item.progress = None;
     }
-    let _ = state.db.upsert_catalog_items(&items).await;
+    // Serve and cache the merged rows so previously hydrated fields (Anime
+    // kind, clearlogos, IMDb ids, ...) survive bare feed entries.
+    if let Ok(merged) = state.db.upsert_catalog_items(&items).await
+        && merged.len() == items.len()
+    {
+        items = merged;
+        for item in &mut items {
+            item.progress = None;
+        }
+    }
     let page_data = Arc::new(CachedFeedPage { has_more, items });
     if !page_data.items.is_empty()
         && let Ok(raw) = serde_json::to_string(&*page_data)

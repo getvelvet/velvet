@@ -564,10 +564,10 @@ that delays the user's next D-pad press.
 
 | Style | Plate | Scrim | Ink treatment |
 | :--- | :--- | :--- | :--- |
-| **Glass** (default) | Espresso glass plate | Glass scrim | 2-pass soft shadow (`12px` at 35%, `2px` at 55%) |
-| Cinema | None | Stronger scrim | 3-pass cinema shadow (`18 / 6 / 2px`) |
-| High Contrast | `#0A0908` at 86%, stronger hairline | Glass scrim | No shadow, Bold, pure ivory, +4px |
-| No background | None | None | 2-pass edge shadow on bare ink |
+| **Minimal** (default) | None | None | Crisp White `#F6F6F4` (configurable: Warm Ivory / Cinema Gold), subtle dark obsidian hairline edge, directional down-left drop shadow |
+| **Glass** | Tight stepped per-line espresso glass silhouette (concave fillets, 1px hairline) | Glass scrim | 2-pass soft shadow (`10px` at 32%, `2px` at 55%) |
+| **Cinema** | None | Stronger scrim | 3-pass soft cinema halo (`18 / 6 / 2px`), no contour |
+| **High Contrast** | Tight stepped `#0A0908` at 86%, stronger hairline | Glass scrim | No shadow, Bold, high-contrast ink, +4px |
 
 **Placement.** The resting safe rect is `y 96–980`. When the OSD opens, captions lift to
 `y 196–868` so they never collide with controls. Multi-cue stacks are drawn bottom-up with a

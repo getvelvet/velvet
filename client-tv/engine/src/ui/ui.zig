@@ -1253,6 +1253,7 @@ pub const VelvetUi = struct {
     fn settingsRowLabel(row: core.SettingsRowId) []const u8 {
         return switch (row) {
             .audio_output => "Audio output",
+            .volume_leveling => "Volume leveling",
             .audio_lang => "Preferred audio",
             .nav_sound => "Navigation sound",
             .seek_step => "Seek step",
@@ -1263,6 +1264,7 @@ pub const VelvetUi = struct {
             .sub_lang => "Preferred language",
             .sub_style => "Subtitle style",
             .sub_opacity => "Plate opacity",
+            .sub_color => "Text color",
             .sub_size => "Subtitle size",
             .sub_position => "Vertical position",
             .sub_stream_styling => "Stream styling",
@@ -1291,6 +1293,7 @@ pub const VelvetUi = struct {
                 self.fmt("Auto · {s}", .{app.runtime.resolved_audio_output.shortLabel()})
             else
                 app.audio_output.label(),
+            .volume_leveling => if (app.volume_leveling_enabled) "On" else "Off",
             .audio_lang => app.audio_lang.label(),
             .nav_sound => app.nav_sound.label(),
             .seek_step => app.seek_step.label(),
@@ -1301,6 +1304,7 @@ pub const VelvetUi = struct {
             .sub_lang => app.subtitle_lang.label(),
             .sub_style => app.subtitle_style.label(),
             .sub_opacity => app.subtitle_opacity.label(),
+            .sub_color => app.subtitle_color.label(),
             .sub_size => app.subtitle_size.label(),
             .sub_position => app.subtitle_position.label(),
             .sub_stream_styling => app.stream_styling.label(),
@@ -1425,7 +1429,7 @@ pub const VelvetUi = struct {
                 .clear_cache => "Clear cache",
                 .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Reset",
                 .device_codecs, .about_velvet => "",
-                .instant_trailer, .auto_play_next, .reduced_motion, .sub_speaker_sfx => "Toggle",
+                .volume_leveling, .instant_trailer, .auto_play_next, .reduced_motion, .sub_speaker_sfx => "Toggle",
                 else => "Cycle",
             };
             self.buildHints("Menu", ok_hint, "Up / Back  Categories", 10);
@@ -1563,6 +1567,7 @@ pub const VelvetUi = struct {
             .sub_lang => "PREFERRED LANGUAGE",
             .sub_style => "SUBTITLE STYLE",
             .sub_opacity => "PLATE OPACITY",
+            .sub_color => "TEXT COLOR",
             .sub_size => "SUBTITLE SIZE",
             .sub_position => "VERTICAL POSITION",
             .sub_stream_styling => "STREAM STYLING",
@@ -1573,10 +1578,10 @@ pub const VelvetUi = struct {
 
     fn subtitleStyleCaps(style: core.types.SubtitleStyle) []const u8 {
         return switch (style) {
+            .minimal => "MINIMAL",
             .glass => "GLASS",
             .cinema => "CINEMA",
             .high_contrast => "HIGH CONTRAST",
-            .off => "NO BACKGROUND",
         };
     }
 
@@ -1589,18 +1594,18 @@ pub const VelvetUi = struct {
     }
 
     fn buildSubtitlePreviewStage(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, top: f32) void {
-        settingsStageOpen(top, 668.0);
+        settingsStageOpen(top, 696.0);
 
         const tag = if (app.subtitle_default == .off)
             "OFF BY DEFAULT"
         else
             self.fmt("{s}  ·  {s}", .{ subtitleStyleCaps(app.subtitle_style), subtitleSizeCaps(app.subtitle_size) });
         settingsStageHeader("Projection Glass", tag);
-        space(1, 20);
+        space(1, 18);
 
-        // 16:9 Cinema Preview Frame (780 x 392)
+        // 16:9 Cinema Preview Frame (780 x 360)
         const frame_w: f32 = 780.0;
-        const frame_h: f32 = 392.0;
+        const frame_h: f32 = 360.0;
         const pos_pad_bottom: u16 = switch (app.subtitle_position) {
             .low => 16,
             .default => 38,
@@ -1660,7 +1665,7 @@ pub const VelvetUi = struct {
                 .bottom_scrim = switch (app.subtitle_style) {
                     .cinema => 0.72,
                     .glass, .high_contrast => 0.44,
-                    .off => 0.0,
+                    .minimal => 0.0,
                 },
                 .progress = -1.0,
                 .hairline = true,
@@ -1695,13 +1700,13 @@ pub const VelvetUi = struct {
 
         growY();
 
-        // Live Caption Plate + Sample Lines
+        // Live Caption Preview (tight per-row plates for Glass / High Contrast, frameless for Minimal / Cinema)
         const has_plate = app.subtitle_style == .glass or app.subtitle_style == .high_contrast;
         const is_hc = app.subtitle_style == .high_contrast;
         const plate_bg = if (is_hc)
             theme.rgba(10, 9, 8, 232)
         else if (app.subtitle_style == .glass)
-            theme.rgba(22, 18, 15, std.math.clamp(158.0 * app.subtitle_opacity.alphaScale(), 100.0, 236.0))
+            theme.rgba(22, 18, 15, std.math.clamp(166.0 * app.subtitle_opacity.alphaScale(), 108.0, 238.0))
         else
             theme.COLOR_TRANSPARENT;
         const plate_border = if (is_hc)
@@ -1711,71 +1716,108 @@ pub const VelvetUi = struct {
         else
             theme.COLOR_TRANSPARENT;
 
+        const body_font = if (is_hc) theme.FONT_BOLD else theme.FONT_REGULAR;
+        // Uncolored text takes the chosen Text color in both Velvet and As authored modes,
+        // matching Android (authored span colors only override where the stream sets them).
+        const ink_col = switch (app.subtitle_color) {
+            .white => if (is_hc) theme.rgba(248, 248, 246, 255) else theme.rgba(246, 246, 244, 255),
+            .ivory => if (is_hc) theme.COLOR_INK else theme.rgba(236, 230, 220, 255),
+            .gold => if (is_hc) theme.rgba(248, 226, 148, 255) else theme.rgba(244, 216, 123, 255),
+        };
+        const spk_col = if (app.subtitle_color == .gold) theme.rgba(255, 242, 194, 255) else theme.COLOR_ACCENT;
+        const sfx_col = if (app.subtitle_color == .gold) theme.rgba(216, 198, 142, 255) else theme.COLOR_STONE;
+        const semantic_on = app.stream_styling == .velvet and app.speaker_sfx_styling and !is_hc;
+
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
+            .childGap = if (has_plate) 2 else 4,
+            .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+        } });
+
+        // Row 1 (short SFX row — hugs tight in Glass / High Contrast, zero dead shoulders)
         open(.{
             .layout = .{
                 .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
-                .padding = if (has_plate) .{ .left = 22, .right = 22, .top = 10, .bottom = 12 } else .{ .left = 6, .right = 6, .top = 4, .bottom = 4 },
-                .childGap = 4,
+                .padding = if (has_plate) .{ .left = 14, .right = 14, .top = 4, .bottom = 4 } else .{ .left = 4, .right = 4, .top = 0, .bottom = 0 },
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
-                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             },
             .backgroundColor = plate_bg,
-            .cornerRadius = clay_wrap.cornerRadius(12),
+            .cornerRadius = clay_wrap.cornerRadius(9),
             .border = .{ .color = plate_border, .width = clay_wrap.borderAll(if (has_plate) 1 else 0) },
         });
-        const body_font = if (is_hc) theme.FONT_BOLD else theme.FONT_REGULAR;
-        const ink_col = if (app.stream_styling == .as_authored)
-            theme.rgba(244, 222, 122, 255)
-        else if (is_hc)
-            theme.COLOR_INK
-        else
-            theme.rgba(236, 230, 220, 255);
+        text(
+            "[distant rain]",
+            if (semantic_on) theme.FONT_REGULAR else body_font,
+            preview_sfx_px,
+            if (semantic_on) sfx_col else ink_col,
+            preview_sfx_px + 6,
+        );
+        close();
 
-        if (app.stream_styling == .velvet and app.speaker_sfx_styling and !is_hc) {
-            text("[distant rain & vinyl crackle]", theme.FONT_REGULAR, preview_sfx_px, theme.COLOR_STONE, preview_sfx_px + 6);
-            open(.{ .layout = .{
+        // Row 2 (wider dialogue row)
+        open(.{
+            .layout = .{
                 .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
+                .padding = if (has_plate) .{ .left = 14, .right = 14, .top = 4, .bottom = 5 } else .{ .left = 4, .right = 4, .top = 0, .bottom = 0 },
                 .childGap = 8,
                 .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-            } });
-            text("MARA:", theme.FONT_BOLD, preview_sfx_px, theme.COLOR_ACCENT, preview_line_h);
+            },
+            .backgroundColor = plate_bg,
+            .cornerRadius = clay_wrap.cornerRadius(9),
+            .border = .{ .color = plate_border, .width = clay_wrap.borderAll(if (has_plate) 1 else 0) },
+        });
+        if (semantic_on) {
+            text("MARA:", theme.FONT_BOLD, preview_sfx_px, spk_col, preview_line_h);
             text("Leave the lamp burning tonight.", body_font, preview_text_px, ink_col, preview_line_h);
-            close();
         } else {
-            text("[distant rain & vinyl crackle]", body_font, preview_sfx_px, ink_col, preview_sfx_px + 6);
             text("MARA: Leave the lamp burning tonight.", body_font, preview_text_px, ink_col, preview_line_h);
         }
-        close(); // caption plate
+        close();
+
+        close(); // caption stack
         close(); // 16:9 cinema frame
 
-        space(1, 20);
+        space(1, 18);
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } }, .backgroundColor = theme.COLOR_DIVIDER });
         close();
-        space(1, 16);
+        space(1, 14);
 
         const desc: []const u8 = switch (focused_row) {
             .sub_default => app.subtitle_default.description(),
             .sub_lang => "Preferred subtitle language auto-selected when a title begins.",
             .sub_style => app.subtitle_style.description(),
             .sub_opacity => app.subtitle_opacity.description(),
+            .sub_color => app.subtitle_color.description(),
             .sub_size => "10-foot caption text scale calibrated for 1080p & 4K living-room viewing.",
             .sub_position => app.subtitle_position.description(),
             .sub_stream_styling => if (app.stream_styling == .velvet)
-                "Strips neon closed-caption colors and blocky boxes into Projection Glass."
+                "Strips neon closed-caption colors and blocky boxes into Velvet styling on text tracks."
             else
                 "Preserves embedded stream colors, styling spans, and authored bitmap tints.",
             .sub_speaker_sfx => if (app.speaker_sfx_styling)
                 "Highlights speaker labels in quiet champagne and gently softens [SFX] lines."
             else
-                "Renders all dialogue, speaker labels, and sound cues in uniform warm ivory.",
+                "Renders all dialogue, speaker labels, and sound cues in one uniform text color.",
             else => app.subtitle_style.description(),
         };
         microCaps(settingsRowMicroCaps(focused_row), theme.COLOR_ACCENT);
-        space(1, 8);
-        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(66) } }, .clip = .{ .vertical = true } });
-        textWrap(desc, theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 32);
+        space(1, 6);
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(60) } }, .clip = .{ .vertical = true } });
+        textWrap(desc, theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 30);
         close();
+        space(1, 10);
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } }, .backgroundColor = theme.withAlpha(theme.COLOR_INK, 20) });
+        close();
+        space(1, 10);
+        textWrap(
+            "Applies to selectable text tracks. Image tracks (PGS) and burned-in video subtitles keep their native font and size.",
+            theme.FONT_REGULAR,
+            theme.SIZE_OPTICAL,
+            theme.COLOR_PEWTER,
+            25,
+        );
         close();
     }
 
@@ -1802,6 +1844,23 @@ pub const VelvetUi = struct {
                 self.settingsSpecRow("Stereo PCM", "Clean 2.0 PCM · AAC · AC-3", eff == .stereo_pcm, 520.0);
                 growY();
                 textWrap("Updates playback track selection and syncs with Velvet Brain immediately.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+            },
+            .volume_leveling => {
+                settingsStageHeader("Volume Leveling", "DYNAMIC RANGE");
+                space(1, 20);
+                textWrap("Evens out loudness between quiet theatrical movies and louder shows, boosts center dialogue when downmixing, and softens sudden peaks.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
+                space(1, 24);
+                const eff = app.effectiveAudioOutput();
+                const path_label: []const u8 = if (!app.volume_leveling_enabled)
+                    "Bitstream passthrough (when supported)"
+                else if (eff == .hdmi_earc)
+                    "Multichannel PCM · Passthrough fallback"
+                else
+                    "2.0 PCM · Dialogue downmix";
+                self.settingsSpecRow("Leveling", if (app.volume_leveling_enabled) "On · Even loudness" else "Off · Original dynamics", app.volume_leveling_enabled, 480.0);
+                self.settingsSpecRow("Audio path", path_label, false, 480.0);
+                growY();
+                textWrap("Leave off to preserve untouched AC-3 / DTS / TrueHD passthrough for dedicated AV setups.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
             },
             .nav_sound => {
                 settingsStageHeader("Navigation Sound", "LIVE AUDITION");
@@ -3666,8 +3725,11 @@ pub const VelvetUi = struct {
         text("Playback", theme.FONT_SERIF, 36, theme.fade(theme.COLOR_INK, t), 46);
         growX();
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(46) }, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
+        const style_status = app.railSubtitleStyleStatus();
         const status_tag: []const u8 = switch (app.playback_rail.tab) {
-            .subtitles => if (app.playback.subtitle_tracks.len == 0)
+            .subtitles => if (!app.playback.tracks_hydrated and app.playback.subtitle_tracks.len == 0)
+                "LOADING"
+            else if (app.playback.subtitle_tracks.len == 0)
                 "NO TRACKS"
             else if (app.playback.subtitle_tracks.len == 1)
                 "1 TRACK"
@@ -3677,7 +3739,13 @@ pub const VelvetUi = struct {
                 "1 TRACK"
             else
                 self.fmt("{d} TRACKS", .{app.playback.audio_tracks.len}),
-            .style => "LIVE PREVIEW",
+            .style => switch (style_status) {
+                .loading => "LOADING",
+                .live_text => "LIVE PREVIEW",
+                .bitmap_limited => "IMAGE TRACK",
+                .subtitles_off => "SUBTITLES OFF",
+                .no_tracks => "NO TEXT TRACK",
+            },
         };
         microCaps(status_tag, theme.fade(theme.COLOR_PEWTER, t));
         close();
@@ -3731,29 +3799,53 @@ pub const VelvetUi = struct {
             .subtitles => {
                 const pref_n = app.railPreferredSubCount();
                 const other_n = app.railOtherSubCount();
+                const caps_font = theme.tracked(theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, 0.12);
+                const note_font = theme.FONT_REGULAR;
+                const note_min: u16 = 18;
+                const row_gap: f32 = 18.0; // childGap 10 + 8px safety
+                // Right note. With no preferred tracks the eyebrow is already long and the Style
+                // tab states "Image track · fixed look" clearly, so that note is dropped here.
+                const right_note: ?[]const u8 = if (app.playback.unsupported_sub_count > 0)
+                    self.fmt("{d} unsupported", .{app.playback.unsupported_sub_count})
+                else if (style_status == .bitmap_limited and pref_n > 0)
+                    "Image track · fixed look"
+                else
+                    null;
+                var left_label: []const u8 = undefined;
+                var left_color = theme.fade(theme.COLOR_ACCENT, t);
                 if (app.playback.subtitle_tracks.len == 0) {
-                    microCaps("EMBEDDED SUBTITLES", theme.fade(theme.COLOR_PEWTER, t));
+                    left_label = if (!app.playback.tracks_hydrated)
+                        "SUBTITLE TRACKS"
+                    else if (app.playback.unsupported_sub_count > 0)
+                        "NO PLAYABLE TRACKS"
+                    else
+                        "EMBEDDED SUBTITLES";
+                    left_color = theme.fade(theme.COLOR_PEWTER, t);
                 } else if (pref_n > 0) {
                     var up_buf: [48]u8 = undefined;
                     const lang_raw = app.playback.preferredLangLabel();
                     const up_len = @min(lang_raw.len, up_buf.len);
                     for (0..up_len) |ci| up_buf[ci] = std.ascii.toUpper(lang_raw[ci]);
-                    microCaps(self.fmt("{s}  ·  {d}", .{ up_buf[0..up_len], pref_n }), theme.fade(theme.COLOR_ACCENT, t));
+                    left_label = self.fmt("{s}  ·  {d}", .{ up_buf[0..up_len], pref_n });
                 } else {
-                    microCaps(
-                        self.fmt("NO PREFERRED TRACKS  ·  {d} OTHER", .{other_n}),
-                        theme.fade(theme.COLOR_ACCENT, t),
-                    );
+                    left_label = self.fmt("NO PREFERRED TRACKS  ·  {d} OTHER", .{other_n});
+                    // Keep the note whole: drop the redundant "TRACKS" when both don't fit.
+                    if (right_note) |note| {
+                        const need = self.measure(left_label, caps_font, theme.SIZE_MICRO_CAPS) + row_gap +
+                            self.measure(note, note_font, note_min);
+                        if (need > inner_w) left_label = self.fmt("NO PREFERRED  ·  {d} OTHER", .{other_n});
+                    }
                 }
+                // Both sides are fitted so the header never exceeds the 528px row in any track mix.
+                const left_fit = self.fitText(left_label, caps_font, theme.SIZE_MICRO_CAPS, theme.SIZE_MICRO_CAPS, inner_w);
+                text(left_fit.s, caps_font, left_fit.size, left_color, 24);
                 growX();
-                if (app.playback.unsupported_sub_count > 0) {
-                    text(
-                        self.fmt("{d} unsupported", .{app.playback.unsupported_sub_count}),
-                        theme.FONT_REGULAR,
-                        theme.SIZE_OPTICAL,
-                        theme.fade(theme.COLOR_PEWTER, t),
-                        24,
-                    );
+                if (right_note) |note| {
+                    const budget = inner_w - self.measure(left_fit.s, caps_font, left_fit.size) - row_gap;
+                    if (budget >= 48.0) {
+                        const note_fit = self.fitText(note, note_font, theme.SIZE_OPTICAL, note_min, budget);
+                        text(note_fit.s, note_font, note_fit.size, theme.fade(theme.COLOR_PEWTER, t), 24);
+                    }
                 }
             },
             .audio => {
@@ -3764,7 +3856,14 @@ pub const VelvetUi = struct {
             .style => {
                 microCaps("PROJECTION GLASS", theme.fade(theme.COLOR_ACCENT, t));
                 growX();
-                text("Updates live", theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_PEWTER, t), 24);
+                const live_note: []const u8 = switch (style_status) {
+                    .loading => "Checking tracks…",
+                    .live_text => if (app.stream_styling == .as_authored) "Stream styling kept" else "Updates live",
+                    .bitmap_limited => "Limited on image tracks",
+                    .subtitles_off => "Saved for next track",
+                    .no_tracks => "Saved for text tracks",
+                };
+                text(live_note, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_PEWTER, t), 24);
             },
         }
         close();
@@ -3841,6 +3940,18 @@ pub const VelvetUi = struct {
         t: f32,
     ) void {
         if (app.playback.subtitle_tracks.len == 0) {
+            const empty_title: []const u8 = if (!app.playback.tracks_hydrated)
+                "Checking subtitle tracks…"
+            else if (app.playback.unsupported_sub_count > 0)
+                "Unsupported subtitle format"
+            else
+                "No selectable subtitles";
+            const empty_body: []const u8 = if (!app.playback.tracks_hydrated)
+                "Reading embedded tracks from this stream."
+            else if (app.playback.unsupported_sub_count > 0)
+                "This stream’s embedded subtitle tracks aren’t supported here. Any subtitles already on screen are burned into the video and can’t be hidden or restyled — search online or switch sources."
+            else
+                "This stream has no embedded subtitle tracks. Any subtitles already on screen are burned into the video and can’t be hidden or restyled — search online or switch sources.";
             open(.{
                 .layout = .{
                     .sizing = .{ .width = clay_wrap.sizingFixed(w), .height = clay_wrap.sizingFit() },
@@ -3850,14 +3961,15 @@ pub const VelvetUi = struct {
                 },
                 .backgroundColor = theme.fade(theme.COLOR_PLATE, t),
                 .cornerRadius = clay_wrap.cornerRadius(12),
+                .border = .{ .color = theme.fade(theme.COLOR_DIVIDER, t), .width = clay_wrap.borderAll(1) },
             });
-            text("No embedded subtitles", theme.FONT_SERIF, 28, theme.fade(theme.COLOR_INK, t), 36);
+            text(empty_title, theme.FONT_SERIF, 28, theme.fade(theme.COLOR_INK, t), 36);
             textWrap(
-                "This stream has no embedded subtitle tracks. Search online or switch to another source.",
+                empty_body,
                 theme.FONT_REGULAR,
                 theme.SIZE_OPTICAL,
                 theme.fade(theme.COLOR_STONE, t),
-                28,
+                26,
             );
             close();
             space(1, 8);
@@ -3938,7 +4050,7 @@ pub const VelvetUi = struct {
                 .switch_source => self.railActionRow(
                     w,
                     "Switch video source…",
-                    "Choose a release with English subtitles",
+                    "Try a release with selectable subtitles",
                     "Sources",
                     focused,
                     false,
@@ -3993,39 +4105,96 @@ pub const VelvetUi = struct {
         list_focused: bool,
         t: f32,
     ) void {
-        var rows_buf: [6]S.RailStyleRow = undefined;
+        const status = app.railSubtitleStyleStatus();
+        var rows_buf: [S.RAIL_STYLE_MAX_ROWS]S.RailStyleRow = undefined;
         const rows = app.railStyleRows(&rows_buf);
         for (rows, 0..) |row, idx| {
             const focused = list_focused and app.playback_rail.selected_idx == idx;
             const value: []const u8 = switch (row) {
                 .style => app.subtitle_style.label(),
                 .opacity => app.subtitle_opacity.label(),
+                .color => app.subtitle_color.label(),
                 .size => app.subtitle_size.label(),
                 .position => app.subtitle_position.label(),
                 .stream_styling => app.stream_styling.label(),
                 .speaker_sfx => if (app.speaker_sfx_styling) "On" else "Off",
             };
-            self.railStyleRow(w, row.label(), value, row.isTucked(), focused, t);
+            self.railStyleRow(w, row.label(), value, row.isTucked(), focused, app.railStyleRowAppliesLive(row), t);
         }
-        if (app.playback.active_is_bitmap) {
-            space(1, 10);
-            open(.{
-                .layout = .{
-                    .sizing = .{ .width = clay_wrap.sizingFixed(w), .height = clay_wrap.sizingFit() },
-                    .padding = .{ .left = 18, .right = 18, .top = 14, .bottom = 14 },
-                },
-                .backgroundColor = theme.rgba(242, 239, 234, 12.0 * t),
-                .cornerRadius = clay_wrap.cornerRadius(10),
-            });
-            textWrap(
-                "PGS bitmap tracks use fixed size — Velvet softens their HDR brightness.",
-                theme.FONT_REGULAR,
-                theme.SIZE_OPTICAL,
-                theme.fade(theme.COLOR_PEWTER, t),
-                26,
-            );
-            close();
+
+        switch (status) {
+            .bitmap_limited => {
+                const sub_fmt = app.railActiveSubtitleFormat();
+                var up_buf: [24]u8 = undefined;
+                const up_len = @min(sub_fmt.len, up_buf.len);
+                for (0..up_len) |ci| up_buf[ci] = std.ascii.toUpper(sub_fmt[ci]);
+                const eyebrow = if (up_len > 0)
+                    self.fmt("{s} IMAGE TRACK", .{up_buf[0..up_len]})
+                else
+                    "IMAGE TRACK";
+                self.railStyleNotice(
+                    w,
+                    eyebrow,
+                    "Pre-rendered image tracks keep their native font, size, and look — only position and HDR dimming apply here. Pick a text or online track in Subtitles for Projection Glass.",
+                    t,
+                );
+            },
+            .no_tracks => if (app.playback.unsupported_sub_count > 0) {
+                self.railStyleNotice(
+                    w,
+                    "UNSUPPORTED FORMAT",
+                    "This stream’s embedded subtitle tracks aren’t supported here, and burned-in video subtitles can’t be restyled or hidden. Changes save for text tracks — try online subtitles or another source.",
+                    t,
+                );
+            } else {
+                self.railStyleNotice(
+                    w,
+                    "NO SELECTABLE TRACK",
+                    "This stream has no selectable subtitle tracks. Subtitles already on screen are burned into the video and can’t be restyled or hidden — switch sources for selectable text. Settings still save.",
+                    t,
+                );
+            },
+            .subtitles_off => self.railStyleNotice(
+                w,
+                "SUBTITLES ARE OFF",
+                "Select a text track in Subtitles to preview style changes live. Any subtitles still visible on screen are burned into the video and can’t be hidden or restyled.",
+                t,
+            ),
+            .live_text => if (app.stream_styling == .as_authored) {
+                self.railStyleNotice(
+                    w,
+                    "AS AUTHORED",
+                    "Preserving this stream’s own colors and styling spans. Switch Stream styling to Velvet for full Projection Glass.",
+                    t,
+                );
+            },
+            .loading => {},
         }
+    }
+
+    fn railStyleNotice(self: *VelvetUi, w: f32, eyebrow: []const u8, body: []const u8, t: f32) void {
+        _ = self;
+        space(1, 10);
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFixed(w), .height = clay_wrap.sizingFit() },
+                .padding = .{ .left = 18, .right = 18, .top = 14, .bottom = 16 },
+                .childGap = 6,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .backgroundColor = theme.rgba(242, 239, 234, 12.0 * t),
+            .cornerRadius = clay_wrap.cornerRadius(12),
+            .border = .{ .color = theme.fade(theme.COLOR_DIVIDER, t), .width = clay_wrap.borderAll(1) },
+        });
+        microCaps(eyebrow, theme.fade(theme.COLOR_ACCENT, t));
+        textWrap(
+            body,
+            theme.FONT_REGULAR,
+            theme.SIZE_OPTICAL,
+            theme.fade(theme.COLOR_STONE, t),
+            26,
+        );
+        close();
     }
 
     fn railTrackRow(
@@ -4152,6 +4321,7 @@ pub const VelvetUi = struct {
         value: []const u8,
         tucked: bool,
         focused: bool,
+        applies_live: bool,
         t: f32,
     ) void {
         if (tucked) {
@@ -4175,9 +4345,11 @@ pub const VelvetUi = struct {
                 .cornerRadius = clay_wrap.cornerRadius(12),
                 .custom = .{ .customData = if (focused) self.lamp(12, 16, 0.08, t) else null },
             });
-            text(label, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(if (focused) theme.COLOR_INK else theme.COLOR_BODY, t), 28);
+            const sub_label_col = if (focused) theme.COLOR_INK else if (applies_live) theme.COLOR_BODY else theme.COLOR_PEWTER;
+            const sub_val_col = if (focused) theme.COLOR_ACCENT else if (applies_live) theme.COLOR_STONE else theme.COLOR_PEWTER;
+            text(label, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(sub_label_col, t), 28);
             growX();
-            text(value, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE, t), 28);
+            text(value, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(sub_val_col, t), 28);
             close();
             close();
             return;
@@ -4194,9 +4366,11 @@ pub const VelvetUi = struct {
             .cornerRadius = clay_wrap.cornerRadius(12),
             .custom = .{ .customData = if (focused) self.lamp(12, 18, 0.08, t) else null },
         });
-        text(label, theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.fade(theme.COLOR_INK, t), 30);
+        const label_col = if (focused or applies_live) theme.COLOR_INK else theme.COLOR_STONE;
+        const val_col = if (focused) theme.COLOR_ACCENT else if (applies_live) theme.COLOR_STONE else theme.COLOR_PEWTER;
+        text(label, theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.fade(label_col, t), 30);
         growX();
-        text(value, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE, t), 28);
+        text(value, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(val_col, t), 28);
         close();
     }
 };

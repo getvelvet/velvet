@@ -346,6 +346,7 @@ class MainActivity :
         ).also {
             it.updateTrackPreferences(
                 audioOutput = profile.audioOutput,
+                volumeLeveling = playbackPrefs.volumeLeveling,
                 audioLang = playbackPrefs.audioLang,
                 subtitleDefaultMode = captionPrefs.defaultMode,
                 subtitleLang = captionPrefs.language,
@@ -445,7 +446,8 @@ class MainActivity :
     private fun loadCaptionSettings(): CaptionSettings {
         val prefs = preferences()
         return CaptionSettings(
-            style = CaptionStyle.fromWire(prefs.getString(PREF_SUB_STYLE, null)) ?: CaptionStyle.GLASS,
+            style = CaptionStyle.fromWire(prefs.getString(PREF_SUB_STYLE, null)) ?: CaptionStyle.MINIMAL,
+            color = CaptionColor.fromWire(prefs.getString(PREF_SUB_COLOR, null)) ?: CaptionColor.WHITE,
             size = CaptionSize.fromWire(prefs.getString(PREF_SUB_SIZE, null)) ?: CaptionSize.DEFAULT,
             streamStyling = StreamStyling.fromWire(prefs.getString(PREF_SUB_STREAM_STYLING, null))
                 ?: StreamStyling.VELVET,
@@ -467,6 +469,7 @@ class MainActivity :
         captionSettings = settings
         preferences().edit()
             .putString(PREF_SUB_STYLE, settings.style.wire)
+            .putString(PREF_SUB_COLOR, settings.color.wire)
             .putString(PREF_SUB_SIZE, settings.size.wire)
             .putString(PREF_SUB_STREAM_STYLING, settings.streamStyling.wire)
             .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
@@ -483,6 +486,7 @@ class MainActivity :
         return PlaybackSettings(
             audioOutput = AudioOutputSetting.fromWire(prefs.getString(PREF_AUDIO_OUTPUT, null))
                 ?: AudioOutputSetting.AUTO,
+            volumeLeveling = prefs.getBoolean(PREF_VOLUME_LEVELING, false),
             audioLang = AudioLanguagePref.fromWire(prefs.getString(PREF_AUDIO_LANG, null))
                 ?: AudioLanguagePref.DEVICE_DEFAULT,
             seekStep = SeekStep.fromSecs(prefs.getInt(PREF_SEEK_STEP, SeekStep.DEFAULT.secs))
@@ -495,6 +499,7 @@ class MainActivity :
 
     private fun savePlaybackSettings(settings: PlaybackSettings) {
         val editor = preferences().edit()
+            .putBoolean(PREF_VOLUME_LEVELING, settings.volumeLeveling)
             .putString(PREF_AUDIO_LANG, settings.audioLang.wire)
             .putInt(PREF_SEEK_STEP, settings.seekStep.secs)
             .putBoolean(PREF_INSTANT_TRAILER, settings.instantTrailer)
@@ -542,6 +547,7 @@ class MainActivity :
         return JSONObject()
             .put("audio_output", pb.audioOutput.wire)
             .put("resolved_audio_output", profile.audioOutput.wire)
+            .put("volume_leveling", pb.volumeLeveling)
             .put("audio_lang", pb.audioLang.wire)
             .put("nav_sound", nav.wire)
             .put("seek_step_secs", pb.seekStep.secs)
@@ -552,6 +558,7 @@ class MainActivity :
             .put("sub_default", sub.defaultMode.wire)
             .put("sub_lang", sub.language.wire)
             .put("sub_style", sub.style.wire)
+            .put("sub_color", sub.color.wire)
             .put("sub_opacity", sub.opacity.wire)
             .put("sub_size", sub.size.wire)
             .put("sub_position", sub.position.wire)
@@ -1283,6 +1290,7 @@ class MainActivity :
             is EngineCommand.SetSubtitleSettings -> {
                 val updated = CaptionSettings(
                     style = command.style,
+                    color = command.color,
                     size = command.size,
                     streamStyling = command.streamStyling,
                     reducedMotion = command.reducedMotion,
@@ -1303,6 +1311,7 @@ class MainActivity :
             is EngineCommand.SetPlaybackSettings -> applyPlaybackSettings(
                 PlaybackSettings(
                     audioOutput = command.audioOutput,
+                    volumeLeveling = command.volumeLeveling,
                     audioLang = command.audioLang,
                     seekStep = command.seekStep,
                     instantTrailer = command.instantTrailer,
@@ -1361,6 +1370,7 @@ class MainActivity :
         }
         playback.updateTrackPreferences(
             audioOutput = profile.audioOutput,
+            volumeLeveling = updated.volumeLeveling,
             audioLang = updated.audioLang,
         )
         captionSettings = loadCaptionSettings() // Reduced motion is shared with captions
@@ -2782,6 +2792,7 @@ class MainActivity :
         internal const val PREF_BRAIN_NAME = "brain_name"
         internal const val PREF_BRAIN_ID = "brain_id"
         internal const val PREF_AUDIO_OUTPUT = "audio_output"
+        private const val PREF_VOLUME_LEVELING = "volume_leveling"
 
         /** Set by an ADB-provisioned `brain_url`: the next verified Brain may replace the identity pin. */
         internal const val PREF_BRAIN_REPIN = "brain_repin"
@@ -2812,6 +2823,7 @@ class MainActivity :
         private const val PREF_SUB_DEFAULT = "sub_default"
         private const val PREF_SUB_LANG = "sub_lang"
         private const val PREF_SUB_STYLE = "sub_style"
+        private const val PREF_SUB_COLOR = "sub_color"
         private const val PREF_SUB_OPACITY = "sub_opacity"
         private const val PREF_SUB_SIZE = "sub_size"
         private const val PREF_SUB_POSITION = "sub_position"

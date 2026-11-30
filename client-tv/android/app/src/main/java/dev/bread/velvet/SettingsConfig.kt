@@ -87,6 +87,7 @@ enum class SubtitleLanguagePref(val wire: String, val label: String) {
 
 data class PlaybackSettings(
     val audioOutput: AudioOutputSetting = AudioOutputSetting.AUTO,
+    val volumeLeveling: Boolean = false,
     val audioLang: AudioLanguagePref = AudioLanguagePref.DEVICE_DEFAULT,
     val seekStep: SeekStep = SeekStep.DEFAULT,
     val instantTrailer: Boolean = false,

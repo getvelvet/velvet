@@ -7,13 +7,59 @@ enum class CaptionStyle(
     val hasPlate: Boolean,
     val hasScrim: Boolean,
 ) {
+    MINIMAL("minimal", "Minimal", hasPlate = false, hasScrim = false),
     GLASS("glass", "Glass", hasPlate = true, hasScrim = true),
     CINEMA("cinema", "Cinema", hasPlate = false, hasScrim = true),
-    HIGH_CONTRAST("high_contrast", "High Contrast", hasPlate = true, hasScrim = true),
-    OFF("off", "No background", hasPlate = false, hasScrim = false);
+    HIGH_CONTRAST("high_contrast", "High Contrast", hasPlate = true, hasScrim = true);
 
     companion object {
-        fun fromWire(value: String?): CaptionStyle? = entries.firstOrNull { it.wire == value }
+        fun fromWire(value: String?): CaptionStyle? = when (value) {
+            "off" -> MINIMAL // Migrate legacy "No background" saves cleanly to Minimal
+            else -> entries.firstOrNull { it.wire == value }
+        }
+    }
+}
+
+/** Primary subtitle text color. */
+enum class CaptionColor(
+    val wire: String,
+    val label: String,
+    val inkColor: Int,
+    val highContrastInkColor: Int,
+    val italicInkColor: Int,
+    val sfxInkColor: Int,
+    val speakerInkColor: Int,
+) {
+    WHITE(
+        wire = "white",
+        label = "Crisp White",
+        inkColor = 0xFFF6F6F4.toInt(),
+        highContrastInkColor = 0xFFF8F8F6.toInt(),
+        italicInkColor = 0xFFE5E3DE.toInt(),
+        sfxInkColor = 0xFFC8C2B8.toInt(),
+        speakerInkColor = 0xFFE9DABB.toInt(),
+    ),
+    IVORY(
+        wire = "ivory",
+        label = "Warm Ivory",
+        inkColor = 0xFFECE6DC.toInt(),
+        highContrastInkColor = 0xFFF2EFEA.toInt(),
+        italicInkColor = 0xFFDCD6CC.toInt(),
+        sfxInkColor = 0xFFBDB6AB.toInt(),
+        speakerInkColor = 0xFFE9DABB.toInt(),
+    ),
+    GOLD(
+        wire = "gold",
+        label = "Cinema Gold",
+        inkColor = 0xFFF4D87B.toInt(),
+        highContrastInkColor = 0xFFF8E294.toInt(),
+        italicInkColor = 0xFFE8CE7B.toInt(),
+        sfxInkColor = 0xFFD8C68E.toInt(),
+        speakerInkColor = 0xFFFFF2C2.toInt(),
+    );
+
+    companion object {
+        fun fromWire(value: String?): CaptionColor? = entries.firstOrNull { it.wire == value }
     }
 }
 
@@ -24,9 +70,9 @@ enum class CaptionSize(
     val pxAt1080: Float,
     val lineHeightAt1080: Float,
 ) {
-    SMALL("small", "Small", 40f, 52f),
-    DEFAULT("default", "Default", 46f, 60f),
-    LARGE("large", "Large", 54f, 70f);
+    SMALL("small", "Small", 40f, 50f),
+    DEFAULT("default", "Default", 46f, 58f),
+    LARGE("large", "Large", 54f, 68f);
 
     fun effectiveTextPx(style: CaptionStyle): Float =
         if (style == CaptionStyle.HIGH_CONTRAST) pxAt1080 + 4f else pxAt1080
@@ -80,7 +126,8 @@ enum class StreamStyling(val wire: String, val label: String) {
 }
 
 data class CaptionSettings(
-    val style: CaptionStyle = CaptionStyle.GLASS,
+    val style: CaptionStyle = CaptionStyle.MINIMAL,
+    val color: CaptionColor = CaptionColor.WHITE,
     val size: CaptionSize = CaptionSize.DEFAULT,
     val streamStyling: StreamStyling = StreamStyling.VELVET,
     val reducedMotion: Boolean = false,
@@ -112,38 +159,50 @@ data class CaptionSafeRect(
     }
 }
 
-/** Projection Room x Monolith tokens for Opus Projection Glass captions (1920x1080 space). */
+/** Projection Room x Monolith tokens for Velvet captions (1920x1080 space). */
 object VelvetCaptionTokens {
-    val INK_PRIMARY: Int = 0xFFECE6DC.toInt()
-    val INK_HIGH_CONTRAST: Int = 0xFFF2EFEA.toInt()
-    val INK_ITALIC: Int = 0xFFDCD6CC.toInt()
-    val INK_SFX: Int = 0xFFBDB6AB.toInt()
-    val INK_SPEAKER: Int = 0xFFE9DABB.toInt()
+    val INK_PRIMARY: Int = CaptionColor.WHITE.inkColor
+    val INK_HIGH_CONTRAST: Int = CaptionColor.WHITE.highContrastInkColor
+    val INK_ITALIC: Int = CaptionColor.WHITE.italicInkColor
+    val INK_SFX: Int = CaptionColor.WHITE.sfxInkColor
+    val INK_SPEAKER: Int = CaptionColor.WHITE.speakerInkColor
 
     val SPEAKER_PALETTE: IntArray = intArrayOf(
-        0xFFECE6DC.toInt(),
+        0xFFF6F6F4.toInt(),
         0xFFE9DABB.toInt(),
         0xFFC9D3D6.toInt(),
     )
 
-    // Plate fill: top-lit espresso gradient (alpha 0.50 -> 0.58 -> 0.66)
+    // Minimal style subtle dark contour & down-left directional drop shadow
+    val MINIMAL_OUTLINE_COLOR: Int = 0xDE0A0908.toInt()
+    const val MINIMAL_OUTLINE_WIDTH: Float = 3.2f
+    const val MINIMAL_SHADOW_DX: Float = -2.4f
+    const val MINIMAL_SHADOW_DY: Float = 2.4f
+    const val MINIMAL_SHADOW_RADIUS: Float = 4.5f
+    const val MINIMAL_SHADOW_COLOR: Int = 0xE0000000.toInt()
+    const val MINIMAL_AMBIENT_DX: Float = -4.0f
+    const val MINIMAL_AMBIENT_DY: Float = 4.0f
+    const val MINIMAL_AMBIENT_RADIUS: Float = 11.0f
+    const val MINIMAL_AMBIENT_COLOR: Int = 0x6E000000
+
+    // Tight stepped glass plate fill: top-lit espresso gradient (alpha 0.56 -> 0.64 -> 0.72)
     val PLATE_FILL_COLORS: IntArray = intArrayOf(
-        0x80221E1B.toInt(),
-        0x9414110F.toInt(),
-        0xA80E0C0A.toInt(),
+        0x8F221E1B.toInt(),
+        0xA314110F.toInt(),
+        0xB80E0C0A.toInt(),
     )
-    val PLATE_FILL_POSITIONS: FloatArray = floatArrayOf(0f, 0.40f, 1f)
+    val PLATE_FILL_POSITIONS: FloatArray = floatArrayOf(0f, 0.42f, 1f)
 
-    // Hairline border: warm ivory alpha 0.18 -> 0.04
+    // Hairline border: warm ivory alpha 0.20 -> 0.05
     val PLATE_HAIRLINE_COLORS: IntArray = intArrayOf(
-        0x2EF2EFEA.toInt(),
-        0x0AF2EFEA.toInt(),
+        0x33F2EFEA.toInt(),
+        0x0DF2EFEA.toInt(),
     )
 
-    // High Contrast basalt plate (alpha 0.86) and stronger hairline (0.22 -> 0.10)
+    // High Contrast basalt plate (alpha 0.86) and stronger hairline (0.24 -> 0.10)
     val HC_PLATE_FILL: Int = 0xDB0A0908.toInt()
     val HC_HAIRLINE_COLORS: IntArray = intArrayOf(
-        0x38F2EFEA.toInt(),
+        0x3DF2EFEA.toInt(),
         0x1AF2EFEA.toInt(),
     )
 
@@ -164,16 +223,17 @@ object VelvetCaptionTokens {
     )
     val SCRIM_CINEMA_POSITIONS: FloatArray = floatArrayOf(0f, 0.35f, 0.70f, 1f)
 
-    const val PLATE_SHADOW_COLOR: Int = 0x4D000000
-    const val PLATE_RADIUS: Float = 16f
-    const val PAD_TOP: Float = 13f
-    const val PAD_H: Float = 30f
-    const val PAD_BOTTOM: Float = 15f
+    const val PLATE_SHADOW_COLOR: Int = 0x52000000
+    const val PLATE_RADIUS: Float = 12f
+    const val PLATE_STEP_SNAP: Float = 20f
+    const val PAD_TOP: Float = 7f
+    const val PAD_H: Float = 18f
+    const val PAD_BOTTOM: Float = 9f
     const val MAX_TEXT_WIDTH: Float = 1180f
-    const val TRACKING: Float = 0.01f
+    const val TRACKING: Float = 0.008f
     const val SCRIM_TOP_GLASS: Float = 700f
     const val SCRIM_TOP_CINEMA: Float = 660f
-    const val STACK_GAP: Float = 12f
+    const val STACK_GAP: Float = 10f
     const val SFX_SCALE: Float = 42f / 46f
     const val SPEAKER_SCALE: Float = 38f / 46f
 }

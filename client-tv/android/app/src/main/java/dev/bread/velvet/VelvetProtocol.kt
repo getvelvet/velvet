@@ -149,9 +149,11 @@ sealed interface EngineCommand {
         val opacity: CaptionOpacity = CaptionOpacity.DEFAULT,
         val position: CaptionPosition = CaptionPosition.DEFAULT,
         val speakerSfxStyling: Boolean = true,
+        val color: CaptionColor = CaptionColor.WHITE,
     ) : EngineCommand
     data class SetPlaybackSettings(
         val audioOutput: AudioOutputSetting,
+        val volumeLeveling: Boolean = false,
         val audioLang: AudioLanguagePref,
         val seekStep: SeekStep,
         val instantTrailer: Boolean,
@@ -250,7 +252,7 @@ sealed interface EngineCommand {
                 "fetch_pairing" -> FetchPairing
                 "load_art" -> o.str("key")?.let { LoadArt(it) }
                 "set_subtitle_settings" -> SetSubtitleSettings(
-                    style = CaptionStyle.fromWire(o.str("style")) ?: CaptionStyle.GLASS,
+                    style = CaptionStyle.fromWire(o.str("style")) ?: CaptionStyle.MINIMAL,
                     size = CaptionSize.fromWire(o.str("size")) ?: CaptionSize.DEFAULT,
                     streamStyling = StreamStyling.fromWire(o.str("stream_styling")) ?: StreamStyling.VELVET,
                     reducedMotion = o.optBoolean("reduced_motion", false),
@@ -259,9 +261,11 @@ sealed interface EngineCommand {
                     opacity = CaptionOpacity.fromWire(o.str("opacity")) ?: CaptionOpacity.DEFAULT,
                     position = CaptionPosition.fromWire(o.str("position")) ?: CaptionPosition.DEFAULT,
                     speakerSfxStyling = o.optBoolean("speaker_sfx", true),
+                    color = CaptionColor.fromWire(o.str("color")) ?: CaptionColor.WHITE,
                 )
                 "set_playback_settings" -> SetPlaybackSettings(
                     audioOutput = AudioOutputSetting.fromWire(o.str("audio_output")) ?: AudioOutputSetting.AUTO,
+                    volumeLeveling = o.optBoolean("volume_leveling", false),
                     audioLang = AudioLanguagePref.fromWire(o.str("audio_lang")) ?: AudioLanguagePref.DEVICE_DEFAULT,
                     seekStep = SeekStep.fromSecs(o.intOrNull("seek_step_secs")) ?: SeekStep.DEFAULT,
                     instantTrailer = o.optBoolean("instant_trailer", false),

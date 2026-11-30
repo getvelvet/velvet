@@ -1016,9 +1016,7 @@ impl BrainState {
         for item in &mut deferred {
             match self.db.get_catalog_item(&item.id).await {
                 Ok(Some(stored)) => {
-                    if item.palette == AdaptivePalette::default() {
-                        item.palette = stored.palette;
-                    }
+                    *item = velvet_db::merge_catalog_item(stored, item.clone());
                 }
                 Ok(None) => fresh.push(item.clone()),
                 Err(_) => {}
@@ -1241,6 +1239,25 @@ impl BrainState {
                     request.year = item.year;
                 }
             }
+            // Fall back to `series:` / `anime:` / `tv:` aliases in the local catalog if
+            // hydration didn't supply an IMDb ID (e.g. transient TMDb error).
+            if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                let (alias_imdb, alias_tmdb) = self.imdb_and_tmdb_for_media(&request.media_id).await;
+                if non_blank(alias_imdb.as_deref()) {
+                    request.ids.imdb = alias_imdb;
+                }
+                if request.ids.tmdb.is_none() {
+                    request.ids.tmdb = alias_tmdb;
+                }
+            }
+            if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                tracing::warn!(
+                    media_id = %request.media_id,
+                    tmdb_id = ?request.ids.tmdb,
+                    kind = request.kind.as_str(),
+                    "no IMDb id available after hydration; Stremio scrapers require tt-prefixed IMDb ids"
+                );
+            }
         }
 
         let device = match request.device_id.as_deref() {
@@ -1420,16 +1437,19 @@ impl BrainState {
             lookup_ids.push(format!("series:{rest}"));
             lookup_ids.push(format!("anime:{rest}"));
         }
+        // Scan every alias for an IMDb id before settling for a TMDb-only row:
+        // the item's own row may exist unhydrated while its `anime:`/`series:`
+        // alias already carries the IMDb id scrapers need.
+        let mut first_tmdb = None;
         for id in lookup_ids {
             if let Ok(Some(item)) = self.db.get_catalog_item(&id).await {
-                let imdb = item.ids.imdb.filter(|s| !s.trim().is_empty());
-                let tmdb = item.ids.tmdb.or(tmdb_from_id);
-                if imdb.is_some() || tmdb.is_some() {
-                    return (imdb, tmdb);
+                if let Some(imdb) = item.ids.imdb.filter(|s| !s.trim().is_empty()) {
+                    return (Some(imdb), item.ids.tmdb.or(tmdb_from_id));
                 }
+                first_tmdb = first_tmdb.or(item.ids.tmdb);
             }
         }
-        (None, tmdb_from_id)
+        (None, first_tmdb.or(tmdb_from_id))
     }
 
     /// The one metadata-hydration path shared by stream resolve, series detail
@@ -1481,8 +1501,14 @@ impl BrainState {
             .materialize_catalog_items(vec![merged])
             .await
             .pop()?;
-        let _ = self.db.upsert_catalog_item(&merged).await;
-        let _ = self.db.kv_set(marker, "1").await;
+        if self.db.upsert_catalog_item(&merged).await.is_ok() {
+            let marker_value = if non_blank(merged.ids.imdb.as_deref()) {
+                HYDRATION_MARKER_WITH_IMDB
+            } else {
+                HYDRATION_MARKER_NO_IMDB
+            };
+            let _ = self.db.kv_set(marker, marker_value).await;
+        }
         Some(merged)
     }
 
@@ -1500,11 +1526,27 @@ impl BrainState {
             return cached.map(Hydration::Ready);
         }
         let marker = format!("hydrated:{media_id}");
-        if cached.is_some()
-            && let Ok(Some((_, updated_at))) = self.db.kv_get_with_updated_at(&marker).await
-            && velvet_db::is_fresh(updated_at, chrono::Utc::now(), 24 * 3600)
+        if let Some(item) = &cached
+            && let Ok(Some((marker_val, updated_at))) = self.db.kv_get_with_updated_at(&marker).await
         {
-            return cached.map(Hydration::Ready);
+            let throttle_secs = if non_blank(item.ids.imdb.as_deref()) {
+                // IMDb ID is present; only optional cosmetic fields are absent.
+                Some(HYDRATION_TTL_SECS)
+            } else if marker_val == HYDRATION_MARKER_NO_IMDB {
+                // TMDb genuinely lacked an IMDb ID on the last check; retry
+                // after a short window instead of locking out streams for a day.
+                Some(HYDRATION_NO_IMDB_TTL_SECS)
+            } else {
+                // Cached row has no IMDb ID while the marker is legacy ("1") or
+                // recorded "v2:imdb" — metadata was previously overwritten, so
+                // re-hydrate immediately to self-heal.
+                None
+            };
+            if let Some(ttl) = throttle_secs
+                && velvet_db::is_fresh(updated_at, chrono::Utc::now(), ttl)
+            {
+                return cached.map(Hydration::Ready);
+            }
         }
         let tmdb_id = tmdb_hint
             .or_else(|| cached.as_ref().and_then(|c| c.ids.tmdb))
@@ -1611,6 +1653,11 @@ fn apply_device_patch(profile: &mut DeviceProfile, patch: DeviceProfilePatchRequ
     }
     device_fields!(apply, profile, patch);
 }
+
+const HYDRATION_TTL_SECS: u64 = 24 * 3600;
+const HYDRATION_NO_IMDB_TTL_SECS: u64 = 10 * 60;
+const HYDRATION_MARKER_WITH_IMDB: &str = "v2:imdb";
+const HYDRATION_MARKER_NO_IMDB: &str = "v2:no_imdb";
 
 enum Hydration {
     /// Cached item is complete (or recently re-checked): nothing to do.

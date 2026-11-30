@@ -55,7 +55,8 @@ pub const SETTINGS_ROW_H: f32 = 64.0;
 pub const SETTINGS_SUBROW_H: f32 = 54.0;
 pub const SETTINGS_ROW_GAP: f32 = 10.0;
 pub const SETTINGS_LIST_HEIGHT: f32 = 696.0;
-pub const SETTINGS_MAX_ROWS: usize = 8;
+pub const SETTINGS_MAX_ROWS: usize = 9;
+pub const RAIL_STYLE_MAX_ROWS: usize = 7;
 
 pub const RAIL_W: f32 = 600.0;
 pub const RAIL_LIST_HEIGHT: f32 = 776.0;
@@ -72,9 +73,23 @@ pub const RailSubRow = union(enum) {
     switch_source,
 };
 
+pub const SubtitleStyleStatus = enum {
+    /// Track inventory has not been hydrated by the player yet.
+    loading,
+    /// A selectable text subtitle track is active — style changes preview live.
+    live_text,
+    /// Active subtitle track is an image/bitmap track (e.g. PGS / DVB) — only position and HDR dimming apply.
+    bitmap_limited,
+    /// Selectable tracks exist, but subtitles are currently Off (or none selected).
+    subtitles_off,
+    /// Zero selectable tracks (e.g. burned-in/hardcoded subtitles or unsupported embedded formats).
+    no_tracks,
+};
+
 pub const RailStyleRow = enum {
     style,
     opacity,
+    color,
     size,
     position,
     stream_styling,
@@ -88,6 +103,7 @@ pub const RailStyleRow = enum {
         return switch (self) {
             .style => "Style",
             .opacity => "Plate opacity",
+            .color => "Text color",
             .size => "Size",
             .position => "Position",
             .stream_styling => "Stream styling",
@@ -527,6 +543,7 @@ pub const AppState = struct {
 
     // Settings values (hydrated from Android SharedPreferences via `nativeSetSettingsJson`)
     audio_output: types.AudioOutputSetting = .auto,
+    volume_leveling_enabled: bool = false,
     audio_lang: types.AudioLanguagePref = .device_default,
     seek_step: types.SeekStep = .s15,
     instant_trailer_enabled: bool = false,
@@ -548,7 +565,8 @@ pub const AppState = struct {
     pending_nav_sound: types.NavSound = .off,
     subtitle_default: types.SubtitleDefaultMode = .on,
     subtitle_lang: types.SubtitleLanguagePref = .device_default,
-    subtitle_style: types.SubtitleStyle = .glass,
+    subtitle_style: types.SubtitleStyle = .minimal,
+    subtitle_color: types.SubtitleColor = .white,
     subtitle_opacity: types.SubtitleOpacity = .default,
     subtitle_size: types.SubtitleSize = .default,
     subtitle_position: types.SubtitlePosition = .default,
@@ -610,6 +628,7 @@ pub const AppState = struct {
         const patch = try json_parse.parseSettingsPatch(self.allocator, json_bytes);
         if (patch.audio_output) |v| self.audio_output = v;
         if (patch.resolved_audio_output) |v| self.runtime.resolved_audio_output = v;
+        if (patch.volume_leveling) |v| self.volume_leveling_enabled = v;
         if (patch.audio_lang) |v| self.audio_lang = v;
         if (patch.nav_sound) |v| self.nav_sound = v;
         if (patch.seek_step) |v| self.seek_step = v;
@@ -621,6 +640,7 @@ pub const AppState = struct {
         if (patch.sub_default) |v| self.subtitle_default = v;
         if (patch.sub_lang) |v| self.subtitle_lang = v;
         if (patch.sub_style) |v| self.subtitle_style = v;
+        if (patch.sub_color) |v| self.subtitle_color = v;
         if (patch.sub_opacity) |v| self.subtitle_opacity = v;
         if (patch.sub_size) |v| self.subtitle_size = v;
         if (patch.sub_position) |v| self.subtitle_position = v;
@@ -662,12 +682,13 @@ pub const AppState = struct {
     }
 
     fn emitPlaybackSettings(self: *AppState) void {
-        var buf: [320]u8 = undefined;
+        var buf: [384]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"auto_play_next\":{s},\"reduced_motion\":{s}}}",
+            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"auto_play_next\":{s},\"reduced_motion\":{s}}}",
             .{
                 self.audio_output.wire(),
+                if (self.volume_leveling_enabled) "true" else "false",
                 self.audio_lang.wire(),
                 self.seek_step.secs(),
                 if (self.instant_trailer_enabled) "true" else "false",
@@ -679,12 +700,13 @@ pub const AppState = struct {
     }
 
     fn emitSubtitleSettings(self: *AppState) void {
-        var buf: [384]u8 = undefined;
+        var buf: [420]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"set_subtitle_settings\",\"style\":\"{s}\",\"size\":\"{s}\",\"stream_styling\":\"{s}\",\"reduced_motion\":{s},\"default_mode\":\"{s}\",\"lang\":\"{s}\",\"opacity\":\"{s}\",\"position\":\"{s}\",\"speaker_sfx\":{s}}}",
+            "{{\"cmd\":\"set_subtitle_settings\",\"style\":\"{s}\",\"color\":\"{s}\",\"size\":\"{s}\",\"stream_styling\":\"{s}\",\"reduced_motion\":{s},\"default_mode\":\"{s}\",\"lang\":\"{s}\",\"opacity\":\"{s}\",\"position\":\"{s}\",\"speaker_sfx\":{s}}}",
             .{
                 self.subtitle_style.wire(),
+                self.subtitle_color.wire(),
                 self.subtitle_size.wire(),
                 self.stream_styling.wire(),
                 if (self.reduced_motion) "true" else "false",
@@ -2444,6 +2466,8 @@ pub const AppState = struct {
             .playback => {
                 buf[n] = .audio_output;
                 n += 1;
+                buf[n] = .volume_leveling;
+                n += 1;
                 buf[n] = .audio_lang;
                 n += 1;
                 buf[n] = .nav_sound;
@@ -2470,6 +2494,8 @@ pub const AppState = struct {
                     buf[n] = .sub_opacity;
                     n += 1;
                 }
+                buf[n] = .sub_color;
+                n += 1;
                 buf[n] = .sub_size;
                 n += 1;
                 buf[n] = .sub_position;
@@ -2599,6 +2625,10 @@ pub const AppState = struct {
                 self.audio_output = self.audio_output.next();
                 self.emitPlaybackSettings();
             },
+            .volume_leveling => {
+                self.volume_leveling_enabled = !self.volume_leveling_enabled;
+                self.emitPlaybackSettings();
+            },
             .audio_lang => {
                 self.audio_lang = self.audio_lang.next();
                 self.emitPlaybackSettings();
@@ -2642,6 +2672,10 @@ pub const AppState = struct {
                 self.subtitle_opacity = self.subtitle_opacity.next();
                 self.emitSubtitleSettings();
             },
+            .sub_color => {
+                self.subtitle_color = self.subtitle_color.next();
+                self.emitSubtitleSettings();
+            },
             .sub_size => {
                 self.subtitle_size = self.subtitle_size.next();
                 self.emitSubtitleSettings();
@@ -2678,6 +2712,7 @@ pub const AppState = struct {
 
     pub fn resetAllSettings(self: *AppState) void {
         self.audio_output = .auto;
+        self.volume_leveling_enabled = false;
         self.audio_lang = .device_default;
         self.nav_sound = .velvet_felt;
         self.seek_step = .s15;
@@ -2687,7 +2722,8 @@ pub const AppState = struct {
         self.setReducedMotion(false);
         self.subtitle_default = .on;
         self.subtitle_lang = .device_default;
-        self.subtitle_style = .glass;
+        self.subtitle_style = .minimal;
+        self.subtitle_color = .white;
         self.subtitle_opacity = .default;
         self.subtitle_size = .default;
         self.subtitle_position = .default;
@@ -3709,7 +3745,7 @@ pub const AppState = struct {
         return self.playback.audio_tracks.len + 1; // +1 for "Switch video source…"
     }
 
-    pub fn railStyleRows(self: *const AppState, buf: *[6]RailStyleRow) []const RailStyleRow {
+    pub fn railStyleRows(self: *const AppState, buf: *[RAIL_STYLE_MAX_ROWS]RailStyleRow) []const RailStyleRow {
         var n: usize = 0;
         buf[n] = .style;
         n += 1;
@@ -3717,6 +3753,8 @@ pub const AppState = struct {
             buf[n] = .opacity;
             n += 1;
         }
+        buf[n] = .color;
+        n += 1;
         buf[n] = .size;
         n += 1;
         buf[n] = .position;
@@ -3728,6 +3766,46 @@ pub const AppState = struct {
             n += 1;
         }
         return buf[0..n];
+    }
+
+    pub fn railSubtitleStyleStatus(self: *const AppState) SubtitleStyleStatus {
+        if (!self.playback.tracks_hydrated and self.playback.subtitle_tracks.len == 0) {
+            return .loading;
+        }
+        if (self.playback.subtitle_tracks.len == 0) {
+            return .no_tracks;
+        }
+        if (self.playback.text_disabled) {
+            return .subtitles_off;
+        }
+        var has_selected = false;
+        for (self.playback.subtitle_tracks) |t| {
+            if (t.selected) {
+                has_selected = true;
+                break;
+            }
+        }
+        if (!has_selected) return .subtitles_off;
+        if (self.playback.active_is_bitmap) return .bitmap_limited;
+        return .live_text;
+    }
+
+    /// Format tag (`"PGS"`, `"DVB"`, `"ASS"`, `"SRT"`, etc.) of the currently active subtitle track, or `""`.
+    pub fn railActiveSubtitleFormat(self: *const AppState) []const u8 {
+        if (self.playback.text_disabled) return "";
+        for (self.playback.subtitle_tracks) |t| {
+            if (t.selected) return t.format;
+        }
+        return "";
+    }
+
+    /// True when changing [row] visibly updates the currently active subtitle track on screen.
+    pub fn railStyleRowAppliesLive(self: *const AppState, row: RailStyleRow) bool {
+        return switch (self.railSubtitleStyleStatus()) {
+            .live_text => true,
+            .bitmap_limited => row == .position or row == .stream_styling,
+            .loading, .subtitles_off, .no_tracks => false,
+        };
     }
 
     pub fn openPlaybackRail(self: *AppState, tab: types.PlaybackRailTab) void {
@@ -3815,7 +3893,7 @@ pub const AppState = struct {
             },
             .audio => self.railAudioRowCount(),
             .style => blk: {
-                var buf: [6]RailStyleRow = undefined;
+                var buf: [RAIL_STYLE_MAX_ROWS]RailStyleRow = undefined;
                 break :blk self.railStyleRows(&buf).len;
             },
         };
@@ -3996,12 +4074,13 @@ pub const AppState = struct {
     }
 
     fn activateRailStyleRow(self: *AppState) void {
-        var buf: [6]RailStyleRow = undefined;
+        var buf: [RAIL_STYLE_MAX_ROWS]RailStyleRow = undefined;
         const rows = self.railStyleRows(&buf);
         if (self.playback_rail.selected_idx >= rows.len) return;
         switch (rows[self.playback_rail.selected_idx]) {
             .style => self.subtitle_style = self.subtitle_style.next(),
             .opacity => self.subtitle_opacity = self.subtitle_opacity.next(),
+            .color => self.subtitle_color = self.subtitle_color.next(),
             .size => self.subtitle_size = self.subtitle_size.next(),
             .position => self.subtitle_position = self.subtitle_position.next(),
             .stream_styling => self.stream_styling = self.stream_styling.next(),

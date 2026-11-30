@@ -925,21 +925,45 @@ pub fn main() !void {
         \\{"brain_name":"Velvet Home Theater","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://velvet-brain.tailnet-9c2a.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
     ;
     const SIM_SETTINGS_JSON =
-        \\{"audio_output":"auto","resolved_audio_output":"optical_spdif","audio_lang":"device_default","nav_sound":"velvet_felt","seek_step_secs":15,"instant_trailer":false,"auto_play_next":true,"reduced_motion":false,"sub_default":"on","sub_lang":"en","sub_style":"glass","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","device_id":"aftdct31-9f2a1c44","max_resolution":"4K","max_bitrate_mbps":65,"codecs":"HEVC · AV1 · DV · HDR10","app_version":"0.1.0"}
+        \\{"audio_output":"auto","resolved_audio_output":"optical_spdif","volume_leveling":false,"audio_lang":"device_default","nav_sound":"velvet_felt","seek_step_secs":15,"instant_trailer":false,"auto_play_next":true,"reduced_motion":false,"sub_default":"on","sub_lang":"en","sub_style":"minimal","sub_color":"white","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","device_id":"aftdct31-9f2a1c44","max_resolution":"4K","max_bitrate_mbps":65,"codecs":"HEVC · AV1 · DV · HDR10","app_version":"0.1.0"}
     ;
     eng.setPairingJson(SIM_PAIRING_JSON);
     eng.setSettingsJson(SIM_SETTINGS_JSON);
     sim.settle(25);
     try sim.shot("v2-settings.png", .none, null);
 
-    // Subtitles tab with live Projection Glass preview (focus on Subtitle style)
+    // Volume leveling stage card: the two longest truthful "Audio path" values must fit the
+    // 480px spec row (Off -> bitstream passthrough; On + eARC -> multichannel PCM).
+    sim.dpad(.down); // Volume leveling (Off)
+    sim.settle(20);
+    try sim.shot("v2-settings-volume-leveling.png", .none, null);
+    const SIM_SETTINGS_LEVELING_EARC_JSON =
+        \\{"audio_output":"hdmi_earc","resolved_audio_output":"hdmi_earc","volume_leveling":true}
+    ;
+    eng.setSettingsJson(SIM_SETTINGS_LEVELING_EARC_JSON);
+    sim.settle(20);
+    try sim.shot("v2-settings-volume-leveling-earc.png", .none, null);
+    eng.setSettingsJson(SIM_SETTINGS_JSON);
+    sim.dpad(.up); // back to Audio output
+    sim.settle(20);
+
+    // Subtitles tab with live preview (Minimal default + tight stepped Glass)
     sim.dpad(.up); // settings_tabs
     sim.dpad(.right); // Subtitles
     sim.dpad(.down); // row 0 (Default subtitles)
     sim.dpad(.down); // row 1 (Preferred language, tucked)
-    sim.dpad(.down); // row 2 (Subtitle style)
+    sim.dpad(.down); // row 2 (Subtitle style = Minimal)
     sim.settle(25);
     try sim.shot("v2-settings-subtitles.png", .none, null);
+
+    // Cycle to Glass to also capture the tight per-row Glass preview & tucked Plate opacity
+    sim.dpad(.select); // Minimal -> Glass
+    sim.settle(20);
+    try sim.shot("v2-settings-subtitles-glass.png", .none, null);
+    // Return to Minimal default before continuing
+    sim.dpad(.select); // Cinema
+    sim.dpad(.select); // High Contrast
+    sim.dpad(.select); // Minimal
 
     // Remote & Brain tab (Phone Remote companion card) + Phone Pairing modal with real QR code
     sim.dpad(.back); // settings_tabs
@@ -1021,6 +1045,37 @@ pub fn main() !void {
     eng.state.openPlaybackRail(.subtitles);
     sim.settle(20);
     try sim.shot("v2-playback-rail-no-english.png", .none, null);
+
+    // Header worst case: no preferred tracks + active image (PGS) track + unsupported tracks.
+    // The eyebrow and right-hand note must both stay inside the 528px rail row.
+    const SIM_NO_ENGLISH_BITMAP_JSON =
+        \\{"audio_label":"English · AC-3 5.1","subtitle_label":"Chinese (Simplified)","text_disabled":false,"active_is_bitmap":true,"unsupported_sub_count":12,"has_preferred_sub":false,"preferred_lang_label":"English","external_status":"idle","external_message":"","subtitle_tracks":[
+        \\  {"id":"0:0","label":"Chinese (Simplified)","detail":"Track 1","format":"PGS","lang":"zh-Hans","lang_name":"Chinese (Simplified)","preferred":false,"selected":true,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:1","label":"Chinese (Traditional)","detail":"Track 2","format":"PGS","lang":"zh-Hant","lang_name":"Chinese (Traditional)","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:2","label":"Japanese","detail":"Track 3","format":"PGS","lang":"ja","lang_name":"Japanese","preferred":false,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true}
+        \\],"audio_tracks":[
+        \\  {"id":"1:0","label":"English","codec":"AC-3 5.1","detail":"Optical native · Track 1","lang":"en","selected":true}
+        \\]}
+    ;
+    eng.setPlaybackTracksJson(SIM_NO_ENGLISH_BITMAP_JSON);
+    eng.state.openPlaybackRail(.subtitles);
+    sim.settle(20);
+    try sim.shot("v2-playback-rail-no-english-bitmap.png", .none, null);
+
+    // Zero selectable tracks case (e.g. anime stream with burned-in/hardcoded subtitles): Subtitles + Style notices
+    const SIM_NO_TRACKS_JSON =
+        \\{"audio_label":"Japanese · AAC 2.0","subtitle_label":"None","text_disabled":false,"active_is_bitmap":false,"unsupported_sub_count":0,"has_preferred_sub":false,"preferred_lang_label":"English","external_status":"idle","external_message":"","subtitle_tracks":[],"audio_tracks":[
+        \\  {"id":"1:0","label":"Japanese","codec":"AAC 2.0","detail":"Optical downmix · Track 1","lang":"ja","selected":true}
+        \\]}
+    ;
+    eng.setPlaybackTracksJson(SIM_NO_TRACKS_JSON);
+    eng.state.openPlaybackRail(.subtitles);
+    sim.settle(20);
+    try sim.shot("v2-playback-rail-no-tracks.png", .none, null);
+    eng.state.openPlaybackRail(.style);
+    sim.settle(20);
+    try sim.shot("v2-playback-rail-style-no-tracks.png", .none, null);
+
     eng.setPlaybackState(false, false, 0.0, 0.0, "", "");
     sim.settle(15);
 

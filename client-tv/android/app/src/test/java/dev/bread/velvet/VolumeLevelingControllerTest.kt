@@ -1,0 +1,328 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
+package dev.bread.velvet
+
+import android.media.MediaFormat
+import android.view.SurfaceView
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.Tracks
+import androidx.media3.exoplayer.ExoPlaybackException
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
+import androidx.media3.ui.AspectRatioFrameLayout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.MediaCodecInfoBuilder
+import org.robolectric.shadows.ShadowMediaCodecList
+import java.lang.reflect.Proxy
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [28])
+class VolumeLevelingControllerTest {
+    @Test
+    fun levelingTogglePreservesManualSubtitlesOffWithDefaultOn() {
+        val playback = PlaybackFixture()
+        playback.load()
+        playback.deliverTracks(subtitleGroup())
+        playback.controller.selectSubtitle("off")
+        val parameters = playback.parameters
+        assertTrue(C.TRACK_TYPE_TEXT in parameters.disabledTrackTypes)
+
+        playback.controller.updateTrackPreferences(volumeLeveling = true)
+        playback.deliverTracks()
+        assertEquals(parameters, playback.parameters)
+        playback.deliverTracks(subtitleGroup())
+
+        assertEquals(2, playback.prepares)
+        assertEquals(parameters, playback.parameters)
+    }
+
+    @Test
+    fun levelingTogglePreservesManualEmbeddedSubtitleWithDefaultOff() {
+        val playback = PlaybackFixture()
+        playback.controller.updateTrackPreferences(subtitleDefaultMode = SubtitleDefaultMode.OFF)
+        playback.load()
+        val embedded = subtitleGroup()
+        playback.deliverTracks(embedded)
+        assertNotNull(playback.controller.selectSubtitle("0:0"))
+        val parameters = playback.parameters
+        assertFalse(C.TRACK_TYPE_TEXT in parameters.disabledTrackTypes)
+        assertEquals(listOf(0), parameters.overrides[embedded]?.trackIndices)
+
+        playback.controller.updateTrackPreferences(volumeLeveling = true)
+        playback.deliverTracks(embedded)
+
+        assertEquals(2, playback.prepares)
+        assertEquals(parameters, playback.parameters)
+    }
+
+    @Test
+    fun levelingTogglePreservesManualExternalSubtitleWithForcedOnlyDefault() {
+        val playback = PlaybackFixture()
+        playback.controller.updateTrackPreferences(
+            volumeLeveling = true,
+            subtitleDefaultMode = SubtitleDefaultMode.FORCED_ONLY,
+        )
+        playback.load()
+        playback.controller.updateExternalSubtitles(
+            tracks = listOf(
+                TrackCatalog.ExternalTrack(
+                    id = "english",
+                    provider = "test",
+                    language = "en",
+                    languageName = "English",
+                    label = "English",
+                    format = "srt",
+                    mimeType = MimeTypes.APPLICATION_SUBRIP,
+                    url = "$BRAIN_URL/english.srt",
+                    hearingImpaired = false,
+                    forced = false,
+                ),
+            ),
+            status = "ready",
+        )
+        assertNotNull(playback.controller.selectSubtitle("ext:english"))
+        val external = subtitleGroup("ext:english")
+        playback.deliverTracks(external)
+        val parameters = playback.parameters
+        val item = playback.item
+        assertEquals("ext:english", item?.localConfiguration?.subtitleConfigurations?.single()?.id)
+        assertEquals(listOf(0), parameters.overrides[external]?.trackIndices)
+        assertFalse(C.TRACK_TYPE_TEXT in parameters.disabledTrackTypes)
+
+        playback.controller.updateTrackPreferences(volumeLeveling = false)
+        playback.deliverTracks(external)
+
+        assertEquals(3, playback.prepares)
+        assertSame(item, playback.item)
+        assertEquals(parameters, playback.parameters)
+    }
+
+    @Test
+    fun audioDecoderFailureRetriesOnceAtSamePositionWithSelectionsAndPlaybackIntent() {
+        val playback = PlaybackFixture()
+        playback.controller.updateTrackPreferences(volumeLeveling = true)
+        playback.load()
+        val audio = TrackGroup("audio", encodedAudio)
+        val text = subtitleGroup()
+        playback.deliverTracks(audio, text)
+        assertNotNull(playback.controller.selectAudio("0:0"))
+        assertNotNull(playback.controller.selectSubtitle("1:0"))
+        playback.positionMs = 45_678
+        playback.playWhenReady = false
+        val item = playback.item
+        val parameters = playback.parameters
+        assertFalse(playback.sink.supportsFormat(encodedAudio))
+
+        val failure = rendererError(rendererIndex = 1)
+        playback.callbacks.onPlayerError(failure)
+        playback.deliverTracks(audio, text)
+
+        assertEquals(2, playback.prepares)
+        assertSame(item, playback.item)
+        assertEquals(parameters, playback.parameters)
+        assertEquals(45_678L, playback.positionMs)
+        assertFalse(playback.playWhenReady)
+        assertTrue(playback.sink.supportsFormat(encodedAudio))
+        assertFalse(playback.processor.enabled)
+        assertTrue(playback.errors.isEmpty())
+
+        playback.callbacks.onPlayerError(failure)
+
+        assertEquals(2, playback.prepares)
+        assertEquals(listOf(failure.errorCodeName), playback.errors)
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.controller.mode)
+    }
+
+    @Test
+    fun sinkConfigurationFailureCanRetryAgainAfterToggleOrNewStream() {
+        val playback = PlaybackFixture()
+        playback.controller.updateTrackPreferences(volumeLeveling = true)
+        playback.load()
+        val failure = PlaybackException(
+            "Sink configuration failed",
+            AudioSink.ConfigurationException("Invalid PCM config", encodedAudio),
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+        )
+
+        playback.callbacks.onPlayerError(failure)
+        assertTrue(playback.playWhenReady)
+        assertFalse(playback.processor.enabled)
+
+        playback.controller.updateTrackPreferences(volumeLeveling = false)
+        playback.controller.updateTrackPreferences(volumeLeveling = true)
+        assertTrue(playback.processor.enabled)
+        assertFalse(playback.sink.supportsFormat(encodedAudio))
+        playback.callbacks.onPlayerError(failure)
+        assertFalse(playback.processor.enabled)
+
+        playback.load("next")
+        assertTrue(playback.processor.enabled)
+        assertFalse(playback.sink.supportsFormat(encodedAudio))
+        playback.callbacks.onPlayerError(failure)
+        assertTrue(playback.sink.supportsFormat(encodedAudio))
+        assertEquals(7, playback.prepares)
+        assertTrue(playback.errors.isEmpty())
+    }
+
+    @Test
+    fun videoDecoderFailureReportsErrorWithoutRetryingAudio() {
+        val playback = PlaybackFixture()
+        playback.controller.updateTrackPreferences(volumeLeveling = true)
+        playback.load()
+
+        val failure = rendererError(rendererIndex = 0)
+        playback.callbacks.onPlayerError(failure)
+
+        assertEquals(1, playback.prepares)
+        assertEquals(listOf(failure.errorCodeName), playback.errors)
+    }
+
+    @Test
+    fun platformDecoderProbeChecksRateChannelCountAndProfileForMatchingMime() {
+        val mime = MimeTypes.AUDIO_AAC
+        val caps = MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()
+            .setMediaFormat(MediaFormat.createAudioFormat(mime, 48_000, 2))
+            .build()
+        ShadowMediaCodecList.addCodec(
+            MediaCodecInfoBuilder.newBuilder()
+                .setName("OMX.google.aac.decoder")
+                .setCapabilities(caps)
+                .build(),
+        )
+        MediaCodecUtil.clearDecoderInfoCache()
+        val stereo = Format.Builder().setSampleMimeType(mime).setSampleRate(48_000).setChannelCount(2).build()
+
+        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(stereo.buildUpon().setChannelCount(64).build()))
+        assertTrue(PcmPreferringAudioSink.defaultHasPcmDecoder(stereo))
+        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(stereo.buildUpon().setSampleRate(384_000).build()))
+        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(stereo.buildUpon().setCodecs("mp4a.40.42").build()))
+    }
+
+    private fun rendererError(rendererIndex: Int): ExoPlaybackException =
+        ExoPlaybackException.createForRenderer(
+            IllegalStateException("Decoder initialization failed"),
+            "Renderer",
+            rendererIndex,
+            if (rendererIndex == 1) encodedAudio else Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H264).build(),
+            C.FORMAT_HANDLED,
+            false,
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        )
+
+    private fun subtitleGroup(id: String = "embedded"): TrackGroup =
+        TrackGroup(id, Format.Builder().setId(id).setLanguage("en").setSampleMimeType(MimeTypes.APPLICATION_SUBRIP).build())
+
+    // Drive the controller and its real views without depending on a network source or Android codecs.
+    private class PlaybackFixture {
+        var item: MediaItem? = null
+        var positionMs = 0L
+        var playWhenReady = false
+        var parameters = TrackSelectionParameters.DEFAULT_WITHOUT_CONTEXT
+        var prepares = 0
+        val errors = mutableListOf<String>()
+        private var tracks = Tracks.EMPTY
+
+        private val player = Proxy.newProxyInstance(ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java)) { _, method, args ->
+            when (method.name) {
+                "getCurrentMediaItem" -> item
+                "getCurrentPosition" -> positionMs
+                "getCurrentTracks" -> tracks
+                "getDuration" -> C.TIME_UNSET
+                "getPlayWhenReady" -> playWhenReady
+                "getTrackSelectionParameters" -> parameters
+                "getRendererCount" -> 2
+                "getRendererType" -> if (args[0] == 0) C.TRACK_TYPE_VIDEO else C.TRACK_TYPE_AUDIO
+                "setTrackSelectionParameters" -> { parameters = args[0] as TrackSelectionParameters }
+                "setPlayWhenReady" -> { playWhenReady = args[0] as Boolean }
+                "setMediaItem" -> {
+                    item = args[0] as MediaItem
+                    positionMs = args[1] as Long
+                    tracks = Tracks.EMPTY
+                }
+                "clearMediaItems" -> { item = null }
+                "prepare" -> { prepares++ }
+                "stop", "setAudioAttributes", "setVolume" -> Unit
+                else -> error("Unexpected ExoPlayer call: ${method.name}")
+            }
+        } as ExoPlayer
+
+        private val delegate = Proxy.newProxyInstance(AudioSink::class.java.classLoader, arrayOf(AudioSink::class.java)) { _, method, _ ->
+            check(method.name == "supportsFormat")
+            true
+        } as AudioSink
+        val sink = PcmPreferringAudioSink(delegate) { true }
+
+        val controller = RuntimeEnvironment.getApplication().let { context ->
+            VelvetPlaybackController(
+                context,
+                { BRAIN_URL },
+                AudioOutput.OPTICAL_SPDIF,
+                SurfaceView(context),
+                AspectRatioFrameLayout(context),
+                VelvetSubtitleView(context),
+                object : VelvetPlaybackController.Listener {
+                    override fun onPlaybackChanged() = Unit
+                    override fun onMediaClosing(
+                        session: VelvetPlaybackController.Session,
+                        positionSecs: Double,
+                        durationSecs: Double,
+                        ended: Boolean,
+                    ) = Unit
+
+                    override fun onPlaybackError(mode: VelvetPlaybackController.Mode, message: String) {
+                        errors += message
+                    }
+
+                    override fun onTrailerFinished() = Unit
+                },
+            )
+        }.also {
+            field("player").set(it, player)
+            field("audioSinkWrapper").set(it, sink)
+        }
+
+        val callbacks = field("playerListener").get(controller) as Player.Listener
+        val processor = field("levelingProcessor").get(controller) as VolumeLevelingAudioProcessor
+
+        fun load(filename: String = "feature") {
+            assertTrue(controller.playMedia(
+                VelvetPlaybackController.Session("$BRAIN_URL/$filename.mkv", "Feature", "", context = null),
+                startPositionSecs = 0.0,
+            ))
+        }
+
+        fun deliverTracks(vararg groups: TrackGroup) {
+            tracks = Tracks(groups.map { Tracks.Group(it, false, intArrayOf(C.FORMAT_HANDLED), booleanArrayOf(false)) })
+            callbacks.onTracksChanged(tracks)
+        }
+
+        private fun field(name: String) =
+            VelvetPlaybackController::class.java.getDeclaredField(name).apply { isAccessible = true }
+    }
+
+    private companion object {
+        const val BRAIN_URL = "http://127.0.0.1:7420"
+        val encodedAudio = Format.Builder()
+            .setSampleMimeType(MimeTypes.AUDIO_AC3)
+            .setChannelCount(6)
+            .setSampleRate(48_000)
+            .build()
+    }
+}
