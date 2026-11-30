@@ -1,0 +1,51 @@
+{
+  "generated_at": "2026-11-28T18:00:00Z",
+  "brain_name": "Contract Brain",
+  "rails": [
+    {
+      "id": "continue_watching",
+      "section": "movies",
+      "title": "Continue Watching",
+      "card_style": "landscape",
+      "items": [
+        {
+          "id": "movie:693134",
+          "ids": { "tmdb": 693134, "imdb": "tt15239678", "trakt": 725216 },
+          "kind": "movie",
+          "title": "Dune: Part Two",
+          "year": 2024,
+          "premiered": "2024-02-27",
+          "overview": "Follow the mythic journey of Paul Atreides.",
+          "rating": 8.5,
+          "mdblist_score": 88,
+          "runtime_mins": 166,
+          "certification": "PG-13",
+          "director": "Denis Villeneuve",
+          "genres": ["Science Fiction", "Adventure"],
+          "poster_path": "/api/v1/artwork/poster/dune2.webp",
+          "landscape_path": "/api/v1/artwork/landscape/dune2.webp",
+          "backdrop_path": "/api/v1/artwork/backdrop/dune2.webp",
+          "clearlogo_path": "/api/v1/artwork/clearlogo/dune2.webp",
+          "trailer_youtube_key": "Way9Dexny3w",
+          "palette": {
+            "focus_rgb": [233, 218, 187],
+            "ambient_rgb": [24, 19, 16],
+            "on_focus_rgb": [18, 16, 14]
+          },
+          "progress": {
+            "media_id": "movie:693134",
+            "kind": "movie",
+            "title": "Dune: Part Two",
+            "season": null,
+            "episode": null,
+            "position_secs": 3600.0,
+            "duration_secs": 9960.0,
+            "percent": 36.25,
+            "watched": false,
+            "last_played": "2026-11-28T17:45:00Z"
+          }
+        }
+      ]
+    }
+  ]
+}

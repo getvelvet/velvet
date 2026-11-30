@@ -54,7 +54,7 @@ class ShellV2Test {
                 val feed = Regex("/api/v1/feed/(slow|fast)\\?page=\\d").matchEntire(path)?.groupValues?.get(1)
                 if (feed != null) {
                     val id = "movie:${path.substringAfter("/feed/").filter { it.isLetterOrDigit() }}"
-                    if (feed == "slow") response.setHeadersDelay(300, TimeUnit.MILLISECONDS)
+                    if (feed == "slow") response.setHeadersDelay(80, TimeUnit.MILLISECONDS)
                     return response.setBody("""{"items":[{"id":"$id","kind":"movie","title":"$id"}]}""")
                 }
                 return response.setBody(body)
@@ -73,7 +73,7 @@ class ShellV2Test {
         while (!condition()) {
             check(System.currentTimeMillis() < deadline) { "Timed out waiting for $what; saw ${requests.map { it.first }}" }
             shadowOf(Looper.getMainLooper()).idle()
-            Thread.sleep(20)
+            Thread.sleep(5)
         }
         shadowOf(Looper.getMainLooper()).idle()
     }
@@ -88,9 +88,9 @@ class ShellV2Test {
 
     /** Lets the fake brain's answer reach the main thread. */
     private fun settle() {
-        repeat(25) {
+        repeat(12) {
             shadowOf(Looper.getMainLooper()).idle()
-            Thread.sleep(20)
+            Thread.sleep(10)
         }
     }
 

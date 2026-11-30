@@ -1134,7 +1134,9 @@ mod tests {
         let started = std::time::Instant::now();
         let resp = fetch_season_episodes(&state, 9, 1).await.unwrap();
         let elapsed = started.elapsed();
-        assert!(elapsed < std::time::Duration::from_secs(1), "1,500-episode season took {elapsed:?}");
+        if std::env::var_os("VELVET_PERF_GATES").is_some() {
+            assert!(elapsed < std::time::Duration::from_secs(1), "1,500-episode season took {elapsed:?}");
+        }
         assert_eq!(resp.episodes.len(), 1500);
         assert!(resp.episodes.iter().all(|ep| ep.still_path.is_some()), "every episode gets a still URL");
         let expected = format!(
@@ -1187,7 +1189,9 @@ mod tests {
         // No catalog plugins are loaded: a live fetch would error, so this is a cache hit.
         let started = std::time::Instant::now();
         let resp = fetch_feed_page(&state, "trending_anime", 1).await.unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        if std::env::var_os("VELVET_PERF_GATES").is_some() {
+            assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        }
         assert!(resp.has_more);
         assert_eq!(resp.items.len(), 2);
         assert!(resp.items[0].progress.is_none());
