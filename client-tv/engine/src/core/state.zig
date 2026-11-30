@@ -3808,6 +3808,13 @@ pub const AppState = struct {
         };
     }
 
+    fn railNeedsOtherLangsExpanded(self: *const AppState) bool {
+        for (self.playback.subtitle_tracks) |t| {
+            if (t.selected and !t.preferred) return true;
+        }
+        return self.railPreferredSubCount() == 0 and self.playback.subtitle_tracks.len > 0;
+    }
+
     pub fn openPlaybackRail(self: *AppState, tab: types.PlaybackRailTab) void {
         self.commitPendingSkip(false);
         if (self.episode_tray.open) self.closeEpisodeTrayEx(false);
@@ -3821,19 +3828,24 @@ pub const AppState = struct {
         self.osd_alpha.setTarget(0.0, self.reduced_motion);
         self.focus_zone = .playback_rail_list;
 
-        if (tab == .subtitles) {
-            // Auto-expand Other languages if the active track lives there or if no preferred track exists.
-            var active_in_other = false;
-            for (self.playback.subtitle_tracks) |t| {
-                if (t.selected and !t.preferred) active_in_other = true;
-            }
-            self.playback_rail.other_langs_expanded = active_in_other or
-                (self.railPreferredSubCount() == 0 and self.playback.subtitle_tracks.len > 0);
-        }
+        // Auto-expand Other languages if the active track lives there or if no preferred track exists.
+        self.playback_rail.other_langs_expanded = self.railNeedsOtherLangsExpanded();
 
+        self.playback_rail.scroll_y.target = 0.0;
         self.focusActiveRailRow();
         self.playback_rail.scroll_y.snap(self.playback_rail.scroll_y.target);
         self.syncCaptionSafeRect();
+    }
+
+    fn setPlaybackRailTab(self: *AppState, tab: types.PlaybackRailTab) void {
+        if (self.playback_rail.tab == tab) return;
+        self.playback_rail.tab = tab;
+        if (tab == .subtitles and self.railNeedsOtherLangsExpanded()) {
+            self.playback_rail.other_langs_expanded = true;
+        }
+        self.playback_rail.scroll_y.target = 0.0;
+        self.focusActiveRailRow();
+        self.playback_rail.scroll_y.snap(self.playback_rail.scroll_y.target);
     }
 
     pub fn closePlaybackRail(self: *AppState) void {
@@ -3936,25 +3948,25 @@ pub const AppState = struct {
             self.pushCommand("{\"cmd\":\"playback_toggle\"}");
             return;
         }
+        if (action == .left) {
+            const idx = @intFromEnum(self.playback_rail.tab);
+            if (idx > 0) {
+                self.setPlaybackRailTab(@enumFromInt(idx - 1));
+            } else {
+                self.closePlaybackRail();
+            }
+            return;
+        }
+        if (action == .right) {
+            const idx = @intFromEnum(self.playback_rail.tab);
+            if (idx + 1 < types.PlaybackRailTab.count) {
+                self.setPlaybackRailTab(@enumFromInt(idx + 1));
+            }
+            return;
+        }
 
         if (self.focus_zone == .playback_rail_tabs) {
             switch (action) {
-                .left => {
-                    const idx = @intFromEnum(self.playback_rail.tab);
-                    if (idx > 0) {
-                        self.playback_rail.tab = @enumFromInt(idx - 1);
-                        self.focusActiveRailRow();
-                    } else {
-                        self.closePlaybackRail();
-                    }
-                },
-                .right => {
-                    const idx = @intFromEnum(self.playback_rail.tab);
-                    if (idx + 1 < types.PlaybackRailTab.count) {
-                        self.playback_rail.tab = @enumFromInt(idx + 1);
-                        self.focusActiveRailRow();
-                    }
-                },
                 .down, .select => {
                     self.focus_zone = .playback_rail_list;
                     self.clampPlaybackRailSelection();
@@ -3979,12 +3991,6 @@ pub const AppState = struct {
                 if (count > 0 and self.playback_rail.selected_idx + 1 < count) {
                     self.playback_rail.selected_idx += 1;
                     self.updatePlaybackRailScroll();
-                }
-            },
-            .left => self.closePlaybackRail(),
-            .right => {
-                if (self.playback_rail.tab == .style) {
-                    self.activateRailStyleRow();
                 }
             },
             .select => self.activatePlaybackRailRow(),

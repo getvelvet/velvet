@@ -3895,12 +3895,15 @@ pub const VelvetUi = struct {
         close(); // PlaybackRailClip
 
         // Footer hints (y = 996..1036)
-        openAbs(rail_x + 36.0, 996.0, inner_w, 36.0, 48, clay.CLAY_LEFT_TO_RIGHT, 12);
+        openAbs(rail_x + 36.0, 996.0, inner_w, 36.0, 48, clay.CLAY_LEFT_TO_RIGHT, 8);
         const ok_label = self.railOkHint(app);
         text("OK", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, t), 28);
         text(ok_label, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, t), 28);
         growX();
-        text("Left / Back", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, t), 28);
+        text("Left / Right", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, t), 28);
+        text("Tabs", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, t), 28);
+        text("·", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, t), 28);
+        text("Back", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, t), 28);
         text("Close", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, t), 28);
         close();
     }
