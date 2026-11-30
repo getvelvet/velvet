@@ -2615,6 +2615,7 @@ test "source picker: OSD Sources without remembered play, idle->playing auto-clo
 
     // 2. Open loaded browse picker from detail_actions, then playback starts (e.g. phone auto-play):
     // picker closes cleanly and playback_return_zone captures detail_actions.
+    app.screen_mode = .detail;
     app.focus_zone = .detail_actions;
     app.openSourcePicker("movie:9001", "Constantine", null, null);
     try app.setStreamsJson(
@@ -4743,4 +4744,183 @@ test "cross-PR: external_remove closes Resume Cue atomically only when media_id 
     try std.testing.expect(!app.resume_prompt.open);
     try expectCmd(&app, "{\"cmd\":\"playback_overlay_state\",\"tray_open\":false,\"up_next_visible\":false,\"post_episode_active\":false,\"resume_prompt_open\":false,\"skip_visible\":false,\"skip_undo_kind\":null,\"skip_undo_seq\":0,\"skip_consumed_mask\":0}");
     try std.testing.expect(app.popCommand() == null);
+}
+
+test "resume prompt playback exit after Up Next Back never strands focus on stale series zone" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    const anime_home =
+        \\{"rails":[
+        \\  {"id":"continue-anime","section":"anime","title":"Continue Watching","card_style":"landscape","items":[
+        \\    {"id":"series:101","kind":"series","title":"Frieren","year":2023,"progress":{"season":1,"episode":12,"position_secs":720.0,"duration_secs":1440.0,"percent":50.0,"watched":false}},
+        \\    {"id":"series:102","kind":"series","title":"Dungeon Meshi","year":2024,"progress":{"season":1,"episode":4,"position_secs":300.0,"duration_secs":1440.0,"percent":20.8,"watched":false}}
+        \\  ]}
+        \\]}
+    ;
+    try app.setHomeJson(anime_home);
+
+    // Switch to Anime -> Continue Watching -> content_grid.
+    app.openDrawer();
+    app.drawer_idx = @intFromEnum(types.Section.anime);
+    app.onDpad(.select); // lands on top_tabs
+    app.onDpad(.down); // enters content_grid
+    try std.testing.expectEqual(types.Section.anime, app.section);
+    try std.testing.expectEqual(types.FilterTab.continue_watching, app.tab);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Earlier in the session: play directly from Series Detail (without The Cue), which records
+    // playback_return_zone = .series_episodes, then stop and back out to Browse -> Continue Watching.
+    const item = app.focusedItem().?;
+    app.openSeries(item, .browse);
+    try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
+    app.setPlaybackState(true, false, 10.0, 1440.0, "Frieren", "1080p");
+    try std.testing.expectEqual(types.FocusZone.series_episodes, app.playback_return_zone);
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
+    app.onDpad(.back); // closeSeries -> back to Anime Continue Watching content_grid
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Now launch the in-progress anime from Continue Watching -> opens The Cue (Resume Prompt).
+    app.onDpad(.select);
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expectEqual(types.FocusZone.resume_prompt, app.focus_zone);
+    app.onDpad(.select); // confirm Resume -> resolving
+    try std.testing.expect(app.resume_prompt.open and app.resume_prompt.resolving);
+
+    // Stream starts: The Cue closes BEFORE playback.active flips so playback_return_zone captures
+    // .content_grid instead of staying stuck on stale .series_episodes.
+    app.setPlaybackState(true, false, 720.0, 1440.0, "Frieren · S1 E12", "1080p");
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.playback_return_zone);
+
+    // Mid-playback home refresh drives card_anims unfocused while focus_zone is in playback.
+    try app.setHomeJson(anime_home);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.card_anims[state.AppState.cardSlot(0)].halo.target, 0.001);
+
+    // Let OSD auto-hide, hydrate episodic queue, and enter credits window so Up Next appears.
+    app.onDpad(.back); // dismiss initial wake OSD
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:101","show_title":"Frieren","is_anime":true,
+        \\ "current_season":1,"current_episode":12,"episode_title":"A Real Hero","credits_window_secs":90.0,"ended":false,
+        \\ "seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":28}],
+        \\ "loaded_season":1,
+        \\ "episodes":[
+        \\   {"season":1,"episode":12,"title":"A Real Hero","overview":"","runtime_mins":24,"progress":null},
+        \\   {"season":1,"episode":13,"title":"Aversion to One's Own Kind","overview":"","runtime_mins":24,"progress":null}
+        \\ ],
+        \\ "next_episode":{"season":1,"episode":13,"title":"Aversion to One's Own Kind","overview":"","runtime_mins":24}}
+    );
+    app.setPlaybackState(true, false, 1380.0, 1440.0, "Frieren · S1 E12", "1080p");
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
+
+    // Back #1 cancels the Next Episode prompt.
+    app.onDpad(.back);
+    try std.testing.expect(!app.isUpNextVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try std.testing.expect(app.playback.active);
+
+    // Back #2 exits playback back to Anime Continue Watching with live, visible grid focus.
+    app.onDpad(.back);
+    try std.testing.expect(!app.playback.active);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), app.card_anims[state.AppState.cardSlot(0)].halo.target, 0.001);
+
+    // Arrows work immediately — no extra Back press needed to escape a ghost zone.
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 1), app.focused_item_idx);
+    app.onDpad(.up);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+}
+
+test "unsolicited fallback source picker after The Cue preserves underlying browse return zone" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    const home_json =
+        \\{"rails":[
+        \\  {"id":"continue-anime","section":"anime","title":"Continue Watching","card_style":"landscape","items":[
+        \\    {"id":"movie:77","kind":"movie","title":"Spirited Away","year":2001,"progress":{"position_secs":900.0,"duration_secs":7500.0,"percent":12.0,"watched":false}}
+        \\  ]}
+        \\]}
+    ;
+    try app.setHomeJson(home_json);
+    app.openDrawer();
+    app.drawer_idx = @intFromEnum(types.Section.anime);
+    app.onDpad(.select);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Record a prior Detail Sheet playback_return_zone, then return to Browse -> content_grid.
+    app.onDpad(.long_select);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    app.setPlaybackState(true, false, 10.0, 7500.0, "Spirited Away", "1080p");
+    try std.testing.expectEqual(types.FocusZone.detail_actions, app.playback_return_zone);
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    app.onDpad(.back); // closeDetail -> browse content_grid
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Open The Cue from Continue Watching, confirm, then receive an unsolicited fallback Source Picker.
+    app.onDpad(.select);
+    try std.testing.expect(app.resume_prompt.open);
+    app.onDpad(.select);
+    try app.setStreamsJson(
+        \\{"media_id":"movie:77","title":"Spirited Away","resolve_id":9,"unsolicited":true,"elapsed_ms":12,"candidates":[{"id":"s1","provider":"p","raw_title":"Spirited.Away.mkv"}]}
+    );
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expect(app.source_picker.open);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.source_picker.return_zone);
+
+    // Backing out of the fallback picker must return to content_grid, never stale detail_actions.
+    app.onDpad(.back);
+    try std.testing.expect(!app.source_picker.open);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+}
+
+test "focus validation repairs mismatched playback_return_zone and empty post-episode exit" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    try app.setHomeJson("{\"rails\":[{\"id\":\"continue-anime\",\"section\":\"anime\",\"title\":\"Continue Watching\",\"card_style\":\"landscape\",\"items\":[]}]}");
+    app.openDrawer();
+    app.drawer_idx = @intFromEnum(types.Section.anime);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // Even if a stale non-browse zone was somehow stored, exiting playback or post-episode never strands.
+    app.playback_return_zone = .series_episodes;
+    app.setPlaybackState(true, false, 10.0, 1440.0, "Frieren", "1080p");
+    app.playback_return_zone = .series_episodes;
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // Post-episode exit into an emptied Continue Watching grid lands on top_tabs, not empty content_grid.
+    app.playback_return_zone = .content_grid;
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:101","show_title":"Frieren","is_anime":true,
+        \\ "current_season":1,"current_episode":12,"episode_title":"A Real Hero","credits_window_secs":90.0,"ended":true,
+        \\ "seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":12}],
+        \\ "loaded_season":1,"episodes":[],"next_episode":null}
+    );
+    try std.testing.expect(app.post_episode.active);
+    try std.testing.expectEqual(types.FocusZone.post_episode_actions, app.focus_zone);
+    app.onDpad(.back); // exitPostEpisode
+    try std.testing.expect(!app.post_episode.active);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // Even if focus_zone is externally out of sync with screen_mode, dispatchDpad self-heals before handling input.
+    app.focus_zone = .detail_actions;
+    app.onDpad(.right); // heals to top_tabs and switches from Continue Watching -> Trending
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    try std.testing.expectEqual(types.FilterTab.trending, app.tab);
 }
