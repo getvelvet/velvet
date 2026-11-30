@@ -131,6 +131,7 @@ const BUILTIN_CATEGORIES = [_]BuiltinCategory{
 pub const SourcePickerState = struct {
     open: bool = false,
     loading: bool = false,
+    load_failed: bool = false,
     selected_idx: usize = 0,
     scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
     overlay_alpha: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.22),
@@ -140,8 +141,14 @@ pub const SourcePickerState = struct {
     title_len: usize = 0,
     return_zone: types.FocusZone = .content_grid,
     response: ?types.StreamResolveResponse = null,
-    /// The viewer backed out while a resolve was still pending: its late reply must not reopen the picker.
+    /// Legacy fallback for shells that omit `request_id`/`unsolicited`: drop the next late reply while closed.
     dismissed_pending: bool = false,
+    /// Monotonic id attached to every outbound `fetch_streams` command (never 0 once issued).
+    request_seq: u32 = 0,
+    /// The currently awaited `fetch_streams` request id, or 0 when no fetch is awaited.
+    pending_request_id: u32 = 0,
+    /// Shell-assigned resolve id for the currently displayed list; echoed back in `play_stream`.
+    resolve_id: ?u64 = null,
     // Target of the pending/visible picker (used to play the chosen stream and for OSD context)
     season: ?u16 = null,
     episode: ?u16 = null,
@@ -154,18 +161,46 @@ pub const SourcePickerState = struct {
         return self.title_buf[0..self.title_len];
     }
 
-    pub fn setTargetMedia(self: *SourcePickerState, media_id: []const u8, title_str: []const u8) void {
+    pub fn nextRequestId(self: *SourcePickerState) u32 {
+        self.request_seq +%= 1;
+        if (self.request_seq == 0) self.request_seq = 1;
+        return self.request_seq;
+    }
+
+    pub fn setMediaId(self: *SourcePickerState, media_id: []const u8) void {
         const mn = @min(media_id.len, self.media_id_buf.len);
         @memcpy(self.media_id_buf[0..mn], media_id[0..mn]);
         self.media_id_len = mn;
+    }
+
+    pub fn setTitle(self: *SourcePickerState, title_str: []const u8) void {
         const tn = utf8Floor(title_str, self.title_buf.len);
         @memcpy(self.title_buf[0..tn], title_str[0..tn]);
         self.title_len = tn;
     }
 
-    pub fn deinit(self: *SourcePickerState, allocator: std.mem.Allocator) void {
+    pub fn setTargetMedia(self: *SourcePickerState, media_id: []const u8, title_str: []const u8) void {
+        self.setMediaId(media_id);
+        self.setTitle(title_str);
+    }
+
+    pub fn clearTarget(self: *SourcePickerState) void {
+        self.media_id_len = 0;
+        self.title_len = 0;
+        self.season = null;
+        self.episode = null;
+        self.resolve_id = null;
+    }
+
+    pub fn clearData(self: *SourcePickerState, allocator: std.mem.Allocator) void {
         if (self.response) |*r| r.deinit(allocator);
         self.response = null;
+        self.load_failed = false;
+        self.clearTarget();
+    }
+
+    pub fn deinit(self: *SourcePickerState, allocator: std.mem.Allocator) void {
+        self.clearData(allocator);
     }
 };
 
@@ -742,20 +777,69 @@ pub const AppState = struct {
 
     pub fn setStreamsJson(self: *AppState, json_bytes: []const u8) !void {
         var resp = json_parse.parseStreamResolveResponse(self.allocator, json_bytes) catch |err| {
-            self.source_picker.loading = false;
+            if (self.source_picker.open and self.source_picker.loading) {
+                self.source_picker.loading = false;
+                self.source_picker.load_failed = true;
+                self.source_picker.pending_request_id = 0;
+            }
             return err;
         };
-        // The viewer dismissed this request (Back while resolving): drop the late reply.
-        if (self.source_picker.dismissed_pending and !self.source_picker.open) {
+
+        // Idempotent close command from the shell: closes only if open, never pops underlying screens.
+        if (resp.close) {
+            resp.deinit(self.allocator);
+            if (self.source_picker.open) self.closeSourcePicker();
+            return;
+        }
+
+        const was_open = self.source_picker.open;
+        const was_loading = self.source_picker.loading;
+
+        // Correlation / staleness gating:
+        // 1. Solicited reply with request_id: accept only if it matches the currently loading picker.
+        // 2. Unsolicited play-media fallback: always accept (never blocked by an earlier Back dismissal).
+        // 3. Solicited reply without request_id: accept only while a picker is open and loading.
+        // 4. Legacy payload (neither request_id nor unsolicited): preserve dismissed_pending fallback.
+        if (resp.request_id) |rid| {
+            if (!was_open or !was_loading or rid != self.source_picker.pending_request_id) {
+                resp.deinit(self.allocator);
+                return;
+            }
+        } else if (resp.unsolicited) |unsolicited| {
+            if (!unsolicited and (!was_open or !was_loading)) {
+                resp.deinit(self.allocator);
+                return;
+            }
+        } else if (self.source_picker.dismissed_pending and !was_open) {
             self.source_picker.dismissed_pending = false;
             resp.deinit(self.allocator);
             return;
         }
+
+        const replacing_target = (resp.unsolicited == true) or !was_open or !was_loading;
+        if (replacing_target) {
+            // Unsolicited open or replacing an existing picker: never inherit stale header/target fields.
+            self.source_picker.setTargetMedia(resp.media_id orelse "", resp.title orelse "");
+            self.source_picker.season = resp.season;
+            self.source_picker.episode = resp.episode;
+        } else {
+            // Solicited reply answering our open loading picker: apply authoritative shell metadata when present.
+            if (resp.media_id) |mid| self.source_picker.setMediaId(mid);
+            if (resp.title) |t| self.source_picker.setTitle(t);
+            if (resp.media_id != null or resp.title != null or resp.season != null or resp.episode != null) {
+                self.source_picker.season = resp.season;
+                self.source_picker.episode = resp.episode;
+            }
+        }
+
         self.source_picker.dismissed_pending = false;
+        self.source_picker.pending_request_id = 0;
+        self.source_picker.resolve_id = resp.resolve_id;
         if (self.source_picker.response) |*old| old.deinit(self.allocator);
         self.source_picker.response = resp;
         self.source_picker.loading = false;
-        if (!self.source_picker.open) {
+        self.source_picker.load_failed = false;
+        if (!was_open) {
             self.source_picker.return_zone = self.focus_zone;
         }
         self.source_picker.open = true;
@@ -803,6 +887,12 @@ pub const AppState = struct {
         const was_active = self.playback.active;
         const was_paused = self.playback.paused;
         const was_trailer_live = self.trailer_surface_ready;
+        // Feature starting from idle (e.g. phone-remote auto-play) closes any open browse picker
+        // before `playback.active` flips so `closeSourcePicker` restores the underlying browse zone
+        // and `playback_return_zone` captures it cleanly.
+        if (playing and !was_active and self.source_picker.open) {
+            self.closeSourcePicker();
+        }
         self.playback.active = playing;
         var suppress_wake = false;
         if (playing and self.osd_resume_pending) {
@@ -2620,18 +2710,43 @@ pub const AppState = struct {
         return self.last_play_media_buf[0..self.last_play_media_len];
     }
 
+    fn formatPickerTitle(base: []const u8, season: ?u16, episode: ?u16, buf: *[160]u8) []const u8 {
+        if (season) |s| {
+            if (episode) |e| {
+                if (base.len > 0 and std.mem.indexOf(u8, base, " · S") == null) {
+                    return std.fmt.bufPrint(buf, "{s} · S{d} E{d}", .{ base, s, e }) catch base[0..types.utf8FloorLen(base, buf.len)];
+                }
+            }
+        }
+        const n = types.utf8FloorLen(base, buf.len);
+        @memcpy(buf[0..n], base[0..n]);
+        return buf[0..n];
+    }
+
     /// OSD "Sources": resolve for the session that is actually playing (title/episode started from the
     /// phone or a different season than the browse focus), falling back to the context item.
     fn openSourcePickerForPlayback(self: *AppState) void {
         if (self.last_play_media_len > 0) {
-            const title = if (self.playback.title().len > 0) self.playback.title() else self.lastPlayMediaId();
+            const raw_title = if (self.playback.title().len > 0) self.playback.title() else self.lastPlayMediaId();
             var tbuf: [160]u8 = undefined;
-            const t = tbuf[0..types.utf8FloorLen(title, tbuf.len)];
-            @memcpy(t, title[0..t.len]);
+            const t = formatPickerTitle(raw_title, self.last_play_season, self.last_play_episode, &tbuf);
             var mbuf: [96]u8 = undefined;
             const m = mbuf[0..self.last_play_media_len];
             @memcpy(m, self.lastPlayMediaId());
             self.openSourcePicker(m, t, self.last_play_season, self.last_play_episode);
+            return;
+        }
+        if (self.playback.active) {
+            // Playback started outside the engine (e.g. phone remote on fresh boot): open using the
+            // playing title, never an unrelated browse card, and let Kotlin's reply supply the exact target.
+            const raw_title = if (self.playback.title().len > 0) self.playback.title() else "Current playback";
+            var tbuf: [160]u8 = undefined;
+            const t = formatPickerTitle(raw_title, null, null, &tbuf);
+            const fallback_id = if (self.contextItem()) |item| item.id else "playing";
+            var mbuf: [96]u8 = undefined;
+            const mn = @min(fallback_id.len, mbuf.len);
+            @memcpy(mbuf[0..mn], fallback_id[0..mn]);
+            self.openSourcePicker(mbuf[0..mn], t, null, null);
             return;
         }
         if (self.contextItem()) |item| self.openSourcePickerFor(item);
@@ -2644,14 +2759,20 @@ pub const AppState = struct {
             season = p.season;
             episode = p.episode;
         }
-        self.openSourcePicker(item.id, item.title, season, episode);
+        var tbuf: [160]u8 = undefined;
+        const title = formatPickerTitle(item.title, season, episode, &tbuf);
+        self.openSourcePicker(item.id, title, season, episode);
     }
 
     pub fn openSourcePicker(self: *AppState, media_id: []const u8, title: []const u8, season: ?u16, episode: ?u16) void {
         if (!self.source_picker.open) self.source_picker.return_zone = self.focus_zone;
+        const req_id = self.source_picker.nextRequestId();
         self.source_picker.open = true;
         self.source_picker.loading = true;
+        self.source_picker.load_failed = false;
         self.source_picker.dismissed_pending = false;
+        self.source_picker.pending_request_id = req_id;
+        self.source_picker.resolve_id = null;
         self.source_picker.season = season;
         self.source_picker.episode = episode;
         self.source_picker.selected_idx = 0;
@@ -2670,16 +2791,19 @@ pub const AppState = struct {
         std.json.encodeJsonString(media_id, .{}, w) catch return;
         if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
         if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
-        w.writeAll("}") catch return;
+        std.fmt.format(w, ",\"request_id\":{d}}}", .{req_id}) catch return;
         self.pushCommand(fbs.getWritten());
     }
 
     pub fn closeSourcePicker(self: *AppState) void {
         const was_open = self.source_picker.open;
-        // Back while still resolving: remember to drop the late reply instead of reopening.
+        // Back while still resolving: remember to drop a legacy late reply instead of reopening,
+        // and revoke the active request_id so correlated late replies are ignored too.
         if (was_open and self.source_picker.loading) self.source_picker.dismissed_pending = true;
         self.source_picker.open = false;
         self.source_picker.loading = false;
+        self.source_picker.pending_request_id = 0;
+        self.source_picker.resolve_id = null;
         self.source_picker.overlay_alpha.setTarget(0.0, self.reduced_motion);
         if (self.playback.active) {
             self.focus_zone = .playback_osd;
@@ -2833,6 +2957,15 @@ pub const AppState = struct {
         self.backdrop_crossfade.step(dt, self.reduced_motion);
         self.source_picker.scroll_y.step(dt, self.reduced_motion);
         self.source_picker.overlay_alpha.step(dt, self.reduced_motion);
+        // Once the modal has fully faded past the draw cutoff, release stale target/response data.
+        if (!self.source_picker.open and self.source_picker.overlay_alpha.value <= 0.02 and
+            (self.source_picker.response != null or self.source_picker.title_len > 0 or
+                self.source_picker.media_id_len > 0 or self.source_picker.season != null or
+                self.source_picker.episode != null or self.source_picker.resolve_id != null or
+                self.source_picker.load_failed))
+        {
+            self.source_picker.clearData(self.allocator);
+        }
         self.pairing.overlay_alpha.step(dt, self.reduced_motion);
         self.osd_alpha.step(dt, self.reduced_motion);
 
@@ -3014,9 +3147,6 @@ pub const AppState = struct {
     }
 
     fn emitPlayStream(self: *AppState, cand: *const types.StreamCandidate) void {
-        self.playback_stop_pending = false;
-        self.playback_stop_pending_secs = 0.0;
-        self.rememberPlay(self.source_picker.mediaId(), self.source_picker.season, self.source_picker.episode);
         // 4 KB: signed Debrid URLs routinely exceed 1 KB and must never truncate.
         var buf: [4096]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
@@ -3031,7 +3161,11 @@ pub const AppState = struct {
         const badge = formatStreamBadge(cand, &badge_buf);
         w.writeAll(",\"badge\":") catch return;
         std.json.encodeJsonString(badge, .{}, w) catch return;
+        if (self.source_picker.resolve_id) |rid| std.fmt.format(w, ",\"resolve_id\":{d}", .{rid}) catch return;
         w.writeAll("}") catch return;
+        self.playback_stop_pending = false;
+        self.playback_stop_pending_secs = 0.0;
+        self.rememberPlay(self.source_picker.mediaId(), self.source_picker.season, self.source_picker.episode);
         self.pushCommand(fbs.getWritten());
     }
 

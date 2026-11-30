@@ -95,12 +95,19 @@ sealed interface EngineCommand {
         val startFromBeginning: Boolean = false,
     ) : EngineCommand
 
-    data class FetchStreams(val mediaId: String, val season: Int?, val episode: Int?) : EngineCommand
+    data class FetchStreams(
+        val mediaId: String,
+        val season: Int?,
+        val episode: Int?,
+        val requestId: Int? = null,
+    ) : EngineCommand
+
     data class PlayStream(
         val url: String,
         val title: String,
         val badge: String,
         val streamId: String?,
+        val resolveId: Long? = null,
     ) : EngineCommand
 
     /**
@@ -165,14 +172,22 @@ sealed interface EngineCommand {
                 "play_media" -> o.str("media_id")?.let {
                     PlayMedia(it, season, episode, o.optBoolean("start_from_beginning", false))
                 }
-                "fetch_streams" -> o.str("media_id")?.let { FetchStreams(it, season, episode) }
+                "fetch_streams" -> o.str("media_id")?.let {
+                    FetchStreams(it, season, episode, o.intOrNull("request_id"))
+                }
                 "play_stream" -> {
                     val url = o.str("url")
                     val streamId = o.str("stream_id")
                     if (url == null && streamId == null) {
                         null
                     } else {
-                        PlayStream(url.orEmpty(), o.str("title").orEmpty(), o.str("badge").orEmpty(), streamId)
+                        PlayStream(
+                            url.orEmpty(),
+                            o.str("title").orEmpty(),
+                            o.str("badge").orEmpty(),
+                            streamId,
+                            o.longOrNull("resolve_id"),
+                        )
                     }
                 }
                 "play_trailer" -> {
@@ -376,8 +391,24 @@ object EnginePayloads {
      */
     const val REQUEST_FAILED = ""
 
-    fun noStreams(mediaId: String): String = JSONObject()
+    /** Idempotent close for the engine's source picker; no-op when already closed. */
+    const val CLOSE_PICKER = """{"close":true}"""
+
+    fun noStreams(
+        mediaId: String,
+        title: String? = null,
+        season: Int? = null,
+        episode: Int? = null,
+        requestId: Int? = null,
+    ): String = JSONObject()
         .put("media_id", mediaId)
+        .apply {
+            if (title != null) put("title", title)
+            if (season != null) put("season", season)
+            if (episode != null) put("episode", episode)
+            if (requestId != null) put("request_id", requestId)
+        }
+        .put("unsolicited", false)
         .put("elapsed_ms", 0)
         .put("candidates", JSONArray())
         .toString()
@@ -398,22 +429,33 @@ object StreamPayloads {
 
     private const val MAX_ENGINE_CANDIDATES = 36
 
+    /** Authoritative target/correlation metadata stamped onto engine-bound stream payloads. */
+    data class EngineMeta(
+        val mediaId: String,
+        val title: String?,
+        val season: Int?,
+        val episode: Int?,
+        val requestId: Int?,
+        val resolveId: Long,
+        val unsolicited: Boolean,
+    )
+
     /**
      * Debrid candidates often have no `direct_url` until `/streams/play`. The engine only
      * echoes a URL back in `play_stream`, so give those a placeholder that names the candidate.
      * Also trims the list sent to the UI engine to the top ranked candidates so huge scrapes
      * (400-1000+ streams) stay instant and never overflow the TV layout arena.
      */
-    fun prepareForEngine(responseJson: String): String {
+    fun prepareForEngine(responseJson: String, meta: EngineMeta? = null): String {
         val root = parseObject(responseJson) ?: return responseJson
-        return prepareForEngine(root)
+        return prepareForEngine(root, meta)
     }
 
     /**
      * Same preparation from an already-parsed [JSONObject] without re-parsing the raw string
      * or mutating [root] (so caller lookups still see every candidate and real `direct_url`s).
      */
-    fun prepareForEngine(root: JSONObject): String {
+    fun prepareForEngine(root: JSONObject, meta: EngineMeta? = null): String {
         fun withPlaceholder(candidate: JSONObject): JSONObject {
             val id = candidate.str("id")
             if (id == null || candidate.str("direct_url") != null) return candidate
@@ -431,6 +473,15 @@ object StreamPayloads {
         while (keys.hasNext()) {
             val k = keys.next()
             out.put(k, root.get(k))
+        }
+        if (meta != null) {
+            out.put("media_id", meta.mediaId)
+            if (meta.title != null) out.put("title", meta.title) else out.remove("title")
+            if (meta.season != null) out.put("season", meta.season) else out.remove("season")
+            if (meta.episode != null) out.put("episode", meta.episode) else out.remove("episode")
+            if (meta.requestId != null) out.put("request_id", meta.requestId) else out.remove("request_id")
+            out.put("resolve_id", meta.resolveId)
+            out.put("unsolicited", meta.unsolicited)
         }
         root.optJSONObject("auto_play")?.let { out.put("auto_play", withPlaceholder(it)) }
         val orig = root.optJSONArray("candidates")
@@ -515,6 +566,14 @@ data class PlayContext(
 ) {
     val subtitle: String?
         get() = if (season != null && episode != null) "S$season · E$episode" else null
+
+    /** True when the shell resolved a real display title from metadata rather than falling back to [mediaId]. */
+    val hasKnownTitle: Boolean
+        get() = item?.str("title") != null
+
+    /** Modal header label matching the Zig engine's episode format (`Show · S1 E59`). */
+    val pickerTitle: String
+        get() = if (season != null && episode != null) "$title · S$season E$episode" else title
 
     /** Saved position to resume from, or 0 for a fresh start. */
     fun resumeSecs(): Double {

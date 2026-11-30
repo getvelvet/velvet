@@ -521,7 +521,11 @@ class VelvetBrainClient(
     }
 
     /** Parses `StreamResolveResponse` and prepares the trimmed engine JSON off the main thread. */
-    fun resolveStreams(request: JSONObject, done: (Result<ResolvedStreams>) -> Unit) {
+    fun resolveStreams(
+        request: JSONObject,
+        engineMeta: StreamPayloads.EngineMeta? = null,
+        done: (Result<ResolvedStreams>) -> Unit,
+    ) {
         post(
             slow,
             "/api/v1/streams/resolve",
@@ -529,7 +533,7 @@ class VelvetBrainClient(
             parse = { raw ->
                 val json = JSONObject(raw)
                 val empty = (json.optJSONArray("candidates")?.length() ?: 0) == 0
-                val engineJson = if (empty) "" else StreamPayloads.prepareForEngine(json)
+                val engineJson = if (empty) "" else StreamPayloads.prepareForEngine(json, engineMeta)
                 ResolvedStreams(raw, json, engineJson)
             },
             done = done,

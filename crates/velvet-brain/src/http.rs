@@ -637,6 +637,7 @@ async fn resolve_stream(
 
 #[derive(Debug, Deserialize)]
 struct StreamPlayRequest {
+    media_id: Option<String>,
     /// The candidate id (the TV sends it alongside the candidate).
     stream_id: Option<String>,
     debrid_id: Option<String>,
@@ -755,17 +756,57 @@ async fn play_stream(
         ));
     }
 
-    let playback: ResolvedPlayback = state
+    let mapped = match (request.media_id.as_deref(), request.season, request.episode) {
+        (Some(media_id), Some(s), Some(e)) if !media_id.starts_with("movie:") => {
+            let (imdb, tmdb) = state.imdb_and_tmdb_for_media(media_id).await;
+            Some(crate::episode_map::resolve_episode(&state, imdb.as_deref(), tmdb, s, e).await)
+        }
+        _ => None,
+    };
+    let (play_season, play_episode) = match mapped {
+        Some(m) => (Some(m.season), Some(m.episode)),
+        None => (request.season, request.episode),
+    };
+
+    let mut result = state
         .plugins
         .resolve_debrid(
             debrid.as_deref(),
             &info_hash,
             file_idx,
-            request.season,
-            request.episode,
+            play_season,
+            play_episode,
         )
-        .await
-        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
+        .await;
+    if let (Err(err), Some(m)) = (&result, mapped)
+        && m.remapped
+        && err.to_string().contains("no file matches")
+    {
+        // Anime batch packs sometimes use absolute numbering (e.g. "- 59") or TMDb's S01E59;
+        // retry with absolute episode then original TMDb coordinates before failing.
+        if let Some(abs_ep) = m.absolute {
+            result = state
+                .plugins
+                .resolve_debrid(debrid.as_deref(), &info_hash, file_idx, None, Some(abs_ep))
+                .await;
+        }
+        if let Err(err2) = &result
+            && err2.to_string().contains("no file matches")
+        {
+            result = state
+                .plugins
+                .resolve_debrid(
+                    debrid.as_deref(),
+                    &info_hash,
+                    file_idx,
+                    request.season,
+                    request.episode,
+                )
+                .await;
+        }
+    }
+    let playback: ResolvedPlayback =
+        result.map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
     Ok(Json(json!({
         "direct_url": playback.direct_url,
         "filename": playback.filename,

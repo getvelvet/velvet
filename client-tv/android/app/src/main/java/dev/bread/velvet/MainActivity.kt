@@ -159,11 +159,16 @@ class MainActivity :
     private val responses = ResponseCache(SystemClock::elapsedRealtime)
     private var discoveryLoaded = false
 
-    /** The most recent resolve, which `play_stream` commands pick from. */
-    private var sources: Pair<PlayContext, JSONObject>? = null
+    private data class ResolvedSourceSet(
+        val resolveId: Long,
+        val context: PlayContext,
+        val response: JSONObject,
+        val fromBeginning: Boolean,
+    )
 
-    /** [sources] answered a "play from the beginning", so a pick from it starts at zero too. */
-    private var sourcesFromBeginning = false
+    /** The most recent resolve, which `play_stream` commands pick from. */
+    private var sources: ResolvedSourceSet? = null
+    private var nextResolveId = 0L
 
     /** Remaining ranked candidates to auto-try if #1 is a fake/corrupt/unplayable container. */
     private val autoPlayFallbacks = ArrayDeque<JSONObject>()
@@ -189,6 +194,9 @@ class MainActivity :
 
     /** The engine's picker is on its loading state, waiting for a resolve. */
     private var sourcesPending = false
+
+    /** The engine's picker was opened (loading or populated) and has not yet been closed by the shell. */
+    private var pickerMayBeOpen = false
 
     /** The engine asked for a trailer and still believes it is loading or playing. */
     private var trailerRequested = false
@@ -1014,11 +1022,10 @@ class MainActivity :
             return
         }
 
-        // Back on a picker that is still loading closes it, wherever it was opened from, and
-        // the late answer must not bring it back.
+        // Back on a picker that is still loading closes it idempotently, wherever it was opened
+        // from, and the late answer must not bring it back.
         if (action == DpadAction.BACK && sourcesPending) {
-            sourcePickerOpen = false
-            abandonSources()
+            closeEnginePicker()
             return
         }
 
@@ -1030,6 +1037,7 @@ class MainActivity :
                 }
                 action == DpadAction.BACK && sourcePickerOpen -> {
                     sourcePickerOpen = false
+                    pickerMayBeOpen = false
                     sourcesGeneration++
                     view?.sendDpad(action)
                 }
@@ -1063,6 +1071,7 @@ class MainActivity :
             return
         }
         if (view != null) {
+            if (action == DpadAction.BACK) pickerMayBeOpen = false
             view.sendDpad(action, repeat)
             return
         }
@@ -1111,30 +1120,46 @@ class MainActivity :
 
     /** [cancelPending] for when whatever is playing is about to be stopped too. */
     private fun cancelForStop() {
-        // The engine closes a picker over video itself when playback stops under it. A Back
-        // from here as well would act on the screen behind.
-        if (playback.mode == VelvetPlaybackController.Mode.MEDIA) forgetSources()
+        // The engine closes a picker over video itself when playback stops under it.
+        if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            forgetSources()
+            sourcePickerOpen = false
+            pickerMayBeOpen = false
+        }
         cancelPending()
     }
 
-    private fun cancelPending() {
+    private fun cancelPendingPlay() {
         playGeneration++
-        abandonSources()
-        sourcesGeneration++
-        endTrailer()
-        searchGeneration++
-        sourcePickerOpen = false
+        autoPlayFallbacks.clear()
+        autoPlayContext = null
+        autoPlayFallbackGen = -1
         if (playPending) {
             playPending = false
             hideNotice.run()
         }
     }
 
-    /** Drops a source lookup that is still in flight and closes the picker waiting on it. */
-    private fun abandonSources() {
-        if (!sourcesPending) return
+    private fun cancelPending(closeEnginePicker: Boolean = true) {
+        cancelPendingPlay()
+        if (closeEnginePicker) {
+            closeEnginePicker()
+        } else {
+            forgetSources()
+            sourcePickerOpen = false
+            pickerMayBeOpen = false
+        }
+        endTrailer()
+        searchGeneration++
+    }
+
+    /** Drops any in-flight source lookup and idempotently closes the engine's picker if it may be open. */
+    private fun closeEnginePicker() {
+        val shouldClose = sourcesPending || sourcePickerOpen || pickerMayBeOpen
         forgetSources()
-        engine?.sendDpad(DpadAction.BACK)
+        sourcePickerOpen = false
+        pickerMayBeOpen = false
+        if (shouldClose) engine?.setStreamsJson(EnginePayloads.CLOSE_PICKER)
     }
 
     private fun forgetSources() {
@@ -1166,7 +1191,7 @@ class MainActivity :
         }
         when (command) {
             is EngineCommand.PlayMedia -> playMedia(
-                command.mediaId, command.season, command.episode, null, command.startFromBeginning,
+                command.mediaId, command.season, command.episode, null, command.startFromBeginning, fromEngine = true,
             )
             is EngineCommand.FetchStreams -> fetchStreams(command)
             is EngineCommand.PlayStream -> playStream(command)
@@ -1664,27 +1689,43 @@ class MainActivity :
         mediaId: String,
         season: Int?,
         episode: Int?,
+        requestId: Int?,
+        unsolicited: Boolean,
+        overVideo: Boolean,
         isCurrent: () -> Boolean,
-        done: (PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
+        done: (Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
         failed: (String) -> Unit,
     ) {
         withMedia(mediaId) { item ->
             if (!isCurrent()) return@withMedia
             val context = episodeProgress.apply(PlayContext.of(mediaId, item, season, episode))
-            resolveContext(context, isCurrent, done, failed)
+            resolveContext(context, requestId, unsolicited, overVideo, isCurrent, done, failed)
         }
     }
 
     private fun resolveContext(
         context: PlayContext,
+        requestId: Int?,
+        unsolicited: Boolean,
+        overVideo: Boolean,
         isCurrent: () -> Boolean,
-        done: (PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
+        done: (Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
         failed: (String) -> Unit,
     ) {
-        brain.resolveStreams(context.resolveRequest(profile.deviceId)) { result ->
+        val resolveId = ++nextResolveId
+        val engineMeta = StreamPayloads.EngineMeta(
+            mediaId = context.mediaId,
+            title = if (unsolicited || overVideo || context.hasKnownTitle) context.pickerTitle else null,
+            season = context.season,
+            episode = context.episode,
+            requestId = requestId,
+            resolveId = resolveId,
+            unsolicited = unsolicited,
+        )
+        brain.resolveStreams(context.resolveRequest(profile.deviceId), engineMeta) { result ->
             if (!isCurrent()) return@resolveStreams
             result
-                .onSuccess { resolved -> done(context, resolved) }
+                .onSuccess { resolved -> done(resolveId, context, resolved) }
                 .onFailure { failed(it.message ?: "unknown error") }
         }
     }
@@ -1695,19 +1736,22 @@ class MainActivity :
         episode: Int?,
         streamId: String?,
         startFromBeginning: Boolean = false,
+        fromEngine: Boolean = false,
     ) {
-        cancelPending()
+        cancelPending(closeEnginePicker = !fromEngine)
         val generation = playGeneration
         playPending = true
         showNotice("Finding the best stream…", persist = true)
         resolve(
             mediaId, season, episode,
+            requestId = null,
+            unsolicited = true,
+            overVideo = playback.mode == VelvetPlaybackController.Mode.MEDIA,
             isCurrent = { generation == playGeneration },
-            done = { context, resolved ->
+            done = { resolveId, context, resolved ->
                 val response = resolved.json
                 val startSecs = if (startFromBeginning) 0.0 else context.resumeSecs()
-                sources = context to response
-                sourcesFromBeginning = startFromBeginning
+                sources = ResolvedSourceSet(resolveId, context, response, startFromBeginning)
                 autoPlayFallbacks.clear()
                 autoPlayContext = null
                 autoPlayFallbackGen = -1
@@ -1734,10 +1778,12 @@ class MainActivity :
                 } else {
                     playPending = false
                     if (resolved.engineJson.isNotEmpty()) {
-                        engine?.setStreamsJson(resolved.engineJson)
+                        pickerMayBeOpen = true
                         sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
+                        engine?.setStreamsJson(resolved.engineJson)
                         showNotice("Choose a source")
                     } else {
+                        sources = null
                         showNotice("No streams found for ${context.title}")
                     }
                 }
@@ -1750,8 +1796,11 @@ class MainActivity :
     }
 
     private fun fetchStreams(command: EngineCommand.FetchStreams) {
+        // An explicit source lookup supersedes any in-flight play_media so it cannot hijack the picker.
+        cancelPendingPlay()
         val generation = ++sourcesGeneration
         sourcesPending = true
+        pickerMayBeOpen = true
         val overVideo = playback.mode == VelvetPlaybackController.Mode.MEDIA
         if (overVideo) sourcePickerOpen = true
         // Over video, "Sources" means sources for what is playing. The command is built from
@@ -1761,48 +1810,96 @@ class MainActivity :
         // Either way the engine's picker stays up, so Back is still its to handle.
         fun answered(json: String) {
             sourcesPending = false
+            pickerMayBeOpen = true
             sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
             engine?.setStreamsJson(json)
         }
 
         val isCurrent = { generation == sourcesGeneration }
-        val done = { context: PlayContext, resolved: VelvetBrainClient.ResolvedStreams ->
-            sources = context to resolved.json
-            sourcesFromBeginning = false
-            answered(if (resolved.engineJson.isEmpty()) EnginePayloads.noStreams(context.mediaId) else resolved.engineJson)
+        val done = { resolveId: Long, context: PlayContext, resolved: VelvetBrainClient.ResolvedStreams ->
+            if (resolved.engineJson.isEmpty()) {
+                sources = null
+                answered(
+                    EnginePayloads.noStreams(
+                        mediaId = context.mediaId,
+                        title = if (overVideo || context.hasKnownTitle) context.pickerTitle else null,
+                        season = context.season,
+                        episode = context.episode,
+                        requestId = command.requestId,
+                    ),
+                )
+            } else {
+                sources = ResolvedSourceSet(resolveId, context, resolved.json, fromBeginning = false)
+                answered(resolved.engineJson)
+            }
         }
         val failed = { reason: String ->
-            answered(EnginePayloads.noStreams(playing?.mediaId ?: command.mediaId))
+            sources = null
+            answered(
+                EnginePayloads.noStreams(
+                    mediaId = playing?.mediaId ?: command.mediaId,
+                    title = playing?.pickerTitle,
+                    season = playing?.season ?: command.season,
+                    episode = playing?.episode ?: command.episode,
+                    requestId = command.requestId,
+                ),
+            )
             showNotice("Could not load sources: $reason")
         }
 
         if (playing != null) {
-            resolveContext(episodeProgress.apply(playing), isCurrent, done, failed)
+            resolveContext(
+                episodeProgress.apply(playing),
+                requestId = command.requestId,
+                unsolicited = false,
+                overVideo = true,
+                isCurrent = isCurrent,
+                done = done,
+                failed = failed,
+            )
         } else {
-            resolve(command.mediaId, command.season, command.episode, isCurrent, done, failed)
+            resolve(
+                command.mediaId, command.season, command.episode,
+                requestId = command.requestId,
+                unsolicited = false,
+                overVideo = false,
+                isCurrent = isCurrent,
+                done = done,
+                failed = failed,
+            )
         }
     }
 
     private fun playStream(command: EngineCommand.PlayStream) {
         val resolved = sources
-        val candidate = StreamPayloads.findCandidate(resolved?.second, command.url, command.streamId)
-        val context = resolved?.first?.takeIf { candidate != null } ?: playback.session?.context
-        cancelPending()
+        if (command.resolveId != null && (resolved == null || resolved.resolveId != command.resolveId)) {
+            showNotice("That source is no longer available")
+            return
+        }
+        val candidate = StreamPayloads.findCandidate(resolved?.response, command.url, command.streamId)
+        if (command.resolveId != null && candidate == null) {
+            showNotice("That source is no longer available")
+            return
+        }
+        val context = resolved?.context?.takeIf { candidate != null } ?: playback.session?.context
+        val fromBeginning = resolved?.fromBeginning == true
+        cancelPending(closeEnginePicker = false)
         val generation = playGeneration
 
-        // Switching sources mid-title keeps the viewer's place.
+        // Switching sources mid-title keeps the viewer's place unless this picker came from
+        // an explicit "play from the beginning" fallback.
         val current = playback.session?.context
         val switching = context != null && current != null && current.mediaId == context.mediaId &&
             current.season == context.season && current.episode == context.episode
         val startAt = when {
+            candidate != null && fromBeginning -> 0.0
             switching -> playback.snapshot().positionSecs
-            candidate != null && sourcesFromBeginning -> 0.0
             else -> context?.resumeSecs() ?: 0.0
         }
 
         if (candidate != null && context != null) {
             playPending = true
-            playCandidate(candidate, context, generation, startAt, command.title, command.badge)
+            playCandidate(candidate, context, generation, startAt, badge = command.badge)
         } else if (BrainUrls.isHttp(command.url)) {
             val session = VelvetPlaybackController.Session(command.url, command.title, command.badge, context)
             if (!startPlayback(session, startAt)) showNotice(BLOCKED_SOURCE)
@@ -1867,6 +1964,7 @@ class MainActivity :
         artwork.setPaused(true)
         playPending = false
         sourcePickerOpen = false
+        pickerMayBeOpen = false
         // The engine ends its own trailer state when it sees a feature playing.
         trailerGeneration++
         trailerRequested = false
@@ -1970,7 +2068,9 @@ class MainActivity :
         durationSecs: Double,
         ended: Boolean,
     ) {
+        forgetSources()
         sourcePickerOpen = false
+        pickerMayBeOpen = false
         reportProgress(session, positionSecs, durationSecs, ended, refreshAfter = true)
     }
 

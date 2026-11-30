@@ -212,10 +212,10 @@ JNI strings are *modified* UTF-8. Emoji and other characters outside the BMP arr
 
 - `nativeSetHomeJson` gets a raw `HomeSnapshot`.
 - Search results arrive through the same call, as an extra poster rail with `id` and `section` both `"search"`. It's **first** only when the results are new, so that's your cue to move focus there. On later home refreshes it goes last. Home clears it, and so does `{"cmd":"search","query":""}`.
-- Every `fetch_streams` you don't cancel gets an answer. If the lookup fails or finds nothing, it's `{"media_id":…,"elapsed_ms":0,"candidates":[]}`. Back while it's loading is forwarded to you and the late answer is dropped. If something else cancels the lookup (Home or a phone-remote play), the shell sends you Back to close the picker. If it's cancelled because playback is being stopped, no Back is sent: close a picker over video yourself when playback stops.
-- While a feature plays, the shell resolves sources for **that** title and episode, whatever `fetch_streams` names.
-- `nativeSetStreamsJson` gets a `StreamResolveResponse`. A candidate with no `direct_url` gets a `velvet-stream:<id>` placeholder, so echo `direct_url` back as `play_stream.url` and the shell does the rest. `stream_id` works too.
-- The shell also sends streams JSON without being asked when `play_media` finds candidates but nothing to auto-play.
+- Every `fetch_streams` you don't cancel gets an answer echoing its optional `request_id`. If the lookup fails or finds nothing, it's `{"media_id":…,"unsolicited":false,"elapsed_ms":0,"candidates":[]}` (with optional `title`, `season`, `episode`, `request_id`). Back while it's loading, Home, or a phone-remote play that cancels an open/loading picker sends an idempotent `{"close":true}` payload through `nativeSetStreamsJson` and drops the late answer. If it's cancelled because playback is being stopped, no close payload is sent: close a picker over video yourself when playback stops.
+- While a feature plays, the shell resolves sources for **that** title and episode, whatever `fetch_streams` names, and includes the authoritative `media_id`, `title`, `season` and `episode` in the reply.
+- `nativeSetStreamsJson` gets a `StreamResolveResponse` enriched with optional target and correlation fields (`media_id`, `title`, `season`, `episode`, `request_id`, `resolve_id`, `unsolicited`) or `{"close":true}`. A candidate with no `direct_url` gets a `velvet-stream:<id>` placeholder, so echo `direct_url` back as `play_stream.url` (along with `resolve_id` when present) and the shell does the rest. `stream_id` works too.
+- The shell also sends streams JSON with `"unsolicited": true` when `play_media` finds candidates but nothing to auto-play.
 
 ### Discovery, feeds and series
 

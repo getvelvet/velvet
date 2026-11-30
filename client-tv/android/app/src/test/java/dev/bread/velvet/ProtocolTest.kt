@@ -14,9 +14,14 @@ class ProtocolTest {
         fun parse(json: String) = EngineCommand.parse(json)
         assertEquals(EngineCommand.PlayMedia("movie:1", null, null), parse("""{"cmd":"play_media","media_id":"movie:1"}"""))
         assertEquals(EngineCommand.FetchStreams("series:2", 3, 4), parse("""{"cmd":"fetch_streams","media_id":"series:2","season":3,"episode":4}"""))
+        assertEquals(EngineCommand.FetchStreams("series:2", 3, 4, 9), parse("""{"cmd":"fetch_streams","media_id":"series:2","season":3,"episode":4,"request_id":9}"""))
         assertEquals(
             EngineCommand.PlayStream("http://x/v.mkv", "T", "B", null),
             parse("""{"cmd":"play_stream","url":"http://x/v.mkv","title":"T","badge":"B"}"""),
+        )
+        assertEquals(
+            EngineCommand.PlayStream("http://x/v.mkv", "T", "B", "s1", 42L),
+            parse("""{"cmd":"play_stream","url":"http://x/v.mkv","title":"T","badge":"B","stream_id":"s1","resolve_id":42}"""),
         )
         assertEquals(EngineCommand.PlayTrailer("http://x/t.mp4", null, null), parse("""{"cmd":"play_trailer","url":"http://x/t.mp4"}"""))
         assertEquals(EngineCommand.StopTrailer, parse("""{"cmd":"stop_trailer"}"""))
@@ -82,6 +87,32 @@ class ProtocolTest {
         assertTrue("the brain's copy keeps no placeholder", found.isNull("direct_url"))
         assertEquals("b", StreamPayloads.findCandidate(original, "http://cdn/b.mkv", null)!!.getString("id"))
         assertNull(StreamPayloads.findCandidate(original, "http://cdn/other.mkv", null))
+
+        val meta = StreamPayloads.EngineMeta(
+            mediaId = "movie:55",
+            title = "Whale Fall",
+            season = null,
+            episode = null,
+            requestId = null,
+            resolveId = 19L,
+            unsolicited = true,
+        )
+        val stamped = JSONObject(StreamPayloads.prepareForEngine(original, meta))
+        assertEquals("movie:55", stamped.getString("media_id"))
+        assertEquals("Whale Fall", stamped.getString("title"))
+        assertEquals(19L, stamped.getLong("resolve_id"))
+        assertEquals(true, stamped.getBoolean("unsolicited"))
+        assertTrue(stamped.isNull("request_id"))
+        assertTrue("prepareForEngine must not mutate the source response", original.isNull("resolve_id"))
+
+        val empty = JSONObject(EnginePayloads.noStreams("anime:95479", "Jujutsu Kaisen · S1 E59", 1, 59, requestId = 3))
+        assertEquals("anime:95479", empty.getString("media_id"))
+        assertEquals("Jujutsu Kaisen · S1 E59", empty.getString("title"))
+        assertEquals(1, empty.getInt("season"))
+        assertEquals(59, empty.getInt("episode"))
+        assertEquals(3, empty.getInt("request_id"))
+        assertEquals(false, empty.getBoolean("unsolicited"))
+        assertEquals(true, JSONObject(EnginePayloads.CLOSE_PICKER).getBoolean("close"))
     }
 
     @Test

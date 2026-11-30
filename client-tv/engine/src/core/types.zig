@@ -284,10 +284,20 @@ pub const StreamCandidate = struct {
 pub const StreamResolveResponse = struct {
     elapsed_ms: u64 = 0,
     candidates: []StreamCandidate = &.{},
+    media_id: ?[]u8 = null,
+    title: ?[]u8 = null,
+    season: ?u16 = null,
+    episode: ?u16 = null,
+    request_id: ?u32 = null,
+    resolve_id: ?u64 = null,
+    unsolicited: ?bool = null,
+    close: bool = false,
 
     pub fn deinit(self: *StreamResolveResponse, allocator: std.mem.Allocator) void {
         for (self.candidates) |*c| c.deinit(allocator);
         if (self.candidates.len > 0) allocator.free(self.candidates);
+        if (self.media_id) |s| allocator.free(s);
+        if (self.title) |s| allocator.free(s);
     }
 };
 
