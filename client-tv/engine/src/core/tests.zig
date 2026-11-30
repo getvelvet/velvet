@@ -2756,6 +2756,72 @@ test "projectionist rail subtitle style status distinguishes loading, text, bitm
     try std.testing.expect(!app.railStyleRowAppliesLive(.position));
 }
 
+test "Projectionist Rail Left/Right switches directly between Subtitles, Audio, and Style lists" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 120.0, 7200.0, "Heat", "4K DV · AC-3 5.1");
+    const TRACKS_JSON =
+        \\{"audio_label":"Japanese · AAC 2.0","subtitle_label":"Spanish","text_disabled":false,"active_is_bitmap":false,"unsupported_sub_count":0,"has_preferred_sub":true,"preferred_lang_label":"English","external_status":"idle","external_message":"","subtitle_tracks":[
+        \\  {"id":"0:0","label":"English","detail":"Full dialogue · Track 1","format":"SRT","lang":"en","lang_name":"English","preferred":true,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":false},
+        \\  {"id":"0:1","label":"Spanish","detail":"Track 2","format":"SRT","lang":"es","lang_name":"Spanish","preferred":false,"selected":true,"forced":false,"sdh":false,"external":false,"is_bitmap":false}
+        \\],"audio_tracks":[
+        \\  {"id":"1:0","label":"English","codec":"AC-3 5.1","detail":"Track 1","lang":"en","selected":false},
+        \\  {"id":"1:1","label":"Japanese","codec":"AAC 2.0","detail":"Track 2","lang":"ja","selected":true}
+        \\]}
+    ;
+    try app.setPlaybackTracksJson(TRACKS_JSON);
+
+    // Open Rail directly on Audio (like pressing OK on the Audio OSD pill):
+    // active Audio track is idx 1 (Japanese).
+    app.openPlaybackRail(.audio);
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expectEqual(types.PlaybackRailTab.audio, app.playback_rail.tab);
+    try std.testing.expectEqual(types.FocusZone.playback_rail_list, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 1), app.playback_rail.selected_idx);
+
+    // Left from Audio list switches straight to Subtitles list, auto-expands Other languages,
+    // and focuses the active Spanish track (0=Off, 1=English, 2=Other languages, 3=Spanish).
+    app.onDpad(.left);
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expectEqual(types.PlaybackRailTab.subtitles, app.playback_rail.tab);
+    try std.testing.expectEqual(types.FocusZone.playback_rail_list, app.focus_zone);
+    try std.testing.expect(app.playback_rail.other_langs_expanded);
+    try std.testing.expectEqual(@as(usize, 3), app.playback_rail.selected_idx);
+
+    // Right from Subtitles list -> Audio list (active idx 1).
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.PlaybackRailTab.audio, app.playback_rail.tab);
+    try std.testing.expectEqual(types.FocusZone.playback_rail_list, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 1), app.playback_rail.selected_idx);
+
+    // Right from Audio list -> Style list (row 0 = Style).
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.PlaybackRailTab.style, app.playback_rail.tab);
+    try std.testing.expectEqual(types.FocusZone.playback_rail_list, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 0), app.playback_rail.selected_idx);
+
+    // Extra Right at the rightmost Style tab does NOT mutate the focused style row; OK cycles it.
+    const initial_style = app.subtitle_style;
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.PlaybackRailTab.style, app.playback_rail.tab);
+    try std.testing.expectEqual(initial_style, app.subtitle_style);
+    app.onDpad(.select);
+    try std.testing.expectEqual(initial_style.next(), app.subtitle_style);
+
+    // Left steps back Style -> Audio -> Subtitles -> closes the rail from the leftmost tab.
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.PlaybackRailTab.audio, app.playback_rail.tab);
+    try std.testing.expectEqual(types.FocusZone.playback_rail_list, app.focus_zone);
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.PlaybackRailTab.subtitles, app.playback_rail.tab);
+    try std.testing.expectEqual(types.FocusZone.playback_rail_list, app.focus_zone);
+    app.onDpad(.left);
+    try std.testing.expect(!app.playback_rail.open);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+}
+
 test "progressive tap-to-skip climbs ladder, recovers overshoot, and commits once after delay" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);

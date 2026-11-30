@@ -956,12 +956,14 @@ pub fn main() !void {
     sim.settle(25);
     try sim.shot("v2-settings-subtitles.png", .none, null);
 
-    // Cycle to Glass to also capture the tight per-row Glass preview & tucked Plate opacity
+    // Cycle to Glass and Cinema to capture tight per-row Glass & shaded Cinema previews
     sim.dpad(.select); // Minimal -> Glass
     sim.settle(20);
     try sim.shot("v2-settings-subtitles-glass.png", .none, null);
+    sim.dpad(.select); // Glass -> Cinema
+    sim.settle(20);
+    try sim.shot("v2-settings-subtitles-cinema.png", .none, null);
     // Return to Minimal default before continuing
-    sim.dpad(.select); // Cinema
     sim.dpad(.select); // High Contrast
     sim.dpad(.select); // Minimal
 
@@ -1045,6 +1047,21 @@ pub fn main() !void {
     eng.state.openPlaybackRail(.subtitles);
     sim.settle(20);
     try sim.shot("v2-playback-rail-no-english.png", .none, null);
+
+    // Live text track: switch straight to Style via list-level Right/Right to capture the 2x2 specimen sheet
+    sim.dpad(.right); // Audio
+    sim.dpad(.right); // Style (Minimal)
+    sim.settle(20);
+    try sim.shot("v2-playback-rail-style-live.png", .none, null);
+    sim.dpad(.select); // Minimal -> Glass (7-row worst case with Plate opacity)
+    sim.settle(20);
+    try sim.shot("v2-playback-rail-style-live-glass.png", .none, null);
+    sim.dpad(.select); // Glass -> Cinema
+    sim.settle(20);
+    try sim.shot("v2-playback-rail-style-live-cinema.png", .none, null);
+    // Return to Minimal default before continuing
+    sim.dpad(.select); // High Contrast
+    sim.dpad(.select); // Minimal
 
     // Header worst case: no preferred tracks + active image (PGS) track + unsupported tracks.
     // The eyebrow and right-hand note must both stay inside the 528px rail row.

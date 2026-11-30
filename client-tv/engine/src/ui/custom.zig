@@ -14,6 +14,7 @@ pub const CustomKind = enum(u8) {
     video_hole,
     glass_panel,
     qr_code,
+    caption_sample,
 };
 
 pub const IconKind = enum(u8) {
@@ -54,6 +55,7 @@ pub const CustomElement = struct {
         video_hole: VideoHole,
         glass_panel: GlassPanel,
         qr_code: QrCode,
+        caption_sample: CaptionSample,
     },
 };
 
@@ -164,4 +166,22 @@ pub const VideoHole = struct {
 pub const QrCode = struct {
     data: []const u8,
     alpha: f32,
+};
+
+/// Authentic Projection Glass subtitle sample (used for Projectionist Rail style specimen tiles
+/// and Settings -> Subtitles live preview rows so Minimal / Glass / Cinema / High Contrast match playback).
+pub const CaptionSample = struct {
+    style: core.types.SubtitleStyle,
+    opacity: core.types.SubtitleOpacity,
+    tile_label: []const u8 = "",
+    tile_note: []const u8 = "",
+    speaker: []const u8 = "",
+    text: []const u8,
+    font_size: u16,
+    speaker_font_size: u16 = 0,
+    ink_color: [4]f32,
+    speaker_color: [4]f32 = .{ 0, 0, 0, 0 },
+    draw_tile: bool = false,
+    selected: bool = false,
+    alpha: f32 = 1.0,
 };

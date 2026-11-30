@@ -844,10 +844,19 @@ pub const SubtitleStyle = enum {
 
     pub fn description(self: SubtitleStyle) []const u8 {
         return switch (self) {
-            .minimal => "Frameless crisp text with a subtle dark hairline edge and down-left drop shadow.",
-            .glass => "Tight stepped smoked-espresso glass hugging each row with a 1px hairline.",
-            .cinema => "Floating bare text with a soft multi-pass halo and atmospheric bottom scrim.",
-            .high_contrast => "Bold larger text on a tight stepped basalt plate for maximum legibility.",
+            .minimal => "Bare text with a fine dark edge and drop shadow. Picture stays untouched.",
+            .glass => "Translucent smoked glass hugging each line with a fine 1px hairline.",
+            .cinema => "Bare text with a soft halo over a gently shaded lower frame.",
+            .high_contrast => "Larger bold text on a solid basalt plate for maximum legibility.",
+        };
+    }
+
+    pub fn shortCaption(self: SubtitleStyle) []const u8 {
+        return switch (self) {
+            .minimal => "Crisp inked edge, picture untouched",
+            .glass => "Smoked glass behind each line",
+            .cinema => "Soft halo, shaded lower frame",
+            .high_contrast => "Bold type on a solid plate",
         };
     }
 

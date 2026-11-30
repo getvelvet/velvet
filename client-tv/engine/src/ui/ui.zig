@@ -1593,6 +1593,14 @@ pub const VelvetUi = struct {
         };
     }
 
+    fn subtitleInkColor(color: core.types.SubtitleColor, is_hc: bool) clay.Clay_Color {
+        return switch (color) {
+            .white => if (is_hc) theme.rgba(248, 248, 246, 255) else theme.rgba(246, 246, 244, 255),
+            .ivory => if (is_hc) theme.COLOR_INK else theme.rgba(236, 230, 220, 255),
+            .gold => if (is_hc) theme.rgba(248, 226, 148, 255) else theme.rgba(244, 216, 123, 255),
+        };
+    }
+
     fn buildSubtitlePreviewStage(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, top: f32) void {
         settingsStageOpen(top, 696.0);
 
@@ -1655,7 +1663,7 @@ pub const VelvetUi = struct {
                 .seed = preview_seed,
                 .is_landscape = true,
                 .scale = 1.0,
-                .luminance = 0.68,
+                .luminance = 0.82,
                 .halo = 0.0,
                 .focus_rgb = core.Rgb.fromU8(.{ 226, 128, 58 }),
                 .ambient_rgb = core.Rgb.fromU8(.{ 36, 22, 14 }),
@@ -1663,8 +1671,8 @@ pub const VelvetUi = struct {
                 .elapsed_secs = app.elapsed_secs,
                 .reduced_motion = true,
                 .bottom_scrim = switch (app.subtitle_style) {
-                    .cinema => 0.72,
-                    .glass, .high_contrast => 0.44,
+                    .cinema => 0.56,
+                    .glass, .high_contrast => 0.26,
                     .minimal => 0.0,
                 },
                 .progress = -1.0,
@@ -1700,81 +1708,51 @@ pub const VelvetUi = struct {
 
         growY();
 
-        // Live Caption Preview (tight per-row plates for Glass / High Contrast, frameless for Minimal / Cinema)
+        // Live Caption Preview — routed through `caption_sample` so Minimal (hairline + drop shadow),
+        // Cinema (soft halo + bottom scrim), Glass (translucent plate), and High Contrast (bold solid plate)
+        // match real Android playback 1:1.
         const has_plate = app.subtitle_style == .glass or app.subtitle_style == .high_contrast;
         const is_hc = app.subtitle_style == .high_contrast;
-        const plate_bg = if (is_hc)
-            theme.rgba(10, 9, 8, 232)
-        else if (app.subtitle_style == .glass)
-            theme.rgba(22, 18, 15, std.math.clamp(166.0 * app.subtitle_opacity.alphaScale(), 108.0, 238.0))
-        else
-            theme.COLOR_TRANSPARENT;
-        const plate_border = if (is_hc)
-            theme.withAlpha(theme.COLOR_INK, 76)
-        else if (app.subtitle_style == .glass)
-            theme.withAlpha(theme.COLOR_INK, 62)
-        else
-            theme.COLOR_TRANSPARENT;
-
-        const body_font = if (is_hc) theme.FONT_BOLD else theme.FONT_REGULAR;
         // Uncolored text takes the chosen Text color in both Velvet and As authored modes,
         // matching Android (authored span colors only override where the stream sets them).
-        const ink_col = switch (app.subtitle_color) {
-            .white => if (is_hc) theme.rgba(248, 248, 246, 255) else theme.rgba(246, 246, 244, 255),
-            .ivory => if (is_hc) theme.COLOR_INK else theme.rgba(236, 230, 220, 255),
-            .gold => if (is_hc) theme.rgba(248, 226, 148, 255) else theme.rgba(244, 216, 123, 255),
-        };
+        const ink_col = subtitleInkColor(app.subtitle_color, is_hc);
         const spk_col = if (app.subtitle_color == .gold) theme.rgba(255, 242, 194, 255) else theme.COLOR_ACCENT;
         const sfx_col = if (app.subtitle_color == .gold) theme.rgba(216, 198, 142, 255) else theme.COLOR_STONE;
         const semantic_on = app.stream_styling == .velvet and app.speaker_sfx_styling and !is_hc;
+        const row1_h: f32 = @floatFromInt(preview_sfx_px + (if (is_hc) @as(u16, 8) else @as(u16, 6)));
+        const row2_h: f32 = @floatFromInt(preview_line_h + (if (is_hc) @as(u16, 2) else @as(u16, 0)));
 
         open(.{ .layout = .{
-            .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
-            .childGap = if (has_plate) 2 else 4,
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+            .childGap = if (has_plate) 10 else 4,
             .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
             .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
         } });
 
         // Row 1 (short SFX row — hugs tight in Glass / High Contrast, zero dead shoulders)
-        open(.{
-            .layout = .{
-                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
-                .padding = if (has_plate) .{ .left = 14, .right = 14, .top = 4, .bottom = 4 } else .{ .left = 4, .right = 4, .top = 0, .bottom = 0 },
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
-            },
-            .backgroundColor = plate_bg,
-            .cornerRadius = clay_wrap.cornerRadius(9),
-            .border = .{ .color = plate_border, .width = clay_wrap.borderAll(if (has_plate) 1 else 0) },
-        });
-        text(
-            "[distant rain]",
-            if (semantic_on) theme.FONT_REGULAR else body_font,
-            preview_sfx_px,
-            if (semantic_on) sfx_col else ink_col,
-            preview_sfx_px + 6,
-        );
-        close();
+        self.customBox(frame_w - 40.0, row1_h, .{ .kind = .caption_sample, .payload = .{ .caption_sample = .{
+            .style = app.subtitle_style,
+            .opacity = app.subtitle_opacity,
+            .text = "[distant rain]",
+            .font_size = preview_sfx_px,
+            .ink_color = theme.norm(if (semantic_on) sfx_col else ink_col),
+            .draw_tile = false,
+            .alpha = 1.0,
+        } } });
 
         // Row 2 (wider dialogue row)
-        open(.{
-            .layout = .{
-                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
-                .padding = if (has_plate) .{ .left = 14, .right = 14, .top = 4, .bottom = 5 } else .{ .left = 4, .right = 4, .top = 0, .bottom = 0 },
-                .childGap = 8,
-                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-            },
-            .backgroundColor = plate_bg,
-            .cornerRadius = clay_wrap.cornerRadius(9),
-            .border = .{ .color = plate_border, .width = clay_wrap.borderAll(if (has_plate) 1 else 0) },
-        });
-        if (semantic_on) {
-            text("MARA:", theme.FONT_BOLD, preview_sfx_px, spk_col, preview_line_h);
-            text("Leave the lamp burning tonight.", body_font, preview_text_px, ink_col, preview_line_h);
-        } else {
-            text("MARA: Leave the lamp burning tonight.", body_font, preview_text_px, ink_col, preview_line_h);
-        }
-        close();
+        self.customBox(frame_w - 40.0, row2_h, .{ .kind = .caption_sample, .payload = .{ .caption_sample = .{
+            .style = app.subtitle_style,
+            .opacity = app.subtitle_opacity,
+            .speaker = if (semantic_on) "MARA:" else "",
+            .text = if (semantic_on) "Leave the lamp burning tonight." else "MARA: Leave the lamp burning tonight.",
+            .font_size = preview_text_px,
+            .speaker_font_size = preview_sfx_px,
+            .ink_color = theme.norm(ink_col),
+            .speaker_color = theme.norm(spk_col),
+            .draw_tile = false,
+            .alpha = 1.0,
+        } } });
 
         close(); // caption stack
         close(); // 16:9 cinema frame
@@ -3929,12 +3907,15 @@ pub const VelvetUi = struct {
         close(); // PlaybackRailClip
 
         // Footer hints (y = 996..1036)
-        openAbs(rail_x + 36.0, 996.0, inner_w, 36.0, 48, clay.CLAY_LEFT_TO_RIGHT, 12);
+        openAbs(rail_x + 36.0, 996.0, inner_w, 36.0, 48, clay.CLAY_LEFT_TO_RIGHT, 8);
         const ok_label = self.railOkHint(app);
         text("OK", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, t), 28);
         text(ok_label, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, t), 28);
         growX();
-        text("Left / Back", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, t), 28);
+        text("Left / Right", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, t), 28);
+        text("Tabs", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, t), 28);
+        text("·", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, t), 28);
+        text("Back", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, t), 28);
         text("Close", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, t), 28);
         close();
     }
@@ -4156,6 +4137,17 @@ pub const VelvetUi = struct {
             self.railStyleRow(w, row.label(), value, row.isTucked(), focused, app.railStyleRowAppliesLive(row), t);
         }
 
+        const has_tall_notice = switch (status) {
+            .bitmap_limited, .no_tracks, .subtitles_off => true,
+            .live_text, .loading => false,
+        };
+        const has_authored_notice = status == .live_text and app.stream_styling == .as_authored;
+
+        // Style specimen: full 2x2 side-by-side comparison whenever room allows (all live_text / loading
+        // states, including As authored), falling back to a compact full-width active-style specimen
+        // card when a multi-line status notice is also displayed so it never clips or disappears.
+        self.buildRailStyleSpecimen(app, w, !has_tall_notice, has_authored_notice, t);
+
         switch (status) {
             .bitmap_limited => {
                 const sub_fmt = app.railActiveSubtitleFormat();
@@ -4206,13 +4198,102 @@ pub const VelvetUi = struct {
         }
     }
 
+    fn buildRailStyleSpecimen(
+        self: *VelvetUi,
+        app: *const core.AppState,
+        w: f32,
+        full_grid: bool,
+        tight_grid: bool,
+        t: f32,
+    ) void {
+        const sample_text = "Stay close.";
+        if (full_grid) {
+            const tile_gap: f32 = 12.0;
+            const tile_w: f32 = (w - tile_gap) * 0.5;
+            const tile_h: f32 = if (tight_grid) 78.0 else 84.0;
+            const pairs = [2][2]core.types.SubtitleStyle{
+                .{ .minimal, .glass },
+                .{ .cinema, .high_contrast },
+            };
+
+            open(.{ .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFixed(w), .height = clay_wrap.sizingFit() },
+                .padding = .{ .top = if (tight_grid) 2 else 6 },
+                .childGap = 8,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            } });
+
+            for (pairs) |pair| {
+                open(.{ .layout = .{
+                    .sizing = .{ .width = clay_wrap.sizingFixed(w), .height = clay_wrap.sizingFixed(tile_h) },
+                    .childGap = @intFromFloat(tile_gap),
+                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                } });
+                for (pair) |st| {
+                    const is_hc = st == .high_contrast;
+                    const ink = subtitleInkColor(app.subtitle_color, is_hc);
+                    self.customBox(tile_w, tile_h, .{ .kind = .caption_sample, .payload = .{ .caption_sample = .{
+                        .style = st,
+                        .opacity = app.subtitle_opacity,
+                        .tile_label = subtitleStyleCaps(st),
+                        .text = sample_text,
+                        .font_size = 26,
+                        .ink_color = theme.norm(ink),
+                        .draw_tile = true,
+                        .selected = app.subtitle_style == st,
+                        .alpha = t,
+                    } } });
+                }
+                close();
+            }
+
+            // Quiet 1-line projectionist caption confirming the selected style's picture trade-off.
+            open(.{ .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFixed(w), .height = clay_wrap.sizingFixed(26) },
+                .padding = .{ .top = 2 },
+                .childGap = 8,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            } });
+            text(app.subtitle_style.label(), theme.FONT_BOLD, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_INK, t), 24);
+            text("·", theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_PEWTER, t), 24);
+            text(app.subtitle_style.shortCaption(), theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_STONE, t), 24);
+            close();
+
+            close();
+            return;
+        }
+
+        // Compact single-row specimen when a status notice is also shown beneath.
+        const st = app.subtitle_style;
+        const is_hc = st == .high_contrast;
+        const ink = subtitleInkColor(app.subtitle_color, is_hc);
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingFixed(w), .height = clay_wrap.sizingFit() },
+            .padding = .{ .top = 2 },
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+        } });
+        self.customBox(w, 78.0, .{ .kind = .caption_sample, .payload = .{ .caption_sample = .{
+            .style = st,
+            .opacity = app.subtitle_opacity,
+            .tile_label = subtitleStyleCaps(st),
+            .tile_note = st.shortCaption(),
+            .text = sample_text,
+            .font_size = 26,
+            .ink_color = theme.norm(ink),
+            .draw_tile = true,
+            .selected = true,
+            .alpha = t,
+        } } });
+        close();
+    }
+
     fn railStyleNotice(self: *VelvetUi, w: f32, eyebrow: []const u8, body: []const u8, t: f32) void {
         _ = self;
-        space(1, 10);
         open(.{
             .layout = .{
                 .sizing = .{ .width = clay_wrap.sizingFixed(w), .height = clay_wrap.sizingFit() },
-                .padding = .{ .left = 18, .right = 18, .top = 14, .bottom = 16 },
+                .padding = .{ .left = 18, .right = 18, .top = 12, .bottom = 14 },
                 .childGap = 6,
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             },
