@@ -33,10 +33,10 @@ use velvet_artwork::{
 use velvet_db::{EnrolledRole, VelvetDb};
 use velvet_plugins::{AddonSecret, KNOWN_SLOTS, MAX_ADDONS, PluginHost, SecretConfig, secret_for_slot};
 use velvet_proto::{
-    AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, HomeRail, HomeSnapshot,
-    MediaItem, MediaKind, PairingInfo, RemoteEvent, ResolveTrace, StreamCandidate,
-    StreamResolveRequest, StreamResolveResponse, SubtitleSearchRequest, SubtitleSearchResponse,
-    WatchProgress,
+    AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, HistoryRemoveResponse,
+    HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind, PairingInfo,
+    RemoteEvent, ResolveTrace, StreamCandidate, StreamResolveRequest, StreamResolveResponse,
+    SubtitleSearchRequest, SubtitleSearchResponse, WatchProgress,
 };
 
 pub struct BrainState {
@@ -905,9 +905,10 @@ impl BrainState {
         if !inserted && self.db.catalog_rail_count().await? == 0 {
             demo::install_demo_catalog(&self.db, &self.config.data_dir).await?;
         }
-        // Hydrate any Continue Watching items (e.g. imported via `/api/v1/progress/batch`)
+        // Hydrate any Continue Watching and History items (e.g. imported via `/api/v1/progress/batch`)
         // that don't yet have TMDb artwork/metadata in catalog_items.
         self.hydrate_continue_watching_metadata().await;
+        self.hydrate_history_metadata().await;
         Ok(())
     }
 
@@ -927,6 +928,28 @@ impl BrainState {
             }
         }
         futures::stream::iter(missing.into_iter().map(|(id, kind, tmdb_id)| async move {
+            let _ = self.hydrate_media_item(&id, kind, Some(tmdb_id)).await;
+        }))
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await;
+    }
+
+    /// Hydrate metadata and artwork for up to 48 of the most recently played
+    /// unhydrated history titles, deduplicated via `"hydrate:history"`.
+    pub async fn hydrate_history_metadata(&self) {
+        if !self.try_begin_job("hydrate:history") {
+            return;
+        }
+        self.run_history_hydration().await;
+        self.end_job("hydrate:history");
+    }
+
+    pub(crate) async fn run_history_hydration(&self) {
+        let Ok(candidates) = self.db.unhydrated_history_candidates(48).await else {
+            return;
+        };
+        futures::stream::iter(candidates.into_iter().map(|(id, kind, tmdb_id)| async move {
             let _ = self.hydrate_media_item(&id, kind, Some(tmdb_id)).await;
         }))
         .buffer_unordered(4)
@@ -1574,9 +1597,26 @@ impl BrainState {
     }
 
     pub async fn upsert_progress(&self, progress: WatchProgress) -> Result<()> {
-        self.db.upsert_watch_progress(&progress).await?;
-        self.hub.broadcast_progress(&progress);
+        if self.db.upsert_watch_progress(&progress).await? > 0 {
+            self.hub.broadcast_progress(&progress);
+        }
         Ok(())
+    }
+
+    pub async fn remove_history(&self, media_id: &str) -> Result<HistoryRemoveResponse> {
+        let response = self.db.remove_history(media_id).await?;
+        self.hub.broadcast_history_removed(media_id);
+        Ok(response)
+    }
+
+    pub async fn restore_history(&self, removal_id: &str) -> Result<Option<HistoryRestoreResponse>> {
+        let response = self.db.restore_history(removal_id).await?;
+        if let Some(ref restored) = response
+            && let Some(ref progress) = restored.latest_progress
+        {
+            self.hub.broadcast_progress(progress);
+        }
+        Ok(response)
     }
 }
 
@@ -1694,9 +1734,15 @@ fn merge_hydrated(
 ) -> MediaItem {
     detailed.id = media_id.to_string();
     let requested_anime = kind == MediaKind::Anime || media_id.starts_with("anime:");
-    if requested_anime {
+    let detailed_anime = detailed.kind == MediaKind::Anime
+        || (detailed.kind != MediaKind::Movie
+            && detailed
+                .genres
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case("anime")));
+    if requested_anime || detailed_anime {
         detailed.kind = MediaKind::Anime;
-    } else if detailed.kind != MediaKind::Anime {
+    } else {
         detailed.kind = kind;
     }
     if detailed.landscape_path.is_none() {
@@ -2484,6 +2530,88 @@ mod tests {
             .unwrap();
         let ids: Vec<&str> = movies.items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["movie:999999"], "demo-movies must not merge into warm-movies");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn merge_hydrated_promotes_anime_genre_for_shows_but_not_movies() {
+        let mut detailed_show = item("series:10", MediaKind::Series);
+        detailed_show.genres = vec!["Animation".into(), "Anime".into()];
+        let merged_show = merge_hydrated(None, detailed_show, "series:10", MediaKind::Series);
+        assert_eq!(merged_show.kind, MediaKind::Anime);
+
+        let mut detailed_movie = item("movie:10", MediaKind::Movie);
+        detailed_movie.genres = vec!["Animation".into(), "Anime".into()];
+        let merged_movie = merge_hydrated(None, detailed_movie, "movie:10", MediaKind::Movie);
+        assert_eq!(merged_movie.kind, MediaKind::Movie);
+    }
+
+    #[tokio::test]
+    async fn remove_restore_and_tombstoned_upsert_control_tv_broadcasts() {
+        use chrono::TimeZone;
+
+        let dir =
+            std::env::temp_dir().join(format!("velvet-history-hub-{}", uuid::Uuid::new_v4()));
+        let brain = Arc::new(
+            BrainState::new(
+                BrainConfig {
+                    data_dir: dir.clone(),
+                    plugins_dir: dir.join("plugins"),
+                    ..Default::default()
+                },
+                SecretConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let (tv_conn, mut tv_rx) = brain.hub.connect().unwrap();
+        brain
+            .hub
+            .register_device(tv_conn, DeviceProfile::fire_tv_aftdct31("tv-hist"));
+        while tv_rx.try_recv().is_ok() {}
+
+        let prog = WatchProgress {
+            media_id: "movie:500".into(),
+            kind: MediaKind::Movie,
+            title: "Solaris".into(),
+            season: None,
+            episode: None,
+            position_secs: 1200.0,
+            duration_secs: Some(6000.0),
+            percent: 20.0,
+            watched: false,
+            last_played: chrono::Utc.with_ymd_and_hms(2026, 10, 10, 12, 0, 0).unwrap(),
+        };
+        brain.upsert_progress(prog.clone()).await.unwrap();
+        assert!(tv_rx.try_recv().unwrap().contains("watch_progress"));
+
+        // Duplicate upsert (0 rows changed) must not rebroadcast.
+        brain.upsert_progress(prog.clone()).await.unwrap();
+        assert!(tv_rx.try_recv().is_err());
+
+        // Remove broadcasts history_removed.
+        let removed = brain.remove_history("movie:500").await.unwrap();
+        assert_eq!(removed.removed_rows, 1);
+        let removed_msg = tv_rx.try_recv().unwrap();
+        assert!(removed_msg.contains("\"type\":\"history_removed\""));
+        assert!(removed_msg.contains("movie:500"));
+
+        // Stale upsert blocked by tombstone must not broadcast.
+        brain.upsert_progress(prog.clone()).await.unwrap();
+        assert!(tv_rx.try_recv().is_err());
+
+        // Restore broadcasts latest_progress.
+        let restored = brain
+            .restore_history(&removed.removal_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.restored_rows, 1);
+        let restored_msg = tv_rx.try_recv().unwrap();
+        assert!(restored_msg.contains("watch_progress"));
+        assert!(restored_msg.contains("movie:500"));
+
+        drop(brain);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

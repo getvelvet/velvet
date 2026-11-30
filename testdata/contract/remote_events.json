@@ -60,5 +60,9 @@
         "screen": "home"
       }
     ]
+  },
+  {
+    "type": "history_removed",
+    "media_id": "movie:693134"
   }
 ]

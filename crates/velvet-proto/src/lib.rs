@@ -174,6 +174,31 @@ pub struct WatchProgress {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryRemoveRequest {
+    pub media_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryRemoveResponse {
+    pub removal_id: String,
+    pub media_id: String,
+    pub removed_rows: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryRestoreRequest {
+    pub removal_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryRestoreResponse {
+    pub removal_id: String,
+    pub media_id: String,
+    pub restored_rows: usize,
+    pub latest_progress: Option<WatchProgress>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HomeRail {
     pub id: String,
     pub section: String, // "movies" | "tv" | "anime"
@@ -530,6 +555,9 @@ pub enum RemoteEvent {
     },
     DeviceList {
         devices: Vec<ConnectedDeviceSummary>,
+    },
+    HistoryRemoved {
+        media_id: String,
     },
 }
 
