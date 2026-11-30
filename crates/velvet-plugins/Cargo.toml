@@ -19,5 +19,3 @@ wasmtime.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
-# Tests build tiny modules from WAT text.
-wasmtime = { workspace = true, features = ["wat"] }

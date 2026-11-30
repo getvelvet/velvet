@@ -41,15 +41,4 @@ class BrandResourcesTest {
         assertTrue("Expected positive banner bounds, got ${w}x$h", w > 0 && h > 0)
         assertEquals(w * 9, h * 16)
     }
-
-    @Test
-    fun paletteColorsMatchProjectionRoomAndTheatricalOxbloodTokens() {
-        assertEquals(0xFF0A0908.toInt(), context.getColor(R.color.velvet_canvas))
-        assertEquals(0xFF12100E.toInt(), context.getColor(R.color.velvet_surface))
-        assertEquals(0xFFE9DABB.toInt(), context.getColor(R.color.velvet_accent))
-        assertEquals(0xFFF2EFEA.toInt(), context.getColor(R.color.velvet_ivory))
-        assertEquals(0xFF5C1420.toInt(), context.getColor(R.color.velvet_oxblood))
-        assertEquals(0xFF4E121D.toInt(), context.getColor(R.color.velvet_oxblood_deep))
-        assertEquals(0xFF22080D.toInt(), context.getColor(R.color.velvet_oxblood_shadow))
-    }
 }

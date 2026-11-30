@@ -1,0 +1,7 @@
+{
+  "brain_name": "Contract Brain",
+  "lan_url": "http://192.168.1.50:7420",
+  "tailscale_url": "http://100.64.1.2:7420",
+  "pair_code": "482913",
+  "remote_url": "http://192.168.1.50:7420/remote"
+}
