@@ -1348,6 +1348,9 @@ class MainActivity :
                 val wasOsdVisible = engineOsdVisible
                 engineOsdVisible = command.rect.osdVisible
                 subtitles.setSafeRect(command.rect)
+                if (!engineOsdVisible && wasOsdVisible) {
+                    lastInputAt = Long.MIN_VALUE / 2
+                }
                 if (engineOsdVisible && !wasOsdVisible && playback.mode == VelvetPlaybackController.Mode.MEDIA) {
                     syncPlayback()
                 }
