@@ -2999,12 +2999,15 @@ pub const VelvetUi = struct {
             .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.rgba(242, 239, 234, 20),
             .cornerRadius = clay_wrap.cornerRadius(12),
             .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else theme.withAlpha(theme.COLOR_INK, if (primary) 102 else 40), .width = clay_wrap.borderAll(1) },
+            .clip = .{ .horizontal = true },
             .custom = .{ .customData = glow },
         });
         const fg = if (focused) theme.COLOR_ON_ACCENT else theme.COLOR_INK;
         const icon_sz: f32 = if (ic == .restart) 24 else if (ic == .remove or ic == .undo) 22 else 20;
+        const font = if (focused or primary) theme.FONT_BOLD else theme.FONT_REGULAR;
+        const fitted = self.fitText(label, font, theme.SIZE_BUTTON, 18, @max(64.0, width - 40.0 - icon_sz - 12.0));
         self.icon(ic, icon_sz, theme.norm(fg));
-        text(label, if (focused or primary) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, fg, 34);
+        text(fitted.s, font, fitted.size, fg, 34);
         close();
     }
 

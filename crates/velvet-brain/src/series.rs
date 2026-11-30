@@ -955,6 +955,17 @@ async fn load_season_raw(
     season: u16,
     episode_count: u16,
 ) -> Result<String> {
+    load_season_raw_dated(state, tmdb_id, season, episode_count)
+        .await
+        .map(|(body, _)| body)
+}
+
+async fn load_season_raw_dated(
+    state: &BrainState,
+    tmdb_id: u64,
+    season: u16,
+    episode_count: u16,
+) -> Result<(String, DateTime<Utc>)> {
     let path = format!("/tv/{tmdb_id}/season/{season}");
     fetch_tmdb_cached_with(
         state,
@@ -989,6 +1000,7 @@ impl AirLedger {
         let mut seasons: Vec<_> = show
             .seasons
             .iter()
+            .filter(|s| s.episode_count.unwrap_or(0) > 0)
             .filter_map(|s| u16::try_from(s.season_number).ok().filter(|&s| s > 0))
             .collect();
         seasons.sort_unstable();
@@ -1077,15 +1089,29 @@ pub fn pick_up_next(
 }
 
 pub(crate) fn ledger_covers(ledger: &AirLedger, anchor_season: u16) -> bool {
+    ledger_covers_at(ledger, anchor_season, Utc::now())
+}
+
+pub(crate) fn ledger_covers_at(
+    ledger: &AirLedger,
+    anchor_season: u16,
+    now: DateTime<Utc>,
+) -> bool {
     if ledger
         .seasons
         .last()
         .is_none_or(|&last| anchor_season > last)
     {
-        return true;
+        // Only treat an out-of-range anchor as covered if we recently checked TMDb;
+        // otherwise watching a newly aired season triggers an immediate refresh once.
+        return velvet_db::is_fresh(ledger.built_at, now, TMDB_TTL_LIVE_SECS);
     }
     let has = |season| ledger.loaded.iter().any(|(s, _)| *s == season);
-    has(anchor_season) && ledger.seasons_to_load(anchor_season)[1].is_none_or(has)
+    ledger
+        .seasons_to_load(anchor_season)
+        .into_iter()
+        .flatten()
+        .all(has)
 }
 
 async fn store_air_ledger(
@@ -1186,8 +1212,7 @@ pub async fn rebuild_air_ledger(state: &BrainState, tmdb_id: u64, anchor: u16) {
 }
 
 async fn rebuild_air_ledger_inner(state: &BrainState, tmdb_id: u64, anchor: u16) -> Result<()> {
-    let built_at = Utc::now();
-    let raw = fetch_tmdb_cached(
+    let (raw, mut built_at) = fetch_tmdb_cached_dated(
         state,
         &format!("tmdb:tv:{tmdb_id}"),
         &format!("/tv/{tmdb_id}"),
@@ -1200,7 +1225,9 @@ async fn rebuild_air_ledger_inner(state: &BrainState, tmdb_id: u64, anchor: u16)
     let [anchor_season, next_season] = ledger.seasons_to_load(anchor);
     if let Some(season) = anchor_season {
         let count = show.episode_count(season);
-        let season_raw = load_season_raw(state, tmdb_id, season, count).await?;
+        let (season_raw, season_updated_at) =
+            load_season_raw_dated(state, tmdb_id, season, count).await?;
+        built_at = built_at.min(season_updated_at);
         if !season_has_episode_count(&season_raw, count) {
             ledger.live = true;
         }
@@ -1208,8 +1235,9 @@ async fn rebuild_air_ledger_inner(state: &BrainState, tmdb_id: u64, anchor: u16)
     }
     if let Some(season) = next_season {
         let count = show.episode_count(season);
-        match load_season_raw(state, tmdb_id, season, count).await {
-            Ok(season_raw) => {
+        match load_season_raw_dated(state, tmdb_id, season, count).await {
+            Ok((season_raw, season_updated_at)) => {
+                built_at = built_at.min(season_updated_at);
                 if !season_has_episode_count(&season_raw, count) {
                     ledger.live = true;
                 }
@@ -1227,6 +1255,7 @@ async fn rebuild_air_ledger_inner(state: &BrainState, tmdb_id: u64, anchor: u16)
             }
         }
     }
+    ledger.built_at = built_at;
     store_air_ledger(state, tmdb_id, anchor, ledger).await
 }
 
@@ -1309,6 +1338,18 @@ async fn fetch_tmdb_cached(
     query: &[(&str, &str)],
     ttl_for: fn(&str) -> u64,
 ) -> Result<String> {
+    fetch_tmdb_cached_dated(state, kv_key, path, query, ttl_for)
+        .await
+        .map(|(body, _)| body)
+}
+
+async fn fetch_tmdb_cached_dated(
+    state: &BrainState,
+    kv_key: &str,
+    path: &str,
+    query: &[(&str, &str)],
+    ttl_for: fn(&str) -> u64,
+) -> Result<(String, DateTime<Utc>)> {
     fetch_tmdb_cached_with(
         state,
         kv_key,
@@ -1325,7 +1366,7 @@ async fn fetch_tmdb_cached_with(
     ttl_for: fn(&str) -> u64,
     usable: impl FnOnce(&str) -> bool,
     fetch: impl std::future::Future<Output = Result<String>>,
-) -> Result<String> {
+) -> Result<(String, DateTime<Utc>)> {
     let mut stale = None;
     if let Ok(Some((cached, updated_at))) = state.db.kv_get_with_updated_at(kv_key).await
         && !cached.is_empty()
@@ -1335,19 +1376,20 @@ async fn fetch_tmdb_cached_with(
             || velvet_db::is_fresh(updated_at, now, ttl_for(&cached)))
             && usable(&cached)
         {
-            return Ok(cached);
+            return Ok((cached, updated_at));
         }
-        stale = Some(cached);
+        stale = Some((cached, updated_at));
     }
     match fetch.await {
         Ok(body) => {
+            let now = chrono::Utc::now();
             let _ = state.db.kv_set(kv_key, &body).await;
-            Ok(body)
+            Ok((body, now))
         }
         Err(err) => match stale {
-            Some(cached) => {
+            Some((cached, updated_at)) => {
                 tracing::warn!(key = kv_key, error = %err, "TMDb refresh failed; serving stale cache");
-                Ok(cached)
+                Ok((cached, updated_at))
             }
             None => Err(err),
         },
@@ -1501,6 +1543,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn ledger_covers_discovers_new_seasons_and_avoids_gap_retry_storms() {
+        let now = Utc::now();
+        let stale_at = now - chrono::Duration::hours(24);
+        let show: TmdbShowSummary = serde_json::from_str(
+            r#"{"status":"Returning Series","seasons":[
+                {"season_number":1,"episode_count":10},
+                {"season_number":2,"episode_count":0},
+                {"season_number":3,"episode_count":8}
+            ]}"#,
+        )
+        .unwrap();
+        let mut ledger = AirLedger::new(&show, r#"{"status":"Returning Series"}"#, stale_at);
+        // Zero-episode announced placeholder season is excluded so season 3 is loaded directly.
+        assert_eq!(ledger.seasons, vec![1, 3]);
+        ledger.loaded.push((3, vec![(1, Some("2026-01-01".into()))]));
+        // Season gap (anchor = 2 between [1, 3]): covered once season 3 is loaded (no heartbeat storm).
+        assert!(ledger_covers_at(&ledger, 2, now));
+        // Anchor beyond last known season on a stale ledger triggers discovery.
+        assert!(!ledger_covers_at(&ledger, 4, now));
+        // Once freshly checked, out-of-range anchor is covered for the live TTL window.
+        ledger.built_at = now;
+        assert!(ledger_covers_at(&ledger, 4, now));
+    }
+
     #[tokio::test]
     async fn a_larger_show_episode_count_refetches_even_a_fresh_settled_season() {
         let (state, dir) = test_state("cw-up-next-cour", None).await;
@@ -1520,7 +1587,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!ensure_air_ledger_from_cache(&state, 9, 1).await);
-        let raw = fetch_tmdb_cached_with(
+        let (raw, _) = fetch_tmdb_cached_with(
             &state,
             key,
             season_ttl_secs,
@@ -1534,7 +1601,7 @@ mod tests {
             state.db.kv_get(key).await.unwrap().as_deref(),
             Some(refreshed)
         );
-        let raw = fetch_tmdb_cached_with(
+        let (raw, _) = fetch_tmdb_cached_with(
             &state,
             key,
             season_ttl_secs,

@@ -215,7 +215,7 @@ impl SubtitleService {
         wanted: &[String],
         filename: Option<&str>,
     ) -> Result<(Vec<ExternalSubtitle>, Vec<(String, RegisteredSubtitle)>)> {
-        let resp = self
+        let mut resp = self
             .http
             .get(url)
             .timeout(Duration::from_secs(6))
@@ -228,12 +228,22 @@ impl SubtitleService {
                 resp.status()
             ));
         }
-        let body = resp
-            .bytes()
-            .await
-            .context("failed to read subtitle search response")?;
-        if body.len() > MAX_SUBTITLE_BYTES {
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_SUBTITLE_BYTES as u64)
+        {
             return Err(anyhow!("subtitle search payload too large"));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .context("failed to read subtitle search response")?
+        {
+            if body.len().saturating_add(chunk.len()) > MAX_SUBTITLE_BYTES {
+                return Err(anyhow!("subtitle search payload too large"));
+            }
+            body.extend_from_slice(&chunk);
         }
 
         let parsed: StremioSubtitlesEnvelope = serde_json::from_slice(&body)

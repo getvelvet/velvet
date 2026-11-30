@@ -28,6 +28,7 @@ import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -153,8 +154,8 @@ class VolumeLevelingControllerTest {
         assertNotNull(playback.controller.selectSubtitle("ext:third"))
         assertEquals(2, playback.prepares)
 
-        // Late external subtitle arrivals while holding a failed stream for fallback must not
-        // rebuild the MediaItem or clobber the hold state.
+        // Late external subtitle arrivals and track picks while holding a failed stream for fallback
+        // must be ignored so they cannot rebuild the MediaItem or clobber the hold state.
         val holdField = VelvetPlaybackController::class.java.getDeclaredField("isHoldingMediaForFallback")
             .apply { isAccessible = true }
         holdField.setBoolean(playback.controller, true)
@@ -163,6 +164,8 @@ class VolumeLevelingControllerTest {
             status = "loaded",
             autoActivate = true,
         )
+        assertNull(playback.controller.selectSubtitle("off"))
+        assertNull(playback.controller.selectAudio("0:0"))
         assertEquals(2, playback.prepares)
         assertEquals(
             listOf("ext:first", "ext:second", "ext:third"),

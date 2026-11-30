@@ -4973,8 +4973,10 @@ test "Continue Watching Up Next plays directly, survives detail Undo, and anchor
     app.detail_action_idx = app.detailActions(&actions).len - 1;
     app.onDpad(.select);
     try expectCmd(&app, "\"cmd\":\"remove_history\"");
-    try std.testing.expect(app.detail_item.?.up_next == null);
+    // Keep up_next intact while `.removing` is in flight so the primary button doesn't flicker.
+    try std.testing.expectEqual(next, app.detail_item.?.up_next.?);
     try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"series:7\",\"removed_rows\":1,\"removal_id\":\"undo\"}");
+    try std.testing.expect(app.detail_item.?.up_next == null);
     try std.testing.expect(app.detail_item.?.progress == null);
     app.onDpad(.select);
     try expectCmd(&app, "\"cmd\":\"restore_history\"");

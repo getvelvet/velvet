@@ -300,11 +300,25 @@ class VelvetSsaParserTest {
         factory.create(badFormat).parse(spu, 0, spu.size, SubtitleParser.OutputOptions.allCues()) { badDecoded += it }
         assertTrue(badDecoded.flatMap { it.cues }.isEmpty())
 
-        // Truncated SPU RLE packet (upstream VobsubParser infinite-loop hazard) returns empty cues cleanly.
+        // Truncated SPU RLE packet (upstream VobsubParser infinite-loop hazard) returns empty cues cleanly,
+        // both at offset 0 and with a non-zero buffer offset.
         val truncatedSpu = buildTruncatedVobSubSpu(left = 180, right = 539, top = 384, bottom = 431)
         val truncDecoded = ArrayList<CuesWithTiming>()
         parser.parse(truncatedSpu, 0, truncatedSpu.size, SubtitleParser.OutputOptions.allCues()) { truncDecoded += it }
         assertTrue(truncDecoded.flatMap { it.cues }.isEmpty())
+
+        val paddedTrunc = ByteArray(16) { 0x5A } + truncatedSpu + ByteArray(8) { 0x3C }
+        val paddedTruncDecoded = ArrayList<CuesWithTiming>()
+        parser.parse(paddedTrunc, 16, truncatedSpu.size, SubtitleParser.OutputOptions.allCues()) { paddedTruncDecoded += it }
+        assertTrue(paddedTruncDecoded.flatMap { it.cues }.isEmpty())
+
+        // Valid SPU packet at a non-zero offset decodes cleanly too.
+        val paddedValid = ByteArray(24) { 0x7E } + spu + ByteArray(8) { 0x11 }
+        val paddedValidDecoded = ArrayList<CuesWithTiming>()
+        parser.parse(paddedValid, 24, spu.size, SubtitleParser.OutputOptions.allCues()) { paddedValidDecoded += it }
+        assertEquals(1, paddedValidDecoded.size)
+        assertNotNull(paddedValidDecoded.single().cues.single().bitmap)
+        parser.reset()
 
         // Defense-in-depth: direct non-finite bitmap Cue geometry never throws in VelvetSubtitleView.draw().
         val nanCue = Cue.Builder()

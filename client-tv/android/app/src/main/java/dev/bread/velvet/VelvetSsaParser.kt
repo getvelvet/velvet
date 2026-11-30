@@ -107,6 +107,8 @@ internal class VelvetVobsubParser(
     override fun getCueReplacementBehavior(): Int = delegate.cueReplacementBehavior
 
     override fun reset() {
+        inflater?.end()
+        inflater = null
         delegate.reset()
     }
 
@@ -117,15 +119,16 @@ internal class VelvetVobsubParser(
         outputOptions: SubtitleParser.OutputOptions,
         output: Consumer<CuesWithTiming>,
     ) {
-        if (!hasValidIdxPlane || length < 2) {
+        if (!hasValidIdxPlane || length < 2 || offset < 0 || length > data.size - offset) {
             output.accept(CuesWithTiming(emptyList(), C.TIME_UNSET, DEFAULT_DURATION_US))
             return
         }
-        if (!isSafeVobSubSpu(data, offset, length)) {
+        val packetData = if (offset == 0) data else data.copyOfRange(offset, offset + length)
+        if (!isSafeVobSubSpu(packetData, 0, length)) {
             output.accept(CuesWithTiming(emptyList(), C.TIME_UNSET, DEFAULT_DURATION_US))
             return
         }
-        delegate.parse(data, offset, length, outputOptions, output)
+        delegate.parse(packetData, 0, length, outputOptions, output)
     }
 
     private fun isSafeVobSubSpu(data: ByteArray, offset: Int, length: Int): Boolean {

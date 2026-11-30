@@ -982,16 +982,18 @@ data class PlayContext(
         /** Series without an explicit episode continue where the viewer was, else S1E1. */
         fun of(mediaId: String, item: JSONObject?, season: Int?, episode: Int?): PlayContext {
             val kind = item?.str("kind") ?: MediaRef.parse(mediaId).kind
+            val upNext = item?.optJSONObject("up_next")
             val progress = item?.optJSONObject("progress")
             val episodic = kind != "movie"
             val origLang = TrackCatalog.normalizeLanguageTag(item?.str("original_language"))
                 ?: if (kind == "anime" || mediaId.startsWith("anime:")) "ja" else null
+            val defaultSource = if (season == null && episode == null) upNext ?: progress else progress
             return PlayContext(
                 mediaId = mediaId,
                 kind = kind,
                 title = item?.str("title") ?: mediaId,
-                season = season ?: if (episodic) progress?.intOrNull("season") ?: 1 else null,
-                episode = episode ?: if (episodic) progress?.intOrNull("episode") ?: 1 else null,
+                season = season ?: if (episodic) defaultSource?.intOrNull("season") ?: 1 else null,
+                episode = episode ?: if (episodic) defaultSource?.intOrNull("episode") ?: 1 else null,
                 item = item,
                 originalLanguage = origLang,
             )
@@ -1117,13 +1119,22 @@ object LocalHistoryCleaner {
         val searchItems = searchResults?.objects().orEmpty()
         val target = resolveTarget(mediaId, mediaIndex, browsedItems, searchItems)
         for ((key, item) in mediaIndex) {
-            if (matchesItem(key, item, target)) item.remove("progress")
+            if (matchesItem(key, item, target)) {
+                item.remove("progress")
+                item.remove("up_next")
+            }
         }
         for ((key, item) in browsedItems) {
-            if (matchesItem(key, item, target)) item.remove("progress")
+            if (matchesItem(key, item, target)) {
+                item.remove("progress")
+                item.remove("up_next")
+            }
         }
         for (item in searchItems) {
-            if (matchesItem(null, item, target)) item.remove("progress")
+            if (matchesItem(null, item, target)) {
+                item.remove("progress")
+                item.remove("up_next")
+            }
         }
         if (target.kind != "movie") {
             episodeProgress.forget(target.tmdbId)

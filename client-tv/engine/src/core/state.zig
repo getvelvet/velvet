@@ -1117,7 +1117,10 @@ pub const AppState = struct {
         const next = try json_parse.parseHomeSnapshot(self.allocator, json_bytes);
         var focused_id_buf: [128]u8 = undefined;
         var focused_id: []const u8 = "";
-        if (self.tab == .continue_watching and self.screen_mode == .browse) {
+        const prev_focused_idx = self.focused_item_idx;
+        if (self.section.isBrowsable() and self.tab == .continue_watching and
+            (self.screen_mode == .browse or self.screen_mode == .detail))
+        {
             if (self.activeRail()) |rail| {
                 if (isContinueWatchingRail(rail)) {
                     if (self.focusedItem()) |item| {
@@ -1168,11 +1171,13 @@ pub const AppState = struct {
             self.focus_zone = .content_grid;
         }
         self.clampSelection();
+        var reanchored_shift = false;
         if (focused_id.len > 0) {
             if (self.activeRail()) |rail| {
                 if (isContinueWatchingRail(rail)) {
                     for (rail.items, 0..) |item, idx| {
-                        if (std.mem.eql(u8, item.id, focused_id)) {
+                        if (mediaIdsMatch(item.id, focused_id)) {
+                            if (idx != prev_focused_idx) reanchored_shift = true;
                             self.focused_item_idx = idx;
                             break;
                         }
@@ -1185,7 +1190,7 @@ pub const AppState = struct {
             // Results replaced: leave an emptied results grid.
             self.focus_zone = .search_keyboard;
         }
-        self.syncFocusTargets(false);
+        self.syncFocusTargets(reanchored_shift);
         if (self.section == .search) {
             self.snapGridScroll();
         }
@@ -1591,7 +1596,10 @@ pub const AppState = struct {
                 }
             } else {
                 for (f.items) |*it| {
-                    if (mediaIdsMatch(it.id, media_id)) it.progress = null;
+                    if (mediaIdsMatch(it.id, media_id)) {
+                        it.progress = null;
+                        it.up_next = null;
+                    }
                 }
             }
         }
@@ -1609,7 +1617,10 @@ pub const AppState = struct {
                     if (is_active and rem != null) active_removed_idx = rem;
                 } else {
                     for (r.items) |*it| {
-                        if (mediaIdsMatch(it.id, media_id)) it.progress = null;
+                        if (mediaIdsMatch(it.id, media_id)) {
+                            it.progress = null;
+                            it.up_next = null;
+                        }
                     }
                 }
             }
@@ -1659,7 +1670,7 @@ pub const AppState = struct {
                 if (payload.ok) {
                     if (detail_matches) {
                         const prev_progress = self.detail_item.?.progress;
-                        if (self.detail_item.?.up_next) |up_next| self.detail_history_saved_up_next = up_next;
+                        const prev_up_next = self.detail_item.?.up_next;
                         self.detail_item.?.up_next = null;
                         const rid = payload.removal_id orelse "";
                         self.detail_item.?.progress = null;
@@ -1667,6 +1678,7 @@ pub const AppState = struct {
                         self.detail_history_pending_secs = 0.0;
                         if (payload.removed_rows > 0 and rid.len > 0) {
                             self.detail_history_saved_progress = prev_progress;
+                            self.detail_history_saved_up_next = prev_up_next;
                             self.setDetailHistoryRemovalId(rid);
                             self.detail_history_removed_rows = payload.removed_rows;
                             self.detail_history_state = .removed;
@@ -1696,8 +1708,6 @@ pub const AppState = struct {
                 } else {
                     if (detail_matches and self.detail_history_state == .removing) {
                         self.detail_history_state = .idle;
-                        self.detail_item.?.up_next = self.detail_history_saved_up_next;
-                        self.detail_history_saved_up_next = null;
                         self.detail_history_error = .remove_failed;
                         self.detail_history_pending_secs = 0.0;
                     }
@@ -1756,7 +1766,6 @@ pub const AppState = struct {
             .external_remove => {
                 if (payload.ok) {
                     if (detail_matches and self.detail_history_state == .idle) {
-                        self.detail_history_saved_up_next = self.detail_item.?.up_next;
                         self.detail_item.?.up_next = null;
                         self.detail_item.?.progress = null;
                         var abuf: [6]types.DetailAction = undefined;
@@ -4656,8 +4665,6 @@ pub const AppState = struct {
                         self.detail_history_state = .removing;
                         self.detail_history_error = null;
                         self.detail_history_pending_secs = 0.0;
-                        self.detail_history_saved_up_next = item.up_next;
-                        self.detail_item.?.up_next = null;
                         self.emitRemoveHistory(item.id);
                     },
                     .removed => {
@@ -6309,8 +6316,6 @@ pub const AppState = struct {
                 self.detail_history_pending_secs = 0.0;
                 if (self.detail_history_state == .removing) {
                     self.detail_history_state = .idle;
-                    self.detail_item.?.up_next = self.detail_history_saved_up_next;
-                    self.detail_history_saved_up_next = null;
                     self.detail_history_error = .remove_failed;
                 } else {
                     self.detail_history_state = .removed;
