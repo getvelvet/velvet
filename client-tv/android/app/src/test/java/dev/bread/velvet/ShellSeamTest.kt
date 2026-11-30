@@ -680,9 +680,10 @@ class ShellSeamTest {
 
         // Changing audio_output updates profile, re-registers with Brain, and persists all playback toggles.
         command(
-            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true}""",
+            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true}""",
         )
         assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
+        assertEquals(true, activity.currentPlaybackSettings.volumeLeveling)
         assertEquals(AudioLanguagePref.ORIGINAL, activity.currentPlaybackSettings.audioLang)
         assertEquals(SeekStep.S30, activity.currentPlaybackSettings.seekStep)
         assertEquals(true, activity.currentPlaybackSettings.instantTrailer)
@@ -698,19 +699,21 @@ class ShellSeamTest {
         val hydrated = engine.settingsJsons.last()
         assertEquals("hdmi_earc", hydrated.getString("audio_output"))
         assertEquals("hdmi_earc", hydrated.getString("resolved_audio_output"))
+        assertEquals(true, hydrated.getBoolean("volume_leveling"))
         assertEquals(true, hydrated.getBoolean("reduced_motion"))
         assertEquals(true, hydrated.getBoolean("instant_trailer"))
         assertEquals(false, hydrated.getBoolean("auto_play_next"))
         assertEquals(30, hydrated.getInt("seek_step_secs"))
 
-        // EGL recreate replays full settings JSON including reduced_motion & instant_trailer.
+        // EGL recreate replays full settings JSON including volume_leveling, reduced_motion & instant_trailer.
         engine.settingsJsons.clear()
         activity.onEngineRecreated()
+        assertEquals(true, engine.settingsJsons.last().getBoolean("volume_leveling"))
         assertEquals(true, engine.settingsJsons.last().getBoolean("reduced_motion"))
         assertEquals(true, engine.settingsJsons.last().getBoolean("instant_trailer"))
         assertEquals(false, engine.settingsJsons.last().getBoolean("auto_play_next"))
 
-        // Cold restart restores persisted audio_output, seek_step, instant_trailer, reduced_motion.
+        // Cold restart restores persisted audio_output, volume_leveling, seek_step, instant_trailer, reduced_motion.
         val rebooted = Robolectric.buildActivity(
             MainActivity::class.java,
             Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
@@ -719,6 +722,7 @@ class ShellSeamTest {
         try {
             val prefs = rebooted.get().currentPlaybackSettings
             assertEquals(AudioOutputSetting.HDMI_EARC, prefs.audioOutput)
+            assertEquals(true, prefs.volumeLeveling)
             assertEquals(AudioLanguagePref.ORIGINAL, prefs.audioLang)
             assertEquals(SeekStep.S30, prefs.seekStep)
             assertEquals(true, prefs.instantTrailer)
@@ -731,6 +735,7 @@ class ShellSeamTest {
         // Reset restores all defaults cleanly.
         command("""{"cmd":"reset_settings"}""")
         assertEquals(AudioOutputSetting.AUTO, activity.currentPlaybackSettings.audioOutput)
+        assertEquals(false, activity.currentPlaybackSettings.volumeLeveling)
         assertEquals(AudioLanguagePref.DEVICE_DEFAULT, activity.currentPlaybackSettings.audioLang)
         assertEquals(SeekStep.S15, activity.currentPlaybackSettings.seekStep)
         assertEquals(false, activity.currentPlaybackSettings.instantTrailer)

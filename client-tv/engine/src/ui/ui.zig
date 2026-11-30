@@ -1253,6 +1253,7 @@ pub const VelvetUi = struct {
     fn settingsRowLabel(row: core.SettingsRowId) []const u8 {
         return switch (row) {
             .audio_output => "Audio output",
+            .volume_leveling => "Volume leveling",
             .audio_lang => "Preferred audio",
             .nav_sound => "Navigation sound",
             .seek_step => "Seek step",
@@ -1291,6 +1292,7 @@ pub const VelvetUi = struct {
                 self.fmt("Auto · {s}", .{app.runtime.resolved_audio_output.shortLabel()})
             else
                 app.audio_output.label(),
+            .volume_leveling => if (app.volume_leveling_enabled) "On" else "Off",
             .audio_lang => app.audio_lang.label(),
             .nav_sound => app.nav_sound.label(),
             .seek_step => app.seek_step.label(),
@@ -1425,7 +1427,7 @@ pub const VelvetUi = struct {
                 .clear_cache => "Clear cache",
                 .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Reset",
                 .device_codecs, .about_velvet => "",
-                .instant_trailer, .auto_play_next, .reduced_motion, .sub_speaker_sfx => "Toggle",
+                .volume_leveling, .instant_trailer, .auto_play_next, .reduced_motion, .sub_speaker_sfx => "Toggle",
                 else => "Cycle",
             };
             self.buildHints("Menu", ok_hint, "Up / Back  Categories", 10);
@@ -1802,6 +1804,23 @@ pub const VelvetUi = struct {
                 self.settingsSpecRow("Stereo PCM", "Clean 2.0 PCM · AAC · AC-3", eff == .stereo_pcm, 520.0);
                 growY();
                 textWrap("Updates playback track selection and syncs with Velvet Brain immediately.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+            },
+            .volume_leveling => {
+                settingsStageHeader("Volume Leveling", "DYNAMIC RANGE");
+                space(1, 20);
+                textWrap("Evens out loudness between quiet theatrical movies and louder shows, boosts center dialogue when downmixing, and softens sudden peaks.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
+                space(1, 24);
+                const eff = app.effectiveAudioOutput();
+                const path_label: []const u8 = if (!app.volume_leveling_enabled)
+                    "Raw bitstream passthrough"
+                else if (eff == .hdmi_earc)
+                    "Multichannel PCM · Linked leveling"
+                else
+                    "2.0 PCM · Dialogue-aware downmix";
+                self.settingsSpecRow("Leveling", if (app.volume_leveling_enabled) "On · Even loudness" else "Off · Original dynamics", app.volume_leveling_enabled, 480.0);
+                self.settingsSpecRow("Audio path", path_label, false, 480.0);
+                growY();
+                textWrap("Leave off to preserve untouched AC-3 / DTS / TrueHD passthrough for dedicated AV setups.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
             },
             .nav_sound => {
                 settingsStageHeader("Navigation Sound", "LIVE AUDITION");

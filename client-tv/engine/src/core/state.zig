@@ -55,7 +55,7 @@ pub const SETTINGS_ROW_H: f32 = 64.0;
 pub const SETTINGS_SUBROW_H: f32 = 54.0;
 pub const SETTINGS_ROW_GAP: f32 = 10.0;
 pub const SETTINGS_LIST_HEIGHT: f32 = 696.0;
-pub const SETTINGS_MAX_ROWS: usize = 8;
+pub const SETTINGS_MAX_ROWS: usize = 9;
 
 pub const RAIL_W: f32 = 600.0;
 pub const RAIL_LIST_HEIGHT: f32 = 776.0;
@@ -527,6 +527,7 @@ pub const AppState = struct {
 
     // Settings values (hydrated from Android SharedPreferences via `nativeSetSettingsJson`)
     audio_output: types.AudioOutputSetting = .auto,
+    volume_leveling_enabled: bool = false,
     audio_lang: types.AudioLanguagePref = .device_default,
     seek_step: types.SeekStep = .s15,
     instant_trailer_enabled: bool = false,
@@ -610,6 +611,7 @@ pub const AppState = struct {
         const patch = try json_parse.parseSettingsPatch(self.allocator, json_bytes);
         if (patch.audio_output) |v| self.audio_output = v;
         if (patch.resolved_audio_output) |v| self.runtime.resolved_audio_output = v;
+        if (patch.volume_leveling) |v| self.volume_leveling_enabled = v;
         if (patch.audio_lang) |v| self.audio_lang = v;
         if (patch.nav_sound) |v| self.nav_sound = v;
         if (patch.seek_step) |v| self.seek_step = v;
@@ -662,12 +664,13 @@ pub const AppState = struct {
     }
 
     fn emitPlaybackSettings(self: *AppState) void {
-        var buf: [320]u8 = undefined;
+        var buf: [384]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"auto_play_next\":{s},\"reduced_motion\":{s}}}",
+            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"auto_play_next\":{s},\"reduced_motion\":{s}}}",
             .{
                 self.audio_output.wire(),
+                if (self.volume_leveling_enabled) "true" else "false",
                 self.audio_lang.wire(),
                 self.seek_step.secs(),
                 if (self.instant_trailer_enabled) "true" else "false",
@@ -2444,6 +2447,8 @@ pub const AppState = struct {
             .playback => {
                 buf[n] = .audio_output;
                 n += 1;
+                buf[n] = .volume_leveling;
+                n += 1;
                 buf[n] = .audio_lang;
                 n += 1;
                 buf[n] = .nav_sound;
@@ -2599,6 +2604,10 @@ pub const AppState = struct {
                 self.audio_output = self.audio_output.next();
                 self.emitPlaybackSettings();
             },
+            .volume_leveling => {
+                self.volume_leveling_enabled = !self.volume_leveling_enabled;
+                self.emitPlaybackSettings();
+            },
             .audio_lang => {
                 self.audio_lang = self.audio_lang.next();
                 self.emitPlaybackSettings();
@@ -2678,6 +2687,7 @@ pub const AppState = struct {
 
     pub fn resetAllSettings(self: *AppState) void {
         self.audio_output = .auto;
+        self.volume_leveling_enabled = false;
         self.audio_lang = .device_default;
         self.nav_sound = .velvet_felt;
         self.seek_step = .s15;

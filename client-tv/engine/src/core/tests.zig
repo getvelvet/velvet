@@ -1305,7 +1305,15 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expectEqual(types.AudioOutputSetting.auto, app.audio_output);
     try expectCmd(&app, "\"audio_output\":\"auto\"");
 
-    // Row 1: Preferred audio; Row 3: Seek step; Row 4: Instant trailer previews; Row 5: Reduced motion.
+    // Row 1: Volume leveling (opt-in default false -> true).
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.volume_leveling, app.focusedSettingsRow());
+    try std.testing.expect(!app.volume_leveling_enabled);
+    app.onDpad(.select);
+    try std.testing.expect(app.volume_leveling_enabled);
+    try expectCmd(&app, "\"volume_leveling\":true");
+
+    // Row 2: Preferred audio; Row 4: Seek step; Row 5: Instant trailer previews; Row 6: Auto-play; Row 7: Reduced motion.
     app.onDpad(.down);
     app.onDpad(.select);
     try std.testing.expectEqual(types.AudioLanguagePref.original, app.audio_lang);
@@ -1383,6 +1391,7 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     app.onDpad(.select); // arm again
     app.onDpad(.select); // confirm reset
     try std.testing.expect(!app.settings_reset_armed);
+    try std.testing.expect(!app.volume_leveling_enabled);
     try std.testing.expect(!app.reduced_motion);
     try std.testing.expect(!app.instant_trailer_enabled);
     try std.testing.expect(app.auto_play_next_enabled);
@@ -1467,9 +1476,10 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
 
     try app.setSettingsJson(
-        \\{"audio_output":"hdmi_earc","resolved_audio_output":"hdmi_earc","audio_lang":"ja","nav_sound":"smoked_glass","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true,"sub_default":"forced_only","sub_lang":"en","sub_style":"glass","sub_opacity":"solid","sub_size":"default","sub_position":"raised","sub_stream_styling":"velvet","sub_speaker_sfx":false,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","app_version":"0.2.0"}
+        \\{"audio_output":"hdmi_earc","resolved_audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"ja","nav_sound":"smoked_glass","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true,"sub_default":"forced_only","sub_lang":"en","sub_style":"glass","sub_opacity":"solid","sub_size":"default","sub_position":"raised","sub_stream_styling":"velvet","sub_speaker_sfx":false,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","app_version":"0.2.0"}
     );
     try std.testing.expectEqual(types.AudioOutputSetting.hdmi_earc, app.audio_output);
+    try std.testing.expect(app.volume_leveling_enabled);
     try std.testing.expectEqual(types.AudioLanguagePref.ja, app.audio_lang);
     try std.testing.expectEqual(types.NavSound.smoked_glass, app.nav_sound);
     try std.testing.expectEqual(types.SeekStep.s30, app.seek_step);
@@ -1619,8 +1629,8 @@ test "navigation sound defaults to velvet_felt, fires only on real focus moves, 
     try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
     drainCmds(&app);
 
-    for (0..2) |_| app.onDpad(.down);
-    try std.testing.expectEqual(@as(usize, 2), app.settings_idx);
+    for (0..3) |_| app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 3), app.settings_idx);
     try std.testing.expectEqual(types.SettingsRowId.nav_sound, app.focusedSettingsRow());
     try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
 
@@ -1646,7 +1656,7 @@ test "navigation sound defaults to velvet_felt, fires only on real focus moves, 
     // Setting Off keeps directional navigation completely silent.
     app.setNavSound("off");
     app.onDpad(.up);
-    try std.testing.expectEqual(@as(usize, 1), app.settings_idx);
+    try std.testing.expectEqual(@as(usize, 2), app.settings_idx);
     try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
 
     // Active movie playback suppresses navigation ticks even when a sound is enabled.

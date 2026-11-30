@@ -171,13 +171,14 @@ class ProtocolV2Test {
         assertEquals(
             EngineCommand.SetPlaybackSettings(
                 audioOutput = AudioOutputSetting.HDMI_EARC,
+                volumeLeveling = true,
                 audioLang = AudioLanguagePref.ORIGINAL,
                 seekStep = SeekStep.S30,
                 instantTrailer = true,
                 autoPlayNext = false,
                 reducedMotion = true,
             ),
-            parse("""{"cmd":"set_playback_settings","audio_output":"hdmi_earc","audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true}"""),
+            parse("""{"cmd":"set_playback_settings","audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"original","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true}"""),
         )
         assertEquals(
             EngineCommand.LoadPlaybackSeason("series:77001", 2),
