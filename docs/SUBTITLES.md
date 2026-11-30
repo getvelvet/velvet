@@ -15,24 +15,25 @@ Subtitle preferences live under **Settings → Subtitles** in the TV UI, persist
 - **Default subtitles (`SubtitleDefaultMode`):** `On` (`on`, default), `Forced only` (`forced_only`), or `Off` (`off`).
 - **Preferred language (`SubtitleLanguagePref`):** `Device default` (`device_default`), `English` (`en`), `Japanese` (`ja`), `Spanish` (`es`), or `French` (`fr`).
 
-### Style (`CaptionStyle`)
+### Style (`CaptionStyle`) & Text Color (`CaptionColor`)
 
 | Setting | Wire value | Visual treatment |
 | :--- | :--- | :--- |
-| **Glass** *(default)* | `glass` | Top-lit smoked-espresso translucent plate (`16 px` radius, warm ivory hairline border) + gentle dynamic bottom scrim |
-| **Cinema** | `cinema` | No plate — floating warm ivory text over a slightly deeper atmospheric bottom scrim |
-| **High Contrast** | `high_contrast` | Darker basalt plate (`86%` alpha), stronger hairline border, higher-contrast `#F2EFEA` ink, and `+4 px` text/line-height bump |
-| **No background** | `off` | Bare text with shadow only — no plate and no scrim |
+| **Minimal** *(default)* | `minimal` | Frameless crisp text with a subtle dark obsidian hairline edge and down-left directional drop shadow — zero box and zero bottom scrim (legacy `"off"` saves migrate here) |
+| **Glass** | `glass` | Tight stepped smoked-espresso translucent silhouette hugging each line's width with smooth concave fillets (`12 px` radius, 1 px warm ivory hairline, zero dead side space) + gentle dynamic bottom scrim |
+| **Cinema** | `cinema` | No plate and no outline — floating text with a soft 3-pass halo over a deeper atmospheric bottom scrim |
+| **High Contrast** | `high_contrast` | Tight stepped basalt plate (`86%` alpha), stronger hairline border, bold ink, and `+4 px` text/line-height bump |
 
 - **Plate opacity (`CaptionOpacity`, applies to `Glass`):** `Subtle` (`subtle`, `0.72×`), `Default` (`default`, `1.0×`), or `Solid` (`solid`, `1.32×`).
+- **Text color (`CaptionColor`):** `Crisp White` (`white`, default — `#F6F6F4`), `Warm Ivory` (`ivory` — `#ECE6DC`), or `Cinema Gold` (`gold` — `#F4D87B`).
 
 ### Size & Position (`CaptionSize` & `CaptionPosition`, in `1920x1080` virtual space)
 
 | Setting | Wire value | Text size | Line height |
 | :--- | :--- | :--- | :--- |
-| **Small** | `small` | `40 px` (`44 px` in High Contrast) | `52 px` (`56 px` in High Contrast) |
-| **Default** | `default` | `46 px` (`50 px` in High Contrast) | `60 px` (`64 px` in High Contrast) |
-| **Large** | `large` | `54 px` (`58 px` in High Contrast) | `70 px` (`74 px` in High Contrast) |
+| **Small** | `small` | `40 px` (`44 px` in High Contrast) | `50 px` (`54 px` in High Contrast) |
+| **Default** | `default` | `46 px` (`50 px` in High Contrast) | `58 px` (`62 px` in High Contrast) |
+| **Large** | `large` | `54 px` (`58 px` in High Contrast) | `68 px` (`72 px` in High Contrast) |
 
 - **Vertical position (`CaptionPosition`):** `Low` (`low`, resting bottom `y = 1012`), `Default` (`default`, `y = 980`), or `Raised` (`raised`, `y = 936`).
 
@@ -53,6 +54,15 @@ Captions never collide with the playback scrub bar, Projectionist Rail, or modal
 - **OSD open (`CaptionSafeRect.OSD_OPEN`):** `[0, 196, 1920, 868]` — when the playback HUD opens, the engine sends `caption_safe_rect` and `VelvetSubtitleView` smoothly animates captions upward above the transport bar (or snaps immediately when **Reduced motion** is enabled). The OSD control row is ordered `Pause | Subtitles <live> | Audio <live> | Sources | Stop` and hydrates live track labels from Media3 via `nativeSetPlaybackTracksJson`.
 - **The Projectionist Rail (right-edge `600 px` slide-over):** Pressing **OK** on `Subtitles` or `Audio` opens the right-edge Smoked Espresso rail (`Subtitles` · `Audio` · `Style`), leaving the left 69% of the movie completely undimmed while `caption_safe_rect` reflows live subtitles into `[48, 96, 1280, restingBottom]` so tracks and appearance settings can be auditioned in real time. `Off` is pinned at row 0 (auto-closes on OK); preferred-language tracks sit immediately beneath it; other languages tuck behind an expandable row (auto-expanded when no preferred-language track exists, alongside **Search online subtitles** and **Switch video source…**).
 - **Modal overlays (e.g. Source Picker):** When `hidden = true`, captions fade out cleanly behind the overlay and return when it closes.
+
+## When Subtitle Styling Cannot Take Over
+
+Projection Glass styles selectable text cues rendered by Velvet (`SRT`, `ASS`/`SSA`, `WebVTT`, `TTML`, `TX3G`, `CEA-608`/`708`, and online sidecar tracks). In a few stream conditions, real-time style changes cannot replace or restyle what appears on screen, and the Projectionist Rail (`Subtitles` & `Style` tabs) and **Settings → Subtitles** surface those limits plainly:
+
+- **Burned-in (hardcoded) video subtitles:** Common in anime fansubs and streaming web-rips where subtitles are encoded directly into the video pixels rather than carried as a separate track. No player can hide, move, or restyle burned-in text — turning subtitles **Off** or changing **Style** leaves them untouched, and enabling an online subtitle track renders above them rather than replacing them. Switching to a video source with selectable text tracks is required.
+- **Image-based / bitmap tracks (`PGS`, `DVB`):** Blu-ray and broadcast bitmap tracks deliver pre-rendered raster images (`cue.bitmap`) rather than text. **Style** (Glass / Cinema / High Contrast plate), **Plate opacity**, **Size**, and **Speaker & SFX styling** do not apply to bitmap tracks. Only **Position** (subtle vertical shift for bottom cues) and **Stream styling** (`Velvet` HDR-safe warm-ivory dimming vs. `As authored`) take effect. Picking a text track or searching online subtitles in the **Subtitles** tab unlocks full Projection Glass styling.
+- **Unsupported embedded subtitle codecs:** Embedded tracks Media3 cannot decode (such as VobSub on Media3 1.4.1) are excluded from selection and counted as unsupported in the **Subtitles** tab.
+- **Subtitles turned Off:** Changing **Style** controls while subtitles are **Off** saves preferences for future text tracks without a live on-screen preview.
 
 ## External Online Subtitles & Language-Aware Selection
 

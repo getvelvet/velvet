@@ -1476,7 +1476,7 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
 
     try app.setSettingsJson(
-        \\{"audio_output":"hdmi_earc","resolved_audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"ja","nav_sound":"smoked_glass","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true,"sub_default":"forced_only","sub_lang":"en","sub_style":"glass","sub_opacity":"solid","sub_size":"default","sub_position":"raised","sub_stream_styling":"velvet","sub_speaker_sfx":false,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","app_version":"0.2.0"}
+        \\{"audio_output":"hdmi_earc","resolved_audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"ja","nav_sound":"smoked_glass","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true,"sub_default":"forced_only","sub_lang":"en","sub_style":"glass","sub_color":"gold","sub_opacity":"solid","sub_size":"default","sub_position":"raised","sub_stream_styling":"velvet","sub_speaker_sfx":false,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","app_version":"0.2.0"}
     );
     try std.testing.expectEqual(types.AudioOutputSetting.hdmi_earc, app.audio_output);
     try std.testing.expect(app.volume_leveling_enabled);
@@ -1487,6 +1487,7 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     try std.testing.expect(!app.auto_play_next_enabled);
     try std.testing.expect(app.reduced_motion);
     try std.testing.expectEqual(types.SubtitleDefaultMode.forced_only, app.subtitle_default);
+    try std.testing.expectEqual(types.SubtitleColor.gold, app.subtitle_color);
     try std.testing.expectEqual(types.SubtitleOpacity.solid, app.subtitle_opacity);
     try std.testing.expectEqual(types.SubtitlePosition.raised, app.subtitle_position);
     try std.testing.expect(!app.speaker_sfx_styling);
@@ -1494,9 +1495,9 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     try std.testing.expectEqualStrings("0.2.0", app.runtime.appVersion());
     drainCmds(&app);
 
-    // Reset back to defaults for interactive tab test
+    // Reset back to defaults (Minimal + Crisp White + Velvet) for interactive tab test
     try app.setSettingsJson(
-        \\{"reduced_motion":false,"sub_default":"on","sub_lang":"device_default","sub_style":"glass","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true}
+        \\{"reduced_motion":false,"sub_default":"on","sub_lang":"device_default","sub_style":"minimal","sub_color":"white","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true}
     );
     drainCmds(&app);
 
@@ -1510,7 +1511,7 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     try std.testing.expectEqual(types.SettingsTab.subtitles, app.settings_tab);
     drainCmds(&app);
 
-    // With defaults (On + Glass + Velvet), all 8 rows (5 primary + 3 tucked) are visible.
+    // With defaults (On + Minimal + White + Velvet), 8 rows are visible (sub_opacity tucked under Glass).
     var rbuf: [state.SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
     try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len);
 
@@ -1531,13 +1532,18 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len);
     drainCmds(&app);
 
-    // Row 2: Subtitle style glass -> cinema (tucks Plate opacity!) -> high_contrast -> off -> glass
+    // Row 2: Subtitle style minimal -> glass (reveals Plate opacity -> 9 rows!) -> cinema -> high_contrast -> minimal -> glass
     app.onDpad(.down); // sub_lang
     app.onDpad(.down); // sub_style
     try std.testing.expectEqual(types.SettingsRowId.sub_style, app.focusedSettingsRow());
     app.onDpad(.select);
+    try std.testing.expectEqual(types.SubtitleStyle.glass, app.subtitle_style);
+    try std.testing.expectEqual(@as(usize, 9), app.settingsRows(&rbuf).len); // sub_opacity shown!
+    try expectCmd(&app, "\"style\":\"glass\"");
+
+    app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleStyle.cinema, app.subtitle_style);
-    try std.testing.expectEqual(@as(usize, 7), app.settingsRows(&rbuf).len); // sub_opacity tucked!
+    try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len); // sub_opacity tucked!
     try expectCmd(&app, "\"style\":\"cinema\"");
 
     app.onDpad(.right);
@@ -1545,20 +1551,26 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     try expectCmd(&app, "\"style\":\"high_contrast\"");
 
     app.onDpad(.select);
-    try std.testing.expectEqual(types.SubtitleStyle.off, app.subtitle_style);
-    try expectCmd(&app, "\"style\":\"off\"");
+    try std.testing.expectEqual(types.SubtitleStyle.minimal, app.subtitle_style);
+    try expectCmd(&app, "\"style\":\"minimal\"");
 
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleStyle.glass, app.subtitle_style);
-    try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len);
+    try std.testing.expectEqual(@as(usize, 9), app.settingsRows(&rbuf).len);
     drainCmds(&app);
 
-    // Row 3 (tucked): Plate opacity; Row 4: Subtitle size; Row 5: Vertical position
+    // Row 3 (tucked): Plate opacity; Row 4: Text color; Row 5: Subtitle size; Row 6: Vertical position
     app.onDpad(.down);
     try std.testing.expectEqual(types.SettingsRowId.sub_opacity, app.focusedSettingsRow());
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleOpacity.solid, app.subtitle_opacity);
     try expectCmd(&app, "\"opacity\":\"solid\"");
+
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.sub_color, app.focusedSettingsRow());
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SubtitleColor.ivory, app.subtitle_color);
+    try expectCmd(&app, "\"color\":\"ivory\"");
 
     app.onDpad(.down);
     try std.testing.expectEqual(types.SettingsRowId.sub_size, app.focusedSettingsRow());
@@ -1573,12 +1585,12 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     try expectCmd(&app, "\"position\":\"raised\"");
     try expectCmd(&app, "\"bottom\":936");
 
-    // Row 6: Stream styling velvet -> as_authored (tucks Speaker & SFX styling!)
+    // Row 7: Stream styling velvet -> as_authored (tucks Speaker & SFX styling!)
     app.onDpad(.down);
     try std.testing.expectEqual(types.SettingsRowId.sub_stream_styling, app.focusedSettingsRow());
     app.onDpad(.select);
     try std.testing.expectEqual(types.StreamStyling.as_authored, app.stream_styling);
-    try std.testing.expectEqual(@as(usize, 7), app.settingsRows(&rbuf).len); // sub_speaker_sfx tucked!
+    try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len); // sub_speaker_sfx tucked!
     try expectCmd(&app, "\"stream_styling\":\"as_authored\"");
 
     // Left still opens drawer from subtitle rows
@@ -2481,13 +2493,72 @@ test "Projectionist Rail hydrates live tracks, shifts caption_safe_rect left, an
     app.onDpad(.right); // audio
     app.onDpad(.right); // style
     app.onDpad(.down); // style row 0 (Style)
-    app.onDpad(.down); // row 1 (Opacity, tucked)
+    app.onDpad(.down); // row 1 (Text color)
     app.onDpad(.down); // row 2 (Size)
     app.onDpad(.down); // row 3 (Position: default -> raised=936)
     drainCmds(&app);
     app.onDpad(.select);
     try expectCmd(&app, "\"cmd\":\"set_subtitle_settings\"");
     try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":48,\"top\":96,\"right\":1280,\"bottom\":936,\"osd_visible\":true,\"hidden\":false");
+}
+
+test "projectionist rail subtitle style status distinguishes loading, text, bitmap, off, and burned-in/no-tracks" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 90.0, 1440.0, "Frieren", "1080p · AAC 2.0");
+    // Before Media3 hydrates tracks: loading (never falsely claim burned-in/no tracks yet).
+    try std.testing.expectEqual(state.SubtitleStyleStatus.loading, app.railSubtitleStyleStatus());
+    try std.testing.expect(!app.railStyleRowAppliesLive(.style));
+
+    // Hydrated stream with zero selectable tracks (e.g. burned-in anime subtitles).
+    const NO_TRACKS_JSON =
+        \\{"audio_label":"Japanese · AAC 2.0","subtitle_label":"None","text_disabled":false,"active_is_bitmap":false,"unsupported_sub_count":0,"has_preferred_sub":false,"preferred_lang_label":"English","external_status":"idle","external_message":"","subtitle_tracks":[],"audio_tracks":[]}
+    ;
+    try app.setPlaybackTracksJson(NO_TRACKS_JSON);
+    try std.testing.expectEqual(state.SubtitleStyleStatus.no_tracks, app.railSubtitleStyleStatus());
+    try std.testing.expectEqualStrings("", app.railActiveSubtitleFormat());
+    try std.testing.expect(!app.railStyleRowAppliesLive(.style));
+    try std.testing.expect(!app.railStyleRowAppliesLive(.position));
+
+    // Hydrated stream with active PGS bitmap track + selectable ASS text track.
+    const MIXED_TRACKS_JSON =
+        \\{"audio_label":"Japanese · FLAC 2.0","subtitle_label":"English","text_disabled":false,"active_is_bitmap":true,"unsupported_sub_count":0,"has_preferred_sub":true,"preferred_lang_label":"English","external_status":"idle","external_message":"","subtitle_tracks":[
+        \\  {"id":"0:0","label":"English #1","detail":"Full dialogue · Track 1","format":"PGS","lang":"en","lang_name":"English","preferred":true,"selected":true,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:1","label":"English #2","detail":"Full dialogue · Track 2","format":"ASS","lang":"en","lang_name":"English","preferred":true,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":false}
+        \\],"audio_tracks":[]}
+    ;
+    try app.setPlaybackTracksJson(MIXED_TRACKS_JSON);
+    try std.testing.expectEqual(state.SubtitleStyleStatus.bitmap_limited, app.railSubtitleStyleStatus());
+    try std.testing.expectEqualStrings("PGS", app.railActiveSubtitleFormat());
+    // On image tracks, only Position and Stream styling (HDR dimming) apply live; plate/size/speaker don't.
+    try std.testing.expect(!app.railStyleRowAppliesLive(.style));
+    try std.testing.expect(!app.railStyleRowAppliesLive(.opacity));
+    try std.testing.expect(!app.railStyleRowAppliesLive(.size));
+    try std.testing.expect(!app.railStyleRowAppliesLive(.speaker_sfx));
+    try std.testing.expect(app.railStyleRowAppliesLive(.position));
+    try std.testing.expect(app.railStyleRowAppliesLive(.stream_styling));
+
+    // Switch live in Rail to the ASS text track -> full live preview unlocks immediately.
+    app.openPlaybackRail(.subtitles);
+    app.onDpad(.down); // idx 2 (English #2 ASS)
+    app.onDpad(.select);
+    try std.testing.expectEqual(state.SubtitleStyleStatus.live_text, app.railSubtitleStyleStatus());
+    try std.testing.expectEqualStrings("ASS", app.railActiveSubtitleFormat());
+    try std.testing.expect(app.railStyleRowAppliesLive(.style));
+    try std.testing.expect(app.railStyleRowAppliesLive(.opacity));
+    try std.testing.expect(app.railStyleRowAppliesLive(.size));
+    try std.testing.expect(app.railStyleRowAppliesLive(.speaker_sfx));
+
+    // Turn subtitles Off -> status flips to subtitles_off (no live preview).
+    app.onDpad(.up); // idx 1
+    app.onDpad(.up); // idx 0 (Off)
+    app.onDpad(.select);
+    try std.testing.expectEqual(state.SubtitleStyleStatus.subtitles_off, app.railSubtitleStyleStatus());
+    try std.testing.expectEqualStrings("", app.railActiveSubtitleFormat());
+    try std.testing.expect(!app.railStyleRowAppliesLive(.style));
+    try std.testing.expect(!app.railStyleRowAppliesLive(.position));
 }
 
 test "progressive tap-to-skip climbs ladder, recovers overshoot, and commits once after delay" {

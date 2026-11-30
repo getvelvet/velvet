@@ -446,7 +446,8 @@ class MainActivity :
     private fun loadCaptionSettings(): CaptionSettings {
         val prefs = preferences()
         return CaptionSettings(
-            style = CaptionStyle.fromWire(prefs.getString(PREF_SUB_STYLE, null)) ?: CaptionStyle.GLASS,
+            style = CaptionStyle.fromWire(prefs.getString(PREF_SUB_STYLE, null)) ?: CaptionStyle.MINIMAL,
+            color = CaptionColor.fromWire(prefs.getString(PREF_SUB_COLOR, null)) ?: CaptionColor.WHITE,
             size = CaptionSize.fromWire(prefs.getString(PREF_SUB_SIZE, null)) ?: CaptionSize.DEFAULT,
             streamStyling = StreamStyling.fromWire(prefs.getString(PREF_SUB_STREAM_STYLING, null))
                 ?: StreamStyling.VELVET,
@@ -468,6 +469,7 @@ class MainActivity :
         captionSettings = settings
         preferences().edit()
             .putString(PREF_SUB_STYLE, settings.style.wire)
+            .putString(PREF_SUB_COLOR, settings.color.wire)
             .putString(PREF_SUB_SIZE, settings.size.wire)
             .putString(PREF_SUB_STREAM_STYLING, settings.streamStyling.wire)
             .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
@@ -556,6 +558,7 @@ class MainActivity :
             .put("sub_default", sub.defaultMode.wire)
             .put("sub_lang", sub.language.wire)
             .put("sub_style", sub.style.wire)
+            .put("sub_color", sub.color.wire)
             .put("sub_opacity", sub.opacity.wire)
             .put("sub_size", sub.size.wire)
             .put("sub_position", sub.position.wire)
@@ -1287,6 +1290,7 @@ class MainActivity :
             is EngineCommand.SetSubtitleSettings -> {
                 val updated = CaptionSettings(
                     style = command.style,
+                    color = command.color,
                     size = command.size,
                     streamStyling = command.streamStyling,
                     reducedMotion = command.reducedMotion,
@@ -2819,6 +2823,7 @@ class MainActivity :
         private const val PREF_SUB_DEFAULT = "sub_default"
         private const val PREF_SUB_LANG = "sub_lang"
         private const val PREF_SUB_STYLE = "sub_style"
+        private const val PREF_SUB_COLOR = "sub_color"
         private const val PREF_SUB_OPACITY = "sub_opacity"
         private const val PREF_SUB_SIZE = "sub_size"
         private const val PREF_SUB_POSITION = "sub_position"

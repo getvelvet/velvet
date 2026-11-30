@@ -573,6 +573,7 @@ pub const SettingsPatch = struct {
     sub_default: ?types.SubtitleDefaultMode = null,
     sub_lang: ?types.SubtitleLanguagePref = null,
     sub_style: ?types.SubtitleStyle = null,
+    sub_color: ?types.SubtitleColor = null,
     sub_opacity: ?types.SubtitleOpacity = null,
     sub_size: ?types.SubtitleSize = null,
     sub_position: ?types.SubtitlePosition = null,
@@ -617,6 +618,7 @@ pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) 
     if (getStr(o, "sub_default")) |s| patch.sub_default = types.SubtitleDefaultMode.fromWire(s);
     if (getStr(o, "sub_lang")) |s| patch.sub_lang = types.SubtitleLanguagePref.fromWire(s);
     if (getStr(o, "sub_style")) |s| patch.sub_style = types.SubtitleStyle.fromWire(s);
+    if (getStr(o, "sub_color")) |s| patch.sub_color = types.SubtitleColor.fromWire(s);
     if (getStr(o, "sub_opacity")) |s| patch.sub_opacity = types.SubtitleOpacity.fromWire(s);
     if (getStr(o, "sub_size")) |s| patch.sub_size = types.SubtitleSize.fromWire(s);
     if (getStr(o, "sub_position")) |s| patch.sub_position = types.SubtitlePosition.fromWire(s);

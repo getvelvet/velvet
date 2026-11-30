@@ -604,10 +604,12 @@ class ShellSeamTest {
 
     @Test
     fun subtitleSettingsPersistAcrossRebuildsAndSafeRectForwardsToSubtitleView() {
-        assertEquals(CaptionStyle.GLASS, activity.subtitleView.currentSettings.style)
+        assertEquals(CaptionStyle.MINIMAL, activity.subtitleView.currentSettings.style)
+        assertEquals(CaptionColor.WHITE, activity.subtitleView.currentSettings.color)
 
-        command("""{"cmd":"set_subtitle_settings","style":"off","size":"large","stream_styling":"as_authored","reduced_motion":true}""")
-        assertEquals(CaptionStyle.OFF, activity.subtitleView.currentSettings.style)
+        command("""{"cmd":"set_subtitle_settings","style":"glass","color":"gold","size":"large","stream_styling":"as_authored","reduced_motion":true}""")
+        assertEquals(CaptionStyle.GLASS, activity.subtitleView.currentSettings.style)
+        assertEquals(CaptionColor.GOLD, activity.subtitleView.currentSettings.color)
         assertEquals(CaptionSize.LARGE, activity.subtitleView.currentSettings.size)
         assertEquals(StreamStyling.AS_AUTHORED, activity.subtitleView.currentSettings.streamStyling)
         assertEquals(true, activity.subtitleView.currentSettings.reducedMotion)
@@ -618,7 +620,7 @@ class ShellSeamTest {
         // Hydrate engine after recreate
         engine.subtitleSettings.clear()
         activity.onEngineRecreated()
-        assertEquals(listOf(Triple("off", "large", "as_authored")), engine.subtitleSettings.toList())
+        assertEquals(listOf(Triple("glass", "large", "as_authored")), engine.subtitleSettings.toList())
 
         // Fresh Activity boot restores persisted preferences
         val rebooted = Robolectric.buildActivity(
@@ -627,7 +629,8 @@ class ShellSeamTest {
                 .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
         ).setup()
         try {
-            assertEquals(CaptionStyle.OFF, rebooted.get().subtitleView.currentSettings.style)
+            assertEquals(CaptionStyle.GLASS, rebooted.get().subtitleView.currentSettings.style)
+            assertEquals(CaptionColor.GOLD, rebooted.get().subtitleView.currentSettings.color)
             assertEquals(CaptionSize.LARGE, rebooted.get().subtitleView.currentSettings.size)
             assertEquals(StreamStyling.AS_AUTHORED, rebooted.get().subtitleView.currentSettings.streamStyling)
         } finally {
@@ -742,7 +745,8 @@ class ShellSeamTest {
         assertEquals(true, activity.currentPlaybackSettings.autoPlayNext)
         assertEquals(false, activity.currentPlaybackSettings.reducedMotion)
         assertEquals(NavSound.VELVET_FELT, activity.currentNavSound)
-        assertEquals(CaptionStyle.GLASS, activity.subtitleView.currentSettings.style)
+        assertEquals(CaptionStyle.MINIMAL, activity.subtitleView.currentSettings.style)
+        assertEquals(CaptionColor.WHITE, activity.subtitleView.currentSettings.color)
     }
 
     @Test
