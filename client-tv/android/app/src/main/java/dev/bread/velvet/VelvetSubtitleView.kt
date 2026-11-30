@@ -131,7 +131,8 @@ open class VelvetSubtitleView @JvmOverloads constructor(
     // Rebuilt only when "Plate opacity" changes, so onDraw() stays allocation-free.
     private var glassPlateFillShader: LinearGradient? = null
     private var glassPlateFillOpacity = Float.NaN
-    // Cached SRC_IN filter so Minimal's dark hairline stroke overrides ForegroundColorSpan tints without allocs.
+    // Last-used SRC_IN filter so Minimal's dark hairline stroke overrides ForegroundColorSpan tints.
+    // Steady-state frames reuse it; each distinct fade alpha step rebuilds it (one small alloc).
     private var cachedOutlineFilter: PorterDuffColorFilter? = null
     private var cachedOutlineColor = 0
     private val glassHairlineShader: LinearGradient by lazy {
@@ -572,7 +573,10 @@ open class VelvetSubtitleView @JvmOverloads constructor(
                 inkPaint.strokeWidth = VelvetCaptionTokens.MINIMAL_OUTLINE_WIDTH * s
                 inkPaint.strokeJoin = Paint.Join.ROUND
                 inkPaint.strokeCap = Paint.Cap.ROUND
-                inkPaint.color = outlineColor
+                // Opaque base: SRC_IN multiplies the filter by the paint's alpha, so the filter
+                // alone must carry the outline alpha. Velvet's color spans are opaque too, so plain
+                // and colored text get the same single alpha (and fades don't square it).
+                inkPaint.color = MINIMAL_OUTLINE_BASE
                 inkPaint.colorFilter = minimalOutlineFilter(outlineColor)
                 inkPaint.setShadowLayer(
                     VelvetCaptionTokens.MINIMAL_SHADOW_RADIUS * s,
@@ -827,21 +831,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
             bottoms[i] = if (i == lineCount - 1) totalH else padTop + layout.getLineBottom(i).toFloat()
         }
 
-        // Snap nearly-matching adjacent edges outward to avoid tiny sub-character jaggies.
-        for (pass in 0 until 2) {
-            for (i in 0 until lineCount - 1) {
-                if (abs(lefts[i] - lefts[i + 1]) < snapThreshold) {
-                    val outer = min(lefts[i], lefts[i + 1])
-                    lefts[i] = outer
-                    lefts[i + 1] = outer
-                }
-                if (abs(rights[i] - rights[i + 1]) < snapThreshold) {
-                    val outer = max(rights[i], rights[i + 1])
-                    rights[i] = outer
-                    rights[i + 1] = outer
-                }
-            }
-        }
+        snapPlateEdges(lefts, rights, snapThreshold)
 
         // Fuse adjacent row vertical boundaries so the union forms one continuous polygon.
         for (i in 0 until lineCount - 1) {
@@ -1118,8 +1108,38 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         const val SCRIM_FADE_OUT_MS = 400L
         const val SCRIM_HOLD_MS = 1_500L
         const val HIDDEN_FADE_MS = 140L
+        const val MINIMAL_OUTLINE_BASE = 0xFF000000.toInt()
 
         val LIFT_INTERPOLATOR = PathInterpolator(0.2f, 0f, 0f, 1f)
         val SETTLE_INTERPOLATOR = AccelerateInterpolator()
     }
 }
+
+/**
+ * Snaps nearly-matching adjacent row edges outward (in place) so stepped plates have no tiny
+ * sub-character jaggies. Repeats until stable (capped at [MAX_SNAP_PASSES]) so a steadily
+ * widening 4+ line cascade cannot leave a residual sub-threshold step.
+ */
+internal fun snapPlateEdges(lefts: FloatArray, rights: FloatArray, snapThreshold: Float) {
+    val n = minOf(lefts.size, rights.size)
+    for (pass in 0 until MAX_SNAP_PASSES) {
+        var changed = false
+        for (i in 0 until n - 1) {
+            if (lefts[i] != lefts[i + 1] && abs(lefts[i] - lefts[i + 1]) < snapThreshold) {
+                val outer = min(lefts[i], lefts[i + 1])
+                lefts[i] = outer
+                lefts[i + 1] = outer
+                changed = true
+            }
+            if (rights[i] != rights[i + 1] && abs(rights[i] - rights[i + 1]) < snapThreshold) {
+                val outer = max(rights[i], rights[i + 1])
+                rights[i] = outer
+                rights[i + 1] = outer
+                changed = true
+            }
+        }
+        if (!changed) return
+    }
+}
+
+private const val MAX_SNAP_PASSES = 8

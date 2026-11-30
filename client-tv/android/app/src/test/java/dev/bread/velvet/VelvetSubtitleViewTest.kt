@@ -7,6 +7,9 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.os.Looper
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import androidx.media3.common.text.Cue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +22,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import kotlin.math.abs
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28])
@@ -32,6 +36,7 @@ class VelvetSubtitleViewTest {
         color: CaptionColor = CaptionColor.WHITE,
         speakerSfxStyling: Boolean = true,
         backgroundColor: Int = Color.TRANSPARENT,
+        streamStyling: StreamStyling = StreamStyling.VELVET,
     ): Bitmap {
         val ctx = RuntimeEnvironment.getApplication()
         val view = VelvetSubtitleView(ctx)
@@ -41,6 +46,7 @@ class VelvetSubtitleViewTest {
                 style = style,
                 color = color,
                 speakerSfxStyling = speakerSfxStyling,
+                streamStyling = streamStyling,
                 reducedMotion = true,
             ),
         )
@@ -135,6 +141,62 @@ class VelvetSubtitleViewTest {
             save("android-stepped-glass-bright.png", render(CaptionStyle.GLASS, cues = asymmetricCue, backgroundColor = 0xFFE6EDF3.toInt()))
             save("android-stepped-glass-sfx.png", render(CaptionStyle.GLASS, cues = sfxCue, backgroundColor = 0xFF14110F.toInt()))
         }
+    }
+
+    @Test
+    fun minimalOutlineAlphaIsUniformAcrossPlainAndColoredSpans() {
+        // Two identical lines; the second carries an explicit opaque span in the same ink color.
+        // The SRC_IN outline must reach the same darkness on both: a plain-text paint alpha
+        // multiplied into the filter alpha would make the plain line's contour visibly lighter.
+        val line = "MMMM HHHH"
+        val raw = SpannableString("$line\n$line")
+        raw.setSpan(
+            ForegroundColorSpan(CaptionColor.WHITE.inkColor),
+            line.length + 1,
+            raw.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        val bmp = render(
+            CaptionStyle.MINIMAL,
+            cues = listOf(Cue.Builder().setText(raw).build()),
+            backgroundColor = Color.WHITE,
+            streamStyling = StreamStyling.AS_AUTHORED,
+        )
+
+        // White ink is invisible on the white background, so locate the rows by their dark contour.
+        val rows = (700 until 1000).filter { y ->
+            (600 until 1320 step 2).any { x -> Color.red(bmp.getPixel(x, y)) < 120 }
+        }
+        assertTrue("Expected Minimal contour pixels", rows.size > 20)
+        val mid = (rows.first() + rows.last()) / 2
+        fun darkest(yRange: IntRange): Int {
+            var minRed = 255
+            for (y in yRange) for (x in 600 until 1320) minRed = minOf(minRed, Color.red(bmp.getPixel(x, y)))
+            return minRed
+        }
+        val plain = darkest(rows.first()..mid)
+        val colored = darkest(mid + 1..rows.last())
+        assertTrue("Outline should reach a dark contour (plain=$plain)", plain < 90)
+        assertTrue(
+            "Minimal outline alpha must match on plain vs colored text (plain=$plain colored=$colored)",
+            abs(plain - colored) <= 6,
+        )
+    }
+
+    @Test
+    fun steppedPlateSnapSettlesWideningCascadesWithoutResidualSteps() {
+        // Rights widen by 15px per row with a 20px threshold: a fixed 2-pass snap leaves a step.
+        val lefts = floatArrayOf(60f, 45f, 30f, 15f, 0f)
+        val rights = floatArrayOf(100f, 115f, 130f, 145f, 160f)
+        snapPlateEdges(lefts, rights, 20f)
+        for (i in 0 until lefts.size - 1) {
+            val dl = abs(lefts[i] - lefts[i + 1])
+            val dr = abs(rights[i] - rights[i + 1])
+            assertTrue("Residual left step $dl at row $i", dl == 0f || dl >= 20f)
+            assertTrue("Residual right step $dr at row $i", dr == 0f || dr >= 20f)
+        }
+        // Snapping only ever widens.
+        assertTrue(lefts.first() <= 60f && rights.last() >= 160f)
     }
 
     @Test

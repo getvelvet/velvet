@@ -141,6 +141,34 @@ class CaptionNormalizerTest {
     }
 
     @Test
+    fun italicSfxAndSpeakerSpansFollowCinemaGold() {
+        val raw = SpannableString("[THUNDER]\nHALE: Stay low.\nWhispered")
+        val italicStart = raw.indexOf("Whispered")
+        raw.setSpan(StyleSpan(Typeface.ITALIC), italicStart, raw.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val reg = CaptionNormalizer().normalize(
+            listOf(Cue.Builder().setText(raw).build()),
+            CaptionSettings(color = CaptionColor.GOLD),
+        ).single()
+        val out = reg.text as Spanned
+        fun colorAt(substr: String): Int {
+            val start = out.toString().indexOf(substr)
+            return out.getSpans(start, start + substr.length, ForegroundColorSpan::class.java)
+                .single { out.getSpanStart(it) <= start && out.getSpanEnd(it) >= start + substr.length }
+                .foregroundColor
+        }
+        assertEquals(CaptionColor.GOLD.sfxInkColor, colorAt("[THUNDER]"))
+        assertEquals(CaptionColor.GOLD.speakerInkColor, colorAt("HALE:"))
+        assertEquals(CaptionColor.GOLD.italicInkColor, colorAt("Whispered"))
+        val whiteTones = setOf(
+            CaptionColor.WHITE.sfxInkColor,
+            CaptionColor.WHITE.speakerInkColor,
+            CaptionColor.WHITE.italicInkColor,
+        )
+        val all = out.getSpans(0, out.length, ForegroundColorSpan::class.java).map { it.foregroundColor }
+        assertTrue("Gold captions must not fall back to Crisp White tones", all.none { it in whiteTones })
+    }
+
+    @Test
     fun asAuthoredPreservesOriginalForegroundAndBackgroundColors() {
         val raw = SpannableString("Authored").apply {
             setSpan(ForegroundColorSpan(Color.GREEN), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)

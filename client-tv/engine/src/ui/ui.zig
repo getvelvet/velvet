@@ -1717,9 +1717,9 @@ pub const VelvetUi = struct {
             theme.COLOR_TRANSPARENT;
 
         const body_font = if (is_hc) theme.FONT_BOLD else theme.FONT_REGULAR;
-        const ink_col = if (app.stream_styling == .as_authored)
-            theme.rgba(244, 222, 122, 255)
-        else switch (app.subtitle_color) {
+        // Uncolored text takes the chosen Text color in both Velvet and As authored modes,
+        // matching Android (authored span colors only override where the stream sets them).
+        const ink_col = switch (app.subtitle_color) {
             .white => if (is_hc) theme.rgba(248, 248, 246, 255) else theme.rgba(246, 246, 244, 255),
             .ivory => if (is_hc) theme.COLOR_INK else theme.rgba(236, 230, 220, 255),
             .gold => if (is_hc) theme.rgba(248, 226, 148, 255) else theme.rgba(244, 216, 123, 255),
@@ -1812,7 +1812,7 @@ pub const VelvetUi = struct {
         close();
         space(1, 10);
         textWrap(
-            "Applies to selectable text tracks. Image tracks (PGS) and burned-in video subtitles keep their native look.",
+            "Applies to selectable text tracks. Image tracks (PGS) and burned-in video subtitles keep their native font and size.",
             theme.FONT_REGULAR,
             theme.SIZE_OPTICAL,
             theme.COLOR_PEWTER,
@@ -1852,11 +1852,11 @@ pub const VelvetUi = struct {
                 space(1, 24);
                 const eff = app.effectiveAudioOutput();
                 const path_label: []const u8 = if (!app.volume_leveling_enabled)
-                    "Raw bitstream passthrough"
+                    "Bitstream passthrough (when supported)"
                 else if (eff == .hdmi_earc)
-                    "Multichannel PCM · Linked leveling"
+                    "Multichannel PCM · Passthrough fallback"
                 else
-                    "2.0 PCM · Dialogue-aware downmix";
+                    "2.0 PCM · Dialogue downmix";
                 self.settingsSpecRow("Leveling", if (app.volume_leveling_enabled) "On · Even loudness" else "Off · Original dynamics", app.volume_leveling_enabled, 480.0);
                 self.settingsSpecRow("Audio path", path_label, false, 480.0);
                 growY();
@@ -3799,43 +3799,53 @@ pub const VelvetUi = struct {
             .subtitles => {
                 const pref_n = app.railPreferredSubCount();
                 const other_n = app.railOtherSubCount();
+                const caps_font = theme.tracked(theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, 0.12);
+                const note_font = theme.FONT_REGULAR;
+                const note_min: u16 = 18;
+                const row_gap: f32 = 18.0; // childGap 10 + 8px safety
+                // Right note. With no preferred tracks the eyebrow is already long and the Style
+                // tab states "Image track · fixed look" clearly, so that note is dropped here.
+                const right_note: ?[]const u8 = if (app.playback.unsupported_sub_count > 0)
+                    self.fmt("{d} unsupported", .{app.playback.unsupported_sub_count})
+                else if (style_status == .bitmap_limited and pref_n > 0)
+                    "Image track · fixed look"
+                else
+                    null;
+                var left_label: []const u8 = undefined;
+                var left_color = theme.fade(theme.COLOR_ACCENT, t);
                 if (app.playback.subtitle_tracks.len == 0) {
-                    const empty_eyebrow = if (!app.playback.tracks_hydrated)
+                    left_label = if (!app.playback.tracks_hydrated)
                         "SUBTITLE TRACKS"
                     else if (app.playback.unsupported_sub_count > 0)
                         "NO PLAYABLE TRACKS"
                     else
                         "EMBEDDED SUBTITLES";
-                    microCaps(empty_eyebrow, theme.fade(theme.COLOR_PEWTER, t));
+                    left_color = theme.fade(theme.COLOR_PEWTER, t);
                 } else if (pref_n > 0) {
                     var up_buf: [48]u8 = undefined;
                     const lang_raw = app.playback.preferredLangLabel();
                     const up_len = @min(lang_raw.len, up_buf.len);
                     for (0..up_len) |ci| up_buf[ci] = std.ascii.toUpper(lang_raw[ci]);
-                    microCaps(self.fmt("{s}  ·  {d}", .{ up_buf[0..up_len], pref_n }), theme.fade(theme.COLOR_ACCENT, t));
+                    left_label = self.fmt("{s}  ·  {d}", .{ up_buf[0..up_len], pref_n });
                 } else {
-                    microCaps(
-                        self.fmt("NO PREFERRED TRACKS  ·  {d} OTHER", .{other_n}),
-                        theme.fade(theme.COLOR_ACCENT, t),
-                    );
+                    left_label = self.fmt("NO PREFERRED TRACKS  ·  {d} OTHER", .{other_n});
+                    // Keep the note whole: drop the redundant "TRACKS" when both don't fit.
+                    if (right_note) |note| {
+                        const need = self.measure(left_label, caps_font, theme.SIZE_MICRO_CAPS) + row_gap +
+                            self.measure(note, note_font, note_min);
+                        if (need > inner_w) left_label = self.fmt("NO PREFERRED  ·  {d} OTHER", .{other_n});
+                    }
                 }
+                // Both sides are fitted so the header never exceeds the 528px row in any track mix.
+                const left_fit = self.fitText(left_label, caps_font, theme.SIZE_MICRO_CAPS, theme.SIZE_MICRO_CAPS, inner_w);
+                text(left_fit.s, caps_font, left_fit.size, left_color, 24);
                 growX();
-                if (app.playback.unsupported_sub_count > 0) {
-                    text(
-                        self.fmt("{d} unsupported", .{app.playback.unsupported_sub_count}),
-                        theme.FONT_REGULAR,
-                        theme.SIZE_OPTICAL,
-                        theme.fade(theme.COLOR_PEWTER, t),
-                        24,
-                    );
-                } else if (style_status == .bitmap_limited) {
-                    text(
-                        "Image track · fixed look",
-                        theme.FONT_REGULAR,
-                        theme.SIZE_OPTICAL,
-                        theme.fade(theme.COLOR_PEWTER, t),
-                        24,
-                    );
+                if (right_note) |note| {
+                    const budget = inner_w - self.measure(left_fit.s, caps_font, left_fit.size) - row_gap;
+                    if (budget >= 48.0) {
+                        const note_fit = self.fitText(note, note_font, theme.SIZE_OPTICAL, note_min, budget);
+                        text(note_fit.s, note_font, note_fit.size, theme.fade(theme.COLOR_PEWTER, t), 24);
+                    }
                 }
             },
             .audio => {

@@ -4,7 +4,8 @@
 Checks:
   1. Kotlin <-> Zig JNI export parity (VelvetNativeBridge.kt vs platform/jni.zig)
      plus optional `nm -D` ELF symbol verification on built libvelvet_engine.so files.
-  2. Kotlin <-> Zig enum code & wire parity (DpadAction, NavSound).
+  2. Kotlin <-> Zig enum code & wire parity (DpadAction, NavSound, CaptionStyle/SubtitleStyle,
+     CaptionColor/SubtitleColor including wire labels and the legacy "off" style alias).
   3. Toolchain version & SHA-256 pin agreement across Dockerfile, release.yml, ci.yml,
      client-tv/engine/build.zig, and client-tv/android/app/build.gradle.kts.
   4. Web Remote subsetted font byte budgets.
@@ -165,6 +166,50 @@ def check_enum_parity() -> None:
     print(f"  [ok] Enum parity: DpadAction ({len(kt_dpad)}), NavSound ({len(kt_nav)}) match Kotlin <-> Zig")
 
 
+def _zig_enum_block(types_zig: str, name: str) -> str:
+    m = re.search(rf"pub\s+const\s+{name}\s*=\s*enum\s*\{{(.*?)\n\}};", types_zig, re.S)
+    assert m, f"{name} not found in types.zig"
+    return m.group(1)
+
+
+def _zig_switch_strings(block: str, fn: str) -> dict[str, str]:
+    m = re.search(rf"pub\s+fn\s+{fn}\s*\([^)]*\)[^{{]*\{{(.*?)\n    \}}", block, re.S)
+    assert m, f"fn {fn} not found"
+    return dict(re.findall(r"\.([a-z0-9_]+)\s*=>\s*\"([^\"]*)\"", m.group(1)))
+
+
+def check_caption_enum_parity() -> None:
+    """Settings ride the wire as strings: Kotlin CaptionStyle/CaptionColor must accept exactly
+    what Zig SubtitleStyle/SubtitleColor emit, in the same order and with the same labels."""
+    cfg_kt = (ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/CaptionConfig.kt").read_text(encoding="utf-8")
+    types_zig = (ROOT / "client-tv/engine/src/core/types.zig").read_text(encoding="utf-8")
+    pairs = [("CaptionStyle", "SubtitleStyle"), ("CaptionColor", "SubtitleColor")]
+    for kt_name, zig_name in pairs:
+        kt_block = re.search(rf"enum\s+class\s+{kt_name}\b.*?\)\s*\{{(.*?)companion\s+object(.*?)\n\}}", cfg_kt, re.S)
+        assert kt_block, f"{kt_name} not found in CaptionConfig.kt"
+        kt_entries = re.findall(
+            r"\b[A-Z][A-Z0-9_]*\(\s*(?:wire\s*=\s*)?\"([^\"]+)\"\s*,\s*(?:label\s*=\s*)?\"([^\"]+)\"",
+            kt_block.group(1),
+        )
+        assert kt_entries, f"No entries parsed for {kt_name}"
+        zig_block = _zig_enum_block(types_zig, zig_name)
+        zig_tags = re.findall(r"^\s{4}([a-z0-9_]+),\s*$", zig_block, re.M)
+        zig_wire = _zig_switch_strings(zig_block, "wire")
+        zig_label = _zig_switch_strings(zig_block, "label")
+        zig_entries = [(zig_wire.get(t, f"<missing {t}>"), zig_label.get(t, f"<missing {t}>")) for t in zig_tags]
+        if kt_entries != zig_entries:
+            raise AssertionError(f"{kt_name}/{zig_name} mismatch: Kotlin={kt_entries} vs Zig={zig_entries}")
+        # Legacy aliases accepted by fromWire must match on both sides.
+        kt_alias = set(re.findall(r"\"([^\"]+)\"\s*->", kt_block.group(2)))
+        from_wire = re.search(r"pub\s+fn\s+fromWire.*?\n    \}", zig_block, re.S)
+        assert from_wire, f"{zig_name}.fromWire not found"
+        zig_accept = set(re.findall(r"std\.mem\.eql\(u8,\s*s,\s*\"([^\"]+)\"\)", from_wire.group(0)))
+        zig_alias = zig_accept - {w for w, _ in zig_entries}
+        if kt_alias != zig_alias:
+            raise AssertionError(f"{kt_name}/{zig_name} legacy alias mismatch: Kotlin={sorted(kt_alias)} vs Zig={sorted(zig_alias)}")
+    print("  [ok] Caption enum parity: CaptionStyle/SubtitleStyle and CaptionColor/SubtitleColor wire + labels match Kotlin <-> Zig")
+
+
 def extract_one(text: str, pattern: str, label: str) -> str:
     m = re.search(pattern, text)
     if not m:
@@ -264,6 +309,7 @@ def main() -> int:
     args = ap.parse_args()
     check_jni_parity([pathlib.Path(p) for p in args.so])
     check_enum_parity()
+    check_caption_enum_parity()
     check_toolchain_pins()
     check_web_font_budgets()
     check_goose_freshness()

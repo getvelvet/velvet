@@ -2,7 +2,7 @@
 
 Velvet renders subtitles and closed captions natively on Android Canvas through [`VelvetSubtitleView`](../client-tv/android/app/src/main/java/dev/bread/velvet/VelvetSubtitleView.kt) rather than letting Media3's stock `SubtitleView` paint raw neon CEA-608 boxes or trying to sample video through OpenGL.
 
-Because video decodes directly onto a zero-copy hardware `SurfaceView` to keep 4K HDR and Dolby Vision intact, nothing above that surface can sample video pixels for real backdrop blur. **Projection Glass** achieves the same calm, theater-room legibility cheaply: a smoked-espresso translucent glass plate with a top-lit 1 px warm ivory hairline, clipped outside-only drop shadow, HDR-safe warm ivory ink (`#ECE6DC` rather than blinding `#FFFFFF`), and a dynamic atmospheric bottom scrim that fades out when no cues are on screen.
+Because video decodes directly onto a zero-copy hardware `SurfaceView` to keep 4K HDR and Dolby Vision intact, nothing above that surface can sample video pixels for real backdrop blur. **Projection Glass** achieves the same calm, theater-room legibility cheaply: a smoked-espresso translucent glass plate with a top-lit 1 px warm ivory hairline, clipped outside-only drop shadow, HDR-safe ink that never hits blinding `#FFFFFF` (default Crisp White `#F6F6F4`, with Warm Ivory `#ECE6DC` and Cinema Gold `#F4D87B` options), and a dynamic atmospheric bottom scrim that fades out when no cues are on screen.
 
 ![Velvet TV Settings Subtitles tab showing live Projection Glass preview and appearance controls](images/settings-subtitles.webp)
 
@@ -24,6 +24,7 @@ Subtitle preferences live under **Settings → Subtitles** in the TV UI, persist
 | **Cinema** | `cinema` | No plate and no outline — floating text with a soft 3-pass halo over a deeper atmospheric bottom scrim |
 | **High Contrast** | `high_contrast` | Tight stepped basalt plate (`86%` alpha), stronger hairline border, bold ink, and `+4 px` text/line-height bump |
 
+- **Stepped plate edges (`Glass` / `High Contrast`):** adjacent row edges closer than `20 px` (`PLATE_STEP_SNAP`) snap outward to the wider row, repeated until stable (up to 8 passes), so even a steadily widening 4+ line cue has no sub-character jaggies; genuine steps of `20 px` or more keep their concave fillets.
 - **Plate opacity (`CaptionOpacity`, applies to `Glass`):** `Subtle` (`subtle`, `0.72×`), `Default` (`default`, `1.0×`), or `Solid` (`solid`, `1.32×`).
 - **Text color (`CaptionColor`):** `Crisp White` (`white`, default — `#F6F6F4`), `Warm Ivory` (`ivory` — `#ECE6DC`), or `Cinema Gold` (`gold` — `#F4D87B`).
 
@@ -41,7 +42,7 @@ Subtitle preferences live under **Settings → Subtitles** in the TV UI, persist
 
 - **`Velvet` (`velvet`, default)** — Runs cues through [`CaptionNormalizer`](../client-tv/android/app/src/main/java/dev/bread/velvet/CaptionNormalizer.kt) to strip gaudy embedded stream paint (neon CEA-608/708 colors, opaque per-line black boxes, monospace/size jumps) while keeping real semantic structure:
   - True italic font (`NotoSans-MediumItalic.ttf`) and bold weights (`NotoSans-Bold.ttf`).
-  - Speaker labels (`#E9DABB` Quiet Champagne), muted multi-speaker tinting (`#ECE6DC`, `#E9DABB`, `#C9D3D6`), and sound-effect / SDH styling (`#BDB6AB` slightly scaled down) — toggleable via **Speaker & SFX styling** (`sub_speaker_sfx`, on by default).
+  - Speaker labels (Quiet Champagne `#E9DABB`; `#FFF2C2` under Cinema Gold), muted multi-speaker tinting (the chosen Text color's ink, its speaker champagne, then cool `#C9D3D6`), italics in a softened tone of the Text color, and sound-effect / SDH styling (muted, slightly scaled down — `#C8C2B8` for Crisp White, `#BDB6AB` Warm Ivory, `#D8C68E` Cinema Gold) — toggleable via **Speaker & SFX styling** (`sub_speaker_sfx`, on by default).
   - CJK ruby annotations, line breaks, and top / bottom / positioned sign bands.
   - Bitmap subtitles (PGS / VobSub) tinted with a subtle warm-ivory `ColorMatrixColorFilter` so bright white Blu-ray bitmaps don't sear HDR scenes.
 - **`As authored` (`as_authored`)** — Preserves the stream's own colors, styling spans, and authored positions unchanged (useful for heavily styled anime ASS/SSA signs).
@@ -60,7 +61,7 @@ Captions never collide with the playback scrub bar, Projectionist Rail, or modal
 Projection Glass styles selectable text cues rendered by Velvet (`SRT`, `ASS`/`SSA`, `WebVTT`, `TTML`, `TX3G`, `CEA-608`/`708`, and online sidecar tracks). In a few stream conditions, real-time style changes cannot replace or restyle what appears on screen, and the Projectionist Rail (`Subtitles` & `Style` tabs) and **Settings → Subtitles** surface those limits plainly:
 
 - **Burned-in (hardcoded) video subtitles:** Common in anime fansubs and streaming web-rips where subtitles are encoded directly into the video pixels rather than carried as a separate track. No player can hide, move, or restyle burned-in text — turning subtitles **Off** or changing **Style** leaves them untouched, and enabling an online subtitle track renders above them rather than replacing them. Switching to a video source with selectable text tracks is required.
-- **Image-based / bitmap tracks (`PGS`, `DVB`):** Blu-ray and broadcast bitmap tracks deliver pre-rendered raster images (`cue.bitmap`) rather than text. **Style** (Glass / Cinema / High Contrast plate), **Plate opacity**, **Size**, and **Speaker & SFX styling** do not apply to bitmap tracks. Only **Position** (subtle vertical shift for bottom cues) and **Stream styling** (`Velvet` HDR-safe warm-ivory dimming vs. `As authored`) take effect. Picking a text track or searching online subtitles in the **Subtitles** tab unlocks full Projection Glass styling.
+- **Image-based / bitmap tracks (`PGS`, `DVB`):** Blu-ray and broadcast bitmap tracks deliver pre-rendered raster images (`cue.bitmap`) rather than text. **Style** (Minimal outline / Glass / Cinema / High Contrast plate), **Text color**, **Plate opacity**, **Size**, and **Speaker & SFX styling** do not apply to bitmap tracks. Only **Position** (subtle vertical shift for bottom cues) and **Stream styling** (`Velvet` HDR-safe warm-ivory dimming vs. `As authored`) take effect. Picking a text track or searching online subtitles in the **Subtitles** tab unlocks full Projection Glass styling.
 - **Unsupported embedded subtitle codecs:** Embedded tracks Media3 cannot decode (such as VobSub on Media3 1.4.1) are excluded from selection and counted as unsupported in the **Subtitles** tab.
 - **Subtitles turned Off:** Changing **Style** controls while subtitles are **Off** saves preferences for future text tracks without a live on-screen preview.
 

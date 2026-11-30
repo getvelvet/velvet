@@ -12,7 +12,7 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 
 - **[TV Client & Zig Engine](TV-CLIENT.md)** — Surface layering, build-time pre-baked font atlas, GLES 3.0 compiled shader binary cache, headless EGL simulator, and Android cross-compilation.
 - **[Android TV / Fire TV Shell & JNI Contract](../client-tv/android/README.md)** — Zero-GMS Kotlin + Media3 host, exact JNI symbol/command contract, texture prefetch budgets, remote keys, network guards, and hardware verification checklist.
-- **[Projection Glass Subtitles](SUBTITLES.md)** — Native Canvas subtitle renderer, Settings appearance controls (`Glass`, `Cinema`, `High Contrast`, `No background`), `CaptionNormalizer`, and playback OSD safe-rect coordination.
+- **[Projection Glass Subtitles](SUBTITLES.md)** — Native Canvas subtitle renderer, Settings appearance controls (`Minimal`, `Glass`, `Cinema`, `High Contrast`, plus Text color), `CaptionNormalizer`, and playback OSD safe-rect coordination.
 - **[Phone Pairing & Web Remote](REMOTE-AND-PAIRING.md)** — Pure-Zig QR modal and 6-digit pair code in TV Settings, the self-hosted `/remote` PWA, haptics, and optional `require_auth` Bearer token exchange.
 
 ## Operations & brand
