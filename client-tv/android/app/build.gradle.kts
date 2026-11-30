@@ -37,14 +37,14 @@ val repoRoot = rootProject.layout.projectDirectory.dir("../..")
 
 android {
     namespace = "dev.bread.velvet"
-    compileSdk = 34
-    buildToolsVersion = "34.0.0"
+    compileSdk = 35
+    buildToolsVersion = "35.0.0"
     ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "dev.bread.velvet"
         minSdk = 28
-        targetSdk = 34
+        targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
         buildConfigField("String", "DEFAULT_BRAIN_URL", "\"$defaultBrainUrl\"")
@@ -112,16 +112,16 @@ configurations.configureEach {
 }
 
 dependencies {
-    val media3 = "1.4.1" // newest line that still builds against compileSdk 34
+    val media3 = "1.6.1" // newest 1.6.x line on compileSdk 35 / AGP 8.7.3
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
     // OkHttpDataSource: the player's HTTP goes through PlaybackHttp's DNS and redirect guards.
     implementation("androidx.media3:media3-datasource-okhttp:$media3")
-    implementation("androidx.media3:media3-ui:$media3") // AspectRatioFrameLayout + SubtitleView
+    implementation("androidx.media3:media3-ui:$media3") // AspectRatioFrameLayout
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303") // android.jar ships stubs only
-    testImplementation("org.robolectric:robolectric:4.13")
+    testImplementation("org.robolectric:robolectric:4.14.1")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }

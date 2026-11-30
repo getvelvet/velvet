@@ -327,7 +327,7 @@ object TrackCatalog {
         return sb.toString().trim()
     }
 
-    /** Detects subtitle format checking BOTH [sampleMimeType] and [codecs] (Media3 1.4 `application/x-media3-cues`). */
+    /** Detects subtitle format checking BOTH [sampleMimeType] and [codecs] (Media3 1.4+ `application/x-media3-cues`). */
     fun subtitleFormat(sampleMimeType: String?, codecs: String?): Pair<String, Boolean> {
         val effective = when {
             sampleMimeType.equals("application/x-media3-cues", ignoreCase = true) && !codecs.isNullOrBlank() -> codecs
