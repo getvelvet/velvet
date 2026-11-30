@@ -2025,14 +2025,14 @@ class MainActivity :
         }
         val target = clearLocalProgress(mediaId)
         invalidateInFlightHistoryFeed()
-        val cueMatches = resumePromptCanonicalKey == resolved.canonicalKey ||
-            preparedPlay?.key?.let { MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey } == true ||
+        val preparedMatches = preparedPlay?.key?.let { MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey } == true ||
             prepareInFlightKey?.let { MediaIds.canonicalTitleKey(it.mediaId) == resolved.canonicalKey } == true
+        val cueMatches = resumePromptCanonicalKey == resolved.canonicalKey || preparedMatches
         if (cueMatches) {
-            if (pendingPreparedAttach != null && playPending) {
+            if (preparedMatches && pendingPreparedAttach != null && playPending) {
                 cancelPendingPlay()
             }
-            clearPreparedPlay()
+            if (preparedMatches) clearPreparedPlay()
             if (resumePromptOpen || resumePromptCanonicalKey == resolved.canonicalKey) {
                 closeResumePromptOverlay(evenIfUntracked = true)
             }
@@ -3054,7 +3054,10 @@ class MainActivity :
         playbackOverlayPostEpisode = command.postEpisodeActive
         val cueClosedByEngine = resumePromptOpen && !command.resumePromptOpen
         resumePromptOpen = command.resumePromptOpen
-        if (!command.resumePromptOpen) resumePromptCanonicalKey = null
+        // Do not clear resumePromptCanonicalKey here: when a remote launch replaces an open Cue,
+        // the old Cue's queued close event arrives after the replacement Cue has recorded its key,
+        // and the subsequent open event only restores resumePromptOpen. CLOSE_RESUME_PROMPT is an
+        // idempotent no-op in Zig if the Cue is already closed.
         // The Cue stood in for the pending-play notice; once it times out the wait needs one again.
         if (cueClosedByEngine && playPending) showNotice("Finding the best stream…", persist = true)
         if (openedTray && playback.mode == VelvetPlaybackController.Mode.MEDIA) {

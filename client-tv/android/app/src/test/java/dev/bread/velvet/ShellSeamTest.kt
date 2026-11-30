@@ -1839,6 +1839,51 @@ class ShellSeamTest {
         assertEquals(0, JSONObject(engine.feeds.single().first).getJSONArray("items").length())
     }
 
+    @Test
+    fun replacementCueKeepsCanonicalKeyAcrossQueuedCloseForHistoryRemoval() {
+        await("websocket open") { serverSocket != null }
+        val homeWithTwo = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
+            {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"First","runtime_mins":120,
+             "progress":{"position_secs":900.0,"duration_secs":7200.0,"percent":12.5,"watched":false}},
+            {"id":"movie:9002","ids":{"tmdb":9002},"kind":"movie","title":"Second","runtime_mins":120,
+             "progress":{"position_secs":1200.0,"duration_secs":7200.0,"percent":16.6,"watched":false}}
+        ]}]}"""
+        activity.onHome(homeWithTwo, JSONObject(homeWithTwo), false)
+        // Speculative resolve fails so neither preparedPlay nor prepareInFlightKey identifies the Cue.
+        resolveReply = { MockResponse().setResponseCode(500).setBody("""{"error":"upstream failed"}""") }
+        engine.resumePrompts.clear()
+
+        // 1. Open Cue A via remote launch.
+        requests.clear()
+        activity.onRemoteCommand(RemoteCommand.PlayMedia("movie:9001", null, null, null))
+        await("Cue A opened") {
+            engine.resumePrompts.any { it.optString("media_id") == "movie:9001" } &&
+                requests.any { it.first == "POST /api/v1/streams/resolve" }
+        }
+        command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false,"resume_prompt_open":true}""")
+
+        // 2. Replace Cue A with Cue B via remote launch.
+        engine.resumePrompts.clear()
+        requests.clear()
+        activity.onRemoteCommand(RemoteCommand.PlayMedia("movie:9002", null, null, null))
+        await("Cue B opened and speculative resolve failed") {
+            engine.resumePrompts.any { it.optString("media_id") == "movie:9002" } &&
+                requests.any { it.first == "POST /api/v1/streams/resolve" }
+        }
+        settle()
+
+        // 3. Old Cue A's queued close arrives, followed by Cue B's queued open.
+        command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false,"resume_prompt_open":false}""")
+        command("""{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false,"resume_prompt_open":true}""")
+
+        // 4. External history_removed for movie:9002 MUST still close Cue B.
+        engine.resumePrompts.clear()
+        serverSocket!!.send("""{"type":"history_removed","media_id":"movie:9002"}""")
+        await("Cue B closed after history removal") {
+            engine.resumePrompts.any { it.optBoolean("close", false) }
+        }
+    }
+
     private companion object {
         const val HOME = """{"brain_name":"b","rails":[{"id":"popular","section":"movies","title":"Popular","items":[]}]}"""
         const val SERIES = """{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show"},
