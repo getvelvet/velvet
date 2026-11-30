@@ -1129,6 +1129,13 @@ class MainActivity :
         }
 
         if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            if (playback.isHoldingMediaForFallback) {
+                if (action == DpadAction.BACK) {
+                    stopEverything()
+                    showNotice("Cancelled")
+                }
+                return
+            }
             when {
                 action == DpadAction.PLAY_PAUSE && resumePromptOpen && view != null -> {
                     view.sendDpad(action)
@@ -1254,6 +1261,7 @@ class MainActivity :
         val forcedWatched = forcedWatchedSession
         finishPendingPlay()
         forcedWatchedSession = forcedWatched
+        releaseHeldFallbackPlayback()
     }
 
     private fun finishPendingPlay() {
@@ -2102,14 +2110,9 @@ class MainActivity :
             StreamPayloads.findCandidate(response, null, streamId)
         } else {
             val primary = response.optJSONObject("auto_play")
-            val primaryId = primary?.str("id")
             val all = response.optJSONArray("candidates")?.objects().orEmpty()
-            val seen = HashSet<String>()
-            if (primaryId != null) seen.add(primaryId)
-            for (cand in all) {
-                if (autoPlayFallbacks.size >= MAX_AUTO_FALLBACKS) break
-                val id = cand.str("id") ?: continue
-                if (seen.add(id)) autoPlayFallbacks.addLast(cand)
+            for (cand in StreamPayloads.selectAutoPlayFallbacks(primary, all, MAX_AUTO_FALLBACKS)) {
+                autoPlayFallbacks.addLast(cand)
             }
             autoPlayContext = context
             autoPlayStartSecs = startSecs
@@ -2307,6 +2310,7 @@ class MainActivity :
             if (!startPlayback(session, startAtSecs) && !tryNextAutoFallback(generation)) {
                 finishPendingPlay()
                 closeResumePromptOverlay()
+                releaseHeldFallbackPlayback()
                 showNotice(BLOCKED_SOURCE)
             }
         }
@@ -2330,6 +2334,7 @@ class MainActivity :
             } else if (!tryNextAutoFallback(generation)) {
                 finishPendingPlay()
                 closeResumePromptOverlay()
+                releaseHeldFallbackPlayback()
                 showNotice("Could not open that source: ${result.exceptionOrNull()?.message ?: "no playable URL"}")
             }
         }
@@ -2853,14 +2858,37 @@ class MainActivity :
             pushPlaybackQueueJson(queue, durationSecs)
             requestQueueOverlayArt(queue)
         } else if (!ended && !replacingEpisodePlayback) {
-            playbackQueue = null
-            playbackQueueGeneration++
-            playbackOverlayTrayOpen = false
-            playbackOverlayUpNext = false
-            playbackOverlayPostEpisode = false
-            engine?.setPlaybackOverlayNeedsArt(false)
-            engine?.setPlaybackQueueJson(PlaybackSeriesQueue.INACTIVE_JSON)
+            clearPlaybackQueueOverlay()
         }
+    }
+
+    private fun clearPlaybackQueueOverlay() {
+        playbackQueue = null
+        playbackQueueGeneration++
+        playbackOverlayTrayOpen = false
+        playbackOverlayUpNext = false
+        playbackOverlayPostEpisode = false
+        engine?.setPlaybackOverlayNeedsArt(false)
+        engine?.setPlaybackQueueJson(PlaybackSeriesQueue.INACTIVE_JSON)
+    }
+
+    private fun releaseHeldFallbackPlayback() {
+        if (!playback.isHoldingMediaForFallback) return
+        playback.stop()
+        if (!replacingEpisodePlayback) clearPlaybackQueueOverlay()
+    }
+
+    override fun canFallbackFromMediaError(): Boolean {
+        if (playGeneration != autoPlayFallbackGen || autoPlayContext == null || autoPlayFallbacks.isEmpty()) {
+            return false
+        }
+        val snap = playback.snapshot()
+        val sess = snap.session
+        if (sess != null && snap.durationSecs > 0.0 && snap.positionSecs >= 5.0) {
+            autoPlayStartSecs = maxOf(autoPlayStartSecs, snap.positionSecs)
+            reportProgress(sess, snap.positionSecs, snap.durationSecs, ended = false, refreshAfter = false)
+        }
+        return true
     }
 
     override fun onTrailerFinished() = endTrailer()
@@ -2874,6 +2902,7 @@ class MainActivity :
             if (tryNextAutoFallback(playGeneration)) return
             finishPendingPlay()
             closeResumePromptOverlay()
+            releaseHeldFallbackPlayback()
             showNotice("Playback failed ($message). Hold OK for other sources.")
         }
     }

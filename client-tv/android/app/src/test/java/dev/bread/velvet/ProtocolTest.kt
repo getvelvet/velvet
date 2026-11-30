@@ -262,4 +262,33 @@ class ProtocolTest {
         val blankFilename = ctx.subtitleSearchRequest(listOf("en"), "   ")
         assertTrue(!blankFilename.has("filename"))
     }
+
+    @Test
+    fun selectAutoPlayFallbacksDeduplicatesByContentHashAndDirectUrl() {
+        val primary = JSONObject(
+            """{"id":"torz:aaaa","info_hash":"aaaa","debrid_provider":"premiumize"}""",
+        )
+        val candidates = listOf(
+            primary,
+            // Same torrent hash + debrid provider from another scraper (with file_idx): must be skipped.
+            JSONObject("""{"id":"torrentio:aaaa:0","info_hash":"AAAA","file_idx":0,"debrid_provider":"premiumize"}"""),
+            // Unique torrent hash #2.
+            JSONObject("""{"id":"torz:bbbb","info_hash":"bbbb","debrid_provider":"premiumize"}"""),
+            // Duplicate of #2 from torrentio: must be skipped.
+            JSONObject("""{"id":"torrentio:bbbb:0","info_hash":"bbbb","file_idx":0,"debrid_provider":"premiumize"}"""),
+            // Same hash as primary on a DIFFERENT debrid provider: valid CDN failover, keep.
+            JSONObject("""{"id":"torz:aaaa:rd","info_hash":"aaaa","debrid_provider":"realdebrid"}"""),
+            // Direct URL candidate + duplicate direct URL under a different id.
+            JSONObject("""{"id":"direct-1","direct_url":"https://cdn.example/video.mkv"}"""),
+            JSONObject("""{"id":"direct-2","direct_url":"https://cdn.example/video.mkv"}"""),
+            // Extra unique candidate beyond maxFallbacks=3.
+            JSONObject("""{"id":"torz:cccc","info_hash":"cccc","debrid_provider":"premiumize"}"""),
+        )
+
+        val picked = StreamPayloads.selectAutoPlayFallbacks(primary, candidates, maxFallbacks = 3)
+        assertEquals(
+            listOf("torz:bbbb", "torz:aaaa:rd", "direct-1"),
+            picked.map { it.getString("id") },
+        )
+    }
 }

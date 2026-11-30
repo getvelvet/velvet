@@ -6,6 +6,7 @@ import org.json.JSONObject
 import java.time.Instant
 import java.time.format.DateTimeParseException
 import java.time.temporal.ChronoUnit
+import java.util.Locale
 import kotlin.math.roundToInt
 
 // Pure wire-format helpers (no Android types, so they run in JVM unit tests).
@@ -664,6 +665,56 @@ object StreamPayloads {
         listOf("url", "direct_url", "stream_url")
             .firstNotNullOfOrNull { response.str(it) }
             ?.takeIf { BrainUrls.isHttp(it) }
+
+    /**
+     * Picks up to [maxFallbacks] ranked fallback candidates after [primary], skipping duplicates
+     * that resolve to the same stream (matching `id`, `direct_url`, or `(info_hash, debrid_provider)`).
+     * Different scrapers (`torz`, `torrentio`, `comet`) routinely return the exact same torrent hash
+     * under different candidate IDs (and with or without `file_idx`), so deduplicating only by `id`
+     * wastes fallback attempts retrying the same failing file.
+     */
+    fun selectAutoPlayFallbacks(
+        primary: JSONObject?,
+        candidates: List<JSONObject>,
+        maxFallbacks: Int,
+    ): List<JSONObject> {
+        if (maxFallbacks <= 0) return emptyList()
+        val seenIds = HashSet<String>()
+        val seenUrls = HashSet<String>()
+        val seenHashes = HashSet<String>()
+
+        fun contentHashKey(candidate: JSONObject): String? {
+            val hash = candidate.str("info_hash")?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+                ?: return null
+            val debrid = candidate.str("debrid_provider")?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            return "$debrid:$hash"
+        }
+
+        fun directUrlKey(candidate: JSONObject): String? =
+            candidate.str("direct_url")?.trim()?.takeIf { it.isNotEmpty() }
+
+        fun record(candidate: JSONObject) {
+            candidate.str("id")?.let { seenIds.add(it) }
+            directUrlKey(candidate)?.let { seenUrls.add(it) }
+            contentHashKey(candidate)?.let { seenHashes.add(it) }
+        }
+
+        if (primary != null) record(primary)
+
+        val picked = ArrayList<JSONObject>(maxFallbacks)
+        for (candidate in candidates) {
+            if (picked.size >= maxFallbacks) break
+            val id = candidate.str("id") ?: continue
+            val url = directUrlKey(candidate)
+            val hashKey = contentHashKey(candidate)
+            if (id in seenIds || (url != null && url in seenUrls) || (hashKey != null && hashKey in seenHashes)) {
+                continue
+            }
+            record(candidate)
+            picked.add(candidate)
+        }
+        return picked
+    }
 
     /**
      * Best available release filename for subtitle matching: prefers the debrid-resolved file
