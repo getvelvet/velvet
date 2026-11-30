@@ -231,7 +231,7 @@ pub const AppState = struct {
     screen_mode: types.ScreenMode = .browse,
     section: types.Section = .movies,
     tab: types.FilterTab = .continue_watching,
-    focus_zone: types.FocusZone = .content_grid,
+    focus_zone: types.FocusZone = .top_tabs,
     focused_item_idx: usize = 0,
 
     // Collapsible left drawer (240ms in / 180ms out)
@@ -240,6 +240,7 @@ pub const AppState = struct {
 
     // Data from Velvet Brain
     home: ?types.HomeSnapshot = null,
+    initial_home_loaded: bool = false,
     feed: ?types.HomeRail = null, // active paginated feed (id = feed key)
     feed_page: u32 = 0,
     feed_has_more: bool = false,
@@ -551,11 +552,23 @@ pub const AppState = struct {
                 }
             }
         }
+        const first_home = !self.initial_home_loaded;
+        self.initial_home_loaded = true;
+        if (first_home and self.screen_mode == .browse and !self.drawer.open and
+            !self.playback.active and !self.source_picker.open and !self.pairing.open and
+            self.section == .movies and self.tab == .continue_watching and
+            self.focus_zone == .top_tabs and self.gridCount() > 0)
+        {
+            self.focus_zone = .content_grid;
+        }
         self.clampSelection();
+        self.ensureValidBrowseFocus();
+        if (self.section == .search and self.focus_zone == .search_results and self.gridCount() == 0) {
+            // Results replaced: leave an emptied results grid.
+            self.focus_zone = .search_keyboard;
+        }
         self.syncFocusTargets(false);
         if (self.section == .search) {
-            // Results replaced: snap scroll to the new grid, and leave an emptied results grid.
-            if (self.focus_zone == .search_results and self.gridCount() == 0) self.focus_zone = .search_keyboard;
             self.snapGridScroll();
         }
     }
@@ -650,6 +663,7 @@ pub const AppState = struct {
         self.feed_has_more = page.has_more;
         self.feed_loading = false;
         self.clampSelection();
+        self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
         self.snapGridScroll(); // dataset replaced: never animate from a deep scroll into a short grid
     }
@@ -852,6 +866,7 @@ pub const AppState = struct {
                     self.closeSourcePicker();
                 }
                 self.focus_zone = self.playback_return_zone;
+                self.ensureValidBrowseFocus();
             }
         }
         self.syncCaptionSafeRect();
@@ -901,6 +916,7 @@ pub const AppState = struct {
         self.playback_stop_pending_secs = 0.0;
         self.osd_alpha.setTarget(0.0, self.reduced_motion);
         self.focus_zone = self.playback_return_zone;
+        self.ensureValidBrowseFocus();
         self.syncCaptionSafeRect();
     }
 
@@ -1320,6 +1336,7 @@ pub const AppState = struct {
         self.tab = .continue_watching;
         self.focus_zone = .content_grid;
         self.focused_item_idx = 0;
+        self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
         self.syncCaptionSafeRect();
     }
@@ -1340,12 +1357,26 @@ pub const AppState = struct {
         self.drawer.set(false, self.reduced_motion);
         self.focus_zone = self.sectionHomeZone();
         self.clampSelection();
+        self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
         self.syncCaptionSafeRect();
     }
 
     fn sectionHomeZone(self: *const AppState) types.FocusZone {
-        return if (self.section == .search) .search_keyboard else .content_grid;
+        return switch (self.section) {
+            .search => .search_keyboard,
+            .settings => .content_grid,
+            .movies, .tv_shows, .anime => .top_tabs,
+        };
+    }
+
+    /// Never leave focus stranded inside an empty browsable grid (no cards = no focus indicator).
+    fn ensureValidBrowseFocus(self: *AppState) void {
+        if (self.screen_mode != .browse or self.drawer.open or self.playback.active or
+            self.source_picker.open or self.pairing.open) return;
+        if (self.section.isBrowsable() and self.focus_zone == .content_grid and self.gridCount() == 0) {
+            self.focus_zone = if (self.tab.hasCategoryStrip()) .category_strip else .top_tabs;
+        }
     }
 
     fn handleDrawerDpad(self: *AppState, action: types.DpadAction) void {
@@ -1410,9 +1441,12 @@ pub const AppState = struct {
             .down, .select => {
                 if (self.tab.hasCategoryStrip()) {
                     self.focus_zone = .category_strip;
-                } else {
+                } else if (self.gridCount() > 0) {
                     self.focus_zone = .content_grid;
                     self.clampSelection();
+                } else {
+                    self.maybeLoadMore();
+                    self.retryFeedIfMissing();
                 }
                 self.syncFocusTargets(false);
             },
@@ -1445,8 +1479,13 @@ pub const AppState = struct {
                 self.syncFocusTargets(false);
             },
             .down, .select => {
-                self.focus_zone = .content_grid;
-                self.clampSelection();
+                if (self.gridCount() > 0) {
+                    self.focus_zone = .content_grid;
+                    self.clampSelection();
+                } else {
+                    self.maybeLoadMore();
+                    self.retryFeedIfMissing();
+                }
                 self.syncFocusTargets(false);
             },
             .long_select => self.openDrawer(),
@@ -1931,6 +1970,7 @@ pub const AppState = struct {
             var z = self.pairing.return_zone;
             if (z == .pairing_modal or z == .source_picker or z == .playback_osd) z = self.sectionHomeZone();
             self.focus_zone = z;
+            self.ensureValidBrowseFocus();
         }
         self.syncCaptionSafeRect();
     }
@@ -2131,6 +2171,7 @@ pub const AppState = struct {
         self.screen_mode = .browse;
         self.focus_zone = self.detail_return_zone;
         self.clampSelection();
+        self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
     }
 
@@ -2255,6 +2296,7 @@ pub const AppState = struct {
             self.focus_zone = self.series_return_zone;
         }
         self.clampSelection();
+        self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
     }
 
@@ -2555,6 +2597,7 @@ pub const AppState = struct {
             if (z == .playback_osd or z == .source_picker) z = self.playback_return_zone;
             if (z == .playback_osd or z == .source_picker) z = self.sectionHomeZone();
             self.focus_zone = z;
+            self.ensureValidBrowseFocus();
         }
         self.syncCaptionSafeRect();
     }

@@ -327,20 +327,21 @@ test "Continue Watching filters by drawer section and poster grid scrolls one ro
     try std.testing.expectEqual(types.FilterTab.continue_watching, app.tab);
     try std.testing.expectEqualStrings("continue-movies", app.activeRail().?.id);
 
-    // Left from column 0 opens the drawer; Down + OK picks TV Shows and restores the grid.
+    // Left from column 0 opens the drawer; Down + OK picks TV Shows and lands on top tabs.
     app.onDpad(.left);
     try std.testing.expectEqual(types.FocusZone.drawer, app.focus_zone);
     app.onDpad(.down);
     app.onDpad(.select);
     try std.testing.expectEqual(types.Section.tv_shows, app.section);
-    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
     try std.testing.expectEqualStrings("continue-tv", app.activeRail().?.id);
 
-    // Anime has its own (empty) Continue Watching
+    // Anime has its own (empty) Continue Watching and also lands on top tabs.
     app.onDpad(.left);
     app.onDpad(.down);
     app.onDpad(.select);
     try std.testing.expectEqual(types.Section.anime, app.section);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
     try std.testing.expectEqualStrings("continue-anime", app.activeRail().?.id);
     try std.testing.expectEqual(@as(usize, 0), app.activeRail().?.items.len);
 
@@ -350,7 +351,7 @@ test "Continue Watching filters by drawer section and poster grid scrolls one ro
     app.onDpad(.up);
     app.onDpad(.select);
     try std.testing.expectEqual(types.Section.movies, app.section);
-    app.onDpad(.up); // top tabs
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
     app.onDpad(.right); // trending
     app.onDpad(.down); // grid row 0
     drainCmds(&app);
@@ -382,26 +383,27 @@ test "drawer slides 240ms in / 180ms out and Right, Back, MENU all close or open
     app.update(0.07);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), app.drawerT(), 0.0001);
 
-    // Right closes, focus returns to the grid, slides out within 180ms
+    // Right closes, focus lands on top tabs (category-first), slides out within 180ms
     app.onDpad(.right);
     try std.testing.expect(!app.drawerOpen());
-    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
     app.update(0.09);
     try std.testing.expect(app.drawerT() > 0.0);
     app.update(0.095);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.drawerT(), 0.0001);
 
-    // Left from the first tab opens it; Back closes it
+    // Down enters the grid; Up returns to top tabs; Left from first tab opens it; Back closes to top tabs
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     app.onDpad(.up);
     try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
     app.onDpad(.left);
     try std.testing.expect(app.drawerOpen());
     app.onDpad(.back);
     try std.testing.expect(!app.drawerOpen());
-    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
 
     // MENU (mapped to long_select by the shell) on the tab bar opens it
-    app.onDpad(.up);
     app.onDpad(.long_select);
     try std.testing.expect(app.drawerOpen());
 
@@ -523,7 +525,7 @@ test "series detail, season switching, and episode playback commands" {
     app.onDpad(.left);
     app.onDpad(.down);
     app.onDpad(.select);
-    app.onDpad(.up);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
     app.onDpad(.right);
     drainCmds(&app);
     const tv_feed = try feedJson(alloc, "trending_tv", 1, false, 105248, 1, "series");
@@ -624,6 +626,9 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     app.onDpad(.down);
     app.onDpad(.select);
     drainCmds(&app);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     app.onDpad(.select);
     try expectCmd(&app, "{\"cmd\":\"play_media\",\"media_id\":\"series:105248\",\"season\":2,\"episode\":1}");
     app.onDpad(.long_select);
@@ -930,8 +935,7 @@ test "episode expansion tracks absolute rows beyond 64 (no aliasing for long sea
     try app.setHomeJson(MULTI_SECTION_JSON);
     app.onDpad(.left);
     app.onDpad(.down);
-    app.onDpad(.select); // TV Shows
-    app.onDpad(.up);
+    app.onDpad(.select); // TV Shows (lands on top_tabs)
     app.onDpad(.right); // Trending
     drainCmds(&app);
     const tv_feed = try feedJson(alloc, "trending_tv", 1, false, 37854, 1, "series");
@@ -985,9 +989,8 @@ test "dropped feed / series replies never deadlock paging or the episode pane" {
     try app2.setHomeJson(MULTI_SECTION_JSON);
     app2.onDpad(.left);
     app2.onDpad(.down);
-    app2.onDpad(.select);
-    app2.onDpad(.up);
-    app2.onDpad(.right);
+    app2.onDpad(.select); // TV Shows (lands on top_tabs)
+    app2.onDpad(.right); // Trending
     drainCmds(&app2);
     const tv_feed = try feedJson(alloc, "trending_tv", 1, false, 105248, 1, "series");
     defer alloc.free(tv_feed);
@@ -1738,6 +1741,210 @@ test "trailer key opens framed Detail cinema trailer stage unmuted and restores 
     app.onDpad(.back);
     try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
     try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
+}
+
+test "exiting drawer lands on top tabs across Movies, TV Shows, and Anime (category-first)" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+
+    // Boot with populated Movies Continue Watching starts in the grid.
+    try std.testing.expectEqual(types.Section.movies, app.section);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Movies: exiting drawer with Select, Right, or Back lands on top_tabs.
+    app.onDpad(.left);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    app.onDpad(.left);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    app.onDpad(.down);
+    app.onDpad(.left);
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // TV Shows: Select and Right both land on top_tabs.
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.tv_shows, app.section);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    app.onDpad(.left);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // Anime: lands on top_tabs.
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.anime, app.section);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // Search -> search_keyboard; Settings -> content_grid.
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.search, app.section);
+    try std.testing.expectEqual(types.FocusZone.search_keyboard, app.focus_zone);
+
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.settings, app.section);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+}
+
+test "empty Continue Watching and empty category grids keep focus on visible controls with sound feedback" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+
+    // Move to Anime where Continue Watching is empty.
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.anime, app.section);
+    try std.testing.expectEqual(types.FilterTab.continue_watching, app.tab);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 0), app.gridCount());
+    _ = app.pollNavSound();
+    drainCmds(&app);
+
+    // Down / Select into an empty Continue Watching grid stays anchored on top_tabs and emits no move sound.
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
+
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
+
+    // Right moves visibly to Trending and plays the navigation cue.
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.FilterTab.trending, app.tab);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
+    try expectCmd(&app, "\"feed\":\"trending_anime\"");
+
+    // Genres -> Down enters the category strip.
+    app.onDpad(.right); // popular
+    app.onDpad(.right); // genres
+    try std.testing.expectEqual(types.FilterTab.genres, app.tab);
+    drainCmds(&app);
+    _ = app.pollNavSound();
+
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
+
+    // Pending genre feed: Down/Select stay on category_strip without a bogus move sound.
+    try std.testing.expect(app.feedPendingForCurrent());
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
+
+    // Failed genre feed: Down retries load_feed while keeping focus on category_strip.
+    app.onFeedFailed();
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    try expectCmd(&app, "\"cmd\":\"load_feed\"");
+
+    // Empty genre feed: Down/Select stay on category_strip and emit no move sound.
+    const empty_genre = try feedJson(alloc, app.pendingFeedKey(), 1, false, 0, 0, "anime");
+    defer alloc.free(empty_genre);
+    try app.setFeedJson(empty_genre, false);
+    try std.testing.expectEqual(@as(usize, 0), app.gridCount());
+    _ = app.pollNavSound();
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+
+    // Switching category and receiving items allows Down to enter the grid.
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
+    const pop_genre = try feedJson(alloc, app.pendingFeedKey(), 1, false, 1, 2, "anime");
+    defer alloc.free(pop_genre);
+    try app.setFeedJson(pop_genre, false);
+    drainCmds(&app);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
+}
+
+test "empty Continue Watching at boot, on background refresh, on goHome, and after playback never strands focus" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Before home arrives, focus starts visibly on top_tabs.
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    const empty_home =
+        \\{"brain_name":"b","rails":[{"id":"continue-movies","section":"movies","title":"Continue Watching","card_style":"landscape","items":[]}]}
+    ;
+    const populated_home =
+        \\{"brain_name":"b","rails":[{"id":"continue-movies","section":"movies","title":"Continue Watching","card_style":"landscape","items":[
+        \\ {"id":"movie:1","ids":{"tmdb":1},"kind":"movie","title":"One","overview":"","progress":{"position_secs":600,"duration_secs":6000,"percent":10.0,"watched":false}}
+        \\]}]}
+    ;
+
+    // Empty Continue Watching on initial home keeps focus on top_tabs.
+    try app.setHomeJson(empty_home);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // A later background refresh that populates Continue Watching must not steal focus off top_tabs.
+    try app.setHomeJson(populated_home);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // Enter grid, then a background refresh clears Continue Watching -> focus returns to top_tabs.
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    try app.setHomeJson(empty_home);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // goHome() stays on top_tabs when Continue Watching is empty, and lands on content_grid when populated.
+    app.onDpad(.home);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    try app.setHomeJson(populated_home);
+    app.onDpad(.home);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Finishing playback after the last Continue Watching item disappears returns focus to top_tabs.
+    app.setPlaybackState(true, false, 100.0, 6000.0, "One", "4K");
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try app.setHomeJson(empty_home);
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // Same guard for stopPlayback via double Back, and for Detail / Source Picker exits over an emptied grid.
+    try app.setHomeJson(populated_home);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    app.setPlaybackState(true, false, 100.0, 6000.0, "One", "4K");
+    try app.setHomeJson(empty_home);
+    app.onDpad(.back); // dismiss OSD
+    app.onDpad(.back); // stop playback
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    try app.setHomeJson(populated_home);
+    app.onDpad(.down);
+    app.onDpad(.long_select); // detail
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try app.setHomeJson(empty_home);
+    app.onDpad(.back); // close detail
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
 }
 
 test "shared velvet-proto contract goldens parse cleanly" {
