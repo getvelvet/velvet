@@ -83,6 +83,8 @@ class VelvetPlaybackController(
         val session: Session?,
         /** True once the first video frame of the current item is on screen. */
         val videoVisible: Boolean,
+        /** False for live or otherwise unseekable items, so no Skip Intro is offered. */
+        val seekable: Boolean = true,
     )
 
     interface Listener {
@@ -502,6 +504,8 @@ class VelvetPlaybackController(
             badge = if (mode == Mode.MEDIA) session?.badge ?: fallbackBadge else "",
             session = session,
             videoVisible = videoVisible,
+            // Unknown until the timeline loads; assume seekable rather than flicker the chip off.
+            seekable = !active || p!!.duration == C.TIME_UNSET || p.isCurrentMediaItemSeekable,
         )
     }
 

@@ -141,7 +141,11 @@ sealed interface EngineCommand {
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
     data object PlaybackToggle : EngineCommand
     data object PlaybackPlay : EngineCommand
-    data class Seek(val secs: Double, val relative: Boolean) : EngineCommand
+    data class Seek(
+        val secs: Double,
+        val relative: Boolean,
+        val playbackId: String? = null,
+    ) : EngineCommand
     data object CycleAudio : EngineCommand
     data object CycleSubtitle : EngineCommand
     data class SelectSubtitle(val id: String) : EngineCommand
@@ -172,6 +176,7 @@ sealed interface EngineCommand {
         val instantTrailer: Boolean,
         val autoPlayNext: Boolean = true,
         val reducedMotion: Boolean,
+        val skipSegments: SkipSegmentsMode = SkipSegmentsMode.ASK,
     ) : EngineCommand
     data class LoadPlaybackSeason(val mediaId: String, val season: Int) : EngineCommand
     data class PlayNextEpisode(
@@ -187,6 +192,14 @@ sealed interface EngineCommand {
         val upNextVisible: Boolean,
         val postEpisodeActive: Boolean,
         val resumePromptOpen: Boolean = false,
+        /** The engine is showing a Skip Intro / Skip Recap chip. */
+        val skipVisible: Boolean = false,
+        /** `"intro"` / `"recap"` while the engine offers to undo an auto/manual skip; else null. */
+        val skipUndoKind: String? = null,
+        /** Monotonic Undo offer sequence from the engine, used to bind phone Undo taps. */
+        val skipUndoSeq: Int = 0,
+        /** Bitmask of segment kinds (`1 << kind.ordinal`) currently consumed/dismissed in the engine. */
+        val skipConsumedMask: Int = 0,
     ) : EngineCommand
     data class SetNavSound(val sound: NavSound) : EngineCommand
     data object ReconnectBrain : EngineCommand
@@ -269,7 +282,7 @@ sealed interface EngineCommand {
                 "playback_play" -> PlaybackPlay
                 "seek" -> o.doubleOrNull("secs")?.let {
                     // Absolute by default. A negative position is meaningless, so it is a skip.
-                    Seek(it, o.optBoolean("relative", false) || it < 0)
+                    Seek(it, o.optBoolean("relative", false) || it < 0, o.str("playback_id")?.takeIf { p -> p.isNotEmpty() })
                 }
                 "cycle_audio" -> CycleAudio
                 "cycle_subtitle" -> CycleSubtitle
@@ -300,6 +313,7 @@ sealed interface EngineCommand {
                     instantTrailer = o.optBoolean("instant_trailer", false),
                     autoPlayNext = o.optBoolean("auto_play_next", true),
                     reducedMotion = o.optBoolean("reduced_motion", false),
+                    skipSegments = SkipSegmentsMode.fromWire(o.str("skip_segments")),
                 )
                 "load_playback_season" -> {
                     val id = o.str("media_id")?.takeIf { it.isNotEmpty() }
@@ -325,6 +339,11 @@ sealed interface EngineCommand {
                     upNextVisible = o.optBoolean("up_next_visible", false),
                     postEpisodeActive = o.optBoolean("post_episode_active", false),
                     resumePromptOpen = o.optBoolean("resume_prompt_open", false),
+                    skipVisible = o.optBoolean("skip_visible", false),
+                    skipUndoKind = o.str("skip_undo_kind")?.trim()?.lowercase()
+                        ?.takeIf { MkvChapterReader.SegmentKind.fromWire(it) != null },
+                    skipUndoSeq = o.intOrNull("skip_undo_seq") ?: 0,
+                    skipConsumedMask = o.intOrNull("skip_consumed_mask") ?: 0,
                 )
                 "set_nav_sound" -> SetNavSound(
                     sound = NavSound.fromWire(o.str("sound")) ?: NavSound.DEFAULT,
@@ -379,6 +398,9 @@ sealed interface RemoteCommand {
     data class Control(val action: PlaybackAction, val seekSecs: Double?) : RemoteCommand
     data class SearchText(val query: String) : RemoteCommand
 
+    /** `velvet_proto::RemoteEvent::SkipSegment`: accept the TV's current [SkipOffer]. */
+    data class SkipSegment(val playbackId: String, val offerId: String) : RemoteCommand
+
     companion object {
         /** Returns null for other devices' commands and for events a TV only ever sends. */
         fun parse(json: String, deviceId: String): RemoteCommand? {
@@ -393,6 +415,11 @@ sealed interface RemoteCommand {
                     Control(it, o.doubleOrNull("seek_secs"))
                 }
                 "search_text" -> if (o.isNull("query")) null else SearchText(o.optString("query"))
+                "skip_segment" -> {
+                    val playbackId = o.str("playback_id")
+                    val offerId = o.str("offer_id")
+                    if (playbackId == null || offerId == null) null else SkipSegment(playbackId, offerId)
+                }
                 else -> null
             }
         }
@@ -1036,6 +1063,25 @@ object PlaybackErrors {
             .trim()
 }
 
+/**
+ * `velvet_proto::SkipOffer`: what the phone remote may accept with a `skip_segment` event.
+ * [offerId] pins the exact segment (or undo) so a stale tap never skips the wrong thing.
+ */
+data class SkipOffer(
+    val playbackId: String,
+    val offerId: String,
+    val kind: String,
+    val label: String,
+    val isUndo: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("playback_id", playbackId)
+        .put("offer_id", offerId)
+        .put("kind", kind)
+        .put("label", label)
+        .apply { if (isUndo) put("is_undo", true) }
+}
+
 /** `velvet_proto::RemoteEvent::DeviceState` and the key that decides when it is resent. */
 object DeviceStates {
     fun build(
@@ -1065,6 +1111,8 @@ object DeviceStates {
         nextEpisode: String? = null,
         audioTrack: String? = null,
         subtitleTrack: String? = null,
+        skipOffer: SkipOffer? = null,
+        playbackId: String? = null,
     ): JSONObject = JSONObject()
         .put("media_id", mediaId)
         .put("title", title)
@@ -1074,9 +1122,11 @@ object DeviceStates {
         .put("paused", paused)
         .put("stream_badge", badge)
         .apply {
+            if (!playbackId.isNullOrBlank()) put("playback_id", playbackId)
             if (!nextEpisode.isNullOrBlank()) put("next_episode", nextEpisode)
             if (!audioTrack.isNullOrBlank()) put("audio_track", audioTrack)
             if (!subtitleTrack.isNullOrBlank()) put("subtitle_track", subtitleTrack)
+            if (skipOffer != null) put("skip_offer", skipOffer.toJson())
         }
 
     /** A change in any of these goes out at once; otherwise the periodic tick carries it. */
@@ -1090,7 +1140,10 @@ object DeviceStates {
         nextEpisode: String? = null,
         audioTrack: String? = null,
         subtitleTrack: String? = null,
-    ): String = "$screen|$paused|$title|$badge|${durationSecs.toInt()}|${telemetry?.changeKey}|${nextEpisode.orEmpty()}|$audioTrack|$subtitleTrack"
+        skipOffer: SkipOffer? = null,
+        playbackId: String? = null,
+    ): String = "$screen|$paused|$title|$badge|${durationSecs.toInt()}|${telemetry?.changeKey}|${playbackId.orEmpty()}|${nextEpisode.orEmpty()}|$audioTrack|$subtitleTrack" +
+        (if (skipOffer != null) "|${skipOffer.playbackId}|${skipOffer.offerId}" else "")
 }
 
 /**

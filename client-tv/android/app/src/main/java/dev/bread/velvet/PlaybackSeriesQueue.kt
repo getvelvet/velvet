@@ -3,7 +3,9 @@ package dev.bread.velvet
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
+import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToLong
 
 /**
  * Ephemeral multi-episode playback queue and series metadata cache for the active series/anime
@@ -33,6 +35,19 @@ class PlaybackSeriesQueue(
         val resolveId: Long = 0L,
     )
 
+    /**
+     * Segment markers fetched ahead for the next episode, promoted by [advanceTo] when the
+     * same episode starts. Chapters are reused only when the stream [url] matches exactly.
+     */
+    data class SegmentPrefetch(
+        val mediaId: String,
+        val season: Int,
+        val episode: Int,
+        val url: String? = null,
+        val chapters: List<MkvChapterReader.Chapter>? = null,
+        val external: VelvetBrainClient.EpisodeSegments? = null,
+    )
+
     val seriesId: String = initialContext.mediaId
     var showTitle: String = initialContext.item?.str("title")?.takeIf { it.isNotEmpty() } ?: initialContext.title
         private set
@@ -59,6 +74,36 @@ class PlaybackSeriesQueue(
     var ended: Boolean = false
     private var streamChapters: List<MkvChapterReader.Chapter> = emptyList()
 
+    /** The MKV chapter probe for the current episode has answered (or given up). */
+    var chaptersSettled: Boolean = false
+        private set
+    private var externalSegments: VelvetBrainClient.EpisodeSegments = VelvetBrainClient.EpisodeSegments.EMPTY
+
+    /** The Brain's segment lookup for the current episode has answered (or given up). */
+    var externalSettled: Boolean = false
+        private set
+
+    /** Bumped whenever a segment source changes; part of the [resolvedSegments] & credits memo keys. */
+    var segVersion: Int = 0
+        private set
+    private var segCacheDur = Int.MIN_VALUE
+    private var segCacheVersion = -1
+    private var segCache: List<MkvChapterReader.SkipSegment> = emptyList()
+    private var creditsCacheDur = Int.MIN_VALUE
+    private var creditsCacheVersion = -1
+    private var creditsCacheExact = false
+    private var creditsCacheWindowSecs = 0.0
+
+    /** The current stream can seek (live or unseekable streams never offer a skip). */
+    var seekable: Boolean = true
+
+    /** Set when playback resumed mid-episode, so the engine never auto-skips on resume. */
+    var suppressAutoSkip: Boolean = false
+
+    private var segmentPrefetch: SegmentPrefetch? = null
+
+    val segmentsSettled: Boolean get() = chaptersSettled && externalSettled
+
     private val seasons: MutableList<JSONObject> = mutableListOf()
     private val episodesBySeason: MutableMap<Int, List<JSONObject>> = HashMap()
     var loadedSeason: Int = currentSeason
@@ -71,13 +116,29 @@ class PlaybackSeriesQueue(
 
     fun episodesFor(season: Int): List<JSONObject> = episodesBySeason[season].orEmpty()
 
-    /** Reuses fetched seasons, episode lists, and show metadata when advancing within the same show. */
-    fun advanceTo(context: PlayContext): PlaybackSeriesQueue {
+    /**
+     * Reuses fetched seasons, episode lists, and show metadata when advancing within the same
+     * show. A [SegmentPrefetch] for the new episode is promoted (chapters only when
+     * [streamUrl] matches the prefetched URL) and then cleared.
+     */
+    fun advanceTo(context: PlayContext, streamUrl: String? = null): PlaybackSeriesQueue {
         currentSeason = context.season ?: currentSeason
         currentEpisode = context.episode ?: currentEpisode
         loadedSeason = currentSeason
         ended = false
-        streamChapters = emptyList()
+        resetSegments()
+        val prefetch = segmentPrefetch
+        segmentPrefetch = null
+        if (prefetch != null &&
+            MediaIds.normalize(prefetch.mediaId) == MediaIds.normalize(seriesId) &&
+            prefetch.season == currentSeason &&
+            prefetch.episode == currentEpisode
+        ) {
+            prefetch.external?.let { setExternalSegments(it) }
+            if (prefetch.chapters != null && prefetch.url != null && prefetch.url == streamUrl) {
+                setStreamChapters(prefetch.chapters)
+            }
+        }
         preResolveInFlightKey = null
         preResolved = null
         if (context.originalLanguage != null) {
@@ -94,8 +155,148 @@ class PlaybackSeriesQueue(
         return this
     }
 
+    /** Stores the probed MKV chapters and marks the chapter source settled. */
     fun setStreamChapters(chapters: List<MkvChapterReader.Chapter>) {
         streamChapters = chapters
+        chaptersSettled = true
+        segVersion++
+    }
+
+    /** The chapter probe finished without chapters (non-MKV, none, or an error). */
+    fun markChaptersSettled() {
+        if (chaptersSettled) return
+        chaptersSettled = true
+        segVersion++
+    }
+
+    /** Stores the Brain's segment markers and marks the external source settled. */
+    fun setExternalSegments(segments: VelvetBrainClient.EpisodeSegments) {
+        externalSegments = segments
+        externalSettled = true
+        segVersion++
+    }
+
+    /** The Brain's lookup finished without markers (404, error, or nothing known). */
+    fun markExternalSettled() {
+        if (externalSettled) return
+        externalSettled = true
+        segVersion++
+    }
+
+    /** Timeout: stop waiting on either source. Returns true when anything changed. */
+    fun forceSegmentsSettled(): Boolean {
+        if (segmentsSettled) return false
+        chaptersSettled = true
+        externalSettled = true
+        segVersion++
+        return true
+    }
+
+    private fun resetSegments() {
+        streamChapters = emptyList()
+        chaptersSettled = false
+        externalSegments = VelvetBrainClient.EpisodeSegments.EMPTY
+        externalSettled = false
+        seekable = true
+        suppressAutoSkip = false
+        segVersion++
+    }
+
+    /** True when segments for [season]/[episode] are already prefetched or being prefetched. */
+    fun hasSegmentPrefetch(season: Int, episode: Int): Boolean =
+        segmentPrefetch?.let { it.season == season && it.episode == episode } == true
+
+    /** Starts (or restarts) a prefetch slot for the next episode, replacing any other one. */
+    fun beginSegmentPrefetch(season: Int, episode: Int, url: String? = null) {
+        val existing = segmentPrefetch
+        segmentPrefetch = if (existing != null && existing.season == season && existing.episode == episode) {
+            if (url != null && url != existing.url) existing.copy(url = url, chapters = null) else existing
+        } else {
+            SegmentPrefetch(seriesId, season, episode, url)
+        }
+    }
+
+    fun storePrefetchedExternal(season: Int, episode: Int, segments: VelvetBrainClient.EpisodeSegments) {
+        val slot = segmentPrefetch?.takeIf { it.season == season && it.episode == episode } ?: return
+        segmentPrefetch = slot.copy(external = segments)
+    }
+
+    fun storePrefetchedChapters(season: Int, episode: Int, url: String, chapters: List<MkvChapterReader.Chapter>) {
+        val slot = segmentPrefetch?.takeIf { it.season == season && it.episode == episode && it.url == url } ?: return
+        segmentPrefetch = slot.copy(chapters = chapters)
+    }
+
+    internal fun segmentPrefetchFor(season: Int, episode: Int): SegmentPrefetch? =
+        segmentPrefetch?.takeIf { it.season == season && it.episode == episode }
+
+    /**
+     * Intro / recap segments for this episode, at most one per kind, sorted by start.
+     * Per kind, an MKV chapter beats the Brain's database; database spans must pass the same
+     * bounds, end at least 15 s before the end, not overlap an MKV span by more than 1 s, and
+     * are never `exact` (so never auto-skipped). Memoized on (whole seconds, [segVersion]):
+     * steady-state playback ticks allocate nothing here.
+     */
+    fun resolvedSegments(durationSecs: Double): List<MkvChapterReader.SkipSegment> {
+        val durKey = durationSecs.toInt()
+        if (durKey == segCacheDur && segVersion == segCacheVersion) return segCache
+        segCache = computeSegments(durationSecs)
+        segCacheDur = durKey
+        segCacheVersion = segVersion
+        return segCache
+    }
+
+    private fun computeSegments(durationSecs: Double): List<MkvChapterReader.SkipSegment> {
+        if (durationSecs < MkvChapterReader.MIN_SEGMENT_DURATION_SECS) return emptyList()
+        val mkv = MkvChapterReader.findSkipSegments(streamChapters, durationSecs)
+        fun pick(kind: MkvChapterReader.SegmentKind): MkvChapterReader.SkipSegment? {
+            mkv.firstOrNull { it.kind == kind }?.let { return it }
+            return externalSegments.segments
+                .asSequence()
+                .filter { it.kind == kind }
+                .filter { MkvChapterReader.withinSegmentBounds(kind, it.startSecs, it.endSecs, durationSecs) }
+                .filter { it.endSecs <= durationSecs - 15.0 }
+                .filter { ext -> mkv.none { overlapSecs(ext.startSecs, ext.endSecs, it.startSecs, it.endSecs) > 1.0 } }
+                .minByOrNull { it.startSecs }
+                ?.let { MkvChapterReader.SkipSegment(kind, it.startSecs, it.endSecs, exact = false) }
+        }
+        val combined = MkvChapterReader.combineRecapAndIntro(
+            pick(MkvChapterReader.SegmentKind.RECAP),
+            pick(MkvChapterReader.SegmentKind.INTRO),
+        )
+        return combined.take(MAX_SEGMENTS)
+    }
+
+    /**
+     * Index into [resolvedSegments] of the segment playing at [posSecs], or -1. Mirrors the
+     * engine: `start <= pos < end - 1` with at least 2 s left, never in the credits window,
+     * and only on a seekable stream.
+     */
+    fun segmentPhase(posSecs: Double, durationSecs: Double): Int {
+        if (!seekable) return -1
+        val segs = resolvedSegments(durationSecs)
+        if (segs.isEmpty()) return -1
+        if (inCreditsTail(posSecs, durationSecs)) return -1
+        for (i in segs.indices) {
+            val seg = segs[i]
+            if (seg.startSecs <= posSecs && posSecs < seg.endSecs - 1.0 && seg.endSecs - posSecs >= 2.0) return i
+        }
+        return -1
+    }
+
+    fun activeSegment(posSecs: Double, durationSecs: Double): MkvChapterReader.SkipSegment? =
+        resolvedSegments(durationSecs).getOrNull(segmentPhase(posSecs, durationSecs))
+
+    private fun inCreditsTail(posSecs: Double, durationSecs: Double): Boolean {
+        val window = creditsWindowSecs(durationSecs)
+        return window > 0.0 && (durationSecs - posSecs) <= window
+    }
+
+    /** The Brain's outro start when it passes the same bounds as an MKV credits chapter. */
+    private fun validatedExternalOutro(durationSecs: Double): Double? {
+        val s = externalSegments.outroStartSecs ?: return null
+        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS) return null
+        if (s < durationSecs * 0.55 || s > durationSecs - 15.0 || durationSecs - s > 300.0) return null
+        return s
     }
 
     fun mergeSeries(detail: JSONObject) {
@@ -242,22 +443,38 @@ class PlaybackSeriesQueue(
         return "S${nxt.season} · E${nxt.episode} · ${nxt.title}"
     }
 
-    fun hasExactCreditsChapter(durationSecs: Double): Boolean {
-        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS) return false
-        return MkvChapterReader.findCreditsStartSecs(streamChapters, durationSecs) != null
-    }
-
-    fun creditsWindowSecs(durationSecs: Double): Double {
-        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS) return 0.0
-        val chapterStart = MkvChapterReader.findCreditsStartSecs(streamChapters, durationSecs)
-        if (chapterStart != null) {
-            return (durationSecs - chapterStart).coerceIn(15.0, 300.0)
+    private fun refreshCreditsCache(durationSecs: Double) {
+        val durKey = durationSecs.toInt()
+        if (durKey == creditsCacheDur && segVersion == creditsCacheVersion) return
+        creditsCacheDur = durKey
+        creditsCacheVersion = segVersion
+        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS) {
+            creditsCacheExact = false
+            creditsCacheWindowSecs = 0.0
+            return
         }
-        return if (isAnime) {
+        val mkvStart = MkvChapterReader.findCreditsStartSecs(streamChapters, durationSecs)
+        creditsCacheExact = mkvStart != null
+        val chapterStart = mkvStart ?: validatedExternalOutro(durationSecs)
+        creditsCacheWindowSecs = if (chapterStart != null) {
+            (durationSecs - chapterStart).coerceIn(15.0, 300.0)
+        } else if (isAnime) {
             min(ANIME_CREDITS_CAP_SECS, durationSecs * 0.12)
         } else {
             min(TV_CREDITS_CAP_SECS, durationSecs * 0.10)
         }
+    }
+
+    /** MKV-only on purpose: a database outro never arms the exact-credits auto-play countdown. */
+    fun hasExactCreditsChapter(durationSecs: Double): Boolean {
+        refreshCreditsCache(durationSecs)
+        return creditsCacheExact
+    }
+
+    /** MKV credits chapter, else a validated database outro, else the runtime heuristic. */
+    fun creditsWindowSecs(durationSecs: Double): Double {
+        refreshCreditsCache(durationSecs)
+        return creditsCacheWindowSecs
     }
 
     fun inCreditsWindow(
@@ -343,6 +560,7 @@ class PlaybackSeriesQueue(
         durationSecs: Double,
         todayIso: String = LocalDate.now().toString(),
         suppressCredits: Boolean = false,
+        playbackId: String = "",
     ): String {
         val next = nextEpisode(todayIso)
         val seasonsArr = JSONArray()
@@ -381,6 +599,17 @@ class PlaybackSeriesQueue(
             JSONObject.NULL
         }
 
+        val segmentsArr = JSONArray()
+        for (seg in resolvedSegments(durationSecs)) {
+            segmentsArr.put(
+                JSONObject()
+                    .put("kind", seg.kind.wire)
+                    .put("start", round3(seg.startSecs))
+                    .put("end", round3(seg.endSecs))
+                    .put("exact", seg.exact),
+            )
+        }
+
         return JSONObject()
             .put("active", true)
             .put("series_id", seriesId)
@@ -398,6 +627,11 @@ class PlaybackSeriesQueue(
             .put("loaded_season", loadedSeason)
             .put("episodes", episodesArr)
             .put("next_episode", nextObj)
+            .put("segments", segmentsArr)
+            .put("segments_settled", segmentsSettled)
+            .put("seekable", seekable)
+            .put("suppress_auto_skip", suppressAutoSkip)
+            .apply { if (playbackId.isNotEmpty()) put("playback_id", playbackId) }
             .toString()
     }
 
@@ -414,6 +648,12 @@ class PlaybackSeriesQueue(
         private const val ANIME_CREDITS_CAP_SECS = 115.0
         private const val PRE_RESOLVE_WINDOW_SECS = 90.0
         private const val MAX_OVERLAY_ART_KEYS = 16
+        private const val MAX_SEGMENTS = 4
+
+        private fun round3(v: Double): Double = (v * 1000.0).roundToLong() / 1000.0
+
+        private fun overlapSecs(aStart: Double, aEnd: Double, bStart: Double, bEnd: Double): Double =
+            min(aEnd, bEnd) - max(aStart, bStart)
 
         private fun hasAnimeGenre(item: JSONObject?): Boolean {
             val arr = item?.optJSONArray("genres") ?: return false

@@ -125,6 +125,10 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/feed/{feed}", get(feed_page))
         .route("/api/v1/series/{tmdb_id}", get(series_detail))
         .route("/api/v1/series/{tmdb_id}/season/{season}", get(season_episodes))
+        .route(
+            "/api/v1/series/{tmdb_id}/season/{season}/episode/{episode}/segments",
+            get(episode_segments),
+        )
         .route("/api/v1/search", get(search))
         .route("/api/v1/media/{id}", get(media_detail))
         .route("/api/v1/streams/resolve", post(resolve_stream))
@@ -556,6 +560,20 @@ async fn season_episodes(
         .await
         .map(Json)
         .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
+}
+
+async fn episode_segments(
+    State(state): State<Arc<BrainState>>,
+    path: Result<AxumPath<(u64, u16, u16)>, axum::extract::rejection::PathRejection>,
+) -> impl IntoResponse {
+    let response = match path {
+        Ok(AxumPath((tmdb_id, season, episode))) if tmdb_id > 0 && season > 0 && episode > 0 => {
+            Json(crate::segments::episode_segments(&state, tmdb_id, season, episode).await)
+                .into_response()
+        }
+        _ => api_error(StatusCode::BAD_REQUEST, "invalid episode coordinates").into_response(),
+    };
+    ([(header::CACHE_CONTROL, "private, no-store")], response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1413,6 +1431,32 @@ mod tests {
             let _ = serve(listener, server_state).await;
         });
         (format!("http://{addr}"), state, dir)
+    }
+
+    #[tokio::test]
+    async fn episode_segments_route_validates_coordinates_and_honors_the_kill_switch() {
+        let (base, state, dir) = test_server_with(|config| config.segments_online = false).await;
+        state.db.kv_set("segments:v1:external-id:tmdb:42", "tt1234567").await.unwrap();
+        state.db.kv_set("cinemeta:series:tt1234567", r#"[{"s":1,"e":1}]"#).await.unwrap();
+        state.db.kv_set(
+            "segments:v1:introdb:imdb:tt1234567:1:1",
+            r#"{"response":{"segments":[{"kind":"intro","source":"intro_db","start_ms":1000,"end_ms":40000}]},"confirmed_absent":false}"#,
+        ).await.unwrap();
+        let client = reqwest::Client::new();
+        for (tmdb, season, episode) in [("0", "1", "1"), ("42", "0", "1"), ("42", "1", "0"), ("-1", "1", "1")] {
+            let response = client.get(format!(
+                "{base}/api/v1/series/{tmdb}/season/{season}/episode/{episode}/segments"
+            )).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+        }
+
+        let response = client.get(format!("{base}/api/v1/series/42/season/1/episode/1/segments"))
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(response.text().await.unwrap(), r#"{"segments":[]}"#);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     const ADDON_SECRET: &str = "eyJkZWJyaWRBcGlLZXkiOiJTRUNSRVQtUkQta2V5LTk5In0";

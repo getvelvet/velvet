@@ -1374,6 +1374,13 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(!app.auto_play_next_enabled);
     try expectCmd(&app, "\"auto_play_next\":false");
 
+    app.onDpad(.down); // skip_segments (default ask -> auto_intros)
+    try std.testing.expectEqual(types.SettingsRowId.skip_segments, app.focusedSettingsRow());
+    try std.testing.expectEqual(types.SkipSegmentsMode.ask, app.skip_segments_mode);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.SkipSegmentsMode.auto_intros, app.skip_segments_mode);
+    try expectCmd(&app, "\"skip_segments\":\"auto_intros\"");
+
     app.onDpad(.down); // instant_trailer
     try std.testing.expectEqual(types.SettingsRowId.instant_trailer, app.focusedSettingsRow());
     app.onDpad(.select);
@@ -3882,4 +3889,316 @@ test "integration hardening: Settings option ladder drops back to list if extern
     try app.setSettingsJson("{\"sub_style\":\"minimal\"}");
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     try std.testing.expect(app.focusedSettingsRow() != .sub_opacity);
+}
+
+test "skip segments: parsing truncates to 4, drops invalid, and sorts chronologically" {
+    const alloc = std.testing.allocator;
+    const raw =
+        \\{"active":true,"series_id":"series:42","show_title":"Show","current_season":1,"current_episode":1,"episode_title":"Ep 1",
+        \\ "segments":[
+        \\   {"kind":"intro","start":90.0,"end":180.0,"exact":true},
+        \\   {"kind":"unknown","start":10.0,"end":20.0,"exact":true},
+        \\   {"kind":"recap","start":10.0,"end":10.5,"exact":true},
+        \\   {"kind":"recap","start":50.0,"end":40.0,"exact":true},
+        \\   {"kind":"recap","start":0.0,"end":32.5,"exact":false}
+        \\ ],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    var q = try json_parse.parsePlaybackQueuePayload(alloc, raw);
+    defer q.deinit(alloc);
+    try std.testing.expectEqual(@as(u8, 2), q.segment_count);
+    try std.testing.expectEqual(types.SegmentKind.recap, q.segments[0].kind);
+    try std.testing.expect(!q.segments[0].exact);
+    try std.testing.expectEqual(types.SegmentKind.intro, q.segments[1].kind);
+    try std.testing.expect(q.segments[1].exact);
+    try std.testing.expect(q.segments_settled);
+    try std.testing.expect(q.seekable);
+    try std.testing.expect(!q.suppress_auto_skip);
+}
+
+test "skip segments: manual pill guard, 3-decimal seek, snap protection, back dismiss & retire guard" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    const q_json =
+        \\{"active":true,"series_id":"series:77","show_title":"Glass","current_season":1,"current_episode":2,"episode_title":"E2",
+        \\ "playback_id":"pb-77-a","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"recap","start":0.0,"end":35.0,"exact":true},{"kind":"intro","start":90.0,"end":180.0,"exact":false}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    app.setPlaybackState(true, false, 95.0, 2400.0, "Glass", "4K");
+    try app.setPlaybackQueueJson(q_json);
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    drainCmds(&app);
+
+    try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
+    try std.testing.expect(app.seg_pill_tween.open);
+    try std.testing.expectEqual(types.SegmentKind.intro, app.seg_pill_kind.?);
+
+    // OK during 0.6s grace guard pauses instead of skipping
+    app.update(0.1);
+    app.update(0.1);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"playback_overlay_state\"");
+    try expectCmd(&app, "\"cmd\":\"playback_toggle\"");
+    try std.testing.expect((app.seg_consumed_mask & types.SegmentKind.intro.bit()) == 0);
+
+    // Resume and hide OSD -> pill returns; after 0.7s OK executes 3-decimal seek >= 180.25 + press flash
+    app.setPlaybackState(true, false, 96.0, 2400.0, "Glass", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    for (0..8) |_| app.update(0.1);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":180.250,\"relative\":false,\"playback_id\":\"pb-77-a\"");
+    try std.testing.expect(app.seg_press_flash_secs > 0.0);
+    try std.testing.expect((app.seg_consumed_mask & types.SegmentKind.intro.bit()) != 0);
+
+    // Snap-back slightly before end (179.7) or unseekable reset to 0 never re-shows consumed intro
+    app.setPlaybackState(true, false, 179.7, 2400.0, "Glass", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    try std.testing.expect(!app.seg_pill_tween.open);
+
+    // Deliberate rewind into intro re-arms manual pill (never auto_fired)
+    app.onDpad(.left); // wakes OSD + tap skip -15s -> 164.7s (< 180 - 5)
+    for (0..8) |_| app.update(0.1); // commits tap skip
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    try std.testing.expect(app.seg_pill_tween.open);
+    try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
+
+    // 8s auto-retire activates 0.6s Back guard so a late Back never stops playback
+    for (0..82) |_| app.update(0.1);
+    try std.testing.expect(!app.seg_pill_tween.open);
+    try std.testing.expect(app.seg_back_retire_guard_secs > 0.0);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    drainCmds(&app);
+    app.onDpad(.back); // swallowed by post-retire guard!
+    try std.testing.expect(app.playback.active);
+
+    // Stale playback_id or offer_id is rejected; matching offer_id skips even after 8s TV auto-retire
+    try std.testing.expect(!app.triggerRemoteSkipSegment("pb-wrong", "seg:intro:90000:180000"));
+    try std.testing.expect(!app.triggerRemoteSkipSegment("pb-77-a", "seg:recap:0:35000"));
+    try std.testing.expect(app.triggerRemoteSkipSegment("pb-77-a", "seg:intro:90000:180000"));
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":180.250,\"relative\":false,\"playback_id\":\"pb-77-a\"");
+
+    // Same-episode source switch (new playback_id) resets consumed masks cleanly
+    const q_switched =
+        \\{"active":true,"series_id":"series:77","show_title":"Glass","current_season":1,"current_episode":2,"episode_title":"E2",
+        \\ "playback_id":"pb-77-b","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":90.0,"end":180.0,"exact":false}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    try app.setPlaybackQueueJson(q_switched);
+    try std.testing.expectEqual(@as(u8, 0), app.seg_consumed_mask);
+}
+
+test "skip segments: auto-skip gates on exact MKV chapters, chains adjacent recap+intro, and offers 5s Undo" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Exact MKV recap (0..30) + exact MKV intro (31..120) -> auto_all chains both into single seek to 120.250
+    const q_exact =
+        \\{"active":true,"series_id":"series:88","show_title":"Anime","current_season":1,"current_episode":3,"episode_title":"E3",
+        \\ "credits_window_secs":90.0,"ended":false,
+        \\ "segments":[{"kind":"recap","start":0.0,"end":30.0,"exact":true},{"kind":"intro","start":31.0,"end":120.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    app.skip_segments_mode = .auto_all;
+    app.setPlaybackState(true, false, 2.0, 1440.0, "Anime", "1080p");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    drainCmds(&app);
+    try app.setPlaybackQueueJson(q_exact);
+
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":120.250,\"relative\":false");
+    try std.testing.expect(app.seg_undo_active);
+    try std.testing.expectEqual(types.SegmentKind.recap, app.seg_undo_kind.?);
+    try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
+    try expectCmd(&app, "\"skip_undo_kind\":\"recap\"");
+
+    // OK after 0.6s guard triggers Undo back to 2.000 and keeps auto_fired set so it never loops
+    for (0..8) |_| app.update(0.1);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":2.000,\"relative\":false");
+    try std.testing.expect(!app.seg_undo_active);
+    for (0..6) |_| app.update(0.1);
+    try std.testing.expect(!app.seg_undo_active);
+    try std.testing.expect(!app.seg_pill_tween.open);
+
+    // External DB (exact=false) NEVER auto-skips even in auto_all mode; shows manual pill instead
+    const q_db =
+        \\{"active":true,"series_id":"series:89","show_title":"Drama","current_season":1,"current_episode":1,"episode_title":"Pilot",
+        \\ "credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":60.0,"end":130.0,"exact":false}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    try app.setPlaybackQueueJson(q_db);
+    app.setPlaybackState(true, false, 65.0, 2700.0, "Drama", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    try std.testing.expect(!app.seg_undo_active);
+    try std.testing.expect(app.seg_pill_tween.open);
+
+    // PR #37 Resume mid-intro (`suppress_auto_skip:true`) NEVER auto-skips exact chapter, offers manual pill instead
+    const q_resumed =
+        \\{"active":true,"series_id":"series:90","show_title":"SciFi","current_season":1,"current_episode":2,"episode_title":"E2",
+        \\ "credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":60.0,"end":130.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":true}
+    ;
+    try app.setPlaybackQueueJson(q_resumed);
+    app.setPlaybackState(true, false, 70.0, 2700.0, "SciFi", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    try std.testing.expect(!app.seg_undo_active);
+    try std.testing.expect(app.seg_pill_tween.open);
+
+    // Unseekable stream (`seekable:false`) never shows pill or auto-skips
+    const q_unseekable =
+        \\{"active":true,"series_id":"series:91","show_title":"Raw","current_season":1,"current_episode":1,"episode_title":"E1",
+        \\ "credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":60.0,"end":130.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":false,"suppress_auto_skip":false}
+    ;
+    try app.setPlaybackQueueJson(q_unseekable);
+    app.setPlaybackState(true, false, 70.0, 2700.0, "Raw", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.syncSkipSegmentVisibility(false);
+    try std.testing.expect(!app.seg_pill_tween.open);
+    try std.testing.expect(!app.seg_undo_active);
+}
+
+test "skip segments: PR #32/#35 D-pad parity (Down -> scrub bar, Up -> rail) and Settings Column 3 ladder" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    const q_json =
+        \\{"active":true,"series_id":"series:95","show_title":"Coast","current_season":1,"current_episode":1,"episode_title":"E1",
+        \\ "credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":40.0,"end":120.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    app.setPlaybackState(true, false, 50.0, 2400.0, "Coast", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    try app.setPlaybackQueueJson(q_json);
+    try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
+
+    // Down wakes Tier 1 OSD on scrub bar (PR #35 3-step ladder) and hides skip pill
+    app.onDpad(.down);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    try std.testing.expect(!app.seg_pill_tween.open);
+
+    // Up from scrub bar dismisses OSD (PR #32 intact), restoring Skip pill cleanly
+    app.onDpad(.up);
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expect(app.seg_pill_tween.open);
+    try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
+
+    // Up while Skip pill is visible on bare video opens Projectionist Rail (PR #35)
+    app.onDpad(.up);
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expect(!app.seg_pill_tween.open);
+
+    // Settings Column 3 ladder for skip_segments (4 options: ask, auto_intros, auto_all, off)
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    app.section = .settings;
+    app.settings_tab = .playback;
+    app.focus_zone = .content_grid;
+    app.settings_idx = 2; // skip_segments
+    try std.testing.expectEqual(types.SettingsRowId.skip_segments, app.focusedSettingsRow());
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.FocusZone.settings_options, app.focus_zone);
+    app.onDpad(.down); // auto_intros
+    try std.testing.expectEqual(types.SkipSegmentsMode.auto_intros, app.skip_segments_mode);
+    app.onDpad(.down); // auto_all
+    try std.testing.expectEqual(types.SkipSegmentsMode.auto_all, app.skip_segments_mode);
+    app.onDpad(.down); // off
+    try std.testing.expectEqual(types.SkipSegmentsMode.off, app.skip_segments_mode);
+    app.resetAllSettings();
+    try std.testing.expectEqual(types.SkipSegmentsMode.ask, app.skip_segments_mode);
+}
+
+test "skip segments: Undo deadline ticks monotonically under OSD, cancels on external scrub, and retracts failed seeks" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    const q_exact =
+        \\{"active":true,"series_id":"series:99","show_title":"Beacon","current_season":1,"current_episode":1,"episode_title":"E1",
+        \\ "playback_id":"pb-99","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":10.0,"end":90.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    app.skip_segments_mode = .auto_intros;
+    app.setPlaybackState(true, false, 12.0, 1440.0, "Beacon", "4K");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    try app.setPlaybackQueueJson(q_exact);
+    try std.testing.expect(app.seg_undo_active);
+    try std.testing.expectEqual(@as(u32, 1), app.seg_undo_seq);
+
+    // Remote undo rejects wrong seq and accepts exact undo:intro:1
+    try std.testing.expect(!app.triggerRemoteSkipSegment("pb-99", "undo:intro:99"));
+    // Open OSD and advance 5.2s: Undo deadline expires monotonically even while OSD hides the badge
+    app.onDpad(.down);
+    try std.testing.expect(app.isOsdVisible());
+    for (0..52) |_| app.update(0.1);
+    try std.testing.expect(!app.seg_undo_active);
+
+    // New playback_id re-arms auto-skip; land past intro, then external forward scrub cancels Undo
+    const q_exact2 =
+        \\{"active":true,"series_id":"series:99","show_title":"Beacon","current_season":1,"current_episode":1,"episode_title":"E1",
+        \\ "playback_id":"pb-99-b","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":10.0,"end":90.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.setPlaybackState(true, false, 12.0, 1440.0, "Beacon", "4K");
+    try app.setPlaybackQueueJson(q_exact2);
+    try std.testing.expect(app.seg_undo_active);
+    // Player lands at 90.3s (clears seek_settle), normal progress at 91.5s keeps Undo alive
+    app.setPlaybackState(true, false, 90.3, 1440.0, "Beacon", "4K");
+    for (0..10) |_| app.update(0.1);
+    app.setPlaybackState(true, false, 91.5, 1440.0, "Beacon", "4K");
+    try std.testing.expect(app.seg_undo_active);
+    // External phone scrub forward to 160s cancels Undo immediately
+    app.setPlaybackState(true, false, 160.0, 1440.0, "Beacon", "4K");
+    try std.testing.expect(!app.seg_undo_active);
+
+    // Third session: auto-skip seek is ignored (player stays at 13s past settle window) -> retracts Undo & clears consumed mask
+    const q_exact3 =
+        \\{"active":true,"series_id":"series:99","show_title":"Beacon","current_season":1,"current_episode":1,"episode_title":"E1",
+        \\ "playback_id":"pb-99-c","credits_window_secs":75.0,"ended":false,
+        \\ "segments":[{"kind":"intro","start":10.0,"end":90.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
+    ;
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    app.setPlaybackState(true, false, 12.0, 1440.0, "Beacon", "4K");
+    try app.setPlaybackQueueJson(q_exact3);
+    try std.testing.expect(app.seg_undo_active);
+    // Expire seek settle (1.5s) while player stays at 13.5s
+    for (0..16) |_| app.update(0.1);
+    app.setPlaybackState(true, false, 13.5, 1440.0, "Beacon", "4K");
+    try std.testing.expect(!app.seg_undo_active);
+    try std.testing.expectEqual(@as(u8, 0), app.seg_consumed_mask & types.SegmentKind.intro.bit());
 }

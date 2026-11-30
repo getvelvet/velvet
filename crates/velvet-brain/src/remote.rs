@@ -409,6 +409,9 @@ fn target_device_id(event: &RemoteEvent) -> Option<&str> {
         | RemoteEvent::PlaybackControl {
             target_device_id, ..
         }
+        | RemoteEvent::SkipSegment {
+            target_device_id, ..
+        }
         | RemoteEvent::SearchText {
             target_device_id, ..
         } => Some(target_device_id),
@@ -670,6 +673,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skip_segment_routes_only_to_the_target_tv() {
+        let hub = RemoteHub::default();
+        let (target, mut target_rx) = hub.connect().unwrap();
+        let (other, mut other_rx) = hub.connect().unwrap();
+        let (remote, mut remote_rx) = hub.connect().unwrap();
+        hub.register_device(target, DeviceProfile::fire_tv_aftdct31("tv-skip"));
+        hub.register_device(other, DeviceProfile::fire_tv_aftdct31("tv-other"));
+        while target_rx.try_recv().is_ok() {}
+        while other_rx.try_recv().is_ok() {}
+        while remote_rx.try_recv().is_ok() {}
+
+        let message = serde_json::json!({
+            "type": "skip_segment", "target_device_id": "tv-skip",
+            "playback_id": "playback-1", "offer_id": "offer-1"
+        });
+        hub.handle_event(remote, serde_json::from_value(message.clone()).unwrap());
+        let routed: serde_json::Value = serde_json::from_str(&target_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(routed, message);
+        assert!(other_rx.try_recv().is_err());
+        assert!(remote_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn next_episode_playback_action_and_now_playing_field_round_trip() {
         let hub = RemoteHub::default();
         let (tv_conn, mut tv_rx) = hub.connect().unwrap();
@@ -692,7 +718,9 @@ mod tests {
                     duration_secs: 2880.0,
                     paused: false,
                     stream_badge: "4K · HEVC".into(),
+                    playback_id: None,
                     next_episode: Some("S1 · E4 · Night Ferry".into()),
+                    skip_offer: None,
                     audio_track: None,
                     subtitle_track: None,
                 }),
@@ -717,7 +745,9 @@ mod tests {
                     duration_secs: 7260.0,
                     paused: false,
                     stream_badge: "4K · HEVC".into(),
+                    playback_id: None,
                     next_episode: None,
+                    skip_offer: None,
                     audio_track: None,
                     subtitle_track: None,
                 }),

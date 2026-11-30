@@ -22,6 +22,9 @@
   const timeEnds = $("time-ends");
   const playPauseButton = $("play-pause");
   const playPauseIcon = $("play-pause-icon");
+  const skipSegmentButton = $("skip-segment");
+  const skipSegmentLabel = $("skip-segment-label");
+  const skipSegmentIcon = $("skip-segment-icon");
   const nextEpisodeButton = $("next-episode");
   const nextEpisodeLabel = $("next-episode-label");
   const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
@@ -533,12 +536,36 @@
     return device;
   }
 
+  function samePlayback(previous, incoming) {
+    if (!previous || !incoming) return previous === incoming;
+    if (previous.playback_id !== incoming.playback_id) return false;
+    const previousId = previous.skip_offer?.playback_id;
+    const incomingId = incoming.skip_offer?.playback_id;
+    return !(previousId && incomingId && previousId !== incomingId)
+      && previous.media_id === incoming.media_id && previous.subtitle === incoming.subtitle;
+  }
+
+  function sameSkipOffer(previous, incoming) {
+    return previous?.playback_id === incoming?.playback_id
+      && previous?.offer_id === incoming?.offer_id
+      && previous?.kind === incoming?.kind
+      && previous?.label === incoming?.label
+      && Boolean(previous?.is_undo) === Boolean(incoming?.is_undo);
+  }
+
   function nowPlayingChanges(id, nowPlaying) {
-    // Right after a seek or toggle, late reports of the old position would make the bar jump.
-    if (pending && pending.deviceId === id && performance.now() < pending.until && nowPlaying) {
-      return {};
+    const previous = devices.get(id)?.nowPlaying;
+    const same = samePlayback(previous, nowPlaying);
+    const sameOffer = sameSkipOffer(previous?.skip_offer, nowPlaying?.skip_offer);
+    const now = performance.now();
+    // A late position report can make the seek bar jump. Always accept a new
+    // playback or offer so a pending command cannot freeze contextual controls.
+    if (pending?.deviceId === id) {
+      if (now < pending.until && nowPlaying && same && sameOffer) return {};
+      pending = null;
     }
-    return { nowPlaying: nowPlaying || null, receivedAt: performance.now() };
+    if (!same && skipState.deviceId === id) clearSkipState(false);
+    return { nowPlaying: nowPlaying || null, receivedAt: now };
   }
 
   function handleEvent(event) {
@@ -998,18 +1025,34 @@
       .catch(() => { /* artwork is decoration; the controls do not depend on it */ });
   }
 
+  function skipSegmentFields(offer) {
+    if (typeof offer?.playback_id !== "string" || !offer.playback_id
+      || typeof offer.offer_id !== "string" || !offer.offer_id) return null;
+    return { playback_id: offer.playback_id, offer_id: offer.offer_id };
+  }
+
+  function renderContextualAction(playing) {
+    const offer = playing?.skip_offer;
+    const skipLabel = skipSegmentFields(offer) && typeof offer.label === "string" ? offer.label.trim() : "";
+    const nextEp = typeof playing?.next_episode === "string" ? playing.next_episode.trim() : "";
+    skipSegmentButton.hidden = !skipLabel;
+    setText(skipSegmentLabel, skipLabel);
+    setAttr(skipSegmentIcon, "href", offer?.is_undo ? "#i-rewind-segment" : "#i-skip-segment");
+    nextEpisodeButton.hidden = Boolean(skipLabel) || !nextEp;
+    setText(nextEpisodeLabel, nextEp);
+  }
+
   function renderNowPlaying() {
     const device = activeDevice();
     const playing = device?.online ? device.nowPlaying : null;
     $("now").dataset.active = String(Boolean(playing));
     $("now-live").hidden = !playing;
     $("now-idle").hidden = Boolean(playing);
+    renderContextualAction(playing);
 
     if (!playing) {
       scrubbing = false;
       clearSkipState(false);
-      nextEpisodeButton.hidden = true;
-      setText(nextEpisodeLabel, "");
       showArtwork(null);
       let title = "No TV connected";
       let detail = "Open Velvet on a TV and it appears here.";
@@ -1051,9 +1094,6 @@
     showArtwork(playing.media_id || null);
     setAttr(playPauseIcon, "href", playing.paused ? "#i-play" : "#i-pause");
     setAttr(playPauseButton, "aria-label", playing.paused ? "Play" : "Pause");
-    const nextEp = typeof playing.next_episode === "string" ? playing.next_episode.trim() : "";
-    nextEpisodeButton.hidden = nextEp.length === 0;
-    setText(nextEpisodeLabel, nextEp);
     renderTimes();
     syncTimesTimer();
   }
@@ -1138,6 +1178,15 @@
     });
     button.addEventListener("contextmenu", (event) => event.preventDefault());
   }
+
+  skipSegmentButton.addEventListener("click", () => {
+    if (skipSegmentButton.hidden) return;
+    const fields = skipSegmentFields(activeDevice()?.nowPlaying?.skip_offer);
+    if (fields && send("skip_segment", fields)) {
+      clearSkipState();
+      haptic();
+    }
+  });
 
   for (const button of document.querySelectorAll("[data-playback]")) {
     button.addEventListener("click", () => {
@@ -4298,6 +4347,7 @@
       safeExternalUrl,
       clock,
       exchangePairCode,
+      connect,
     });
     return;
   }

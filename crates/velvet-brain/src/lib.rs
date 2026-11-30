@@ -3,6 +3,7 @@ pub mod config;
 pub mod demo;
 mod embed;
 pub(crate) mod episode_map;
+mod segments;
 pub mod http;
 mod identity;
 pub mod mdns;
@@ -55,6 +56,7 @@ pub struct BrainState {
     /// Public-IP-only client with per-hop redirect validation for artwork.
     pub artwork_http: reqwest::Client,
     pub subtitles: Arc<subtitles::SubtitleService>,
+    segments: segments::SegmentService,
     pub started: Instant,
     brain_id: String,
     admin_token: String,
@@ -308,6 +310,7 @@ impl BrainState {
             http,
             artwork_http,
             subtitles,
+            segments: segments::SegmentService::new()?,
             started: Instant::now(),
             brain_id,
             admin_token,

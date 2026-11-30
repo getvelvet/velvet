@@ -220,6 +220,12 @@ pub const VelvetEngine = struct {
         self.frame_status |= 1;
     }
 
+    pub fn remoteSkipSegment(self: *VelvetEngine, playback_id: []const u8, offer_id: []const u8) bool {
+        const handled = self.state.triggerRemoteSkipSegment(playback_id, offer_id);
+        if (handled) self.frame_status |= 1;
+        return handled;
+    }
+
     pub fn pollNavSound(self: *VelvetEngine) i32 {
         return @intFromEnum(self.state.pollNavSound());
     }
@@ -334,6 +340,20 @@ pub export fn velvet_on_dpad_ex(action_code: i32, is_repeat: bool) callconv(.C) 
 
 pub export fn velvet_on_seek_input(direction: i32, is_repeat: bool) callconv(.C) void {
     if (global_engine) |eng| eng.onSeekInput(direction, is_repeat);
+}
+
+pub export fn velvet_remote_skip_segment(
+    playback_id_ptr: [*]const u8,
+    playback_id_len: usize,
+    offer_id_ptr: [*]const u8,
+    offer_id_len: usize,
+) callconv(.C) i32 {
+    if (global_engine) |eng| {
+        const pid = playback_id_ptr[0..playback_id_len];
+        const oid = offer_id_ptr[0..offer_id_len];
+        return if (eng.remoteSkipSegment(pid, oid)) 1 else 0;
+    }
+    return 0;
 }
 
 pub export fn velvet_destroy() callconv(.C) void {

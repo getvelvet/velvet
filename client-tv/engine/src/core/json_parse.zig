@@ -563,9 +563,52 @@ pub fn parsePlaybackQueuePayload(allocator: std.mem.Allocator, json_bytes: []con
         .credits_window_secs = if (getF64(root, "credits_window_secs")) |f| @max(0.0, @as(f32, @floatCast(f))) else 0.0,
         .credits_exact = getBool(root, "credits_exact"),
         .ended = getBool(root, "ended"),
+        .segments_settled = getBool(root, "segments_settled"),
+        .seekable = getBoolOpt(root, "seekable") orelse true,
+        .suppress_auto_skip = getBool(root, "suppress_auto_skip"),
         .loaded_season = if (getU64(root, "loaded_season")) |n| @intCast(@min(n, 65535)) else current_season,
     };
     errdefer payload.deinit(allocator);
+
+    if (getStr(root, "playback_id")) |pid| {
+        const n = @min(pid.len, payload.playback_id_buf.len);
+        @memcpy(payload.playback_id_buf[0..n], pid[0..n]);
+        payload.playback_id_len = n;
+    }
+
+    if (root.get("segments")) |sv| {
+        if (sv == .array) {
+            var count: usize = 0;
+            for (sv.array.items) |entry| {
+                if (count >= types.MAX_SKIP_SEGMENTS) break;
+                if (entry != .object) continue;
+                const eo = entry.object;
+                const kind_str = getStr(eo, "kind") orelse continue;
+                const kind = types.SegmentKind.fromWire(kind_str) orelse continue;
+                const start_raw = getF64(eo, "start") orelse continue;
+                const end_raw = getF64(eo, "end") orelse continue;
+                if (!std.math.isFinite(start_raw) or !std.math.isFinite(end_raw)) continue;
+                if (start_raw < 0.0 or end_raw <= start_raw) continue;
+                const start_s: f32 = types.sanitizeSecs(@floatCast(start_raw));
+                const end_s: f32 = types.sanitizeSecs(@floatCast(end_raw));
+                if (end_s - start_s < 2.0) continue;
+                const seg = types.SkipSegment{
+                    .kind = kind,
+                    .start_secs = start_s,
+                    .end_secs = end_s,
+                    .exact = getBool(eo, "exact"),
+                };
+                // Insertion-sort by start_secs so segments are always chronological.
+                var idx = count;
+                while (idx > 0 and payload.segments[idx - 1].start_secs > seg.start_secs) : (idx -= 1) {
+                    payload.segments[idx] = payload.segments[idx - 1];
+                }
+                payload.segments[idx] = seg;
+                count += 1;
+            }
+            payload.segment_count = @intCast(count);
+        }
+    }
 
     payload.series_id = try allocator.dupe(u8, getStrRaw(root, "series_id"));
     payload.show_title = try allocator.dupe(u8, getStrRaw(root, "show_title"));
@@ -606,6 +649,7 @@ pub const SettingsPatch = struct {
     seek_step: ?types.SeekStep = null,
     instant_trailer: ?bool = null,
     auto_play_next: ?bool = null,
+    skip_segments: ?types.SkipSegmentsMode = null,
     tray_hint_uses: ?u8 = null,
     reduced_motion: ?bool = null,
 
@@ -651,6 +695,7 @@ pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) 
     if (getU64(o, "seek_step_secs")) |n| patch.seek_step = types.SeekStep.fromSecs(n);
     patch.instant_trailer = getBoolOpt(o, "instant_trailer");
     patch.auto_play_next = getBoolOpt(o, "auto_play_next");
+    if (getStr(o, "skip_segments")) |s| patch.skip_segments = types.SkipSegmentsMode.fromWire(s);
     if (getU64(o, "tray_hint_uses")) |n| patch.tray_hint_uses = @intCast(@min(n, 255));
     patch.reduced_motion = getBoolOpt(o, "reduced_motion");
 

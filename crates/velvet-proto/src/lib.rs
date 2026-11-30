@@ -495,6 +495,45 @@ pub struct PairingInfo {
     pub remote_url: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentKind {
+    Recap,
+    Intro,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentSource {
+    Chapter,
+    IntroDb,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkipSegment {
+    pub kind: SegmentKind,
+    pub source: SegmentSource,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeSegmentsResponse {
+    pub segments: Vec<SkipSegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outro_start_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkipOffer {
+    pub playback_id: String,
+    pub offer_id: String,
+    pub kind: SegmentKind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_undo: bool,
+}
+
 /// Real-time commands sent between the lightweight web remote, brain, and TV clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -522,6 +561,11 @@ pub enum RemoteEvent {
         target_device_id: String,
         action: PlaybackAction,
         seek_secs: Option<f64>,
+    },
+    SkipSegment {
+        target_device_id: String,
+        playback_id: String,
+        offer_id: String,
     },
     SearchText {
         target_device_id: String,
@@ -578,7 +622,11 @@ pub struct NowPlayingState {
     pub paused: bool,
     pub stream_badge: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_episode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_offer: Option<SkipOffer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_track: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -950,6 +998,19 @@ mod tests {
         let actual = serde_json::to_value(&parsed)
             .unwrap_or_else(|e| panic!("{name}: failed to re-serialize: {e}"));
         assert_eq!(actual, expected, "{name}: wire contract drifted");
+    }
+
+    #[test]
+    fn skip_wire_contract_round_trips() {
+        assert_round_trip::<EpisodeSegmentsResponse>(
+            "segments.json",
+            include_str!("../../../testdata/contract/segments.json"),
+        );
+        assert_round_trip::<EpisodeSegmentsResponse>("empty segments", r#"{"segments":[]}"#);
+        assert_round_trip::<SkipOffer>(
+            "default skip offer",
+            r#"{"playback_id":"p-1","offer_id":"o-1","kind":"intro","label":"Skip intro"}"#,
+        );
     }
 
     #[test]

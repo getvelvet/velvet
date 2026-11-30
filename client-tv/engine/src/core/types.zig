@@ -449,6 +449,7 @@ pub const FocusZone = enum {
     playback_rail_tabs,
     playback_rail_list,
     playback_up_next,
+    playback_skip_segment,
     playback_tray_seasons,
     playback_tray_episodes,
     post_episode_actions,
@@ -483,6 +484,7 @@ pub const SettingsRowId = enum {
     // Playback
     seek_step,
     auto_play_next,
+    skip_segments,
     instant_trailer,
     reduced_motion,
     // Subtitles
@@ -546,6 +548,7 @@ pub const SettingsRowId = enum {
             .audio_lang => 6,
             .nav_sound => 7,
             .seek_step => 3,
+            .skip_segments => 4,
             .sub_default => 3,
             .sub_lang => 5,
             .sub_style => 4,
@@ -1677,6 +1680,110 @@ pub const NextEpisodeInfo = struct {
     }
 };
 
+pub const MAX_SKIP_SEGMENTS: usize = 4;
+
+pub const SegmentKind = enum(u8) {
+    recap = 0,
+    intro = 1,
+
+    pub fn bit(self: SegmentKind) u8 {
+        return @as(u8, 1) << @as(u3, @intCast(@intFromEnum(self)));
+    }
+
+    pub fn wire(self: SegmentKind) []const u8 {
+        return switch (self) {
+            .recap => "recap",
+            .intro => "intro",
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?SegmentKind {
+        if (std.mem.eql(u8, s, "recap")) return .recap;
+        if (std.mem.eql(u8, s, "intro")) return .intro;
+        return null;
+    }
+
+    pub fn skipLabel(self: SegmentKind) []const u8 {
+        return switch (self) {
+            .recap => "Skip Recap",
+            .intro => "Skip Intro",
+        };
+    }
+
+    pub fn watchLabel(self: SegmentKind) []const u8 {
+        return switch (self) {
+            .recap => "Watch Recap",
+            .intro => "Watch Intro",
+        };
+    }
+};
+
+pub const SkipSegment = struct {
+    kind: SegmentKind = .intro,
+    start_secs: f32 = 0.0,
+    end_secs: f32 = 0.0,
+    exact: bool = false,
+};
+
+pub const SkipSegmentsMode = enum(u8) {
+    ask = 0,
+    auto_intros = 1,
+    auto_all = 2,
+    off = 3,
+
+    pub fn wire(self: SkipSegmentsMode) []const u8 {
+        return switch (self) {
+            .ask => "ask",
+            .auto_intros => "auto_intros",
+            .auto_all => "auto_all",
+            .off => "off",
+        };
+    }
+
+    pub fn label(self: SkipSegmentsMode) []const u8 {
+        return switch (self) {
+            .ask => "Ask",
+            .auto_intros => "Auto-skip intros",
+            .auto_all => "Auto-skip all",
+            .off => "Off",
+        };
+    }
+
+    pub fn shortCaption(self: SkipSegmentsMode) []const u8 {
+        return switch (self) {
+            .ask => "Offer Skip chip on intros and recaps",
+            .auto_intros => "Skip exact intro chapters; ask on recaps",
+            .auto_all => "Skip exact intro & recap chapters",
+            .off => "Never show Skip chips during playback",
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?SkipSegmentsMode {
+        if (std.mem.eql(u8, s, "ask")) return .ask;
+        if (std.mem.eql(u8, s, "auto_intros")) return .auto_intros;
+        if (std.mem.eql(u8, s, "auto_all")) return .auto_all;
+        if (std.mem.eql(u8, s, "off")) return .off;
+        return null;
+    }
+
+    pub fn next(self: SkipSegmentsMode) SkipSegmentsMode {
+        return switch (self) {
+            .ask => .auto_intros,
+            .auto_intros => .auto_all,
+            .auto_all => .off,
+            .off => .ask,
+        };
+    }
+
+    pub fn allowsAutoSkip(self: SkipSegmentsMode, kind: SegmentKind) bool {
+        return switch (self) {
+            .auto_intros => kind == .intro,
+            .auto_all => true,
+            .ask, .off => false,
+        };
+    }
+};
+
 pub const PlaybackQueuePayload = struct {
     active: bool = false,
     series_id: []u8,
@@ -1688,12 +1795,27 @@ pub const PlaybackQueuePayload = struct {
     credits_window_secs: f32 = 0.0,
     credits_exact: bool = false,
     ended: bool = false,
+    segments: [MAX_SKIP_SEGMENTS]SkipSegment = .{SkipSegment{}} ** MAX_SKIP_SEGMENTS,
+    segment_count: u8 = 0,
+    segments_settled: bool = false,
+    seekable: bool = true,
+    suppress_auto_skip: bool = false,
+    playback_id_buf: [64]u8 = .{0} ** 64,
+    playback_id_len: usize = 0,
     current_still_path: ?[]u8 = null,
     backdrop_path: ?[]u8 = null,
     seasons: []SeasonSummary = &.{},
     loaded_season: u16 = 1,
     episodes: []EpisodeItem = &.{},
     next_episode: ?NextEpisodeInfo = null,
+
+    pub fn playbackId(self: *const PlaybackQueuePayload) []const u8 {
+        return self.playback_id_buf[0..self.playback_id_len];
+    }
+
+    pub fn activeSegments(self: *const PlaybackQueuePayload) []const SkipSegment {
+        return self.segments[0..@min(self.segment_count, MAX_SKIP_SEGMENTS)];
+    }
 
     pub fn deinit(self: *PlaybackQueuePayload, allocator: std.mem.Allocator) void {
         allocator.free(self.series_id);

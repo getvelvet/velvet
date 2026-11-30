@@ -964,6 +964,12 @@ pub fn main() !void {
     sim.dpad(.right); // row 0 (Seek step)
     sim.settle(20);
     try sim.shot("v2-settings-playback.png", .none, null);
+    sim.dpad(.down); // row 1 (Auto-play next episode)
+    sim.dpad(.down); // row 2 (Skip intros & recaps)
+    sim.dpad(.right); // focus Column 3 option ladder
+    sim.settle(20);
+    try sim.shot("v2-settings-skip-segments.png", .none, null);
+    sim.dpad(.left); // back to Column 2 row 2
 
     // Subtitles category with true 16:9 calibrated live preview (Minimal default + tight stepped Glass)
     sim.dpad(.left); // Category Rail (Playback)
@@ -1122,6 +1128,8 @@ pub fn main() !void {
         \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
         \\ "current_season":1,"current_episode":6,"episode_title":"What the Water Keeps",
         \\ "credits_window_secs":300.0,"credits_exact":true,"ended":false,
+        \\ "segments":[{"kind":"recap","start":0.0,"end":95.0,"exact":true},{"kind":"intro","start":220.0,"end":440.0,"exact":true}],
+        \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false,
         \\ "current_still_path":"/sim/still/6","backdrop_path":"/sim/backdrop/glasscoast",
         \\ "seasons":[
         \\  {"season_number":1,"name":"Season 1","overview":"","episode_count":8,"poster_path":null},
@@ -1163,6 +1171,27 @@ pub fn main() !void {
     sim.dpad(.down); // focus Pause on control bar so resting pills, self-retiring hint, and bottom pull bar all show
     sim.settle(20);
     try sim.shot("v2-playback-osd-episode.png", .cinema_still, .{ 960, 540 });
+
+    // 12b. Peripheral Skip Intro chip (bare video inside intro window, right gutter, clear of captions)
+    eng.state.playback.osd_timer = 0.0;
+    eng.state.osd_alpha.snap(0.0);
+    eng.setPlaybackState(true, false, 245.0, 3060.0, "The Glass Coast", "4K  ·  Dolby Vision  ·  HEVC  ·  EAC-3 5.1");
+    eng.state.playback.osd_timer = 0.0;
+    eng.state.osd_alpha.snap(0.0);
+    eng.state.syncSkipSegmentVisibility(false);
+    sim.settle(20);
+    try sim.shot("v2-playback-skip-intro.png", .cinema_still, .{ 960, 540 });
+
+    // 12c. Auto-skip 5s Undo badge (`OK Watch Intro`) in same right-gutter slot
+    eng.state.seg_pill_tween.snap(false);
+    eng.state.seg_undo_active = true;
+    eng.state.seg_undo_kind = .intro;
+    eng.state.seg_undo_remaining_secs = 4.2;
+    eng.state.seg_undo_tween.snap(true);
+    eng.state.focus_zone = .playback_skip_segment;
+    sim.settle(5);
+    try sim.shot("v2-playback-skip-undo.png", .cinema_still, .{ 960, 540 });
+    eng.state.resetSkipSegmentState(true);
 
     // 13. Peripheral Up Next card (exact credits window, OSD hidden, 8s champagne countdown bar)
     eng.state.playback.osd_timer = 0.0;
