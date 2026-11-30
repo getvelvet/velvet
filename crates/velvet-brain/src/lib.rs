@@ -1307,7 +1307,7 @@ fn device_override_key(id: &str) -> String {
 macro_rules! device_fields {
     ($field:ident, $($args:ident),+) => {
         $field!($($args),+; name, model, max_width, max_height, supports_hevc, supports_av1,
-            supports_dolby_vision, supports_hdr10, audio_output, max_bitrate_mbps);
+            supports_dolby_vision, supports_dv_fel, supports_hdr10, audio_output, max_bitrate_mbps);
     };
 }
 

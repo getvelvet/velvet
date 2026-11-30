@@ -74,6 +74,17 @@ class DeviceProfilesTest {
     }
 
     @Test
+    fun androidDolbyVisionDoesNotAdvertiseFelSupport() {
+        val preset = DeviceProfiles.resolve("Chromecast", "sabrina", "id", unexpectedProbe, displayModes = unexpectedProbe).toJson()
+        assertTrue(preset.getBoolean("supports_dolby_vision"))
+        assertEquals(false, preset.has("supports_dv_fel"))
+
+        val unknown4k = unknownProfile(DisplayResolution(3840, 2160)).toJson()
+        assertTrue(unknown4k.getBoolean("supports_dolby_vision"))
+        assertEquals(false, unknown4k.has("supports_dv_fel"))
+    }
+
+    @Test
     fun chromecastKeepsItsPresetWhenRecognizedByDeviceCodename() {
         val profile = DeviceProfiles.resolve("Chromecast", "sabrina", "id", unexpectedProbe, displayModes = unexpectedProbe)
         assertEquals(

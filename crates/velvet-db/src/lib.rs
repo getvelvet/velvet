@@ -1828,6 +1828,9 @@ mod tests {
             .await
             .unwrap();
         db.register_device(&DeviceProfile::fire_tv_aftdct31("tv-c")).await.unwrap();
+        let mut fel_device = DeviceProfile::fire_tv_aftdct31("tv-fel");
+        fel_device.supports_dv_fel = true;
+        db.register_device(&fel_device).await.unwrap();
         let snapshot = |db: &VelvetDb| {
             let db = db.clone();
             async move {
@@ -1869,7 +1872,10 @@ mod tests {
         assert_eq!(reopened.enrolled_role("other").await.unwrap(), None);
         assert!(reopened.tv_enrolled("tv-c").await.unwrap());
         assert!(!reopened.tv_enrolled("tv-other").await.unwrap());
-        assert_eq!(reopened.get_device("tv-c").await.unwrap().unwrap().model, "AFTDCT31");
+        let legacy_device = reopened.get_device("tv-c").await.unwrap().unwrap();
+        assert_eq!(legacy_device.model, "AFTDCT31");
+        assert!(!legacy_device.supports_dv_fel);
+        assert_eq!(reopened.get_device("tv-fel").await.unwrap(), Some(fel_device));
         assert!(reopened.get_device("nope").await.unwrap().is_none());
         // The negative memo is replaced by a later registration.
         reopened.register_device(&DeviceProfile::chromecast_sabrina("nope")).await.unwrap();

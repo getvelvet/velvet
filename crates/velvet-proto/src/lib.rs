@@ -290,6 +290,9 @@ pub struct DeviceProfile {
     pub supports_hevc: bool,
     pub supports_av1: bool,
     pub supports_dolby_vision: bool,
+    /// Can decode and composite the Profile 7 Full Enhancement Layer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_dv_fel: bool,
     pub supports_hdr10: bool,
     pub audio_output: AudioOutputProfile,
     /// Preferred max bitrate in Mbps (e.g. 60 for Wi-Fi 5GHz living room)
@@ -319,6 +322,7 @@ impl DeviceProfile {
             supports_hevc: true,
             supports_av1: true,
             supports_dolby_vision: true,
+            supports_dv_fel: false,
             supports_hdr10: true,
             audio_output: AudioOutputProfile::OpticalSpdif,
             max_bitrate_mbps: 65,
@@ -335,6 +339,7 @@ impl DeviceProfile {
             supports_hevc: true,
             supports_av1: false,
             supports_dolby_vision: true,
+            supports_dv_fel: false,
             supports_hdr10: true,
             audio_output: AudioOutputProfile::OpticalSpdif,
             max_bitrate_mbps: 65,
@@ -374,11 +379,29 @@ pub enum OpticalAudioBadge {
     Unknown,
 }
 
+/// Dolby Vision profile or enhancement-layer evidence from release naming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DolbyVisionProfile {
+    Profile5,
+    /// Profile 7 with an unspecified enhancement layer.
+    Profile7,
+    Profile8,
+    Fel,
+    Mel,
+    /// A DV hybrid with no explicit profile number.
+    Hybrid,
+    /// A DV remux without an explicit profile or enhancement-layer tag.
+    LikelyProfile7,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ParsedRelease {
     pub resolution: u16, // 2160, 1080, 720, 480
     pub codec: String,   // "HEVC", "AV1", "AVC", "UNKNOWN"
     pub hdr: String,     // "DV", "DV+HDR10", "HDR10+", "HDR10", "HLG", "SDR"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dv_profile: Option<DolbyVisionProfile>,
     pub audio: String,   // "AC3", "DTS", "EAC3", "TRUEHD", "AAC", "PCM", "UNKNOWN"
     pub channels: String, // "5.1", "7.1", "2.0", ""
     pub is_remux: bool,
@@ -720,6 +743,8 @@ pub struct DeviceProfilePatchRequest {
     pub supports_hevc: Option<bool>,
     pub supports_av1: Option<bool>,
     pub supports_dolby_vision: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_dv_fel: Option<bool>,
     pub supports_hdr10: Option<bool>,
     pub audio_output: Option<AudioOutputProfile>,
     pub max_bitrate_mbps: Option<u16>,
