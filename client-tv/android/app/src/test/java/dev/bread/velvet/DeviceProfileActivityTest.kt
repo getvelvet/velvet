@@ -12,7 +12,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowDisplayManager
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [28, 34], qualifiers = "w960dp-h540dp-land-xhdpi")
+@Config(sdk = [28, 34, 35], qualifiers = "w960dp-h540dp-land-xhdpi")
 class DeviceProfileActivityTest {
     @Test
     fun startupProfileReportsSupported4kWhileTheDisplayRunsAt1080p() {

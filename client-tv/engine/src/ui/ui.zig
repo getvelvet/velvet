@@ -2357,7 +2357,7 @@ pub const VelvetUi = struct {
             else => {},
         }
 
-        settingsInspectorFooter("Applies to selectable text tracks. Image tracks (PGS) and burned-in video subtitles keep their native style.");
+        settingsInspectorFooter("Applies to selectable text tracks. Image tracks (PGS, VobSub) and burned-in video subtitles keep their native style.");
         close();
     }
 

@@ -2,37 +2,372 @@
 
 package dev.bread.velvet
 
+import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.Consumer
+import androidx.media3.common.util.ParsableBitArray
+import androidx.media3.common.util.ParsableByteArray
+import androidx.media3.common.util.Util
 import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.text.ssa.SsaParser
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.util.zip.Inflater
 
 /**
- * Wraps Media3's [DefaultSubtitleParserFactory] to sanitize ASS/SSA (`text/x-ssa`) streams during
- * extraction before stock [SsaParser] strips override braces `{...}`:
+ * Wraps Media3's [DefaultSubtitleParserFactory] with Velvet's extraction-time subtitle safeguards:
  *
- * - Strips ASS vector drawing payloads (`\p1`, `\p2`, `\p4`, ... until `\p0`), which stock
- *   [SsaParser] otherwise emits as raw coordinate strings (`m 0 0 l 1920 0 ...`) filling the screen.
- * - Drops statically invisible lines (`\alpha&HFF&` with no channel override, style reset, or animation).
- * - Drops far off-screen `\pos(x, y)` staging lines that would otherwise be clamped onto the viewport.
+ * - For ASS/SSA (`text/x-ssa`): sanitizes before stock [SsaParser] strips override braces `{...}`
+ *   (strips `\p1`/`\p2`/… vector drawings, static `\alpha&HFF&` lines, and far off-screen `\pos` cues).
+ * - For SubRip (`application/x-subrip`) and WebVTT (`text/vtt`): normalizes non-3-digit fractional
+ *   timestamps on `-->` cue timing lines so Media3 1.6's strict 3-digit parser (#1997) never drops
+ *   real-world subtitles that 1.4.1 displayed.
+ * - For VobSub (`application/vobsub`): refuses formats with empty `initializationData` so Media3's
+ *   `VobsubParser` constructor cannot throw `IndexOutOfBoundsException` on malformed containers.
  */
 class VelvetSubtitleParserFactory(
     private val delegate: SubtitleParser.Factory = DefaultSubtitleParserFactory(),
 ) : SubtitleParser.Factory {
-    override fun supportsFormat(format: Format): Boolean = delegate.supportsFormat(format)
+    override fun supportsFormat(format: Format): Boolean {
+        if (format.sampleMimeType == MimeTypes.APPLICATION_VOBSUB && format.initializationData.isEmpty()) {
+            return false
+        }
+        return delegate.supportsFormat(format)
+    }
 
     override fun getCueReplacementBehavior(format: Format): Int = delegate.getCueReplacementBehavior(format)
 
-    override fun create(format: Format): SubtitleParser {
-        if (format.sampleMimeType == MimeTypes.TEXT_SSA) {
-            return VelvetSsaParser(format.initializationData)
+    override fun create(format: Format): SubtitleParser = when (format.sampleMimeType) {
+        MimeTypes.TEXT_SSA -> VelvetSsaParser(format.initializationData)
+        MimeTypes.APPLICATION_SUBRIP -> TimestampNormalizingSubtitleParser(delegate.create(format), isWebVtt = false)
+        MimeTypes.TEXT_VTT -> TimestampNormalizingSubtitleParser(delegate.create(format), isWebVtt = true)
+        MimeTypes.APPLICATION_VOBSUB -> VelvetVobsubParser(delegate.create(format), format.initializationData)
+        else -> delegate.create(format)
+    }
+}
+
+/**
+ * Guards Media3 1.6.1's `VobsubParser` against two upstream hazards on malformed DVD/MKV streams:
+ * 1. Zero/negative IDX plane dimensions (`size: 0x0`), which otherwise divide by zero and emit `NaN`
+ *    cue geometry.
+ * 2. Truncated or malformed DVD SPU RLE data, which causes upstream `VobsubParser.parseRleData` to
+ *    spin indefinitely when `parseRun` returns `length = 0` at end-of-buffer.
+ */
+internal class VelvetVobsubParser(
+    private val delegate: SubtitleParser,
+    initializationData: List<ByteArray>,
+) : SubtitleParser {
+    private val hasValidIdxPlane: Boolean
+    private val scratch = ParsableByteArray()
+    private val inflated = ParsableByteArray()
+    private val bitBuffer = ParsableBitArray()
+    private var inflater: Inflater? = null
+
+    init {
+        hasValidIdxPlane = if (initializationData.isNotEmpty()) {
+            parseHasValidIdx(String(initializationData[0], StandardCharsets.UTF_8))
+        } else {
+            false
         }
-        return delegate.create(format)
+    }
+
+    override fun getCueReplacementBehavior(): Int = delegate.cueReplacementBehavior
+
+    override fun reset() {
+        delegate.reset()
+    }
+
+    override fun parse(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        outputOptions: SubtitleParser.OutputOptions,
+        output: Consumer<CuesWithTiming>,
+    ) {
+        if (!hasValidIdxPlane || length < 2) {
+            output.accept(CuesWithTiming(emptyList(), C.TIME_UNSET, DEFAULT_DURATION_US))
+            return
+        }
+        if (!isSafeVobSubSpu(data, offset, length)) {
+            output.accept(CuesWithTiming(emptyList(), C.TIME_UNSET, DEFAULT_DURATION_US))
+            return
+        }
+        delegate.parse(data, offset, length, outputOptions, output)
+    }
+
+    private fun isSafeVobSubSpu(data: ByteArray, offset: Int, length: Int): Boolean {
+        scratch.reset(data, offset + length)
+        scratch.setPosition(offset)
+        val inf = inflater ?: Inflater().also { inflater = it }
+        if (Util.maybeInflate(scratch, inflated, inf)) {
+            scratch.reset(inflated.data, inflated.limit())
+        }
+        val bytesLeft = scratch.bytesLeft()
+        if (bytesLeft < 4) return false
+        val packetSize = scratch.readUnsignedShort()
+        if (packetSize != bytesLeft) return false
+
+        val controlOffset = scratch.readUnsignedShort()
+        // Mirrors VobsubParser.parseSpu: skipBytes(controlOffset - 2) then readUnsignedShort().
+        val controlSkip = controlOffset - 2
+        if (controlSkip < 0 || scratch.bytesLeft() < controlSkip + 2) return false
+        scratch.skipBytes(controlSkip)
+        val end = scratch.readUnsignedShort()
+        if (end > scratch.limit()) return false
+
+        var hasColors = false
+        var width = -1
+        var height = -1
+        var dataOffset0 = -1
+        var dataOffset1 = -1
+
+        while (scratch.position < end && scratch.bytesLeft() > 0) {
+            when (scratch.readUnsignedByte()) {
+                3 -> { // CMD_COLORS
+                    if (scratch.bytesLeft() < 2) break
+                    scratch.skipBytes(2)
+                    hasColors = true
+                }
+                4 -> { // CMD_ALPHA
+                    if (scratch.bytesLeft() < 2 || !hasColors) break
+                    scratch.skipBytes(2)
+                }
+                5 -> { // CMD_AREA
+                    if (scratch.bytesLeft() < 6) break
+                    val b0 = scratch.readUnsignedByte()
+                    val b1 = scratch.readUnsignedByte()
+                    val b2 = scratch.readUnsignedByte()
+                    val left = (b0 shl 4) or (b1 ushr 4)
+                    val right = ((b1 and 0x0F) shl 8) or b2
+                    val b3 = scratch.readUnsignedByte()
+                    val b4 = scratch.readUnsignedByte()
+                    val b5 = scratch.readUnsignedByte()
+                    val top = (b3 shl 4) or (b4 ushr 4)
+                    val bottom = ((b4 and 0x0F) shl 8) or b5
+                    width = right - left + 1
+                    height = bottom - top + 1
+                }
+                6 -> { // CMD_OFFSETS
+                    if (scratch.bytesLeft() < 4) break
+                    dataOffset0 = scratch.readUnsignedShort()
+                    dataOffset1 = scratch.readUnsignedShort()
+                }
+                0, 1, 2 -> Unit
+                else -> break
+            }
+        }
+
+        if (!hasColors || width < 2 || height < 2 || dataOffset0 < 0 || dataOffset1 < 0) {
+            return true // Upstream VobsubParser returns null safely before touching parseRleData.
+        }
+        if (dataOffset0 >= scratch.limit() || dataOffset1 >= scratch.limit()) return false
+        return validateRleField(dataOffset0, evenInterlace = true, width = width, height = height) &&
+            validateRleField(dataOffset1, evenInterlace = false, width = width, height = height)
+    }
+
+    private fun validateRleField(startOffset: Int, evenInterlace: Boolean, width: Int, height: Int): Boolean {
+        scratch.setPosition(startOffset)
+        bitBuffer.reset(scratch)
+        var x = 0
+        var y = if (evenInterlace) 0 else 1
+        while (y < height) {
+            var value = 0
+            var test = 1
+            while (value < test && test <= 0x40) {
+                if (bitBuffer.bitsLeft() < 4) return false
+                value = (value shl 4) or bitBuffer.readBits(4)
+                test = test shl 2
+            }
+            val runLen = if (value < 4) width else (value ushr 2)
+            val advance = minOf(runLen, width - x)
+            if (advance <= 0) return false
+            x += advance
+            if (x >= width) {
+                y += 2
+                x = 0
+                bitBuffer.byteAlign()
+            }
+        }
+        return true
+    }
+
+    private companion object {
+        private const val DEFAULT_DURATION_US = 5_000_000L
+
+        private fun parseHasValidIdx(idx: String): Boolean {
+            var hasPalette = false
+            var width = 0
+            var height = 0
+            // Match upstream VobsubParser.CueBuilder.parseIdx exactly: trim whole IDX only, not per line.
+            for (line in idx.trim().lineSequence()) {
+                if (line.startsWith("palette: ")) {
+                    hasPalette = true
+                } else if (line.startsWith("size: ")) {
+                    val parts = line.substring("size: ".length).trim().split('x')
+                    if (parts.size == 2) {
+                        width = parts[0].toIntOrNull() ?: 0
+                        height = parts[1].toIntOrNull() ?: 0
+                    }
+                }
+            }
+            return hasPalette && width > 0 && height > 0
+        }
+    }
+}
+
+/**
+ * Normalizes non-3-digit fractional timestamps (and `.`/`,` decimal separator drift) on SRT/WebVTT
+ * `-->` cue header lines so Media3 1.6+'s strict 3-digit millisecond parser (#1997) never drops
+ * cues. Caption body text containing `-->` is untouched; standard 3-digit UTF-8 payloads take the
+ * zero-rewrite fast path.
+ */
+internal class TimestampNormalizingSubtitleParser(
+    private val delegate: SubtitleParser,
+    private val isWebVtt: Boolean,
+) : SubtitleParser {
+    override fun getCueReplacementBehavior(): Int = delegate.cueReplacementBehavior
+
+    override fun reset() {
+        delegate.reset()
+    }
+
+    override fun parse(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        outputOptions: SubtitleParser.OutputOptions,
+        output: Consumer<CuesWithTiming>,
+    ) {
+        if (length <= 0) {
+            delegate.parse(data, offset, length, outputOptions, output)
+            return
+        }
+        val (charset, bomBytes) = VelvetSsaParser.detectCharsetAndBom(data, offset, length)
+        val raw = String(data, offset + bomBytes, length - bomBytes, charset)
+        val normalized = normalizeTimingLines(raw, isWebVtt)
+        val needsUtf16Transcode = isWebVtt && bomBytes > 0 && charset != StandardCharsets.UTF_8
+        if (normalized == null && !needsUtf16Transcode) {
+            delegate.parse(data, offset, length, outputOptions, output)
+            return
+        }
+        val bytes = (normalized ?: raw).toByteArray(StandardCharsets.UTF_8)
+        delegate.parse(bytes, 0, bytes.size, outputOptions, output)
+    }
+
+    internal companion object {
+        // Anchored full-token cue timestamp: H:MM:SS[.,]frac or MM:SS[.,]frac (accepts 1-digit S/M).
+        private val FULL_TIMESTAMP_RE = Regex("""^(\d{1,2}:\d{1,2}(?::\d{1,2})?)(?:([.,])(\d+))?$""")
+
+        /**
+         * Returns a rewritten SRT/WebVTT payload if any genuine cue timing header line had a
+         * non-3-digit fractional millisecond field or mismatched decimal separator, or `null` if
+         * unchanged. Short fractions are right-padded as decimal milliseconds (`,5` -> `,500`).
+         */
+        internal fun normalizeTimingLines(raw: String, isWebVtt: Boolean): String? {
+            if ("-->" !in raw) return null
+            val targetSep = if (isWebVtt) '.' else ','
+            var changed = false
+            var inCueBody = false
+            val out = StringBuilder(raw.length + 16)
+
+            var lineStart = 0
+            val len = raw.length
+            while (lineStart <= len) {
+                var lineEnd = lineStart
+                while (lineEnd < len && raw[lineEnd] != '\n' && raw[lineEnd] != '\r') lineEnd++
+                val hasLineBreak = lineEnd < len
+                val nextLineStart = when {
+                    !hasLineBreak -> len + 1
+                    raw[lineEnd] == '\r' && lineEnd + 1 < len && raw[lineEnd + 1] == '\n' -> lineEnd + 2
+                    else -> lineEnd + 1
+                }
+
+                val line = raw.substring(lineStart, lineEnd)
+                if (line.isBlank()) {
+                    inCueBody = false
+                    out.append(line)
+                } else if (!inCueBody) {
+                    val arrowIdx = line.indexOf("-->")
+                    val headerCheck = if (arrowIdx >= 0) {
+                        inspectTimingHeaderLine(line, arrowIdx, targetSep)
+                    } else {
+                        null
+                    }
+                    if (headerCheck != null) {
+                        inCueBody = true
+                        if (headerCheck.rewritten != null) {
+                            changed = true
+                            out.append(headerCheck.rewritten)
+                        } else {
+                            out.append(line)
+                        }
+                    } else {
+                        out.append(line)
+                    }
+                } else {
+                    out.append(line)
+                }
+                if (hasLineBreak) {
+                    out.append(raw, lineEnd, nextLineStart)
+                }
+                if (!hasLineBreak) break
+                lineStart = nextLineStart
+            }
+            return if (changed) out.toString() else null
+        }
+
+        private class HeaderCheck(val rewritten: String?)
+
+        private fun inspectTimingHeaderLine(line: String, arrowIdx: Int, targetSep: Char): HeaderCheck? {
+            // Require a pure timestamp token before `-->` and as the first token after `-->`.
+            val before = line.substring(0, arrowIdx)
+            val startTrimStart = before.indexOfFirst { it != ' ' && it != '\t' }.takeIf { it >= 0 } ?: return null
+            val startTrimEnd = before.indexOfLast { it != ' ' && it != '\t' } + 1
+            val startToken = before.substring(startTrimStart, startTrimEnd)
+
+            val after = line.substring(arrowIdx + 3)
+            var endStart = 0
+            while (endStart < after.length && (after[endStart] == ' ' || after[endStart] == '\t')) endStart++
+            var endStop = endStart
+            while (endStop < after.length && after[endStop] != ' ' && after[endStop] != '\t') endStop++
+            if (endStop == endStart) return null
+            val endToken = after.substring(endStart, endStop)
+
+            val startMatch = FULL_TIMESTAMP_RE.matchEntire(startToken) ?: return null
+            val endMatch = FULL_TIMESTAMP_RE.matchEntire(endToken) ?: return null
+
+            val newStart = formatNormalizedTimestamp(startMatch, targetSep)
+            val newEnd = formatNormalizedTimestamp(endMatch, targetSep)
+            if (newStart == null && newEnd == null) return HeaderCheck(null)
+
+            val rebuilt = buildString(line.length + 4) {
+                append(before, 0, startTrimStart)
+                append(newStart ?: startToken)
+                append(before, startTrimEnd, before.length)
+                append("-->")
+                append(after, 0, endStart)
+                append(newEnd ?: endToken)
+                append(after, endStop, after.length)
+            }
+            return HeaderCheck(rebuilt)
+        }
+
+        private fun formatNormalizedTimestamp(match: MatchResult, targetSep: Char): String? {
+            val sepStr = match.groupValues[2]
+            val frac = match.groupValues[3]
+            if (sepStr.isEmpty() || frac.isEmpty()) return null
+            val sep = sepStr[0]
+            val fixedFrac = when {
+                frac.length == 3 -> frac
+                frac.length < 3 -> frac.padEnd(3, '0')
+                else -> frac.substring(0, 3)
+            }
+            if (sep == targetSep && fixedFrac == frac) return null
+            return "${match.groupValues[1]}$targetSep$fixedFrac"
+        }
     }
 }
 
@@ -548,7 +883,7 @@ class VelvetSsaParser(
             return false
         }
 
-        private fun detectCharsetAndBom(data: ByteArray, offset: Int, length: Int): Pair<Charset, Int> {
+        internal fun detectCharsetAndBom(data: ByteArray, offset: Int, length: Int): Pair<Charset, Int> {
             if (length >= 3 &&
                 data[offset] == 0xEF.toByte() &&
                 data[offset + 1] == 0xBB.toByte() &&

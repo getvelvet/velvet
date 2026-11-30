@@ -6,7 +6,7 @@ It targets the Insignia Fire TV (`AFTDCT31`, Fire OS 7 / API 28, 32-bit `armeabi
 
 ## Build
 
-You need JDK 17 (set `JAVA_HOME` if `java` on your `PATH` is not JDK 17), `platforms;android-34`, `build-tools;34.0.0` and `ndk;27.2.12479018`.
+You need JDK 17 (set `JAVA_HOME` if `java` on your `PATH` is not JDK 17), `platforms;android-35`, `build-tools;35.0.0` and `ndk;27.2.12479018`.
 
 ```bash
 export ANDROID_HOME=$HOME/Android/Sdk          # Linux (macOS: $HOME/Library/Android/sdk)
@@ -304,9 +304,8 @@ The tests cover the wire format, input handling and the standalone boot path. Th
 - HDMI eARC bitstreaming of TrueHD, DTS-HD MA and DD+ Atmos, which depends on what each box's audio HAL reports (not yet tried on eARC/AVR gear)
 - layering of the video and engine surfaces, and subtitles above them
 - audio and subtitle track cycling on real multi-track files, plus online subtitle sidecars attached mid-playback without losing position or audio track
+- VobSub bitmap subtitle positioning and 5-second cue timing on real DVD/MKV rips
 - MKV-chapter credits detection that drives Up Next
 - remote key codes and long-press feel, cold boot time and memory use
 
 There's no frame-rate or display-mode switching for Fire OS 7, and no `MediaSession`, so don't expect Alexa or Assistant transport commands to work.
-
-Media3 is pinned to 1.4.1 to stay on `compileSdk 34`.

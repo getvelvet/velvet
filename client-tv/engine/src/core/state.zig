@@ -78,7 +78,7 @@ pub const SubtitleStyleStatus = enum {
     loading,
     /// A selectable text subtitle track is active — style changes preview live.
     live_text,
-    /// Active subtitle track is an image/bitmap track (e.g. PGS / DVB) — only position and HDR dimming apply.
+    /// Active subtitle track is an image/bitmap track (e.g. PGS / VobSub / DVB) — only position and HDR dimming apply.
     bitmap_limited,
     /// Selectable tracks exist, but subtitles are currently Off (or none selected).
     subtitles_off,

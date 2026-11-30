@@ -338,6 +338,10 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot_opt: ?[
     lib.linkSystemLibrary("GLESv3");
     lib.linkSystemLibrary("log");
     lib.linkSystemLibrary("m");
+    // Android 15 (targetSdk 35) 16 KB page-size compatibility on ARM64 devices.
+    if (spec.target.result.cpu.arch == .aarch64) {
+        lib.link_z_max_page_size = 16384;
+    }
 
     const install_so = b.addInstallFile(
         lib.getEmittedBin(),

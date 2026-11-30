@@ -173,9 +173,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
     }
 
     private val plateRect = RectF()
-    private val insetRect = RectF()
     private val platePath = Path()
-    private val insetPath = Path()
     private val bitmapDst = Rect()
 
     private var lastScrimWidth = -1
@@ -203,7 +201,6 @@ open class VelvetSubtitleView @JvmOverloads constructor(
     internal val currentSettings: CaptionSettings get() = settings
     internal val currentSafeRect: CaptionSafeRect
         get() = CaptionSafeRect(safeLeft, safeTop, safeRight, safeBottom, safeOsdVisible, safeHidden)
-    internal val currentRegionsCount: Int get() = prepared.size
     internal val currentScrimAlpha: Float get() = scrimAlpha
     internal val hasActiveSafeAnimator: Boolean get() = safeAnimator != null
 
@@ -702,18 +699,21 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         val curSafeRight = safeRight * s
         val safeW = (curSafeRight - curSafeLeft).coerceAtLeast(1f)
 
-        val rawW = if (cue.size != Cue.DIMEN_UNSET) vidW * cue.size else bmp.width * s
-        val rawH = if (cue.bitmapHeight != Cue.DIMEN_UNSET) {
+        val validSize = cue.size != Cue.DIMEN_UNSET && cue.size.isFinite() && cue.size > 0f
+        val validBitmapHeight = cue.bitmapHeight != Cue.DIMEN_UNSET && cue.bitmapHeight.isFinite() && cue.bitmapHeight > 0f
+        val rawW = if (validSize) vidW * cue.size else bmp.width * s
+        val rawH = if (validBitmapHeight) {
             vidH * cue.bitmapHeight
         } else {
             rawW * (bmp.height.toFloat() / max(1, bmp.width))
         }
+        if (!rawW.isFinite() || !rawH.isFinite() || rawW <= 0f || rawH <= 0f) return
         // Keep bitmap inside horizontal safe span (e.g. Projectionist Rail open).
         val fitScale = if (rawW > safeW) safeW / rawW else 1f
         val drawW = rawW * fitScale
         val drawH = rawH * fitScale
 
-        val posX = if (cue.position != Cue.DIMEN_UNSET) {
+        val posX = if (cue.position != Cue.DIMEN_UNSET && cue.position.isFinite()) {
             if (safeOsdVisible) curSafeLeft + safeW * cue.position else vidLeft + vidW * cue.position
         } else {
             curSafeLeft + safeW * 0.5f
@@ -724,7 +724,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
             else -> posX - drawW * 0.5f
         }.coerceIn(curSafeLeft, max(curSafeLeft, curSafeRight - drawW))
 
-        val hasFractionalLine = cue.line != Cue.DIMEN_UNSET && cue.lineType == Cue.LINE_TYPE_FRACTION
+        val hasFractionalLine = cue.line != Cue.DIMEN_UNSET && cue.line.isFinite() && cue.lineType == Cue.LINE_TYPE_FRACTION
         val baseTop = if (hasFractionalLine) {
             val anchorY = vidTop + vidH * cue.line
             when (cue.lineAnchor) {
@@ -756,6 +756,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
             }
         }
 
+        if (!left.isFinite() || !top.isFinite() || !drawW.isFinite() || !drawH.isFinite()) return
         bitmapDst.set(left.roundToInt(), top.roundToInt(), (left + drawW).roundToInt(), (top + drawH).roundToInt())
         if (settings.streamStyling == StreamStyling.VELVET) {
             bitmapPaint.colorFilter = pgmIvoryFilter
