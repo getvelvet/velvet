@@ -1519,6 +1519,7 @@ fn media_item_from_wit(item: wit_types::CatalogItem) -> MediaItem {
         original_language: normalize_original_language(item.original_language),
         palette: AdaptivePalette::default(),
         progress: None,
+        up_next: None,
     }
 }
 

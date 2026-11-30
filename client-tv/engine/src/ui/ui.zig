@@ -598,7 +598,11 @@ pub const VelvetUi = struct {
                     }
                 }
             }
-            if (item.progress) |p| {
+            const up_next = if (with_ends and (app.tab == .continue_watching or app.screen_mode == .detail)) item.up_next else null;
+            if (up_next) |next| {
+                if (!first) dot(theme.COLOR_PEWTER, size);
+                text(self.fmt("Up Next · S{d} · E{d}", .{ next.season, next.episode }), theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
+            } else if (item.progress) |p| {
                 if (with_ends) {
                     if (p.season != null and p.episode != null) {
                         if (!first) dot(theme.COLOR_PEWTER, size);
@@ -701,7 +705,7 @@ pub const VelvetUi = struct {
                         },
                         else => {
                             const ok_label: []const u8 = if (focused) |it|
-                                (if (from_cw) "Resume" else if (it.isEpisodic()) "Episodes" else "Play")
+                                (if (from_cw) (if (it.up_next != null) "Play" else "Resume") else if (it.isEpisodic()) "Episodes" else "Play")
                             else
                                 "";
                             const hold_label: []const u8 = if (focused != null)
@@ -1005,7 +1009,9 @@ pub const VelvetUi = struct {
                 var prog: f32 = -1.0;
                 var sub: []const u8 = "";
                 var lb: [24]u8 = undefined;
-                if (item.progress) |p| {
+                if (item.up_next) |next| {
+                    sub = self.fmt("Up Next · S{d} · E{d}", .{ next.season, next.episode });
+                } else if (item.progress) |p| {
                     prog = std.math.clamp(p.percent / 100.0, 0.0, 1.0);
                     const left = self.dupeStr(core.clock.formatLeft(item.remainingMins(), &lb));
                     sub = if (p.season != null and p.episode != null)
@@ -2945,7 +2951,7 @@ pub const VelvetUi = struct {
     fn detailButton(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem, act: core.types.DetailAction, focused: bool, width: f32) void {
         const primary = act == .play;
         const label: []const u8 = switch (act) {
-            .play => if (item.hasResume()) "Resume" else "Play",
+            .play => if (item.up_next) |next| self.fmt("Play S{d} · E{d}", .{ next.season, next.episode }) else if (item.hasResume()) "Resume" else "Play",
             .choose_source => "Choose Source",
             .play_from_beginning => "From Beginning",
             .episodes => "Episodes",
@@ -3231,9 +3237,9 @@ pub const VelvetUi = struct {
             var is_next = false;
             if (app.series.next_up) |n| is_next = n.season == ep.season and n.episode == ep.episode;
             if (ep.inProgress()) {
-                kicker = self.fmt("{s}  ·  {d} min left", .{ if (is_next) "Next up" else "Continue", ep.remainingMins() });
+                kicker = self.fmt("{s}  ·  {d} min left", .{ if (is_next) "Up Next" else "Continue", ep.remainingMins() });
             } else if (is_next) {
-                kicker = self.fmt("Next up  ·  {d} min", .{ep.runtime_mins orelse 0});
+                kicker = self.fmt("Up Next  ·  {d} min", .{ep.runtime_mins orelse 0});
             } else {
                 kicker = self.fmt("Episode {d}  ·  {d} min", .{ ep.episode, ep.runtime_mins orelse 0 });
             }

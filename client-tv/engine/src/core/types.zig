@@ -107,6 +107,8 @@ pub const WatchProgress = struct {
     }
 };
 
+pub const UpNextRef = struct { season: u16, episode: u16 };
+
 pub const MediaItem = struct {
     id: []u8,
     ids: ExternalIds = .{},
@@ -128,6 +130,7 @@ pub const MediaItem = struct {
     trailer_youtube_key: ?[]u8 = null,
     palette: AdaptivePalette = .{},
     progress: ?WatchProgress = null,
+    up_next: ?UpNextRef = null,
 
     pub fn deinit(self: *MediaItem, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -159,6 +162,7 @@ pub const MediaItem = struct {
             .runtime_mins = self.runtime_mins,
             .palette = self.palette,
             .progress = self.progress,
+            .up_next = self.up_next,
             .ids = .{ .tmdb = self.ids.tmdb, .trakt = self.ids.trakt },
         };
         errdefer out.deinit(allocator);

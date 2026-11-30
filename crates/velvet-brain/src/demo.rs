@@ -218,6 +218,7 @@ fn demo_item(seed: &DemoSeed, artwork: &DemoArtworkSet) -> MediaItem {
         original_language: Some(if seed.kind == MediaKind::Anime { "ja" } else { "en" }.into()),
         palette: palette_for_hue(seed.hue),
         progress: None,
+        up_next: None,
     }
 }
 
