@@ -1926,12 +1926,12 @@ pub const VelvetUi = struct {
             .auto_play_next => {
                 settingsStageHeader("Auto-Play Next Episode", "EPISODE FLOW");
                 space(1, 20);
-                textWrap("Starts an 8-second countdown after an episode finishes playing. End credits stay unobstructed with a manual Play Next card.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
+                textWrap("Starts an 8-second countdown when end credits begin on chaptered episodes, near the finish otherwise, or after an episode ends.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
                 space(1, 28);
-                self.settingsSpecRow("Post-episode countdown", if (app.auto_play_next_enabled) "8 seconds · Auto-play" else "Off · Manual choice", app.auto_play_next_enabled, 480.0);
-                self.settingsSpecRow("During end credits", "Manual Play Next card only", false, 480.0);
+                self.settingsSpecRow("During end credits", if (app.auto_play_next_enabled) "8 seconds · Auto-play" else "Off · Manual card only", app.auto_play_next_enabled, 480.0);
+                self.settingsSpecRow("Post-episode slate", if (app.auto_play_next_enabled) "8 seconds · Auto-play" else "Off · Manual choice", app.auto_play_next_enabled, 480.0);
                 growY();
-                text("Pressing any directional key or Back cancels an active countdown.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+                text("Press Back to cancel and dismiss, or any directional key to cancel.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
             },
             else => {
                 settingsStageHeader("Reduced Motion", "ACCESSIBILITY");
@@ -3009,9 +3009,11 @@ pub const VelvetUi = struct {
         const a = app.up_next_tween.eased();
         if (a <= core.state.OVERLAY_VISIBLE_EPS) return;
 
+        const counting = app.up_next_countdown_active;
         const slide: f32 = if (app.reduced_motion) 0.0 else (1.0 - a) * 18.0;
-        const card_w: f32 = 708.0;
-        const card_h: f32 = 202.0;
+        const card_w: f32 = 720.0;
+        const card_h: f32 = if (counting) 220.0 else 202.0;
+        const card_y: f32 = 1020.0 - card_h;
         const still_w: f32 = 280.0;
         const still_h: f32 = 158.0;
 
@@ -3033,14 +3035,21 @@ pub const VelvetUi = struct {
             .layout = .{
                 .sizing = fixed(card_w, card_h),
                 .padding = .{ .left = 22, .right = 22, .top = 22, .bottom = 22 },
-                .childGap = 22,
-                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_TOP },
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                .childGap = if (counting) 14 else 0,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             },
             .cornerRadius = clay_wrap.cornerRadius(18),
             .custom = .{ .customData = glass_bg },
-            .floating = rootFloat(theme.VIRTUAL_WIDTH - PAD_X - card_w, 818.0 + slide, 25),
+            .floating = rootFloat(theme.VIRTUAL_WIDTH - PAD_X - card_w, card_y + slide, 25),
         });
+
+        // Main content row: 16:9 still left + metadata/action column right
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(still_h) },
+            .childGap = 22,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_TOP },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
 
         // Left: 16:9 next-episode still, top- and bottom-aligned with right column
         open(.{
@@ -3082,7 +3091,7 @@ pub const VelvetUi = struct {
             self.fmt("UP NEXT · S{d} · E{d}", .{ nxt.season, nxt.episode });
         microCaps(kicker, theme.fade(theme.COLOR_ACCENT, a));
         space(1, 6);
-        const clamped_title = self.clampLines(nxt.title, theme.FONT_SERIF, 30, 362.0, 2);
+        const clamped_title = self.clampLines(nxt.title, theme.FONT_SERIF, 30, 374.0, 2);
         textWrap(clamped_title, theme.FONT_SERIF, 30, theme.fade(theme.COLOR_INK, a), 35);
         growY();
 
@@ -3104,19 +3113,26 @@ pub const VelvetUi = struct {
             .fill_fraction = 0.0,
             .fill_accent = .{ 0, 0, 0, 0 },
         } } });
+        const btn_label = if (counting)
+            self.fmt("Play Next · {d}s", .{@as(u32, @intFromFloat(@ceil(@max(0.01, app.up_next_countdown_secs))))})
+        else
+            "Play Next";
         open(.{
             .layout = .{
-                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(48) },
+                .sizing = .{
+                    .width = if (counting) clay_wrap.sizingFixed(204) else clay_wrap.sizingFit(),
+                    .height = clay_wrap.sizingFixed(48),
+                },
                 .padding = .{ .left = 20, .right = 22 },
                 .childGap = 10,
-                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             },
             .cornerRadius = clay_wrap.cornerRadius(12),
             .custom = .{ .customData = glow },
         });
         self.icon(.play, 16, theme.norm(theme.fade(theme.COLOR_ON_ACCENT, a)));
-        text("Play Next", theme.FONT_BOLD, theme.SIZE_BODY, theme.fade(theme.COLOR_ON_ACCENT, a), 28);
+        text(btn_label, theme.FONT_BOLD, theme.SIZE_BODY, theme.fade(theme.COLOR_ON_ACCENT, a), 28);
         close();
         growX();
         open(.{ .layout = .{
@@ -3126,10 +3142,28 @@ pub const VelvetUi = struct {
             .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
         } });
         text("Back", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
-        text("Dismiss", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+        text(if (counting) "Cancel" else "Dismiss", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
         close();
         close();
         close();
+        close();
+
+        // Linear 4px Quiet Champagne countdown bar spanning the card base (honest 8s grace window)
+        if (counting) {
+            const bar_w: f32 = card_w - 44.0;
+            const fill_up: f32 = std.math.clamp(1.0 - (app.up_next_countdown_secs / core.state.UP_NEXT_COUNTDOWN_SECS), 0.0, 1.0);
+            open(.{
+                .layout = .{
+                    .sizing = fixed(bar_w, 4),
+                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                },
+                .backgroundColor = theme.rgba(242, 239, 234, 34.0 * a),
+                .cornerRadius = clay_wrap.cornerRadius(2),
+            });
+            const fill_w = @max(4.0, bar_w * fill_up);
+            rect(fill_w, 4.0, theme.fade(theme.COLOR_ACCENT, a), 2.0);
+            close();
+        }
         close();
     }
 

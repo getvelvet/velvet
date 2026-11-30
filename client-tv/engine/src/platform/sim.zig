@@ -1083,7 +1083,7 @@ pub fn main() !void {
     const SIM_PLAYBACK_QUEUE_JSON =
         \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
         \\ "current_season":1,"current_episode":6,"episode_title":"What the Water Keeps",
-        \\ "credits_window_secs":300.0,"ended":false,
+        \\ "credits_window_secs":300.0,"credits_exact":true,"ended":false,
         \\ "current_still_path":"/sim/still/6","backdrop_path":"/sim/backdrop/glasscoast",
         \\ "seasons":[
         \\  {"season_number":1,"name":"Season 1","overview":"","episode_count":8,"poster_path":null},
@@ -1126,20 +1126,25 @@ pub fn main() !void {
     sim.settle(20);
     try sim.shot("v2-playback-osd-episode.png", .cinema_still, .{ 960, 540 });
 
-    // 13. Peripheral Up Next card (credits window, OSD hidden)
+    // 13. Peripheral Up Next card (exact credits window, OSD hidden, 8s champagne countdown bar)
     eng.state.playback.osd_timer = 0.0;
     eng.state.osd_alpha.snap(0.0);
     eng.setPlaybackState(true, false, 2860.0, 3060.0, "The Glass Coast", "4K  ·  Dolby Vision  ·  HEVC  ·  EAC-3 5.1");
-    sim.settle(25);
+    // Advance ~2.8s so the 4px Quiet Champagne progress bar shows a clear partial sweep
+    var up_tick: usize = 0;
+    while (up_tick < 168) : (up_tick += 1) {
+        sim.eng.frame(1.0 / 60.0);
+    }
     try sim.shot("v2-playback-up-next.png", .cinema_still, .{ 960, 540 });
 
     // 14. Minimal Bottom Episode Tray (2-tier Down: Tier 1 OSD -> Tier 2 Episode Tray)
-    sim.dpad(.down); // wakes Tier 1 OSD on play_pause
+    sim.dpad(.down); // wakes Tier 1 OSD on play_pause (cancels credits countdown)
     sim.dpad(.down); // opens Tier 2 Episode Tray
     sim.settle(25);
     try sim.shot("v2-playback-episode-tray.png", .cinema_still, .{ 960, 300 });
 
     // 15. Post-Episode Waiting Slate (draining 8s champagne countdown pill)
+    eng.state.up_next_countdown_cancelled = false;
     eng.setPlaybackQueueJson(SIM_PLAYBACK_ENDED_JSON);
     eng.setPlaybackState(false, false, 3060.0, 3060.0, "", "");
     // Advance ~2.5s so countdown pill displays partial champagne drain clearly

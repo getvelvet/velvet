@@ -1593,6 +1593,7 @@ pub const PlaybackQueuePayload = struct {
     current_episode: u16 = 1,
     episode_title: []u8,
     credits_window_secs: f32 = 0.0,
+    credits_exact: bool = false,
     ended: bool = false,
     current_still_path: ?[]u8 = null,
     backdrop_path: ?[]u8 = null,

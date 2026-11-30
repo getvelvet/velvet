@@ -107,6 +107,7 @@ class PlaybackSeriesQueueTest {
         assertEquals(1, engineObj.getInt("current_season"))
         assertEquals(8, engineObj.getInt("current_episode"))
         assertEquals(75.0, engineObj.getDouble("credits_window_secs"), 0.01)
+        assertFalse(engineObj.getBoolean("credits_exact"))
     }
 
     @Test
@@ -196,6 +197,8 @@ class PlaybackSeriesQueueTest {
             ),
         )
         assertEquals(140.0, anime.creditsWindowSecs(1440.0), 0.01)
+        assertTrue(anime.hasExactCreditsChapter(1440.0))
+        assertTrue(JSONObject(anime.toEngineJson(1440.0, "2026-11-29")).getBoolean("credits_exact"))
         assertTrue(anime.inCreditsWindow(1305.0, 1440.0, "2026-11-29"))
         // Pre-resolve fires ~25s ahead of the chapter-driven Up Next window
         assertNotNull(anime.shouldPreResolve(1280.0, 1440.0, "2026-11-29"))
@@ -203,6 +206,8 @@ class PlaybackSeriesQueueTest {
         // Advancing to next episode clears previous episode's stream chapters
         anime.advanceTo(showContext(kind = "anime", season = 1, episode = 7))
         assertEquals(115.0, anime.creditsWindowSecs(1440.0), 0.01)
+        assertFalse(anime.hasExactCreditsChapter(1440.0))
+        assertFalse(JSONObject(anime.toEngineJson(1440.0, "2026-11-29")).getBoolean("credits_exact"))
 
         // Pre-resolve fires once inside lead window and stops once in-flight or stored
         assertNull(tv.shouldPreResolve(3400.0, 3600.0, "2026-11-29"))

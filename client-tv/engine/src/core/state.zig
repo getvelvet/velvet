@@ -281,6 +281,8 @@ pub const TRAY_CARD_GAP: f32 = 26.0;
 pub const TRAY_CARD_PITCH: f32 = TRAY_CARD_W + TRAY_CARD_GAP;
 pub const TRAY_STRIP_WIDTH: f32 = 1744.0;
 pub const POST_EPISODE_COUNTDOWN_SECS: f32 = 8.0;
+pub const UP_NEXT_COUNTDOWN_SECS: f32 = POST_EPISODE_COUNTDOWN_SECS;
+pub const UP_NEXT_HEURISTIC_AUTO_SECS: f32 = 18.0;
 pub const OVERLAY_VISIBLE_EPS: f32 = 0.01;
 pub const UP_NEXT_OK_GUARD_SECS: f32 = 0.60;
 pub const TRAY_HINT_RETIRE_USES: u8 = 2;
@@ -555,6 +557,10 @@ pub const AppState = struct {
     up_next_tween: motion.Tween = motion.Tween.init(0.24, 0.16),
     up_next_visible_secs: f32 = 0.0,
     up_next_dismissed: bool = false,
+    up_next_countdown_active: bool = false,
+    up_next_countdown_secs: f32 = UP_NEXT_COUNTDOWN_SECS,
+    up_next_countdown_cancelled: bool = false,
+    up_next_countdown_emitted: bool = false,
     up_next_episode_season: u16 = 0,
     up_next_episode_number: u16 = 0,
     up_next_episode_id_len: usize = 0,
@@ -1170,6 +1176,24 @@ pub const AppState = struct {
         return remaining <= q.credits_window_secs;
     }
 
+    pub fn inUpNextAutoWindow(self: *const AppState) bool {
+        if (!self.auto_play_next_enabled) return false;
+        if (!self.inCreditsWindow()) return false;
+        const q = if (self.playback_queue.payload) |*p| p else return false;
+        if (q.credits_exact) return true;
+        const remaining = self.playback.dur_secs - self.playback.pos_secs;
+        return remaining <= UP_NEXT_HEURISTIC_AUTO_SECS;
+    }
+
+    fn resetUpNextCountdown(self: *AppState, clear_cancelled: bool) void {
+        self.up_next_countdown_active = false;
+        self.up_next_countdown_secs = UP_NEXT_COUNTDOWN_SECS;
+        if (clear_cancelled) {
+            self.up_next_countdown_cancelled = false;
+            self.up_next_countdown_emitted = false;
+        }
+    }
+
     pub fn syncUpNextVisibility(self: *AppState, snap: bool) void {
         const want = self.inCreditsWindow() and !self.up_next_dismissed and
             !self.episode_tray.open and !self.playback_rail.open and !self.playback.skip_active and
@@ -1185,6 +1209,19 @@ pub const AppState = struct {
         } else if (!want and self.focus_zone == .playback_up_next) {
             self.focus_zone = .playback_osd;
             self.up_next_visible_secs = 0.0;
+        }
+        const want_countdown = want and !self.playback.paused and
+            self.focus_zone == .playback_up_next and
+            !self.up_next_countdown_cancelled and !self.up_next_countdown_emitted and
+            self.inUpNextAutoWindow();
+        if (want_countdown) {
+            if (!self.up_next_countdown_active) {
+                self.up_next_countdown_active = true;
+                self.up_next_countdown_secs = UP_NEXT_COUNTDOWN_SECS;
+            }
+        } else if (self.up_next_countdown_active) {
+            self.up_next_countdown_active = false;
+            self.up_next_countdown_secs = UP_NEXT_COUNTDOWN_SECS;
         }
     }
 
@@ -1271,7 +1308,7 @@ pub const AppState = struct {
             pe.next_overview_len = copyClipped(&pe.next_overview_buf, nxt.overview);
             pe.next_runtime_mins = nxt.runtime_mins;
             pe.action = .play_next;
-            pe.countdown_active = self.auto_play_next_enabled;
+            pe.countdown_active = self.auto_play_next_enabled and !self.up_next_countdown_cancelled;
             pe.countdown_secs = if (pe.countdown_active) POST_EPISODE_COUNTDOWN_SECS else 0.0;
         } else {
             pe.has_next = false;
@@ -1297,6 +1334,10 @@ pub const AppState = struct {
         self.osd_alpha.setTarget(0.0, s);
         self.up_next_tween.open = false;
         self.up_next_visible_secs = 0.0;
+        if (self.up_next_countdown_active) {
+            self.up_next_countdown_cancelled = true;
+        }
+        self.resetUpNextCountdown(false);
         if (self.tray_hint_uses < TRAY_HINT_RETIRE_USES) {
             self.tray_hint_uses += 1;
         }
@@ -1386,6 +1427,7 @@ pub const AppState = struct {
         if (!next.active) {
             self.up_next_dismissed = false;
             self.up_next_visible_secs = 0.0;
+            self.resetUpNextCountdown(true);
             self.up_next_episode_id_len = 0;
             self.episode_tray.open = false;
             self.episode_tray.loading_season = null;
@@ -1395,6 +1437,7 @@ pub const AppState = struct {
         } else if (!prev_active or !same_ep) {
             self.up_next_dismissed = false;
             self.up_next_visible_secs = 0.0;
+            self.resetUpNextCountdown(true);
             self.up_next_tween.snap(false);
             if (self.focus_zone == .playback_up_next) {
                 self.focus_zone = .playback_osd;
@@ -1453,6 +1496,7 @@ pub const AppState = struct {
             self.episode_tray.tween.snap(false);
             self.up_next_tween.open = false;
             self.up_next_visible_secs = 0.0;
+            self.resetUpNextCountdown(false);
             self.focus_zone = .post_episode_actions;
             self.post_episode.tween.open = true;
         }
@@ -1567,6 +1611,7 @@ pub const AppState = struct {
                 self.osd_alpha.setTarget(0.0, self.reduced_motion);
                 self.up_next_tween.open = false;
                 self.up_next_visible_secs = 0.0;
+                self.resetUpNextCountdown(false);
                 self.episode_tray.open = false;
                 self.episode_tray.loading_season = null;
                 self.episode_tray.tween.snap(false);
@@ -1604,6 +1649,10 @@ pub const AppState = struct {
         self.osd_alpha.setTarget(1.0, self.reduced_motion);
         self.up_next_tween.open = false;
         self.up_next_visible_secs = 0.0;
+        if (self.up_next_countdown_active) {
+            self.up_next_countdown_cancelled = true;
+        }
+        self.resetUpNextCountdown(false);
         if (self.focus_zone == .playback_up_next) self.focus_zone = .playback_osd;
         self.syncPlaybackOverlayState();
     }
@@ -1649,6 +1698,7 @@ pub const AppState = struct {
         self.up_next_tween.snap(false);
         self.up_next_visible_secs = 0.0;
         self.up_next_dismissed = false;
+        self.resetUpNextCountdown(true);
         self.post_episode.active = false;
         self.post_episode.countdown_active = false;
         self.post_episode.countdown_emitted = false;
@@ -2131,6 +2181,7 @@ pub const AppState = struct {
         self.up_next_tween.snap(false);
         self.up_next_visible_secs = 0.0;
         self.up_next_dismissed = false;
+        self.resetUpNextCountdown(true);
         self.post_episode.active = false;
         self.post_episode.countdown_active = false;
         self.post_episode.countdown_emitted = false;
@@ -3457,6 +3508,10 @@ pub const AppState = struct {
             .select => {
                 // Brief 0.6s grace guard so pressing OK to pause right as credits roll never skips accidentally.
                 if (self.up_next_visible_secs < UP_NEXT_OK_GUARD_SECS) {
+                    if (self.up_next_countdown_active) {
+                        self.up_next_countdown_cancelled = true;
+                    }
+                    self.resetUpNextCountdown(false);
                     self.focus_zone = .playback_osd;
                     self.handlePlaybackOsdDpad(.select, false);
                     return;
@@ -3471,6 +3526,8 @@ pub const AppState = struct {
                     const ns = nxt.season;
                     const ne = nxt.episode;
                     self.up_next_dismissed = true;
+                    self.up_next_countdown_active = false;
+                    self.up_next_countdown_emitted = true;
                     self.up_next_tween.snap(false);
                     self.up_next_visible_secs = 0.0;
                     self.focus_zone = .playback_osd;
@@ -3483,6 +3540,8 @@ pub const AppState = struct {
             },
             .back => {
                 self.up_next_dismissed = true;
+                self.up_next_countdown_cancelled = true;
+                self.resetUpNextCountdown(false);
                 self.up_next_tween.open = false;
                 self.up_next_visible_secs = 0.0;
                 self.focus_zone = .playback_osd;
@@ -3498,10 +3557,20 @@ pub const AppState = struct {
                 self.syncPlaybackOverlayState();
             },
             .left, .right, .up, .play_pause => {
+                if (self.up_next_countdown_active) {
+                    self.up_next_countdown_cancelled = true;
+                }
+                self.resetUpNextCountdown(false);
                 self.focus_zone = .playback_osd;
                 self.handlePlaybackOsdDpad(action, is_repeat);
             },
-            .long_select => self.openSourcePickerForPlayback(),
+            .long_select => {
+                if (self.up_next_countdown_active) {
+                    self.up_next_countdown_cancelled = true;
+                }
+                self.resetUpNextCountdown(false);
+                self.openSourcePickerForPlayback();
+            },
             else => {},
         }
     }
@@ -3813,6 +3882,10 @@ pub const AppState = struct {
         if (self.episode_tray.open) self.closeEpisodeTrayEx(false);
         self.up_next_tween.open = false;
         self.up_next_visible_secs = 0.0;
+        if (self.up_next_countdown_active) {
+            self.up_next_countdown_cancelled = true;
+        }
+        self.resetUpNextCountdown(false);
         self.playback_rail.open = true;
         self.playback_rail.tab = tab;
         self.playback_rail.slide.set(true, self.reduced_motion);
@@ -4502,6 +4575,29 @@ pub const AppState = struct {
                 }
             }
             self.syncUpNextVisibility(false);
+            if (self.up_next_countdown_active and !self.playback.paused and
+                self.up_next_tween.open and self.focus_zone == .playback_up_next and
+                !self.up_next_countdown_emitted)
+            {
+                if (self.up_next_countdown_secs > 0.0) {
+                    self.up_next_countdown_secs = @max(0.0, self.up_next_countdown_secs - dt);
+                }
+                if (self.up_next_countdown_secs <= 0.0) {
+                    self.up_next_countdown_active = false;
+                    self.up_next_countdown_emitted = true;
+                    self.up_next_dismissed = true;
+                    self.up_next_tween.snap(false);
+                    self.up_next_visible_secs = 0.0;
+                    self.focus_zone = .playback_osd;
+                    if (self.playback_queue.payload) |*q| {
+                        if (q.next_episode) |*nxt| {
+                            var sid_buf: [64]u8 = undefined;
+                            const sid = sid_buf[0..copyClipped(&sid_buf, q.series_id)];
+                            self.emitPlayNextEpisode(sid, nxt.season, nxt.episode, true);
+                        }
+                    }
+                }
+            }
         } else if (self.post_episode.active and self.post_episode.countdown_active and
             !self.episode_tray.open and !self.source_picker.open and !self.pairing.open)
         {
