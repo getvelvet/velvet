@@ -1117,11 +1117,11 @@ class AndroidDiscoveryAdaptersTest {
     fun aFireOs7ScanStartsAndEndsCleanly() = scanEndsCleanly()
 
     @Test
-    @Config(sdk = [34])
+    @Config(sdk = [34, 35])
     fun anAndroid14ScanStartsAndEndsCleanly() = scanEndsCleanly()
 
     @Test
-    @Config(sdk = [34])
+    @Config(sdk = [34, 35])
     fun resolvingWithTheApi34CallbackNeverEscapesAsACrash() = resolveIsContained()
 
     @Test

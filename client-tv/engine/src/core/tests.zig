@@ -4924,3 +4924,65 @@ test "focus validation repairs mismatched playback_return_zone and empty post-ep
     try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
     try std.testing.expectEqual(types.FilterTab.trending, app.tab);
 }
+
+test "Continue Watching Up Next plays directly, survives detail Undo, and anchors refreshed focus" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    app.section = .tv_shows;
+    const lead =
+        \\{"brain_name":"b","rails":[{"id":"continue-tv","section":"tv","card_style":"landscape","items":[
+    ;
+    const target =
+        \\{"id":"series:7","kind":"series","title":"The Show","progress":{"season":1,"episode":3,"watched":true,"percent":100},"up_next":{"season":1,"episode":4}}
+    ;
+    const invalid =
+        \\{"id":"series:8","kind":"series","title":"Invalid","up_next":{"season":0,"episode":1.5}}
+    ;
+    try app.setHomeJson(lead ++ target ++ "]}]}");
+    app.focus_zone = .content_grid;
+    drainCmds(&app);
+    const resurfaced =
+        \\{"id":"series:9","kind":"series","title":"Resurfaced","up_next":{"season":2,"episode":1}}
+    ;
+    try app.setHomeJson(lead ++ resurfaced ++ "," ++ target ++ "," ++ invalid ++ "]}]}");
+    try std.testing.expectEqual(@as(usize, 1), app.focused_item_idx);
+    try std.testing.expect(app.gridItem(2).?.up_next == null);
+    try std.testing.expectEqualStrings("series:7", app.focusedItem().?.id);
+    const next = types.UpNextRef{ .season = 1, .episode = 4 };
+    try std.testing.expectEqual(next, app.focusedItem().?.up_next.?);
+    const play = "{\"cmd\":\"play_media\",\"media_id\":\"series:7\",\"season\":1,\"episode\":4,\"start_from_beginning\":true}";
+    app.onDpad(.select);
+    try expectCmd(&app, play);
+    try std.testing.expect(!app.resume_prompt.open);
+    try std.testing.expect(app.popCommand() == null);
+
+    app.onDpad(.long_select);
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    app.onDpad(.select);
+    try expectCmd(&app, play);
+    app.onDpad(.right);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"fetch_streams\"");
+    try std.testing.expectEqual(@as(?u16, 1), app.source_picker.season);
+    try std.testing.expectEqual(@as(?u16, 4), app.source_picker.episode);
+    try std.testing.expect(app.source_picker.progress == null);
+    app.onDpad(.back);
+    drainCmds(&app);
+
+    var actions: [6]types.DetailAction = undefined;
+    app.detail_action_idx = app.detailActions(&actions).len - 1;
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"remove_history\"");
+    // Keep up_next intact while `.removing` is in flight so the primary button doesn't flicker.
+    try std.testing.expectEqual(next, app.detail_item.?.up_next.?);
+    try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"series:7\",\"removed_rows\":1,\"removal_id\":\"undo\"}");
+    try std.testing.expect(app.detail_item.?.up_next == null);
+    try std.testing.expect(app.detail_item.?.progress == null);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"restore_history\"");
+    try app.setHistoryActionJson("{\"action\":\"restore\",\"ok\":true,\"media_id\":\"series:7\",\"restored_rows\":1,\"removal_id\":\"undo\"}");
+    try std.testing.expectEqual(next, app.detail_item.?.up_next.?);
+    try std.testing.expect(app.detail_item.?.progress.?.watched);
+    try app.setHistoryActionJson("{\"action\":\"external_remove\",\"ok\":true,\"media_id\":\"series:7\"}");
+    try std.testing.expect(app.detail_item.?.up_next == null);
+}

@@ -36,7 +36,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  * Frames of the fallback canvas are written to build/reports/velvet-frames/.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [28], qualifiers = "w960dp-h540dp-land-xhdpi")
+@Config(sdk = [28, 35], qualifiers = "w960dp-h540dp-land-xhdpi")
 class StandaloneBootTest {
     private val server = MockWebServer()
     private val identity = TestBrainIdentity()

@@ -717,11 +717,11 @@ class CaptionNormalizer {
     }
 
     private fun resolveRawX(cue: Cue): Float =
-        if (cue.position != Cue.DIMEN_UNSET) cue.position else 0.5f
+        if (cue.position != Cue.DIMEN_UNSET && cue.position.isFinite()) cue.position else 0.5f
 
     private fun resolveRawY(cue: Cue): Float {
         val line = cue.line
-        if (line == Cue.DIMEN_UNSET) return 0.95f
+        if (line == Cue.DIMEN_UNSET || !line.isFinite()) return 0.95f
         return when (cue.lineType) {
             Cue.LINE_TYPE_FRACTION -> line
             Cue.LINE_TYPE_NUMBER -> if (line >= 0f && line <= 5f) 0.05f else 0.95f
@@ -741,7 +741,7 @@ class CaptionNormalizer {
 
     private fun resolveBand(cue: Cue): CaptionBand {
         val line = cue.line
-        if (line == Cue.DIMEN_UNSET) return CaptionBand.BOTTOM
+        if (line == Cue.DIMEN_UNSET || !line.isFinite()) return CaptionBand.BOTTOM
         if (cue.lineType == Cue.LINE_TYPE_FRACTION && line in 0.25f..0.75f) {
             return CaptionBand.POSITIONED
         }
@@ -755,7 +755,7 @@ class CaptionNormalizer {
 
     private fun resolveAnchorX(cue: Cue, band: CaptionBand): Float {
         val pos = cue.position
-        if (pos == Cue.DIMEN_UNSET) return 0.5f
+        if (pos == Cue.DIMEN_UNSET || !pos.isFinite()) return 0.5f
         if (band == CaptionBand.POSITIONED) return pos.coerceIn(0.08f, 0.92f)
         return when {
             pos < 0.35f -> 0.30f
@@ -765,7 +765,7 @@ class CaptionNormalizer {
     }
 
     private fun resolvePositionedY(cue: Cue, band: CaptionBand): Float? =
-        if (band == CaptionBand.POSITIONED && cue.line != Cue.DIMEN_UNSET) {
+        if (band == CaptionBand.POSITIONED && cue.line != Cue.DIMEN_UNSET && cue.line.isFinite()) {
             cue.line.coerceIn(0.08f, 0.92f)
         } else {
             null

@@ -77,7 +77,7 @@ env:
   ZIG_VERSION: "0.14.1"
   ZIG_SHA256: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
   ANDROID_NDK_VERSION: "27.2.12479018"
-  ANDROID_BUILD_TOOLS: "34.0.0"
+  ANDROID_BUILD_TOOLS: "35.0.0"
   SHIPPED_PLUGINS: "tmdb trakt torrentio comet torz premiumize realdebrid"
 
 jobs:
@@ -380,7 +380,7 @@ jobs:
 
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
         with:
-          packages: "platform-tools platforms;android-34 build-tools;${{ env.ANDROID_BUILD_TOOLS }} ndk;${{ env.ANDROID_NDK_VERSION }}"
+          packages: "platform-tools platforms;android-35 build-tools;${{ env.ANDROID_BUILD_TOOLS }} ndk;${{ env.ANDROID_NDK_VERSION }}"
 
       - name: Pin NDK
         shell: bash
@@ -443,7 +443,7 @@ jobs:
           unsigned="$(find "$out" -maxdepth 1 -name '*.apk' | head -n1)"
           [[ -n "$unsigned" ]] || { echo "::error::no APK in $out"; exit 1; }
           echo "Gradle output: $unsigned"
-          "$bt/zipalign" -p -f 4 "$unsigned" "$RUNNER_TEMP/aligned.apk"
+          "$bt/zipalign" -P 16 -f 4 "$unsigned" "$RUNNER_TEMP/aligned.apk"
 
           if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_KEYSTORE_PASSWORD" && -n "$ANDROID_KEY_ALIAS" ]]; then
             base64 -d <<<"$ANDROID_KEYSTORE_BASE64" > "$RUNNER_TEMP/release.jks"

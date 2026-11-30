@@ -50,7 +50,7 @@ env:
   WIT_BINDGEN_VERSION: "0.63.0"
   WIT_BINDGEN_SHA256: "bf4efe883ab70d34a4740253911dda20caf895d58a003af58369506b04684cbe"
   ANDROID_NDK_VERSION: "27.2.12479018"
-  ANDROID_BUILD_TOOLS: "34.0.0"
+  ANDROID_BUILD_TOOLS: "35.0.0"
 
 jobs:
   contracts-and-web:
@@ -170,7 +170,7 @@ jobs:
           java-version: "17"
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
         with:
-          packages: "platforms;android-34 build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
+          packages: "platforms;android-35 build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
       - name: Run Kotlin unit tests
         working-directory: client-tv/android

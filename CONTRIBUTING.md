@@ -35,7 +35,7 @@ Thanks for wanting to work on Velvet. The codebase spans a few languages, **but 
   - Android NDK `27.2.12479018` (or another NDK under `ANDROID_HOME/ndk/`) is only required when cross-compiling `zig build android-armv7` or `zig build android-arm64`.
 - **Android TV / Fire TV shell (`client-tv/android`):**
   - JDK 17.
-  - Android SDK with `platforms;android-34`, `build-tools;34.0.0`, and `ndk;27.2.12479018`.
+  - Android SDK with `platforms;android-35`, `build-tools;35.0.0`, and `ndk;27.2.12479018`.
   - **Zero-GMS rule:** Never introduce `com.google.android.gms` or `com.google.firebase` dependencies (directly or transitively). Velvet must run identically on Fire OS and de-Googled Android TV builds.
 - **Provider plugins (`plugins/`):**
   - `moon`, `wit-bindgen` (with MoonBit support), and `wasm-tools`. Exact pinned versions and SHA-256 digests are kept in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/release.yml`](.github/workflows/release.yml).

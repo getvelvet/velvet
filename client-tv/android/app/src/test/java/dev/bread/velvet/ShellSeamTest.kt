@@ -1051,6 +1051,33 @@ class ShellSeamTest {
     }
 
     @Test
+    fun upNextPlaysTargetEpisodeFromZeroWithAStaleBookmark() {
+        val home = """{"rails":[{"id":"continue-tv","section":"tv","items":[
+            {"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show",
+             "progress":{"season":1,"episode":3,"position_secs":900,"duration_secs":900,"watched":true},
+             "up_next":{"season":1,"episode":4}}
+        ]}]}"""
+        homeReply = { json(home) }
+        val stale = PlayContext("series:7", "series", "The Show", 1, 4, null)
+        activity.onMediaClosing(
+            VelvetPlaybackController.Session("https://cdn.example/old.mkv", "The Show", "", stale),
+            300.0, 900.0, ended = false,
+        )
+        await("stale bookmark seeded") { saw("POST /api/v1/progress") }
+        activity.onHome(home, JSONObject(home), false)
+        resolveReply = ::playableResolve
+
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":4,"start_from_beginning":true}""")
+        await("Up Next episode playing") { playback.session != null }
+        val resolve = resolveBodies().single()
+        assertEquals(1, resolve.getInt("season"))
+        assertEquals(4, resolve.getInt("episode"))
+        assertEquals(300.0, playback.session!!.protectedBookmarkSecs, 0.001)
+        assertEquals(0.0, playback.snapshot().positionSecs, 0.001)
+        assertTrue(engine.resumePrompts.isEmpty())
+    }
+
+    @Test
     fun startFromBeginningProtectsPriorBookmarkForTwoMinutes() {
         val homeWithProgress = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
             {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Constantine","runtime_mins":121,
@@ -1876,6 +1903,73 @@ class ShellSeamTest {
             "handleExternalHistoryRemoved must not send an unscoped CLOSE_RESUME_PROMPT",
             engine.resumePrompts.none { it.optBoolean("close", false) },
         )
+    }
+
+    @Test
+    fun staleMediaErrorDoesNotHoldOldSessionWhileNewPlayIsPending() {
+        val secondPlayGate = CountDownLatch(1)
+        val secondPlayArrived = CountDownLatch(1)
+        var resolveCount = 0
+        resolveReply = {
+            resolveCount++
+            if (resolveCount == 1) {
+                json(
+                    """{"elapsed_ms":5,
+                        "auto_play":{"id":"old-1","info_hash":"1111","debrid_provider":"premiumize","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":1600},
+                        "candidates":[
+                            {"id":"old-1","info_hash":"1111","debrid_provider":"premiumize","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":1600},
+                            {"id":"old-2","info_hash":"2222","debrid_provider":"premiumize","cached":true,"score":1500}
+                        ]}""",
+                )
+            } else {
+                // Newer play request resolves immediately to a candidate whose /streams/play is in flight
+                // (so playPending == true AND autoPlayFallbacks is populated for the newer request).
+                json(
+                    """{"elapsed_ms":5,
+                        "auto_play":{"id":"new-1","info_hash":"3333","debrid_provider":"premiumize","cached":true,"score":1600},
+                        "candidates":[
+                            {"id":"new-1","info_hash":"3333","debrid_provider":"premiumize","cached":true,"score":1600},
+                            {"id":"new-2","info_hash":"4444","debrid_provider":"premiumize","cached":true,"score":1500}
+                        ]}""",
+                )
+            }
+        }
+        playStreamReply = {
+            secondPlayArrived.countDown()
+            secondPlayGate.await(5, TimeUnit.SECONDS)
+            json("""{"direct_url":"${server.url("/movie.mp4")}"}""")
+        }
+
+        // Start old playback.
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":1}""")
+        await("old playback active") { engine.playback?.playing == true }
+
+        // Start a newer play request; wait until its /streams/play is in flight (playPending=true,
+        // autoPlayFallbacks populated with new-2, while old stream is still active in ExoPlayer).
+        command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":2}""")
+        await("newer play_stream arrived") { secondPlayArrived.count == 0L }
+        settle()
+
+        // Old stream errors while newer play request is still pending: canFallbackFromMediaError()
+        // MUST return false so the old item closes cleanly instead of holding with the newer queue.
+        val playbackController = MainActivity::class.java.getDeclaredField("playback")
+            .apply { isAccessible = true }.get(activity) as VelvetPlaybackController
+        val playerListener = VelvetPlaybackController::class.java.getDeclaredField("playerListener")
+            .apply { isAccessible = true }.get(playbackController) as Player.Listener
+        playerListener.onPlayerError(
+            PlaybackException("old stream died", null, PlaybackException.ERROR_CODE_IO_UNSPECIFIED),
+        )
+        settle()
+        assertTrue(
+            "must not hold old media while a newer play request is pending",
+            !playbackController.isHoldingMediaForFallback,
+        )
+
+        // Newer play request completes and starts normally without being clobbered.
+        secondPlayGate.countDown()
+        await("newer playback started") {
+            activity.playbackMode == VelvetPlaybackController.Mode.MEDIA && playbackController.session != null
+        }
     }
 
     private companion object {

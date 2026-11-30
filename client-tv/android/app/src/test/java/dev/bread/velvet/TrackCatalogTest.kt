@@ -37,6 +37,7 @@ class TrackCatalogTest {
         assertEquals("SRT" to false, TrackCatalog.subtitleFormat("application/x-media3-cues", "application/x-subrip"))
         assertEquals("PGS" to true, TrackCatalog.subtitleFormat("application/x-media3-cues", "application/pgs"))
         assertEquals("ASS" to false, TrackCatalog.subtitleFormat("application/x-media3-cues", "text/x-ssa"))
+        assertEquals("VobSub" to true, TrackCatalog.subtitleFormat("application/x-media3-cues", "application/vobsub"))
         assertEquals("VobSub" to true, TrackCatalog.subtitleFormat("application/vobsub", null))
 
         // Zig's baked atlas is Latin-only: strip CJK while keeping Latin/punctuation intact.

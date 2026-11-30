@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use chrono::{NaiveDate, Utc};
 use config::BrainConfig;
 use futures::StreamExt;
 use remote::RemoteHub;
@@ -31,7 +32,7 @@ use velvet_artwork::{
     ArtworkVariant, CachedArtwork, extract_adaptive_palette_from_path, fetch_and_cache,
     public_artwork_client, sha256_hex,
 };
-use velvet_db::{EnrolledRole, VelvetDb};
+use velvet_db::{EnrolledRole, ShowWatchState, UpNextPick, VelvetDb};
 use velvet_plugins::{AddonSecret, KNOWN_SLOTS, MAX_ADDONS, PluginHost, SecretConfig, secret_for_slot};
 use velvet_proto::{
     AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, HistoryRemoveResponse,
@@ -50,6 +51,8 @@ pub struct BrainState {
     provider_http: reqwest::Client,
     device_updates: tokio::sync::Mutex<()>,
     pub db: VelvetDb,
+    air_ledgers: RwLock<HashMap<u64, Arc<series::AirLedger>>>,
+    air_ledger_write: tokio::sync::Mutex<()>,
     pub plugins: PluginHost,
     pub hub: RemoteHub,
     pub http: reqwest::Client,
@@ -322,6 +325,8 @@ impl BrainState {
             identity,
             ws_tickets: tickets::Tickets::default(),
             pairing_attempts: Mutex::new(HashMap::new()),
+            air_ledgers: RwLock::new(HashMap::new()),
+            air_ledger_write: tokio::sync::Mutex::new(()),
             catalog_lock: tokio::sync::Mutex::new(()),
             palette_cache: Mutex::new(HashMap::new()),
             pending_artwork: Mutex::new(HashMap::new()),
@@ -393,6 +398,15 @@ impl BrainState {
     }
 
     pub async fn initialize(&self) -> Result<()> {
+        let ledgers = self.db.kv_scan_prefix(series::AIR_LEDGER_PREFIX).await?;
+        self.air_ledgers
+            .write()
+            .unwrap()
+            .extend(ledgers.into_iter().filter_map(|(key, raw)| {
+                let id = key.strip_prefix(series::AIR_LEDGER_PREFIX)?.parse().ok()?;
+                let ledger = serde_json::from_str(&raw).ok()?;
+                Some((id, Arc::new(ledger)))
+            }));
         for profile in self.db.devices().await? {
             let profile = match self.effective_device_profile(profile.clone()).await {
                 Ok(profile) => profile,
@@ -839,7 +853,43 @@ impl BrainState {
 
     pub async fn home_snapshot(&self) -> Result<HomeSnapshot> {
         self.ensure_warm_catalog().await?;
-        self.db.build_home_snapshot(&self.config.name).await
+        let today = Utc::now().date_naive();
+        self.db
+            .build_home_snapshot_with(&self.config.name, |s| self.resolve_up_next(s, today))
+            .await
+    }
+
+    pub fn resolve_up_next(
+        &self,
+        state: &ShowWatchState<'_>,
+        today: NaiveDate,
+    ) -> Option<UpNextPick> {
+        let ledger = self
+            .air_ledgers
+            .read()
+            .unwrap()
+            .get(&state.tmdb_id)?
+            .clone();
+        let season = state.anchor.season?;
+        // A partially built ledger can still advance within the anchor season.
+        if !ledger.loaded.iter().any(|(s, _)| *s == season) {
+            return None;
+        }
+        let watched = state
+            .rows
+            .iter()
+            .filter(|r| r.watched)
+            .filter_map(|r| r.season.zip(r.episode))
+            .collect();
+        series::pick_up_next(&ledger, season, state.anchor.episode?, &watched, today)
+    }
+
+    pub(crate) fn air_ledger_covers(&self, tmdb_id: u64, season: u16) -> bool {
+        self.air_ledgers
+            .read()
+            .unwrap()
+            .get(&tmdb_id)
+            .is_some_and(|ledger| series::ledger_covers(ledger, season))
     }
 
     pub async fn ensure_warm_catalog(&self) -> Result<()> {
@@ -910,13 +960,19 @@ impl BrainState {
         }
         // Hydrate any Continue Watching and History items (e.g. imported via `/api/v1/progress/batch`)
         // that don't yet have TMDb artwork/metadata in catalog_items.
+        series::refresh_up_next_index(self).await;
         self.hydrate_continue_watching_metadata().await;
         self.hydrate_history_metadata().await;
         Ok(())
     }
 
     pub async fn hydrate_continue_watching_metadata(&self) {
-        let Ok(continue_items) = self.db.continue_watching_items().await else {
+        let today = Utc::now().date_naive();
+        let Ok(continue_items) = self
+            .db
+            .continue_watching_items_with(|s| self.resolve_up_next(s, today))
+            .await
+        else {
             return;
         };
         let mut seen = std::collections::HashSet::new();
@@ -1650,6 +1706,11 @@ impl BrainState {
     }
 
     pub async fn upsert_progress(&self, progress: WatchProgress) -> Result<()> {
+        if let Some((tmdb_id, season)) = series::progress_series_season(&progress)
+            && !self.air_ledger_covers(tmdb_id, season)
+        {
+            series::ensure_air_ledger_from_cache(self, tmdb_id, season).await;
+        }
         if self.db.upsert_watch_progress(&progress).await? > 0 {
             self.hub.broadcast_progress(&progress);
         }
@@ -2425,6 +2486,7 @@ mod tests {
             original_language: None,
             palette: AdaptivePalette::default(),
             progress: None,
+            up_next: None,
         }
     }
 

@@ -34,8 +34,11 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
+import java.io.IOException
 import java.util.Locale
 
 /**
@@ -139,7 +142,19 @@ class VelvetPlaybackController(
     private var audioLang: AudioLanguagePref = AudioLanguagePref.ORIGINAL
     private var subtitleDefaultMode: SubtitleDefaultMode = SubtitleDefaultMode.ON
     private var subtitleLang: SubtitleLanguagePref = SubtitleLanguagePref.DEVICE_DEFAULT
+    private data class AudioTrackSignature(
+        val baseFormatId: String?,
+        val language: String?,
+        val sampleMimeType: String?,
+        val channelCount: Int,
+        val label: String?,
+        val ordinal: Int,
+    )
+
     private var manualAudioOverride = false
+    private var manualAudioSignature: AudioTrackSignature? = null
+    private var reapplyManualAudioAfterMerge = false
+    private var hasMergedSubtitles = false
     private var manualSubtitleOverride = false
     private var tracksLoaded = false
     private var currentMediaUrl: String? = null
@@ -147,8 +162,10 @@ class VelvetPlaybackController(
     private var externalSubtitles: List<TrackCatalog.ExternalTrack> = emptyList()
     private var externalStatus: String = "idle"
     private var externalMessage: String = ""
-    private var attachedExternalIds: Set<String> = emptySet()
+    private var externalLoadErrorMessage: String = ""
     private var pendingSelectSubtitleId: String? = null
+    private var activeExternalSubtitleId: String? = null
+    private val failedExternalSubtitleIds = HashSet<String>()
     private var suppressStaleCuesUntilMs: Long = 0L
 
     /** Codecs, size, drops and the last failure of the feature, for `device_state`. */
@@ -208,12 +225,18 @@ class VelvetPlaybackController(
         override fun onTracksChanged(tracks: Tracks) {
             if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
             tracksLoaded = tracks.groups.isNotEmpty()
-            if (!manualAudioOverride && tracksLoaded) {
-                applyDefaultAudioSelection(tracks)
+            if (tracksLoaded) {
+                if (!manualAudioOverride) {
+                    applyDefaultAudioSelection(tracks)
+                } else if (reapplyManualAudioAfterMerge) {
+                    reapplyManualAudioSelection(tracks)
+                }
             }
             val pendingId = pendingSelectSubtitleId
-            if (pendingId != null && applyTrackSelectionById(tracks, pendingId)) {
-                pendingSelectSubtitleId = null
+            if (pendingId != null) {
+                if (applyTrackSelectionById(tracks, pendingId)) {
+                    pendingSelectSubtitleId = null
+                }
             } else if (!manualSubtitleOverride && tracksLoaded) {
                 applyDefaultSubtitleSelection(tracks)
             }
@@ -277,6 +300,55 @@ class VelvetPlaybackController(
 
         override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) {
             if (mode == Mode.MEDIA) telemetry.onDroppedFrames(droppedFrames)
+        }
+
+        override fun onLoadError(
+            eventTime: AnalyticsListener.EventTime,
+            loadEventInfo: LoadEventInfo,
+            mediaLoadData: MediaLoadData,
+            error: IOException,
+            wasCanceled: Boolean,
+        ) {
+            if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+            // Only surface terminal sidecar failures (wasCanceled == true once ProgressiveMediaPeriod
+            // stops retrying and disables the text track); transient retries can still succeed.
+            if (!wasCanceled) return
+            if (mediaLoadData.trackType != C.TRACK_TYPE_TEXT &&
+                mediaLoadData.trackType != C.TRACK_TYPE_UNKNOWN
+            ) {
+                return
+            }
+            val failedExtId = resolveFailedExternalSubtitleId(loadEventInfo, mediaLoadData) ?: return
+            // Ignore stale load failures after the viewer turned subtitles off or picked another track.
+            val currentTargetId = pendingSelectSubtitleId ?: activeExternalSubtitleId
+            if (failedExtId != currentTargetId) return
+            Log.w(TAG, "External subtitle $failedExtId failed to load: ${error.message}")
+            failedExternalSubtitleIds += failedExtId
+            externalLoadErrorMessage = "Online subtitle failed to load"
+            listener.onTracksUpdated(currentTrackCatalog())
+            listener.onPlaybackChanged()
+        }
+
+        override fun onLoadCompleted(
+            eventTime: AnalyticsListener.EventTime,
+            loadEventInfo: LoadEventInfo,
+            mediaLoadData: MediaLoadData,
+        ) {
+            if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+            if (mediaLoadData.trackType != C.TRACK_TYPE_TEXT &&
+                mediaLoadData.trackType != C.TRACK_TYPE_UNKNOWN
+            ) {
+                return
+            }
+            val loadedExtId = resolveFailedExternalSubtitleId(loadEventInfo, mediaLoadData) ?: return
+            val clearedFailure = failedExternalSubtitleIds.remove(loadedExtId)
+            val clearedBanner = loadedExtId == (pendingSelectSubtitleId ?: activeExternalSubtitleId) &&
+                externalLoadErrorMessage.isNotEmpty()
+            if (clearedBanner) externalLoadErrorMessage = ""
+            if (clearedFailure || clearedBanner) {
+                listener.onTracksUpdated(currentTrackCatalog())
+                listener.onPlaybackChanged()
+            }
         }
     }
 
@@ -389,7 +461,7 @@ class VelvetPlaybackController(
         message: String = "",
         autoActivate: Boolean = false,
     ) {
-        if (mode != Mode.MEDIA) return
+        if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
         externalSubtitles = tracks
         externalStatus = status
         externalMessage = message
@@ -404,10 +476,12 @@ class VelvetPlaybackController(
 
     /** Directly selects a subtitle track by catalog id (`"off"`, `"<group>:<idx>"`, or `"ext:<id>"`). */
     fun selectSubtitle(id: String): String? {
-        val p = player?.takeIf { mode == Mode.MEDIA } ?: return null
+        val p = player?.takeIf { mode == Mode.MEDIA && !isHoldingMediaForFallback } ?: return null
         if (id == "off") {
             manualSubtitleOverride = true
             pendingSelectSubtitleId = null
+            activeExternalSubtitleId = null
+            externalLoadErrorMessage = ""
             resetSubtitlesForTrackSwitch()
             p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                 .clearOverridesOfType(C.TRACK_TYPE_TEXT)
@@ -419,11 +493,15 @@ class VelvetPlaybackController(
         }
         if (id.startsWith("ext:")) {
             manualSubtitleOverride = true
-            if (applyTrackSelectionById(p.currentTracks, id)) {
-                val label = currentTrackCatalog().subtitleLabel
-                listener.onTracksUpdated(currentTrackCatalog())
+            val needsRetryAttach = failedExternalSubtitleIds.remove(id)
+            externalLoadErrorMessage = ""
+            if (!needsRetryAttach && applyTrackSelectionById(p.currentTracks, id)) {
+                pendingSelectSubtitleId = null
+                activeExternalSubtitleId = id
+                val cat = currentTrackCatalog()
+                listener.onTracksUpdated(cat)
                 listener.onPlaybackChanged()
-                return "Subtitles: $label"
+                return "Subtitles: ${cat.subtitleLabel}"
             }
             if (externalSubtitles.any { "ext:${it.id}" == id }) {
                 attachExternalSubtitles(activateId = id)
@@ -435,6 +513,8 @@ class VelvetPlaybackController(
         if (applyTrackSelectionById(p.currentTracks, id)) {
             manualSubtitleOverride = true
             pendingSelectSubtitleId = null
+            activeExternalSubtitleId = null
+            externalLoadErrorMessage = ""
             val cat = currentTrackCatalog()
             listener.onTracksUpdated(cat)
             listener.onPlaybackChanged()
@@ -445,7 +525,7 @@ class VelvetPlaybackController(
 
     /** Directly selects an audio track by catalog id (`"<group>:<idx>"`). */
     fun selectAudio(id: String): String? {
-        val p = player?.takeIf { mode == Mode.MEDIA } ?: return null
+        val p = player?.takeIf { mode == Mode.MEDIA && !isHoldingMediaForFallback } ?: return null
         val (gIdx, tIdx) = parseGroupTrackId(id) ?: return null
         val groups = p.currentTracks.groups
         if (gIdx !in groups.indices) return null
@@ -454,6 +534,19 @@ class VelvetPlaybackController(
             return null
         }
         manualAudioOverride = true
+        reapplyManualAudioAfterMerge = false
+        val fmt = group.getTrackFormat(tIdx)
+        val ordinal = supportedTracksWithGroupIndex(p.currentTracks, C.TRACK_TYPE_AUDIO)
+            .indexOfFirst { (sgIdx, _, stIdx) -> sgIdx == gIdx && stIdx == tIdx }
+            .coerceAtLeast(0)
+        manualAudioSignature = AudioTrackSignature(
+            baseFormatId = if (hasMergedSubtitles) stripMergingPrefix(fmt.id) else fmt.id,
+            language = fmt.language,
+            sampleMimeType = fmt.sampleMimeType,
+            channelCount = fmt.channelCount,
+            label = fmt.label,
+            ordinal = ordinal,
+        )
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
             .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
             .build()
@@ -557,17 +650,24 @@ class VelvetPlaybackController(
             if (audioChanged) {
                 builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
                 manualAudioOverride = false
+                manualAudioSignature = null
+                reapplyManualAudioAfterMerge = false
             }
             if (subChanged) {
                 builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 manualSubtitleOverride = false
                 pendingSelectSubtitleId = null
+                activeExternalSubtitleId = null
+                externalLoadErrorMessage = ""
                 resetSubtitlesForTrackSwitch()
             }
+            // When media tracks are already loaded, let applyDefaultSubtitleSelection below apply
+            // the atomic enable+override update so Media3 1.6 doesn't eagerly fetch an unselected sidecar.
+            val deferSubDefault = subChanged && mode == Mode.MEDIA && tracksLoaded
             p.trackSelectionParameters = applyPreferenceParams(
                 builder,
                 isTrailer = mode == Mode.TRAILER,
-                applySubtitleDefault = subChanged,
+                applySubtitleDefault = subChanged && !deferSubDefault,
             ).build()
         }
         if (mode == Mode.MEDIA && audioPipelineChanged) {
@@ -637,12 +737,17 @@ class VelvetPlaybackController(
         videoVisible = false
         tracksLoaded = false
         manualAudioOverride = false
+        manualAudioSignature = null
+        reapplyManualAudioAfterMerge = false
+        hasMergedSubtitles = false
         manualSubtitleOverride = false
         pendingSelectSubtitleId = null
+        activeExternalSubtitleId = null
+        failedExternalSubtitleIds.clear()
         externalSubtitles = emptyList()
         externalStatus = if (!isTrailer && session?.context != null) "idle" else "unavailable"
         externalMessage = ""
-        attachedExternalIds = emptySet()
+        externalLoadErrorMessage = ""
         currentMediaUrl = if (isTrailer) null else url
         currentMediaMimeType = if (isTrailer) null else mimeType
         subtitles.resetTrack()
@@ -665,6 +770,8 @@ class VelvetPlaybackController(
     /**
      * Attaches external sidecar subtitles to the active `MediaItem` via `SubtitleConfiguration`
      * while preserving exact playback position, `playWhenReady`, and active audio override.
+     * Media3 1.6 loads sidecars lazily (with text kept disabled across `prepare()`), so unselected
+     * tracks are not fetched and switching between online tracks avoids re-preparing playback.
      */
     private fun attachExternalSubtitles(activateId: String) {
         val p = player?.takeIf { mode == Mode.MEDIA } ?: return
@@ -684,8 +791,18 @@ class VelvetPlaybackController(
 
         val resumePosMs = p.currentPosition.coerceAtLeast(0L)
         val wasPlaying = p.playWhenReady
-        attachedExternalIds = configs.mapNotNull { it.id }.toSet()
+        // Stop the unmerged period before changing track parameters so ExoPlayer cannot fire a
+        // stale pre-merge onTracksChanged that would consume reapplyManualAudioAfterMerge or
+        // pendingSelectSubtitleId against the outgoing TrackGroups.
+        p.stop()
+        // MergingMediaPeriod prefixes primary audio TrackGroup IDs with "0:", invalidating any
+        // prior TrackSelectionOverride keyed to the unmerged group; re-apply it once merged tracks load.
+        hasMergedSubtitles = true
+        reapplyManualAudioAfterMerge = manualAudioOverride && manualAudioSignature != null
         pendingSelectSubtitleId = activateId
+        activeExternalSubtitleId = activateId
+        failedExternalSubtitleIds.clear()
+        externalLoadErrorMessage = ""
         resetSubtitlesForTrackSwitch()
 
         val item = MediaItem.Builder()
@@ -693,10 +810,15 @@ class VelvetPlaybackController(
             .apply { currentMediaMimeType?.let { setMimeType(it) } }
             .setSubtitleConfigurations(configs)
             .build()
-        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+        // Keep text disabled across prepare() so Media3 1.6 lazy loading never eagerly downloads an
+        // unselected sidecar before onTracksChanged applies pendingSelectSubtitleId.
+        val paramsBuilder = p.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            .build()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        if (reapplyManualAudioAfterMerge) {
+            paramsBuilder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+        }
+        p.trackSelectionParameters = paramsBuilder.build()
         p.setMediaItem(item, resumePosMs)
         p.prepare()
         p.playWhenReady = wasPlaying
@@ -754,9 +876,62 @@ class VelvetPlaybackController(
         }
     }
 
+    private fun reapplyManualAudioSelection(tracks: Tracks) {
+        val p = player ?: return
+        val sig = manualAudioSignature ?: run {
+            reapplyManualAudioAfterMerge = false
+            return
+        }
+        val supported = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_AUDIO)
+        if (supported.isEmpty()) return
+        reapplyManualAudioAfterMerge = false
+        val match = supported.firstOrNull { (_, group, tIdx) ->
+            val fmt = group.getTrackFormat(tIdx)
+            val normalizedId = if (hasMergedSubtitles) stripMergingPrefix(fmt.id) else fmt.id
+            sig.baseFormatId != null &&
+                normalizedId == sig.baseFormatId &&
+                fmt.sampleMimeType == sig.sampleMimeType &&
+                fmt.channelCount == sig.channelCount &&
+                fmt.language == sig.language
+        } ?: supported.firstOrNull { (_, group, tIdx) ->
+            val fmt = group.getTrackFormat(tIdx)
+            fmt.language == sig.language &&
+                fmt.sampleMimeType == sig.sampleMimeType &&
+                fmt.channelCount == sig.channelCount &&
+                fmt.label == sig.label
+        } ?: supported.getOrNull(sig.ordinal) ?: return
+        val (_, group, tIdx) = match
+        // Always write the explicit override: attachExternalSubtitles cleared the prior group
+        // override, so skipping when Media3 happened to auto-pick this track would leave it unlocked.
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
+            .build()
+    }
+
+    private fun resolveFailedExternalSubtitleId(
+        loadEventInfo: LoadEventInfo,
+        mediaLoadData: MediaLoadData,
+    ): String? {
+        extractExternalTrackId(mediaLoadData.trackFormat?.id)?.let { return it }
+        val configs = player?.currentMediaItem?.localConfiguration?.subtitleConfigurations
+        if (!configs.isNullOrEmpty()) {
+            val reqUri = loadEventInfo.dataSpec.uri
+            val resolvedUri = loadEventInfo.uri
+            val matched = configs.firstOrNull { cfg ->
+                cfg.uri == reqUri || cfg.uri == resolvedUri
+            }
+            if (matched != null) {
+                return extractExternalTrackId(matched.id)
+            }
+        }
+        return null
+    }
+
     private fun applyDefaultSubtitleSelection(tracks: Tracks) {
         val p = player ?: return
         if (subtitleDefaultMode == SubtitleDefaultMode.OFF) {
+            activeExternalSubtitleId = null
+            externalLoadErrorMessage = ""
             if (C.TRACK_TYPE_TEXT !in p.trackSelectionParameters.disabledTrackTypes) {
                 resetSubtitlesForTrackSwitch()
                 p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
@@ -781,6 +956,8 @@ class VelvetPlaybackController(
 
         val params = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
         if (chosenIdx == null) {
+            activeExternalSubtitleId = null
+            externalLoadErrorMessage = ""
             // Never fall back to a wrong-language forced track; for ON with only non-preferred tracks,
             // keep text off if external subtitles haven't arrived yet (avoiding unrequested foreign subs).
             if (C.TRACK_TYPE_TEXT !in p.trackSelectionParameters.disabledTrackTypes) {
@@ -791,10 +968,15 @@ class VelvetPlaybackController(
         }
 
         val (_, group, tIdx) = supported[chosenIdx]
+        val fmt = group.getTrackFormat(tIdx)
+        val chosenExtId = extractExternalTrackId(fmt.id)
+        if (activeExternalSubtitleId != chosenExtId) {
+            externalLoadErrorMessage = ""
+        }
+        activeExternalSubtitleId = chosenExtId
         val textDisabled = C.TRACK_TYPE_TEXT in p.trackSelectionParameters.disabledTrackTypes
         if (textDisabled || !group.isTrackSelected(tIdx)) {
             resetSubtitlesForTrackSwitch()
-            val fmt = group.getTrackFormat(tIdx)
             subtitles.setTrackIsSsa(TrackCatalog.subtitleFormat(fmt.sampleMimeType, fmt.codecs).first == "ASS")
             p.trackSelectionParameters = params
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
@@ -810,7 +992,10 @@ class VelvetPlaybackController(
                 .filter { it.type == C.TRACK_TYPE_TEXT }
                 .firstNotNullOfOrNull { group ->
                     (0 until group.length)
-                        .firstOrNull { group.isTrackSupported(it) && group.getTrackFormat(it).id == id }
+                        .firstOrNull {
+                            group.isTrackSupported(it) &&
+                                extractExternalTrackId(group.getTrackFormat(it).id) == id
+                        }
                         ?.let { group to it }
                 }
         } else {
@@ -858,12 +1043,12 @@ class VelvetPlaybackController(
         val presentExtIds = HashSet<String>()
         for ((gIdx, group, tIdx) in supportedText) {
             val fmt = group.getTrackFormat(tIdx)
-            val fmtId = fmt.id
-            if (fmtId != null && fmtId.startsWith("ext:")) {
-                presentExtIds += fmtId
-                val extMeta = externalSubtitles.firstOrNull { "ext:${it.id}" == fmtId }
+            val extId = extractExternalTrackId(fmt.id)
+            if (extId != null) {
+                presentExtIds += extId
+                val extMeta = externalSubtitles.firstOrNull { "ext:${it.id}" == extId }
                 subInputs += TrackCatalog.SubtitleInput(
-                    id = fmtId,
+                    id = extId,
                     containerIndex = 0,
                     rawLanguage = extMeta?.language ?: fmt.language,
                     rawLabel = extMeta?.label ?: fmt.label,
@@ -910,6 +1095,8 @@ class VelvetPlaybackController(
             toAudioInput(gIdx, group, tIdx, idx + 1)
         }
 
+        val effectiveExternalStatus = if (externalLoadErrorMessage.isNotEmpty()) "error" else externalStatus
+        val effectiveExternalMessage = externalLoadErrorMessage.ifEmpty { externalMessage }
         return TrackCatalog.build(
             subtitleInputs = subInputs,
             audioInputs = audioInputs,
@@ -919,8 +1106,8 @@ class VelvetPlaybackController(
             preferredAudioLangs = prefAudioLangs,
             audioOutput = audioOutput,
             tracksLoaded = tracksLoaded,
-            externalStatus = externalStatus,
-            externalMessage = externalMessage,
+            externalStatus = effectiveExternalStatus,
+            externalMessage = effectiveExternalMessage,
         )
     }
 
@@ -1094,8 +1281,13 @@ class VelvetPlaybackController(
         externalSubtitles = emptyList()
         externalStatus = "idle"
         externalMessage = ""
-        attachedExternalIds = emptySet()
+        externalLoadErrorMessage = ""
         pendingSelectSubtitleId = null
+        activeExternalSubtitleId = null
+        failedExternalSubtitleIds.clear()
+        reapplyManualAudioAfterMerge = false
+        hasMergedSubtitles = false
+        manualAudioSignature = null
         trailerTitle = ""
     }
 
@@ -1182,39 +1374,6 @@ class VelvetPlaybackController(
         )
     }
 
-    private fun supportedTracks(tracks: Tracks, type: Int): List<Pair<Tracks.Group, Int>> =
-        tracks.groups.filter { it.type == type }.flatMap { group ->
-            (0 until group.length).filter { group.isTrackSupported(it) }.map { group to it }
-        }
-
-    private fun describeAudio(format: Format): String {
-        val codec = when (format.sampleMimeType) {
-            "audio/ac3" -> "AC-3"
-            "audio/eac3", "audio/eac3-joc" -> "DD+"
-            "audio/true-hd" -> "TrueHD"
-            "audio/vnd.dts" -> "DTS"
-            "audio/vnd.dts.hd" -> "DTS-HD"
-            "audio/mp4a-latm" -> "AAC"
-            "audio/raw" -> "PCM"
-            else -> format.sampleMimeType?.substringAfter('/')?.uppercase(Locale.ROOT)
-        }
-        val channels = when (format.channelCount) {
-            Format.NO_VALUE -> null
-            1 -> "mono"
-            2 -> "2.0"
-            6 -> "5.1"
-            8 -> "7.1"
-            else -> "${format.channelCount}ch"
-        }
-        return listOfNotNull(
-            format.label ?: languageName(format.language),
-            listOfNotNull(codec, channels).joinToString(" ").takeIf { it.isNotEmpty() },
-        ).joinToString(" · ").ifEmpty { "next track" }
-    }
-
-    private fun languageName(code: String?): String? =
-        code?.takeIf { it != "und" }?.let { Locale.forLanguageTag(it).displayLanguage.ifEmpty { it } }
-
     internal companion object {
         val movieAudio: AudioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -1237,6 +1396,26 @@ class VelvetPlaybackController(
                 model.equals("AFTDCT31", ignoreCase = true) ||
                 (totalMemBytes in 1L..LOW_RAM_TOTAL_BYTES)
             return if (lowRam) LOW_RAM_MAX_BUFFER_BYTES else MAX_BUFFER_BYTES
+        }
+
+        /**
+         * Resolves external sidecar IDs across Media3's `MergingMediaPeriod`, which prefixes
+         * child track format IDs with `"<childIndex>:"` (e.g. `"1:ext:english"` → `"ext:english"`).
+         */
+        internal fun extractExternalTrackId(formatId: String?): String? {
+            if (formatId.isNullOrEmpty()) return null
+            if (formatId.startsWith("ext:")) return formatId
+            val unprefixed = stripMergingPrefix(formatId) ?: return null
+            return unprefixed.takeIf { it.startsWith("ext:") }
+        }
+
+        internal fun stripMergingPrefix(formatId: String?): String? {
+            if (formatId.isNullOrEmpty()) return formatId
+            val colon = formatId.indexOf(':')
+            if (colon > 0 && (0 until colon).all { formatId[it] in '0'..'9' }) {
+                return formatId.substring(colon + 1)
+            }
+            return formatId
         }
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -9,7 +9,7 @@ use serde::Deserialize;
 use velvet_artwork::{public_artwork_client, sha256_hex};
 use velvet_proto::{ExternalSubtitle, MediaKind, SubtitleSearchRequest, SubtitleSearchResponse};
 
-const DEFAULT_OPENSUBTITLES_BASE: &str = "https://opensubtitles-v3.strem.fun";
+const DEFAULT_OPENSUBTITLES_BASE: &str = "https://opensubtitles-v3.strem.io";
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const SEARCH_CACHE_CAPACITY: usize = 128;
 const TOKEN_REGISTRY_CAPACITY: usize = 512;
@@ -24,10 +24,38 @@ struct RegisteredSubtitle {
     mime_type: String,
 }
 
+#[derive(Default)]
+struct TokenRegistry {
+    entries: HashMap<String, RegisteredSubtitle>,
+    order: VecDeque<String>,
+}
+
+impl TokenRegistry {
+    fn get(&self, key: &str) -> Option<&RegisteredSubtitle> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: String, value: RegisteredSubtitle, capacity: usize) {
+        if self.entries.contains_key(&key) {
+            self.order.retain(|existing| existing != &key);
+        }
+        self.entries.insert(key.clone(), value);
+        self.order.push_back(key);
+        while self.entries.len() > capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CachedSearch {
     fetched_at: Instant,
     subtitles: Vec<ExternalSubtitle>,
+    registrations: Vec<(String, RegisteredSubtitle)>,
 }
 
 #[derive(Clone)]
@@ -47,7 +75,7 @@ pub struct SubtitleService {
     opensubtitles_base: String,
     allow_local_upstream: bool,
     search_cache: Mutex<HashMap<String, CachedSearch>>,
-    tokens: Mutex<HashMap<String, RegisteredSubtitle>>,
+    tokens: Mutex<TokenRegistry>,
     file_cache: Mutex<HashMap<String, CachedFile>>,
 }
 
@@ -60,7 +88,7 @@ impl SubtitleService {
             opensubtitles_base: DEFAULT_OPENSUBTITLES_BASE.to_string(),
             allow_local_upstream: false,
             search_cache: Mutex::new(HashMap::new()),
-            tokens: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(TokenRegistry::default()),
             file_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -76,7 +104,7 @@ impl SubtitleService {
             opensubtitles_base: base_url.trim_end_matches('/').to_string(),
             allow_local_upstream: true,
             search_cache: Mutex::new(HashMap::new()),
-            tokens: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(TokenRegistry::default()),
             file_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -122,7 +150,7 @@ impl SubtitleService {
             });
         }
 
-        let ranked = if let Some(ref fname) = normalized_filename {
+        let (ranked, registrations) = if let Some(ref fname) = normalized_filename {
             let scoped_url = build_search_url(
                 &self.opensubtitles_base,
                 stremio_type,
@@ -133,7 +161,7 @@ impl SubtitleService {
                 .fetch_and_rank(&scoped_url, &resource_id, &wanted, Some(fname))
                 .await
             {
-                Ok(subs) if !subs.is_empty() => subs,
+                Ok(hit) if !hit.0.is_empty() => hit,
                 Ok(_) => {
                     let bare_url =
                         build_search_url(&self.opensubtitles_base, stremio_type, &resource_id, None);
@@ -169,6 +197,7 @@ impl SubtitleService {
                 CachedSearch {
                     fetched_at: Instant::now(),
                     subtitles: ranked.clone(),
+                    registrations,
                 },
             );
         }
@@ -185,8 +214,8 @@ impl SubtitleService {
         resource_id: &str,
         wanted: &[String],
         filename: Option<&str>,
-    ) -> Result<Vec<ExternalSubtitle>> {
-        let resp = self
+    ) -> Result<(Vec<ExternalSubtitle>, Vec<(String, RegisteredSubtitle)>)> {
+        let mut resp = self
             .http
             .get(url)
             .timeout(Duration::from_secs(6))
@@ -199,12 +228,22 @@ impl SubtitleService {
                 resp.status()
             ));
         }
-        let body = resp
-            .bytes()
-            .await
-            .context("failed to read subtitle search response")?;
-        if body.len() > MAX_SUBTITLE_BYTES {
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_SUBTITLE_BYTES as u64)
+        {
             return Err(anyhow!("subtitle search payload too large"));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .context("failed to read subtitle search response")?
+        {
+            if body.len().saturating_add(chunk.len()) > MAX_SUBTITLE_BYTES {
+                return Err(anyhow!("subtitle search payload too large"));
+            }
+            body.extend_from_slice(&chunk);
         }
 
         let parsed: StremioSubtitlesEnvelope = serde_json::from_slice(&body)
@@ -251,7 +290,7 @@ impl SubtitleService {
             raw.extend_from_slice(&chunk);
         }
 
-        let normalized = normalize_subtitle_bytes(&raw)?;
+        let normalized = normalize_subtitle_bytes_for_format(&raw, &registered.mime_type)?;
         {
             let mut cache = self.file_cache.lock().unwrap();
             if cache.len() >= FILE_CACHE_CAPACITY {
@@ -270,13 +309,21 @@ impl SubtitleService {
     }
 
     fn cached_search(&self, key: &str) -> Option<Vec<ExternalSubtitle>> {
-        let cache = self.search_cache.lock().unwrap();
-        let entry = cache.get(key)?;
-        if entry.fetched_at.elapsed() < SEARCH_CACHE_TTL {
-            Some(entry.subtitles.clone())
-        } else {
-            None
+        let hit = {
+            let cache = self.search_cache.lock().unwrap();
+            let entry = cache.get(key)?;
+            if entry.fetched_at.elapsed() >= SEARCH_CACHE_TTL {
+                return None;
+            }
+            (entry.subtitles.clone(), entry.registrations.clone())
+        };
+        // Refresh cached token registrations so a cached search never hands back URLs evicted
+        // from the bounded FIFO token registry.
+        let mut registry = self.tokens.lock().unwrap();
+        for (file_key, reg) in hit.1 {
+            registry.insert(file_key, reg, TOKEN_REGISTRY_CAPACITY);
         }
+        Some(hit.0)
     }
 
     fn rank_and_register(
@@ -284,7 +331,7 @@ impl SubtitleService {
         raw: Vec<StremioSubtitleEntry>,
         wanted: &[String],
         filename: Option<&str>,
-    ) -> Vec<ExternalSubtitle> {
+    ) -> (Vec<ExternalSubtitle>, Vec<(String, RegisteredSubtitle)>) {
         let file_tokens: HashSet<String> = filename
             .map(|f| {
                 f.split(|c: char| !c.is_alphanumeric())
@@ -372,11 +419,9 @@ impl SubtitleService {
 
         let mut per_lang_counts: HashMap<String, usize> = HashMap::new();
         let mut registry = self.tokens.lock().unwrap();
-        if registry.len() + scored.len() > TOKEN_REGISTRY_CAPACITY {
-            registry.clear();
-        }
 
         let mut out = Vec::with_capacity(scored.len());
+        let mut registrations = Vec::with_capacity(scored.len());
         for item in scored {
             let count = per_lang_counts.entry(item.lang.clone()).or_insert(0);
             *count += 1;
@@ -384,13 +429,12 @@ impl SubtitleService {
 
             let token = sha256_hex(item.entry.url.trim().as_bytes());
             let file_key = format!("{token}.{}", item.format);
-            registry.insert(
-                file_key.clone(),
-                RegisteredSubtitle {
-                    upstream_url: item.entry.url.trim().to_string(),
-                    mime_type: item.mime_type.to_string(),
-                },
-            );
+            let reg = RegisteredSubtitle {
+                upstream_url: item.entry.url.trim().to_string(),
+                mime_type: item.mime_type.to_string(),
+            };
+            registry.insert(file_key.clone(), reg.clone(), TOKEN_REGISTRY_CAPACITY);
+            registrations.push((file_key.clone(), reg));
 
             let mut label = format!("OpenSubtitles #{num}");
             if item.forced {
@@ -412,7 +456,7 @@ impl SubtitleService {
                 forced: item.forced,
             });
         }
-        out
+        (out, registrations)
     }
 
     fn is_allowed_upstream_url(&self, raw: &str) -> bool {
@@ -576,6 +620,145 @@ pub fn normalize_subtitle_bytes(raw: &[u8]) -> Result<Vec<u8>> {
 
     let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
     Ok(normalized.into_bytes())
+}
+
+/// Same as [`normalize_subtitle_bytes`], plus normalizes SRT/WebVTT `-->` cue
+/// timing lines to 3-digit fractional milliseconds (with `,` for SRT and `.`
+/// for WebVTT) so strict parsers such as Media3 1.6+ (#1997) never drop cues.
+/// ASS/SSA payloads are left untouched.
+pub fn normalize_subtitle_bytes_for_format(raw: &[u8], mime_type: &str) -> Result<Vec<u8>> {
+    let bytes = normalize_subtitle_bytes(raw)?;
+    let target_sep = match mime_type {
+        "application/x-subrip" => Some(','),
+        "text/vtt" => Some('.'),
+        _ => None,
+    };
+    let Some(sep) = target_sep else {
+        return Ok(bytes);
+    };
+    let text = String::from_utf8(bytes).context("normalized subtitle is not UTF-8")?;
+    Ok(normalize_cue_timestamps(&text, sep).into_bytes())
+}
+
+fn normalize_cue_timestamps(text: &str, target_sep: char) -> String {
+    if !text.contains("-->") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    // Track whether we are inside a cue body (between a timing header and the next blank line)
+    // so caption text like `12:30.5 --> 12:31.5 local time` is never rewritten.
+    let mut in_cue_body = false;
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if line.trim().is_empty() {
+            in_cue_body = false;
+            out.push_str(line);
+            continue;
+        }
+        if !in_cue_body
+            && let Some(header_result) = inspect_and_normalize_timing_header(line, target_sep)
+        {
+            in_cue_body = true;
+            match header_result {
+                Some(rewritten) => out.push_str(&rewritten),
+                None => out.push_str(line),
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Returns `Some(Some(rewritten))` when `line` is a cue timing header that needed normalization,
+/// `Some(None)` when `line` is already a canonical cue timing header, or `None` if not a header.
+fn inspect_and_normalize_timing_header(line: &str, target_sep: char) -> Option<Option<String>> {
+    let arrow = line.find("-->")?;
+    let before = &line[..arrow];
+    let after_lead_ws = before.trim_start_matches([' ', '\t']);
+    let lead_before = before.len() - after_lead_ws.len();
+    let start_token = after_lead_ws.trim_end_matches([' ', '\t']);
+    if start_token.is_empty() {
+        return None;
+    }
+    let trail_before = lead_before + start_token.len();
+
+    let after = &line[arrow + 3..];
+    let after_trimmed = after.trim_start_matches([' ', '\t']);
+    let lead_after = after.len() - after_trimmed.len();
+    let token_end = after_trimmed
+        .find([' ', '\t'])
+        .unwrap_or(after_trimmed.len());
+    let end_token = &after_trimmed[..token_end];
+    if end_token.is_empty() {
+        return None;
+    }
+    let trailing = &after_trimmed[token_end..];
+
+    let norm_start = parse_and_normalize_timestamp(start_token, target_sep)?;
+    let norm_end = parse_and_normalize_timestamp(end_token, target_sep)?;
+    if norm_start == start_token && norm_end == end_token {
+        return Some(None);
+    }
+
+    let mut out = String::with_capacity(line.len() + 4);
+    out.push_str(&before[..lead_before]);
+    out.push_str(&norm_start);
+    out.push_str(&before[trail_before..]);
+    out.push_str("-->");
+    out.push_str(&after[..lead_after]);
+    out.push_str(&norm_end);
+    out.push_str(trailing);
+    Some(Some(out))
+}
+
+/// Validates a full timestamp token (`H:MM:SS[.,]frac` or `MM:SS[.,]frac`, accepting 1-2 digit
+/// components) and returns its normalized form with 3-digit fractional milliseconds (right-padded
+/// for 1-2 digits, truncated for 4+ digits) using `target_sep`. Returns `None` if not a timestamp.
+fn parse_and_normalize_timestamp(token: &str, target_sep: char) -> Option<String> {
+    let bytes = token.as_bytes();
+    let sep_pos = bytes.iter().position(|&b| b == b'.' || b == b',');
+    let (hms, sep_and_frac) = match sep_pos {
+        Some(pos) => (&token[..pos], Some((bytes[pos] as char, &token[pos + 1..]))),
+        None => (token, None),
+    };
+
+    let mut parts = hms.split(':');
+    let mut part_count = 0usize;
+    for part in parts.by_ref() {
+        if !(1..=2).contains(&part.len()) || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part_count += 1;
+    }
+    if !(2..=3).contains(&part_count) {
+        return None;
+    }
+
+    let Some((sep, frac)) = sep_and_frac else {
+        return Some(token.to_string());
+    };
+    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if sep == target_sep && frac.len() == 3 {
+        return Some(token.to_string());
+    }
+
+    let mut fixed = String::with_capacity(hms.len() + 4);
+    fixed.push_str(hms);
+    fixed.push(target_sep);
+    if frac.len() >= 3 {
+        fixed.push_str(&frac[..3]);
+    } else {
+        fixed.push_str(frac);
+        for _ in frac.len()..3 {
+            fixed.push('0');
+        }
+    }
+    Some(fixed)
 }
 
 fn decode_utf16(bytes: &[u8], big_endian: bool) -> String {
@@ -874,21 +1057,21 @@ mod tests {
 
         assert_eq!(
             build_search_url(
-                "https://opensubtitles-v3.strem.fun",
+                DEFAULT_OPENSUBTITLES_BASE,
                 "movie",
                 "tt0360486",
                 Some("Dune Part Two [2024] (2160p).mkv"),
             ),
-            "https://opensubtitles-v3.strem.fun/subtitles/movie/tt0360486/filename=Dune%20Part%20Two%20%5B2024%5D%20%282160p%29.mkv.json"
+            "https://opensubtitles-v3.strem.io/subtitles/movie/tt0360486/filename=Dune%20Part%20Two%20%5B2024%5D%20%282160p%29.mkv.json"
         );
         assert_eq!(
             build_search_url(
-                "https://opensubtitles-v3.strem.fun",
+                DEFAULT_OPENSUBTITLES_BASE,
                 "series",
                 "tt1234567:1:2",
                 None,
             ),
-            "https://opensubtitles-v3.strem.fun/subtitles/series/tt1234567:1:2.json"
+            "https://opensubtitles-v3.strem.io/subtitles/series/tt1234567:1:2.json"
         );
 
         let wanted = vec!["en".to_string()];
@@ -1117,5 +1300,86 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn normalizes_srt_and_vtt_non_three_digit_timestamps_without_touching_ass_or_prose() {
+        let srt = "1\r\n00:00:1,5 --> 00:00:02.50\r\nMeet at 12:30.5 --> café\r\ncafé --> musée\r\n12:30.5 --> 12:31.5 local time\r\n\r\n2\r\n00:00:03,1234 --> 00:00:04,05\r\nSecond cue\r\n".as_bytes();
+        let fixed_srt = String::from_utf8(
+            normalize_subtitle_bytes_for_format(srt, "application/x-subrip").unwrap(),
+        )
+        .unwrap();
+        assert!(fixed_srt.contains(
+            "00:00:1,500 --> 00:00:02,500\nMeet at 12:30.5 --> café\ncafé --> musée\n12:30.5 --> 12:31.5 local time"
+        ));
+        assert!(fixed_srt.contains("00:00:03,123 --> 00:00:04,050\nSecond cue"));
+
+        let vtt = b"WEBVTT\n\n00:01.5 --> 00:02,50 align:start position:10%\nHello\n";
+        let fixed_vtt =
+            String::from_utf8(normalize_subtitle_bytes_for_format(vtt, "text/vtt").unwrap())
+                .unwrap();
+        assert!(fixed_vtt.contains("00:01.500 --> 00:02.500 align:start position:10%\nHello"));
+
+        let ass = b"Dialogue: 0,0:00:01.50,0:00:03.25,Default,,0,0,0,,Keep centiseconds\n";
+        let fixed_ass =
+            String::from_utf8(normalize_subtitle_bytes_for_format(ass, "text/x-ssa").unwrap())
+                .unwrap();
+        assert_eq!(
+            fixed_ass,
+            "Dialogue: 0,0:00:01.50,0:00:03.25,Default,,0,0,0,,Keep centiseconds\n"
+        );
+    }
+
+    #[test]
+    fn token_registry_evicts_oldest_fifo_and_cached_search_reregisters_evicted_tokens() {
+        let mut reg = TokenRegistry::default();
+        for i in 0..5 {
+            reg.insert(
+                format!("tok-{i}.srt"),
+                RegisteredSubtitle {
+                    upstream_url: format!("https://example.com/{i}.srt"),
+                    mime_type: "application/x-subrip".into(),
+                },
+                3,
+            );
+        }
+        assert!(reg.get("tok-0.srt").is_none());
+        assert!(reg.get("tok-1.srt").is_none());
+        assert!(reg.get("tok-2.srt").is_some());
+        assert!(reg.get("tok-3.srt").is_some());
+        assert!(reg.get("tok-4.srt").is_some());
+
+        // Cached search hits must re-register their tokens even if FIFO evicted them earlier.
+        let svc = SubtitleService::for_test("http://127.0.0.1:9".into());
+        let file_key = format!("{}.srt", "a".repeat(64));
+        svc.search_cache.lock().unwrap().insert(
+            "movie|tt9999999|en|".into(),
+            CachedSearch {
+                fetched_at: Instant::now(),
+                subtitles: vec![ExternalSubtitle {
+                    id: "osv3-aaaaaaaaaaaa".into(),
+                    provider: "OpenSubtitles".into(),
+                    language: "en".into(),
+                    language_name: "English".into(),
+                    label: "OpenSubtitles #1".into(),
+                    format: "srt".into(),
+                    mime_type: "application/x-subrip".into(),
+                    url: format!("/api/v1/subtitles/file/{file_key}"),
+                    hearing_impaired: false,
+                    forced: false,
+                }],
+                registrations: vec![(
+                    file_key.clone(),
+                    RegisteredSubtitle {
+                        upstream_url: "https://example.com/cached.srt".into(),
+                        mime_type: "application/x-subrip".into(),
+                    },
+                )],
+            },
+        );
+        assert!(svc.tokens.lock().unwrap().get(&file_key).is_none());
+        let hit = svc.cached_search("movie|tt9999999|en|").unwrap();
+        assert_eq!(hit.len(), 1);
+        assert!(svc.tokens.lock().unwrap().get(&file_key).is_some());
     }
 }

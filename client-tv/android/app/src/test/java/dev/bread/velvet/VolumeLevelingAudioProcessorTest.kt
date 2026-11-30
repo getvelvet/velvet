@@ -442,6 +442,7 @@ class VolumeLevelingAudioProcessorTest {
         override fun getAudioAttributes(): AudioAttributes? = null
         override fun setAudioSessionId(audioSessionId: Int) = Unit
         override fun setAuxEffectInfo(auxEffectInfo: AuxEffectInfo) = Unit
+        override fun getAudioTrackBufferSizeUs(): Long = C.TIME_UNSET
         override fun enableTunnelingV21() = Unit
         override fun disableTunneling() = Unit
         override fun setVolume(volume: Float) = Unit

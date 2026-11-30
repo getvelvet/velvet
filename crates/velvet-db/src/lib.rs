@@ -11,8 +11,73 @@ use turso::{Builder, Connection, Value as TursoValue};
 use velvet_proto::{
     AdaptivePalette, CardStyle, DeviceProfile, ExternalIds, HistoryRemoveResponse,
     HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind, TrailerResponse,
-    WatchProgress,
+    UpNextRef, WatchProgress,
 };
+
+const CONTINUE_RAIL_LIMIT: usize = 24;
+
+pub struct ShowWatchState<'a> {
+    pub tmdb_id: u64,
+    pub anchor: &'a WatchProgress,
+    pub rows: &'a [WatchProgress],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpNextPick {
+    pub season: u16,
+    pub episode: u16,
+    pub air_date: Option<String>,
+    pub air_timestamp: Option<DateTime<Utc>>,
+}
+
+struct RawContinueGroup {
+    key: String,
+    rows: Vec<WatchProgress>,
+    winning: usize,
+    any_anime: bool,
+    is_movie: bool,
+}
+
+impl RawContinueGroup {
+    fn is_borderline_anime(&self) -> bool {
+        !self.is_movie
+            && !self.any_anime
+            && self
+                .rows
+                .iter()
+                .any(|r| !r.watched && r.percent >= 88.0 && r.percent < 90.0)
+    }
+
+    fn watched_anchor(&self) -> Option<(u64, &WatchProgress)> {
+        if self.is_movie || !self.rows[self.winning].watched {
+            return None;
+        }
+        let tmdb_id = self
+            .key
+            .strip_prefix("show:")
+            .or_else(|| self.rows[self.winning].media_id.split_once(':').map(|(_, id)| id))?
+            .parse()
+            .ok()?;
+        let anchor = self
+            .rows
+            .iter()
+            .filter(|r| r.watched && r.season.is_some_and(|s| s > 0))
+            .max_by(|a, b| progress_recency_cmp(a, b))?;
+        Some((tmdb_id, anchor))
+    }
+}
+
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(last) = bytes.last_mut() {
+        if *last < 0x7F {
+            *last += 1;
+            return String::from_utf8(bytes).ok();
+        }
+        bytes.pop();
+    }
+    None
+}
 
 const PROGRESS_COLS: &str = "media_id, kind, title, season, episode, position_secs, duration_secs, percent, watched, last_played";
 /// Bound for the `get_device` memo (cleared when full).
@@ -1002,13 +1067,46 @@ impl VelvetDb {
         })
     }
 
+    pub async fn kv_scan_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().await;
+        let mut rows = if let Some(upper) = prefix_upper_bound(prefix) {
+            conn.query(
+                "SELECT key, value FROM brain_kv WHERE key >= ?1 AND key < ?2",
+                (prefix.to_string(), upper),
+            )
+            .await?
+        } else {
+            conn.query(
+                "SELECT key, value FROM brain_kv WHERE substr(key, 1, length(?1)) = ?1",
+                (prefix.to_string(),),
+            )
+            .await?
+        };
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().await? {
+            entries.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(entries)
+    }
+
     pub async fn build_home_snapshot(&self, brain_name: &str) -> Result<HomeSnapshot> {
+        self.build_home_snapshot_with(brain_name, |_| None).await
+    }
+
+    pub async fn build_home_snapshot_with<F>(
+        &self,
+        brain_name: &str,
+        resolve_up_next: F,
+    ) -> Result<HomeSnapshot>
+    where
+        F: Fn(&ShowWatchState<'_>) -> Option<UpNextPick>,
+    {
         let mut rails = Vec::with_capacity(6);
         let mut cw_movies = Vec::new();
         let mut cw_tv = Vec::new();
         let mut cw_anime = Vec::new();
         // Anime lives only in `continue-anime`; `continue-tv` stays live-action.
-        for item in self.continue_watching_items().await? {
+        for item in self.continue_watching_items_with(resolve_up_next).await? {
             if item.kind == MediaKind::Movie {
                 cw_movies.push(item);
             } else if item_is_anime(&item) {
@@ -1070,93 +1168,271 @@ impl VelvetDb {
         })
     }
 
-    /// Up to 24 in-progress titles, newest first: for each media id only its
-    /// most recently played row(s) count (an abandoned S2E1 superseded by a
-    /// newer finished episode drops out). Candidates come from the progress
-    /// cache; catalog payloads are fetched in one `IN (...)` query.
     pub async fn continue_watching_items(&self) -> Result<Vec<MediaItem>> {
-        let mut candidates: Vec<WatchProgress> = {
-            let map = read(&self.cache.progress);
-            let mut out = Vec::new();
-            for rows in map.values() {
-                let Some(newest) = rows.iter().map(|r| r.last_played).max() else { continue };
-                out.extend(
-                    rows.iter()
-                        .filter(|r| {
-                            r.last_played == newest && !r.watched && r.percent > 1.0 && r.percent < 95.0
-                        })
-                        .cloned(),
-                );
-            }
-            out
-        };
-        candidates.sort_by(|a, b| {
-            b.last_played
-                .cmp(&a.last_played)
-                .then_with(|| a.media_id.cmp(&b.media_id))
-                .then_with(|| (a.season, a.episode).cmp(&(b.season, b.episode)))
-        });
-        candidates.truncate(48);
-        if candidates.is_empty() {
-            return Ok(Vec::new());
+        self.continue_watching_items_with(|_| None).await
+    }
+
+    /// Up to 24 titles per rail, sorted by playback or the next episode's air date.
+    pub async fn continue_watching_items_with<F>(
+        &self,
+        resolve_up_next: F,
+    ) -> Result<Vec<MediaItem>>
+    where
+        F: Fn(&ShowWatchState<'_>) -> Option<UpNextPick>,
+    {
+        let in_progress = |r: &WatchProgress| !r.watched && r.percent > 1.0 && r.percent < 95.0;
+        let raw_groups = self.raw_continue_groups();
+
+        // Pre-filter purely in memory before querying `catalog_items` so completed movies and
+        // caught-up shows with no Up Next episode never hit SQL or JSON deserialization.
+        enum PreEvaluated {
+            Ready {
+                group: RawContinueGroup,
+                progress: WatchProgress,
+                sort_at: DateTime<Utc>,
+                up_next: Option<UpNextRef>,
+            },
+            /// Non-`anime:` show with a row in 88.0..90.0%: catalog metadata (`item_is_anime`)
+            /// decides whether it crosses the 88% anime watched threshold.
+            NeedsCatalog(RawContinueGroup),
         }
 
-        let mut ids: Vec<String> = Vec::with_capacity(candidates.len());
-        let mut unique = HashSet::new();
-        for c in &candidates {
-            if unique.insert(c.media_id.as_str()) {
-                ids.push(c.media_id.clone());
+        let mut kept = Vec::new();
+        for mut group in raw_groups {
+            if group.is_movie {
+                for row in &mut group.rows {
+                    normalize_watched(row, Some(MediaKind::Movie));
+                }
+                let winning = &group.rows[group.winning];
+                if in_progress(winning) {
+                    let progress = winning.clone();
+                    let sort_at = progress.last_played;
+                    kept.push(PreEvaluated::Ready {
+                        group,
+                        progress,
+                        sort_at,
+                        up_next: None,
+                    });
+                }
+                continue;
+            }
+            if group.is_borderline_anime() {
+                kept.push(PreEvaluated::NeedsCatalog(group));
+                continue;
+            }
+            let kind_hint = if group.any_anime {
+                Some(MediaKind::Anime)
+            } else {
+                Some(MediaKind::Series)
+            };
+            for row in &mut group.rows {
+                normalize_watched(row, kind_hint);
+            }
+            if let Some((progress, sort_at, up_next)) =
+                Self::evaluate_show_card(&group, &in_progress, &resolve_up_next)
+            {
+                kept.push(PreEvaluated::Ready {
+                    group,
+                    progress,
+                    sort_at,
+                    up_next,
+                });
             }
         }
-        let mut payloads: HashMap<String, String> = HashMap::with_capacity(ids.len());
-        {
-            let conn = self.conn.lock().await;
-            let sql = format!("SELECT id, payload FROM catalog_items WHERE id {}", in_clause(ids.len()));
-            let params: Vec<TursoValue> = ids.into_iter().map(TursoValue::Text).collect();
-            let mut rows = conn
-                .query(&sql, params)
-                .await
-                .context("failed to read continue watching rows")?;
-            while let Some(row) = rows.next().await? {
-                let id: String = row.get(0)?;
-                if let Some(payload) = nullable_text(row.get_value(1)?) {
-                    payloads.insert(id, payload);
+
+        let keys: Vec<&str> = kept
+            .iter()
+            .map(|entry| match entry {
+                PreEvaluated::Ready { group, .. } | PreEvaluated::NeedsCatalog(group) => {
+                    group.key.as_str()
+                }
+            })
+            .collect();
+        let payloads = self.fetch_catalog_payloads_for_keys(&keys).await?;
+
+        let mut cards = Vec::with_capacity(kept.len());
+        for entry in kept {
+            let (group, progress, sort_at, up_next, mut item) = match entry {
+                PreEvaluated::Ready {
+                    group,
+                    progress,
+                    sort_at,
+                    up_next,
+                } => {
+                    let item = Self::materialize_continue_item(&group, &payloads);
+                    (group, progress, sort_at, up_next, item)
+                }
+                PreEvaluated::NeedsCatalog(mut group) => {
+                    let item = Self::materialize_continue_item(&group, &payloads);
+                    for row in &mut group.rows {
+                        normalize_watched(row, Some(item.kind));
+                    }
+                    let Some((progress, sort_at, up_next)) =
+                        Self::evaluate_show_card(&group, &in_progress, &resolve_up_next)
+                    else {
+                        continue;
+                    };
+                    (group, progress, sort_at, up_next, item)
+                }
+            };
+            let _ = group;
+            item.progress = Some(progress);
+            item.up_next = up_next;
+            cards.push((sort_at, item));
+        }
+
+        cards.sort_unstable_by(|(a, item_a), (b, item_b)| (b, &item_b.id).cmp(&(a, &item_a.id)));
+        let mut counts = [0; 3];
+        Ok(cards
+            .into_iter()
+            .filter_map(|(_, item)| {
+                let bucket = if item.kind == MediaKind::Movie {
+                    0
+                } else if item_is_anime(&item) {
+                    2
+                } else {
+                    1
+                };
+                counts[bucket] += 1;
+                (counts[bucket] <= CONTINUE_RAIL_LIMIT).then_some(item)
+            })
+            .collect())
+    }
+
+    pub async fn watched_series_candidates(&self) -> Result<Vec<(u64, u16, DateTime<Utc>)>> {
+        let raw_groups = self.raw_continue_groups();
+        let mut candidates = Vec::new();
+        let mut borderline = Vec::new();
+        for mut group in raw_groups {
+            if group.is_movie {
+                continue;
+            }
+            if group.is_borderline_anime() {
+                borderline.push(group);
+                continue;
+            }
+            let kind_hint = if group.any_anime {
+                Some(MediaKind::Anime)
+            } else {
+                Some(MediaKind::Series)
+            };
+            for row in &mut group.rows {
+                normalize_watched(row, kind_hint);
+            }
+            if let Some((tmdb_id, anchor)) = group.watched_anchor()
+                && let Some(season) = anchor.season
+            {
+                candidates.push((tmdb_id, season, anchor.last_played));
+            }
+        }
+        if !borderline.is_empty() {
+            let keys: Vec<&str> = borderline.iter().map(|g| g.key.as_str()).collect();
+            let payloads = self.fetch_catalog_payloads_for_keys(&keys).await?;
+            for mut group in borderline {
+                let item = Self::materialize_continue_item(&group, &payloads);
+                for row in &mut group.rows {
+                    normalize_watched(row, Some(item.kind));
+                }
+                if let Some((tmdb_id, anchor)) = group.watched_anchor()
+                    && let Some(season) = anchor.season
+                {
+                    candidates.push((tmdb_id, season, anchor.last_played));
                 }
             }
         }
+        candidates.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        Ok(candidates)
+    }
 
-        let mut out = Vec::new();
-        let mut seen_media = HashSet::new();
-        for mut progress in candidates {
-            normalize_watched(&mut progress, None);
-            if !seen_media.insert(progress.media_id.clone()) {
-                continue;
-            }
-            let mut item = if let Some(payload) = payloads.get(&progress.media_id) {
-                serde_json::from_str::<MediaItem>(payload).with_context(|| {
-                    format!("catalog item {} contains invalid JSON", progress.media_id)
-                })?
-            } else {
-                fallback_item_for_progress(&progress)
-            };
-            // End credits / next-episode previews: treat as finished (anime 88%,
-            // everything else 90%) so completed titles drop out of the rail.
-            let hint = if item_is_anime(&item) {
-                MediaKind::Anime
-            } else {
-                item.kind
-            };
-            normalize_watched(&mut progress, Some(hint));
-            if progress.watched {
-                continue;
-            }
-            item.progress = Some(progress);
-            out.push(item);
-            if out.len() >= 24 {
-                break;
-            }
+    fn evaluate_show_card<F>(
+        group: &RawContinueGroup,
+        in_progress: &impl Fn(&WatchProgress) -> bool,
+        resolve_up_next: &F,
+    ) -> Option<(WatchProgress, DateTime<Utc>, Option<UpNextRef>)>
+    where
+        F: Fn(&ShowWatchState<'_>) -> Option<UpNextPick>,
+    {
+        let winning = &group.rows[group.winning];
+        if in_progress(winning) {
+            return Some((winning.clone(), winning.last_played, None));
         }
-        Ok(out)
+        let (tmdb_id, anchor) = group.watched_anchor()?;
+        let pick = resolve_up_next(&ShowWatchState {
+            tmdb_id,
+            anchor,
+            rows: &group.rows,
+        })?;
+        let partial = group
+            .rows
+            .iter()
+            .filter(|row| {
+                in_progress(row)
+                    && row.season == Some(pick.season)
+                    && row.episode == Some(pick.episode)
+            })
+            .max_by(|a, b| progress_recency_cmp(a, b));
+        if let Some(row) = partial {
+            Some((row.clone(), row.last_played.max(anchor.last_played), None))
+        } else {
+            let up_next = UpNextRef {
+                season: pick.season,
+                episode: pick.episode,
+                air_date: pick.air_date,
+            };
+            let sort_at = pick
+                .air_timestamp
+                .unwrap_or(anchor.last_played)
+                .max(anchor.last_played);
+            Some((anchor.clone(), sort_at, Some(up_next)))
+        }
+    }
+
+    fn materialize_continue_item(
+        group: &RawContinueGroup,
+        payloads: &HashMap<String, String>,
+    ) -> MediaItem {
+        let mut item = Self::catalog_item_for_history_key(&group.key, true, payloads)
+            .unwrap_or_else(|| fallback_item_for_progress(&group.rows[group.winning]));
+        if item.kind != MediaKind::Movie && (group.any_anime || item_is_anime(&item)) {
+            item.kind = MediaKind::Anime;
+        }
+        item
+    }
+
+    fn raw_continue_groups(&self) -> Vec<RawContinueGroup> {
+        let groups = {
+            let map = read(&self.cache.progress);
+            let mut groups = HashMap::<String, Vec<WatchProgress>>::new();
+            for row in map.values().flatten() {
+                groups
+                    .entry(canonical_history_key(&row.media_id))
+                    .or_default()
+                    .push(row.clone());
+            }
+            groups
+        };
+        groups
+            .into_iter()
+            .filter_map(|(key, rows)| {
+                let (winning, _) = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.watched || row.percent > 1.0)
+                    .max_by(|(_, a), (_, b)| progress_recency_cmp(a, b))?;
+                let any_anime = rows
+                    .iter()
+                    .any(|r| r.kind == MediaKind::Anime || r.media_id.starts_with("anime:"));
+                let is_movie = key.starts_with("movie:")
+                    || (!key.starts_with("show:") && rows[winning].kind == MediaKind::Movie);
+                Some(RawContinueGroup {
+                    key,
+                    rows,
+                    winning,
+                    any_anime,
+                    is_movie,
+                })
+            })
+            .collect()
     }
 
     /// Snapshot qualifying history groups from the in-memory progress cache,
@@ -1258,38 +1534,42 @@ impl VelvetDb {
         Ok(payloads)
     }
 
+    fn catalog_item_for_history_key(
+        title_key: &str,
+        prefer_anime: bool,
+        payloads: &HashMap<String, String>,
+    ) -> Option<MediaItem> {
+        let catalog_entry = if let Some(raw) = title_key.strip_prefix("show:") {
+            let kinds = if prefer_anime {
+                ["anime", "series", "tv"]
+            } else {
+                ["series", "anime", "tv"]
+            };
+            kinds.into_iter().find_map(|kind| {
+                let id = format!("{kind}:{raw}");
+                payloads.get(&id).map(|payload| (id, payload))
+            })
+        } else {
+            payloads.get(title_key).map(|p| (title_key.to_string(), p))
+        };
+        catalog_entry.and_then(
+            |(id, payload)| match serde_json::from_str::<MediaItem>(payload) {
+                Ok(item) => Some(item),
+                Err(err) => {
+                    tracing::warn!(%id, error = %err, "skipping malformed history catalog payload");
+                    None
+                }
+            },
+        )
+    }
+
     fn materialize_history_entry(
         title_key: &str,
         mut winning_row: WatchProgress,
         any_anime_row: bool,
         payloads: &HashMap<String, String>,
     ) -> MediaItem {
-        let catalog_entry = if let Some(raw) = title_key.strip_prefix("show:") {
-            let anime_id = format!("anime:{raw}");
-            let series_id = format!("series:{raw}");
-            let tv_id = format!("tv:{raw}");
-            payloads
-                .get(&anime_id)
-                .map(|p| (anime_id, p))
-                .or_else(|| payloads.get(&series_id).map(|p| (series_id, p)))
-                .or_else(|| payloads.get(&tv_id).map(|p| (tv_id, p)))
-        } else {
-            payloads.get(title_key).map(|p| (title_key.to_string(), p))
-        };
-        let catalog_item = catalog_entry.and_then(|(id, payload)| {
-            match serde_json::from_str::<MediaItem>(payload) {
-                Ok(item) => Some(item),
-                Err(err) => {
-                    tracing::warn!(
-                        id = %id,
-                        error = %err,
-                        "skipping malformed catalog_items payload in Watch History"
-                    );
-                    None
-                }
-            }
-        });
-
+        let catalog_item = Self::catalog_item_for_history_key(title_key, true, payloads);
         let kind_hint = match &catalog_item {
             Some(item) => {
                 if item_is_anime(item) || (item.kind != MediaKind::Movie && any_anime_row) {
@@ -2015,6 +2295,7 @@ fn fallback_item_for_progress(progress: &WatchProgress) -> MediaItem {
         original_language: None,
         palette: Default::default(),
         progress: Some(progress.clone()),
+        up_next: None,
     }
 }
 
@@ -2218,10 +2499,11 @@ async fn upsert_catalog_items_conn(
 
     let mut merged_items = Vec::with_capacity(items.len());
     for item in items {
-        let merged = match existing_map.remove(&item.id) {
+        let mut merged = match existing_map.remove(&item.id) {
             Some(existing) => merge_catalog_item(existing, item.clone()),
             None => item.clone(),
         };
+        merged.up_next = None;
         let payload = serde_json::to_string(&merged).context("failed to encode catalog item")?;
         conn.execute(
             r#"
@@ -2334,6 +2616,7 @@ mod tests {
             original_language: None,
             palette: AdaptivePalette::default(),
             progress: None,
+            up_next: None,
         };
         db.upsert_catalog_item(&item).await.unwrap();
         assert_eq!(
@@ -2556,6 +2839,145 @@ mod tests {
         }
     }
 
+    fn next_episode(air_day: u32) -> UpNextPick {
+        UpNextPick {
+            season: 1,
+            episode: 4,
+            air_date: Some(format!("2026-10-{air_day:02}")),
+            air_timestamp: Some(Utc.with_ymd_and_hms(2026, 10, air_day, 0, 0, 0).unwrap()),
+        }
+    }
+
+    #[tokio::test]
+    async fn up_next_collapses_aliases_and_survives_history_undo() {
+        let (db, path) = test_db("cw-up-next-undo").await;
+        let mut catalog = make_catalog_item(
+            "series:42",
+            MediaKind::Series,
+            Some(42),
+            vec!["Anime"],
+            None,
+        );
+        catalog.up_next = Some(UpNextRef {
+            season: 1,
+            episode: 9,
+            air_date: None,
+        });
+        db.upsert_catalog_item(&catalog).await.unwrap();
+        assert!(
+            db.get_catalog_item("series:42")
+                .await
+                .unwrap()
+                .unwrap()
+                .up_next
+                .is_none()
+        );
+
+        let watched = episode_progress("series:42", MediaKind::Series, 1, 3, 88.6, false, 4);
+        db.upsert_watch_progress(&watched).await.unwrap();
+        assert_eq!(
+            db.watched_series_candidates().await.unwrap(),
+            [(42, 1, watched.last_played)]
+        );
+        db.upsert_watch_progress(&episode_progress(
+            "anime:42",
+            MediaKind::Anime,
+            1,
+            4,
+            0.5,
+            false,
+            5,
+        ))
+        .await
+        .unwrap();
+        let resolve = |show: &ShowWatchState<'_>| {
+            assert_eq!(show.tmdb_id, 42);
+            assert_eq!(show.rows.len(), 2);
+            assert_eq!(show.anchor.episode, Some(3));
+            assert!(show.anchor.watched);
+            Some(next_episode(3))
+        };
+        let cards = db.continue_watching_items_with(resolve).await.unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].kind, MediaKind::Anime);
+        assert_eq!(cards[0].up_next.as_ref().unwrap().episode, 4);
+        let anchor = cards[0].progress.as_ref().unwrap();
+        assert_eq!(anchor.media_id, "series:42");
+        assert_eq!(anchor.episode, Some(3));
+        assert_eq!(
+            db.watched_series_candidates().await.unwrap(),
+            [(42, 1, anchor.last_played)]
+        );
+
+        let removed = db.remove_history(&cards[0].id).await.unwrap();
+        assert_eq!(removed.removed_rows, 2);
+        assert!(
+            db.continue_watching_items_with(resolve)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        db.restore_history(&removed.removal_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let restored = db.continue_watching_items_with(resolve).await.unwrap();
+        assert_eq!(restored[0].up_next, cards[0].up_next);
+        assert_eq!(restored[0].progress.as_ref().unwrap().episode, Some(3));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn up_next_resumes_partial_target_and_orders_each_rail_by_effective_recency() {
+        let (db, path) = test_db("cw-up-next-order").await;
+        let mut rows = vec![
+            episode_progress("series:1", MediaKind::Series, 1, 4, 40.0, false, 2),
+            episode_progress("series:1", MediaKind::Series, 1, 3, 100.0, true, 10),
+            episode_progress("series:2", MediaKind::Series, 1, 3, 100.0, true, 3),
+            movie_progress_at("movie:1", 40.0, false, 1),
+        ];
+        rows.extend((3..=28).map(|id| {
+            episode_progress(
+                &format!("series:{id}"),
+                MediaKind::Series,
+                1,
+                3,
+                100.0,
+                true,
+                9,
+            )
+        }));
+        db.upsert_watch_progress_batch(&rows).await.unwrap();
+
+        let home = db
+            .build_home_snapshot_with("Test", |show| {
+                Some(next_episode(if show.tmdb_id == 2 { 20 } else { 3 }))
+            })
+            .await
+            .unwrap();
+        let tv = &home
+            .rails
+            .iter()
+            .find(|rail| rail.id == "continue-tv")
+            .unwrap()
+            .items;
+        assert_eq!(tv.len(), 24);
+        assert_eq!(tv[0].id, "series:2");
+        assert_eq!(tv[0].up_next.as_ref().unwrap().episode, 4);
+        assert_eq!(tv[1].id, "series:1");
+        assert_eq!(tv[1].up_next, None);
+        assert_eq!(tv[1].progress.as_ref().unwrap().episode, Some(4));
+        let movies = &home
+            .rails
+            .iter()
+            .find(|rail| rail.id == "continue-movies")
+            .unwrap()
+            .items;
+        assert_eq!(movies.len(), 1);
+        assert_eq!(movies[0].id, "movie:1");
+        let _ = std::fs::remove_file(path);
+    }
+
     #[tokio::test]
     async fn continue_watching_skips_stale_rows_superseded_by_newer_episodes() {
         let (db, path) = test_db("cw-stale").await;
@@ -2758,9 +3180,19 @@ mod tests {
         };
         let before = snapshot(&db).await;
         assert_eq!(before.1, 3);
-        assert_eq!(before.2, vec![(Some(1), Some(1)), (Some(1), Some(2)), (Some(1), Some(3))]);
-        assert_eq!(before.3, vec!["anime:5".to_string(), "series:5".to_string(), "movie:693134".to_string()]);
-        let saved = db.watch_progress("series:5", Some(1), Some(2)).await.unwrap().unwrap();
+        assert_eq!(
+            before.2,
+            vec![(Some(1), Some(1)), (Some(1), Some(2)), (Some(1), Some(3))]
+        );
+        assert_eq!(
+            before.3,
+            vec!["anime:5".to_string(), "movie:693134".to_string()]
+        );
+        let saved = db
+            .watch_progress("series:5", Some(1), Some(2))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(saved.percent, 30.0);
         drop(db);
 
@@ -2968,6 +3400,7 @@ mod tests {
             original_language: None,
             palette: AdaptivePalette::default(),
             progress: None,
+            up_next: None,
         };
         let mut items = vec![
             make("movie:693134", MediaKind::Movie),
@@ -3022,6 +3455,7 @@ mod tests {
             original_language: Some("ja".into()),
             palette,
             progress: None,
+            up_next: None,
         };
         db.upsert_catalog_item(&hydrated).await.unwrap();
 
@@ -3053,6 +3487,7 @@ mod tests {
             original_language: None,
             palette: AdaptivePalette::default(),
             progress: None,
+            up_next: None,
         };
 
         // 1. Batch feed upsert preserves hydrated fields while applying non-empty updates.
@@ -3168,6 +3603,7 @@ mod tests {
             trailer_youtube_key: None,
             palette: AdaptivePalette::default(),
             progress: None,
+            up_next: None,
         }
     }
 

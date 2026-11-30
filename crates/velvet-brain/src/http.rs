@@ -897,11 +897,20 @@ async fn progress(
     State(state): State<Arc<BrainState>>,
     Json(progress): Json<WatchProgress>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let target = crate::series::progress_series_season(&progress);
     state
         .upsert_progress(progress)
         .await
-        .map(|_| Json(json!({ "ok": true })))
-        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    if let Some((tmdb_id, season)) = target
+        && !state.air_ledger_covers(tmdb_id, season)
+        && state.has_secret("tmdb")
+    {
+        tokio::spawn(async move {
+            crate::series::rebuild_air_ledger(&state, tmdb_id, season).await;
+        });
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// Largest progress batch accepted in a single HTTP request.
@@ -949,6 +958,7 @@ async fn progress_batch(
     if upserted > 0 && state.has_secret("tmdb") {
         let hydrate_state = state.clone();
         tokio::spawn(async move {
+            crate::series::refresh_up_next_index(&hydrate_state).await;
             hydrate_state.hydrate_continue_watching_metadata().await;
             hydrate_state.hydrate_history_metadata().await;
         });

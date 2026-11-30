@@ -827,7 +827,7 @@ class MainActivity :
             setStroke(2, Color.parseColor("#38F2EFEA"))
             cornerRadius = 999f
         }
-        val pad = resources.displayMetrics.heightPixels / 1080 * 20
+        val pad = (resources.displayMetrics.heightPixels / 1080f * 20f).toInt()
         notice.setPadding(pad * 2, pad, pad * 2, pad)
         notice.visibility = View.GONE
         root.addView(
@@ -3329,8 +3329,15 @@ class MainActivity :
     }
 
     override fun onTracksUpdated(catalog: TrackCatalog.BuiltCatalog) {
+        val sessionAtPost = playback.session
         main.post {
-            if (isDestroyed || playback.mode != VelvetPlaybackController.Mode.MEDIA) return@post
+            if (isDestroyed ||
+                playback.mode != VelvetPlaybackController.Mode.MEDIA ||
+                playback.isHoldingMediaForFallback ||
+                playback.session !== sessionAtPost
+            ) {
+                return@post
+            }
             pushPlaybackTracks(catalog)
             if (!catalog.hasPreferredSub &&
                 !autoExternalSubsTried &&
@@ -3432,9 +3439,10 @@ class MainActivity :
     }
 
     override fun canFallbackFromMediaError(): Boolean {
-        if (playGeneration != autoPlayFallbackGen || autoPlayContext == null || autoPlayFallbacks.isEmpty()) {
+        if (playPending || playGeneration != autoPlayFallbackGen || autoPlayContext == null || autoPlayFallbacks.isEmpty()) {
             return false
         }
+        externalSubGeneration++
         cancelActiveChapterProbe()
         playbackQueueGeneration++
         playbackOverlaySkipVisible = false

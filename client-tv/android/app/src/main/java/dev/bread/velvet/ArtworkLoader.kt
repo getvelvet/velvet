@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.ImageDecoder
-import android.os.Build
 import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -364,31 +363,29 @@ internal fun decodeArt(
 }
 
 private fun decodeBitmap(encoded: ByteArray, maxWidth: Int): Bitmap? {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        try {
-            val source = ImageDecoder.createSource(ByteBuffer.wrap(encoded))
-            val bmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                val srcW = info.size.width
-                val srcH = info.size.height
-                if (srcW <= 0 || srcH <= 0 || srcW > MAX_SOURCE_EDGE || srcH > MAX_SOURCE_EDGE) {
-                    throw OversizedImageException()
-                }
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                if (srcW > maxWidth) {
-                    val targetH = (srcH.toLong() * maxWidth / srcW).toInt().coerceAtLeast(1)
-                    decoder.setTargetSize(maxWidth, targetH)
-                }
+    try {
+        val source = ImageDecoder.createSource(ByteBuffer.wrap(encoded))
+        val bmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            val srcW = info.size.width
+            val srcH = info.size.height
+            if (srcW <= 0 || srcH <= 0 || srcW > MAX_SOURCE_EDGE || srcH > MAX_SOURCE_EDGE) {
+                throw OversizedImageException()
             }
-            if (bmp.width <= maxWidth) return bmp
-            // Robolectric's shadow ImageDecoder can ignore setTargetSize; fall back to BitmapFactory.
-            bmp.recycle()
-        } catch (_: OversizedImageException) {
-            return null
-        } catch (_: IOException) {
-            // Fall through to BitmapFactory fallback.
-        } catch (_: RuntimeException) {
-            // Robolectric / vendor ImageDecoder quirk; fall through to BitmapFactory fallback.
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            if (srcW > maxWidth) {
+                val targetH = (srcH.toLong() * maxWidth / srcW).toInt().coerceAtLeast(1)
+                decoder.setTargetSize(maxWidth, targetH)
+            }
         }
+        if (bmp.width <= maxWidth) return bmp
+        // Robolectric's shadow ImageDecoder can ignore setTargetSize; fall back to BitmapFactory.
+        bmp.recycle()
+    } catch (_: OversizedImageException) {
+        return null
+    } catch (_: IOException) {
+        // Fall through to BitmapFactory fallback.
+    } catch (_: RuntimeException) {
+        // Robolectric / vendor ImageDecoder quirk; fall through to BitmapFactory fallback.
     }
     return decodeBitmapFactory(encoded, maxWidth)
 }
