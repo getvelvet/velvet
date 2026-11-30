@@ -19,9 +19,38 @@ warm_interval_mins = 30
 # Pre-size artwork (JPEG q84 posters/backdrops, lossless WebP clearlogos) + extract adaptive focus RGB
 prewarm_artwork = true
 
+[scrapers]
+# Bundled public scrapers (Torrentio, Comet, Torz). Set to false to scrape only
+# your own Stremio addons ([addons.<id>] in secrets.toml). Restart to apply.
+# Env: VELVET_BUILTIN_SCRAPERS=true|false
+builtin = true
+
 [secrets]
 # Keep actual tokens in secrets.toml (gitignored) or VELVET_* env vars:
 # VELVET_TMDB_API_KEY, VELVET_TRAKT_CLIENT_ID, VELVET_TRAKT_CLIENT_SECRET,
 # VELVET_MDBLIST_API_KEY, VELVET_PREMIUMIZE_API_KEY, VELVET_REALDEBRID_API_KEY,
 # VELVET_TORBOX_API_KEY, VELVET_ALLDEBRID_API_KEY
+# Custom Stremio addons: VELVET_ADDON_<ID>_URL (plus _NAME, _TIMEOUT_MS,
+# _ALLOW_PRIVATE_NETWORK), where <ID> is the addon id upper-cased with `_`
+# for `-` (home-comet -> VELVET_ADDON_HOME_COMET_URL). Prefer secrets.toml:
+# env values show up in systemd unit files and `docker inspect`.
 path = "./secrets.toml"
+
+# Custom Stremio scraper addons (AIOStreams, self-hosted Comet, MediaFusion,
+# your own Torrentio). Their URLs carry your debrid key and config, so they are
+# secrets: they go in secrets.toml, never in this file. Add one with
+# `velvet-brain addon add <id>` (pastes the URL at a hidden prompt), through
+# the `velvet-brain setup-url` page, or by hand in secrets.toml:
+#
+# [addons.aiostreams]
+# url = "https://aio.example.com/stremio/<uuid>/<config>/manifest.json"
+# name = "AIOStreams"            # optional label (defaults to the id)
+# timeout_ms = 5000              # optional, 500..15000 (default 5000)
+#
+# [addons.homecomet]
+# url = "http://192.168.1.20:8000/<config>/manifest.json"
+# allow_private_network = true   # host-only: allows http + LAN/loopback/Tailscale
+#
+# P2P/torrent mode and debrid mode both work: torrents resolve through
+# Velvet's debrid accounts; debrid links play through the brain, so the
+# addon's key never reaches your TV.

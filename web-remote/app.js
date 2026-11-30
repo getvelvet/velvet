@@ -1498,6 +1498,21 @@
   let diagnosticsReqId = 0;
   let diagnosticsProbing = false;
 
+  /* Stream sources: custom Stremio addons. Their URLs embed debrid keys, so the only copy a URL
+   * ever has on this page is the password input the viewer typed it into. */
+  const ADDON_LIMIT_FALLBACK = 16;
+  const ADDON_NAME_MAX = 64;
+  const addonUiState = new Map();
+  const addonCardNodes = new Map();
+  const addonCardSignatures = new WeakMap();
+  const addonForm = { open: false, busy: null, feedback: null, gen: 0 };
+  let addonDom = null;
+  let addonsData = null;
+  let addonsUnsupported = false;
+  let addonsLocked = null;
+  let addonsError = null;
+  let addonsReqId = 0;
+
   function getSlotUi(slotName) {
     let state = slotUiState.get(slotName);
     if (!state) {
@@ -1549,6 +1564,7 @@
       degraded: { label: "Degraded", tone: "warn" },
       needs_setup: { label: "Needs setup", tone: "accent" },
       missing: { label: "Not set", tone: "muted" },
+      unchecked: { label: "Not checked", tone: "muted" },
       invalid: { label: "Invalid", tone: "error" },
       unreachable: { label: "Unreachable", tone: "warn" },
       error: { label: "Error", tone: "error" },
@@ -1737,6 +1753,8 @@
       input.value = "";
       input.removeAttribute("aria-invalid");
     }
+    // The addon form can be detached from the sheet (section hidden), so scrub it explicitly.
+    clearAddonFormInputs();
   }
 
   function updateOAuthCountdownText(slotName) {
@@ -2586,6 +2604,10 @@
       fragments.push(section);
     }
 
+    // Stream sources keep one persistent node so a half-typed addon link survives re-renders.
+    fragments.push(ensureAddonSection());
+    populateAddonSection();
+
     if (extraSlots.length > 0) {
       const section = element("section", "setup-section");
       const head = element("div", "setup-section-head");
@@ -2604,6 +2626,8 @@
       $("setup-loading").hidden = false;
       renderInlineAlert($("setup-error"), null);
     }
+    // Viewer-initiated loads (open, tab switch, unlock) refresh stream sources alongside.
+    if (!silent && setupSheet.open) loadAddons();
 
     try {
       const data = await apiJson("/api/v1/setup/status", { timeoutMs: 12000 });
@@ -2651,6 +2675,816 @@
         );
       }
     }
+  }
+
+  /* ---------- Stream sources (custom Stremio addons) ---------- */
+
+  function cleanText(value) {
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  }
+
+  function plural(count, word) {
+    return `${count} ${word}${count === 1 ? "" : "s"}`;
+  }
+
+  /** `scheme://host[:port]` only. Re-parsing guarantees a path, which can carry keys, never renders. */
+  function addonOrigin(raw) {
+    const text = cleanText(raw);
+    if (!text) return null;
+    try {
+      const url = new URL(text);
+      return url.protocol === "https:" || url.protocol === "http:" ? url.origin : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Keep only display-safe AddonInfo fields, so nothing else the brain sends can ever render. */
+  function toAddonInfo(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const id = cleanText(raw.id);
+    if (!id) return null;
+    const privateNetwork = raw.private_network === true;
+    const fromEnv = raw.from_env === true;
+    return {
+      id,
+      name: cleanText(raw.name) || id,
+      origin: addonOrigin(raw.origin),
+      private_network: privateNetwork,
+      from_env: fromEnv,
+      managed_on_host: raw.managed_on_host === true || privateNetwork || fromEnv,
+      status: (cleanText(raw.status) || "unchecked").toLowerCase(),
+      problem: cleanText(raw.problem),
+    };
+  }
+
+  function readAddonsResponse(data) {
+    const max = Number.isInteger(data?.max_addons) && data.max_addons > 0 ? data.max_addons : ADDON_LIMIT_FALLBACK;
+    return {
+      builtin_scrapers: data?.builtin_scrapers !== false,
+      max_addons: max,
+      addons: (Array.isArray(data?.addons) ? data.addons : []).map(toAddonInfo).filter(Boolean),
+    };
+  }
+
+  /** An addon that can actually scrape: not rejected and not missing its link. */
+  function addonIsUsable(addon) {
+    return addon.status !== "invalid" && addon.status !== "missing";
+  }
+
+  function addonAtLimit() {
+    return Boolean(addonsData && addonsData.addons.length >= addonsData.max_addons);
+  }
+
+  function addonLimitMessage() {
+    const max = addonsData?.max_addons || ADDON_LIMIT_FALLBACK;
+    return `You’ve added ${max} addons, the most one brain can hold. Remove one to add another.`;
+  }
+
+  /** Older brains answer 404/405 for the whole route; ADDON_NOT_FOUND is a real answer. */
+  function isAddonRouteMissing(err) {
+    return isUnsupportedError(err) && err.code !== "ADDON_NOT_FOUND";
+  }
+
+  function getAddonUi(id) {
+    let state = addonUiState.get(id);
+    if (!state) {
+      state = { busy: null, confirmRemove: false, feedback: null, focusAction: null };
+      addonUiState.set(id, state);
+    }
+    return state;
+  }
+
+  /** "Sample search: 12 streams · 9 torrents · 3 debrid links" from a validate response, or null. */
+  function addonSampleLine(res) {
+    if (!Number.isInteger(res?.sample_streams)) return null;
+    const parts = [plural(res.sample_streams, "stream")];
+    if (Number.isInteger(res.sample_torrents)) parts.push(plural(res.sample_torrents, "torrent"));
+    if (Number.isInteger(res.sample_links) && res.sample_links > 0) parts.push(plural(res.sample_links, "debrid link"));
+    return `Sample search: ${parts.join(" · ")}`;
+  }
+
+  /** The brain's `error` + `hint` when it sent them; a calm fallback per contract code otherwise. */
+  function addonErrorFeedback(err, fallback) {
+    const fallbacks = {
+      INVALID_ADDON: "That addon link isn’t valid.",
+      ADDON_NOT_FOUND: "That addon is no longer on your brain.",
+      ADDON_MANAGED_ON_HOST: "That addon is managed on the brain host.",
+      ADDON_LIMIT: addonLimitMessage(),
+      VALIDATION_FAILED: err?.status === 502
+        ? "Couldn’t reach that addon."
+        : "That link isn’t a Stremio addon with streams.",
+      RATE_LIMITED: "Too many addon checks. Wait a minute, then try again.",
+      ADDON_EXISTS: "Another addon was just added with that name. Try again.",
+    };
+    return {
+      state: "error",
+      message: err?.detail || fallbacks[err?.code] || fallback,
+      hint: err?.hint || null,
+    };
+  }
+
+  /** Viewer-initiated actions that hit a 401 reveal the token gate and put the cursor in it. */
+  function requestSetupUnlock(err) {
+    if (!handleSetupAuthFailure(err)) return false;
+    $("setup-token-input")?.focus();
+    return true;
+  }
+
+  function updateAddonLocally(id, patch) {
+    const addon = addonsData?.addons.find((a) => a.id === id);
+    if (addon) Object.assign(addon, patch);
+  }
+
+  function upsertAddonLocally(info) {
+    if (!addonsData) return;
+    const index = addonsData.addons.findIndex((a) => a.id === info.id);
+    if (index >= 0) addonsData.addons[index] = info;
+    else addonsData.addons.push(info);
+  }
+
+  function clearAddonFormInputs() {
+    if (!addonDom) return;
+    addonDom.url.value = "";
+    addonDom.name.value = "";
+    addonDom.url.removeAttribute("aria-invalid");
+  }
+
+  function resetAddonForm() {
+    addonForm.gen += 1;
+    addonForm.open = false;
+    addonForm.busy = null;
+    addonForm.feedback = null;
+    clearAddonFormInputs();
+  }
+
+  async function loadAddons() {
+    const reqId = ++addonsReqId;
+    try {
+      const data = await apiJson("/api/v1/setup/addons", { timeoutMs: 12000 });
+      if (reqId !== addonsReqId) return;
+      addonsUnsupported = false;
+      addonsLocked = null;
+      addonsError = null;
+      addonsData = readAddonsResponse(data);
+      const ids = new Set(addonsData.addons.map((a) => a.id));
+      for (const id of [...addonUiState.keys()]) {
+        if (!ids.has(id)) addonUiState.delete(id);
+      }
+    } catch (err) {
+      if (reqId !== addonsReqId) return;
+      if (isAddonRouteMissing(err)) {
+        // Older brain without custom addons: hide the section quietly.
+        addonsUnsupported = true;
+        addonsData = null;
+        addonsLocked = null;
+        addonsError = null;
+      } else if (isSetupTokenError(err)) {
+        addonsData = null;
+        addonsError = null;
+        // A rejected session token means the viewer meant to be unlocked: show the gate now.
+        // Without one, a first-run LAN brain still lets slots be set up, so stay quiet until asked.
+        if (setupToken) {
+          addonsLocked = null;
+          handleSetupAuthFailure(err);
+        } else {
+          addonsLocked = err;
+        }
+      } else {
+        addonsError = {
+          message: err.detail || "Couldn’t load stream sources.",
+          hint: err.hint || null,
+        };
+      }
+    }
+    renderAddonSection();
+  }
+
+  async function verifyAddon(addon) {
+    const ui = getAddonUi(addon.id);
+    ui.busy = "verifying";
+    ui.confirmRemove = false;
+    ui.feedback = null;
+    rerenderAddonCard(addon.id);
+
+    try {
+      const res = await apiJson("/api/v1/setup/addons/validate", {
+        method: "POST",
+        body: { id: addon.id },
+        timeoutMs: 25000,
+      });
+      ui.busy = null;
+      const valid = res?.valid === true;
+      const status = (cleanText(res?.status) || (valid ? "ok" : "invalid")).toLowerCase();
+      const problem = cleanText(res?.problem);
+      updateAddonLocally(addon.id, { status, problem: valid ? null : problem });
+      const warning = cleanText(res?.warning);
+      const sample = addonSampleLine(res);
+      if (valid) {
+        ui.feedback = warning
+          ? { state: "warn", message: warning, hint: sample }
+          : { state: "ok", message: `${addon.name} verified`, hint: sample };
+        haptic(12);
+        if (!warning) toast(`${addon.name} verified`);
+      } else {
+        ui.feedback = {
+          state: "error",
+          message: problem || `${addon.name} didn’t pass the check.`,
+          hint: warning,
+        };
+        haptic(18);
+      }
+    } catch (err) {
+      ui.busy = null;
+      if (isAddonRouteMissing(err)) {
+        addonsUnsupported = true;
+        renderAddonSection();
+        return;
+      }
+      if (!requestSetupUnlock(err)) {
+        ui.feedback = addonErrorFeedback(err, `Couldn’t verify ${addon.name}.`);
+        if (err.code === "VALIDATION_FAILED") {
+          updateAddonLocally(addon.id, { status: err.status === 502 ? "unreachable" : "invalid" });
+        }
+        if (err.code === "ADDON_NOT_FOUND") loadAddons();
+      }
+    }
+    rerenderAddonCard(addon.id);
+  }
+
+  async function removeAddon(addon) {
+    const ui = getAddonUi(addon.id);
+    ui.busy = "removing";
+    ui.confirmRemove = false;
+    ui.feedback = null;
+    rerenderAddonCard(addon.id);
+
+    try {
+      const res = await apiJson("/api/v1/setup/addons", {
+        method: "POST",
+        body: { id: addon.id, clear: true },
+        timeoutMs: 15000,
+      });
+      if (addonsData) addonsData.addons = addonsData.addons.filter((a) => a.id !== addon.id);
+      addonUiState.delete(addon.id);
+      haptic(10);
+      toast(res?.persisted === false ? `${addon.name} removed until the brain restarts` : `${addon.name} removed`);
+      renderAddonSection();
+      // The confirm button went away with its card; keep keyboard focus inside the section.
+      if (!document.activeElement || document.activeElement === document.body) addonDom?.addBtn.focus({ preventScroll: true });
+      loadAddons();
+    } catch (err) {
+      ui.busy = null;
+      if (isAddonRouteMissing(err)) {
+        addonsUnsupported = true;
+        renderAddonSection();
+        return;
+      }
+      if (!requestSetupUnlock(err)) {
+        ui.feedback = addonErrorFeedback(err, `Couldn’t remove ${addon.name}.`);
+        if (err.code === "ADDON_NOT_FOUND" || err.code === "ADDON_MANAGED_ON_HOST") loadAddons();
+      }
+      rerenderAddonCard(addon.id);
+    }
+  }
+
+  async function checkAddonUrl() {
+    const dom = addonDom;
+    const url = dom.url.value.trim();
+    if (!url) {
+      addonForm.feedback = { state: "error", message: "Paste the addon link first." };
+      updateAddonForm({ invalidUrl: true });
+      dom.url.focus();
+      return;
+    }
+
+    const gen = addonForm.gen;
+    addonForm.busy = "checking";
+    addonForm.feedback = null;
+    updateAddonForm({ invalidUrl: false });
+
+    let invalidUrl = false;
+    try {
+      const res = await apiJson("/api/v1/setup/addons/validate", {
+        method: "POST",
+        body: { url },
+        timeoutMs: 25000,
+      });
+      if (gen !== addonForm.gen) return;
+      const manifestName = cleanText(res?.manifest_name);
+      const warning = cleanText(res?.warning);
+      const sample = addonSampleLine(res);
+      if (res?.valid === true) {
+        if (manifestName && !dom.name.value.trim()) dom.name.value = manifestName.slice(0, ADDON_NAME_MAX);
+        const found = manifestName ? `Found “${manifestName}”` : "This addon link works";
+        addonForm.feedback = warning
+          ? { state: "warn", message: warning, hint: [found, sample].filter(Boolean).join(". ") }
+          : { state: "ok", message: found, hint: sample };
+        haptic(12);
+      } else {
+        invalidUrl = true;
+        addonForm.feedback = {
+          state: "error",
+          message: cleanText(res?.problem) || "That link isn’t a Stremio addon with streams.",
+          hint: warning,
+        };
+        haptic(18);
+      }
+    } catch (err) {
+      if (gen !== addonForm.gen) return;
+      if (isAddonRouteMissing(err)) {
+        addonForm.busy = null;
+        addonsUnsupported = true;
+        renderAddonSection();
+        return;
+      }
+      if (!requestSetupUnlock(err)) {
+        addonForm.feedback = addonErrorFeedback(err, "Couldn’t check this addon.");
+        invalidUrl = err.code === "INVALID_ADDON" || err.code === "VALIDATION_FAILED";
+      }
+    }
+    addonForm.busy = null;
+    updateAddonForm({ invalidUrl });
+    if (invalidUrl) dom.url.focus();
+  }
+
+  async function saveAddon() {
+    const dom = addonDom;
+    const url = dom.url.value.trim();
+    const name = dom.name.value.trim().slice(0, ADDON_NAME_MAX);
+    if (!url) {
+      addonForm.feedback = { state: "error", message: "Paste the addon link first." };
+      updateAddonForm({ invalidUrl: true });
+      dom.url.focus();
+      return;
+    }
+    if (addonAtLimit()) {
+      addonForm.feedback = { state: "error", message: addonLimitMessage() };
+      updateAddonForm();
+      return;
+    }
+
+    const gen = addonForm.gen;
+    addonForm.busy = "saving";
+    addonForm.feedback = null;
+    updateAddonForm({ invalidUrl: false });
+
+    try {
+      const body = { url, validate: true };
+      if (name) body.name = name;
+      const res = await apiJson("/api/v1/setup/addons", { method: "POST", body, timeoutMs: 30000 });
+      // The brain has the link now; scrub it from the page right away.
+      clearAddonFormInputs();
+      if (gen !== addonForm.gen) {
+        loadAddons();
+        return;
+      }
+      const info = toAddonInfo(res?.addon);
+      const id = info?.id || cleanText(res?.id);
+      const label = info?.name || name || "Addon";
+      if (info) upsertAddonLocally(info);
+      if (id) {
+        const warning = cleanText(res?.warning);
+        const notPersisted = res?.persisted === false
+          ? "Saved until the brain restarts. It couldn’t be written to the brain’s secrets file."
+          : null;
+        getAddonUi(id).feedback = warning
+          ? { state: "warn", message: warning, hint: notPersisted }
+          : {
+              state: "ok",
+              message: res?.validated === true ? `${label} added and verified` : `${label} added`,
+              hint: notPersisted,
+            };
+      }
+      addonForm.busy = null;
+      addonForm.open = false;
+      addonForm.feedback = null;
+      haptic(14);
+      toast(`${label} added`);
+      renderAddonSection();
+      // The form just closed under the cursor: land on the new card instead of the page body.
+      const newCard = id ? addonCardNodes.get(id) : null;
+      (newCard?.querySelector("button:not(:disabled)") || dom.addBtn)?.focus();
+      loadAddons();
+    } catch (err) {
+      if (gen !== addonForm.gen) return;
+      addonForm.busy = null;
+      if (isAddonRouteMissing(err)) {
+        addonsUnsupported = true;
+        renderAddonSection();
+        return;
+      }
+      let invalidUrl = false;
+      if (!requestSetupUnlock(err)) {
+        addonForm.feedback = addonErrorFeedback(err, "Couldn’t add this addon.");
+        invalidUrl = err.code === "INVALID_ADDON" || err.code === "VALIDATION_FAILED";
+        if (err.code === "ADDON_LIMIT" || err.code === "ADDON_MANAGED_ON_HOST") loadAddons();
+      }
+      updateAddonForm({ invalidUrl });
+      if (invalidUrl) dom.url.focus();
+    }
+  }
+
+  function setBusyLabel(button, busy, busyText, idleText) {
+    if (busy) {
+      button.setAttribute("aria-busy", "true");
+      button.replaceChildren(element("span", "spinner"), element("span", "", busyText));
+    } else {
+      button.removeAttribute("aria-busy");
+      button.replaceChildren(document.createTextNode(idleText));
+    }
+  }
+
+  function buildHostCommandLine(before, command, after) {
+    const line = element("p", "slot-desc");
+    line.append(document.createTextNode(before), element("code", "mono-inline", command), document.createTextNode(after));
+    return line;
+  }
+
+  function buildAddonAddCard() {
+    const card = element("article", "slot-card");
+
+    const head = element("div", "slot-head");
+    const titleCol = element("div", "slot-title-col");
+    titleCol.append(
+      element("h4", "slot-name", "Add a Stremio addon"),
+      element("p", "slot-desc", "AIOStreams, a self-hosted Comet, MediaFusion or your own Torrentio link."),
+    );
+    head.append(titleCol);
+
+    const addRow = element("div", "action-row");
+    const addBtn = element("button", "btn-secondary btn-compact", "Add addon");
+    addBtn.type = "button";
+    addRow.append(addBtn);
+
+    const limitNote = element("p", "slot-desc");
+    limitNote.hidden = true;
+
+    const form = element("form", "secret-form");
+    form.noValidate = true;
+    form.hidden = true;
+
+    const nameGroup = element("div", "secret-field-group");
+    const nameLabel = element("label", "field-label", "Name (optional)");
+    nameLabel.htmlFor = "addon-name";
+    const name = element("input", "secret-input");
+    name.id = "addon-name";
+    name.name = "addon_name";
+    name.type = "text";
+    name.autocomplete = "off";
+    name.spellcheck = false;
+    name.maxLength = ADDON_NAME_MAX;
+    name.placeholder = "Uses the addon’s own name";
+    nameGroup.append(nameLabel, name);
+
+    // The link embeds debrid keys: a password field that is never autofilled, logged or stored.
+    const urlGroup = element("div", "secret-field-group");
+    const urlLabel = element("label", "field-label", "Addon link");
+    urlLabel.htmlFor = "addon-url";
+    const url = element("input", "secret-input");
+    url.id = "addon-url";
+    url.name = "addon_url";
+    url.type = "password";
+    url.autocomplete = "off";
+    url.setAttribute("autocapitalize", "off");
+    url.setAttribute("autocorrect", "off");
+    url.spellcheck = false;
+    url.inputMode = "url";
+    // Opt out of password-manager save/sync prompts (the link is not a login).
+    for (const attr of ["data-1p-ignore", "data-lpignore", "data-bwignore"]) url.setAttribute(attr, "true");
+    url.setAttribute("data-form-type", "other");
+    url.placeholder = "https://…/manifest.json";
+    url.addEventListener("input", () => url.removeAttribute("aria-invalid"));
+    urlGroup.append(urlLabel, url);
+
+    const help = element("div", "addon-help");
+    help.id = "addon-url-help";
+    help.append(
+      element(
+        "p",
+        "slot-desc",
+        "Paste the addon’s install link (https://…/manifest.json or stremio://…). It stays on your brain and is never shown again.",
+      ),
+      element(
+        "p",
+        "slot-desc",
+        "P2P/torrent mode and debrid mode both work. Debrid links play through your brain, so the addon’s key never reaches your TV.",
+      ),
+      buildHostCommandLine("LAN addons (http://192.168…) are added on the brain host with ", "velvet-brain addon add", "."),
+    );
+
+    const actions = element("div", "action-row");
+    const save = element("button", "btn-primary", "Save & Verify");
+    save.type = "submit";
+    const check = element("button", "btn-secondary", "Check");
+    check.type = "button";
+    const cancel = element("button", "btn-ghost", "Cancel");
+    cancel.type = "button";
+    actions.append(save, check, cancel);
+
+    const feedback = element("div");
+    feedback.hidden = true;
+
+    form.append(nameGroup, urlGroup, help, actions, feedback);
+    card.append(head, addRow, limitNote, form);
+
+    addBtn.addEventListener("click", () => {
+      if (addonAtLimit()) return;
+      haptic(6);
+      addonForm.open = true;
+      addonForm.feedback = null;
+      updateAddonForm();
+      url.focus();
+    });
+    check.addEventListener("click", () => {
+      haptic();
+      checkAddonUrl();
+    });
+    cancel.addEventListener("click", () => {
+      haptic(6);
+      resetAddonForm();
+      updateAddonForm();
+      addBtn.focus();
+    });
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      haptic();
+      saveAddon();
+    });
+
+    return { card, addRow, addBtn, limitNote, form, name, url, save, check, cancel, feedback, feedbackFor: null };
+  }
+
+  function ensureAddonSection() {
+    if (addonDom) return addonDom.section;
+    const section = element("section", "setup-section");
+    section.id = "addon-section";
+    section.hidden = true;
+    const head = element("div", "setup-section-head");
+    head.append(
+      element("h3", "setup-section-title", "Stream Sources"),
+      element("span", "setup-section-sub", "Scrapers & Stremio addons"),
+    );
+    const alert = element("div", "inline-alert");
+    alert.setAttribute("role", "alert");
+    alert.hidden = true;
+    const locked = element("article", "slot-card");
+    locked.hidden = true;
+    const builtin = element("article", "slot-card");
+    builtin.hidden = true;
+    const add = buildAddonAddCard();
+    add.card.hidden = true;
+    section.append(head, alert, locked, builtin, add.card);
+    addonDom = { section, alert, locked, builtin, ...add };
+    return section;
+  }
+
+  /** Update the add form in place; it is never rebuilt, so typing and focus survive. */
+  function updateAddonForm({ invalidUrl = null } = {}) {
+    const dom = addonDom;
+    if (!dom) return;
+    const atLimit = addonAtLimit();
+    const busy = addonForm.busy;
+
+    dom.addRow.hidden = addonForm.open;
+    dom.addBtn.disabled = atLimit;
+    dom.form.hidden = !addonForm.open;
+    dom.limitNote.hidden = !atLimit;
+    if (atLimit) setText(dom.limitNote, addonLimitMessage());
+
+    dom.save.disabled = Boolean(busy) || atLimit;
+    dom.check.disabled = Boolean(busy);
+    dom.cancel.disabled = Boolean(busy);
+    setBusyLabel(dom.save, busy === "saving", "Verifying…", "Save & Verify");
+    setBusyLabel(dom.check, busy === "checking", "Checking…", "Check");
+
+    if (invalidUrl === true) dom.url.setAttribute("aria-invalid", "true");
+    else if (invalidUrl === false) dom.url.removeAttribute("aria-invalid");
+
+    // Swap the feedback node only when the message changes, so it is announced once.
+    if (dom.feedbackFor !== addonForm.feedback) {
+      const next = buildFeedbackNode(addonForm.feedback, "addonform") || element("div");
+      if (!addonForm.feedback) next.hidden = true;
+      dom.feedback.replaceWith(next);
+      dom.feedback = next;
+      dom.feedbackFor = addonForm.feedback;
+    }
+    const describedBy = addonForm.feedback?.state === "error" ? "addon-url-help feedback-addonform" : "addon-url-help";
+    setAttr(dom.url, "aria-describedby", describedBy);
+  }
+
+  function populateBuiltinCard(card) {
+    const on = addonsData.builtin_scrapers;
+    card.dataset.configured = String(on);
+
+    const head = element("div", "slot-head");
+    const titleCol = element("div", "slot-title-col");
+    titleCol.append(
+      element("h4", "slot-name", "Bundled scrapers"),
+      element("p", "slot-desc", "Torrentio, Comet and Torz."),
+    );
+    const pill = element("span", "status-pill", on ? "On" : "Off");
+    pill.dataset.tone = on ? "ok" : "muted";
+    head.append(titleCol, pill);
+
+    card.replaceChildren(
+      head,
+      buildHostCommandLine(
+        on ? "To turn them off, run " : "To turn them back on, run ",
+        `velvet-brain config set scrapers.builtin ${on ? "false" : "true"}`,
+        " on the brain host, then restart the brain.",
+      ),
+    );
+    if (!on && !addonsData.addons.some(addonIsUsable)) {
+      card.append(
+        buildFeedbackNode(
+          { state: "warn", message: "No stream scrapers are enabled.", hint: "Add a Stremio addon below so Velvet can find streams." },
+          "addonbuiltin",
+        ),
+      );
+    }
+  }
+
+  function populateLockedCard(card) {
+    const unlock = element("button", "btn-secondary btn-compact", "Unlock");
+    unlock.type = "button";
+    unlock.addEventListener("click", () => {
+      haptic(6);
+      if (addonsLocked) requestSetupUnlock(addonsLocked);
+    });
+    const row = element("div", "action-row");
+    row.append(unlock);
+    card.replaceChildren(
+      element("p", "slot-desc", "Stream sources need a setup token to view or change."),
+      row,
+    );
+  }
+
+  /**
+   * Cards rebuild on every state change; put focus back on the same action once it is enabled
+   * again, unless the viewer has moved on.
+   */
+  function restoreAddonFocus(card, ui) {
+    if (!ui.focusAction) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && !card.contains(active)) {
+      ui.focusAction = null;
+      return;
+    }
+    const target = card.querySelector(`[data-action="${ui.focusAction}"]`);
+    if (!target) {
+      ui.focusAction = null;
+    } else if (!target.disabled) {
+      target.focus({ preventScroll: true });
+      ui.focusAction = null;
+    }
+  }
+
+  function populateAddonCard(card, addon) {
+    const ui = getAddonUi(addon.id);
+    // Background refreshes leave an unchanged card alone, so focus and screen-reader position hold.
+    const signature = JSON.stringify([addon, ui.busy, ui.confirmRemove, ui.feedback]);
+    if (addonCardSignatures.get(card) === signature) return;
+    addonCardSignatures.set(card, signature);
+    const active = document.activeElement;
+    if (card.contains(active) && active.dataset.action) ui.focusAction = active.dataset.action;
+
+    const managed = addon.managed_on_host;
+    card.dataset.configured = String(addon.status === "ok");
+    card.replaceChildren();
+
+    const head = element("div", "slot-head");
+    const titleCol = element("div", "slot-title-col");
+    const nameRow = element("div", "slot-name-row");
+    nameRow.append(element("h4", "slot-name addon-name", addon.name));
+    if (addon.private_network) nameRow.append(element("span", "slot-tag", "LAN"));
+    if (managed) nameRow.append(element("span", "slot-tag", "Host-managed"));
+    if (addon.from_env) nameRow.append(element("span", "slot-tag", "Env"));
+    titleCol.append(nameRow);
+    if (addon.origin) titleCol.append(element("p", "slot-desc addon-origin", addon.origin));
+    const pillInfo = formatStatusPill(addon.status);
+    const pill = element("span", "status-pill", pillInfo.label);
+    pill.dataset.tone = pillInfo.tone;
+    head.append(titleCol, pill);
+    card.append(head);
+
+    if (addon.problem) card.append(element("p", "field-error", addon.problem));
+
+    if (managed) {
+      card.append(
+        addon.from_env
+          ? buildHostCommandLine("Set by ", "VELVET_ADDON_*", " on the brain host, so change or remove it there.")
+          : buildHostCommandLine("Managed on the brain host. Change or remove it there with ", "velvet-brain addon", "."),
+      );
+    }
+
+    const actions = element("div", "action-row");
+    const verifyBtn = element("button", "btn-secondary btn-compact");
+    verifyBtn.type = "button";
+    verifyBtn.dataset.action = "verify";
+    verifyBtn.disabled = Boolean(ui.busy);
+    setBusyLabel(verifyBtn, ui.busy === "verifying", "Verifying…", "Verify");
+    verifyBtn.addEventListener("click", () => {
+      haptic();
+      verifyAddon(addon);
+    });
+    actions.append(verifyBtn);
+
+    if (!managed) {
+      const removeBtn = element("button", "btn-ghost danger btn-compact");
+      removeBtn.type = "button";
+      removeBtn.dataset.action = "remove";
+      removeBtn.disabled = Boolean(ui.busy);
+      setBusyLabel(removeBtn, ui.busy === "removing", "Removing…", "Remove");
+      removeBtn.addEventListener("click", () => {
+        haptic(6);
+        ui.confirmRemove = !ui.confirmRemove;
+        rerenderAddonCard(addon.id);
+      });
+      actions.append(removeBtn);
+    }
+    card.append(actions);
+
+    if (ui.confirmRemove && !managed) {
+      const confirmBar = element("div", "confirm-bar");
+      confirmBar.append(element("span", "confirm-text", `Remove ${addon.name}?`));
+      const confirmActions = element("div", "confirm-actions");
+      const keepBtn = element("button", "btn-ghost btn-compact", "Keep");
+      keepBtn.type = "button";
+      keepBtn.addEventListener("click", () => {
+        haptic(6);
+        ui.confirmRemove = false;
+        ui.focusAction = "remove";
+        rerenderAddonCard(addon.id);
+      });
+      const yesBtn = element("button", "btn-ghost danger btn-compact", "Confirm remove");
+      yesBtn.type = "button";
+      yesBtn.addEventListener("click", () => {
+        haptic(12);
+        removeAddon(addon);
+      });
+      confirmActions.append(keepBtn, yesBtn);
+      confirmBar.append(confirmActions);
+      card.append(confirmBar);
+    }
+
+    const fb = buildFeedbackNode(ui.feedback, `addon-${addon.id}`);
+    if (fb) card.append(fb);
+    restoreAddonFocus(card, ui);
+  }
+
+  function rerenderAddonCard(id) {
+    const addon = addonsData?.addons.find((a) => a.id === id);
+    const card = addonCardNodes.get(id);
+    if (!addon || !card?.isConnected) {
+      renderAddonSection();
+      return;
+    }
+    populateAddonCard(card, addon);
+  }
+
+  /** Fill the persistent section. Header, builtin card and add form stay put; addon cards rebuild. */
+  function populateAddonSection() {
+    const dom = addonDom;
+    if (!dom) return;
+    const visible = !addonsUnsupported && Boolean(addonsData || addonsLocked || addonsError);
+    dom.section.hidden = !visible;
+
+    renderInlineAlert(dom.alert, visible ? addonsError?.message || null : null, addonsError?.hint || null);
+    dom.locked.hidden = !(visible && addonsLocked);
+    if (!dom.locked.hidden) populateLockedCard(dom.locked);
+
+    const ready = visible && Boolean(addonsData);
+    dom.builtin.hidden = !ready;
+    dom.card.hidden = !ready;
+
+    // Cards are keyed by addon id and only moved when out of order, so focus inside them holds.
+    const wanted = new Set(ready ? addonsData.addons.map((a) => a.id) : []);
+    for (const [id, card] of addonCardNodes) {
+      if (!wanted.has(id)) {
+        card.remove();
+        addonCardNodes.delete(id);
+      }
+    }
+    if (!ready) return;
+
+    populateBuiltinCard(dom.builtin);
+    let anchor = dom.builtin;
+    for (const addon of addonsData.addons) {
+      let card = addonCardNodes.get(addon.id);
+      if (!card) {
+        card = element("article", "slot-card addon-card");
+        addonCardNodes.set(addon.id, card);
+      }
+      if (anchor.nextElementSibling !== card) anchor.after(card);
+      populateAddonCard(card, addon);
+      anchor = card;
+    }
+    updateAddonForm();
+  }
+
+  function renderAddonSection() {
+    if (addonDom?.section.isConnected) populateAddonSection();
   }
 
   /* ---------- Live Diagnostics & TV Audio Tuning ---------- */
@@ -2731,11 +3565,14 @@
     const providers = Array.isArray(d.slots)
       ? d.slots
       : (Array.isArray(d.providers) ? d.providers : []);
+    // Custom Stremio addons (newer brains only), reduced to display-safe AddonInfo fields.
+    const diagAddons = Array.isArray(d.addons) ? d.addons.map(toAddonInfo).filter(Boolean) : null;
     const hasProviderFault = providers.some(
       (p) => p && (p.status === "invalid" || p.status === "unreachable"),
-    );
+    ) || (diagAddons || []).some((a) => a.status === "invalid" || a.status === "unreachable");
+    const noScrapers = d.builtin_scrapers === false && !(diagAddons || []).some(addonIsUsable);
     const derivedStatus = d.status
-      || (d.needs_setup ? "needs_setup" : (hasProviderFault ? "degraded" : "ok"));
+      || (d.needs_setup ? "needs_setup" : (hasProviderFault || noScrapers ? "degraded" : "ok"));
     const overall = formatStatusPill(
       derivedStatus === "ok" ? "healthy" : derivedStatus,
       derivedStatus === "ok",
@@ -2810,13 +3647,25 @@
               derived.push(`${p.label || p.slot} could not be reached during live check — retry shortly.`);
             }
           }
+          for (const addon of diagAddons || []) {
+            if (addon.status === "invalid") {
+              derived.push(`${addon.name} was rejected — check its addon link, or remove it and add it again in Setup.`);
+            } else if (addon.status === "unreachable") {
+              derived.push(`${addon.name} could not be reached during live check — retry shortly.`);
+            }
+          }
           return derived;
         })();
+    if (noScrapers && !nextSteps.some((step) => /scraper/i.test(String(step)))) {
+      nextSteps.push(
+        "No stream scrapers are enabled — add a Stremio addon in Setup, or turn bundled scrapers back on with velvet-brain config set scrapers.builtin true.",
+      );
+    }
     if (nextSteps.length > 0) {
       const stepsCard = element("section", "diag-card");
       const stepsHead = element("div", "diag-card-head");
       stepsHead.append(element("h3", "diag-card-title", "Next steps"));
-      if (derivedStatus === "needs_setup") {
+      if (derivedStatus === "needs_setup" || noScrapers) {
         const jump = element("button", "text-button compact-link", "Open Setup");
         jump.type = "button";
         jump.addEventListener("click", () => {
@@ -2861,6 +3710,52 @@
       provCard.append(list);
     }
     cards.push(provCard);
+
+    // 3b. Stream sources: bundled scrapers and custom Stremio addons (newer brains only)
+    if (diagAddons) {
+      const srcCard = element("section", "diag-card");
+      const srcHead = element("div", "diag-card-head");
+      srcHead.append(
+        element("h3", "diag-card-title", "Stream sources"),
+        element("span", "diag-card-sub", diagnosticsProbed ? "Live check" : "Cached status"),
+      );
+      srcCard.append(srcHead);
+
+      const list = element("ul", "diag-list");
+      if (typeof d.builtin_scrapers === "boolean") {
+        const li = element("li", "diag-row");
+        const top = element("div", "diag-row-top");
+        const nameWrap = element("span");
+        nameWrap.append(
+          element("span", "diag-row-name", "Bundled scrapers"),
+          element("span", "diag-row-role", "Torrentio · Comet · Torz"),
+        );
+        const pill = element("span", "status-pill", d.builtin_scrapers ? "On" : "Off");
+        pill.dataset.tone = d.builtin_scrapers ? "ok" : "muted";
+        top.append(nameWrap, pill);
+        li.append(top);
+        list.append(li);
+      }
+      for (const addon of diagAddons) {
+        const li = element("li", "diag-row");
+        const top = element("div", "diag-row-top");
+        const nameWrap = element("span");
+        nameWrap.append(element("span", "diag-row-name addon-name", addon.name));
+        const info = formatStatusPill(addon.status);
+        const pill = element("span", "status-pill", info.label);
+        pill.dataset.tone = info.tone;
+        top.append(nameWrap, pill);
+        li.append(top);
+        if (addon.origin) li.append(element("p", "diag-row-msg addon-origin", addon.origin));
+        if (addon.problem) li.append(element("p", "diag-row-hint", addon.problem));
+        list.append(li);
+      }
+      if (list.childElementCount > 0) srcCard.append(list);
+      if (diagAddons.length === 0) {
+        srcCard.append(element("p", "empty-note", "No Stremio addons added yet. Add one in Setup."));
+      }
+      cards.push(srcCard);
+    }
 
     // 4. Connected TVs & Audio Tuning
     const diagDevices = Array.isArray(d.devices) ? d.devices : [];
@@ -3167,6 +4062,9 @@
   setupSheet.addEventListener("close", () => {
     cancelAllOAuth();
     clearAllSetupPasswords();
+    resetAddonForm();
+    for (const ui of addonUiState.values()) ui.confirmRemove = false;
+    renderAddonSection();
     if (/^#(setup|diagnostics)(\?|$|&)/i.test(location.hash)) {
       history.replaceState(null, "", location.pathname + location.search);
     }

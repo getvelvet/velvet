@@ -56,7 +56,7 @@ These are the design targets Velvet is engineered around (reference presets targ
 | `crates/velvet-db` | Embedded async **Turso DB** (`turso` 0.8) storing watch progress, warm catalog items, artwork palettes, device profiles, and pairing tokens |
 | `crates/velvet-artwork` | Pre-sized artwork cache (JPEG q84 for `poster`, `landscape`, `backdrop`; lossless WebP for `clearlogo`) and adaptive focus RGB extraction |
 | `crates/velvet-ranker` | **Goose** release parser + optical/HDR/codec ranker compiled to zero-allocation C and linked via `cc` |
-| `crates/velvet-plugins` | **Wasmtime 51** Component Model host with capability-gated HTTP, `auth-slot` injection, SSRF guards, and epoch preemption |
+| `crates/velvet-plugins` | **Wasmtime 51** Component Model host with capability-gated HTTP, `auth-slot` injection, SSRF guards, and epoch preemption, plus the host-side client for user-configured Stremio addons |
 | `crates/velvet-brain` | Axum HTTP/WebSocket control plane, background catalog warming, trailer resolver, remote hub, static `/remote` server, and setup CLI |
 | `crates/velvet-mcp` | Local stdio MCP server exposing typed diagnostics, device auth, catalog search, stream resolve, and playback tools (`velvet-brain mcp`) |
 | `plugins/` | Seven MoonBit WebAssembly Components (`tmdb`, `trakt`, `torrentio`, `comet`, `torz`, `premiumize`, `realdebrid`) plus test fixtures |
@@ -65,7 +65,7 @@ These are the design targets Velvet is engineered around (reference presets targ
 | `web-remote/` | Self-hosted zero-install mobile companion PWA (no build step, no external dependencies) |
 | `assets/brand/` | Master Parted Curtain SVG marks, wordmarks, poster, title card, and identity rules (`BRAND.md`) |
 | `skills/` | Agent setup playbook (`skills/velvet-setup/SKILL.md`) for guided Brain + TV installation |
-| `scripts/` | Full-stack build, Linux SSH deploy, ADB TV sideloading, and standalone watch-history import CLI |
+| `scripts/` | Full-stack build, Linux SSH deploy, ADB TV sideloading, tiered verification, and contract/hygiene checks |
 
 ## HTTP / WebSocket API Contract (`:7420`)
 
@@ -73,7 +73,7 @@ Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](.
 
 | Endpoint | Method | Purpose |
 | :--- | :--- | :--- |
-| `/health` | `GET` | Health, brain uptime, loaded Wasm plugins, and Goose kernel status (auth-exempt) |
+| `/health` | `GET` | Health, brain uptime, loaded Wasm plugins, custom addon count, and Goose kernel status (auth-exempt) |
 | `/api/v1/pairing` | `GET` | `PairingInfo`: `lan_url`, `tailscale_url`, `pair_code`, `remote_url` (redacts `pair_code` for all unauthenticated callers, including loopback, when `require_auth = true`) |
 | `/api/v1/pairing/exchange` | `POST` | Exchange a one-time 6-digit code for a durable bearer with role `remote` or `tv` (TV enrollment also requires `device_id`); rate-limited per IP |
 | `/api/v1/identity/challenge` | `POST` | Sign a client-provided 32-byte hex nonce and the current `require_auth` setting with the persisted Brain P-256 identity key |
@@ -85,8 +85,8 @@ Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](.
 | `/api/v1/series/{tmdb_id}/season/{season}` | `GET` | `SeasonEpisodesResponse`: episode list + watch progress for a specific season (`0` for specials) |
 | `/api/v1/search?q=...&kind=...` | `GET` | `Vec<MediaItem>`: instant search across TMDb and the warm cache |
 | `/api/v1/media/{id}` | `GET` | Full `MediaItem` detail |
-| `/api/v1/streams/resolve` | `POST` | `StreamResolveRequest` → `StreamResolveResponse` (parallel MoonBit scrape + Debrid cache check + Goose optical-aware rank + auto-play pick) |
-| `/api/v1/streams/play` | `POST` | Resolve a chosen candidate (`info_hash` / `file_idx` / `season` / `episode`) through the configured Debrid plugin → direct CDN URL |
+| `/api/v1/streams/resolve` | `POST` | `StreamResolveRequest` → `StreamResolveResponse` (parallel MoonBit + custom Stremio addon scrape + Debrid cache check + Goose optical-aware rank + auto-play pick) |
+| `/api/v1/streams/play` | `POST` | Resolve a chosen candidate (`info_hash` / `file_idx` / `season` / `episode`) through the configured Debrid plugin → direct CDN URL; a debrid-mode custom addon candidate (`<addon>:play:<ticket>`) is resolved by following the addon's link on the brain |
 | `/api/v1/trailer/{kind}/{tmdb_id}` | `GET` | `TrailerResponse`: cached direct streamable MP4/WebM URL for inline hero/detail preview |
 | `/api/v1/progress` | `POST` | Upsert a single `WatchProgress` entry and broadcast the live delta over `/ws/remote` |
 | `/api/v1/progress/batch` | `POST` | Transactionally upsert up to 5,000 `WatchProgress` items idempotently (see [Watch History Import](HISTORY-IMPORT.md)) |
@@ -109,13 +109,14 @@ The Brain omits query strings from request spans. Configure reverse proxies to o
   - `ui/` — Swappable Clay UI layout and Velvet v2 visual theme consuming `core/`.
   - `render/` — OpenGL ES 3.2 / Desktop GL 3.3 renderer consuming Clay render commands, pre-baked font atlas, and GLES 3.0 shader binary cache.
   - `platform/` — Thin hosts (Android JNI bridge and Linux headless EGL capture simulator).
-- **Open plugin ecosystem:** Every catalog, scraper, and Debrid provider compiles to a standard WebAssembly Component targeting [`wit/velvet-provider.wit`](../wit/velvet-provider.wit), so new providers can be written in MoonBit, Rust, Go, or JS without recompiling the brain. See [Provider Plugins](PLUGINS.md).
+- **Open plugin ecosystem:** Every catalog, scraper, and Debrid provider compiles to a standard WebAssembly Component targeting [`wit/velvet-provider.wit`](../wit/velvet-provider.wit), so new providers can be written in MoonBit, Rust, Go, or JS without recompiling the brain. See [Provider Plugins](PLUGINS.md). The one exception is user-configured Stremio addons (AIOStreams, Comet, MediaFusion, private Torrentio): their URLs are secrets, so a host-side client scrapes them next to the plugins. See [Custom Stremio addons](PLUGINS.md#custom-stremio-addons).
 - **Zero hardcoded personal config:** All endpoints, paths, and credentials live in `velvet.toml`, `secrets.toml`, or `VELVET_*` environment variables (see [`velvet.example.toml`](../velvet.example.toml)).
 
 ## Security & Secret Boundary
 
 - **Credentials stay off git and out of plugins:** `secrets.toml` is gitignored, checked/repaired to mode `0600` on startup (`ensure_private_file`), and parsed with sanitized TOML errors so malformed lines never echo keys into logs.
 - **Host-side `auth-slot` injection:** Wasmtime plugins never read API keys. They tag requests with a named `auth-slot` (such as `tmdb` or `realdebrid`), and the host injects credentials only when the plugin's WIT world grants that role and the URL's host, method, and path match the slot's allowlist. Echoed secrets in HTTP responses are redacted before the guest sees them.
+- **Custom addon URLs stay on the host:** Stremio addon URLs embed debrid keys, so they live in `secrets.toml` and are fetched by a host-side client with its own network policy (https + public DNS by default, DNS answers pinned to the scope, same-origin redirects, host-only private-network opt-in). Every API surface shows only the addon id, label, and origin.
 - **Browser origin allowlist:** CORS and browser WebSocket upgrades only allow loopback, RFC1918 LAN, Tailscale CGNAT (`100.64.0.0/10`), and explicitly configured `lan_url` / `tailscale_url` origins — blocking public web pages running in a LAN browser from hitting the brain.
 - **Optional Bearer auth (`require_auth = true`):** Off by default for trusted home LANs; when enabled (via `velvet.toml` or `VELVET_REQUIRE_AUTH=1`), every API/WS route except the public/bootstrap routes (`/health`, `/api/v1`, `/api/v1/setup/status`, `/api/v1/pairing`, `/api/v1/pairing/exchange`, `/api/v1/identity/challenge`, `/remote*`, and `/api/v1/artwork/*`) and the self-authenticating WebSocket routes (`/api/v1/ws/ticket`, `/ws/remote`) requires a role-scoped Bearer token minted through the pairing exchange (or a 30-second single-use `/api/v1/ws/ticket` for browser WebSocket upgrades). TVs pin the Brain's P-256 identity fingerprint during enrollment and bind their bearer token to a single `device_id`.
 

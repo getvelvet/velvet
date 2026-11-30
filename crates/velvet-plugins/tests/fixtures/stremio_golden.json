@@ -1,0 +1,178 @@
+{
+  "comet_movie.json": [
+    [
+      "The.Matrix.1999.1080p.BluRay.DD5.1.x264-CtrlHD.mkv [1080p]",
+      "The.Matrix.1999.1080p.BluRay.DD5.1.x264-CtrlHD.mkv",
+      "c0ffee0000000000000000000000000000c0ffee",
+      null,
+      13314398617,
+      52
+    ],
+    [
+      "The.Matrix.1999.RERIP.2160p.UHD.BluRay.x265.10bit.HDR.TrueHD.7.1.Atmos-IAMABLE.mkv [2160p]",
+      "The.Matrix.1999.RERIP.2160p.UHD.BluRay.x265.10bit.HDR.TrueHD.7.1.Atmos-IAMABLE.mkv",
+      "03dd34fea0ff15a451c1723062a901aa3a0ad458",
+      2,
+      37677853491,
+      140
+    ]
+  ],
+  "stremio_edge_cases.json": [
+    [
+      "Download links [480p]",
+      null,
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4",
+      null,
+      2415919104,
+      0
+    ],
+    [
+      "First Desc Line 1999",
+      null,
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6",
+      null,
+      0,
+      7
+    ],
+    [
+      "Only.The.Filename.2160p.mkv",
+      "Only.The.Filename.2160p.mkv",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5",
+      null,
+      987654321,
+      0
+    ],
+    [
+      "Release.With.Comma.Size",
+      null,
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa7",
+      2,
+      12884901888,
+      3
+    ],
+    [
+      "The Matrix 1999 2160p UHD BluRay REMUX [2160p DV | HDR10+]",
+      null,
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+      0,
+      1649267441664,
+      1234
+    ],
+    [
+      "The.Matrix.1999.1080p.WEB-DL.DDP5.1.H.264.mkv",
+      "The.Matrix.1999.1080p.WEB-DL.DDP5.1.H.264.mkv",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2",
+      4,
+      734003200,
+      12
+    ],
+    [
+      "The.Matrix.1999.720p.mkv",
+      "hint-name.mkv",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa3",
+      null,
+      123456,
+      0
+    ],
+    [
+      "Tiny.Sample",
+      null,
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa8",
+      null,
+      524288,
+      0
+    ]
+  ],
+  "torrentio_movie.json": [
+    [
+      "Matrix.1999.REPACK.4K.HDR.DV.2160p.BDRemux Ita Eng x265-NAHOM. [4k DV | HDR]",
+      "The.Matrix.1999.REPACK.4K.HDR.DV.2160p.BDRemux Ita Eng x265-NAHOM.mkv",
+      "ee57f2ade00a83897ff90d613d6b0a700479e5e2",
+      0,
+      55662776156,
+      67
+    ],
+    [
+      "The Matrix 1999 UHD Blu-ray 2160p HDR Remux Multi Atmos 7.1-DTOne [4k HDR]",
+      null,
+      "8dc393c100ef0c0d010cfefdcebe572e26c4f775",
+      null,
+      55082955571,
+      86
+    ],
+    [
+      "The.Matrix.1999.2160p.HDR.UHD.BluRay.AV1.DDP5.1.Atmos.Multi4-dAV1nci [4k HDR]",
+      "The.Matrix.1999.2160p.HDR.UHD.BluRay.AV1.DDP5.1.Atmos.Multi4-dAV1nci.mkv",
+      "aa0fd381c944a72cabb3e962d5f727c8694d7dd6",
+      0,
+      13164074762,
+      61
+    ],
+    [
+      "The.Matrix.1999.RERIP.2160p.UHD.BluRay.x265.10bit.HDR.TrueHD.7.1.Atmos-IAMABLE [4k HDR]",
+      "The.Matrix.1999.RERIP.2160p.UHD.BluRay.X265-IAMABLE.mkv",
+      "03dd34fea0ff15a451c1723062a901aa3a0ad458",
+      2,
+      37677600604,
+      117
+    ],
+    [
+      "[PACK] The Matrix 4K UHD Collection (1999-2003) (2160p HDR BDRip x265 10bit DTS) [4KLiGHT] [4k HDR]",
+      "The Matrix (1999) (2160p HDR BDRip x265 10bit DTS) [4KLiGHT].mkv",
+      "17e40c4a20a021a52f43550912879e19b75c2c47",
+      0,
+      5347234283,
+      74
+    ],
+    [
+      "Матрица / The Matrix [1999 WEB-DL 2160p HDR10 Dolby Vision] [Hybrid] Dub + Original (Eng) + Sub (Rus Eng) [4k DV | HDR]",
+      "Матрица.1999.WEB-DL.2160p.mkv",
+      "61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c9",
+      0,
+      19810536652,
+      365
+    ]
+  ],
+  "torz_movie.json": [
+    [
+      "The.Matrix.1999.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT.mkv [Torz 4k]",
+      "The.Matrix.1999.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT.mkv",
+      "9bf4f6f499e9a7e1747e248a0ce6688f58f5405a",
+      1,
+      66553456626,
+      2
+    ],
+    [
+      "The.Matrix.1999.2160p.UHDRemux.HDR.DV-TheEqualizer.mkv [Torz 4k]",
+      "The.Matrix.1999.2160p.UHDRemux.HDR.DV-TheEqualizer.mkv",
+      "19922d2231a24408e72a03d5ca981f61f97af819",
+      null,
+      62680742111,
+      0
+    ],
+    [
+      "The.Matrix.1999.Eng.Fre.Ger.Ita.Por.Spa.Cze.Hun.Pol.Rus.Tha.Tur.Jpn.2160p.BluRay.Remux.DV.HDR.HEVC.Atmos-SGF.mkv [Torz 4k]",
+      "The.Matrix.1999.Eng.Fre.Ger.Ita.Por.Spa.Cze.Hun.Pol.Rus.Tha.Tur.Jpn.2160p.BluRay.Remux.DV.HDR.HEVC.Atmos-SGF.mkv",
+      "f11ccc32c2a7dde0c4e554ba568e885d945d4c29",
+      null,
+      62910411606,
+      4
+    ],
+    [
+      "The.Matrix.1999.Lic.BDRemux.2160p.4K.UltraHD.HEVC.HDR.IVA(14xRUS.UKR.ENG).ExKinoRay.mkv [Torz 4k]",
+      "The.Matrix.1999.Lic.BDRemux.2160p.4K.UltraHD.HEVC.HDR.IVA(14xRUS.UKR.ENG).ExKinoRay.mkv",
+      "bd25c3ccb27fd04219bc3b083ef976a1b47f57a6",
+      null,
+      73413618673,
+      8
+    ],
+    [
+      "The.Matrix.1999.PROPER.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT.mkv [Torz 4k]",
+      "The.Matrix.1999.PROPER.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT.mkv",
+      "2ae3f5fdbe7459815463960bf22e74a0ed590eb5",
+      1,
+      65695950412,
+      57
+    ]
+  ]
+}

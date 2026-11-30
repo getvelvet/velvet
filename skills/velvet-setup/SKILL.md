@@ -31,6 +31,11 @@ Credentials reach the brain through exactly two channels, both of which keep the
 | --- | --- | --- |
 | OAuth device code (`realdebrid`, `trakt`) | User approves on the provider's site with a short code | `velvet-brain auth <provider> --json` |
 | API key (`tmdb`, `premiumize`, `torbox`, `alldebrid`, `mdblist`) | User pastes into the brain's own web page | `velvet-brain setup-url --json` → `/remote#setup?token=…` (token in the `#` fragment only) |
+| Custom Stremio addon URL (AIOStreams, Comet, MediaFusion, Torrentio) | Same web page ("Stream sources"), or the user runs `velvet-brain addon add <id>` and pastes into its hidden prompt | `velvet-brain setup-url --json` |
+
+Addon URLs are credentials too: they embed debrid keys in the path. Never ask for one, never run
+`addon add` with a URL you were given, and never echo one back. `doctor` reports each addon by id,
+label, origin, and status, which is all you need.
 
 Also:
 

@@ -3695,6 +3695,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
+ "getrandom 0.4.3",
  "memchr",
  "reqwest",
  "serde",
@@ -3702,6 +3703,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
  "velvet-proto",
  "wasmtime",
