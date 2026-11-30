@@ -49,7 +49,7 @@ Velvet is deliberately narrow. Here's what it runs on, what it does and doesn't 
 
 - **Debrid streaming, and only that.** Releases come from the bundled scrapers (Torrentio, Comet, Torz) and from [your own Stremio addons](docs/PLUGINS.md#custom-stremio-addons) (AIOStreams, MediaFusion, a self-hosted Comet or Torrentio, including one on your LAN). Torrent results resolve through Velvet's own debrid plugins, Real-Debrid (device-code sign-in) or Premiumize (API key on the setup page). An addon in debrid mode plays through its own debrid account instead, so TorBox or AllDebrid work that way; Velvet has no native TorBox or AllDebrid plugin yet, even though the setup page takes their keys.
 - **Not a Plex or Jellyfin replacement.** No local library, NAS scanner or SMB/NFS shares, and no Plex, Jellyfin, Radarr, Sonarr or Usenet integration. The brain never serves or proxies video: for a debrid-mode addon it follows the addon's link to the debrid file URL and hands only that to the TV. The TV player won't open stream URLs on your own network ([network limits](client-tv/android/README.md#network-limits)).
-- **Talks to third parties on your behalf:** TMDb and Trakt for metadata, the scrapers and addons you enable, your debrid service, and OpenSubtitles for online subtitles (title IDs and episode numbers, never your keys).
+- **Talks to third parties on your behalf:** TMDb and Trakt for metadata, the scrapers and addons you enable, your debrid service, and OpenSubtitles for online subtitles (title IDs, episode numbers, and release file names, never your keys).
 
 ### Playback & audio
 

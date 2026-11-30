@@ -16,6 +16,7 @@ const TOKEN_REGISTRY_CAPACITY: usize = 512;
 const FILE_CACHE_CAPACITY: usize = 64;
 const MAX_SUBTITLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESULTS_PER_SEARCH: usize = 8;
+const MAX_FILENAME_CHARS: usize = 200;
 
 #[derive(Clone)]
 struct RegisteredSubtitle {
@@ -104,9 +105,15 @@ impl SubtitleService {
             _ => imdb.to_string(),
         };
 
-        let cache_key = format!(
-            "{stremio_type}:{resource_id}:{}",
-            wanted.join(",")
+        let normalized_filename = request
+            .filename
+            .as_deref()
+            .and_then(normalize_release_filename);
+        let cache_key = build_cache_key(
+            stremio_type,
+            &resource_id,
+            &wanted,
+            normalized_filename.as_deref(),
         );
         if let Some(hit) = self.cached_search(&cache_key) {
             return Ok(SubtitleSearchResponse {
@@ -115,13 +122,73 @@ impl SubtitleService {
             });
         }
 
-        let url = format!(
-            "{}/subtitles/{stremio_type}/{resource_id}.json",
-            self.opensubtitles_base
-        );
+        let ranked = if let Some(ref fname) = normalized_filename {
+            let scoped_url = build_search_url(
+                &self.opensubtitles_base,
+                stremio_type,
+                &resource_id,
+                Some(fname),
+            );
+            match self
+                .fetch_and_rank(&scoped_url, &resource_id, &wanted, Some(fname))
+                .await
+            {
+                Ok(subs) if !subs.is_empty() => subs,
+                Ok(_) => {
+                    let bare_url =
+                        build_search_url(&self.opensubtitles_base, stremio_type, &resource_id, None);
+                    self.fetch_and_rank(&bare_url, &resource_id, &wanted, Some(fname))
+                        .await?
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        resource_id = %resource_id,
+                        error = %err,
+                        "filename-scoped subtitle query failed; falling back to bare query"
+                    );
+                    let bare_url =
+                        build_search_url(&self.opensubtitles_base, stremio_type, &resource_id, None);
+                    self.fetch_and_rank(&bare_url, &resource_id, &wanted, Some(fname))
+                        .await?
+                }
+            }
+        } else {
+            let bare_url =
+                build_search_url(&self.opensubtitles_base, stremio_type, &resource_id, None);
+            self.fetch_and_rank(&bare_url, &resource_id, &wanted, None)
+                .await?
+        };
+
+        {
+            let mut cache = self.search_cache.lock().unwrap();
+            if cache.len() >= SEARCH_CACHE_CAPACITY {
+                cache.clear();
+            }
+            cache.insert(
+                cache_key,
+                CachedSearch {
+                    fetched_at: Instant::now(),
+                    subtitles: ranked.clone(),
+                },
+            );
+        }
+
+        Ok(SubtitleSearchResponse {
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            subtitles: ranked,
+        })
+    }
+
+    async fn fetch_and_rank(
+        &self,
+        url: &str,
+        resource_id: &str,
+        wanted: &[String],
+        filename: Option<&str>,
+    ) -> Result<Vec<ExternalSubtitle>> {
         let resp = self
             .http
-            .get(&url)
+            .get(url)
             .timeout(Duration::from_secs(6))
             .send()
             .await
@@ -143,26 +210,7 @@ impl SubtitleService {
         let parsed: StremioSubtitlesEnvelope = serde_json::from_slice(&body)
             .context("invalid subtitle search JSON")?;
         let raw_subs = parsed.subtitles.unwrap_or_default();
-        let ranked = self.rank_and_register(raw_subs, &wanted, request.filename.as_deref());
-
-        {
-            let mut cache = self.search_cache.lock().unwrap();
-            if cache.len() >= SEARCH_CACHE_CAPACITY {
-                cache.clear();
-            }
-            cache.insert(
-                cache_key,
-                CachedSearch {
-                    fetched_at: Instant::now(),
-                    subtitles: ranked.clone(),
-                },
-            );
-        }
-
-        Ok(SubtitleSearchResponse {
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            subtitles: ranked,
-        })
+        Ok(self.rank_and_register(raw_subs, wanted, filename))
     }
 
     /// Fetch, normalize to UTF-8, and serve a previously registered subtitle file.
@@ -400,6 +448,74 @@ struct StremioSubtitleEntry {
     id: Option<String>,
     url: String,
     lang: String,
+}
+
+/// Sanitize a release filename before placing it in a Stremio OpenSubtitles v3
+/// extra-args segment (`/filename=<encoded>.json`) or cache key:
+/// - strip control characters
+/// - strip any Unix/Windows directory prefixes (keep only the final component)
+/// - strip URL query/fragment/extra-arg metacharacters (`?`, `#`, `&`, `=`)
+/// - trim whitespace and cap length; empty or dot-segments become `None`.
+pub fn normalize_release_filename(raw: &str) -> Option<String> {
+    let no_ctrl: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let basename = no_ctrl.trim().rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = basename
+        .chars()
+        .filter(|c| !matches!(c, '?' | '#' | '&' | '=' | '/' | '\\'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || matches!(trimmed, "." | "..") {
+        return None;
+    }
+    let capped: String = trimmed.chars().take(MAX_FILENAME_CHARS).collect();
+    let capped = capped.trim().to_string();
+    if capped.is_empty() || matches!(capped.as_str(), "." | "..") {
+        None
+    } else {
+        Some(capped)
+    }
+}
+
+fn percent_encode_path_value(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn build_search_url(
+    base: &str,
+    stremio_type: &str,
+    resource_id: &str,
+    normalized_filename: Option<&str>,
+) -> String {
+    match normalized_filename {
+        Some(name) => format!(
+            "{base}/subtitles/{stremio_type}/{resource_id}/filename={}.json",
+            percent_encode_path_value(name),
+        ),
+        None => format!("{base}/subtitles/{stremio_type}/{resource_id}.json"),
+    }
+}
+
+fn build_cache_key(
+    stremio_type: &str,
+    resource_id: &str,
+    wanted: &[String],
+    normalized_filename: Option<&str>,
+) -> String {
+    match normalized_filename {
+        Some(name) => format!("{stremio_type}:{resource_id}:{}:{name}", wanted.join(",")),
+        None => format!("{stremio_type}:{resource_id}:{}", wanted.join(",")),
+    }
 }
 
 fn parse_token_filename(filename: &str) -> Option<(&str, &str)> {
@@ -720,6 +836,280 @@ mod tests {
                 .is_none()
         );
         assert!(svc.fetch_file("../etc/passwd").await.unwrap().is_none());
+
+        server.abort();
+    }
+
+    #[test]
+    fn sanitizes_release_filenames_and_formats_stremio_extra_arg_url() {
+        assert_eq!(
+            normalize_release_filename("  /mnt/media/Movies/Dune.Part.Two.2024.2160p.mkv  ")
+                .as_deref(),
+            Some("Dune.Part.Two.2024.2160p.mkv")
+        );
+        assert_eq!(
+            normalize_release_filename("C:\\Shows\\S01\\Show.S01E02 [1080p].mkv").as_deref(),
+            Some("Show.S01E02 [1080p].mkv")
+        );
+        assert_eq!(
+            normalize_release_filename("Movie\r\n.2024\x00?foo=bar&x=1#frag.mkv").as_deref(),
+            Some("Movie.2024foobarx1frag.mkv")
+        );
+        assert_eq!(normalize_release_filename("   \r\n\t "), None);
+        assert_eq!(normalize_release_filename("../../"), None);
+        assert_eq!(normalize_release_filename(".."), None);
+        assert_eq!(normalize_release_filename("dir/sub/.."), None);
+        assert_eq!(normalize_release_filename("?#&="), None);
+
+        let long = "a".repeat(300);
+        assert_eq!(
+            normalize_release_filename(&long).map(|s| s.len()),
+            Some(MAX_FILENAME_CHARS)
+        );
+
+        assert_eq!(
+            build_search_url(
+                "https://opensubtitles-v3.strem.fun",
+                "movie",
+                "tt0360486",
+                Some("Dune Part Two [2024] (2160p).mkv"),
+            ),
+            "https://opensubtitles-v3.strem.fun/subtitles/movie/tt0360486/filename=Dune%20Part%20Two%20%5B2024%5D%20%282160p%29.mkv.json"
+        );
+        assert_eq!(
+            build_search_url(
+                "https://opensubtitles-v3.strem.fun",
+                "series",
+                "tt1234567:1:2",
+                None,
+            ),
+            "https://opensubtitles-v3.strem.fun/subtitles/series/tt1234567:1:2.json"
+        );
+
+        let wanted = vec!["en".to_string()];
+        let k_a = build_cache_key("movie", "tt0360486", &wanted, Some("Release.A.2160p.mkv"));
+        let k_b = build_cache_key("movie", "tt0360486", &wanted, Some("Release.B.1080p.mkv"));
+        let k_none = build_cache_key("movie", "tt0360486", &wanted, None);
+        assert_ne!(k_a, k_b);
+        assert_ne!(k_a, k_none);
+        assert_ne!(k_b, k_none);
+    }
+
+    #[tokio::test]
+    async fn search_sends_encoded_filename_and_isolates_cache_per_release() {
+        use axum::http::{StatusCode, Uri};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let base_for_handler = base.clone();
+        let paths_for_handler = seen_paths.clone();
+        let app = Router::new().fallback(move |uri: Uri| {
+            let b = base_for_handler.clone();
+            let paths = paths_for_handler.clone();
+            async move {
+                let path = uri.path().to_string();
+                paths.lock().unwrap().push(path.clone());
+                match path.as_str() {
+                    "/subtitles/movie/tt0133093/filename=The%20Matrix%20%5B2160p%5D.mkv.json" => (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "subtitles": [
+                                {"id": "sub-2160p", "lang": "eng", "url": format!("{b}/dl/matrix-2160p.srt")}
+                            ]
+                        })),
+                    ),
+                    "/subtitles/movie/tt0133093/filename=The.Matrix.1080p.REMUX.mkv.json" => (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "subtitles": [
+                                {"id": "sub-1080p", "lang": "eng", "url": format!("{b}/dl/matrix-1080p.srt")}
+                            ]
+                        })),
+                    ),
+                    _ => (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({}))),
+                }
+            }
+        });
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let svc = SubtitleService::for_test(base);
+        let req_a = SubtitleSearchRequest {
+            kind: MediaKind::Movie,
+            imdb_id: Some("tt0133093".into()),
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            languages: vec!["en".into()],
+            filename: Some("/movies/The Matrix [2160p].mkv".into()),
+        };
+        let req_b = SubtitleSearchRequest {
+            filename: Some("The.Matrix.1080p.REMUX.mkv".into()),
+            ..req_a.clone()
+        };
+
+        let res_a = svc.search(&req_a, "tt0133093").await.unwrap();
+        let res_b = svc.search(&req_b, "tt0133093").await.unwrap();
+        // Repeat req_a to confirm cache hit (no extra HTTP request).
+        let res_a_cached = svc.search(&req_a, "tt0133093").await.unwrap();
+
+        assert_eq!(res_a.subtitles.len(), 1);
+        assert_eq!(res_b.subtitles.len(), 1);
+        assert_ne!(
+            res_a.subtitles[0].id, res_b.subtitles[0].id,
+            "distinct releases must not collide in the search cache"
+        );
+        assert_eq!(res_a.subtitles[0].id, res_a_cached.subtitles[0].id);
+
+        let recorded = seen_paths.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "/subtitles/movie/tt0133093/filename=The%20Matrix%20%5B2160p%5D.mkv.json",
+                "/subtitles/movie/tt0133093/filename=The.Matrix.1080p.REMUX.mkv.json",
+            ],
+            "scoped queries succeed without touching the bare endpoint, and cache hits skip HTTP"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn search_falls_back_to_bare_url_on_empty_or_http_error() {
+        use axum::http::{StatusCode, Uri};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let base_for_handler = base.clone();
+        let paths_for_handler = seen_paths.clone();
+        let app = Router::new().fallback(move |uri: Uri| {
+            let b = base_for_handler.clone();
+            let paths = paths_for_handler.clone();
+            async move {
+                let path = uri.path().to_string();
+                paths.lock().unwrap().push(path.clone());
+                match path.as_str() {
+                    // Empty subtitle list triggers fallback.
+                    "/subtitles/movie/tt1111111/filename=Rare.Release.mkv.json" => (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({ "subtitles": [] })),
+                    ),
+                    "/subtitles/movie/tt1111111.json" => (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "subtitles": [
+                                {"id": "sub-bare-1", "lang": "eng", "url": format!("{b}/dl/bare-1.srt")}
+                            ]
+                        })),
+                    ),
+                    // Non-2xx error triggers fallback.
+                    "/subtitles/series/tt2222222:1:3/filename=Show.S01E03.mkv.json" => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({ "error": "upstream boom" })),
+                    ),
+                    "/subtitles/series/tt2222222:1:3.json" => (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "subtitles": [
+                                {"id": "sub-bare-2", "lang": "eng", "url": format!("{b}/dl/bare-2.srt")}
+                            ]
+                        })),
+                    ),
+                    // Absent filename goes straight to bare URL.
+                    "/subtitles/movie/tt3333333.json" => (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "subtitles": [
+                                {"id": "sub-bare-3", "lang": "eng", "url": format!("{b}/dl/bare-3.srt")}
+                            ]
+                        })),
+                    ),
+                    _ => (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({}))),
+                }
+            }
+        });
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let svc = SubtitleService::for_test(base);
+
+        // 1. Filename query returns empty -> falls back to bare URL.
+        let empty_res = svc
+            .search(
+                &SubtitleSearchRequest {
+                    kind: MediaKind::Movie,
+                    imdb_id: Some("tt1111111".into()),
+                    tmdb_id: None,
+                    season: None,
+                    episode: None,
+                    languages: vec!["en".into()],
+                    filename: Some("Rare.Release.mkv".into()),
+                },
+                "tt1111111",
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_res.subtitles.len(), 1);
+
+        // 2. Filename query returns HTTP 500 -> falls back to bare URL.
+        let err_res = svc
+            .search(
+                &SubtitleSearchRequest {
+                    kind: MediaKind::Series,
+                    imdb_id: Some("tt2222222".into()),
+                    tmdb_id: None,
+                    season: Some(1),
+                    episode: Some(3),
+                    languages: vec!["en".into()],
+                    filename: Some("Show.S01E03.mkv".into()),
+                },
+                "tt2222222",
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_res.subtitles.len(), 1);
+
+        // 3. No filename -> bare URL directly.
+        let bare_res = svc
+            .search(
+                &SubtitleSearchRequest {
+                    kind: MediaKind::Movie,
+                    imdb_id: Some("tt3333333".into()),
+                    tmdb_id: None,
+                    season: None,
+                    episode: None,
+                    languages: vec!["en".into()],
+                    filename: None,
+                },
+                "tt3333333",
+            )
+            .await
+            .unwrap();
+        assert_eq!(bare_res.subtitles.len(), 1);
+
+        let recorded = seen_paths.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "/subtitles/movie/tt1111111/filename=Rare.Release.mkv.json",
+                "/subtitles/movie/tt1111111.json",
+                "/subtitles/series/tt2222222:1:3/filename=Show.S01E03.mkv.json",
+                "/subtitles/series/tt2222222:1:3.json",
+                "/subtitles/movie/tt3333333.json",
+            ]
+        );
 
         server.abort();
     }

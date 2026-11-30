@@ -591,6 +591,20 @@ object StreamPayloads {
         listOf("url", "direct_url", "stream_url")
             .firstNotNullOfOrNull { response.str(it) }
             ?.takeIf { BrainUrls.isHttp(it) }
+
+    /**
+     * Best available release filename for subtitle matching: prefers the debrid-resolved file
+     * name from `/api/v1/streams/play`, then the candidate's `filename`, then the first line
+     * of `raw_title`. Returns null when none is non-blank.
+     */
+    fun releaseFilename(candidate: JSONObject?, playResponse: JSONObject? = null): String? {
+        playResponse?.str("filename")?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        candidate?.str("filename")?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        return candidate?.str("raw_title")
+            ?.lineSequence()
+            ?.map { it.trim() }
+            ?.firstOrNull { it.isNotEmpty() }
+    }
 }
 
 /** What is being resolved or played: enough to resolve streams and report progress. */
@@ -649,6 +663,24 @@ data class PlayContext(
             .apply {
                 if (!preferredAudioLang.isNullOrBlank()) put("preferred_audio_lang", preferredAudioLang)
                 if (!preferredSubtitleLang.isNullOrBlank()) put("preferred_subtitle_lang", preferredSubtitleLang)
+            }
+    }
+
+    /** Body for `POST /api/v1/subtitles/search` (`velvet_proto::SubtitleSearchRequest`). */
+    fun subtitleSearchRequest(languages: List<String>, filename: String? = null): JSONObject {
+        val ids = item?.optJSONObject("ids")
+        val imdb = ids?.str("imdb")
+        val tmdb = ids?.longOrNull("tmdb") ?: MediaRef.parse(mediaId).tmdbId
+        return JSONObject()
+            .put("kind", kind)
+            .put("imdb_id", imdb ?: JSONObject.NULL)
+            .put("tmdb_id", tmdb ?: JSONObject.NULL)
+            .put("season", season ?: JSONObject.NULL)
+            .put("episode", episode ?: JSONObject.NULL)
+            .put("languages", JSONArray(languages))
+            .apply {
+                val cleaned = filename?.trim()?.takeIf { it.isNotEmpty() }
+                if (cleaned != null) put("filename", cleaned)
             }
     }
 

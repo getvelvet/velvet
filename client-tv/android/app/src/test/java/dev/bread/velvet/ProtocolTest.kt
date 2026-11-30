@@ -219,4 +219,47 @@ class ProtocolTest {
             RemoteCommand.parse(events.getJSONObject(2).toString(), "tv-1"),
         )
     }
+
+    @Test
+    fun subtitleSearchRequestIncludesFilenameWhenAvailableAndOmitsWhenAbsent() {
+        val item = JSONObject(
+            """{"id":"movie:55","kind":"movie","title":"Constantine","ids":{"tmdb":55,"imdb":"tt0360486"}}""",
+        )
+        val ctx = PlayContext.of("movie:55", item, null, null)
+
+        val candidateWithFilename = JSONObject(
+            """{"id":"c1","filename":"Constantine.2005.2160p.BluRay.mkv","raw_title":"Fallback.Title.mkv"}""",
+        )
+        assertEquals(
+            "Constantine.2005.2160p.BluRay.mkv",
+            StreamPayloads.releaseFilename(candidateWithFilename),
+        )
+        assertEquals(
+            "Constantine.2005.2160p.Remux.mkv",
+            StreamPayloads.releaseFilename(
+                candidateWithFilename,
+                JSONObject("""{"filename":"Constantine.2005.2160p.Remux.mkv"}"""),
+            ),
+        )
+        assertEquals(
+            "Constantine.2005.1080p.WEB-DL.mkv",
+            StreamPayloads.releaseFilename(
+                JSONObject("""{"id":"c2","raw_title":"Constantine.2005.1080p.WEB-DL.mkv\n💾 12 GB"}"""),
+            ),
+        )
+        assertNull(StreamPayloads.releaseFilename(JSONObject("""{"id":"c3","filename":"   ","raw_title":""}""")))
+        assertNull(StreamPayloads.releaseFilename(null))
+
+        val withFilename = ctx.subtitleSearchRequest(listOf("en"), "  Constantine.2005.2160p.BluRay.mkv  ")
+        assertEquals("movie", withFilename.getString("kind"))
+        assertEquals("tt0360486", withFilename.getString("imdb_id"))
+        assertEquals(55L, withFilename.getLong("tmdb_id"))
+        assertEquals("Constantine.2005.2160p.BluRay.mkv", withFilename.getString("filename"))
+
+        val withoutFilename = ctx.subtitleSearchRequest(listOf("en"), null)
+        assertTrue(!withoutFilename.has("filename"))
+
+        val blankFilename = ctx.subtitleSearchRequest(listOf("en"), "   ")
+        assertTrue(!blankFilename.has("filename"))
+    }
 }

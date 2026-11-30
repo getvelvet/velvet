@@ -2021,13 +2021,14 @@ class MainActivity :
         title: String = "",
         badge: String = "",
     ) {
-        fun start(url: String) {
+        fun start(url: String, playResponse: JSONObject? = null) {
             val session = VelvetPlaybackController.Session(
                 url,
                 title.ifEmpty { context.title },
                 // Ours adds optical compatibility, which the engine's badge leaves out.
                 StreamPayloads.badge(candidate, profile.audioOutput).ifEmpty { badge },
                 context,
+                releaseFilename = StreamPayloads.releaseFilename(candidate, playResponse),
             )
             if (!startPlayback(session, startAtSecs) && !tryNextAutoFallback(generation)) {
                 playPending = false
@@ -2043,9 +2044,10 @@ class MainActivity :
         showNotice("Preparing the stream…", persist = true)
         brain.playStream(StreamPayloads.playRequest(candidate, context, profile.deviceId)) { result ->
             if (generation != playGeneration) return@playStream
-            val url = result.getOrNull()?.let { StreamPayloads.playableUrl(it) }
+            val playResponse = result.getOrNull()
+            val url = playResponse?.let { StreamPayloads.playableUrl(it) }
             if (url != null) {
-                start(url)
+                start(url, playResponse)
             } else if (!tryNextAutoFallback(generation)) {
                 playPending = false
                 showNotice("Could not open that source: ${result.exceptionOrNull()?.message ?: "no playable URL"}")
@@ -2449,18 +2451,7 @@ class MainActivity :
             .mapNotNull { TrackCatalog.baseLanguage(it) }
             .ifEmpty { listOf("en") }
             .distinct()
-        val ids = context.item?.optJSONObject("ids")
-        val imdb = ids?.str("imdb")
-        val tmdb = ids?.longOrNull("tmdb") ?: MediaRef.parse(context.mediaId).tmdbId
-
-        val req = JSONObject()
-            .put("kind", context.kind)
-            .put("imdb_id", imdb ?: JSONObject.NULL)
-            .put("tmdb_id", tmdb ?: JSONObject.NULL)
-            .put("season", context.season ?: JSONObject.NULL)
-            .put("episode", context.episode ?: JSONObject.NULL)
-            .put("languages", JSONArray(langs))
-            .put("filename", sess.title)
+        val req = context.subtitleSearchRequest(langs, sess.releaseFilename)
 
         brain.searchSubtitles(req) { result ->
             if (gen != externalSubGeneration || playback.mode != VelvetPlaybackController.Mode.MEDIA) return@searchSubtitles
