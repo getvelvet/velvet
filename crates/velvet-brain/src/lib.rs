@@ -1498,13 +1498,14 @@ impl BrainState {
             .materialize_catalog_items(vec![merged])
             .await
             .pop()?;
-        let _ = self.db.upsert_catalog_item(&merged).await;
-        let marker_value = if non_blank(merged.ids.imdb.as_deref()) {
-            HYDRATION_MARKER_WITH_IMDB
-        } else {
-            HYDRATION_MARKER_NO_IMDB
-        };
-        let _ = self.db.kv_set(marker, marker_value).await;
+        if self.db.upsert_catalog_item(&merged).await.is_ok() {
+            let marker_value = if non_blank(merged.ids.imdb.as_deref()) {
+                HYDRATION_MARKER_WITH_IMDB
+            } else {
+                HYDRATION_MARKER_NO_IMDB
+            };
+            let _ = self.db.kv_set(marker, marker_value).await;
+        }
         Some(merged)
     }
 

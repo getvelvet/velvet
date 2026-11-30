@@ -2203,7 +2203,7 @@ mod tests {
             backdrop_path: Some("/api/v1/artwork/backdrop/ghi.webp".into()),
             clearlogo_path: Some("/api/v1/artwork/clearlogo/jkl.webp".into()),
             trailer_youtube_key: Some("yt123".into()),
-            palette: palette.clone(),
+            palette,
             progress: None,
         };
         db.upsert_catalog_item(&hydrated).await.unwrap();
@@ -2279,10 +2279,39 @@ mod tests {
             Some("/api/v1/artwork/clearlogo/jkl.webp")
         );
 
-        // 3. upsert_home_rail also preserves hydrated fields.
+        // 3. upsert_home_rail also preserves hydrated fields, and whitespace-only
+        //    IMDb IDs never overwrite a stored ID while real updates still apply.
         db.upsert_home_rail(&warm_rail, 2).await.unwrap();
         let after_rail = db.get_catalog_item("anime:326247").await.unwrap().unwrap();
         assert_eq!(after_rail.ids.imdb.as_deref(), Some("tt32624700"));
+
+        let mut blank_imdb = bare.clone();
+        blank_imdb.ids.imdb = Some("   ".into());
+        db.upsert_catalog_item(&blank_imdb).await.unwrap();
+        assert_eq!(
+            db.get_catalog_item("anime:326247")
+                .await
+                .unwrap()
+                .unwrap()
+                .ids
+                .imdb
+                .as_deref(),
+            Some("tt32624700")
+        );
+
+        let mut updated_imdb = bare;
+        updated_imdb.ids.imdb = Some("tt99999999".into());
+        db.upsert_catalog_item(&updated_imdb).await.unwrap();
+        assert_eq!(
+            db.get_catalog_item("anime:326247")
+                .await
+                .unwrap()
+                .unwrap()
+                .ids
+                .imdb
+                .as_deref(),
+            Some("tt99999999")
+        );
 
         let _ = std::fs::remove_file(path);
     }

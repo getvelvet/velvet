@@ -362,6 +362,12 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
     };
     state.db.upsert_catalog_item(&bare_fool_night).await.unwrap();
     state.db.kv_set("hydrated:anime:326247", "1").await.unwrap();
+    // Seed Cinemeta cache so episode_map stays 100% offline-deterministic.
+    state
+        .db
+        .kv_set("cinemeta:series:tt32624700", r#"[{"s":1,"e":5}]"#)
+        .await
+        .unwrap();
 
     let req = StreamResolveRequest {
         media_id: "anime:326247".into(),
