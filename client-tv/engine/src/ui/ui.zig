@@ -567,9 +567,10 @@ pub const VelvetUi = struct {
         close();
     }
 
-    /// One generous metadata line: `2026 · R · 2h 53m · Ends at 11:35 PM` (or `★ 8.5` for series).
+    /// One generous metadata line: `2026 · R · 2h 53m · Ends at 11:35 PM` (or `★ 8.5` for series; History shows relative watch dates).
     fn buildMetaLine(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem, size: u16, with_ends: bool) void {
         const line_h: u16 = size + 10;
+        const is_history_browse = app.tab == .history and app.screen_mode == .browse;
         open(.{ .layout = .{
             .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(@floatFromInt(line_h)) },
             .childGap = 12,
@@ -587,18 +588,39 @@ pub const VelvetUi = struct {
             first = false;
         }
         if (item.isEpisodic()) {
-            if (item.rating) |r| {
-                if (r > 0.05) {
-                    if (!first) dot(theme.COLOR_PEWTER, size);
-                    self.icon(.star, @floatFromInt(size - 6), theme.N_STONE);
-                    text(self.fmt("{d:.1}", .{r}), theme.FONT_REGULAR, size, theme.COLOR_STONE, line_h);
-                    first = false;
+            if (!is_history_browse) {
+                if (item.rating) |r| {
+                    if (r > 0.05) {
+                        if (!first) dot(theme.COLOR_PEWTER, size);
+                        self.icon(.star, @floatFromInt(size - 6), theme.N_STONE);
+                        text(self.fmt("{d:.1}", .{r}), theme.FONT_REGULAR, size, theme.COLOR_STONE, line_h);
+                        first = false;
+                    }
                 }
             }
             if (item.progress) |p| {
-                if (p.season != null and p.episode != null and with_ends) {
-                    if (!first) dot(theme.COLOR_PEWTER, size);
-                    text(self.fmt("S{d} · E{d}", .{ p.season.?, p.episode.? }), theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
+                if (with_ends) {
+                    if (p.season != null and p.episode != null) {
+                        if (!first) dot(theme.COLOR_PEWTER, size);
+                        text(self.fmt("S{d} · E{d}", .{ p.season.?, p.episode.? }), theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
+                        first = false;
+                    }
+                    if (is_history_browse) {
+                        if (p.watched) {
+                            var db: [32]u8 = undefined;
+                            const rel = if (p.last_played_epoch) |ep| app.clock.formatRelativeDate(ep, &db) else "";
+                            if (!first) dot(theme.COLOR_PEWTER, size);
+                            const wtxt = if (rel.len > 0) self.fmt("Watched {s}", .{rel}) else "Watched";
+                            text(wtxt, theme.FONT_REGULAR, size, theme.COLOR_STONE, line_h);
+                        } else {
+                            var lb: [24]u8 = undefined;
+                            const left = self.dupeStr(core.clock.formatLeft(item.remainingMins(), &lb));
+                            if (left.len > 0) {
+                                if (!first) dot(theme.COLOR_PEWTER, size);
+                                text(left, theme.FONT_REGULAR, size, theme.COLOR_STONE, line_h);
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -609,9 +631,29 @@ pub const VelvetUi = struct {
                 first = false;
             }
             if (with_ends) {
-                var eb: [24]u8 = undefined;
-                if (!first) dot(theme.COLOR_PEWTER, size);
-                text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(item.remainingMins(), &eb)}), theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
+                var showed_history = false;
+                if (is_history_browse) {
+                    if (item.progress) |p| {
+                        var db: [32]u8 = undefined;
+                        const rel = if (p.last_played_epoch) |ep| app.clock.formatRelativeDate(ep, &db) else "";
+                        if (p.watched) {
+                            if (!first) dot(theme.COLOR_PEWTER, size);
+                            self.icon(.check, 18, theme.N_ACCENT);
+                            const wtxt = if (rel.len > 0) self.fmt("Watched {s}", .{rel}) else "Watched";
+                            text(wtxt, theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
+                            showed_history = true;
+                        } else if (rel.len > 0) {
+                            if (!first) dot(theme.COLOR_PEWTER, size);
+                            text(self.fmt("Left off {s}", .{rel}), theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
+                            showed_history = true;
+                        }
+                    }
+                }
+                if (!showed_history) {
+                    var eb: [24]u8 = undefined;
+                    if (!first) dot(theme.COLOR_PEWTER, size);
+                    text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(item.remainingMins(), &eb)}), theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
+                }
             }
         }
         close();
@@ -662,7 +704,11 @@ pub const VelvetUi = struct {
                                 (if (from_cw) "Resume" else if (it.isEpisodic()) "Episodes" else "Play")
                             else
                                 "";
-                            self.buildHints("Menu", ok_label, if (focused != null) "Hold OK for details" else "", 10);
+                            const hold_label: []const u8 = if (focused != null)
+                                (if (from_cw or app.tab == .history) "Hold OK  Details · Remove" else "Hold OK for details")
+                            else
+                                "";
+                            self.buildHints("Menu", ok_label, hold_label, 10);
                         },
                     }
                 }
@@ -688,10 +734,26 @@ pub const VelvetUi = struct {
     fn buildHero(self: *VelvetUi, app: *const core.AppState) void {
         const item = app.focusedItem() orelse {
             openAbs(PAD_X, HERO_Y + 60, 900, 200, 10, clay.CLAY_TOP_TO_BOTTOM, 14);
-            // Distinct pending / failed / empty states (an empty genre is not "still loading").
-            const waiting = app.feedPendingForCurrent() or (app.tab.hasCategoryStrip() and app.activeRail() == null and !app.feed_failed);
-            const msg: []const u8 = if (waiting) "Gathering titles…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else "Nothing here yet";
-            const sub: []const u8 = if (waiting)
+            // Distinct pending / failed / empty states (an empty genre or history is not "still loading").
+            const waiting = app.feedPendingForCurrent() or ((app.tab.hasCategoryStrip() or app.tab == .history) and app.activeRail() == null and !app.feed_failed);
+            const empty_history_msg: []const u8 = switch (app.section) {
+                .movies => "No movies watched yet",
+                .tv_shows => "No shows watched yet",
+                .anime => "No anime watched yet",
+                else => "Nothing watched yet",
+            };
+            const msg: []const u8 = if (app.tab == .history)
+                (if (waiting) "Gathering history…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else empty_history_msg)
+            else
+                (if (waiting) "Gathering titles…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else "Nothing here yet");
+            const sub: []const u8 = if (app.tab == .history)
+                (if (waiting)
+                    "Checking what you’ve watched on your Velvet Brain."
+                else if (app.feed_failed)
+                    "Press Down to try again."
+                else
+                    "Everything you play lands here, newest first. Press Left to find something.")
+            else if (waiting)
                 "Fresh picks arrive from your Velvet Brain in a moment."
             else if (app.feed_failed)
                 "Press Down to try again."
@@ -2648,25 +2710,49 @@ pub const VelvetUi = struct {
         self.buildTopBar(app, "Details", .arrow_left, 10);
 
         // ---- Left column (540px, generous 122px gutter before the 16:9 stage)
+        var abuf: [6]core.types.DetailAction = undefined;
+        const actions = app.detailActions(&abuf);
+        const has_remove = actions.len > 0 and actions[actions.len - 1] == .remove_history;
+        const grid_count = if (has_remove) actions.len - 1 else actions.len;
+        const grid_rows = (grid_count + 1) / 2;
+        // 5-button playback grid (3 rows) + full-width Remove + 2-line caption + progress bar + genres:
+        // gently trim logo/synopsis so every item fits cleanly inside the 830px vertical budget (y=150..980).
+        const is_dense = has_remove and grid_rows >= 3;
+        const sel = @min(app.detail_action_idx, actions.len -| 1);
+
         const left_w: f32 = 540.0;
         openAbs(PAD_X, 150, left_w, 830, 10, clay.CLAY_TOP_TO_BOTTOM, 0);
-        self.clearlogo(item, left_w, 150, theme.SIZE_HERO_SERIF, 2, 1.0);
-        space(1, 24);
+        self.clearlogo(item, left_w, if (is_dense) 136 else 150, theme.SIZE_HERO_SERIF, 2, 1.0);
+        space(1, if (is_dense) 16 else 24);
         self.buildMetaLine(app, item, theme.SIZE_BUTTON, true);
-        space(1, 14);
-        open(.{ .layout = .{ .sizing = fixed(left_w, 136) }, .clip = .{ .vertical = true } });
-        textWrap(self.clampLines(item.overview, theme.FONT_REGULAR, theme.SIZE_BODY, left_w, 4), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 33);
+        space(1, if (is_dense) 12 else 14);
+        const syn_lines: usize = if (is_dense) 3 else 4;
+        open(.{ .layout = .{ .sizing = fixed(left_w, if (is_dense) 102 else 136) }, .clip = .{ .vertical = true } });
+        textWrap(self.clampLines(item.overview, theme.FONT_REGULAR, theme.SIZE_BODY, left_w, syn_lines), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 33);
         close();
 
-        if (item.hasResume()) {
+        if (app.detail_history_state == .removed) {
+            space(1, if (is_dense) 18 else 22);
+            open(.{ .layout = .{
+                .sizing = fixed(left_w, 30),
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            } });
+            const removed_msg: []const u8 = if (item.isEpisodic() and app.detail_history_removed_rows > 1)
+                self.fmt("Removed from History · {d} episodes cleared.", .{app.detail_history_removed_rows})
+            else
+                "Removed from History";
+            text(removed_msg, theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_ACCENT, 30);
+            close();
+        } else if (item.hasResume()) {
             const p = item.progress.?;
             const frac = std.math.clamp(p.percent / 100.0, 0.0, 1.0);
             const bar_w: f32 = left_w;
-            space(1, 26);
+            space(1, if (is_dense) 18 else 26);
             open(.{ .layout = .{ .sizing = fixed(bar_w, 4), .layoutDirection = clay.CLAY_LEFT_TO_RIGHT }, .backgroundColor = theme.withAlpha(theme.COLOR_INK, 56), .cornerRadius = clay_wrap.cornerRadius(2) });
             rect(@max(4.0, bar_w * frac), 4, theme.COLOR_ACCENT, 2);
             close();
-            space(1, 10);
+            space(1, if (is_dense) 8 else 10);
             open(.{ .layout = .{ .sizing = fixed(bar_w, 30), .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
             var wb: [24]u8 = undefined;
             text(self.fmt("Watched {s}", .{core.clock.formatDurationSecs(@floatCast(p.position_secs), &wb)}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 30);
@@ -2674,24 +2760,70 @@ pub const VelvetUi = struct {
             var lb: [24]u8 = undefined;
             text(self.dupeStr(core.clock.formatLeft(item.remainingMins(), &lb)), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 30);
             close();
+        } else if (item.isWatched()) {
+            const p = item.progress.?;
+            space(1, if (is_dense) 18 else 22);
+            open(.{ .layout = .{
+                .sizing = fixed(left_w, 30),
+                .childGap = 12,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            } });
+            self.ring(24, 1.0, true, 0.90);
+            var db: [32]u8 = undefined;
+            const rel = if (p.last_played_epoch) |ep| app.clock.formatRelativeDate(ep, &db) else "";
+            const watched_msg: []const u8 = if (item.isEpisodic() and p.season != null and p.episode != null)
+                (if (rel.len > 0)
+                    self.fmt("Last watched S{d} · E{d} · {s}", .{ p.season.?, p.episode.?, rel })
+                else
+                    self.fmt("Last watched S{d} · E{d}", .{ p.season.?, p.episode.? }))
+            else if (rel.len > 0)
+                self.fmt("Watched {s}", .{rel})
+            else
+                "Watched";
+            text(watched_msg, theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 30);
+            close();
         }
-        space(1, 30);
+        space(1, if (is_dense) 20 else if (has_remove) 26 else 30);
 
-        // Buttons: 2-column grid flush with the 540px column; the focused one is ALWAYS the ivory one.
-        var abuf: [5]core.types.DetailAction = undefined;
-        const actions = app.detailActions(&abuf);
-        const sel = @min(app.detail_action_idx, actions.len -| 1);
+        // Buttons: 2-column playback grid flush with 540px column + optional full-width Remove/Undo row below.
         const btn_w: f32 = (left_w - 12.0) / 2.0;
         var i: usize = 0;
-        while (i < actions.len) : (i += 2) {
+        while (i < grid_count) : (i += 2) {
             open(.{ .layout = .{ .sizing = fixed(left_w, 64), .childGap = 12, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
-            for (i..@min(i + 2, actions.len)) |k| {
+            for (i..@min(i + 2, grid_count)) |k| {
                 self.detailButton(app, item, actions[k], app.focus_zone == .detail_actions and k == sel, btn_w);
             }
             close();
             space(1, 12);
         }
-        space(1, 22);
+        if (has_remove) {
+            const remove_focused = app.focus_zone == .detail_actions and sel == grid_count;
+            space(1, 4); // 16px total below playback grid
+            self.detailButton(app, item, .remove_history, remove_focused, left_w);
+            space(1, 8);
+            open(.{ .layout = .{ .sizing = fixed(left_w, 56) }, .clip = .{ .vertical = true } });
+            const dusty_rose = theme.rgba(229, 160, 154, 255);
+            if (app.detail_history_error) |err| {
+                const err_msg: []const u8 = switch (err) {
+                    .remove_failed => "Couldn’t reach your Velvet Brain — press OK to try again.",
+                    .restore_failed => "Couldn’t restore history — press OK to try again.",
+                };
+                textWrap(err_msg, theme.FONT_REGULAR, theme.SIZE_BODY, dusty_rose, 28);
+            } else if (app.detail_history_state == .removed) {
+                textWrap("Press OK to undo, or Back to return.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_STONE, 28);
+            } else if (remove_focused and app.detail_history_state == .idle) {
+                const cap: []const u8 = if (item.isEpisodic())
+                    "Clears every watched episode and takes this off Continue Watching."
+                else if (item.hasResume())
+                    "Clears your progress and takes this off Continue Watching."
+                else
+                    "Removes this title from your watch history.";
+                textWrap(cap, theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_STONE, 28);
+            }
+            close();
+        }
+        space(1, if (has_remove) 14 else 22);
         if (item.genres.len > 0) {
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(30) }, .childGap = 12, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
             for (item.genres[0..@min(item.genres.len, 4)], 0..) |g, gi| {
@@ -2795,7 +2927,15 @@ pub const VelvetUi = struct {
         close();
 
         const back_label = self.fmt("Back to {s}", .{app.section.label()});
-        self.buildHints(back_label, "", "", 10);
+        const ok_hint: []const u8 = if (app.focus_zone == .detail_actions and has_remove and sel == grid_count)
+            switch (app.detail_history_state) {
+                .idle => "Remove",
+                .removed => "Undo",
+                .removing, .restoring => "",
+            }
+        else
+            "";
+        self.buildHints(back_label, ok_hint, "", 10);
     }
 
     fn detailButton(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem, act: core.types.DetailAction, focused: bool, width: f32) void {
@@ -2806,6 +2946,12 @@ pub const VelvetUi = struct {
             .play_from_beginning => "From Beginning",
             .episodes => "Episodes",
             .trailer_audio => if (app.trailer_muted) "Trailer Sound Off" else "Trailer Sound On",
+            .remove_history => switch (app.detail_history_state) {
+                .idle => "Remove from History",
+                .removing => "Removing…",
+                .removed => "Undo",
+                .restoring => "Restoring…",
+            },
         };
         const ic: custom.IconKind = switch (act) {
             .play => .play,
@@ -2813,6 +2959,10 @@ pub const VelvetUi = struct {
             .play_from_beginning => .restart,
             .episodes => .episodes,
             .trailer_audio => if (app.trailer_muted) .speaker_muted else .speaker,
+            .remove_history => switch (app.detail_history_state) {
+                .idle, .removing => .remove,
+                .removed, .restoring => .undo,
+            },
         };
         // Fill follows FOCUS (not "primary"): focused = solid warm ivory + obsidian ink + quiet lamp bloom;
         // everything else rests in smoked basalt with a hairline rim, so OK's target is never ambiguous.
@@ -2842,7 +2992,8 @@ pub const VelvetUi = struct {
             .custom = .{ .customData = glow },
         });
         const fg = if (focused) theme.COLOR_ON_ACCENT else theme.COLOR_INK;
-        self.icon(ic, if (ic == .restart) 24 else 20, theme.norm(fg));
+        const icon_sz: f32 = if (ic == .restart) 24 else if (ic == .remove or ic == .undo) 22 else 20;
+        self.icon(ic, icon_sz, theme.norm(fg));
         text(label, if (focused or primary) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, fg, 34);
         close();
     }

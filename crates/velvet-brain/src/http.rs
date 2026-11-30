@@ -31,9 +31,10 @@ use velvet_artwork::{
 use velvet_db::EnrolledRole;
 use velvet_plugins::ResolvedPlayback;
 use velvet_proto::{
-    ApiErrorBody, DeviceProfile, MediaItem, MediaKind, RemoteEvent, StreamCandidate,
-    StreamResolveRequest, SubtitleSearchRequest, SubtitleSearchResponse, TrailerResponse,
-    WatchProgress,
+    ApiErrorBody, DeviceProfile, HistoryRemoveRequest, HistoryRemoveResponse,
+    HistoryRestoreRequest, HistoryRestoreResponse, MediaItem, MediaKind, RemoteEvent,
+    StreamCandidate, StreamResolveRequest, SubtitleSearchRequest, SubtitleSearchResponse,
+    TrailerResponse, WatchProgress,
 };
 
 use crate::{BrainState, ClientAccess, DeviceRegistration};
@@ -137,6 +138,8 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/trailer/{kind}/{tmdb_id}", get(trailer))
         .route("/api/v1/progress", post(progress))
         .route("/api/v1/progress/batch", post(progress_batch))
+        .route("/api/v1/history/remove", post(history_remove))
+        .route("/api/v1/history/restore", post(history_restore))
         .route("/api/v1/devices/register", post(register_device))
         .merge(admin::routes())
         .layer(compression())
@@ -947,6 +950,7 @@ async fn progress_batch(
         let hydrate_state = state.clone();
         tokio::spawn(async move {
             hydrate_state.hydrate_continue_watching_metadata().await;
+            hydrate_state.hydrate_history_metadata().await;
         });
     }
     Ok(Json(json!({
@@ -954,6 +958,48 @@ async fn progress_batch(
         "received": received,
         "upserted": upserted,
     })))
+}
+
+async fn history_remove(
+    State(state): State<Arc<BrainState>>,
+    Json(request): Json<HistoryRemoveRequest>,
+) -> Result<Json<HistoryRemoveResponse>, ApiError> {
+    let media_id = request.media_id.trim();
+    if media_id.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "media_id must not be empty",
+        ));
+    }
+    state
+        .remove_history(media_id)
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+}
+
+async fn history_restore(
+    State(state): State<Arc<BrainState>>,
+    Json(request): Json<HistoryRestoreRequest>,
+) -> Result<Json<HistoryRestoreResponse>, ApiError> {
+    let removal_id = request.removal_id.trim();
+    if removal_id.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "removal_id must not be empty",
+        ));
+    }
+    match state
+        .restore_history(removal_id)
+        .await
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
+    {
+        Some(response) => Ok(Json(response)),
+        None => Err(api_error(
+            StatusCode::NOT_FOUND,
+            "history removal not found",
+        )),
+    }
 }
 
 async fn register_device(
@@ -3446,6 +3492,223 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remote_diag.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(auth_dir);
+    }
+
+    #[tokio::test]
+    async fn history_routes_enforce_auth_validation_and_remove_restore_round_trip() {
+        use chrono::TimeZone;
+
+        // 1. Open LAN server: test validation (400/404), history feeds, remove, tombstone, restore.
+        let (base, state, dir) = test_server_with(|c| c.require_auth = false).await;
+        let client = reqwest::Client::new();
+
+        // Blank media_id / removal_id -> 400; unknown removal_id -> 404.
+        let bad_remove = client
+            .post(format!("{base}/api/v1/history/remove"))
+            .json(&json!({ "media_id": "   " }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_remove.status(), StatusCode::BAD_REQUEST);
+
+        let bad_restore = client
+            .post(format!("{base}/api/v1/history/restore"))
+            .json(&json!({ "removal_id": "" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_restore.status(), StatusCode::BAD_REQUEST);
+
+        let missing_restore = client
+            .post(format!("{base}/api/v1/history/restore"))
+            .json(&json!({ "removal_id": "nonexistent-id" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_restore.status(), StatusCode::NOT_FOUND);
+
+        // Record progress via /api/v1/progress and verify history feed returns it.
+        let prog = WatchProgress {
+            media_id: "movie:707".into(),
+            kind: MediaKind::Movie,
+            title: "Arrival".into(),
+            season: None,
+            episode: None,
+            position_secs: 1800.0,
+            duration_secs: Some(6960.0),
+            percent: 25.8,
+            watched: false,
+            last_played: Utc.with_ymd_and_hms(2026, 10, 12, 18, 0, 0).unwrap(),
+        };
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/progress"))
+                .json(&prog)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let feed: velvet_proto::FeedPageResponse = client
+            .get(format!("{base}/api/v1/feed/history_movies?page=1"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(feed.title, "History");
+        assert_eq!(feed.section, "movies");
+        assert_eq!(feed.items.len(), 1);
+        assert_eq!(feed.items[0].id, "movie:707");
+
+        // Remove from history -> 200 and disappears from feed.
+        let removed: HistoryRemoveResponse = client
+            .post(format!("{base}/api/v1/history/remove"))
+            .json(&json!({ "media_id": "movie:707" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(removed.media_id, "movie:707");
+        assert_eq!(removed.removed_rows, 1);
+        assert!(!removed.removal_id.is_empty());
+
+        let after_remove: velvet_proto::FeedPageResponse = client
+            .get(format!("{base}/api/v1/feed/history_movies?page=1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(after_remove.items.is_empty());
+
+        // Stale batch re-import is blocked by tombstone.
+        let stale_batch: serde_json::Value = client
+            .post(format!("{base}/api/v1/progress/batch"))
+            .json(&json!({ "items": [prog] }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stale_batch["upserted"], 0);
+
+        // Restore -> 200 and reappears in history feed.
+        let restored: HistoryRestoreResponse = client
+            .post(format!("{base}/api/v1/history/restore"))
+            .json(&json!({ "removal_id": removed.removal_id }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(restored.media_id, "movie:707");
+        assert_eq!(restored.restored_rows, 1);
+        assert!(restored.latest_progress.is_some());
+
+        let after_restore: velvet_proto::FeedPageResponse = client
+            .get(format!("{base}/api/v1/feed/history_movies?page=1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_restore.items.len(), 1);
+        assert_eq!(after_restore.items[0].id, "movie:707");
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // 2. Auth-enabled server: unauthenticated rejected (401); TV & Remote bearers allowed.
+        let (auth_base, auth_state, auth_dir) = test_server_with(|c| c.require_auth = true).await;
+        for path in ["/api/v1/history/remove", "/api/v1/history/restore"] {
+            let unauth = client
+                .post(format!("{auth_base}{path}"))
+                .json(&json!({ "media_id": "movie:1", "removal_id": "r1" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "{path} must require auth");
+        }
+
+        let tv_code = crate::identity::load_tv_pair_code(&auth_dir).unwrap();
+        let tv_enrolled: serde_json::Value = client
+            .post(format!("{auth_base}/api/v1/pairing/exchange"))
+            .json(&json!({ "code": tv_code, "role": "tv", "device_id": "tv-hist-auth" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tv_token = tv_enrolled["token"].as_str().unwrap();
+
+        let code = auth_state.pairing_info().pair_code;
+        let remote_enrolled: serde_json::Value = client
+            .post(format!("{auth_base}/api/v1/pairing/exchange"))
+            .json(&json!({ "code": code, "role": "remote", "device_name": "Phone" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let remote_token = remote_enrolled["token"].as_str().unwrap();
+
+        assert_eq!(
+            client
+                .post(format!("{auth_base}/api/v1/history/remove"))
+                .bearer_auth(tv_token)
+                .json(&json!({ "media_id": "movie:1" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{auth_base}/api/v1/history/remove"))
+                .bearer_auth(remote_token)
+                .json(&json!({ "media_id": "movie:2" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{auth_base}/api/v1/history/restore"))
+                .bearer_auth(tv_token)
+                .json(&json!({ "removal_id": "missing" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         let _ = std::fs::remove_dir_all(auth_dir);
     }
 }

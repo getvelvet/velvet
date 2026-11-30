@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("types.zig");
+const clock = @import("clock.zig");
 
 fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const val = obj.get(key) orelse return null;
@@ -86,6 +87,63 @@ fn parsePalette(val: ?std.json.Value) types.AdaptivePalette {
     };
 }
 
+fn parseFixedDigits(s: []const u8) ?u32 {
+    if (s.len == 0) return null;
+    var acc: u32 = 0;
+    for (s) |ch| {
+        if (ch < '0' or ch > '9') return null;
+        acc = acc * 10 + @as(u32, ch - '0');
+    }
+    return acc;
+}
+
+/// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`) into UTC Unix epoch seconds.
+pub fn parseRfc3339Epoch(s: []const u8) ?i64 {
+    if (s.len < 20) return null;
+    if (s[4] != '-' or s[7] != '-') return null;
+    if (s[10] != 'T' and s[10] != 't' and s[10] != ' ') return null;
+    if (s[13] != ':' or s[16] != ':') return null;
+
+    const year_u = parseFixedDigits(s[0..4]) orelse return null;
+    const month_u = parseFixedDigits(s[5..7]) orelse return null;
+    const day_u = parseFixedDigits(s[8..10]) orelse return null;
+    const hour_u = parseFixedDigits(s[11..13]) orelse return null;
+    const min_u = parseFixedDigits(s[14..16]) orelse return null;
+    const sec_u = parseFixedDigits(s[17..19]) orelse return null;
+
+    if (month_u < 1 or month_u > 12) return null;
+    if (day_u < 1 or day_u > 31) return null;
+    if (hour_u > 23 or min_u > 59 or sec_u > 60) return null;
+
+    var pos: usize = 19;
+    if (pos < s.len and s[pos] == '.') {
+        pos += 1;
+        const frac_start = pos;
+        while (pos < s.len and s[pos] >= '0' and s[pos] <= '9') : (pos += 1) {}
+        if (pos == frac_start) return null;
+    }
+
+    if (pos >= s.len) return null;
+    var tz_offset_secs: i64 = 0;
+    if (s[pos] == 'Z' or s[pos] == 'z') {
+        if (pos + 1 != s.len) return null;
+    } else if (s[pos] == '+' or s[pos] == '-') {
+        const sign: i64 = if (s[pos] == '+') 1 else -1;
+        pos += 1;
+        if (pos + 5 != s.len or s[pos + 2] != ':') return null;
+        const tz_h = parseFixedDigits(s[pos .. pos + 2]) orelse return null;
+        const tz_m = parseFixedDigits(s[pos + 3 .. pos + 5]) orelse return null;
+        if (tz_h > 23 or tz_m > 59) return null;
+        tz_offset_secs = sign * (@as(i64, tz_h) * 3600 + @as(i64, tz_m) * 60);
+    } else {
+        return null;
+    }
+
+    const days = clock.daysFromCivil(@intCast(year_u), @intCast(month_u), @intCast(day_u));
+    const sec_clamped: i64 = @intCast(@min(sec_u, 59));
+    return days * 86400 + @as(i64, hour_u) * 3600 + @as(i64, min_u) * 60 + sec_clamped - tz_offset_secs;
+}
+
 fn parseProgress(val: ?std.json.Value) ?types.WatchProgress {
     const v = val orelse return null;
     if (v != .object) return null;
@@ -97,6 +155,33 @@ fn parseProgress(val: ?std.json.Value) ?types.WatchProgress {
         .duration_secs = getF64(obj, "duration_secs"),
         .percent = @floatCast(getF64(obj, "percent") orelse 0.0),
         .watched = getBool(obj, "watched"),
+        .last_played_epoch = if (getStr(obj, "last_played")) |lp| parseRfc3339Epoch(lp) else null,
+    };
+}
+
+/// Parses shell history remove/restore/external_remove notification JSON.
+pub fn parseHistoryAction(allocator: std.mem.Allocator, json_bytes: []const u8) !types.HistoryActionPayload {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidHistoryAction;
+    const root = parsed.value.object;
+
+    const action_str = getStr(root, "action") orelse return error.InvalidHistoryAction;
+    const action = types.HistoryActionKind.fromStr(action_str) orelse return error.InvalidHistoryAction;
+
+    const media_id = try allocator.dupe(u8, getStrRaw(root, "media_id"));
+    errdefer allocator.free(media_id);
+    const removal_id = try types.dupeOpt(allocator, getStr(root, "removal_id"));
+    errdefer if (removal_id) |s| allocator.free(s);
+
+    return .{
+        .action = action,
+        .ok = getBool(root, "ok"),
+        .media_id = media_id,
+        .removal_id = removal_id,
+        .removed_rows = if (getU64(root, "removed_rows")) |n| @intCast(@min(n, std.math.maxInt(u32))) else 0,
+        .restored_rows = if (getU64(root, "restored_rows")) |n| @intCast(@min(n, std.math.maxInt(u32))) else 0,
+        .latest_progress = parseProgress(root.get("latest_progress")),
     };
 }
 

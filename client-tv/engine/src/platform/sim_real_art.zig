@@ -317,7 +317,7 @@ pub fn run(allocator: std.mem.Allocator, dir: []const u8, media_dir: []const u8)
     h.dpad(.long_select);
     h.settle(10);
     {
-        var abuf: [5]core.types.DetailAction = undefined;
+        var abuf: [6]core.types.DetailAction = undefined;
         const acts = eng.state.detailActions(&abuf);
         var target: usize = 0;
         for (acts, 0..) |a, i| if (a == .episodes) {

@@ -527,7 +527,11 @@ class VelvetBrainClient(
                     raw = raw,
                     json = json,
                     artPlan = ArtworkPlan.forFeedPage(json),
-                    titleTags = ResponseCache.feedTitles(json).takeIf { it.isNotEmpty() },
+                    titleTags = if (feed.startsWith("history_")) {
+                        null
+                    } else {
+                        ResponseCache.feedTitles(json).takeIf { it.isNotEmpty() }
+                    },
                 )
             },
             done = onResult,
@@ -625,11 +629,25 @@ class VelvetBrainClient(
         execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, done = done)
     }
 
-    fun postProgress(progress: JSONObject, done: () -> Unit = {}) {
+    fun postProgress(progress: JSONObject, onFinally: () -> Unit = {}, done: () -> Unit = {}) {
         post(api, "/api/v1/progress", progress, parse = { it }) { result ->
-            result.onSuccess { done() }
-                .onFailure { Log.w(TAG, "Progress upsert failed: ${it.message}") }
+            try {
+                result.onSuccess { done() }
+                    .onFailure { Log.w(TAG, "Progress upsert failed: ${it.message}") }
+            } finally {
+                onFinally()
+            }
         }
+    }
+
+    fun removeHistory(mediaId: String, onResult: (Result<JSONObject>) -> Unit) {
+        val body = JSONObject().put("media_id", mediaId)
+        post(api, "/api/v1/history/remove", body, parse = ::JSONObject, done = onResult)
+    }
+
+    fun restoreHistory(removalId: String, onResult: (Result<JSONObject>) -> Unit) {
+        val body = JSONObject().put("removal_id", removalId)
+        post(api, "/api/v1/history/restore", body, parse = ::JSONObject, done = onResult)
     }
 
     private fun apiUrl(vararg segments: String): HttpUrl? {

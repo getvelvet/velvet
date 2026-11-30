@@ -1230,10 +1230,70 @@ pub fn main() !void {
     }
     try sim.shot("v2-playback-post-episode.png", .none, null);
 
-    // Clean up playback queue before layout stress checks
+    // Clean up playback queue before History captures and layout stress checks
     eng.setPlaybackQueueJson("{\"active\":false}");
     sim.dpad(.back);
     sim.settle(5);
+
+    // 16. Watch History + Remove / Undo captures
+    eng.state.clock.setFixedDate(20, 42, 2026, 11, 29, 0);
+    eng.setHomeJson(SIM_HOME_JSON);
+    sim.dpad(.home);
+    sim.dpad(.up); // top_tabs
+    while (eng.state.tab != .history) sim.dpad(.right);
+    const SIM_HISTORY_MOVIES_JSON =
+        \\{"feed":"history_movies","title":"History","section":"movies","page":1,"has_more":false,"items":[
+        \\  {"id":"movie:1000","ids":{"tmdb":1000},"kind":"movie","title":"The Odyssey","year":2026,"certification":"R","runtime_mins":173,
+        \\   "overview":"After the war, a weary captain fights his way home across seas ruled by gods and monsters.",
+        \\   "genres":["Adventure","Drama"],"director":"Christopher Nolan",
+        \\   "backdrop_path":"/sim/backdrop/feed0","clearlogo_path":"/sim/logo/feed0","trailer_youtube_key":"k0",
+        \\   "palette":{"focus_rgb":[224,120,52],"ambient_rgb":[56,22,10],"on_focus_rgb":[8,8,8]},
+        \\   "progress":{"position_secs":10380,"duration_secs":10380,"percent":100.0,"watched":true,"last_played":"2026-11-28T21:15:00Z"}},
+        \\  {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Constantine","year":2005,"certification":"R","runtime_mins":121,
+        \\   "overview":"An occult detective and a policewoman uncover a war between angels and demons beneath Los Angeles.",
+        \\   "genres":["Fantasy","Action","Horror"],"director":"Francis Lawrence",
+        \\   "backdrop_path":"/sim/backdrop/constantine","landscape_path":"/sim/backdrop/constantine","clearlogo_path":"/sim/logo/constantine","trailer_youtube_key":"abc",
+        \\   "palette":{"focus_rgb":[226,128,58],"ambient_rgb":[52,22,10],"on_focus_rgb":[12,10,16]},
+        \\   "progress":{"position_secs":1846,"duration_secs":7260,"percent":25.4,"watched":false,"last_played":"2026-11-27T19:40:00Z"}},
+        \\  {"id":"movie:1001","ids":{"tmdb":1001},"kind":"movie","title":"Glass Harbor","year":2026,"certification":"PG-13","runtime_mins":118,
+        \\   "overview":"A harbor pilot discovers a drifting freighter carrying no crew and an intact logbook.",
+        \\   "genres":["Mystery","Drama"],"backdrop_path":"/sim/backdrop/feed1",
+        \\   "palette":{"focus_rgb":[92,140,168],"ambient_rgb":[14,24,32],"on_focus_rgb":[8,8,8]},
+        \\   "progress":{"position_secs":7080,"duration_secs":7080,"percent":100.0,"watched":true,"last_played":"2026-11-12T22:00:00Z"}},
+        \\  {"id":"movie:1002","ids":{"tmdb":1002},"kind":"movie","title":"Midnight Cartographer","year":2025,"certification":"PG-13","runtime_mins":126,
+        \\   "overview":"Two archivists reconstruct a vanished coastline from hand-drawn charts.",
+        \\   "genres":["Drama"],"backdrop_path":"/sim/backdrop/feed2",
+        \\   "palette":{"focus_rgb":[120,104,168],"ambient_rgb":[22,18,36],"on_focus_rgb":[8,8,8]},
+        \\   "progress":{"position_secs":7560,"duration_secs":7560,"percent":100.0,"watched":true,"last_played":"2024-11-12T20:00:00Z"}}
+        \\]}
+    ;
+    eng.setFeedJson(SIM_HISTORY_MOVIES_JSON, false);
+    sim.dpad(.down); // enter History poster wall on The Odyssey (watched yesterday)
+    sim.settle(30);
+    try sim.shot("history_populated.png", .none, null);
+
+    // Move to Constantine (in-progress), open Detail sheet, focus full-width Remove from History
+    sim.dpad(.right);
+    sim.settle(15);
+    sim.dpad(.long_select);
+    sim.settle(20);
+    sim.dpad(.down); // From Beginning
+    sim.dpad(.down); // Remove from History
+    sim.settle(20);
+    try sim.shot("detail_remove_focused.png", .none, null);
+
+    // Activate Remove from History and settle into in-place Undo state
+    sim.dpad(.select);
+    eng.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:9001\",\"removal_id\":\"rm-sim-1\",\"removed_rows\":1}");
+    sim.settle(20);
+    try sim.shot("detail_undo_in_place.png", .none, null);
+
+    // Close Detail and show Empty History state
+    sim.dpad(.back);
+    sim.settle(10);
+    eng.setFeedJson("{\"feed\":\"history_movies\",\"title\":\"History\",\"section\":\"movies\",\"page\":1,\"has_more\":false,\"items\":[]}", false);
+    sim.settle(20);
+    try sim.shot("history_empty.png", .none, null);
 
     std.debug.print("[velvet-sim] Clay peak across capture frames: {d} elements\n", .{sim.peak_elements});
     try sim.checkSettingsFrameStatus();

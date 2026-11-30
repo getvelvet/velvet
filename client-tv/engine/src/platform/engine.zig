@@ -226,6 +226,14 @@ pub const VelvetEngine = struct {
         return handled;
     }
 
+    pub fn setHistoryActionJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setHistoryActionJson(json) catch |err| {
+            std.log.warn("Velvet setHistoryActionJson failed: {}", .{err});
+            return;
+        };
+        self.frame_status |= 1;
+    }
+
     pub fn pollNavSound(self: *VelvetEngine) i32 {
         return @intFromEnum(self.state.pollNavSound());
     }

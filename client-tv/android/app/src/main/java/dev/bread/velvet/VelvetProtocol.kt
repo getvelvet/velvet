@@ -207,6 +207,8 @@ sealed interface EngineCommand {
     data object ClearCache : EngineCommand
     data object ResetSettings : EngineCommand
     data class CaptionSafeRect(val rect: dev.bread.velvet.CaptionSafeRect) : EngineCommand
+    data class RemoveHistory(val mediaId: String) : EngineCommand
+    data class RestoreHistory(val removalId: String, val mediaId: String) : EngineCommand
     data object StopPlayback : EngineCommand
     data object Exit : EngineCommand
 
@@ -362,6 +364,12 @@ sealed interface EngineCommand {
                         hidden = o.optBoolean("hidden", false),
                     ),
                 )
+                "remove_history" -> o.str("media_id")?.let { RemoveHistory(it) }
+                "restore_history" -> {
+                    val removalId = o.str("removal_id")
+                    val mediaId = o.str("media_id")
+                    if (removalId == null || mediaId == null) null else RestoreHistory(removalId, mediaId)
+                }
                 "stop" -> StopPlayback
                 "exit" -> Exit
                 else -> null
@@ -397,6 +405,7 @@ sealed interface RemoteCommand {
 
     data class Control(val action: PlaybackAction, val seekSecs: Double?) : RemoteCommand
     data class SearchText(val query: String) : RemoteCommand
+    data class HistoryRemoved(val mediaId: String) : RemoteCommand
 
     /** `velvet_proto::RemoteEvent::SkipSegment`: accept the TV's current [SkipOffer]. */
     data class SkipSegment(val playbackId: String, val offerId: String) : RemoteCommand
@@ -405,8 +414,13 @@ sealed interface RemoteCommand {
         /** Returns null for other devices' commands and for events a TV only ever sends. */
         fun parse(json: String, deviceId: String): RemoteCommand? {
             val o = parseObject(json) ?: return null
+            val type = o.str("type")
+            // Broadcast event from the brain: applies to every connected TV, no target_device_id.
+            if (type == "history_removed") {
+                return o.str("media_id")?.let { HistoryRemoved(it) }
+            }
             if (o.str("target_device_id") != deviceId) return null
-            return when (o.str("type")) {
+            return when (type) {
                 "dpad" -> DpadAction.fromWire(o.str("action"))?.let { Dpad(it, o.optBoolean("repeat", false)) }
                 "play_media" -> o.str("media_id")?.let {
                     PlayMedia(it, o.intOrNull("season"), o.intOrNull("episode"), o.str("stream_id"))
@@ -483,6 +497,57 @@ object MediaIds {
         if (requestedId.startsWith("anime:")) alias.put("kind", "anime")
         return alias
     }
+
+    /**
+     * All local index keys that refer to the same title as [mediaId] (including `series:` /
+     * `anime:` / `tv:` aliases for episodic titles, and TMDb-id forms when known).
+     */
+    fun aliasKeys(mediaId: String, tmdbId: Long? = null): Set<String> {
+        val out = LinkedHashSet<String>()
+        val trimmed = mediaId.trim()
+        if (trimmed.isEmpty()) return out
+        out += trimmed
+        val normalized = normalize(trimmed)
+        out += normalized
+        val colon = normalized.indexOf(':')
+        val prefix = if (colon > 0) normalized.substring(0, colon) else null
+        val raw = if (colon > 0 && colon + 1 < normalized.length) normalized.substring(colon + 1) else null
+        val episodic = prefix == "series" || prefix == "anime"
+        if (episodic) {
+            if (raw != null) {
+                out += "series:$raw"
+                out += "anime:$raw"
+                out += "tv:$raw"
+            }
+            if (tmdbId != null && tmdbId > 0) {
+                out += "series:$tmdbId"
+                out += "anime:$tmdbId"
+                out += "tv:$tmdbId"
+            }
+        } else if (prefix == "movie") {
+            if (tmdbId != null && tmdbId > 0) {
+                out += "movie:$tmdbId"
+            }
+        }
+        return out
+    }
+
+    /**
+     * Canonical title key for serializing mutations (progress posts vs. history removal) on the
+     * same title: `movie:<raw>` for movies, `show:<raw>` for `series:` / `anime:` / `tv:`.
+     */
+    fun canonicalTitleKey(mediaId: String, tmdbId: Long? = null): String {
+        val normalized = normalize(mediaId.trim())
+        val ref = MediaRef.parse(normalized)
+        val resolvedTmdb = tmdbId?.takeIf { it > 0 } ?: ref.tmdbId
+        val raw = normalized.substringAfter(':', "").takeIf { it.isNotEmpty() }
+        return when {
+            ref.kind == "movie" -> "movie:${resolvedTmdb ?: raw ?: normalized}"
+            resolvedTmdb != null -> "show:$resolvedTmdb"
+            raw != null -> "show:$raw"
+            else -> normalized
+        }
+    }
 }
 
 /**
@@ -555,6 +620,47 @@ object EnginePayloads {
             .put("active_season", season)
             .put("episodes", seasonResponse.optJSONArray("episodes") ?: JSONArray())
             .toString()
+
+    fun historyRemoveSuccess(mediaId: String, removalId: String, removedRows: Int): String = JSONObject()
+        .put("action", "remove")
+        .put("ok", true)
+        .put("media_id", mediaId)
+        .put("removal_id", removalId)
+        .put("removed_rows", removedRows)
+        .toString()
+
+    fun historyRemoveFailure(mediaId: String): String = JSONObject()
+        .put("action", "remove")
+        .put("ok", false)
+        .put("media_id", mediaId)
+        .toString()
+
+    fun historyRestoreSuccess(
+        mediaId: String,
+        removalId: String,
+        restoredRows: Int,
+        latestProgress: JSONObject?,
+    ): String = JSONObject()
+        .put("action", "restore")
+        .put("ok", true)
+        .put("media_id", mediaId)
+        .put("removal_id", removalId)
+        .put("restored_rows", restoredRows)
+        .put("latest_progress", latestProgress ?: JSONObject.NULL)
+        .toString()
+
+    fun historyRestoreFailure(mediaId: String, removalId: String): String = JSONObject()
+        .put("action", "restore")
+        .put("ok", false)
+        .put("media_id", mediaId)
+        .put("removal_id", removalId)
+        .toString()
+
+    fun historyExternalRemove(mediaId: String): String = JSONObject()
+        .put("action", "external_remove")
+        .put("ok", true)
+        .put("media_id", mediaId)
+        .toString()
 }
 
 object StreamPayloads {
@@ -901,6 +1007,12 @@ class EpisodeProgress {
         return context.copy(item = item.put("progress", known))
     }
 
+    /** Purges all cached per-episode progress for a show. */
+    fun forget(tmdbId: Long?) {
+        if (tmdbId == null) return
+        byEpisode.keys.removeAll { it.first == tmdbId }
+    }
+
     fun clear() = byEpisode.clear()
 
     private fun playedAt(progress: JSONObject): Instant = try {
@@ -912,6 +1024,171 @@ class EpisodeProgress {
     companion object {
         fun tmdbIdOf(context: PlayContext): Long? =
             context.item?.optJSONObject("ids")?.longOrNull("tmdb") ?: MediaRef.parse(context.mediaId).tmdbId
+    }
+}
+
+/**
+ * Pure-JVM helper for keeping local title indexes, per-episode progress, and [ResponseCache]
+ * consistent when watch history is removed or restored, preventing stale progress resurrection
+ * across `series:` / `anime:` / `tv:` aliases.
+ */
+object LocalHistoryCleaner {
+    data class ResolvedTarget(
+        val kind: String,
+        val tmdbId: Long?,
+        val aliases: Set<String>,
+        val titleTag: String,
+        val canonicalKey: String,
+    )
+
+    fun resolveTarget(
+        mediaId: String,
+        mediaIndex: Map<String, JSONObject>,
+        browsedItems: Map<String, JSONObject>,
+        searchItems: List<JSONObject> = emptyList(),
+    ): ResolvedTarget {
+        val ref = MediaRef.parse(mediaId)
+        val initialAliases = MediaIds.aliasKeys(mediaId, ref.tmdbId)
+        val existing = initialAliases.firstNotNullOfOrNull { mediaIndex[it] ?: browsedItems[it] }
+            ?: searchItems.firstOrNull { item -> item.str("id")?.let { it in initialAliases } == true }
+        val kind = existing?.str("kind") ?: ref.kind
+        val tmdbId = existing?.optJSONObject("ids")?.longOrNull("tmdb") ?: ref.tmdbId
+        val aliases = MediaIds.aliasKeys(mediaId, tmdbId)
+        val titleTag = ResponseCache.titleTag(kind, tmdbId, mediaId)
+        val canonicalKey = MediaIds.canonicalTitleKey(mediaId, tmdbId)
+        return ResolvedTarget(kind, tmdbId, aliases, titleTag, canonicalKey)
+    }
+
+    private fun matchesItem(
+        key: String?,
+        item: JSONObject,
+        target: ResolvedTarget,
+    ): Boolean {
+        if (key != null && key in target.aliases) return true
+        val id = item.str("id")
+        if (id != null && (id in target.aliases || MediaIds.normalize(id) in target.aliases)) return true
+        val targetTmdb = target.tmdbId ?: return false
+        val itemRef = id?.let { MediaRef.parse(it) }
+        val itemKind = item.str("kind") ?: itemRef?.kind ?: return false
+        val sameCategory = (target.kind == "movie") == (itemKind == "movie")
+        if (!sameCategory) return false
+        val itemTmdb = item.optJSONObject("ids")?.longOrNull("tmdb") ?: itemRef?.tmdbId
+        return itemTmdb == targetTmdb
+    }
+
+    fun clearLocalProgress(
+        mediaId: String,
+        mediaIndex: MutableMap<String, JSONObject>,
+        browsedItems: MutableMap<String, JSONObject>,
+        searchResults: JSONArray?,
+        episodeProgress: EpisodeProgress,
+        responses: ResponseCache,
+    ): ResolvedTarget {
+        val searchItems = searchResults?.objects().orEmpty()
+        val target = resolveTarget(mediaId, mediaIndex, browsedItems, searchItems)
+        for ((key, item) in mediaIndex) {
+            if (matchesItem(key, item, target)) item.remove("progress")
+        }
+        for ((key, item) in browsedItems) {
+            if (matchesItem(key, item, target)) item.remove("progress")
+        }
+        for (item in searchItems) {
+            if (matchesItem(null, item, target)) item.remove("progress")
+        }
+        if (target.kind != "movie") {
+            episodeProgress.forget(target.tmdbId)
+        }
+        responses.invalidate(target.titleTag)
+        if (target.tmdbId == null && target.kind != "movie") {
+            for (alias in target.aliases) {
+                if (alias != target.titleTag) responses.invalidate(alias)
+            }
+        }
+        return target
+    }
+
+    fun restoreLocalProgress(
+        mediaId: String,
+        latestProgress: JSONObject?,
+        mediaIndex: MutableMap<String, JSONObject>,
+        browsedItems: MutableMap<String, JSONObject>,
+        searchResults: JSONArray?,
+        episodeProgress: EpisodeProgress,
+        responses: ResponseCache,
+    ): ResolvedTarget {
+        val searchItems = searchResults?.objects().orEmpty()
+        val target = resolveTarget(mediaId, mediaIndex, browsedItems, searchItems)
+        if (latestProgress != null) {
+            for ((key, item) in mediaIndex) {
+                if (matchesItem(key, item, target)) item.put("progress", latestProgress)
+            }
+            for ((key, item) in browsedItems) {
+                if (matchesItem(key, item, target)) item.put("progress", latestProgress)
+            }
+            for (item in searchItems) {
+                if (matchesItem(null, item, target)) item.put("progress", latestProgress)
+            }
+            if (target.kind != "movie") {
+                episodeProgress.remember(
+                    target.tmdbId,
+                    latestProgress.intOrNull("season"),
+                    latestProgress.intOrNull("episode"),
+                    latestProgress,
+                )
+            }
+        }
+        responses.invalidate(target.titleTag)
+        if (target.tmdbId == null && target.kind != "movie") {
+            for (alias in target.aliases) {
+                if (alias != target.titleTag) responses.invalidate(alias)
+            }
+        }
+        return target
+    }
+}
+
+/**
+ * Serializes history removal behind any in-flight `postProgress` for the same canonical title key
+ * (`movie:<raw>` or `show:<raw>`), so a late progress post can never race and resurrect a removal.
+ * Main thread only.
+ */
+class ProgressRemovalGate {
+    private val inFlightCounts = HashMap<String, Int>()
+    private val pendingRemovals = HashMap<String, ArrayDeque<() -> Unit>>()
+
+    fun onProgressStarted(canonicalKey: String) {
+        inFlightCounts[canonicalKey] = (inFlightCounts[canonicalKey] ?: 0) + 1
+    }
+
+    fun onProgressFinished(canonicalKey: String) {
+        val current = inFlightCounts[canonicalKey] ?: return
+        if (current <= 1) {
+            inFlightCounts.remove(canonicalKey)
+            val waiters = pendingRemovals.remove(canonicalKey) ?: return
+            while (waiters.isNotEmpty()) {
+                waiters.removeFirst().invoke()
+            }
+        } else {
+            inFlightCounts[canonicalKey] = current - 1
+        }
+    }
+
+    fun runAfterProgress(canonicalKey: String, action: () -> Unit) {
+        if ((inFlightCounts[canonicalKey] ?: 0) > 0) {
+            pendingRemovals.getOrPut(canonicalKey) { ArrayDeque() }.addLast(action)
+        } else {
+            action()
+        }
+    }
+
+    fun hasInFlight(canonicalKey: String): Boolean = (inFlightCounts[canonicalKey] ?: 0) > 0
+
+    fun hasPendingRemoval(canonicalKey: String): Boolean =
+        pendingRemovals[canonicalKey]?.isNotEmpty() == true
+
+    fun clear() {
+        inFlightCounts.clear()
+        pendingRemovals.clear()
     }
 }
 

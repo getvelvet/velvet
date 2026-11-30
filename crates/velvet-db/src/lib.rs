@@ -9,8 +9,9 @@ use chrono::TimeZone;
 use tokio::sync::Mutex;
 use turso::{Builder, Connection, Value as TursoValue};
 use velvet_proto::{
-    AdaptivePalette, CardStyle, DeviceProfile, ExternalIds, HomeRail, HomeSnapshot, MediaItem,
-    MediaKind, TrailerResponse, WatchProgress,
+    AdaptivePalette, CardStyle, DeviceProfile, ExternalIds, HistoryRemoveResponse,
+    HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind, TrailerResponse,
+    WatchProgress,
 };
 
 const PROGRESS_COLS: &str = "media_id, kind, title, season, episode, position_secs, duration_secs, percent, watched, last_played";
@@ -56,6 +57,9 @@ struct DbCache {
     enrolled: RwLock<HashMap<String, EnrolledRole>>,
     /// Device IDs bound to an enrolled TV bearer (`enrolled_devices.device_id`).
     enrolled_tvs: RwLock<HashSet<String>>,
+    /// Per-title history removal tombstones (`canonical_history_key -> cleared_through`).
+    /// Loaded once at open; maintained on remove, restore, and newer-play upserts.
+    tombstones: RwLock<HashMap<String, DateTime<Utc>>>,
 }
 
 fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -191,9 +195,32 @@ impl VelvetDb {
                 _ => tracing::warn!("skipping enrolled device with an invalid role"),
             }
         }
+        drop(rows);
+        let mut rows = conn
+            .query("SELECT title_key, cleared_through FROM history_tombstones", ())
+            .await
+            .context("failed to load history tombstones")?;
+        let mut tombstones = HashMap::new();
+        while let Some(row) = rows.next().await? {
+            let title_key = row.get::<String>(0)?;
+            let raw_ts = row.get::<String>(1)?;
+            match DateTime::parse_from_rfc3339(&raw_ts) {
+                Ok(dt) => {
+                    tombstones.insert(title_key, dt.with_timezone(&Utc));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        title_key = %title_key,
+                        error = %err,
+                        "skipping malformed history_tombstones row"
+                    );
+                }
+            }
+        }
         *write(&self.cache.progress) = progress;
         *write(&self.cache.enrolled) = enrolled;
         *write(&self.cache.enrolled_tvs) = enrolled_tvs;
+        *write(&self.cache.tombstones) = tombstones;
         Ok(())
     }
 
@@ -261,6 +288,21 @@ impl VelvetDb {
                     device_name TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS history_tombstones (
+                    title_key TEXT PRIMARY KEY,
+                    cleared_through TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS history_removals (
+                    removal_id TEXT PRIMARY KEY,
+                    title_key TEXT NOT NULL,
+                    media_id TEXT NOT NULL,
+                    rows_json TEXT NOT NULL,
+                    cleared_through TEXT NOT NULL,
+                    removed_at TEXT NOT NULL,
+                    restored INTEGER NOT NULL DEFAULT 0
+                );
                 "#,
             )
             .await
@@ -300,6 +342,12 @@ impl VelvetDb {
 
     pub async fn upsert_watch_progress(&self, progress: &WatchProgress) -> Result<u64> {
         let conn = self.conn.lock().await;
+        let title_key = canonical_history_key(&progress.media_id);
+        if let Some(&cleared_through) = read(&self.cache.tombstones).get(&title_key)
+            && progress.last_played <= cleared_through
+        {
+            return Ok(0);
+        }
         let changed = upsert_watch_progress_conn(&conn, progress).await?;
         if changed > 0 {
             self.cache.store_progress(progress);
@@ -314,13 +362,31 @@ impl VelvetDb {
             return Ok(0);
         }
         let conn = self.conn.lock().await;
+        let eligible: Vec<&WatchProgress> = {
+            let map = read(&self.cache.tombstones);
+            if map.is_empty() {
+                items.iter().collect()
+            } else {
+                items
+                    .iter()
+                    .filter(|progress| {
+                        let key = canonical_history_key(&progress.media_id);
+                        map.get(&key)
+                            .is_none_or(|&cleared_through| progress.last_played > cleared_through)
+                    })
+                    .collect()
+            }
+        };
+        if eligible.is_empty() {
+            return Ok(0);
+        }
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin watch progress batch transaction")?;
         let result: Result<(u64, Vec<&WatchProgress>)> = async {
             let mut changed = 0u64;
             let mut written = Vec::new();
-            for progress in items {
+            for progress in eligible {
                 let n = upsert_watch_progress_conn(&conn, progress).await?;
                 if n > 0 {
                     written.push(progress);
@@ -1069,6 +1135,516 @@ impl VelvetDb {
         }
         Ok(out)
     }
+
+    /// All qualifying history titles across movies, TV, and anime, collapsed by
+    /// canonical title key (`series:` / `anime:` aliases unified) and ordered by
+    /// `last_played DESC`, tie-broken by `item.id ASC`.
+    async fn build_history_entries(&self) -> Result<Vec<MediaItem>> {
+        let grouped: HashMap<String, Vec<WatchProgress>> = {
+            let map = read(&self.cache.progress);
+            let mut groups: HashMap<String, Vec<WatchProgress>> = HashMap::new();
+            for rows in map.values() {
+                for row in rows {
+                    groups
+                        .entry(canonical_history_key(&row.media_id))
+                        .or_default()
+                        .push(row.clone());
+                }
+            }
+            groups
+        };
+        if grouped.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut candidate_ids = Vec::with_capacity(grouped.len() * 2);
+        let mut unique = HashSet::with_capacity(grouped.len() * 2);
+        for key in grouped.keys() {
+            if let Some(raw) = key.strip_prefix("show:") {
+                for alias in [format!("anime:{raw}"), format!("series:{raw}")] {
+                    if unique.insert(alias.clone()) {
+                        candidate_ids.push(alias);
+                    }
+                }
+            } else if unique.insert(key.clone()) {
+                candidate_ids.push(key.clone());
+            }
+        }
+
+        let mut payloads: HashMap<String, String> = HashMap::with_capacity(candidate_ids.len());
+        {
+            let conn = self.conn.lock().await;
+            for chunk in candidate_ids.chunks(500) {
+                let sql = format!(
+                    "SELECT id, payload FROM catalog_items WHERE id {}",
+                    in_clause(chunk.len())
+                );
+                let params: Vec<TursoValue> =
+                    chunk.iter().cloned().map(TursoValue::Text).collect();
+                let mut rows = conn
+                    .query(&sql, params)
+                    .await
+                    .context("failed to read history catalog rows")?;
+                while let Some(row) = rows.next().await? {
+                    let id: String = row.get(0)?;
+                    if let Some(payload) = nullable_text(row.get_value(1)?) {
+                        payloads.insert(id, payload);
+                    }
+                }
+            }
+        }
+
+        let mut entries = Vec::with_capacity(grouped.len());
+        for (title_key, mut rows) in grouped {
+            let catalog_entry = if let Some(raw) = title_key.strip_prefix("show:") {
+                let anime_id = format!("anime:{raw}");
+                let series_id = format!("series:{raw}");
+                payloads
+                    .get(&anime_id)
+                    .map(|p| (anime_id, p))
+                    .or_else(|| payloads.get(&series_id).map(|p| (series_id, p)))
+            } else {
+                payloads.get(&title_key).map(|p| (title_key.clone(), p))
+            };
+            let catalog_item = match catalog_entry {
+                Some((id, payload)) => Some(
+                    serde_json::from_str::<MediaItem>(payload)
+                        .with_context(|| format!("catalog item {id} contains invalid JSON"))?,
+                ),
+                None => None,
+            };
+
+            let any_anime_row = rows
+                .iter()
+                .any(|r| r.kind == MediaKind::Anime || r.media_id.starts_with("anime:"));
+            let kind_hint = match &catalog_item {
+                Some(item) => {
+                    if item_is_anime(item) || (item.kind != MediaKind::Movie && any_anime_row) {
+                        MediaKind::Anime
+                    } else {
+                        item.kind
+                    }
+                }
+                None => {
+                    let newest_kind = rows
+                        .iter()
+                        .max_by(|a, b| progress_recency_cmp(a, b))
+                        .map(|r| r.kind)
+                        .unwrap_or(MediaKind::Movie);
+                    if newest_kind != MediaKind::Movie && any_anime_row {
+                        MediaKind::Anime
+                    } else {
+                        newest_kind
+                    }
+                }
+            };
+
+            for r in &mut rows {
+                normalize_watched(r, Some(kind_hint));
+            }
+            let Some(winning_row) = rows
+                .into_iter()
+                .filter(|r| r.watched || r.percent >= 1.0)
+                .max_by(|a, b| progress_recency_cmp(a, b))
+            else {
+                continue;
+            };
+
+            let mut item = catalog_item.unwrap_or_else(|| fallback_item_for_progress(&winning_row));
+            if item.kind != MediaKind::Movie && any_anime_row {
+                item.kind = MediaKind::Anime;
+            }
+            item.progress = Some(winning_row);
+            entries.push(item);
+        }
+
+        entries.sort_by(|a, b| {
+            let a_ts = a.progress.as_ref().map(|p| p.last_played);
+            let b_ts = b.progress.as_ref().map(|p| p.last_played);
+            b_ts.cmp(&a_ts).then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(entries)
+    }
+
+    /// Paginated Watch History for one section (`"movies"`, `"tv"`, or `"anime"`),
+    /// ordered by most recently played qualifying row descending.
+    pub async fn history_items(
+        &self,
+        section: &str,
+        page: u32,
+        page_size: usize,
+    ) -> Result<(Vec<MediaItem>, bool)> {
+        if page_size == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let mut matched: Vec<MediaItem> = self
+            .build_history_entries()
+            .await?
+            .into_iter()
+            .filter(|item| match section {
+                "movies" => item.kind == MediaKind::Movie,
+                "anime" => item.kind != MediaKind::Movie && item_is_anime(item),
+                "tv" => item.kind != MediaKind::Movie && !item_is_anime(item),
+                _ => false,
+            })
+            .collect();
+        let total = matched.len();
+        let offset = (page.saturating_sub(1) as usize).saturating_mul(page_size);
+        if offset >= total {
+            return Ok((Vec::new(), false));
+        }
+        let end = offset.saturating_add(page_size).min(total);
+        let has_more = end < total;
+        let page_items = matched.drain(offset..end).collect();
+        Ok((page_items, has_more))
+    }
+
+    /// Distinct `(media_id, kind, tmdb_id)` of the most recently played qualifying
+    /// history titles missing both `poster_path` and `backdrop_path` in `catalog_items`.
+    pub async fn unhydrated_history_candidates(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, MediaKind, u64)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let entries = self.build_history_entries().await?;
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(limit.min(entries.len()));
+        for item in entries {
+            if item.poster_path.is_some() || item.backdrop_path.is_some() {
+                continue;
+            }
+            let Some(tmdb_id) = item.ids.tmdb.or_else(|| {
+                item.id
+                    .split_once(':')
+                    .and_then(|(_, raw)| raw.parse::<u64>().ok())
+            }) else {
+                continue;
+            };
+            if seen.insert(item.id.clone()) {
+                out.push((item.id, item.kind, tmdb_id));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically remove all watch-progress rows for `media_id` (including its
+    /// `series:` / `anime:` aliases), record a 24h undo snapshot when rows existed,
+    /// and write a per-title tombstone so stale heartbeats or imports cannot resurrect it.
+    pub async fn remove_history(&self, media_id: &str) -> Result<HistoryRemoveResponse> {
+        let conn = self.conn.lock().await;
+        let title_key = canonical_history_key(media_id);
+        let aliases = progress_alias_ids(media_id);
+
+        let sql = format!(
+            "SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id {} ORDER BY media_id ASC, season ASC, episode ASC",
+            in_clause(aliases.len())
+        );
+        let params: Vec<TursoValue> = aliases.iter().cloned().map(TursoValue::Text).collect();
+        let mut db_rows = conn
+            .query(&sql, params)
+            .await
+            .context("failed to read watch progress rows for removal")?;
+        let mut rows = Vec::new();
+        while let Some(row) = db_rows.next().await? {
+            rows.push(raw_row_to_progress(&row)?);
+        }
+        drop(db_rows);
+
+        let now = Utc::now();
+        // Anchor `cleared_through` at `max(newest_row, now)` so late reports from
+        // other devices or external imports predating the removal cannot slip past
+        // the tombstone (assumes NTP-synced client/server clocks).
+        let cleared_through = rows
+            .iter()
+            .map(|r| r.last_played)
+            .max()
+            .map_or(now, |max_played| max_played.max(now));
+        let existing_tombstone = read(&self.cache.tombstones).get(&title_key).copied();
+        let effective_cleared_through =
+            existing_tombstone.map_or(cleared_through, |prev| prev.max(cleared_through));
+        let removal_id = uuid::Uuid::new_v4().to_string();
+        let removed_at = now.to_rfc3339();
+        let prune_cutoff = (now - chrono::Duration::hours(24)).to_rfc3339();
+        let effective_str = effective_cleared_through.to_rfc3339();
+
+        conn.execute("BEGIN IMMEDIATE", ())
+            .await
+            .context("failed to begin history removal transaction")?;
+        let result: Result<()> = async {
+            let del_sql = format!(
+                "DELETE FROM watch_progress WHERE media_id {}",
+                in_clause(aliases.len())
+            );
+            let del_params: Vec<TursoValue> =
+                aliases.iter().cloned().map(TursoValue::Text).collect();
+            conn.execute(&del_sql, del_params)
+                .await
+                .context("failed to delete watch progress rows")?;
+            if !rows.is_empty() {
+                let rows_json = serde_json::to_string(&rows)
+                    .context("failed to encode removed watch progress rows")?;
+                conn.execute(
+                    r#"
+                    INSERT INTO history_removals(
+                        removal_id, title_key, media_id, rows_json, cleared_through, removed_at, restored
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+                    "#,
+                    (
+                        removal_id.clone(),
+                        title_key.clone(),
+                        media_id.to_string(),
+                        rows_json,
+                        effective_str.clone(),
+                        removed_at,
+                    ),
+                )
+                .await
+                .context("failed to insert history removal snapshot")?;
+                conn.execute(
+                    "DELETE FROM history_removals WHERE removed_at < ?1",
+                    (prune_cutoff,),
+                )
+                .await
+                .context("failed to prune expired history removals")?;
+            }
+            conn.execute(
+                r#"
+                INSERT INTO history_tombstones(title_key, cleared_through)
+                VALUES (?1, ?2)
+                ON CONFLICT(title_key) DO UPDATE SET cleared_through = excluded.cleared_through
+                "#,
+                (title_key.clone(), effective_str),
+            )
+            .await
+            .context("failed to upsert history tombstone")?;
+            Ok(())
+        }
+        .await;
+
+        match result {
+            Ok(()) => {
+                commit_or_rollback(&conn, "failed to commit history removal transaction").await?;
+                {
+                    let mut map = write(&self.cache.progress);
+                    for alias in &aliases {
+                        map.remove(alias);
+                    }
+                }
+                write(&self.cache.tombstones).insert(title_key, effective_cleared_through);
+                Ok(HistoryRemoveResponse {
+                    removal_id,
+                    media_id: media_id.to_string(),
+                    removed_rows: rows.len(),
+                })
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Restore a previously removed title's progress snapshot by `removal_id`.
+    /// Returns `Ok(None)` if no snapshot exists or the 24-hour undo window has
+    /// expired; repeated calls for an already restored `removal_id` return
+    /// `Ok(Some(...))` idempotently.
+    pub async fn restore_history(
+        &self,
+        removal_id: &str,
+    ) -> Result<Option<HistoryRestoreResponse>> {
+        let conn = self.conn.lock().await;
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::hours(24);
+        let mut query_rows = conn
+            .query(
+                "SELECT title_key, media_id, rows_json, restored, removed_at FROM history_removals WHERE removal_id = ?1",
+                (removal_id.to_string(),),
+            )
+            .await
+            .context("failed to read history removal snapshot")?;
+        let Some(row) = query_rows.next().await? else {
+            return Ok(None);
+        };
+        let title_key: String = row.get(0)?;
+        let media_id: String = row.get(1)?;
+        let rows_json: String = row.get(2)?;
+        let restored: i64 = row.get(3)?;
+        let removed_at_str: String = row.get(4)?;
+        drop(query_rows);
+
+        if restored == 0 && parse_timestamp(&removed_at_str) < cutoff {
+            let _ = conn
+                .execute(
+                    "DELETE FROM history_removals WHERE removed_at < ?1",
+                    (cutoff.to_rfc3339(),),
+                )
+                .await;
+            return Ok(None);
+        }
+
+        let rows: Vec<WatchProgress> = serde_json::from_str(&rows_json)
+            .context("history removal snapshot contains invalid JSON")?;
+        let kind_hint = kind_hint_for_title(&conn, &title_key, &media_id, &rows).await;
+        let snapshot_latest = rows
+            .iter()
+            .max_by(|a, b| progress_recency_cmp(a, b))
+            .cloned()
+            .map(|mut p| {
+                normalize_watched(&mut p, kind_hint);
+                p
+            });
+        let latest_for_title = || {
+            let aliases = progress_alias_ids(&media_id);
+            let map = read(&self.cache.progress);
+            aliases
+                .iter()
+                .filter_map(|id| map.get(id))
+                .flatten()
+                .max_by(|a, b| progress_recency_cmp(a, b))
+                .cloned()
+                .map(|mut p| {
+                    normalize_watched(&mut p, kind_hint);
+                    p
+                })
+                .or_else(|| snapshot_latest.clone())
+        };
+
+        if restored != 0 {
+            let latest_progress = latest_for_title();
+            return Ok(Some(HistoryRestoreResponse {
+                removal_id: removal_id.to_string(),
+                media_id,
+                restored_rows: rows.len(),
+                latest_progress,
+            }));
+        }
+
+        let prune_cutoff = cutoff.to_rfc3339();
+        conn.execute("BEGIN IMMEDIATE", ())
+            .await
+            .context("failed to begin history restore transaction")?;
+        let result: Result<Vec<WatchProgress>> = async {
+            conn.execute(
+                "DELETE FROM history_tombstones WHERE title_key = ?1",
+                (title_key.clone(),),
+            )
+            .await
+            .context("failed to delete history tombstone")?;
+            let mut written = Vec::with_capacity(rows.len());
+            for progress in &rows {
+                let changed = upsert_watch_progress_conn(&conn, progress).await?;
+                if changed > 0 {
+                    written.push(progress.clone());
+                }
+            }
+            conn.execute(
+                "UPDATE history_removals SET restored = 1 WHERE removal_id = ?1",
+                (removal_id.to_string(),),
+            )
+            .await
+            .context("failed to mark history removal restored")?;
+            conn.execute(
+                "DELETE FROM history_removals WHERE removed_at < ?1 AND removal_id != ?2",
+                (prune_cutoff, removal_id.to_string()),
+            )
+            .await
+            .context("failed to prune expired history removals")?;
+            Ok(written)
+        }
+        .await;
+
+        match result {
+            Ok(written) => {
+                commit_or_rollback(&conn, "failed to commit history restore transaction").await?;
+                write(&self.cache.tombstones).remove(&title_key);
+                for progress in &written {
+                    self.cache.store_progress(progress);
+                }
+                let latest_progress = latest_for_title();
+                Ok(Some(HistoryRestoreResponse {
+                    removal_id: removal_id.to_string(),
+                    media_id,
+                    restored_rows: rows.len(),
+                    latest_progress,
+                }))
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Canonical per-title key used for Watch History collapsing and tombstones.
+/// Unifies `series:<raw>` and `anime:<raw>` under `show:<raw>`.
+pub fn canonical_history_key(media_id: &str) -> String {
+    if let Some(raw) = media_id
+        .strip_prefix("series:")
+        .or_else(|| media_id.strip_prefix("anime:"))
+    {
+        format!("show:{raw}")
+    } else {
+        media_id.to_string()
+    }
+}
+
+/// All `watch_progress.media_id` spellings belonging to the same title.
+pub fn progress_alias_ids(media_id: &str) -> Vec<String> {
+    if let Some(raw) = media_id
+        .strip_prefix("series:")
+        .or_else(|| media_id.strip_prefix("anime:"))
+    {
+        vec![format!("series:{raw}"), format!("anime:{raw}")]
+    } else {
+        vec![media_id.to_string()]
+    }
+}
+
+fn progress_recency_cmp(a: &WatchProgress, b: &WatchProgress) -> std::cmp::Ordering {
+    a.last_played
+        .cmp(&b.last_played)
+        .then_with(|| a.season.cmp(&b.season))
+        .then_with(|| a.episode.cmp(&b.episode))
+        .then_with(|| a.media_id.cmp(&b.media_id))
+}
+
+async fn kind_hint_for_title(
+    conn: &Connection,
+    title_key: &str,
+    media_id: &str,
+    rows: &[WatchProgress],
+) -> Option<MediaKind> {
+    if media_id.starts_with("anime:")
+        || rows
+            .iter()
+            .any(|r| r.kind == MediaKind::Anime || r.media_id.starts_with("anime:"))
+    {
+        return Some(MediaKind::Anime);
+    }
+    if let Some(raw) = title_key.strip_prefix("show:")
+        && let Ok(mut db_rows) = conn
+            .query(
+                "SELECT payload FROM catalog_items WHERE id IN (?1, ?2)",
+                (format!("anime:{raw}"), format!("series:{raw}")),
+            )
+            .await
+    {
+        while let Ok(Some(row)) = db_rows.next().await {
+            if let Ok(payload) = row.get::<String>(0)
+                && let Ok(item) = serde_json::from_str::<MediaItem>(&payload)
+                && item_is_anime(&item)
+            {
+                return Some(MediaKind::Anime);
+            }
+        }
+    }
+    None
 }
 
 /// Run a PRAGMA, draining any result row it returns.
@@ -2327,6 +2903,407 @@ mod tests {
                 .as_deref(),
             Some("tt99999999")
         );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn make_catalog_item(
+        id: &str,
+        kind: MediaKind,
+        tmdb: Option<u64>,
+        genres: Vec<&str>,
+        poster_path: Option<&str>,
+    ) -> MediaItem {
+        MediaItem {
+            id: id.into(),
+            ids: ExternalIds {
+                tmdb,
+                imdb: None,
+                trakt: None,
+            },
+            kind,
+            title: id.into(),
+            year: Some(2025),
+            premiered: None,
+            overview: String::new(),
+            rating: None,
+            mdblist_score: None,
+            runtime_mins: None,
+            certification: None,
+            director: None,
+            genres: genres.into_iter().map(str::to_string).collect(),
+            poster_path: poster_path.map(str::to_string),
+            landscape_path: None,
+            backdrop_path: None,
+            clearlogo_path: None,
+            trailer_youtube_key: None,
+            palette: AdaptivePalette::default(),
+            progress: None,
+        }
+    }
+
+    fn movie_progress_at(media_id: &str, percent: f32, watched: bool, day: u32) -> WatchProgress {
+        WatchProgress {
+            media_id: media_id.into(),
+            kind: MediaKind::Movie,
+            title: format!("Movie {media_id}"),
+            season: None,
+            episode: None,
+            position_secs: f64::from(percent) * 60.0,
+            duration_secs: Some(6000.0),
+            percent,
+            watched,
+            last_played: Utc.with_ymd_and_hms(2026, 10, day, 12, 0, 0).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn history_items_inclusion_ordering_pagination_and_accidental_open_resilience() {
+        let (db, path) = test_db("history-order").await;
+
+        // Excluded: accidental <1% unwatched open.
+        db.upsert_watch_progress(&movie_progress_at("movie:10", 0.5, false, 20))
+            .await
+            .unwrap();
+        // Included: Trakt-style watched=true even at 0%.
+        db.upsert_watch_progress(&movie_progress_at("movie:11", 0.0, true, 12))
+            .await
+            .unwrap();
+        // Included: threshold boundary percent == 1.0.
+        db.upsert_watch_progress(&movie_progress_at("movie:12", 1.0, false, 15))
+            .await
+            .unwrap();
+        // Tie on last_played with movie:12 -> id ASC tie-break ("movie:09" < "movie:12").
+        db.upsert_watch_progress(&movie_progress_at("movie:09", 45.0, false, 15))
+            .await
+            .unwrap();
+        // Completed movie on newest day.
+        db.upsert_watch_progress(&movie_progress_at("movie:13", 100.0, true, 18))
+            .await
+            .unwrap();
+
+        let (page1, has_more1) = db.history_items("movies", 1, 2).await.unwrap();
+        assert!(has_more1);
+        let ids1: Vec<&str> = page1.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids1, ["movie:13", "movie:09"]);
+
+        let (page2, has_more2) = db.history_items("movies", 2, 2).await.unwrap();
+        assert!(!has_more2);
+        let ids2: Vec<&str> = page2.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids2, ["movie:12", "movie:11"]);
+
+        let (page3, has_more3) = db.history_items("movies", 3, 2).await.unwrap();
+        assert!(page3.is_empty());
+        assert!(!has_more3);
+
+        // Accidental <1% newer episode open must NOT drop or replace an older qualifying episode.
+        db.upsert_watch_progress(&episode_progress("series:200", MediaKind::Series, 1, 1, 100.0, true, 10))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&episode_progress("series:200", MediaKind::Series, 1, 2, 0.3, false, 25))
+            .await
+            .unwrap();
+        // A show with only an accidental <1% open is excluded completely.
+        db.upsert_watch_progress(&episode_progress("series:201", MediaKind::Series, 1, 1, 0.4, false, 26))
+            .await
+            .unwrap();
+        // Another TV show played on day 14 must sort ahead of series:200 (whose qualifying row is day 10).
+        db.upsert_watch_progress(&episode_progress("series:202", MediaKind::Series, 1, 1, 30.0, false, 14))
+            .await
+            .unwrap();
+
+        let (tv, has_more_tv) = db.history_items("tv", 1, 30).await.unwrap();
+        assert!(!has_more_tv);
+        let tv_ids: Vec<&str> = tv.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(tv_ids, ["series:202", "series:200"]);
+        let s200_prog = tv[1].progress.as_ref().unwrap();
+        assert_eq!((s200_prog.season, s200_prog.episode), (Some(1), Some(1)));
+        assert!(s200_prog.watched);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn history_items_collapses_aliases_classifies_sections_and_lists_unhydrated() {
+        let (db, path) = test_db("history-aliases").await;
+
+        // Both series:42 and anime:42 in catalog + progress: must collapse once into anime, preferring anime:42.
+        db.upsert_catalog_item(&make_catalog_item(
+            "series:42",
+            MediaKind::Series,
+            Some(42),
+            vec!["Animation"],
+            Some("/api/v1/artwork/poster/series42.webp"),
+        ))
+        .await
+        .unwrap();
+        db.upsert_catalog_item(&make_catalog_item(
+            "anime:42",
+            MediaKind::Anime,
+            Some(42),
+            vec!["Animation", "Anime"],
+            Some("/api/v1/artwork/poster/anime42.webp"),
+        ))
+        .await
+        .unwrap();
+        db.upsert_watch_progress(&episode_progress("series:42", MediaKind::Series, 1, 1, 100.0, true, 5))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&episode_progress("anime:42", MediaKind::Anime, 1, 2, 88.5, false, 12))
+            .await
+            .unwrap();
+
+        // Series stored with "Anime" genre in catalog_items classifies as anime and applies 88% threshold.
+        db.upsert_catalog_item(&make_catalog_item(
+            "series:77",
+            MediaKind::Series,
+            Some(77),
+            vec!["Animation", "Anime"],
+            None,
+        ))
+        .await
+        .unwrap();
+        db.upsert_watch_progress(&episode_progress("series:77", MediaKind::Series, 1, 3, 88.2, false, 10))
+            .await
+            .unwrap();
+
+        // Live-action TV show with no artwork -> appears in tv and in unhydrated candidates.
+        db.upsert_watch_progress(&episode_progress("series:88", MediaKind::Series, 1, 1, 50.0, false, 15))
+            .await
+            .unwrap();
+
+        // Anime movie stays in movies, never anime.
+        db.upsert_catalog_item(&make_catalog_item(
+            "movie:99",
+            MediaKind::Movie,
+            Some(99),
+            vec!["Animation", "Anime"],
+            None,
+        ))
+        .await
+        .unwrap();
+        db.upsert_watch_progress(&movie_progress_at("movie:99", 80.0, false, 20))
+            .await
+            .unwrap();
+
+        let (anime, _) = db.history_items("anime", 1, 30).await.unwrap();
+        let anime_ids: Vec<&str> = anime.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(anime_ids, ["anime:42", "series:77"]);
+        assert_eq!(
+            anime[0].poster_path.as_deref(),
+            Some("/api/v1/artwork/poster/anime42.webp")
+        );
+        assert!(anime[0].progress.as_ref().unwrap().watched);
+        assert!(anime[1].progress.as_ref().unwrap().watched);
+
+        let (tv, _) = db.history_items("tv", 1, 30).await.unwrap();
+        let tv_ids: Vec<&str> = tv.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(tv_ids, ["series:88"]);
+
+        let (movies, _) = db.history_items("movies", 1, 30).await.unwrap();
+        let movie_ids: Vec<&str> = movies.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(movie_ids, ["movie:99"]);
+
+        // Unhydrated candidates ordered most-recent first, excluding anime:42 (has poster).
+        let unhydrated = db.unhydrated_history_candidates(2).await.unwrap();
+        assert_eq!(
+            unhydrated,
+            vec![
+                ("movie:99".to_string(), MediaKind::Movie, 99),
+                ("series:88".to_string(), MediaKind::Series, 88),
+            ]
+        );
+        let all_unhydrated = db.unhydrated_history_candidates(10).await.unwrap();
+        assert_eq!(all_unhydrated.len(), 3);
+        assert_eq!(all_unhydrated[2].0, "series:77");
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn remove_and_restore_history_are_atomic_alias_aware_and_idempotent() {
+        let (db, path) = test_db("history-remove-restore").await;
+
+        db.upsert_watch_progress(&episode_progress("series:55", MediaKind::Series, 1, 1, 100.0, true, 4))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&episode_progress("anime:55", MediaKind::Anime, 1, 2, 88.5, false, 8))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&movie_progress_at("movie:60", 40.0, false, 9))
+            .await
+            .unwrap();
+
+        // Removing via `series:55` atomically deletes both `series:55` and `anime:55` rows.
+        let removed = db.remove_history("series:55").await.unwrap();
+        assert_eq!(removed.media_id, "series:55");
+        assert_eq!(removed.removed_rows, 2);
+        assert!(db.series_watch_progress(55).await.unwrap().is_empty());
+        assert!(db.history_items("anime", 1, 30).await.unwrap().0.is_empty());
+        assert!(db.history_items("tv", 1, 30).await.unwrap().0.is_empty());
+        // Unrelated titles stay intact.
+        assert_eq!(db.history_items("movies", 1, 30).await.unwrap().0.len(), 1);
+
+        // Unknown removal_id returns None.
+        assert!(db.restore_history("does-not-exist").await.unwrap().is_none());
+
+        // Lossless restore brings back both alias rows and normalized latest_progress.
+        let restored = db
+            .restore_history(&removed.removal_id)
+            .await
+            .unwrap()
+            .expect("removal snapshot must exist");
+        assert_eq!(restored.removal_id, removed.removal_id);
+        assert_eq!(restored.media_id, "series:55");
+        assert_eq!(restored.restored_rows, 2);
+        let latest = restored.latest_progress.as_ref().unwrap();
+        assert_eq!(latest.media_id, "anime:55");
+        assert_eq!(latest.episode, Some(2));
+        assert!(latest.watched, "anime 88.5% must be normalized on restore");
+
+        let rows = db.series_watch_progress(55).await.unwrap();
+        assert_eq!(rows.len(), 2);
+
+        // Second restore call is idempotent.
+        let restored_again = db
+            .restore_history(&removed.removal_id)
+            .await
+            .unwrap()
+            .expect("idempotent restore must succeed");
+        assert_eq!(restored_again.restored_rows, 2);
+        assert_eq!(
+            restored_again.latest_progress.as_ref().unwrap().episode,
+            Some(2)
+        );
+
+        // Removing a title with no rows records no undo snapshot (restore returns None)
+        // but still succeeds with removed_rows == 0.
+        let empty_remove = db.remove_history("movie:999").await.unwrap();
+        assert_eq!(empty_remove.removed_rows, 0);
+        assert!(
+            db.restore_history(&empty_remove.removal_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Restore must never overwrite a newer play written after removal, and returns live latest progress.
+        let removed_movie = db.remove_history("movie:60").await.unwrap();
+        assert_eq!(removed_movie.removed_rows, 1);
+        let mut newer_movie = movie_progress_at("movie:60", 75.0, false, 15);
+        newer_movie.last_played = Utc::now() + chrono::Duration::seconds(60);
+        assert_eq!(db.upsert_watch_progress(&newer_movie).await.unwrap(), 1);
+        let restored_movie = db
+            .restore_history(&removed_movie.removal_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored_movie.latest_progress.unwrap().percent, 75.0);
+        let current = db
+            .watch_progress("movie:60", None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.percent, 75.0);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn history_tombstones_block_stale_upserts_and_batch_reimports_even_after_newer_play() {
+        let (db, path) = test_db("history-tombstones").await;
+        let base = Utc::now();
+        let make_ep = |media_id: &str, kind: MediaKind, ep: u16, pct: f32, watched: bool, offset_secs: i64| WatchProgress {
+            media_id: media_id.into(),
+            kind,
+            title: "Tombstone Show".into(),
+            season: Some(1),
+            episode: Some(ep),
+            position_secs: f64::from(pct) * 10.0,
+            duration_secs: Some(1000.0),
+            percent: pct,
+            watched,
+            last_played: base + chrono::Duration::seconds(offset_secs),
+        };
+
+        db.upsert_watch_progress(&make_ep("series:300", MediaKind::Series, 1, 100.0, true, -600))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&make_ep("anime:300", MediaKind::Anime, 2, 50.0, false, -300))
+            .await
+            .unwrap();
+
+        let removed = db.remove_history("series:300").await.unwrap();
+        assert_eq!(removed.removed_rows, 2);
+
+        // Reopen DB to verify tombstone persistence in load_caches().
+        drop(db);
+        let db = VelvetDb::open(&path).await.unwrap();
+
+        // Stale single upserts (including between newest removed row and removal time) are blocked.
+        assert_eq!(
+            db.upsert_watch_progress(&make_ep("series:300", MediaKind::Series, 1, 100.0, true, -600))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.upsert_watch_progress(&make_ep("anime:300", MediaKind::Anime, 2, 75.0, false, -60))
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(db.series_watch_progress(300).await.unwrap().is_empty());
+
+        // Stale-only batch is completely blocked.
+        assert_eq!(
+            db.upsert_watch_progress_batch(&[
+                make_ep("series:300", MediaKind::Series, 1, 100.0, true, -600),
+                make_ep("anime:300", MediaKind::Anime, 2, 50.0, false, -300),
+            ])
+            .await
+            .unwrap(),
+            0
+        );
+        assert!(db.series_watch_progress(300).await.unwrap().is_empty());
+
+        // Mixed batch with newer play FIRST (+120s) and older row SECOND (-120s):
+        // newer play succeeds, older row stays blocked.
+        let changed = db
+            .upsert_watch_progress_batch(&[
+                make_ep("series:300", MediaKind::Series, 3, 25.0, false, 120),
+                make_ep("series:300", MediaKind::Series, 1, 100.0, true, -120),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(changed, 1);
+        let rows = db.series_watch_progress(300).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].episode, Some(3));
+
+        // Tombstone MUST persist across newer plays (and DB reopen) so a later
+        // re-run import cannot resurrect removed episodes E1–E2, while newer plays still succeed.
+        drop(db);
+        let db = VelvetDb::open(&path).await.unwrap();
+        assert_eq!(
+            db.upsert_watch_progress_batch(&[
+                make_ep("series:300", MediaKind::Series, 1, 100.0, true, -600),
+                make_ep("anime:300", MediaKind::Anime, 2, 50.0, false, -300),
+            ])
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.upsert_watch_progress(&make_ep("series:300", MediaKind::Series, 4, 40.0, false, 240))
+                .await
+                .unwrap(),
+            1
+        );
+        let rows = db.series_watch_progress(300).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].episode, Some(3));
+        assert_eq!(rows[1].episode, Some(4));
 
         let _ = std::fs::remove_file(path);
     }

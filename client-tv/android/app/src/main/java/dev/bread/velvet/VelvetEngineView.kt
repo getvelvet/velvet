@@ -91,6 +91,8 @@ interface EngineLink {
 
     fun setPlaybackTracksJson(json: String) = Unit
 
+    fun setHistoryActionJson(json: String) = Unit
+
     /** A trailer the engine asked for is over, and it was not the engine that stopped it. */
     fun notifyTrailerStopped()
 
@@ -321,6 +323,12 @@ class VelvetEngineView(
         if (json == playbackTracksJson) return
         playbackTracksJson = json
         playbackTracksDirty = true
+        scheduleRender()
+    }
+
+    /** Queued, not sticky: one-shot history action results must not replay on surface recreate. */
+    override fun setHistoryActionJson(json: String) {
+        ops.add { VelvetNativeBridge.nativeSetHistoryActionJson(json) }
         scheduleRender()
     }
 
