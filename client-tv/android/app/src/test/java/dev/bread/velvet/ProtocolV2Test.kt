@@ -184,5 +184,10 @@ class ProtocolV2Test {
         assertEquals(EngineCommand.ClearCache, parse("""{"cmd":"clear_cache"}"""))
         assertEquals(EngineCommand.ResetSettings, parse("""{"cmd":"reset_settings"}"""))
         assertEquals(EngineCommand.FetchPairing, parse("""{"cmd":"fetch_pairing"}"""))
+        assertEquals(EngineCommand.SelectSubtitle("off"), parse("""{"cmd":"select_subtitle","id":"off"}"""))
+        assertEquals(EngineCommand.SelectSubtitle("0:2"), parse("""{"cmd":"select_subtitle","id":"0:2"}"""))
+        assertNull(parse("""{"cmd":"select_subtitle"}"""))
+        assertEquals(EngineCommand.SelectAudio("1:0"), parse("""{"cmd":"select_audio","id":"1:0"}"""))
+        assertEquals(EngineCommand.FetchExternalSubtitles, parse("""{"cmd":"fetch_external_subtitles"}"""))
     }
 }

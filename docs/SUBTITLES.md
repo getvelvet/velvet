@@ -45,17 +45,26 @@ Subtitle preferences live under **Settings → Subtitles** in the TV UI, persist
   - Bitmap subtitles (PGS / VobSub) tinted with a subtle warm-ivory `ColorMatrixColorFilter` so bright white Blu-ray bitmaps don't sear HDR scenes.
 - **`As authored` (`as_authored`)** — Preserves the stream's own colors, styling spans, and authored positions unchanged (useful for heavily styled anime ASS/SSA signs).
 
-## Playback OSD Safe-Rect Coordination
+## Playback OSD & The Projectionist Rail
 
-Captions never collide with the playback scrub bar or modal overlays:
+Captions never collide with the playback scrub bar, Projectionist Rail, or modal overlays:
 
-- **Resting (`CaptionSafeRect.RESTING`):** `[0, 96, 1920, 980]` — captions sit comfortably above the bottom overscan margin.
-- **OSD open (`CaptionSafeRect.OSD_OPEN`):** `[0, 196, 1920, 868]` — when the playback HUD opens, the engine sends `caption_safe_rect` and `VelvetSubtitleView` smoothly animates captions upward above the transport bar (or snaps immediately when **Reduced motion** is enabled).
+- **Resting (`CaptionSafeRect.RESTING`):** `[0, 96, 1920, 980]` (or `1012` Low / `936` Raised) — captions sit comfortably above the bottom overscan margin.
+- **OSD open (`CaptionSafeRect.OSD_OPEN`):** `[0, 196, 1920, 868]` — when the playback HUD opens, the engine sends `caption_safe_rect` and `VelvetSubtitleView` smoothly animates captions upward above the transport bar (or snaps immediately when **Reduced motion** is enabled). The OSD control row is ordered `Pause | Subtitles <live> | Audio <live> | Sources | Stop` and hydrates live track labels from Media3 via `nativeSetPlaybackTracksJson`.
+- **The Projectionist Rail (right-edge `600 px` slide-over):** Pressing **OK** on `Subtitles` or `Audio` opens the right-edge Smoked Espresso rail (`Subtitles` · `Audio` · `Style`), leaving the left 69% of the movie completely undimmed while `caption_safe_rect` reflows live subtitles into `[48, 96, 1280, restingBottom]` so tracks and appearance settings can be auditioned in real time. `Off` is pinned at row 0 (auto-closes on OK); preferred-language tracks sit immediately beneath it; other languages tuck behind an expandable row (auto-expanded when no preferred-language track exists, alongside **Search online subtitles** and **Switch video source…**).
 - **Modal overlays (e.g. Source Picker):** When `hidden = true`, captions fade out cleanly behind the overlay and return when it closes.
+
+## External Online Subtitles & Language-Aware Selection
+
+- **Brain subtitle proxy:** `POST /api/v1/subtitles/search` queries OpenSubtitles v3 (resolving IMDb IDs from the local catalog / TMDb when needed), ranks matches by language & filename overlap, and registers validated upstream URLs under opaque SHA-256 tokens served via `GET /api/v1/subtitles/file/{token}.{ext}` (auto-decompressing gzip and normalizing UTF-16 / Windows-1252 / Latin-1 to clean UTF-8).
+- **Automatic fallback & on-demand search:** When a stream has zero supported embedded tracks in the viewer's preferred language, Android automatically fetches online sidecar subtitles from Brain and attaches them via `MediaItem.SubtitleConfiguration` while preserving playback position and audio selection. Viewers can also trigger **Search online subtitles** from the Projectionist Rail at any time.
+- **Language-aware ranking:** Stremio scrapers preserve language markers from multi-line descriptions and `velvet-brain` penalizes explicitly foreign-only encodes (`-650`) when the viewer prefers another language, preventing Optical S/PDIF audio scoring from preferring Chinese-only encodes over Western English releases.
 
 ## Implementation Files
 
+- [`client-tv/android/app/src/main/java/dev/bread/velvet/TrackCatalog.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/TrackCatalog.kt) — ISO 639-1/2(B/T) + script normalization, Media3 `codecs` format detection, smart Remux sorting/disambiguation, Latin-safe sanitization, and `PlaybackTracksJson` serialization.
 - [`client-tv/android/app/src/main/java/dev/bread/velvet/CaptionConfig.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/CaptionConfig.kt) — Enums (`CaptionStyle`, `CaptionSize`, `CaptionOpacity`, `CaptionPosition`, `StreamStyling`), `CaptionSafeRect`, and Projection Glass color/layout tokens.
 - [`client-tv/android/app/src/main/java/dev/bread/velvet/CaptionNormalizer.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/CaptionNormalizer.kt) — Semantic cue normalization, speaker-slot sampling, band resolution, and region merging.
 - [`client-tv/android/app/src/main/java/dev/bread/velvet/VelvetSubtitleView.kt`](../client-tv/android/app/src/main/java/dev/bread/velvet/VelvetSubtitleView.kt) — Native Canvas renderer, scrim/safe-rect animators, and bitmap ivory filter.
-- [`client-tv/android/README.md`](../client-tv/android/README.md#engine-contract) — `nativeSetSubtitleSettings`, `set_subtitle_settings`, and `caption_safe_rect` JNI contract.
+- [`crates/velvet-brain/src/subtitles.rs`](../crates/velvet-brain/src/subtitles.rs) — Brain OpenSubtitles v3 search and UTF-8 normalizing subtitle file proxy.
+- [`client-tv/android/README.md`](../client-tv/android/README.md#engine-contract) — `nativeSetSubtitleSettings`, `nativeSetPlaybackTracksJson`, `set_subtitle_settings`, `select_subtitle`, `select_audio`, `fetch_external_subtitles`, and `caption_safe_rect` JNI contract.

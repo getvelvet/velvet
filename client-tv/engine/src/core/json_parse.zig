@@ -587,3 +587,110 @@ pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) 
     }
     return patch;
 }
+
+/// Parses `PlaybackTracksJson` pushed from Android (`VelvetPlaybackController`) whenever
+/// tracks load, selection changes, or external subtitles arrive.
+pub fn parsePlaybackTracks(allocator: std.mem.Allocator, json_bytes: []const u8) !types.PlaybackTracksPayload {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidPlaybackTracksPayload;
+    const o = parsed.value.object;
+
+    const audio_label = try allocator.dupe(u8, getStrRaw(o, "audio_label"));
+    errdefer allocator.free(audio_label);
+    const subtitle_label = try allocator.dupe(u8, getStrRaw(o, "subtitle_label"));
+    errdefer allocator.free(subtitle_label);
+    const preferred_lang_label = try allocator.dupe(u8, getStr(o, "preferred_lang_label") orelse "English");
+    errdefer allocator.free(preferred_lang_label);
+    const external_message = try allocator.dupe(u8, getStrRaw(o, "external_message"));
+    errdefer allocator.free(external_message);
+
+    var sub_list = std.ArrayList(types.SubtitleTrackInfo).init(allocator);
+    errdefer {
+        for (sub_list.items) |*t| t.deinit(allocator);
+        sub_list.deinit();
+    }
+    if (o.get("subtitle_tracks")) |sv| {
+        if (sv == .array) {
+            for (sv.array.items) |item| {
+                if (item != .object) continue;
+                const to = item.object;
+                const id_raw = getStr(to, "id") orelse continue;
+                const id = try allocator.dupe(u8, id_raw);
+                errdefer allocator.free(id);
+                const label = try allocator.dupe(u8, getStr(to, "label") orelse "Unknown");
+                errdefer allocator.free(label);
+                const detail = try allocator.dupe(u8, getStrRaw(to, "detail"));
+                errdefer allocator.free(detail);
+                const format = try allocator.dupe(u8, getStrRaw(to, "format"));
+                errdefer allocator.free(format);
+                const lang = try allocator.dupe(u8, getStrRaw(to, "lang"));
+                errdefer allocator.free(lang);
+                const lang_name = try allocator.dupe(u8, getStrRaw(to, "lang_name"));
+                errdefer allocator.free(lang_name);
+                try sub_list.append(.{
+                    .id = id,
+                    .label = label,
+                    .detail = detail,
+                    .format = format,
+                    .lang = lang,
+                    .lang_name = lang_name,
+                    .preferred = getBoolOpt(to, "preferred") orelse false,
+                    .selected = getBoolOpt(to, "selected") orelse false,
+                    .forced = getBoolOpt(to, "forced") orelse false,
+                    .sdh = getBoolOpt(to, "sdh") orelse false,
+                    .external = getBoolOpt(to, "external") orelse false,
+                    .is_bitmap = getBoolOpt(to, "is_bitmap") orelse false,
+                });
+            }
+        }
+    }
+
+    var aud_list = std.ArrayList(types.AudioTrackInfo).init(allocator);
+    errdefer {
+        for (aud_list.items) |*t| t.deinit(allocator);
+        aud_list.deinit();
+    }
+    if (o.get("audio_tracks")) |av| {
+        if (av == .array) {
+            for (av.array.items) |item| {
+                if (item != .object) continue;
+                const to = item.object;
+                const id_raw = getStr(to, "id") orelse continue;
+                const id = try allocator.dupe(u8, id_raw);
+                errdefer allocator.free(id);
+                const label = try allocator.dupe(u8, getStr(to, "label") orelse "Unknown");
+                errdefer allocator.free(label);
+                const codec = try allocator.dupe(u8, getStrRaw(to, "codec"));
+                errdefer allocator.free(codec);
+                const detail = try allocator.dupe(u8, getStrRaw(to, "detail"));
+                errdefer allocator.free(detail);
+                const lang = try allocator.dupe(u8, getStrRaw(to, "lang"));
+                errdefer allocator.free(lang);
+                try aud_list.append(.{
+                    .id = id,
+                    .label = label,
+                    .codec = codec,
+                    .detail = detail,
+                    .lang = lang,
+                    .selected = getBoolOpt(to, "selected") orelse false,
+                });
+            }
+        }
+    }
+
+    const unsup = getU64(o, "unsupported_sub_count") orelse 0;
+    return .{
+        .audio_label = audio_label,
+        .subtitle_label = subtitle_label,
+        .text_disabled = getBoolOpt(o, "text_disabled") orelse false,
+        .active_is_bitmap = getBoolOpt(o, "active_is_bitmap") orelse false,
+        .unsupported_sub_count = @intCast(@min(unsup, 65535)),
+        .has_preferred_sub = getBoolOpt(o, "has_preferred_sub") orelse false,
+        .preferred_lang_label = preferred_lang_label,
+        .external_status = types.ExternalSubStatus.fromWire(getStrRaw(o, "external_status")),
+        .external_message = external_message,
+        .subtitle_tracks = try sub_list.toOwnedSlice(),
+        .audio_tracks = try aud_list.toOwnedSlice(),
+    };
+}

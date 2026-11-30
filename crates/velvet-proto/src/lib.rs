@@ -419,6 +419,10 @@ pub struct StreamResolveRequest {
     pub season: Option<u16>,
     pub episode: Option<u16>,
     pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_audio_lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_subtitle_lang: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,6 +430,43 @@ pub struct StreamResolveResponse {
     pub elapsed_ms: u64,
     pub auto_play: Option<StreamCandidate>,
     pub candidates: Vec<StreamCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleSearchRequest {
+    pub kind: MediaKind,
+    #[serde(default)]
+    pub imdb_id: Option<String>,
+    #[serde(default)]
+    pub tmdb_id: Option<u64>,
+    #[serde(default)]
+    pub season: Option<u16>,
+    #[serde(default)]
+    pub episode: Option<u16>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSubtitle {
+    pub id: String,
+    pub provider: String,
+    pub language: String,
+    pub language_name: String,
+    pub label: String,
+    pub format: String,
+    pub mime_type: String,
+    pub url: String,
+    pub hearing_impaired: bool,
+    pub forced: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleSearchResponse {
+    pub elapsed_ms: u64,
+    pub subtitles: Vec<ExternalSubtitle>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -528,6 +569,10 @@ pub struct NowPlayingState {
     pub duration_secs: f64,
     pub paused: bool,
     pub stream_badge: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_track: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_track: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

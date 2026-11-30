@@ -91,6 +91,7 @@ run_tier1() {
       --tests 'dev.bread.velvet.NavSoundTest' \
       --tests 'dev.bread.velvet.SelectPressTrackerTest' \
       --tests 'dev.bread.velvet.ProgressiveSeekTrackerTest' \
+      --tests 'dev.bread.velvet.TrackCatalogTest' \
       --tests 'dev.bread.velvet.DeviceProfilesTest' \
       --tests 'dev.bread.velvet.BrainDiscoveryTest' \
       --tests 'dev.bread.velvet.TelemetryProtocolTest' \

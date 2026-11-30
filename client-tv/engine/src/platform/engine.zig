@@ -195,6 +195,14 @@ pub const VelvetEngine = struct {
         self.frame_status |= 1;
     }
 
+    pub fn setPlaybackTracksJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setPlaybackTracksJson(json) catch |err| {
+            std.log.warn("Velvet setPlaybackTracksJson failed: {}", .{err});
+            return;
+        };
+        self.frame_status |= 1;
+    }
+
     pub fn pollNavSound(self: *VelvetEngine) i32 {
         return @intFromEnum(self.state.pollNavSound());
     }

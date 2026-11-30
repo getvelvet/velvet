@@ -5,6 +5,7 @@ package dev.bread.velvet
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.util.Log
 import android.view.Gravity
@@ -76,6 +77,9 @@ class VelvetPlaybackController(
     interface Listener {
         fun onPlaybackChanged()
 
+        /** Live audio/subtitle track inventory or active track changed. */
+        fun onTracksUpdated(catalog: TrackCatalog.BuiltCatalog) = Unit
+
         /** A feature is going away (stop, replace, end): last chance to save its position. */
         fun onMediaClosing(session: Session, positionSecs: Double, durationSecs: Double, ended: Boolean)
 
@@ -97,6 +101,15 @@ class VelvetPlaybackController(
     private var subtitleDefaultMode: SubtitleDefaultMode = SubtitleDefaultMode.ON
     private var subtitleLang: SubtitleLanguagePref = SubtitleLanguagePref.DEVICE_DEFAULT
     private var manualSubtitleOverride = false
+    private var tracksLoaded = false
+    private var currentMediaUrl: String? = null
+    private var currentMediaMimeType: String? = null
+    private var externalSubtitles: List<TrackCatalog.ExternalTrack> = emptyList()
+    private var externalStatus: String = "idle"
+    private var externalMessage: String = ""
+    private var attachedExternalIds: Set<String> = emptySet()
+    private var pendingSelectSubtitleId: String? = null
+    private var suppressStaleCuesUntilMs: Long = 0L
 
     /** Codecs, size, drops and the last failure of the feature, for `device_state`. */
     private val telemetry = PlaybackTelemetryTracker(audioOutput.wire)
@@ -137,7 +150,9 @@ class VelvetPlaybackController(
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             if (videoSize.width == 0 || videoSize.height == 0) return
-            videoFrame.setAspectRatio(videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height)
+            val ratio = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
+            videoFrame.setAspectRatio(ratio)
+            subtitles.setVideoAspectRatio(ratio)
             if (mode == Mode.MEDIA) telemetry.onVideoSize(videoSize.width, videoSize.height)
         }
 
@@ -147,14 +162,30 @@ class VelvetPlaybackController(
         }
 
         override fun onTracksChanged(tracks: Tracks) {
-            if (mode == Mode.MEDIA && subtitleDefaultMode == SubtitleDefaultMode.FORCED_ONLY && !manualSubtitleOverride) {
-                applyForcedOnlySelection(tracks)
+            if (mode != Mode.MEDIA) return
+            tracksLoaded = true
+            val pendingId = pendingSelectSubtitleId
+            if (pendingId != null && applyTrackSelectionById(tracks, pendingId)) {
+                pendingSelectSubtitleId = null
+            } else if (!manualSubtitleOverride) {
+                applyDefaultSubtitleSelection(tracks)
             }
+            val catalog = buildTrackCatalog(tracks)
+            logTracksLoaded(tracks, catalog)
+            listener.onTracksUpdated(catalog)
+            listener.onPlaybackChanged()
         }
 
         override fun onCues(cueGroup: CueGroup) {
-            // The subtitle layer is fullscreen, so a boxed trailer's cues would land on the UI.
-            subtitles.setCues(if (stageBox == null) cueGroup.cues else emptyList())
+            // Never paint captions over boxed trailers or fullscreen browse dwell trailers.
+            if (mode != Mode.MEDIA || stageBox != null) {
+                subtitles.setCues(emptyList())
+                return
+            }
+            if (android.os.SystemClock.elapsedRealtime() < suppressStaleCuesUntilMs && cueGroup.cues.isNotEmpty()) {
+                return
+            }
+            subtitles.setCues(cueGroup.cues)
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -286,46 +317,113 @@ class VelvetPlaybackController(
         seekTo(p.currentPosition / 1000.0 + deltaSecs)
     }
 
+    /** Current track catalog snapshot for the Zig Projectionist Rail and Web Remote. */
+    fun currentTrackCatalog(): TrackCatalog.BuiltCatalog {
+        val tracks = if (mode == Mode.MEDIA) player?.currentTracks ?: Tracks.EMPTY else Tracks.EMPTY
+        return buildTrackCatalog(tracks)
+    }
+
+    /** Updates external subtitle search state and optionally attaches & activates the top match. */
+    fun updateExternalSubtitles(
+        tracks: List<TrackCatalog.ExternalTrack>,
+        status: String,
+        message: String = "",
+        autoActivate: Boolean = false,
+    ) {
+        if (mode != Mode.MEDIA) return
+        externalSubtitles = tracks
+        externalStatus = status
+        externalMessage = message
+        if (autoActivate && !manualSubtitleOverride && tracks.isNotEmpty()) {
+            val top = tracks.first()
+            attachExternalSubtitles(activateId = "ext:${top.id}")
+            return
+        }
+        listener.onTracksUpdated(currentTrackCatalog())
+        listener.onPlaybackChanged()
+    }
+
+    /** Directly selects a subtitle track by catalog id (`"off"`, `"<group>:<idx>"`, or `"ext:<id>"`). */
+    fun selectSubtitle(id: String): String? {
+        val p = player?.takeIf { mode == Mode.MEDIA } ?: return null
+        if (id == "off") {
+            manualSubtitleOverride = true
+            pendingSelectSubtitleId = null
+            resetSubtitlesForTrackSwitch()
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
+            listener.onTracksUpdated(currentTrackCatalog())
+            listener.onPlaybackChanged()
+            return "Subtitles off"
+        }
+        if (id.startsWith("ext:")) {
+            manualSubtitleOverride = true
+            if (applyTrackSelectionById(p.currentTracks, id)) {
+                val label = currentTrackCatalog().subtitleLabel
+                listener.onTracksUpdated(currentTrackCatalog())
+                listener.onPlaybackChanged()
+                return "Subtitles: $label"
+            }
+            if (externalSubtitles.any { "ext:${it.id}" == id }) {
+                attachExternalSubtitles(activateId = id)
+                val chosen = externalSubtitles.firstOrNull { "ext:${it.id}" == id }
+                return "Subtitles: ${chosen?.languageName ?: "Online"}"
+            }
+            return null
+        }
+        if (applyTrackSelectionById(p.currentTracks, id)) {
+            manualSubtitleOverride = true
+            pendingSelectSubtitleId = null
+            val cat = currentTrackCatalog()
+            listener.onTracksUpdated(cat)
+            listener.onPlaybackChanged()
+            return "Subtitles: ${cat.subtitleLabel}"
+        }
+        return null
+    }
+
+    /** Directly selects an audio track by catalog id (`"<group>:<idx>"`). */
+    fun selectAudio(id: String): String? {
+        val p = player?.takeIf { mode == Mode.MEDIA } ?: return null
+        val (gIdx, tIdx) = parseGroupTrackId(id) ?: return null
+        val groups = p.currentTracks.groups
+        if (gIdx !in groups.indices) return null
+        val group = groups[gIdx]
+        if (group.type != C.TRACK_TYPE_AUDIO || tIdx !in 0 until group.length || !group.isTrackSupported(tIdx)) {
+            return null
+        }
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
+            .build()
+        val cat = currentTrackCatalog()
+        listener.onTracksUpdated(cat)
+        listener.onPlaybackChanged()
+        return "Audio: ${cat.audioLabel}"
+    }
+
     /** Selects the next playable audio track and describes it, or null if there is no choice. */
     fun cycleAudio(): String? {
         val p = player?.takeIf { mode == Mode.MEDIA } ?: return null
-        val tracks = supportedTracks(p.currentTracks, C.TRACK_TYPE_AUDIO)
-        if (tracks.size < 2) return null
-        val current = tracks.indexOfFirst { (group, index) -> group.isTrackSelected(index) }
-        val (group, index) = tracks[(current + 1) % tracks.size]
-        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
-            .build()
-        return "Audio: ${describeAudio(group.getTrackFormat(index))}"
+        val cat = currentTrackCatalog()
+        if (cat.audioTracks.size < 2) return null
+        val current = cat.audioTracks.indexOfFirst { it.selected }
+        val next = cat.audioTracks[(current + 1) % cat.audioTracks.size]
+        return selectAudio(next.id)
     }
 
-    /** Cycles off -> track 1 -> ... -> track n -> off. */
+    /** Cycles sorted subtitle catalog: off -> track 1 -> ... -> track n -> off. */
     fun cycleSubtitle(): String? {
         val p = player?.takeIf { mode == Mode.MEDIA } ?: return null
-        manualSubtitleOverride = true
-        val tracks = supportedTracks(p.currentTracks, C.TRACK_TYPE_TEXT)
-        if (tracks.isEmpty()) return "No subtitle tracks"
-        val textDisabled = C.TRACK_TYPE_TEXT in p.trackSelectionParameters.disabledTrackTypes
-        val current = if (textDisabled) {
-            -1
-        } else {
-            tracks.indexOfFirst { (group, index) -> group.isTrackSelected(index) }
-        }
+        val cat = currentTrackCatalog()
+        if (cat.subtitleTracks.isEmpty()) return "No subtitle tracks"
+        val current = if (cat.textDisabled) -1 else cat.subtitleTracks.indexOfFirst { it.selected }
         val next = current + 1
-        val builder = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
-        if (next == tracks.size) {
-            p.trackSelectionParameters = builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
-            subtitles.resetTrack()
-            return "Subtitles off"
+        if (next >= cat.subtitleTracks.size) {
+            return selectSubtitle("off")
         }
-        val (group, index) = tracks[next]
-        subtitles.resetTrack()
-        p.trackSelectionParameters = builder
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
-            .build()
-        val format = group.getTrackFormat(index)
-        return "Subtitles: ${format.label ?: languageName(format.language) ?: "Track ${next + 1}"}"
+        return selectSubtitle(cat.subtitleTracks[next].id)
     }
 
     /**
@@ -372,13 +470,31 @@ class VelvetPlaybackController(
         subtitleDefaultMode: SubtitleDefaultMode = this.subtitleDefaultMode,
         subtitleLang: SubtitleLanguagePref = this.subtitleLang,
     ) {
+        val audioChanged = audioOutput != this.audioOutput || audioLang != this.audioLang
+        val subChanged = subtitleDefaultMode != this.subtitleDefaultMode || subtitleLang != this.subtitleLang
         this.audioOutput = audioOutput
         telemetry.audioOutput = audioOutput.wire
         this.audioLang = audioLang
         this.subtitleDefaultMode = subtitleDefaultMode
         this.subtitleLang = subtitleLang
         val p = player ?: return
-        p.trackSelectionParameters = applyPreferenceParams(p.trackSelectionParameters.buildUpon()).build()
+        val builder = p.trackSelectionParameters.buildUpon()
+        if (audioChanged) builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+        if (subChanged) {
+            builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            manualSubtitleOverride = false
+            pendingSelectSubtitleId = null
+            resetSubtitlesForTrackSwitch()
+        }
+        p.trackSelectionParameters = applyPreferenceParams(builder, isTrailer = mode == Mode.TRAILER).build()
+        if (mode == Mode.MEDIA && subChanged && tracksLoaded) {
+            applyDefaultSubtitleSelection(p.currentTracks)
+            listener.onTracksUpdated(currentTrackCatalog())
+            listener.onPlaybackChanged()
+        } else if (mode == Mode.MEDIA && audioChanged && tracksLoaded) {
+            listener.onTracksUpdated(currentTrackCatalog())
+            listener.onPlaybackChanged()
+        }
     }
 
     private fun prepare(url: String, mimeType: String?, startPositionMs: Long, muted: Boolean) {
@@ -386,14 +502,24 @@ class VelvetPlaybackController(
             videoSurface.visibility = View.VISIBLE
         }
         val p = player ?: buildPlayer().also { player = it }
+        val isTrailer = mode == Mode.TRAILER
         videoVisible = false
+        tracksLoaded = false
         manualSubtitleOverride = false
+        pendingSelectSubtitleId = null
+        externalSubtitles = emptyList()
+        externalStatus = if (!isTrailer && session?.context != null) "idle" else "unavailable"
+        externalMessage = ""
+        attachedExternalIds = emptySet()
+        currentMediaUrl = if (isTrailer) null else url
+        currentMediaMimeType = if (isTrailer) null else mimeType
         subtitles.resetTrack()
         p.stop()
         p.clearMediaItems()
         // Track picks belong to the previous item; apply current audio & subtitle defaults.
         p.trackSelectionParameters = applyPreferenceParams(
             p.trackSelectionParameters.buildUpon().clearOverrides(),
+            isTrailer = isTrailer,
         ).build()
         // A silent preview must not take audio focus from whatever else is playing.
         p.setAudioAttributes(movieAudio, /* handleAudioFocus = */ !muted)
@@ -404,48 +530,311 @@ class VelvetPlaybackController(
         p.playWhenReady = true
     }
 
+    /**
+     * Attaches external sidecar subtitles to the active `MediaItem` via `SubtitleConfiguration`
+     * while preserving exact playback position, `playWhenReady`, and active audio override.
+     */
+    private fun attachExternalSubtitles(activateId: String) {
+        val p = player?.takeIf { mode == Mode.MEDIA } ?: return
+        val url = currentMediaUrl ?: return
+        val configs = externalSubtitles.mapNotNull { ext ->
+            val allowed = allowedUrl(ext.url) ?: return@mapNotNull null
+            MediaItem.SubtitleConfiguration.Builder(Uri.parse(allowed))
+                .setId("ext:${ext.id}")
+                .setMimeType(ext.mimeType)
+                .setLanguage(ext.language)
+                .setLabel(ext.label)
+                .setSelectionFlags(if (ext.forced) C.SELECTION_FLAG_FORCED else 0)
+                .setRoleFlags(if (ext.hearingImpaired) C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND else 0)
+                .build()
+        }
+        if (configs.isEmpty()) return
+
+        val resumePosMs = p.currentPosition.coerceAtLeast(0L)
+        val wasPlaying = p.playWhenReady
+        attachedExternalIds = configs.mapNotNull { it.id }.toSet()
+        pendingSelectSubtitleId = activateId
+        resetSubtitlesForTrackSwitch()
+
+        val item = MediaItem.Builder()
+            .setUri(url)
+            .apply { currentMediaMimeType?.let { setMimeType(it) } }
+            .setSubtitleConfigurations(configs)
+            .build()
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .build()
+        p.setMediaItem(item, resumePosMs)
+        p.prepare()
+        p.playWhenReady = wasPlaying
+    }
+
     private fun applyPreferenceParams(
         builder: androidx.media3.common.TrackSelectionParameters.Builder,
+        isTrailer: Boolean = false,
     ): androidx.media3.common.TrackSelectionParameters.Builder {
         val localeLang = Locale.getDefault().language
         val audioLangs = audioLang.preferredLanguages(localeLang)
         val textLangs = subtitleLang.preferredLanguages(localeLang)
+        if (audioLang == AudioLanguagePref.ORIGINAL) {
+            builder.setPreferredAudioMimeTypes()
+        } else {
+            builder.setPreferredAudioMimeTypes(*audioOutput.preferredAudioMimeTypes.toTypedArray())
+        }
+        // Always disable text for trailers (prevents captions over Browse UI) and start disabled
+        // for FORCED_ONLY until `onTracksChanged` selects a verified matching forced track.
+        val disableText = isTrailer ||
+            subtitleDefaultMode == SubtitleDefaultMode.OFF ||
+            subtitleDefaultMode == SubtitleDefaultMode.FORCED_ONLY
         builder
-            .setPreferredAudioMimeTypes(*audioOutput.preferredAudioMimeTypes.toTypedArray())
             .setPreferredAudioLanguages(*audioLangs)
             .setPreferredTextLanguages(*textLangs)
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, subtitleDefaultMode == SubtitleDefaultMode.OFF)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, disableText)
         return builder
     }
 
-    private fun applyForcedOnlySelection(tracks: Tracks) {
+    private fun applyDefaultSubtitleSelection(tracks: Tracks) {
         val p = player ?: return
-        val supported = supportedTracks(tracks, C.TRACK_TYPE_TEXT)
-        val forced = supported.filter { (group, idx) ->
-            val fmt = group.getTrackFormat(idx)
-            (fmt.selectionFlags and C.SELECTION_FLAG_FORCED) != 0
-        }
-        val params = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
-        if (forced.isEmpty()) {
+        if (subtitleDefaultMode == SubtitleDefaultMode.OFF) {
             if (C.TRACK_TYPE_TEXT !in p.trackSelectionParameters.disabledTrackTypes) {
-                p.trackSelectionParameters = params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
-                subtitles.resetTrack()
+                resetSubtitlesForTrackSwitch()
+                p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
             }
             return
         }
-        val preferredLangs = subtitleLang.preferredLanguages(Locale.getDefault().language)
-        val picked = preferredLangs.firstNotNullOfOrNull { lang ->
-            forced.firstOrNull { (group, idx) ->
-                group.getTrackFormat(idx).language?.startsWith(lang, ignoreCase = true) == true
+
+        val supported = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_TEXT)
+        val inputs = supported.mapIndexed { idx, (gIdx, group, tIdx) ->
+            toSubtitleInput(gIdx, group, tIdx, idx + 1)
+        }
+        val preferredLangs = subtitleLang.preferredLanguages(Locale.getDefault().language).toList()
+
+        val chosenIdx = when (subtitleDefaultMode) {
+            SubtitleDefaultMode.FORCED_ONLY -> TrackCatalog.pickBestForcedSubtitleIndex(inputs, preferredLangs)
+            SubtitleDefaultMode.ON -> TrackCatalog.pickBestDefaultSubtitleIndex(inputs, preferredLangs)
+            SubtitleDefaultMode.OFF -> null
+        }
+
+        val params = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        if (chosenIdx == null) {
+            // Never fall back to a wrong-language forced track; for ON with only non-preferred tracks,
+            // keep text off if external subtitles haven't arrived yet (avoiding unrequested foreign subs).
+            if (C.TRACK_TYPE_TEXT !in p.trackSelectionParameters.disabledTrackTypes) {
+                resetSubtitlesForTrackSwitch()
+                p.trackSelectionParameters = params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
             }
-        } ?: forced.first()
-        val (group, index) = picked
-        if (!group.isTrackSelected(index)) {
+            return
+        }
+
+        val (_, group, tIdx) = supported[chosenIdx]
+        val textDisabled = C.TRACK_TYPE_TEXT in p.trackSelectionParameters.disabledTrackTypes
+        if (textDisabled || !group.isTrackSelected(tIdx)) {
+            resetSubtitlesForTrackSwitch()
             p.trackSelectionParameters = params
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
                 .build()
         }
+    }
+
+    private fun applyTrackSelectionById(tracks: Tracks, id: String): Boolean {
+        val p = player ?: return false
+        val target: Pair<Tracks.Group, Int>? = if (id.startsWith("ext:")) {
+            tracks.groups
+                .filter { it.type == C.TRACK_TYPE_TEXT }
+                .firstNotNullOfOrNull { group ->
+                    (0 until group.length)
+                        .firstOrNull { group.isTrackSupported(it) && group.getTrackFormat(it).id == id }
+                        ?.let { group to it }
+                }
+        } else {
+            parseGroupTrackId(id)?.let { (gIdx, tIdx) ->
+                val group = tracks.groups.getOrNull(gIdx)
+                if (group != null && group.type == C.TRACK_TYPE_TEXT &&
+                    tIdx in 0 until group.length && group.isTrackSupported(tIdx)
+                ) {
+                    group to tIdx
+                } else {
+                    null
+                }
+            }
+        }
+        val (group, tIdx) = target ?: return false
+        resetSubtitlesForTrackSwitch()
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
+            .build()
+        return true
+    }
+
+    private fun resetSubtitlesForTrackSwitch() {
+        suppressStaleCuesUntilMs = android.os.SystemClock.elapsedRealtime() + 120L
+        subtitles.resetTrack()
+    }
+
+    private fun buildTrackCatalog(tracks: Tracks): TrackCatalog.BuiltCatalog {
+        val p = player
+        val textDisabled = p != null && C.TRACK_TYPE_TEXT in p.trackSelectionParameters.disabledTrackTypes
+        val localeLang = Locale.getDefault().language
+        val prefSubLangs = subtitleLang.preferredLanguages(localeLang).toList()
+        val prefAudioLangs = audioLang.preferredLanguages(localeLang).toList()
+
+        val supportedText = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_TEXT)
+        val totalTextCount = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.sumOf { it.length }
+        val unsupportedSubCount = (totalTextCount - supportedText.size).coerceAtLeast(0)
+
+        var embeddedCounter = 0
+        val subInputs = ArrayList<TrackCatalog.SubtitleInput>(supportedText.size + externalSubtitles.size)
+        val presentExtIds = HashSet<String>()
+        for ((gIdx, group, tIdx) in supportedText) {
+            val fmt = group.getTrackFormat(tIdx)
+            val fmtId = fmt.id
+            if (fmtId != null && fmtId.startsWith("ext:")) {
+                presentExtIds += fmtId
+                val extMeta = externalSubtitles.firstOrNull { "ext:${it.id}" == fmtId }
+                subInputs += TrackCatalog.SubtitleInput(
+                    id = fmtId,
+                    containerIndex = 0,
+                    rawLanguage = extMeta?.language ?: fmt.language,
+                    rawLabel = extMeta?.label ?: fmt.label,
+                    sampleMimeType = extMeta?.mimeType ?: fmt.sampleMimeType,
+                    codecs = fmt.codecs,
+                    forcedFlag = extMeta?.forced ?: ((fmt.selectionFlags and C.SELECTION_FLAG_FORCED) != 0),
+                    defaultFlag = false,
+                    captionRole = (fmt.roleFlags and C.ROLE_FLAG_CAPTION) != 0,
+                    sdhRole = extMeta?.hearingImpaired ?: ((fmt.roleFlags and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND) != 0),
+                    commentaryRole = false,
+                    selected = group.isTrackSelected(tIdx),
+                    external = true,
+                    provider = extMeta?.provider ?: "OpenSubtitles",
+                )
+            } else {
+                embeddedCounter++
+                subInputs += toSubtitleInput(gIdx, group, tIdx, embeddedCounter)
+            }
+        }
+        // Include fetched-but-not-yet-attached external subtitles so the viewer can pick any of them with one OK press.
+        for (ext in externalSubtitles) {
+            val extKey = "ext:${ext.id}"
+            if (extKey in presentExtIds) continue
+            subInputs += TrackCatalog.SubtitleInput(
+                id = extKey,
+                containerIndex = 0,
+                rawLanguage = ext.language,
+                rawLabel = ext.label,
+                sampleMimeType = ext.mimeType,
+                codecs = null,
+                forcedFlag = ext.forced,
+                defaultFlag = false,
+                captionRole = false,
+                sdhRole = ext.hearingImpaired,
+                commentaryRole = false,
+                selected = false,
+                external = true,
+                provider = ext.provider,
+            )
+        }
+
+        val supportedAudio = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_AUDIO)
+        val audioInputs = supportedAudio.mapIndexed { idx, (gIdx, group, tIdx) ->
+            val fmt = group.getTrackFormat(tIdx)
+            TrackCatalog.AudioInput(
+                id = "$gIdx:$tIdx",
+                containerIndex = idx + 1,
+                rawLanguage = fmt.language,
+                rawLabel = fmt.label,
+                sampleMimeType = fmt.sampleMimeType,
+                channelCount = fmt.channelCount,
+                defaultFlag = (fmt.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0,
+                commentaryRole = (fmt.roleFlags and C.ROLE_FLAG_COMMENTARY) != 0,
+                audioDescriptionRole = (fmt.roleFlags and C.ROLE_FLAG_DESCRIBES_VIDEO) != 0,
+                selected = group.isTrackSelected(tIdx),
+            )
+        }
+
+        return TrackCatalog.build(
+            subtitleInputs = subInputs,
+            audioInputs = audioInputs,
+            textDisabled = textDisabled,
+            unsupportedSubCount = unsupportedSubCount,
+            preferredSubLangs = prefSubLangs,
+            preferredAudioLangs = prefAudioLangs,
+            audioOutput = audioOutput,
+            tracksLoaded = tracksLoaded,
+            externalStatus = externalStatus,
+            externalMessage = externalMessage,
+        )
+    }
+
+    private fun toSubtitleInput(
+        gIdx: Int,
+        group: Tracks.Group,
+        tIdx: Int,
+        containerIndex: Int,
+    ): TrackCatalog.SubtitleInput {
+        val fmt = group.getTrackFormat(tIdx)
+        return TrackCatalog.SubtitleInput(
+            id = "$gIdx:$tIdx",
+            containerIndex = containerIndex,
+            rawLanguage = fmt.language,
+            rawLabel = fmt.label,
+            sampleMimeType = fmt.sampleMimeType,
+            codecs = fmt.codecs,
+            forcedFlag = (fmt.selectionFlags and C.SELECTION_FLAG_FORCED) != 0,
+            defaultFlag = (fmt.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0,
+            captionRole = (fmt.roleFlags and C.ROLE_FLAG_CAPTION) != 0,
+            sdhRole = (fmt.roleFlags and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND) != 0,
+            commentaryRole = (fmt.roleFlags and C.ROLE_FLAG_COMMENTARY) != 0,
+            selected = group.isTrackSelected(tIdx),
+        )
+    }
+
+    private fun supportedTracksWithGroupIndex(tracks: Tracks, type: Int): List<Triple<Int, Tracks.Group, Int>> {
+        val out = ArrayList<Triple<Int, Tracks.Group, Int>>()
+        tracks.groups.forEachIndexed { gIdx, group ->
+            if (group.type == type) {
+                for (tIdx in 0 until group.length) {
+                    if (group.isTrackSupported(tIdx)) {
+                        out += Triple(gIdx, group, tIdx)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun parseGroupTrackId(id: String): Pair<Int, Int>? {
+        val parts = id.split(':')
+        if (parts.size != 2) return null
+        val g = parts[0].toIntOrNull() ?: return null
+        val t = parts[1].toIntOrNull() ?: return null
+        return g to t
+    }
+
+    private fun logTracksLoaded(tracks: Tracks, catalog: TrackCatalog.BuiltCatalog) {
+        val textDetails = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
+            (0 until group.length).map { idx ->
+                val f = group.getTrackFormat(idx)
+                val (fmt, _) = TrackCatalog.subtitleFormat(f.sampleMimeType, f.codecs)
+                "${f.language ?: "und"}:${fmt.ifEmpty { f.sampleMimeType ?: "?" }}:${if (group.isTrackSupported(idx)) "ok" else "unsup"}"
+            }
+        }
+        VelvetStateLog.emit(
+            "tracks_loaded",
+            "media_id" to session?.context?.mediaId,
+            "audio_label" to catalog.audioLabel,
+            "subtitle_label" to catalog.subtitleLabel,
+            "sub_count" to catalog.subtitleTracks.size,
+            "unsupported_sub_count" to catalog.unsupportedSubCount,
+            "has_preferred_sub" to catalog.hasPreferredSub,
+            "raw_text_tracks" to textDetails.take(12).joinToString(","),
+        )
     }
 
     /** Moves the video into a trailer box, or back to fullscreen for null. */
@@ -516,6 +905,14 @@ class VelvetPlaybackController(
         // Leave IDLE before stop() so the callbacks it triggers see a closed controller.
         mode = Mode.IDLE
         videoVisible = false
+        tracksLoaded = false
+        currentMediaUrl = null
+        currentMediaMimeType = null
+        externalSubtitles = emptyList()
+        externalStatus = "idle"
+        externalMessage = ""
+        attachedExternalIds = emptySet()
+        pendingSelectSubtitleId = null
         trailerTitle = ""
         player?.run {
             stop()

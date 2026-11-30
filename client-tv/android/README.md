@@ -161,7 +161,7 @@ This is what the shell does at the JNI boundary. The C signatures alone don't pi
 
 `VelvetNativeBridge` is a Kotlin `object` without `@JvmStatic`, so each export is `Java_dev_bread_velvet_VelvetNativeBridge_<name>(JNIEnv*, jobject, ...)`.
 
-There are 22, and `ProtocolV2Test` checks the list against this table.
+There are 23, and `ProtocolV2Test` checks the list against this table.
 
 | Method | JNI signature |
 | --- | --- |
@@ -178,6 +178,7 @@ There are 22, and `ProtocolV2Test` checks the list against this table.
 | `nativeSetSubtitleSettings` | `(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V` |
 | `nativeSetNavSound` | `(Ljava/lang/String;)V` |
 | `nativeSetSettingsJson` | `(Ljava/lang/String;)V` |
+| `nativeSetPlaybackTracksJson` | `(Ljava/lang/String;)V` |
 | `nativePollNavSound` | `()I` |
 | `nativePollCommand` | `()Ljava/lang/String;` |
 | `nativeUploadTextureRgba` | `(Ljava/lang/String;II[B)V` |

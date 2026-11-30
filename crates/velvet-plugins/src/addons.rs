@@ -1404,6 +1404,76 @@ fn size_after(s: &str, marker: &str) -> Option<u64> {
     Some((n * mult) as u64)
 }
 
+fn lang_suffix(title_field: Option<&str>, desc_field: Option<&str>) -> String {
+    let mut meta_parts: Vec<String> = Vec::new();
+    if let Some(t) = title_field {
+        let lines: Vec<&str> = split_lines(t).collect();
+        if lines.len() > 1 {
+            meta_parts.push(lines[1..].join(" "));
+        }
+    }
+    if let Some(d) = desc_field {
+        if let Some(audio_line) = line_with(d, "🎙️") {
+            meta_parts.push(audio_line.to_string());
+        } else {
+            let lines: Vec<&str> = split_lines(d).collect();
+            if lines.len() > 1 {
+                meta_parts.push(lines[1..].join(" "));
+            }
+        }
+    }
+    if meta_parts.is_empty() {
+        return String::new();
+    }
+    let meta = meta_parts.join(" ");
+    let lower = meta.to_lowercase();
+    if lower.contains("multi audio") || lower.contains("dual audio") || meta.contains('🌐') {
+        return " [MULTI]".to_string();
+    }
+    let mut langs: Vec<&'static str> = Vec::new();
+    if meta.contains("🇬🇧") || meta.contains("🇺🇸") || meta.contains("🇦🇺") || meta.contains("🇨🇦") {
+        langs.push("en");
+    }
+    if meta.contains("🇨🇳") || meta.contains("🇹🇼") || meta.contains("🇭🇰") {
+        langs.push("zh");
+    }
+    if meta.contains("🇯🇵") {
+        langs.push("ja");
+    }
+    if meta.contains("🇰🇷") {
+        langs.push("ko");
+    }
+    if meta.contains("🇷🇺") {
+        langs.push("ru");
+    }
+    if meta.contains("🇫🇷") {
+        langs.push("fr");
+    }
+    if meta.contains("🇪🇸") || meta.contains("🇲🇽") {
+        langs.push("es");
+    }
+    if meta.contains("🇮🇹") {
+        langs.push("it");
+    }
+    if meta.contains("🇩🇪") {
+        langs.push("de");
+    }
+    if meta.contains("🇵🇹") || meta.contains("🇧🇷") {
+        langs.push("pt");
+    }
+    if meta.contains("🇵🇱") {
+        langs.push("pl");
+    }
+    if meta.contains("🇮🇳") {
+        langs.push("hi");
+    }
+    if langs.is_empty() {
+        String::new()
+    } else {
+        format!(" [LANG:{}]", langs.join(","))
+    }
+}
+
 fn tag_suffix(name: &str) -> String {
     let tags: Vec<&str> = split_lines(name).skip(1).collect();
     if tags.is_empty() { String::new() } else { format!(" [{}]", tags.join(" ")) }
@@ -1436,7 +1506,8 @@ fn describe(provider: &str, s: &WireStream) -> wit_types::RawStream {
     } else {
         None
     };
-    let title = release.unwrap_or_else(|| first_line(name).unwrap_or(provider).to_string()) + &tag_suffix(name);
+    let base_title = release.unwrap_or_else(|| first_line(name).unwrap_or(provider).to_string());
+    let title = base_title + &lang_suffix(title_field, desc_field) + &tag_suffix(name);
     wit_types::RawStream {
         provider: provider.to_string(),
         title,

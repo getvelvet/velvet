@@ -3631,6 +3631,7 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "flate2",
  "futures",
  "getrandom 0.4.3",
  "hex",

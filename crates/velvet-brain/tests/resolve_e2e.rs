@@ -171,6 +171,8 @@ async fn resolve_ranks_optical_cached_winner_and_play_returns_debrid_url() {
         season: None,
         episode: None,
         device_id: Some("fire-tv-e2e".into()),
+        preferred_audio_lang: None,
+        preferred_subtitle_lang: None,
     };
     let resolved: StreamResolveResponse = client
         .post(format!("{base}/api/v1/streams/resolve"))

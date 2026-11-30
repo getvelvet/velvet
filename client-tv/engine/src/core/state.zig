@@ -57,6 +57,54 @@ pub const SETTINGS_ROW_GAP: f32 = 10.0;
 pub const SETTINGS_LIST_HEIGHT: f32 = 696.0;
 pub const SETTINGS_MAX_ROWS: usize = 8;
 
+pub const RAIL_W: f32 = 600.0;
+pub const RAIL_LIST_HEIGHT: f32 = 776.0;
+pub const RAIL_ROW_H: f32 = 74.0;
+pub const RAIL_ROW_GAP: f32 = 8.0;
+pub const RAIL_ROW_PITCH: f32 = RAIL_ROW_H + RAIL_ROW_GAP;
+pub const RAIL_MAX_ROWS: usize = 128;
+
+pub const RailSubRow = union(enum) {
+    off,
+    track: usize,
+    toggle_other,
+    fetch_external,
+    switch_source,
+};
+
+pub const RailStyleRow = enum {
+    style,
+    opacity,
+    size,
+    position,
+    stream_styling,
+    speaker_sfx,
+
+    pub fn isTucked(self: RailStyleRow) bool {
+        return self == .opacity or self == .speaker_sfx;
+    }
+
+    pub fn label(self: RailStyleRow) []const u8 {
+        return switch (self) {
+            .style => "Style",
+            .opacity => "Plate opacity",
+            .size => "Size",
+            .position => "Position",
+            .stream_styling => "Stream styling",
+            .speaker_sfx => "Speaker & SFX",
+        };
+    }
+};
+
+pub const PlaybackRailState = struct {
+    open: bool = false,
+    slide: motion.Tween = motion.Tween.init(0.24, 0.18),
+    tab: types.PlaybackRailTab = .subtitles,
+    selected_idx: usize = 0,
+    scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
+    other_langs_expanded: bool = false,
+};
+
 pub const PairingAction = enum(usize) {
     refresh = 0,
     close = 1,
@@ -353,8 +401,9 @@ pub const AppState = struct {
     // Phone Pairing modal overlay
     pairing: PairingModalState = .{},
 
-    // Transparent Playback OSD
+    // Transparent Playback OSD + Projectionist Rail
     playback: types.PlaybackState = .{},
+    playback_rail: PlaybackRailState = .{},
     osd_alpha: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
     osd_dismissed_by_back: bool = false,
     osd_resume_pending: bool = false,
@@ -413,6 +462,7 @@ pub const AppState = struct {
         self.series.clear(self.allocator);
         self.source_picker.deinit(self.allocator);
         self.pairing.deinit(self.allocator);
+        self.playback.clearTracks(self.allocator);
         for (self.commands.items) |cmd| self.allocator.free(cmd);
         self.commands.deinit();
     }
@@ -525,17 +575,22 @@ pub const AppState = struct {
 
     fn syncCaptionSafeRect(self: *AppState) void {
         const modal = self.source_picker.open or self.drawer.open or self.pairing.open;
+        const rail = self.playback_rail.open;
         const osd = self.isOsdVisible();
         const code: u8 = if (!self.playback.active)
             0
         else if (modal)
             2
+        else if (rail)
+            3
         else if (osd)
             1
         else
             0;
-        const top: i32 = if (code == 0) 96 else 196;
-        const bottom: i32 = if (code == 0) self.subtitle_position.restingBottomPx() else 868;
+        const left: i32 = if (code == 3) 48 else 0;
+        const right: i32 = if (code == 3) 1280 else 1920;
+        const top: i32 = if (code == 0 or code == 3) 96 else 196;
+        const bottom: i32 = if (code == 0 or code == 3) self.subtitle_position.restingBottomPx() else 868;
         if (code == self.last_caption_safe_state and bottom == self.last_caption_safe_bottom) return;
         self.last_caption_safe_state = code;
         self.last_caption_safe_bottom = bottom;
@@ -545,15 +600,47 @@ pub const AppState = struct {
         var buf: [192]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":{d},\"right\":1920,\"bottom\":{d},\"osd_visible\":{s},\"hidden\":{s}}}",
+            "{{\"cmd\":\"caption_safe_rect\",\"left\":{d},\"top\":{d},\"right\":{d},\"bottom\":{d},\"osd_visible\":{s},\"hidden\":{s}}}",
             .{
+                left,
                 top,
+                right,
                 bottom,
                 if (osd_visible) "true" else "false",
                 if (hidden) "true" else "false",
             },
         ) catch return;
         self.pushCommand(msg);
+    }
+
+    pub fn setPlaybackTracksJson(self: *AppState, json_bytes: []const u8) !void {
+        var payload = try json_parse.parsePlaybackTracks(self.allocator, json_bytes);
+        errdefer payload.deinit(self.allocator);
+
+        self.playback.clearTracks(self.allocator);
+        self.playback.setAudioLabel(payload.audio_label);
+        self.playback.setSubtitleLabel(payload.subtitle_label);
+        self.playback.setPreferredLangLabel(payload.preferred_lang_label);
+        self.playback.setExternalMessage(payload.external_message);
+        self.playback.tracks_hydrated = true;
+        self.playback.text_disabled = payload.text_disabled;
+        self.playback.active_is_bitmap = payload.active_is_bitmap;
+        self.playback.unsupported_sub_count = payload.unsupported_sub_count;
+        self.playback.has_preferred_sub = payload.has_preferred_sub;
+        self.playback.external_status = payload.external_status;
+
+        // Transfer ownership of slices directly into PlaybackState, freeing only top-level scratch strings.
+        self.playback.subtitle_tracks = payload.subtitle_tracks;
+        self.playback.audio_tracks = payload.audio_tracks;
+        self.allocator.free(payload.audio_label);
+        self.allocator.free(payload.subtitle_label);
+        self.allocator.free(payload.preferred_lang_label);
+        self.allocator.free(payload.external_message);
+
+        if (!self.playback.has_preferred_sub and self.playback.subtitle_tracks.len > 0) {
+            self.playback_rail.other_langs_expanded = true;
+        }
+        self.clampPlaybackRailSelection();
     }
 
     // =============================================================================
@@ -925,17 +1012,24 @@ pub const AppState = struct {
             if (!was_active) {
                 self.playback.clearSkip();
                 self.playback.osd_control = .scrub;
+                self.playback_rail.open = false;
+                self.playback_rail.slide.set(false, true);
+                self.playback_rail.other_langs_expanded = false;
                 self.osd_dismissed_by_back = false;
                 self.osd_resume_pending = false;
                 self.osd_resume_pending_secs = 0.0;
-                if (self.focus_zone != .playback_osd and self.focus_zone != .source_picker) {
+                if (self.focus_zone != .playback_osd and
+                    self.focus_zone != .playback_rail_tabs and
+                    self.focus_zone != .playback_rail_list and
+                    self.focus_zone != .source_picker)
+                {
                     self.playback_return_zone = self.focus_zone;
                 }
             }
-            if (!was_active or (!suppress_wake and self.playback.paused != was_paused)) {
+            if (!self.playback_rail.open and (!was_active or (!suppress_wake and self.playback.paused != was_paused))) {
                 self.wakeOsd();
             }
-            if (!self.source_picker.open) {
+            if (!self.source_picker.open and !self.playback_rail.open) {
                 self.focus_zone = .playback_osd;
             }
         } else {
@@ -957,6 +1051,10 @@ pub const AppState = struct {
                 self.playback.clearSkip();
                 self.playback.osd_timer = 0.0;
                 self.playback.osd_control = .scrub;
+                self.playback.clearTracks(self.allocator);
+                self.playback_rail.open = false;
+                self.playback_rail.slide.set(false, true);
+                self.playback_rail.other_langs_expanded = false;
                 self.osd_dismissed_by_back = false;
                 self.osd_resume_pending = false;
                 self.osd_resume_pending_secs = 0.0;
@@ -1012,6 +1110,10 @@ pub const AppState = struct {
         self.playback.paused = false;
         self.playback.osd_timer = 0.0;
         self.playback.osd_control = .scrub;
+        self.playback.clearTracks(self.allocator);
+        self.playback_rail.open = false;
+        self.playback_rail.slide.set(false, true);
+        self.playback_rail.other_langs_expanded = false;
         self.osd_dismissed_by_back = false;
         self.osd_resume_pending = false;
         self.osd_resume_pending_secs = 0.0;
@@ -1380,6 +1482,7 @@ pub const AppState = struct {
     /// applies progressive tap-to-skip (on taps) or continuous hold-to-scrub (on repeats).
     pub fn onSeekInput(self: *AppState, dir: i8, is_repeat: bool) void {
         if (dir == 0 or !self.playback.active or self.source_picker.open or self.pairing.open) return;
+        if (self.playback_rail.open) self.closePlaybackRail();
         const step_dir: i8 = if (dir < 0) -1 else 1;
         self.wakeOsd();
         self.playback.osd_control = .scrub;
@@ -1405,7 +1508,11 @@ pub const AppState = struct {
             return;
         }
         if (self.playback.active) {
-            self.handlePlaybackOsdDpad(action, is_repeat);
+            if (self.playback_rail.open) {
+                self.handlePlaybackRailDpad(action);
+            } else {
+                self.handlePlaybackOsdDpad(action, is_repeat);
+            }
             return;
         }
         if (self.drawer.open) {
@@ -1429,6 +1536,7 @@ pub const AppState = struct {
             .source_picker => self.handleSourcePickerDpad(action),
             .pairing_modal => self.handlePairingModalDpad(action),
             .playback_osd => self.handlePlaybackOsdDpad(action, is_repeat),
+            .playback_rail_tabs, .playback_rail_list => self.handlePlaybackRailDpad(action),
         }
     }
 
@@ -1443,6 +1551,10 @@ pub const AppState = struct {
             self.playback.paused = false;
             self.playback.osd_timer = 0.0;
             self.playback.osd_control = .scrub;
+            self.playback.clearTracks(self.allocator);
+            self.playback_rail.open = false;
+            self.playback_rail.slide.set(false, true);
+            self.playback_rail.other_langs_expanded = false;
             self.osd_dismissed_by_back = false;
             self.osd_resume_pending = false;
             self.osd_resume_pending_secs = 0.0;
@@ -2691,10 +2803,10 @@ pub const AppState = struct {
                         self.playback.paused = !self.playback.paused;
                         self.pushCommand("{\"cmd\":\"playback_toggle\"}");
                     },
-                    .stop => self.stopPlayback(),
-                    .audio => self.pushCommand("{\"cmd\":\"cycle_audio\"}"),
-                    .subtitles => self.pushCommand("{\"cmd\":\"cycle_subtitle\"}"),
+                    .subtitles => self.openPlaybackRail(.subtitles),
+                    .audio => self.openPlaybackRail(.audio),
                     .sources => self.openSourcePickerForPlayback(),
+                    .stop => self.stopPlayback(),
                 }
             },
             .long_select => {
@@ -2704,6 +2816,412 @@ pub const AppState = struct {
             else => {},
         }
         self.syncCaptionSafeRect();
+    }
+
+    // =========================================================================
+    // The Projectionist Rail (right-edge 600px in-playback panel)
+    // =========================================================================
+
+    pub fn playbackRailT(self: *const AppState) f32 {
+        return self.playback_rail.slide.eased();
+    }
+
+    pub fn railPreferredSubCount(self: *const AppState) usize {
+        var n: usize = 0;
+        for (self.playback.subtitle_tracks) |t| {
+            if (t.preferred) n += 1;
+        }
+        return n;
+    }
+
+    pub fn railOtherSubCount(self: *const AppState) usize {
+        var n: usize = 0;
+        for (self.playback.subtitle_tracks) |t| {
+            if (!t.preferred) n += 1;
+        }
+        return n;
+    }
+
+    pub fn railSubtitleRows(self: *const AppState, buf: *[RAIL_MAX_ROWS]RailSubRow) []const RailSubRow {
+        var n: usize = 0;
+        const tracks = self.playback.subtitle_tracks;
+        const pref_count = self.railPreferredSubCount();
+        const other_count = self.railOtherSubCount();
+
+        if (tracks.len > 0) {
+            buf[n] = .off;
+            n += 1;
+            for (tracks, 0..) |t, i| {
+                if (t.preferred and n < RAIL_MAX_ROWS) {
+                    buf[n] = .{ .track = i };
+                    n += 1;
+                }
+            }
+            if (pref_count > 0) {
+                if (other_count > 0 and n < RAIL_MAX_ROWS) {
+                    buf[n] = .toggle_other;
+                    n += 1;
+                    if (self.playback_rail.other_langs_expanded) {
+                        for (tracks, 0..) |t, i| {
+                            if (!t.preferred and n < RAIL_MAX_ROWS) {
+                                buf[n] = .{ .track = i };
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Zero preferred-language tracks (e.g. Chinese-only release): show all languages immediately.
+                for (tracks, 0..) |_, i| {
+                    if (n < RAIL_MAX_ROWS) {
+                        buf[n] = .{ .track = i };
+                        n += 1;
+                    }
+                }
+            }
+            if (self.playback.external_status != .unavailable and n < RAIL_MAX_ROWS) {
+                buf[n] = .fetch_external;
+                n += 1;
+            }
+            if (pref_count == 0 and n < RAIL_MAX_ROWS) {
+                buf[n] = .switch_source;
+                n += 1;
+            }
+        } else {
+            if (self.playback.external_status != .unavailable and n < RAIL_MAX_ROWS) {
+                buf[n] = .fetch_external;
+                n += 1;
+            }
+            if (n < RAIL_MAX_ROWS) {
+                buf[n] = .switch_source;
+                n += 1;
+            }
+        }
+        return buf[0..n];
+    }
+
+    pub fn railAudioRowCount(self: *const AppState) usize {
+        return self.playback.audio_tracks.len + 1; // +1 for "Switch video source…"
+    }
+
+    pub fn railStyleRows(self: *const AppState, buf: *[6]RailStyleRow) []const RailStyleRow {
+        var n: usize = 0;
+        buf[n] = .style;
+        n += 1;
+        if (self.subtitle_style == .glass) {
+            buf[n] = .opacity;
+            n += 1;
+        }
+        buf[n] = .size;
+        n += 1;
+        buf[n] = .position;
+        n += 1;
+        buf[n] = .stream_styling;
+        n += 1;
+        if (self.stream_styling == .velvet) {
+            buf[n] = .speaker_sfx;
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    pub fn openPlaybackRail(self: *AppState, tab: types.PlaybackRailTab) void {
+        self.commitPendingSkip(false);
+        self.playback_rail.open = true;
+        self.playback_rail.tab = tab;
+        self.playback_rail.slide.set(true, self.reduced_motion);
+        // Hide bottom OSD so the movie stays clean while the right rail is open.
+        self.playback.osd_timer = 0.0;
+        self.osd_alpha.setTarget(0.0, self.reduced_motion);
+        self.focus_zone = .playback_rail_list;
+
+        if (tab == .subtitles) {
+            // Auto-expand Other languages if the active track lives there or if no preferred track exists.
+            var active_in_other = false;
+            for (self.playback.subtitle_tracks) |t| {
+                if (t.selected and !t.preferred) active_in_other = true;
+            }
+            self.playback_rail.other_langs_expanded = active_in_other or
+                (self.railPreferredSubCount() == 0 and self.playback.subtitle_tracks.len > 0);
+        }
+
+        self.focusActiveRailRow();
+        self.playback_rail.scroll_y.snap(self.playback_rail.scroll_y.target);
+        self.syncCaptionSafeRect();
+    }
+
+    pub fn closePlaybackRail(self: *AppState) void {
+        if (!self.playback_rail.open) return;
+        self.playback_rail.open = false;
+        self.playback_rail.slide.set(false, self.reduced_motion);
+        self.playback.osd_control = .scrub;
+        self.playback.osd_timer = 0.0;
+        self.osd_alpha.setTarget(0.0, self.reduced_motion);
+        if (self.playback.active) {
+            self.focus_zone = .playback_osd;
+        }
+        self.syncCaptionSafeRect();
+    }
+
+    fn focusActiveRailRow(self: *AppState) void {
+        switch (self.playback_rail.tab) {
+            .subtitles => {
+                var rows_buf: [RAIL_MAX_ROWS]RailSubRow = undefined;
+                const rows = self.railSubtitleRows(&rows_buf);
+                self.playback_rail.selected_idx = 0;
+                if (!self.playback.text_disabled) {
+                    for (rows, 0..) |row, idx| {
+                        switch (row) {
+                            .track => |ti| {
+                                if (self.playback.subtitle_tracks[ti].selected) {
+                                    self.playback_rail.selected_idx = idx;
+                                    break;
+                                }
+                            },
+                            else => {},
+                        }
+                    }
+                }
+            },
+            .audio => {
+                self.playback_rail.selected_idx = 0;
+                for (self.playback.audio_tracks, 0..) |t, i| {
+                    if (t.selected) {
+                        self.playback_rail.selected_idx = i;
+                        break;
+                    }
+                }
+            },
+            .style => {
+                self.playback_rail.selected_idx = 0;
+            },
+        }
+        self.updatePlaybackRailScroll();
+    }
+
+    fn railCurrentRowCount(self: *const AppState) usize {
+        return switch (self.playback_rail.tab) {
+            .subtitles => blk: {
+                var buf: [RAIL_MAX_ROWS]RailSubRow = undefined;
+                break :blk self.railSubtitleRows(&buf).len;
+            },
+            .audio => self.railAudioRowCount(),
+            .style => blk: {
+                var buf: [6]RailStyleRow = undefined;
+                break :blk self.railStyleRows(&buf).len;
+            },
+        };
+    }
+
+    fn clampPlaybackRailSelection(self: *AppState) void {
+        const count = self.railCurrentRowCount();
+        if (count == 0) {
+            self.playback_rail.selected_idx = 0;
+        } else if (self.playback_rail.selected_idx >= count) {
+            self.playback_rail.selected_idx = count - 1;
+        }
+        self.updatePlaybackRailScroll();
+    }
+
+    fn updatePlaybackRailScroll(self: *AppState) void {
+        const count = self.railCurrentRowCount();
+        if (count == 0) {
+            self.playback_rail.scroll_y.setTarget(0.0, self.reduced_motion);
+            return;
+        }
+        const idx = @min(self.playback_rail.selected_idx, count - 1);
+        const total_h = @as(f32, @floatFromInt(count)) * RAIL_ROW_PITCH + 88.0;
+        const max_scroll = @max(0.0, total_h - RAIL_LIST_HEIGHT);
+        const row_top = @as(f32, @floatFromInt(idx)) * RAIL_ROW_PITCH;
+        const row_bot = row_top + RAIL_ROW_H + 36.0;
+        var target = self.playback_rail.scroll_y.target;
+        if (row_top < target) target = row_top;
+        if (row_bot > target + RAIL_LIST_HEIGHT) target = row_bot - RAIL_LIST_HEIGHT;
+        self.playback_rail.scroll_y.setTarget(std.math.clamp(target, 0.0, max_scroll), self.reduced_motion);
+    }
+
+    fn handlePlaybackRailDpad(self: *AppState, action: types.DpadAction) void {
+        if (action == .back) {
+            self.closePlaybackRail();
+            return;
+        }
+        if (action == .play_pause) {
+            self.playback.paused = !self.playback.paused;
+            self.pushCommand("{\"cmd\":\"playback_toggle\"}");
+            return;
+        }
+
+        if (self.focus_zone == .playback_rail_tabs) {
+            switch (action) {
+                .left => {
+                    const idx = @intFromEnum(self.playback_rail.tab);
+                    if (idx > 0) {
+                        self.playback_rail.tab = @enumFromInt(idx - 1);
+                        self.focusActiveRailRow();
+                    } else {
+                        self.closePlaybackRail();
+                    }
+                },
+                .right => {
+                    const idx = @intFromEnum(self.playback_rail.tab);
+                    if (idx + 1 < types.PlaybackRailTab.count) {
+                        self.playback_rail.tab = @enumFromInt(idx + 1);
+                        self.focusActiveRailRow();
+                    }
+                },
+                .down, .select => {
+                    self.focus_zone = .playback_rail_list;
+                    self.clampPlaybackRailSelection();
+                },
+                else => {},
+            }
+            return;
+        }
+
+        // Inside `.playback_rail_list`
+        const count = self.railCurrentRowCount();
+        switch (action) {
+            .up => {
+                if (self.playback_rail.selected_idx > 0) {
+                    self.playback_rail.selected_idx -= 1;
+                    self.updatePlaybackRailScroll();
+                } else {
+                    self.focus_zone = .playback_rail_tabs;
+                }
+            },
+            .down => {
+                if (count > 0 and self.playback_rail.selected_idx + 1 < count) {
+                    self.playback_rail.selected_idx += 1;
+                    self.updatePlaybackRailScroll();
+                }
+            },
+            .left => self.closePlaybackRail(),
+            .right => {
+                if (self.playback_rail.tab == .style) {
+                    self.activateRailStyleRow();
+                }
+            },
+            .select => self.activatePlaybackRailRow(),
+            .long_select => {
+                self.closePlaybackRail();
+                self.openSourcePickerForPlayback();
+            },
+            else => {},
+        }
+    }
+
+    fn activatePlaybackRailRow(self: *AppState) void {
+        switch (self.playback_rail.tab) {
+            .subtitles => {
+                var buf: [RAIL_MAX_ROWS]RailSubRow = undefined;
+                const rows = self.railSubtitleRows(&buf);
+                if (self.playback_rail.selected_idx >= rows.len) return;
+                switch (rows[self.playback_rail.selected_idx]) {
+                    .off => {
+                        self.playback.text_disabled = true;
+                        self.playback.active_is_bitmap = false;
+                        for (self.playback.subtitle_tracks) |*t| t.selected = false;
+                        self.playback.setSubtitleLabel("Off");
+                        self.emitSelectSubtitle("off");
+                        // Nobody needs to audition "no subtitles": auto-close immediately.
+                        self.closePlaybackRail();
+                    },
+                    .track => |ti| {
+                        const track = &self.playback.subtitle_tracks[ti];
+                        if (track.selected and !self.playback.text_disabled) {
+                            // Already active: OK confirms & closes the rail.
+                            self.closePlaybackRail();
+                            return;
+                        }
+                        self.playback.text_disabled = false;
+                        self.playback.active_is_bitmap = track.is_bitmap;
+                        for (self.playback.subtitle_tracks, 0..) |*t, idx| {
+                            t.selected = (idx == ti);
+                        }
+                        self.playback.setSubtitleLabel(track.label);
+                        self.emitSelectSubtitle(track.id);
+                        // Keep Rail open so the viewer sees live captions on the unobstructed left stage.
+                    },
+                    .toggle_other => {
+                        self.playback_rail.other_langs_expanded = !self.playback_rail.other_langs_expanded;
+                        self.clampPlaybackRailSelection();
+                    },
+                    .fetch_external => {
+                        if (self.playback.external_status != .loading) {
+                            self.playback.external_status = .loading;
+                            self.playback.setExternalMessage("Searching online subtitles…");
+                            self.pushCommand("{\"cmd\":\"fetch_external_subtitles\"}");
+                        }
+                    },
+                    .switch_source => {
+                        self.closePlaybackRail();
+                        self.openSourcePickerForPlayback();
+                    },
+                }
+            },
+            .audio => {
+                const idx = self.playback_rail.selected_idx;
+                if (idx >= self.playback.audio_tracks.len) {
+                    self.closePlaybackRail();
+                    self.openSourcePickerForPlayback();
+                    return;
+                }
+                const track = &self.playback.audio_tracks[idx];
+                if (track.selected) {
+                    self.closePlaybackRail();
+                    return;
+                }
+                for (self.playback.audio_tracks, 0..) |*t, i| {
+                    t.selected = (i == idx);
+                }
+                if (track.codec.len > 0) {
+                    var label_buf: [96]u8 = undefined;
+                    const combined = std.fmt.bufPrint(&label_buf, "{s} · {s}", .{ track.label, track.codec }) catch track.label;
+                    self.playback.setAudioLabel(combined);
+                } else {
+                    self.playback.setAudioLabel(track.label);
+                }
+                self.emitSelectAudio(track.id);
+            },
+            .style => self.activateRailStyleRow(),
+        }
+    }
+
+    fn activateRailStyleRow(self: *AppState) void {
+        var buf: [6]RailStyleRow = undefined;
+        const rows = self.railStyleRows(&buf);
+        if (self.playback_rail.selected_idx >= rows.len) return;
+        switch (rows[self.playback_rail.selected_idx]) {
+            .style => self.subtitle_style = self.subtitle_style.next(),
+            .opacity => self.subtitle_opacity = self.subtitle_opacity.next(),
+            .size => self.subtitle_size = self.subtitle_size.next(),
+            .position => self.subtitle_position = self.subtitle_position.next(),
+            .stream_styling => self.stream_styling = self.stream_styling.next(),
+            .speaker_sfx => self.speaker_sfx_styling = !self.speaker_sfx_styling,
+        }
+        self.emitSubtitleSettings();
+        self.clampPlaybackRailSelection();
+        self.syncCaptionSafeRect();
+    }
+
+    fn emitSelectSubtitle(self: *AppState, id: []const u8) void {
+        var buf: [256]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"select_subtitle\",\"id\":") catch return;
+        std.json.encodeJsonString(id, .{}, w) catch return;
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
+    }
+
+    fn emitSelectAudio(self: *AppState, id: []const u8) void {
+        var buf: [256]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"select_audio\",\"id\":") catch return;
+        std.json.encodeJsonString(id, .{}, w) catch return;
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
     }
 
     pub fn lastPlayMediaId(self: *const AppState) []const u8 {
@@ -2968,6 +3486,8 @@ pub const AppState = struct {
         }
         self.pairing.overlay_alpha.step(dt, self.reduced_motion);
         self.osd_alpha.step(dt, self.reduced_motion);
+        self.playback_rail.slide.step(dt, self.reduced_motion);
+        self.playback_rail.scroll_y.step(dt, self.reduced_motion);
 
         // Request deadlines: dropped network replies never deadlock paging, seasons, pairing or the trailer stage.
         if (self.feed_loading) {
@@ -3047,15 +3567,17 @@ pub const AppState = struct {
             if (self.playback.seek_settle_secs > 0.0) {
                 self.playback.seek_settle_secs = @max(0.0, self.playback.seek_settle_secs - dt);
             }
-            if (!self.playback.paused and self.playback.osd_timer > 0.0) {
-                self.playback.osd_timer -= dt;
-                if (self.playback.osd_timer <= 0.0) {
-                    self.playback.osd_timer = 0.0;
-                    self.playback.osd_control = .scrub;
-                    self.osd_alpha.setTarget(0.0, self.reduced_motion);
+            if (!self.playback_rail.open) {
+                if (!self.playback.paused and self.playback.osd_timer > 0.0) {
+                    self.playback.osd_timer -= dt;
+                    if (self.playback.osd_timer <= 0.0) {
+                        self.playback.osd_timer = 0.0;
+                        self.playback.osd_control = .scrub;
+                        self.osd_alpha.setTarget(0.0, self.reduced_motion);
+                    }
+                } else if (self.playback.paused) {
+                    self.osd_alpha.setTarget(1.0, self.reduced_motion);
                 }
-            } else if (self.playback.paused) {
-                self.osd_alpha.setTarget(1.0, self.reduced_motion);
             }
         }
         self.syncCaptionSafeRect();
@@ -3063,6 +3585,8 @@ pub const AppState = struct {
 
     pub fn transparentPlayback(self: *const AppState) bool {
         return self.playback.active and self.osd_alpha.value <= 0.01 and
+            !self.playback.skip_active and self.playback.skip_linger_secs <= 0.0 and
+            !self.playback_rail.open and self.playback_rail.slide.progress <= 0.01 and
             !self.source_picker.open and self.source_picker.overlay_alpha.value <= 0.02 and
             !self.pairing.open and self.pairing.overlay_alpha.value <= 0.02;
     }
@@ -3079,8 +3603,10 @@ pub const AppState = struct {
         if (self.playback.active) {
             return self.playback.skip_active or self.playback.skip_linger_secs > 0.0 or
                 self.playback.seek_settle_secs > 0.0 or
-                (!self.playback.paused and self.playback.osd_timer > 0.0) or
-                (!self.osd_alpha.isSettled() and (self.osd_alpha.value > 0.01 or self.osd_alpha.target > 0.01));
+                (!self.playback_rail.open and !self.playback.paused and self.playback.osd_timer > 0.0) or
+                (!self.osd_alpha.isSettled() and (self.osd_alpha.value > 0.01 or self.osd_alpha.target > 0.01)) or
+                !self.playback_rail.slide.isSettled() or
+                !self.playback_rail.scroll_y.isSettled();
         }
 
         if (!self.drawer.isSettled() or !self.palette.focus.isSettled() or !self.palette.ambient.isSettled() or

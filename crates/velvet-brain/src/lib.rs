@@ -10,6 +10,7 @@ pub mod providers;
 pub mod remote;
 pub mod series;
 pub mod setup;
+pub mod subtitles;
 mod tickets;
 pub mod trailer;
 
@@ -34,7 +35,8 @@ use velvet_plugins::{AddonSecret, KNOWN_SLOTS, MAX_ADDONS, PluginHost, SecretCon
 use velvet_proto::{
     AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, HomeRail, HomeSnapshot,
     MediaItem, MediaKind, PairingInfo, RemoteEvent, ResolveTrace, StreamCandidate,
-    StreamResolveRequest, StreamResolveResponse, WatchProgress,
+    StreamResolveRequest, StreamResolveResponse, SubtitleSearchRequest, SubtitleSearchResponse,
+    WatchProgress,
 };
 
 pub struct BrainState {
@@ -52,6 +54,7 @@ pub struct BrainState {
     pub http: reqwest::Client,
     /// Public-IP-only client with per-hop redirect validation for artwork.
     pub artwork_http: reqwest::Client,
+    pub subtitles: Arc<subtitles::SubtitleService>,
     pub started: Instant,
     brain_id: String,
     admin_token: String,
@@ -273,6 +276,7 @@ impl BrainState {
             .build()
             .context("failed to build HTTP client")?;
         let artwork_http = public_artwork_client()?;
+        let subtitles = Arc::new(subtitles::SubtitleService::new()?);
         let provider_http = providers::client()?;
         let admin_token = setup::new_token()?
             .iter()
@@ -303,6 +307,7 @@ impl BrainState {
             hub: RemoteHub::default(),
             http,
             artwork_http,
+            subtitles,
             started: Instant::now(),
             brain_id,
             admin_token,
@@ -1313,11 +1318,16 @@ impl BrainState {
             }
         }
         velvet_ranker::rank_candidates(&mut candidates, &device);
-        let candidates = refine_ranked_candidates(
+        let preferred_lang = request
+            .preferred_subtitle_lang
+            .as_deref()
+            .or(request.preferred_audio_lang.as_deref());
+        let candidates = refine_ranked_candidates_for_lang(
             candidates,
             request.kind,
             &request.title,
             request.year,
+            preferred_lang,
         );
         // Only auto-play a top pick that is instantly cached and scored positive
         // (never a CAM-only or penalized release).
@@ -1330,6 +1340,69 @@ impl BrainState {
             auto_play,
             candidates,
         })
+    }
+
+    /// Search external online subtitles for a playing title, resolving its IMDb
+    /// id from the local catalog / TMDb if the caller only passed a TMDb id, and
+    /// remapping TMDb multi-season anime coordinates to Cinemeta/IMDb numbering.
+    pub async fn search_subtitles(
+        self: &Arc<Self>,
+        request: SubtitleSearchRequest,
+    ) -> Result<SubtitleSearchResponse> {
+        let mut imdb = request
+            .imdb_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("tt"))
+            .map(str::to_string);
+
+        if imdb.is_none()
+            && let Some(tmdb_id) = request.tmdb_id
+        {
+            let media_id = format!("{}:{tmdb_id}", request.kind.as_str());
+            if let Some(item) = self
+                .hydrate_media_item_ids_first(&media_id, request.kind, Some(tmdb_id))
+                .await
+                && let Some(found) = item
+                    .ids
+                    .imdb
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("tt"))
+            {
+                imdb = Some(found.to_string());
+            }
+        }
+
+        let Some(imdb_id) = imdb else {
+            return Ok(SubtitleSearchResponse {
+                elapsed_ms: 0,
+                subtitles: Vec::new(),
+            });
+        };
+
+        if request.kind != MediaKind::Movie
+            && let (Some(s), Some(e)) = (request.season, request.episode)
+        {
+            let mapped = episode_map::resolve_episode(
+                self,
+                Some(&imdb_id),
+                request.tmdb_id,
+                s,
+                e,
+            )
+            .await;
+            if mapped.remapped {
+                let mut mapped_req = request.clone();
+                mapped_req.season = Some(mapped.season);
+                mapped_req.episode = Some(mapped.episode);
+                let resp = self.subtitles.search(&mapped_req, &imdb_id).await?;
+                if !resp.subtitles.is_empty() {
+                    return Ok(resp);
+                }
+            }
+        }
+        self.subtitles.search(&request, &imdb_id).await
     }
 
     /// Resolves cached `(imdb_id, tmdb_id)` for a `media_id` (checking `series:`/`anime:` aliases).
@@ -1619,16 +1692,33 @@ fn merge_hydrated(
 
 /// Penalty applied to AVI/XviD/DivX releases (legacy codecs, poor TV support).
 const LEGACY_CONTAINER_PENALTY: i32 = 2_000;
+/// Penalty applied when a release is explicitly tagged with a non-preferred
+/// regional language (e.g. Chinese-only CHS/CHT or French-only VFF) and carries
+/// no Multi/Dual or preferred-language indicator. Beats the combined Optical
+/// S/PDIF audio swing (400), DV P7/FEL delta (95), and seeder swing (80) while
+/// staying above CAM (-2500) and uncached (-1000).
+const FOREIGN_ONLY_LANGUAGE_PENALTY: i32 = 650;
 
 /// Post-rank cleanup: drop movie candidates whose release text names a
-/// different film (title tokens / year ±1), demote AVI/XviD releases, and
-/// re-sort. Falls back to the unfiltered list if filtering would empty it.
+/// different film (title tokens / year ±1), demote AVI/XviD releases and
+/// explicitly non-preferred-language-only encodes, and re-sort.
 pub fn refine_ranked_candidates(
-    mut candidates: Vec<StreamCandidate>,
+    candidates: Vec<StreamCandidate>,
     kind: MediaKind,
     title: &str,
     year: Option<u16>,
 ) -> Vec<StreamCandidate> {
+    refine_ranked_candidates_for_lang(candidates, kind, title, year, None)
+}
+
+pub fn refine_ranked_candidates_for_lang(
+    mut candidates: Vec<StreamCandidate>,
+    kind: MediaKind,
+    title: &str,
+    year: Option<u16>,
+    preferred_lang: Option<&str>,
+) -> Vec<StreamCandidate> {
+    let title_tokens: HashSet<String> = release_tokens(title).collect();
     if kind == MediaKind::Movie {
         let wanted = significant_title_tokens(title);
         let mask: Vec<bool> = candidates
@@ -1647,10 +1737,23 @@ pub fn refine_ranked_candidates(
             candidates.retain(|_| keep.next().unwrap_or(false));
         }
     }
+    let wanted_lang = preferred_lang
+        .and_then(subtitles::normalize_lang_code)
+        .unwrap_or_else(|| "en".to_string());
     let mut penalized = false;
     for candidate in &mut candidates {
         if is_legacy_release(&candidate.raw_title, candidate.filename.as_deref()) {
             candidate.score = candidate.score.saturating_sub(LEGACY_CONTAINER_PENALTY);
+            penalized = true;
+        }
+        if is_foreign_only_release(
+            &candidate.raw_title,
+            candidate.filename.as_deref(),
+            kind,
+            &wanted_lang,
+            &title_tokens,
+        ) {
+            candidate.score = candidate.score.saturating_sub(FOREIGN_ONLY_LANGUAGE_PENALTY);
             penalized = true;
         }
     }
@@ -1660,6 +1763,147 @@ pub fn refine_ranked_candidates(
         candidates.sort_by_key(|c| std::cmp::Reverse(c.score));
     }
     candidates
+}
+
+fn is_foreign_only_release(
+    raw_title: &str,
+    filename: Option<&str>,
+    kind: MediaKind,
+    wanted_lang: &str,
+    title_tokens: &HashSet<String>,
+) -> bool {
+    let combined = match filename {
+        Some(f) => format!("{raw_title} {f}"),
+        None => raw_title.to_string(),
+    };
+    if combined.contains("[MULTI]") {
+        return false;
+    }
+
+    let mut tagged_langs: Vec<&'static str> = Vec::new();
+    let mut has_multi = false;
+
+    // 1. Structured `[LANG:zh,en]` tags preserved by `plugins/common/stremio.mbt`.
+    if let Some(start) = combined.find("[LANG:")
+        && let Some(end) = combined[start + 6..].find(']')
+    {
+        for part in combined[start + 6..start + 6 + end].split(',') {
+            if let Some(code) = static_lang_code(part.trim())
+                && !tagged_langs.contains(&code)
+            {
+                tagged_langs.push(code);
+            }
+        }
+    }
+
+    // 2. Unicode flag emojis / CJK subtitle markers directly in text.
+    let flag_markers: &[(&str, &str)] = &[
+        ("🇬🇧", "en"),
+        ("🇺🇸", "en"),
+        ("🇦🇺", "en"),
+        ("🇨🇦", "en"),
+        ("🇨🇳", "zh"),
+        ("🇹🇼", "zh"),
+        ("🇭🇰", "zh"),
+        ("中字", "zh"),
+        ("简繁", "zh"),
+        ("简体", "zh"),
+        ("繁体", "zh"),
+        ("特效字幕", "zh"),
+        ("国语", "zh"),
+        ("粤语", "zh"),
+        ("双语", "zh"),
+        ("🇷🇺", "ru"),
+        ("🇫🇷", "fr"),
+        ("🇪🇸", "es"),
+        ("🇲🇽", "es"),
+        ("🇮🇹", "it"),
+        ("🇩🇪", "de"),
+        ("🇯🇵", "ja"),
+        ("🇰🇷", "ko"),
+        ("🇵🇹", "pt"),
+        ("🇧🇷", "pt"),
+        ("🇵🇱", "pl"),
+        ("🇮🇳", "hi"),
+    ];
+    for &(needle, code) in flag_markers {
+        if combined.contains(needle) && !tagged_langs.contains(&code) {
+            tagged_langs.push(code);
+        }
+    }
+
+    // 3. Release-name tokens (skipping any word that belongs to the movie title itself).
+    let tokens: Vec<String> = release_tokens(&combined).collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if title_tokens.contains(tok) {
+            continue;
+        }
+        if tok == "multi"
+            || tok == "dual"
+            || (tok.starts_with("multi")
+                && tok.len() > 5
+                && tok[5..].bytes().all(|b| b.is_ascii_digit()))
+        {
+            has_multi = true;
+            continue;
+        }
+        // Guard "GB" file sizes (`18.45 GB`, `68 GB`) from Chinese GB2312 `[GB]` tags.
+        if tok == "gb" {
+            let prev_is_number = idx > 0
+                && !tokens[idx - 1].is_empty()
+                && tokens[idx - 1].bytes().all(|b| b.is_ascii_digit());
+            if !prev_is_number && !tagged_langs.contains(&"zh") {
+                tagged_langs.push("zh");
+            }
+            continue;
+        }
+        let code = match tok.as_str() {
+            "eng" | "english" => Some("en"),
+            "chs" | "cht" | "big5" | "chinese" | "mandarin" | "cantonese" | "chi" | "zho" => {
+                Some("zh")
+            }
+            "vff" | "vfq" | "vfi" | "truefrench" | "subfrench" | "french" => Some("fr"),
+            "german" | "ger" | "deu" => Some("de"),
+            "italian" | "ita" => Some("it"),
+            "spanish" | "latino" | "castellano" | "esp" => Some("es"),
+            "russian" | "rus" => Some("ru"),
+            "polish" | "pol" => Some("pl"),
+            "hindi" | "hin" => Some("hi"),
+            "japanese" | "jpn" if kind != MediaKind::Anime => Some("ja"),
+            _ => None,
+        };
+        if let Some(c) = code
+            && !tagged_langs.contains(&c)
+        {
+            tagged_langs.push(c);
+        }
+    }
+
+    if has_multi || tagged_langs.is_empty() {
+        return false;
+    }
+    if kind == MediaKind::Anime && tagged_langs.iter().all(|&c| c == "ja") {
+        return false;
+    }
+    !tagged_langs.iter().any(|&c| c == wanted_lang)
+}
+
+fn static_lang_code(code: &str) -> Option<&'static str> {
+    match code {
+        "en" => Some("en"),
+        "zh" => Some("zh"),
+        "ja" => Some("ja"),
+        "ko" => Some("ko"),
+        "ru" => Some("ru"),
+        "fr" => Some("fr"),
+        "es" => Some("es"),
+        "it" => Some("it"),
+        "de" => Some("de"),
+        "pt" => Some("pt"),
+        "pl" => Some("pl"),
+        "hi" => Some("hi"),
+        _ => None,
+    }
 }
 
 fn is_legacy_release(raw_title: &str, filename: Option<&str>) -> bool {
@@ -1878,6 +2122,67 @@ mod tests {
         assert_eq!(episodes.len(), 1);
     }
 
+    #[test]
+    fn refine_demotes_foreign_only_encodes_below_english_without_dropping_them() {
+        // Cached Chinese-only AC-3 encode (+400 optical swing) vs Western TrueHD remux.
+        let ranked = vec![
+            candidate(
+                "Constantine.2005.2160p.BluRay.AC3.CHS.CHT-WiKi [LANG:zh] [4k]",
+                Some("Constantine.2005.2160p.CHS.mkv"),
+                2100,
+                true,
+            ),
+            candidate(
+                "Constantine.2005.2160p.UHD.BluRay.REMUX.TrueHD [4k DV]",
+                Some("Constantine.2005.2160p.REMUX.mkv"),
+                1750,
+                true,
+            ),
+        ];
+        let out = refine_ranked_candidates_for_lang(
+            ranked,
+            MediaKind::Movie,
+            "Constantine",
+            Some(2005),
+            Some("en"),
+        );
+        assert_eq!(out[0].raw_title, "Constantine.2005.2160p.UHD.BluRay.REMUX.TrueHD [4k DV]");
+        assert_eq!(out[1].score, 2100 - FOREIGN_ONLY_LANGUAGE_PENALTY);
+
+        // Multi-audio and English+Chinese bilingual tracks are NOT penalized, and "18 GB" isn't confused with Chinese GB.
+        let multi = refine_ranked_candidates_for_lang(
+            vec![
+                candidate("Constantine.2005.2160p.Multi4.18.GB.mkv", None, 2000, true),
+                candidate("Constantine.2005.2160p [LANG:en,zh]", None, 1900, true),
+            ],
+            MediaKind::Movie,
+            "Constantine",
+            Some(2005),
+            Some("en"),
+        );
+        assert_eq!(multi[0].score, 2000);
+        assert_eq!(multi[1].score, 1900);
+
+        // Movie title word ("French" in "The French Dispatch") is NOT penalized; preferring French spares VFF.
+        let french_title = refine_ranked_candidates_for_lang(
+            vec![candidate("The.French.Dispatch.2021.2160p.WEB-DL", None, 1800, true)],
+            MediaKind::Movie,
+            "The French Dispatch",
+            Some(2021),
+            Some("en"),
+        );
+        assert_eq!(french_title[0].score, 1800);
+
+        let french_pref = refine_ranked_candidates_for_lang(
+            vec![candidate("Constantine.2005.2160p.TRUEFRENCH.WEB-DL", None, 1800, true)],
+            MediaKind::Movie,
+            "Constantine",
+            Some(2005),
+            Some("fr"),
+        );
+        assert_eq!(french_pref[0].score, 1800);
+    }
+
     fn item(id: &str, kind: MediaKind) -> MediaItem {
         MediaItem {
             id: id.into(),
@@ -1967,6 +2272,8 @@ mod tests {
                     season: None,
                     episode: None,
                     device_id: None,
+                    preferred_audio_lang: None,
+                    preferred_subtitle_lang: None,
                 })
                 .await
                 .unwrap();

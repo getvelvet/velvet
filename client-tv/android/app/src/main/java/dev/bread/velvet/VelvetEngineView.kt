@@ -70,6 +70,8 @@ interface EngineLink {
 
     fun setSettingsJson(json: String) = Unit
 
+    fun setPlaybackTracksJson(json: String) = Unit
+
     /** A trailer the engine asked for is over, and it was not the engine that stopped it. */
     fun notifyTrailerStopped()
 
@@ -138,6 +140,8 @@ class VelvetEngineView(
     @Volatile private var navSoundDirty = false
     @Volatile private var settingsJson: String? = null
     @Volatile private var settingsDirty = false
+    @Volatile private var playbackTracksJson: String? = null
+    @Volatile private var playbackTracksDirty = false
 
     // GL thread only.
     private var initialised = false
@@ -256,6 +260,13 @@ class VelvetEngineView(
         scheduleRender()
     }
 
+    override fun setPlaybackTracksJson(json: String) {
+        if (json == playbackTracksJson) return
+        playbackTracksJson = json
+        playbackTracksDirty = true
+        scheduleRender()
+    }
+
     /**
      * Queued rather than sticky: the next idle state would overwrite a sticky one before the
      * GL thread saw it. If a feature has started by the time this runs, that already ended
@@ -355,6 +366,7 @@ class VelvetEngineView(
             subtitleSettingsDirty = subtitleSettings != null
             navSoundDirty = navSound != null
             settingsDirty = settingsJson != null
+            playbackTracksDirty = playbackTracksJson != null
             if (recreated) main.post { listener.onEngineRecreated() }
             scheduleRender()
         }
@@ -398,6 +410,10 @@ class VelvetEngineView(
                 settingsDirty = false
                 settingsJson?.let { VelvetNativeBridge.nativeSetSettingsJson(it) }
             }
+            if (playbackTracksDirty) {
+                playbackTracksDirty = false
+                playbackTracksJson?.let { VelvetNativeBridge.nativeSetPlaybackTracksJson(it) }
+            }
             while (true) (ops.poll() ?: break).invoke()
 
             val inMediaPlayback = playback?.playing == true
@@ -430,7 +446,8 @@ class VelvetEngineView(
             }
 
             val hasPendingOpsOrState = !ops.isEmpty() || homeDirty || discoveryDirty ||
-                pairingDirty || playbackDirty || subtitleSettingsDirty || navSoundDirty || settingsDirty
+                pairingDirty || playbackDirty || subtitleSettingsDirty || navSoundDirty ||
+                settingsDirty || playbackTracksDirty
             val hasPendingTextures = !inMediaPlayback && textures.isNotEmpty()
             if (EngineRenderPolicy.shouldRequestNextFrame(status, hasPendingOpsOrState, hasPendingTextures)) {
                 scheduleRender()
