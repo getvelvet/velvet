@@ -2083,6 +2083,97 @@ test "Episode Tray handles season switching, source picker handoff, Up-to-Tier-1
     try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
 }
 
+test "Up from Tier 1 OSD scrub bar dismisses overlay back to video without strobing on repeat" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    // 1. Full round-trip on multi-season episodic show:
+    //    bare video -> Down -> Tier 1 (play_pause) -> Down -> Tier 2 (episodes)
+    //    -> Up (seasons) -> Up (Tier 1 play_pause) -> Up (Tier 1 scrub) -> Up (bare video)
+    app.setPlaybackState(true, false, 600.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(SAMPLE_QUEUE_JSON);
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    drainCmds(&app);
+
+    app.onDpad(.down); // Tier 1 (play_pause)
+    app.onDpad(.down); // Tier 2 (episodes)
+    try std.testing.expect(app.episode_tray.open);
+    app.onDpad(.up); // episodes -> seasons
+    try std.testing.expectEqual(types.FocusZone.playback_tray_seasons, app.focus_zone);
+    app.onDpad(.up); // seasons -> Tier 1 (play_pause)
+    try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
+    app.onDpad(.up); // Tier 1 (play_pause) -> Tier 1 (scrub)
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    // Repeat while holding Up from play_pause stops on scrub instead of overshooting into dismiss.
+    app.onDpadRepeat(.up, true);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+
+    drainCmds(&app);
+    app.onDpad(.up); // Tier 1 (scrub) -> bare video
+    try std.testing.expect(app.playback.active);
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expectEqual(@as(f32, 0.0), app.osd_alpha.target);
+    try std.testing.expectEqual(@as(f32, 0.0), app.playback.osd_timer);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    try expectCmd(&app, "\"cmd\":\"caption_safe_rect\",\"left\":0,\"top\":96,\"right\":1920,\"bottom\":980,\"osd_visible\":false,\"hidden\":false");
+
+    // Immediately pressing Down during the fade tail wakes Tier 1 OSD (not Tier 2 tray).
+    app.onDpad(.down);
+    try std.testing.expect(!app.episode_tray.open);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.play_pause, app.playback.osd_control);
+
+    // 2. Bare video -> Up wakes Tier 1 OSD on scrub; holding Up does not strobe; next fresh Up dismisses.
+    app.onDpad(.up); // play_pause -> scrub
+    app.onDpad(.up); // scrub -> bare video
+    for (0..20) |_| app.update(0.05);
+    try std.testing.expect(!app.isOsdVisible());
+
+    app.onDpad(.up); // bare video -> wake OSD on scrub
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    app.onDpadRepeat(.up, true); // holding Up stays on scrub
+    try std.testing.expect(app.isOsdVisible());
+    app.onDpad(.up); // fresh Up dismisses back to video
+    try std.testing.expect(!app.isOsdVisible());
+    try std.testing.expect(app.playback.active);
+
+    // 3. Pending tap-skip commits cleanly when dismissed with Up.
+    app.onDpad(.right); // wakes OSD on scrub + queues default +15s tap-skip
+    try std.testing.expect(app.playback.skip_active);
+    drainCmds(&app);
+    app.onDpad(.up);
+    try std.testing.expect(!app.playback.skip_active);
+    try std.testing.expect(!app.isOsdVisible());
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":615.00,\"relative\":false");
+
+    // 4. Paused playback: Up from scrub resumes full-screen video (matching Back).
+    app.setPlaybackState(true, true, 615.0, 3000.0, "The Glass Coast", "4K");
+    for (0..20) |_| app.update(0.05);
+    try std.testing.expect(app.playback.paused);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    drainCmds(&app);
+    app.onDpad(.up);
+    try std.testing.expect(app.playback.active);
+    try std.testing.expect(!app.playback.paused);
+    try std.testing.expect(!app.isOsdVisible());
+    try expectCmd(&app, "{\"cmd\":\"playback_play\"}");
+
+    // Immediately pressing Back after Up-dismiss stops playback without waiting out the fade tail.
+    drainCmds(&app);
+    app.onDpad(.back);
+    try expectCmd(&app, "{\"cmd\":\"stop\"}");
+    try std.testing.expect(!app.playback.active);
+}
+
 test "Post-Episode Waiting Slate counts down 8s, cancels on input, handles finale, and skips manual stop" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);

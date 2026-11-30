@@ -1588,8 +1588,9 @@ pub const AppState = struct {
     }
 
     /// True while the playback overlay is on screen (awake, paused, or still visibly fading from
-    /// auto-hide). Once explicitly dismissed with Back, returns false immediately so a second Back
-    /// stops playback without waiting out the ~200ms fade tail.
+    /// auto-hide). Once explicitly dismissed (Back, or Up from the scrub bar), returns false
+    /// immediately so a following Back stops playback and Down wakes Tier 1 without waiting out
+    /// the ~200ms fade tail.
     pub fn isOsdVisible(self: *const AppState) bool {
         if (self.osd_alpha.target > 0.01) return true;
         if (!self.osd_dismissed_by_back and self.osd_alpha.value > 0.01) return true;
@@ -3386,6 +3387,12 @@ pub const AppState = struct {
             return;
         }
         const was_visible = self.isOsdVisible();
+        // Mirror the 2-tier Down stack in reverse: Up from the top row of Tier 1 OSD (scrub bar)
+        // dismisses the overlay back to full-screen video (fresh press only, so holding Up never strobes).
+        if (action == .up and was_visible and self.playback.osd_control == .scrub) {
+            if (!is_repeat) self.dismissOsd();
+            return;
+        }
         self.wakeOsd();
         // First Down from bare video wakes Tier 1 OSD on the control bar (Pause)
         // so movies and episodic shows behave consistently and the second Down opens the Episode Tray.
