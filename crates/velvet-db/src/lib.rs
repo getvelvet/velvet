@@ -2931,6 +2931,7 @@ mod tests {
             runtime_mins: None,
             certification: None,
             director: None,
+            original_language: None,
             genres: genres.into_iter().map(str::to_string).collect(),
             poster_path: poster_path.map(str::to_string),
             landscape_path: None,

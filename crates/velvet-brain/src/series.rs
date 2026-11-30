@@ -1364,6 +1364,7 @@ mod tests {
                 runtime_mins: None,
                 certification: None,
                 director: None,
+                original_language: None,
                 genres: Vec::new(),
                 poster_path: None,
                 landscape_path: None,
