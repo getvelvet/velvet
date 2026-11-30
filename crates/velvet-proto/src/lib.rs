@@ -459,6 +459,9 @@ pub enum RemoteEvent {
     Dpad {
         target_device_id: String,
         action: DpadAction,
+        /// True for auto-repeat events while a button/key is held down (continuous hold-to-scrub).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        repeat: bool,
     },
     PlayMedia {
         target_device_id: String,

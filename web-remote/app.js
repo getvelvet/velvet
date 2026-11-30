@@ -6,6 +6,8 @@
   const LONG_PRESS_MS = 500;
   const REPEAT_DELAY_MS = 400;
   const REPEAT_EVERY_MS = 115;
+  const SKIP_COMMIT_DELAY_MS = 750;
+  const SKIP_RUNGS = [15, 30, 60, 180, 300, 600, 1800];
   const SEEK_SETTLE_MS = 1500;
   const SEARCH_DEBOUNCE_MS = 280;
   const SOCKET_STALE_MS = 30000;
@@ -576,7 +578,8 @@
     return true;
   }
 
-  const sendDpad = (action) => send("dpad", { action });
+  const sendDpad = (action, repeat = false) =>
+    send("dpad", repeat ? { action, repeat: true } : { action });
   const sendPlayback = (action, seekSecs = null) => send("playback_control", { action, seek_secs: seekSecs });
 
   /* ---------- TV switcher ---------- */
@@ -670,10 +673,133 @@
   let artworkFor = null;
   const mediaCache = new Map();
   let timesTimer = 0;
+  const skipState = {
+    active: false,
+    deviceId: null,
+    anchorSecs: 0,
+    stepIdx: 0,
+    timer: 0,
+    holdTargetSecs: null,
+  };
   const timeDom = {
     key: "", disabled: null, max: null, value: null, fill: null,
-    position: null, duration: null, ends: null, aria: null, endMinute: null, endMinuteText: "",
+    position: null, duration: null, ends: null, skipActive: null, aria: null, endMinute: null, endMinuteText: "",
   };
+
+  function skipDeltaSecs(stepIdx) {
+    if (!stepIdx) return 0;
+    const sign = stepIdx < 0 ? -1 : 1;
+    const mag = Math.abs(stepIdx);
+    const absDelta = mag <= SKIP_RUNGS.length
+      ? SKIP_RUNGS[mag - 1]
+      : Math.min((mag - SKIP_RUNGS.length + 1) * SKIP_RUNGS[SKIP_RUNGS.length - 1], 86400);
+    return sign * absDelta;
+  }
+
+  function formatSkipDelta(deltaSecs) {
+    if (!deltaSecs) return "0s";
+    const sign = deltaSecs < 0 ? "−" : "+";
+    const abs = Math.abs(deltaSecs);
+    if (abs < 60) return `${sign}${abs}s`;
+    if (abs < 3600) {
+      const m = Math.floor(abs / 60);
+      const rem = abs % 60;
+      return rem === 0 ? `${sign}${m}m` : `${sign}${m}m ${rem}s`;
+    }
+    const h = Math.floor(abs / 3600);
+    const m = Math.floor((abs % 3600) / 60);
+    return m === 0 ? `${sign}${h}h` : `${sign}${h}h ${m}m`;
+  }
+
+  function clampPosition(secs, duration) {
+    const nonNeg = Math.max(0, secs);
+    return duration > 0 ? Math.min(nonNeg, duration) : nonNeg;
+  }
+
+  function skipPreviewPosition(device) {
+    if (!device?.nowPlaying || skipState.deviceId !== device.id) return null;
+    const duration = Number(device.nowPlaying.duration_secs) || 0;
+    if (skipState.active) {
+      return clampPosition(skipState.anchorSecs + skipDeltaSecs(skipState.stepIdx), duration);
+    }
+    if (skipState.holdTargetSecs !== null) {
+      return clampPosition(skipState.holdTargetSecs, duration);
+    }
+    return null;
+  }
+
+  function clearSkipState(rerender = true) {
+    const hadState = skipState.active || skipState.holdTargetSecs !== null || skipState.timer !== 0;
+    clearTimeout(skipState.timer);
+    skipState.active = false;
+    skipState.deviceId = null;
+    skipState.anchorSecs = 0;
+    skipState.stepIdx = 0;
+    skipState.timer = 0;
+    skipState.holdTargetSecs = null;
+    if (hadState && rerender) renderTimes();
+  }
+
+  function commitPendingSkip() {
+    if (!skipState.active) return;
+    const device = activeDevice();
+    const deviceId = skipState.deviceId;
+    const delta = skipDeltaSecs(skipState.stepIdx);
+    const anchor = skipState.anchorSecs;
+    clearSkipState(false);
+    if (delta !== 0 && device?.nowPlaying && device.id === deviceId) {
+      seekTo(anchor + delta);
+    } else {
+      renderTimes();
+    }
+  }
+
+  function tapSkip(direction) {
+    const device = activeDevice();
+    if (!device?.nowPlaying) return false;
+    const dir = direction < 0 ? -1 : 1;
+    const duration = Number(device.nowPlaying.duration_secs) || 0;
+    if (!skipState.active || skipState.deviceId !== device.id) {
+      skipState.anchorSecs = skipPreviewPosition(device) ?? position(device);
+      skipState.holdTargetSecs = null;
+      skipState.active = true;
+      skipState.deviceId = device.id;
+      skipState.stepIdx = dir;
+    } else {
+      const curRaw = skipState.anchorSecs + skipDeltaSecs(skipState.stepIdx);
+      const atMin = dir < 0 && skipState.stepIdx <= 0 && curRaw <= 0;
+      const atMax = dir > 0 && skipState.stepIdx >= 0 && duration > 0 && curRaw >= duration;
+      if (!atMin && !atMax) skipState.stepIdx += dir;
+    }
+    clearTimeout(skipState.timer);
+    skipState.timer = setTimeout(commitPendingSkip, SKIP_COMMIT_DELAY_MS);
+    renderTimes();
+    return true;
+  }
+
+  function holdSkipStep(direction, stepSecs) {
+    const device = activeDevice();
+    if (!device?.nowPlaying) return false;
+    const dir = direction < 0 ? -1 : 1;
+    const duration = Number(device.nowPlaying.duration_secs) || 0;
+    let basePos;
+    if (skipState.active && skipState.deviceId === device.id) {
+      basePos = skipPreviewPosition(device);
+      clearTimeout(skipState.timer);
+      skipState.timer = 0;
+      skipState.active = false;
+      skipState.stepIdx = 0;
+    } else {
+      basePos = (skipState.deviceId === device.id && skipState.holdTargetSecs !== null)
+        ? skipState.holdTargetSecs
+        : position(device);
+    }
+    const target = clampPosition(basePos + dir * Math.abs(stepSecs), duration);
+    skipState.deviceId = device.id;
+    skipState.holdTargetSecs = target;
+    seekTo(target);
+    return true;
+  }
 
   function cacheMedia(id, item) {
     if (!id || !item) return;
@@ -723,12 +849,15 @@
     }
     const duration = Number(device.nowPlaying.duration_secs) || 0;
     const durationSecond = Math.max(0, Math.round(duration));
-    const at = scrubbing ? Number(scrub.value) : position(device);
+    const skipActive = skipState.active && skipState.deviceId === device.id;
+    const skipLabel = skipActive ? formatSkipDelta(skipDeltaSecs(skipState.stepIdx)) : "";
+    const previewAt = scrubbing ? null : skipPreviewPosition(device);
+    const at = scrubbing ? Number(scrub.value) : (previewAt ?? position(device));
     const second = Math.max(0, Math.floor(at));
     const paused = device.nowPlaying.paused === true;
     const endAtMs = duration > 0 && !paused ? Date.now() + (duration - at) * 1000 : 0;
     const endMinute = endAtMs ? Math.floor(endAtMs / 60000) : 0;
-    const key = [second, durationSecond, paused, endMinute, scrubbing].join("|");
+    const key = [second, durationSecond, paused, endMinute, scrubbing, skipLabel].join("|");
     if (key === timeDom.key) return;
     timeDom.key = key;
 
@@ -775,10 +904,15 @@
       }
       endsMinute = timeDom.endMinuteText;
     }
-    const ends = endMinute ? `Ends at ${endsMinute}` : paused ? "Paused" : "";
+    const baseEnds = endMinute ? `Ends at ${endsMinute}` : paused ? "Paused" : "";
+    const ends = skipLabel ? (baseEnds ? `${skipLabel} · ${baseEnds}` : skipLabel) : baseEnds;
     if (timeDom.ends !== ends) {
       setText(timeEnds, ends);
       timeDom.ends = ends;
+    }
+    if (timeDom.skipActive !== skipActive) {
+      timeEnds.dataset.skipActive = String(skipActive);
+      timeDom.skipActive = skipActive;
     }
   }
 
@@ -871,6 +1005,7 @@
 
     if (!playing) {
       scrubbing = false;
+      clearSkipState(false);
       showArtwork(null);
       let title = "No TV connected";
       let detail = "Open Velvet on a TV and it appears here.";
@@ -913,7 +1048,17 @@
     renderNowPlaying();
   }
 
+  const holds = new Set(); // cancel functions for in-progress presses
+
+  function stopAllHolds() {
+    for (const cancel of [...holds]) cancel();
+  }
+  window.addEventListener("blur", stopAllHolds);
+
+  const isPrimaryPress = (event) => event.isPrimary && event.button === 0;
+
   scrub.addEventListener("input", () => {
+    clearSkipState(false);
     scrubbing = true;
     renderTimes();
   });
@@ -928,23 +1073,56 @@
   playPauseButton.addEventListener("click", () => {
     const device = activeDevice();
     if (!device?.nowPlaying) return;
+    commitPendingSkip();
     haptic();
     // Explicit play/pause is safe to repeat; a toggle is not if our state is stale.
     const paused = !device.nowPlaying.paused;
     if (sendPlayback(paused ? "pause" : "play")) optimistic(device, { paused });
   });
 
+  /** Skip buttons: rapid taps climb 15s -> 30s -> 1m -> 3m -> 5m -> 10m -> 30m; holding scrubs steadily. */
   for (const button of document.querySelectorAll("[data-skip]")) {
-    button.addEventListener("click", () => {
-      const device = activeDevice();
-      if (!device?.nowPlaying) return;
+    const step = Number(button.dataset.skip) || 15;
+    const dir = step < 0 ? -1 : 1;
+    const stepAbs = Math.abs(step);
+    let timer = 0;
+    const stop = () => {
+      clearTimeout(timer);
+      timer = 0;
+      skipState.holdTargetSecs = null;
+      button.classList.remove("held");
+      holds.delete(stop);
+    };
+    button.addEventListener("pointerdown", (event) => {
+      if (!isPrimaryPress(event)) return;
+      stopAllHolds();
+      if (!activeDevice()?.nowPlaying) return;
       haptic();
-      seekTo(position(device) + Number(button.dataset.skip));
+      if (!tapSkip(dir)) return;
+      button.classList.add("held");
+      holds.add(stop);
+      const repeat = () => {
+        if (!holdSkipStep(dir, stepAbs)) return stop();
+        timer = setTimeout(repeat, REPEAT_EVERY_MS);
+      };
+      timer = setTimeout(repeat, REPEAT_DELAY_MS);
     });
+    for (const type of ["pointerup", "pointercancel", "pointerleave", "lostpointercapture"]) {
+      button.addEventListener(type, stop);
+    }
+    // detail 0 means keyboard or assistive tech; pointer presses were handled above.
+    button.addEventListener("click", (event) => {
+      if (event.detail === 0 && activeDevice()?.nowPlaying) {
+        haptic();
+        tapSkip(dir);
+      }
+    });
+    button.addEventListener("contextmenu", (event) => event.preventDefault());
   }
 
   for (const button of document.querySelectorAll("[data-playback]")) {
     button.addEventListener("click", () => {
+      if (button.dataset.playback === "stop") clearSkipState(false);
       haptic();
       sendPlayback(button.dataset.playback);
     });
@@ -952,16 +1130,7 @@
 
   /* ---------- D-pad ---------- */
 
-  const holds = new Set(); // cancel functions for in-progress presses
-
-  function stopAllHolds() {
-    for (const cancel of [...holds]) cancel();
-  }
-  window.addEventListener("blur", stopAllHolds);
-
-  const isPrimaryPress = (event) => event.isPrimary && event.button === 0;
-
-  /** Arrows fire on touch-down and repeat while held. */
+  /** Arrows fire on touch-down (tap) and send repeat=true while held (continuous scrub). */
   for (const button of document.querySelectorAll("[data-repeat]")) {
     const action = button.dataset.repeat;
     let timer = 0;
@@ -974,11 +1143,11 @@
       if (!isPrimaryPress(event)) return;
       stopAllHolds();
       haptic();
-      if (!sendDpad(action)) return;
+      if (!sendDpad(action, false)) return;
       button.classList.add("held");
       holds.add(stop);
       const repeat = () => {
-        if (!sendDpad(action)) return stop();
+        if (!sendDpad(action, true)) return stop();
         timer = setTimeout(repeat, REPEAT_EVERY_MS);
       };
       timer = setTimeout(repeat, REPEAT_DELAY_MS);
@@ -988,7 +1157,7 @@
     }
     // detail 0 means keyboard or assistive tech; pointer presses were handled above.
     button.addEventListener("click", (event) => {
-      if (event.detail === 0) sendDpad(action);
+      if (event.detail === 0) sendDpad(action, false);
     });
     button.addEventListener("contextmenu", (event) => event.preventDefault());
   }
@@ -1066,7 +1235,7 @@
     }[event.key];
     if (!action) return;
     event.preventDefault();
-    sendDpad(action);
+    sendDpad(action, event.repeat);
   });
 
   /* ---------- Sheets ---------- */

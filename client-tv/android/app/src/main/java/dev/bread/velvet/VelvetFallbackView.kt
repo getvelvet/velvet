@@ -35,6 +35,8 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
         val lastInput: String? = null,
         val playback: VelvetPlaybackController.Snapshot? = null,
         val osdVisible: Boolean = false,
+        val pendingSkipLabel: String? = null,
+        val pendingSkipPositionSecs: Double? = null,
     )
 
     var state = State()
@@ -134,16 +136,23 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
         if (playback.badge.isNotEmpty()) label(canvas, playback.badge, 120f, 902f, 22f, ACCENT_TEXT, maxWidth = 1680f)
 
         val duration = playback.durationSecs
-        val progress = if (duration > 0) (playback.positionSecs / duration).toFloat().coerceIn(0f, 1f) else 0f
+        val displayPos = state.pendingSkipPositionSecs ?: playback.positionSecs
+        val progress = if (duration > 0) (displayPos / duration).toFloat().coerceIn(0f, 1f) else 0f
         bar(canvas, 1f, CONTROL)
         bar(canvas, progress, ACCENT)
         fill.color = TEXT
         canvas.drawCircle(120f + 1680f * progress, 944f, 12f, fill)
 
-        val times = "${clock(playback.positionSecs)} / ${clock(duration)}"
-        label(canvas, if (playback.paused) "Paused · $times" else times, 120f, 1002f, 24f, TEXT)
+        val skipBadge = state.pendingSkipLabel
+        val times = "${clock(displayPos)} / ${clock(duration)}"
+        val leftLine = when {
+            skipBadge != null -> "$skipBadge · $times"
+            playback.paused -> "Paused · $times"
+            else -> times
+        }
+        label(canvas, leftLine, 120f, 1002f, 24f, if (skipBadge != null) ACCENT_TEXT else TEXT)
         if (duration > 0) {
-            val remainingMs = ((duration - playback.positionSecs) * 1000).toLong().coerceAtLeast(0)
+            val remainingMs = ((duration - displayPos) * 1000).toLong().coerceAtLeast(0)
             val endsAt = SimpleDateFormat("h:mm a", Locale.getDefault())
                 .format(Date(System.currentTimeMillis() + remainingMs))
             label(canvas, "Ends at $endsAt", 1800f, 1002f, 24f, TEXT, align = Paint.Align.RIGHT)

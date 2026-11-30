@@ -350,6 +350,10 @@ button {
   color: var(--muted);
   margin: -2px 2px 10px;
 }
+.times [data-skip-active="true"] {
+  color: var(--media-accent);
+  font-weight: 600;
+}
 
 .transport { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .round-button {
@@ -378,7 +382,8 @@ button {
   font-size: 11px;
   transition: transform var(--press) var(--ease-out), background-color var(--press);
 }
-.round-button:active { transform: scale(0.93); filter: brightness(1.2); }
+.round-button:active,
+.round-button.held { transform: scale(0.93); filter: brightness(1.2); }
 .chip-button:active { transform: scale(0.95); background: var(--control); }
 
 /* ---------- Thumb zone ---------- */

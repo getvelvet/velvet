@@ -24,6 +24,8 @@ object VelvetNativeBridge {
     private val atlasPreloadStarted = AtomicBoolean(false)
     @Volatile private var frameStatusSupported = true
     @Volatile private var directUploadSupported = true
+    @Volatile private var dpadExSupported = true
+    @Volatile private var seekInputSupported = true
 
     /** Null when the library loaded; otherwise why the shell is running its fallback canvas. */
     val loadError: String? = try {
@@ -97,8 +99,44 @@ object VelvetNativeBridge {
     /** Bitmask after [nativeFrame]: bit 0 = needs_next_frame, bit 1 = has_commands, bit 2 = transparent_idle. */
     external fun nativeFrameStatus(): Int
 
+    /** Sends a D-pad input with repeat flag, falling back to legacy `nativeOnDpad` when unexported. */
+    fun onDpad(actionCode: Int, repeat: Boolean) {
+        if (dpadExSupported) {
+            try {
+                nativeOnDpadEx(actionCode, repeat)
+                return
+            } catch (_: UnsatisfiedLinkError) {
+                dpadExSupported = false
+                Log.d(TAG, "nativeOnDpadEx not exported by this lib$LIBRARY.so; falling back to nativeOnDpad")
+            }
+        }
+        nativeOnDpad(actionCode)
+    }
+
+    /** True while `nativeOnSeekInput` has not failed lookup on the loaded native library. */
+    fun seekInputAvailable(): Boolean = loadError == null && seekInputSupported
+
+    /** Sends dedicated FF/REW seek input; returns false if the loaded `.so` lacks the symbol. */
+    fun onSeekInput(direction: Int, repeat: Boolean): Boolean {
+        if (!seekInputSupported) return false
+        return try {
+            nativeOnSeekInput(direction, repeat)
+            true
+        } catch (_: UnsatisfiedLinkError) {
+            seekInputSupported = false
+            Log.d(TAG, "nativeOnSeekInput not exported by this lib$LIBRARY.so")
+            false
+        }
+    }
+
     /** See [DpadAction.code]. */
     external fun nativeOnDpad(actionCode: Int)
+
+    /** See [DpadAction.code]; `repeat` is true for held auto-repeat events. */
+    external fun nativeOnDpadEx(actionCode: Int, repeat: Boolean)
+
+    /** Dedicated Fast Forward (`+1`) / Rewind (`-1`) seek key with hold-repeat flag. */
+    external fun nativeOnSeekInput(direction: Int, repeat: Boolean)
 
     external fun nativeSetHomeJson(json: String)
 

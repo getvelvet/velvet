@@ -1745,6 +1745,149 @@ test "trailer key opens framed Detail cinema trailer stage unmuted and restores 
     try std.testing.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
 }
 
+test "SeekStep progressive tap ladder and delta formatting" {
+    // 10s base matches Kodi's exact default <seeksteps>
+    try std.testing.expectEqual(@as(i32, 0), types.SeekStep.s10.tapDeltaSecs(0));
+    try std.testing.expectEqual(@as(i32, 10), types.SeekStep.s10.tapDeltaSecs(1));
+    try std.testing.expectEqual(@as(i32, 30), types.SeekStep.s10.tapDeltaSecs(2));
+    try std.testing.expectEqual(@as(i32, 60), types.SeekStep.s10.tapDeltaSecs(3));
+    try std.testing.expectEqual(@as(i32, 180), types.SeekStep.s10.tapDeltaSecs(4));
+    try std.testing.expectEqual(@as(i32, 300), types.SeekStep.s10.tapDeltaSecs(5));
+    try std.testing.expectEqual(@as(i32, 600), types.SeekStep.s10.tapDeltaSecs(6));
+    try std.testing.expectEqual(@as(i32, 1800), types.SeekStep.s10.tapDeltaSecs(7));
+    try std.testing.expectEqual(@as(i32, 3600), types.SeekStep.s10.tapDeltaSecs(8));
+    try std.testing.expectEqual(@as(i32, -180), types.SeekStep.s10.tapDeltaSecs(-4));
+
+    // 15s default Velvet base
+    try std.testing.expectEqual(@as(i32, 15), types.SeekStep.s15.tapDeltaSecs(1));
+    try std.testing.expectEqual(@as(i32, 30), types.SeekStep.s15.tapDeltaSecs(2));
+    try std.testing.expectEqual(@as(i32, 60), types.SeekStep.s15.tapDeltaSecs(3));
+    try std.testing.expectEqual(@as(i32, 1800), types.SeekStep.s15.tapDeltaSecs(7));
+    try std.testing.expectEqual(@as(i32, 5400), types.SeekStep.s15.tapDeltaSecs(9));
+
+    // 30s base omits duplicate 30s rung
+    try std.testing.expectEqual(@as(i32, 30), types.SeekStep.s30.tapDeltaSecs(1));
+    try std.testing.expectEqual(@as(i32, 60), types.SeekStep.s30.tapDeltaSecs(2));
+    try std.testing.expectEqual(@as(i32, 1800), types.SeekStep.s30.tapDeltaSecs(6));
+
+    var buf: [24]u8 = undefined;
+    try std.testing.expectEqualStrings("0s", types.SeekStep.formatDelta(0, &buf));
+    try std.testing.expectEqualStrings("+15s", types.SeekStep.formatDelta(15, &buf));
+    try std.testing.expectEqualStrings("-30s", types.SeekStep.formatDelta(-30, &buf));
+    try std.testing.expectEqualStrings("+1m", types.SeekStep.formatDelta(60, &buf));
+    try std.testing.expectEqualStrings("-3m", types.SeekStep.formatDelta(-180, &buf));
+    try std.testing.expectEqualStrings("+10m", types.SeekStep.formatDelta(600, &buf));
+    try std.testing.expectEqualStrings("+30m", types.SeekStep.formatDelta(1800, &buf));
+    try std.testing.expectEqualStrings("+1h", types.SeekStep.formatDelta(3600, &buf));
+    try std.testing.expectEqualStrings("-1h 30m", types.SeekStep.formatDelta(-5400, &buf));
+}
+
+test "progressive tap-to-skip climbs ladder, recovers overshoot, and commits once after delay" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 600.0, 7200.0, "Heat", "4K");
+    drainCmds(&app);
+
+    // 5 rapid taps forward: +15s -> +30s -> +1m -> +3m -> +5m (preview live, no seek yet)
+    for (0..5) |_| {
+        app.onDpad(.right);
+        app.update(0.15);
+    }
+    try std.testing.expect(app.playback.skip_active);
+    try std.testing.expectEqual(@as(i32, 300), app.playback.pendingDeltaSecs(app.seek_step));
+    try std.testing.expectApproxEqAbs(@as(f32, 900.0), app.playback.displayPosSecs(app.seek_step), 0.01);
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
+
+    // Overshot: tap Left once -> steps back down from +5m to +3m (+180s -> 780s)
+    app.onDpad(.left);
+    try std.testing.expectEqual(@as(i32, 180), app.playback.pendingDeltaSecs(app.seek_step));
+    try std.testing.expectApproxEqAbs(@as(f32, 780.0), app.playback.displayPosSecs(app.seek_step), 0.01);
+
+    // Stale player position tick while pending must not overwrite the live preview
+    app.setPlaybackState(true, false, 601.2, 7200.0, "Heat", "4K");
+    try std.testing.expectApproxEqAbs(@as(f32, 780.0), app.playback.displayPosSecs(app.seek_step), 0.01);
+
+    // Wait out the 0.75s commit window -> emits ONE single absolute seek to 780.00
+    for (0..16) |_| app.update(0.05);
+    try std.testing.expect(!app.playback.skip_active);
+    try std.testing.expect(app.playback.skip_linger_secs > 0.0);
+    try std.testing.expectEqual(@as(i32, 180), app.playback.skip_last_delta_secs);
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":780.00,\"relative\":false");
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
+
+    // Tapping right then back left to 0 cancels without emitting a seek command
+    app.onDpad(.right);
+    app.onDpad(.left);
+    try std.testing.expectEqual(@as(i32, 0), app.playback.pendingDeltaSecs(app.seek_step));
+    for (0..16) |_| app.update(0.05);
+    try std.testing.expect(!app.playback.skip_active);
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
+}
+
+test "hold-to-scrub preserves continuous seek_step scrubbing without escalating to tap ladder" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 600.0, 7200.0, "Heat", "4K");
+    drainCmds(&app);
+
+    // Initial keydown (repeat=false) starts preview at +15s (615s)
+    app.onDpadRepeat(.right, false);
+    try std.testing.expect(app.playback.skip_active);
+    try std.testing.expectApproxEqAbs(@as(f32, 615.0), app.playback.displayPosSecs(app.seek_step), 0.01);
+
+    // Hold repeat engages (repeat=true): converts smoothly into continuous +15s scrub (630s, 645s, 660s)
+    app.onDpadRepeat(.right, true);
+    try std.testing.expect(!app.playback.skip_active);
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":630.00,\"relative\":false");
+
+    app.onDpadRepeat(.right, true);
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":645.00,\"relative\":false");
+
+    app.onDpadRepeat(.right, true);
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":660.00,\"relative\":false");
+}
+
+test "dedicated onSeekInput focuses scrub bar, clamps boundary rungs, and works while paused" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Start paused near the end of a 100s clip
+    app.setPlaybackState(true, true, 50.0, 100.0, "Short", "HD");
+    app.onDpad(.down); // move focus off scrub onto play_pause pill
+    app.onDpad(.right); // stop
+    app.onDpad(.right); // audio
+    try std.testing.expectEqual(types.OsdControl.audio, app.playback.osd_control);
+    drainCmds(&app);
+
+    // Dedicated FF key pulls focus back to scrub and climbs +15s (65), +30s (80), +1m (100 clamped)
+    app.onSeekInput(1, false);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    try std.testing.expect(app.needsNextFrame()); // dirty-mode loop stays awake even while paused!
+    app.onSeekInput(1, false);
+    app.onSeekInput(1, false);
+    try std.testing.expectEqual(@as(i32, 60), app.playback.pendingDeltaSecs(app.seek_step));
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), app.playback.displayPosSecs(app.seek_step), 0.01);
+
+    // Extra forward taps past end of video do not stack invisible rungs
+    app.onSeekInput(1, false);
+    app.onSeekInput(1, false);
+    try std.testing.expectEqual(@as(i32, 60), app.playback.pendingDeltaSecs(app.seek_step));
+
+    // One backward tap steps immediately back to +30s (80s)
+    app.onSeekInput(-1, false);
+    try std.testing.expectEqual(@as(i32, 30), app.playback.pendingDeltaSecs(app.seek_step));
+    try std.testing.expectApproxEqAbs(@as(f32, 80.0), app.playback.displayPosSecs(app.seek_step), 0.01);
+
+    // Pressing Back hides OSD and commits the pending seek immediately so it is not dropped
+    app.onDpad(.back);
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":80.00,\"relative\":false");
+}
+
 test "exiting drawer lands on top tabs across Movies, TV Shows, and Anime (category-first)" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);

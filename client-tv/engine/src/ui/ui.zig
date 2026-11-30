@@ -1833,12 +1833,12 @@ pub const VelvetUi = struct {
             .seek_step => {
                 settingsStageHeader("Seek Step", "PLAYBACK SCRUB");
                 space(1, 20);
-                textWrap("Sets how far each Left / Right press on the scrub bar or Fast Forward / Rewind key jumps during playback.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
+                textWrap("Sets the first tap and hold-to-scrub interval. Rapid taps on Left / Right or Fast Forward / Rewind climb larger jumps before committing.", theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 34);
                 space(1, 28);
-                self.settingsSpecRow("Jump interval", self.fmt("±{s}", .{app.seek_step.label()}), true, 480.0);
-                self.settingsSpecRow("Applies to", "Playback OSD & remote FF / REW", false, 480.0);
+                self.settingsSpecRow("First tap & hold", self.fmt("±{s}", .{app.seek_step.label()}), true, 480.0);
+                self.settingsSpecRow("Rapid tap steps", app.seek_step.ladderSummary(), false, 480.0);
                 growY();
-                text("Changes take effect immediately on the next scrub.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+                text("Hold to scrub steadily, or tap quickly to jump minutes; opposite taps step back down.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
             },
             .instant_trailer => {
                 settingsStageHeader("Instant Trailer Previews", "BROWSE STAGE");
@@ -2768,18 +2768,64 @@ pub const VelvetUi = struct {
         var now_buf: [24]u8 = undefined;
         text(self.dupeStr(app.clock.formatNow(&now_buf)), theme.FONT_REGULAR, theme.SIZE_CLOCK, theme.fade(theme.COLOR_INK, a), 34);
         var end_buf: [24]u8 = undefined;
-        text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(app.playback.remainingMins(), &end_buf)}), theme.FONT_REGULAR, theme.SIZE_HINT + 2, theme.fade(theme.COLOR_ACCENT, a), 30);
+        text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(app.playback.displayRemainingMins(app.seek_step), &end_buf)}), theme.FONT_REGULAR, theme.SIZE_HINT + 2, theme.fade(theme.COLOR_ACCENT, a), 30);
         close();
         close();
+
+        // Progressive tap-skip badge above the left edge of the scrub row (never collides with centered captions)
+        const show_skip = app.playback.skip_active or app.playback.skip_linger_secs > 0.0;
+        if (show_skip) {
+            const skip_delta: i32 = if (app.playback.skip_active)
+                app.playback.pendingDeltaSecs(app.seek_step)
+            else
+                app.playback.skip_last_delta_secs;
+            const linger_fade: f32 = if (app.playback.skip_active)
+                1.0
+            else
+                std.math.clamp(app.playback.skip_linger_secs / 0.25, 0.0, 1.0);
+            const pa = a * linger_fade;
+            if (pa > 0.02) {
+                var delta_buf: [24]u8 = undefined;
+                const delta_str = self.dupeStr(core.types.SeekStep.formatDelta(skip_delta, &delta_buf));
+                openAbs(PAD_X, 842, CONTENT_W, 46, 12, clay.CLAY_LEFT_TO_RIGHT, 22);
+                open(.{
+                    .layout = .{
+                        .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(44) },
+                        .padding = .{ .left = 18, .right = 18 },
+                        .childGap = 10,
+                        .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                        .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                    },
+                    .backgroundColor = theme.rgba(18, 16, 14, 220.0 * pa),
+                    .cornerRadius = clay_wrap.cornerRadius(12),
+                    .border = .{
+                        .color = if (skip_delta != 0)
+                            theme.withAlpha(theme.COLOR_ACCENT, 120.0 * pa)
+                        else
+                            theme.withAlpha(theme.COLOR_INK, 44.0 * pa),
+                        .width = clay_wrap.borderAll(1),
+                    },
+                });
+                text(
+                    delta_str,
+                    theme.FONT_BOLD,
+                    theme.SIZE_BODY,
+                    theme.fade(if (skip_delta != 0) theme.COLOR_ACCENT else theme.COLOR_STONE, pa),
+                    30,
+                );
+                close();
+                close();
+            }
+        }
 
         // Bottom: scrub row + quiet controls
         openAbs(PAD_X, 900, CONTENT_W, 40, 22, clay.CLAY_LEFT_TO_RIGHT, 20);
         var pos_buf: [24]u8 = undefined;
-        text(self.dupeStr(core.clock.formatDurationSecs(app.playback.pos_secs, &pos_buf)), theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_INK, a), 40);
+        text(self.dupeStr(core.clock.formatDurationSecs(app.playback.displayPosSecs(app.seek_step), &pos_buf)), theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_INK, a), 40);
         open(.{
             .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(40) } },
             .custom = .{ .customData = self.allocCustom(.{ .kind = .scrub_bar, .payload = .{ .scrub_bar = .{
-                .fraction = app.playback.progressFraction(),
+                .fraction = app.playback.displayProgressFraction(app.seek_step),
                 .focused = app.playback.osd_control == .scrub,
                 .accent_rgb = .{ .r = theme.RGB_ACCENT[0], .g = theme.RGB_ACCENT[1], .b = theme.RGB_ACCENT[2] },
                 .alpha = a,

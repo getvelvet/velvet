@@ -3040,6 +3040,7 @@ mod tests {
             .send(event(RemoteEvent::Dpad {
                 target_device_id: "tv-1".into(),
                 action: DpadAction::Select,
+                repeat: false,
             }))
             .await
             .unwrap();
