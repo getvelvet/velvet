@@ -124,7 +124,7 @@ class ProtocolV2Test {
     fun parsesSubtitleSettingsAndSafeRect() {
         assertEquals(
             EngineCommand.SetSubtitleSettings(
-                CaptionStyle.OFF,
+                CaptionStyle.MINIMAL,
                 CaptionSize.LARGE,
                 StreamStyling.AS_AUTHORED,
                 reducedMotion = true,
@@ -133,7 +133,7 @@ class ProtocolV2Test {
         )
         assertEquals(
             EngineCommand.SetSubtitleSettings(
-                CaptionStyle.GLASS,
+                CaptionStyle.MINIMAL,
                 CaptionSize.DEFAULT,
                 StreamStyling.VELVET,
                 reducedMotion = false,
@@ -156,7 +156,7 @@ class ProtocolV2Test {
         )
         assertEquals(
             EngineCommand.SetSubtitleSettings(
-                CaptionStyle.OFF,
+                CaptionStyle.GLASS,
                 CaptionSize.LARGE,
                 StreamStyling.AS_AUTHORED,
                 reducedMotion = true,
@@ -165,8 +165,9 @@ class ProtocolV2Test {
                 opacity = CaptionOpacity.SOLID,
                 position = CaptionPosition.RAISED,
                 speakerSfxStyling = false,
+                color = CaptionColor.GOLD,
             ),
-            parse("""{"cmd":"set_subtitle_settings","style":"off","size":"large","stream_styling":"as_authored","reduced_motion":true,"default_mode":"forced_only","lang":"ja","opacity":"solid","position":"raised","speaker_sfx":false}"""),
+            parse("""{"cmd":"set_subtitle_settings","style":"glass","color":"gold","size":"large","stream_styling":"as_authored","reduced_motion":true,"default_mode":"forced_only","lang":"ja","opacity":"solid","position":"raised","speaker_sfx":false}"""),
         )
         assertEquals(
             EngineCommand.SetPlaybackSettings(

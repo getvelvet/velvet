@@ -1263,6 +1263,7 @@ pub const VelvetUi = struct {
             .sub_lang => "Preferred language",
             .sub_style => "Subtitle style",
             .sub_opacity => "Plate opacity",
+            .sub_color => "Text color",
             .sub_size => "Subtitle size",
             .sub_position => "Vertical position",
             .sub_stream_styling => "Stream styling",
@@ -1301,6 +1302,7 @@ pub const VelvetUi = struct {
             .sub_lang => app.subtitle_lang.label(),
             .sub_style => app.subtitle_style.label(),
             .sub_opacity => app.subtitle_opacity.label(),
+            .sub_color => app.subtitle_color.label(),
             .sub_size => app.subtitle_size.label(),
             .sub_position => app.subtitle_position.label(),
             .sub_stream_styling => app.stream_styling.label(),
@@ -1563,6 +1565,7 @@ pub const VelvetUi = struct {
             .sub_lang => "PREFERRED LANGUAGE",
             .sub_style => "SUBTITLE STYLE",
             .sub_opacity => "PLATE OPACITY",
+            .sub_color => "TEXT COLOR",
             .sub_size => "SUBTITLE SIZE",
             .sub_position => "VERTICAL POSITION",
             .sub_stream_styling => "STREAM STYLING",
@@ -1573,10 +1576,10 @@ pub const VelvetUi = struct {
 
     fn subtitleStyleCaps(style: core.types.SubtitleStyle) []const u8 {
         return switch (style) {
+            .minimal => "MINIMAL",
             .glass => "GLASS",
             .cinema => "CINEMA",
             .high_contrast => "HIGH CONTRAST",
-            .off => "NO BACKGROUND",
         };
     }
 
@@ -1660,7 +1663,7 @@ pub const VelvetUi = struct {
                 .bottom_scrim = switch (app.subtitle_style) {
                     .cinema => 0.72,
                     .glass, .high_contrast => 0.44,
-                    .off => 0.0,
+                    .minimal => 0.0,
                 },
                 .progress = -1.0,
                 .hairline = true,
@@ -1695,13 +1698,13 @@ pub const VelvetUi = struct {
 
         growY();
 
-        // Live Caption Plate + Sample Lines
+        // Live Caption Preview (tight per-row plates for Glass / High Contrast, frameless for Minimal / Cinema)
         const has_plate = app.subtitle_style == .glass or app.subtitle_style == .high_contrast;
         const is_hc = app.subtitle_style == .high_contrast;
         const plate_bg = if (is_hc)
             theme.rgba(10, 9, 8, 232)
         else if (app.subtitle_style == .glass)
-            theme.rgba(22, 18, 15, std.math.clamp(158.0 * app.subtitle_opacity.alphaScale(), 100.0, 236.0))
+            theme.rgba(22, 18, 15, std.math.clamp(166.0 * app.subtitle_opacity.alphaScale(), 108.0, 238.0))
         else
             theme.COLOR_TRANSPARENT;
         const plate_border = if (is_hc)
@@ -1711,42 +1714,67 @@ pub const VelvetUi = struct {
         else
             theme.COLOR_TRANSPARENT;
 
-        open(.{
-            .layout = .{
-                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
-                .padding = if (has_plate) .{ .left = 22, .right = 22, .top = 10, .bottom = 12 } else .{ .left = 6, .right = 6, .top = 4, .bottom = 4 },
-                .childGap = 4,
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
-                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-            },
-            .backgroundColor = plate_bg,
-            .cornerRadius = clay_wrap.cornerRadius(12),
-            .border = .{ .color = plate_border, .width = clay_wrap.borderAll(if (has_plate) 1 else 0) },
-        });
         const body_font = if (is_hc) theme.FONT_BOLD else theme.FONT_REGULAR;
         const ink_col = if (app.stream_styling == .as_authored)
             theme.rgba(244, 222, 122, 255)
-        else if (is_hc)
-            theme.COLOR_INK
-        else
-            theme.rgba(236, 230, 220, 255);
+        else switch (app.subtitle_color) {
+            .white => if (is_hc) theme.rgba(248, 248, 246, 255) else theme.rgba(246, 246, 244, 255),
+            .ivory => if (is_hc) theme.COLOR_INK else theme.rgba(236, 230, 220, 255),
+            .gold => if (is_hc) theme.rgba(248, 226, 148, 255) else theme.rgba(244, 216, 123, 255),
+        };
+        const spk_col = if (app.subtitle_color == .gold) theme.rgba(255, 242, 194, 255) else theme.COLOR_ACCENT;
+        const sfx_col = if (app.subtitle_color == .gold) theme.rgba(216, 198, 142, 255) else theme.COLOR_STONE;
+        const semantic_on = app.stream_styling == .velvet and app.speaker_sfx_styling and !is_hc;
 
-        if (app.stream_styling == .velvet and app.speaker_sfx_styling and !is_hc) {
-            text("[distant rain & vinyl crackle]", theme.FONT_REGULAR, preview_sfx_px, theme.COLOR_STONE, preview_sfx_px + 6);
-            open(.{ .layout = .{
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
+            .childGap = if (has_plate) 2 else 4,
+            .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+        } });
+
+        // Row 1 (short SFX row — hugs tight in Glass / High Contrast, zero dead shoulders)
+        open(.{
+            .layout = .{
                 .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
+                .padding = if (has_plate) .{ .left = 14, .right = 14, .top = 4, .bottom = 4 } else .{ .left = 4, .right = 4, .top = 0, .bottom = 0 },
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
+            },
+            .backgroundColor = plate_bg,
+            .cornerRadius = clay_wrap.cornerRadius(9),
+            .border = .{ .color = plate_border, .width = clay_wrap.borderAll(if (has_plate) 1 else 0) },
+        });
+        text(
+            "[distant rain]",
+            if (semantic_on) theme.FONT_REGULAR else body_font,
+            preview_sfx_px,
+            if (semantic_on) sfx_col else ink_col,
+            preview_sfx_px + 6,
+        );
+        close();
+
+        // Row 2 (wider dialogue row)
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
+                .padding = if (has_plate) .{ .left = 14, .right = 14, .top = 4, .bottom = 5 } else .{ .left = 4, .right = 4, .top = 0, .bottom = 0 },
                 .childGap = 8,
                 .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-            } });
-            text("MARA:", theme.FONT_BOLD, preview_sfx_px, theme.COLOR_ACCENT, preview_line_h);
+            },
+            .backgroundColor = plate_bg,
+            .cornerRadius = clay_wrap.cornerRadius(9),
+            .border = .{ .color = plate_border, .width = clay_wrap.borderAll(if (has_plate) 1 else 0) },
+        });
+        if (semantic_on) {
+            text("MARA:", theme.FONT_BOLD, preview_sfx_px, spk_col, preview_line_h);
             text("Leave the lamp burning tonight.", body_font, preview_text_px, ink_col, preview_line_h);
-            close();
         } else {
-            text("[distant rain & vinyl crackle]", body_font, preview_sfx_px, ink_col, preview_sfx_px + 6);
             text("MARA: Leave the lamp burning tonight.", body_font, preview_text_px, ink_col, preview_line_h);
         }
-        close(); // caption plate
+        close();
+
+        close(); // caption stack
         close(); // 16:9 cinema frame
 
         space(1, 18);
@@ -1759,16 +1787,17 @@ pub const VelvetUi = struct {
             .sub_lang => "Preferred subtitle language auto-selected when a title begins.",
             .sub_style => app.subtitle_style.description(),
             .sub_opacity => app.subtitle_opacity.description(),
+            .sub_color => app.subtitle_color.description(),
             .sub_size => "10-foot caption text scale calibrated for 1080p & 4K living-room viewing.",
             .sub_position => app.subtitle_position.description(),
             .sub_stream_styling => if (app.stream_styling == .velvet)
-                "Strips neon closed-caption colors and blocky boxes into Projection Glass on text tracks."
+                "Strips neon closed-caption colors and blocky boxes into Velvet styling on text tracks."
             else
                 "Preserves embedded stream colors, styling spans, and authored bitmap tints.",
             .sub_speaker_sfx => if (app.speaker_sfx_styling)
                 "Highlights speaker labels in quiet champagne and gently softens [SFX] lines."
             else
-                "Renders all dialogue, speaker labels, and sound cues in uniform warm ivory.",
+                "Renders all dialogue, speaker labels, and sound cues in one uniform text color.",
             else => app.subtitle_style.description(),
         };
         microCaps(settingsRowMicroCaps(focused_row), theme.COLOR_ACCENT);
@@ -4048,13 +4077,14 @@ pub const VelvetUi = struct {
         t: f32,
     ) void {
         const status = app.railSubtitleStyleStatus();
-        var rows_buf: [6]S.RailStyleRow = undefined;
+        var rows_buf: [S.RAIL_STYLE_MAX_ROWS]S.RailStyleRow = undefined;
         const rows = app.railStyleRows(&rows_buf);
         for (rows, 0..) |row, idx| {
             const focused = list_focused and app.playback_rail.selected_idx == idx;
             const value: []const u8 = switch (row) {
                 .style => app.subtitle_style.label(),
                 .opacity => app.subtitle_opacity.label(),
+                .color => app.subtitle_color.label(),
                 .size => app.subtitle_size.label(),
                 .position => app.subtitle_position.label(),
                 .stream_styling => app.stream_styling.label(),

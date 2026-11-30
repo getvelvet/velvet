@@ -925,21 +925,30 @@ pub fn main() !void {
         \\{"brain_name":"Velvet Home Theater","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://velvet-brain.tailnet-9c2a.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
     ;
     const SIM_SETTINGS_JSON =
-        \\{"audio_output":"auto","resolved_audio_output":"optical_spdif","audio_lang":"device_default","nav_sound":"velvet_felt","seek_step_secs":15,"instant_trailer":false,"auto_play_next":true,"reduced_motion":false,"sub_default":"on","sub_lang":"en","sub_style":"glass","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","device_id":"aftdct31-9f2a1c44","max_resolution":"4K","max_bitrate_mbps":65,"codecs":"HEVC · AV1 · DV · HDR10","app_version":"0.1.0"}
+        \\{"audio_output":"auto","resolved_audio_output":"optical_spdif","audio_lang":"device_default","nav_sound":"velvet_felt","seek_step_secs":15,"instant_trailer":false,"auto_play_next":true,"reduced_motion":false,"sub_default":"on","sub_lang":"en","sub_style":"minimal","sub_color":"white","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true,"brain_url":"http://192.168.1.50:7420","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","device_id":"aftdct31-9f2a1c44","max_resolution":"4K","max_bitrate_mbps":65,"codecs":"HEVC · AV1 · DV · HDR10","app_version":"0.1.0"}
     ;
     eng.setPairingJson(SIM_PAIRING_JSON);
     eng.setSettingsJson(SIM_SETTINGS_JSON);
     sim.settle(25);
     try sim.shot("v2-settings.png", .none, null);
 
-    // Subtitles tab with live Projection Glass preview (focus on Subtitle style)
+    // Subtitles tab with live preview (Minimal default + tight stepped Glass)
     sim.dpad(.up); // settings_tabs
     sim.dpad(.right); // Subtitles
     sim.dpad(.down); // row 0 (Default subtitles)
     sim.dpad(.down); // row 1 (Preferred language, tucked)
-    sim.dpad(.down); // row 2 (Subtitle style)
+    sim.dpad(.down); // row 2 (Subtitle style = Minimal)
     sim.settle(25);
     try sim.shot("v2-settings-subtitles.png", .none, null);
+
+    // Cycle to Glass to also capture the tight per-row Glass preview & tucked Plate opacity
+    sim.dpad(.select); // Minimal -> Glass
+    sim.settle(20);
+    try sim.shot("v2-settings-subtitles-glass.png", .none, null);
+    // Return to Minimal default before continuing
+    sim.dpad(.select); // Cinema
+    sim.dpad(.select); // High Contrast
+    sim.dpad(.select); // Minimal
 
     // Remote & Brain tab (Phone Remote companion card) + Phone Pairing modal with real QR code
     sim.dpad(.back); // settings_tabs

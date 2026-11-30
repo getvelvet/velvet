@@ -451,6 +451,7 @@ pub const SettingsRowId = enum {
     sub_lang,
     sub_style,
     sub_opacity,
+    sub_color,
     sub_size,
     sub_position,
     sub_stream_styling,
@@ -817,52 +818,97 @@ pub const PlaybackTracksPayload = struct {
 };
 
 pub const SubtitleStyle = enum {
+    minimal,
     glass,
     cinema,
     high_contrast,
-    off,
 
     pub fn wire(self: SubtitleStyle) []const u8 {
         return switch (self) {
+            .minimal => "minimal",
             .glass => "glass",
             .cinema => "cinema",
             .high_contrast => "high_contrast",
-            .off => "off",
         };
     }
 
     pub fn label(self: SubtitleStyle) []const u8 {
         return switch (self) {
+            .minimal => "Minimal",
             .glass => "Glass",
             .cinema => "Cinema",
             .high_contrast => "High Contrast",
-            .off => "No background",
         };
     }
 
     pub fn description(self: SubtitleStyle) []const u8 {
         return switch (self) {
-            .glass => "Faded smoked-espresso glass plate and gentle bottom scrim.",
-            .cinema => "Bare ivory ink with soft multi-pass halo and cinema scrim.",
-            .high_contrast => "Bold warm ivory on a deep basalt plate for maximum legibility.",
-            .off => "Zero background plate or bottom scrim; crisp bare ink and shadow.",
+            .minimal => "Frameless crisp text with a subtle dark hairline edge and down-left drop shadow.",
+            .glass => "Tight stepped smoked-espresso glass hugging each row with a 1px hairline.",
+            .cinema => "Floating bare text with a soft multi-pass halo and atmospheric bottom scrim.",
+            .high_contrast => "Bold larger text on a tight stepped basalt plate for maximum legibility.",
         };
     }
 
     pub fn fromWire(s: []const u8) ?SubtitleStyle {
+        if (std.mem.eql(u8, s, "minimal") or std.mem.eql(u8, s, "off")) return .minimal;
         if (std.mem.eql(u8, s, "glass")) return .glass;
         if (std.mem.eql(u8, s, "cinema")) return .cinema;
         if (std.mem.eql(u8, s, "high_contrast")) return .high_contrast;
-        if (std.mem.eql(u8, s, "off")) return .off;
         return null;
     }
 
     pub fn next(self: SubtitleStyle) SubtitleStyle {
         return switch (self) {
+            .minimal => .glass,
             .glass => .cinema,
             .cinema => .high_contrast,
-            .high_contrast => .off,
-            .off => .glass,
+            .high_contrast => .minimal,
+        };
+    }
+};
+
+pub const SubtitleColor = enum {
+    white,
+    ivory,
+    gold,
+
+    pub fn wire(self: SubtitleColor) []const u8 {
+        return switch (self) {
+            .white => "white",
+            .ivory => "ivory",
+            .gold => "gold",
+        };
+    }
+
+    pub fn label(self: SubtitleColor) []const u8 {
+        return switch (self) {
+            .white => "Crisp White",
+            .ivory => "Warm Ivory",
+            .gold => "Cinema Gold",
+        };
+    }
+
+    pub fn description(self: SubtitleColor) []const u8 {
+        return switch (self) {
+            .white => "Clean neutral cinema white (#F6F6F4) — bright and sharp without harsh glare.",
+            .ivory => "Soft warm paper ivory (#ECE6DC) matched to Velvet’s screening-room palette.",
+            .gold => "Classic 35mm theatrical gold (#F4D87B) that separates naturally from bright skies.",
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?SubtitleColor {
+        if (std.mem.eql(u8, s, "white")) return .white;
+        if (std.mem.eql(u8, s, "ivory")) return .ivory;
+        if (std.mem.eql(u8, s, "gold")) return .gold;
+        return null;
+    }
+
+    pub fn next(self: SubtitleColor) SubtitleColor {
+        return switch (self) {
+            .white => .ivory,
+            .ivory => .gold,
+            .gold => .white,
         };
     }
 };

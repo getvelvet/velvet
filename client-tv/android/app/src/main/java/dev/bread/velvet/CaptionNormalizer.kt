@@ -98,7 +98,7 @@ class CaptionNormalizer {
                 continue
             }
 
-            val built = normalizeText(raw, settings.style, settings.speakerSfxStyling) ?: continue
+            val built = normalizeText(raw, settings.style, settings.color, settings.speakerSfxStyling) ?: continue
             items += NormalizedRegion(
                 text = built.text,
                 bitmap = null,
@@ -155,7 +155,12 @@ class CaptionNormalizer {
         val hasSpeakerDash: Boolean,
     )
 
-    private fun normalizeText(raw: CharSequence, style: CaptionStyle, speakerSfxStyling: Boolean): BuiltText? {
+    private fun normalizeText(
+        raw: CharSequence,
+        style: CaptionStyle,
+        color: CaptionColor,
+        speakerSfxStyling: Boolean,
+    ): BuiltText? {
         val collapsed = collapseWhitespace(raw)
         if (collapsed.cleaned.isEmpty()) return null
 
@@ -177,7 +182,7 @@ class CaptionNormalizer {
                             builder.setSpan(ItalicMarkerSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                             if (!highContrast) {
                                 builder.setSpan(
-                                    ForegroundColorSpan(VelvetCaptionTokens.INK_ITALIC),
+                                    ForegroundColorSpan(color.italicInkColor),
                                     start,
                                     end,
                                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
@@ -189,7 +194,7 @@ class CaptionNormalizer {
                             builder.setSpan(ItalicMarkerSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                             if (!highContrast) {
                                 builder.setSpan(
-                                    ForegroundColorSpan(VelvetCaptionTokens.INK_ITALIC),
+                                    ForegroundColorSpan(color.italicInkColor),
                                     start,
                                     end,
                                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
@@ -209,9 +214,13 @@ class CaptionNormalizer {
                     is ForegroundColorSpan -> if (mapSpeakerColors) {
                         val slot = speakerColorSlots[span.foregroundColor]
                         if (slot != null) {
-                            val palette = VelvetCaptionTokens.SPEAKER_PALETTE
+                            val speakerColor = when (slot % 3) {
+                                0 -> color.inkColor
+                                1 -> color.speakerInkColor
+                                else -> VelvetCaptionTokens.SPEAKER_PALETTE[2]
+                            }
                             builder.setSpan(
-                                ForegroundColorSpan(palette[slot % palette.size]),
+                                ForegroundColorSpan(speakerColor),
                                 start,
                                 end,
                                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
@@ -222,13 +231,14 @@ class CaptionNormalizer {
             }
         }
 
-        val sem = applyLineSemantics(builder, style, speakerSfxStyling)
+        val sem = applyLineSemantics(builder, style, color, speakerSfxStyling)
         return BuiltText(builder, sem.leftAlignedBlock, sem.hasSpeakerDash)
     }
 
     private fun applyLineSemantics(
         builder: SpannableStringBuilder,
         style: CaptionStyle,
+        color: CaptionColor,
         speakerSfxStyling: Boolean,
     ): LineSemanticsResult {
         val highContrast = style == CaptionStyle.HIGH_CONTRAST
@@ -251,7 +261,7 @@ class CaptionNormalizer {
                 lineEnd = lineEnd - (replaceEnd - lineStart) + 2
                 if (speakerSfxStyling && !highContrast) {
                     builder.setSpan(
-                        ForegroundColorSpan(VelvetCaptionTokens.INK_SFX),
+                        ForegroundColorSpan(color.sfxInkColor),
                         lineStart,
                         lineStart + 1,
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
@@ -271,7 +281,7 @@ class CaptionNormalizer {
             if (speakerSfxStyling && isSfxLine(contentStr)) {
                 if (!highContrast) {
                     builder.setSpan(
-                        ForegroundColorSpan(VelvetCaptionTokens.INK_SFX),
+                        ForegroundColorSpan(color.sfxInkColor),
                         contentStart,
                         lineEnd,
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
@@ -289,7 +299,7 @@ class CaptionNormalizer {
                     val labelEnd = contentStart + speakerMatch.range.last + 1
                     if (!highContrast) {
                         builder.setSpan(
-                            ForegroundColorSpan(VelvetCaptionTokens.INK_SPEAKER),
+                            ForegroundColorSpan(color.speakerInkColor),
                             contentStart,
                             labelEnd,
                             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
