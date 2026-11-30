@@ -128,6 +128,12 @@ pub(super) async fn discover() -> Result<Output> {
 }
 
 async fn discover_mdns() -> Vec<Device> {
+    if std::env::var("VELVET_NO_MDNS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return Vec::new();
+    }
     let Ok(daemon) = ServiceDaemon::new() else {
         return Vec::new();
     };

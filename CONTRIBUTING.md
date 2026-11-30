@@ -31,7 +31,7 @@ Thanks for wanting to work on Velvet. The codebase spans a few languages, **but 
   - **Goose is NOT required** unless you are editing [`crates/velvet-ranker/goose/ranker.goose`](crates/velvet-ranker/goose/ranker.goose). The emitted C kernel ([`crates/velvet-ranker/generated/ranker_goose.c`](crates/velvet-ranker/generated/ranker_goose.c)) is checked in and compiled directly by `cc`. See [`crates/velvet-ranker/goose/BUILD.md`](crates/velvet-ranker/goose/BUILD.md) for regeneration steps.
 - **TV UI engine (`client-tv/engine`):**
   - Zig `0.14.1`.
-  - On Linux, `libegl-dev` and `libgles-dev` (or distro equivalents) for `zig build test` and the headless `velvet-sim` simulator.
+  - On Linux, `libegl-dev` and `libgles-dev` (or distro equivalents) are only needed for `zig build` and the headless `velvet-sim` simulator (`zig build test` is GL-free).
   - Android NDK `27.2.12479018` (or another NDK under `ANDROID_HOME/ndk/`) is only required when cross-compiling `zig build android-armv7` or `zig build android-arm64`.
 - **Android TV / Fire TV shell (`client-tv/android`):**
   - JDK 17.
@@ -49,14 +49,15 @@ Thanks for wanting to work on Velvet. The codebase spans a few languages, **but 
 Run the checks that cover the layers you modified:
 
 ```bash
-# Rust workspace lint + tests
-cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
+# Tiered local verification (fast PR gate vs full suite with compiled plugins + Android ABIs)
+./scripts/verify.sh --tier1
+./scripts/verify.sh --tier2
 
-# MoonBit plugins + Wasmtime sandbox tests
-# VELVET_REQUIRE_PLUGINS=1 ensures plugin tests fail instead of silently skipping
-./plugins/build.sh && VELVET_REQUIRE_PLUGINS=1 cargo test --locked -p velvet-plugins
+# Or run individual stacks:
+# Rust workspace lint + tests (requires compiled plugins; set VELVET_SKIP_PLUGINS=1 to skip Wasm host tests)
+./plugins/build.sh && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
 
-# Zig TV engine unit tests + headless 1920x1080 EGL simulator (no TV hardware needed)
+# Zig TV engine unit tests (GL-free) + headless 1920x1080 EGL simulator (no TV hardware needed)
 (cd client-tv/engine && zig build test && zig build && ./zig-out/bin/velvet-sim --output-dir /tmp/velvet-sim-out)
 
 # Android TV / Fire TV shell unit tests + lint

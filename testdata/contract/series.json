@@ -1,0 +1,72 @@
+{
+  "item": {
+    "id": "series:105248",
+    "ids": { "tmdb": 105248, "imdb": "tt12590266", "trakt": null },
+    "kind": "series",
+    "title": "Cyberpunk: Edgerunners",
+    "year": 2022,
+    "premiered": "2022-09-13",
+    "overview": "In a dystopia riddled with corruption.",
+    "rating": 8.5,
+    "mdblist_score": null,
+    "runtime_mins": 24,
+    "certification": "TV-MA",
+    "director": null,
+    "genres": ["Animation", "Sci-Fi & Fantasy"],
+    "poster_path": "/api/v1/artwork/poster/edge.webp",
+    "landscape_path": "/api/v1/artwork/landscape/edge.webp",
+    "backdrop_path": "/api/v1/artwork/backdrop/edge.webp",
+    "clearlogo_path": "/api/v1/artwork/clearlogo/edge.webp",
+    "trailer_youtube_key": null,
+    "palette": {
+      "focus_rgb": [233, 218, 187],
+      "ambient_rgb": [24, 19, 16],
+      "on_focus_rgb": [18, 16, 14]
+    },
+    "progress": null
+  },
+  "seasons": [
+    {
+      "season_number": 1,
+      "name": "Season 1",
+      "overview": "Ten episodes in Night City.",
+      "air_date": "2022-09-13",
+      "episode_count": 10,
+      "poster_path": "/api/v1/artwork/poster/edge-s1.webp",
+      "watched_count": 1,
+      "in_progress_episode": 2
+    }
+  ],
+  "active_season": 1,
+  "episodes": [
+    {
+      "season": 1,
+      "episode": 2,
+      "title": "Like A Boy",
+      "overview": "David installs the Sandevistan.",
+      "air_date": "2022-09-13",
+      "runtime_mins": 24,
+      "rating": 8.25,
+      "still_path": "/api/v1/artwork/landscape/edge-s1e2.webp",
+      "progress": {
+        "media_id": "series:105248",
+        "kind": "series",
+        "title": "Cyberpunk: Edgerunners",
+        "season": 1,
+        "episode": 2,
+        "position_secs": 420.0,
+        "duration_secs": 1440.0,
+        "percent": 29.25,
+        "watched": false,
+        "last_played": "2026-11-28T18:00:00Z"
+      }
+    }
+  ],
+  "next_up": {
+    "season": 1,
+    "episode": 2,
+    "title": "Like A Boy",
+    "resume_secs": 420.0,
+    "is_resume": true
+  }
+}

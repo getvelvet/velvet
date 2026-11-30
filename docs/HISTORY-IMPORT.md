@@ -1,8 +1,8 @@
 # Watch History Import & Batch Progress API
 
-The `velvet-brain` HTTP server does not read third-party app databases directly; instead it exposes a generic, idempotent **`POST /api/v1/progress/batch`** endpoint. On the client side, you can import external history using either the built-in CLI (`velvet-brain import <redlight|json> <path>`) or the standalone zero-dependency Python 3 script ([`scripts/import_history.py`](../scripts/import_history.py)).
+Velvet imports watch history through `POST /api/v1/progress/batch` using the built-in `velvet-brain import` CLI subcommand (or `velvet_import_history` via MCP for canonical JSON exports).
 
-## CLI Usage (`scripts/import_history.py`)
+## CLI Usage (`velvet-brain import`)
 
 Supported sources:
 
@@ -13,24 +13,28 @@ Supported sources:
 
 ```bash
 # Import directly from a Kodi Red Light watched.db
-./scripts/import_history.py redlight ~/watched.db --brain http://127.0.0.1:7420
+velvet-brain import redlight ~/watched.db --brain http://127.0.0.1:7420
 
 # Preview and export normalized JSON without touching the brain
-./scripts/import_history.py redlight ~/watched.db --dump-json history.json --dry-run
+velvet-brain import redlight ~/watched.db --dump-json history.json --dry-run
 
 # Import canonical JSON into an auth-enabled brain (or set VELVET_TOKEN)
-./scripts/import_history.py json history.json --brain http://brain:7420 --token "$VELVET_TOKEN"
+velvet-brain import json history.json --brain http://brain:7420
 ```
+
+For AI agents connected over stdio MCP (`velvet-brain mcp`), use the `velvet_import_history` tool with canonical JSON `entries` or a `path` under the working directory (≤ 50 MiB).
 
 ### Flags & Environment Defaults
 
 | Flag | Env fallback | Default | Purpose |
 | :--- | :--- | :--- | :--- |
-| `--brain URL` | `VELVET_BRAIN_URL` | `http://127.0.0.1:7420` | Target Velvet Brain base URL |
-| `--token TOKEN` | `VELVET_TOKEN` | *(none)* | Bearer token (when `require_auth = true`) |
+| `--brain URL` | `VELVET_BRAIN_URL` | local configured brain | Target Velvet Brain base URL |
 | `--batch-size N` | — | `500` | Items per `POST /api/v1/progress/batch` call (`1..5000`) |
 | `--dry-run` | — | `false` | Parse, merge, and print summary stats without uploading |
 | `--dump-json PATH` | — | *(none)* | Write normalized `{"items": [...]}` JSON to `PATH` (or `-` for stdout) |
+| `--json` | — | `false` | Emit machine-readable summary JSON |
+
+Authentication uses `VELVET_TOKEN` / configured credentials (passing secrets on the CLI command line is rejected).
 
 ## Canonical JSON Schema & Endpoint Contract
 

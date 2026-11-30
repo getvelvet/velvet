@@ -2,17 +2,39 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 <ssh-host>" >&2
-  echo "   or: VELVET_DEPLOY_HOST=user@host $0" >&2
+  echo "Usage: $0 [--skip-tests] <ssh-host>" >&2
+  echo "   or: VELVET_DEPLOY_HOST=user@host $0 [--skip-tests]" >&2
 }
 
-if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-  usage
-  exit 0
-fi
-
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-REMOTE_HOST="${1:-${VELVET_DEPLOY_HOST:-}}"
+SKIP_TESTS=0
+REMOTE_HOST=""
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --skip-tests)
+      SKIP_TESTS=1
+      ;;
+    -*)
+      echo "error: unknown flag: $arg" >&2
+      usage
+      exit 2
+      ;;
+    *)
+      if [ -n "$REMOTE_HOST" ]; then
+        echo "error: unexpected extra argument: $arg" >&2
+        usage
+        exit 2
+      fi
+      REMOTE_HOST="$arg"
+      ;;
+  esac
+done
+
+REMOTE_HOST="${REMOTE_HOST:-${VELVET_DEPLOY_HOST:-}}"
 PLUGIN_DIST="${VELVET_PLUGIN_DIST:-$ROOT/plugins/dist}"
 STAGE_REL=".local/share/velvet/.deploy-$$"
 
@@ -21,10 +43,15 @@ if [ -z "$REMOTE_HOST" ] || [[ "$REMOTE_HOST" == -* ]]; then
   exit 2
 fi
 
-echo "==> Building release velvet-brain + MoonBit plugins locally..."
+if [ "$SKIP_TESTS" -eq 0 ]; then
+  echo "==> Running fast velvet-brain tests before deploy (pass --skip-tests to bypass)..."
+  (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 cargo test -p velvet-brain --lib)
+fi
+
+echo "==> Building release velvet-brain + shipping MoonBit plugins locally..."
 (cd "$ROOT" && cargo build --release -p velvet-brain)
 if [ -x "$ROOT/plugins/build.sh" ]; then
-  (cd "$ROOT" && VELVET_PLUGIN_DIST="$PLUGIN_DIST" ./plugins/build.sh)
+  (cd "$ROOT" && VELVET_PLUGIN_DIST="$PLUGIN_DIST" ./plugins/build.sh --prod-only)
 fi
 
 echo "==> Syncing binary, WIT plugins, and web-remote to $REMOTE_HOST..."

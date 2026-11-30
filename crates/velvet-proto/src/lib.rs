@@ -88,14 +88,17 @@ pub mod net {
                     || v6.is_multicast()
                     || (seg[0] & 0xfe00) == 0xfc00 // Unique local (fc00::/7)
                     || (seg[0] & 0xffc0) == 0xfe80 // Link local (fe80::/10)
+                    || (seg[0] & 0xffc0) == 0xfec0 // Deprecated site-local (fec0::/10)
                     || (seg[0] == 0
                         && seg[1] == 0
                         && seg[2] == 0
                         && seg[3] == 0
                         && seg[4] == 0
                         && seg[5] == 0) // Deprecated IPv4-compatible (::/96)
-                    || (seg[0] == 0x64 && seg[1] == 0xff9b) // NAT64 well-known prefix
-                    || (seg[0] == 0x2001 && seg[1] == 0x0db8)) // Documentation
+                    || (seg[0] == 0x0064 && seg[1] == 0xff9b) // NAT64 (64:ff9b::/96 and 64:ff9b:1::/48)
+                    || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // Discard-only (100::/64)
+                    || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0) // Benchmarking (2001:2::/48)
+                    || (seg[0] == 0x2001 && seg[1] == 0x0db8)) // Documentation (2001:db8::/32)
             }
         }
     }
@@ -287,6 +290,9 @@ pub struct DeviceProfile {
     pub supports_hevc: bool,
     pub supports_av1: bool,
     pub supports_dolby_vision: bool,
+    /// Can decode and composite the Profile 7 Full Enhancement Layer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_dv_fel: bool,
     pub supports_hdr10: bool,
     pub audio_output: AudioOutputProfile,
     /// Preferred max bitrate in Mbps (e.g. 60 for Wi-Fi 5GHz living room)
@@ -316,6 +322,7 @@ impl DeviceProfile {
             supports_hevc: true,
             supports_av1: true,
             supports_dolby_vision: true,
+            supports_dv_fel: false,
             supports_hdr10: true,
             audio_output: AudioOutputProfile::OpticalSpdif,
             max_bitrate_mbps: 65,
@@ -332,6 +339,7 @@ impl DeviceProfile {
             supports_hevc: true,
             supports_av1: false,
             supports_dolby_vision: true,
+            supports_dv_fel: false,
             supports_hdr10: true,
             audio_output: AudioOutputProfile::OpticalSpdif,
             max_bitrate_mbps: 65,
@@ -371,11 +379,29 @@ pub enum OpticalAudioBadge {
     Unknown,
 }
 
+/// Dolby Vision profile or enhancement-layer evidence from release naming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DolbyVisionProfile {
+    Profile5,
+    /// Profile 7 with an unspecified enhancement layer.
+    Profile7,
+    Profile8,
+    Fel,
+    Mel,
+    /// A DV hybrid with no explicit profile number.
+    Hybrid,
+    /// A DV remux without an explicit profile or enhancement-layer tag.
+    LikelyProfile7,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ParsedRelease {
     pub resolution: u16, // 2160, 1080, 720, 480
     pub codec: String,   // "HEVC", "AV1", "AVC", "UNKNOWN"
     pub hdr: String,     // "DV", "DV+HDR10", "HDR10+", "HDR10", "HLG", "SDR"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dv_profile: Option<DolbyVisionProfile>,
     pub audio: String,   // "AC3", "DTS", "EAC3", "TRUEHD", "AAC", "PCM", "UNKNOWN"
     pub channels: String, // "5.1", "7.1", "2.0", ""
     pub is_remux: bool,
@@ -717,7 +743,59 @@ pub struct DeviceProfilePatchRequest {
     pub supports_hevc: Option<bool>,
     pub supports_av1: Option<bool>,
     pub supports_dolby_vision: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_dv_fel: Option<bool>,
     pub supports_hdr10: Option<bool>,
     pub audio_output: Option<AudioOutputProfile>,
     pub max_bitrate_mbps: Option<u16>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[derive(Deserialize)]
+    struct SsrfVectors {
+        public: Vec<String>,
+        non_public: Vec<String>,
+    }
+
+    #[test]
+    fn shared_ssrf_vectors_match_is_public_ip() {
+        let raw = include_str!("../../../testdata/ssrf-vectors.json");
+        let vectors: SsrfVectors = serde_json::from_str(raw).unwrap();
+        for addr in &vectors.public {
+            let ip: IpAddr = addr.parse().unwrap_or_else(|e| panic!("bad ip {addr}: {e}"));
+            assert!(net::is_public_ip(ip), "expected public IP: {addr}");
+        }
+        for addr in &vectors.non_public {
+            let ip: IpAddr = addr.parse().unwrap_or_else(|e| panic!("bad ip {addr}: {e}"));
+            assert!(!net::is_public_ip(ip), "expected non-public IP: {addr}");
+        }
+    }
+
+    fn assert_round_trip<T: Serialize + for<'de> Deserialize<'de>>(name: &str, raw: &str) {
+        let expected: serde_json::Value =
+            serde_json::from_str(raw).unwrap_or_else(|e| panic!("{name}: invalid fixture JSON: {e}"));
+        let parsed: T = serde_json::from_value(expected.clone())
+            .unwrap_or_else(|e| panic!("{name}: failed to deserialize: {e}"));
+        let actual = serde_json::to_value(&parsed)
+            .unwrap_or_else(|e| panic!("{name}: failed to re-serialize: {e}"));
+        assert_eq!(actual, expected, "{name}: wire contract drifted");
+    }
+
+    #[test]
+    fn canonical_wire_contract_goldens_round_trip() {
+        assert_round_trip::<HomeSnapshot>("home.json", include_str!("../../../testdata/contract/home.json"));
+        assert_round_trip::<FeedPageResponse>("feed.json", include_str!("../../../testdata/contract/feed.json"));
+        assert_round_trip::<SeriesDetailResponse>("series.json", include_str!("../../../testdata/contract/series.json"));
+        assert_round_trip::<StreamResolveResponse>("streams.json", include_str!("../../../testdata/contract/streams.json"));
+        assert_round_trip::<PairingInfo>("pairing.json", include_str!("../../../testdata/contract/pairing.json"));
+        assert_round_trip::<DeviceTelemetry>("telemetry.json", include_str!("../../../testdata/contract/telemetry.json"));
+        assert_round_trip::<Vec<RemoteEvent>>(
+            "remote_events.json",
+            include_str!("../../../testdata/contract/remote_events.json"),
+        );
+    }
 }

@@ -19,3 +19,13 @@ when available. It combines HDR layer tags across the label and filename and
 keeps any CAM-family source warning. The protocol's `is_webdl` flag represents
 both WEB-DL and WEBRip. Ordinary BluRay releases have all three source flags
 clear.
+
+Dolby Vision profile and enhancement-layer tags are evidence from release
+names. A DV remux without an explicit profile or a Hybrid tag in the release
+metadata is treated as likely Profile 7. A generic Hybrid tag is less specific
+than a profile or enhancement-layer tag. Advertised HDR10 or HDR10+ gives
+Profile 7 and FEL releases partial credit on devices with DV but without FEL
+support. Without usable HDR10 fallback, these releases receive the
+incompatible-video penalty.
+Clients that can decode and composite FEL can advertise `supports_dv_fel`
+alongside `supports_dolby_vision` for full DV credit.

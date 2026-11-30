@@ -95,13 +95,11 @@ curl -s http://127.0.0.1:7420/health | jq
 
 ## 4. Import Existing Watch History
 
-If you're migrating from Kodi Red Light or another app, use the built-in CLI importer or the standalone Python 3 script (`POST /api/v1/progress/batch`):
+If you're migrating from Kodi Red Light or another app, use the built-in CLI importer (or MCP `velvet_import_history` for canonical JSON exports) over `POST /api/v1/progress/batch`:
 
 ```bash
 velvet-brain import redlight /path/to/watched.db
-# Or with the zero-dependency Python helper:
-./scripts/import_history.py redlight /path/to/watched.db --brain http://127.0.0.1:7420
-./scripts/import_history.py json /path/to/history.json --brain http://127.0.0.1:7420
+velvet-brain import json /path/to/history.json
 ```
 
 See [Watch History Import](HISTORY-IMPORT.md) for `--dry-run`, `--dump-json`, Bearer token usage, and the canonical JSON schema.

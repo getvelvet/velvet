@@ -22,8 +22,3 @@ pub const OpticalAudioBadge = types.OpticalAudioBadge;
 pub const NavSound = types.NavSound;
 pub const AdaptivePalette = types.AdaptivePalette;
 pub const Rgb = types.Rgb;
-
-test {
-    _ = @import("qr.zig");
-    _ = @import("tests.zig");
-}

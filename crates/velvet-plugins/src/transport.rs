@@ -146,32 +146,7 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
 mod tests {
     use super::*;
 
-    #[test]
-    fn private_ranges_rejected() {
-        for ip in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "192.168.1.10",
-            "172.16.0.1",
-            "169.254.169.254",
-            "100.100.1.1",
-            "192.0.0.1",
-            "240.0.0.1",
-            "::1",
-            "fe80::1",
-            "fd00::1",
-            "::ffff:127.0.0.1",
-            "::127.0.0.1",
-            "64:ff9b::1",
-            "2001:db8::1",
-            "0.0.0.0",
-        ] {
-            assert!(!is_public_ip(ip.parse().unwrap()), "{ip} must be rejected");
-        }
-        for ip in ["1.1.1.1", "104.16.0.1", "2606:4700::1111"] {
-            assert!(is_public_ip(ip.parse().unwrap()), "{ip} should be allowed");
-        }
-    }
+    // Full IP-range classification lives in `velvet_proto::tests::shared_ssrf_vectors_match_is_public_ip`.
 
     #[test]
     fn redirects_require_same_scheme_host_and_port() {

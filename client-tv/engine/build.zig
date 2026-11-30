@@ -178,15 +178,20 @@ pub fn build(b: *std.Build) void {
     bake_step.dependOn(&b.addInstallFile(baked_atlas, "velvet_atlas.bin").step);
 
     // -------------------------------------------------------------------------
-    // 1. `zig build test` — Renderer/Clay-free core unit tests
+    // 1. `zig build test` — Renderer/Clay-free core unit tests + LZ4 + text/UI tests
     // -------------------------------------------------------------------------
     const core_tests = b.addTest(.{
-        .root_source_file = b.path("src/core/core.zig"),
+        .root_source_file = b.path("src/core/test_root.zig"),
         .target = b.graph.host,
         .optimize = optimize,
     });
+    core_tests.root_module.addAnonymousImport("contract_home", .{ .root_source_file = b.path("../../testdata/contract/home.json") });
+    core_tests.root_module.addAnonymousImport("contract_feed", .{ .root_source_file = b.path("../../testdata/contract/feed.json") });
+    core_tests.root_module.addAnonymousImport("contract_series", .{ .root_source_file = b.path("../../testdata/contract/series.json") });
+    core_tests.root_module.addAnonymousImport("contract_streams", .{ .root_source_file = b.path("../../testdata/contract/streams.json") });
+    core_tests.root_module.addAnonymousImport("contract_pairing", .{ .root_source_file = b.path("../../testdata/contract/pairing.json") });
     const run_core_tests = b.addRunArtifact(core_tests);
-    const test_step = b.step("test", "Run Velvet core unit tests");
+    const test_step = b.step("test", "Run Velvet core, LZ4, and text/UI unit tests");
     test_step.dependOn(&run_core_tests.step);
 
     // CPU-only text atlas tests (glyph coverage, kerning, tracking, UTF-8 metrics) — no GL context needed.
@@ -202,7 +207,6 @@ pub fn build(b: *std.Build) void {
         .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
     });
     text_tests.linkLibC();
-    text_tests.linkSystemLibrary("GLESv2");
     const run_text_tests = b.addRunArtifact(text_tests);
     test_step.dependOn(&run_text_tests.step);
 

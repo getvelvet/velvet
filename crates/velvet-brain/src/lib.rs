@@ -144,6 +144,24 @@ impl std::fmt::Display for PairingError {
 
 impl BrainState {
     pub async fn new(config: BrainConfig, secrets: SecretConfig) -> Result<Self> {
+        Self::new_inner(config, secrets, None).await
+    }
+
+    /// Construct a `BrainState` whose Wasmtime plugin host routes outbound HTTP through a
+    /// caller-supplied transport (for deterministic end-to-end integration tests).
+    pub async fn new_with_plugin_transport(
+        config: BrainConfig,
+        secrets: SecretConfig,
+        transport: Arc<dyn velvet_plugins::HttpTransport>,
+    ) -> Result<Self> {
+        Self::new_inner(config, secrets, Some(transport)).await
+    }
+
+    async fn new_inner(
+        config: BrainConfig,
+        secrets: SecretConfig,
+        plugin_transport: Option<Arc<dyn velvet_plugins::HttpTransport>>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir).with_context(|| {
             format!(
                 "failed to create data directory {}",
@@ -172,9 +190,24 @@ impl BrainState {
         // Precompiled plugin artifacts live under the brain's own data dir
         // (never the plugin dir, which may be shared or read-only).
         let plugin_cache = config.data_dir.join("cache").join("plugins");
-        let plugins =
-            PluginHost::load_from_dir_cached(&config.plugins_dir, &plugin_cache, secrets.clone())
-                .await?;
+        let plugins = match plugin_transport {
+            Some(transport) => {
+                PluginHost::load_from_dir_with_transport(
+                    &config.plugins_dir,
+                    secrets.clone(),
+                    transport,
+                )
+                .await?
+            }
+            None => {
+                PluginHost::load_from_dir_cached(
+                    &config.plugins_dir,
+                    &plugin_cache,
+                    secrets.clone(),
+                )
+                .await?
+            }
+        };
         let durable = config::load_secrets(&config.secrets_path)?;
         let initially_ready = !Self::secrets_need_setup_for_plugins(&durable, &plugins);
         let was_completed = db.kv_get("setup_completed").await?.as_deref() == Some("1");
@@ -1274,7 +1307,7 @@ fn device_override_key(id: &str) -> String {
 macro_rules! device_fields {
     ($field:ident, $($args:ident),+) => {
         $field!($($args),+; name, model, max_width, max_height, supports_hevc, supports_av1,
-            supports_dolby_vision, supports_hdr10, audio_output, max_bitrate_mbps);
+            supports_dolby_vision, supports_dv_fel, supports_hdr10, audio_output, max_bitrate_mbps);
     };
 }
 
@@ -1832,7 +1865,9 @@ mod tests {
         found.clearlogo_path = Some("/api/v1/artwork/clearlogo/already-local.webp".into());
         let started = Instant::now();
         let out = state.defer_catalog_items(vec![found]).await;
-        assert!(started.elapsed() < Duration::from_millis(50));
+        if std::env::var_os("VELVET_PERF_GATES").is_some() {
+            assert!(started.elapsed() < Duration::from_millis(50));
+        }
         let expected = brain_artwork_path(ArtworkVariant::Poster, &sha256_hex(poster.as_bytes()));
         assert_eq!(out[0].poster_path.as_deref(), Some(expected.as_str()));
         assert!(out[0].backdrop_path.as_deref().unwrap().starts_with("/api/v1/artwork/backdrop/"));

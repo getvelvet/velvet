@@ -24,6 +24,14 @@ To bundle the engine, copy it into `app/src/main/jniLibs/{armeabi-v7a,arm64-v8a}
 
 The standalone boot test runs the real activity under Robolectric at API 28 against a fake brain, and writes frames of the fallback screen to `app/build/reports/velvet-frames/`.
 
+## Device profiles
+
+The Insignia Fire TV and Chromecast presets report 4K at 65 Mbps and default to optical SPDIF. At launch on other devices, Velvet probes the available decoders and uses the highest valid physical resolution Android reports for the attached display. That includes supported modes, so a box with a 1080p interface can still report 4K to the Brain for stream ranking.
+
+The ranking bitrate cap is 65 Mbps at 2160p and above, 25 Mbps below 1080p, and 40 Mbps in between. If Android reports no usable mode, Velvet falls back to 1920×1080 at 40 Mbps. The result depends on the modes exposed by the TV or HDMI connection.
+
+Unknown hardware defaults to stereo PCM. Change audio output in Settings or pass `audio_output` when provisioning.
+
 ## Point it at a brain
 
 Usually you don't have to. A TV that was never pointed anywhere finds a brain on its own: `velvet-brain` advertises `_velvet._tcp.local.` over mDNS, and the shell browses for it with the plain SDK `NsdManager` (no Play Services).
@@ -47,8 +55,6 @@ adb shell am broadcast -a dev.bread.velvet.ACTION_PROVISION -n dev.bread.velvet/
 ```
 
 The URL is remembered. An explicit URL always wins: discovery never replaces it. Without one, a release build relies on discovery, or on the build-time default. That default is `http://127.0.0.1:7420`, which pairs with `adb reverse tcp:7420 tcp:7420`; override it with `-PvelvetBrainUrl=...`. A loopback URL saved before discovery existed counts as unconfigured.
-
-Audio output comes from the device preset: both target devices default to optical SPDIF, and unknown hardware gets stereo PCM. `audio_output` overrides it.
 
 ### Provisioning
 

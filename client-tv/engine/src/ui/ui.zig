@@ -626,12 +626,23 @@ pub const VelvetUi = struct {
                 if (app.usesLandscapeRail(rail)) self.buildLandscapeWall(app, items) else self.buildPosterWall(app, items);
                 const focused = app.focusedItem();
                 const from_cw = app.tab == .continue_watching;
-                const ok_label: []const u8 = if (focused) |it|
-                    (if (from_cw) "Resume" else if (it.isEpisodic()) "Episodes" else "Play")
-                else
-                    "";
                 if (app.drawerT() < 0.35) {
-                    self.buildHints("Menu", ok_label, if (focused != null) "Hold OK for details" else "", 10);
+                    switch (app.focus_zone) {
+                        .top_tabs => {
+                            const can_enter = app.tab.hasCategoryStrip() or focused != null;
+                            self.buildHints("Menu", if (can_enter) "Browse" else "", "Left / Right  Switch tab", 10);
+                        },
+                        .category_strip => {
+                            self.buildHints("Menu", if (focused != null) "Browse" else "", "Left / Right  Switch category", 10);
+                        },
+                        else => {
+                            const ok_label: []const u8 = if (focused) |it|
+                                (if (from_cw) "Resume" else if (it.isEpisodic()) "Episodes" else "Play")
+                            else
+                                "";
+                            self.buildHints("Menu", ok_label, if (focused != null) "Hold OK for details" else "", 10);
+                        },
+                    }
                 }
             },
         }
@@ -889,7 +900,7 @@ pub const VelvetUi = struct {
         if (count == 0) {
             openAbs(PAD_X, GRID_TOP_PLAIN + 20, CONTENT_W, 200, 10, clay.CLAY_TOP_TO_BOTTOM, 12);
             text(self.fmt("No {s} in progress yet", .{app.section.label()}), theme.FONT_SERIF, 44, theme.COLOR_INK, 54);
-            text("Move up to Trending, Popular, Genres or Lists to start something new.", theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.COLOR_STONE, 34);
+            text("Switch to Trending, Popular, Genres or Lists to start something new.", theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.COLOR_STONE, 34);
             close();
             return;
         }

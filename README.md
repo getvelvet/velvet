@@ -27,7 +27,7 @@ It doesn't transcode video. 4K HDR and Dolby Vision streams flow straight from D
 ## Architecture at a glance
 
 - **Headless Brain (`crates/velvet-brain`)** — Rust control plane speaking versioned [`velvet-proto`](crates/velvet-proto/src/lib.rs) over HTTP and WebSocket on `:7420` (LAN or Tailscale). Completely decoupled from any UI so frontends can be swapped without touching the engine.
-- **Database (`crates/velvet-db`)** — Embedded async **Turso DB** (`turso` 0.8) for watch history, Continue Watching, warm catalogs, artwork palettes, pairing tokens, and device profiles. External watch history imports through `POST /api/v1/progress/batch` and the zero-dependency [`scripts/import_history.py`](scripts/import_history.py) CLI.
+- **Database (`crates/velvet-db`)** — Embedded async **Turso DB** (`turso` 0.8) for watch history, Continue Watching, warm catalogs, artwork palettes, pairing tokens, and device profiles. External watch history imports through `POST /api/v1/progress/batch`, `velvet-brain import`, and MCP `velvet_import_history`.
 - **Stream Parser & Optical Ranker (`crates/velvet-ranker`)** — Written in **Goose** (`aardappel/goose`), compiled to zero-allocation C, and linked into Rust via `cc`. Scores release titles against each TV's hardware (Dolby Vision, HDR10, AV1, HEVC, and Fire TV optical S/PDIF vs HDMI eARC).
 - **Sandboxed Provider Plugins (`crates/velvet-plugins` + `plugins/`)** — Seven **MoonBit** WebAssembly Components targeting [`wit/velvet-provider.wit`](wit/velvet-provider.wit) inside **Wasmtime 51**: `tmdb`, `trakt`, `torrentio`, `comet`, `torz`, `premiumize`, and `realdebrid`. Plugins use capability-gated HTTP where the host injects API keys only on allowlisted domains and redacts echoes.
 - **TV Client (`client-tv/engine` + `client-tv/android`)** — Modular **Zig + Clay + OpenGL ES 3.2** cinema UI (`core/`, `ui/`, `render/`, `platform/`) with a build-time pre-baked font atlas and GLES 3.0 compiled shader binary cache. Wrapped in a zero-GMS Kotlin + **Media3 (`ExoPlayer`)** shell (`armeabi-v7a` + `arm64-v8a`) with zero-copy `SurfaceView` playback and native **Projection Glass** subtitles.
@@ -106,10 +106,15 @@ cp velvet.example.toml velvet.toml
 Or build and test individual pieces:
 
 ```bash
+# Tiered local verification (fast PR gate vs full suite with compiled plugins)
+./scripts/verify.sh --tier1
+./scripts/verify.sh --tier2
+
+# Or build and test individual pieces:
 # MoonBit WIT provider components (outputs plugins/dist/*.component.wasm)
 ./plugins/build.sh
 
-# Rust workspace tests (Goose ranker, Wasmtime plugins, Turso DB, artwork, brain)
+# Rust workspace tests (fails if plugins/dist missing; set VELVET_SKIP_PLUGINS=1 to opt out)
 cargo test --workspace
 
 # Zig TV engine unit tests + headless Linux EGL / GLES 3.2 simulator
@@ -144,7 +149,7 @@ BRAIN_URL="http://<brain-lan-ip>:7420" ./scripts/sideload-tv.sh
 | [Phone Pairing & Web Remote](docs/REMOTE-AND-PAIRING.md) | Settings QR modal, `/remote` zero-install PWA, `#setup` & Diagnostics, optional `require_auth` pairing & WS tickets |
 | [Provider Plugins](docs/PLUGINS.md) | Wasmtime 51 WIT host, 7 MoonBit plugins, capability/secret boundary, writing new providers |
 | [Goose Ranker Kernel](crates/velvet-ranker/goose/BUILD.md) | Release parser & optical scorer kernel, C emission and regeneration |
-| [Watch History Import](docs/HISTORY-IMPORT.md) | `POST /api/v1/progress/batch` API and zero-dependency `scripts/import_history.py` CLI |
+| [Watch History Import](docs/HISTORY-IMPORT.md) | `POST /api/v1/progress/batch` API, `velvet-brain import` CLI, and MCP `velvet_import_history` |
 | [Deploying on Linux](docs/DEPLOY-LINUX.md) | Always-on `velvet-brain` host setup, secrets, systemd user service, TV sideloading |
 | [Brand Language](docs/BRAND-LANGUAGE.md) | Unified palette, typography, materials, motion, surface playbooks, and voice |
 | [Brand Identity](assets/brand/BRAND.md) | Approved Parted Curtain rules, palette split, typography, and SVG asset inventory |
