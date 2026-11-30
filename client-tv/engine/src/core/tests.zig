@@ -1286,49 +1286,65 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     try std.testing.expectEqual(@as(usize, 0), app.settings_idx);
 
-    // Settings starts on Playback & Audio tab, row 0 (Audio output).
-    try std.testing.expectEqual(types.SettingsTab.playback, app.settings_tab);
+    // Settings starts on Audio category, row 0 (Audio output).
+    try std.testing.expectEqual(types.SettingsTab.audio, app.settings_tab);
     try std.testing.expectEqual(types.SettingsRowId.audio_output, app.focusedSettingsRow());
     drainCmds(&app);
 
-    // Row 0: Audio output cycles auto -> optical_spdif -> hdmi_earc -> stereo_pcm -> auto and emits set_playback_settings.
+    // Row 0: Audio output cycles via OK (auto -> optical_spdif -> hdmi_earc -> stereo_pcm -> auto)
+    // and supports bidirectional selection in Column 3 (.settings_options) via Right.
     app.onDpad(.select);
     try std.testing.expectEqual(types.AudioOutputSetting.optical_spdif, app.audio_output);
     try expectCmd(&app, "\"cmd\":\"set_playback_settings\",\"audio_output\":\"optical_spdif\"");
-    app.onDpad(.right);
+    app.onDpad(.right); // enter Column 3 option ladder
+    try std.testing.expectEqual(types.FocusZone.settings_options, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 1), app.settings_option_idx);
+    app.onDpad(.down); // optical_spdif -> hdmi_earc
     try std.testing.expectEqual(types.AudioOutputSetting.hdmi_earc, app.audio_output);
     try expectCmd(&app, "\"audio_output\":\"hdmi_earc\"");
-    app.onDpad(.right);
+    app.onDpad(.down); // hdmi_earc -> stereo_pcm
     try std.testing.expectEqual(types.AudioOutputSetting.stereo_pcm, app.audio_output);
     try expectCmd(&app, "\"audio_output\":\"stereo_pcm\"");
-    app.onDpad(.right);
+    app.onDpad(.up); // bidirectional step back: stereo_pcm -> hdmi_earc
+    try std.testing.expectEqual(types.AudioOutputSetting.hdmi_earc, app.audio_output);
+    try expectCmd(&app, "\"audio_output\":\"hdmi_earc\"");
+    app.onDpad(.left); // exit Column 3 back to row 0
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    app.onDpad(.select); // hdmi_earc -> stereo_pcm
+    app.onDpad(.select); // stereo_pcm -> auto
     try std.testing.expectEqual(types.AudioOutputSetting.auto, app.audio_output);
-    try expectCmd(&app, "\"audio_output\":\"auto\"");
+    drainCmds(&app);
 
-    // Row 1: Volume leveling (opt-in default false -> true).
+    // Row 1: Volume leveling (opt-in default false -> true). Right is a safe no-op on toggles.
     app.onDpad(.down);
     try std.testing.expectEqual(types.SettingsRowId.volume_leveling, app.focusedSettingsRow());
     try std.testing.expect(!app.volume_leveling_enabled);
+    app.onDpad(.right);
+    try std.testing.expect(!app.volume_leveling_enabled);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     app.onDpad(.select);
     try std.testing.expect(app.volume_leveling_enabled);
     try expectCmd(&app, "\"volume_leveling\":true");
 
-    // Row 2: Preferred audio; Row 4: Seek step; Row 5: Instant trailer previews; Row 6: Auto-play; Row 7: Reduced motion.
+    // Row 2: Preferred audio; Row 3: Navigation sound.
     app.onDpad(.down);
     app.onDpad(.select);
     try std.testing.expectEqual(types.AudioLanguagePref.original, app.audio_lang);
     try expectCmd(&app, "\"audio_lang\":\"original\"");
 
-    app.onDpad(.down); // nav_sound
-    app.onDpad(.down); // seek_step
+    // Step left to Category Rail -> Playback category (index 1)
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.FocusZone.settings_tabs, app.focus_zone);
+    app.onDpad(.down); // Playback
+    try std.testing.expectEqual(types.SettingsTab.playback, app.settings_tab);
+    app.onDpad(.right); // enter Playback list
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Playback rows: Seek step, Auto-play next episode, Instant trailer previews, Reduced motion.
+    try std.testing.expectEqual(types.SettingsRowId.seek_step, app.focusedSettingsRow());
     app.onDpad(.select);
     try std.testing.expectEqual(types.SeekStep.s30, app.seek_step);
     try expectCmd(&app, "\"seek_step_secs\":30");
-
-    app.onDpad(.down); // instant_trailer
-    app.onDpad(.select);
-    try std.testing.expect(app.instant_trailer_enabled);
-    try expectCmd(&app, "\"instant_trailer\":true");
 
     app.onDpad(.down); // auto_play_next (default true -> false)
     try std.testing.expectEqual(types.SettingsRowId.auto_play_next, app.focusedSettingsRow());
@@ -1337,19 +1353,26 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(!app.auto_play_next_enabled);
     try expectCmd(&app, "\"auto_play_next\":false");
 
+    app.onDpad(.down); // instant_trailer
+    try std.testing.expectEqual(types.SettingsRowId.instant_trailer, app.focusedSettingsRow());
+    app.onDpad(.select);
+    try std.testing.expect(app.instant_trailer_enabled);
+    try expectCmd(&app, "\"instant_trailer\":true");
+
     app.onDpad(.down); // reduced_motion
+    try std.testing.expectEqual(types.SettingsRowId.reduced_motion, app.focusedSettingsRow());
     app.onDpad(.select);
     try std.testing.expect(app.reduced_motion);
     try expectCmd(&app, "\"cmd\":\"set_playback_settings\"");
     try expectCmd(&app, "\"cmd\":\"set_subtitle_settings\"");
 
-    // Navigate up to Remote & Brain tab (index 2) and open Phone Pairing modal from row 0.
+    // Navigate via Category Rail to Remote & Brain (index 3) and open Phone Pairing modal from row 0.
     app.onDpad(.back);
     try std.testing.expectEqual(types.FocusZone.settings_tabs, app.focus_zone);
-    app.onDpad(.right); // Subtitles
-    app.onDpad(.right); // Remote & Brain
+    app.onDpad(.down); // Subtitles
+    app.onDpad(.down); // Remote & Brain
     try std.testing.expectEqual(types.SettingsTab.remote, app.settings_tab);
-    app.onDpad(.down);
+    app.onDpad(.right);
     try std.testing.expectEqual(types.SettingsRowId.phone_pairing, app.focusedSettingsRow());
     drainCmds(&app);
 
@@ -1373,21 +1396,27 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     app.onDpad(.select);
     try expectCmd(&app, "{\"cmd\":\"refresh_home\"}");
 
-    // System tab: Clear cache + 2-step Reset settings confirmation.
+    // System category: read-only THIS TV rows safely at top; MAINTENANCE (Clear cache + 2-step Reset) below.
     app.onDpad(.back);
-    app.onDpad(.right); // System
+    app.onDpad(.down); // System
     try std.testing.expectEqual(types.SettingsTab.system, app.settings_tab);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.SettingsRowId.device_codecs, app.focusedSettingsRow());
     app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.about_velvet, app.focusedSettingsRow());
+    app.onDpad(.down); // clear_cache
+    try std.testing.expectEqual(types.SettingsRowId.clear_cache, app.focusedSettingsRow());
     app.onDpad(.select);
     try expectCmd(&app, "{\"cmd\":\"clear_cache\"}");
 
     app.onDpad(.down); // reset_settings
+    try std.testing.expectEqual(types.SettingsRowId.reset_settings, app.focusedSettingsRow());
     app.onDpad(.select); // arm
     try std.testing.expect(app.settings_reset_armed);
     try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
-    app.onDpad(.down); // moving away disarms
+    app.onDpad(.up); // moving away disarms
     try std.testing.expect(!app.settings_reset_armed);
-    app.onDpad(.up);
+    app.onDpad(.down);
     app.onDpad(.select); // arm again
     app.onDpad(.select); // confirm reset
     try std.testing.expect(!app.settings_reset_armed);
@@ -1501,13 +1530,14 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     );
     drainCmds(&app);
 
-    // Navigate to Settings -> Subtitles tab
+    // Navigate to Settings -> Subtitles category via Left Rail
     app.onDpad(.left);
     for (0..4) |_| app.onDpad(.down);
     app.onDpad(.select);
-    app.onDpad(.up); // focus settings_tabs
-    app.onDpad(.right); // Subtitles tab
-    app.onDpad(.down); // enter rows
+    app.onDpad(.left); // focus Category Rail (settings_tabs)
+    app.onDpad(.down); // Playback
+    app.onDpad(.down); // Subtitles
+    app.onDpad(.right); // enter Subtitles rows
     try std.testing.expectEqual(types.SettingsTab.subtitles, app.settings_tab);
     drainCmds(&app);
 
@@ -1546,9 +1576,13 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len); // sub_opacity tucked!
     try expectCmd(&app, "\"style\":\"cinema\"");
 
-    app.onDpad(.right);
+    app.onDpad(.right); // enter Column 3 option ladder on Subtitle style
+    try std.testing.expectEqual(types.FocusZone.settings_options, app.focus_zone);
+    app.onDpad(.down); // cinema -> high_contrast
     try std.testing.expectEqual(types.SubtitleStyle.high_contrast, app.subtitle_style);
     try expectCmd(&app, "\"style\":\"high_contrast\"");
+    app.onDpad(.left); // exit back to Subtitle style row
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
 
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleStyle.minimal, app.subtitle_style);
@@ -1593,7 +1627,10 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len); // sub_speaker_sfx tucked!
     try expectCmd(&app, "\"stream_styling\":\"as_authored\"");
 
-    // Left still opens drawer from subtitle rows
+    // Left steps from rows to Category Rail; second Left opens the Velvet Drawer
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.FocusZone.settings_tabs, app.focus_zone);
+    try std.testing.expect(!app.drawerOpen());
     app.onDpad(.left);
     try std.testing.expect(app.drawerOpen());
 }
@@ -1646,7 +1683,7 @@ test "navigation sound defaults to velvet_felt, fires only on real focus moves, 
     try std.testing.expectEqual(types.SettingsRowId.nav_sound, app.focusedSettingsRow());
     try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
 
-    // Cycle through all 6 sounds + Off: each audible selection persists AND triggers an audition cue.
+    // Cycle through all 6 sounds + Off via OK: each audible selection persists AND triggers an audition cue.
     const expected = [_]types.NavSound{
         .projection_click,
         .smoked_glass,
@@ -1657,13 +1694,28 @@ test "navigation sound defaults to velvet_felt, fires only on real focus moves, 
         .velvet_felt,
     };
     for (expected) |want| {
-        app.onDpad(.right);
+        app.onDpad(.select);
         try std.testing.expectEqual(want, app.nav_sound);
         var needle_buf: [64]u8 = undefined;
         const needle = std.fmt.bufPrint(&needle_buf, "\"cmd\":\"set_nav_sound\",\"sound\":\"{s}\"", .{want.wire()}) catch unreachable;
         try expectCmd(&app, needle);
         try std.testing.expectEqual(want, app.pollNavSound());
     }
+
+    // Bidirectional audition in Column 3 option ladder (Right -> Down -> Up -> Left).
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.FocusZone.settings_options, app.focus_zone);
+    _ = app.pollNavSound();
+    app.onDpad(.down); // velvet_felt -> projection_click
+    try std.testing.expectEqual(types.NavSound.projection_click, app.nav_sound);
+    try expectCmd(&app, "\"cmd\":\"set_nav_sound\",\"sound\":\"projection_click\"");
+    try std.testing.expectEqual(types.NavSound.projection_click, app.pollNavSound());
+    app.onDpad(.up); // projection_click -> velvet_felt
+    try std.testing.expectEqual(types.NavSound.velvet_felt, app.nav_sound);
+    try expectCmd(&app, "\"cmd\":\"set_nav_sound\",\"sound\":\"velvet_felt\"");
+    try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
+    app.onDpad(.left); // return to list
+    _ = app.pollNavSound();
 
     // Setting Off keeps directional navigation completely silent.
     app.setNavSound("off");

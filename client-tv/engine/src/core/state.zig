@@ -51,10 +51,10 @@ pub const KEYBOARD_GRID_KEYS: usize = 36;
 pub const KEYBOARD_ACTIONS = [_][]const u8{ "SPACE", "DEL", "CLEAR" };
 pub const SEARCH_COLS: usize = 5;
 
-pub const SETTINGS_ROW_H: f32 = 64.0;
-pub const SETTINGS_SUBROW_H: f32 = 54.0;
-pub const SETTINGS_ROW_GAP: f32 = 10.0;
-pub const SETTINGS_LIST_HEIGHT: f32 = 696.0;
+pub const SETTINGS_ROW_H: f32 = 62.0;
+pub const SETTINGS_SUBROW_H: f32 = 52.0;
+pub const SETTINGS_ROW_GAP: f32 = 4.0;
+pub const SETTINGS_LIST_HEIGHT: f32 = 808.0;
 pub const SETTINGS_MAX_ROWS: usize = 9;
 pub const RAIL_STYLE_MAX_ROWS: usize = 7;
 
@@ -491,8 +491,9 @@ pub const AppState = struct {
     search_filter: types.SearchFilter = .all,
 
     // Settings
-    settings_tab: types.SettingsTab = .playback,
+    settings_tab: types.SettingsTab = .audio,
     settings_idx: usize = 0,
+    settings_option_idx: usize = 0,
     settings_scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
     settings_reset_armed: bool = false,
 
@@ -2015,6 +2016,7 @@ pub const AppState = struct {
         episode_idx: usize,
         settings_tab: types.SettingsTab,
         settings_idx: usize,
+        settings_option_idx: usize,
         source_picker_open: bool,
         source_picker_idx: usize,
         pairing_open: bool,
@@ -2044,6 +2046,7 @@ pub const AppState = struct {
             .episode_idx = self.episode_idx,
             .settings_tab = self.settings_tab,
             .settings_idx = self.settings_idx,
+            .settings_option_idx = self.settings_option_idx,
             .source_picker_open = self.source_picker.open,
             .source_picker_idx = self.source_picker.selected_idx,
             .pairing_open = self.pairing.open,
@@ -2139,6 +2142,7 @@ pub const AppState = struct {
                 if (self.section == .settings) self.handleSettingsDpad(action) else self.handleContentGridDpad(action);
             },
             .settings_tabs => self.handleSettingsTabsDpad(action),
+            .settings_options => self.handleSettingsOptionsDpad(action),
             .search_keyboard => self.handleSearchKeyboardDpad(action),
             .search_filters => self.handleSearchFiltersDpad(action),
             .search_results => self.handleContentGridDpad(action),
@@ -2266,8 +2270,9 @@ pub const AppState = struct {
         self.focused_item_idx = 0;
         self.genre_idx = 0;
         self.list_idx = 0;
-        self.settings_tab = .playback;
+        self.settings_tab = .audio;
         self.settings_idx = 0;
+        self.settings_option_idx = 0;
         self.settings_reset_armed = false;
         self.settings_scroll_y.snap(0.0);
         if (next.isBrowsable() and self.tab != .continue_watching) self.requestFeed(1, false);
@@ -2510,13 +2515,13 @@ pub const AppState = struct {
     }
 
     // ---------------------------------------------------------------- Settings
-    /// Builds the visible rows for the active Settings tab, tucking child options cleanly
+    /// Builds the visible rows for the active Settings category, tucking child options cleanly
     /// under their parent gate (`sub_lang` under `sub_default != off`, `sub_opacity` under
     /// `sub_style == glass`, and `sub_speaker_sfx` under `stream_styling == velvet`).
     pub fn settingsRows(self: *const AppState, buf: *[SETTINGS_MAX_ROWS]types.SettingsRowId) []const types.SettingsRowId {
         var n: usize = 0;
         switch (self.settings_tab) {
-            .playback => {
+            .audio => {
                 buf[n] = .audio_output;
                 n += 1;
                 buf[n] = .volume_leveling;
@@ -2525,11 +2530,13 @@ pub const AppState = struct {
                 n += 1;
                 buf[n] = .nav_sound;
                 n += 1;
+            },
+            .playback => {
                 buf[n] = .seek_step;
                 n += 1;
-                buf[n] = .instant_trailer;
-                n += 1;
                 buf[n] = .auto_play_next;
+                n += 1;
+                buf[n] = .instant_trailer;
                 n += 1;
                 buf[n] = .reduced_motion;
                 n += 1;
@@ -2569,13 +2576,13 @@ pub const AppState = struct {
                 n += 1;
             },
             .system => {
-                buf[n] = .clear_cache;
-                n += 1;
-                buf[n] = .reset_settings;
-                n += 1;
                 buf[n] = .device_codecs;
                 n += 1;
                 buf[n] = .about_velvet;
+                n += 1;
+                buf[n] = .clear_cache;
+                n += 1;
+                buf[n] = .reset_settings;
                 n += 1;
             },
         }
@@ -2589,6 +2596,179 @@ pub const AppState = struct {
         return rows[@min(self.settings_idx, rows.len - 1)];
     }
 
+    /// Returns the index of the currently active choice within Column 3's option ladder.
+    pub fn settingsActiveOptionIndex(self: *const AppState, row: types.SettingsRowId) usize {
+        return switch (row) {
+            .audio_output => switch (self.audio_output) {
+                .auto => 0,
+                .optical_spdif => 1,
+                .hdmi_earc => 2,
+                .stereo_pcm => 3,
+            },
+            .audio_lang => switch (self.audio_lang) {
+                .device_default => 0,
+                .original => 1,
+                .en => 2,
+                .ja => 3,
+                .es => 4,
+                .fr => 5,
+            },
+            .nav_sound => switch (self.nav_sound) {
+                .velvet_felt => 0,
+                .projection_click => 1,
+                .smoked_glass => 2,
+                .warm_marimba => 3,
+                .curtain_whisper => 4,
+                .champagne_pluck => 5,
+                .off => 6,
+            },
+            .seek_step => switch (self.seek_step) {
+                .s10 => 0,
+                .s15 => 1,
+                .s30 => 2,
+            },
+            .sub_default => switch (self.subtitle_default) {
+                .on => 0,
+                .forced_only => 1,
+                .off => 2,
+            },
+            .sub_lang => switch (self.subtitle_lang) {
+                .device_default => 0,
+                .en => 1,
+                .ja => 2,
+                .es => 3,
+                .fr => 4,
+            },
+            .sub_style => switch (self.subtitle_style) {
+                .minimal => 0,
+                .glass => 1,
+                .cinema => 2,
+                .high_contrast => 3,
+            },
+            .sub_opacity => switch (self.subtitle_opacity) {
+                .subtle => 0,
+                .default => 1,
+                .solid => 2,
+            },
+            .sub_color => switch (self.subtitle_color) {
+                .white => 0,
+                .ivory => 1,
+                .gold => 2,
+            },
+            .sub_size => switch (self.subtitle_size) {
+                .small => 0,
+                .default => 1,
+                .large => 2,
+            },
+            .sub_position => switch (self.subtitle_position) {
+                .low => 0,
+                .default => 1,
+                .raised => 2,
+            },
+            .sub_stream_styling => switch (self.stream_styling) {
+                .velvet => 0,
+                .as_authored => 1,
+            },
+            else => 0,
+        };
+    }
+
+    /// Applies an explicit choice index from Column 3's option ladder and emits the same command
+    /// as cycling, preserving live subtitle preview and live navigation-sound auditioning.
+    pub fn selectSettingsOption(self: *AppState, row: types.SettingsRowId, idx: usize) void {
+        switch (row) {
+            .audio_output => {
+                const opts = [_]types.AudioOutputSetting{ .auto, .optical_spdif, .hdmi_earc, .stereo_pcm };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.audio_output) return;
+                self.audio_output = next;
+                self.emitPlaybackSettings();
+            },
+            .audio_lang => {
+                const opts = [_]types.AudioLanguagePref{ .device_default, .original, .en, .ja, .es, .fr };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.audio_lang) return;
+                self.audio_lang = next;
+                self.emitPlaybackSettings();
+            },
+            .nav_sound => {
+                const opts = [_]types.NavSound{ .velvet_felt, .projection_click, .smoked_glass, .warm_marimba, .curtain_whisper, .champagne_pluck, .off };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.nav_sound) return;
+                self.nav_sound = next;
+                self.emitNavSoundSetting();
+            },
+            .seek_step => {
+                const opts = [_]types.SeekStep{ .s10, .s15, .s30 };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.seek_step) return;
+                self.seek_step = next;
+                self.emitPlaybackSettings();
+            },
+            .sub_default => {
+                const opts = [_]types.SubtitleDefaultMode{ .on, .forced_only, .off };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_default) return;
+                self.subtitle_default = next;
+                self.clampSettingsIdx();
+                self.emitSubtitleSettings();
+            },
+            .sub_lang => {
+                const opts = [_]types.SubtitleLanguagePref{ .device_default, .en, .ja, .es, .fr };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_lang) return;
+                self.subtitle_lang = next;
+                self.emitSubtitleSettings();
+            },
+            .sub_style => {
+                const opts = [_]types.SubtitleStyle{ .minimal, .glass, .cinema, .high_contrast };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_style) return;
+                self.subtitle_style = next;
+                self.clampSettingsIdx();
+                self.emitSubtitleSettings();
+            },
+            .sub_opacity => {
+                const opts = [_]types.SubtitleOpacity{ .subtle, .default, .solid };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_opacity) return;
+                self.subtitle_opacity = next;
+                self.emitSubtitleSettings();
+            },
+            .sub_color => {
+                const opts = [_]types.SubtitleColor{ .white, .ivory, .gold };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_color) return;
+                self.subtitle_color = next;
+                self.emitSubtitleSettings();
+            },
+            .sub_size => {
+                const opts = [_]types.SubtitleSize{ .small, .default, .large };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_size) return;
+                self.subtitle_size = next;
+                self.emitSubtitleSettings();
+            },
+            .sub_position => {
+                const opts = [_]types.SubtitlePosition{ .low, .default, .raised };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.subtitle_position) return;
+                self.subtitle_position = next;
+                self.emitSubtitleSettings();
+                self.syncCaptionSafeRect();
+            },
+            .sub_stream_styling => {
+                const opts = [_]types.StreamStyling{ .velvet, .as_authored };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.stream_styling) return;
+                self.stream_styling = next;
+                self.clampSettingsIdx();
+                self.emitSubtitleSettings();
+            },
+            else => {},
+        }
+    }
+
     fn clampSettingsIdx(self: *AppState) void {
         var buf: [SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
         const rows = self.settingsRows(&buf);
@@ -2596,6 +2776,16 @@ pub const AppState = struct {
             self.settings_idx = 0;
         } else if (self.settings_idx >= rows.len) {
             self.settings_idx = rows.len - 1;
+        }
+        const cur_row = self.focusedSettingsRow();
+        if (self.focus_zone == .settings_options) {
+            const count = cur_row.optionCount();
+            if (count == 0) {
+                self.focus_zone = .content_grid;
+                self.settings_option_idx = 0;
+            } else {
+                self.settings_option_idx = @min(self.settings_option_idx, count - 1);
+            }
         }
         self.updateSettingsScroll(false);
     }
@@ -2643,30 +2833,31 @@ pub const AppState = struct {
         if (next == self.settings_tab) return;
         self.settings_tab = next;
         self.settings_idx = 0;
+        self.settings_option_idx = 0;
         self.settings_reset_armed = false;
         self.updateSettingsScroll(true);
     }
 
+    /// Column 1 (Left Category Rail): Up/Down switch category live; Right/OK enter Column 2;
+    /// Left/Back open the Velvet navigation drawer.
     fn handleSettingsTabsDpad(self: *AppState, action: types.DpadAction) void {
         const cur = @intFromEnum(self.settings_tab);
         switch (action) {
-            .left => {
+            .up => {
                 if (cur > 0) {
                     self.setSettingsTab(@enumFromInt(cur - 1));
-                } else {
-                    self.openDrawer();
                 }
             },
-            .right => {
+            .down => {
                 if (cur + 1 < types.SettingsTab.count) {
                     self.setSettingsTab(@enumFromInt(cur + 1));
                 }
             },
-            .down, .select => {
+            .right, .select => {
                 self.focus_zone = .content_grid;
                 self.clampSettingsIdx();
             },
-            .back, .long_select => self.openDrawer(),
+            .left, .back, .long_select => self.openDrawer(),
             else => {},
         }
     }
@@ -2790,6 +2981,9 @@ pub const AppState = struct {
         self.clampSettingsIdx();
     }
 
+    /// Column 2 (Settings Ledger): Up/Down move rows; Right enters Column 3 option ladder
+    /// on choice rows (never firing actions); OK cycles/toggles/runs immediately; Left/Back
+    /// step back one column to the Category Rail.
     fn handleSettingsDpad(self: *AppState, action: types.DpadAction) void {
         var buf: [SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
         const rows = self.settingsRows(&buf);
@@ -2800,8 +2994,6 @@ pub const AppState = struct {
                 if (self.settings_idx > 0) {
                     self.settings_idx -= 1;
                     self.updateSettingsScroll(false);
-                } else {
-                    self.focus_zone = .settings_tabs;
                 }
             },
             .down => {
@@ -2814,7 +3006,11 @@ pub const AppState = struct {
             .right => {
                 if (count > 0) {
                     const row = rows[@min(self.settings_idx, count - 1)];
-                    self.activateSettingsRow(row, false);
+                    if (row.isChoice()) {
+                        self.settings_reset_armed = false;
+                        self.settings_option_idx = self.settingsActiveOptionIndex(row);
+                        self.focus_zone = .settings_options;
+                    }
                 }
             },
             .select => {
@@ -2823,11 +3019,41 @@ pub const AppState = struct {
                     self.activateSettingsRow(row, true);
                 }
             },
-            .back => {
+            .left, .back => {
                 self.settings_reset_armed = false;
                 self.focus_zone = .settings_tabs;
             },
-            .left, .long_select => self.openDrawer(),
+            .long_select => self.openDrawer(),
+            else => {},
+        }
+    }
+
+    /// Column 3 (Interactive Inspector Option Ladder): Up/Down step in both directions with
+    /// immediate live apply & audition; Left/Back/OK return cleanly to the parent row.
+    fn handleSettingsOptionsDpad(self: *AppState, action: types.DpadAction) void {
+        const row = self.focusedSettingsRow();
+        const opt_count = row.optionCount();
+        if (opt_count == 0) {
+            self.focus_zone = .content_grid;
+            return;
+        }
+        switch (action) {
+            .up => {
+                if (self.settings_option_idx > 0) {
+                    self.settings_option_idx -= 1;
+                    self.selectSettingsOption(row, self.settings_option_idx);
+                }
+            },
+            .down => {
+                if (self.settings_option_idx + 1 < opt_count) {
+                    self.settings_option_idx += 1;
+                    self.selectSettingsOption(row, self.settings_option_idx);
+                }
+            },
+            .left, .back, .select => {
+                self.focus_zone = .content_grid;
+            },
+            .long_select => self.openDrawer(),
             else => {},
         }
     }

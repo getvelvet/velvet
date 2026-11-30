@@ -644,18 +644,20 @@ const Sim = struct {
         if (self.eng.frame_status & 1 == 0) return error.SettingsJsonDidNotMarkDirty;
         self.settle(1);
 
+        self.dpad(.down); // About Velvet
+        self.dpad(.down); // Clear local cache
         self.dpad(.down); // Reset settings
         self.settle(1);
         self.dpad(.select);
         if (self.eng.frame_status & 1 == 0 or !self.eng.state.settings_reset_armed)
             return error.ResetArmingDidNotMarkDirty;
         self.settle(1);
-        self.dpad(.back); // Settings tabs
-        self.dpad(.left); // Remote & Brain
-        self.dpad(.left); // Subtitles
+        self.dpad(.back); // Left Category Rail (settings_tabs)
+        self.dpad(.up); // Remote & Brain
+        self.dpad(.up); // Subtitles
         if (self.eng.frame_status & 1 == 0 or self.eng.state.settings_tab != .subtitles)
             return error.SettingsTabDidNotMarkDirty;
-        self.dpad(.down);
+        self.dpad(.right); // enter Subtitles list
         self.settle(1);
 
         // The current rows fit at 1080p. Seed an offset to exercise animated scrolling
@@ -917,10 +919,10 @@ pub fn main() !void {
     sim.settle(30);
     try sim.shot("v2-search.png", .none, null);
 
-    // 10. Settings screens (Playback & Audio, Subtitles live preview, Remote & Brain, System) + Phone Pairing modal
+    // 10. Settings screens (Audio, Options ladder, Playback, Subtitles live preview, Remote & Brain, System) + Phone Pairing modal
     while (eng.state.focus_zone != .drawer) sim.dpad(.left);
     while (eng.state.drawer_idx < 4) sim.dpad(.down);
-    sim.dpad(.select); // Settings -> Playback & Audio tab, Row 0 (Audio output)
+    sim.dpad(.select); // Settings -> Audio category, Row 0 (Audio output)
     const SIM_PAIRING_JSON =
         \\{"brain_name":"Velvet Home Theater","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://velvet-brain.tailnet-9c2a.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
     ;
@@ -932,8 +934,13 @@ pub fn main() !void {
     sim.settle(25);
     try sim.shot("v2-settings.png", .none, null);
 
-    // Volume leveling stage card: the two longest truthful "Audio path" values must fit the
-    // 480px spec row (Off -> bitstream passthrough; On + eARC -> multichannel PCM).
+    // Column 3 interactive option ladder focused (Audio output)
+    sim.dpad(.right);
+    sim.settle(15);
+    try sim.shot("v2-settings-options.png", .none, null);
+    sim.dpad(.left);
+
+    // Volume leveling inspector: verify both longest truthful "Audio path" values fit cleanly
     sim.dpad(.down); // Volume leveling (Off)
     sim.settle(20);
     try sim.shot("v2-settings-volume-leveling.png", .none, null);
@@ -944,13 +951,18 @@ pub fn main() !void {
     sim.settle(20);
     try sim.shot("v2-settings-volume-leveling-earc.png", .none, null);
     eng.setSettingsJson(SIM_SETTINGS_JSON);
-    sim.dpad(.up); // back to Audio output
-    sim.settle(20);
 
-    // Subtitles tab with live preview (Minimal default + tight stepped Glass)
-    sim.dpad(.up); // settings_tabs
-    sim.dpad(.right); // Subtitles
-    sim.dpad(.down); // row 0 (Default subtitles)
+    // Playback category (Seek step + watching/browsing controls)
+    sim.dpad(.left); // Category Rail (Audio)
+    sim.dpad(.down); // Playback
+    sim.dpad(.right); // row 0 (Seek step)
+    sim.settle(20);
+    try sim.shot("v2-settings-playback.png", .none, null);
+
+    // Subtitles category with true 16:9 calibrated live preview (Minimal default + tight stepped Glass)
+    sim.dpad(.left); // Category Rail (Playback)
+    sim.dpad(.down); // Subtitles
+    sim.dpad(.right); // row 0 (Default subtitles)
     sim.dpad(.down); // row 1 (Preferred language, tucked)
     sim.dpad(.down); // row 2 (Subtitle style = Minimal)
     sim.settle(25);
@@ -967,10 +979,10 @@ pub fn main() !void {
     sim.dpad(.select); // High Contrast
     sim.dpad(.select); // Minimal
 
-    // Remote & Brain tab (Phone Remote companion card) + Phone Pairing modal with real QR code
-    sim.dpad(.back); // settings_tabs
-    sim.dpad(.right); // Remote & Brain
-    sim.dpad(.down); // row 0 (Phone Remote & Pairing)
+    // Remote & Brain category (inline live QR + pair code) + Phone Pairing modal
+    sim.dpad(.left); // Category Rail (Subtitles)
+    sim.dpad(.down); // Remote & Brain
+    sim.dpad(.right); // row 0 (Phone Remote & pairing)
     sim.settle(25);
     try sim.shot("v2-settings-remote.png", .none, null);
 
@@ -979,11 +991,14 @@ pub fn main() !void {
     sim.settle(30);
     try sim.shot("v2-pairing.png", .none, null);
 
-    // System tab (Device & Build telemetry + Clear cache / Reset)
+    // System category (THIS TV hardware sheet + Maintenance)
     sim.dpad(.back); // close pairing modal
-    sim.dpad(.back); // settings_tabs
-    sim.dpad(.right); // System
-    sim.dpad(.down); // row 0 (Clear local cache)
+    sim.settle(25); // let pairing overlay finish fading out
+    sim.dpad(.left); // Category Rail (Remote & Brain)
+    sim.dpad(.down); // System (Rail focused)
+    sim.settle(15);
+    try sim.shot("v2-settings-rail.png", .none, null);
+    sim.dpad(.right); // row 0 (Device & codecs)
     sim.settle(25);
     try sim.shot("v2-settings-system.png", .none, null);
 

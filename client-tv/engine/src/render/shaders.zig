@@ -172,6 +172,16 @@ pub const BACKDROP_COMP_FRAG_SRC = withDither(
     \\const vec3 LAMP = vec3(233.0, 218.0, 187.0) / 255.0;
     \\
     \\void main() {
+    \\    if (uMode >= 2.5) {
+    \\        // Monolith room (Settings): pure Mineral Obsidian floor with one quiet overhead champagne throw,
+    \\        // completely independent of any prior poster's blur or ambient tint.
+    \\        vec3 col = CANVAS;
+    \\        float throwMask = exp(-length((vUv - vec2(0.50, -0.14)) * vec2(0.85, 1.65)) * 2.3);
+    \\        col += LAMP * throwMask * 0.042;
+    \\        col += (grainHash(gl_FragCoord.xy) - 0.5) * (2.4 / 255.0) * vec3(1.0, 0.96, 0.9);
+    \\        fragColor = vec4(dither8(col), 1.0);
+    \\        return;
+    \\    }
     \\    vec3 blurred = texture(uBlurTex, vUv).rgb;
     \\    // Ambient tint: heavily damped + desaturated toward warm grey, capped at ~8% lift over the floor.
     \\    float ambL = dot(uAmbientRgb, vec3(0.2126, 0.7152, 0.0722));
@@ -580,6 +590,11 @@ pub const ICON_FRAG_SRC =
     \\        float speaker = sdSeg(p, vec2(-0.14, -0.54), vec2(0.14, -0.54)) - 0.045;
     \\        float homeBar = sdSeg(p, vec2(-0.18, 0.54), vec2(0.18, 0.54)) - 0.06;
     \\        d = min(frame, min(speaker, homeBar));
+    \\    } else if (uIcon == 21) {
+    \\        // Chevron right: crisp editorial navigation cue
+    \\        float c1 = sdSeg(p, vec2(-0.22, -0.52), vec2(0.30, 0.0)) - 0.095;
+    \\        float c2 = sdSeg(p, vec2(-0.22, 0.52), vec2(0.30, 0.0)) - 0.095;
+    \\        d = min(c1, c2);
     \\    } else {
     \\        // Sources: 3 stacked horizontal layers
     \\        float l1 = sdBox(p - vec2(0.0, -0.46), vec2(0.68, 0.12), 0.06);
