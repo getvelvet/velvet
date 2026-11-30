@@ -1346,11 +1346,12 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(app.volume_leveling_enabled);
     try expectCmd(&app, "\"volume_leveling\":true");
 
-    // Row 2: Preferred audio; Row 3: Navigation sound.
+    // Row 2: Preferred audio (default original -> device_default); Row 3: Navigation sound.
     app.onDpad(.down);
-    app.onDpad(.select);
     try std.testing.expectEqual(types.AudioLanguagePref.original, app.audio_lang);
-    try expectCmd(&app, "\"audio_lang\":\"original\"");
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.AudioLanguagePref.device_default, app.audio_lang);
+    try expectCmd(&app, "\"audio_lang\":\"device_default\"");
 
     // Step left to Category Rail -> Playback category (index 1)
     app.onDpad(.left);

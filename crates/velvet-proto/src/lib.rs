@@ -153,6 +153,9 @@ pub struct MediaItem {
     pub backdrop_path: Option<String>,
     pub clearlogo_path: Option<String>,
     pub trailer_youtube_key: Option<String>,
+    /// ISO 639-1 / BCP-47 native language of the film or show (e.g. "ja", "ko", "en").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_language: Option<String>,
     pub palette: AdaptivePalette,
     /// Optional watch progress for Continue Watching / watched badge.
     pub progress: Option<WatchProgress>,
@@ -423,6 +426,8 @@ pub struct StreamResolveRequest {
     pub preferred_audio_lang: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_subtitle_lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_language: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -430,6 +435,8 @@ pub struct StreamResolveResponse {
     pub elapsed_ms: u64,
     pub auto_play: Option<StreamCandidate>,
     pub candidates: Vec<StreamCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_language: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

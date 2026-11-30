@@ -409,6 +409,7 @@ async fn credential_hot_reload_reroutes_precomputed_catalog_plugins() {
     host.update_secrets(secrets());
     let items = host.fetch_feed("trending_movies", 1).await.unwrap();
     assert_eq!(items[0].title, "The Matrix");
+    assert_eq!(items[0].original_language.as_deref(), Some("en"));
     assert!(host.fetch_feed("tmdb/trending_movies", 1).await.is_ok());
     assert_eq!(trending_calls(), 2);
 

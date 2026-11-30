@@ -138,6 +138,10 @@ fn parse_item(j : Json, media : String, force_anime : Bool) -> @types.CatalogIte
   if (force_anime || is_anime(j)) && !genres.contains("Anime") {
     genres.push("Anime")
   }
+  let original_language = match @common.get_str(j, "original_language") {
+    Some(lang) if !lang.is_empty() => Some(lang)
+    _ => if force_anime { Some("ja") } else { None }
+  }
   Some({
     ids: { tmdb: Some(id), imdb: @common.get_str(j, "imdb_id"), trakt: None },
     kind,
@@ -152,6 +156,7 @@ fn parse_item(j : Json, media : String, force_anime : Bool) -> @types.CatalogIte
     backdrop_url: image("w1280", @common.get_str(j, "backdrop_path")),
     clearlogo_url: None,
     trailer_youtube_key: None,
+    original_language,
   })
 }
 

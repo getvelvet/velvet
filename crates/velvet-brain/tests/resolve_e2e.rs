@@ -173,6 +173,7 @@ async fn resolve_ranks_optical_cached_winner_and_play_returns_debrid_url() {
         device_id: Some("fire-tv-e2e".into()),
         preferred_audio_lang: None,
         preferred_subtitle_lang: None,
+        original_language: None,
     };
     let resolved: StreamResolveResponse = client
         .post(format!("{base}/api/v1/streams/resolve"))
@@ -357,6 +358,7 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
         backdrop_path: None,
         clearlogo_path: None,
         trailer_youtube_key: None,
+        original_language: None,
         palette: velvet_proto::AdaptivePalette::default(),
         progress: None,
     };
@@ -384,12 +386,14 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
         device_id: None,
         preferred_audio_lang: None,
         preferred_subtitle_lang: None,
+        original_language: None,
     };
 
     // 1. First resolve must ignore the legacy `"1"` marker, re-hydrate from TMDb,
     //    and find streams instead of returning 0 candidates.
     let first = state.resolve_streams(req.clone()).await.unwrap();
     assert_eq!(first.candidates.len(), 1, "must self-heal missing IMDb ID");
+    assert_eq!(first.original_language.as_deref(), Some("ja"));
     assert!(first.auto_play.is_some());
     assert_eq!(tmdb_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
@@ -410,6 +414,7 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
     }
     let stored = state.db.get_catalog_item("anime:326247").await.unwrap().unwrap();
     assert_eq!(stored.ids.imdb.as_deref(), Some("tt32624700"));
+    assert_eq!(stored.original_language.as_deref(), Some("ja"));
     assert_eq!(
         state.db.kv_get("hydrated:anime:326247").await.unwrap().as_deref(),
         Some("v2:imdb")
@@ -454,6 +459,7 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
         device_id: None,
         preferred_audio_lang: None,
         preferred_subtitle_lang: None,
+        original_language: None,
     };
     // Because `anime:326247` already has `tt32624700` in catalog_items, `series:326247`
     // also recovers via the series/anime alias fallback even when TMDb returns null!

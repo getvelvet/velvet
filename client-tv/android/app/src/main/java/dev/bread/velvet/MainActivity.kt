@@ -513,12 +513,26 @@ class MainActivity :
 
     private fun loadPlaybackSettings(): PlaybackSettings {
         val prefs = preferences()
+        val storedAudioLang = prefs.getString(PREF_AUDIO_LANG, null)
+        val audioLang = if (!prefs.getBoolean(PREF_AUDIO_LANG_DEFAULT_V2, false)) {
+            val migrated = if (storedAudioLang == null || storedAudioLang == AudioLanguagePref.DEVICE_DEFAULT.wire) {
+                AudioLanguagePref.ORIGINAL
+            } else {
+                AudioLanguagePref.fromWire(storedAudioLang) ?: AudioLanguagePref.ORIGINAL
+            }
+            prefs.edit()
+                .putString(PREF_AUDIO_LANG, migrated.wire)
+                .putBoolean(PREF_AUDIO_LANG_DEFAULT_V2, true)
+                .apply()
+            migrated
+        } else {
+            AudioLanguagePref.fromWire(storedAudioLang) ?: AudioLanguagePref.ORIGINAL
+        }
         return PlaybackSettings(
             audioOutput = AudioOutputSetting.fromWire(prefs.getString(PREF_AUDIO_OUTPUT, null))
                 ?: AudioOutputSetting.AUTO,
             volumeLeveling = prefs.getBoolean(PREF_VOLUME_LEVELING, false),
-            audioLang = AudioLanguagePref.fromWire(prefs.getString(PREF_AUDIO_LANG, null))
-                ?: AudioLanguagePref.DEVICE_DEFAULT,
+            audioLang = audioLang,
             seekStep = SeekStep.fromSecs(prefs.getInt(PREF_SEEK_STEP, SeekStep.DEFAULT.secs))
                 ?: SeekStep.DEFAULT,
             instantTrailer = prefs.getBoolean(PREF_INSTANT_TRAILER, false),
@@ -531,6 +545,7 @@ class MainActivity :
         val editor = preferences().edit()
             .putBoolean(PREF_VOLUME_LEVELING, settings.volumeLeveling)
             .putString(PREF_AUDIO_LANG, settings.audioLang.wire)
+            .putBoolean(PREF_AUDIO_LANG_DEFAULT_V2, true)
             .putInt(PREF_SEEK_STEP, settings.seekStep.secs)
             .putBoolean(PREF_INSTANT_TRAILER, settings.instantTrailer)
             .putBoolean(PREF_AUTO_PLAY_NEXT, settings.autoPlayNext)
@@ -1892,7 +1907,7 @@ class MainActivity :
     ) {
         val pbPrefs = loadPlaybackSettings()
         val localeLang = java.util.Locale.getDefault().language
-        val prefAudio = pbPrefs.audioLang.preferredLanguages(localeLang).firstOrNull()
+        val prefAudio = pbPrefs.audioLang.preferredLanguages(localeLang, context.originalLanguage).firstOrNull()
         val prefSub = captionSettings.language.preferredLanguages(localeLang).firstOrNull()
         val resolveId = ++nextResolveId
         val resumeSecs = if (!unsolicited && !overVideo) context.resumeSecs().takeIf { it > 0.0 } else null
@@ -1919,7 +1934,10 @@ class MainActivity :
         brain.resolveStreams(context.resolveRequest(profile.deviceId, prefAudio, prefSub), engineMeta) { result ->
             if (!isCurrent()) return@resolveStreams
             result
-                .onSuccess { resolved -> done(resolveId, context, resolved) }
+                .onSuccess { resolved ->
+                    val enriched = context.withOriginalLanguage(resolved.json.str("original_language"))
+                    done(resolveId, enriched, resolved)
+                }
                 .onFailure { failed(it.message ?: "unknown error") }
         }
     }
@@ -2634,7 +2652,7 @@ class MainActivity :
         val ctx = episodeProgress.apply(queue.buildContextFor(nxt.season, nxt.episode))
         val pbPrefs = loadPlaybackSettings()
         val localeLang = java.util.Locale.getDefault().language
-        val prefAudio = pbPrefs.audioLang.preferredLanguages(localeLang).firstOrNull()
+        val prefAudio = pbPrefs.audioLang.preferredLanguages(localeLang, ctx.originalLanguage).firstOrNull()
         val prefSub = captionSettings.language.preferredLanguages(localeLang).firstOrNull()
         val resolveId = ++nextResolveId
         val engineMeta = StreamPayloads.EngineMeta(
@@ -2649,7 +2667,8 @@ class MainActivity :
         brain.resolveStreams(ctx.resolveRequest(profile.deviceId, prefAudio, prefSub), engineMeta) { result ->
             if (gen != playbackQueueGeneration || playbackQueue !== queue) return@resolveStreams
             result.onSuccess { resolved ->
-                queue.storePreResolved(nxt.season, nxt.episode, ctx, resolved, resolveId)
+                val enriched = ctx.withOriginalLanguage(resolved.json.str("original_language"))
+                queue.storePreResolved(nxt.season, nxt.episode, enriched, resolved, resolveId)
                 pushPlaybackQueueJson(queue, snapshot.durationSecs)
             }.onFailure {
                 queue.clearPreResolveInFlight(nxt.season, nxt.episode)
@@ -3109,6 +3128,7 @@ class MainActivity :
         private const val TAG = "VelvetMain"
         private const val BOOT_TAG = "VelvetBoot"
         private const val PREF_AUDIO_LANG = "audio_lang"
+        internal const val PREF_AUDIO_LANG_DEFAULT_V2 = "audio_lang_default_v2"
         private const val PREF_SEEK_STEP = "seek_step_secs"
         private const val PREF_INSTANT_TRAILER = "instant_trailer"
         private const val PREF_AUTO_PLAY_NEXT = "auto_play_next"

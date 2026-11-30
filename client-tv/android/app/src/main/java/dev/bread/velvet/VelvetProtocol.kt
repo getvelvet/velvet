@@ -294,7 +294,7 @@ sealed interface EngineCommand {
                 "set_playback_settings" -> SetPlaybackSettings(
                     audioOutput = AudioOutputSetting.fromWire(o.str("audio_output")) ?: AudioOutputSetting.AUTO,
                     volumeLeveling = o.optBoolean("volume_leveling", false),
-                    audioLang = AudioLanguagePref.fromWire(o.str("audio_lang")) ?: AudioLanguagePref.DEVICE_DEFAULT,
+                    audioLang = AudioLanguagePref.fromWire(o.str("audio_lang")) ?: AudioLanguagePref.ORIGINAL,
                     seekStep = SeekStep.fromSecs(o.intOrNull("seek_step_secs")) ?: SeekStep.DEFAULT,
                     instantTrailer = o.optBoolean("instant_trailer", false),
                     autoPlayNext = o.optBoolean("auto_play_next", true),
@@ -688,7 +688,13 @@ data class PlayContext(
     val season: Int?,
     val episode: Int?,
     val item: JSONObject?,
+    val originalLanguage: String? = null,
 ) {
+    /** Upgrades [originalLanguage] when Brain hydration supplies a valid language tag. */
+    fun withOriginalLanguage(lang: String?): PlayContext {
+        val normalized = TrackCatalog.normalizeLanguageTag(lang) ?: return this
+        return if (normalized == originalLanguage) this else copy(originalLanguage = normalized)
+    }
     val subtitle: String?
         get() = if (season != null && episode != null) "S$season · E$episode" else null
 
@@ -736,6 +742,7 @@ data class PlayContext(
             .apply {
                 if (!preferredAudioLang.isNullOrBlank()) put("preferred_audio_lang", preferredAudioLang)
                 if (!preferredSubtitleLang.isNullOrBlank()) put("preferred_subtitle_lang", preferredSubtitleLang)
+                if (!originalLanguage.isNullOrBlank()) put("original_language", originalLanguage)
             }
     }
 
@@ -763,6 +770,8 @@ data class PlayContext(
             val kind = item?.str("kind") ?: MediaRef.parse(mediaId).kind
             val progress = item?.optJSONObject("progress")
             val episodic = kind != "movie"
+            val origLang = TrackCatalog.normalizeLanguageTag(item?.str("original_language"))
+                ?: if (kind == "anime" || mediaId.startsWith("anime:")) "ja" else null
             return PlayContext(
                 mediaId = mediaId,
                 kind = kind,
@@ -770,6 +779,7 @@ data class PlayContext(
                 season = season ?: if (episodic) progress?.intOrNull("season") ?: 1 else null,
                 episode = episode ?: if (episodic) progress?.intOrNull("episode") ?: 1 else null,
                 item = item,
+                originalLanguage = origLang,
             )
         }
     }

@@ -776,7 +776,7 @@ pub const AppState = struct {
     // Settings values (hydrated from Android SharedPreferences via `nativeSetSettingsJson`)
     audio_output: types.AudioOutputSetting = .auto,
     volume_leveling_enabled: bool = false,
-    audio_lang: types.AudioLanguagePref = .device_default,
+    audio_lang: types.AudioLanguagePref = .original,
     seek_step: types.SeekStep = .s15,
     instant_trailer_enabled: bool = false,
     auto_play_next_enabled: bool = true,
@@ -2966,8 +2966,8 @@ pub const AppState = struct {
                 .stereo_pcm => 3,
             },
             .audio_lang => switch (self.audio_lang) {
-                .device_default => 0,
-                .original => 1,
+                .original => 0,
+                .device_default => 1,
                 .en => 2,
                 .ja => 3,
                 .es => 4,
@@ -3045,7 +3045,7 @@ pub const AppState = struct {
                 self.emitPlaybackSettings();
             },
             .audio_lang => {
-                const opts = [_]types.AudioLanguagePref{ .device_default, .original, .en, .ja, .es, .fr };
+                const opts = [_]types.AudioLanguagePref{ .original, .device_default, .en, .ja, .es, .fr };
                 const next = opts[@min(idx, opts.len - 1)];
                 if (next == self.audio_lang) return;
                 self.audio_lang = next;
@@ -3342,7 +3342,7 @@ pub const AppState = struct {
     pub fn resetAllSettings(self: *AppState) void {
         self.audio_output = .auto;
         self.volume_leveling_enabled = false;
-        self.audio_lang = .device_default;
+        self.audio_lang = .original;
         self.nav_sound = .velvet_felt;
         self.seek_step = .s15;
         self.instant_trailer_enabled = false;

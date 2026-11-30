@@ -1208,6 +1208,7 @@ fn fallback_item_for_progress(progress: &WatchProgress) -> MediaItem {
         backdrop_path: None,
         clearlogo_path: None,
         trailer_youtube_key: None,
+        original_language: (progress.kind == MediaKind::Anime).then(|| "ja".into()),
         palette: Default::default(),
         progress: Some(progress.clone()),
     }
@@ -1347,6 +1348,8 @@ pub fn merge_catalog_item(existing: MediaItem, mut incoming: MediaItem) -> Media
     incoming.clearlogo_path = merge_artwork_path(existing.clearlogo_path, incoming.clearlogo_path);
     incoming.trailer_youtube_key = non_blank_opt(incoming.trailer_youtube_key)
         .or_else(|| non_blank_opt(existing.trailer_youtube_key));
+    incoming.original_language = non_blank_opt(incoming.original_language)
+        .or_else(|| non_blank_opt(existing.original_language));
     if incoming.palette == AdaptivePalette::default() {
         incoming.palette = existing.palette;
     }
@@ -1524,6 +1527,7 @@ mod tests {
             backdrop_path: None,
             clearlogo_path: None,
             trailer_youtube_key: None,
+            original_language: None,
             palette: AdaptivePalette::default(),
             progress: None,
         };
@@ -2157,6 +2161,7 @@ mod tests {
             backdrop_path: None,
             clearlogo_path: None,
             trailer_youtube_key: None,
+            original_language: None,
             palette: AdaptivePalette::default(),
             progress: None,
         };
@@ -2210,6 +2215,7 @@ mod tests {
             backdrop_path: Some("/api/v1/artwork/backdrop/ghi.webp".into()),
             clearlogo_path: Some("/api/v1/artwork/clearlogo/jkl.webp".into()),
             trailer_youtube_key: Some("yt123".into()),
+            original_language: Some("ja".into()),
             palette,
             progress: None,
         };
@@ -2240,6 +2246,7 @@ mod tests {
             backdrop_path: None,
             clearlogo_path: None,
             trailer_youtube_key: None,
+            original_language: None,
             palette: AdaptivePalette::default(),
             progress: None,
         };
@@ -2248,6 +2255,7 @@ mod tests {
         db.upsert_catalog_items(std::slice::from_ref(&bare)).await.unwrap();
         let after_batch = db.get_catalog_item("anime:326247").await.unwrap().unwrap();
         assert_eq!(after_batch.ids.imdb.as_deref(), Some("tt32624700"));
+        assert_eq!(after_batch.original_language.as_deref(), Some("ja"));
         assert_eq!(after_batch.ids.trakt, Some(9876));
         assert_eq!(after_batch.kind, MediaKind::Anime);
         assert_eq!(after_batch.clearlogo_path.as_deref(), Some("/api/v1/artwork/clearlogo/jkl.webp"));

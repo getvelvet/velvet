@@ -43,6 +43,8 @@ pub(crate) struct CachedFeedPage {
 #[derive(Debug, Deserialize)]
 struct TmdbShowSummary {
     #[serde(default)]
+    original_language: Option<String>,
+    #[serde(default)]
     seasons: Vec<TmdbSeasonEntry>,
 }
 
@@ -320,6 +322,9 @@ async fn fill_missing_art(state: &Arc<BrainState>, items: Vec<MediaItem>) -> Vec
             if item.ids.imdb.is_none() {
                 item.ids.imdb = source.ids.imdb;
             }
+            if item.original_language.is_none() {
+                item.original_language = source.original_language;
+            }
         }
         item
     }))
@@ -337,7 +342,7 @@ pub async fn fetch_series_detail(
     }
 
     // 1. Hydrate show metadata (with IMDb ID, clearlogo, trailer) if needed
-    let item = load_or_fetch_show_item(state, tmdb_id).await?;
+    let mut item = load_or_fetch_show_item(state, tmdb_id).await?;
 
     // 2. Fetch TMDb show summary (seasons list), cached in brain_kv
     let show_raw = fetch_tmdb_cached(
@@ -350,6 +355,15 @@ pub async fn fetch_series_detail(
     .await?;
     let show: TmdbShowSummary =
         serde_json::from_str(&show_raw).context("failed to parse TMDb show seasons JSON")?;
+    if item.original_language.is_none()
+        && let Some(lang) = show
+            .original_language
+            .as_deref()
+            .and_then(crate::subtitles::normalize_lang_code)
+    {
+        item.original_language = Some(lang);
+        let _ = state.db.upsert_catalog_item(&item).await;
+    }
 
     // 3. Load all per-episode progress rows (anime finishes at 88%) and
     //    deduplicate across `series:<id>` / `anime:<id>` aliases once so
@@ -1181,6 +1195,7 @@ mod tests {
             backdrop_path: None,
             clearlogo_path: None,
             trailer_youtube_key: None,
+            original_language: None,
             palette: Default::default(),
             progress: None,
         };
@@ -1230,6 +1245,7 @@ mod tests {
             backdrop_path: None,
             clearlogo_path: None,
             trailer_youtube_key: None,
+            original_language: None,
             palette: Default::default(),
             progress: None,
         };
