@@ -105,7 +105,13 @@ class VelvetPlaybackController(
         fun onTracksUpdated(catalog: TrackCatalog.BuiltCatalog) = Unit
 
         /** A feature is going away (stop, replace, end): last chance to save its position. */
-        fun onMediaClosing(session: Session, positionSecs: Double, durationSecs: Double, ended: Boolean)
+        fun onMediaClosing(
+            session: Session,
+            positionSecs: Double,
+            durationSecs: Double,
+            ended: Boolean,
+            firstFrameRendered: Boolean = true,
+        )
 
         fun onPlaybackError(mode: Mode, message: String)
 
@@ -135,6 +141,8 @@ class VelvetPlaybackController(
     private var fallbackTitle = ""
     private var fallbackBadge = ""
     private var videoVisible = false
+    var mediaFrameRate = 0f
+        private set
     private var volumeLeveling: Boolean = false
     private var bypassVolumeLevelingForCurrentItem = false
     private val levelingProcessor = VolumeLevelingAudioProcessor()
@@ -287,7 +295,14 @@ class VelvetPlaybackController(
             format: Format,
             decoderReuseEvaluation: DecoderReuseEvaluation?,
         ) {
-            if (mode == Mode.MEDIA) telemetry.onVideoFormat(format.sampleMimeType, format.width, format.height)
+            if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+            if (eventTime.mediaPeriodId != eventTime.currentMediaPeriodId) return
+            telemetry.onVideoFormat(format.sampleMimeType, format.width, format.height)
+            val fps = format.frameRate.takeIf { it.isFinite() && it > 0f } ?: 0f
+            if (mediaFrameRate != fps) {
+                mediaFrameRate = fps
+                listener.onPlaybackChanged()
+            }
         }
 
         override fun onAudioInputFormatChanged(
@@ -735,6 +750,7 @@ class VelvetPlaybackController(
         val p = player ?: buildPlayer().also { player = it }
         val isTrailer = mode == Mode.TRAILER
         videoVisible = false
+        mediaFrameRate = 0f
         tracksLoaded = false
         manualAudioOverride = false
         manualAudioSignature = null
@@ -1260,6 +1276,9 @@ class VelvetPlaybackController(
             .setHandleAudioBecomingNoisy(true)
             .build()
             .also {
+                // Velvet owns display-mode requests. Media3's automatic surface vote on API
+                // 30+ would let previews and opt-out playback influence the refresh rate.
+                it.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
                 it.addListener(playerListener)
                 it.addAnalyticsListener(analyticsListener)
                 it.setVideoSurfaceView(videoSurface)
@@ -1270,11 +1289,12 @@ class VelvetPlaybackController(
         val closing = session ?: return
         val snapshot = snapshot()
         session = null
-        listener.onMediaClosing(closing, snapshot.positionSecs, snapshot.durationSecs, ended)
+        listener.onMediaClosing(closing, snapshot.positionSecs, snapshot.durationSecs, ended, snapshot.videoVisible)
     }
 
     private fun resetStreamState() {
         videoVisible = false
+        mediaFrameRate = 0f
         tracksLoaded = false
         currentMediaUrl = null
         currentMediaMimeType = null

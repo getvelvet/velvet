@@ -42,6 +42,135 @@ fn candidate(
 }
 
 #[test]
+fn bitrate_penalty_uses_runtime_with_two_hour_fallback() {
+    let device = DeviceProfile::fire_tv_aftdct31("duration");
+    let rank = |duration, size| {
+        let mut candidates = [candidate(0, "Comet", UHD_AC3, None, size)];
+        rank_candidates_for_duration(&mut candidates, &device, duration);
+        candidates[0].score
+    };
+    for duration in [22 * 60, 45 * 60, 2 * 3600, 210 * 60] {
+        let budget = u64::from(duration) * 125_000 * u64::from(device.max_bitrate_mbps);
+        assert_eq!(rank(duration, budget), rank(duration, 0));
+        assert_eq!(rank(duration, budget + 1), rank(duration, 0) - 115);
+        assert_eq!(rank(duration, u64::MAX), rank(duration, 0) - 1600);
+    }
+    assert_eq!(rank(0, 65 * GB), rank(7200, 65 * GB));
+    assert!(rank(22 * 60, 40 * GB) < rank(45 * 60, 40 * GB));
+    assert!(rank(7200, 70 * GB) < rank(210 * 60, 70 * GB));
+
+    let mut high_limit = device.clone();
+    high_limit.max_bitrate_mbps = u16::MAX;
+    let mut largest = [
+        candidate(0, "Comet", UHD_AC3, None, u64::MAX),
+        candidate(1, "Comet", UHD_AC3, None, 0),
+    ];
+    rank_candidates_for_duration(&mut largest, &high_limit, u32::MAX);
+    assert_eq!(largest[0].score, largest[1].score);
+}
+
+#[test]
+fn optical_relief_requires_explicit_compatibility_audio() {
+    let optical = DeviceProfile::fire_tv_aftdct31("optical");
+    let mut earc = optical.clone();
+    earc.audio_output = AudioOutputProfile::HdmiEarc;
+    let rank = |label: &str, filename: Option<&str>, device| {
+        let mut candidates = [candidate(0, "Comet", label, filename, 16 * GB)];
+        rank_candidates(&mut candidates, device);
+        candidates.into_iter().next().unwrap()
+    };
+    let base = "Film.2160p.BluRay.REMUX.TrueHD.7.1";
+    let heavy = rank(base, None, &optical);
+    assert_eq!(heavy.optical_badge, OpticalHeavy);
+    for tag in [
+        "AC3",
+        "AC-3.5.1",
+        "DD5.1",
+        "DD 5.1",
+        "Dolby Digital",
+        "DTS",
+        "PCM",
+        "LPCM",
+    ] {
+        let label = format!("{base}.{tag}");
+        let compatible = rank(&label, None, &optical);
+        assert_eq!(compatible.parsed.audio, "TRUEHD", "{tag}");
+        assert_eq!(compatible.optical_badge, OpticalNative, "{tag}");
+        assert!(compatible.score > heavy.score, "{tag}");
+        assert_eq!(
+            rank(&label, None, &earc).score,
+            rank(base, None, &earc).score,
+            "{tag}"
+        );
+    }
+    for tag in [
+        "DTS-HD.MA.5.1",
+        "DTS:X",
+        "DDP5.1",
+        "DD+5.1",
+        "Dolby.Digital.Plus",
+        "Dolby Digital +",
+        "E-AC-3",
+        "FLAC",
+    ] {
+        assert_eq!(
+            rank(&format!("{base}.{tag}"), None, &optical).optical_badge,
+            OpticalHeavy,
+            "{tag}"
+        );
+    }
+    let split = rank(
+        "Film.2160p.REMUX.AC3",
+        Some("Film.2160p.DTS-HD.MA.5.1.mkv"),
+        &optical,
+    );
+    assert_eq!(split.parsed.audio, "DTS-HD");
+    assert_eq!(split.optical_badge, OpticalNative);
+}
+
+#[test]
+fn stereoscopic_veto_recognizes_metadata_and_leaves_title_words_alone() {
+    let device = DeviceProfile::fire_tv_aftdct31("2d");
+    for label in [
+        "Film.1080p.3D.HSBS.BluRay",
+        "Film.1080p.H-SBS",
+        "Film.Half-SBS.1080p",
+        "Film.1080p.SBS",
+        "Film.x265.HOU",
+        "Film.1080p.H-OU",
+        "Film.Half-OU.1080p",
+        "Film.1080p.Over-Under",
+        "Film.3D.MVC.1080p",
+        "Film.3D.SBS.1080p",
+        "Film.BluRay3D.1080p",
+        "Film.2160p.BluRay.3D.REMUX.HDR10.AC3",
+    ] {
+        let mut candidates = [candidate(0, "Comet", label, None, GB)];
+        rank_candidates(&mut candidates, &device);
+        assert_eq!(candidates[0].score, i32::MIN, "{label}");
+    }
+    for label in [
+        "Dredd.3D.2012.1080p.BluRay.x264",
+        "3D.2023.1080p.WEB-DL",
+        "Over-Under.2021.1080p.WEB-DL",
+        "House of Wax.1080p.WEB-DL",
+        "Show.S01E01.1080p.SBS.WEB-DL",
+        "Show.S01E01.1080p.WEBRip.SBS",
+        "Film.1080p.3DAnimation.WEB-DL",
+    ] {
+        let mut candidates = [candidate(0, "Comet", label, None, GB)];
+        rank_candidates(&mut candidates, &device);
+        assert!(candidates[0].score > 0, "{label}");
+    }
+    let mut candidates = [
+        candidate(0, "Comet", "Film", Some("Film.1080p.HSBS.mkv"), GB),
+        candidate(1, "Comet", "Film", Some("/3D/Film.1080p.BluRay.mkv"), GB),
+    ];
+    rank_candidates(&mut candidates, &device);
+    assert_eq!((&*candidates[0].id, candidates[1].score), ("1", i32::MIN));
+}
+
+#[test]
 fn parses_reported_torrentio_and_comet_results() {
     let torrentio = parse_release(TORRENTIO_TITLE, Some(TORRENTIO_FILE));
     assert_eq!(torrentio.resolution, 1080);

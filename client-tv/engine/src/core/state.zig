@@ -811,6 +811,7 @@ pub const AppState = struct {
     // Settings values (hydrated from Android SharedPreferences via `nativeSetSettingsJson`)
     audio_output: types.AudioOutputSetting = .auto,
     volume_leveling_enabled: bool = false,
+    match_frame_rate: bool = false,
     audio_lang: types.AudioLanguagePref = .original,
     seek_step: types.SeekStep = .s15,
     instant_trailer_enabled: bool = false,
@@ -935,6 +936,7 @@ pub const AppState = struct {
         if (patch.audio_output) |v| self.audio_output = v;
         if (patch.resolved_audio_output) |v| self.runtime.resolved_audio_output = v;
         if (patch.volume_leveling) |v| self.volume_leveling_enabled = v;
+        if (patch.match_frame_rate) |v| self.match_frame_rate = v;
         if (patch.audio_lang) |v| self.audio_lang = v;
         if (patch.nav_sound) |v| self.nav_sound = v;
         if (patch.seek_step) |v| self.seek_step = v;
@@ -992,7 +994,7 @@ pub const AppState = struct {
         var buf: [448]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s}}}",
+            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s},\"match_frame_rate\":{s}}}",
             .{
                 self.audio_output.wire(),
                 if (self.volume_leveling_enabled) "true" else "false",
@@ -1002,6 +1004,7 @@ pub const AppState = struct {
                 if (self.auto_play_next_enabled) "true" else "false",
                 self.skip_segments_mode.wire(),
                 if (self.reduced_motion) "true" else "false",
+                if (self.match_frame_rate) "true" else "false",
             },
         ) catch return;
         self.pushCommand(msg);
@@ -3768,6 +3771,8 @@ pub const AppState = struct {
                 n += 1;
                 buf[n] = .skip_segments;
                 n += 1;
+                buf[n] = .match_frame_rate;
+                n += 1;
                 buf[n] = .instant_trailer;
                 n += 1;
                 buf[n] = .reduced_motion;
@@ -4143,6 +4148,10 @@ pub const AppState = struct {
                 self.volume_leveling_enabled = !self.volume_leveling_enabled;
                 self.emitPlaybackSettings();
             },
+            .match_frame_rate => {
+                self.match_frame_rate = !self.match_frame_rate;
+                self.emitPlaybackSettings();
+            },
             .audio_lang => {
                 self.audio_lang = self.audio_lang.next();
                 self.emitPlaybackSettings();
@@ -4231,6 +4240,7 @@ pub const AppState = struct {
     pub fn resetAllSettings(self: *AppState) void {
         self.audio_output = .auto;
         self.volume_leveling_enabled = false;
+        self.match_frame_rate = false;
         self.audio_lang = .original;
         self.nav_sound = .velvet_felt;
         self.seek_step = .s15;

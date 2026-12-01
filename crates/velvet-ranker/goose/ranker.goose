@@ -50,6 +50,9 @@ const HAS_HDR10 = 8;
 const CACHED = 16;
 const HAS_DV_FEL = 32;
 
+const OPTICAL_COMPAT = 1;
+const STEREOSCOPIC = 2;
+
 struct Release {
     height:     u16,
     codec:      u8,
@@ -58,6 +61,7 @@ struct Release {
     channels:   u8,
     source:     u8,
     dv_profile: u8,
+    flags:      u8,
 }
 
 struct Scored {
@@ -199,6 +203,10 @@ fn audio_tag(result: Release&, text: const u8[:], pos: i64, alias: const u8[:], 
     } else if audio == result.audio && channels > result.channels {
         result.channels = channels;
     }
+    if audio == DTS || (audio == AC3 && (channels != 0 || alias != "dd")) ||
+        (audio == PCM && alias != "flac") {
+        result.flags |= OPTICAL_COMPAT;
+    }
     return true;
 }
 
@@ -214,8 +222,16 @@ fn scan(text: const u8[:]) -> Release {
         if !starts_word { continue; }
         // Words in the title before any release metadata are ambiguous.
         // Bare profile aliases also need DV evidence, checked after merging.
-        let metadata = result.height != 0 || result.source != 0 || result.codec != 0 || result.hdr != 0;
+        let video_metadata = result.height != 0 || result.source != 0 || result.codec != 0;
+        let metadata = video_metadata || result.hdr != 0;
         match c {
+            '3' => {
+                if (video_metadata && tag(text, i, "3d")) || tag(text, i, "3d sbs") ||
+                    tag(text, i, "3d ou") || tag(text, i, "3d hou") || tag(text, i, "3d mvc") ||
+                    tag(text, i, "3d over under") {
+                    result.flags |= STEREOSCOPIC;
+                }
+            },
             '2' => {
                 if tag(text, i, "2160p") || tag(text, i, "2160") {
                     result.height = 2160;
@@ -252,7 +268,9 @@ fn scan(text: const u8[:]) -> Release {
                 } else if result.codec < AVC && tag(text, i, "avc") {
                     result.codec = AVC;
                 } else if !audio_tag(atmos, text, i, "atmos", TRUEHD) &&
-                    !audio_tag(result, text, i, "ac3", AC3) {
+                    (preceded_by_tag(text, i, "e") ||
+                        (!audio_tag(result, text, i, "ac3", AC3) &&
+                            !audio_tag(result, text, i, "ac 3", AC3))) {
                     audio_tag(result, text, i, "aac", AAC);
                 }
             },
@@ -272,6 +290,10 @@ fn scan(text: const u8[:]) -> Release {
                     result.codec = AVC;
                 } else if metadata && tag(text, i, "hybrid") && !profile_group(text, i, i + 6) {
                     record_profile(result, HYBRID);
+                } else if tag(text, i, "hsbs") || tag(text, i, "h sbs") ||
+                    tag(text, i, "half sbs") || tag(text, i, "h ou") || tag(text, i, "half ou") ||
+                    (video_metadata && tag(text, i, "hou")) {
+                    result.flags |= STEREOSCOPIC;
                 }
             },
             'x' => {
@@ -282,29 +304,54 @@ fn scan(text: const u8[:]) -> Release {
                 }
             },
             'd' => {
-                let profile = dv_numbered_profile(text, i);
-                if profile != 0 {
-                    result.hdr |= DV;
-                    record_profile(result, profile);
-                } else if tag(text, i, "dvdscr") {
-                    result.source = CAM;
-                } else if tag(text, i, "dv") || tag(text, i, "dovi") ||
-                    tag(text, i, "dolby vision") || tag(text, i, "dolbyvision") {
-                    result.hdr |= DV;
-                } else if !audio_tag(result, text, i, "dts hd ma", DTS_HD) &&
-                    !audio_tag(result, text, i, "dts hd", DTS_HD) &&
-                    !audio_tag(result, text, i, "dtshdma", DTS_HD) &&
-                    !audio_tag(result, text, i, "dtshd", DTS_HD) &&
-                    !audio_tag(result, text, i, "dts ma", DTS_HD) &&
-                    !audio_tag(result, text, i, "dts x", DTS_HD) &&
-                    !audio_tag(result, text, i, "dtsx", DTS_HD) &&
-                    !audio_tag(result, text, i, "dts", DTS) &&
-                    !audio_tag(result, text, i, "ddp", EAC3) &&
-                    !audio_tag(result, text, i, "dd+", EAC3) {
-                    audio_tag(result, text, i, "dd", AC3);
+                if i + 1 == text.len { continue; }
+                // Dispatch by tag family so a title word doesn't try every audio alias.
+                match lower(text[i + 1]) {
+                    'v' => {
+                        let profile = dv_numbered_profile(text, i);
+                        if profile != 0 {
+                            result.hdr |= DV;
+                            record_profile(result, profile);
+                        } else if tag(text, i, "dvdscr") {
+                            result.source = CAM;
+                        } else if tag(text, i, "dv") {
+                            result.hdr |= DV;
+                        }
+                    },
+                    'o' => {
+                        if tag(text, i, "dovi") || tag(text, i, "dolby vision") || tag(text, i, "dolbyvision") {
+                            result.hdr |= DV;
+                        } else if !audio_tag(result, text, i, "dolby digital plus", EAC3) &&
+                            !audio_tag(result, text, i, "dolby digital+", EAC3) &&
+                            !audio_tag(result, text, i, "dolby digital +", EAC3) {
+                            audio_tag(result, text, i, "dolby digital", AC3);
+                        }
+                    },
+                    't' => {
+                        if !audio_tag(result, text, i, "dts hd ma", DTS_HD) &&
+                            !audio_tag(result, text, i, "dtshdma", DTS_HD) &&
+                            !audio_tag(result, text, i, "dts hd", DTS_HD) &&
+                            !audio_tag(result, text, i, "dtshd", DTS_HD) &&
+                            !audio_tag(result, text, i, "dts ma", DTS_HD) &&
+                            !audio_tag(result, text, i, "dts x", DTS_HD) &&
+                            !audio_tag(result, text, i, "dtsx", DTS_HD) {
+                            audio_tag(result, text, i, "dts", DTS);
+                        }
+                    },
+                    'd' => {
+                        if !audio_tag(result, text, i, "ddp", EAC3) &&
+                            !audio_tag(result, text, i, "dd+", EAC3) {
+                            audio_tag(result, text, i, "dd", AC3);
+                        }
+                    },
+                    _ => {},
                 }
             },
-            'e' => { audio_tag(result, text, i, "eac3", EAC3); },
+            'e' => {
+                if !audio_tag(result, text, i, "eac3", EAC3) && !audio_tag(result, text, i, "e ac3", EAC3) {
+                    audio_tag(result, text, i, "e ac 3", EAC3);
+                }
+            },
             'f' => {
                 if metadata && tag(text, i, "fel") && !profile_group(text, i, i + 3) { record_profile(result, FEL); }
                 else { audio_tag(result, text, i, "flac", PCM); }
@@ -312,6 +359,10 @@ fn scan(text: const u8[:]) -> Release {
             'l' => { audio_tag(result, text, i, "lpcm", PCM); },
             'm' => {
                 if metadata && tag(text, i, "mel") && !profile_group(text, i, i + 3) { record_profile(result, MEL); }
+                else if video_metadata && tag(text, i, "mvc") { result.flags |= STEREOSCOPIC; }
+            },
+            'o' => {
+                if video_metadata && tag(text, i, "over under") { result.flags |= STEREOSCOPIC; }
             },
             'p' => {
                 if !audio_tag(result, text, i, "pcm", PCM) && metadata {
@@ -330,6 +381,14 @@ fn scan(text: const u8[:]) -> Release {
                     result.source = CAM;
                 } else if tag(text, i, "sdr") {
                     result.hdr |= SDR;
+                } else if tag(text, i, "sbs") {
+                    // SBS also names a broadcaster on web releases.
+                    if tag(text, i, "sbs 3d") || (video_metadata &&
+                        result.source != WEBDL && result.source != WEBRIP &&
+                        !tag(text, i, "sbs web dl") && !tag(text, i, "sbs webdl") &&
+                        !tag(text, i, "sbs web rip") && !tag(text, i, "sbs webrip")) {
+                        result.flags |= STEREOSCOPIC;
+                    }
                 }
             },
             'c' => {
@@ -346,7 +405,10 @@ fn scan(text: const u8[:]) -> Release {
                 }
             },
             'b' => {
-                if result.source == 0 && (tag(text, i, "bluray") || tag(text, i, "blu ray")) {
+                if tag(text, i, "bluray3d") || tag(text, i, "blu ray3d") {
+                    result.flags |= STEREOSCOPIC;
+                    if result.source == 0 { result.source = BLURAY; }
+                } else if result.source == 0 && (tag(text, i, "bluray") || tag(text, i, "blu ray")) {
                     result.source = BLURAY;
                 }
             },
@@ -386,6 +448,7 @@ export fn velvet_parse(title: const u8[:], filename: const u8[:]) -> Release {
         file.channels = label.channels;
     }
     if file.audio == 0 { file.audio = label.audio; }
+    file.flags |= label.flags;
     // A filename may omit the HDR10 layer advertised by the scraper.
     let hdr = file.hdr | label.hdr;
     if (hdr & DV) != 0 && (hdr & (HDR10 | HDR10_PLUS)) != 0 { file.hdr = DV_HDR10; }
@@ -412,6 +475,7 @@ export fn velvet_score(
     release:     const Release&,
     size_bytes:  u64,
     seeders:     u32,
+    duration_secs: u32,
     max_height:  u16,
     max_bitrate: u16,
     output:      u8,
@@ -454,14 +518,17 @@ export fn velvet_score(
         CAM => -2500, REMUX => 85, WEBDL => 45, WEBRIP => 45, _ => 0,
     };
 
-    // 1 Mbps is 900 MB over two hours. Divide after subtraction so the
-    // calculation can handle any u64 byte count without overflowing.
-    let bytes_per_mbps: u64 = 900000000;
-    let budget = bytes_per_mbps * max_bitrate;
-    if max_bitrate != 0 && size_bytes > budget {
-        let excess = (size_bytes - budget - 1) / bytes_per_mbps + 1;
-        let penalty = (if excess > 100 { 100 } else { excess }) as i32;
-        result.score -= 100 + penalty * 15;
+    // 1 Mbps is 125,000 bytes per second. Round the file bitrate up before
+    // subtracting the integer limit so even the largest inputs cannot overflow.
+    let seconds = if duration_secs == 0 { 7200 } else { duration_secs };
+    let bytes_per_mbps = (seconds as u64) * 125000;
+    if max_bitrate != 0 && size_bytes != 0 {
+        let bitrate_mbps = (size_bytes - 1) / bytes_per_mbps + 1;
+        if bitrate_mbps > max_bitrate {
+            let excess = bitrate_mbps - max_bitrate;
+            let penalty = (if excess > 100 { 100 } else { excess }) as i32;
+            result.score -= 100 + penalty * 15;
+        }
     }
 
     let heavy = release.audio == TRUEHD || release.audio == DTS_HD;
@@ -469,6 +536,9 @@ export fn velvet_score(
     if output == OPTICAL {
         if optical_native {
             result.score += 180;
+            result.badge = OPTICAL_NATIVE;
+        } else if heavy && (release.flags & OPTICAL_COMPAT) != 0 {
+            result.score += 60;
             result.badge = OPTICAL_NATIVE;
         } else if release.audio == EAC3 {
             result.score -= 40;
@@ -487,5 +557,8 @@ export fn velvet_score(
         else if stereo_friendly && release.channels == 0 { result.score += 60; }
         else if release.channels >= SURROUND_51 || heavy { result.score -= 80; }
     }
+    // Reserved score shared with the TV's automatic retry filter. Keep the print
+    // in the source picker for a viewer who explicitly chooses it.
+    if (release.flags & STEREOSCOPIC) != 0 { result.score = -2147483647 - 1; }
     return result;
 }

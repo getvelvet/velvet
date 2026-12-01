@@ -949,6 +949,31 @@ async fn load_season_detail(
     serde_json::from_str(&raw).context("failed to parse TMDb season JSON")
 }
 
+fn season_cache_key(tmdb_id: u64, season: u16) -> String {
+    format!("tmdb:tv:{tmdb_id}:s:{season}")
+}
+
+/// Use the same episode numbering as the detail screen without fetching TMDb on the resolve path.
+pub(crate) async fn cached_episode_runtime_secs(
+    state: &BrainState,
+    tmdb_id: u64,
+    season: u16,
+    episode: u16,
+) -> Option<u32> {
+    let raw = state
+        .db
+        .kv_get(&season_cache_key(tmdb_id, season))
+        .await
+        .ok()??;
+    let detail: TmdbSeasonDetail = serde_json::from_str(&raw).ok()?;
+    let mins = detail
+        .episodes
+        .into_iter()
+        .find(|ep| ep.episode_number == episode && ep.season_number.unwrap_or(season) == season)?
+        .runtime?;
+    (mins > 0).then_some(u32::from(mins) * 60)
+}
+
 async fn load_season_raw(
     state: &BrainState,
     tmdb_id: u64,
@@ -969,7 +994,7 @@ async fn load_season_raw_dated(
     let path = format!("/tv/{tmdb_id}/season/{season}");
     fetch_tmdb_cached_with(
         state,
-        &format!("tmdb:tv:{tmdb_id}:s:{season}"),
+        &season_cache_key(tmdb_id, season),
         season_ttl_secs,
         |raw| episode_count == 0 || season_has_episode_count(raw, episode_count),
         state.tmdb_get_text(&path, &[("language", "en-US")]),
@@ -1497,6 +1522,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ranking_runtime_uses_requested_cached_episode() {
+        let (state, dir) = test_state("rank-runtime", None).await;
+        state.db.kv_set(
+            &season_cache_key(9, 1),
+            r#"{"episodes":[
+                {"episode_number":1,"runtime":22},
+                {"episode_number":2,"runtime":0},
+                {"episode_number":3,"season_number":2,"runtime":99},
+                {"episode_number":4,"season_number":1,"runtime":45}
+            ]}"#,
+        ).await.unwrap();
+        for (episode, expected) in [(1, Some(1320)), (2, None), (3, None), (4, Some(2700)), (5, None)] {
+            assert_eq!(cached_episode_runtime_secs(&state, 9, 1, episode).await, expected);
+        }
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

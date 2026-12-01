@@ -1362,7 +1362,7 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     app.onDpad(.right); // enter Playback list
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
 
-    // Playback rows: Seek step, Auto-play next episode, Instant trailer previews, Reduced motion.
+    // Playback rows keep watching, picture, and browsing controls in order.
     try std.testing.expectEqual(types.SettingsRowId.seek_step, app.focusedSettingsRow());
     app.onDpad(.select);
     try std.testing.expectEqual(types.SeekStep.s30, app.seek_step);
@@ -1381,6 +1381,15 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     app.onDpad(.select);
     try std.testing.expectEqual(types.SkipSegmentsMode.auto_intros, app.skip_segments_mode);
     try expectCmd(&app, "\"skip_segments\":\"auto_intros\"");
+
+    app.onDpad(.down); // match_frame_rate
+    try std.testing.expectEqual(types.SettingsRowId.match_frame_rate, app.focusedSettingsRow());
+    try std.testing.expect(!app.match_frame_rate);
+    app.onDpad(.right);
+    try std.testing.expect(!app.match_frame_rate);
+    app.onDpad(.select);
+    try std.testing.expect(app.match_frame_rate);
+    try expectCmd(&app, "\"match_frame_rate\":true");
 
     app.onDpad(.down); // instant_trailer
     try std.testing.expectEqual(types.SettingsRowId.instant_trailer, app.focusedSettingsRow());
@@ -1450,6 +1459,7 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     app.onDpad(.select); // confirm reset
     try std.testing.expect(!app.settings_reset_armed);
     try std.testing.expect(!app.volume_leveling_enabled);
+    try std.testing.expect(!app.match_frame_rate);
     try std.testing.expect(!app.reduced_motion);
     try std.testing.expect(!app.instant_trailer_enabled);
     try std.testing.expect(app.auto_play_next_enabled);

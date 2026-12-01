@@ -32,6 +32,7 @@ const WEBRIP: u8 = 2;
 const WEBDL: u8 = 3;
 const REMUX: u8 = 4;
 const CAM: u8 = 5;
+const MOVIE_DEFAULT_DURATION_SECS: u32 = 7200;
 
 #[derive(Default)]
 #[repr(C)]
@@ -43,11 +44,13 @@ struct KernelRelease {
     channels: u8,
     source: u8,
     dv_profile: u8,
+    flags: u8,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<KernelRelease>() == 8);
+    assert!(std::mem::size_of::<KernelRelease>() == 10);
     assert!(std::mem::offset_of!(KernelRelease, dv_profile) == 7);
+    assert!(std::mem::offset_of!(KernelRelease, flags) == 8);
 };
 
 unsafe extern "C" {
@@ -63,6 +66,7 @@ unsafe extern "C" {
         parsed: *const KernelRelease,
         size_bytes: u64,
         seeders: u32,
+        duration_secs: u32,
         max_height: u16,
         max_bitrate: u16,
         output: u8,
@@ -100,6 +104,7 @@ impl KernelRelease {
         seeders: u32,
         cached: bool,
         device: &DeviceProfile,
+        duration_secs: u32,
     ) -> (i32, OpticalAudioBadge) {
         let output = match device.audio_output {
             AudioOutputProfile::OpticalSpdif => 0,
@@ -120,6 +125,7 @@ impl KernelRelease {
                 self,
                 size_bytes,
                 seeders,
+                duration_secs,
                 device.max_height,
                 device.max_bitrate_mbps,
                 output,
@@ -155,6 +161,7 @@ impl From<&ParsedRelease> for KernelRelease {
                 .position(|&name| name == parsed.audio)
                 .unwrap_or(0) as u8,
             channels: lookup_code(&CHANNELS, &parsed.channels),
+            flags: 0,
             source: if parsed.is_cam {
                 CAM
             } else if parsed.is_remux {
@@ -247,7 +254,11 @@ pub fn pixel_dimension_height(text: &str) -> Option<u16> {
             let (height, h_end) = digits_at(w_end + sep);
             let h_len = h_end - (w_end + sep);
             let tail_ok = bytes.get(h_end).is_none_or(|c| !c.is_ascii_digit());
-            if (3..=4).contains(&h_len) && tail_ok && width > height && (500..=2400).contains(&height) {
+            if (3..=4).contains(&h_len)
+                && tail_ok
+                && width > height
+                && (500..=2400).contains(&height)
+            {
                 let tier = match width {
                     3700..=4200 => Some(2160),
                     1800..=2100 => Some(1080),
@@ -277,11 +288,27 @@ pub fn score_candidate(
     cached: bool,
     device: &DeviceProfile,
 ) -> (i32, OpticalAudioBadge) {
-    KernelRelease::from(parsed).score(size_bytes, seeders, cached, device)
+    KernelRelease::from(parsed).score(
+        size_bytes,
+        seeders,
+        cached,
+        device,
+        MOVIE_DEFAULT_DURATION_SECS,
+    )
 }
 
 /// Parse and score candidates in place, then sort highest score first.
 pub fn rank_candidates(candidates: &mut [StreamCandidate], device: &DeviceProfile) {
+    rank_candidates_for_duration(candidates, device, MOVIE_DEFAULT_DURATION_SECS);
+}
+
+/// Rank candidates using the duration of the requested movie or episode.
+/// A zero duration uses the two-hour movie default.
+pub fn rank_candidates_for_duration(
+    candidates: &mut [StreamCandidate],
+    device: &DeviceProfile,
+    duration_secs: u32,
+) {
     for candidate in candidates.iter_mut() {
         let parsed = KernelRelease::parse(&candidate.raw_title, candidate.filename.as_deref());
         (candidate.score, candidate.optical_badge) = parsed.score(
@@ -289,6 +316,7 @@ pub fn rank_candidates(candidates: &mut [StreamCandidate], device: &DeviceProfil
             candidate.seeders,
             candidate.cached,
             device,
+            duration_secs,
         );
         candidate.parsed = parsed.into();
     }

@@ -1309,6 +1309,7 @@ impl BrainState {
             .as_deref()
             .and_then(subtitles::normalize_lang_code);
         let mut original_language: Option<String> = None;
+        let mut movie_runtime_mins = None;
 
         // Scrapers (Torrentio, Comet, Torz) resolve by IMDb ID. Catalog feed items #4..20
         // don't include IMDb IDs until details are fetched, so hydrate on demand and cache.
@@ -1320,6 +1321,7 @@ impl BrainState {
                 .hydrate_media_item_ids_first(&request.media_id, request.kind, tmdb_hint)
                 .await
             {
+                movie_runtime_mins = item.runtime_mins.filter(|&mins| mins > 0);
                 if non_blank(item.ids.imdb.as_deref()) {
                     request.ids.imdb = item.ids.imdb.clone();
                 }
@@ -1440,7 +1442,47 @@ impl BrainState {
                 candidate.debrid_provider = Some(provider.clone());
             }
         }
-        velvet_ranker::rank_candidates(&mut candidates, &device);
+        if !candidates.is_empty() {
+            let duration_secs = match request.kind {
+                MediaKind::Movie => {
+                    let runtime_mins = match movie_runtime_mins {
+                        Some(mins) => Some(mins),
+                        None => self
+                            .db
+                            .get_catalog_item(&request.media_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|item| item.runtime_mins),
+                    };
+                    runtime_mins
+                        .filter(|&mins| mins > 0)
+                        .map_or(7200, |mins| u32::from(mins) * 60)
+                }
+                MediaKind::Series | MediaKind::Anime => {
+                    let runtime = match (
+                        request
+                            .ids
+                            .tmdb
+                            .or_else(|| parse_tmdb_id(&request.media_id)),
+                        request.season,
+                        request.episode,
+                    ) {
+                        (Some(tmdb_id), Some(season), Some(episode)) => {
+                            series::cached_episode_runtime_secs(self, tmdb_id, season, episode)
+                                .await
+                        }
+                        _ => None,
+                    };
+                    runtime.unwrap_or(if request.kind == MediaKind::Anime {
+                        1440
+                    } else {
+                        2700
+                    })
+                }
+            };
+            velvet_ranker::rank_candidates_for_duration(&mut candidates, &device, duration_secs);
+        }
         let preferred_lang = request
             .preferred_subtitle_lang
             .as_deref()
