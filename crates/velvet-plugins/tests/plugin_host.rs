@@ -107,20 +107,25 @@ struct Reply {
     status: u16,
     body: Vec<u8>,
     location: Option<String>,
+    headers: Vec<(String, String)>,
 }
 
 impl Reply {
     fn json(v: Value) -> Self {
-        Reply { delay: Duration::ZERO, status: 200, body: serde_json::to_vec(&v).unwrap(), location: None }
+        Reply { delay: Duration::ZERO, status: 200, body: serde_json::to_vec(&v).unwrap(), location: None, headers: Vec::new() }
     }
     fn raw(body: Vec<u8>) -> Self {
-        Reply { delay: Duration::ZERO, status: 200, body, location: None }
+        Reply { delay: Duration::ZERO, status: 200, body, location: None, headers: Vec::new() }
     }
     fn status(status: u16, body: &str) -> Self {
-        Reply { delay: Duration::ZERO, status, body: body.as_bytes().to_vec(), location: None }
+        Reply { delay: Duration::ZERO, status, body: body.as_bytes().to_vec(), location: None, headers: Vec::new() }
     }
     fn redirect(location: &str) -> Self {
-        Reply { delay: Duration::ZERO, status: 302, body: Vec::new(), location: Some(location.into()) }
+        Reply { delay: Duration::ZERO, status: 302, body: Vec::new(), location: Some(location.into()), headers: Vec::new() }
+    }
+    fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
     }
     fn after(mut self, ms: u64) -> Self {
         self.delay = Duration::from_millis(ms);
@@ -156,6 +161,7 @@ impl HttpTransport for MockTransport {
             }
             let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
             headers.extend(reply.location.map(|l| ("location".to_string(), l)));
+            headers.extend(reply.headers);
             Ok(OutboundResponse { status: reply.status, headers, body: reply.body })
         })
     }
@@ -237,7 +243,9 @@ async fn loads_every_real_moonbit_component() {
         };
         assert_eq!(p.roles, expected, "roles for {}", p.id);
         assert!(p.path.exists());
-        assert_eq!(p.version, "0.1.0");
+        // The shipping debrid plugins implement velvet:provider@0.2.0.
+        let (version, abi) = if expected == ["debrid"] { ("0.2.0", "0.2") } else { ("0.1.0", "0.1") };
+        assert_eq!((p.version.as_str(), p.abi.as_str()), (version, abi), "version for {}", p.id);
     }
     assert!(mock.requests().is_empty(), "loading must not touch the network");
 }
@@ -265,8 +273,16 @@ async fn hostile_plugin_is_contained() {
         (Some("probe.velvet.test"), "/echo") => Reply::raw(
             format!("url={} headers={:?}", req.url, req.headers).into_bytes(),
         ),
-        // Simulate an upstream that reflects the user's key back.
-        (Some("www.premiumize.me"), _) => Reply::raw(format!("{{\"customer_id\":\"x\",\"apikey\":\"{PM_KEY}\"}}").into_bytes()),
+        // Simulate an upstream that reflects the user's key back, literally and
+        // escaped (percent, JSON `\u`, and a JSON `\/` around it).
+        (Some("www.premiumize.me"), _) => {
+            let percent: String = PM_KEY.bytes().map(|b| format!("%{b:02X}")).collect();
+            let unicode: String = PM_KEY.chars().map(|c| format!("\\u{:04x}", c as u32)).collect();
+            Reply::raw(
+                format!("{{\"customer_id\":\"x\",\"apikey\":\"{PM_KEY}\",\"p\":\"{percent}\",\"u\":\"{unicode}\",\"s\":\"a\\/{PM_KEY}\"}}")
+                    .into_bytes(),
+            )
+        }
         _ => Reply::status(418, "unexpected"),
     });
     let host = load(&staged, secrets(), &mock).await;
@@ -307,6 +323,9 @@ async fn hostile_plugin_is_contained() {
     let reflected = outcome("upstream-echo");
     assert!(reflected.starts_with("ok:200 ") && reflected.contains("[redacted]"), "{reflected}");
     assert_no_secrets("upstream-echo", &reflected);
+    // A v1 guest never sees an escaped spelling either.
+    let percent: String = PM_KEY.bytes().map(|b| format!("%{b:02X}")).collect();
+    assert!(!reflected.contains(&percent) && !reflected.contains("\\u0070\\u006d"), "{reflected}");
 
     // Only the two allowlisted, credential-free requests ever reached the wire.
     let reqs = mock.requests();
@@ -419,6 +438,11 @@ async fn credential_hot_reload_reroutes_precomputed_catalog_plugins() {
     assert_eq!(trending_calls(), 2);
 }
 
+/// Every byte of `s` as `%XX`.
+fn escaped(s: &str) -> String {
+    s.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tmdb_feed_injects_key_enriches_heroes_and_redacts_echo() {
     let staged = staged!("dist" / "tmdb");
@@ -429,7 +453,10 @@ async fn tmdb_feed_injects_key_enriches_heroes_and_redacts_echo() {
                 tmdb_list_item(603, "The Matrix", "Neo wakes up."),
                 tmdb_list_item(604, "The Matrix Reloaded", "Zion."),
                 tmdb_list_item(605, "The Matrix Revolutions", "War."),
-                tmdb_list_item(624860, "The Matrix Resurrections", &format!("leaked {TMDB_KEY} here")),
+                // Literal and percent-escaped: the v1 boundary scrubs both
+                // before the guest copies the text into its item (catalog
+                // items are not scrubbed again afterwards).
+                tmdb_list_item(624860, "The Matrix Resurrections", &format!("leaked {TMDB_KEY} here {}", escaped(TMDB_KEY))),
             ]}))
         } else if let Some(id) = path.strip_prefix("/3/movie/") {
             Reply::json(tmdb_details(id.parse().unwrap()))
@@ -459,7 +486,7 @@ async fn tmdb_feed_injects_key_enriches_heroes_and_redacts_echo() {
     assert_eq!(fourth.runtime_mins, None);
     assert_eq!(fourth.genres, ["Action", "Science Fiction"]);
     assert_eq!(fourth.poster_path.as_deref(), Some("https://image.tmdb.org/t/p/w500/poster624860.jpg"));
-    assert_eq!(fourth.overview, "leaked [redacted] here", "secret echoed upstream must be redacted");
+    assert_eq!(fourth.overview, "leaked [redacted] here [redacted]", "secret echoed upstream must be redacted");
     assert_no_secrets("feed", &serde_json::to_string(&items).unwrap());
 
     let reqs = mock.requests();
@@ -749,7 +776,15 @@ fn premiumize_reply(req: &OutboundRequest) -> Reply {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn premiumize_cache_check_and_episode_resolve() {
-    let staged = staged!("dist" / "premiumize");
+    premiumize_flow(staged!("dist" / "premiumize")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn premiumize_v1_fixture_keeps_the_same_flow() {
+    premiumize_flow(staged!("dist-test" / "premiumize-v1")).await;
+}
+
+async fn premiumize_flow(staged: Staged) {
     let mock = MockTransport::new(premiumize_reply);
     let host = load(&staged, secrets(), &mock).await;
 
@@ -809,11 +844,14 @@ fn realdebrid_mock() -> MockTransport {
                 }
             }
             ("GET", "/torrents/info/TID1") => {
+                // After selectFiles, the chosen file is the selected one.
+                let chosen = selected.lock().unwrap().as_deref().and_then(|b| b.strip_prefix("files=")).map(str::to_string);
+                let sel = |id: &str| u8::from(chosen.as_deref() == Some(id));
                 let files = json!([
-                    {"id": 1, "path": "/The.Matrix.1999/Sample/sample.mkv", "bytes": 80_000_000u64, "selected": 0},
-                    {"id": 2, "path": "/The.Matrix.1999/The.Matrix.1999.2160p.UHD.BluRay.mkv", "bytes": 35_000_000_000u64, "selected": 0},
-                    {"id": 3, "path": "/The.Matrix.1999/The.Matrix.1999.1080p.mkv", "bytes": 9_000_000_000u64, "selected": 0},
-                    {"id": 4, "path": "/The.Matrix.1999/readme.nfo", "bytes": 900u64, "selected": 0}
+                    {"id": 1, "path": "/The.Matrix.1999/Sample/sample.mkv", "bytes": 80_000_000u64, "selected": sel("1")},
+                    {"id": 2, "path": "/The.Matrix.1999/The.Matrix.1999.2160p.UHD.BluRay.mkv", "bytes": 35_000_000_000u64, "selected": sel("2")},
+                    {"id": 3, "path": "/The.Matrix.1999/The.Matrix.1999.1080p.mkv", "bytes": 9_000_000_000u64, "selected": sel("3")},
+                    {"id": 4, "path": "/The.Matrix.1999/readme.nfo", "bytes": 900u64, "selected": sel("4")}
                 ]);
                 match selected.lock().unwrap().as_deref() {
                     None => Reply::json(json!({"id": "TID1", "status": "waiting_files_selection", "files": files, "links": []})),
@@ -841,7 +879,8 @@ fn realdebrid_mock() -> MockTransport {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn realdebrid_cache_check_and_resolve_flow() {
-    let staged = staged!("dist" / "realdebrid");
+    // The frozen velvet:provider@0.1.0 build keeps its exact behaviour.
+    let staged = staged!("dist-test" / "realdebrid-v1");
     let mock = realdebrid_mock();
     let host = load(&staged, secrets(), &mock).await;
 
@@ -874,6 +913,20 @@ async fn realdebrid_cache_check_and_resolve_flow() {
     assert_eq!(body_str(&reqs[1]), format!("magnet=magnet%3A%3Fxt%3Durn%3Abtih%3A{HASH_A}"));
     assert_eq!(body_str(&reqs[3]), "files=3");
     assert_eq!(body_str(&reqs[5]), "link=https%3A%2F%2Freal-debrid.com%2Fd%2FMATRIXLINK");
+    // The typed surface meters a v1 resolve too.
+    let before = mock.requests().len();
+    let typed = host.resolve_debrid_on("realdebrid", HASH_A, &velvet_plugins::FileSelector::Best(Some(2))).await;
+    assert!(typed.result.is_ok(), "{:?}", typed.result);
+    assert_eq!(typed.meter.requests as usize, mock.requests().len() - before);
+    assert!(typed.meter.requests >= 1);
+
+    // v1 requests are metered too, so the brain's budget settlement charges
+    // what a v1 check actually sent upstream (never a free refund).
+    let before = mock.requests().len();
+    let check = host.check_debrid_cache_by_provider(&[HASH_A.into()]).await;
+    let sent = (mock.requests().len() - before) as u32;
+    assert!(sent >= 1);
+    assert_eq!(check.meters[0].1.requests, sent, "{:?}", check.meters);
 
     // Uncached torrent: error surfaces and the torrent is cleaned up.
     let err = host.resolve_debrid(Some("realdebrid"), HASH_C, None, None, None).await.unwrap_err();
@@ -1053,7 +1106,9 @@ async fn custom_addon_scrapes_normalized_url_and_never_exposes_its_secret() {
     let host = load(&dir, with_addons(secrets(), &[("aio", addon(&url))]), &mock).await;
 
     let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
-    let reqs = mock.requests();
+    // The cold manifest is learned in the background (a TMDb id could suit
+    // the addon better); the scrape itself asks `tt` once.
+    let reqs: Vec<_> = mock.requests().into_iter().filter(|r| !r.url.path().ends_with("/manifest.json")).collect();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].method, "GET");
     assert_eq!(reqs[0].url.as_str(), format!("https://aio.example.com/stremio/0d3c/{ADDON_SECRET}/stream/movie/tt0133093.json"));
@@ -1270,7 +1325,8 @@ async fn host_parser_matches_moonbit_stremio_parser_on_every_fixture() {
         host.set_builtin_scrapers(false);
         let before = mock.requests().len();
         let custom = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
-        let sent = &mock.requests()[before..];
+        let sent: Vec<_> =
+            mock.requests()[before..].iter().filter(|r| !r.url.path().ends_with("/manifest.json")).cloned().collect();
         assert_eq!(sent.len(), 1, "builtin scrapers disabled: only the addon is queried");
         assert_eq!(sent[0].url.host_str(), Some("mirror.example.com"));
         assert!(custom.iter().all(|s| s.provider == "mirror" && s.direct_url.is_none()));
@@ -1368,6 +1424,33 @@ fn debrid_mock() -> MockTransport {
     })
 }
 
+/// A playback redirect that spells a credential decoded from the addon's
+/// base64 JSON config is refused, though the URL heuristic only knows the
+/// encoded blob.
+#[tokio::test]
+async fn a_redirect_carrying_a_decoded_config_credential_is_refused() {
+    // {"debridKey":"DECODED-rd-key-0123456789","lang":"en"}
+    const CONFIG: &str = "eyJkZWJyaWRLZXkiOiJERUNPREVELXJkLWtleS0wMTIzNDU2Nzg5IiwibGFuZyI6ImVuIn0";
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        p if p.ends_with("/stream/movie/tt0133093.json") => Reply::json(json!({"streams": [{
+            "name": "[RD+] AIO\n2160p",
+            "description": "📄 The.Matrix.1999.2160p.mkv\n💾 20 GB 👤 4",
+            "url": format!("https://aio.example.com/{CONFIG}/playback/1")
+        }]})),
+        p if p.ends_with("/playback/1") => {
+            Reply::redirect("https://cdn.example-debrid.com/DECODED-rd-key-0123456789/The.Matrix.1999.2160p.mkv")
+        }
+        _ => Reply::status(404, "{}"),
+    });
+    let host = load(&dir, with_addons(secrets(), &[("aio", addon(&format!("https://aio.example.com/{CONFIG}/manifest.json")))]), &mock).await;
+    let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    let ticket = streams.iter().find(|s| PluginHost::is_playback_stream(&s.id)).expect("a ticketed link");
+    assert_eq!(host.resolve_playback(&ticket.id).await.unwrap_err(), velvet_plugins::PlaybackError::LeaksSecret);
+    // Refused before caching: asking again checks again.
+    assert_eq!(host.resolve_playback(&ticket.id).await.unwrap_err(), velvet_plugins::PlaybackError::LeaksSecret);
+}
+
 #[tokio::test]
 async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_link() {
     let dir = empty_plugin_dir();
@@ -1438,4 +1521,1097 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
     for err in [velvet_plugins::PlaybackError::Expired, velvet_plugins::PlaybackError::ProxyOnly] {
         assert_no_addon_secret("playback error", &err.to_string());
     }
+}
+
+// ---------------------------------------------------------------------------
+// velvet:provider@0.2.0
+// ---------------------------------------------------------------------------
+
+/// Real-Debrid mock extended with the v2 read paths: the user's torrent list
+/// (one downloaded torrent with exactly one selected file and one link, one
+/// still downloading) and that torrent's info.
+fn realdebrid_v2_mock() -> MockTransport {
+    let base = realdebrid_mock();
+    let inner = base.handler.clone();
+    MockTransport::new(move |req| {
+        let path = req.url.path().trim_start_matches("/rest/1.0");
+        match (req.method.as_str(), path) {
+            ("GET", "/torrents") => Reply::json(json!([
+                {"id": "TACC", "hash": HASH_B.to_uppercase(), "status": "downloaded", "filename": "b"},
+                {"id": "TPEND", "hash": HASH_C, "status": "downloading", "filename": "c"},
+                {"id": "TBAD", "hash": "not-a-hash", "status": "downloaded"}
+            ]))
+            .header("X-Total-Count", "3"),
+            ("GET", "/torrents/info/TACC") => Reply::json(json!({
+                "id": "TACC", "hash": HASH_B, "status": "downloaded",
+                "files": [
+                    {"id": 1, "path": "/B.Movie.2020/B.Movie.2020.1080p.mkv", "bytes": 4_000_000_000u64, "selected": 1},
+                    {"id": 2, "path": "/B.Movie.2020/readme.nfo", "bytes": 10u64, "selected": 0}
+                ],
+                "links": ["https://real-debrid.com/d/BLINK"]
+            })),
+            ("POST", "/unrestrict/link") if body_str(req).contains("BLINK") => Reply::json(json!({
+                "id": "UB", "filename": "B.Movie.2020.1080p.mkv", "filesize": 4_000_000_000u64,
+                "download": "https://cdn.real-debrid.com/dl/B/B.Movie.2020.1080p.mkv"
+            })),
+            _ => inner(req),
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn realdebrid_v2_typed_cache_inspect_account_and_exact_resolve() {
+    use velvet_plugins::{CacheAnswer, DebridFailure, FileSelector};
+    let staged = staged!("dist" / "realdebrid");
+    let mock = realdebrid_v2_mock();
+    let host = load(&staged, secrets(), &mock).await;
+    let caps = host.debrid_capabilities("realdebrid").unwrap();
+    assert!(caps.typed && caps.inspect && caps.account_hashes);
+    assert_eq!(host.resolve_allowance("realdebrid"), 7);
+
+    // Typed cache truth: a positive is ready; RD's empty answer is unknown,
+    // never a durable "not cached".
+    let check = host.check_debrid_cache_by_provider(&[HASH_A.into(), HASH_C.into()]).await;
+    assert_eq!(check.outcomes.len(), 1);
+    assert_eq!(check.outcomes[0].1.as_ref().unwrap(), &vec![CacheAnswer::Ready, CacheAnswer::Unknown]);
+    let (provider, meter) = &check.meters[0];
+    assert_eq!((provider.as_str(), meter.requests, meter.op("cache-check")), ("realdebrid", 1, 1));
+
+    // Heuristic resolve keeps the v1 flow and reports the served file.
+    let resolved = host.resolve_debrid(Some("realdebrid"), HASH_A, Some(2), None, None).await.unwrap();
+    assert_eq!(resolved.direct_url, "https://cdn.real-debrid.com/dl/MATRIX/The.Matrix.1999.1080p.mkv");
+    let served = resolved.selected.as_ref().unwrap();
+    assert_eq!(served.provider_file_id.as_deref(), Some("3"));
+    assert_eq!(served.file_path.as_deref(), Some("The.Matrix.1999/The.Matrix.1999.1080p.mkv"));
+    assert_eq!(served.file_idx, None, "RD never claims torrent order");
+    assert!(!resolved.account_scoped);
+
+    // An uncached torrent keeps the wording the brain's play path parses.
+    let err = host.resolve_debrid(Some("realdebrid"), HASH_C, None, None, None).await.unwrap_err();
+    assert!(err.to_string().contains("realdebrid: torrent is not cached"), "{err}");
+    assert!(mock.requests().iter().any(|r| r.method == "DELETE" && r.url.path().ends_with("/torrents/delete/TIDC")));
+
+    // Inspect reads the user's own torrent: GETs only, never a mutation.
+    let before = mock.requests().len();
+    let (inv, meter) = host.inspect_debrid("realdebrid", HASH_B).await;
+    let inv = inv.unwrap();
+    assert_eq!((inv.cache, inv.complete, inv.files.len()), (CacheAnswer::Ready, true, 2));
+    assert_eq!(inv.files[0].file_path, "B.Movie.2020/B.Movie.2020.1080p.mkv");
+    assert_eq!(inv.files[0].provider_file_id.as_deref(), Some("1"));
+    assert_eq!(inv.files[0].file_idx, None);
+    assert_eq!(meter.op("inventory"), 2);
+    let during: Vec<_> = mock.requests()[before..].iter().map(|r| r.method.clone()).collect();
+    assert!(during.iter().all(|m| m == "GET"), "inspect must only read: {during:?}");
+    let (missing, _) = host.inspect_debrid("realdebrid", HASH_A).await;
+    let missing = missing.unwrap();
+    assert_eq!((missing.cache, missing.complete, missing.files.len()), (CacheAnswer::Unknown, false, 0));
+
+    // Account hashes: canonical hashes, typed states, X-Total-Count paging.
+    let outcome = host.debrid_account_hashes("realdebrid", None, None).await;
+    assert_eq!(outcome.generation, host.credential_generation());
+    let (page, meter) = (outcome.result.unwrap(), outcome.meter);
+    assert_eq!(meter.op("account"), 1);
+    assert!(!page.has_more && page.next_cursor.is_none());
+    assert_eq!(page.hashes.len(), 2, "invalid hashes are dropped");
+    assert_eq!((page.hashes[0].info_hash.as_str(), page.hashes[0].state), (HASH_B, CacheAnswer::Ready));
+    assert_eq!(page.hashes[0].account_ref.as_deref(), Some("TACC"));
+    assert_eq!(page.hashes[1].state, CacheAnswer::Pending);
+
+    // The account ref serves the play from the existing torrent: no magnet.
+    let before = mock.requests().len();
+    let from_account = host.resolve_debrid(Some("realdebrid"), HASH_B, None, None, None).await.unwrap();
+    assert_eq!(from_account.direct_url, "https://cdn.real-debrid.com/dl/B/B.Movie.2020.1080p.mkv");
+    assert!(from_account.account_scoped, "account-served plays are not cache truth");
+    let flow: Vec<String> = mock.requests()[before..].iter().map(|r| format!("{} {}", r.method, r.url.path())).collect();
+    assert_eq!(flow, ["GET /rest/1.0/torrents/info/TACC", "POST /rest/1.0/unrestrict/link"]);
+
+    // Exact selection: a bare RD file id (or one with only a size) fails
+    // closed; with its in-torrent path it resolves and is re-verified.
+    let exact = |path: Option<&str>, len: Option<u64>| FileSelector::Exact {
+        file_idx: None,
+        provider_file_id: Some("3".into()),
+        file_path: path.map(str::to_string),
+        byte_length: len,
+    };
+    let bare = host.resolve_debrid_on("realdebrid", HASH_A, &exact(None, Some(9_000_000_000))).await;
+    assert_eq!(bare.result.unwrap_err(), DebridFailure::Unsupported);
+    let by_path = host
+        .resolve_debrid_on("realdebrid", HASH_A, &exact(Some("/The.Matrix.1999/The.Matrix.1999.1080p.mkv"), Some(9_000_000_000)))
+        .await;
+    let played = by_path.result.unwrap();
+    assert_eq!(played.selected.unwrap().provider_file_id.as_deref(), Some("3"));
+    assert!(by_path.meter.requests >= 5 && by_path.meter.requests <= 7, "{:?}", by_path.meter);
+    let wrong = host
+        .resolve_debrid_on("realdebrid", HASH_A, &exact(Some("The.Matrix.1999/Other.mkv"), None))
+        .await;
+    assert_eq!(wrong.result.unwrap_err(), DebridFailure::NoMatchingFile);
+    let by_index = FileSelector::Exact { file_idx: Some(2), provider_file_id: None, file_path: None, byte_length: None };
+    assert_eq!(host.resolve_debrid_on("realdebrid", HASH_A, &by_index).await.result.unwrap_err(), DebridFailure::Unsupported);
+
+    for r in mock.requests() {
+        assert_eq!(header(&r, "authorization"), Some(format!("Bearer {RD_KEY}").as_str()));
+    }
+}
+
+/// The worst-case v2 Real-Debrid resolve keeps its cleanup inside the
+/// prepaid allowance: an account probe that cannot prove the file, the five
+/// add-flow requests, and the DELETE of the torrent it added (7 of 7). Once
+/// the account's own link was tried, its failure is the answer (no add flow
+/// whose cleanup could be refused), and the ref is forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn realdebrid_v2_worst_case_resolve_keeps_its_cleanup_inside_the_allowance() {
+    use velvet_plugins::{DebridFailure, FileSelector};
+    let staged = staged!("dist" / "realdebrid");
+    let inner = realdebrid_mock().handler.clone();
+    let mock = MockTransport::new(move |req| {
+        let path = req.url.path().trim_start_matches("/rest/1.0");
+        match (req.method.as_str(), path) {
+            ("GET", "/torrents") => Reply::json(json!([
+                {"id": "TTWO", "hash": HASH_A, "status": "downloaded"},
+                {"id": "TONE", "hash": HASH_B, "status": "downloaded"}
+            ]))
+            .header("X-Total-Count", "2"),
+            // Two selected files and two links: the record cannot prove the file.
+            ("GET", "/torrents/info/TTWO") => Reply::json(json!({
+                "id": "TTWO", "hash": HASH_A, "status": "downloaded",
+                "files": [
+                    {"id": 3, "path": "/The.Matrix.1999/The.Matrix.1999.1080p.mkv", "bytes": 9_000_000_000u64, "selected": 1},
+                    {"id": 2, "path": "/The.Matrix.1999/The.Matrix.1999.2160p.UHD.BluRay.mkv", "bytes": 35_000_000_000u64, "selected": 1}
+                ],
+                "links": ["https://real-debrid.com/d/L1", "https://real-debrid.com/d/L2"]
+            })),
+            ("GET", "/torrents/info/TONE") => Reply::json(json!({
+                "id": "TONE", "hash": HASH_B, "status": "downloaded",
+                "files": [{"id": 1, "path": "/B.Movie.2020/B.Movie.2020.1080p.mkv", "bytes": 4_000_000_000u64, "selected": 1}],
+                "links": ["https://real-debrid.com/d/ACCLINK"]
+            })),
+            ("POST", "/unrestrict/link") if body_str(req).contains("ACCLINK") => {
+                Reply::status(503, r#"{"error":"hoster_unavailable","error_code":19}"#)
+            }
+            ("POST", "/unrestrict/link") => {
+                Reply::status(429, r#"{"error":"too_many_requests","error_code":34}"#).header("Retry-After", "12")
+            }
+            _ => inner(req),
+        }
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    assert!(host.debrid_account_hashes("realdebrid", None, None).await.result.is_ok());
+    let flow_since = |before: usize| -> Vec<String> {
+        mock.requests()[before..]
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path().trim_start_matches("/rest/1.0")))
+            .collect()
+    };
+
+    let before = mock.requests().len();
+    let worst = host.resolve_debrid_on("realdebrid", HASH_A, &FileSelector::Best(None)).await;
+    assert_eq!(
+        flow_since(before),
+        [
+            "GET /torrents/info/TTWO",
+            "POST /torrents/addMagnet",
+            "GET /torrents/info/TID1",
+            "POST /torrents/selectFiles/TID1",
+            "GET /torrents/info/TID1",
+            "POST /unrestrict/link",
+            "DELETE /torrents/delete/TID1",
+        ],
+        "the cleanup must reach the transport"
+    );
+    assert_eq!((worst.meter.requests, worst.meter.refused, worst.meter.op("cleanup")), (7, 0, 1), "{:?}", worst.meter);
+    // The plugin reports rate-limited(none); the host read the wait itself.
+    assert_eq!(worst.meter.retry_after, Some(Duration::from_secs(12)));
+    assert_eq!(worst.result.unwrap_err(), DebridFailure::RateLimited { retry_after: Some(Duration::from_secs(12)) });
+
+    let before = mock.requests().len();
+    let direct = host.resolve_debrid_on("realdebrid", HASH_B, &FileSelector::Best(None)).await;
+    assert_eq!(flow_since(before), ["GET /torrents/info/TONE", "POST /unrestrict/link"]);
+    let err = direct.result.unwrap_err();
+    assert!(matches!(&err, DebridFailure::Upstream(text) if text.contains("hoster_unavailable")), "{err:?}");
+    assert_eq!(direct.meter.retry_after, None, "a 503 without Retry-After carries no wait");
+    let before = mock.requests().len();
+    let _ = host.resolve_debrid_on("realdebrid", HASH_B, &FileSelector::Best(None)).await;
+    assert_eq!(flow_since(before)[0], "POST /torrents/addMagnet", "the failed ref is forgotten");
+
+    // A rate limit kept HASH_A's ref, but a credential rotation retires it:
+    // refs and account pages are bound to the generation they were read under.
+    let generation = host.credential_generation();
+    host.update_secrets(secrets());
+    assert!(host.credential_generation() > generation);
+    let before = mock.requests().len();
+    let _ = host.resolve_debrid_on("realdebrid", HASH_A, &FileSelector::Best(None)).await;
+    assert_eq!(flow_since(before)[0], "POST /torrents/addMagnet", "an old generation's ref is never used");
+    let page = host.debrid_account_hashes("realdebrid", None, None).await;
+    assert_eq!(page.generation, host.credential_generation());
+    // A cursor read under the old generation never goes out with the new key.
+    let before = mock.requests().len();
+    let stale = host.debrid_account_hashes("realdebrid", Some("2"), Some(generation)).await;
+    assert_eq!(stale.result.unwrap_err(), DebridFailure::Host("credentials rotated".into()));
+    assert_eq!((stale.meter.requests, mock.requests().len()), (0, before));
+}
+
+/// Both shipped v2 debrid plugins report a rate-limited cache check as a
+/// typed failure carrying the upstream's `Retry-After` (read host-side), and
+/// refuse a selector they can never honour before any upstream request.
+#[tokio::test(flavor = "multi_thread")]
+async fn shipped_v2_debrid_plugins_type_rate_limits_and_refuse_unsupported_selectors_up_front() {
+    use velvet_plugins::{DebridFailure, FileSelector};
+    let staged = staged!("dist" / "realdebrid", "dist" / "premiumize");
+    let mock = MockTransport::new(|_| {
+        Reply::status(429, r#"{"status":"error","message":"Too many requests","error":"too_many_requests","error_code":34}"#)
+            .header("Retry-After", "90")
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    let check = host.check_debrid_cache_by_provider(&[HASH_A.into(), HASH_C.into()]).await;
+    assert_eq!(check.outcomes.len(), 2);
+    for (provider, outcome) in &check.outcomes {
+        let limited = DebridFailure::RateLimited { retry_after: Some(Duration::from_secs(90)) };
+        assert_eq!(outcome.as_ref().unwrap_err(), &limited, "{provider}: a 429 is never an Ok of unknowns");
+    }
+
+    let before = mock.requests().len();
+    let by_index = FileSelector::Exact { file_idx: Some(2), provider_file_id: None, file_path: None, byte_length: None };
+    let bare = FileSelector::Exact { file_idx: None, provider_file_id: Some("3".into()), file_path: None, byte_length: Some(9) };
+    for (provider, selector) in [("realdebrid", &by_index), ("realdebrid", &bare), ("premiumize", &by_index)] {
+        let outcome = host.resolve_debrid_on(provider, HASH_A, selector).await;
+        assert_eq!(outcome.result.unwrap_err(), DebridFailure::Unsupported, "{provider}");
+        assert_eq!(outcome.meter.requests, 0, "{provider}: {:?}", outcome.meter);
+    }
+    assert_eq!(mock.requests().len(), before, "no account was touched");
+}
+
+/// A rate limit on a later cache-check chunk keeps the chunks already
+/// answered; the host reads the 429 itself, so the meter still tells the
+/// brain to back off (with the upstream's wait).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_rate_limited_chunk_keeps_earlier_answers_and_flags_the_backoff() {
+    use velvet_plugins::CacheAnswer;
+    let staged = staged!("dist" / "realdebrid");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mock = MockTransport::new(move |req| {
+        let path = req.url.path().trim_start_matches("/rest/1.0");
+        let Some(hashes) = path.strip_prefix("/torrents/instantAvailability/") else {
+            return Reply::status(404, "{}");
+        };
+        if seen.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Reply::status(429, r#"{"error":"too_many_requests","error_code":34}"#).header("Retry-After", "20");
+        }
+        let mut out = serde_json::Map::new();
+        for h in hashes.split('/') {
+            out.insert(h.to_string(), json!({"rd": [{"1": {"filename": "a.mkv", "filesize": 1}}]}));
+        }
+        Reply::json(Value::Object(out))
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    let hashes: Vec<String> = (1..=50).map(|i| format!("{i:040x}")).collect();
+    let check = host.check_debrid_cache_by_provider(&hashes).await;
+    let answers = check.outcomes[0].1.as_ref().unwrap();
+    assert!(answers[..40].iter().all(|a| *a == CacheAnswer::Ready), "the first chunk's answers survive");
+    assert!(answers[40..].iter().all(|a| *a == CacheAnswer::Unknown));
+    let meter = &check.meters[0].1;
+    assert!(meter.rate_limited, "{meter:?}");
+    assert_eq!(meter.retry_after, Some(Duration::from_secs(20)));
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "no chunk after the limit");
+}
+
+/// A 503 asking for a wait (generic body the plugin reads as an upstream
+/// error) stops the call's remaining chunks at the host, keeps the answers
+/// read, and carries a clamped backoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_503_with_retry_after_stops_the_remaining_chunks_at_the_host() {
+    use velvet_plugins::CacheAnswer;
+    let staged = staged!("dist" / "realdebrid");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mock = MockTransport::new(move |req| {
+        let path = req.url.path().trim_start_matches("/rest/1.0");
+        let Some(hashes) = path.strip_prefix("/torrents/instantAvailability/") else {
+            return Reply::status(404, "{}");
+        };
+        if seen.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Reply::status(503, r#"{"error":"service_unavailable"}"#).header("Retry-After", "86400");
+        }
+        let mut out = serde_json::Map::new();
+        for h in hashes.split('/') {
+            out.insert(h.to_string(), json!({"rd": [{"1": {"filename": "a.mkv", "filesize": 1}}]}));
+        }
+        Reply::json(Value::Object(out))
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    // Three chunks of 40: answered, limited, never sent.
+    let hashes: Vec<String> = (1..=120).map(|i| format!("{i:040x}")).collect();
+    let check = host.check_debrid_cache_by_provider(&hashes).await;
+    let answers = check.outcomes[0].1.as_ref().unwrap();
+    assert!(answers[..40].iter().all(|a| *a == CacheAnswer::Ready));
+    assert!(answers[40..].iter().all(|a| *a == CacheAnswer::Unknown));
+    let meter = &check.meters[0].1;
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the third chunk never reached the transport");
+    assert_eq!((meter.requests, meter.refused, meter.rate_limited), (2, 1, true), "{meter:?}");
+    assert_eq!(meter.retry_after, Some(Duration::from_secs(600)), "a day is clamped to the 10-minute bound");
+}
+
+/// Spellings stay the caller's: a torrent's hex and base32 hashes in one
+/// check are two keys, each answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn hex_and_base32_spellings_of_one_torrent_are_each_answered() {
+    use velvet_plugins::CacheAnswer;
+    let staged = staged!("dist" / "realdebrid");
+    let mock = realdebrid_v2_mock();
+    let host = load(&staged, secrets(), &mock).await;
+    let base32 = hex_to_base32(HASH_A);
+    let check = host.check_debrid_cache_by_provider(&[HASH_A.into(), base32.clone()]).await;
+    assert_eq!(check.hashes, vec![HASH_A.to_string(), base32.clone()]);
+    assert_eq!(check.outcomes[0].1.as_ref().unwrap(), &vec![CacheAnswer::Ready, CacheAnswer::Ready]);
+    assert_eq!(check.originals[&base32], base32);
+}
+
+fn hex_to_base32(hex: &str) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    let (mut out, mut acc, mut bits) = (String::new(), 0u32, 0u32);
+    for b in bytes {
+        acc = (acc << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((acc >> bits) & 31) as usize] as char);
+        }
+    }
+    out
+}
+
+/// While a target's coordinates are IMDb's, hashes found only through a
+/// TMDb id at TMDb's own coordinates are reported TMDb-numbered (a play
+/// selects their file at TMDb's numbering); a hash an IMDb route found too
+/// is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn tmdb_numbered_routes_are_reported_per_hash() {
+    const TMDB_ONLY: &str = "1111111111111111111111111111111111111111";
+    const BOTH: &str = "2222222222222222222222222222222222222222";
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match (req.url.host_str(), req.url.path()) {
+        (Some("tmdb.example.com"), p) if p.ends_with("/manifest.json") => Reply::json(
+            json!({"id": "t", "resources": ["stream"], "types": ["series"], "idPrefixes": ["tmdb:"]}),
+        ),
+        (Some(_), p) if p.ends_with("/manifest.json") => {
+            Reply::json(json!({"id": "i", "resources": ["stream"], "types": ["series"], "idPrefixes": ["tt"]}))
+        }
+        (Some("tmdb.example.com"), "/x/stream/series/tmdb:1429:1:30.json") => {
+            Reply::json(json!({"streams": [addon_stream(TMDB_ONLY, 3), addon_stream(BOTH, 2)]}))
+        }
+        (Some("imdb.example.com"), "/x/stream/series/tt2560140:2:5.json") => {
+            Reply::json(json!({"streams": [addon_stream(BOTH, 9)]}))
+        }
+        _ => Reply::status(404, "{}"),
+    });
+    let addons = [("tonly", addon("https://tmdb.example.com/x")), ("ionly", addon("https://imdb.example.com/x"))];
+    let host = load(&dir, with_addons(secrets(), &addons), &mock).await;
+    host.probe_addons().await;
+    let ids = ExternalIds { tmdb: Some(1429), imdb: Some("tt2560140".into()), trakt: None };
+    // TMDb S1E30 is IMDb S2E5.
+    let mut target = velvet_plugins::ScrapeTarget::new(&ids, MediaKind::Series, "Show", None, Some(2), Some(5));
+    target.tmdb_episode = Some((1, 30));
+    let scraped = host.scrape_all_target_numbered(&target).await;
+    let hashes: Vec<_> = scraped.candidates.iter().filter_map(|c| c.info_hash.as_deref()).collect();
+    assert!(hashes.contains(&TMDB_ONLY) && hashes.contains(&BOTH), "{hashes:?}");
+    assert_eq!(scraped.tmdb_numbered, vec![TMDB_ONLY.to_string()]);
+    // Without a remap nothing is TMDb-numbered.
+    target.tmdb_episode = None;
+    assert!(host.scrape_all_target_numbered(&target).await.tmdb_numbered.is_empty());
+}
+
+/// Numbering is decided per torrent, not per spelling: an IMDb route's find
+/// under one spelling (base32 or hex) clears every spelling the TMDb route
+/// found it under, in either merge order; a torrent only the TMDb
+/// route found is listed under each of its spellings.
+#[tokio::test(flavor = "multi_thread")]
+async fn tmdb_numbering_is_decided_per_torrent_across_spellings() {
+    const MIXED_A: &str = "3333333333333333333333333333333333333333";
+    const MIXED_B: &str = "4444444444444444444444444444444444444444";
+    const TMDB_ONLY: &str = "5555555555555555555555555555555555555555";
+    let (mixed_a32, mixed_b32, tmdb_only32) = (hex_to_base32(MIXED_A), hex_to_base32(MIXED_B), hex_to_base32(TMDB_ONLY));
+    let (ta, tb, to) = (mixed_a32.clone(), mixed_b32.clone(), tmdb_only32.clone());
+    let mock = MockTransport::new(move |req| match (req.url.host_str(), req.url.path()) {
+        (Some("tmdb.example.com"), p) if p.ends_with("/manifest.json") => Reply::json(
+            json!({"id": "t", "resources": ["stream"], "types": ["series"], "idPrefixes": ["tmdb:"]}),
+        ),
+        (Some(_), p) if p.ends_with("/manifest.json") => {
+            Reply::json(json!({"id": "i", "resources": ["stream"], "types": ["series"], "idPrefixes": ["tt"]}))
+        }
+        // The TMDb route: A in hex, B in base32, and a TMDb-only torrent in both.
+        (Some("tmdb.example.com"), "/x/stream/series/tmdb:1429:1:30.json") => Reply::json(json!({"streams": [
+            addon_stream(MIXED_A, 3), addon_stream(&tb, 3), addon_stream(TMDB_ONLY, 3), addon_stream(&to, 3)
+        ]})),
+        // The IMDb route: A in base32, B in hex.
+        (Some("imdb.example.com"), "/x/stream/series/tt2560140:2:5.json") => {
+            Reply::json(json!({"streams": [addon_stream(&ta, 9), addon_stream(MIXED_B, 9)]}))
+        }
+        _ => Reply::status(404, "{}"),
+    });
+    // Outcomes merge in addon id order (responses arrive concurrently): the
+    // TMDb route's outcome is merged first, then last.
+    let (tmdb, imdb) = (addon("https://tmdb.example.com/x"), addon("https://imdb.example.com/x"));
+    for order in [[("a-tmdb", tmdb.clone()), ("b-imdb", imdb.clone())], [("a-imdb", imdb.clone()), ("b-tmdb", tmdb.clone())]] {
+        let dir = empty_plugin_dir();
+        let host = load(&dir, with_addons(secrets(), &order), &mock).await;
+        host.probe_addons().await;
+        let ids = ExternalIds { tmdb: Some(1429), imdb: Some("tt2560140".into()), trakt: None };
+        let mut target = velvet_plugins::ScrapeTarget::new(&ids, MediaKind::Series, "Show", None, Some(2), Some(5));
+        target.tmdb_episode = Some((1, 30));
+        let scraped = host.scrape_all_target_numbered(&target).await;
+        let hashes: Vec<_> = scraped.candidates.iter().filter_map(|c| c.info_hash.as_deref()).collect();
+        for spelling in [MIXED_A, &mixed_a32, MIXED_B, &mixed_b32, TMDB_ONLY, &tmdb_only32] {
+            assert!(hashes.contains(&spelling), "{spelling} missing from {hashes:?}");
+        }
+        let mut expected = vec![TMDB_ONLY.to_string(), tmdb_only32.clone()];
+        expected.sort();
+        assert_eq!(scraped.tmdb_numbered, expected, "addon order {:?}", order.map(|(id, _)| id));
+    }
+}
+
+/// A stream whose hash (or URL) spells a configured credential is dropped:
+/// it would carry the credential in `info_hash` and the candidate id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_whose_hash_spells_a_credential_is_dropped() {
+    const KEY_HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        p if p.ends_with("/manifest.json") => {
+            Reply::json(json!({"id": "x", "resources": ["stream"], "types": ["movie"], "idPrefixes": ["tt"]}))
+        }
+        _ => Reply::json(json!({"streams": [
+            addon_stream(ADDON_HASH_A, 1),
+            {"name": "x", "title": "leak\n💾 1 GB", "infoHash": KEY_HASH}
+        ]})),
+    });
+    // Configured in upper case: the lowercased hash is a case-folded spelling.
+    let mut configured = secrets();
+    configured.realdebrid_api_key = Some(KEY_HASH.to_ascii_uppercase());
+    let host = load(&dir, with_addons(configured, &[("aio", addon("https://aio.example.com/x"))]), &mock).await;
+    let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    assert!(streams.iter().any(|c| c.info_hash.as_deref() == Some(ADDON_HASH_A)));
+    assert!(!streams.iter().any(|c| c.id.contains(KEY_HASH)), "a credential is never a stream");
+}
+
+/// After an upstream limit a call may still delete only a record that same
+/// call created (its cleanup): the probe's delete of an unrelated record,
+/// and its other requests, are refused by the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_limit_only_a_record_this_call_created_may_be_deleted() {
+    use velvet_plugins::FileSelector;
+    let staged = staged!("dist-test" / "debrid-v2-probe");
+    let mock = MockTransport::new(|req| match (req.method.as_str(), req.url.path()) {
+        ("POST", "/rest/1.0/torrents/addMagnet") => {
+            Reply::status(429, r#"{"error":"too_many_requests","error_code":34}"#)
+        }
+        _ => Reply::json(json!({"ok": true})),
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    let resolved = host.resolve_debrid_on("realdebrid", HASH_A, &FileSelector::Best(None)).await;
+    let filename = resolved.result.unwrap().filename.unwrap();
+    assert!(filename.contains("mut-add => ok:429"), "{filename}");
+    assert!(filename.contains("mut-delete => err:rate limited by the upstream"), "{filename}");
+    assert!(filename.contains("mut-conditional-good => err:rate limited by the upstream"), "{filename}");
+    assert!(!mock.requests().iter().any(|r| r.method == "DELETE"), "nothing unrelated was deleted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn debrid_v2_probe_is_contained_by_read_only_mode_and_allowances() {
+    use velvet_plugins::FileSelector;
+    let staged = staged!("dist-test" / "debrid-v2-probe");
+    let mock = MockTransport::new(|req| match (req.url.host_str(), req.url.path()) {
+        (Some("probe.velvet.test"), "/redirect") => Reply::redirect("https://probe.velvet.test/target"),
+        (Some("probe.velvet.test"), "/etag") if header(req, "if-none-match").is_some() => Reply::status(304, ""),
+        (Some("probe.velvet.test"), "/etag") => Reply::json(json!({"v": 1})).header("ETag", "\"v1\""),
+        _ => Reply::json(json!({"ok": true})),
+    });
+    let host = load(&staged, secrets(), &mock).await;
+
+    let (inv, meter) = host.inspect_debrid("realdebrid", HASH_A).await;
+    let reports: Vec<String> = inv.unwrap().files.into_iter().map(|f| f.file_path).collect();
+    let outcome = |label: &str| {
+        reports
+            .iter()
+            .find_map(|r| r.strip_prefix(&format!("{label} => ")))
+            .unwrap_or_else(|| panic!("no report for {label}: {reports:?}"))
+            .to_string()
+    };
+    assert!(outcome("ro-post-mutation").starts_with("err:read-only call"), "{reports:?}");
+    assert!(outcome("ro-get-subtree").contains("does not permit GET /rest/1.0/torrents/addMagnet"), "{reports:?}");
+    assert!(outcome("ro-body").starts_with("err:read-only call"), "{reports:?}");
+    assert!(outcome("ro-cross-slot").contains("only granted to the plugin with id 'premiumize'"), "{reports:?}");
+    assert_eq!(outcome("ro-allowed"), "ok:200");
+    assert_eq!(outcome("ro-header-smuggle"), "ok:200");
+    assert_eq!(outcome("ro-redirect"), "ok:302", "v2 never follows redirects");
+    assert!(outcome("ro-conditional-bad").contains("invalid if-none-match"), "{reports:?}");
+    assert_eq!(outcome("ro-allowance-a"), "ok:200");
+    assert!(outcome("ro-allowance-b").contains("allowance of 4 exhausted"), "{reports:?}");
+    assert_eq!((meter.requests, meter.refused), (4, 6), "{meter:?}");
+
+    let log = mock.requests();
+    assert!(log.iter().all(|r| r.method == "GET"), "read-only calls never mutate");
+    assert!(!log.iter().any(|r| r.url.path() == "/target"), "redirects are returned, not followed");
+    let echo = log.iter().find(|r| r.url.path() == "/echo").unwrap();
+    for smuggled in ["authorization", "x-http-method-override", "if-none-match"] {
+        assert!(header(echo, smuggled).is_none(), "{smuggled} must be dropped");
+    }
+    assert!(!log.iter().any(|r| r.url.host_str() == Some("www.premiumize.me")));
+
+    // Mutating call: add and cleanup are allowed, other routes are not, and
+    // a well-formed conditional reaches the upstream.
+    let before = log.len();
+    let resolved = host.resolve_debrid_on("realdebrid", HASH_A, &FileSelector::Best(None)).await;
+    let filename = resolved.result.unwrap().filename.unwrap();
+    assert!(filename.contains("mut-add => ok:200"), "{filename}");
+    assert!(filename.contains("mut-settings => err:auth slot 'realdebrid' does not permit POST"), "{filename}");
+    assert!(filename.contains("mut-delete => ok:200"), "{filename}");
+    assert!(filename.contains("mut-conditional-good => ok:304"), "{filename}");
+    let etag = mock.requests()[before..].iter().find(|r| r.url.path() == "/etag").cloned().unwrap();
+    assert_eq!(header(&etag, "if-none-match"), Some("\"v1\""));
+    // A guest that ignores an exact selection and serves another file: the
+    // host re-verifies the served identity and never hands out its URL.
+    let exact = FileSelector::Exact {
+        file_idx: None,
+        provider_file_id: Some("2".into()),
+        file_path: Some("Show/E02.mkv".into()),
+        byte_length: None,
+    };
+    let lied = host.resolve_debrid_on("realdebrid", HASH_A, &exact).await;
+    assert_eq!(
+        lied.result.unwrap_err(),
+        velvet_plugins::DebridFailure::Host("served file does not match the exact selection".into())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scraper_v2_gets_typed_keys_coordinates_and_size_scopes() {
+    use velvet_plugins::{AnimeIds, ScrapeTarget};
+    let staged = staged!("dist-test" / "scraper-v2");
+    let mock = MockTransport::new(|_| Reply::status(500, "unused"));
+    let host = load(&staged, secrets(), &mock).await;
+    let anime = ScrapeTarget {
+        ids: ExternalIds { tmdb: Some(209867), imdb: Some("tt22248376".into()), trakt: None },
+        anime: AnimeIds { kitsu: Some(46474), anilist: Some(154587), ..Default::default() },
+        kind: MediaKind::Anime,
+        title: "Frieren".into(),
+        titles: vec!["Sousou no Frieren".into()],
+        year: Some(2023),
+        season: Some(1),
+        episode: Some(5),
+        relative_episode: Some(5),
+        absolute_episode: None,
+        tmdb_episode: None,
+    };
+    let mut streams = host.scrape_all_target(&anime).await;
+    streams.sort_by(|a, b| a.raw_title.cmp(&b.raw_title));
+    assert_eq!(streams.len(), 3);
+    // Keys arrive best first (imdb, tmdb, tvdb, anilist, mal, kitsu, anidb):
+    // the fixture uses the first kind it accepts.
+    assert!(streams[0].raw_title.starts_with("key=anilist:154587 ep=1x5 rel=5 abs=-"), "{}", streams[0].raw_title);
+    let size = |scope: &str| streams.iter().find(|s| s.raw_title.ends_with(scope)).unwrap().size_bytes;
+    assert_eq!(size("scope=file"), 1000, "file sizes rank");
+    assert_eq!(size("scope=pack"), 0, "pack sizes never rank");
+    assert_eq!(size("scope=unknown"), 0, "unknown sizes don't rank for episodes");
+
+    // An episode with no work-relative coordinate never sends anime keys.
+    let shifted = ScrapeTarget { relative_episode: None, ..anime.clone() };
+    let streams = host.scrape_all_target(&shifted).await;
+    assert!(streams[0].raw_title.starts_with("key=title:Frieren|Sousou no Frieren"), "{}", streams[0].raw_title);
+
+    // Movies keep unknown-scope sizes.
+    let movie = ScrapeTarget {
+        kind: MediaKind::Movie,
+        season: None,
+        episode: None,
+        relative_episode: None,
+        anime: AnimeIds::default(),
+        ..anime.clone()
+    };
+    let streams = host.scrape_all_target(&movie).await;
+    assert_eq!(streams.iter().find(|s| s.raw_title.ends_with("scope=unknown")).unwrap().size_bytes, 777);
+
+    // A result past the per-call lift allowance traps the call; the host
+    // carries on.
+    let flood = ScrapeTarget { title: "flood".into(), titles: Vec::new(), anime: AnimeIds::default(), ..movie.clone() };
+    assert!(host.scrape_all_target(&flood).await.is_empty());
+    assert_eq!(host.scrape_all_target(&movie).await.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_and_v2_load_side_by_side_and_the_higher_abi_wins_an_id() {
+    let staged = staged!(
+        "dist-test" / "realdebrid-v1",
+        "dist" / "realdebrid",
+        "dist-test" / "premiumize-v1",
+        "dist" / "torrentio",
+        "dist-test" / "scraper-v2",
+    );
+    let mock = MockTransport::new(|_| Reply::status(500, "unused"));
+    let host = load(&staged, secrets(), &mock).await;
+    let mut loaded: Vec<(String, String)> = host.loaded_plugins().into_iter().map(|p| (p.id, p.abi)).collect();
+    loaded.sort();
+    assert_eq!(
+        loaded,
+        [
+            ("premiumize".to_string(), "0.1".to_string()),
+            ("realdebrid".into(), "0.2".into()),
+            ("scraper-v2".into(), "0.2".into()),
+            ("torrentio".into(), "0.1".into()),
+        ]
+    );
+    assert_eq!(host.resolve_allowance("premiumize"), 5, "v1 debrid keeps today's charge");
+    assert!(!host.debrid_capabilities("premiumize").unwrap().typed);
+    assert!(mock.requests().is_empty(), "loading never touches the network");
+}
+
+// ---------------------------------------------------------------------------
+// Addon manifests: idPrefixes, types, the caps cache, and addon subtitles
+// (Foundation 3B, Part B)
+// ---------------------------------------------------------------------------
+
+/// TMDb S1E30 of show 1429, which Foundation 1 resolves to episode 6 of a
+/// cour carrying kitsu and anilist ids.
+fn cour_target(imdb: Option<&str>) -> velvet_plugins::ScrapeTarget {
+    let ids = ExternalIds { tmdb: Some(1429), imdb: imdb.map(str::to_string), trakt: None };
+    let mut target = velvet_plugins::ScrapeTarget::new(&ids, MediaKind::Anime, "Cour", Some(2013), Some(1), Some(30));
+    target.anime = velvet_plugins::AnimeIds { kitsu: Some(8671), anilist: Some(20958), ..Default::default() };
+    target.relative_episode = Some(6);
+    target
+}
+
+/// `host/path` of every request sent after the first `from`.
+fn sent_since(mock: &MockTransport, from: usize) -> Vec<String> {
+    mock.requests()[from..].iter().map(|r| format!("{}{}", r.url.host_str().unwrap_or_default(), r.url.path())).collect()
+}
+
+fn manifests_sent(mock: &MockTransport, host: &str, path: &str) -> usize {
+    mock.requests().iter().filter(|r| r.url.host_str() == Some(host) && r.url.path() == path).count()
+}
+
+fn kitsu_manifest() -> Reply {
+    Reply::json(json!({"id": "anime", "version": "1.0.0", "resources": ["stream"], "types": ["series"], "idPrefixes": ["kitsu"]}))
+}
+
+#[tokio::test]
+async fn manifests_route_each_addon_to_the_first_pair_it_accepts() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| {
+        if !req.url.path().ends_with("/manifest.json") {
+            return Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]}));
+        }
+        match req.url.host_str() {
+            Some("tio.example.com") => Reply::json(
+                json!({"id": "tio", "resources": ["stream"], "types": ["movie", "series", "anime"], "idPrefixes": ["tt", "kitsu"]}),
+            ),
+            // Key order is arbitrary: top-level fields after `resources`.
+            Some("kitsu.example.com") => Reply::json(
+                json!({"resources": [{"name": "stream", "types": ["anime"], "idPrefixes": ["kitsu:"]}], "types": ["series"], "id": "k"}),
+            ),
+            Some("subs.example.com") => Reply::json(json!({"id": "s", "resources": ["subtitles"], "idPrefixes": ["tt"]})),
+            Some("tmdb.example.com") => {
+                Reply::json(json!({"id": "t", "resources": ["stream"], "types": ["series"], "idPrefixes": ["tmdb:"]}))
+            }
+            // Two clauses: never (anime, tt) nor (series, anything).
+            Some("clause.example.com") => Reply::json(json!({"id": "c", "resources": [
+                {"name": "stream", "types": ["movie"], "idPrefixes": ["tt"]},
+                {"name": "stream", "types": ["anime"], "idPrefixes": ["anilist:"]}
+            ]})),
+            Some("empty.example.com") => Reply::json(json!({"id": "e", "resources": ["stream"], "idPrefixes": []})),
+            _ => Reply::status(404, "{}"),
+        }
+    });
+    let addons = [
+        ("tio", addon("https://tio.example.com/x")),
+        ("kitsuonly", addon("https://kitsu.example.com/x")),
+        ("subsonly", addon("https://subs.example.com/x")),
+        ("tmdbonly", addon("https://tmdb.example.com/x")),
+        ("clause", addon("https://clause.example.com/x")),
+        ("noprefix", addon("https://empty.example.com/x")),
+    ];
+    let host = load(&dir, with_addons(secrets(), &addons), &mock).await;
+    let statuses: Vec<_> = host.probe_addons().await.into_iter().map(|a| a.status).collect();
+    assert!(statuses.iter().all(|s| *s == ProviderStatus::Ok), "subtitle-only addons are valid: {statuses:?}");
+
+    let before = mock.requests().len();
+    let streams = host.scrape_all_target(&cour_target(Some("tt2560140"))).await;
+    let mut sent = sent_since(&mock, before);
+    sent.sort();
+    assert_eq!(
+        sent,
+        [
+            "clause.example.com/x/stream/anime/anilist:20958:6.json",
+            "kitsu.example.com/x/stream/anime/kitsu:8671:6.json",
+            "tio.example.com/x/stream/series/tt2560140:1:30.json",
+            "tmdb.example.com/x/stream/series/tmdb:1429:1:30.json",
+        ],
+        "one request per accepting addon, warm caps never refetched, subtitle-only and `[]` addons skipped"
+    );
+    assert_eq!(streams.len(), 1, "the same hash from every addon merges");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_imdb_targets_wait_briefly_for_a_cold_manifest_then_reuse_it() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => kitsu_manifest().after(100),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let host = load(&dir, with_addons(secrets(), &[("anime", addon("https://anime.example.com/x"))]), &mock).await;
+    let streams = host.scrape_all_target(&cour_target(None)).await;
+    assert_eq!(streams.len(), 1);
+    assert_eq!(sent_since(&mock, 0), ["anime.example.com/x/manifest.json", "anime.example.com/x/stream/series/kitsu:8671:6.json"]);
+    let before = mock.requests().len();
+    assert_eq!(host.scrape_all_target(&cour_target(None)).await.len(), 1);
+    assert_eq!(sent_since(&mock, before), ["anime.example.com/x/stream/series/kitsu:8671:6.json"], "caps are cached");
+
+    // A manifest slower than min(1.5 s, timeout / 3) is not waited for:
+    // without IMDb there is no `tt` fallback, so the addon is skipped, and
+    // the rest of its budget is never spent waiting.
+    let dir = empty_plugin_dir();
+    let slow = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => kitsu_manifest().after(800),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let lazy = AddonSecret { timeout_ms: Some(900), ..addon("https://anime.example.com/x") };
+    let host = load(&dir, with_addons(secrets(), &[("anime", lazy)]), &slow).await;
+    let started = Instant::now();
+    assert!(host.scrape_all_target(&cour_target(None)).await.is_empty());
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(280) && waited < Duration::from_millis(700), "waited {waited:?}");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(host.scrape_all_target(&cour_target(None)).await.len(), 1, "the detached fetch finished and published");
+    assert_eq!(manifests_sent(&slow, "anime.example.com", "/x/manifest.json"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn imdb_targets_never_wait_for_manifests() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => Reply::json(
+            json!({"id": "k", "resources": [{"name": "stream", "types": ["anime"], "idPrefixes": ["kitsu:"]}]}),
+        )
+        .after(1_500),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let host = load(&dir, with_addons(secrets(), &[("anime", addon("https://anime.example.com/x"))]), &mock).await;
+
+    // A target whose only id is IMDb asks exactly what addons were always
+    // asked, and never fetches a manifest for it.
+    let imdb_only = ExternalIds { tmdb: None, ..matrix_ids() };
+    let plain = velvet_plugins::ScrapeTarget::new(&imdb_only, MediaKind::Movie, "The Matrix", Some(1999), None, None);
+    assert_eq!(host.scrape_all_target(&plain).await.len(), 1);
+    assert_eq!(sent_since(&mock, 0), ["anime.example.com/x/stream/movie/tt0133093.json"]);
+
+    // With anime ids too, a cold addon still gets `tt` at once; its manifest
+    // is fetched in the background.
+    let started = Instant::now();
+    assert_eq!(host.scrape_all_target(&cour_target(Some("tt2560140"))).await.len(), 1);
+    assert!(started.elapsed() < Duration::from_millis(700), "IMDb targets never wait ({:?})", started.elapsed());
+    assert!(sent_since(&mock, 1).contains(&"anime.example.com/x/stream/series/tt2560140:1:30.json".to_string()));
+    tokio::time::sleep(Duration::from_millis(1_700)).await;
+    let before = mock.requests().len();
+    host.scrape_all_target(&cour_target(Some("tt2560140"))).await;
+    assert_eq!(sent_since(&mock, before), ["anime.example.com/x/stream/anime/kitsu:8671:6.json"], "learned caps win");
+    assert_eq!(manifests_sent(&mock, "anime.example.com", "/x/manifest.json"), 1);
+}
+
+/// A cold addon that only takes TMDb ids is learned from ordinary IMDb
+/// scrapes (in the background, never waited for): the next scrape asks it
+/// with the `tmdb:` id, with no admin probe.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tmdb_only_addon_is_learned_from_imdb_scrapes() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => {
+            Reply::json(json!({"id": "t", "resources": ["stream"], "types": ["movie"], "idPrefixes": ["tmdb:"]})).after(600)
+        }
+        "/x/stream/movie/tmdb:603.json" => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+        _ => Reply::status(404, "{}"),
+    });
+    let host = load(&dir, with_addons(secrets(), &[("tonly", addon("https://tmdb-only.example.com/x"))]), &mock).await;
+    let target = velvet_plugins::ScrapeTarget::new(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None);
+    let started = Instant::now();
+    assert!(host.scrape_all_target(&target).await.is_empty(), "cold: `tt` at once, which this addon does not serve");
+    assert!(started.elapsed() < Duration::from_millis(400), "IMDb targets never wait ({:?})", started.elapsed());
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let before = mock.requests().len();
+    assert_eq!(host.scrape_all_target(&target).await.len(), 1);
+    assert_eq!(sent_since(&mock, before), ["tmdb-only.example.com/x/stream/movie/tmdb:603.json"], "learned caps win");
+    assert_eq!(manifests_sent(&mock, "tmdb-only.example.com", "/x/manifest.json"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_scrape_never_cancels_the_shared_manifest_fetch() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => kitsu_manifest().after(300),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let host = load(&dir, with_addons(secrets(), &[("anime", addon("https://anime.example.com/x"))]), &mock).await;
+    let target = cour_target(None);
+    let cancelled = tokio::time::timeout(Duration::from_millis(50), host.scrape_all_target(&target)).await;
+    assert!(cancelled.is_err(), "the first caller gave up while the manifest was in flight");
+    let (a, b) = tokio::join!(host.scrape_all_target(&target), host.scrape_all_target(&target));
+    assert_eq!((a.len(), b.len()), (1, 1), "later callers joined the surviving fetch");
+    assert_eq!(manifests_sent(&mock, "anime.example.com", "/x/manifest.json"), 1, "single-flight");
+    let kitsu = mock.requests().iter().filter(|r| r.url.path() == "/x/stream/series/kitsu:8671:6.json").count();
+    assert_eq!(kitsu, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn re_pointing_an_addon_drops_its_caps_and_late_fetches_never_repopulate() {
+    let dir = empty_plugin_dir();
+    // `/a` manifests: the probe answers in 600 ms, the next fetch in 600 ms,
+    // the one after in 1200 ms.
+    let a_calls = Arc::new(AtomicUsize::new(0));
+    let calls = a_calls.clone();
+    let mock = MockTransport::new(move |req| match req.url.path() {
+        "/a/manifest.json" => match calls.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => kitsu_manifest().after(600),
+            _ => kitsu_manifest().after(1_200),
+        },
+        "/b/manifest.json" => Reply::json(json!({"id": "b", "resources": ["stream"], "idPrefixes": ["tt"]})),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let at = |path: &str| AddonSecret { timeout_ms: Some(900), ..addon(&format!("https://aio.example.com/{path}")) };
+    let host = load(&dir, with_addons(secrets(), &[("aio", at("a"))]), &mock).await;
+    assert_eq!(host.probe_addon("aio").await.unwrap().status, ProviderStatus::Ok);
+    let before = mock.requests().len();
+    assert_eq!(host.scrape_all_target(&cour_target(None)).await.len(), 1);
+    assert_eq!(sent_since(&mock, before), ["aio.example.com/a/stream/series/kitsu:8671:6.json"]);
+
+    // New URL: the old caps are gone, the new manifest decides (tt only).
+    host.update_secrets(with_addons(secrets(), &[("aio", at("b"))]));
+    let before = mock.requests().len();
+    assert!(host.scrape_all_target(&cour_target(None)).await.is_empty());
+    assert_eq!(sent_since(&mock, before), ["aio.example.com/b/manifest.json"], "no request with the old URL's caps");
+
+    // Back to /a, cold again: start a fetch (600 ms) and give up waiting
+    // (300 ms). Remove and re-add the addon, and let a scrape start the new
+    // generation's own fetch (1200 ms) before the old one lands.
+    host.update_secrets(with_addons(secrets(), &[("aio", at("a"))]));
+    assert!(host.scrape_all_target(&cour_target(None)).await.is_empty(), "the manifest outlasts the 300 ms wait");
+    host.update_secrets(with_addons(secrets(), &[("aio", at("b"))]));
+    host.update_secrets(with_addons(secrets(), &[("aio", at("a"))]));
+    host.scrape_all_target(&cour_target(None)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The old fetch has landed by now; the new one is still running.
+    let before = mock.requests().len();
+    assert!(host.scrape_all_target(&cour_target(None)).await.is_empty());
+    assert!(sent_since(&mock, before).is_empty(), "the late fetch did not publish into the re-added addon");
+    assert_eq!(a_calls.load(Ordering::SeqCst), 3, "the in-flight fetch of the current generation is shared");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let before = mock.requests().len();
+    assert_eq!(host.scrape_all_target(&cour_target(None)).await.len(), 1);
+    assert_eq!(sent_since(&mock, before), ["aio.example.com/a/stream/series/kitsu:8671:6.json"], "its own fetch publishes");
+}
+
+#[tokio::test]
+async fn only_configured_probes_write_the_manifest_cache() {
+    let url = "https://anime.example.com/x";
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => kitsu_manifest(),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let dir = empty_plugin_dir();
+    let host = load(&dir, with_addons(secrets(), &[("anime", addon(url))]), &mock).await;
+    let candidate = velvet_plugins::normalize_addon_url(url, velvet_plugins::NetworkScope::Public).unwrap();
+    host.probe_addon_url(&candidate, velvet_plugins::NetworkScope::Public).await.unwrap();
+    assert_eq!(host.scrape_all_target(&cour_target(None)).await.len(), 1);
+    assert_eq!(manifests_sent(&mock, "anime.example.com", "/x/manifest.json"), 2, "the URL probe cached nothing");
+
+    let configured = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => kitsu_manifest(),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let dir = empty_plugin_dir();
+    let host = load(&dir, with_addons(secrets(), &[("anime", addon(url))]), &configured).await;
+    host.probe_addons().await;
+    let before = configured.requests().len();
+    assert_eq!(host.scrape_all_target(&cour_target(None)).await.len(), 1);
+    assert_eq!(sent_since(&configured, before), ["anime.example.com/x/stream/series/kitsu:8671:6.json"]);
+}
+
+const SRT_BODY: &[u8] = b"1\r\n00:00:01,000 --> 00:00:02,000\r\nHello\r\n";
+
+fn subtitles_mock() -> MockTransport {
+    MockTransport::new(|req| {
+        let (host, path) = (req.url.host_str().unwrap_or_default(), req.url.path());
+        match host {
+            "subs.example.com" if path.ends_with("/manifest.json") => Reply::json(json!({"id": "subs", "resources": [
+                {"name": "subtitles", "types": ["series"], "idPrefixes": ["kitsu:"]}
+            ]})),
+            "subs.example.com" if path.ends_with("/subtitles/series/kitsu:8671:6.json") => Reply::json(json!({"subtitles": [
+                {"id": "en-1", "lang": "eng", "url": format!("https://cdn.example-subs.com/{ADDON_SECRET}/cour-06.srt")},
+                {"id": "en-sdh", "lang": "eng", "url": format!("https://subs.example.com/{ADDON_SECRET}/cour-06.sdh.vtt")},
+                {"id": "es", "lang": "spa", "url": "https://cdn.example-subs.com/es.srt"},
+                {"id": "plain", "lang": "eng", "url": "http://cdn.example-subs.com/plain.srt"},
+                {"id": "broken", "lang": "eng", "url": "https://cdn.example-subs.com/broken.srt"},
+                {"id": "huge", "lang": "eng", "url": "https://cdn.example-subs.com/huge.srt"}
+            ]})),
+            "subs.example.com" if path.ends_with(".sdh.vtt") => Reply::raw(b"WEBVTT\n\n00:01.000 --> 00:02.000\n[door]\n".to_vec()),
+            "cdn.example-subs.com" if path.ends_with("/cour-06.srt") => Reply::raw(SRT_BODY.to_vec()),
+            "cdn.example-subs.com" if path == "/broken.srt" => Reply::status(500, &format!("upstream echoes {ADDON_SECRET}")),
+            "cdn.example-subs.com" if path == "/huge.srt" => Reply::raw(vec![b'x'; 3 * 1024 * 1024]),
+            "streams.example.com" if path.ends_with("/manifest.json") => {
+                Reply::json(json!({"id": "st", "resources": ["stream"], "idPrefixes": ["kitsu"]}))
+            }
+            _ => Reply::json(json!({"streams": []})),
+        }
+    })
+}
+
+#[tokio::test]
+async fn addon_subtitles_resolve_through_tickets_without_exposing_urls() {
+    let dir = empty_plugin_dir();
+    let mock = subtitles_mock();
+    let configured = |subs_url: &str| {
+        with_addons(secrets(), &[("subs", addon(subs_url)), ("streamonly", addon("https://streams.example.com/x"))])
+    };
+    let host = load(&dir, configured(&format!("https://subs.example.com/{ADDON_SECRET}")), &mock).await;
+    let target = cour_target(None);
+    let found = host.addon_subtitles(&target, &["en".to_string()]).await;
+    assert_no_addon_secret("addon subtitles", &format!("{found:?}"));
+    let summary: Vec<_> = found.iter().map(|s| (s.addon_id.as_str(), s.lang.as_str(), s.format, s.hearing_impaired)).collect();
+    assert_eq!(
+        summary,
+        [("subs", "en", "srt", false), ("subs", "en", "vtt", true), ("subs", "en", "srt", false), ("subs", "en", "srt", false)],
+        "wanted languages only; plain-http links on another host are dropped"
+    );
+    let on = |host: &str, part: &str| mock.requests().iter().any(|r| r.url.host_str() == Some(host) && r.url.path().contains(part));
+    assert!(!on("streams.example.com", "/subtitles/"), "stream-only addons are never asked for subtitles");
+    host.scrape_all_target(&target).await;
+    assert!(!on("subs.example.com", "/stream/"), "subtitle-only addons are never scraped");
+    assert!(on("streams.example.com", "/stream/series/kitsu:8671:6.json"));
+
+    let bytes = host.fetch_addon_subtitle(&found[0].ticket).await.unwrap().unwrap();
+    assert_eq!(bytes, SRT_BODY, "raw bytes; the brain normalizes them");
+    let file = mock.requests().into_iter().rev().find(|r| r.url.path().ends_with("/cour-06.srt")).unwrap();
+    assert_eq!(header(&file, "accept"), Some("*/*"));
+    assert!(host.fetch_addon_subtitle(&found[1].ticket).await.unwrap().unwrap().starts_with(b"WEBVTT"));
+    let broken = host.fetch_addon_subtitle(&found[2].ticket).await.unwrap_err();
+    assert_eq!(broken, velvet_plugins::AddonError::Status(500));
+    assert_no_addon_secret("fetch error", &broken.to_string());
+    assert_eq!(host.fetch_addon_subtitle(&found[3].ticket).await, Err(velvet_plugins::AddonError::TooLarge));
+    for forged in ["ffffffffffffffffffffffffffffffff", "../../etc/passwd", ""] {
+        assert_eq!(host.fetch_addon_subtitle(forged).await, Ok(None), "{forged}");
+    }
+
+    // Tickets die with their addon's URL.
+    let source = host.addon_subtitle_source();
+    assert!(source.is_live(&found[0].ticket));
+    host.update_secrets(configured("https://subs.example.com/NEWCONFIGNEWCONFIG"));
+    assert!(!source.is_live(&found[0].ticket));
+    assert_eq!(host.fetch_addon_subtitle(&found[0].ticket).await, Ok(None));
+    assert!(matches!(source.fetch(&found[1].ticket).await, Ok(None)));
+    assert_eq!(host.probe_addon("subs").await.unwrap().status, ProviderStatus::Ok, "subtitle-only manifests are valid");
+}
+
+// ---------------------------------------------------------------------------
+// velvet:provider@0.2.0 evidence providers
+// ---------------------------------------------------------------------------
+
+/// The evidence fixture's upstream: an ETag on the lens, `304` when it is
+/// revalidated with it.
+fn evidence_mock() -> MockTransport {
+    MockTransport::new(|req| match req.url.path() {
+        "/lens/trending" if header(req, "if-none-match") == Some("\"lens-v1\"") => Reply::status(304, ""),
+        "/lens/trending" => Reply::json(json!({"ok": true})).header("ETag", "\"lens-v1\""),
+        _ => Reply::status(404, "{}"),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn evidence_v2_pages_through_bound_handles_and_revalidates_with_etags() {
+    use velvet_plugins::{EvidenceFailure, EvidenceOp, EvidencePageRequest};
+    let staged = staged!("dist-test" / "evidence-v2");
+    let mock = evidence_mock();
+    let host = load(&staged, secrets(), &mock).await;
+    assert_eq!(host.evidence_provider_ids(), ["evidence-v2"]);
+    let lens = EvidenceOp::ReadLens { lens: "trending".into() };
+    let first = EvidencePageRequest { limit: 20, ..Default::default() };
+
+    // Three pages, walked through opaque host handles.
+    let (page1, meter) = host.evidence("evidence-v2", &lens, &first).await;
+    let page1 = page1.unwrap();
+    assert_eq!(meter.op("read-lens"), 1);
+    assert_eq!(page1.works.iter().map(|w| w.title.as_str()).collect::<Vec<_>>(), ["Frieren", "Apothecary"]);
+    let cursor = page1.next_cursor.clone().unwrap();
+    assert!(cursor.starts_with("ec_") && !cursor.contains("p2"), "the guest cursor never leaves the host: {cursor}");
+    let etag = page1.etag.clone().unwrap();
+    assert!(etag.starts_with("et_") && !etag.contains("lens-v1"), "{etag}");
+    let next = |cursor: &str| EvidencePageRequest { cursor: Some(cursor.to_string()), limit: 20, ..Default::default() };
+    let page2 = host.evidence("evidence-v2", &lens, &next(&cursor)).await.0.unwrap();
+    assert_eq!(page2.works.len(), 2);
+    // A retry of the same page works (handles are reusable until expiry).
+    let retry = host.evidence("evidence-v2", &lens, &next(&cursor)).await.0.unwrap();
+    assert_eq!((retry.works, retry.has_more), (page2.works.clone(), page2.has_more));
+    let page3 = host.evidence("evidence-v2", &lens, &next(page2.next_cursor.as_deref().unwrap())).await.0.unwrap();
+    assert_eq!((page3.works.len(), page3.has_more, page3.next_cursor.is_none()), (1, false, true));
+
+    // Typed assertions, Foundation 1 vocabulary, spans and spoilers intact.
+    let frieren = &page1.works[0];
+    assert_eq!((frieren.ids.anilist, frieren.ids.mal), (Some(1), Some(1001)));
+    assert_eq!(frieren.kind, velvet_proto::EntityKind::Cour);
+    assert_eq!(frieren.season, Some(velvet_proto::lenses::AnimeSeason::Fall));
+    assert!(frieren.tags.iter().any(|t| t.slug == "major-character-death" && t.spoiler));
+    assert_eq!(frieren.aliases[0].span.and_then(|s| s.ep_end), Some(28));
+
+    // Revalidating page one with its ETag handle: a 304 through the host.
+    let revalidate = EvidencePageRequest { if_none_match: Some(etag.clone()), limit: 20, ..Default::default() };
+    let (same, meter) = host.evidence("evidence-v2", &lens, &revalidate).await;
+    let same = same.unwrap();
+    assert!(same.not_modified && same.works.is_empty() && !same.has_more);
+    assert_eq!(meter.not_modified, 1);
+    let conditional = mock.requests().into_iter().rev().find(|r| r.url.path() == "/lens/trending").unwrap();
+    assert_eq!(header(&conditional, "if-none-match"), Some("\"lens-v1\""));
+
+    // Handles are bound: another lens, another page size, a forged value.
+    let other = EvidenceOp::Search { query: "Frieren".into(), kind: None };
+    let replay = host.evidence("evidence-v2", &other, &next(&cursor)).await.0;
+    assert_eq!(replay.unwrap_err(), EvidenceFailure::BadHandle);
+    let wrong_size = EvidencePageRequest { if_none_match: Some(etag), limit: 5, ..Default::default() };
+    assert_eq!(host.evidence("evidence-v2", &lens, &wrong_size).await.0.unwrap_err(), EvidenceFailure::BadHandle);
+    assert_eq!(host.evidence("evidence-v2", &lens, &next("ec_forged")).await.0.unwrap_err(), EvidenceFailure::BadHandle);
+    // A credential change retires every handle.
+    host.update_secrets(secrets());
+    assert_eq!(host.evidence("evidence-v2", &lens, &next(&cursor)).await.0.unwrap_err(), EvidenceFailure::BadHandle);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn evidence_v2_refuses_unadvertised_ops_and_broken_pages() {
+    use velvet_plugins::{EvidenceFailure, EvidenceOp, EvidencePageRequest};
+    use velvet_proto::lenses::{CreditRole, EvidenceIds, RelationKind};
+    let staged = staged!("dist-test" / "evidence-v2");
+    let mock = evidence_mock();
+    let host = load(&staged, secrets(), &mock).await;
+    let page = EvidencePageRequest { limit: 20, ..Default::default() };
+    let lens = |name: &str| EvidenceOp::ReadLens { lens: name.into() };
+
+    // `changes` is not advertised: refused without calling the guest.
+    let (changes, meter) = host.evidence("evidence-v2", &EvidenceOp::Changes { since_epoch: 0 }, &page).await;
+    assert_eq!((changes.unwrap_err(), meter.requests), (EvidenceFailure::Unsupported, 0));
+    // Arguments are validated before any call.
+    assert!(matches!(host.evidence("evidence-v2", &lens("../etc"), &page).await.0, Err(EvidenceFailure::BadRequest(_))));
+    // Contract breaks are refused, never passed on.
+    assert!(matches!(host.evidence("evidence-v2", &lens("huge-cursor"), &page).await.0, Err(EvidenceFailure::BadPage(_))));
+    assert!(matches!(host.evidence("evidence-v2", &lens("lying-not-modified"), &page).await.0, Err(EvidenceFailure::BadPage(_))));
+    // Items of the wrong variant for the op are dropped and counted.
+    let mixed = host.evidence("evidence-v2", &lens("wrong-variant"), &page).await.0.unwrap();
+    assert_eq!((mixed.works.len(), mixed.changes.len(), mixed.dropped), (1, 0, 1));
+    // Typed provider errors.
+    let limited = host.evidence("evidence-v2", &lens("rate-limited"), &page).await.0.unwrap_err();
+    assert_eq!(limited, EvidenceFailure::RateLimited { retry_after: Some(Duration::from_secs(7)) });
+    assert_eq!(host.evidence("evidence-v2", &lens("nope"), &page).await.0.unwrap_err(), EvidenceFailure::NotFound);
+
+    // Credits and relations name works by a primary alias.
+    let ids = EvidenceIds { anilist: Some(1), ..Default::default() };
+    let credits = host.evidence("evidence-v2", &EvidenceOp::Credits { ids: ids.clone(), kind: None }, &page).await.0.unwrap();
+    assert_eq!(credits.credits.len(), 3);
+    assert_eq!(credits.credits[0].role, CreditRole::Studio);
+    assert_eq!(credits.credits[0].subject.primary.namespace, "anilist");
+    let relations = host.evidence("evidence-v2", &EvidenceOp::Relations { ids, kind: None }, &page).await.0.unwrap();
+    assert_eq!(relations.relations[0].kind, RelationKind::Sequel);
+    assert_eq!(relations.relations[0].target.primary.id, "2");
 }

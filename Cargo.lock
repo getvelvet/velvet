@@ -3666,8 +3666,12 @@ name = "velvet-db"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
+ "getrandom 0.4.3",
+ "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
  "turso",
@@ -3695,6 +3699,7 @@ dependencies = [
 name = "velvet-plugins"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "futures",
  "getrandom 0.4.3",

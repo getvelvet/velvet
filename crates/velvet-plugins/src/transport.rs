@@ -84,6 +84,34 @@ pub trait HttpTransport: Send + Sync + 'static {
             })
         })
     }
+
+    /// Like [`HttpTransport::send`] but never follows a redirect: a 3xx comes
+    /// back as the response, so the caller authorizes (and meters) every hop
+    /// itself. Used for every `velvet:provider@0.2.0` request. The default
+    /// sends normally, which suits transports that never follow redirects
+    /// (test mocks).
+    fn send_no_redirect(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        self.send(req)
+    }
+
+    /// Like [`HttpTransport::send`] but fails with `response exceeds
+    /// {max_bytes} bytes` as soon as the body grows past `max_bytes`, so a
+    /// small-capped request (an addon manifest) never buffers more than its
+    /// cap. The default checks after the transfer.
+    fn send_capped(
+        &self,
+        req: OutboundRequest,
+        max_bytes: usize,
+    ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let sent = self.send(req);
+        Box::pin(async move {
+            let response = sent.await?;
+            if response.body.len() > max_bytes {
+                return Err(format!("response exceeds {max_bytes} bytes"));
+            }
+            Ok(response)
+        })
+    }
 }
 
 /// Production transport: rustls reqwest client with a DNS resolver that
@@ -92,16 +120,22 @@ pub trait HttpTransport: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
+    /// The same client configuration with redirects and automatic retries
+    /// disabled ([`HttpTransport::send_no_redirect`]).
+    no_redirect: reqwest::Client,
 }
 
 impl ReqwestTransport {
     pub fn new() -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(3))
-            .dns_resolver(Arc::new(PublicOnlyResolver))
-            // Never leak the (possibly key-bearing) URL in a Referer header.
-            .referer(false)
+        let builder = || {
+            reqwest::Client::builder()
+                .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(3))
+                .dns_resolver(Arc::new(PublicOnlyResolver))
+                // Never leak the (possibly key-bearing) URL in a Referer header.
+                .referer(false)
+        };
+        let client = builder()
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let allowed = attempt
                     .previous()
@@ -110,7 +144,17 @@ impl ReqwestTransport {
                 if allowed { attempt.follow() } else { attempt.stop() }
             }))
             .build()?;
-        Ok(Self { client })
+        // One admitted dispatch is exactly one network attempt: no redirect
+        // hops and no automatic protocol-NACK retries, so a prepaid request
+        // allowance is a transport invariant. v2 requests carry host-injected
+        // credentials, so they never ride an environment proxy either: the
+        // public-only resolver must be the one deciding where they connect.
+        let no_redirect = builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .build()?;
+        Ok(Self { client, no_redirect })
     }
 }
 
@@ -124,12 +168,15 @@ impl ReqwestTransport {
     }
 
     pub(crate) fn for_addons_with_lookup(scope: NetworkScope, lookup: Arc<dyn Lookup>) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(3))
-            .dns_resolver(Arc::new(ScopedResolver { scope, lookup }))
-            .no_proxy()
-            .referer(false)
+        let builder = || {
+            reqwest::Client::builder()
+                .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(3))
+                .dns_resolver(Arc::new(ScopedResolver { scope, lookup: lookup.clone() }))
+                .no_proxy()
+                .referer(false)
+        };
+        let client = builder()
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let allowed = attempt
                     .previous()
@@ -138,13 +185,23 @@ impl ReqwestTransport {
                 if allowed { attempt.follow() } else { attempt.stop() }
             }))
             .build()?;
-        Ok(Self { client })
+        // One admitted dispatch is exactly one network attempt: no redirect
+        // hops and no automatic protocol-NACK retries, so a prepaid request
+        // allowance is a transport invariant.
+        let no_redirect = builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
+        Ok(Self { client, no_redirect })
     }
 }
 
 impl ReqwestTransport {
     fn start(&self, req: OutboundRequest) -> BoxFuture<'static, Result<reqwest::Response, String>> {
-        let client = self.client.clone();
+        Self::start_on(self.client.clone(), req)
+    }
+
+    fn start_on(client: reqwest::Client, req: OutboundRequest) -> BoxFuture<'static, Result<reqwest::Response, String>> {
         Box::pin(async move {
             let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
             let mut builder = client.request(method, req.url).timeout(req.timeout);
@@ -159,6 +216,63 @@ impl ReqwestTransport {
             })
         })
     }
+}
+
+/// Read a response body, failing as soon as it grows past `max_bytes`.
+fn read_capped(
+    started: BoxFuture<'static, Result<reqwest::Response, String>>,
+    max_bytes: usize,
+) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+    Box::pin(async move {
+        let mut resp = started.await?;
+        let status = resp.status().as_u16();
+        let headers = response_headers(&resp);
+        let _ = RESPONSE_OBSERVER.try_with(|meter| meter.observe(status, &headers));
+        // A rate-limit answer's status and headers are the signal: an
+        // oversized, broken or stalled body (read for at most a second) never
+        // erases them; it only comes back empty.
+        if matches!(status, 429 | 503) {
+            let body = match tokio::time::timeout(RATE_LIMIT_BODY_WAIT, read_body(&mut resp, max_bytes)).await {
+                Ok(Ok(body)) => body,
+                _ => Vec::new(),
+            };
+            return Ok(OutboundResponse { status, headers, body });
+        }
+        let body = read_body(&mut resp, max_bytes).await?;
+        Ok(OutboundResponse { status, headers, body })
+    })
+}
+
+/// Longest a 429/503 body is read before it is dropped (its headers kept).
+const RATE_LIMIT_BODY_WAIT: Duration = Duration::from_secs(1);
+
+tokio::task_local! {
+    /// The guest call a request belongs to: its status and headers are
+    /// reported the moment they arrive, so a rate limit survives even when
+    /// the call itself is cancelled before the body (or the call) finishes.
+    pub(crate) static RESPONSE_OBSERVER: Arc<crate::v2::CallMeter>;
+}
+
+/// Slack callers add to a request's own timeout for their outer guard: the
+/// transport's timeout (and its 429/503 header-keeping path) always wins.
+pub(crate) const TRANSPORT_GRACE: Duration = Duration::from_millis(1500);
+
+async fn read_body(resp: &mut reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    // A declared length over the cap fails before any body is read.
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(format!("response exceeds {max_bytes} bytes"));
+    }
+    // Size the buffer once from Content-Length (capped) instead of
+    // re-growing it chunk by chunk.
+    let hint = resp.content_length().map_or(0, |n| n.min(max_bytes as u64) as usize);
+    let mut body = Vec::with_capacity(hint);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if body.len() + chunk.len() > max_bytes {
+            return Err(format!("response exceeds {max_bytes} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn response_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
@@ -180,23 +294,19 @@ impl HttpTransport for ReqwestTransport {
 
     fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
         // Errors are URL-stripped in `start`: the URL may carry an injected key.
-        let started = self.start(req);
-        Box::pin(async move {
-            let mut resp = started.await?;
-            let status = resp.status().as_u16();
-            let headers = response_headers(&resp);
-            // Size the buffer once from Content-Length (capped) instead of
-            // re-growing it chunk by chunk.
-            let hint = resp.content_length().map_or(0, |n| n.min(MAX_RESPONSE_BYTES as u64) as usize);
-            let mut body = Vec::with_capacity(hint);
-            while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
-                if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                    return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(OutboundResponse { status, headers, body })
-        })
+        read_capped(self.start(req), MAX_RESPONSE_BYTES)
+    }
+
+    fn send_no_redirect(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        read_capped(Self::start_on(self.no_redirect.clone(), req), MAX_RESPONSE_BYTES)
+    }
+
+    fn send_capped(
+        &self,
+        req: OutboundRequest,
+        max_bytes: usize,
+    ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        read_capped(self.start(req), max_bytes.min(MAX_RESPONSE_BYTES))
     }
 }
 
@@ -327,6 +437,8 @@ mod tests {
             "/cross" => "HTTP/1.1 302 Found\r\nlocation: http://other.example.com/x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(),
             // Claims a huge body it never sends: only a headers-only read returns.
             "/huge" => "HTTP/1.1 200 OK\r\ncontent-type: video/x-matroska\r\ncontent-length: 100000000\r\n\r\npartial".into(),
+            // A rate limit whose body is oversized and never completes.
+            "/limited" => "HTTP/1.1 503 Service Unavailable\r\nretry-after: 30\r\ncontent-length: 100000000\r\n\r\npartial".into(),
             _ => "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".into(),
         }
     }
@@ -348,6 +460,86 @@ mod tests {
             body: None,
             timeout: Duration::from_secs(5),
         }
+    }
+
+    /// A 429 whose body never completes still comes back (status and
+    /// Retry-After, empty body) at the request's own deadline.
+    #[tokio::test]
+    async fn a_rate_limit_keeps_its_headers_when_the_body_stalls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let head = b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 7\r\ncontent-length: 10\r\n\r\npar";
+            socket.write_all(head).await.unwrap();
+            // Stall, holding the connection open.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(socket);
+        });
+        let transport = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        let mut request = get(port, "/limited-stall");
+        request.timeout = Duration::from_millis(400);
+        let started = std::time::Instant::now();
+        let resp = transport.send_no_redirect(request).await.unwrap();
+        assert_eq!((resp.status, resp.body.len()), (429, 0));
+        assert!(resp.headers.iter().any(|(n, v)| n == "retry-after" && v == "7"));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_millis(400) + TRANSPORT_GRACE, "inside the callers' guard");
+        server.abort();
+    }
+
+    /// The call's meter learns of a rate limit when its headers arrive: a
+    /// call cancelled while the body stalls still backs off.
+    #[tokio::test]
+    async fn a_rate_limit_reaches_the_meter_before_the_body_even_if_the_call_is_cancelled() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let head = b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 9\r\ncontent-length: 10\r\n\r\np";
+            socket.write_all(head).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(socket);
+        });
+        let transport = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        let meter = Arc::new(crate::v2::CallMeter::default());
+        let call = RESPONSE_OBSERVER.scope(meter.clone(), transport.send_no_redirect(get(port, "/limited-cancel")));
+        // The enclosing call gives up long before the body (or the 5 s
+        // request timeout) would end.
+        assert!(tokio::time::timeout(Duration::from_millis(300), call).await.is_err());
+        let seen = meter.snapshot();
+        assert!(seen.rate_limited, "{seen:?}");
+        assert_eq!(seen.retry_after, Some(Duration::from_secs(9)));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn no_redirect_sends_return_the_redirect_and_capped_sends_stop_early() {
+        let (port, server) = serve(ok_json).await;
+        let transport = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        // The ordinary send follows the same-origin hop...
+        let followed = transport.send(get(port, "/hop")).await.unwrap();
+        assert_eq!(followed.status, 200);
+        // ...a v2 send hands the redirect back unfollowed.
+        let raw = transport.send_no_redirect(get(port, "/hop")).await.unwrap();
+        assert_eq!(raw.status, 302);
+        assert!(raw.headers.iter().any(|(n, v)| n == "location" && v.ends_with("/stream/movie/tt1.json")));
+        // A body declared over the cap fails before it is read.
+        let err = transport.send_capped(get(port, "/huge"), 1024).await.unwrap_err();
+        // A rate limit keeps its status and Retry-After whatever its body does.
+        let limited = transport.send_capped(get(port, "/limited"), 1024).await.unwrap();
+        assert_eq!((limited.status, limited.body.len()), (503, 0));
+        assert!(limited.headers.iter().any(|(n, v)| n == "retry-after" && v == "30"));
+        let uncapped = transport.send_no_redirect(get(port, "/limited")).await.unwrap();
+        assert_eq!((uncapped.status, uncapped.body.len()), (503, 0), "the same under the default cap");
+        assert_eq!(err, "response exceeds 1024 bytes");
+        server.abort();
     }
 
     #[tokio::test]

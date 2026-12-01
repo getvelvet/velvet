@@ -696,16 +696,19 @@ fn cache_plan_answers_from_fresh_rows_and_asks_about_the_rest() {
 
 #[test]
 fn only_positive_cache_answers_are_stored() {
+    use velvet_plugins::{CacheAnswer, DebridFailure};
     let now = Utc::now();
     let hashes: Vec<String> = ["a", "b"].iter().map(|h| h.repeat(40)).collect();
+    // v1 booleans arrive as Ready / Unknown: a `false` is never a miss.
     let check = DebridCacheCheck {
         hashes: hashes.clone(),
         originals: HashMap::new(),
         outcomes: vec![
-            ("realdebrid".into(), Ok(vec![false, false])),
-            ("premiumize".into(), Ok(vec![true, false])),
-            ("torbox".into(), Err("HTTP 429".into())),
+            ("realdebrid".into(), Ok(vec![CacheAnswer::Unknown, CacheAnswer::Unknown])),
+            ("premiumize".into(), Ok(vec![CacheAnswer::Ready, CacheAnswer::Unknown])),
+            ("torbox".into(), Err(DebridFailure::Upstream("HTTP 429".into()))),
         ],
+        meters: Vec::new(),
     };
     let (found, rows) = oracle::absorb(&check, now);
     assert_eq!(
@@ -724,12 +727,131 @@ fn only_positive_cache_answers_are_stored() {
     assert_eq!(oracle::check_cost(500), 10.0);
 }
 
+#[test]
+fn typed_unavailable_answers_are_stored_as_short_lived_misses() {
+    use velvet_plugins::CacheAnswer;
+    let now = Utc::now();
+    let hashes: Vec<String> = ["a", "b", "c"].iter().map(|h| h.repeat(40)).collect();
+    let check = DebridCacheCheck {
+        hashes: hashes.clone(),
+        originals: HashMap::new(),
+        outcomes: vec![(
+            "premiumize".into(),
+            Ok(vec![CacheAnswer::Ready, CacheAnswer::Unavailable, CacheAnswer::Pending]),
+        )],
+        meters: Vec::new(),
+    };
+    let (found, rows) = oracle::absorb(&check, now);
+    assert_eq!(found.len(), 1);
+    let stored: Vec<_> = rows.iter().map(|r| (r.info_hash.clone(), r.state)).collect();
+    assert_eq!(
+        stored,
+        [(hashes[0].clone(), CacheState::Ready), (hashes[1].clone(), CacheState::Unavailable)],
+        "pending proves nothing"
+    );
+    let ttl = rows[1].expires_at - now;
+    assert!(ttl <= chrono::Duration::minutes(30) && ttl >= chrono::Duration::minutes(29));
+}
+
+#[test]
+fn each_provider_is_only_asked_what_it_has_no_fresh_answer_for() {
+    let now = Utc::now();
+    let hashes: Vec<String> = ["a", "b"].iter().map(|h| h.repeat(40)).collect();
+    let row = |provider: &str, hash: &str, state| CacheStateRow {
+        provider_id: provider.into(),
+        info_hash: hash.into(),
+        state,
+        observed_at: now,
+        expires_at: now + chrono::Duration::minutes(30),
+    };
+    let fresh = vec![
+        row("premiumize", &hashes[0], CacheState::Unavailable),
+        row("realdebrid", &hashes[1], CacheState::Unknown),
+    ];
+    assert_eq!(oracle::asks_for("premiumize", &hashes, &fresh), vec![hashes[1].clone()]);
+    assert_eq!(oracle::asks_for("realdebrid", &hashes, &fresh), hashes, "unknown markers never satisfy an ask");
+}
+
+#[test]
+fn torrents_from_the_tmdb_retry_are_played_at_tmdb_numbering() {
+    let preflight = PreflightService::with_prober(Prober::new().unwrap());
+    let hash = "a".repeat(40);
+    assert!(!preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash));
+    preflight.note_tmdb_numbered("anime:1429", 1, 30, &hash.to_uppercase());
+    assert!(preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash), "spelling-insensitive");
+    assert!(!preflight.is_tmdb_numbered("anime:1429", 2, 5, &hash), "only at the TMDb coordinates it was found for");
+    assert!(!preflight.is_tmdb_numbered("anime:9", 1, 30, &hash));
+    // A later IMDb-numbered find of the same torrent retires the mark.
+    preflight.forget_tmdb_numbered("anime:1429", 1, 30, &hash);
+    assert!(!preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash));
+    preflight.note_tmdb_numbered("anime:1429", 1, 30, &hash);
+    // Hex and base32 spellings of one torrent share a mark.
+    let hex = "61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c9";
+    let base32 = "medf5iivw7gd5dnz7nnld5xte7yixuoj";
+    assert_eq!(velvet_plugins::canonical_info_hash(base32).as_deref(), Some(hex));
+    preflight.note_tmdb_numbered("anime:1429", 1, 30, base32);
+    assert!(preflight.is_tmdb_numbered("anime:1429", 1, 30, hex));
+    preflight.forget_tmdb_numbered("anime:1429", 1, 30, hex);
+    assert!(!preflight.is_tmdb_numbered("anime:1429", 1, 30, base32), "an IMDb find under the other spelling clears it");
+    // Noting a mark again makes it the newest: a refreshed mark survives a
+    // full turnover of newer ones.
+    preflight.note_tmdb_numbered("anime:1429", 1, 30, &hash);
+    for i in 0..TMDB_NUMBERED_CAPACITY as u32 - 1 {
+        preflight.note_tmdb_numbered("anime:7", 1, 1, &format!("{i:040x}"));
+    }
+    preflight.note_tmdb_numbered("anime:1429", 1, 30, &hash);
+    preflight.note_tmdb_numbered("anime:7", 2, 2, &"f".repeat(40));
+    assert!(preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash), "refreshed, so not the oldest");
+    // A large result set keeps every mark (several resolves' worth).
+    for i in 0..2_000u32 {
+        preflight.note_tmdb_numbered("anime:1429", 1, 30, &format!("{i:040x}"));
+    }
+    assert!(preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash));
+    assert!(preflight.is_tmdb_numbered("anime:1429", 1, 30, &format!("{:040x}", 0)));
+}
+
+#[test]
+fn a_cleared_mark_never_displaces_a_live_one_and_the_queue_stays_compact() {
+    const CAP: usize = 4;
+    let mut marks = Marks::default();
+    for key in ["a", "b", "c", "d"] {
+        marks.note(key.into(), true, CAP);
+    }
+    marks.note("x".into(), true, CAP); // evicts "a"
+    // Repeated IMDb finds of "x" clear it without keeping it resident.
+    for _ in 0..3 {
+        marks.forget("x");
+    }
+    assert_eq!(marks.get("x"), None);
+    marks.note("e".into(), true, CAP);
+    for key in ["b", "c", "d", "e"] {
+        assert_eq!(marks.get(key), Some(true), "{key} is live and fits");
+    }
+    assert_eq!(marks.get("a"), None);
+    // Refreshing one mark many times compacts the queue, evicting nothing.
+    for _ in 0..100 {
+        marks.note("e".into(), true, CAP);
+    }
+    assert!(marks.order.len() <= 2 * CAP, "queue {}", marks.order.len());
+    assert!(marks.map.len() <= CAP);
+    for key in ["b", "c", "d", "e"] {
+        assert_eq!(marks.get(key), Some(true));
+    }
+    // The oldest live mark is still the next to go.
+    marks.note("f".into(), true, CAP);
+    assert_eq!(marks.get("b"), None);
+    assert_eq!(marks.get("e"), Some(true));
+}
+
 fn playback(url: &str) -> velvet_plugins::ResolvedPlayback {
     velvet_plugins::ResolvedPlayback {
         direct_url: url.into(),
         filename: None,
         size_bytes: None,
         headers: Vec::new(),
+        selected: None,
+        expires_at_epoch: None,
+        account_scoped: false,
     }
 }
 

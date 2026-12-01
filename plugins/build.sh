@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Build Velvet provider plugins from MoonBit source into WebAssembly Components
-# targeting wit/velvet-provider.wit.
+# targeting either provider ABI:
+#   v1 = wit/velvet-provider.wit    (velvet:provider@0.1.0, frozen)
+#   v2 = wit/velvet-provider-v2.wit (velvet:provider@0.2.0)
 #
 # Pipeline per plugin (all generated code lives in plugins/_build/, gitignored):
 #   1. wit-bindgen moonbit      -> fresh guest bindings for the plugin's world
-#   2. copy plugins/common + plugins/<name>/*.mbt into the generated export package
+#   2. copy plugins/common/*.mbt + plugins/common/<abi>/*.mbt (the ABI-bound
+#      HTTP/Stremio shims) and plugins/<name>/*.mbt into the generated package
 #   3. moon build --target wasm -> core module (UTF-16 strings, MoonBit GC)
 #   4. wasm-tools component embed --encoding utf16 + component new
 #   5. wasm-tools validate      -> plugins/dist/<name>.component.wasm
+#   6. size budget check (VELVET_WASM_BUDGET_<NAME> bytes overrides the default)
 #
 # Usage: ./plugins/build.sh [--prod-only] [--force] [plugin ...]
 #        Default builds all shipping plugins + test fixtures (for cargo test).
@@ -20,7 +24,7 @@ set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.moon/bin:$PATH"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WIT="$(cd "$ROOT/../wit" && pwd)"
+WIT_DIR="$(cd "$ROOT/../wit" && pwd)"
 STAGE="$ROOT/_build"
 DIST="${VELVET_PLUGIN_DIST:-$ROOT/dist}"
 TEST_DIST="$ROOT/dist-test"
@@ -36,27 +40,50 @@ for arg in "$@"; do
     --prod-only) PROD_ONLY=1 ;;
     --force) FORCE=1 ;;
     -h|--help)
-      sed -n '2,18p' "$0"
+      sed -n '2,23p' "$0"
       exit 0
       ;;
     *) want+=("$arg") ;;
   esac
 done
 
-# name : source dir (relative to plugins/) : world : output dir : kind (prod|fixture)
+# name : source dir (relative to plugins/) : world : output dir : kind (prod|fixture) : abi (v1|v2)
 PLUGINS=(
-  "tmdb:tmdb:catalog-plugin:$DIST:prod"
-  "trakt:trakt:catalog-plugin:$DIST:prod"
-  "torrentio:torrentio:scraper-plugin:$DIST:prod"
-  "comet:comet:scraper-plugin:$DIST:prod"
-  "torz:torz:scraper-plugin:$DIST:prod"
-  "premiumize:premiumize:debrid-plugin:$DIST:prod"
-  "realdebrid:realdebrid:debrid-plugin:$DIST:prod"
+  "tmdb:tmdb:catalog-plugin:$DIST:prod:v1"
+  "trakt:trakt:catalog-plugin:$DIST:prod:v1"
+  "torrentio:torrentio:scraper-plugin:$DIST:prod:v1"
+  "comet:comet:scraper-plugin:$DIST:prod:v1"
+  "torz:torz:scraper-plugin:$DIST:prod:v1"
+  "premiumize:premiumize:debrid-plugin:$DIST:prod:v2"
+  "realdebrid:realdebrid:debrid-plugin:$DIST:prod:v2"
   # Hostile sandbox probe used only by crates/velvet-plugins tests.
-  "sandbox-probe:fixtures/sandbox-probe:scraper-plugin:$TEST_DIST:fixture"
+  "sandbox-probe:fixtures/sandbox-probe:scraper-plugin:$TEST_DIST:fixture:v1"
   # CPU-spinning scraper used to prove epoch preemption + scrape timeouts.
-  "spin:fixtures/spin:scraper-plugin:$TEST_DIST:fixture"
+  "spin:fixtures/spin:scraper-plugin:$TEST_DIST:fixture:v1"
+  # The frozen v1 debrid builds: prove 0.1.0 debrid components keep working.
+  "realdebrid-v1:realdebrid/v1:debrid-plugin:$TEST_DIST:fixture:v1"
+  "premiumize-v1:premiumize/v1:debrid-plugin:$TEST_DIST:fixture:v1"
+  # Deterministic v2 fixtures: evidence pages/cursors/ETags, v2 scrape keys and
+  # coordinates, and a debrid guest that tries to mutate the account in
+  # read-only calls.
+  "evidence-v2:fixtures/evidence-v2:evidence-plugin:$TEST_DIST:fixture:v2"
+  "scraper-v2:fixtures/scraper-v2:scraper-plugin:$TEST_DIST:fixture:v2"
+  "debrid-v2-probe:fixtures/debrid-v2-probe:debrid-plugin:$TEST_DIST:fixture:v2"
 )
+
+# Component size budgets in bytes (VELVET_WASM_BUDGET_<NAME> overrides).
+# Measured for Foundation 3B (docs/WIT-V2-AND-LENSES.md, "Measurements"):
+# the v2 ABI with v1-equivalent features stays within ~10% of the v1
+# baselines (RD 110,785 B, PM 107,631 B); Real-Debrid's typed account
+# hashes, inspect and account-ref fast path add ~10 KB on top, so its
+# budget is that measured size plus ~1% headroom.
+default_budget() {
+  case "$1" in
+    realdebrid) echo 133000 ;;
+    premiumize) echo 118394 ;;
+    *) echo 262144 ;;
+  esac
+}
 
 for tool in moon wit-bindgen wasm-tools; do
   command -v "$tool" >/dev/null 2>&1 || { echo "error: '$tool' not found in PATH" >&2; exit 1; }
@@ -80,48 +107,78 @@ TOOLCHAIN_FINGERPRINT="$(
 )"
 
 export_iface() {
-  case "$1" in
-    catalog-plugin) echo catalog-provider ;;
-    scraper-plugin) echo scraper-provider ;;
-    debrid-plugin) echo debrid-provider ;;
-    *) echo "unknown world $1" >&2; exit 1 ;;
+  case "$2:$1" in
+    v1:catalog-plugin) echo catalog-provider ;;
+    v2:evidence-plugin) echo evidence-provider ;;
+    v1:scraper-plugin | v2:scraper-plugin) echo scraper-provider ;;
+    v1:debrid-plugin | v2:debrid-plugin) echo debrid-provider ;;
+    *) echo "unknown world $1 for abi $2" >&2; exit 1 ;;
   esac
 }
 
+wit_file() {
+  case "$1" in
+    v1) echo "$WIT_DIR/velvet-provider.wit" ;;
+    v2) echo "$WIT_DIR/velvet-provider-v2.wit" ;;
+    *) echo "unknown abi $1" >&2; exit 1 ;;
+  esac
+}
+
+# Inputs of one build: toolchain, world, the ABI's WIT file, the ABI-neutral
+# common files, the ABI's shims, and the plugin's own top-level sources.
 input_fingerprint() {
-  local src="$1" world="$2"
+  local src="$1" world="$2" abi="$3" wit="$4"
   {
-    printf '%s:%s\n' "$TOOLCHAIN_FINGERPRINT" "$world"
-    LC_ALL=C find "$WIT" "$ROOT/common" "$src" -type f | LC_ALL=C sort | while read -r f; do
+    printf '%s:%s:%s\n' "$TOOLCHAIN_FINGERPRINT" "$world" "$abi"
+    {
+      printf '%s\n' "$wit"
+      LC_ALL=C find "$ROOT/common" -maxdepth 1 -type f
+      LC_ALL=C find "$ROOT/common/$abi" "$src" -maxdepth 1 -type f -name '*.mbt'
+    } | LC_ALL=C sort | while read -r f; do
       printf '%s\n' "${f#"$ROOT/../"}"
       sha256_stream <"$f"
     done
   } | sha256_stream
 }
 
+check_budget() {
+  local name="$1" bytes="$2" var budget
+  var="VELVET_WASM_BUDGET_$(printf '%s' "$name" | tr '[:lower:]-' '[:upper:]_')"
+  budget="${!var:-$(default_budget "$name")}"
+  if (( bytes > budget )); then
+    echo "error: $name.component.wasm is $bytes bytes, over its $budget-byte budget ($var)" >&2
+    return 1
+  fi
+}
+
 build_one() {
-  local name="$1" src="$ROOT/$2" world="$3" out="$4"
-  local iface stage pkgdir core log out_wasm hash_file fp
-  iface="$(export_iface "$world")"
+  local name="$1" src="$ROOT/$2" world="$3" out="$4" abi="$5"
+  local iface wit stage pkgdir core log out_wasm hash_file fp bytes
+  iface="$(export_iface "$world" "$abi")"
+  wit="$(wit_file "$abi")"
   stage="$STAGE/$name"
   log="$stage.log"
   out_wasm="$out/$name.component.wasm"
   hash_file="$STAGE/$name.sha256"
 
   mkdir -p "$out"
-  fp="$(input_fingerprint "$src" "$world")"
+  fp="$(input_fingerprint "$src" "$world" "$abi" "$wit")"
   if [[ "$FORCE" == 0 && -s "$out_wasm" && -f "$hash_file" ]] && [[ "$(cat "$hash_file")" == "$fp" ]]; then
-    printf '  %-14s %-15s %7s bytes -> %s (cached)\n' "$name" "$world" \
-      "$(wc -c <"$out_wasm" | tr -d ' ')" "${out#"$ROOT/"}/$name.component.wasm"
+    bytes="$(wc -c <"$out_wasm" | tr -d ' ')"
+    printf '  %-15s %-2s %-16s %7s bytes -> %s (cached)\n' "$name" "$abi" "$world" \
+      "$bytes" "${out#"$ROOT/"}/$name.component.wasm"
+    check_budget "$name" "$bytes"
     return 0
   fi
 
   rm -rf "$stage"
   mkdir -p "$stage"
 
-  wit-bindgen moonbit "$WIT" -w "$world" --project-name "$PROJECT" --out-dir "$stage" >"$log" 2>&1
+  wit-bindgen moonbit "$wit" -w "$world" --project-name "$PROJECT" --out-dir "$stage" >"$log" 2>&1
 
-  cp -r "$ROOT/common" "$stage/common"
+  # One flat `common` package: the ABI-neutral helpers plus this ABI's shims.
+  mkdir -p "$stage/common"
+  cp "$ROOT/common/moon.pkg" "$ROOT"/common/*.mbt "$ROOT/common/$abi"/*.mbt "$stage/common/"
   pkgdir="$stage/gen/interface/velvet/provider/$iface"
   cp "$src"/*.mbt "$pkgdir/"
   cat >"$pkgdir/moon.pkg" <<EOF
@@ -145,13 +202,15 @@ EOF
   core="$stage/_build/wasm/$PROFILE/build/gen/gen.wasm"
   [[ -f "$core" ]] || { echo "error: core module missing for $name: $core" >&2; exit 1; }
 
-  wasm-tools component embed "$WIT" "$core" -w "$world" --encoding utf16 -o "$stage/embed.wasm"
+  wasm-tools component embed "$wit" "$core" -w "$world" --encoding utf16 -o "$stage/embed.wasm"
   wasm-tools component new "$stage/embed.wasm" -o "$out_wasm.tmp.$$"
   wasm-tools validate "$out_wasm.tmp.$$"
   mv "$out_wasm.tmp.$$" "$out_wasm"
   printf '%s\n' "$fp" >"$hash_file"
-  printf '  %-14s %-15s %7s bytes -> %s\n' "$name" "$world" \
-    "$(wc -c <"$out_wasm" | tr -d ' ')" "${out#"$ROOT/"}/$name.component.wasm"
+  bytes="$(wc -c <"$out_wasm" | tr -d ' ')"
+  printf '  %-15s %-2s %-16s %7s bytes -> %s\n' "$name" "$abi" "$world" \
+    "$bytes" "${out#"$ROOT/"}/$name.component.wasm"
+  check_budget "$name" "$bytes"
 }
 
 selected() {
@@ -173,9 +232,9 @@ names=()
 active=0
 failed=0
 for entry in "${PLUGINS[@]}"; do
-  IFS=: read -r name src world out kind <<<"$entry"
+  IFS=: read -r name src world out kind abi <<<"$entry"
   selected "$name" "$kind" || continue
-  build_one "$name" "$src" "$world" "$out" &
+  build_one "$name" "$src" "$world" "$out" "$abi" &
   pids+=("$!")
   names+=("$name")
   active=$((active + 1))

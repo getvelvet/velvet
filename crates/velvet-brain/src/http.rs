@@ -122,7 +122,8 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/identity/challenge", post(identity_challenge))
         .route("/api/v1/ws/ticket", post(ws_ticket))
         .route("/api/v1/home", get(home))
-        .route("/api/v1/discovery", get(discovery))
+        .route("/api/v1/discovery", crate::lenses::discovery_route())
+        .route("/api/v1/discovery/lenses", get(crate::lenses::lens_presets))
         .route("/api/v1/feed/{feed}", get(feed_page))
         .route("/api/v1/series/{tmdb_id}", get(series_detail))
         .route("/api/v1/series/{tmdb_id}/season/{season}", get(season_episodes))
@@ -528,10 +529,6 @@ async fn home(
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
 }
 
-async fn discovery() -> Json<&'static velvet_proto::DiscoveryCatalog> {
-    Json(crate::series::discovery_catalog())
-}
-
 #[derive(Debug, Deserialize)]
 struct FeedPageParams {
     page: Option<u32>,
@@ -785,11 +782,13 @@ async fn resolve_debrid_budgeted(
     let mut errors = Vec::new();
     for provider in &providers {
         let wait = (tokio::time::Instant::now() + PROVIDER_BUDGET_WAIT).min(total);
-        // A Real-Debrid resolve is about five upstream calls.
+        // Prepay exactly the upstream requests the plugin host allows one
+        // resolve through this provider (five for a v1 Real-Debrid resolve).
+        let cost = state.plugins.resolve_allowance(provider) as f64;
         let permit = match state
             .preflight
             .budget
-            .acquire(&[provider.as_str()], crate::preflight::budget::Priority::Interactive, 5.0, wait)
+            .acquire(&[provider.as_str()], crate::preflight::budget::Priority::Interactive, cost, wait)
             .await
         {
             Ok(permit) => permit,
@@ -798,25 +797,43 @@ async fn resolve_debrid_budgeted(
                 continue;
             }
         };
-        let result = state
+        let metered = state
             .plugins
-            .resolve_debrid(Some(provider), info_hash, file_idx, season, episode)
+            .resolve_debrid_metered(Some(provider), info_hash, file_idx, season, episode)
             .await;
-        drop(permit);
+        let (result, generation, meter) = (metered.result, metered.generation, metered.meter);
+        // A cooldown goes in before the permit refunds and wakes waiters, so
+        // nothing queued for this provider slips out first: the upstream's
+        // own backoff (a 429, or a 503 with Retry-After), else a limit the
+        // plugin only reported in words.
+        let reported = result.as_ref().err().map(|err| format!("{err:#}")).filter(|m| is_rate_limited(m));
+        if meter.rate_limited || reported.is_some() {
+            // The upstream's header wins; else the plugin's own figure.
+            let cooldown = meter
+                .retry_after
+                .or_else(|| reported.as_deref().and_then(velvet_plugins::retry_after_from_message))
+                .unwrap_or(RATE_LIMIT_COOLDOWN);
+            state.preflight.budget.penalize(provider, cooldown);
+        }
+        // Unused prepaid requests (an account-ref fast path, an early
+        // failure) go back to this provider's bucket.
+        permit.settle(meter.requests as f64);
         // Each provider's own answer updates its own cache truth, inside the
         // flight: a success proves `ready`, a definitive miss clears it.
         match result {
             Ok(playback) => {
-                let (db, provider, hash) = (state.db.clone(), provider.clone(), info_hash.to_string());
-                tokio::spawn(async move { crate::preflight::oracle::mark_ready(&db, &provider, &hash).await });
+                // A play served from the user's own torrent says nothing about
+                // the provider's shared cache.
+                if !playback.account_scoped {
+                    let (db, provider, hash) = (state.db.clone(), provider.clone(), info_hash.to_string());
+                    tokio::spawn(async move { crate::preflight::oracle::mark_ready(&db, &provider, &hash).await });
+                }
                 return Ok(playback);
             }
             Err(err) => {
                 let message = format!("{err:#}");
-                if is_rate_limited(&message) {
-                    state.preflight.budget.penalize(provider, RATE_LIMIT_COOLDOWN);
-                }
                 if is_definitive_miss(provider, &message) {
+                    forget_failed_play(state, provider, info_hash, generation);
                     let db = state.db.clone();
                     let (provider, hash) = (provider.clone(), info_hash.to_string());
                     tokio::spawn(async move {
@@ -828,6 +845,18 @@ async fn resolve_debrid_budgeted(
         }
     }
     Err(errors.join("; "))
+}
+
+/// A definitive miss through `provider` under credential `generation`,
+/// settled at once rather than after a DB write: the account snapshot stops
+/// serving the hash (and fences any sweep page read before now from bringing
+/// it back), and the plugin host forgets its account ref, both only for that
+/// generation. The `debrid_cache_state` tombstone follows.
+fn forget_failed_play(state: &BrainState, provider: &str, info_hash: &str, generation: u64) {
+    if let Some(hash) = velvet_plugins::canonical_info_hash(info_hash) {
+        state.preflight.accounts.invalidate(provider, &hash, generation, chrono::Utc::now());
+        state.plugins.forget_account_ref(provider, &hash, generation);
+    }
 }
 
 /// How long one provider's budget may delay a play before the next is tried.
@@ -986,6 +1015,8 @@ async fn play_stream(
     }
 
     let mapped = match (request.media_id.as_deref(), request.season, request.episode) {
+        // Found by the TMDb-numbered retry: its files follow TMDb's numbering.
+        (Some(media_id), Some(s), Some(e)) if state.preflight.is_tmdb_numbered(media_id, s, e, &info_hash) => None,
         (Some(media_id), Some(s), Some(e)) if !media_id.starts_with("movie:") => {
             let (imdb, tmdb) = state.imdb_and_tmdb_for_media(media_id).await;
             Some(crate::episode_map::resolve_episode(&state, imdb.as_deref(), tmdb, s, e).await)
@@ -2201,6 +2232,46 @@ mod tests {
         assert_no_addon_secret("probe", &serde_json::to_string(&report).unwrap());
         server.abort();
         drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_failed_play_stops_the_account_snapshot_serving_its_hash_at_once() {
+        use velvet_plugins::{AccountHash, CacheAnswer, HashPage};
+        let (_base, state, dir) = test_server().await;
+        let hash = "e".repeat(40);
+        let generation = state.plugins.credential_generation();
+        let accounts = &state.preflight.accounts;
+        // Sweeps in the past: one completed 20 minutes ago, one started 9.
+        let t0 = chrono::Utc::now() - chrono::Duration::minutes(20);
+        let page = HashPage {
+            hashes: vec![AccountHash { info_hash: hash.clone(), state: CacheAnswer::Ready, account_ref: None }],
+            has_more: false,
+            next_cursor: None,
+        };
+        let tick = accounts.claim("realdebrid", generation, t0).unwrap();
+        accounts.publish("realdebrid", generation, tick.sweep_started, &page, t0);
+        accounts.release("realdebrid", generation, false, t0);
+        assert!(accounts.ready_since("realdebrid", &hash, generation, chrono::Utc::now()).is_some());
+        // A later sweep is in flight when the play fails.
+        let late = accounts.claim("realdebrid", generation, t0 + chrono::Duration::minutes(11));
+
+        // An uppercase spelling of the same hash: canonicalized before eviction.
+        // A late failure under older credentials evicts nothing.
+        forget_failed_play(&state, "realdebrid", &hash, generation.wrapping_sub(1));
+        assert!(accounts.ready_since("realdebrid", &hash, generation, chrono::Utc::now()).is_some());
+        forget_failed_play(&state, "realdebrid", &hash.to_uppercase(), generation);
+        assert_eq!(accounts.ready_since("realdebrid", &hash, generation, chrono::Utc::now()), None);
+        assert!(late.is_some(), "the snapshot is due a refresh sweep");
+        if let Some(late) = late {
+            accounts.publish("realdebrid", generation, late.sweep_started, &page, chrono::Utc::now());
+            accounts.release("realdebrid", generation, false, chrono::Utc::now());
+            assert_eq!(
+                accounts.ready_since("realdebrid", &hash, generation, chrono::Utc::now()),
+                None,
+                "a sweep that started before the failure cannot resurrect the hash"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -112,6 +112,29 @@ pub struct DebridBudgetPool {
 /// One granted operation. Dropping it returns the permit and wakes waiters.
 pub struct BudgetPermit {
     inner: Arc<Inner>,
+    /// The buckets this permit charged, and how much each.
+    providers: Vec<String>,
+    charged: f64,
+}
+
+impl BudgetPermit {
+    /// End the operation, returning the tokens it prepaid but did not use
+    /// (`used` upstream requests) to the buckets it charged. Consumes the
+    /// permit, so a refund can never happen twice, and a bucket never exceeds
+    /// its capacity.
+    pub fn settle(self, used: f64) {
+        let refund = self.charged - used;
+        if refund.is_finite() && refund > 0.0 {
+            let burst = self.inner.config.burst;
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            for provider in &self.providers {
+                if let Some(bucket) = state.buckets.get_mut(provider) {
+                    bucket.tokens = (bucket.tokens + refund.min(self.charged)).min(burst);
+                }
+            }
+        }
+        // Dropping the permit returns it and wakes waiters.
+    }
 }
 
 impl Drop for BudgetPermit {
@@ -232,6 +255,8 @@ impl DebridBudgetPool {
                     self.inner.released.notify_waiters();
                     return Ok(BudgetPermit {
                         inner: self.inner.clone(),
+                        providers: providers.iter().map(|p| (*p).to_string()).collect(),
+                        charged: cost,
                     });
                 }
                 Grant::WaitUntil(at) => at,
@@ -399,6 +424,27 @@ mod tests {
 
     fn soon(secs: u64) -> Instant {
         Instant::now() + Duration::from_secs(secs)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settle_refunds_unused_tokens_once_to_the_charged_bucket() {
+        let pool = pool(4, 1);
+        // Burst 10: prepay 7, use 2 -> 5 come back (3 + 5 = 8 available).
+        let permit = pool.acquire(&["rd"], Priority::Interactive, 7.0, soon(5)).await.unwrap();
+        permit.settle(2.0);
+        let started = Instant::now();
+        let p = pool.acquire(&["rd"], Priority::Interactive, 8.0, soon(5)).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO, "the refund is immediately usable");
+        // Using more than was prepaid refunds nothing (never mints tokens).
+        p.settle(100.0);
+        let started = Instant::now();
+        let _p = pool.acquire(&["rd"], Priority::Interactive, 1.0, soon(5)).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(400), "the bucket was empty");
+        // Another provider's bucket is untouched by rd's settlement.
+        let other = pool.acquire(&["pm"], Priority::Interactive, 10.0, soon(5)).await.unwrap();
+        other.settle(0.0);
+        let full = pool.acquire(&["pm"], Priority::Interactive, 10.0, soon(5)).await.unwrap();
+        drop(full);
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,6 +1,15 @@
 # Provider Plugins (Wasmtime 51 + MoonBit WIT)
 
-Velvet never runs untrusted Python addons inside the TV process. Every catalog, stream scraper, and Debrid resolver is a WebAssembly Component targeting [`wit/velvet-provider.wit`](../wit/velvet-provider.wit), loaded and isolated by `crates/velvet-plugins` on **Wasmtime 51** (Component Model + async). The one exception is [your own Stremio addons](#custom-stremio-addons): their URLs are secrets, so a host-side client scrapes them next to the plugins.
+Velvet never runs untrusted Python addons inside the TV process. Every catalog, stream scraper, and Debrid resolver is a WebAssembly Component, loaded and isolated by `crates/velvet-plugins` on **Wasmtime 51** (Component Model + async). The one exception is [your own Stremio addons](#custom-stremio-addons): their URLs are secrets, so a host-side client scrapes them next to the plugins.
+
+There are two provider ABIs, and the brain loads both side by side:
+
+| ABI | WIT | What it's for |
+| :--- | :--- | :--- |
+| `velvet:provider@0.1.0` | [`wit/velvet-provider.wit`](../wit/velvet-provider.wit) | Frozen. Every v1 component keeps loading and behaving exactly as before. |
+| `velvet:provider@0.2.0` | [`wit/velvet-provider-v2.wit`](../wit/velvet-provider-v2.wit) | Typed evidence pages with host-owned cursors, scrapers keyed by any id (not just IMDb), and debrid plugins with typed cache states, a non-mutating `inspect`, exact file selection and account hashes. |
+
+[`docs/WIT-V2-AND-LENSES.md`](WIT-V2-AND-LENSES.md) is the full design record.
 
 ## Shipped Plugins (`plugins/`)
 
@@ -13,12 +22,14 @@ All seven production providers are written in **MoonBit** and share common helpe
 | `torrentio` | `scraper-plugin` | Torrentio Stremio addon (`torrentio.strem.fun`) |
 | `comet` | `scraper-plugin` | Comet Stremio addon in torrent-only mode |
 | `torz` | `scraper-plugin` | StremThru Torz Stremio addon (P2P store; compatible with MediaFusion format) |
-| `premiumize` | `debrid-plugin` | `/api/cache/check` and `/api/transfer/directdl` with episode-aware file selection |
-| `realdebrid` | `debrid-plugin` | `instantAvailability`, plus `addMagnet` → `selectFiles` → `unrestrict/link` |
+| `premiumize` | `debrid-plugin` @0.2.0 | Typed `/api/cache/check` answers (a definitive `unavailable` only from a well-formed answer), `/api/transfer/directdl` resolves with exact selection by in-torrent path |
+| `realdebrid` | `debrid-plugin` @0.2.0 | Typed cache states (never a durable miss), read-only `inspect` of your own torrents, account hashes, a verified single-link fast path from a torrent already in your account, then `addMagnet` → `selectFiles` → `unrestrict/link` |
 
-Two additional test-only fixtures live under `plugins/fixtures/` and compile into `dist-test/` (never `dist/`):
+Test-only fixtures live under `plugins/fixtures/` and compile into `dist-test/` (never `dist/`):
 - `sandbox-probe` — exercises hostile URL/host/secret-exfiltration attempts against the policy layer.
 - `spin` — infinite-loop guest verifying epoch-based CPU preemption and timeouts.
+- `realdebrid-v1`, `premiumize-v1` — the frozen `@0.1.0` debrid builds, so the v1 suite keeps proving v1 components work.
+- `evidence-v2`, `scraper-v2`, `debrid-v2-probe` — deterministic `@0.2.0` guests: cursor walks and `ETag`/`304`, v2 scrape keys and size scopes, and a hostile debrid guest that tries to mutate your account in read-only calls.
 
 ## Capability & Secret Security Model
 
@@ -34,9 +45,22 @@ The host policy lives in [`crates/velvet-plugins/src/policy.rs`](../crates/velve
 - **Strict SSRF & host allowlisting:** Every request must use `https` on port `443`, carry no userinfo, target a hostname listed in the plugin's `meta().allowed-hosts`, and resolve exclusively to public IP addresses (IP literals, `localhost`/`.local` names, private/loopback DNS answers, and unsafe cross-host redirects are rejected).
 - **Per-call isolation & preemption:** Each plugin invocation runs in a fresh Wasmtime `Store` with memory caps and `epoch_deadline_async_yield_and_update(1)` so a stuck guest cancels cleanly when its timeout expires.
 
+## What `velvet:provider@0.2.0` adds
+
+Everything above still holds for v2. On top of it:
+
+- **Call modes, fixed before the guest starts.** A debrid plugin's `check-cache`, `inspect` and `account-hashes` run read-only: every request must be `GET`/`HEAD` with no body, and a credentialed one must match an exact read-only route (for Real-Debrid: your torrent list, one torrent's info, availability, your user). Adding, selecting, unrestricting or deleting is only possible inside `resolve`.
+- **Your slot, nobody else's.** A v2 plugin can only use the credential slot named after its own id: `realdebrid` gets the `realdebrid` key, and a plugin claiming to be `premiumize` can't ask for it.
+- **Prepaid requests.** Every debrid call runs on an allowance the brain has already paid for out of its debrid budget (one request per 40 hashes for a cache check, a fixed few for `inspect` and `resolve`). A request past the allowance is refused before it leaves the host.
+- **No surprises on the wire.** Requests take a fixed header allowlist (`accept`, `accept-language`, `content-type`); `If-None-Match` and `If-Modified-Since` only come from the typed, validated `conditional` field; redirects are handed back to the plugin instead of followed; and nothing retries behind its back.
+- **Echoes are scrubbed in every spelling.** Besides literal and form-encoded copies, the host removes secrets spelled with `%XX` or JSON `\u00XX` escapes before a response reaches the plugin. v2 credentials must be at least 8 characters of `A-Z a-z 0-9 - . _`.
+- **Results are bounded before they exist.** Each v2 call gets a 4 MiB allowance for everything the host lifts out of the guest; a result past it traps the call instead of being allocated.
+- **Typed answers.** Cache checks say `ready`, `pending`, `unavailable` or `unknown`; failures say `not-cached`, `no-matching-file`, `rate-limited` (with `Retry-After`), `auth-failed`, `unsupported` or `upstream`. The brain only stores a cache miss when a v2 plugin says `unavailable`.
+- **Exact files.** `resolve` can be asked for one exact file (a provider file id plus its in-torrent path and size), and the host checks the file the plugin says it served before the URL goes anywhere.
+
 ## Custom Stremio addons
 
-Already run AIOStreams, a self-hosted Comet, MediaFusion, or your own Torrentio instance? Point Velvet at it. Velvet scrapes each configured addon next to the bundled scrapers and resolves what it finds through your own debrid account.
+Already run AIOStreams, a self-hosted Comet, MediaFusion, or your own Torrentio instance? Point Velvet at it. Velvet scrapes each configured addon next to the bundled scrapers and resolves what it finds through your own debrid account. Addons that serve subtitles show up in the subtitle picker too, and subtitle-only addons are fine.
 
 ### Why it isn't a Wasm plugin
 
@@ -92,11 +116,11 @@ Trailing slashes and `#fragments` are dropped. A `?query` string, a `user:passwo
 - **https and public addresses by default.** Any port works, but the host has to be a public name or a public IP. Plain http, private and loopback IPs, IPv6 transition forms that can carry another target (6to4 with a non-public IPv4 inside, Teredo, `fec0::/10`, `100::/64`), and local names (`localhost`, single-label names, `.local`, `.lan`, `.internal`, `.home.arpa`, `.localdomain`) are refused.
 - **DNS pinned to the scope.** The addon client's own resolver drops answers outside the allowed scope, so a public name that resolves or rebinds to a LAN address is refused. Proxy settings are bypassed so that resolver always gets the final say.
 - **Same-origin redirects only:** same scheme, host, and port, at most 3 hops. Any other redirect isn't followed, and the request fails.
-- **Narrow requests.** `GET` only, `accept: application/json`, no `Referer`, 3 s connect timeout, 8 MiB response cap (1 MiB for manifests), at most 500 streams per response.
+- **Narrow requests.** `GET` only, `accept: application/json` (`*/*` for subtitle files), no `Referer`, 3 s connect timeout, 8 MiB response cap, at most 500 streams and 100 subtitles per response. Manifests are capped at 1 MiB and subtitle lists and files at 2 MiB, and those caps are enforced while the body streams in, so an oversized reply is dropped before it's buffered.
 - **Bounded decoding.** Responses are decoded straight into the few fields the parser reads, never into a full JSON tree, so a hostile 8 MiB body costs roughly its own size in memory. At most 8 addon scrapes run at once across all resolves, and a lone UTF-16 surrogate in one title can't spoil the whole response.
 - **No DNS oracle over HTTP.** Setup and diagnostics report a name whose answers are all private the same way as a name that doesn't resolve. Addon checks share a 30-per-minute budget.
 - **Private-network opt-in is host-only.** `allow_private_network = true` allows http plus LAN, loopback, CGNAT/Tailscale, and ULA addresses. Only the brain host can set it: in `secrets.toml`, with `velvet-brain addon add --allow-private-network`, or through `VELVET_ADDON_<ID>_ALLOW_PRIVATE_NETWORK`. The HTTP setup API can never set it, and won't edit or remove addons that have it. Even with the opt-in, link-local and cloud-metadata addresses (`169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `fd00:ec2::254`), multicast, broadcast, and unspecified addresses stay blocked.
-- **The URL never shows up anywhere.** The API, `doctor`, and the setup page identify an addon by id, label, and origin (`scheme://host[:port]`), never the path. Labels are stripped of control and invisible formatting characters (bidi overrides, zero-width spaces). Logs carry the addon id and a fixed error message, and no error text echoes the URL. Addon URLs are also on the redaction list, so a plugin response that echoes one is scrubbed before the guest sees it.
+- **The URL never shows up anywhere.** The API, `doctor`, and the setup page identify an addon by id, label, and origin (`scheme://host[:port]`), never the path. Links an addon hands back (debrid playback links, subtitle files) can carry the same config, so they stay in the brain behind opaque tickets too. Labels are stripped of control and invisible formatting characters (bidi overrides, zero-width spaces). Logs carry the addon id and a fixed error message, and no error text echoes the URL. Addon URLs are also on the redaction list, so a plugin response that echoes one is scrubbed before the guest sees it.
 
 ### Behaviour
 
@@ -106,9 +130,35 @@ Trailing slashes and `#fragments` are dropped. A `?query` string, a `user:passwo
   - A LAN addon's private-network opt-in covers only links on its own host and port; any other link it returns (an aggregator passing through an upstream addon's link) is held to the public rules.
   - Ticket ids are an HMAC of the link under a per-boot key: stable across resolves (the same stream keeps its id, duplicates merge), unguessable, and one store entry per link. Tickets expire after 6 hours, are bounded in number, and stop working when the addon is changed or removed. A resolved file URL is reused for 10 minutes, and at most 4 playback resolutions run at once. Url-only entries without a size (addon notices) are skipped.
   - Like in Stremio, pressing play may make the addon add the torrent to your debrid account.
-- **An IMDb id is required.** Each request is `GET <base>/stream/<movie|series>/<imdb>[:season:episode].json`. Titles without an IMDb id skip custom addons.
+- **Each addon gets an id it accepts.** Velvet reads the addon's manifest (`resources`, `types`, `idPrefixes`) and sends one request per addon, `GET <base>/stream/<type>/<id>.json`, with the first of these the addon takes:
+  1. `tt…` for a movie, `tt…:season:episode` for an episode (`series`);
+  2. `kitsu:`, `anilist:`, `mal:`, or `anidb:` ids, numbered by the cour itself: `kitsu:<id>:<episode>` as `series`, then as `anime`, for an episode, and `kitsu:<id>` as `movie`, then as `anime`, for a film;
+  3. `tmdb:<id>:season:episode` (`series`) or `tmdb:<id>` (`movie`).
+
+  So an anime-only addon that takes `kitsu` ids works for titles that have no IMDb id at all, and an addon whose manifest only offers `subtitles` is never scraped for streams. Titles with no id an addon accepts skip that addon (`no id this addon accepts` in the log). See [Manifests](#manifests-and-ids) for the matching rules.
 - **Parallel, each on its own clock.** Addons run alongside the bundled scrapers. Each addon has its own timeout (`timeout_ms`, default 5000, range 500–15000). A late or failing addon is dropped and logged without touching the rest, but a resolve waits for the slowest source, up to its timeout. Keep `timeout_ms` as low as your addon allows.
 - **Duplicates merge.** The same info hash and file from two sources becomes one candidate.
+
+### Manifests and ids
+
+- **Stremio's matching, one rule at a time.** Every `resources` entry for `stream` (or `subtitles`) is its own rule: its own `types` and `idPrefixes`, or the top-level ones when it doesn't set them. A `(type, id)` matches when one rule lists the type (if it lists types at all) and one of its prefixes starts the id. Two rules never mix, so `[{movie, tt}, {anime, kitsu:}]` never gets an `anime` request with a `tt` id.
+- **One deliberate difference from Stremio.** With no `idPrefixes` anywhere, Stremio treats the addon as taking any id. Velvet only sends it `tt` ids, which is what every custom addon got before Velvet read manifests. The same goes for a malformed list. An explicit `"idPrefixes": []` matches nothing, exactly like Stremio.
+- **Bounded.** At most 16 rules per resource, 16 prefixes and 16 types per rule, each 1 to 32 visible ASCII characters. Every part of an id is digits or `tt` plus digits before it becomes a path segment.
+- **Where the anime ids come from.** The brain resolves the title's TMDb id through its [work identity graph](WORK-IDENTITY.md) and uses that work's confirmed `kitsu`, `anilist`, `mal`, and `anidb` aliases. TMDb S1E30 inside a cour that starts at episode 25 becomes `kitsu:<id>:6`. Velvet never guesses:
+  - an ambiguous or unknown title gets no anime ids;
+  - an alias that numbers episodes differently from the cour (a kitsu entry that starts mid-cour) is left out, and the IMDb and TMDb ids still go out;
+  - an episode with no cour-relative number gets no anime ids at all.
+- **Manifests are cached, off the play path.** Answers are reused for 6 hours and refreshed in the background after that; a failed refresh keeps the last good answer. If a fetch fails and there's no earlier answer, the addon is treated as `tt`-only for 5 minutes before Velvet tries again. One fetch per addon runs at a time, in the background, so a resolve that times out never cancels it for everyone else.
+  - **A title with an IMDb id never waits.** It uses the cached rules, or `tt` while nothing's cached. If the title also has anime ids, the manifest loads in the background so the next resolve can use them.
+  - **A title without one waits at most 1.5 seconds** (or a third of the addon's `timeout_ms`, whichever is shorter) for a manifest that isn't cached yet, and the rest of the timeout goes to the scrape.
+  - **Only your configured addons fill the cache:** resolves, subtitle searches, and `doctor` / diagnostics probes. Checking a URL that isn't configured yet never writes to it, and changing or removing an addon drops its entry (a fetch still in flight for the old one is discarded).
+
+### Subtitles
+
+- **Asked only when offered.** A subtitle search goes to every addon whose manifest offers `subtitles` for one of the title's ids, in parallel with OpenSubtitles: `GET <base>/subtitles/<type>/<id>.json`, same ids and rules as streams. Stream-only addons are never asked, and an addon whose manifest hasn't loaded isn't asked either (the search waits for it the same bounded 1.5 seconds).
+- **The two searches fail on their own.** An addon problem only drops that addon's results, and if OpenSubtitles fails or the title has no IMDb id, you still get the addon subtitles.
+- **The brain fetches the file.** The TV gets the usual `/api/v1/subtitles/file/<token>.<ext>` link. Behind it, the brain keeps a ticket to the addon's subtitle URL, never the URL itself. Fetching follows the addon's network rules: its own scope only on its own host and port, public `https` anywhere else (a LAN opt-in never covers another host), same-origin redirects only, 2 MiB at most, then the same UTF-8 and timestamp cleanup OpenSubtitles files get.
+- **Stale links read as gone.** A subtitle link whose addon was changed or removed, or that's older than 6 hours, is a 404 (search again). An addon that fails to serve the file is a 502.
 
 ## Building & Writing Plugins
 

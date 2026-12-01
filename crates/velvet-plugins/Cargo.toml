@@ -10,6 +10,8 @@ futures.workspace = true
 # Unguessable ids for custom-addon playback tickets.
 getrandom = "0.4"
 memchr.workspace = true
+# One-pass multi-secret matching for content served verbatim.
+aho-corasick = "1"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

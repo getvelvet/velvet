@@ -17,6 +17,138 @@ use super::text::{
 use super::*;
 use crate::{canonical_history_key, read};
 
+/// Most titles one work holds before evidence imports stop adding new
+/// ones (existing titles still update): bounds the table and an import.
+pub(crate) const MAX_WORK_TITLES: usize = 64;
+/// Most tag rows one work may hold for an evidence import to replace its
+/// tags: a replacement reads at most this many (+1) and is all-or-nothing.
+pub(crate) const MAX_WORK_TAG_ROWS: usize = 512;
+/// Most aliases a scrape reads for a work or an external id (more is
+/// withheld as ambiguous rather than read whole).
+pub(crate) const MAX_WORK_ALIASES: usize = 64;
+/// Bounded statements, shared with the plan tests.
+pub(crate) const IMPORT_TITLE_COUNT_SQL: &str = "SELECT 1 FROM work_titles WHERE work_id = ?1 LIMIT ?2";
+pub(crate) const ALIAS_IDENTITY_SQL: &str = "SELECT COALESCE(span_json, '') FROM entity_aliases \
+     INDEXED BY idx_entity_aliases_identity \
+     WHERE namespace = ?1 AND entity_kind = ?2 AND external_id = ?3 AND work_id = ?4 LIMIT ?5";
+pub(crate) const EXTERNAL_ALIAS_PROBE_SQL: &str = "SELECT alias_id, namespace, entity_kind, external_id, work_id, \
+     span_json, confidence, provenance, state, updated_at FROM entity_aliases INDEXED BY idx_entity_aliases_lookup \
+     WHERE namespace = ?1 AND entity_kind = ?2 AND external_id = ?3 LIMIT ?4";
+pub(crate) const WORK_TOKEN_PROBE_SQL: &str =
+    "SELECT 1 FROM work_title_tokens INDEXED BY idx_work_title_tokens_work WHERE work_id = ?1 LIMIT ?2";
+/// Most token rows a work may hold for an import to rebuild its token index.
+pub(crate) const MAX_WORK_TOKENS: usize = 4096;
+pub(crate) const SCRAPE_ALIASES_SQL: &str = "SELECT alias_id, namespace, entity_kind, external_id, work_id, \
+     span_json, confidence, provenance, state, updated_at FROM entity_aliases \
+     INDEXED BY idx_entity_aliases_work WHERE work_id = ?1 LIMIT ?2";
+pub(crate) const IMPORT_TITLE_ROW_SQL: &str =
+    "SELECT lang, norm_title FROM work_titles WHERE work_id = ?1 AND title_kind = ?2 AND title = ?3";
+pub(crate) const IMPORT_TAG_SCAN_SQL: &str =
+    "SELECT tag_slug FROM work_tags WHERE work_id = ?1 ORDER BY tag_slug LIMIT ?2";
+
+/// One spelling per span meaning: empty is no span, and the documented
+/// default `work_ep_start = 1` is stored (and compared) as omitted.
+pub(crate) fn canonical_span(span: Option<AliasSpan>) -> Option<AliasSpan> {
+    let mut span = span.filter(|s| !s.is_empty())?;
+    if span.work_ep_start == Some(1) {
+        span.work_ep_start = None;
+    }
+    Some(span)
+}
+
+impl VelvetDb {
+    /// The bounds above, for the importer's tests.
+    #[cfg(test)]
+    pub(crate) const MAX_WORK_TITLES: usize = MAX_WORK_TITLES;
+    #[cfg(test)]
+    pub(crate) const MAX_WORK_TAG_ROWS: usize = MAX_WORK_TAG_ROWS;
+    #[cfg(test)]
+    pub(crate) const MAX_WORK_ALIASES: usize = MAX_WORK_ALIASES;
+    #[cfg(test)]
+    pub(crate) const MAX_WORK_TOKENS: usize = MAX_WORK_TOKENS;
+    /// `(sql, parameter count, expected index search)` of every bounded
+    /// import and scrape read, for the plan tests.
+    #[cfg(test)]
+    pub(crate) const BOUNDED_READS: [(&'static str, &'static str); 7] = [
+        (EXTERNAL_ALIAS_PROBE_SQL, "idx_entity_aliases_lookup (namespace=? AND entity_kind=? AND external_id=?)"),
+        (WORK_TOKEN_PROBE_SQL, "idx_work_title_tokens_work (work_id=?)"),
+        (IMPORT_TITLE_COUNT_SQL, "sqlite_autoindex_work_titles_1 (work_id=?)"),
+        (IMPORT_TITLE_ROW_SQL, "sqlite_autoindex_work_titles_1 (work_id=? AND title_kind=? AND title=?)"),
+        (IMPORT_TAG_SCAN_SQL, "sqlite_autoindex_work_tags_1 (work_id=?)"),
+        (SCRAPE_ALIASES_SQL, "idx_entity_aliases_work (work_id=?)"),
+        (
+            ALIAS_IDENTITY_SQL,
+            "idx_entity_aliases_identity (namespace=? AND entity_kind=? AND external_id=? AND work_id=?",
+        ),
+    ];
+
+    pub(crate) fn canonical_alias_span(span: Option<AliasSpan>) -> Option<AliasSpan> {
+        canonical_span(span)
+    }
+
+    /// [`Self::resolve_work`] for the play path's scrape ids, bounded: an
+    /// external id carried by more than [`MAX_WORK_ALIASES`] aliases is not
+    /// resolved (`None`) rather than read and sorted whole.
+    pub async fn scrape_resolve_work(
+        &self,
+        namespace: &str,
+        entity_kind: &str,
+        external_id: &str,
+        hint: Option<EpisodeHint>,
+    ) -> Result<Option<Resolution>> {
+        // Probe exactly the key the resolution below reads.
+        let external_id = if namespace == "imdb" {
+            external_id.trim().to_ascii_lowercase()
+        } else {
+            external_id.trim().to_string()
+        };
+        let external_id = external_id.as_str();
+        // One capped, indexed read: the rows resolution ranks are exactly
+        // the rows counted (ordered here, by id, as `resolve_work` reads them).
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .prepare_cached(EXTERNAL_ALIAS_PROBE_SQL)
+            .await?
+            .query(vec![
+                text(namespace),
+                text(entity_kind),
+                text(external_id),
+                int((MAX_WORK_ALIASES + 1) as i64),
+            ])
+            .await?;
+        let mut seen = 0usize;
+        let mut candidates = Vec::new();
+        while let Some(row) = rows.next().await? {
+            seen += 1;
+            candidates.extend(decode_alias(&row)?);
+        }
+        if seen > MAX_WORK_ALIASES {
+            return Ok(None);
+        }
+        candidates.sort_by_key(|a| a.alias_id);
+        Ok(Some(choose_alias(candidates, hint)))
+    }
+
+    /// Aliases a work holds, at most [`MAX_WORK_ALIASES`] of them read by
+    /// an index seek: `None` when it holds more (a scrape then withholds the
+    /// ids, which can no longer be told apart from noise).
+    pub async fn scrape_aliases_for_work(&self, work_id: i64) -> Result<Option<Vec<EntityAlias>>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .prepare_cached(SCRAPE_ALIASES_SQL)
+            .await?
+            .query((work_id, (MAX_WORK_ALIASES + 1) as i64))
+            .await?;
+        let mut out = Vec::new();
+        let mut seen = 0usize;
+        while let Some(row) = rows.next().await? {
+            seen += 1;
+            out.extend(decode_alias(&row)?);
+        }
+        Ok((seen <= MAX_WORK_ALIASES).then_some(out))
+    }
+}
+
 /// How a spine work's units are enumerated.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Numbering {
@@ -1386,6 +1518,523 @@ impl VelvetDb {
         }
         Ok(pick_next_unit(&works, &receipts, policy))
     }
+
+    // -----------------------------------------------------------------------
+    // Foundation 3B evidence-import seams (additive)
+    //
+    // Connection-level twins of the public writers above for callers that
+    // must make several writes in ONE transaction (`lens_write_tx`). Each
+    // mirrors its public counterpart's validation and never BEGINs or
+    // COMMITs itself, so it must run inside `lens_write_tx`.
+    // -----------------------------------------------------------------------
+
+    /// Run `body` in one IMMEDIATE transaction on the shared connection,
+    /// with `lock_conn`'s cancellation recovery and `commit_and_publish`'s
+    /// commit bracketing; any error (or a dropped future) rolls everything
+    /// back. `body` must not change legacy-index state (a legacy work's kind
+    /// or domain, or a `legacy` alias): nothing is published after COMMIT.
+    pub(crate) async fn lens_write_tx<T>(
+        &self,
+        context: &'static str,
+        body: impl AsyncFnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        let conn = self.lock_conn().await?;
+        let conn_ref: &Connection = &conn;
+        self.in_write_tx(conn_ref, context, async move {
+            Ok((body(conn_ref).await?, PendingIndex::default()))
+        })
+        .await
+    }
+
+    /// Confirmed works holding exactly `(namespace, entity_kind,
+    /// external_id, span)`: a spanned id matches only the same span, an
+    /// un-spanned id only `span_json IS NULL`. Seeks
+    /// `idx_entity_aliases_lookup (namespace, entity_kind, external_id,
+    /// state = 'confirmed')` and filters the span in Rust, reading at most
+    /// `fan_out + 1` raw rows: `None` when the external id's confirmed
+    /// fan-out exceeds `fan_out` (callers treat that as ambiguous).
+    /// Otherwise the distinct matching work ids, ascending.
+    pub(crate) async fn tx_confirmed_alias_works(
+        conn: &Connection,
+        namespace: &str,
+        entity_kind: &str,
+        external_id: &str,
+        span: Option<&AliasSpan>,
+        fan_out: usize,
+    ) -> Result<Option<Vec<i64>>> {
+        let external_id = if namespace == "imdb" {
+            external_id.trim().to_ascii_lowercase()
+        } else {
+            external_id.trim().to_string()
+        };
+        // Spans compare by meaning, not spelling: the bounded fan-out is
+        // decoded and canonicalized (an omitted `work_ep_start` is 1).
+        let want = canonical_span(span.copied());
+        let mut rows = conn
+            .prepare_cached(
+                "SELECT work_id, COALESCE(span_json, '') FROM entity_aliases INDEXED BY idx_entity_aliases_lookup \
+                 WHERE namespace = ?1 AND entity_kind = ?2 AND external_id = ?3 AND state = 'confirmed' LIMIT ?4",
+            )
+            .await?
+            .query(vec![
+                text(namespace),
+                text(entity_kind),
+                text(external_id),
+                int(i64::try_from(fan_out.saturating_add(1)).unwrap_or(i64::MAX)),
+            ])
+            .await?;
+        let mut raw = 0usize;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            raw += 1;
+            let stored = col_text(&row, 1)?;
+            let stored = if stored.is_empty() {
+                None
+            } else {
+                // An undecodable span never equals anything asserted.
+                match serde_json::from_str::<AliasSpan>(&stored) {
+                    Ok(s) => canonical_span(Some(s)),
+                    Err(_) => continue,
+                }
+            };
+            if stored == want {
+                out.push(col_i64(&row, 0)?);
+            }
+        }
+        if raw > fan_out {
+            return Ok(None);
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(Some(out))
+    }
+
+    /// `create_work` inside the caller's transaction.
+    pub(crate) async fn tx_create_work(conn: &Connection, work: &WorkRecord) -> Result<i64> {
+        validate_work(work)?;
+        validate_title_length(&work.canonical_title)?;
+        let mut record = work.clone();
+        record.sort_title = normalized_sort_title(&record);
+        let mut ids = WorkIdAllocator::load(conn).await?;
+        let work_id = ids.next_id();
+        insert_works_with_ids(conn, vec![work_params(Some(work_id), &record, &now_ts())?]).await?;
+        ids.persist(conn).await?;
+        reindex_tokens(conn, work_id).await?;
+        Ok(work_id)
+    }
+
+    pub(crate) async fn tx_fetch_work(conn: &Connection, work_id: i64) -> Result<Option<WorkRecord>> {
+        fetch_work(conn, work_id).await
+    }
+
+    /// Insert `alias` (validated exactly like `upsert_alias`) unless the
+    /// work already holds an alias with the same identity, in any state or
+    /// provenance: existing rows (sticky `user`, bridge `seed`) are never
+    /// rewritten. Returns whether a row was inserted.
+    pub(crate) async fn tx_insert_alias(conn: &Connection, alias: &EntityAlias) -> Result<bool> {
+        validate_vocab("namespace", &alias.namespace)?;
+        ensure!(
+            alias.namespace != LEGACY_NAMESPACE,
+            "the legacy alias namespace is reserved for watch history"
+        );
+        validate_vocab("alias entity_kind", &alias.entity_kind)?;
+        validate_vocab("provenance", &alias.provenance)?;
+        let external_id = if alias.namespace == "imdb" {
+            alias.external_id.trim().to_ascii_lowercase()
+        } else {
+            alias.external_id.trim().to_string()
+        };
+        ensure!(
+            !external_id.is_empty() && external_id.len() <= 256,
+            "external_id must be 1-256 chars"
+        );
+        ensure!(
+            alias.confidence.is_finite() && (0.0..=1.0).contains(&alias.confidence),
+            "confidence must be 0..=1"
+        );
+        if let Some(span) = alias.span.filter(|s| !s.is_empty()) {
+            validate_span(&span)?;
+        }
+        let span = canonical_span(alias.span);
+        let span_key = span.as_ref().map(span_json).unwrap_or_default();
+        ensure!(
+            fetch_work(conn, alias.work_id).await?.is_some(),
+            "work {} does not exist",
+            alias.work_id
+        );
+        // The alias exists when any row for this id and work means the same
+        // span, whatever its spelling or state (a user's rejection stays).
+        let mut rows = conn
+            .prepare_cached(ALIAS_IDENTITY_SQL)
+            .await?
+            .query(vec![
+                text(alias.namespace.clone()),
+                text(alias.entity_kind.clone()),
+                text(external_id.clone()),
+                int(alias.work_id),
+                int(33),
+            ])
+            .await?;
+        let mut exists = false;
+        let mut read = 0usize;
+        while let Some(row) = rows.next().await? {
+            read += 1;
+            let stored = col_text(&row, 0)?;
+            let stored = if stored.is_empty() {
+                None
+            } else {
+                match serde_json::from_str::<AliasSpan>(&stored) {
+                    Ok(s) => canonical_span(Some(s)),
+                    Err(_) => continue,
+                }
+            };
+            if stored == span {
+                exists = true;
+                break;
+            }
+        }
+        drop(rows);
+        // Past the window the equivalent row may simply be unseen: fail
+        // closed (no insert) rather than risk overriding a user decision.
+        if read >= 33 {
+            exists = true;
+        }
+        if exists {
+            return Ok(false);
+        }
+        conn.prepare_cached(
+            "INSERT INTO entity_aliases (namespace, entity_kind, external_id, work_id, span_json, \
+             confidence, provenance, state, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .await?
+        .execute(vec![
+            text(alias.namespace.clone()),
+            text(alias.entity_kind.clone()),
+            text(external_id),
+            int(alias.work_id),
+            if span_key.is_empty() { TursoValue::Null } else { text(span_key) },
+            real(alias.confidence),
+            text(alias.provenance.clone()),
+            text(alias.state.as_str()),
+            text(now_ts()),
+        ])
+        .await
+        .context("failed to insert alias")?;
+        Ok(true)
+    }
+
+    /// Write a work's provider metadata (year, runtime, episode count,
+    /// original language, status, artwork, overview) from `work`. Identity
+    /// columns (kind, domain, canonical and sort titles, metadata JSON) are
+    /// never touched. Writes, and bumps `updated_at`, only when a value
+    /// changes; returns whether it did.
+    pub(crate) async fn tx_update_work_metadata(conn: &Connection, work: &WorkRecord) -> Result<bool> {
+        ensure!(work.work_id > 0, "work metadata update needs a work_id");
+        if let Some(lang) = &work.original_lang {
+            ensure!(
+                !lang.is_empty()
+                    && lang.len() <= 35
+                    && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                "original_lang must be a BCP-47 tag"
+            );
+        }
+        let changed = conn
+            .prepare_cached(
+                "UPDATE works SET year = ?2, runtime_mins = ?3, episode_count = ?4, original_lang = ?5, \
+                 status = ?6, poster_url = ?7, backdrop_url = ?8, overview = ?9, updated_at = ?10 \
+                 WHERE work_id = ?1 AND (year IS NOT ?2 OR runtime_mins IS NOT ?3 OR episode_count IS NOT ?4 \
+                 OR original_lang IS NOT ?5 OR status IS NOT ?6 OR poster_url IS NOT ?7 \
+                 OR backdrop_url IS NOT ?8 OR overview IS NOT ?9)",
+            )
+            .await?
+            .execute(vec![
+                int(work.work_id),
+                opt_int(work.year.map(i64::from)),
+                opt_int(work.runtime_mins.map(i64::from)),
+                opt_int(work.episode_count.map(i64::from)),
+                opt_text(work.original_lang.as_deref()),
+                opt_text(work.status.map(WorkStatus::as_str)),
+                opt_text(work.poster_url.as_deref()),
+                opt_text(work.backdrop_url.as_deref()),
+                opt_text(work.overview.as_deref()),
+                text(now_ts()),
+            ])
+            .await
+            .context("failed to update work metadata")?;
+        Ok(changed > 0)
+    }
+
+    /// `upsert_work_titles` inside the caller's transaction.
+    pub(crate) async fn tx_upsert_work_titles(
+        conn: &Connection,
+        work_id: i64,
+        titles: &[WorkTitle],
+    ) -> Result<u64> {
+        for t in titles {
+            ensure!(
+                !t.title.trim().is_empty() && t.title.len() <= MAX_TITLE_BYTES,
+                "titles must be 1-{MAX_TITLE_BYTES} bytes"
+            );
+        }
+        ensure!(
+            fetch_work(conn, work_id).await?.is_some(),
+            "work {work_id} does not exist"
+        );
+        // Bounded work per title: one primary-key read, one write, and the
+        // title's own tokens. Titles are only ever added or updated here, so
+        // the token index grows incrementally. New titles stop at
+        // MAX_WORK_TITLES. A title whose normal form changed (a normalizer
+        // upgrade) rebuilds the work's token index, which reads every title:
+        // bounded by the cap, so a work past it keeps the stored form.
+        let mut held = {
+            let mut rows = conn
+                .prepare_cached(IMPORT_TITLE_COUNT_SQL)
+                .await?
+                .query((work_id, (MAX_WORK_TITLES + 1) as i64))
+                .await?;
+            let mut n = 0usize;
+            while rows.next().await?.is_some() {
+                n += 1;
+            }
+            n
+        };
+        // A rebuild deletes the work's whole token range: only when that
+        // range is bounded too (other writers may have left many rows). The
+        // probe runs once, and only when a rebuild is actually possible.
+        let mut tokens_bounded: Option<bool> = None;
+        let mut changed = 0;
+        let mut tokens = Vec::new();
+        let mut reindex = false;
+        for t in titles {
+            let norm = normalize_title(&t.title);
+            let existing = {
+                let mut rows = conn
+                    .prepare_cached(IMPORT_TITLE_ROW_SQL)
+                    .await?
+                    .query(vec![int(work_id), text(t.title_kind.as_str()), text(t.title.clone())])
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => Some((col_opt_text(&row, 0)?, col_text(&row, 1)?)),
+                    None => None,
+                }
+            };
+            match existing {
+                None if held >= MAX_WORK_TITLES => {}
+                None => {
+                    changed += conn
+                        .prepare_cached(
+                            "INSERT INTO work_titles (work_id, title_kind, lang, title, norm_title) \
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                        )
+                        .await?
+                        .execute(vec![
+                            int(work_id),
+                            text(t.title_kind.as_str()),
+                            opt_text(t.lang.as_deref()),
+                            text(t.title.clone()),
+                            text(norm.clone()),
+                        ])
+                        .await
+                        .context("failed to insert work title")?;
+                    held += 1;
+                    title_tokens(&norm, &mut tokens);
+                }
+                Some((lang, stored_norm)) => {
+                    // Decided on its own, so a language change alongside it
+                    // never skips the re-normalization.
+                    let renorm = stored_norm != norm
+                        && held <= MAX_WORK_TITLES
+                        && tx_tokens_bounded(conn, work_id, &mut tokens_bounded).await?;
+                    if lang == t.lang && !renorm {
+                        continue;
+                    }
+                    let norm = if renorm { norm } else { stored_norm };
+                    changed += conn
+                        .prepare_cached(
+                            "UPDATE work_titles SET lang = ?4, norm_title = ?5 \
+                             WHERE work_id = ?1 AND title_kind = ?2 AND title = ?3",
+                        )
+                        .await?
+                        .execute(vec![
+                            int(work_id),
+                            text(t.title_kind.as_str()),
+                            text(t.title.clone()),
+                            opt_text(t.lang.as_deref()),
+                            text(norm.clone()),
+                        ])
+                        .await
+                        .context("failed to update work title")?;
+                    reindex |= renorm;
+                }
+            }
+        }
+        if reindex {
+            // At most MAX_WORK_TITLES + 1 titles: drops the old form's tokens.
+            reindex_tokens(conn, work_id).await?;
+        } else if !tokens.is_empty() {
+            tokens.sort_unstable();
+            tokens.dedup();
+            insert_tokens(conn, tokens.into_iter().map(|t| vec![text(t), int(work_id)]).collect()).await?;
+        }
+        Ok(changed)
+    }
+
+    /// Replace a work's tags with exactly `tags` (validated like
+    /// `upsert_work_tags`; the last duplicate slug wins) inside the caller's
+    /// transaction. Returns rows inserted, changed, or removed; `None` when
+    /// the work holds too many tags to replace in one bounded step (nothing
+    /// is changed).
+    pub(crate) async fn tx_replace_work_tags(
+        conn: &Connection,
+        work_id: i64,
+        tags: &[WorkTag],
+    ) -> Result<Option<u64>> {
+        for t in tags {
+            ensure!(
+                !t.tag_slug.is_empty()
+                    && t.tag_slug.len() <= 64
+                    && t.tag_slug.bytes().all(|b| b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || b == b'-'
+                        || b == b'_'),
+                "tag_slug must be 1-64 chars of [a-z0-9_-]"
+            );
+            ensure!(!t.tag_name.trim().is_empty(), "tag_name must not be blank");
+            ensure!(t.rank <= 100, "tag rank must be 0..=100");
+        }
+        ensure!(
+            fetch_work(conn, work_id).await?.is_some(),
+            "work {work_id} does not exist"
+        );
+        // Bounded and all-or-nothing: at most MAX_WORK_TAG_ROWS + 1 rows are
+        // read (in primary-key order). A work holding more (rows from other
+        // writers) is left exactly as it is, never half replaced; otherwise
+        // every stale row goes in this one transaction.
+        let keep: HashSet<&str> = tags.iter().map(|t| t.tag_slug.as_str()).collect();
+        let mut rows = conn
+            .prepare_cached(IMPORT_TAG_SCAN_SQL)
+            .await?
+            .query((work_id, (MAX_WORK_TAG_ROWS + 1) as i64))
+            .await?;
+        let mut held = 0usize;
+        let mut stale = Vec::new();
+        while let Some(row) = rows.next().await? {
+            held += 1;
+            let slug = col_text(&row, 0)?;
+            if !keep.contains(slug.as_str()) {
+                stale.push(slug);
+            }
+        }
+        drop(rows);
+        if held > MAX_WORK_TAG_ROWS {
+            tracing::warn!(work_id, "evidence tags not replaced: the work holds more than {MAX_WORK_TAG_ROWS} tags");
+            return Ok(None);
+        }
+        let mut changed = 0;
+        for slug in stale {
+            changed += conn
+                .prepare_cached("DELETE FROM work_tags WHERE work_id = ?1 AND tag_slug = ?2")
+                .await?
+                .execute((work_id, slug))
+                .await?;
+        }
+        for t in tags {
+            changed += conn
+                .prepare_cached(
+                    "INSERT INTO work_tags (work_id, tag_slug, tag_name, category, rank, is_spoiler) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (work_id, tag_slug) DO UPDATE SET \
+                     tag_name = excluded.tag_name, category = excluded.category, rank = excluded.rank, \
+                     is_spoiler = excluded.is_spoiler \
+                     WHERE work_tags.tag_name IS NOT excluded.tag_name OR work_tags.category IS NOT excluded.category \
+                        OR work_tags.rank IS NOT excluded.rank OR work_tags.is_spoiler IS NOT excluded.is_spoiler",
+                )
+                .await?
+                .execute(vec![
+                    int(work_id),
+                    text(t.tag_slug.clone()),
+                    text(t.tag_name.clone()),
+                    opt_text(t.category.as_deref()),
+                    int(i64::from(t.rank)),
+                    int(i64::from(t.is_spoiler)),
+                ])
+                .await
+                .context("failed to upsert work tag")?;
+        }
+        Ok(Some(changed))
+    }
+
+    /// `upsert_edge` inside the caller's transaction (same validation).
+    pub(crate) async fn tx_upsert_edge(conn: &Connection, edge: &EntityEdge) -> Result<()> {
+        let (src_ok, dst_ok) = edge_endpoints(edge.edge_kind);
+        ensure!(
+            src_ok.contains(&edge.src_kind),
+            "{} edges cannot start at a {}",
+            edge.edge_kind,
+            edge.src_kind
+        );
+        ensure!(
+            dst_ok.contains(&edge.dst_kind),
+            "{} edges cannot end at a {}",
+            edge.edge_kind,
+            edge.dst_kind
+        );
+        for id in [&edge.src_id, &edge.dst_id] {
+            ensure!(
+                !id.trim().is_empty() && id.len() <= 256,
+                "edge endpoint ids must be 1-256 chars"
+            );
+        }
+        ensure!(edge.weight.is_finite(), "edge weight must be finite");
+        ensure!(edge.metadata.is_object(), "edge metadata must be a JSON object");
+        let mut work_ids = Vec::new();
+        if edge.src_kind == EdgeNodeKind::Work {
+            work_ids.push(work_id_of(&edge.src_id)?);
+        }
+        if edge.dst_kind == EdgeNodeKind::Work {
+            work_ids.push(work_id_of(&edge.dst_id)?);
+        }
+        if work_ids.len() == 2 {
+            ensure!(work_ids[0] != work_ids[1], "a work cannot relate to itself");
+        }
+        let src_id = canonical_endpoint(edge.src_kind, &edge.src_id)?;
+        let dst_id = canonical_endpoint(edge.dst_kind, &edge.dst_id)?;
+        let metadata = serde_json::to_string(&edge.metadata)?;
+        let works = fetch_works(conn, &work_ids).await?;
+        for id in &work_ids {
+            ensure!(works.contains_key(id), "work {id} does not exist");
+        }
+        if edge.edge_kind == EdgeKind::PartOfFranchise {
+            let dst = &works[&work_id_of(&edge.dst_id)?];
+            ensure!(
+                dst.entity_kind == EntityKind::Franchise,
+                "part_of_franchise must target a franchise work"
+            );
+            let src = &works[&work_id_of(&edge.src_id)?];
+            ensure!(
+                src.entity_kind != EntityKind::Franchise,
+                "a franchise cannot be part of another franchise"
+            );
+        }
+        conn.prepare_cached(
+            "INSERT INTO entity_edges (src_kind, src_id, edge_kind, dst_kind, dst_id, ordinal, weight, metadata_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (src_kind, src_id, edge_kind, dst_kind, dst_id) \
+             DO UPDATE SET ordinal = excluded.ordinal, weight = excluded.weight, metadata_json = excluded.metadata_json",
+        )
+        .await?
+        .execute(vec![
+            text(edge.src_kind.as_str()),
+            text(src_id),
+            text(edge.edge_kind.as_str()),
+            text(edge.dst_kind.as_str()),
+            text(dst_id),
+            opt_int(edge.ordinal),
+            real(edge.weight),
+            text(metadata),
+        ])
+        .await
+        .context("failed to upsert edge")?;
+        Ok(())
+    }
 }
 
 /// Tier-A ranking key of a (title form, query form) pair: (not exact,
@@ -1787,6 +2436,26 @@ pub(super) async fn renormalize_titles(conn: &Connection, work_id: i64) -> Resul
         .await?;
     }
     Ok(())
+}
+
+/// Whether `work_id` holds at most [`MAX_WORK_TOKENS`] token rows, probed
+/// once per transaction (`cache`).
+async fn tx_tokens_bounded(conn: &Connection, work_id: i64, cache: &mut Option<bool>) -> Result<bool> {
+    if let Some(bounded) = *cache {
+        return Ok(bounded);
+    }
+    let mut rows = conn
+        .prepare_cached(WORK_TOKEN_PROBE_SQL)
+        .await?
+        .query((work_id, (MAX_WORK_TOKENS + 1) as i64))
+        .await?;
+    let mut n = 0usize;
+    while rows.next().await?.is_some() {
+        n += 1;
+    }
+    let bounded = n <= MAX_WORK_TOKENS;
+    *cache = Some(bounded);
+    Ok(bounded)
 }
 
 pub(super) async fn reindex_tokens(conn: &Connection, work_id: i64) -> Result<()> {
