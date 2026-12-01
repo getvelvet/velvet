@@ -221,6 +221,9 @@ class VelvetBrainClient(
     private data class Trust(val fingerprint: String, val token: String?)
     private class HttpFailure(val status: Int, path: String) : IOException("HTTP $status $path")
 
+    /** True when [error] is the Brain answering `404 Not Found` (not a network failure). */
+    fun isNotFound(error: Throwable): Boolean = error is HttpFailure && error.status == 404
+
     private class Backoff {
         private var delayMs = 1_000L
         fun next(): Long = delayMs.also { delayMs = (delayMs * 2).coerceAtMost(15_000L) }

@@ -69,6 +69,11 @@ pub struct FranchiseSpineEntry {
     pub poster_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backdrop_path: Option<String>,
+    /// Short label for the season rail with the shared franchise prefix
+    /// stripped (`Season 2`, `The Final Season Part 2`, `Movie: The Last
+    /// Attack`); `None` keeps `title`. `title` stays the full work title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// One playable unit (episode, film, special) inside a native work.

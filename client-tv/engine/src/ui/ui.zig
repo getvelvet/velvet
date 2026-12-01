@@ -542,6 +542,12 @@ pub const VelvetUi = struct {
 
     /// Bottom remote hints: `← Menu` left, contextual OK hints right (always above peek-row scrim).
     fn buildHints(self: *VelvetUi, left: []const u8, ok_label: []const u8, hold_label: []const u8, z: i16) void {
+        self.buildHintsEx(null, left, ok_label, hold_label, z);
+    }
+
+    /// `left_control` names the remote key (`Back`) in bold ink before `left`, the
+    /// place it steps out to; without it the left hint keeps its arrow glyph.
+    fn buildHintsEx(self: *VelvetUi, left_control: ?[]const u8, left: []const u8, ok_label: []const u8, hold_label: []const u8, z: i16) void {
         open(.{
             .layout = .{
                 .sizing = fixed(CONTENT_W, 36),
@@ -552,7 +558,11 @@ pub const VelvetUi = struct {
             .floating = rootFloat(PAD_X, HINTS_Y, @max(z, 12)),
         });
         if (left.len > 0) {
-            self.icon(.arrow_left, 22, theme.N_STONE);
+            if (left_control) |key| {
+                text(key, theme.FONT_BOLD, theme.SIZE_HINT, theme.COLOR_INK, 30);
+            } else {
+                self.icon(.arrow_left, 22, theme.N_STONE);
+            }
             text(left, theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_STONE, 30);
         }
         growX();
@@ -710,13 +720,14 @@ pub const VelvetUi = struct {
                 const focused = app.focusedItem();
                 const from_cw = app.tab == .continue_watching;
                 if (app.drawerT() < 0.35) {
+                    // Back names the tier it steps out to: grid -> category (or tabs) -> tabs -> menu.
                     switch (app.focus_zone) {
                         .top_tabs => {
                             const can_enter = app.tabHasCategoryStrip(app.tab) or focused != null;
-                            self.buildHints("Menu", if (can_enter) "Browse" else "", "Left / Right  Switch tab", 10);
+                            self.buildHintsEx("Back", "Menu", if (can_enter) "Browse" else "", "Left / Right  Switch tab", 10);
                         },
                         .category_strip => {
-                            self.buildHints("Menu", if (focused != null) "Browse" else "", "Left / Right  Switch category", 10);
+                            self.buildHintsEx("Back", "Tabs", if (focused != null) "Browse" else "", "Left / Right  Switch category", 10);
                         },
                         else => {
                             const ok_label: []const u8 = if (focused) |it|
@@ -727,7 +738,11 @@ pub const VelvetUi = struct {
                                 (if (from_cw or app.tab == .history) "Hold OK  Details · Remove" else "Hold OK for details")
                             else
                                 "";
-                            self.buildHints("Menu", ok_label, hold_label, 10);
+                            const back_to: []const u8 = if (app.tabHasCategoryStrip(app.tab))
+                                (if (app.selectedCategory(app.tab)) |cat| cat.label else "Tabs")
+                            else
+                                "Tabs";
+                            self.buildHintsEx("Back", back_to, ok_label, hold_label, 10);
                         },
                     }
                 }
@@ -934,6 +949,20 @@ pub const VelvetUi = struct {
         } } };
     }
 
+    /// Bottom scrim strength under a textless poster's title (obsidian, rounded with the card).
+    const POSTER_CAPTION_SCRIM: f32 = 0.82;
+
+    /// Poster card; textless key art (`poster_has_title == false`) gets a quiet editorial title
+    /// scrim, titled posters stay pure artwork.
+    fn posterCardElem(app: *const core.AppState, item: *const core.MediaItem, idx: usize, cols: usize, art_key: []const u8, fallback_px: u16, progress: f32) custom.CustomElement {
+        var card = mediaCardElem(app, item, idx, cols, art_key, false, fallback_px, 0.0, progress);
+        if (item.needsPosterCaption()) {
+            card.payload.media_card.title_caption = true;
+            card.payload.media_card.bottom_scrim = POSTER_CAPTION_SCRIM;
+        }
+        return card;
+    }
+
     const GridWindow = struct { first: usize, last: usize };
 
     /// Opens the clipped grid region and emits a spacer for culled rows above. The effective scroll is
@@ -991,7 +1020,7 @@ pub const VelvetUi = struct {
                 const item = &items[idx];
                 const art = item.poster_path orelse item.landscape_path orelse item.id;
                 const prog: f32 = if (item.hasResume()) item.progress.?.percent / 100.0 else -1.0;
-                self.customBox(S.POSTER_W, S.POSTER_H, mediaCardElem(app, item, idx, cols, art, false, 30, 0.0, prog));
+                self.customBox(S.POSTER_W, S.POSTER_H, posterCardElem(app, item, idx, cols, art, 30, prog));
             }
             close();
         }
@@ -1291,7 +1320,7 @@ pub const VelvetUi = struct {
                     const item = &items[item_cursor];
                     item_cursor += 1;
                     const art = item.poster_path orelse item.landscape_path orelse item.id;
-                    self.customBox(S.SEARCH_POSTER_W, S.SEARCH_POSTER_H, mediaCardElem(app, item, idx, cols, art, false, 26, 0.0, -1.0));
+                    self.customBox(S.SEARCH_POSTER_W, S.SEARCH_POSTER_H, posterCardElem(app, item, idx, cols, art, 26, -1.0));
                 }
                 close();
             }
@@ -2889,7 +2918,10 @@ pub const VelvetUi = struct {
             });
             close();
         } else {
-            const still = item.backdrop_path orelse item.landscape_path orelse item.poster_path orelse item.id;
+            // Composed AniList backdrops are framed for the left-text hero window (top-pinned
+            // banners, right-flush covers), so the centered 16:9 stage takes their centered
+            // landscape framing; real 16:9 backdrops keep the sharper 1280px backdrop.
+            const still = item.stageArtKey();
             const elem = custom.CustomElement{ .kind = .media_card, .payload = .{ .media_card = .{
                 .art_key = still,
                 .fallback_title = "",

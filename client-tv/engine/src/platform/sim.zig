@@ -350,6 +350,36 @@ fn buildMovieFeedJson(allocator: std.mem.Allocator, feed: []const u8, title: []c
     return list.toOwnedSlice();
 }
 
+/// Poster wall mixing textless key art (raw AniList covers, `poster_has_title: false`) with titled
+/// posters, served as the current Genres feed so it lands on screen.
+fn buildTextlessPosterFeedJson(allocator: std.mem.Allocator, feed: []const u8) ![]u8 {
+    const titles = [_][]const u8{
+        "Frieren: Beyond Journey's End", "The Apothecary Diaries", "Dandadan",        "Dungeon Meshi",
+        "Kaiju No. 8",                   "Blue Lock",              "Solo Leveling",   "Spy x Family",
+        "Mushoku Tensei",                "Oshi no Ko",             "Bocchi the Rock!", "Vinland Saga",
+    };
+    var list = std.ArrayList(u8).init(allocator);
+    errdefer list.deinit();
+    const w = list.writer();
+    try std.fmt.format(w, "{{\"feed\":\"{s}\",\"title\":\"Anime\",\"section\":\"movies\",\"page\":1,\"has_more\":false,\"items\":[", .{feed});
+    for (titles, 0..) |t, i| {
+        if (i > 0) try w.writeAll(",");
+        try std.fmt.format(w,
+            \\{{"id":"al:{d}","kind":"anime","title":"{s}","year":2024,"overview":"","poster_path":"/sim/poster/textless{d}",
+            \\"poster_has_title":{s},{s}"palette":{{"focus_rgb":[150,170,200],"ambient_rgb":[16,20,30],"on_focus_rgb":[8,8,8]}}}}
+        , .{
+            154587 + i,
+            t,
+            i % 4,
+            if (i % 3 == 1) "true" else "false",
+            // Textless posters 0 and 3 are mid-episode: their captions must clear the progress pill.
+            if (i == 0 or i == 3) "\"progress\":{\"position_secs\":640,\"duration_secs\":1440,\"percent\":44.0,\"watched\":false}," else "",
+        });
+    }
+    try w.writeAll("]}");
+    return list.toOwnedSlice();
+}
+
 fn buildTvFeedJson(allocator: std.mem.Allocator) ![]u8 {
     return allocator.dupe(u8,
         \\{"feed":"trending_tv","title":"Trending Shows","section":"tv","page":1,"has_more":false,"items":[
@@ -407,6 +437,16 @@ fn paintStill(out: []u8, w: usize, h: usize, seed: u32, focus: [3]u8, ambient: [
             out[off + 3] = 255;
         }
     }
+}
+
+/// Portrait painted art with no text: a stand-in for textless AniList key art.
+fn uploadPosterArt(allocator: std.mem.Allocator, eng: *engine_mod.VelvetEngine, key: []const u8, seed: u32, focus: [3]u8, ambient: [3]u8) !void {
+    const w: usize = 300;
+    const h: usize = 450;
+    const buf = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(buf);
+    paintStill(buf, w, h, seed, focus, ambient);
+    eng.uploadTextureRgba(key, @intCast(w), @intCast(h), buf);
 }
 
 fn uploadStill(allocator: std.mem.Allocator, eng: *engine_mod.VelvetEngine, key: []const u8, seed: u32, focus: [3]u8, ambient: [3]u8) !void {
@@ -851,6 +891,23 @@ pub fn main() !void {
     eng.setFeedJson(genre, false);
     sim.settle(30);
     try sim.shot("v2-genres.png", .none, null);
+
+    // 4b. Textless key art (`poster_has_title == false`) carries the quiet Projection Room title
+    //     scrim; titled posters stay pure artwork.
+    const poster_hues = [_][3]u8{ .{ 120, 160, 210 }, .{ 210, 120, 140 }, .{ 120, 190, 150 }, .{ 220, 180, 110 } };
+    for (poster_hues, 0..) |hue, i| {
+        const key = try std.fmt.allocPrint(allocator, "/sim/poster/textless{d}", .{i});
+        defer allocator.free(key);
+        try uploadPosterArt(allocator, eng, key, @intCast(i * 6151 + 3), hue, .{ 16, 18, 24 });
+    }
+    const textless = try buildTextlessPosterFeedJson(allocator, "genre:movie:878");
+    defer allocator.free(textless);
+    eng.setFeedJson(textless, false);
+    sim.dpad(.down); // into the wall: first (textless) poster focused
+    sim.settle(30);
+    try sim.shot("v2-textless-posters.png", .none, null);
+    sim.dpad(.back); // grid -> strip (one tier)
+    sim.settle(10);
 
     // 5. Seasons & Episodes: TV Shows -> Trending -> OK on a series
     sim.dpad(.long_select); // drawer from strip (MENU)

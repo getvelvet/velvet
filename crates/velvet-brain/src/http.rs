@@ -775,6 +775,7 @@ async fn search(
         // paths; downloads, palettes and the catalog upsert finish in the
         // background.
         let mut plugin_results = crate::series::dedupe_by_id(state.defer_catalog_items(plugin_results).await);
+        crate::anime_enrich::unify_anime_cards(&state, &mut plugin_results, Some(&state)).await;
         let _ = state.db.attach_latest_progress(&mut plugin_results).await;
         return Ok(Json(plugin_results));
     }
@@ -787,6 +788,7 @@ async fn search(
         .search_catalog(&params.q, kind, 32)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    crate::anime_enrich::unify_anime_cards(&state, &mut local, Some(&state)).await;
     if let Err(err) = state.db.attach_latest_progress(&mut local).await {
         tracing::debug!(error = %err, "batched progress lookup failed");
     }
@@ -1198,8 +1200,28 @@ async fn play_stream(
     } else {
         request.season
     };
+    // Native cours linked to a TMDb show: a torrent's files follow either the
+    // show's numbering (found by an IMDb/TMDb-numbered scraper, e.g. Frieren
+    // cour 2 E2 = S01E30 in a S01E01..S01E38 pack) or the cour's own (a SeaDex
+    // or Nyaa find). The resolve recorded which; try that first, then the other.
+    let native_plan: Vec<FileCoords> = match (request.media_id.as_deref(), req_episode) {
+        (Some(media_id), Some(unit)) if is_native_media => {
+            let local = (Some(1u16), Some(unit));
+            let (primary_show, tmdb_span) = match state.native_show_coords(media_id, unit).await {
+                Some(((ps, pe), Some((ts, te)))) => (Some((Some(ps), Some(pe))), Some((Some(ts), Some(te)))),
+                Some(((ps, pe), None)) => (Some((Some(ps), Some(pe))), None),
+                None => (None, None),
+            };
+            let recorded = state
+                .preflight
+                .native_numbering(media_id, unit, &info_hash)
+                .map(|n| ((Some(n.season), Some(n.episode)), n.show_first));
+            native_file_plan(local, recorded, primary_show, tmdb_span)
+        }
+        _ => Vec::new(),
+    };
     let mapped = match (request.media_id.as_deref(), req_season, req_episode) {
-        // Native `al:` / `work:` episodes are already cour-relative.
+        // Native `al:` / `work:` episodes follow `native_plan` instead.
         _ if is_native_media => None,
         // Found by the TMDb-numbered retry: its files follow TMDb's numbering.
         (Some(media_id), Some(s), Some(e)) if state.preflight.is_tmdb_numbered(media_id, s, e, &info_hash) => None,
@@ -1209,9 +1231,10 @@ async fn play_stream(
         }
         _ => None,
     };
-    let (play_season, play_episode) = match mapped {
-        Some(m) => (Some(m.season), Some(m.episode)),
-        None => (req_season, req_episode),
+    let (play_season, play_episode) = match (mapped, native_plan.first()) {
+        (Some(m), _) => (Some(m.season), Some(m.episode)),
+        (None, Some(&first)) => first,
+        (None, None) => (req_season, req_episode),
     };
 
     // Identical plays (a double press, an automatic retry) share one resolve.
@@ -1254,6 +1277,13 @@ async fn play_stream(
             .await;
         }
     }
+    for &(season, episode) in native_plan.iter().skip(1) {
+        let Err(err) = &result else { break };
+        if !err.contains("no file matches") {
+            break;
+        }
+        result = resolve_debrid_budgeted(&state, debrid.as_deref(), &info_hash, file_idx, season, episode).await;
+    }
     let playback: ResolvedPlayback = result.map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
     let playback_id = after_debrid_play(
         &state,
@@ -1274,6 +1304,61 @@ async fn play_stream(
         "headers": playback.headers,
         "playback_id": playback_id,
     })))
+}
+
+/// `(season, episode)` handed to debrid file selection.
+type FileCoords = (Option<u16>, Option<u16>);
+
+/// Debrid file-selection order for a native cour unit: recorded show numbering
+/// (e.g. IMDb remap S2E05), original TMDb span numbering (e.g. S1E30), and
+/// cour-local `S01E<unit>`. When unrecorded (e.g. after a Brain restart), show
+/// numbering is tried first because a cour-local pack cannot contain S01E30
+/// and safely falls through, whereas a full-show pack must never play S01E02
+/// for cour 2.
+fn native_file_plan(
+    local: FileCoords,
+    recorded: Option<(FileCoords, bool)>,
+    primary_show: Option<FileCoords>,
+    tmdb_span: Option<FileCoords>,
+) -> Vec<FileCoords> {
+    let mut plan = Vec::with_capacity(4);
+    let mut push = |c: FileCoords| {
+        if !plan.contains(&c) {
+            plan.push(c);
+        }
+    };
+    match recorded {
+        Some((coords, true)) => {
+            push(coords);
+            if let Some(show) = primary_show {
+                push(show);
+            }
+            if let Some(span) = tmdb_span {
+                push(span);
+            }
+            push(local);
+        }
+        Some((coords, false)) => {
+            push(local);
+            push(coords);
+            if let Some(show) = primary_show {
+                push(show);
+            }
+            if let Some(span) = tmdb_span {
+                push(span);
+            }
+        }
+        None => {
+            if let Some(show) = primary_show {
+                push(show);
+            }
+            if let Some(span) = tmdb_span {
+                push(span);
+            }
+            push(local);
+        }
+    }
+    plan
 }
 
 /// Byte-truth bookkeeping after a successful debrid play (cache truth is

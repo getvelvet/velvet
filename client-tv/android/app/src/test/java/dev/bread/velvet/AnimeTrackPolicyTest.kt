@@ -466,4 +466,71 @@ class AnimeTrackPolicyTest {
         val valid = VelvetBrainClient.EpisodeSegments.parseStrict("""{"timeline":[]}""")
         assertTrue(valid.segments.isEmpty())
     }
+
+    @Test
+    fun legacyAnimeCardsOpenTheAniListSpineWithASilentTmdbFallback() {
+        // Legacy `anime:<tmdb>` cards ask for the spine first and carry their TMDb fallback.
+        val legacy = EngineCommand.parse(
+            """{"cmd":"load_work","media_id":"anime:209867","work_id":42,"tmdb_id":209867}""",
+        ) as EngineCommand.LoadWork
+        assertEquals("anime:209867", legacy.mediaId)
+        assertEquals(42L, legacy.workId)
+        assertEquals(209867L, legacy.fallbackTmdbId)
+        val native = EngineCommand.parse("""{"cmd":"load_work","media_id":"al:154587"}""") as EngineCommand.LoadWork
+        assertNull(native.workId)
+        assertNull(native.fallbackTmdbId)
+        val bogus = EngineCommand.parse("""{"cmd":"load_work","media_id":"anime:1","tmdb_id":0}""") as EngineCommand.LoadWork
+        assertNull(bogus.fallbackTmdbId)
+
+        // The adapted spine answers the legacy request but continues under the cour's native id.
+        val workDetail = JSONObject(
+            """
+            {"work_id":42,"active_work_id":43,"anilist_id":154587,"total_units":10,
+             "item":{"id":"al:154587","kind":"anime","title":"Frieren","work_id":42,"ids":{"tmdb":209867}},
+             "spine":[
+               {"work_id":42,"anilist_id":154587,"media_id":"al:154587","title":"Frieren","entity_kind":"cour","episode_count":28,"watched_count":28},
+               {"work_id":43,"anilist_id":182255,"media_id":"al:182255","title":"Frieren Season 2","entity_kind":"cour","episode_count":10,"watched_count":1,"in_progress_unit":2}
+             ],
+             "units":[{"work_id":43,"unit_kind":"episode","unit":2,"title":"Episode 2","is_aired":true,
+               "progress":{"media_id":"al:182255","kind":"anime","title":"Frieren","season":1,"episode":2,"position_secs":600.0,"duration_secs":1440.0,"percent":41.0,"watched":false,"last_played":"2026-12-01T00:00:00Z"}}],
+             "next_up":{"work_id":43,"unit_kind":"episode","unit":2,"title":"Episode 2","work_title":"Frieren Season 2","resume_secs":600.0,"is_resume":true,"crosses_format":false}}
+            """.trimIndent(),
+        )
+        val adapted = WorkDetailAdapter.toSeriesDetailJson(workDetail, fallbackMediaId = "anime:209867")
+        assertEquals("al:154587", adapted.getJSONObject("item").getString("id"))
+        assertTrue(adapted.getBoolean("work_native"))
+        assertEquals("anime:209867", adapted.getString("request_media_id"))
+        assertEquals(2, adapted.getInt("active_season"))
+        val nextUp = adapted.getJSONObject("next_up")
+        assertEquals(2, nextUp.getInt("season"))
+        assertEquals(2, nextUp.getInt("episode"))
+        assertEquals(600.0, nextUp.getDouble("resume_secs"), 0.001)
+        assertEquals(600.0, adapted.getJSONArray("episodes").getJSONObject(0).getJSONObject("progress").getDouble("position_secs"), 0.001)
+
+        // Rail labels are distinct; playback keeps the full cour title for scrapers.
+        val labeled = WorkDetailAdapter.toSeriesDetailJson(
+            JSONObject(workDetail.toString()).apply {
+                getJSONArray("spine").getJSONObject(0).put("label", "Season 1")
+                getJSONArray("spine").getJSONObject(1).put("label", "Season 2")
+            },
+            fallbackMediaId = "al:154587",
+        )
+        val rail = labeled.getJSONArray("seasons")
+        assertEquals("Season 1", rail.getJSONObject(0).getString("name"))
+        assertEquals("Season 2", rail.getJSONObject(1).getString("name"))
+        assertEquals("Frieren Season 2", rail.getJSONObject(1).getString("work_title"))
+        val cour2 = WorkDetailAdapter.bindSpinePart(
+            PlayContext.of("al:154587", labeled.getJSONObject("item"), 2, 1),
+            labeled,
+            seasonIsSpineIndex = true,
+        )
+        assertEquals("Frieren Season 2", cour2.effectiveWireTitle)
+        assertEquals("al:182255", cour2.effectiveWireMediaId)
+
+        assertTrue(MediaIds.isNativeWork("al:154587"))
+        assertTrue(MediaIds.isNativeWork("work:9"))
+        assertFalse(MediaIds.isNativeWork("anime:209867"))
+        assertFalse(MediaIds.isNativeWork("al:"))
+        assertFalse(MediaIds.isNativeWork("al:12x"))
+    }
 }

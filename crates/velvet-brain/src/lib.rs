@@ -1,4 +1,6 @@
 pub mod anime;
+mod anime_crosswalk;
+mod anime_enrich;
 pub mod cli;
 pub mod config;
 pub mod demo;
@@ -91,7 +93,11 @@ pub struct BrainState {
     pub(crate) anilist_limiter: Mutex<crate::anime::AniListLimiter>,
     /// Single-flight in-progress anime hydration/lens jobs with waiter notification
     /// (always cleaned up via RAII Drop guard so HTTP cancellation never leaks locks).
-    pub(crate) single_flight: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    pub(crate) single_flight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
+    /// Serializes crosswalk alias writes (forward TMDb→AniList links, reverse
+    /// AniList→TMDb links and span refreshes) so the "already linked to
+    /// another franchise" check and the write happen atomically.
+    pub(crate) crosswalk_write: tokio::sync::Mutex<()>,
     /// LAN URL resolved at startup and again once the listener is bound
     /// (the UDP routing probe is not free, so it never runs per request).
     lan_url: RwLock<String>,
@@ -345,7 +351,8 @@ impl BrainState {
             pending_artwork: Mutex::new(HashMap::new()),
             background_jobs: Mutex::new(HashSet::new()),
             anilist_limiter: Mutex::new(crate::anime::AniListLimiter::new()),
-            single_flight: Mutex::new(HashMap::new()),
+            single_flight: Arc::new(Mutex::new(HashMap::new())),
+            crosswalk_write: tokio::sync::Mutex::new(()),
             lan_url: RwLock::new(lan_url),
             catalog_warm: AtomicBool::new(false),
             feed_pages: Mutex::new(HashMap::new()),
@@ -423,6 +430,21 @@ impl BrainState {
     }
 
     pub async fn initialize(&self) -> Result<()> {
+        // One-time self-heal of native catalog rows poisoned by the old
+        // `al:<id>` → TMDb fallback; the startup Continue Watching / History
+        // hydration passes then rebuild them from AniList. Later starts skip
+        // the scan (the fixed fallback can no longer create such rows).
+        if self.db.kv_get(POISON_PURGE_MIGRATION_KEY).await.ok().flatten().is_none() {
+            match self.db.purge_poisoned_native_catalog_rows().await {
+                Ok(purged) => {
+                    if !purged.is_empty() {
+                        tracing::info!(count = purged.len(), ids = ?purged, "purged poisoned native catalog rows");
+                    }
+                    let _ = self.db.kv_set(POISON_PURGE_MIGRATION_KEY, &purged.len().to_string()).await;
+                }
+                Err(err) => tracing::warn!(error = %err, "poisoned native catalog scan failed; retrying next start"),
+            }
+        }
         let ledgers = self.db.kv_scan_prefix(series::AIR_LEDGER_PREFIX).await?;
         self.air_ledgers
             .write()
@@ -882,9 +904,43 @@ impl BrainState {
     pub async fn home_snapshot(&self) -> Result<HomeSnapshot> {
         self.ensure_warm_catalog().await?;
         let today = Utc::now().date_naive();
-        self.db
+        let mut snapshot = self
+            .db
             .build_home_snapshot_with(&self.config.name, |s| self.resolve_up_next(s, today))
-            .await
+            .await?;
+        // Stored anime rails may carry a work_id cached before a legacy
+        // bookmark no span covers existed: that card keeps the legacy view.
+        for rail in snapshot.rails.iter_mut().filter(|r| r.section == "anime" && r.id != "continue-anime") {
+            anime_enrich::clear_uncovered_legacy_work_ids(self, &mut rail.items).await;
+        }
+        // Anime Continue Watching cards carry their AniList work so opening one
+        // lands on the same Franchise Spine as every other anime surface.
+        for rail in snapshot.rails.iter_mut().filter(|r| r.id == "continue-anime") {
+            anime_enrich::unify_anime_cards(self, &mut rail.items, None).await;
+            anime_enrich::dedupe_anime_identities(self, &mut rail.items).await;
+            // A native Up Next for the next cour may not have a catalog row yet:
+            // hydrate a few such cards inline (cached after the first time).
+            let bare: Vec<usize> = rail
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| velvet_db::is_native_media_id(&i.id) && i.poster_path.is_none() && i.backdrop_path.is_none())
+                .map(|(idx, _)| idx)
+                .take(CW_INLINE_HYDRATE)
+                .collect();
+            for idx in bare {
+                let id = rail.items[idx].id.clone();
+                if let Ok(Some(mut fresh)) =
+                    tokio::time::timeout(CW_INLINE_HYDRATE_BUDGET, anime::hydrate_native_media_item(self, &id)).await
+                {
+                    let card = &rail.items[idx];
+                    fresh.progress = card.progress.clone();
+                    fresh.up_next = card.up_next.clone();
+                    rail.items[idx] = fresh;
+                }
+            }
+        }
+        Ok(snapshot)
     }
 
     pub fn resolve_up_next(
@@ -963,7 +1019,10 @@ impl BrainState {
         .await;
         for ((position, section, feed, title), result) in sections.into_iter().zip(fetched) {
             match result {
-                Ok(items) if !items.is_empty() => {
+                Ok(mut items) if !items.is_empty() => {
+                    if section == "anime" {
+                        anime_enrich::unify_anime_cards(self, &mut items, None).await;
+                    }
                     let rail = HomeRail {
                         id: format!("warm-{section}"),
                         section: section.into(),
@@ -1006,20 +1065,36 @@ impl BrainState {
         let mut seen = std::collections::HashSet::new();
         let mut missing = Vec::new();
         for item in continue_items {
-            if item.poster_path.is_none()
-                && item.backdrop_path.is_none()
-                && let Some(tmdb_id) = item.ids.tmdb
-                && seen.insert(item.id.clone())
-            {
-                missing.push((item.id, item.kind, tmdb_id));
+            if item.poster_path.is_some() || item.backdrop_path.is_some() || !seen.insert(item.id.clone()) {
+                continue;
+            }
+            if velvet_db::is_native_media_id(&item.id) {
+                // `al:` / `work:` hydrate from AniList / the works graph, never TMDb.
+                missing.push((item.id, item.kind, None));
+            } else if let Some(tmdb_id) = item.ids.tmdb {
+                missing.push((item.id, item.kind, Some(tmdb_id)));
             }
         }
         futures::stream::iter(missing.into_iter().map(|(id, kind, tmdb_id)| async move {
-            let _ = self.hydrate_media_item(&id, kind, Some(tmdb_id)).await;
+            let _ = self.hydrate_history_item(&id, kind, tmdb_id).await;
         }))
         .buffer_unordered(4)
         .collect::<Vec<_>>()
         .await;
+    }
+
+    /// Hydrate one Continue Watching / History title by namespace: native
+    /// `al:` / `work:` ids from the works graph (AniList), TMDb ids from TMDb.
+    pub(crate) async fn hydrate_history_item(
+        &self,
+        media_id: &str,
+        kind: MediaKind,
+        tmdb_id: Option<u64>,
+    ) -> Option<MediaItem> {
+        if velvet_db::is_native_media_id(media_id) {
+            return anime::hydrate_native_media_item(self, media_id).await;
+        }
+        self.hydrate_media_item(media_id, kind, tmdb_id).await
     }
 
     /// Hydrate metadata and artwork for up to 48 of the most recently played
@@ -1037,7 +1112,7 @@ impl BrainState {
             return;
         };
         futures::stream::iter(candidates.into_iter().map(|(id, kind, tmdb_id)| async move {
-            let _ = self.hydrate_media_item(&id, kind, Some(tmdb_id)).await;
+            let _ = self.hydrate_history_item(&id, kind, tmdb_id).await;
         }))
         .buffer_unordered(4)
         .collect::<Vec<_>>()
@@ -1186,7 +1261,7 @@ impl BrainState {
         if velvet_artwork::validate_artwork_url(url).is_err() {
             return None;
         }
-        let sha = sha256_hex(url.as_bytes());
+        let sha = velvet_artwork::artwork_cache_key(variant, url);
         let path = velvet_artwork::artwork_cache_path(&self.config.data_dir, variant, &sha);
         // Memo check only (no stat): an unknown-but-present file just gets a
         // harmless pending entry the artwork route never needs.
@@ -1245,7 +1320,8 @@ impl BrainState {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<String> {
-        self.tmdb_get_text_from("https://api.themoviedb.org/3", path, query)
+        let base = self.config.tmdb_api_base.as_deref().unwrap_or("https://api.themoviedb.org/3");
+        self.tmdb_get_text_from(base, path, query)
             .await
     }
 
@@ -1446,7 +1522,7 @@ impl BrainState {
             && self.plugins.builtin_scraper_count() > 0)
             || self.plugins.active_addon_count() > 0;
         let is_native_work = native_work_id.is_some() || native_anilist_id.is_some();
-        let (scrape_season, scrape_episode, remapped_from) = if is_native_work {
+        let (mut scrape_season, mut scrape_episode, mut remapped_from) = if is_native_work {
             if request.kind == MediaKind::Movie {
                 (None, None, None)
             } else {
@@ -1522,10 +1598,30 @@ impl BrainState {
         };
         // The TMDb id the anime coordinates came from scrapes too, even when
         // only the media id carried it.
-        let scrape_ids = velvet_proto::ExternalIds {
+        let mut scrape_ids = velvet_proto::ExternalIds {
             tmdb: request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id)),
             ..request.ids.clone()
         };
+        // A native cour linked to its TMDb show: IMDb-only scrapers (Torrentio,
+        // Comet, Torz) search the show's own numbering (Frieren cour 2 E2 =
+        // tt22248376 S01E30, never S01E02), while AniList / SeaDex / Nyaa keep
+        // the cour-local `(anilist id, unit)` coordinates in `anime`.
+        let native_unit = if is_native_work { scrape_episode } else { None };
+        let mut crosswalked = false;
+        if is_native_work
+            && request.kind != MediaKind::Movie
+            && has_scrapers
+            && let Some(xw) = self.crosswalk_scrape_coords(anime.work_id, scrape_episode).await
+        {
+            crosswalked = true;
+            scrape_ids.tmdb = Some(xw.tmdb_id);
+            if xw.imdb_id.is_some() {
+                scrape_ids.imdb = xw.imdb_id;
+            }
+            scrape_season = Some(xw.season);
+            scrape_episode = Some(xw.episode);
+            remapped_from = xw.remapped_from;
+        }
         // Remapped coordinates are IMDb's: TMDb ids keep the request's own,
         // and the retry (TMDb numbering) carries no IMDb id.
         let (primary, retry) = scrape_target::play_targets(
@@ -1554,6 +1650,26 @@ impl BrainState {
                 }
             }
         }
+        // Native cour plays remember the show numbering each torrent was found
+        // at, so the debrid file pick uses it (a `S01E01..S01E38` pack must yield
+        // S01E30 for cour 2 episode 2, never S01E02). Anime-native finds (SeaDex,
+        // Nyaa) are cour-numbered first and only fall back to the show's.
+        if crosswalked
+            && let (Some(unit), Some(season), Some(episode)) = (native_unit, scrape_season, scrape_episode)
+        {
+            for candidate in &candidates {
+                let Some(hash) = candidate.info_hash.as_deref() else { continue };
+                let tmdb_found = scraped.tmdb_numbered.binary_search_by(|h| h.as_str().cmp(hash)).is_ok();
+                let (s, e) = if tmdb_found { remapped_from.unwrap_or((season, episode)) } else { (season, episode) };
+                let anime_native = matches!(candidate.provider.as_str(), "seadex" | "nyaa");
+                self.preflight.note_native_numbering(
+                    &request.media_id,
+                    unit,
+                    hash,
+                    preflight::NativeNumbering { season: s, episode: e, show_first: tmdb_found || !anime_native },
+                );
+            }
+        }
         if candidates.is_empty()
             && let (Some((orig_s, orig_e)), Some(retry)) = (remapped_from, retry)
         {
@@ -1572,6 +1688,14 @@ impl BrainState {
             // remapped to IMDb's coordinates.
             for hash in candidates.iter().filter_map(|c| c.info_hash.as_deref()) {
                 self.preflight.note_tmdb_numbered(&request.media_id, orig_s, orig_e, hash);
+                if crosswalked && let Some(unit) = native_unit {
+                    self.preflight.note_native_numbering(
+                        &request.media_id,
+                        unit,
+                        hash,
+                        preflight::NativeNumbering { season: orig_s, episode: orig_e, show_first: true },
+                    );
+                }
             }
         }
         let hashes: Vec<String> = candidates
@@ -1609,14 +1733,11 @@ impl BrainState {
                         .map_or((7200, false), |mins| (u32::from(mins) * 60, true))
                 }
                 MediaKind::Series | MediaKind::Anime => {
-                    let runtime = match (
-                        request
-                            .ids
-                            .tmdb
-                            .or_else(|| parse_tmdb_id(&request.media_id)),
-                        request.season,
-                        request.episode,
-                    ) {
+                    // TMDb's own coordinates (the cached season JSON is TMDb-numbered):
+                    // the pre-remap pair when Cinemeta renumbered, else the scrape pair
+                    // (crosswalk-mapped for native cours).
+                    let tmdb_coords = remapped_from.or(scrape_season.zip(scrape_episode));
+                    let runtime = match (scrape_ids.tmdb, tmdb_coords.map(|c| c.0), tmdb_coords.map(|c| c.1)) {
                         (Some(tmdb_id), Some(season), Some(episode)) => {
                             series::cached_episode_runtime_secs(self, tmdb_id, season, episode)
                                 .await
@@ -2021,6 +2142,60 @@ impl BrainState {
         }
     }
 
+    /// TMDb / IMDb scrape coordinates of a native cour unit through its
+    /// crosswalk span (one span per TMDb season for long runners), remapped to
+    /// IMDb numbering when Cinemeta disagrees with TMDb. `None` when the work
+    /// isn't linked or the unit falls outside every span.
+    pub(crate) async fn crosswalk_scrape_coords(
+        self: &Arc<Self>,
+        work_id: Option<i64>,
+        unit: Option<u16>,
+    ) -> Option<CrosswalkCoords> {
+        let unit = u32::from(unit.filter(|&u| u > 0)?);
+        let (tmdb_id, spans) = anime_crosswalk::tmdb_spans_for_work(self, work_id?).await?;
+        let (season, episode) = anime_crosswalk::unit_tmdb_coords_any(&spans, unit)?;
+        let episode = u16::try_from(episode).ok()?;
+        // The TMDb show's own catalog row (`anime:<tmdb>`), never the native one.
+        let show_id = format!("anime:{tmdb_id}");
+        let mut imdb_id = self.imdb_and_tmdb_for_media(&show_id).await.0;
+        if imdb_id.is_none() && self.has_secret("tmdb") {
+            imdb_id = self
+                .hydrate_media_item_ids_first(&show_id, MediaKind::Anime, Some(tmdb_id))
+                .await
+                .and_then(|item| item.ids.imdb)
+                .filter(|i| !i.trim().is_empty());
+        }
+        let mapped = episode_map::resolve_episode(self, imdb_id.as_deref(), Some(tmdb_id), season, episode).await;
+        Some(CrosswalkCoords {
+            tmdb_id,
+            imdb_id,
+            season: mapped.season,
+            episode: mapped.episode,
+            remapped_from: mapped.remapped.then_some((season, episode)),
+        })
+    }
+
+    /// The linked show's `(primary, tmdb_span_fallback)` coordinates for a
+    /// native `al:` / `work:` media unit: `primary` is IMDb-remapped when
+    /// Cinemeta renumbers the show (`S02E05`), and `tmdb_span_fallback` carries
+    /// the original TMDb span (`Some((1, 30))`) so a TMDb-numbered pack is
+    /// still tried before falling back to cour-local `S01E<unit>`.
+    pub(crate) async fn native_show_coords(
+        self: &Arc<Self>,
+        media_id: &str,
+        unit: u16,
+    ) -> Option<((u16, u16), Option<(u16, u16)>)> {
+        let work_id = match parse_work_id(media_id) {
+            Some(wid) => wid,
+            None => match self.db.scrape_resolve_work("anilist", "anime", &parse_anilist_id(media_id)?.to_string(), None).await {
+                Ok(Some(velvet_db::Resolution::Resolved(r))) => r.work_id,
+                _ => return None,
+            },
+        };
+        let xw = self.crosswalk_scrape_coords(Some(work_id), Some(unit)).await?;
+        Some(((xw.season, xw.episode), xw.remapped_from))
+    }
+
     /// Resolves cached `(imdb_id, tmdb_id)` for a `media_id` (checking `series:`/`anime:` aliases).
     pub(crate) async fn imdb_and_tmdb_for_media(
         &self,
@@ -2170,13 +2345,16 @@ impl BrainState {
                 return cached.map(Hydration::Ready);
             }
         }
-        let tmdb_id = tmdb_hint
-            .or_else(|| cached.as_ref().and_then(|c| c.ids.tmdb))
-            .or_else(|| {
-                media_id
-                    .split_once(':')
-                    .and_then(|(_, raw)| raw.parse::<u64>().ok())
-            });
+        // Native `al:` / `work:` ids never reach TMDb: not by their own number and
+        // not through a (possibly stale) client hint, so a TV card can never
+        // re-poison `al:206814` with an unrelated TMDb show.
+        let tmdb_id = if velvet_db::is_native_media_id(media_id) {
+            None
+        } else {
+            tmdb_hint
+                .or_else(|| cached.as_ref().and_then(|c| c.ids.tmdb))
+                .or_else(|| velvet_db::parse_tmdb_media_id(media_id))
+        };
         let Some(tmdb_id) = tmdb_id else {
             return cached.map(Hydration::Ready);
         };
@@ -2303,6 +2481,26 @@ fn apply_device_patch(profile: &mut DeviceProfile, patch: DeviceProfilePatchRequ
     device_fields!(apply, profile, patch);
 }
 
+/// Scrape coordinates of a native cour unit in its TMDb show's numbering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CrosswalkCoords {
+    tmdb_id: u64,
+    imdb_id: Option<String>,
+    season: u16,
+    episode: u16,
+    /// TMDb's own `(season, episode)` when IMDb numbering differs.
+    remapped_from: Option<(u16, u16)>,
+}
+
+/// Native Continue Watching cards without art hydrated inline per snapshot,
+/// and how long each may take.
+const CW_INLINE_HYDRATE: usize = 4;
+const CW_INLINE_HYDRATE_BUDGET: Duration = Duration::from_millis(1500);
+
+/// `brain_kv` marker: the poisoned native catalog purge already ran.
+/// v2 widens the purge to any unproven (or crosswalk-only) cached TMDb id on
+/// a native row, so databases that already ran v1 scan once more.
+const POISON_PURGE_MIGRATION_KEY: &str = "migration:purge_poisoned_native_catalog_v2";
 const HYDRATION_TTL_SECS: u64 = 24 * 3600;
 const HYDRATION_NO_IMDB_TTL_SECS: u64 = 10 * 60;
 const HYDRATION_MARKER_WITH_IMDB: &str = "v2:imdb";
@@ -3081,6 +3279,8 @@ mod tests {
             up_next: None,
             work_id: None,
             airing: None,
+            poster_has_title: true,
+            backdrop_is_composed: false,
         }
     }
 

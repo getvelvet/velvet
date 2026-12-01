@@ -2,7 +2,9 @@
 //
 // Zero API key required. Emits typed works, aliases, spoiler-flagged weighted
 // tags, schedules, studio/staff credits, and anime relation graphs directly
-// into Velvet's Foundation 1/3B evidence importer.
+// into Velvet's Foundation 1/3B evidence importer. Every work page (lenses,
+// search, lookup) also carries each work's main animation studio as a
+// `studio` credit, so the Anime `Studios` tab fills from ordinary lens warms.
 
 ///|
 let api_url = "https://graphql.anilist.co"
@@ -17,7 +19,13 @@ let max_tags_per_work = 32
 let max_synonyms_per_work = 8
 
 ///|
-let work_fields = "id idMal format status title{english romaji native} synonyms startDate{year} season seasonYear episodes duration nextAiringEpisode{airingAt episode} genres tags{name category rank isGeneralSpoiler isMediaSpoiler} averageScore coverImage{extraLarge large} bannerImage trailer{id site}"
+let work_fields = "id idMal format status title{english romaji native} synonyms startDate{year} season seasonYear episodes duration nextAiringEpisode{airingAt episode} genres tags{name category rank isGeneralSpoiler isMediaSpoiler} averageScore coverImage{extraLarge large} bannerImage trailer{id site} studios(isMain:true){nodes{id name isAnimationStudio}}"
+
+///|
+let max_main_studios_per_work = 3
+
+///|
+let max_streaming_episodes = 200
 
 ///|
 pub fn meta() -> @types.PluginMeta {
@@ -459,6 +467,96 @@ fn parse_work(m : Json) -> WorkAssertion? {
 }
 
 ///|
+/// Append `studio` credits for a work's main animation studios (from the
+/// `studios(isMain:true)` selection in `work_fields`) after its work item.
+/// `ensure` (a studio lens's own studio) is always credited, even past the cap.
+fn push_main_studio_credits(
+  m : Json,
+  out : Array[Evidence],
+  ensure : (UInt64, String)?,
+) -> Unit {
+  let id = match @common.get_u64(m, "id") {
+    Some(v) if v > 0UL => v
+    _ => return
+  }
+  let nodes = match @common.path(m, ["studios", "nodes"]) {
+    Some(v) => @common.as_arr(v)
+    None => []
+  }
+  if nodes.is_empty() && ensure.is_empty() {
+    return
+  }
+  let subj = work_ref(
+    id,
+    @common.get_u64(m, "idMal").filter(fn(v) { v > 0UL }),
+    @common.get_str(m, "format"),
+  )
+  let mut ord = 0U
+  let mut ensured = false
+  for node in nodes {
+    if ord.reinterpret_as_int() >= max_main_studios_per_work {
+      break
+    }
+    if @common.get_bool(node, "isAnimationStudio") == Some(false) {
+      continue
+    }
+    let sid = match @common.get_u64(node, "id") {
+      Some(v) if v > 0UL => v
+      _ => continue
+    }
+    let name = match @common.get_str(node, "name") {
+      Some(n) => n
+      None => continue
+    }
+    match ensure {
+      Some((want, _)) if want == sid => ensured = true
+      _ => ()
+    }
+    out.push(
+      Credit({
+        subject: subj,
+        role: STUDIO,
+        entity_id: "anilist:studio:" + sid.to_string(),
+        name,
+        character: None,
+        ordinal: Some(ord),
+      }),
+    )
+    ord = ord + 1U
+  }
+  match ensure {
+    Some((want, name)) if !ensured =>
+      out.push(
+        Credit({
+          subject: subj,
+          role: STUDIO,
+          entity_id: "anilist:studio:" + want.to_string(),
+          name,
+          character: None,
+          ordinal: Some(ord),
+        }),
+      )
+    _ => ()
+  }
+}
+
+///|
+/// One media node: its work assertion followed by its main-studio credits.
+fn push_work_with_studios(
+  m : Json,
+  out : Array[Evidence],
+  ensure~ : (UInt64, String)? = None,
+) -> Unit {
+  match parse_work(m) {
+    Some(w) => {
+      out.push(Work(w))
+      push_main_studio_credits(m, out, ensure)
+    }
+    None => ()
+  }
+}
+
+///|
 fn parse_page_works(data : Json, page_num : Int) -> PageResult {
   let page_obj = @common.get(data, "Page").unwrap_or(Json::null())
   let has_next = match @common.path(page_obj, ["pageInfo", "hasNextPage"]) {
@@ -467,10 +565,7 @@ fn parse_page_works(data : Json, page_num : Int) -> PageResult {
   }
   let items : Array[Evidence] = []
   for m in @common.get_arr(page_obj, "media") {
-    match parse_work(m) {
-      Some(w) => items.push(Work(w))
-      None => ()
-    }
+    push_work_with_studios(m, items)
   }
   let next_cursor = if has_next {
     Some("p" + (page_num + 1).to_string())
@@ -541,8 +636,180 @@ fn parse_season_token(tok : String) -> String? {
 }
 
 ///|
+/// `Studio(id).media` page: anime (never adult) works plus their studios,
+/// each always credited to the queried studio.
+fn parse_studio_works(sid : UInt64, data : Json, page_num : Int) -> PageResult {
+  let studio = @common.get(data, "Studio").unwrap_or(Json::null())
+  let studio_name = @common.get_str(studio, "name").unwrap_or("Studio " + sid.to_string())
+  let media_obj = match @common.get(studio, "media") {
+    Some(v) => v
+    None => Json::null()
+  }
+  let has_next = match @common.path(media_obj, ["pageInfo", "hasNextPage"]) {
+    Some(True) => true
+    _ => false
+  }
+  let items : Array[Evidence] = []
+  for m in @common.get_arr(media_obj, "nodes") {
+    if @common.get_str(m, "type") != Some("ANIME") ||
+      @common.get_bool(m, "isAdult") == Some(true) {
+      continue
+    }
+    push_work_with_studios(m, items, ensure=Some((sid, studio_name)))
+  }
+  let next_cursor = if has_next {
+    Some("p" + (page_num + 1).to_string())
+  } else {
+    None
+  }
+  { items, has_more: has_next, next_cursor, etag: None, not_modified: false }
+}
+
+///|
+/// Split an AniList streaming title (`"Episode 12 - The Title"`) into its
+/// episode number and display title.
+fn split_streaming_title(raw : String) -> (UInt?, String) {
+  let t = raw.trim().to_string()
+  let rest = match t.strip_prefix("Episode ") {
+    Some(r) => r.to_string()
+    None => return (None, t)
+  }
+  let digits = StringBuilder::new()
+  let tail = StringBuilder::new()
+  let mut in_digits = true
+  let mut count = 0
+  for c in rest {
+    if in_digits && c.is_ascii_digit() && count < 6 {
+      digits.write_char(c)
+      count = count + 1
+    } else {
+      in_digits = false
+      tail.write_char(c)
+    }
+  }
+  let number = match parse_u64_str(digits.to_string()) {
+    Some(n) if n <= 100000UL => Some(n.to_uint())
+    _ => None
+  }
+  let mut title = tail.to_string().trim().to_string()
+  match title.strip_prefix("-") {
+    Some(r) => title = r.to_string().trim().to_string()
+    None => ()
+  }
+  (number, title)
+}
+
+///|
+/// Brain-private `episodes:<anilist id>`: one `extra` work assertion per
+/// `streamingEpisodes` entry (title + thumbnail), numbered by an
+/// `anilist_episode` alias span. Velvet reads these for zero-TMDb episode
+/// stills and titles; they are never imported as works.
+fn parse_streaming_episodes(anilist_id : UInt64, data : Json) -> PageResult {
+  let media = @common.get(data, "Media").unwrap_or(Json::null())
+  let items : Array[Evidence] = []
+  let mut idx = 0U
+  for ep in @common.get_arr(media, "streamingEpisodes") {
+    if items.length() >= max_streaming_episodes {
+      break
+    }
+    idx = idx + 1U
+    let raw_title = @common.get_str(ep, "title").unwrap_or("")
+    let (parsed, title) = split_streaming_title(raw_title)
+    let number = match parsed {
+      Some(n) if n > 0U => n
+      _ => idx
+    }
+    let display = if title.is_empty() {
+      "Episode " + number.to_string()
+    } else {
+      title
+    }
+    let thumbnail = @common.get_str(ep, "thumbnail").filter(fn(u) {
+      u.has_prefix("https://")
+    })
+    items.push(
+      Work({
+        ids: { ..no_ids(), anilist: Some(anilist_id) },
+        kind: EXTRA,
+        domain: ANIME,
+        title: display,
+        titles: [],
+        year: None,
+        runtime_mins: None,
+        episode_count: None,
+        status: None,
+        season: None,
+        season_year: None,
+        next_airing_at: None,
+        next_airing_episode: None,
+        original_language: None,
+        overview: None,
+        genres: [],
+        tags: [],
+        rating: None,
+        certification: None,
+        poster_url: thumbnail,
+        backdrop_url: None,
+        clearlogo_url: None,
+        trailer_youtube_key: None,
+        aliases: [
+          {
+            namespace_: "anilist_episode",
+            kind: "anime",
+            id: anilist_id.to_string(),
+            span: Some({
+              season: None,
+              ep_start: Some(number),
+              ep_end: Some(number),
+              work_ep_start: None,
+            }),
+            confidence: 1.0,
+          },
+        ],
+        confidence: 1.0,
+      }),
+    )
+  }
+  { items, has_more: false, next_cursor: None, etag: None, not_modified: false }
+}
+
+///|
 pub fn read_lens(lens : String, p : PageRequest) -> Result[PageResult, ProviderError] {
   let page_num = parse_page_cursor(p.cursor)
+  // Studio catalog: `studio:<anilist studio id>` (main-studio works, most popular first).
+  match lens.strip_prefix("studio:") {
+    Some(rest) => {
+      let sid = match parse_u64_str(rest.to_string()) {
+        Some(v) => v
+        None => return Err(NotFound)
+      }
+      let q = "query($p:Int,$id:Int){Studio(id:$id){name media(sort:[POPULARITY_DESC,ID],isMain:true,page:$p,perPage:24){pageInfo{hasNextPage}nodes{type isAdult " +
+        work_fields +
+        "}}}}"
+      let vars = "{\"p\":" + page_num.to_string() + ",\"id\":" + sid.to_string() + "}"
+      return match gql_post(q, vars, READ_LENS) {
+        Ok(data) => Ok(parse_studio_works(sid, data, page_num))
+        Err(e) => Err(e)
+      }
+    }
+    None => ()
+  }
+  // Brain-private streaming episodes: `episodes:<anilist id>`.
+  match lens.strip_prefix("episodes:") {
+    Some(rest) => {
+      let id = match parse_u64_str(rest.to_string()) {
+        Some(v) => v
+        None => return Err(NotFound)
+      }
+      let q = "query($id:Int){Media(id:$id,type:ANIME){id streamingEpisodes{title thumbnail}}}"
+      let vars = "{\"id\":" + id.to_string() + "}"
+      return match gql_post(q, vars, READ_LENS) {
+        Ok(data) => Ok(parse_streaming_episodes(id, data))
+        Err(e) => Err(e)
+      }
+    }
+    None => ()
+  }
   // Brain-private batch hydration: `ids:<id1>:<id2>:...` (up to 5 AniList IDs).
   match lens.strip_prefix("ids:") {
     Some(rest) => {
@@ -681,18 +948,21 @@ pub fn lookup_work(
   match gql_post(q, vars, LOOKUP) {
     Ok(data) =>
       match @common.get(data, "Media") {
-        Some(m) =>
-          match parse_work(m) {
-            Some(w) =>
-              Ok({
-                items: [Work(w)],
-                has_more: false,
-                next_cursor: None,
-                etag: None,
-                not_modified: false,
-              })
-            None => Err(NotFound)
+        Some(m) => {
+          let items : Array[Evidence] = []
+          push_work_with_studios(m, items)
+          if items.is_empty() {
+            Err(NotFound)
+          } else {
+            Ok({
+              items,
+              has_more: false,
+              next_cursor: None,
+              etag: None,
+              not_modified: false,
+            })
           }
+        }
         None => Err(NotFound)
       }
     Err(e) => Err(e)

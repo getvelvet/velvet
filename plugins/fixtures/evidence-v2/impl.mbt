@@ -131,6 +131,20 @@ pub fn read_lens(lens : String, p : PageRequest) -> Result[PageResult, ProviderE
     "trending" => trending(p)
     "huge-cursor" => Ok(page([Work(work(9, "x"))], true, Some("c".repeat(2000)), None))
     "wrong-variant" => Ok(page([Change({ ids: anilist_ids(1UL), kind: None, changed_at: 1UL }), Work(work(1, "Frieren"))], false, None, None))
+    // Work pages may carry their own works' studio credits; relations still drop.
+    "with-studio" =>
+      Ok(
+        page(
+          [
+            Work(work(1, "Frieren")),
+            Credit({ subject: subject(1UL), role: STUDIO, entity_id: "anilist:studio:11", name: "Madhouse", character: None, ordinal: Some(0) }),
+            Relation({ subject: subject(1UL), kind: SEQUEL, target: subject(2UL), target_title: None }),
+          ],
+          false,
+          None,
+          None,
+        ),
+      )
     "lying-not-modified" =>
       Ok({ items: [Work(work(1, "Frieren"))], has_more: false, next_cursor: None, etag: None, not_modified: true })
     "rate-limited" => Err(RateLimited(Some(7U)))

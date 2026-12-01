@@ -223,6 +223,10 @@ fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.
         .progress = parseProgress(obj.get("progress")),
         .up_next = parseUpNext(obj.get("up_next")),
         .work_id = getI64(obj, "work_id"),
+        // Omitted means titled art (every TMDb poster); only explicit `false` asks for a scrim.
+        .poster_has_title = getBoolOpt(obj, "poster_has_title") orelse true,
+        // Omitted means a real 16:9 backdrop; only explicit `true` prefers the landscape framing.
+        .backdrop_is_composed = getBoolOpt(obj, "backdrop_is_composed") orelse false,
     };
     if (obj.get("airing")) |av| {
         if (av == .object) {
@@ -621,12 +625,16 @@ pub fn parseSeriesPayload(allocator: std.mem.Allocator, json_bytes: []const u8) 
         const active: u16 = if (getU64(root, "active_season")) |n|
             @intCast(@min(n, 65535))
         else if (episodes.len > 0) episodes[0].season else if (seasons.len > 0) seasons[0].season_number else 1;
+        errdefer if (next_up) |*n| n.deinit(allocator);
+        const request_media_id = try types.dupeOpt(allocator, getStr(root, "request_media_id"));
         return .{ .detail = .{
             .item = item,
             .seasons = seasons,
             .active_season = active,
             .episodes = episodes,
             .next_up = next_up,
+            .work_native = getBool(root, "work_native"),
+            .request_media_id = request_media_id,
         } };
     }
 

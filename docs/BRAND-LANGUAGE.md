@@ -467,6 +467,7 @@ Every scrim is Mineral Obsidian at varying alpha. There are no black or tinted s
 | Playback OSD, top | `0–280px` | `0.90 → 0` |
 | Playback OSD, bottom | `740–1080px` | `0 → 0.94` |
 | Grid and episode-list bottom fade | to solid canvas | `0 → 1.0` |
+| Textless poster title (`poster_has_title == false`) | bottom of the card, shader-rounded with it | eases in from 34% height, peaks `0.82`; Newsreader Warm Ivory title, ≤2 lines, never under 20px |
 | Caption scrim, Glass | from `y=700` | peaks at `0x47` (≈28%) |
 | Caption scrim, Cinema | from `y=660` | peaks at `0x6B` (≈42%) |
 | TV fallback OSD | `640–1080px` | `0 → 0.92` |
@@ -549,8 +550,10 @@ that delays the user's next D-pad press.
 - Use real Clearlogos. Fall back to Newsreader set in ivory, never to a generic sans.
 - Show progress as slim champagne bars (4px) or radial rings. Show watched as a quiet check.
 - State hardware truth plainly in source rows: optical badge, cached state, remux, size.
-- Put remote hints at the bottom in 22px Stone, with the key name (`OK`) in Bold ivory: `← Menu`
-  on the left, contextual `OK` / `Hold OK` on the right.
+- Put remote hints at the bottom in 22px Stone, with the key name (`OK`, `Back`) in Bold ivory:
+  on Browse the left hint names where Back steps out to (`Back  Summer 2026` from the grid,
+  `Back  Tabs` from the strip, `Back  Menu` from the tabs; other screens keep `← Menu`),
+  contextual `OK` / `Hold OK` on the right.
 
 **Don't**
 - No oxblood, neon, saturated badges or pill clusters.

@@ -480,3 +480,132 @@ test "detail sheet worst-case 6-action episodic layout fits cleanly within left 
     try std.testing.expect(saw_removed_rows);
     while (app.popCommand()) |cmd| alloc.free(cmd);
 }
+
+const PosterScan = struct { cards: usize = 0, captioned: usize = 0, scrimmed: usize = 0, captioned_title: []const u8 = "" };
+
+fn scanPosters(cmds: clay.Clay_RenderCommandArray) PosterScan {
+    var arr = cmds;
+    var out = PosterScan{};
+    var i: i32 = 0;
+    while (i < cmds.length) : (i += 1) {
+        const c = clay.Clay_RenderCommandArray_Get(&arr, i);
+        if (c.*.commandType != clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) continue;
+        const el: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData orelse continue));
+        if (el.kind != .media_card) continue;
+        const card = el.payload.media_card;
+        if (card.is_landscape) continue;
+        out.cards += 1;
+        if (card.bottom_scrim > 0.0) out.scrimmed += 1;
+        if (card.title_caption) {
+            out.captioned += 1;
+            out.captioned_title = card.fallback_title;
+        }
+    }
+    return out;
+}
+
+test "poster wall sets a title scrim only on textless (poster_has_title == false) art" {
+    const alloc = std.testing.allocator;
+    const a = try atlas();
+    defer a.deinit();
+    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
+    defer ui.deinit();
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson("{\"brain_name\":\"b\",\"rails\":[{\"id\":\"continue-movies\",\"section\":\"movies\",\"title\":\"CW\",\"card_style\":\"landscape\",\"items\":[]}]}");
+    app.onDpad(.up);
+    app.onDpad(.right); // Trending
+    try app.setFeedJson(
+        \\{"feed":"trending_movies","title":"F","section":"movies","page":1,"has_more":false,"items":[
+        \\ {"id":"movie:1","kind":"movie","title":"Titled Art","overview":"","poster_path":"/api/v1/artwork/poster/a.webp"},
+        \\ {"id":"al:2","kind":"anime","title":"Sousou no Frieren","overview":"","poster_path":"/api/v1/artwork/poster/b.webp","poster_has_title":false},
+        \\ {"id":"movie:3","kind":"movie","title":"Also Titled","overview":"","poster_path":"/api/v1/artwork/poster/c.webp","poster_has_title":true}
+        \\]}
+    , false);
+    const scan = scanPosters(ui.layout(&app));
+    try std.testing.expectEqual(@as(usize, 3), scan.cards);
+    try std.testing.expectEqual(@as(usize, 1), scan.captioned);
+    // Titled posters stay pure artwork: only the textless card carries a scrim.
+    try std.testing.expectEqual(@as(usize, 1), scan.scrimmed);
+    try std.testing.expectEqualStrings("Sousou no Frieren", scan.captioned_title);
+    while (app.popCommand()) |c| alloc.free(c);
+}
+
+test "textless poster captions clear the champagne progress pill" {
+    // Pill: 3px tall, 14..17px above the card's bottom edge (render/shaders.zig card shader).
+    for ([_]f32{ 1.0, 1.06 }) |scale| {
+        const sw: f32 = 256.0 * scale;
+        const sh: f32 = 384.0 * scale;
+        const plain = custom_mod.posterCaptionBox(100.0, 200.0, sw, sh, scale, false);
+        try std.testing.expectApproxEqAbs(200.0 + sh - 16.0 * scale, plain.y + plain.h, 0.01);
+        const playing = custom_mod.posterCaptionBox(100.0, 200.0, sw, sh, scale, true);
+        const pill_top = 200.0 + sh - 17.0 * scale;
+        try std.testing.expect(playing.y + playing.h <= pill_top - 10.0 * scale);
+        try std.testing.expect(playing.h >= 2.0 * 20.0 * 1.1); // two 20px-floor lines still fit
+        try std.testing.expectEqual(plain.y, playing.y);
+        try std.testing.expectApproxEqAbs(sw - 32.0 * scale, playing.w, 0.01);
+    }
+}
+
+fn hintTexts(cmds: clay.Clay_RenderCommandArray, buf: [][]const u8) [][]const u8 {
+    var arr = cmds;
+    var n: usize = 0;
+    var i: i32 = 0;
+    while (i < cmds.length and n < buf.len) : (i += 1) {
+        const c = clay.Clay_RenderCommandArray_Get(&arr, i);
+        if (c.*.commandType != clay.CLAY_RENDER_COMMAND_TYPE_TEXT) continue;
+        if (c.*.boundingBox.y < 995.0) continue;
+        const t = c.*.renderData.text.stringContents;
+        buf[n] = t.chars[0..@intCast(t.length)];
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+fn hasPair(texts: []const []const u8, a: []const u8, b: []const u8) bool {
+    if (texts.len < 2) return false;
+    for (texts[0 .. texts.len - 1], 0..) |t, i| {
+        if (std.mem.eql(u8, t, a) and std.mem.eql(u8, texts[i + 1], b)) return true;
+    }
+    return false;
+}
+
+test "browse footer names where Back steps out to at every tier" {
+    const alloc = std.testing.allocator;
+    const a = try atlas();
+    defer a.deinit();
+    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
+    defer ui.deinit();
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson("{\"brain_name\":\"b\",\"rails\":[{\"id\":\"continue-movies\",\"section\":\"movies\",\"title\":\"CW\",\"card_style\":\"landscape\",\"items\":[]}]}");
+    app.onDpad(.up); // tabs
+    for (0..3) |_| app.onDpad(.right); // Genres (category strip)
+    app.onDpad(.down); // strip
+    app.onDpad(.right); // second genre
+    var key_buf: [96]u8 = undefined;
+    const key = app.desiredFeedKey(&key_buf);
+    const feed = try feedJson(alloc, key, 8);
+    defer alloc.free(feed);
+    try app.setFeedJson(feed, false);
+    const genre = app.selectedCategory(app.tab).?.label;
+    app.onDpad(.down); // grid
+    try std.testing.expectEqual(core.types.FocusZone.content_grid, app.focus_zone);
+    var buf: [16][]const u8 = undefined;
+    try std.testing.expect(hasPair(hintTexts(ui.layout(&app), &buf), "Back", genre));
+    app.onDpad(.back); // strip
+    try std.testing.expect(hasPair(hintTexts(ui.layout(&app), &buf), "Back", "Tabs"));
+    app.onDpad(.back); // tabs
+    try std.testing.expect(hasPair(hintTexts(ui.layout(&app), &buf), "Back", "Menu"));
+
+    // A tab without a strip: the grid steps straight out to the tabs.
+    app.onDpad(.left);
+    app.onDpad(.left); // Trending
+    const trending = try feedJson(alloc, "trending_movies", 8);
+    defer alloc.free(trending);
+    try app.setFeedJson(trending, false);
+    app.onDpad(.down);
+    try std.testing.expectEqual(core.types.FocusZone.content_grid, app.focus_zone);
+    try std.testing.expect(hasPair(hintTexts(ui.layout(&app), &buf), "Back", "Tabs"));
+    while (app.popCommand()) |c| alloc.free(c);
+}

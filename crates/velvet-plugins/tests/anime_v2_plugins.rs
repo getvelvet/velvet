@@ -128,8 +128,18 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
         "coverImage": { "extraLarge": "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587.jpg" },
         "bannerImage": "https://s4.anilist.co/file/anilistcdn/media/anime/banner/154587.jpg",
         "trailer": { "id": "Iwr1aLEDpe4", "site": "youtube" },
+        "studios": { "nodes": [
+            { "id": 11, "name": "Madhouse", "isAnimationStudio": true },
+            { "id": 99, "name": "Aniplex", "isAnimationStudio": false }
+        ] },
         "description": "After a ten-year quest,<br><i>Frieren</i> begins a new journey."
     });
+    let mut studio_node = frieren_node.clone();
+    studio_node["type"] = json!("ANIME");
+    studio_node["isAdult"] = json!(false);
+    let mut adult_node = studio_node.clone();
+    adult_node["id"] = json!(777);
+    adult_node["isAdult"] = json!(true);
 
     let rate_limit = Arc::new(AtomicUsize::new(0));
     let rl_flag = rate_limit.clone();
@@ -172,7 +182,20 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
                     }
                 }
             }))
-        } else if query.contains("studios(") {
+        } else if query.contains("streamingEpisodes") {
+            assert_eq!(body["variables"]["id"], 154587);
+            json_resp(json!({ "data": { "Media": { "id": 154587, "streamingEpisodes": [
+                { "title": "Episode 2 - It Didn't Have to Be Magic...", "thumbnail": "https://img1.ak.crunchyroll.com/i/b.jpg" },
+                { "title": "Episode 1 - The Journey's End", "thumbnail": "https://img1.ak.crunchyroll.com/i/a.jpg" },
+                { "title": "Episode 3", "thumbnail": "http://insecure.example/c.jpg" }
+            ] } } }))
+        } else if query.contains("Studio(id") {
+            assert_eq!(body["variables"]["id"], 569);
+            json_resp(json!({ "data": { "Studio": { "name": "MAPPA", "media": {
+                "pageInfo": { "hasNextPage": true },
+                "nodes": [studio_node.clone(), adult_node.clone()]
+            } } } }))
+        } else if query.contains("staff(") {
             json_resp(json!({
                 "data": {
                     "Media": {
@@ -234,6 +257,41 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
     assert_eq!(w.next_airing_episode, Some(12));
     assert!(w.tags.iter().any(|t| t.slug == "iyashikei" && !t.spoiler && t.rank == 88));
     assert!(w.tags.iter().any(|t| t.slug == "time-skip" && t.spoiler));
+    // Every lens card carries its main animation studio (non-animation studios skipped).
+    assert_eq!(page.credits.len(), 1, "{:?}", page.credits);
+    assert_eq!(page.credits[0].role, CreditRole::Studio);
+    assert_eq!(page.credits[0].entity_id, "anilist:studio:11");
+    assert_eq!(page.credits[0].name, "Madhouse");
+    assert_eq!(page.credits[0].subject.primary.id, "154587");
+
+    // 1b. Studio catalog lens: anime works of one studio, adult titles dropped.
+    let (studio, _) = host
+        .evidence("anilist", &EvidenceOp::ReadLens { lens: "studio:569".into() }, &EvidencePageRequest::default())
+        .await;
+    let studio = studio.unwrap();
+    assert_eq!(studio.works.len(), 1);
+    assert_eq!(studio.works[0].ids.anilist, Some(154587));
+    // Its own main studio plus the queried studio, so the local studio lens always finds it.
+    let studio_ids: Vec<&str> = studio.credits.iter().map(|c| c.entity_id.as_str()).collect();
+    assert_eq!(studio_ids, ["anilist:studio:11", "anilist:studio:569"]);
+    assert!(studio.has_more && studio.next_cursor.is_some());
+
+    // 1c. Brain-private streaming episodes: numbered, titled, https thumbnails only.
+    let (eps, _) = host
+        .evidence("anilist", &EvidenceOp::ReadLens { lens: "episodes:154587".into() }, &EvidencePageRequest::default())
+        .await;
+    let eps = eps.unwrap();
+    assert_eq!(eps.works.len(), 3);
+    let number = |w: &velvet_proto::lenses::WorkEvidence| {
+        w.aliases.iter().find(|a| a.namespace == "anilist_episode").and_then(|a| a.span.as_ref()?.ep_start)
+    };
+    assert_eq!(eps.works.iter().map(number).collect::<Vec<_>>(), [Some(2), Some(1), Some(3)]);
+    assert_eq!(eps.works[1].title, "The Journey's End");
+    assert_eq!(eps.works[0].title, "It Didn't Have to Be Magic...");
+    assert_eq!(eps.works[2].title, "Episode 3");
+    assert_eq!(eps.works[1].poster_url.as_deref(), Some("https://img1.ak.crunchyroll.com/i/a.jpg"));
+    assert_eq!(eps.works[2].poster_url, None);
+    assert!(eps.works.iter().all(|w| w.kind == EntityKind::Extra && w.ids.anilist == Some(154587)));
 
     // 2. Lookup with HTML-stripped overview
     let (lookup, _) = host
@@ -248,6 +306,7 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
         .await;
     let lookup = lookup.unwrap();
     assert_eq!(lookup.works.len(), 1);
+    assert_eq!(lookup.credits.len(), 1, "lookups carry the main studio too");
     assert_eq!(
         lookup.works[0].overview.as_deref(),
         Some("After a ten-year quest, Frieren begins a new journey.")

@@ -14,7 +14,7 @@ use velvet_proto::{
 
 use crate::BrainState;
 
-const TMDB_IMG: &str = "https://image.tmdb.org/t/p";
+pub(crate) const TMDB_IMG: &str = "https://image.tmdb.org/t/p";
 
 /// TTL for TMDb show/season JSON that may still change (airing shows,
 /// seasons with recent or unannounced air dates).
@@ -90,22 +90,22 @@ struct TmdbSeasonEntry {
 }
 
 #[derive(Debug, Deserialize)]
-struct TmdbSeasonDetail {
-    name: Option<String>,
+pub(crate) struct TmdbSeasonDetail {
+    pub(crate) name: Option<String>,
     #[serde(default)]
-    episodes: Vec<TmdbEpisodeEntry>,
+    pub(crate) episodes: Vec<TmdbEpisodeEntry>,
 }
 
 #[derive(Debug, Deserialize)]
-struct TmdbEpisodeEntry {
-    season_number: Option<u16>,
-    episode_number: u16,
-    name: Option<String>,
-    overview: Option<String>,
-    air_date: Option<String>,
-    runtime: Option<u16>,
-    vote_average: Option<f32>,
-    still_path: Option<String>,
+pub(crate) struct TmdbEpisodeEntry {
+    pub(crate) season_number: Option<u16>,
+    pub(crate) episode_number: u16,
+    pub(crate) name: Option<String>,
+    pub(crate) overview: Option<String>,
+    pub(crate) air_date: Option<String>,
+    pub(crate) runtime: Option<u16>,
+    pub(crate) vote_average: Option<f32>,
+    pub(crate) still_path: Option<String>,
 }
 
 /// The static discovery catalog, built once per process.
@@ -247,6 +247,9 @@ pub async fn fetch_feed_page(
     if let Err(err) = state.db.attach_latest_progress(&mut items).await {
         tracing::debug!(feed, error = %err, "batched feed progress failed");
     }
+    if section == "anime" {
+        crate::anime_enrich::clear_uncovered_legacy_work_ids(state, &mut items).await;
+    }
 
     Ok(FeedPageResponse {
         feed: feed.into(),
@@ -274,16 +277,17 @@ async fn fetch_history_feed_page(
         .history_items(section, page, HISTORY_PAGE_SIZE)
         .await?;
 
-    let unhydrated: Vec<(usize, String, MediaKind, u64)> = items
+    // TMDb titles hydrate from TMDb; native `al:` / `work:` titles from AniList.
+    let unhydrated: Vec<(usize, String, MediaKind, Option<u64>)> = items
         .iter()
         .enumerate()
         .filter_map(|(idx, item)| {
-            if item.poster_path.is_none()
-                && let Some(tmdb_id) = item.ids.tmdb
-            {
-                Some((idx, item.id.clone(), item.kind, tmdb_id))
-            } else {
+            if item.poster_path.is_some() {
                 None
+            } else if velvet_db::is_native_media_id(&item.id) {
+                Some((idx, item.id.clone(), item.kind, None))
+            } else {
+                item.ids.tmdb.map(|tmdb_id| (idx, item.id.clone(), item.kind, Some(tmdb_id)))
             }
         })
         .collect();
@@ -295,7 +299,7 @@ async fn fetch_history_feed_page(
         let hydrated = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             futures::stream::iter(sync_batch.map(|(idx, id, kind, tmdb_id)| async move {
-                (idx, state.hydrate_media_item(&id, kind, Some(tmdb_id)).await)
+                (idx, state.hydrate_history_item(&id, kind, tmdb_id).await)
             }))
             .buffer_unordered(4)
             .collect::<Vec<_>>(),
@@ -320,6 +324,11 @@ async fn fetch_history_feed_page(
                 bg_state.end_job("hydrate:history");
             });
         }
+    }
+
+    if section == "anime" {
+        crate::anime_enrich::unify_anime_cards(state, &mut items, Some(state)).await;
+        crate::anime_enrich::dedupe_anime_identities(state, &mut items).await;
     }
 
     Ok(FeedPageResponse {
@@ -350,6 +359,10 @@ async fn build_feed_page(
         item.up_next = None;
         item.progress = None;
     }
+    if feed_meta(feed).1 == "anime" {
+        // Popular / Trending anime open the same AniList Franchise Spine as This Season.
+        crate::anime_enrich::unify_anime_cards(state, &mut items, Some(state)).await;
+    }
     // Serve and cache the merged rows so previously hydrated fields (Anime
     // kind, clearlogos, IMDb ids, ...) survive bare feed entries.
     if let Ok(merged) = state.db.upsert_catalog_items(&items).await
@@ -358,6 +371,9 @@ async fn build_feed_page(
         items = merged;
         for item in &mut items {
             item.progress = None;
+        }
+        if feed_meta(feed).1 == "anime" {
+            crate::anime_enrich::clear_uncovered_legacy_work_ids(state, &mut items).await;
         }
     }
     let page_data = Arc::new(CachedFeedPage { has_more, items });
@@ -650,7 +666,7 @@ async fn load_season_episodes_with_progress(
             deferred.push(url.clone());
         }
     }
-    spawn_still_prewarm(state, tmdb_id, season, deferred);
+    spawn_still_prewarm(state, &format!("{tmdb_id}:{season}"), deferred);
     let mut stills = stills.into_iter();
 
     let episodes = detail
@@ -739,12 +755,13 @@ pub(crate) fn eager_still_window(
     start..start + limit
 }
 
-/// Cache the deferred stills of a large season off the request path.
-fn spawn_still_prewarm(state: &Arc<BrainState>, tmdb_id: u64, season: u16, urls: Vec<String>) {
+/// Cache the deferred stills of a large season (or an anime work's units)
+/// off the request path, one job per `key`.
+pub(crate) fn spawn_still_prewarm(state: &Arc<BrainState>, key: &str, urls: Vec<String>) {
     if urls.is_empty() {
         return;
     }
-    let job = format!("stills:{tmdb_id}:{season}");
+    let job = format!("stills:{key}");
     if !state.try_begin_job(&job) {
         return;
     }
@@ -943,13 +960,48 @@ async fn series_progress(
     Ok(rows)
 }
 
-async fn load_season_detail(
-    state: &Arc<BrainState>,
+pub(crate) async fn load_season_detail(
+    state: &BrainState,
     tmdb_id: u64,
     season: u16,
 ) -> Result<TmdbSeasonDetail> {
     let raw = load_season_raw(state, tmdb_id, season, 0).await?;
     serde_json::from_str(&raw).context("failed to parse TMDb season JSON")
+}
+
+/// Cached TMDb `/tv/{id}` JSON (seasons list, names, first air date).
+pub(crate) async fn tmdb_show_raw(state: &BrainState, tmdb_id: u64) -> Result<String> {
+    fetch_tmdb_cached(
+        state,
+        &format!("tmdb:tv:{tmdb_id}"),
+        &format!("/tv/{tmdb_id}"),
+        &[("language", "en-US")],
+        show_ttl_secs,
+    )
+    .await
+}
+
+/// Alternative titles already in `brain_kv` (fresh or stale), never fetched.
+pub(crate) async fn tmdb_alt_titles_cached(state: &BrainState, tmdb_id: u64) -> Option<String> {
+    state
+        .db
+        .kv_get(&format!("tmdb:tv:{tmdb_id}:alt"))
+        .await
+        .ok()
+        .flatten()
+        .filter(|raw| !raw.is_empty())
+}
+
+/// Cached TMDb `/tv/{id}/alternative_titles` JSON (Latin title fallback).
+pub(crate) async fn tmdb_alt_titles_raw(state: &BrainState, tmdb_id: u64) -> Result<String> {
+    fetch_tmdb_cached(
+        state,
+        &format!("tmdb:tv:{tmdb_id}:alt"),
+        &format!("/tv/{tmdb_id}/alternative_titles"),
+        &[],
+        |_| TMDB_TTL_SETTLED_SECS,
+    )
+    .await
 }
 
 fn season_cache_key(tmdb_id: u64, season: u16) -> String {
@@ -1929,6 +1981,8 @@ mod tests {
             up_next: None,
             work_id: None,
             airing: None,
+            poster_has_title: true,
+            backdrop_is_composed: false,
         };
         let page = CachedFeedPage {
             has_more: true,
@@ -1982,6 +2036,8 @@ mod tests {
             up_next: None,
             work_id: None,
             airing: None,
+            poster_has_title: true,
+            backdrop_is_composed: false,
         };
         let out = dedupe_by_id(vec![make("movie:1"), make("movie:2"), make("movie:1")]);
         let ids: Vec<&str> = out.iter().map(|i| i.id.as_str()).collect();
@@ -2027,6 +2083,8 @@ mod tests {
                 up_next: None,
                 work_id: None,
                 airing: None,
+                poster_has_title: true,
+                backdrop_is_composed: false,
             }],
         };
         state

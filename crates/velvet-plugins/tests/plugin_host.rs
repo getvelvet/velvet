@@ -2600,6 +2600,11 @@ async fn evidence_v2_refuses_unadvertised_ops_and_broken_pages() {
     // Items of the wrong variant for the op are dropped and counted.
     let mixed = host.evidence("evidence-v2", &lens("wrong-variant"), &page).await.0.unwrap();
     assert_eq!((mixed.works.len(), mixed.changes.len(), mixed.dropped), (1, 0, 1));
+    // Work pages keep the credits of their works (lens-warmed studios) but drop relations.
+    let studio = host.evidence("evidence-v2", &lens("with-studio"), &page).await.0.unwrap();
+    assert_eq!((studio.works.len(), studio.credits.len(), studio.relations.len(), studio.dropped), (1, 1, 0, 1));
+    assert_eq!(studio.credits[0].role, CreditRole::Studio);
+    assert_eq!(studio.credits[0].entity_id, "anilist:studio:11");
     // Typed provider errors.
     let limited = host.evidence("evidence-v2", &lens("rate-limited"), &page).await.0.unwrap_err();
     assert_eq!(limited, EvidenceFailure::RateLimited { retry_after: Some(Duration::from_secs(7)) });

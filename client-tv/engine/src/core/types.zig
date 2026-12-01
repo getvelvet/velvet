@@ -139,6 +139,11 @@ pub const MediaItem = struct {
     up_next: ?UpNextRef = null,
     work_id: ?i64 = null,
     airing: ?AnimeAiringInfo = null,
+    /// False for textless key art (raw AniList `coverImage`): poster walls set a quiet title scrim.
+    poster_has_title: bool = true,
+    /// True when `backdrop_path` is a raw AniList banner / cover composed for the left-text
+    /// hero window (no TMDb 16:9 backdrop replaced it): the detail stage takes `landscape_path`.
+    backdrop_is_composed: bool = false,
 
     pub fn deinit(self: *MediaItem, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -173,6 +178,8 @@ pub const MediaItem = struct {
             .up_next = self.up_next,
             .work_id = self.work_id,
             .airing = self.airing,
+            .poster_has_title = self.poster_has_title,
+            .backdrop_is_composed = self.backdrop_is_composed,
             .ids = .{ .tmdb = self.ids.tmdb, .trakt = self.ids.trakt },
         };
         errdefer out.deinit(allocator);
@@ -205,6 +212,21 @@ pub const MediaItem = struct {
 
     pub fn isEpisodic(self: *const MediaItem) bool {
         return self.kind == .series or self.kind == .anime;
+    }
+
+    /// Textless poster art that needs the title set over a bottom scrim on the card.
+    pub fn needsPosterCaption(self: *const MediaItem) bool {
+        return !self.poster_has_title and self.poster_path != null;
+    }
+
+    /// Art for the centered 16:9 detail stage. A composed backdrop (raw AniList banner /
+    /// cover framed for the left-text hero window) yields to its centered landscape framing;
+    /// a real 16:9 backdrop (TMDb, including TMDb art on AniList-built anime) stays the
+    /// sharper 1280px backdrop.
+    pub fn stageArtKey(self: *const MediaItem) []const u8 {
+        if (self.backdrop_is_composed)
+            return self.landscape_path orelse self.backdrop_path orelse self.poster_path orelse self.id;
+        return self.backdrop_path orelse self.landscape_path orelse self.poster_path orelse self.id;
     }
 
     pub fn hasResume(self: *const MediaItem) bool {
@@ -824,9 +846,14 @@ pub const SeriesDetail = struct {
     active_season: u16 = 1,
     episodes: []EpisodeItem = &.{},
     next_up: ?NextUpEpisode = null,
+    /// The AniList Franchise Spine (seasons are cours): season switches stay work-native.
+    work_native: bool = false,
+    /// The media id this detail answers when it differs from `item.id` (a legacy `anime:<tmdb>` open).
+    request_media_id: ?[]u8 = null,
 
     pub fn deinit(self: *SeriesDetail, allocator: std.mem.Allocator) void {
         self.item.deinit(allocator);
+        if (self.request_media_id) |r| allocator.free(r);
         for (self.seasons) |*s| s.deinit(allocator);
         if (self.seasons.len > 0) allocator.free(self.seasons);
         freeEpisodes(allocator, self.episodes);

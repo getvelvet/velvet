@@ -183,6 +183,18 @@ pub struct MediaItem {
     /// Seasonal / broadcast airing metadata for Anime cards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub airing: Option<anime::AnimeAiringInfo>,
+    /// `false` when `poster_path` is textless key art (a raw AniList
+    /// `coverImage` with no TMDb English poster to replace it): the TV then
+    /// sets a quiet title scrim on the card. Defaults to `true` (TMDb posters
+    /// carry their title in the art) and is omitted from JSON when `true`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub poster_has_title: bool,
+    /// `true` when `backdrop_path` is a raw AniList banner / cover that the
+    /// artwork pipeline composes onto a 16:9 ambient canvas (no TMDb backdrop
+    /// replaced it): the TV detail stage then prefers `landscape_path`.
+    /// Defaults to `false` and is omitted from JSON when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backdrop_is_composed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -796,6 +808,11 @@ pub struct DiagnosticsReport {
 
 fn default_true() -> bool {
     true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde `skip_serializing_if` passes `&T`
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Display-safe view of a user-configured Stremio-protocol scraper addon.

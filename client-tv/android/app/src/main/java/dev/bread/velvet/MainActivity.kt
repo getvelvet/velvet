@@ -2105,7 +2105,9 @@ class MainActivity :
         }
         adapted.optJSONObject("item")?.let { item ->
             indexBrowsed(item)
-            if (item.str("id") != mediaId) {
+            // Only native ids alias the spine item; a legacy `anime:<tmdb>` card keeps its own
+            // TMDb-backed entry (direct plays from it stay on TMDb numbering).
+            if (item.str("id") != mediaId && MediaIds.isNativeWork(mediaId)) {
                 indexBrowsed(JSONObject(item.toString()).put("id", mediaId))
             }
         }
@@ -2174,14 +2176,28 @@ class MainActivity :
             if (generation != seriesGeneration) return@fetchWorkDetail
             result.onSuccess { payload ->
                 rememberWorkSpine(command.mediaId, payload.json)
+                // A legacy `anime:<tmdb>` open continues under the spine's native id (the engine
+                // switches to it), so season loads, plays and refreshes all resolve the same cache.
+                val nativeId = payload.json.optJSONObject("item")?.str("id")
+                    ?.takeIf { it != command.mediaId && MediaIds.isNativeWork(it) }
+                if (nativeId != null) rememberWorkSpine(nativeId, payload.json)
+                val shownId = nativeId ?: command.mediaId
                 shownSeries?.takeIf { it.mediaId == command.mediaId && it.season == null }?.let {
-                    shownSeries = it.copy(season = payload.json.intOrNull("active_season"))
+                    shownSeries = it.copy(mediaId = shownId, season = payload.json.intOrNull("active_season"))
                 }
                 engine?.setSeriesJson(payload.raw)
                 if (engine != null) artwork.prefetchNext(payload.artPlan)
             }.onFailure {
+                val fallback = command.fallbackTmdbId
+                if (fallback != null && brain.isNotFound(it)) {
+                    // No AniList match for this TMDb show: quietly open the legacy series view.
+                    loadSeries(EngineCommand.LoadSeries(fallback, command.mediaId))
+                    return@fetchWorkDetail
+                }
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
-                showNotice("Could not load anime details: ${it.message}")
+                // Viewer copy stays plain (no HTTP codes or paths); the cause goes to the log.
+                Log.w(TAG, "work detail ${command.mediaId} failed", it)
+                showNotice("Couldn’t load this anime right now")
             }
         }
     }
@@ -2205,7 +2221,8 @@ class MainActivity :
                 if (engine != null) artwork.prefetchNext(payload.artPlan)
             }.onFailure {
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
-                showNotice("Could not load part ${command.season}: ${it.message}")
+                Log.w(TAG, "work part ${command.season} of ${command.mediaId} failed", it)
+                showNotice("Couldn’t load this part right now")
             }
         }
     }

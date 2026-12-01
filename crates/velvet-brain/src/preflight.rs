@@ -1010,6 +1010,17 @@ impl Marks {
     }
 }
 
+/// The coordinates a native (`al:` / `work:`) torrent's files follow in the
+/// linked TMDb show's numbering, and whether a play should try them first
+/// (found by an IMDb/TMDb-numbered scraper) or only after the cour-local
+/// `S01E<unit>` (an anime-native SeaDex/Nyaa find).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeNumbering {
+    pub season: u16,
+    pub episode: u16,
+    pub show_first: bool,
+}
+
 const ATTEMPT_CAPACITY: usize = 1_024;
 const FILENAME_CAPACITY: usize = 512;
 /// Marks kept (oldest evicted first): a few resolves' worth of candidates.
@@ -1029,6 +1040,9 @@ pub struct PreflightService {
     /// TMDb episode and hash: their files are numbered like TMDb, so a play
     /// of them selects the file at TMDb's coordinates (no IMDb remap).
     tmdb_numbered: Mutex<Marks>,
+    /// Native cour plays: `(media_id, unit, hash)` → the show numbering its
+    /// files follow (see [`NativeNumbering`]).
+    native_numbering: Mutex<Bounded<String, NativeNumbering>>,
 }
 
 impl PreflightService {
@@ -1047,7 +1061,36 @@ impl PreflightService {
             probing: Mutex::new(HashSet::new()),
             last_prune: Mutex::new(None),
             tmdb_numbered: Mutex::new(Marks::default()),
+            native_numbering: Mutex::new(Bounded::new(TMDB_NUMBERED_CAPACITY)),
         }
+    }
+
+    fn native_numbering_key(media_id: &str, unit: u16, info_hash: &str) -> String {
+        let hash = velvet_plugins::canonical_info_hash(info_hash).unwrap_or_else(|| normalize_hash(info_hash));
+        format!("{media_id}|{unit}|{hash}")
+    }
+
+    /// A resolve of native `media_id` unit `unit` found `info_hash`, whose files
+    /// follow `numbering` in the linked TMDb show. If the same hash was already
+    /// seen from an IMDb/TMDb-numbered scraper (`show_first = true`), a later
+    /// anime-native hit for the same hash never downgrades it back to cour-local.
+    pub fn note_native_numbering(&self, media_id: &str, unit: u16, info_hash: &str, numbering: NativeNumbering) {
+        let key = Self::native_numbering_key(media_id, unit, info_hash);
+        let mut guard = self.native_numbering.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&prev) = guard.get(&key)
+            && prev.show_first
+            && !numbering.show_first
+        {
+            return;
+        }
+        guard.insert(key, numbering);
+    }
+
+    /// How a play of native `media_id` unit `unit` should select `info_hash`'s
+    /// file, when a resolve recorded it.
+    pub fn native_numbering(&self, media_id: &str, unit: u16, info_hash: &str) -> Option<NativeNumbering> {
+        let key = Self::native_numbering_key(media_id, unit, info_hash);
+        self.native_numbering.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied()
     }
 
     /// Keyed by the canonical hash: hex and base32 spellings of one torrent

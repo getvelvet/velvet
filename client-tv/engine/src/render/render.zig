@@ -784,8 +784,30 @@ pub const GlesRenderer = struct {
                     3,
                     true,
                     .{ 242.0 / 255.0, 239.0 / 255.0, 234.0 / 255.0, alpha },
+                    12,
                 );
             }
+        } else if (card.title_caption and tex.is_uploaded and card.fallback_title.len > 0) {
+            // Textless key art: the title sits low on the card over its obsidian bottom scrim
+            // (shader-rounded with the card), Newsreader in Warm Ivory, at most two lines, never
+            // under the 20px TV floor, and scaled with the focus spring like the art itself.
+            // In-progress cards lift the text above the champagne progress pill.
+            const box = custom.posterCaptionBox(sx, sy, sw, sh, card.scale, card.progress >= 0.0);
+            const base: f32 = @floatFromInt(@max(20, card.fallback_title_size -| 4));
+            const fsize: u16 = @intFromFloat(@max(20.0, base * card.scale));
+            const alpha = std.math.clamp(0.62 + 0.38 * card.luminance, 0.0, 1.0) * card.alpha;
+            self.drawWrappedSerif(
+                card.fallback_title,
+                box.x,
+                box.y,
+                box.w,
+                box.h,
+                fsize,
+                2,
+                true,
+                .{ 242.0 / 255.0, 239.0 / 255.0, 234.0 / 255.0, alpha },
+                20,
+            );
         }
     }
 
@@ -809,7 +831,7 @@ pub const GlesRenderer = struct {
             self.drawTriangles(6);
             return;
         }
-        self.drawWrappedSerif(cl.fallback_title, bb.x, bb.y, bb.width, bb.height, cl.font_size, cl.max_lines, cl.align_bottom, cl.color);
+        self.drawWrappedSerif(cl.fallback_title, bb.x, bb.y, bb.width, bb.height, cl.font_size, cl.max_lines, cl.align_bottom, cl.color, 12);
     }
 
     /// Smoked-espresso glass: the cached backdrop blur behind the panel, tinted toward espresso.
@@ -951,6 +973,7 @@ pub const GlesRenderer = struct {
         max_lines_in: u8,
         align_bottom: bool,
         color: [4]f32,
+        min_size: u16,
     ) void {
         if (str.len == 0 or max_w <= 4.0) return;
         const max_lines: usize = @max(1, @min(@as(usize, max_lines_in), MAX_WRAP_LINES));
@@ -958,8 +981,9 @@ pub const GlesRenderer = struct {
         const factors = [_]f32{ 1.0, 0.86, 0.74, 0.64 };
         var size: u16 = font_size;
         var res: WrapResult = .{ .count = 0, .overflow = true, .widest = 0 };
+        const floor: f32 = @floatFromInt(@max(min_size, 1));
         for (factors) |f| {
-            size = @intFromFloat(@max(12.0, @as(f32, @floatFromInt(font_size)) * f));
+            size = @intFromFloat(@max(floor, @as(f32, @floatFromInt(font_size)) * f));
             res = self.wrapWords(str, text_mod.FONT_ID_SERIF, size, max_w, lines_buf[0..max_lines]);
             const line_h_try = @as(f32, @floatFromInt(size)) * 1.1;
             if (!res.overflow and res.widest <= max_w + 0.5 and line_h_try * @as(f32, @floatFromInt(res.count)) <= max_h + 1.0) break;

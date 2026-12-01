@@ -1380,8 +1380,11 @@ async fn hydrate(
 
         let tmdb = stmts
             .rows(
+                // Crosswalk links (TMDb show → AniList cour) never turn a native `al:` card back
+                // into the legacy `anime:<tmdb>` id.
                 "SELECT entity_kind, external_id FROM entity_aliases INDEXED BY idx_entity_aliases_work_tmdb \
-                 WHERE work_id = ?1 AND namespace = 'tmdb' AND state = 'confirmed' AND span_json IS NULL LIMIT 2",
+                 WHERE work_id = ?1 AND namespace = 'tmdb' AND state = 'confirmed' AND span_json IS NULL \
+                 AND provenance != 'crosswalk' LIMIT 2",
                 true,
                 vec![TursoValue::Integer(*id)],
                 stats,
@@ -1655,6 +1658,27 @@ impl VelvetDb {
             .execute("DELETE FROM work_schedule WHERE work_id = ?1", (work_id,))
             .await?;
         Ok(n > 0)
+    }
+
+    /// Display name recorded for one studio graph entity (`anilist:studio:569`).
+    pub async fn studio_name(&self, entity_id: &str) -> Result<Option<String>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .prepare_cached(
+                "SELECT metadata_json FROM entity_edges INDEXED BY idx_entity_edges_dst \
+                 WHERE dst_kind = 'studio' AND dst_id = ?1 AND edge_kind = 'produced_by' LIMIT 1",
+            )
+            .await?
+            .query((entity_id.to_string(),))
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let meta_raw = text_of(&row.get_value(0)?).unwrap_or_default();
+        Ok(serde_json::from_str::<serde_json::Value>(&meta_raw)
+            .ok()
+            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string))
+            .filter(|s| !s.trim().is_empty()))
     }
 
     /// Top animation studios ordered by anime work count (index-pinned on

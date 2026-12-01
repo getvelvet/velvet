@@ -102,9 +102,24 @@ pub const MediaCard = struct {
     bar_inset: f32 = 14.0, // progress pill side inset (px)
     alpha: f32 = 1.0, // unified overlay opacity (0..1)
     slate: bool = false, // editorial typographic numeral slate when episode still_path is null
+    /// Textless poster art: set `fallback_title` over the bottom scrim once the art has arrived.
+    title_caption: bool = false,
 };
 
 pub const ScaleAnchor = enum(u8) { left, center, right };
+
+/// Where a textless poster's caption sits on its (focus-scaled) card: the lower
+/// 36% of the card, inset 16px per side, with the text's baseline area kept
+/// clear of the 3px champagne progress pill (drawn 14..17px above the bottom
+/// edge) whenever the card shows progress.
+pub const CaptionBox = struct { x: f32, y: f32, w: f32, h: f32 };
+
+pub fn posterCaptionBox(sx: f32, sy: f32, sw: f32, sh: f32, scale: f32, has_progress: bool) CaptionBox {
+    const pad: f32 = 16.0 * scale;
+    const bottom_pad: f32 = if (has_progress) 28.0 * scale else pad;
+    const zone_h = sh * 0.36;
+    return .{ .x = sx + pad, .y = sy + sh - zone_h, .w = sw - pad * 2.0, .h = zone_h - bottom_pad };
+}
 
 pub const RadialProgress = struct {
     fraction: f32, // 0..1
