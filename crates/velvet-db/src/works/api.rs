@@ -541,16 +541,25 @@ impl VelvetDb {
         let mut ranked: HashMap<i64, (MatchTier, usize, String, Option<TitleKind>)> =
             HashMap::new();
         // Tier A: whole-title prefixes of any title (canonical or alternative),
-        // one row per work.
-        let probe = whole_title_token(&q_sort);
-        let mut prefix_ids: Vec<i64> = Vec::new();
-        if let Some(upper) = prefix_successor(&probe) {
+        // probing the full and the article-stripped query. SQL ranks distinct
+        // works by the final key — matched length (an exact match is the
+        // shortest possible), sort title, id — so `LIMIT` never changes the
+        // winner; merging two top-N lists by the same key stays exact.
+        let mut best_len: HashMap<i64, i64> = HashMap::new();
+        let mut probes = vec![whole_title_token(&q_norm)];
+        if q_sort != q_norm {
+            probes.push(whole_title_token(&q_sort));
+        }
+        for probe in &probes {
+            let Some(upper) = prefix_successor(probe) else {
+                continue;
+            };
             let mut rows = conn
                 .prepare_cached(
-                    "SELECT t.work_id, MIN(length(t.token)) AS len FROM work_title_tokens t \
-                     JOIN works w ON w.work_id = t.work_id \
+                    "SELECT t.work_id, MIN(length(t.token)) AS len, MIN(w.sort_title) AS st \
+                     FROM work_title_tokens t JOIN works w ON w.work_id = t.work_id \
                      WHERE t.token >= ?1 AND t.token < ?2 AND (?3 IS NULL OR w.domain = ?3) \
-                     GROUP BY t.work_id ORDER BY len, t.work_id LIMIT ?4",
+                     GROUP BY t.work_id ORDER BY len, st, t.work_id LIMIT ?4",
                 )
                 .await?
                 .query(vec![
@@ -561,9 +570,14 @@ impl VelvetDb {
                 ])
                 .await?;
             while let Some(row) = rows.next().await? {
-                prefix_ids.push(col_i64(&row, 0)?);
+                let (id, len) = (col_i64(&row, 0)?, col_i64(&row, 1)?);
+                best_len
+                    .entry(id)
+                    .and_modify(|l| *l = (*l).min(len))
+                    .or_insert(len);
             }
         }
+        let prefix_ids: Vec<i64> = best_len.keys().copied().collect();
         if !prefix_ids.is_empty() {
             let works = fetch_works(&conn, &prefix_ids).await?;
             let titles = fetch_titles(&conn, &prefix_ids).await?;
@@ -578,20 +592,23 @@ impl VelvetDb {
                 let mut best: Option<(MatchTier, usize, u8, String, Option<TitleKind>)> = None;
                 for (norm, title, kind) in candidates {
                     let stripped = strip_article(norm);
-                    let tier = if stripped == q_sort {
+                    let tier = if norm == q_norm || stripped == q_sort {
                         MatchTier::Exact
-                    } else if stripped.starts_with(q_sort.as_str()) {
+                    } else if norm.starts_with(q_norm.as_str())
+                        || stripped.starts_with(q_sort.as_str())
+                    {
                         MatchTier::Prefix
                     } else {
                         continue;
                     };
-                    let cand = (
-                        tier,
-                        stripped.chars().count(),
-                        u8::from(kind.is_some()),
-                        title.to_string(),
-                        kind,
-                    );
+                    // Ranking length: the shortest form of this title that matched.
+                    let len = [(norm, q_norm.as_str()), (stripped, q_sort.as_str())]
+                        .into_iter()
+                        .filter(|(form, q)| form.starts_with(q))
+                        .map(|(form, _)| form.chars().count())
+                        .min()
+                        .unwrap_or(usize::MAX);
+                    let cand = (tier, len, u8::from(kind.is_some()), title.to_string(), kind);
                     if best
                         .as_ref()
                         .is_none_or(|b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2))
@@ -599,7 +616,6 @@ impl VelvetDb {
                         best = Some(cand);
                     }
                 }
-                // A clamped token can over-match a very long query: verified above.
                 if let Some((tier, len, _, title, kind)) = best {
                     ranked.insert(*id, (tier, len, title, kind));
                 }
@@ -1502,15 +1518,33 @@ impl<'a> Block<'a> {
 
     /// First unwatched unit after `from` within the work.
     fn after(&self, (season, unit): UnitPos) -> Option<NextUnit> {
-        let from = unit.checked_add(1)?;
         match self.numbering {
             Numbering::Single => None,
-            Numbering::Relative(n) => Self::first_gap(&self.watched(None), from)
+            Numbering::Relative(n) => Self::first_gap(&self.watched(None), unit.checked_add(1)?)
                 .filter(|&u| u <= n)
                 .map(|u| self.unit((None, u))),
-            // Unknown episode counts: the run continues in the same season.
             Numbering::Derived { .. } => {
-                Self::first_gap(&self.watched(season), from).map(|u| self.unit((season, u)))
+                let next_here = unit
+                    .checked_add(1)
+                    .and_then(|from| Self::first_gap(&self.watched(season), from));
+                let covered = |s: Option<u16>, u: u32| self.receipts.iter().any(|r| r.covers(s, u));
+                // 1. A known (played) next unit in this season.
+                if let Some(u) = next_here
+                    && covered(season, u)
+                {
+                    return Some(self.unit((season, u)));
+                }
+                // 2. A later season someone already started (e.g. S2E1 partial
+                //    after S1E10 watched) beats extrapolating this one.
+                for later in self.seasons().into_iter().filter(|&s| s > season) {
+                    if let Some(u) = Self::first_gap(&self.watched(later), 1)
+                        && u <= self.max_end(later)
+                    {
+                        return Some(self.unit((later, u)));
+                    }
+                }
+                // 3. Unknown episode counts: extrapolate within this season.
+                next_here.map(|u| self.unit((season, u)))
             }
         }
     }
@@ -1915,6 +1949,9 @@ async fn franchise_spine_conn(conn: &Connection, work_id: i64) -> Result<Franchi
         visited.insert(start.work_id);
     }
     for (id, _) in members {
+        if visited.contains(&id) {
+            continue;
+        }
         if visited.len() >= MAX_SPINE_WORKS {
             truncated = true;
             break;

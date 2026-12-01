@@ -210,6 +210,15 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     };
     drop(rows);
     ensure!(enabled, "PRAGMA foreign_keys must be ON for work cascades");
+    // Seed the id sequence once, from the highest id that exists before any
+    // later delete could hide it (works created before the sequence existed).
+    conn.execute(
+        "INSERT OR IGNORE INTO work_id_sequence (singleton, next_id) \
+         SELECT 1, COALESCE((SELECT work_id FROM works ORDER BY work_id DESC LIMIT 1), 0) + 1",
+        (),
+    )
+    .await
+    .context("failed to seed the work id sequence")?;
     Ok(())
 }
 
@@ -1088,8 +1097,11 @@ async fn catalog_anime_keys(conn: &Connection, keys: &[&str]) -> Result<HashSet<
             .context("failed to read catalog evidence")?;
         while let Some(row) = rows.next().await? {
             let id = col_text(&row, 0)?;
+            // Same eligibility as catalog-write promotion: a movie (even an
+            // anime-genre one) is never evidence that a series is anime.
             if let Some(payload) = col_opt_text(&row, 1)?
                 && let Ok(item) = serde_json::from_str::<MediaItem>(&payload)
+                && item.kind != MediaKind::Movie
                 && item_is_anime(&item)
             {
                 out.insert(canonical_history_key(&id));
@@ -1634,7 +1646,7 @@ impl VelvetDb {
 
 /// Version of `text::title_tokens` / `normalize_title`. Bump it whenever
 /// tokenization changes: the next open rebuilds every work's tokens.
-pub(crate) const TOKENIZER_VERSION: &str = "2";
+pub(crate) const TOKENIZER_VERSION: &str = "3";
 const TOKENIZER_KEY: &str = "works.tokenizer_version";
 
 /// Record the tokenizer version; rebuild all title tokens (one transaction)

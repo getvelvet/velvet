@@ -199,6 +199,7 @@ pub(crate) fn title_tokens(norm_title: &str, out: &mut Vec<String>) {
         out.push(clamp_bytes(&compact, MAX_TOKEN_BYTES).to_string());
     }
     if words > 0 {
+        out.push(whole_title_token(norm_title));
         out.push(whole_title_token(strip_article(norm_title)));
     }
     out.sort_unstable();
@@ -209,14 +210,18 @@ pub(crate) fn title_tokens(norm_title: &str, out: &mut Vec<String>) {
 /// word tokens can never start with it and the two ranges never overlap.
 pub(crate) const WHOLE_TITLE_MARK: char = '\u{1}';
 
-/// Whole-title token: the mark plus the article-stripped normalized title,
-/// clamped like every token. A prefix probe on it is a whole-title prefix
-/// match for canonical and alternative titles alike.
-pub(crate) fn whole_title_token(stripped_norm: &str) -> String {
-    let mut token = String::with_capacity(stripped_norm.len() + 1);
+/// Longest whole-title token, in bytes: long enough that distinct real
+/// titles never collide (titles are validated to ≤ 1024 bytes).
+pub(crate) const MAX_WHOLE_TITLE_BYTES: usize = 1024;
+
+/// Whole-title token: the mark plus a normalized title (each title indexes
+/// its full form and its article-stripped form). A prefix probe on it is a
+/// whole-title prefix match for canonical and alternative titles alike.
+pub(crate) fn whole_title_token(norm: &str) -> String {
+    let mut token = String::with_capacity(norm.len() + 1);
     token.push(WHOLE_TITLE_MARK);
-    token.push_str(stripped_norm);
-    clamp_bytes(&token, MAX_TOKEN_BYTES).to_string()
+    token.push_str(norm);
+    clamp_bytes(&token, MAX_WHOLE_TITLE_BYTES).to_string()
 }
 
 /// A normalized title without a leading English article.
@@ -347,10 +352,21 @@ mod tests {
             tokens("Frieren") == ["\u{1}frieren", "frieren"],
             "single word: the word plus its whole-title token, no compact duplicate"
         );
-        let long = "a".repeat(200);
-        assert!(tokens(&long).iter().all(|t| t.len() <= MAX_TOKEN_BYTES));
+        let long = "a".repeat(2000);
+        for t in tokens(&long) {
+            let cap = if t.starts_with(WHOLE_TITLE_MARK) {
+                MAX_WHOLE_TITLE_BYTES
+            } else {
+                MAX_TOKEN_BYTES
+            };
+            assert!(t.len() <= cap, "{} bytes", t.len());
+        }
         let long_cjk = "巨".repeat(100);
-        assert!(tokens(&long_cjk).len() <= MAX_CJK_SUFFIXES);
+        let cjk_words = tokens(&long_cjk)
+            .into_iter()
+            .filter(|t| !t.starts_with(WHOLE_TITLE_MARK))
+            .count();
+        assert!(cjk_words <= MAX_CJK_SUFFIXES);
     }
 
     #[test]

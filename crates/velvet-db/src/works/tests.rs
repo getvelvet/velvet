@@ -3002,3 +3002,216 @@ async fn sparse_catalog_writes_promote_from_the_merged_item() {
     );
     cleanup(&path);
 }
+
+// ---------------------------------------------------------------------------
+// Re-check regressions (GPT-6.2 Sol, second pass)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_id_sequence_is_seeded_from_works_created_before_it_existed() {
+    let (db, path) = open("seq-seed").await;
+    let a = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Before", None).await;
+    {
+        // Emulate a database whose works predate the sequence table.
+        let conn = db.conn.lock().await;
+        conn.execute("DELETE FROM work_id_sequence", ())
+            .await
+            .unwrap();
+    }
+    drop(db);
+    let db = VelvetDb::open(&path).await.unwrap();
+    assert!(
+        db.delete_work(a).await.unwrap(),
+        "deleted before any new allocation"
+    );
+    let b = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "After", None).await;
+    assert!(b > a, "{a} must never be handed out again (got {b})");
+    assert!(
+        db.upsert_alias(&EntityAlias::new("tmdb", "movie", "77", a))
+            .await
+            .is_err()
+    );
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn search_limits_never_change_the_winner_or_the_tier() {
+    let (db, path) = open("search-limit").await;
+    let mut d1 = WorkRecord::new(EntityKind::Movie, WorkDomain::Movie, "Dune");
+    d1.sort_title = "zzz dune 2021".into();
+    let d1 = db.create_work(&d1).await.unwrap();
+    let mut d2 = WorkRecord::new(EntityKind::Movie, WorkDomain::Movie, "Dune");
+    d2.sort_title = "aaa dune 1984".into();
+    let d2 = db.create_work(&d2).await.unwrap();
+    let first = |limit| {
+        let db = db.clone();
+        async move {
+            db.search_works("dune", None, limit).await.unwrap()[0]
+                .work
+                .work_id
+        }
+    };
+    assert_eq!(first(1).await, d2, "tie-break by sort title, inside SQL");
+    assert_eq!(first(2).await, d2);
+    assert_ne!(d1, d2);
+    // Long titles sharing their first 64 bytes stay distinguishable.
+    let stem = "a very long title that keeps going and going past sixty four bytes of text";
+    let long_a = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        &format!("{stem} alpha"),
+        None,
+    )
+    .await;
+    let _long_b = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        &format!("{stem} beta"),
+        None,
+    )
+    .await;
+    let hit = &db
+        .search_works(&format!("{stem} alpha"), None, 1)
+        .await
+        .unwrap()[0];
+    assert_eq!((hit.work.work_id, hit.tier), (long_a, MatchTier::Exact));
+    // "The" prefixes an alternative title that starts with "The".
+    let batman = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "Batman 2022",
+        None,
+    )
+    .await;
+    db.upsert_work_titles(
+        batman,
+        &[WorkTitle {
+            work_id: 0,
+            title_kind: TitleKind::Alt,
+            lang: None,
+            title: "The Batman".into(),
+            norm_title: String::new(),
+        }],
+    )
+    .await
+    .unwrap();
+    let hits = db.search_works("the", None, 10).await.unwrap();
+    let hit = hits
+        .iter()
+        .find(|h| h.work.work_id == batman)
+        .expect("found");
+    assert_eq!(
+        (hit.tier, hit.matched_title.as_str()),
+        (MatchTier::Prefix, "The Batman")
+    );
+    cleanup(&path);
+}
+
+#[test]
+fn frontier_resumes_a_started_later_season_before_extrapolating() {
+    let mut series = WorkRecord::new(EntityKind::Series, WorkDomain::Tv, "Show");
+    series.work_id = 1;
+    let rc = |season, start, end, percent: f32, watched| WatchReceipt {
+        season: Some(season),
+        watched,
+        ..receipt(1, UnitKind::Episode, Some((start, end)), percent, 1)
+    };
+    for s1_end in [10, u32::MAX] {
+        let receipts = HashMap::from([(
+            1,
+            vec![rc(1, 1, s1_end, 100.0, true), rc(2, 1, 1, 30.0, false)],
+        )]);
+        let n = pick_next_unit(
+            std::slice::from_ref(&series),
+            &receipts,
+            NextUnitPolicy::Frontier,
+        )
+        .unwrap();
+        assert_eq!(
+            (n.season, n.unit, n.resume.map(|r| r.percent), n.speculative),
+            (Some(2), Some(1), Some(30.0), false),
+            "S1 watched through {s1_end}"
+        );
+    }
+    // A known partial next episode in the same season still comes first.
+    let receipts = HashMap::from([(
+        1,
+        vec![
+            rc(1, 1, 10, 100.0, true),
+            rc(1, 11, 11, 20.0, false),
+            rc(2, 1, 1, 30.0, false),
+        ],
+    )]);
+    let n = pick_next_unit(
+        std::slice::from_ref(&series),
+        &receipts,
+        NextUnitPolicy::Frontier,
+    )
+    .unwrap();
+    assert_eq!((n.season, n.unit), (Some(1), Some(11)));
+}
+
+#[tokio::test]
+async fn movie_catalog_items_are_never_anime_evidence_for_a_series() {
+    let (db, path) = open("movie-evidence").await;
+    db.upsert_catalog_item(&catalog_item("600", MediaKind::Movie, &["Anime"]))
+        .await
+        .unwrap();
+    db.upsert_watch_progress(&ep("600", MediaKind::Series, 1, 1, 89.0, 1))
+        .await
+        .unwrap();
+    let w = legacy_work(&db, "600").await;
+    assert_eq!(
+        db.get_work(w).await.unwrap().unwrap().domain,
+        WorkDomain::Tv
+    );
+    assert!(
+        !db.watch_receipts_for_work(HOUSEHOLD_VIEWER, w)
+            .await
+            .unwrap()[0]
+            .watched,
+        "89% tv is not watched"
+    );
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn a_complete_capped_spine_is_not_reported_as_truncated() {
+    let (db, path) = open("spine-exact-cap").await;
+    let f = new_work(&db, EntityKind::Franchise, WorkDomain::Anime, "Exact", None).await;
+    {
+        let conn = db.conn.lock().await;
+        conn.execute("BEGIN", ()).await.unwrap();
+        for i in 0..MAX_SPINE_WORKS as i64 {
+            let id = 20_000 + i;
+            conn.execute(
+                "INSERT INTO works (work_id, entity_kind, domain, canonical_title, sort_title, updated_at) \
+                 VALUES (?1, 'ova', 'anime', 'x', 'x', 'now')",
+                (id,),
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO entity_edges (src_kind, src_id, edge_kind, dst_kind, dst_id, ordinal) \
+                 VALUES ('work', ?1, 'part_of_franchise', 'work', ?2, ?3)",
+                (id.to_string(), f.to_string(), i),
+            )
+            .await
+            .unwrap();
+        }
+        conn.execute("COMMIT", ()).await.unwrap();
+    }
+    let last = 20_000 + MAX_SPINE_WORKS as i64 - 1;
+    for from in [f, last] {
+        let spine = db.franchise_spine(from).await.unwrap();
+        assert_eq!(
+            (spine.entries.len(), spine.truncated),
+            (MAX_SPINE_WORKS, false),
+            "from {from}"
+        );
+    }
+    cleanup(&path);
+}
