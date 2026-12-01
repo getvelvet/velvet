@@ -631,6 +631,7 @@ pub const SeriesState = struct {
     load_failed: bool = false,
     loading_secs: f32 = 0.0,
     tmdb_id: u64 = 0,
+    work_id: ?i64 = null,
     media_id_buf: [96]u8 = undefined,
     media_id_len: usize = 0,
 
@@ -659,6 +660,7 @@ pub const SeriesState = struct {
         self.load_failed = false;
         self.loading_secs = 0.0;
         self.tmdb_id = 0;
+        self.work_id = null;
         self.media_id_len = 0;
     }
 
@@ -712,6 +714,8 @@ pub const AppState = struct {
     discovery: ?types.DiscoveryCatalog = null,
     genre_idx: usize = 0,
     list_idx: usize = 0,
+    anime_season_idx: usize = 0,
+    anime_studio_idx: usize = 0,
 
     // Detail & Trailer sheet
     detail_item: ?types.MediaItem = null,
@@ -1303,11 +1307,30 @@ pub const AppState = struct {
     }
 
     pub fn setDiscoveryJson(self: *AppState, json_bytes: []const u8) !void {
+        var old_key_buf: [96]u8 = undefined;
+        const old_key = self.desiredFeedKey(&old_key_buf);
+        const old_key_len = old_key.len;
+        var old_key_copy: [96]u8 = undefined;
+        @memcpy(old_key_copy[0..old_key_len], old_key);
         const cat = try json_parse.parseDiscovery(self.allocator, json_bytes);
         if (self.discovery) |*old| old.deinit(self.allocator);
         self.discovery = cat;
         self.genre_idx = @min(self.genre_idx, self.categoryCount(.genres) -| 1);
         self.list_idx = @min(self.list_idx, self.categoryCount(.lists) -| 1);
+        self.anime_season_idx = @min(self.anime_season_idx, self.categoryCount(.trending) -| 1);
+        self.anime_studio_idx = @min(self.anime_studio_idx, self.categoryCount(.popular) -| 1);
+        if (self.screen_mode == .browse and self.section.isBrowsable()) {
+            self.ensureValidBrowseFocus();
+            // When Anime's This Season / Studios promotion arrives asynchronously after mount,
+            // refresh the active feed if its desired key changed to a lens feed.
+            if (self.section == .anime and (self.tab == .trending or self.tab == .popular)) {
+                var new_key_buf: [96]u8 = undefined;
+                const new_key = self.desiredFeedKey(&new_key_buf);
+                if (new_key.len > 0 and !std.mem.eql(u8, old_key_copy[0..old_key_len], new_key)) {
+                    self.requestFeed(1, false);
+                }
+            }
+        }
     }
 
     /// Accepts EITHER `SeriesDetailResponse` or `SeasonEpisodesResponse`.
@@ -1322,9 +1345,14 @@ pub const AppState = struct {
                     payload.deinit(self.allocator);
                     return;
                 }
-                const tmdb = d.item.ids.tmdb orelse self.series.tmdb_id;
                 const keep_id_buf = self.series.media_id_buf;
                 const keep_id_len = self.series.media_id_len;
+                const effective_id = if (keep_id_len > 0) keep_id_buf[0..keep_id_len] else d.item.id;
+                const is_native_work = std.mem.startsWith(u8, effective_id, "al:") or
+                    std.mem.startsWith(u8, effective_id, "work:");
+                // Native `al:` / `work:` details keep `tmdb_id = 0` even when a confirmed
+                // TMDb alias exists on the work, so season switches stay on `load_work_season`.
+                const tmdb: u64 = if (is_native_work) 0 else (d.item.ids.tmdb orelse self.series.tmdb_id);
                 self.series.clear(self.allocator);
                 self.series.item = d.item;
                 self.series.seasons = d.seasons;
@@ -1847,7 +1875,7 @@ pub const AppState = struct {
                 },
                 .movies, .tv_shows, .anime => switch (z) {
                     .top_tabs => true,
-                    .category_strip => self.tab.hasCategoryStrip(),
+                    .category_strip => self.tabHasCategoryStrip(self.tab),
                     .content_grid => self.gridCount() > 0,
                     else => false,
                 },
@@ -1861,7 +1889,7 @@ pub const AppState = struct {
             .detail => .detail_actions,
             .browse => if (self.drawer.open)
                 .drawer
-            else if (self.section.isBrowsable() and self.tab.hasCategoryStrip())
+            else if (self.section.isBrowsable() and self.tabHasCategoryStrip(self.tab))
                 .category_strip
             else
                 self.sectionHomeZone(),
@@ -1908,7 +1936,7 @@ pub const AppState = struct {
         if (!self.playback.active) return false;
         const q = if (self.playback_queue.payload) |*p| p else return false;
         if (!q.active or q.next_episode == null) return false;
-        if (q.credits_window_secs <= 0.0 or self.playback.dur_secs < 120.0) return false;
+        if (q.suppress_up_next or q.credits_window_secs <= 0.0 or self.playback.dur_secs < 120.0) return false;
         const remaining = self.playback.dur_secs - self.playback.pos_secs;
         return remaining <= q.credits_window_secs;
     }
@@ -2316,7 +2344,7 @@ pub const AppState = struct {
         const prompt_bit: u8 = if (self.resume_prompt.open) 8 else 0;
         const skip_bit: u8 = if (self.isSkipChipVisible()) 16 else 0;
         const undo_code: u8 = if (self.seg_undo_active and self.seg_undo_kind != null and self.seg_undo_remaining_secs > 0.0)
-            (if (self.seg_undo_kind == .recap) 1 else 2)
+            @as(u8, @intFromEnum(self.seg_undo_kind.?)) + 1
         else
             0;
         const undo_seq: u32 = if (undo_code != 0) self.seg_undo_seq else 0;
@@ -2339,6 +2367,8 @@ pub const AppState = struct {
         const undo_json: []const u8 = switch (undo_code) {
             1 => "\"recap\"",
             2 => "\"intro\"",
+            3 => "\"credits\"",
+            4 => "\"preview\"",
             else => "null",
         };
         var buf: [448]u8 = undefined;
@@ -2908,31 +2938,65 @@ pub const AppState = struct {
         self.search_query_len = n;
     }
 
+    /// True when the active discovery catalog provides categories for `(section, group)`.
+    pub fn hasDiscoveredGroup(self: *const AppState, group: []const u8) bool {
+        const d = self.discovery orelse return false;
+        const sec = self.section.railSectionKey();
+        for (d.categories) |c| {
+            if (std.mem.eql(u8, c.section, sec) and std.mem.eql(u8, c.group, group)) return true;
+        }
+        return false;
+    }
+
+    /// Context-aware tab label: Anime promotes `This Season` and `Studios` once discovery has data,
+    /// gracefully falling back to `Trending` / `Popular` when empty (never showing an empty shell).
+    pub fn tabLabel(self: *const AppState, tab: types.FilterTab) []const u8 {
+        if (self.section == .anime) {
+            if (tab == .trending and self.hasDiscoveredGroup("season")) return "This Season";
+            if (tab == .popular and self.hasDiscoveredGroup("studio")) return "Studios";
+        }
+        return tab.label();
+    }
+
+    pub fn tabHasCategoryStrip(self: *const AppState, tab: types.FilterTab) bool {
+        if (tab.hasCategoryStrip()) return true;
+        if (self.section == .anime) {
+            if (tab == .trending and self.hasDiscoveredGroup("season")) return true;
+            if (tab == .popular and self.hasDiscoveredGroup("studio")) return true;
+        }
+        return false;
+    }
+
     /// Writes the feed key the current (section, tab, category) wants into `buf`; "" for Continue Watching.
     pub fn desiredFeedKey(self: *const AppState, buf: []u8) []const u8 {
         if (!self.section.isBrowsable()) return "";
         const sec = self.section.railSectionKey();
+        if (self.tabHasCategoryStrip(self.tab)) {
+            const cat = self.selectedCategory(self.tab) orelse return "";
+            const n = @min(cat.id.len, buf.len);
+            @memcpy(buf[0..n], cat.id[0..n]);
+            return buf[0..n];
+        }
         return switch (self.tab) {
             .continue_watching => "",
             .trending => std.fmt.bufPrint(buf, "trending_{s}", .{sec}) catch "",
             .popular => std.fmt.bufPrint(buf, "popular_{s}", .{sec}) catch "",
             .history => std.fmt.bufPrint(buf, "history_{s}", .{sec}) catch "",
-            .genres, .lists => blk: {
-                const cat = self.selectedCategory(self.tab) orelse break :blk "";
-                const n = @min(cat.id.len, buf.len);
-                @memcpy(buf[0..n], cat.id[0..n]);
-                break :blk buf[0..n];
-            },
+            .genres, .lists => "",
         };
     }
 
-    fn groupKey(tab: types.FilterTab) []const u8 {
+    fn groupKey(self: *const AppState, tab: types.FilterTab) []const u8 {
+        if (self.section == .anime) {
+            if (tab == .trending) return "season";
+            if (tab == .popular) return "studio";
+        }
         return if (tab == .lists) "list" else "genre";
     }
 
     pub fn categories(self: *const AppState, tab: types.FilterTab) CategoryIterator {
         const discovered = if (self.discovery) |d| d.categories else &.{};
-        return .{ .discovered = discovered, .section = self.section.railSectionKey(), .group = groupKey(tab) };
+        return .{ .discovered = discovered, .section = self.section.railSectionKey(), .group = self.groupKey(tab) };
     }
 
     pub const CategoryIterator = struct {
@@ -2977,7 +3041,12 @@ pub const AppState = struct {
     }
 
     pub fn categoryIndex(self: *const AppState, tab: types.FilterTab) usize {
-        return if (tab == .lists) self.list_idx else self.genre_idx;
+        return switch (tab) {
+            .lists => self.list_idx,
+            .trending => self.anime_season_idx,
+            .popular => self.anime_studio_idx,
+            else => self.genre_idx,
+        };
     }
 
     pub fn selectedCategory(self: *const AppState, tab: types.FilterTab) ?CategoryRef {
@@ -3001,7 +3070,7 @@ pub const AppState = struct {
             if (self.feed) |*f| {
                 if (want.len > 0 and std.mem.eql(u8, f.id, want)) return f;
             }
-            if (self.tab.hasCategoryStrip() or self.tab == .history) return null; // awaiting feed; never fall through to warm Trending/Popular on History
+            if (self.tabHasCategoryStrip(self.tab) or self.tab == .history) return null; // awaiting feed; never fall through to warm Trending/Popular on History
         }
 
         const home = &(self.home orelse return null);
@@ -3494,6 +3563,8 @@ pub const AppState = struct {
         self.focused_item_idx = 0;
         self.genre_idx = 0;
         self.list_idx = 0;
+        self.anime_season_idx = 0;
+        self.anime_studio_idx = 0;
         self.settings_tab = .audio;
         self.settings_idx = 0;
         self.settings_option_idx = 0;
@@ -3535,7 +3606,7 @@ pub const AppState = struct {
                 if (cur + 1 < types.FilterTab.count) self.setTab(@enumFromInt(cur + 1));
             },
             .down, .select => {
-                if (self.tab.hasCategoryStrip()) {
+                if (self.tabHasCategoryStrip(self.tab)) {
                     self.focus_zone = .category_strip;
                 } else if (self.gridCount() > 0) {
                     self.focus_zone = .content_grid;
@@ -3554,7 +3625,12 @@ pub const AppState = struct {
 
     fn handleCategoryStripDpad(self: *AppState, action: types.DpadAction) void {
         const count = self.categoryCount(self.tab);
-        const idx_ptr: *usize = if (self.tab == .lists) &self.list_idx else &self.genre_idx;
+        const idx_ptr: *usize = switch (self.tab) {
+            .lists => &self.list_idx,
+            .trending => &self.anime_season_idx,
+            .popular => &self.anime_studio_idx,
+            else => &self.genre_idx,
+        };
         switch (action) {
             .left => {
                 if (idx_ptr.* > 0) {
@@ -3631,7 +3707,7 @@ pub const AppState = struct {
                 if (self.focused_item_idx < cols) {
                     if (in_search) return;
                     self.stopTrailerIfActive();
-                    self.focus_zone = if (self.tab.hasCategoryStrip()) .category_strip else .top_tabs;
+                    self.focus_zone = if (self.tabHasCategoryStrip(self.tab)) .category_strip else .top_tabs;
                 } else {
                     self.focused_item_idx -= cols;
                     self.onFocusedCardMoved();
@@ -4699,7 +4775,9 @@ pub const AppState = struct {
         const copy = item.clone(self.allocator) catch return;
         self.series.clear(self.allocator);
         self.series.item = copy;
-        self.series.tmdb_id = item.ids.tmdb orelse parseTrailingId(item.id);
+        const is_native_work = std.mem.startsWith(u8, item.id, "al:") or std.mem.startsWith(u8, item.id, "work:");
+        self.series.tmdb_id = if (is_native_work) 0 else (item.ids.tmdb orelse parseTrailingId(item.id));
+        self.series.work_id = item.work_id;
         self.series.setMediaId(item.id);
         self.series.loading = true;
         self.series.loading_secs = 0.0;
@@ -4719,9 +4797,19 @@ pub const AppState = struct {
         var buf: [256]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
         const w = fbs.writer();
-        std.fmt.format(w, "{{\"cmd\":\"load_series\",\"tmdb_id\":{d},\"media_id\":", .{self.series.tmdb_id}) catch return;
-        std.json.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
-        w.writeAll("}") catch return;
+        if (self.series.tmdb_id == 0) {
+            // Work-native anime (`al:<id>` / `work:<id>`): NEVER emit `load_series` with a bogus TMDb id.
+            w.writeAll("{\"cmd\":\"load_work\",\"media_id\":") catch return;
+            std.json.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
+            if (self.series.work_id) |wid| {
+                if (wid > 0) std.fmt.format(w, ",\"work_id\":{d}", .{wid}) catch return;
+            }
+            w.writeAll("}") catch return;
+        } else {
+            std.fmt.format(w, "{{\"cmd\":\"load_series\",\"tmdb_id\":{d},\"media_id\":", .{self.series.tmdb_id}) catch return;
+            std.json.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
+            w.writeAll("}") catch return;
+        }
         self.pushCommand(fbs.getWritten());
         self.series.loading = true;
         self.series.load_failed = false;
@@ -4864,9 +4952,18 @@ pub const AppState = struct {
         self.series.loading_secs = 0.0;
         self.episode_idx = 0;
         self.syncSeriesTargets(true);
-        var buf: [128]u8 = undefined;
-        const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"load_season\",\"tmdb_id\":{d},\"season\":{d}}}", .{ self.series.tmdb_id, season }) catch return;
-        self.pushCommand(cmd);
+        var buf: [256]u8 = undefined;
+        if (self.series.tmdb_id == 0) {
+            var fbs = std.io.fixedBufferStream(&buf);
+            const w = fbs.writer();
+            w.writeAll("{\"cmd\":\"load_work_season\",\"media_id\":") catch return;
+            std.json.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
+            std.fmt.format(w, ",\"season\":{d}}}", .{season}) catch return;
+            self.pushCommand(fbs.getWritten());
+        } else {
+            const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"load_season\",\"tmdb_id\":{d},\"season\":{d}}}", .{ self.series.tmdb_id, season }) catch return;
+            self.pushCommand(cmd);
+        }
     }
 
     /// Expansion (0..1) of absolute episode row `idx`; slots alias every 64 rows, so a slot only counts
@@ -6029,6 +6126,7 @@ pub const AppState = struct {
         std.json.encodeJsonString(media_id, .{}, w) catch return;
         if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
         if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        if (season != null and self.seasonIsSpineContext(media_id)) w.writeAll(",\"season_is_spine\":true") catch return;
         std.fmt.format(w, ",\"request_id\":{d}}}", .{req_id}) catch return;
         self.pushCommand(fbs.getWritten());
     }
@@ -6750,6 +6848,20 @@ pub const AppState = struct {
         }
     }
 
+    fn seasonIsSpineContext(self: *const AppState, media_id: []const u8) bool {
+        const is_native = std.mem.startsWith(u8, media_id, "al:") or std.mem.startsWith(u8, media_id, "work:");
+        if (!is_native) return false;
+        if (self.screen_mode == .series_detail and self.series.tmdb_id == 0 and std.mem.eql(u8, self.series.mediaId(), media_id)) {
+            return true;
+        }
+        if (self.playback.active) {
+            if (self.playback_queue.payload) |*q| {
+                if (q.active and std.mem.eql(u8, q.series_id, media_id)) return true;
+            }
+        }
+        return false;
+    }
+
     fn emitPreparePlay(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16) void {
         if (media_id.len == 0) return;
         var buf: [512]u8 = undefined;
@@ -6759,6 +6871,7 @@ pub const AppState = struct {
         std.json.encodeJsonString(media_id, .{}, w) catch return;
         if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
         if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        if (season != null and self.seasonIsSpineContext(media_id)) w.writeAll(",\"season_is_spine\":true") catch return;
         w.writeAll("}") catch return;
         self.pushCommand(fbs.getWritten());
     }
@@ -6824,6 +6937,7 @@ pub const AppState = struct {
         std.json.encodeJsonString(media_id, .{}, w) catch return;
         if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
         if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        if (season != null and self.seasonIsSpineContext(media_id)) w.writeAll(",\"season_is_spine\":true") catch return;
         if (stream_id) |sid| {
             w.writeAll(",\"stream_id\":") catch return;
             std.json.encodeJsonString(sid, .{}, w) catch return;
@@ -7033,11 +7147,24 @@ fn railContains(items: []const types.MediaItem, id: []const u8) bool {
 }
 
 /// Extracts the trailing numeric id from keys like "series:105248" (0 if none).
+/// Parses a TMDb id ONLY from TMDb-prefixed legacy media ids (`movie:`, `series:`, `anime:`, `tv:`, `show:`).
+/// Never parses AniList (`al:`) or canonical work (`work:`) ids as TMDb ids.
 pub fn parseTrailingId(s: []const u8) u64 {
-    var i = s.len;
-    while (i > 0 and std.ascii.isDigit(s[i - 1])) i -= 1;
-    if (i == s.len) return 0;
-    return std.fmt.parseInt(u64, s[i..], 10) catch 0;
+    const colon = std.mem.indexOfScalar(u8, s, ':') orelse {
+        return std.fmt.parseInt(u64, s, 10) catch 0;
+    };
+    const prefix = s[0..colon];
+    if (!std.mem.eql(u8, prefix, "movie") and
+        !std.mem.eql(u8, prefix, "series") and
+        !std.mem.eql(u8, prefix, "anime") and
+        !std.mem.eql(u8, prefix, "tv") and
+        !std.mem.eql(u8, prefix, "show"))
+    {
+        return 0;
+    }
+    const rest = s[colon + 1 ..];
+    if (rest.len == 0) return 0;
+    return std.fmt.parseInt(u64, rest, 10) catch 0;
 }
 
 /// Largest prefix length <= max that ends on a UTF-8 boundary.

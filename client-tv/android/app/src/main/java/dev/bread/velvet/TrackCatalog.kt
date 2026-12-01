@@ -217,6 +217,8 @@ object TrackCatalog {
     )
 
     private val FORCED_RE = Regex("""\b(forced|signs?\s*(&|and)\s*songs?|foreign\s+parts?)\b""", RegexOption.IGNORE_CASE)
+    private val SIGNS_SONGS_RE = Regex("""\b(signs?|songs?)\b""", RegexOption.IGNORE_CASE)
+    private val FULL_DIALOGUE_RE = Regex("""\b(full|dialogue)\b""", RegexOption.IGNORE_CASE)
     private val SDH_RE = Regex("""\b(sdh|cc|closed\s*captions?|hearing\s*impaired|hi)\b""", RegexOption.IGNORE_CASE)
     private val COMMENTARY_RE = Regex("""\b(commentary|director'?s?\s+commentary)\b""", RegexOption.IGNORE_CASE)
     private val AUDIO_DESC_RE = Regex("""\b(audio\s+description|descriptive|ad)\b""", RegexOption.IGNORE_CASE)
@@ -778,5 +780,70 @@ object TrackCatalog {
             subtitleTracks = subtitleItems,
             audioTracks = audioItems,
         )
+    }
+
+    /**
+     * Anime-aware Sub / Dub / Signs & Songs track selector matching `testdata/anime-track-policy.json`:
+     * - Always skips commentary audio when a non-commentary track exists.
+     * - `sub` mode: original-language audio + preferred-language full-dialogue subtitle (never Signs & Songs / Forced when full dialogue exists).
+     * - `dub` mode: preferred-language audio + preferred-language Signs & Songs / Forced subtitle (or `null` — text disabled — if only full dialogue exists).
+     */
+    data class AnimeTrackSelection(
+        val audioIndex: Int?,
+        val subtitleIndex: Int?,
+    )
+
+    fun pickAnimeTracks(
+        mode: String,
+        originalLang: String,
+        preferredAudioLang: String,
+        preferredSubLang: String,
+        audioTracks: List<AudioInput>,
+        subtitleTracks: List<SubtitleInput>,
+    ): AnimeTrackSelection {
+        val wantsDub = mode.equals("dub", ignoreCase = true)
+        fun findAudio(lang: String): Int? = audioTracks.indices.firstOrNull { i ->
+            val t = audioTracks[i]
+            !isCommentaryTrack(t.commentaryRole, t.rawLabel) &&
+                matchesLanguage(effectiveLanguage(t.rawLanguage, t.rawLabel), lang)
+        }
+        val dubAudioIdx = if (wantsDub && !matchesLanguage(preferredAudioLang, originalLang)) {
+            findAudio(preferredAudioLang)
+        } else {
+            null
+        }
+        val audioIdx = if (wantsDub) {
+            dubAudioIdx ?: findAudio(originalLang)
+        } else {
+            findAudio(originalLang)
+        }
+        // Only apply dub/signs-only subtitle policy when the audio track is positively identified
+        // as a non-original dub (or when caller explicitly passed emptyList() after verifying dub).
+        // Untagged (`und`) or original-only releases fall back to full-dialogue subtitles.
+        val effectiveDub = wantsDub && (audioTracks.isEmpty() || dubAudioIdx != null)
+        fun isSignsOrForced(s: SubtitleInput): Boolean {
+            if (s.forcedFlag) return true
+            val lbl = s.rawLabel ?: return false
+            // Tracks explicitly titled "English [Full + Songs]" or "Full Dialogue + Signs" carry
+            // full dialogue and must NOT be misclassified as signs-only.
+            if (FULL_DIALOGUE_RE.containsMatchIn(lbl)) return false
+            return FORCED_RE.containsMatchIn(lbl) || SIGNS_SONGS_RE.containsMatchIn(lbl)
+        }
+        val subIdx = if (effectiveDub) {
+            subtitleTracks.indices.firstOrNull { i ->
+                val s = subtitleTracks[i]
+                !isCommentaryTrack(s.commentaryRole, s.rawLabel) &&
+                    matchesLanguage(effectiveLanguage(s.rawLanguage, s.rawLabel), preferredSubLang) &&
+                    isSignsOrForced(s)
+            }
+        } else {
+            subtitleTracks.indices.firstOrNull { i ->
+                val s = subtitleTracks[i]
+                !isCommentaryTrack(s.commentaryRole, s.rawLabel) &&
+                    matchesLanguage(effectiveLanguage(s.rawLanguage, s.rawLabel), preferredSubLang) &&
+                    !isSignsOrForced(s)
+            }
+        }
+        return AnimeTrackSelection(audioIndex = audioIdx, subtitleIndex = subIdx)
     }
 }

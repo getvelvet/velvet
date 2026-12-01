@@ -51,46 +51,88 @@ class VelvetBrainClient(
         val engineJson: String,
     )
 
-    /** One `segments[]` entry of `GET /series/{id}/season/{s}/episode/{e}/segments`. */
+    /** One `segments[]` / `timeline[]` entry of the episode timeline endpoint. */
     data class EpisodeSegment(
         val kind: MkvChapterReader.SegmentKind,
-        /** `"chapter"` or `"intro_db"`; informational only. */
+        /** `"chapter"`, `"intro_db"`, `"aniskip"`, etc.; informational only. */
         val source: String,
         val startSecs: Double,
         val endSecs: Double,
+        val displayOnly: Boolean = false,
     )
 
-    /** The Brain's intro/recap spans and optional outro start for one episode. */
+    /** One chapter marker for the Fore-Edge scrub bar ticks. */
+    data class TimelineChapter(
+        val startSecs: Double,
+        val endSecs: Double?,
+        val title: String,
+    )
+
+    /** The Brain's intro/recap/credits/preview spans, chapter ticks, and post-credits stinger guard. */
     data class EpisodeSegments(
         val segments: List<EpisodeSegment>,
         val outroStartSecs: Double?,
+        val suppressUpNext: Boolean = false,
+        val chapters: List<TimelineChapter> = emptyList(),
     ) {
         companion object {
-            val EMPTY = EpisodeSegments(emptyList(), null)
+            val EMPTY = EpisodeSegments(emptyList(), null, false, emptyList())
             private const val MAX_SEGMENTS = 8
+            private const val MAX_CHAPTERS = 32
 
             /** Lenient: unknown kinds and malformed spans are dropped; a bad body is [EMPTY]. */
-            fun parse(raw: String): EpisodeSegments {
-                val root = try {
-                    JSONObject(raw)
+            fun parse(raw: String): EpisodeSegments =
+                try {
+                    parseStrict(raw)
                 } catch (_: JSONException) {
-                    return EMPTY
+                    EMPTY
                 }
-                val out = ArrayList<EpisodeSegment>(2)
-                val arr = root.optJSONArray("segments")
+
+            /** Strict on top-level JSON framing (rejects trailing junk) so POST callers distinguish failure (`null`) from empty. */
+            fun parseStrict(raw: String): EpisodeSegments {
+                if (raw.indexOf('\u0000') >= 0) {
+                    throw JSONException("Unexpected NUL byte in timeline JSON")
+                }
+                val tokener = org.json.JSONTokener(raw)
+                val value = tokener.nextValue()
+                val root = value as? JSONObject ?: throw JSONException("Expected JSON object")
+                if (tokener.nextClean() != '\u0000') {
+                    throw JSONException("Unexpected trailing tokens in timeline JSON")
+                }
+                val suppressUpNext = root.optBoolean("suppress_up_next", false)
+                val out = ArrayList<EpisodeSegment>(4)
+                val timelineArr = root.optJSONArray("timeline")
+                val arr = timelineArr ?: root.optJSONArray("segments")
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
                         if (out.size >= MAX_SEGMENTS) break
                         val o = arr.optJSONObject(i) ?: continue
-                        val kind = MkvChapterReader.SegmentKind.fromWire(o.str("kind")) ?: continue
+                        val kind = if (timelineArr != null) {
+                            MkvChapterReader.SegmentKind.fromTimelineWire(o.str("kind"))
+                        } else {
+                            MkvChapterReader.SegmentKind.fromWire(o.str("kind"))
+                        } ?: continue
                         val startMs = o.doubleOrNull("start_ms") ?: continue
                         val endMs = o.doubleOrNull("end_ms") ?: continue
                         if (startMs < 0.0 || endMs <= startMs) continue
-                        out += EpisodeSegment(kind, o.str("source").orEmpty(), startMs / 1000.0, endMs / 1000.0)
+                        val displayOnly = o.optBoolean("display_only", false)
+                        out += EpisodeSegment(kind, o.str("source").orEmpty(), startMs / 1000.0, endMs / 1000.0, displayOnly)
+                    }
+                }
+                val chapters = ArrayList<TimelineChapter>(8)
+                val chArr = root.optJSONArray("chapters")
+                if (chArr != null) {
+                    for (i in 0 until chArr.length()) {
+                        if (chapters.size >= MAX_CHAPTERS) break
+                        val o = chArr.optJSONObject(i) ?: continue
+                        val startMs = o.doubleOrNull("start_ms") ?: continue
+                        if (startMs < 0.0) continue
+                        val endMs = o.doubleOrNull("end_ms")?.takeIf { it > startMs }
+                        chapters += TimelineChapter(startMs / 1000.0, endMs?.div(1000.0), o.str("title").orEmpty())
                     }
                 }
                 val outro = root.doubleOrNull("outro_start_ms")?.takeIf { it > 0.0 }?.let { it / 1000.0 }
-                return EpisodeSegments(out, outro)
+                return EpisodeSegments(out, outro, suppressUpNext, chapters)
             }
         }
     }
@@ -511,6 +553,17 @@ class VelvetBrainClient(
         getObject(api, apiUrl("discovery"), onResult)
     }
 
+    /** Additive anime-native discovery catalog (`This Season`, `Genres`, `Studios`, `Films`). */
+    fun fetchAnimeDiscovery(onResult: (Result<JSONObject>) -> Unit) {
+        val url = apiUrl("anime", "discovery") ?: return onResult(Result.failure(IOException("Bad brain URL")))
+        if (!verified) return onResult(Result.failure(IOException("Waiting for Brain verification")))
+        val token = bearer
+        val request = Request.Builder().url(url).apply {
+            if (token != null) header("Authorization", "Bearer $token")
+        }.build()
+        executeRequest(api, request, toBrain = false, parse = ::JSONObject, done = onResult)
+    }
+
     /** `FeedPageResponse`. The brain fans out to plugins, so these get the patient client. */
     fun fetchFeed(feed: String, page: Int, onResult: (Result<ParsedPayload>) -> Unit) {
         // A dot segment would climb out of /feed/.
@@ -569,16 +622,188 @@ class VelvetBrainClient(
     }
 
     /**
+     * Synchronously pages `GET /api/v1/works/{workId}/units?from=...&limit=100` on OkHttp's
+     * worker thread up to `total` (capped at 20 pages / 2000 episodes). Throws [IOException] if
+     * a subsequent page fails before `total` is reached so truncated slices are never published.
+     */
+    private fun fetchAllWorkUnitsSync(workId: Long, token: String?, expectedTotal: Int): JSONArray {
+        val all = JSONArray()
+        var from = 1
+        val pageLimit = 100
+        var pages = 0
+        var total = expectedTotal
+        while (pages < 20) {
+            val base = apiUrl("works", workId.toString(), "units")
+                ?: throw IOException("Bad brain URL")
+            val url = base.newBuilder()
+                .addQueryParameter("from", from.toString())
+                .addQueryParameter("limit", pageLimit.toString())
+                .build()
+            val req = Request.Builder().url(url).apply {
+                if (token != null) header("Authorization", "Bearer $token")
+            }.build()
+            val pageJson = slow.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw HttpFailure(resp.code, url.encodedPath)
+                }
+                val body = resp.body ?: throw IOException("Empty units response")
+                JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
+            }
+            val units = pageJson.optJSONArray("units")
+                ?: throw IOException("Missing units array in page response")
+            val count = units.length()
+            for (i in 0 until count) {
+                units.optJSONObject(i)?.let { all.put(it) }
+            }
+            total = pageJson.optInt("total", maxOf(total, all.length()))
+            if (count == 0) {
+                if (all.length() < total) {
+                    throw IOException("Incomplete work units pagination: got ${all.length()} of $total")
+                }
+                break
+            }
+            from += count
+            pages++
+            if (all.length() >= total || count < pageLimit) break
+        }
+        if (all.length() < total) {
+            throw IOException("Incomplete work units pagination: got ${all.length()} of $total")
+        }
+        return all
+    }
+
+    /** Work-native detail adapted into `SeriesDetailResponse` for the TV engine & playback queue. */
+    fun fetchWorkDetail(mediaId: String, workId: Long?, onResult: (Result<ParsedPayload>) -> Unit) {
+        val url = if (workId != null && workId > 0L) {
+            apiUrl("works", workId.toString())
+        } else {
+            apiUrl("works", "by-media", mediaId)
+        } ?: return onResult(Result.failure(IOException("Bad brain URL")))
+        val token = bearer
+        execute(
+            slow,
+            Request.Builder().url(url).build(),
+            parse = { raw ->
+                val workJson = JSONObject(raw)
+                val activeWorkId = workJson.longOrNull("active_work_id") ?: workJson.longOrNull("work_id") ?: 0L
+                val totalUnits = workJson.optInt("total_units", 0)
+                val inlineCount = workJson.optJSONArray("units")?.length() ?: 0
+                val fullUnits = if (activeWorkId > 0L && totalUnits > inlineCount) {
+                    fetchAllWorkUnitsSync(activeWorkId, token, totalUnits)
+                } else {
+                    null
+                }
+                val adapted = WorkDetailAdapter.toSeriesDetailJson(
+                    workDetail = workJson,
+                    fallbackMediaId = mediaId,
+                    allUnitsOverride = fullUnits,
+                )
+                ParsedPayload(
+                    raw = adapted.toString(),
+                    json = adapted,
+                    artPlan = ArtworkPlan.forSeries(adapted),
+                )
+            },
+            done = onResult,
+        )
+    }
+
+    /** Work-native cour/part units adapted into `SeasonEpisodesResponse` (paging full cour units). */
+    fun fetchWorkSeason(
+        workId: Long,
+        seasonNumber: Int,
+        rootMediaId: String,
+        partName: String? = null,
+        onResult: (Result<ParsedPayload>) -> Unit,
+    ) {
+        if (workId <= 0L) return onResult(Result.failure(IOException("Invalid work id")))
+        val base = apiUrl("works", workId.toString(), "units")
+            ?: return onResult(Result.failure(IOException("Bad brain URL")))
+        val url = base.newBuilder()
+            .addQueryParameter("from", "1")
+            .addQueryParameter("limit", "100")
+            .build()
+        val token = bearer
+        execute(
+            slow,
+            Request.Builder().url(url).build(),
+            parse = { raw ->
+                val pageJson = JSONObject(raw)
+                val all = JSONArray()
+                val firstUnits = pageJson.optJSONArray("units")
+                    ?: throw IOException("Missing units array in page 1 response")
+                for (i in 0 until firstUnits.length()) {
+                    firstUnits.optJSONObject(i)?.let { all.put(it) }
+                }
+                val total = pageJson.optInt("total", all.length())
+                var from = 1 + all.length()
+                var pages = 1
+                while (all.length() < total && pages < 20) {
+                    val nextUrl = base.newBuilder()
+                        .addQueryParameter("from", from.toString())
+                        .addQueryParameter("limit", "100")
+                        .build()
+                    val nextReq = Request.Builder().url(nextUrl).apply {
+                        if (token != null) header("Authorization", "Bearer $token")
+                    }.build()
+                    val nextPage = slow.newCall(nextReq).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw HttpFailure(resp.code, nextUrl.encodedPath)
+                        }
+                        val body = resp.body ?: throw IOException("Empty units page response")
+                        JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
+                    }
+                    val nextUnits = nextPage.optJSONArray("units")
+                        ?: throw IOException("Missing units array in subsequent page")
+                    val n = nextUnits.length()
+                    if (n == 0) {
+                        throw IOException("Incomplete work units pagination: got ${all.length()} of $total")
+                    }
+                    for (i in 0 until n) nextUnits.optJSONObject(i)?.let { all.put(it) }
+                    from += n
+                    pages++
+                }
+                if (all.length() < total) {
+                    throw IOException("Incomplete work units pagination: got ${all.length()} of $total")
+                }
+                val adapted = WorkDetailAdapter.toSeasonEpisodesJson(
+                    units = all,
+                    seasonNumber = seasonNumber,
+                    rootMediaId = rootMediaId,
+                    name = partName,
+                )
+                ParsedPayload(
+                    raw = adapted.toString(),
+                    json = adapted,
+                    artPlan = ArtworkPlan.forSeason(adapted),
+                )
+            },
+            done = onResult,
+        )
+    }
+
+    /**
      * Intro / recap / outro markers for one episode. Never fails: a 404 (a Brain from before
      * this endpoint), an I/O error, or a bad body all deliver [EpisodeSegments.EMPTY], and the
      * outcome never touches this client's reachability status. [done] runs on the main thread
      * (silently dropped if the brain changes meanwhile; callers keep their own timeout).
      */
-    fun fetchEpisodeSegments(tmdbId: Long, season: Int, episode: Int, done: (EpisodeSegments) -> Unit) {
+    fun fetchEpisodeSegments(
+        tmdbId: Long,
+        season: Int,
+        episode: Int,
+        actualDurationMs: Long? = null,
+        done: (EpisodeSegments) -> Unit,
+    ) {
         // IntroDB / Brain segment route requires season >= 1 (Season 0 specials use local chapters only).
         if (tmdbId <= 0L || season <= 0 || episode <= 0) return done(EpisodeSegments.EMPTY)
-        val url = apiUrl("series", tmdbId.toString(), "season", season.toString(), "episode", episode.toString(), "segments")
+        val base = apiUrl("series", tmdbId.toString(), "season", season.toString(), "episode", episode.toString(), "segments")
             ?: return done(EpisodeSegments.EMPTY)
+        val url = if (actualDurationMs != null && actualDurationMs > 0L) {
+            base.newBuilder().addQueryParameter("actual_duration_ms", actualDurationMs.toString()).build()
+        } else {
+            base
+        }
         if (!verified) return done(EpisodeSegments.EMPTY)
         val token = bearer
         val request = Request.Builder().url(url).apply {
@@ -586,6 +811,84 @@ class VelvetBrainClient(
         }.build()
         executeRequest(api, request, toBrain = false, parse = EpisodeSegments::parse) { result ->
             done(result.getOrNull() ?: EpisodeSegments.EMPTY)
+        }
+    }
+
+    /** Work-native timeline lookup (zero-TMDb AniSkip + chapters + stinger guard). */
+    fun fetchWorkUnitTimeline(
+        workId: Long,
+        unit: Int,
+        actualDurationMs: Long? = null,
+        done: (EpisodeSegments) -> Unit,
+    ) {
+        if (workId <= 0L || unit <= 0 || !verified) return done(EpisodeSegments.EMPTY)
+        val base = apiUrl("works", workId.toString(), "units", unit.toString(), "timeline")
+            ?: return done(EpisodeSegments.EMPTY)
+        val url = if (actualDurationMs != null && actualDurationMs > 0L) {
+            base.newBuilder().addQueryParameter("actual_duration_ms", actualDurationMs.toString()).build()
+        } else {
+            base
+        }
+        val token = bearer
+        val request = Request.Builder().url(url).apply {
+            if (token != null) header("Authorization", "Bearer $token")
+        }.build()
+        executeRequest(api, request, toBrain = false, parse = EpisodeSegments::parse) { result ->
+            done(result.getOrNull() ?: EpisodeSegments.EMPTY)
+        }
+    }
+
+    /**
+     * Submits local MKV chapters and actual duration (`?actual_duration_ms=`) to the Brain's
+     * timeline endpoint so the Brain runs AniSkip, the ±15s duration guard, and `suppress_up_next`
+     * post-credits stinger detection. Returns `null` on failure so callers never overwrite valid
+     * GET segments with empty results.
+     */
+    fun postEpisodeTimeline(
+        tmdbId: Long,
+        season: Int,
+        episode: Int,
+        workId: Long?,
+        actualDurationMs: Long?,
+        body: JSONObject,
+        done: (EpisodeSegments?) -> Unit,
+    ) {
+        if (!verified) return done(null)
+        val base = when {
+            workId != null && workId > 0L && episode > 0 ->
+                apiUrl("works", workId.toString(), "units", episode.toString(), "timeline")
+            tmdbId > 0L && season > 0 && episode > 0 ->
+                apiUrl("series", tmdbId.toString(), "season", season.toString(), "episode", episode.toString(), "segments")
+            else -> null
+        } ?: return done(null)
+        val url = if (actualDurationMs != null && actualDurationMs > 0L) {
+            base.newBuilder().addQueryParameter("actual_duration_ms", actualDurationMs.toString()).build()
+        } else {
+            base
+        }
+        val token = bearer
+        val request = Request.Builder()
+            .url(url)
+            .post(body.toString().toRequestBody(JSON))
+            .apply { if (token != null) header("Authorization", "Bearer $token") }
+            .build()
+        executeRequest(api, request, toBrain = false, parse = EpisodeSegments::parseStrict) { result ->
+            done(result.getOrNull())
+        }
+    }
+
+    /** Reports playback outcome (`ok` / `decode_error` / `network_error`) to close the Goose v2 truth loop. */
+    fun postPlaybackOutcome(body: JSONObject) {
+        if (!verified) return
+        val url = BrainUrls.resolve(baseUrl, "/api/v1/playback/outcome") ?: return
+        val token = bearer
+        val request = Request.Builder()
+            .url(url)
+            .post(body.toString().toRequestBody(JSON))
+            .apply { if (token != null) header("Authorization", "Bearer $token") }
+            .build()
+        executeRequest(api, request, toBrain = false, parse = { it }) { result ->
+            result.onFailure { Log.d(TAG, "Playback outcome report ignored: ${it.message}") }
         }
     }
 

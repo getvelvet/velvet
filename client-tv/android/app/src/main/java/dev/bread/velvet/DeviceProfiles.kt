@@ -45,6 +45,7 @@ data class CodecSupport(
     val av1: Boolean,
     val dolbyVision: Boolean,
     val hdr10: Boolean,
+    val hi10pHw: Boolean = false,
 )
 
 /** The physical width and height of one display mode, in pixels. */
@@ -63,6 +64,7 @@ data class VelvetDeviceProfile(
     val supportsHdr10: Boolean,
     val audioOutput: AudioOutput,
     val maxBitrateMbps: Int,
+    val hasHi10pHw: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("device_id", deviceId)
@@ -76,6 +78,7 @@ data class VelvetDeviceProfile(
         .put("supports_hdr10", supportsHdr10)
         .put("audio_output", audioOutput.wire)
         .put("max_bitrate_mbps", maxBitrateMbps)
+        .put("has_hi10p_hw", hasHi10pHw)
 }
 
 object DeviceProfiles {
@@ -122,6 +125,7 @@ object DeviceProfiles {
                     supportsDolbyVision = codecs.dolbyVision, supportsHdr10 = codecs.hdr10,
                     // Stereo is the only output that is safe to assume on unknown hardware.
                     audioOutput = AudioOutput.STEREO_PCM, maxBitrateMbps = bitrateMbps,
+                    hasHi10pHw = codecs.hi10pHw,
                 )
             }
         }

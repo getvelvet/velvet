@@ -29,6 +29,16 @@ fn getU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
     };
 }
 
+fn getI64(obj: std.json.ObjectMap, key: []const u8) ?i64 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .integer => |n| n,
+        .float => |f| types.floatToIntClamped(i64, f),
+        .number_string => |ns| std.fmt.parseInt(i64, ns, 10) catch null,
+        else => null,
+    };
+}
+
 fn getI32(obj: std.json.ObjectMap, key: []const u8) ?i32 {
     const val = obj.get(key) orelse return null;
     return switch (val) {
@@ -212,7 +222,18 @@ fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.
         .palette = parsePalette(obj.get("palette")),
         .progress = parseProgress(obj.get("progress")),
         .up_next = parseUpNext(obj.get("up_next")),
+        .work_id = getI64(obj, "work_id"),
     };
+    if (obj.get("airing")) |av| {
+        if (av == .object) {
+            const ao = av.object;
+            item.airing = .{
+                .next_episode = if (getU64(ao, "next_episode")) |n| @intCast(@min(n, std.math.maxInt(u32))) else null,
+                .next_airing_at = getI64(ao, "next_airing_at"),
+                .episode_count = if (getU64(ao, "episode_count")) |n| @intCast(@min(n, std.math.maxInt(u32))) else null,
+            };
+        }
+    }
     errdefer item.deinit(allocator);
     item.id = try allocator.dupe(u8, getStr(obj, "id") orelse "unknown");
     item.title = try allocator.dupe(u8, getStr(obj, "title") orelse "Untitled");
@@ -314,6 +335,8 @@ fn parseStreamCandidate(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !
         .parsed = .{ .codec = &.{}, .hdr = &.{}, .audio = &.{}, .channels = &.{} },
         .score = getI32(obj, "score") orelse 0,
         .optical_badge = types.OpticalAudioBadge.fromStr(getStr(obj, "optical_badge") orelse "unknown"),
+        .veto = if (getU64(obj, "veto")) |n| @intCast(@min(n, std.math.maxInt(u32))) else 0,
+        .why = getU64(obj, "why") orelse 0,
     };
     errdefer cand.deinit(allocator);
 
@@ -334,6 +357,9 @@ fn parseStreamCandidate(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !
     cand.debrid_provider = try types.dupeOpt(allocator, getStr(obj, "debrid_provider"));
     cand.filename = try types.dupeOpt(allocator, getStr(obj, "filename"));
     cand.direct_url = try types.dupeOpt(allocator, getStr(obj, "direct_url"));
+    cand.provenance = try types.dupeOpt(allocator, getStr(obj, "provenance"));
+    cand.veto_line = try types.dupeOpt(allocator, getStr(obj, "veto_line"));
+    cand.release_group = try types.dupeOpt(allocator, getStr(obj, "release_group"));
     return cand;
 }
 
@@ -660,6 +686,7 @@ pub fn parsePlaybackQueuePayload(allocator: std.mem.Allocator, json_bytes: []con
         .episode_title = &.{},
         .credits_window_secs = if (getF64(root, "credits_window_secs")) |f| @max(0.0, @as(f32, @floatCast(f))) else 0.0,
         .credits_exact = getBool(root, "credits_exact"),
+        .suppress_up_next = getBool(root, "suppress_up_next"),
         .ended = getBool(root, "ended"),
         .segments_settled = getBool(root, "segments_settled"),
         .seekable = getBoolOpt(root, "seekable") orelse true,
@@ -705,6 +732,25 @@ pub fn parsePlaybackQueuePayload(allocator: std.mem.Allocator, json_bytes: []con
                 count += 1;
             }
             payload.segment_count = @intCast(count);
+        }
+    }
+
+    if (root.get("ticks")) |tv| {
+        if (tv == .array) {
+            var tc: usize = 0;
+            for (tv.array.items) |entry| {
+                if (tc >= types.MAX_CHAPTER_TICKS) break;
+                const v_opt: ?f64 = switch (entry) {
+                    .float => |f| if (std.math.isFinite(f)) f else null,
+                    .integer => |n| @floatFromInt(n),
+                    else => null,
+                };
+                const v = v_opt orelse continue;
+                if (v < 0.02 or v > 0.98) continue;
+                payload.ticks[tc] = @floatCast(v);
+                tc += 1;
+            }
+            payload.tick_count = @intCast(tc);
         }
     }
 

@@ -49,10 +49,27 @@ class PlaybackSeriesQueue(
     )
 
     val seriesId: String = initialContext.mediaId
+    private val isNativeWorkSeries: Boolean =
+        seriesId.startsWith("al:") || seriesId.startsWith("work:")
+    private val initialWorkId: Long? =
+        if (isNativeWorkSeries) {
+            (initialContext.wireWorkId
+                ?: initialContext.item?.longOrNull("work_id")
+                ?: seriesId.takeIf { it.startsWith("work:") }?.removePrefix("work:")?.toLongOrNull())
+                ?.takeIf { it > 0L }
+        } else {
+            null
+        }
+    private var needsInitialSpineAnchor: Boolean =
+        isNativeWorkSeries && initialContext.wireWorkId == null && initialContext.wireMediaId == null
+    val workId: Long?
+        get() = if (isNativeWorkSeries) (workIdForSeason(currentSeason) ?: initialWorkId) else null
     var showTitle: String = initialContext.item?.str("title")?.takeIf { it.isNotEmpty() } ?: initialContext.title
         private set
     var isAnime: Boolean = initialContext.kind == "anime" ||
         initialContext.mediaId.startsWith("anime:") ||
+        initialContext.mediaId.startsWith("al:") ||
+        initialContext.mediaId.startsWith("work:") ||
         hasAnimeGenre(initialContext.item)
         private set
     var backdropPath: String? =
@@ -82,6 +99,12 @@ class PlaybackSeriesQueue(
     /** The Brain's segment lookup for the current episode has answered (or given up). */
     var externalSettled: Boolean = false
         private set
+
+    /** Highest precedence timeline response applied so far (0 = none, 1 = initial GET, 2 = duration-aware GET/POST). */
+    private var externalTimelineRank: Int = 0
+
+    /** True once a duration-aware timeline request (rank >= 2) has been fired for the current episode. */
+    var timelineRefinedSent: Boolean = false
 
     /** Bumped whenever a segment source changes; part of the [resolvedSegments] & credits memo keys. */
     var segVersion: Int = 0
@@ -116,13 +139,26 @@ class PlaybackSeriesQueue(
 
     fun episodesFor(season: Int): List<JSONObject> = episodesBySeason[season].orEmpty()
 
+    private fun anchorSeasonForNative(): Int? =
+        seasons.firstOrNull { s ->
+            (initialWorkId != null && s.longOrNull("work_id") == initialWorkId) ||
+                s.str("media_id") == seriesId
+        }?.intOrNull("season_number")
+
     /**
      * Reuses fetched seasons, episode lists, and show metadata when advancing within the same
      * show. A [SegmentPrefetch] for the new episode is promoted (chapters only when
      * [streamUrl] matches the prefetched URL) and then cleared.
      */
     fun advanceTo(context: PlayContext, streamUrl: String? = null): PlaybackSeriesQueue {
-        currentSeason = context.season ?: currentSeason
+        if (isNativeWorkSeries && context.wireWorkId == null && context.wireMediaId == null) {
+            val anchored = anchorSeasonForNative()
+            currentSeason = anchored ?: (context.season ?: currentSeason)
+            needsInitialSpineAnchor = anchored == null
+        } else {
+            needsInitialSpineAnchor = false
+            currentSeason = context.season ?: currentSeason
+        }
         currentEpisode = context.episode ?: currentEpisode
         loadedSeason = currentSeason
         ended = false
@@ -164,6 +200,8 @@ class PlaybackSeriesQueue(
         segVersion++
     }
 
+    fun streamChaptersSnapshot(): List<MkvChapterReader.Chapter> = streamChapters
+
     /** The chapter probe finished without chapters (non-MKV, none, or an error). */
     fun markChaptersSettled() {
         if (chaptersSettled) return
@@ -172,7 +210,9 @@ class PlaybackSeriesQueue(
     }
 
     /** Stores the Brain's segment markers and marks the external source settled. */
-    fun setExternalSegments(segments: VelvetBrainClient.EpisodeSegments) {
+    fun setExternalSegments(segments: VelvetBrainClient.EpisodeSegments, rank: Int = 1) {
+        if (rank < externalTimelineRank) return
+        externalTimelineRank = rank
         externalSegments = segments
         externalSettled = true
         segVersion++
@@ -199,6 +239,8 @@ class PlaybackSeriesQueue(
         chaptersSettled = false
         externalSegments = VelvetBrainClient.EpisodeSegments.EMPTY
         externalSettled = false
+        externalTimelineRank = 0
+        timelineRefinedSent = false
         seekable = true
         suppressAutoSkip = false
         segVersion++
@@ -254,18 +296,58 @@ class PlaybackSeriesQueue(
             mkv.firstOrNull { it.kind == kind }?.let { return it }
             return externalSegments.segments
                 .asSequence()
-                .filter { it.kind == kind }
+                .filter { !it.displayOnly && it.kind == kind }
                 .filter { MkvChapterReader.withinSegmentBounds(kind, it.startSecs, it.endSecs, durationSecs) }
-                .filter { it.endSecs <= durationSecs - 15.0 }
+                .filter {
+                    // Opening/recap must end >= 15s before EOF; credits/preview under post-credits
+                    // stinger suppression may end closer to the stinger.
+                    kind == MkvChapterReader.SegmentKind.CREDITS ||
+                        kind == MkvChapterReader.SegmentKind.PREVIEW ||
+                        it.endSecs <= durationSecs - 15.0
+                }
                 .filter { ext -> mkv.none { overlapSecs(ext.startSecs, ext.endSecs, it.startSecs, it.endSecs) > 1.0 } }
                 .minByOrNull { it.startSecs }
                 ?.let { MkvChapterReader.SkipSegment(kind, it.startSecs, it.endSecs, exact = false) }
         }
-        val combined = MkvChapterReader.combineRecapAndIntro(
-            pick(MkvChapterReader.SegmentKind.RECAP),
-            pick(MkvChapterReader.SegmentKind.INTRO),
+        val out = ArrayList<MkvChapterReader.SkipSegment>(MAX_SEGMENTS)
+        out.addAll(
+            MkvChapterReader.combineRecapAndIntro(
+                pick(MkvChapterReader.SegmentKind.RECAP),
+                pick(MkvChapterReader.SegmentKind.INTRO),
+            ),
         )
-        return combined.take(MAX_SEGMENTS)
+        // When a post-credits stinger suppresses Up Next, offer manual Skip Credits / Skip Preview
+        // instead of cutting across the stinger.
+        if (externalSegments.suppressUpNext) {
+            pick(MkvChapterReader.SegmentKind.CREDITS)?.let { out += it }
+            pick(MkvChapterReader.SegmentKind.PREVIEW)?.let { out += it }
+        }
+        return out.take(MAX_SEGMENTS)
+    }
+
+    /** Normalized chapter tick fractions (0.02..0.98, max 16, min 1.5% spacing) for Fore-Edge scrub bar. */
+    fun chapterTickFractions(durationSecs: Double): List<Double> {
+        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS) return emptyList()
+        val rawStarts = ArrayList<Double>(24)
+        for (ch in streamChapters) {
+            if (ch.startSecs > 0.0) rawStarts += ch.startSecs
+        }
+        for (ch in externalSegments.chapters) {
+            if (ch.startSecs > 0.0) rawStarts += ch.startSecs
+        }
+        if (rawStarts.isEmpty()) return emptyList()
+        rawStarts.sort()
+        val ticks = ArrayList<Double>(MAX_CHAPTER_TICKS)
+        var last = -1.0
+        for (s in rawStarts) {
+            val u = s / durationSecs
+            if (u < 0.02 || u > 0.98) continue
+            if (last >= 0.0 && (u - last) < 0.015) continue
+            ticks += round3(u)
+            last = u
+            if (ticks.size >= MAX_CHAPTER_TICKS) break
+        }
+        return ticks
     }
 
     /**
@@ -317,6 +399,16 @@ class PlaybackSeriesQueue(
         if (parsedSeasons.isNotEmpty()) {
             seasons.clear()
             seasons.addAll(parsedSeasons)
+            if (needsInitialSpineAnchor) {
+                needsInitialSpineAnchor = false
+                val matchedSeason = anchorSeasonForNative()
+                if (matchedSeason != null && matchedSeason != currentSeason) {
+                    if (loadedSeason == currentSeason) {
+                        loadedSeason = matchedSeason
+                    }
+                    currentSeason = matchedSeason
+                }
+            }
         }
         val activeSeason = detail.intOrNull("active_season")
         val eps = detail.optJSONArray("episodes")?.objects().orEmpty()
@@ -450,7 +542,7 @@ class PlaybackSeriesQueue(
         if (durKey == creditsCacheDur && segVersion == creditsCacheVersion) return
         creditsCacheDur = durKey
         creditsCacheVersion = segVersion
-        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS) {
+        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS || externalSegments.suppressUpNext) {
             creditsCacheExact = false
             creditsCacheWindowSecs = 0.0
             return
@@ -533,8 +625,26 @@ class PlaybackSeriesQueue(
         }
     }
 
-    fun buildContextFor(season: Int, episode: Int): PlayContext =
-        PlayContext.of(seriesId, seriesItem, season, episode).withOriginalLanguage(originalLanguage)
+    fun workIdForSeason(season: Int): Long? =
+        seasons.firstOrNull { it.optInt("season_number", -1) == season }
+            ?.longOrNull("work_id")
+            ?.takeIf { it > 0L }
+
+    fun seasonNameFor(season: Int): String? =
+        seasons.firstOrNull { it.optInt("season_number", -1) == season }
+            ?.str("name")
+
+    fun buildContextFor(season: Int, episode: Int): PlayContext {
+        val base = PlayContext.of(seriesId, seriesItem, season, episode).withOriginalLanguage(originalLanguage)
+        if (!isNativeWorkSeries) return base
+        val seasonObj = seasons.firstOrNull { it.optInt("season_number", -1) == season }
+        return WorkDetailAdapter.bindSpinePart(
+            base,
+            adaptedDetail = null,
+            seasonObjOverride = seasonObj,
+            seasonIsSpineIndex = true,
+        )
+    }
 
     /** Bounded set of art keys for active overlays so mega-seasons stay light on decode & GLRAM. */
     fun visibleArtPaths(
@@ -612,6 +722,11 @@ class PlaybackSeriesQueue(
             )
         }
 
+        val ticksArr = JSONArray()
+        for (u in chapterTickFractions(durationSecs)) {
+            ticksArr.put(u)
+        }
+
         return JSONObject()
             .put("active", true)
             .put("series_id", seriesId)
@@ -620,8 +735,9 @@ class PlaybackSeriesQueue(
             .put("current_season", currentSeason)
             .put("current_episode", currentEpisode)
             .put("episode_title", episodeTitle)
-            .put("credits_window_secs", if (suppressCredits) 0.0 else creditsWindowSecs(durationSecs))
-            .put("credits_exact", hasExactCreditsChapter(durationSecs))
+            .put("credits_window_secs", if (suppressCredits || externalSegments.suppressUpNext) 0.0 else creditsWindowSecs(durationSecs))
+            .put("credits_exact", !externalSegments.suppressUpNext && hasExactCreditsChapter(durationSecs))
+            .put("suppress_up_next", externalSegments.suppressUpNext)
             .put("ended", ended)
             .put("current_still_path", currentStillPath ?: JSONObject.NULL)
             .put("backdrop_path", backdropPath ?: JSONObject.NULL)
@@ -630,6 +746,7 @@ class PlaybackSeriesQueue(
             .put("episodes", episodesArr)
             .put("next_episode", nextObj)
             .put("segments", segmentsArr)
+            .put("ticks", ticksArr)
             .put("segments_settled", segmentsSettled)
             .put("seekable", seekable)
             .put("suppress_auto_skip", suppressAutoSkip)
@@ -651,6 +768,7 @@ class PlaybackSeriesQueue(
         private const val PRE_RESOLVE_WINDOW_SECS = 90.0
         private const val MAX_OVERLAY_ART_KEYS = 16
         private const val MAX_SEGMENTS = 4
+        private const val MAX_CHAPTER_TICKS = 16
 
         private fun round3(v: Double): Double = (v * 1000.0).roundToLong() / 1000.0
 

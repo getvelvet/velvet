@@ -60,8 +60,8 @@ pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_fo
 pub use target::{AnimeIds, ScrapeTarget};
 pub use v2::{
     Abi, AccountHash, CacheAnswer, DebridCaps, DebridFailure, FileSelector, HashPage, InventoryFile,
-    MAX_ACCOUNT_HASHES_PER_PAGE, MAX_INVENTORY_FILES, MeterSnapshot, OP_NAMES, SelectedFile, TorrentInventory,
-    canonical_info_hash,
+    MAX_ACCOUNT_HASHES_PER_PAGE, MAX_INVENTORY_FILES, MeterSnapshot, OP_NAMES, ScrapeHints, SelectedFile,
+    TorrentInventory, canonical_info_hash,
 };
 use v2::{CallContext, CallMode};
 pub use evidence::{ChangeEvidence, EvidenceFailure, EvidenceOp, EvidencePage, EvidencePageRequest};
@@ -354,6 +354,8 @@ struct LoadedPlugin {
     /// SHA-256 prefix of the component bytes (binds evidence handles to
     /// the exact build that minted them).
     digest: [u8; 8],
+    /// Host-verified built-in curation authority (never derived from guest `meta.id` alone).
+    trusted_curation: bool,
 }
 
 impl LoadedPlugin {
@@ -1184,18 +1186,29 @@ impl PluginHost {
         let episode = target.provider_episode().is_some()
             || target.relative_episode.is_some()
             || target.absolute_episode.is_some();
+        let is_anime_target = target.kind == MediaKind::Anime
+            || target.anime.anilist.is_some()
+            || target.anime.mal.is_some()
+            || target.anime.kitsu.is_some()
+            || target.anime.anidb.is_some();
         let builtin: Vec<Arc<LoadedPlugin>> = if self.builtin_scrapers_enabled() {
             self.inner
                 .scrapers
                 .iter()
-                .filter(|p| match &p.kind {
-                    // A v2 scraper is only called when one of its accepted
-                    // key kinds is in its query.
-                    PluginKind::ScraperV2(_, accepted) => {
-                        v2::query_has_accepted_key(&query_v2, accepted)
-                            || query_tmdb.as_ref().as_ref().is_some_and(|q| v2::query_has_accepted_key(q, accepted))
+                .filter(|p| {
+                    // Built-in anime-only scrapers never run on ordinary western Movies/TV.
+                    if (p.info.id == "nyaa" || p.info.id == "seadex") && !is_anime_target {
+                        return false;
                     }
-                    _ => true,
+                    match &p.kind {
+                        // A v2 scraper is only called when one of its accepted
+                        // key kinds is in its query.
+                        PluginKind::ScraperV2(_, accepted) => {
+                            v2::query_has_accepted_key(&query_v2, accepted)
+                                || query_tmdb.as_ref().as_ref().is_some_and(|q| v2::query_has_accepted_key(q, accepted))
+                        }
+                        _ => true,
+                    }
                 })
                 .cloned()
                 .collect()
@@ -1223,11 +1236,15 @@ impl PluginHost {
                         };
                         let inst = pre.instantiate_async(&mut store).await?;
                         let res = inst.velvet_provider_scraper_provider().call_scrape(&mut store, query).await?;
+                        let trusted_curation = plugin.trusted_curation;
                         Ok(res.map(|streams| {
                             streams
                                 .into_iter()
                                 .take(MAX_GUEST_LIST_ITEMS)
-                                .map(|raw| Scraped { tmdb_numbered, ..Scraped::torrent(v2::raw_stream_v1(raw, episode)) })
+                                .map(|raw| {
+                                    let (stream, hints) = v2::raw_stream_v1(trusted_curation, raw, episode);
+                                    Scraped { tmdb_numbered, hints: Some(hints), ..Scraped::torrent(stream) }
+                                })
                                 .collect::<Vec<_>>()
                         }))
                     }
@@ -1312,7 +1329,7 @@ impl PluginHost {
                         let mut tickets = tickets.lock().unwrap_or_else(|e| e.into_inner());
                         for link in links {
                             let ticket = tickets.mint(&addon, &link);
-                            out.push(Scraped { raw: link.raw, ticket: Some(ticket), tmdb_numbered });
+                            out.push(Scraped { raw: link.raw, ticket: Some(ticket), tmdb_numbered, hints: None });
                         }
                     }
                     out
@@ -1614,21 +1631,26 @@ struct Scraped {
     /// Found through a TMDb id at TMDb's own coordinates while the provider
     /// coordinates were remapped for IMDb: its files follow TMDb numbering.
     tmdb_numbered: bool,
+    /// Host-validated v2 scraper hints (curation, release group, sub langs).
+    hints: Option<ScrapeHints>,
 }
 
 impl Scraped {
     fn torrent(raw: wit_types::RawStream) -> Self {
-        Self { raw, ticket: None, tmdb_numbered: false }
+        Self { raw, ticket: None, tmdb_numbered: false, hints: None }
     }
 }
 
-/// [`PluginHost::scrape_all_target_numbered`]: the merged candidates, and
+/// [`PluginHost::scrape_all_target_numbered`]: the merged candidates,
 /// the info hashes only TMDb-numbered routes found (a `tmdb:` addon pair, or
-/// a v2 TMDb-coordinate query, while the target's coordinates are IMDb's).
+/// a v2 TMDb-coordinate query, while the target's coordinates are IMDb's), and
+/// canonical-hash-fused v2 scraper hints (`seadex` curation, release groups,
+/// subtitle languages).
 #[derive(Debug, Default)]
 pub struct ScrapeResult {
     pub candidates: Vec<StreamCandidate>,
     pub tmdb_numbered: Vec<String>,
+    pub hints: HashMap<String, ScrapeHints>,
 }
 
 /// `(provider id, elapsed ms, streams or error)` for one scraper or addon.
@@ -1662,9 +1684,11 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
         }
     }
     let mut out: Vec<StreamCandidate> = Vec::new();
+    let mut out_file_scoped: Vec<bool> = Vec::new();
     // Torrent (canonical hash) -> (found by a TMDb-numbered route, found by
     // any other route, the spellings it was found under).
     let mut numbering: HashMap<String, (bool, bool, Vec<String>)> = HashMap::new();
+    let mut fused_hints: HashMap<String, ScrapeHints> = HashMap::new();
     let mut index: HashMap<(String, Option<u32>), usize> = HashMap::new();
     for (plugin_id, elapsed_ms, outcome) in outcomes {
         tracing::debug!(
@@ -1711,19 +1735,48 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
                 continue;
             }
             let tmdb_numbered = scraped.tmdb_numbered;
-            let candidate = match scraped.ticket {
+            let hints = scraped.hints;
+            let mut candidate = match scraped.ticket {
                 Some(ticket) => ticket_candidate(&plugin_id, scraped.raw, &ticket),
                 None => match stream_candidate_from_wit(&plugin_id, scraped.raw) {
                     Some(candidate) => candidate,
                     None => continue,
                 },
             };
+            let incoming_file_scoped =
+                hints.as_ref().is_some_and(|h| h.size_is_file) && candidate.size_bytes > 0;
+            if let Some(ref h) = hints
+                && candidate.release_group.is_none()
+            {
+                candidate.release_group = h.release_group.clone();
+            }
             if let Some(hash) = &candidate.info_hash {
                 let torrent = canonical_info_hash(hash).unwrap_or_else(|| hash.clone());
-                let seen = numbering.entry(torrent).or_default();
+                let seen = numbering.entry(torrent.clone()).or_default();
                 if tmdb_numbered { seen.0 = true } else { seen.1 = true }
                 if !seen.2.contains(hash) {
                     seen.2.push(hash.clone());
+                }
+                if let Some(h) = hints {
+                    let entry = fused_hints.entry(torrent).or_default();
+                    let is_curation_source = h.curation.is_some();
+                    // Allowlisted curation (`best` beats `alt`) and SeaDex release group win.
+                    let incoming_best = h.curation.as_deref() == Some("best");
+                    let existing_best = entry.curation.as_deref() == Some("best");
+                    if incoming_best || (!existing_best && h.curation.is_some()) {
+                        entry.curation = h.curation.clone();
+                    }
+                    entry.dual_audio |= h.dual_audio;
+                    if let Some(group) = h.release_group
+                        && (entry.release_group.is_none() || is_curation_source)
+                    {
+                        entry.release_group = Some(group);
+                    }
+                    for lang in h.sub_langs {
+                        if entry.sub_langs.len() < 16 && !entry.sub_langs.contains(&lang) {
+                            entry.sub_langs.push(lang);
+                        }
+                    }
                 }
             }
             // Ticketed streams have neither a hash nor a URL: key them by id.
@@ -1739,18 +1792,64 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
                 Some(&i) => {
                     let existing = &mut out[i];
                     existing.seeders = existing.seeders.max(candidate.seeders);
-                    if existing.size_bytes == 0 {
+                    // Prefer positive file-scoped bytes over an earlier scraper's torrent/pack size
+                    // so `size_bytes` and `size_is_file` stay strictly synchronized per `(hash, file_idx)`.
+                    if incoming_file_scoped && !out_file_scoped[i] {
                         existing.size_bytes = candidate.size_bytes;
+                        out_file_scoped[i] = true;
+                    } else if existing.size_bytes == 0 && candidate.size_bytes > 0 {
+                        existing.size_bytes = candidate.size_bytes;
+                        out_file_scoped[i] = incoming_file_scoped;
                     }
                     existing.cached |= candidate.cached;
                     if existing.filename.is_none() {
                         existing.filename = candidate.filename;
                     }
+                    if (existing.release_group.is_none() || plugin_id == "seadex")
+                        && let Some(g) = candidate.release_group
+                    {
+                        existing.release_group = Some(g);
+                    }
                 }
                 None => {
                     index.insert(key, out.len());
                     out.push(candidate);
+                    out_file_scoped.push(incoming_file_scoped);
                 }
+            }
+        }
+    }
+    // Synchronize file-scoped sizes across canonical-hash spellings (hex / base32) per `(canon, file_idx)`,
+    // populate `size_is_file_indices` only for surviving file-scoped bytes, and propagate fused SeaDex `release_group`.
+    let mut best_file_size: HashMap<(String, Option<u32>), u64> = HashMap::new();
+    for (candidate, &file_scoped) in out.iter().zip(out_file_scoped.iter()) {
+        if file_scoped
+            && candidate.size_bytes > 0
+            && let Some(hash) = candidate.info_hash.as_deref()
+        {
+            let canon = canonical_info_hash(hash).unwrap_or_else(|| hash.to_string());
+            best_file_size.entry((canon, candidate.file_idx)).or_insert(candidate.size_bytes);
+        }
+    }
+    for (candidate, file_scoped) in out.iter_mut().zip(out_file_scoped.iter_mut()) {
+        if let Some(hash) = candidate.info_hash.as_deref() {
+            let canon = canonical_info_hash(hash).unwrap_or_else(|| hash.to_string());
+            if !*file_scoped
+                && let Some(&fs_bytes) = best_file_size.get(&(canon.clone(), candidate.file_idx))
+            {
+                candidate.size_bytes = fs_bytes;
+                *file_scoped = true;
+            }
+            if *file_scoped && candidate.size_bytes > 0 {
+                let entry = fused_hints.entry(canon.clone()).or_default();
+                if !entry.size_is_file_indices.contains(&candidate.file_idx) {
+                    entry.size_is_file_indices.push(candidate.file_idx);
+                }
+            }
+            if let Some(h) = fused_hints.get(&canon)
+                && candidate.release_group.is_none()
+            {
+                candidate.release_group = h.release_group.clone();
             }
         }
     }
@@ -1763,7 +1862,7 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
         .flat_map(|(_, _, spellings)| spellings)
         .collect();
     tmdb_numbered.sort();
-    ScrapeResult { candidates: out, tmdb_numbered }
+    ScrapeResult { candidates: out, tmdb_numbered, hints: fused_hints }
 }
 
 impl PluginHost {
@@ -2482,6 +2581,11 @@ impl Inner {
             .filter(|h| !h.is_empty() && h != "*" && !h.starts_with("*.*"))
             .collect();
 
+        let trusted_curation = path.file_name().and_then(|n| n.to_str()) == Some("seadex.component.wasm")
+            && meta.id == "seadex"
+            && allowed_hosts.len() == 1
+            && allowed_hosts[0] == "seadex.moe";
+
         Ok(LoadedPlugin {
             info: LoadedPluginInfo {
                 id: meta.id,
@@ -2495,6 +2599,7 @@ impl Inner {
             allowed_hosts: Arc::new(allowed_hosts),
             kind,
             digest,
+            trusted_curation,
         })
     }
 }
@@ -2654,6 +2759,8 @@ fn media_item_from_wit(item: wit_types::CatalogItem) -> MediaItem {
         palette: AdaptivePalette::default(),
         progress: None,
         up_next: None,
+        work_id: None,
+        airing: None,
     }
 }
 
@@ -2739,6 +2846,8 @@ fn ticket_candidate(addon_id: &str, raw: wit_types::RawStream, ticket: &str) -> 
         veto: 0,
         why: 0,
         provenance: None,
+        veto_line: None,
+        release_group: None,
     }
 }
 
@@ -2771,6 +2880,8 @@ fn stream_candidate_from_wit(plugin_id: &str, raw: wit_types::RawStream) -> Opti
         veto: 0,
         why: 0,
         provenance: None,
+        veto_line: None,
+        release_group: None,
     })
 }
 

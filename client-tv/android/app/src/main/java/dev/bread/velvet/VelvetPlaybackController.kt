@@ -74,6 +74,12 @@ class VelvetPlaybackController(
          * fresh start followed by Back does not wipe the saved resume point.
          */
         val protectedBookmarkSecs: Double = 0.0,
+        /** Brain `/api/v1/streams/play` correlation id for `POST /api/v1/playback/outcome`. */
+        val brainPlaybackId: String? = null,
+        /** Candidate info-hash for Goose v2 outcome reporting when `brainPlaybackId` is absent. */
+        val infoHash: String? = null,
+        /** Candidate file index inside a multi-file pack, when known. */
+        val fileIdx: Int? = null,
     ) {
         /**
          * Cumulative seconds jumped forward via Skip Intro / Skip Recap in this session.
@@ -114,6 +120,13 @@ class VelvetPlaybackController(
         )
 
         fun onPlaybackError(mode: Mode, message: String)
+
+        fun onPlaybackError(
+            mode: Mode,
+            message: String,
+            @Suppress("UNUSED_PARAMETER") failedSession: Session?,
+            @Suppress("UNUSED_PARAMETER") errorCode: Int,
+        ) = onPlaybackError(mode, message)
 
         /**
          * True when a feature error can immediately retry another candidate without leaving
@@ -273,18 +286,19 @@ class VelvetPlaybackController(
             Log.w(TAG, "Playback error ${error.errorCodeName}", error)
             if (retryWithoutVolumeLeveling(error)) return
             val failedMode = mode
+            val failedSession = session
             // A trailer failing says nothing about the feature, so only features are kept.
             if (failedMode == Mode.MEDIA) {
                 telemetry.onError(PlaybackErrors.describe(error.errorCodeName, error.message, error.cause?.message))
                 logMediaState("playback_error", "error_code" to error.errorCodeName)
                 if (listener.canFallbackFromMediaError()) {
                     holdMediaForFallback()
-                    listener.onPlaybackError(failedMode, error.errorCodeName)
+                    listener.onPlaybackError(failedMode, error.errorCodeName, failedSession, error.errorCode)
                     return
                 }
             }
             close(ended = false)
-            listener.onPlaybackError(failedMode, error.errorCodeName)
+            listener.onPlaybackError(failedMode, error.errorCodeName, failedSession, error.errorCode)
         }
     }
 
@@ -877,13 +891,35 @@ class VelvetPlaybackController(
         val originalLang = session?.context?.originalLanguage
         val preferredLangs = audioLang.preferredLanguages(localeLang, originalLang).toList()
         val fallbackLangs = AudioLanguagePref.DEVICE_DEFAULT.preferredLanguages(localeLang).toList()
-        val chosenIdx = TrackCatalog.pickBestDefaultAudioIndex(
-            tracks = inputs,
-            preferredLangs = preferredLangs,
-            audioOutput = audioOutput,
-            preferContainerDefaultOnNoMatch = audioLang == AudioLanguagePref.ORIGINAL,
-            fallbackLangs = fallbackLangs,
-        ) ?: return
+        val isAnime = session?.context?.let {
+            it.kind == "anime" || it.mediaId.startsWith("anime:") || it.mediaId.startsWith("al:") || it.mediaId.startsWith("work:")
+        } == true
+        val chosenIdx = if (isAnime && (audioLang == AudioLanguagePref.ORIGINAL || audioLang == AudioLanguagePref.DEVICE_DEFAULT)) {
+            val mode = if (audioLang == AudioLanguagePref.ORIGINAL) "sub" else "dub"
+            val prefAudio = fallbackLangs.firstOrNull() ?: "en"
+            TrackCatalog.pickAnimeTracks(
+                mode = mode,
+                originalLang = originalLang ?: "ja",
+                preferredAudioLang = prefAudio,
+                preferredSubLang = prefAudio,
+                audioTracks = inputs,
+                subtitleTracks = emptyList(),
+            ).audioIndex ?: TrackCatalog.pickBestDefaultAudioIndex(
+                tracks = inputs,
+                preferredLangs = preferredLangs,
+                audioOutput = audioOutput,
+                preferContainerDefaultOnNoMatch = audioLang == AudioLanguagePref.ORIGINAL,
+                fallbackLangs = fallbackLangs,
+            )
+        } else {
+            TrackCatalog.pickBestDefaultAudioIndex(
+                tracks = inputs,
+                preferredLangs = preferredLangs,
+                audioOutput = audioOutput,
+                preferContainerDefaultOnNoMatch = audioLang == AudioLanguagePref.ORIGINAL,
+                fallbackLangs = fallbackLangs,
+            )
+        } ?: return
         val (_, group, tIdx) = supported[chosenIdx]
         if (!group.isTrackSelected(tIdx)) {
             p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
@@ -963,10 +999,51 @@ class VelvetPlaybackController(
             toSubtitleInput(gIdx, group, tIdx, idx + 1)
         }
         val preferredLangs = subtitleLang.preferredLanguages(Locale.getDefault().language).toList()
+        val isAnime = session?.context?.let {
+            it.kind == "anime" || it.mediaId.startsWith("anime:") || it.mediaId.startsWith("al:") || it.mediaId.startsWith("work:")
+        } == true
 
         val chosenIdx = when (subtitleDefaultMode) {
             SubtitleDefaultMode.FORCED_ONLY -> TrackCatalog.pickBestForcedSubtitleIndex(inputs, preferredLangs)
-            SubtitleDefaultMode.ON -> TrackCatalog.pickBestDefaultSubtitleIndex(inputs, preferredLangs)
+            SubtitleDefaultMode.ON -> {
+                if (isAnime && (audioLang == AudioLanguagePref.ORIGINAL || audioLang == AudioLanguagePref.DEVICE_DEFAULT)) {
+                    val prefSub = preferredLangs.firstOrNull() ?: "en"
+                    val origLang = session?.context?.originalLanguage ?: "ja"
+                    // Only apply dub/signs-only subtitle mode when the selected audio track is
+                    // positively identified as a non-original preferred-language dub. Untagged /
+                    // `und` audio defaults to `"sub"` so full-dialogue subtitles stay enabled.
+                    val selectedAudioLang = tracks.groups
+                        .asSequence()
+                        .filter { it.type == C.TRACK_TYPE_AUDIO }
+                        .flatMap { group ->
+                            (0 until group.length)
+                                .asSequence()
+                                .filter { group.isTrackSelected(it) }
+                                .map { group.getTrackFormat(it) }
+                        }
+                        .mapNotNull { fmt -> TrackCatalog.effectiveLanguage(fmt.language, fmt.label) }
+                        .firstOrNull()
+                    val isPositiveDub = selectedAudioLang != null &&
+                        TrackCatalog.matchesLanguage(selectedAudioLang, prefSub) &&
+                        !TrackCatalog.matchesLanguage(selectedAudioLang, origLang)
+                    val mode = if (isPositiveDub) "dub" else "sub"
+                    val animePick = TrackCatalog.pickAnimeTracks(
+                        mode = mode,
+                        originalLang = origLang,
+                        preferredAudioLang = prefSub,
+                        preferredSubLang = prefSub,
+                        audioTracks = emptyList(),
+                        subtitleTracks = inputs,
+                    ).subtitleIndex
+                    if (animePick != null || mode == "dub") {
+                        animePick
+                    } else {
+                        TrackCatalog.pickBestDefaultSubtitleIndex(inputs, preferredLangs)
+                    }
+                } else {
+                    TrackCatalog.pickBestDefaultSubtitleIndex(inputs, preferredLangs)
+                }
+            }
             SubtitleDefaultMode.OFF -> null
         }
 

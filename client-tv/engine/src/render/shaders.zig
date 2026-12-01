@@ -393,6 +393,10 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\uniform float uThin;
     \\uniform vec4 uSkipSpan0; // (start0, end0, start1, end1) normalized 0..1
     \\uniform vec4 uSkipSpan1; // (start2, end2, start3, end3) normalized 0..1
+    \\uniform vec4 uTick0;     // normalized chapter ticks 0..3 (0 = unused)
+    \\uniform vec4 uTick1;     // normalized chapter ticks 4..7
+    \\uniform vec4 uTick2;     // normalized chapter ticks 8..11
+    \\uniform vec4 uTick3;     // normalized chapter ticks 12..15
     \\
     \\out vec4 fragColor;
     \\
@@ -406,6 +410,25 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\float spanMask(float u, float s, float e, float aa) {
     \\    if (e <= s) return 0.0;
     \\    return smoothstep(s - aa, s + aa, u) * (1.0 - smoothstep(e - aa, e + aa, u));
+    \\}
+    \\
+    \\float tickHit(float px, float py, float cy, float padX, float trackW, float halfH, float fillX, float focused, float u) {
+    \\    if (u < 0.015 || u > 0.985) return 0.0;
+    \\    float tx = padX + trackW * u;
+    \\    if (focused > 0.5 && abs(tx - fillX) < 12.0) return 0.0;
+    \\    float dx = abs(px - tx);
+    \\    float dy = abs(py - cy);
+    \\    float mx = 1.0 - smoothstep(0.6, 1.35, dx);
+    \\    float my = 1.0 - smoothstep(halfH - 0.6, halfH + 0.5, dy);
+    \\    return mx * my;
+    \\}
+    \\
+    \\float tickGroup(vec4 g, float px, float py, float cy, float padX, float trackW, float halfH, float fillX, float focused) {
+    \\    float m = tickHit(px, py, cy, padX, trackW, halfH, fillX, focused, g.x);
+    \\    m = max(m, tickHit(px, py, cy, padX, trackW, halfH, fillX, focused, g.y));
+    \\    m = max(m, tickHit(px, py, cy, padX, trackW, halfH, fillX, focused, g.z));
+    \\    m = max(m, tickHit(px, py, cy, padX, trackW, halfH, fillX, focused, g.w));
+    \\    return m;
     \\}
     \\
     \\void main() {
@@ -436,7 +459,20 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\        col.a = trackMask * 0.96;
     \\    }
     \\    if (uThin < 0.5) {
-    \\        float dThumb = length(vLocalPx - vec2(padX + fillW, cy));
+    \\        float fillX = padX + fillW;
+    \\        float tickHalfH = mix(3.5, 5.0, uFocused);
+    \\        float tm = tickGroup(uTick0, vLocalPx.x, vLocalPx.y, cy, padX, trackW, tickHalfH, fillX, uFocused);
+    \\        tm = max(tm, tickGroup(uTick1, vLocalPx.x, vLocalPx.y, cy, padX, trackW, tickHalfH, fillX, uFocused));
+    \\        tm = max(tm, tickGroup(uTick2, vLocalPx.x, vLocalPx.y, cy, padX, trackW, tickHalfH, fillX, uFocused));
+    \\        tm = max(tm, tickGroup(uTick3, vLocalPx.x, vLocalPx.y, cy, padX, trackW, tickHalfH, fillX, uFocused));
+    \\        if (tm > 0.001) {
+    \\            bool behind = (vLocalPx.x <= fillX);
+    \\            vec3 tickCol = behind ? uAccentRgb : INK;
+    \\            float tickAlpha = tm * (behind ? 0.88 : 0.36);
+    \\            col.rgb = mix(col.rgb, tickCol, clamp(tickAlpha * 1.4, 0.0, 1.0));
+    \\            col.a = max(col.a, tickAlpha);
+    \\        }
+    \\        float dThumb = length(vLocalPx - vec2(fillX, cy));
     \\        float halo = (1.0 - smoothstep(10.0, 18.5, dThumb)) * 0.42 * uFocused;
     \\        float thumbMask = (1.0 - smoothstep(8.8, 10.4, dThumb)) * uFocused;
     \\        col.rgb = mix(col.rgb, uAccentRgb, halo);

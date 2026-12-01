@@ -34,14 +34,31 @@ object MkvChapterReader {
         constructor(startSecs: Double, titles: List<String>) : this(startSecs, null, titles, 0, false, true)
     }
 
-    /** Wire values match the Brain's `segments[].kind` and the engine's queue JSON. */
+    /** Wire values match the Brain's `segments[].kind` / `timeline[].kind` and the engine's queue JSON. */
     enum class SegmentKind(val wire: String) {
         RECAP("recap"),
-        INTRO("intro");
+        INTRO("intro"),
+        CREDITS("credits"),
+        PREVIEW("preview");
 
         companion object {
+            /** Legacy `segments[]` and `skip_undo_kind` parser: only `recap` and `intro`. */
             fun fromWire(raw: String?): SegmentKind? =
-                entries.firstOrNull { it.wire.equals(raw?.trim(), ignoreCase = true) }
+                when (raw?.trim()?.lowercase(Locale.ROOT)) {
+                    "recap" -> RECAP
+                    "intro" -> INTRO
+                    else -> null
+                }
+
+            /** Foundation 3A `timeline[]` parser: accepts opening, ending/credits, preview, and recap. */
+            fun fromTimelineWire(raw: String?): SegmentKind? =
+                when (raw?.trim()?.lowercase(Locale.ROOT)) {
+                    "recap" -> RECAP
+                    "intro", "opening", "op" -> INTRO
+                    "credits", "outro", "ending", "ed" -> CREDITS
+                    "preview", "next_episode_preview" -> PREVIEW
+                    else -> null
+                }
         }
     }
 
@@ -264,12 +281,19 @@ object MkvChapterReader {
         return null
     }
 
-    private fun maxLengthFor(kind: SegmentKind): Double =
-        if (kind == SegmentKind.INTRO) MAX_INTRO_SECS else MAX_RECAP_SECS
+    private fun maxLengthFor(kind: SegmentKind): Double = when (kind) {
+        SegmentKind.INTRO -> MAX_INTRO_SECS
+        SegmentKind.RECAP -> MAX_RECAP_SECS
+        SegmentKind.CREDITS -> 300.0
+        SegmentKind.PREVIEW -> 120.0
+    }
 
     /** Latest allowed start for a [kind] segment in an episode of [durationSecs]. */
-    internal fun maxStartFor(kind: SegmentKind, durationSecs: Double): Double =
-        if (kind == SegmentKind.INTRO) minOf(0.35 * durationSecs, 900.0) else minOf(0.25 * durationSecs, 480.0)
+    internal fun maxStartFor(kind: SegmentKind, durationSecs: Double): Double = when (kind) {
+        SegmentKind.INTRO -> minOf(0.35 * durationSecs, 900.0)
+        SegmentKind.RECAP -> minOf(0.25 * durationSecs, 480.0)
+        SegmentKind.CREDITS, SegmentKind.PREVIEW -> durationSecs - 5.0
+    }
 
     /** True when a [kind] span of [startSecs, endSecs) passes the shared length/start bounds. */
     internal fun withinSegmentBounds(kind: SegmentKind, startSecs: Double, endSecs: Double, durationSecs: Double): Boolean {

@@ -59,15 +59,29 @@ RUN <<'EOF'
 set -euo pipefail
 mkdir -p /out
 shopt -s nullglob
+SHIPPED_PLUGINS=(tmdb trakt anilist torrentio comet torz seadex nyaa premiumize realdebrid)
 prebuilt=(plugins/dist/*.component.wasm)
+
+all_shipped_present() {
+  local p f magic
+  for p in "${SHIPPED_PLUGINS[@]}"; do
+    f="plugins/dist/$p.component.wasm"
+    [[ -s "$f" ]] || return 1
+    magic="$(od -An -tx1 -N4 "$f" | tr -d ' \n')"
+    [[ "$magic" == "0061736d" ]] || return 1
+    if command -v wasm-tools >/dev/null 2>&1; then
+      wasm-tools validate "$f" >/dev/null 2>&1 || return 1
+    fi
+  done
+}
 
 case "$VELVET_PLUGINS" in
   none)
     echo "VELVET_PLUGINS=none: shipping without provider plugins"
     exit 0 ;;
   prebuilt)
-    if (( ${#prebuilt[@]} == 0 )); then
-      echo "error: VELVET_PLUGINS=prebuilt but plugins/dist/*.component.wasm is empty." >&2
+    if ! all_shipped_present; then
+      echo "error: VELVET_PLUGINS=prebuilt but plugins/dist/ is missing one or more shipped plugins (${SHIPPED_PLUGINS[*]})." >&2
       echo "       Run ./plugins/build.sh first, or use --build-arg VELVET_PLUGINS=auto." >&2
       exit 1
     fi ;;
@@ -77,9 +91,11 @@ case "$VELVET_PLUGINS" in
     exit 1 ;;
 esac
 
-if [[ "$VELVET_PLUGINS" != build && ${#prebuilt[@]} -gt 0 ]]; then
-  echo "Using ${#prebuilt[@]} prebuilt plugin component(s) from plugins/dist/"
-  cp "${prebuilt[@]}" /out/
+if [[ "$VELVET_PLUGINS" != build ]] && all_shipped_present; then
+  echo "Using ${#SHIPPED_PLUGINS[@]} prebuilt plugin component(s) from plugins/dist/"
+  for p in "${SHIPPED_PLUGINS[@]}"; do
+    cp "plugins/dist/$p.component.wasm" /out/
+  done
   exit 0
 fi
 
@@ -154,7 +170,7 @@ wasm-tools --version
 wit-bindgen --version
 
 # Shipping plugins only; the sandbox test fixtures stay out of the image.
-VELVET_PLUGIN_DIST=/out ./plugins/build.sh tmdb trakt torrentio comet torz premiumize realdebrid
+VELVET_PLUGIN_DIST=/out ./plugins/build.sh "${SHIPPED_PLUGINS[@]}"
 EOF
 
 # -----------------------------------------------------------------------------

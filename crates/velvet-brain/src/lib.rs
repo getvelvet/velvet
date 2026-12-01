@@ -1,3 +1,4 @@
+pub mod anime;
 pub mod cli;
 pub mod config;
 pub mod demo;
@@ -86,6 +87,11 @@ pub struct BrainState {
     /// Keys of background jobs in flight (feed refreshes, still prewarms) so
     /// repeated requests never stack duplicate work.
     background_jobs: Mutex<HashSet<String>>,
+    /// Per-state AniList request pacer (24 req/min + Retry-After backoff).
+    pub(crate) anilist_limiter: Mutex<crate::anime::AniListLimiter>,
+    /// Single-flight in-progress anime hydration/lens jobs with waiter notification
+    /// (always cleaned up via RAII Drop guard so HTTP cancellation never leaks locks).
+    pub(crate) single_flight: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// LAN URL resolved at startup and again once the listener is bound
     /// (the UDP routing probe is not free, so it never runs per request).
     lan_url: RwLock<String>,
@@ -338,6 +344,8 @@ impl BrainState {
             palette_cache: Mutex::new(HashMap::new()),
             pending_artwork: Mutex::new(HashMap::new()),
             background_jobs: Mutex::new(HashSet::new()),
+            anilist_limiter: Mutex::new(crate::anime::AniListLimiter::new()),
+            single_flight: Mutex::new(HashMap::new()),
             lan_url: RwLock::new(lan_url),
             catalog_warm: AtomicBool::new(false),
             feed_pages: Mutex::new(HashMap::new()),
@@ -1331,12 +1339,51 @@ impl BrainState {
         let mut original_language: Option<String> = None;
         let mut movie_runtime_mins = None;
 
+        // Reject conflicting episode vs unit coordinates before scraping or ranking.
+        if let (Some(ep), Some(u)) = (request.episode, request.unit)
+            && u > 0
+            && u32::from(ep) != u
+        {
+            anyhow::bail!("conflicting episode ({ep}) and unit ({u})");
+        }
+        // Only honour native work_id/unit overrides for native `al:` / `work:` IDs (never
+        // override multi-season legacy `anime:<tmdb>` coordinates).
+        let is_native_media_id =
+            parse_work_id(&request.media_id).is_some() || parse_anilist_id(&request.media_id).is_some();
+        let native_work_id = if is_native_media_id {
+            request
+                .work_id
+                .filter(|&id| id > 0)
+                .or_else(|| parse_work_id(&request.media_id))
+        } else {
+            None
+        };
+        let native_anilist_id = parse_anilist_id(&request.media_id);
+        let is_native_anime = is_native_media_id && (native_work_id.is_some() || native_anilist_id.is_some());
+        if is_native_anime {
+            if let Some(u) = request.unit.filter(|&u| u > 0) {
+                if request.episode.is_none() {
+                    request.episode = u16::try_from(u).ok();
+                }
+                if request.season.is_none() && request.kind != MediaKind::Movie {
+                    request.season = Some(1);
+                }
+            }
+        } else {
+            // Legacy `anime:<tmdb>` / `series:<tmdb>` uses `(season, episode)`, not `unit`.
+            request.unit = None;
+        }
+
         // Scrapers (Torrentio, Comet, Torz) resolve by IMDb ID. Catalog feed items #4..20
         // don't include IMDb IDs until details are fetched, so hydrate on demand and cache.
         // Only the ids are needed here: artwork materialization for the
         // hydrated item continues in the background instead of delaying scrapes.
-        if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty() {
-            let tmdb_hint = request.ids.tmdb;
+        // Native `al:<id>` / `work:<id>` requests without TMDb never need TMDb hydration.
+        let tmdb_for_hydrate = request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id));
+        if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && (!is_native_anime || tmdb_for_hydrate.is_some())
+        {
+            let tmdb_hint = tmdb_for_hydrate;
             if let Some(item) = self
                 .hydrate_media_item_ids_first(&request.media_id, request.kind, tmdb_hint)
                 .await
@@ -1369,7 +1416,7 @@ impl BrainState {
                     request.ids.tmdb = alias_tmdb;
                 }
             }
-            if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty() && !is_native_anime {
                 tracing::warn!(
                     media_id = %request.media_id,
                     tmdb_id = ?request.ids.tmdb,
@@ -1398,36 +1445,80 @@ impl BrainState {
         let has_scrapers = (self.plugins.builtin_scrapers_enabled()
             && self.plugins.builtin_scraper_count() > 0)
             || self.plugins.active_addon_count() > 0;
-        let (scrape_season, scrape_episode, remapped_from) = match (request.season, request.episode)
-        {
-            (Some(s), Some(e)) if request.kind != MediaKind::Movie && has_scrapers => {
-                let tmdb_id = request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id));
-                let mapped = episode_map::resolve_episode(
-                    self,
-                    request.ids.imdb.as_deref(),
-                    tmdb_id,
-                    s,
-                    e,
-                )
-                .await;
-                let orig = mapped.remapped.then_some((s, e));
-                (Some(mapped.season), Some(mapped.episode), orig)
+        let is_native_work = native_work_id.is_some() || native_anilist_id.is_some();
+        let (scrape_season, scrape_episode, remapped_from) = if is_native_work {
+            if request.kind == MediaKind::Movie {
+                (None, None, None)
+            } else {
+                let ep = request
+                    .episode
+                    .or_else(|| request.unit.filter(|&u| u > 0).and_then(|u| u16::try_from(u).ok()));
+                (ep.map(|_| 1), ep, None)
             }
-            (s, e) => (s, e, None),
+        } else {
+            match (request.season, request.episode) {
+                (Some(s), Some(e)) if request.kind != MediaKind::Movie && has_scrapers => {
+                    let tmdb_id = request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id));
+                    let mapped = episode_map::resolve_episode(
+                        self,
+                        request.ids.imdb.as_deref(),
+                        tmdb_id,
+                        s,
+                        e,
+                    )
+                    .await;
+                    let orig = mapped.remapped.then_some((s, e));
+                    (Some(mapped.season), Some(mapped.episode), orig)
+                }
+                (s, e) => (s, e, None),
+            }
         };
-        // Anime ids and the work-relative episode come from the request's own
-        // TMDb coordinates; `tt`/`tmdb` ids use the (possibly remapped) ones.
+        // Anime ids and the work-relative episode come from native `work_id` /
+        // `al:<id>` first, falling back to the request's TMDb coordinates.
         let anime = if has_scrapers {
-            scrape_target::anime_coordinates(
+            scrape_target::anime_coordinates_native(
                 &self.db,
+                native_work_id,
+                native_anilist_id,
                 request.kind,
                 request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id)),
                 request.season,
                 request.episode,
+                request.unit,
             )
             .await
         } else {
             scrape_target::AnimeCoordinates::default()
+        };
+        // If the client didn't pass an explicit audio_mode, inherit any per-work/franchise
+        // preference stored in Turso (`POST /api/v1/works/{work_id}/prefs`).
+        if request.audio_mode.is_none()
+            && let Some(wid) = anime.work_id
+        {
+            let root_id = self
+                .db
+                .franchise_spine(wid)
+                .await
+                .ok()
+                .and_then(|sp| sp.entries.first().map(|e| e.work.work_id))
+                .unwrap_or(wid);
+            if let Some(stored_mode) = crate::anime::get_work_audio_mode_opt(self, root_id).await {
+                request.audio_mode = Some(stored_mode);
+            }
+        }
+        let active_pin = if let Some(wid) = anime.work_id {
+            self.db
+                .print_pin(wid, velvet_proto::works::WatchCut::Default)
+                .await
+                .ok()
+                .map(|inv| {
+                    let spec = inv.pin.spec;
+                    let canon = velvet_plugins::canonical_info_hash(&spec.info_hash)
+                        .unwrap_or(spec.info_hash);
+                    (canon, spec.release_group)
+                })
+        } else {
+            None
         };
         // The TMDb id the anime coordinates came from scrapes too, even when
         // only the media id carried it.
@@ -1448,6 +1539,7 @@ impl BrainState {
         );
         let scraped = self.plugins.scrape_all_target_numbered(&primary).await;
         let mut candidates = scraped.candidates;
+        let mut scrape_hints = scraped.hints;
         // Torrents only TMDb-numbered routes found (a `tmdb:` addon pair at
         // TMDb's coordinates) are played at TMDb's numbering.
         // Every hash this scrape found is decided again: a mark from an
@@ -1473,7 +1565,9 @@ impl BrainState {
                 orig_episode = orig_e,
                 "remapped scrape returned 0 candidates; falling back to original TMDb episode"
             );
-            candidates = self.plugins.scrape_all_target(&retry).await;
+            let retried = self.plugins.scrape_all_target_numbered(&retry).await;
+            candidates = retried.candidates;
+            scrape_hints.extend(retried.hints);
             // Their files are numbered like TMDb: a play of them must not be
             // remapped to IMDb's coordinates.
             for hash in candidates.iter().filter_map(|c| c.info_hash.as_deref()) {
@@ -1536,13 +1630,15 @@ impl BrainState {
                     }
                 }
             };
-            self.rank_with_goose_v2(
+            self.rank_with_goose_v2_signals(
                 candidates,
                 &request,
                 &device,
                 original_language.as_deref(),
                 duration,
                 (scrape_season, scrape_episode),
+                &scrape_hints,
+                active_pin.as_ref(),
             )
             .await
         };
@@ -1564,7 +1660,32 @@ impl BrainState {
     /// identity, language and track fit, legacy containers, stored container
     /// facts and this device model's playback outcomes. Nothing re-sorts the
     /// list afterwards, so the kernel's order is final.
+    #[allow(dead_code)]
     async fn rank_with_goose_v2(
+        &self,
+        candidates: Vec<StreamCandidate>,
+        request: &StreamResolveRequest,
+        device: &DeviceProfile,
+        original_language: Option<&str>,
+        duration: (u32, bool),
+        scrape_ep: (Option<u16>, Option<u16>),
+    ) -> Vec<StreamCandidate> {
+        let empty = HashMap::new();
+        self.rank_with_goose_v2_signals(
+            candidates,
+            request,
+            device,
+            original_language,
+            duration,
+            scrape_ep,
+            &empty,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rank_with_goose_v2_signals(
         &self,
         mut candidates: Vec<StreamCandidate>,
         request: &StreamResolveRequest,
@@ -1572,8 +1693,13 @@ impl BrainState {
         original_language: Option<&str>,
         (duration_secs, duration_trusted): (u32, bool),
         (scrape_season, scrape_episode): (Option<u16>, Option<u16>),
+        scrape_hints: &HashMap<String, velvet_plugins::ScrapeHints>,
+        active_pin: Option<&(String, Option<String>)>,
     ) -> Vec<StreamCandidate> {
-        use velvet_ranker::{AudioMode, CandidateSignals, DeviceCaps, Domain, IdentityTier, OutcomeSignal, RoomPrefs};
+        use velvet_ranker::{
+            AudioMode, CandidateSignals, CurationTier, DeviceCaps, Domain, IdentityTier,
+            OutcomeSignal, RoomPrefs,
+        };
         let kind = request.kind;
         let mut exact_movie = false;
         if kind == MediaKind::Movie {
@@ -1601,10 +1727,21 @@ impl BrainState {
                 .or(request.preferred_audio_lang.as_deref()),
         )
         .unwrap_or_else(|| "en".to_string());
-        let audio_mode = match kind {
-            MediaKind::Anime if audio_lang.is_some() && audio_lang != native_lang => AudioMode::Dub,
-            MediaKind::Anime => AudioMode::Sub,
-            _ => AudioMode::Original,
+        let audio_mode = match request
+            .audio_mode
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("sub") => AudioMode::Sub,
+            Some("dub") => AudioMode::Dub,
+            Some("dual" | "dual_preferred") => AudioMode::DualPreferred,
+            Some("original") => AudioMode::Original,
+            _ => match kind {
+                MediaKind::Anime if audio_lang.is_some() && audio_lang != native_lang => AudioMode::Dub,
+                MediaKind::Anime => AudioMode::Sub,
+                _ => AudioMode::Original,
+            },
         };
         let room = RoomPrefs {
             domain: match kind {
@@ -1705,20 +1842,40 @@ impl BrainState {
                     MediaKind::Anime => t.has_target_sub || t.has_target_audio,
                     _ => t.has_target_audio,
                 });
+                let canon_hash = c
+                    .info_hash
+                    .as_deref()
+                    .and_then(velvet_plugins::canonical_info_hash);
+                let hint = canon_hash.as_deref().and_then(|h| scrape_hints.get(h));
+                let curation = match hint.and_then(|h| h.curation.as_deref()) {
+                    Some("best") => CurationTier::Best,
+                    Some("alt") => CurationTier::Alt,
+                    _ => CurationTier::None,
+                };
+                let pin_lineage_match = active_pin.is_some_and(|(pin_hash, pin_group)| {
+                    canon_hash.as_deref() == Some(pin_hash.as_str())
+                        || match (pin_group.as_deref(), c.release_group.as_deref()) {
+                            (Some(pg), Some(cg)) => pg.eq_ignore_ascii_case(cg),
+                            _ => false,
+                        }
+                });
+                let size_trusted = c.size_bytes > 0
+                    && (hint.is_some_and(|h| h.size_is_file_for(c.file_idx))
+                        || kind == MediaKind::Movie
+                        || (c.file_idx.is_some()
+                            && episode_markers(c.filename.as_deref().unwrap_or(&c.raw_title)).len() <= 1));
                 CandidateSignals {
                     identity,
                     // Verified tracks outrank the release-name language guess.
                     lang_fit: if verified_tracks { 3 } else if foreign { 0 } else { 2 },
+                    curation,
+                    pin_lineage_match,
                     legacy_container: is_legacy_release(&c.raw_title, c.filename.as_deref()),
                     // A series size describes one file only with an explicit index
                     // and a single-episode name; packs never vouch for a bitrate.
-                    size_trusted: c.size_bytes > 0
-                        && (kind == MediaKind::Movie
-                            || (c.file_idx.is_some()
-                                && episode_markers(c.filename.as_deref().unwrap_or(&c.raw_title)).len() <= 1)),
+                    size_trusted,
                     outcome,
                     truth,
-                    ..CandidateSignals::default()
                 }
             })
             .collect();
@@ -2655,8 +2812,23 @@ fn generate_device_token() -> String {
 }
 
 fn parse_tmdb_id(media_id: &str) -> Option<u64> {
-    let (_, raw) = media_id.rsplit_once(':')?;
+    let (prefix, raw) = media_id.rsplit_once(':')?;
+    if !matches!(prefix, "movie" | "series" | "anime" | "tv" | "show") {
+        return None;
+    }
     raw.parse::<u64>().ok().filter(|&id| id > 0)
+}
+
+pub(crate) fn parse_anilist_id(media_id: &str) -> Option<u64> {
+    let raw = media_id
+        .strip_prefix("al:")
+        .or_else(|| media_id.strip_prefix("anilist:"))?;
+    raw.parse::<u64>().ok().filter(|&id| id > 0)
+}
+
+pub(crate) fn parse_work_id(media_id: &str) -> Option<i64> {
+    let raw = media_id.strip_prefix("work:")?;
+    raw.parse::<i64>().ok().filter(|&id| id > 0)
 }
 
 fn brain_artwork_path(variant: ArtworkVariant, sha256: &str) -> String {
@@ -2734,6 +2906,8 @@ mod tests {
             veto: 0,
             why: 0,
             provenance: None,
+            veto_line: None,
+            release_group: None,
         }
     }
 
@@ -2905,6 +3079,8 @@ mod tests {
             palette: AdaptivePalette::default(),
             progress: None,
             up_next: None,
+            work_id: None,
+            airing: None,
         }
     }
 
@@ -2955,6 +3131,9 @@ mod tests {
             preferred_audio_lang: None,
             preferred_subtitle_lang: None,
             original_language: None,
+            work_id: None,
+            unit: None,
+            audio_mode: None,
         }
     }
 
@@ -3153,6 +3332,9 @@ mod tests {
                     preferred_audio_lang: None,
                     preferred_subtitle_lang: None,
                     original_language: None,
+                    work_id: None,
+                    unit: None,
+                    audio_mode: None,
                 })
                 .await
                 .unwrap();

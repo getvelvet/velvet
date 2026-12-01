@@ -38,13 +38,23 @@ class SkipSegmentsProtocolTest {
         assertEquals("recap", overlay.skipUndoKind)
         assertEquals(4, overlay.skipUndoSeq)
         assertEquals(2, overlay.skipConsumedMask)
-        val plain = EngineCommand.parse(
-            """{"cmd":"playback_overlay_state","tray_open":true,"up_next_visible":false,"post_episode_active":false,"skip_undo_kind":"credits"}""",
+        val credits = EngineCommand.parse(
+            """{"cmd":"playback_overlay_state","tray_open":true,"up_next_visible":false,"post_episode_active":false,"skip_undo_kind":"credits","skip_undo_seq":5}""",
         ) as EngineCommand.PlaybackOverlayState
-        assertFalse(plain.skipVisible)
-        assertNull(plain.skipUndoKind) // unknown kinds are dropped
-        assertEquals(0, plain.skipUndoSeq)
-        assertEquals(0, plain.skipConsumedMask)
+        assertFalse(credits.skipVisible)
+        assertEquals("credits", credits.skipUndoKind)
+        assertEquals(5, credits.skipUndoSeq)
+        val preview = EngineCommand.parse(
+            """{"cmd":"playback_overlay_state","tray_open":false,"up_next_visible":false,"post_episode_active":false,"skip_undo_kind":"preview","skip_undo_seq":6}""",
+        ) as EngineCommand.PlaybackOverlayState
+        assertEquals("preview", preview.skipUndoKind)
+        val unknown = EngineCommand.parse(
+            """{"cmd":"playback_overlay_state","tray_open":true,"up_next_visible":false,"post_episode_active":false,"skip_undo_kind":"bogus"}""",
+        ) as EngineCommand.PlaybackOverlayState
+        assertFalse(unknown.skipVisible)
+        assertNull(unknown.skipUndoKind) // unknown kinds are dropped
+        assertEquals(0, unknown.skipUndoSeq)
+        assertEquals(0, unknown.skipConsumedMask)
 
         val boundSeek = EngineCommand.parse(
             """{"cmd":"seek","secs":180.25,"relative":false,"playback_id":"pb-77"}""",

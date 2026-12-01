@@ -552,6 +552,25 @@ impl VelvetDb {
         if let Some(work) = read(&self.cache.works).get(&key) {
             return Ok(Some(work.work_id));
         }
+        if let Some(wid) = id
+            .strip_prefix("work:")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&n| n > 0)
+        {
+            let conn = self.lock_conn().await?;
+            return Ok(work_shape(&conn, wid).await?.map(|_| wid));
+        }
+        if let Some(raw) = id.strip_prefix("al:")
+            && !raw.is_empty()
+            && raw.bytes().all(|b| b.is_ascii_digit())
+        {
+            let conn = self.lock_conn().await?;
+            let candidates = aliases_for_external_conn(&conn, "anilist", "anime", raw).await?;
+            return Ok(match choose_alias(candidates, None) {
+                Resolution::Resolved(r) => Some(r.work_id),
+                _ => None,
+            });
+        }
         let (kinds, raw): (&[&str], &str) = if let Some(raw) = id.strip_prefix("movie:") {
             (&["movie"], raw)
         } else if let Some(raw) = id
@@ -2070,7 +2089,7 @@ impl<'a> Block<'a> {
             .filter(|r| match numbering {
                 Numbering::Single => true,
                 Numbering::Relative(_) | Numbering::Derived { seasonal: false } => {
-                    r.season.is_none() && ranged(r)
+                    (r.season.is_none() || r.season == Some(1)) && ranged(r)
                 }
                 // Season-0 specials are side content: never part of the main run.
                 Numbering::Derived { seasonal: true } => {
@@ -2085,6 +2104,18 @@ impl<'a> Block<'a> {
         }
     }
 
+    fn norm_season(&self, season: Option<u16>) -> Option<u16> {
+        if matches!(
+            self.numbering,
+            Numbering::Relative(_) | Numbering::Derived { seasonal: false }
+        ) && season == Some(1)
+        {
+            None
+        } else {
+            season
+        }
+    }
+
     fn span(r: &WatchReceipt) -> (u32, u32) {
         (r.unit_start.unwrap_or(0), r.unit_end.unwrap_or(0))
     }
@@ -2094,7 +2125,7 @@ impl<'a> Block<'a> {
         let mut spans: Vec<(u32, u32)> = self
             .receipts
             .iter()
-            .filter(|r| r.watched && r.season == season)
+            .filter(|r| r.watched && self.norm_season(r.season) == season)
             .map(|r| Self::span(r))
             .collect();
         spans.sort_unstable();
@@ -2124,7 +2155,11 @@ impl<'a> Block<'a> {
     }
 
     fn seasons(&self) -> Vec<Option<u16>> {
-        let mut seasons: Vec<Option<u16>> = self.receipts.iter().map(|r| r.season).collect();
+        let mut seasons: Vec<Option<u16>> = self
+            .receipts
+            .iter()
+            .map(|r| self.norm_season(r.season))
+            .collect();
         seasons.sort_unstable();
         seasons.dedup();
         seasons
@@ -2133,7 +2168,7 @@ impl<'a> Block<'a> {
     fn max_end(&self, season: Option<u16>) -> u32 {
         self.receipts
             .iter()
-            .filter(|r| r.season == season)
+            .filter(|r| self.norm_season(r.season) == season)
             .map(|r| Self::span(r).1)
             .max()
             .unwrap_or(0)
@@ -2153,7 +2188,7 @@ impl<'a> Block<'a> {
                 .receipts
                 .iter()
                 .filter(|r| r.watched)
-                .map(|r| (r.season, Self::span(r).1))
+                .map(|r| (self.norm_season(r.season), Self::span(r).1))
                 .max(),
         }
     }
@@ -2170,7 +2205,13 @@ impl<'a> Block<'a> {
     }
 
     fn unit(&self, (season, unit): UnitPos) -> NextUnit {
-        let covering = || self.receipts.iter().filter(move |r| r.covers(season, unit));
+        let covering = || {
+            self.receipts.iter().filter(move |r| {
+                self.norm_season(r.season) == season
+                    && r.unit_start.is_some_and(|start| start <= unit)
+                    && r.unit_end.is_some_and(|end| unit <= end)
+            })
+        };
         NextUnit {
             work: self.work.clone(),
             unit_kind: if season == Some(0) {
@@ -2247,7 +2288,7 @@ impl<'a> Block<'a> {
                     let known = self
                         .receipts
                         .iter()
-                        .filter(|r| r.season == season && Self::span(r).1 >= from)
+                        .filter(|r| self.norm_season(r.season) == season && Self::span(r).1 >= from)
                         .filter_map(|r| {
                             let (start, end) = Self::span(r);
                             let u = Self::first_gap(&watched, start.max(from))?;

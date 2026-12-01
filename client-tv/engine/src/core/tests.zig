@@ -4996,3 +4996,208 @@ test "Continue Watching Up Next plays directly, survives detail Undo, and anchor
     try app.setHistoryActionJson("{\"action\":\"external_remove\",\"ok\":true,\"media_id\":\"series:7\"}");
     try std.testing.expect(app.detail_item.?.up_next == null);
 }
+
+test "anime airing clock formats living-room relative 12-hour times" {
+    var clk = clock.WallClock{};
+    // Sunday 2026-11-29 14:00 UTC
+    clk.setFixedDate(14, 0, 2026, 11, 29, 0);
+    const base_day = clock.daysFromCivil(2026, 11, 29) * 86400;
+    const now_epoch = base_day + 14 * 3600;
+    var buf: [48]u8 = undefined;
+
+    try std.testing.expectEqualStrings("In 25 min", clk.formatAiring(now_epoch + 25 * 60, &buf));
+    try std.testing.expectEqualStrings("In 59 min", clk.formatAiring(now_epoch + 3560, &buf));
+    // 59m 40s must roll over to wall clock time rather than printing "In 60 min".
+    try std.testing.expectEqualStrings("Today 2:59 PM", clk.formatAiring(now_epoch + 3580, &buf));
+    try std.testing.expectEqualStrings("Today 3:30 PM", clk.formatAiring(base_day + 15 * 3600 + 30 * 60, &buf));
+    try std.testing.expectEqualStrings("Tonight 11:30 PM", clk.formatAiring(base_day + 23 * 3600 + 30 * 60, &buf));
+    try std.testing.expectEqualStrings("Tomorrow 11:30 PM", clk.formatAiring(base_day + 86400 + 23 * 3600 + 30 * 60, &buf));
+    try std.testing.expectEqualStrings("Sat 11:30 PM", clk.formatAiring(base_day + 6 * 86400 + 23 * 3600 + 30 * 60, &buf));
+    try std.testing.expectEqualStrings("Dec 13", clk.formatAiring(base_day + 14 * 86400 + 12 * 3600, &buf));
+    try std.testing.expectEqualStrings("Aired yesterday", clk.formatAiring(base_day - 86400 + 20 * 3600, &buf));
+    // Stale past (> 6 days) and corrupt out-of-range epochs hide cleanly.
+    try std.testing.expectEqualStrings("", clk.formatAiring(base_day - 10 * 86400, &buf));
+    try std.testing.expectEqualStrings("", clk.formatAiring(0, &buf));
+    try std.testing.expectEqualStrings("", clk.formatAiring(5_000_000_000, &buf));
+}
+
+test "goose v2 candidate provenance, veto_line, and anime timeline ticks parse cleanly" {
+    const alloc = std.testing.allocator;
+    const streams_json =
+        \\{"elapsed_ms":42,"candidates":[
+        \\  {"id":"c1","provider":"seadex","debrid_provider":"premiumize","raw_title":"[Judas] Frieren - 08.mkv","size_bytes":1400000000,"seeders":120,"cached":true,"score":950,"optical_badge":"optical_native","veto":0,"why":134217729,"provenance":"1080p HEVC · Dual audio · Community pick","release_group":"Judas","parsed":{"resolution":1080,"codec":"HEVC","hdr":"SDR","audio":"AAC","channels":"2.0","is_remux":false,"is_webdl":false,"is_cam":false}},
+        \\  {"id":"c2","provider":"nyaa","raw_title":"[OldSub] Frieren Hi10P.mkv","size_bytes":700000000,"seeders":40,"cached":true,"score":-500,"optical_badge":"unknown","veto":8,"why":0,"provenance":"1080p Hi10P","veto_line":"Not supported on this TV (Hi10P)","parsed":{"resolution":0,"codec":"H264","hdr":"SDR","audio":"UNKNOWN","channels":"","is_remux":false,"is_webdl":false,"is_cam":false}}
+        \\]}
+    ;
+    var resp = try json_parse.parseStreamResolveResponse(alloc, streams_json);
+    defer resp.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), resp.candidates.len);
+    try std.testing.expectEqualStrings("1080p HEVC · Dual audio · Community pick", resp.candidates[0].provenance.?);
+    try std.testing.expectEqualStrings("Judas", resp.candidates[0].release_group.?);
+    try std.testing.expectEqual(@as(u32, 0), resp.candidates[0].veto);
+    try std.testing.expect((resp.candidates[0].why & 1) != 0);
+    try std.testing.expect((resp.candidates[0].why & (@as(u64, 1) << 27)) != 0);
+    try std.testing.expectEqual(@as(u32, 8), resp.candidates[1].veto);
+    try std.testing.expectEqualStrings("Not supported on this TV (Hi10P)", resp.candidates[1].veto_line.?);
+
+    try std.testing.expectEqualStrings("Skip Opening", types.SegmentKind.intro.skipLabelFor(true));
+    try std.testing.expectEqualStrings("Skip Intro", types.SegmentKind.intro.skipLabelFor(false));
+    try std.testing.expectEqualStrings("Skip Credits", types.SegmentKind.credits.skipLabelFor(true));
+    try std.testing.expectEqualStrings("Skip Preview", types.SegmentKind.preview.skipLabelFor(true));
+    try std.testing.expect(!types.SkipSegmentsMode.auto_all.allowsAutoSkip(.credits));
+    try std.testing.expect(!types.SkipSegmentsMode.auto_all.allowsAutoSkip(.preview));
+
+    const queue_json =
+        \\{"active":true,"series_id":"al:154587","show_title":"Frieren","is_anime":true,
+        \\"current_season":1,"current_episode":8,"episode_title":"The Slayer",
+        \\"credits_window_secs":90.0,"credits_exact":true,"suppress_up_next":true,
+        \\"segments":[{"kind":"opening","start":95.0,"end":185.0,"exact":true},{"kind":"credits","start":1300.0,"end":1390.0,"exact":false}],
+        \\"ticks":[0.066,0.128,0.500,0.903],"segments_settled":true,"seekable":true,
+        \\"next_episode":{"season":1,"episode":9,"title":"Aura","overview":"","runtime_mins":24,"pre_resolved":true}}
+    ;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setPlaybackQueueJson(queue_json);
+    app.setPlaybackState(true, false, 1320.0, 1440.0, "Frieren", "1080p");
+    try std.testing.expect(!app.inCreditsWindow());
+    const q = app.playback_queue.payload.?;
+    try std.testing.expect(q.suppress_up_next);
+    try std.testing.expectEqual(@as(usize, 4), q.activeTicks().len);
+    try std.testing.expectEqual(types.SegmentKind.credits, q.activeSegments()[1].kind);
+}
+
+test "anime discovery promotes This Season and Studios tabs and falls back cleanly when empty" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.section = .anime;
+
+    // Without anime season/studio categories, slots stay Trending / Popular (no empty shells).
+    try std.testing.expectEqualStrings("Trending", app.tabLabel(.trending));
+    try std.testing.expectEqualStrings("Popular", app.tabLabel(.popular));
+    try std.testing.expect(!app.tabHasCategoryStrip(.trending));
+
+    const disc =
+        \\{"categories":[
+        \\  {"id":"lens:on_air","label":"On Air","group":"season","section":"anime"},
+        \\  {"id":"lens:season:2026:fall","label":"Fall 2026","group":"season","section":"anime"},
+        \\  {"id":"lens:studio:anilist:11","label":"Madhouse","group":"studio","section":"anime"},
+        \\  {"id":"lens:tag:fantasy","label":"Fantasy","group":"genre","section":"anime"},
+        \\  {"id":"lens:films","label":"Films","group":"list","section":"anime"}
+        \\]}
+    ;
+    try app.setDiscoveryJson(disc);
+    try std.testing.expectEqualStrings("This Season", app.tabLabel(.trending));
+    try std.testing.expectEqualStrings("Studios", app.tabLabel(.popular));
+    try std.testing.expect(app.tabHasCategoryStrip(.trending));
+    try std.testing.expect(app.tabHasCategoryStrip(.popular));
+
+    app.tab = .trending;
+    var buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("lens:on_air", app.desiredFeedKey(&buf));
+    app.tab = .popular;
+    try std.testing.expectEqualStrings("lens:studio:anilist:11", app.desiredFeedKey(&buf));
+
+    // Movies remains untouched.
+    app.section = .movies;
+    try std.testing.expectEqualStrings("Trending", app.tabLabel(.trending));
+    try std.testing.expect(!app.tabHasCategoryStrip(.trending));
+}
+
+test "native al: and work: anime cards emit load_work / load_work_season instead of TMDb load_series" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // parseTrailingId must refuse non-TMDb prefixes so al:154587 never hits /api/v1/series/154587!
+    try std.testing.expectEqual(@as(u64, 0), state.parseTrailingId("al:154587"));
+    try std.testing.expectEqual(@as(u64, 0), state.parseTrailingId("work:42"));
+    try std.testing.expectEqual(@as(u64, 209867), state.parseTrailingId("anime:209867"));
+    try std.testing.expectEqual(@as(u64, 1396), state.parseTrailingId("series:1396"));
+
+    const home_json =
+        \\{"brain_name":"b","rails":[{"id":"trending","section":"anime","title":"Anime","items":[
+        \\  {"id":"al:154587","kind":"anime","title":"Frieren","work_id":42,"year":2023,"overview":"Journey"}
+        \\]}]}
+    ;
+    app.section = .anime;
+    app.tab = .trending;
+    try app.setHomeJson(home_json);
+    drainCmds(&app);
+
+    if (app.focus_zone != .content_grid) app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    try std.testing.expectEqual(@as(u64, 0), app.series.tmdb_id);
+    try std.testing.expectEqual(@as(?i64, 42), app.series.work_id);
+    try expectCmd(&app, "\"cmd\":\"load_work\",\"media_id\":\"al:154587\",\"work_id\":42");
+
+    // Even when a native work detail carries a confirmed TMDb alias in `item.ids.tmdb`,
+    // `series.tmdb_id` must remain 0 so switching parts emits `load_work_season` (never `load_season`).
+    try app.setSeriesJson(
+        \\{"item":{"id":"al:154587","ids":{"tmdb":209867},"kind":"anime","title":"Frieren","overview":"Journey","year":2023,"work_id":42},
+        \\ "active_season":1,
+        \\ "next_up":{"season":1,"episode":2,"title":"Episode 2","resume_secs":0.0,"is_resume":false},
+        \\ "seasons":[
+        \\   {"season_number":1,"name":"Cour 1","overview":"","episode_count":28},
+        \\   {"season_number":2,"name":"Cour 2","overview":"","episode_count":12}
+        \\ ],
+        \\ "episodes":[{"season":1,"episode":1,"title":"Episode 1","overview":""}]}
+    );
+    try std.testing.expectEqual(@as(u64, 0), app.series.tmdb_id);
+    drainCmds(&app);
+    app.onDpad(.left); // episodes -> seasons
+    app.onDpad(.down); // season 1 -> season 2
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"load_work_season\",\"media_id\":\"al:154587\",\"season\":2");
+    try std.testing.expect(app.series.loading);
+
+    // Feed the exact adapted Part-2 SeasonEpisodesResponse JSON back in and verify it resolves cleanly!
+    try app.setSeriesJson(
+        \\{"media_id":"al:154587","tmdb_id":0,"season":2,"name":"Cour 2","overview":"",
+        \\ "episodes":[
+        \\   {"season":2,"episode":1,"title":"Episode 1","overview":"","runtime_mins":24}
+        \\ ]}
+    );
+    try std.testing.expectEqual(@as(u16, 2), app.series.active_season);
+    try std.testing.expectEqual(@as(usize, 1), app.series.episodes.len);
+    try std.testing.expect(!app.series.loading);
+    try std.testing.expect(!app.series.load_failed);
+
+    // Selecting Part 2 Episode 1 from native Series Detail emits `"season_is_spine":true`!
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"season_is_spine\":true");
+}
+
+test "playback overlay wire emits distinct credits and preview skip_undo_kind values" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    const queue_json =
+        \\{"active":true,"series_id":"al:154587","show_title":"Frieren","is_anime":true,
+        \\"current_season":1,"current_episode":8,"episode_title":"The Slayer",
+        \\"segments":[{"kind":"credits","start":1300.0,"end":1390.0,"exact":true},{"kind":"preview","start":1400.0,"end":1430.0,"exact":true}],
+        \\"segments_settled":true,"seekable":true}
+    ;
+    app.setPlaybackState(true, false, 1310.0, 1440.0, "Frieren", "1080p");
+    app.playback.osd_timer = 0.0;
+    app.osd_alpha.snap(0.0);
+    try app.setPlaybackQueueJson(queue_json);
+    drainCmds(&app);
+
+    app.seg_undo_active = true;
+    app.seg_undo_kind = .credits;
+    app.seg_undo_seq = 1;
+    app.seg_undo_remaining_secs = 4.0;
+    app.update(0.05);
+    try expectCmd(&app, "\"skip_undo_kind\":\"credits\"");
+
+    drainCmds(&app);
+    app.seg_undo_kind = .preview;
+    app.seg_undo_seq = 2;
+    app.update(0.05);
+    try expectCmd(&app, "\"skip_undo_kind\":\"preview\"");
+}

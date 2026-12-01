@@ -1,0 +1,110 @@
+{
+  "version": 2,
+  "description": "Shared anime audio/subtitle track-selection fixtures verified by both Rust (Goose v2 / preflight) and Kotlin (TrackCatalog / Media3).",
+  "cases": [
+    {
+      "name": "sub_mode_prefers_jp_audio_and_full_eng_ass_over_signs_only",
+      "mode": "sub",
+      "original_lang": "ja",
+      "preferred_sub_lang": "en",
+      "preferred_audio_lang": "en",
+      "audio": [
+        { "id": "a1", "lang": "eng", "label": "English 2.0", "codec": "audio/flac", "channels": 2, "default": true },
+        { "id": "a2", "lang": "jpn", "label": "Japanese 2.0", "codec": "audio/flac", "channels": 2, "default": false }
+      ],
+      "subtitles": [
+        { "id": "s1", "lang": "eng", "label": "Signs & Songs", "mime": "text/x-ssa", "forced": true, "default": true },
+        { "id": "s2", "lang": "eng", "label": "English (Full)", "mime": "text/x-ssa", "forced": false, "default": false }
+      ],
+      "expect_audio_id": "a2",
+      "expect_sub_id": "s2",
+      "expect_sub_enabled": true
+    },
+    {
+      "name": "dub_mode_prefers_eng_audio_and_signs_and_songs_over_full_dialogue",
+      "mode": "dub",
+      "original_lang": "ja",
+      "preferred_sub_lang": "en",
+      "preferred_audio_lang": "en",
+      "audio": [
+        { "id": "a1", "lang": "jpn", "label": "Japanese 2.0", "codec": "audio/mp4a-latm", "channels": 2, "default": true },
+        { "id": "a2", "lang": "eng", "label": "English 5.1", "codec": "audio/ac3", "channels": 6, "default": false }
+      ],
+      "subtitles": [
+        { "id": "s1", "lang": "eng", "label": "English Dialogue", "mime": "text/x-ssa", "forced": false, "default": true },
+        { "id": "s2", "lang": "eng", "label": "English Signs & Songs", "mime": "text/x-ssa", "forced": true, "default": false }
+      ],
+      "expect_audio_id": "a2",
+      "expect_sub_id": "s2",
+      "expect_sub_enabled": true
+    },
+    {
+      "name": "dub_mode_with_no_signs_track_disables_full_dialogue_subtitles",
+      "mode": "dub",
+      "original_lang": "ja",
+      "preferred_sub_lang": "en",
+      "preferred_audio_lang": "en",
+      "audio": [
+        { "id": "a1", "lang": "jpn", "label": "Japanese", "codec": "audio/flac", "channels": 2, "default": true },
+        { "id": "a2", "lang": "eng", "label": "English", "codec": "audio/flac", "channels": 2, "default": false }
+      ],
+      "subtitles": [
+        { "id": "s1", "lang": "eng", "label": "Full Subtitles", "mime": "application/x-subrip", "forced": false, "default": true }
+      ],
+      "expect_audio_id": "a2",
+      "expect_sub_id": null,
+      "expect_sub_enabled": false
+    },
+    {
+      "name": "sub_mode_skips_commentary_and_prefers_honorifics_or_dialogue_ass",
+      "mode": "sub",
+      "original_lang": "ja",
+      "preferred_sub_lang": "en",
+      "preferred_audio_lang": "en",
+      "audio": [
+        { "id": "a1", "lang": "jpn", "label": "Director Commentary", "codec": "audio/mp4a-latm", "channels": 2, "default": false, "commentary": true },
+        { "id": "a2", "lang": "jpn", "label": "Japanese Stereo", "codec": "audio/opus", "channels": 2, "default": true }
+      ],
+      "subtitles": [
+        { "id": "s1", "lang": "eng", "label": "Signs", "mime": "text/x-ssa", "forced": false, "default": false },
+        { "id": "s2", "lang": "eng", "label": "English (Dialogue)", "mime": "text/x-ssa", "forced": false, "default": true }
+      ],
+      "expect_audio_id": "a2",
+      "expect_sub_id": "s2",
+      "expect_sub_enabled": true
+    },
+    {
+      "name": "sub_mode_treats_english_full_plus_songs_as_dialogue_not_signs_only",
+      "mode": "sub",
+      "original_lang": "ja",
+      "preferred_sub_lang": "en",
+      "preferred_audio_lang": "en",
+      "audio": [
+        { "id": "a1", "lang": "jpn", "label": "Japanese 2.0", "codec": "audio/aac", "channels": 2, "default": true }
+      ],
+      "subtitles": [
+        { "id": "s1", "lang": "eng", "label": "Signs & Songs", "mime": "text/x-ssa", "forced": true, "default": false },
+        { "id": "s2", "lang": "eng", "label": "English [Full + Songs]", "mime": "text/x-ssa", "forced": false, "default": true }
+      ],
+      "expect_audio_id": "a1",
+      "expect_sub_id": "s2",
+      "expect_sub_enabled": true
+    },
+    {
+      "name": "dub_mode_falls_back_to_sub_dialogue_when_file_is_japanese_only",
+      "mode": "dub",
+      "original_lang": "ja",
+      "preferred_sub_lang": "en",
+      "preferred_audio_lang": "en",
+      "audio": [
+        { "id": "a1", "lang": "jpn", "label": "Japanese 2.0", "codec": "audio/aac", "channels": 2, "default": true }
+      ],
+      "subtitles": [
+        { "id": "s1", "lang": "eng", "label": "English Dialogue", "mime": "text/x-ssa", "forced": false, "default": true }
+      ],
+      "expect_audio_id": "a1",
+      "expect_sub_id": "s1",
+      "expect_sub_enabled": true
+    }
+  ]
+}

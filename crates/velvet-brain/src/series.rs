@@ -197,6 +197,9 @@ pub async fn fetch_feed_page(
     page: u32,
 ) -> Result<FeedPageResponse> {
     let page = page.max(1);
+    if feed.starts_with("lens:") {
+        return crate::anime::fetch_lens_feed(state, feed, page).await;
+    }
     let (title, section) = feed_meta(feed);
     if matches!(feed, "history_movies" | "history_tv" | "history_anime") {
         return fetch_history_feed_page(state, feed, &section, page).await;
@@ -1924,6 +1927,8 @@ mod tests {
             palette: Default::default(),
             progress: None,
             up_next: None,
+            work_id: None,
+            airing: None,
         };
         let page = CachedFeedPage {
             has_more: true,
@@ -1975,6 +1980,8 @@ mod tests {
             palette: Default::default(),
             progress: None,
             up_next: None,
+            work_id: None,
+            airing: None,
         };
         let out = dedupe_by_id(vec![make("movie:1"), make("movie:2"), make("movie:1")]);
         let ids: Vec<&str> = out.iter().map(|i| i.id.as_str()).collect();
@@ -2018,6 +2025,8 @@ mod tests {
                 palette: Default::default(),
                 progress: None,
                 up_next: None,
+                work_id: None,
+                airing: None,
             }],
         };
         state

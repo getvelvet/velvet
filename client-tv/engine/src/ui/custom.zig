@@ -101,6 +101,7 @@ pub const MediaCard = struct {
     anchor: ScaleAnchor = .center, // focus-scale origin (edge columns grow inward)
     bar_inset: f32 = 14.0, // progress pill side inset (px)
     alpha: f32 = 1.0, // unified overlay opacity (0..1)
+    slate: bool = false, // editorial typographic numeral slate when episode still_path is null
 };
 
 pub const ScaleAnchor = enum(u8) { left, center, right };
@@ -133,6 +134,8 @@ pub const ScrubBar = struct {
     thin: bool, // 3px trailer scrub (no thumb)
     /// Normalized [start, end] spans (0..1) where the full scrub track thins to a 2px centreline.
     skip_spans: [core.types.MAX_SKIP_SEGMENTS][2]f32 = .{ .{ 0.0, 0.0 } } ** core.types.MAX_SKIP_SEGMENTS,
+    /// Normalized chapter tick positions (0.02..0.98, 0 = unused) rendered as Fore-Edge notches.
+    ticks: [core.types.MAX_CHAPTER_TICKS]f32 = .{0.0} ** core.types.MAX_CHAPTER_TICKS,
 };
 
 pub const NavIcon = struct {

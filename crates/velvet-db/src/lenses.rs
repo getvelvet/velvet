@@ -1656,6 +1656,43 @@ impl VelvetDb {
             .await?;
         Ok(n > 0)
     }
+
+    /// Top animation studios ordered by anime work count (index-pinned on
+    /// `idx_entity_edges_dst`, filtered and aggregated in SQL). Returns
+    /// `(entity_id, display_name, work_count)`.
+    pub async fn top_anime_studios(&self, limit: usize) -> Result<Vec<(String, String, u64)>> {
+        let cap = limit.clamp(1, 24) as i64;
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .prepare_cached(
+                "SELECT e.dst_id, MAX(e.metadata_json), COUNT(*) AS cnt \
+                 FROM entity_edges AS e INDEXED BY idx_entity_edges_dst \
+                 JOIN works AS w ON w.work_id = CAST(e.src_id AS INTEGER) \
+                 WHERE e.dst_kind = 'studio' AND e.edge_kind = 'produced_by' \
+                   AND e.src_kind = 'work' AND w.domain = 'anime' \
+                 GROUP BY e.dst_id \
+                 ORDER BY cnt DESC, e.dst_id ASC \
+                 LIMIT ?1",
+            )
+            .await?
+            .query((cap,))
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let Some(studio_id) = text_of(&row.get_value(0)?) else {
+                continue;
+            };
+            let meta_raw = text_of(&row.get_value(1)?).unwrap_or_default();
+            let count = int_of(&row.get_value(2)?).unwrap_or(0).max(0) as u64;
+            let name = serde_json::from_str::<serde_json::Value>(&meta_raw)
+                .ok()
+                .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| studio_id.clone());
+            out.push((studio_id, name, count));
+        }
+        Ok(out)
+    }
 }
 
 /// Replace (or, when empty, delete) one schedule row on `conn`.

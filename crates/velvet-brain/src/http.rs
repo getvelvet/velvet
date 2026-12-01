@@ -124,6 +124,20 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/home", get(home))
         .route("/api/v1/discovery", crate::lenses::discovery_route())
         .route("/api/v1/discovery/lenses", get(crate::lenses::lens_presets))
+        .route("/api/v1/anime/discovery", get(anime_discovery))
+        .route("/api/v1/works/by-media/{media_id}", get(work_by_media))
+        .route("/api/v1/works/{work_id}", get(work_detail))
+        .route("/api/v1/works/{work_id}/units", get(work_units))
+        .route(
+            "/api/v1/works/{work_id}/units/{unit}/timeline",
+            get(work_unit_timeline_get)
+                .post(work_unit_timeline_post)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/api/v1/works/{work_id}/prefs",
+            get(work_prefs_get).post(work_prefs_post),
+        )
         .route("/api/v1/feed/{feed}", get(feed_page))
         .route("/api/v1/series/{tmdb_id}", get(series_detail))
         .route("/api/v1/series/{tmdb_id}/season/{season}", get(season_episodes))
@@ -545,6 +559,146 @@ async fn feed_page(
         .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
 }
 
+async fn anime_discovery(
+    State(state): State<Arc<BrainState>>,
+) -> Json<velvet_proto::anime::AnimeDiscoveryCatalog> {
+    Json(crate::anime::anime_discovery_catalog(&state).await)
+}
+
+async fn work_detail(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(work_id): AxumPath<i64>,
+) -> Result<Json<velvet_proto::anime::WorkDetailResponse>, ApiError> {
+    if work_id <= 0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
+    }
+    crate::anime::fetch_work_detail(&state, work_id)
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))
+}
+
+async fn work_by_media(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(media_id): AxumPath<String>,
+) -> Result<Json<velvet_proto::anime::WorkDetailResponse>, ApiError> {
+    let work_id = crate::anime::resolve_media_to_work_id(&state, &media_id)
+        .await
+        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))?;
+    crate::anime::fetch_work_detail(&state, work_id)
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkUnitsQuery {
+    from: Option<u32>,
+    limit: Option<u32>,
+}
+
+async fn work_units(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(work_id): AxumPath<i64>,
+    Query(q): Query<WorkUnitsQuery>,
+) -> Result<Json<velvet_proto::anime::WorkUnitsResponse>, ApiError> {
+    if work_id <= 0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
+    }
+    crate::anime::fetch_work_units(&state, work_id, q.from.unwrap_or(1), q.limit.unwrap_or(24))
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))
+}
+
+async fn work_unit_timeline_get(
+    State(state): State<Arc<BrainState>>,
+    AxumPath((work_id, unit)): AxumPath<(i64, u32)>,
+    Query(query): Query<crate::segments::TimelineQuery>,
+) -> impl IntoResponse {
+    work_unit_timeline_response(state, work_id, unit, query, Default::default()).await
+}
+
+async fn work_unit_timeline_post(
+    State(state): State<Arc<BrainState>>,
+    AxumPath((work_id, unit)): AxumPath<(i64, u32)>,
+    Query(query): Query<crate::segments::TimelineQuery>,
+    Json(input): Json<velvet_proto::timeline::TimelineInput>,
+) -> impl IntoResponse {
+    work_unit_timeline_response(state, work_id, unit, query, input).await
+}
+
+async fn work_unit_timeline_response(
+    state: Arc<BrainState>,
+    work_id: i64,
+    unit: u32,
+    query: crate::segments::TimelineQuery,
+    input: velvet_proto::timeline::TimelineInput,
+) -> impl IntoResponse {
+    let response = if work_id > 0 && unit > 0 && query.valid() && crate::segments::valid_input(&input) {
+        match crate::anime::fetch_work_unit_timeline(&state, work_id, unit, query, input).await {
+            Ok(seg) => Json(seg).into_response(),
+            Err(err) => api_error(StatusCode::NOT_FOUND, err).into_response(),
+        }
+    } else {
+        api_error(StatusCode::BAD_REQUEST, "invalid work timeline coordinates or input").into_response()
+    };
+    ([(header::CACHE_CONTROL, "private, no-store")], response)
+}
+
+async fn work_prefs_get(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(work_id): AxumPath<i64>,
+) -> Result<Json<velvet_proto::anime::WorkPrefsResponse>, ApiError> {
+    if work_id <= 0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
+    }
+    if state
+        .db
+        .get_work(work_id)
+        .await
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
+        .is_none()
+    {
+        return Err(api_error(StatusCode::NOT_FOUND, format!("work {work_id} not found")));
+    }
+    let spine = state
+        .db
+        .franchise_spine(work_id)
+        .await
+        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))?;
+    let root_id = spine
+        .entries
+        .first()
+        .map(|e| e.work.work_id)
+        .unwrap_or(work_id);
+    let audio_mode = crate::anime::get_work_audio_mode(&state, root_id).await;
+    Ok(Json(velvet_proto::anime::WorkPrefsResponse { work_id, audio_mode }))
+}
+
+async fn work_prefs_post(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(work_id): AxumPath<i64>,
+    Json(req): Json<velvet_proto::anime::WorkPrefsRequest>,
+) -> Result<Json<velvet_proto::anime::WorkPrefsResponse>, ApiError> {
+    if work_id <= 0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
+    }
+    if state
+        .db
+        .get_work(work_id)
+        .await
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
+        .is_none()
+    {
+        return Err(api_error(StatusCode::NOT_FOUND, format!("work {work_id} not found")));
+    }
+    crate::anime::set_work_audio_mode(&state, work_id, &req.audio_mode)
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::BAD_REQUEST, err))
+}
+
 async fn series_detail(
     State(state): State<Arc<BrainState>>,
     AxumPath(tmdb_id): AxumPath<u64>,
@@ -728,6 +882,8 @@ struct StreamPlayRequest {
     file_idx: Option<u32>,
     season: Option<u16>,
     episode: Option<u16>,
+    #[serde(default)]
+    unit: Option<u32>,
     direct_url: Option<String>,
     candidate: Option<StreamCandidate>,
     /// The playing TV, for playback-outcome attribution (a device-bound TV
@@ -736,11 +892,11 @@ struct StreamPlayRequest {
     device_id: Option<String>,
 }
 
-/// Media kind implied by a media id (`movie:`, `anime:`, `series:`/`tv:`).
+/// Media kind implied by a media id (`movie:`, `anime:`, `al:`, `work:`, `series:`/`tv:`).
 fn kind_for_media(media_id: Option<&str>, season: Option<u16>, episode: Option<u16>) -> MediaKind {
     match media_id.and_then(|id| id.split_once(':')).map(|(prefix, _)| prefix) {
         Some("movie") => MediaKind::Movie,
-        Some("anime") => MediaKind::Anime,
+        Some("anime" | "al" | "work") => MediaKind::Anime,
         Some(_) => MediaKind::Series,
         None if season.is_some() && episode.is_some() => MediaKind::Series,
         None => MediaKind::Movie,
@@ -926,6 +1082,15 @@ async fn play_stream(
     Json(request): Json<StreamPlayRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
+    if let (Some(ep), Some(u)) = (request.episode, request.unit)
+        && u > 0
+        && u32::from(ep) != u
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("conflicting episode ({ep}) and unit ({u})"),
+        ));
+    }
     let device_id = requesting_device(access.as_ref().map(|Extension(a)| a), request.device_id.as_deref());
     let candidate = request.candidate;
     // Debrid-mode addon streams carry neither a hash nor a URL, only a
@@ -1014,7 +1179,28 @@ async fn play_stream(
         ));
     }
 
-    let mapped = match (request.media_id.as_deref(), request.season, request.episode) {
+    let is_native_media = request
+        .media_id
+        .as_deref()
+        .is_some_and(|m| crate::parse_work_id(m).is_some() || crate::parse_anilist_id(m).is_some());
+    let req_episode = request.episode.or_else(|| {
+        if is_native_media {
+            request.unit.filter(|&u| u > 0).and_then(|u| u16::try_from(u).ok())
+        } else {
+            None
+        }
+    });
+    // Native `al:` / `work:` episodes are work-relative (cour-local): always normalize
+    // season to `Some(1)` for debrid file matching so synthetic spine part indices (`S02E01`)
+    // never miss a cour-relative `S01E01` file inside a pack.
+    let req_season = if is_native_media {
+        req_episode.map(|_| 1)
+    } else {
+        request.season
+    };
+    let mapped = match (request.media_id.as_deref(), req_season, req_episode) {
+        // Native `al:` / `work:` episodes are already cour-relative.
+        _ if is_native_media => None,
         // Found by the TMDb-numbered retry: its files follow TMDb's numbering.
         (Some(media_id), Some(s), Some(e)) if state.preflight.is_tmdb_numbered(media_id, s, e, &info_hash) => None,
         (Some(media_id), Some(s), Some(e)) if !media_id.starts_with("movie:") => {
@@ -1025,7 +1211,7 @@ async fn play_stream(
     };
     let (play_season, play_episode) = match mapped {
         Some(m) => (Some(m.season), Some(m.episode)),
-        None => (request.season, request.episode),
+        None => (req_season, req_episode),
     };
 
     // Identical plays (a double press, an automatic retry) share one resolve.

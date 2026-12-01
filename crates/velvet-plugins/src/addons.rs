@@ -78,7 +78,7 @@ const MAX_TICKET_FILENAME_CHARS: usize = 512;
 /// Ids an addon may never take: bundled plugin ids and credential slots, so
 /// provider attribution can never be confused with a shipped provider.
 const RESERVED_ADDON_IDS: &[&str] = &[
-    "torrentio", "comet", "torz", "builtin", "velvet", "all", "none", "addon", "addons",
+    "torrentio", "comet", "torz", "seadex", "nyaa", "anilist", "builtin", "velvet", "all", "none", "addon", "addons",
 ];
 
 // ---------------------------------------------------------------------------

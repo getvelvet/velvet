@@ -1,0 +1,966 @@
+// AniList public GraphQL metadata & evidence plugin (velvet:provider@0.2.0).
+//
+// Zero API key required. Emits typed works, aliases, spoiler-flagged weighted
+// tags, schedules, studio/staff credits, and anime relation graphs directly
+// into Velvet's Foundation 1/3B evidence importer.
+
+///|
+let api_url = "https://graphql.anilist.co"
+
+///|
+let max_overview_chars = 2000
+
+///|
+let max_tags_per_work = 32
+
+///|
+let max_synonyms_per_work = 8
+
+///|
+let work_fields = "id idMal format status title{english romaji native} synonyms startDate{year} season seasonYear episodes duration nextAiringEpisode{airingAt episode} genres tags{name category rank isGeneralSpoiler isMediaSpoiler} averageScore coverImage{extraLarge large} bannerImage trailer{id site}"
+
+///|
+pub fn meta() -> @types.PluginMeta {
+  {
+    id: "anilist",
+    name: "AniList",
+    version: "0.2.0",
+    roles: ["metadata"],
+    allowed_hosts: ["graphql.anilist.co"],
+  }
+}
+
+///|
+pub fn capabilities() -> Array[Capability] {
+  [LOOKUP, SEARCH, READ_LENS, CREDITS, RELATIONS]
+}
+
+///|
+fn no_ids() -> @types.ExternalIds {
+  {
+    tmdb: None,
+    imdb: None,
+    trakt: None,
+    tvdb: None,
+    anilist: None,
+    mal: None,
+    anidb: None,
+    kitsu: None,
+    wikidata: None,
+    others: [],
+  }
+}
+
+///|
+fn json_escape(s : String) -> String {
+  let sb = StringBuilder::new()
+  for c in s {
+    match c {
+      '"' => sb.write_string("\\\"")
+      '\\' => sb.write_string("\\\\")
+      '\n' => sb.write_string("\\n")
+      '\r' => sb.write_string("\\r")
+      '\t' => sb.write_string("\\t")
+      _ => {
+        let code = c.to_int()
+        if code >= 0x20 {
+          sb.write_char(c)
+        }
+      }
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn parse_u64_str(s : String) -> UInt64? {
+  let t = s.trim().to_string()
+  if t.is_empty() || t.length() > 19 {
+    return None
+  }
+  let mut acc : UInt64 = 0UL
+  for c in t {
+    if !c.is_ascii_digit() {
+      return None
+    }
+    acc = acc * 10UL + (c.to_int() - 48).to_uint64()
+  }
+  if acc == 0UL {
+    None
+  } else {
+    Some(acc)
+  }
+}
+
+///|
+fn parse_page_cursor(cursor : String?) -> Int {
+  match cursor {
+    Some(c) =>
+      match c.strip_prefix("p") {
+        Some(rest) =>
+          match parse_u64_str(rest.to_string()) {
+            Some(n) if n >= 1UL && n <= 500UL => n.to_int()
+            _ => 1
+          }
+        None => 1
+      }
+    None => 1
+  }
+}
+
+///|
+fn retry_after_secs(reply : @common.JsonReply) -> UInt? {
+  match reply.header("retry-after") {
+    Some(v) =>
+      match parse_u64_str(v) {
+        Some(s) => Some(if s > 600UL { 600U } else { s.to_uint() })
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+fn gql_post(
+  query : String,
+  variables_json : String,
+  op : @http.OpTag,
+) -> Result[Json, ProviderError] {
+  let body = "{\"query\":\"" +
+    json_escape(query) +
+    "\",\"variables\":" +
+    variables_json +
+    "}"
+  let reply = match
+    @common.fetch_reply(
+      POST,
+      api_url,
+      op~,
+      headers=[("content-type", "application/json")],
+      body=Some(body),
+      timeout_ms=6000U,
+    ) {
+    Ok(r) => r
+    Err(e) => return Err(Upstream("anilist: " + e))
+  }
+  if reply.status == 429U {
+    return Err(RateLimited(retry_after_secs(reply)))
+  }
+  if reply.status == 404U {
+    return Err(NotFound)
+  }
+  if reply.status == 401U || reply.status == 403U {
+    return Err(AuthFailed)
+  }
+  if !@common.is_success(reply.status) {
+    return Err(Upstream("anilist: HTTP " + reply.status.to_string()))
+  }
+  let errs = @common.get_arr(reply.body, "errors")
+  if !errs.is_empty() {
+    let first = errs[0]
+    if @common.get_uint(first, "status") == Some(429U) {
+      return Err(RateLimited(retry_after_secs(reply)))
+    }
+    if @common.get_uint(first, "status") == Some(404U) {
+      return Err(NotFound)
+    }
+    let msg = @common.get_str(first, "message").unwrap_or("graphql error")
+    return Err(Upstream("anilist: " + msg))
+  }
+  match @common.get(reply.body, "data") {
+    Some(d) => Ok(d)
+    None => Err(Upstream("anilist: missing data"))
+  }
+}
+
+///|
+fn map_entity_kind(format : String?) -> EntityKind {
+  match format {
+    Some("MOVIE") => MOVIE
+    Some("OVA") => OVA
+    Some("ONA") => ONA
+    Some("SPECIAL") => SPECIAL
+    Some("TV_SHORT") => SHORT
+    Some("MUSIC") => EXTRA
+    _ => COUR
+  }
+}
+
+///|
+fn map_status(status : String?) -> WorkStatus? {
+  match status {
+    Some("RELEASING") => Some(RELEASING)
+    Some("FINISHED") => Some(FINISHED)
+    Some("NOT_YET_RELEASED") => Some(UPCOMING)
+    Some("CANCELLED") => Some(CANCELLED)
+    _ => None
+  }
+}
+
+///|
+fn map_season(season : String?) -> AnimeSeason? {
+  match season {
+    Some("WINTER") => Some(WINTER)
+    Some("SPRING") => Some(SPRING)
+    Some("SUMMER") => Some(SUMMER)
+    Some("FALL") => Some(FALL)
+    _ => None
+  }
+}
+
+///|
+fn slugify_tag(raw : String) -> String? {
+  let sb = StringBuilder::new()
+  let mut last_sep = true
+  let mut count = 0
+  for c in raw.to_lower() {
+    if count >= 64 {
+      break
+    }
+    let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+    if ok {
+      sb.write_char(c)
+      last_sep = false
+      count = count + 1
+    } else if !last_sep && (c == ' ' || c == '-' || c == '_' || c == '/' || c == '&') {
+      sb.write_char('-')
+      last_sep = true
+      count = count + 1
+    }
+  }
+  let mut out = sb.to_string()
+  while out.has_suffix("-") {
+    out = out.substring(end=out.length() - 1)
+  }
+  if out.is_empty() {
+    None
+  } else {
+    Some(out)
+  }
+}
+
+///|
+fn clean_overview(raw : String?) -> String? {
+  let s = match raw {
+    Some(v) => v
+    None => return None
+  }
+  let sb = StringBuilder::new()
+  let mut in_tag = false
+  let mut written = 0
+  let mut last_space = true
+  for c in s {
+    if written >= max_overview_chars {
+      break
+    }
+    if c == '<' {
+      in_tag = true
+      continue
+    }
+    if c == '>' {
+      in_tag = false
+      if !last_space {
+        sb.write_char(' ')
+        last_space = true
+        written = written + 1
+      }
+      continue
+    }
+    if in_tag {
+      continue
+    }
+    if c == '\n' || c == '\r' || c == '\t' || c == ' ' {
+      if !last_space {
+        sb.write_char(' ')
+        last_space = true
+        written = written + 1
+      }
+    } else {
+      sb.write_char(c)
+      last_space = false
+      written = written + 1
+    }
+  }
+  let out = sb.to_string().trim().to_string()
+  if out.is_empty() {
+    None
+  } else {
+    Some(out)
+  }
+}
+
+///|
+fn parse_work(m : Json) -> WorkAssertion? {
+  let id = match @common.get_u64(m, "id") {
+    Some(v) if v > 0UL => v
+    _ => return None
+  }
+  let mal = @common.get_u64(m, "idMal").filter(fn(v) { v > 0UL })
+  let t_obj = @common.get(m, "title").unwrap_or(Json::null())
+  let t_en = @common.get_str(t_obj, "english")
+  let t_romaji = @common.get_str(t_obj, "romaji")
+  let t_native = @common.get_str(t_obj, "native")
+  // Latin-safe display title first (Zig TV font atlas is Latin-only).
+  let primary_title = match t_en {
+    Some(s) => s
+    None =>
+      match t_romaji {
+        Some(s) => s
+        None =>
+          match t_native {
+            Some(s) => s
+            None => return None
+          }
+      }
+  }
+  let titles : Array[TitleAssertion] = []
+  match t_en {
+    Some(s) => titles.push({ kind: EN, lang: Some("en"), title: s })
+    None => ()
+  }
+  match t_romaji {
+    Some(s) => titles.push({ kind: ROMAJI, lang: Some("ja-Latn"), title: s })
+    None => ()
+  }
+  match t_native {
+    Some(s) => titles.push({ kind: NATIVE, lang: Some("ja"), title: s })
+    None => ()
+  }
+  let mut syn_count = 0
+  for s_json in @common.get_arr(m, "synonyms") {
+    if syn_count >= max_synonyms_per_work {
+      break
+    }
+    match @common.as_str(s_json) {
+      Some(s) => {
+        titles.push({ kind: SYNONYM, lang: None, title: s })
+        syn_count = syn_count + 1
+      }
+      None => ()
+    }
+  }
+  let genres : Array[String] = []
+  let tags : Array[TagAssertion] = []
+  let seen_slugs : Array[String] = []
+  for g_json in @common.get_arr(m, "genres") {
+    match @common.as_str(g_json) {
+      Some(g) => {
+        genres.push(g)
+        match slugify_tag(g) {
+          Some(slug) if !seen_slugs.contains(slug) && tags.length() < max_tags_per_work => {
+            seen_slugs.push(slug)
+            tags.push({
+              slug,
+              name: g,
+              category: Some("genre"),
+              rank: (95).to_byte(),
+              spoiler: false,
+            })
+          }
+          _ => ()
+        }
+      }
+      None => ()
+    }
+  }
+  for t_json in @common.get_arr(m, "tags") {
+    if tags.length() >= max_tags_per_work {
+      break
+    }
+    let name = match @common.get_str(t_json, "name") {
+      Some(n) => n
+      None => continue
+    }
+    let slug = match slugify_tag(name) {
+      Some(s) => s
+      None => continue
+    }
+    if seen_slugs.contains(slug) {
+      continue
+    }
+    seen_slugs.push(slug)
+    let raw_rank = @common.get_uint(t_json, "rank").unwrap_or(50U)
+    let rank_int = if raw_rank > 100U { 100 } else { raw_rank.reinterpret_as_int() }
+    let spoiler = @common.get_bool(t_json, "isGeneralSpoiler").unwrap_or(false) ||
+      @common.get_bool(t_json, "isMediaSpoiler").unwrap_or(false)
+    tags.push({
+      slug,
+      name,
+      category: @common.get_str(t_json, "category"),
+      rank: rank_int.to_byte(),
+      spoiler,
+    })
+  }
+  let start_year = match @common.path(m, ["startDate", "year"]) {
+    Some(v) =>
+      match @common.as_num(v) {
+        Some(n) if n >= 1900.0 && n <= 2100.0 => Some(n.to_uint())
+        _ => None
+      }
+    None => None
+  }
+  let season_year = @common.get_uint(m, "seasonYear").filter(fn(y) { y >= 1900U && y <= 2100U })
+  let year = match start_year {
+    Some(y) => Some(y)
+    None => season_year
+  }
+  let runtime_mins = @common.get_uint(m, "duration").filter(fn(d) { d > 0U && d <= 1000U })
+  let episode_count = @common.get_uint(m, "episodes").filter(fn(e) { e > 0U })
+  let next_obj = @common.get(m, "nextAiringEpisode").unwrap_or(Json::null())
+  let next_airing_at = @common.get_u64(next_obj, "airingAt").filter(fn(t) {
+    t >= 946684800UL && t <= 4102444800UL
+  })
+  let next_airing_episode = @common.get_uint(next_obj, "episode").filter(fn(e) { e > 0U })
+  let (next_at, next_ep) = match (next_airing_at, next_airing_episode) {
+    (Some(at), Some(ep)) => (Some(at), Some(ep))
+    _ => (None, None)
+  }
+  let cover = @common.get(m, "coverImage").unwrap_or(Json::null())
+  let poster_url = match @common.get_str(cover, "extraLarge") {
+    Some(u) => Some(u)
+    None => @common.get_str(cover, "large")
+  }
+  let backdrop_url = @common.get_str(m, "bannerImage")
+  let rating = match @common.get_num(m, "averageScore") {
+    Some(s) if s > 0.0 => Some(Float::from_double(s / 10.0))
+    _ => None
+  }
+  let trailer_youtube_key = match @common.get(m, "trailer") {
+    Some(tr) if @common.get_str(tr, "site") == Some("youtube") => @common.get_str(tr, "id")
+    _ => None
+  }
+  Some({
+    ids: { ..no_ids(), anilist: Some(id), mal },
+    kind: map_entity_kind(@common.get_str(m, "format")),
+    domain: ANIME,
+    title: primary_title,
+    titles,
+    year,
+    runtime_mins,
+    episode_count,
+    status: map_status(@common.get_str(m, "status")),
+    season: map_season(@common.get_str(m, "season")),
+    season_year,
+    next_airing_at: next_at,
+    next_airing_episode: next_ep,
+    original_language: Some("ja"),
+    overview: clean_overview(@common.get_str(m, "description")),
+    genres,
+    tags,
+    rating,
+    certification: None,
+    poster_url,
+    backdrop_url,
+    clearlogo_url: None,
+    trailer_youtube_key,
+    aliases: [],
+    confidence: 1.0,
+  })
+}
+
+///|
+fn parse_page_works(data : Json, page_num : Int) -> PageResult {
+  let page_obj = @common.get(data, "Page").unwrap_or(Json::null())
+  let has_next = match @common.path(page_obj, ["pageInfo", "hasNextPage"]) {
+    Some(True) => true
+    _ => false
+  }
+  let items : Array[Evidence] = []
+  for m in @common.get_arr(page_obj, "media") {
+    match parse_work(m) {
+      Some(w) => items.push(Work(w))
+      None => ()
+    }
+  }
+  let next_cursor = if has_next {
+    Some("p" + (page_num + 1).to_string())
+  } else {
+    None
+  }
+  {
+    items,
+    has_more: has_next,
+    next_cursor,
+    etag: None,
+    not_modified: false,
+  }
+}
+
+///|
+fn anilist_genre_name(slug : String) -> String? {
+  match slug {
+    "action" => Some("Action")
+    "adventure" => Some("Adventure")
+    "comedy" => Some("Comedy")
+    "drama" => Some("Drama")
+    "fantasy" => Some("Fantasy")
+    "horror" => Some("Horror")
+    "mahou-shoujo" => Some("Mahou Shoujo")
+    "mecha" => Some("Mecha")
+    "music" => Some("Music")
+    "mystery" => Some("Mystery")
+    "psychological" => Some("Psychological")
+    "romance" => Some("Romance")
+    "sci-fi" => Some("Sci-Fi")
+    "slice-of-life" => Some("Slice of Life")
+    "sports" => Some("Sports")
+    "supernatural" => Some("Supernatural")
+    "thriller" => Some("Thriller")
+    _ => None
+  }
+}
+
+///|
+fn anilist_tag_name(slug : String) -> String? {
+  match slug {
+    "shounen" => Some("Shounen")
+    "seinen" => Some("Seinen")
+    "shoujo" => Some("Shoujo")
+    "josei" => Some("Josei")
+    "isekai" => Some("Isekai")
+    "iyashikei" => Some("Iyashikei")
+    "cyberpunk" => Some("Cyberpunk")
+    "dark-fantasy" => Some("Dark Fantasy")
+    "space-opera" => Some("Space Opera")
+    "martial-arts" => Some("Martial Arts")
+    "time-manipulation" => Some("Time Manipulation")
+    "historical" => Some("Historical")
+    _ => None
+  }
+}
+
+///|
+fn parse_season_token(tok : String) -> String? {
+  match tok.to_lower() {
+    "winter" => Some("WINTER")
+    "spring" => Some("SPRING")
+    "summer" => Some("SUMMER")
+    "fall" => Some("FALL")
+    _ => None
+  }
+}
+
+///|
+pub fn read_lens(lens : String, p : PageRequest) -> Result[PageResult, ProviderError] {
+  let page_num = parse_page_cursor(p.cursor)
+  // Brain-private batch hydration: `ids:<id1>:<id2>:...` (up to 5 AniList IDs).
+  match lens.strip_prefix("ids:") {
+    Some(rest) => {
+      let id_parts : Array[String] = []
+      for part in rest.to_string().split(":") {
+        if id_parts.length() >= 5 {
+          break
+        }
+        match parse_u64_str(part.to_string()) {
+          Some(id) => id_parts.push(id.to_string())
+          None => return Err(NotFound)
+        }
+      }
+      if id_parts.is_empty() {
+        return Err(NotFound)
+      }
+      let q = "query($ids:[Int]){Page(page:1,perPage:5){pageInfo{hasNextPage}media(id_in:$ids,type:ANIME,isAdult:false){" +
+        work_fields +
+        "}}}"
+      let vars = "{\"ids\":[" + id_parts.join(",") + "]}"
+      return match gql_post(q, vars, READ_LENS) {
+        Ok(data) => Ok({ ..parse_page_works(data, 1), has_more: false, next_cursor: None })
+        Err(e) => Err(e)
+      }
+    }
+    None => ()
+  }
+  // Seasonal lens: `seasonal:<year>:<season>` (e.g. `seasonal:2026:fall`).
+  match lens.strip_prefix("seasonal:") {
+    Some(rest) => {
+      let parts = rest.to_string().split(":").map(fn(s) { s.to_string() }).collect()
+      if parts.length() != 2 {
+        return Err(NotFound)
+      }
+      let year = match parse_u64_str(parts[0]) {
+        Some(y) if y >= 1900UL && y <= 2100UL => y
+        _ => return Err(NotFound)
+      }
+      let season = match parse_season_token(parts[1]) {
+        Some(s) => s
+        None => return Err(NotFound)
+      }
+      let q = "query($p:Int,$y:Int,$s:MediaSeason){Page(page:$p,perPage:24){pageInfo{hasNextPage}media(type:ANIME,isAdult:false,season:$s,seasonYear:$y,sort:[POPULARITY_DESC,ID]){" +
+        work_fields +
+        "}}}"
+      let vars = "{\"p\":" +
+        page_num.to_string() +
+        ",\"y\":" +
+        year.to_string() +
+        ",\"s\":\"" +
+        season +
+        "\"}"
+      return match gql_post(q, vars, READ_LENS) {
+        Ok(data) => Ok(parse_page_works(data, page_num))
+        Err(e) => Err(e)
+      }
+    }
+    None => ()
+  }
+  match lens.strip_prefix("genre:") {
+    Some(slug) => {
+      let genre = match anilist_genre_name(slug.to_string()) {
+        Some(g) => g
+        None => return Err(NotFound)
+      }
+      let q = "query($p:Int,$g:String){Page(page:$p,perPage:24){pageInfo{hasNextPage}media(type:ANIME,isAdult:false,genre:$g,sort:[POPULARITY_DESC,ID]){" +
+        work_fields +
+        "}}}"
+      let vars = "{\"p\":" + page_num.to_string() + ",\"g\":\"" + json_escape(genre) + "\"}"
+      return match gql_post(q, vars, READ_LENS) {
+        Ok(data) => Ok(parse_page_works(data, page_num))
+        Err(e) => Err(e)
+      }
+    }
+    None => ()
+  }
+  match lens.strip_prefix("tag:") {
+    Some(slug) => {
+      let tag = match anilist_tag_name(slug.to_string()) {
+        Some(t) => t
+        None => return Err(NotFound)
+      }
+      let q = "query($p:Int,$t:String){Page(page:$p,perPage:24){pageInfo{hasNextPage}media(type:ANIME,isAdult:false,tag:$t,minimumTagRank:60,sort:[POPULARITY_DESC,ID]){" +
+        work_fields +
+        "}}}"
+      let vars = "{\"p\":" + page_num.to_string() + ",\"t\":\"" + json_escape(tag) + "\"}"
+      return match gql_post(q, vars, READ_LENS) {
+        Ok(data) => Ok(parse_page_works(data, page_num))
+        Err(e) => Err(e)
+      }
+    }
+    None => ()
+  }
+  let filter = match lens {
+    "airing" => "status:RELEASING,sort:[POPULARITY_DESC,ID]"
+    "trending" => "sort:[TRENDING_DESC,ID]"
+    "popular" => "sort:[POPULARITY_DESC,ID]"
+    "films" => "format:MOVIE,sort:[POPULARITY_DESC,ID]"
+    "ova" => "format_in:[OVA,ONA,SPECIAL],sort:[POPULARITY_DESC,ID]"
+    _ => return Err(NotFound)
+  }
+  let q = "query($p:Int){Page(page:$p,perPage:24){pageInfo{hasNextPage}media(type:ANIME,isAdult:false," +
+    filter +
+    "){" +
+    work_fields +
+    "}}}"
+  let vars = "{\"p\":" + page_num.to_string() + "}"
+  match gql_post(q, vars, READ_LENS) {
+    Ok(data) => Ok(parse_page_works(data, page_num))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+pub fn lookup_work(
+  ids : @types.ExternalIds,
+  kind : @types.MediaKind?,
+  p : PageRequest,
+) -> Result[PageResult, ProviderError] {
+  ignore(kind)
+  ignore(p)
+  let (arg, val) = match ids.anilist {
+    Some(id) if id > 0UL => ("id", id)
+    _ =>
+      match ids.mal {
+        Some(id) if id > 0UL => ("idMal", id)
+        _ => return Err(NotFound)
+      }
+  }
+  let q = "query($id:Int){Media(" +
+    arg +
+    ":$id,type:ANIME){" +
+    work_fields +
+    " description(asHtml:false)}}"
+  let vars = "{\"id\":" + val.to_string() + "}"
+  match gql_post(q, vars, LOOKUP) {
+    Ok(data) =>
+      match @common.get(data, "Media") {
+        Some(m) =>
+          match parse_work(m) {
+            Some(w) =>
+              Ok({
+                items: [Work(w)],
+                has_more: false,
+                next_cursor: None,
+                etag: None,
+                not_modified: false,
+              })
+            None => Err(NotFound)
+          }
+        None => Err(NotFound)
+      }
+    Err(e) => Err(e)
+  }
+}
+
+///|
+pub fn search(
+  query : String,
+  kind : @types.MediaKind?,
+  p : PageRequest,
+) -> Result[PageResult, ProviderError] {
+  ignore(kind)
+  let trimmed = query.trim().to_string()
+  if trimmed.is_empty() {
+    return Ok({
+      items: [],
+      has_more: false,
+      next_cursor: None,
+      etag: None,
+      not_modified: false,
+    })
+  }
+  let page_num = parse_page_cursor(p.cursor)
+  let q = "query($p:Int,$q:String){Page(page:$p,perPage:16){pageInfo{hasNextPage}media(search:$q,type:ANIME,isAdult:false,sort:[SEARCH_MATCH,POPULARITY_DESC]){" +
+    work_fields +
+    "}}}"
+  let vars = "{\"p\":" + page_num.to_string() + ",\"q\":\"" + json_escape(trimmed) + "\"}"
+  match gql_post(q, vars, SEARCH) {
+    Ok(data) => Ok(parse_page_works(data, page_num))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+fn work_ref(id : UInt64, mal : UInt64?, format : String?) -> WorkRef {
+  {
+    primary: {
+      namespace_: "anilist",
+      kind: "anime",
+      id: id.to_string(),
+      span: None,
+      confidence: 1.0,
+    },
+    corroborating: { ..no_ids(), mal },
+    kind: Some(map_entity_kind(format)),
+  }
+}
+
+///|
+fn map_relation_kind(raw : String?) -> RelationKind? {
+  match raw {
+    Some("SEQUEL") => Some(SEQUEL)
+    Some("PREQUEL") => Some(PREQUEL)
+    Some("SIDE_STORY") => Some(SIDE_STORY)
+    Some("SPIN_OFF") => Some(SPIN_OFF)
+    Some("ALTERNATIVE") => Some(ALTERNATIVE)
+    Some("SUMMARY") => Some(SUMMARY)
+    Some("COMPILATION") => Some(COMPILATION)
+    _ => None
+  }
+}
+
+///|
+pub fn relations(
+  ids : @types.ExternalIds,
+  kind : @types.MediaKind?,
+  p : PageRequest,
+) -> Result[PageResult, ProviderError] {
+  ignore(kind)
+  ignore(p)
+  let id = match ids.anilist {
+    Some(v) if v > 0UL => v
+    _ => return Err(NotFound)
+  }
+  let q = "query($id:Int){Media(id:$id,type:ANIME){id idMal format relations{edges{relationType node{id idMal type format title{english romaji}}}}}}"
+  let vars = "{\"id\":" + id.to_string() + "}"
+  let data = match gql_post(q, vars, RELATIONS) {
+    Ok(d) => d
+    Err(e) => return Err(e)
+  }
+  let media = match @common.get(data, "Media") {
+    Some(m) => m
+    None => return Err(NotFound)
+  }
+  let subj = work_ref(
+    id,
+    @common.get_u64(media, "idMal").filter(fn(v) { v > 0UL }),
+    @common.get_str(media, "format"),
+  )
+  let edges = match @common.path(media, ["relations", "edges"]) {
+    Some(v) => @common.as_arr(v)
+    None => []
+  }
+  let out : Array[Evidence] = []
+  for edge in edges {
+    let rel_kind = match map_relation_kind(@common.get_str(edge, "relationType")) {
+      Some(k) => k
+      None => continue
+    }
+    let node = match @common.get(edge, "node") {
+      Some(n) => n
+      None => continue
+    }
+    if @common.get_str(node, "type") != Some("ANIME") {
+      continue
+    }
+    let tid = match @common.get_u64(node, "id") {
+      Some(v) if v > 0UL => v
+      _ => continue
+    }
+    let t_obj = @common.get(node, "title").unwrap_or(Json::null())
+    let target_title = match @common.get_str(t_obj, "english") {
+      Some(s) => Some(s)
+      None => @common.get_str(t_obj, "romaji")
+    }
+    let target = work_ref(
+      tid,
+      @common.get_u64(node, "idMal").filter(fn(v) { v > 0UL }),
+      @common.get_str(node, "format"),
+    )
+    out.push(Relation({ subject: subj, kind: rel_kind, target, target_title }))
+  }
+  Ok({
+    items: out,
+    has_more: false,
+    next_cursor: None,
+    etag: None,
+    not_modified: false,
+  })
+}
+
+///|
+fn map_staff_role(raw : String) -> CreditRole? {
+  let r = raw.to_lower()
+  if r == "director" || r == "chief director" || r == "series director" {
+    Some(DIRECTOR)
+  } else if r == "music" || r == "composer" {
+    Some(COMPOSER)
+  } else if r == "series composition" || r == "script" || r == "original creator" {
+    Some(WRITER)
+  } else {
+    None
+  }
+}
+
+///|
+pub fn credits(
+  ids : @types.ExternalIds,
+  kind : @types.MediaKind?,
+  p : PageRequest,
+) -> Result[PageResult, ProviderError] {
+  ignore(kind)
+  ignore(p)
+  let id = match ids.anilist {
+    Some(v) if v > 0UL => v
+    _ => return Err(NotFound)
+  }
+  let q = "query($id:Int){Media(id:$id,type:ANIME){id idMal format studios(sort:[IS_MAIN,FAVOURITES_DESC]){edges{isMain node{id name isAnimationStudio}}} staff(page:1,perPage:16,sort:[RELEVANCE]){edges{role node{id name{full}}}}}}"
+  let vars = "{\"id\":" + id.to_string() + "}"
+  let data = match gql_post(q, vars, CREDITS) {
+    Ok(d) => d
+    Err(e) => return Err(e)
+  }
+  let media = match @common.get(data, "Media") {
+    Some(m) => m
+    None => return Err(NotFound)
+  }
+  let subj = work_ref(
+    id,
+    @common.get_u64(media, "idMal").filter(fn(v) { v > 0UL }),
+    @common.get_str(media, "format"),
+  )
+  let out : Array[Evidence] = []
+  let studio_edges = match @common.path(media, ["studios", "edges"]) {
+    Some(v) => @common.as_arr(v)
+    None => []
+  }
+  let mut studio_ord = 1U
+  for edge in studio_edges {
+    let node = match @common.get(edge, "node") {
+      Some(n) => n
+      None => continue
+    }
+    if @common.get_bool(node, "isAnimationStudio") == Some(false) {
+      continue
+    }
+    let sid = match @common.get_u64(node, "id") {
+      Some(v) if v > 0UL => v
+      _ => continue
+    }
+    let name = match @common.get_str(node, "name") {
+      Some(n) => n
+      None => continue
+    }
+    let is_main = @common.get_bool(edge, "isMain").unwrap_or(false)
+    let ord = if is_main {
+      0U
+    } else {
+      let cur = studio_ord
+      studio_ord = studio_ord + 1U
+      cur
+    }
+    out.push(
+      Credit({
+        subject: subj,
+        role: STUDIO,
+        entity_id: "anilist:studio:" + sid.to_string(),
+        name,
+        character: None,
+        ordinal: Some(ord),
+      }),
+    )
+  }
+  let staff_edges = match @common.path(media, ["staff", "edges"]) {
+    Some(v) => @common.as_arr(v)
+    None => []
+  }
+  let mut staff_ord = 0U
+  for edge in staff_edges {
+    let role_str = match @common.get_str(edge, "role") {
+      Some(r) => r
+      None => continue
+    }
+    let role = match map_staff_role(role_str) {
+      Some(r) => r
+      None => continue
+    }
+    let node = match @common.get(edge, "node") {
+      Some(n) => n
+      None => continue
+    }
+    let pid = match @common.get_u64(node, "id") {
+      Some(v) if v > 0UL => v
+      _ => continue
+    }
+    let name = match @common.path(node, ["name", "full"]) {
+      Some(v) =>
+        match @common.as_str(v) {
+          Some(n) => n
+          None => continue
+        }
+      None => continue
+    }
+    out.push(
+      Credit({
+        subject: subj,
+        role,
+        entity_id: "anilist:staff:" + pid.to_string(),
+        name,
+        character: None,
+        ordinal: Some(staff_ord),
+      }),
+    )
+    staff_ord = staff_ord + 1U
+  }
+  Ok({
+    items: out,
+    has_more: false,
+    next_cursor: None,
+    etag: None,
+    not_modified: false,
+  })
+}
+
+///|
+pub fn changes(since : UInt64, p : PageRequest) -> Result[PageResult, ProviderError] {
+  ignore(since)
+  ignore(p)
+  Err(Unsupported)
+}

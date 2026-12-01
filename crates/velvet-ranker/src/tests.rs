@@ -41,6 +41,8 @@ fn candidate(
         veto: 0,
         why: 0,
         provenance: None,
+        veto_line: None,
+        release_group: None,
     }
 }
 

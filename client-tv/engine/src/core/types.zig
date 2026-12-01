@@ -109,6 +109,12 @@ pub const WatchProgress = struct {
 
 pub const UpNextRef = struct { season: u16, episode: u16 };
 
+pub const AnimeAiringInfo = struct {
+    next_episode: ?u32 = null,
+    next_airing_at: ?i64 = null,
+    episode_count: ?u32 = null,
+};
+
 pub const MediaItem = struct {
     id: []u8,
     ids: ExternalIds = .{},
@@ -131,6 +137,8 @@ pub const MediaItem = struct {
     palette: AdaptivePalette = .{},
     progress: ?WatchProgress = null,
     up_next: ?UpNextRef = null,
+    work_id: ?i64 = null,
+    airing: ?AnimeAiringInfo = null,
 
     pub fn deinit(self: *MediaItem, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -163,6 +171,8 @@ pub const MediaItem = struct {
             .palette = self.palette,
             .progress = self.progress,
             .up_next = self.up_next,
+            .work_id = self.work_id,
+            .airing = self.airing,
             .ids = .{ .tmdb = self.ids.tmdb, .trakt = self.ids.trakt },
         };
         errdefer out.deinit(allocator);
@@ -294,6 +304,11 @@ pub const StreamCandidate = struct {
     parsed: ParsedRelease,
     score: i32 = 0,
     optical_badge: OpticalAudioBadge = .unknown,
+    veto: u32 = 0,
+    why: u64 = 0,
+    provenance: ?[]u8 = null,
+    veto_line: ?[]u8 = null,
+    release_group: ?[]u8 = null,
 
     pub fn deinit(self: *StreamCandidate, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -302,6 +317,9 @@ pub const StreamCandidate = struct {
         allocator.free(self.raw_title);
         if (self.filename) |s| allocator.free(s);
         if (self.direct_url) |s| allocator.free(s);
+        if (self.provenance) |s| allocator.free(s);
+        if (self.veto_line) |s| allocator.free(s);
+        if (self.release_group) |s| allocator.free(s);
         self.parsed.deinit(allocator);
     }
 };
@@ -1730,10 +1748,13 @@ pub const NextEpisodeInfo = struct {
 };
 
 pub const MAX_SKIP_SEGMENTS: usize = 4;
+pub const MAX_CHAPTER_TICKS: usize = 16;
 
 pub const SegmentKind = enum(u8) {
     recap = 0,
     intro = 1,
+    credits = 2,
+    preview = 3,
 
     pub fn bit(self: SegmentKind) u8 {
         return @as(u8, 1) << @as(u3, @intCast(@intFromEnum(self)));
@@ -1743,26 +1764,42 @@ pub const SegmentKind = enum(u8) {
         return switch (self) {
             .recap => "recap",
             .intro => "intro",
+            .credits => "credits",
+            .preview => "preview",
         };
     }
 
     pub fn fromWire(s: []const u8) ?SegmentKind {
         if (std.mem.eql(u8, s, "recap")) return .recap;
-        if (std.mem.eql(u8, s, "intro")) return .intro;
+        if (std.mem.eql(u8, s, "intro") or std.mem.eql(u8, s, "opening")) return .intro;
+        if (std.mem.eql(u8, s, "credits") or std.mem.eql(u8, s, "ending") or std.mem.eql(u8, s, "outro")) return .credits;
+        if (std.mem.eql(u8, s, "preview")) return .preview;
         return null;
     }
 
     pub fn skipLabel(self: SegmentKind) []const u8 {
+        return self.skipLabelFor(false);
+    }
+
+    pub fn skipLabelFor(self: SegmentKind, is_anime: bool) []const u8 {
         return switch (self) {
             .recap => "Skip Recap",
-            .intro => "Skip Intro",
+            .intro => if (is_anime) "Skip Opening" else "Skip Intro",
+            .credits => "Skip Credits",
+            .preview => "Skip Preview",
         };
     }
 
     pub fn watchLabel(self: SegmentKind) []const u8 {
+        return self.watchLabelFor(false);
+    }
+
+    pub fn watchLabelFor(self: SegmentKind, is_anime: bool) []const u8 {
         return switch (self) {
             .recap => "Watch Recap",
-            .intro => "Watch Intro",
+            .intro => if (is_anime) "Watch Opening" else "Watch Intro",
+            .credits => "Watch Credits",
+            .preview => "Watch Preview",
         };
     }
 };
@@ -1827,7 +1864,7 @@ pub const SkipSegmentsMode = enum(u8) {
     pub fn allowsAutoSkip(self: SkipSegmentsMode, kind: SegmentKind) bool {
         return switch (self) {
             .auto_intros => kind == .intro,
-            .auto_all => true,
+            .auto_all => kind == .intro or kind == .recap,
             .ask, .off => false,
         };
     }
@@ -1843,9 +1880,12 @@ pub const PlaybackQueuePayload = struct {
     episode_title: []u8,
     credits_window_secs: f32 = 0.0,
     credits_exact: bool = false,
+    suppress_up_next: bool = false,
     ended: bool = false,
     segments: [MAX_SKIP_SEGMENTS]SkipSegment = .{SkipSegment{}} ** MAX_SKIP_SEGMENTS,
     segment_count: u8 = 0,
+    ticks: [MAX_CHAPTER_TICKS]f32 = .{0.0} ** MAX_CHAPTER_TICKS,
+    tick_count: u8 = 0,
     segments_settled: bool = false,
     seekable: bool = true,
     suppress_auto_skip: bool = false,
@@ -1864,6 +1904,10 @@ pub const PlaybackQueuePayload = struct {
 
     pub fn activeSegments(self: *const PlaybackQueuePayload) []const SkipSegment {
         return self.segments[0..@min(self.segment_count, MAX_SKIP_SEGMENTS)];
+    }
+
+    pub fn activeTicks(self: *const PlaybackQueuePayload) []const f32 {
+        return self.ticks[0..@min(self.tick_count, MAX_CHAPTER_TICKS)];
     }
 
     pub fn deinit(self: *PlaybackQueuePayload, allocator: std.mem.Allocator) void {

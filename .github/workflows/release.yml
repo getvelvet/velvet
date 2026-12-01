@@ -78,7 +78,7 @@ env:
   ZIG_SHA256: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
   ANDROID_NDK_VERSION: "27.2.12479018"
   ANDROID_BUILD_TOOLS: "35.0.0"
-  SHIPPED_PLUGINS: "tmdb trakt torrentio comet torz premiumize realdebrid"
+  SHIPPED_PLUGINS: "tmdb trakt anilist torrentio comet torz seadex nyaa premiumize realdebrid"
 
 jobs:
   meta:

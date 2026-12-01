@@ -56,6 +56,9 @@ PLUGINS=(
   "torz:torz:scraper-plugin:$DIST:prod:v1"
   "premiumize:premiumize:debrid-plugin:$DIST:prod:v2"
   "realdebrid:realdebrid:debrid-plugin:$DIST:prod:v2"
+  "anilist:anilist:evidence-plugin:$DIST:prod:v2"
+  "seadex:seadex:scraper-plugin:$DIST:prod:v2"
+  "nyaa:nyaa:scraper-plugin:$DIST:prod:v2"
   # Hostile sandbox probe used only by crates/velvet-plugins tests.
   "sandbox-probe:fixtures/sandbox-probe:scraper-plugin:$TEST_DIST:fixture:v1"
   # CPU-spinning scraper used to prove epoch preemption + scrape timeouts.

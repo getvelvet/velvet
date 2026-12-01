@@ -219,6 +219,8 @@ fn demo_item(seed: &DemoSeed, artwork: &DemoArtworkSet) -> MediaItem {
         palette: palette_for_hue(seed.hue),
         progress: None,
         up_next: None,
+        work_id: None,
+        airing: None,
     }
 }
 

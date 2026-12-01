@@ -75,6 +75,10 @@ const ScrubLocs = struct {
     uThin: gl.GLint = -1,
     uSkipSpan0: gl.GLint = -1,
     uSkipSpan1: gl.GLint = -1,
+    uTick0: gl.GLint = -1,
+    uTick1: gl.GLint = -1,
+    uTick2: gl.GLint = -1,
+    uTick3: gl.GLint = -1,
 };
 const IconLocs = struct {
     uRect: gl.GLint = -1,
@@ -727,7 +731,7 @@ pub const GlesRenderer = struct {
         const show_title = !tex.is_uploaded and card.fallback_title_size > 0 and card.fallback_title.len > 0;
 
         const breath: f32 = if (card.reduced_motion) 1.0 else 0.94 + 0.06 * @sin(card.elapsed_secs * 2.0);
-        const scrim: f32 = if (show_title) @max(card.bottom_scrim, 0.62) else card.bottom_scrim;
+        const scrim: f32 = if (show_title and !card.slate) @max(card.bottom_scrim, 0.62) else card.bottom_scrim;
 
         self.useProgram(self.prog_card);
         self.bindVao(self.quad_vao);
@@ -747,22 +751,41 @@ pub const GlesRenderer = struct {
         setLoc1f(self.loc_card.uAlpha, card.alpha);
         self.drawTriangles(6);
 
-        // Placeholder-only serif title (real posters carry their own title art — zero redundant text bars)
+        // Placeholder-only serif title (real posters carry their own title art — zero redundant text bars).
+        // When `card.slate` is set (Day-0 episode with `still_path == null`), center a quiet editorial numeral.
         if (show_title) {
             const pad: f32 = 18.0 * card.scale;
             const fsize: u16 = @intFromFloat(@max(12.0, @as(f32, @floatFromInt(card.fallback_title_size)) * card.scale));
-            const alpha = std.math.clamp(0.55 + 0.45 * card.luminance, 0.0, 1.0);
-            self.drawWrappedSerif(
-                card.fallback_title,
-                sx + pad,
-                sy + pad,
-                sw - pad * 2.0,
-                sh - pad * 2.0,
-                fsize,
-                3,
-                true,
-                .{ 242.0 / 255.0, 239.0 / 255.0, 234.0 / 255.0, alpha },
-            );
+            if (card.slate) {
+                const m = self.text_atlas.measureText(card.fallback_title, text_mod.FONT_ID_SERIF, fsize, 0);
+                const line_h = @as(f32, @floatFromInt(fsize)) * 1.1;
+                const tx = sx + @max(0.0, (sw - m.width) * 0.5);
+                const ty = sy + @max(0.0, (sh - line_h) * 0.5);
+                const alpha = std.math.clamp(0.42 + 0.43 * card.luminance, 0.0, 0.85) * card.alpha;
+                self.drawText(
+                    card.fallback_title,
+                    tx,
+                    ty,
+                    line_h,
+                    text_mod.FONT_ID_SERIF,
+                    fsize,
+                    0,
+                    .{ 242.0 / 255.0, 239.0 / 255.0, 234.0 / 255.0, alpha },
+                );
+            } else {
+                const alpha = std.math.clamp(0.55 + 0.45 * card.luminance, 0.0, 1.0);
+                self.drawWrappedSerif(
+                    card.fallback_title,
+                    sx + pad,
+                    sy + pad,
+                    sw - pad * 2.0,
+                    sh - pad * 2.0,
+                    fsize,
+                    3,
+                    true,
+                    .{ 242.0 / 255.0, 239.0 / 255.0, 234.0 / 255.0, alpha },
+                );
+            }
         }
     }
 
@@ -989,6 +1012,10 @@ pub const GlesRenderer = struct {
         setLoc1f(self.loc_scrub.uThin, if (sb.thin) 1.0 else 0.0);
         setLoc4f(self.loc_scrub.uSkipSpan0, sb.skip_spans[0][0], sb.skip_spans[0][1], sb.skip_spans[1][0], sb.skip_spans[1][1]);
         setLoc4f(self.loc_scrub.uSkipSpan1, sb.skip_spans[2][0], sb.skip_spans[2][1], sb.skip_spans[3][0], sb.skip_spans[3][1]);
+        setLoc4f(self.loc_scrub.uTick0, sb.ticks[0], sb.ticks[1], sb.ticks[2], sb.ticks[3]);
+        setLoc4f(self.loc_scrub.uTick1, sb.ticks[4], sb.ticks[5], sb.ticks[6], sb.ticks[7]);
+        setLoc4f(self.loc_scrub.uTick2, sb.ticks[8], sb.ticks[9], sb.ticks[10], sb.ticks[11]);
+        setLoc4f(self.loc_scrub.uTick3, sb.ticks[12], sb.ticks[13], sb.ticks[14], sb.ticks[15]);
         self.drawTriangles(6);
     }
 

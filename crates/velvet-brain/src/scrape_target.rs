@@ -22,11 +22,86 @@ use velvet_plugins::{AnimeIds, ScrapeTarget};
 use velvet_proto::works::{AliasSpan, AliasState, EntityAlias};
 use velvet_proto::{ExternalIds, MediaKind};
 
-/// Anime ids and the work-relative episode of one request.
+/// Anime ids, canonical work id, alternate titles, and the work-relative
+/// episode of one request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AnimeCoordinates {
+    pub(crate) work_id: Option<i64>,
     pub(crate) anime: AnimeIds,
     pub(crate) relative_episode: Option<u32>,
+    pub(crate) titles: Vec<String>,
+}
+
+/// Resolve native anime coordinates from an explicit Foundation 1 `work_id` or
+/// `al:<anilist_id>` (zero TMDb/IMDb required). Falls back to `anime_coordinates`
+/// via TMDb when neither native identifier is supplied.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn anime_coordinates_native(
+    db: &VelvetDb,
+    work_id: Option<i64>,
+    anilist_id: Option<u64>,
+    kind: MediaKind,
+    tmdb: Option<u64>,
+    season: Option<u16>,
+    episode: Option<u16>,
+    unit: Option<u32>,
+) -> AnimeCoordinates {
+    let resolved_work_id = if let Some(wid) = work_id.filter(|&id| id > 0) {
+        Some(wid)
+    } else if let Some(al) = anilist_id.filter(|&id| id > 0) {
+        match db.scrape_resolve_work("anilist", "anime", &al.to_string(), None).await {
+            Ok(Some(Resolution::Resolved(r))) => Some(r.work_id),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(wid) = resolved_work_id {
+        let rel_ep = unit
+            .filter(|&u| u > 0)
+            .or_else(|| episode.filter(|&e| e > 0).map(u32::from));
+        let aliases = db.scrape_aliases_for_work(wid).await.ok().flatten().unwrap_or_default();
+        let usable = |ns: &str| usable_id(&aliases, ns, rel_ep);
+        let titles = db
+            .work_titles(wid)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| !matches!(t.title_kind, velvet_proto::works::TitleKind::Native))
+            .map(|t| t.title)
+            .take(6)
+            .collect();
+        return AnimeCoordinates {
+            work_id: Some(wid),
+            anime: AnimeIds {
+                kitsu: usable("kitsu"),
+                anilist: usable("anilist").or(anilist_id.filter(|&id| id > 0)),
+                mal: usable("mal"),
+                anidb: usable("anidb"),
+                tvdb: usable("tvdb"),
+            },
+            relative_episode: rel_ep,
+            titles,
+        };
+    }
+
+    if let Some(al) = anilist_id.filter(|&id| id > 0) {
+        let rel_ep = unit
+            .filter(|&u| u > 0)
+            .or_else(|| episode.filter(|&e| e > 0).map(u32::from));
+        return AnimeCoordinates {
+            work_id: None,
+            anime: AnimeIds {
+                anilist: Some(al),
+                ..AnimeIds::default()
+            },
+            relative_episode: rel_ep,
+            titles: Vec::new(),
+        };
+    }
+
+    anime_coordinates(db, kind, tmdb, season, episode).await
 }
 
 /// Resolve `tmdb` (with the request's TMDb coordinates) through Foundation 1.
@@ -70,7 +145,17 @@ pub(crate) async fn anime_coordinates(
         }
     };
     let usable = |namespace: &str| usable_id(&aliases, namespace, relative_episode);
+    let titles = db
+        .work_titles(resolved.work_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| !matches!(t.title_kind, velvet_proto::works::TitleKind::Native))
+        .map(|t| t.title)
+        .take(6)
+        .collect();
     AnimeCoordinates {
+        work_id: Some(resolved.work_id),
         anime: AnimeIds {
             kitsu: usable("kitsu"),
             anilist: usable("anilist"),
@@ -79,6 +164,7 @@ pub(crate) async fn anime_coordinates(
             tvdb: usable("tvdb"),
         },
         relative_episode,
+        titles,
     }
 }
 
@@ -149,6 +235,11 @@ pub(crate) fn target(
     target.anime = coordinates.anime.clone();
     target.relative_episode = coordinates.relative_episode;
     target.tmdb_episode = tmdb_episode;
+    for alt in &coordinates.titles {
+        if !target.titles.iter().any(|t| t.eq_ignore_ascii_case(alt)) {
+            target.titles.push(alt.clone());
+        }
+    }
     target
 }
 
