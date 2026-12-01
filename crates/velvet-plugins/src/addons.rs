@@ -812,14 +812,15 @@ impl StremioAddon {
     ) -> Result<AddonScrape, AddonError> {
         let body = get_body(transport, self.url.stream_url(target), self.scope, self.timeout, MAX_RESPONSE_BYTES).await?;
         let decoded = decode_streams(&body)?;
-        let mut torrents = parse_streams(&self.id, &decoded);
+        let episode = target.kind == "series";
+        let mut torrents = parse_streams(&self.id, &decoded, episode);
         for stream in &mut torrents {
             stream.direct_url = None;
             stream.cached_hint = None;
         }
         // A debrid-mode stream plays through this addon's own debrid
         // account, so its cached marker *is* meaningful and is kept.
-        let links = parse_playback_links(&self.id, &decoded, &self.url, self.scope);
+        let links = parse_playback_links(&self.id, &decoded, &self.url, self.scope, episode);
         Ok(AddonScrape { torrents, links })
     }
 }
@@ -861,7 +862,7 @@ pub(crate) async fn sample_streams(
     Ok(StreamSample {
         streams: response.total,
         torrents: response.streams.len(),
-        links: parse_playback_links("sample", &response, url, scope).len(),
+        links: parse_playback_links("sample", &response, url, scope, false).len(),
     })
 }
 
@@ -1481,7 +1482,8 @@ fn tag_suffix(name: &str) -> String {
 
 /// Describe one decoded stream exactly like the body of `parse_streams` in
 /// `stremio.mbt` (title, filename, size, seeders, cached marker).
-fn describe(provider: &str, s: &WireStream) -> wit_types::RawStream {
+/// The second value records size evidence for identifying playable links.
+fn describe(provider: &str, s: &WireStream, episode: bool) -> (wit_types::RawStream, bool) {
     let name = s.name.as_deref().unwrap_or("");
     let title_field = s.title.as_deref();
     let desc_field = s.description.as_deref();
@@ -1494,10 +1496,11 @@ fn describe(provider: &str, s: &WireStream) -> wit_types::RawStream {
             None => filename.clone().or_else(|| first_line(desc_field.unwrap_or("")).map(str::to_string)),
         },
     };
-    let size_bytes = non_negative(s.hint_video_size)
+    let file_size = non_negative(s.hint_video_size)
         .map(|n| n as u64)
-        .or_else(|| size_after(&text, "💾"))
-        .or_else(|| size_after(&text, "📦"));
+        .or_else(|| size_after(&text, "💾"));
+    let reported_size = file_size.or_else(|| size_after(&text, "📦"));
+    let size_bytes = if episode { file_size } else { reported_size };
     let seeders = number_after(&text, "👤").map(|n| n as u32);
     let cached_hint = if name.contains("+]") || name.contains('⚡') {
         Some(true)
@@ -1508,7 +1511,7 @@ fn describe(provider: &str, s: &WireStream) -> wit_types::RawStream {
     };
     let base_title = release.unwrap_or_else(|| first_line(name).unwrap_or(provider).to_string());
     let title = base_title + &lang_suffix(title_field, desc_field) + &tag_suffix(name);
-    wit_types::RawStream {
+    let raw = wit_types::RawStream {
         provider: provider.to_string(),
         title,
         filename,
@@ -1519,15 +1522,16 @@ fn describe(provider: &str, s: &WireStream) -> wit_types::RawStream {
         seeders,
         cached_hint,
         sources: Vec::new(),
-    }
+    };
+    (raw, reported_size.is_some())
 }
 
 /// Parse decoded Stremio streams exactly like `parse_streams` in
 /// `stremio.mbt` (url-only entries without an `infoHash` are handled by
 /// [`parse_playback_links`] instead). `sources` are not read: candidates
 /// never use them (and private-tracker announce URLs carry passkeys).
-pub(crate) fn parse_streams(provider: &str, body: &WireResponse) -> Vec<wit_types::RawStream> {
-    body.streams.iter().filter(|s| s.info_hash.is_some()).map(|s| describe(provider, s)).collect()
+pub(crate) fn parse_streams(provider: &str, body: &WireResponse, episode: bool) -> Vec<wit_types::RawStream> {
+    body.streams.iter().filter(|s| s.info_hash.is_some()).map(|s| describe(provider, s, episode).0).collect()
 }
 
 /// A debrid-mode stream: its description plus the addon playback link
@@ -1565,14 +1569,14 @@ fn host_key(url: &Url) -> Option<String> {
 
 /// Url-only streams that can be played through a ticket: an absolute
 /// http(s) link without userinfo, at most [`MAX_LINK_BYTES`] once parsed,
-/// reachable under its [`link_scope`], and with a known size. Addon notices
-/// ("non-debrid searches disabled", error videos) are url-only too but
-/// carry no size, which is how they are told apart.
+/// reachable under its [`link_scope`], and with size evidence. A pack size can
+/// distinguish an episode link from a notice without becoming its file size.
 pub(crate) fn parse_playback_links(
     provider: &str,
     body: &WireResponse,
     base: &AddonUrl,
     scope: NetworkScope,
+    episode: bool,
 ) -> Vec<PlaybackLink> {
     body.links
         .iter()
@@ -1592,8 +1596,10 @@ pub(crate) fn parse_playback_links(
             {
                 return None;
             }
-            let mut raw = describe(provider, s);
-            raw.size_bytes?;
+            let (mut raw, has_size_evidence) = describe(provider, s, episode);
+            if !has_size_evidence {
+                return None;
+            }
             raw.info_hash = None;
             raw.direct_url = None;
             raw.filename = raw.filename.map(|f| f.chars().take(MAX_TICKET_FILENAME_CHARS).collect());
@@ -1919,7 +1925,7 @@ mod tests {
     use serde_json::{Value, json};
 
     fn parse_json(provider: &str, body: &Value) -> Vec<wit_types::RawStream> {
-        parse_streams(provider, &decode_streams(&serde_json::to_vec(body).unwrap()).unwrap())
+        parse_streams(provider, &decode_streams(&serde_json::to_vec(body).unwrap()).unwrap(), false)
     }
 
     fn public(raw: &str) -> Result<String, AddonUrlError> {
@@ -2185,6 +2191,30 @@ mod tests {
         assert!(parse_json("aio", &json!([])).is_empty());
         assert!(parse_json("aio", &json!({"streams": {}})).is_empty());
         assert!(parse_json("aio", &json!("streams")).is_empty());
+    }
+
+    #[test]
+    fn episode_rank_size_ignores_pack_bytes_without_dropping_playback_links() {
+        let body = json!({"streams": [
+            {"infoHash": "aa", "description": "📦 60 GiB"},
+            {"infoHash": "bb", "description": "💾 1 GiB 📦 60 GiB"},
+            {"infoHash": "cc", "description": "💾 1 GiB 📦 60 GiB", "behaviorHints": {"videoSize": 1234}},
+            {"url": "https://tio.example.org/play", "description": "📦 60 GiB"},
+            {"url": "https://tio.example.org/notice", "description": "No results"},
+        ]});
+        let decoded = decode_streams(&serde_json::to_vec(&body).unwrap()).unwrap();
+        let movies = parse_streams("tio", &decoded, false);
+        let episodes = parse_streams("tio", &decoded, true);
+        assert_eq!(movies[0].size_bytes, Some(60 * 1024 * 1024 * 1024));
+        assert_eq!(episodes[0].size_bytes, None);
+        assert_eq!(episodes[1].size_bytes, Some(1024 * 1024 * 1024));
+        assert_eq!(episodes[2].size_bytes, Some(1234));
+
+        let base = normalize_addon_url("https://tio.example.org/cfg", NetworkScope::Public).unwrap();
+        let links = parse_playback_links("tio", &decoded, &base, NetworkScope::Public, true);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url.path(), "/play");
+        assert_eq!(links[0].raw.size_bytes, None);
     }
 
     #[test]
@@ -2495,7 +2525,7 @@ mod tests {
         ]}"#;
         let decoded = decode_streams(body.as_bytes()).unwrap();
         let tio = normalize_addon_url("https://tio.example.org/cfgcfgcfgcfgcfg", NetworkScope::Public).unwrap();
-        let links = parse_playback_links("tio", &decoded, &tio, NetworkScope::Public);
+        let links = parse_playback_links("tio", &decoded, &tio, NetworkScope::Public, false);
         assert_eq!(links.len(), 1, "{links:?}");
         let link = &links[0];
         assert_eq!(link.url.as_str(), "https://tio.example.org/rd/KEY/aa");
@@ -2503,7 +2533,7 @@ mod tests {
         assert_eq!(link.raw.cached_hint, Some(true), "a debrid link's cached marker is the account that plays it");
         assert_eq!(link.raw.title, "The.Matrix.2160p [4k]");
         assert!(!format!("{link:?}").contains("KEY"));
-        assert_eq!(parse_streams("tio", &decoded).len(), 1, "torrent parsing is unchanged");
+        assert_eq!(parse_streams("tio", &decoded, false).len(), 1, "torrent parsing is unchanged");
 
         // A LAN opt-in only extends to links on the addon's own host:port.
         let lan_body = r#"{"streams":[
@@ -2515,12 +2545,12 @@ mod tests {
             {"title":"f\n💾 1 GB","url":"https://tio.example.org/rd/KEY/f"}
         ]}"#;
         let lan = normalize_addon_url("http://192.168.1.20:8000/cfg", NetworkScope::PrivateOptIn).unwrap();
-        let lan_links = parse_playback_links("lan", &decode_streams(lan_body.as_bytes()).unwrap(), &lan, NetworkScope::PrivateOptIn);
+        let lan_links = parse_playback_links("lan", &decode_streams(lan_body.as_bytes()).unwrap(), &lan, NetworkScope::PrivateOptIn, false);
         let urls: Vec<&str> = lan_links.iter().map(|l| l.url.as_str()).collect();
         assert_eq!(urls, ["http://192.168.1.20:8000/play/a", "https://tio.example.org/rd/KEY/f"]);
         let huge = format!(r#"{{"streams":[{{"title":"x\n💾 1 GB","url":"https://tio.example.org/{}"}}]}}"#, "{".repeat(2000));
         assert!(huge.len() < MAX_LINK_BYTES, "the raw link fits; only its percent-encoded form is too long");
-        assert!(parse_playback_links("tio", &decode_streams(huge.as_bytes()).unwrap(), &tio, NetworkScope::Public).is_empty());
+        assert!(parse_playback_links("tio", &decode_streams(huge.as_bytes()).unwrap(), &tio, NetworkScope::Public, false).is_empty());
     }
 
     #[test]
@@ -2539,7 +2569,7 @@ mod tests {
         }
         let addon = torrentio_addon(NetworkScope::Public, "https://tio.example.org/cfgcfgcfgcfgcfg");
         let link = PlaybackLink {
-            raw: describe("tio", &WireStream { title: Some("t\n💾 1 GB".into()), ..Default::default() }),
+            raw: describe("tio", &WireStream { title: Some("t\n💾 1 GB".into()), ..Default::default() }, false).0,
             url: Url::parse("https://tio.example.org/rd/KEY/aa").unwrap(),
         };
         let mut store = PlaybackTickets::new().unwrap();
