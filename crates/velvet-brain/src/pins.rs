@@ -33,6 +33,10 @@ const MAX_PROVIDER_BODY: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 1024;
 
 pub(crate) fn routes() -> Router<Arc<BrainState>> {
+    routes_with_endpoint(PREMIUMIZE_ENDPOINT.into())
+}
+
+fn routes_with_endpoint(endpoint: Arc<str>) -> Router<Arc<BrainState>> {
     Router::new()
         .route("/api/v1/pins/{work_id}", get(inspect))
         .route(
@@ -44,7 +48,17 @@ pub(crate) fn routes() -> Router<Arc<BrainState>> {
         .route("/api/v1/pins/{work_id}/next", post(next))
         .route("/api/v1/pins/{work_id}/quarantine", post(quarantine))
         .route("/api/v1/pins/{work_id}/forgive", post(forgive))
-        .route("/api/v1/pins/{work_id}/resolve", post(resolve))
+        .route(
+            "/api/v1/pins/{work_id}/resolve",
+            post(
+                move |State(state): State<Arc<BrainState>>,
+                      Path(work): Path<i64>,
+                      Json(req): Json<PinResolveRequest>| {
+                    let endpoint = endpoint.clone();
+                    async move { resolve(&state, work, req, &endpoint).await }
+                },
+            ),
+        )
 }
 
 fn pin_error(err: anyhow::Error) -> ApiError {
@@ -80,15 +94,16 @@ fn valid_unit(unit: PinUnit) -> Result<(), ApiError> {
         .ok_or_else(|| bad_request("invalid pin unit"))
 }
 
-fn playback_id(raw: &str) -> Result<&str, ApiError> {
+fn playback_id(raw: &str) -> Result<String, ApiError> {
     let id = Uuid::parse_str(raw).map_err(|_| bad_request("invalid pin playback id"))?;
+    let canonical = id.to_string();
     if id.get_version() != Some(Version::Random)
         || id.get_variant() != Variant::RFC4122
-        || id.to_string() != raw
+        || !canonical.eq_ignore_ascii_case(raw)
     {
         return Err(bad_request("invalid pin playback id"));
     }
-    Ok(raw)
+    Ok(canonical)
 }
 
 #[derive(Deserialize)]
@@ -169,14 +184,14 @@ async fn lookup(
 async fn next(
     State(state): State<Arc<BrainState>>,
     Path(work): Path<i64>,
-    Json(req): Json<PinNextRequest>,
+    Json(mut req): Json<PinNextRequest>,
 ) -> Result<Json<PinHit>, ApiError> {
     valid_work(work)?;
-    match &req.from {
+    match &mut req.from {
         PinNextFrom::Target { target } => valid_unit(*target)?,
         PinNextFrom::Unit { current } => valid_unit(*current)?,
         PinNextFrom::Binding { pin_playback_id } => {
-            playback_id(pin_playback_id)?;
+            *pin_playback_id = playback_id(pin_playback_id)?;
         }
     }
     state
@@ -193,9 +208,11 @@ async fn quarantine(
     Json(req): Json<PinQuarantineRequest>,
 ) -> Result<StatusCode, ApiError> {
     valid_work(work)?;
+    let normalized;
     let report = match &req.report {
         PinQuarantineReport::Binding { pin_playback_id } => {
-            PinFileReport::Binding(playback_id(pin_playback_id)?)
+            normalized = playback_id(pin_playback_id)?;
+            PinFileReport::Binding(&normalized)
         }
         PinQuarantineReport::Active {
             cut,
@@ -231,21 +248,23 @@ async fn forgive(
 }
 
 async fn resolve(
-    State(state): State<Arc<BrainState>>,
-    Path(work): Path<i64>,
-    Json(req): Json<PinResolveRequest>,
-) -> impl IntoResponse {
-    let response = match resolve_pin(&state, work, req).await {
+    state: &BrainState,
+    work: i64,
+    req: PinResolveRequest,
+    endpoint: &str,
+) -> axum::response::Response {
+    let response = match resolve_pin(state, work, req, endpoint).await {
         Ok(response) => Json(response).into_response(),
         Err(error) => error.into_response(),
     };
-    ([(header::CACHE_CONTROL, "private, no-store")], response)
+    ([(header::CACHE_CONTROL, "private, no-store")], response).into_response()
 }
 
 async fn resolve_pin(
     state: &BrainState,
     work: i64,
     req: PinResolveRequest,
+    endpoint: &str,
 ) -> Result<PinResolveResponse, ApiError> {
     valid_work(work)?;
     let (hit, binding, confirm) = match req {
@@ -280,24 +299,24 @@ async fn resolve_pin(
                     cut,
                     target,
                     expected,
-                    id,
+                    &id,
                     confirm_pre_resolved
                         .as_ref()
                         .map_or(PinBindMode::Provider(PREMIUMIZE), PinBindMode::Selection),
                 )
                 .await
                 .map_err(pin_error)?;
-            (hit, Some(id.to_owned()), confirm_pre_resolved.is_some())
+            (hit, Some(id), confirm_pre_resolved.is_some())
         }
         PinResolveRequest::Resume { pin_playback_id } => {
             let id = playback_id(&pin_playback_id)?;
             (
                 state
                     .db
-                    .print_pin_binding(work, id)
+                    .print_pin_binding(work, &id)
                     .await
                     .map_err(pin_error)?,
-                Some(id.to_owned()),
+                Some(id),
                 false,
             )
         }
@@ -306,7 +325,7 @@ async fn resolve_pin(
         (None, None)
     } else {
         let credits_window = binding.is_none();
-        let adapter = premiumize_adapter(state, &hit, credits_window)?;
+        let adapter = premiumize_adapter(state, &hit, credits_window, endpoint)?;
         let (main, fallback) = hedged_exact(&hit, credits_window, &adapter, None).await?;
         (Some(main), fallback)
     };
@@ -414,6 +433,8 @@ fn prepare_inventory(request: &PinUpsertRequest) -> Result<(Vec<PinFile>, Vec<u3
     let mut seen_paths = HashSet::new();
     let mut files = Vec::new();
     let mut ignored = Vec::new();
+    let mut inferred_episodes = Vec::new();
+    let mut source_seasons = HashSet::new();
     for file in &request.files {
         let path = normalize_path(&file.file_path)
             .ok_or_else(|| bad_request("invalid torrent file path"))?;
@@ -438,15 +459,35 @@ fn prepare_inventory(request: &PinUpsertRequest) -> Result<(Vec<PinFile>, Vec<u3
         if !(1..=MAX_FILE_BYTES).contains(&file.byte_length) {
             return Err(bad_request("invalid torrent file length"));
         }
-        files.push(classify(
+        let classified = classify(
             file,
             path,
             request.spec.numbering_scheme,
             request.season_num,
-        )?);
+        )?;
+        if request.spec.numbering_scheme != NumberingScheme::SeasonEp
+            && file.span.is_none()
+            && let Some(span) = classified
+                .span
+                .filter(|span| span.unit_kind == UnitKind::Episode)
+        {
+            inferred_episodes.push(files.len());
+            source_seasons.extend(span.season_num);
+        }
+        files.push(classified);
     }
     if files.is_empty() {
         return Err(bad_request("inventory has no selected video files"));
+    }
+    for idx in inferred_episodes {
+        let file = &mut files[idx];
+        // A single provider season is just an S/E label in cour/absolute
+        // coordinates. Multiple seasons need a curator's explicit mapping.
+        file.span.as_mut().unwrap().season_num = None;
+        if source_seasons.len() > 1 {
+            file.state = PinFileState::Quarantined;
+            file.confidence = 0.0;
+        }
     }
     ignored.sort_unstable();
     Ok((files, ignored))
@@ -955,6 +996,7 @@ fn premiumize_adapter<'a>(
     state: &'a BrainState,
     hit: &PinHit,
     credits_window: bool,
+    endpoint: &'a str,
 ) -> Result<Premiumize<'a>, ApiError> {
     if hit.pin.spec.provider_id != PREMIUMIZE {
         return Err(exact_unavailable());
@@ -972,7 +1014,7 @@ fn premiumize_adapter<'a>(
     Ok(Premiumize {
         client: &state.provider_http,
         budget: &state.preflight.budget,
-        endpoint: PREMIUMIZE_ENDPOINT,
+        endpoint,
         secret,
         priority: if credits_window {
             Priority::Background
@@ -986,14 +1028,7 @@ fn premiumize_adapter<'a>(
 struct DirectDownload {
     status: String,
     #[serde(default)]
-    content: Vec<DirectFile>,
-}
-
-#[derive(Deserialize)]
-struct DirectFile {
-    path: String,
-    size: Option<u64>,
-    link: Option<String>,
+    content: Vec<serde_json::Value>,
 }
 
 impl ExactResolver for Premiumize<'_> {
@@ -1072,8 +1107,12 @@ fn exact_link(data: DirectDownload, identity: FileIdentity) -> Result<VerifiedUr
         return Err(upstream_error("provider inventory unavailable"));
     }
     let mut matched = data.content.into_iter().filter(|file| {
-        file.size == Some(identity.byte_length)
-            && normalize_path(&file.path).is_some_and(|path| path == identity.file_path)
+        file.get("size").and_then(serde_json::Value::as_u64) == Some(identity.byte_length)
+            && file
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .and_then(normalize_path)
+                .is_some_and(|path| path == identity.file_path)
     });
     let file = matched
         .next()
@@ -1084,9 +1123,11 @@ fn exact_link(data: DirectDownload, identity: FileIdentity) -> Result<VerifiedUr
         ));
     }
     let direct_url = file
-        .link
+        .get("link")
+        .and_then(serde_json::Value::as_str)
         .filter(|link| allowed_link(link))
-        .ok_or_else(|| upstream_error("selected file has no eligible download URL"))?;
+        .ok_or_else(|| upstream_error("selected file has no eligible download URL"))?
+        .to_owned();
     Ok(VerifiedUrl {
         identity,
         url: ResolvedPinUrl {
@@ -1294,6 +1335,41 @@ mod tests {
         let mut invalid = request.clone();
         invalid.files[0].file_path = "BDMV/STREAM/001.m2ts".into();
         assert!(prepare_inventory(&invalid).is_err());
+    }
+
+    #[test]
+    fn single_season_labels_are_addressable_in_cour_and_absolute_coordinates() {
+        for scheme in ["cour_relative", "absolute"] {
+            let mut request: PinUpsertRequest = serde_json::from_value(json!({
+                "info_hash": HASH, "provider_id":"premiumize", "numbering_scheme":scheme,
+                "files":[
+                    {"file_idx":1,"file_path":"Show.S02E13.mkv","byte_length":500},
+                    {"file_idx":2,"file_path":"Season 2/Show.S02E14.mkv","byte_length":500}
+                ]
+            }))
+            .unwrap();
+            let (files, _) = prepare_inventory(&request).ok().unwrap();
+            assert_eq!(
+                files
+                    .iter()
+                    .map(|file| {
+                        let span = file.span.unwrap();
+                        (span.season_num, span.unit_start, file.state)
+                    })
+                    .collect::<Vec<_>>(),
+                [
+                    (None, 13, PinFileState::Verified),
+                    (None, 14, PinFileState::Verified)
+                ]
+            );
+            request.files[1].file_path = "Show.S01E14.mkv".into();
+            let (files, _) = prepare_inventory(&request).ok().unwrap();
+            assert!(
+                files
+                    .iter()
+                    .all(|file| file.state == PinFileState::Quarantined)
+            );
+        }
     }
 
     #[test]
@@ -1615,6 +1691,131 @@ mod tests {
             assert!(exact_link(serde_json::from_value(body).unwrap(), hit.identity()).is_err());
         }
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn premiumize_routes_verify_before_returning_urls_and_preserve_resume() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = (started.clone(), release.clone(), hold.clone());
+        let (provider, provider_task) = server(Router::new().route("/directdl",
+            post(move |Form(form): Form<HashMap<String,String>>| {
+                let (started, release, hold) = gate.clone();
+                async move {
+                    let hash = form["src"].strip_prefix("magnet:?xt=urn:btih:").unwrap();
+                    if hold.load(Ordering::Relaxed) {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    Json(json!({"status":"success","content":[
+                        {"path":123,"size":[]},
+                        {"path":"Pack/E01.mkv","size":500,"link":format!("https://cdn.example/{hash}")}
+                    ]}))
+                }
+            }),
+        )).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, work) = test_brain(dir.path()).await;
+        state.secrets.write().unwrap().premiumize_api_key = Some("fixture".into());
+        let (api, api_task) = server(
+            routes_with_endpoint(format!("{provider}/directdl").into()).with_state(state.clone()),
+        )
+        .await;
+        let root = format!("{api}/api/v1/pins/{work}");
+        let client = reqwest::Client::new();
+        let mut pack = json!({"provider_id":"premiumize","info_hash":HASH,
+        "numbering_scheme":"cour_relative","files":[
+            {"file_idx":0,"file_path":"Pack/E01.mkv","byte_length":500}
+        ]});
+        let installed: PinUpsertResponse = post_json(&client, &root, "upsert", &pack)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let target = json!({"unit_kind":"episode","unit":1});
+        let credits = json!({"intent":"credits_window","target":target});
+        let reply = post_json(&client, &root, "resolve", &credits)
+            .await
+            .error_for_status()
+            .unwrap();
+        assert_eq!(reply.headers()[header::CACHE_CONTROL], "private, no-store");
+        let provisional: PinResolveResponse = reply.json().await.unwrap();
+        assert_eq!(
+            provisional.primary.unwrap().direct_url,
+            format!("https://cdn.example/{HASH}")
+        );
+        assert_eq!(
+            state.db.print_pin(work, WatchCut::Default).await.unwrap(),
+            installed.inventory
+        );
+
+        let request = json!({"intent":"start","target":target,
+            "expected":installed.inventory.pin.revision,"pin_playback_id":BINDING.to_ascii_uppercase()});
+        let selected: PinResolveResponse = post_json(&client, &root, "resolve", &request)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            selected.pin_hit.selection(),
+            provisional.pin_hit.selection()
+        );
+        assert!(selected.primary.is_some());
+        assert!(
+            state
+                .db
+                .print_pin(work, WatchCut::Default)
+                .await
+                .unwrap()
+                .pin
+                .last_used_at
+                > installed.inventory.pin.last_used_at
+        );
+
+        hold.store(true, Ordering::Relaxed);
+        let pending = tokio::spawn({
+            let client = client.clone();
+            let root = root.clone();
+            async move { post_json(&client, &root, "resolve", &credits).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        pack["expected"] = json!(installed.inventory.pin.revision);
+        pack["info_hash"] = json!("a".repeat(40));
+        pack["files"][0]["file_idx"] = json!(4);
+        assert_eq!(
+            post_json(&client, &root, "upsert", &pack).await.status(),
+            StatusCode::OK
+        );
+        hold.store(false, Ordering::Relaxed);
+        release.notify_one();
+        assert_eq!(pending.await.unwrap().status(), StatusCode::CONFLICT);
+
+        let resumed: PinResolveResponse = post_json(
+            &client,
+            &root,
+            "resolve",
+            &json!({"intent":"resume","pin_playback_id":BINDING}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(resumed.pin_hit.selection(), selected.pin_hit.selection());
+        assert_eq!(
+            resumed.primary.unwrap().direct_url,
+            format!("https://cdn.example/{HASH}")
+        );
+        api_task.abort();
+        provider_task.abort();
     }
 
     fn fixture_hit() -> PinHit {

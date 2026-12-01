@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS print_pin_files (
     state TEXT NOT NULL DEFAULT 'verified' CHECK(state IN ('verified', 'quarantined')),
     PRIMARY KEY (pin_id, file_idx)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS print_pin_files_key ON print_pin_files(pin_id, file_idx);
 CREATE UNIQUE INDEX IF NOT EXISTS print_pin_files_path ON print_pin_files(pin_id, file_path);
 CREATE TABLE IF NOT EXISTS print_pin_units (
     pin_id INTEGER NOT NULL REFERENCES print_pins(pin_id) ON DELETE CASCADE,
@@ -65,13 +66,38 @@ CREATE TABLE IF NOT EXISTS print_pin_sequence (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     next_id INTEGER NOT NULL
 );
-INSERT OR IGNORE INTO print_pin_sequence VALUES (1, 1);
 CREATE TABLE IF NOT EXISTS print_pin_bindings (
     playback_id TEXT PRIMARY KEY NOT NULL,
     work_id INTEGER NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
-    snapshot TEXT NOT NULL
+    pin_id INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    cut TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    info_hash TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    release_group TEXT,
+    curation_tier TEXT NOT NULL,
+    numbering_scheme TEXT NOT NULL,
+    pinned_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL,
+    file_idx INTEGER NOT NULL,
+    file_path TEXT NOT NULL,
+    byte_length INTEGER NOT NULL,
+    provider_file_id TEXT,
+    unit_kind TEXT NOT NULL,
+    season_num INTEGER,
+    unit_start INTEGER NOT NULL,
+    unit_end INTEGER NOT NULL,
+    confidence REAL NOT NULL,
+    requested_unit INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS print_pin_bindings_work ON print_pin_bindings(work_id);
+CREATE INDEX IF NOT EXISTS print_pin_bindings_work ON print_pin_bindings(work_id, last_used_at);
+CREATE INDEX IF NOT EXISTS print_pin_bindings_generation ON print_pin_bindings(pin_id);
+INSERT OR IGNORE INTO print_pin_sequence
+SELECT 1, 1 + max(
+    COALESCE((SELECT pin_id FROM print_pins ORDER BY pin_id DESC LIMIT 1), 0),
+    COALESCE((SELECT pin_id FROM print_pin_bindings ORDER BY pin_id DESC LIMIT 1), 0)
+);
 CREATE TABLE IF NOT EXISTS print_pin_failures (
     work_id INTEGER NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
     info_hash TEXT NOT NULL,
@@ -92,17 +118,26 @@ const UNIT_RUN: &str =
     ORDER BY unit_start DESC LIMIT 1";
 const EXACT_FILE: &str = "SELECT file_idx, file_path, byte_length, provider_file_id,
     unit_kind, season_num, unit_start, unit_end, confidence, state
-    FROM print_pin_files INDEXED BY sqlite_autoindex_print_pin_files_1
+    FROM print_pin_files INDEXED BY print_pin_files_key
     WHERE pin_id = ?1 AND file_idx = ?2";
 const FILES: &str = "SELECT file_idx, file_path, byte_length, provider_file_id,
     unit_kind, season_num, unit_start, unit_end, confidence, state
-    FROM print_pin_files INDEXED BY sqlite_autoindex_print_pin_files_1
+    FROM print_pin_files INDEXED BY print_pin_files_key
     WHERE pin_id = ?1 ORDER BY file_idx";
 const FAILURE: &str = "SELECT 1 FROM print_pin_failures
     WHERE work_id = ?1 AND info_hash = ?2 AND file_path = ?3 AND byte_length = ?4";
 const FAILURES: &str = "SELECT file_path, byte_length FROM print_pin_failures
     WHERE work_id = ?1 AND info_hash = ?2";
-const BINDING: &str = "SELECT snapshot FROM print_pin_bindings WHERE playback_id = ?1";
+const BINDING: &str = "SELECT pin_id, revision, work_id, cut, scope, info_hash, provider_id,
+    release_group, curation_tier, numbering_scheme, pinned_at, last_used_at,
+    file_idx, file_path, byte_length, provider_file_id,
+    unit_kind, season_num, unit_start, unit_end, confidence, 'verified', requested_unit
+    FROM print_pin_bindings WHERE playback_id = ?1";
+const PRUNE_BINDINGS: &str = "DELETE FROM print_pin_bindings INDEXED BY print_pin_bindings_work
+    WHERE work_id = ?1 AND last_used_at < ?2";
+const TOUCH_BINDING: &str = "UPDATE print_pin_bindings
+    SET last_used_at = ?2 WHERE playback_id = ?1 AND last_used_at < ?2";
+const BINDING_RETENTION_DAYS: i64 = 90;
 const DELETE_PIN: &str = "DELETE FROM print_pins WHERE pin_id = ?1";
 const DELETE_FAILURE: &str = "DELETE FROM print_pin_failures
     WHERE work_id = ?1 AND info_hash = ?2 AND file_path = ?3 AND byte_length = ?4";
@@ -111,7 +146,7 @@ const MATCHING_FILE: &str = "SELECT file_idx FROM print_pin_files INDEXED BY pri
     WHERE pin_id = ?1 AND file_path = ?2 AND byte_length = ?3";
 const MAPPED_FILE: &str = "SELECT 1 FROM print_pin_units INDEXED BY print_pin_units_file
     WHERE pin_id = ?1 AND file_idx = ?2 LIMIT 1";
-const SET_FILE_STATE: &str = "UPDATE print_pin_files INDEXED BY sqlite_autoindex_print_pin_files_1
+const SET_FILE_STATE: &str = "UPDATE print_pin_files INDEXED BY print_pin_files_key
     SET state = ?3 WHERE pin_id = ?1 AND file_idx = ?2 AND state <> ?3";
 const BUMP_REVISION: &str = "UPDATE print_pins SET revision = revision + 1 WHERE pin_id = ?1";
 const TOUCH: &str = "UPDATE print_pins SET last_used_at = ?2
@@ -120,7 +155,16 @@ const TOUCH: &str = "UPDATE print_pins SET last_used_at = ?2
 pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)
         .await
-        .context("create print pin schema")
+        .context("create print pin schema")?;
+    // The bounded timeline cache deliberately no longer reads these v1 rows.
+    // Delete only this key range using the existing brain_kv primary index.
+    conn.execute(
+        "DELETE FROM brain_kv
+        WHERE key >= 'segments:v1:introdb:' AND key < 'segments:v1:introdb;'",
+        (),
+    )
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,26 +258,29 @@ fn read_pin(row: &Row) -> Result<PrintPin> {
     })
 }
 
-fn read_file(row: &Row) -> Result<PinFile> {
-    let unit_start = u32::try_from(row.get::<i64>(6)?)?;
+fn read_file(row: &Row, offset: usize) -> Result<PinFile> {
+    let unit_start = u32::try_from(row.get::<i64>(offset + 6)?)?;
     Ok(PinFile {
-        file_idx: u32::try_from(row.get::<i64>(0)?)?,
-        file_path: row.get(1)?,
-        byte_length: u64::try_from(row.get::<i64>(2)?)?,
-        provider_file_id: row.get(3)?,
+        file_idx: u32::try_from(row.get::<i64>(offset)?)?,
+        file_path: row.get(offset + 1)?,
+        byte_length: u64::try_from(row.get::<i64>(offset + 2)?)?,
+        provider_file_id: row.get(offset + 3)?,
         span: if unit_start == 0 {
             None
         } else {
             Some(UnitSpan {
-                unit_kind: UnitKind::parse(&row.get::<String>(4)?)
+                unit_kind: UnitKind::parse(&row.get::<String>(offset + 4)?)
                     .context("invalid stored unit kind")?,
-                season_num: row.get::<Option<i64>>(5)?.map(u16::try_from).transpose()?,
+                season_num: row
+                    .get::<Option<i64>>(offset + 5)?
+                    .map(u16::try_from)
+                    .transpose()?,
                 unit_start,
-                unit_end: u32::try_from(row.get::<i64>(7)?)?,
+                unit_end: u32::try_from(row.get::<i64>(offset + 7)?)?,
             })
         },
-        confidence: row.get(8)?,
-        state: serde_json::from_value(Value::String(row.get(9)?))?,
+        confidence: row.get(offset + 8)?,
+        state: serde_json::from_value(Value::String(row.get(offset + 9)?))?,
     })
 }
 
@@ -252,15 +299,14 @@ async fn exact_file(conn: &Connection, pin_id: i64, idx: u32) -> Result<PinFile>
         .await?
         .query(params![pin_id, i64::from(idx)])
         .await?;
-    read_file(&rows.next().await?.ok_or(PinFault::Missing)?)
+    read_file(&rows.next().await?.ok_or(PinFault::Missing)?, 0)
 }
 
 fn season_key(season: Option<u16>) -> i64 {
     season.map_or(-1, i64::from)
 }
 
-async fn lookup(conn: &Connection, pin: PrintPin, unit: PinUnit) -> Result<PinHit> {
-    let pin_id = pin.revision.pin_id;
+async fn unit_run(conn: &Connection, pin_id: i64, unit: PinUnit) -> Result<(u32, u32)> {
     let mut rows = conn
         .prepare_cached(UNIT_RUN)
         .await?
@@ -272,13 +318,16 @@ async fn lookup(conn: &Connection, pin: PrintPin, unit: PinUnit) -> Result<PinHi
         ])
         .await?;
     let row = rows.next().await?.ok_or(PinFault::Missing)?;
-    ensure!(
-        row.get::<i64>(0)? >= i64::from(unit.unit),
-        PinFault::Missing
-    );
+    let end = u32::try_from(row.get::<i64>(0)?)?;
+    ensure!(end >= unit.unit, PinFault::Missing);
     let idx = row.get::<Option<i64>>(1)?.ok_or(PinFault::Quarantined)?;
-    drop(rows);
-    let file = exact_file(conn, pin_id, u32::try_from(idx)?).await?;
+    Ok((end, u32::try_from(idx)?))
+}
+
+async fn lookup(conn: &Connection, pin: PrintPin, unit: PinUnit) -> Result<PinHit> {
+    let pin_id = pin.revision.pin_id;
+    let (_, idx) = unit_run(conn, pin_id, unit).await?;
+    let file = exact_file(conn, pin_id, idx).await?;
     ensure!(file.state == PinFileState::Verified, PinFault::Quarantined);
     let hit = PinHit { pin, file, unit };
     validate_hit(conn, &hit).await?;
@@ -323,10 +372,54 @@ async fn binding(conn: &Connection, playback_id: &str) -> Result<Option<PinHit>>
         .await?
         .query(params![playback_id])
         .await?;
-    rows.next()
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    let pin = read_pin(&row)?;
+    let file = read_file(&row, 12)?;
+    let span = file.span.context("bound file is missing a unit span")?;
+    let unit = PinUnit {
+        unit_kind: span.unit_kind,
+        season_num: span.season_num,
+        unit: u32::try_from(row.get::<i64>(22)?)?,
+    };
+    let cutoff = Utc::now() - chrono::Duration::days(BINDING_RETENTION_DAYS);
+    ensure!(pin.last_used_at >= cutoff, PinFault::Missing);
+    Ok(Some(PinHit { pin, file, unit }))
+}
+
+async fn save_binding(conn: &Connection, playback_id: &str, hit: &PinHit) -> Result<()> {
+    let cutoff = (Utc::now() - chrono::Duration::days(BINDING_RETENTION_DAYS))
+        .to_rfc3339_opts(SecondsFormat::Nanos, true);
+    conn.prepare_cached(PRUNE_BINDINGS)
         .await?
-        .map(|row| Ok(serde_json::from_str(&row.get::<String>(0)?)?))
-        .transpose()
+        .execute(params![hit.pin.work_id, cutoff])
+        .await?;
+    // Persist the immutable selection in DB columns rather than the mutable
+    // HTTP wire representation. This statement runs inside the binding tx.
+    conn.prepare_cached(
+        "INSERT INTO print_pin_bindings (
+        playback_id, work_id, pin_id, revision, cut, scope, info_hash, provider_id,
+        release_group, curation_tier, numbering_scheme, pinned_at, last_used_at,
+        file_idx, file_path, byte_length, provider_file_id, unit_kind, season_num,
+        unit_start, unit_end, confidence, requested_unit)
+        SELECT ?1, p.work_id, p.pin_id, p.revision, p.cut, p.scope, p.info_hash, p.provider_id,
+            p.release_group, p.curation_tier, p.numbering_scheme, p.pinned_at, ?2,
+            f.file_idx, f.file_path, f.byte_length, f.provider_file_id, f.unit_kind, f.season_num,
+            f.unit_start, f.unit_end, f.confidence, ?3
+        FROM print_pins AS p CROSS JOIN print_pin_files AS f INDEXED BY print_pin_files_key
+        WHERE p.pin_id = ?4 AND f.pin_id = ?4 AND f.file_idx = ?5",
+    )
+    .await?
+    .execute(params![
+        playback_id,
+        timestamp(),
+        i64::from(hit.unit.unit),
+        hit.pin.revision.pin_id,
+        i64::from(hit.file.file_idx)
+    ])
+    .await?;
+    Ok(())
 }
 
 struct Run {
@@ -605,7 +698,7 @@ impl VelvetDb {
             .await?;
         let mut files = Vec::new();
         while let Some(row) = rows.next().await? {
-            files.push(read_file(&row)?);
+            files.push(read_file(&row, 0)?);
         }
         Ok(PinInventory { pin, files })
     }
@@ -658,34 +751,27 @@ impl VelvetDb {
         let pin = active(&conn, work_id, cut)
             .await?
             .ok_or(PinFault::Missing)?;
-        let current = match from {
+        let (current, end) = match from {
             PinNextFrom::Target { target } => return lookup(&conn, pin, target).await,
-            PinNextFrom::Unit { current } => lookup(&conn, pin.clone(), current).await?,
+            PinNextFrom::Unit { current } => {
+                let (end, _) = unit_run(&conn, pin.revision.pin_id, current).await?;
+                (current, end)
+            }
             PinNextFrom::Binding { pin_playback_id } => {
                 let hit = binding(&conn, &pin_playback_id)
                     .await?
                     .ok_or(PinFault::Missing)?;
                 ensure!(hit.pin.work_id == work_id, PinFault::Missing);
                 ensure!(hit.pin.spec.cut == cut, PinFault::Conflict);
-                validate_hit(&conn, &hit).await?;
-                hit
+                (
+                    hit.unit,
+                    hit.file.span.context("bound span missing")?.unit_end,
+                )
             }
         };
-        let span = current
-            .file
-            .span
-            .filter(|span| span.unit_kind == UnitKind::Episode)
-            .ok_or(PinFault::Missing)?;
-        let unit = span.unit_end.checked_add(1).ok_or(PinFault::Missing)?;
-        lookup(
-            &conn,
-            pin,
-            PinUnit {
-                unit,
-                ..current.unit
-            },
-        )
-        .await
+        ensure!(current.unit_kind == UnitKind::Episode, PinFault::Missing);
+        let unit = end.checked_add(1).ok_or(PinFault::Missing)?;
+        lookup(&conn, pin, PinUnit { unit, ..current }).await
     }
 
     pub async fn bind_print_pin(
@@ -717,13 +803,11 @@ impl VelvetDb {
             ensure!(pin.revision == expected, PinFault::Conflict);
             let hit = lookup(&conn, pin, unit).await?;
             mode.validate(&hit)?;
-            conn.prepare_cached(
-                "INSERT INTO print_pin_bindings (playback_id, work_id, snapshot)
-                VALUES (?1, ?2, ?3)",
-            )
-            .await?
-            .execute(params![playback_id, work_id, serde_json::to_string(&hit)?])
-            .await?;
+            save_binding(&conn, playback_id, &hit).await?;
+            // Return the bound timestamps so retries observe a stable snapshot.
+            let hit = binding(&conn, playback_id)
+                .await?
+                .context("binding write did not persist")?;
             Ok(hit)
         })
         .await
@@ -747,9 +831,14 @@ impl VelvetDb {
                 .ok_or(PinFault::Missing)?;
             ensure!(hit.pin.work_id == work_id, PinFault::Missing);
             validate_hit(&conn, &hit).await?;
+            let now = timestamp();
+            conn.prepare_cached(TOUCH_BINDING)
+                .await?
+                .execute(params![playback_id, now.as_str()])
+                .await?;
             conn.prepare_cached(TOUCH)
                 .await?
-                .execute(params![hit.pin.revision.pin_id, timestamp()])
+                .execute(params![hit.pin.revision.pin_id, now])
                 .await?;
             Ok(())
         })
@@ -909,14 +998,17 @@ async fn stamp_copies(
             }
         }
         let state = if forgive { "verified" } else { "quarantined" };
-        conn.prepare_cached(SET_FILE_STATE)
+        let changed = conn
+            .prepare_cached(SET_FILE_STATE)
             .await?
             .execute(params![pin_id, idx, state])
             .await?;
-        conn.prepare_cached(BUMP_REVISION)
-            .await?
-            .execute(params![pin_id])
-            .await?;
+        if changed > 0 {
+            conn.prepare_cached(BUMP_REVISION)
+                .await?
+                .execute(params![pin_id])
+                .await?;
+        }
     }
     Ok(())
 }
@@ -1290,6 +1382,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn both_next_paths_advance_past_a_known_quarantined_current_file() {
+        let db = VelvetDb::open(":memory:").await.unwrap();
+        let id = work(&db).await;
+        let current = db
+            .install_print_pin(id, None, spec(HASH_A), vec![file(1, 1, 2), file(2, 3, 3)])
+            .await
+            .unwrap()
+            .pin;
+        db.bind_print_pin(
+            id,
+            WatchCut::Default,
+            unit(1),
+            current.revision,
+            "binding",
+            PinBindMode::Provider("premiumize"),
+        )
+        .await
+        .unwrap();
+        db.quarantine_print_file(
+            id,
+            PinFileReport::Binding("binding"),
+            FileDefect::CorruptContainer,
+        )
+        .await
+        .unwrap();
+        for source in [
+            PinNextFrom::Unit { current: unit(1) },
+            PinNextFrom::Binding {
+                pin_playback_id: "binding".into(),
+            },
+        ] {
+            let next = db
+                .next_print_pin(id, WatchCut::Default, source)
+                .await
+                .unwrap();
+            assert_eq!((next.unit.unit, next.file.file_idx), (3, 2));
+        }
+        assert_fault(
+            db.print_pin_binding(id, "binding").await,
+            PinFault::Quarantined,
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_bindings_fail_closed_and_are_pruned_on_new_start() {
+        let db = VelvetDb::open(":memory:").await.unwrap();
+        let id = work(&db).await;
+        let current = db
+            .install_print_pin(id, None, spec(HASH_A), vec![file(1, 1, 1)])
+            .await
+            .unwrap()
+            .pin;
+        db.bind_print_pin(
+            id,
+            WatchCut::Default,
+            unit(1),
+            current.revision,
+            "old",
+            PinBindMode::Provider("premiumize"),
+        )
+        .await
+        .unwrap();
+        {
+            let conn = db.lock_conn().await.unwrap();
+            conn.execute(
+                "UPDATE print_pin_bindings SET last_used_at = '2000-01-01T00:00:00Z'
+                WHERE playback_id = 'old'",
+                (),
+            )
+            .await
+            .unwrap();
+        }
+        assert_fault(db.print_pin_binding(id, "old").await, PinFault::Missing);
+        db.bind_print_pin(
+            id,
+            WatchCut::Default,
+            unit(1),
+            current.revision,
+            "new",
+            PinBindMode::Provider("premiumize"),
+        )
+        .await
+        .unwrap();
+        let conn = db.lock_conn().await.unwrap();
+        assert!(binding(&conn, "old").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn cancellation_and_late_constraint_errors_roll_back_inventory_replacement() {
         let db = VelvetDb::open(":memory:").await.unwrap();
         let id = work(&db).await;
@@ -1346,6 +1526,16 @@ mod tests {
         let db = VelvetDb::open(":memory:").await.unwrap();
         let conn = db.lock_conn().await.unwrap();
         let cases = [
+            (
+                PRUNE_BINDINGS,
+                vec![SqlValue::Integer(1), SqlValue::Text("now".into())],
+                "(work_id=? AND last_used_at<?)",
+            ),
+            (
+                TOUCH_BINDING,
+                vec![SqlValue::Text("id".into()), SqlValue::Text("now".into())],
+                "(playback_id=?)",
+            ),
             (
                 "SELECT 1 FROM print_pin_units WHERE pin_id = ?1",
                 vec![SqlValue::Integer(1)],

@@ -1,7 +1,7 @@
 //! File-local structural timelines with separately cached online markers.
 //! IntroDB timestamps are available under the ODbL (introdb.app).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +22,9 @@ const INTRODB_ORIGIN: &str = "https://api.introdb.app";
 const ANISKIP_ORIGIN: &str = "https://api.aniskip.com";
 const MAX_EPISODE_DURATION_MS: u64 = 86_400_000;
 const DURATION_GUARD_MS: u64 = 15_000;
+const EOF_TOLERANCE_MS: u64 = 250;
+const MAX_ANISKIP_PER_MINUTE: usize = 90;
+const CACHE_SLOTS: u16 = 2048;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -45,6 +48,7 @@ struct Requests {
     episode_in_flight: HashMap<(u64, u16, u16), watch::Receiver<Option<EpisodeSegmentsResponse>>>,
     failures: HashMap<String, Instant>,
     cooldown: [Option<Instant>; 2],
+    aniskip_starts: VecDeque<Instant>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -170,6 +174,19 @@ impl SegmentService {
             || requests.failures.contains_key(&key)
         {
             return None;
+        }
+        if provider == 1 {
+            while requests
+                .aniskip_starts
+                .front()
+                .is_some_and(|start| now - *start >= Duration::from_secs(60))
+            {
+                requests.aniskip_starts.pop_front();
+            }
+            if requests.aniskip_starts.len() == MAX_ANISKIP_PER_MINUTE {
+                return None;
+            }
+            requests.aniskip_starts.push_back(now);
         }
         let (sender, receiver) = watch::channel(None);
         requests.in_flight.insert(key, receiver.clone());
@@ -302,10 +319,41 @@ async fn series_imdb_id(state: &BrainState, tmdb_id: u64) -> Option<String> {
     Some(imdb_id)
 }
 
+#[derive(Serialize, Deserialize)]
+struct CacheSlot<T> {
+    key: String,
+    entry: T,
+}
+
+pub(crate) fn segment_cache_slot(key: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+    let slot = u16::from_be_bytes(digest.as_ref()[..2].try_into().unwrap()) % CACHE_SLOTS;
+    let provider = if key.starts_with("segments:v1:aniskip:") {
+        "aniskip"
+    } else {
+        "introdb"
+    };
+    format!("segments:v2:slots:{provider}:{slot}")
+}
+
 async fn read_cache(state: &BrainState, key: &str) -> Option<(CacheEntry, DateTime<Utc>)> {
-    let (raw, updated_at) = state.db.kv_get_with_updated_at(key).await.ok()??;
-    let entry = serde_json::from_str(&raw).ok()?;
-    Some((entry, updated_at))
+    let (raw, updated_at) = state
+        .db
+        .kv_get_with_updated_at(&segment_cache_slot(key))
+        .await
+        .ok()??;
+    let slot: CacheSlot<CacheEntry> = serde_json::from_str(&raw).ok()?;
+    (slot.key == key).then_some((slot.entry, updated_at))
+}
+
+async fn store_cache(state: &BrainState, key: &str, entry: &CacheEntry) {
+    let slot = CacheSlot {
+        key: key.to_owned(),
+        entry,
+    };
+    if let Ok(raw) = serde_json::to_string(&slot) {
+        let _ = state.db.kv_set(&segment_cache_slot(key), &raw).await;
+    }
 }
 
 enum ProviderQuery {
@@ -428,8 +476,8 @@ async fn cached_provider(
                     // an already-resolved lookup past the caller deadline.
                     let response = entry.response.clone();
                     let _ = sender.send(Some(response));
-                    if from_upstream && let Ok(raw) = serde_json::to_string(&entry) {
-                        let _ = worker.db.kv_set(key, &raw).await;
+                    if from_upstream {
+                        store_cache(worker, key, &entry).await;
                     }
                     Ok(())
                 }
@@ -570,7 +618,10 @@ fn parse_segments(body: &[u8], imdb_id: &str, season: u16, episode: u16) -> Opti
                 reference_duration_ms,
                 false,
             ));
-        } else if kind == SegmentKind::Credits && raw.end_ms.is_none() && raw.end_sec.is_none() {
+        } else if kind == SegmentKind::Credits
+            && ((raw.end_ms.is_none() && raw.end_sec.is_none())
+                || (start.is_some() && start == end))
+        {
             outro_start_ms = start.filter(|start| *start > 0);
         }
     }
@@ -859,29 +910,47 @@ fn merge_timeline(
     actual: Option<u64>,
 ) -> EpisodeSegmentsResponse {
     let limit = actual.unwrap_or(MAX_EPISODE_DURATION_MS);
-    let in_bounds = |start, end| start < end && end <= limit;
+    let fit = |start: u64, end: &mut u64| {
+        if *end > limit && actual.is_some() && *end - limit <= EOF_TOLERANCE_MS {
+            *end = limit;
+        }
+        start < *end && *end <= limit
+    };
     input
         .chapters
-        .retain(|chapter| in_bounds(chapter.start_ms, chapter.end_ms));
+        .retain_mut(|chapter| fit(chapter.start_ms, &mut chapter.end_ms));
     input
         .chapters
         .sort_by_key(|chapter| (chapter.start_ms, chapter.end_ms, chapter.index));
     let mut rejected_sources = Vec::new();
     let mut candidates = intro.timeline;
-    candidates.extend(intro.segments.into_iter().map(|interval| TimelineMarker {
+    let mut intro_segments = intro.segments;
+    // IntroDB sometimes gives adjacent markers a small shared boundary.
+    // Shorten the recap so legacy clients keep both skip actions without
+    // extending either interval or sending overlapping output.
+    if let [recap, opening] = intro_segments.as_mut_slice()
+        && recap.kind == SegmentKind::Recap
+        && opening.kind == SegmentKind::Intro
+        && recap.start_ms < opening.start_ms
+        && recap.end_ms < opening.end_ms
+        && (1..=1500).contains(&recap.end_ms.saturating_sub(opening.start_ms))
+    {
+        recap.end_ms = opening.start_ms;
+    }
+    candidates.extend(intro_segments.into_iter().map(|interval| TimelineMarker {
         interval,
         reference_duration_ms: intro.reference_duration_ms,
         display_only: false,
     }));
     candidates.extend(ani.timeline);
-    candidates.retain(|candidate| {
+    candidates.retain_mut(|candidate| {
         if duration_mismatch(candidate.reference_duration_ms, actual) {
             if !rejected_sources.contains(&candidate.interval.source) {
                 rejected_sources.push(candidate.interval.source);
             }
             return false;
         }
-        in_bounds(candidate.interval.start_ms, candidate.interval.end_ms)
+        fit(candidate.interval.start_ms, &mut candidate.interval.end_ms)
     });
     let raw_outro = if intro.outro_start_ms.is_some()
         && duration_mismatch(intro.reference_duration_ms, actual)
@@ -927,22 +996,18 @@ fn merge_timeline(
             kind == SegmentKind::Scene,
         ))
     }));
-    candidates.extend(
-        input
-            .user_markers
-            .into_iter()
-            .filter(|item| in_bounds(item.start_ms, item.end_ms))
-            .map(|item| {
-                marker(
-                    item.kind,
-                    SegmentSource::User,
-                    item.start_ms,
-                    item.end_ms,
-                    None,
-                    item.kind == SegmentKind::Scene,
-                )
-            }),
-    );
+    candidates.extend(input.user_markers.into_iter().filter_map(|mut item| {
+        fit(item.start_ms, &mut item.end_ms).then(|| {
+            marker(
+                item.kind,
+                SegmentSource::User,
+                item.start_ms,
+                item.end_ms,
+                None,
+                item.kind == SegmentKind::Scene,
+            )
+        })
+    }));
     // Structural overlap can hide an interval in the rendered timeline, but
     // validated narrative after the credits still stops automatic advance.
     let has_post_credits = candidates.iter().any(|candidate| {
@@ -1246,7 +1311,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = test_brain(dir.path(), &origin).await;
         let positive = parse(POSITIVE).unwrap();
-        let raw = serde_json::to_string(&positive).unwrap();
+        let raw = serde_json::to_string(&CacheSlot {
+            key: KEY.into(),
+            entry: &positive,
+        })
+        .unwrap();
         let updated_at = Utc::now() - chrono::Duration::days(8);
         let db_path = dir.path().join("velvet.db");
         let db = turso::Builder::new_local(db_path.to_str().unwrap())
@@ -1256,7 +1325,11 @@ mod tests {
         let conn = db.connect().unwrap();
         conn.execute(
             "INSERT INTO brain_kv(key, value, updated_at) VALUES (?1, ?2, ?3)",
-            (KEY.to_owned(), raw.clone(), updated_at.to_rfc3339()),
+            (
+                segment_cache_slot(KEY),
+                raw.clone(),
+                updated_at.to_rfc3339(),
+            ),
         )
         .await
         .unwrap();
@@ -1265,7 +1338,12 @@ mod tests {
             let result = intro_segments(&state, 42, 1, 1).await;
             assert_eq!(result, positive.response);
         }
-        let persisted = state.db.kv_get_with_updated_at(KEY).await.unwrap().unwrap();
+        let persisted = state
+            .db
+            .kv_get_with_updated_at(&segment_cache_slot(KEY))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(persisted, (raw, updated_at));
         assert_eq!(count.load(Ordering::Relaxed), 1);
 
@@ -1531,6 +1609,33 @@ mod tests {
     }
 
     #[test]
+    fn legacy_adjacent_skips_and_near_eof_chapters_survive_rounding() {
+        use velvet_proto::timeline::ChapterMarker;
+        let intro = parse(r#"{"recap":{"start_ms":0,"end_ms":25000},
+            "intro":{"start_ms":24000,"end_ms":80000},"outro":{"start_ms":540000,"end_ms":540000}}"#)
+            .unwrap().response;
+        let result = merge_timeline(
+            intro,
+            Default::default(),
+            TimelineInput {
+                chapters: vec![ChapterMarker {
+                    index: 0,
+                    title: "Final scene".into(),
+                    start_ms: 580_000,
+                    end_ms: 600_024,
+                    kind: None,
+                }],
+                ..Default::default()
+            },
+            Some(600_000),
+        );
+        assert_eq!(result.segments.len(), 2);
+        assert_eq!(result.segments[0].end_ms, result.segments[1].start_ms);
+        assert_eq!(result.outro_start_ms, Some(540_000));
+        assert_eq!(result.chapters[0].end_ms, 600_000);
+    }
+
+    #[test]
     fn post_credits_survive_an_overlapping_outline_for_suppression_only() {
         use velvet_proto::timeline::UserMarker;
         let intro = parse(r#"{"post_credits":{"start_ms":580000,"end_ms":590000}}"#)
@@ -1679,6 +1784,21 @@ mod tests {
         );
         server.abort();
         mock.abort();
+    }
+
+    #[tokio::test]
+    async fn a_collision_in_the_bounded_cache_cannot_leak_another_episode() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_brain(dir.path(), "http://127.0.0.1:1").await;
+        let key = "segments:v1:aniskip:mal:778:1:1440";
+        let slot = segment_cache_slot(key);
+        let collision = (2..200_000)
+            .map(|episode| format!("segments:v1:aniskip:mal:778:{episode}:1440"))
+            .find(|key| segment_cache_slot(key) == slot)
+            .unwrap();
+        store_cache(&state, key, &parse(POSITIVE).unwrap()).await;
+        assert!(read_cache(&state, key).await.is_some());
+        assert!(read_cache(&state, &collision).await.is_none());
     }
 
     #[tokio::test]

@@ -1846,8 +1846,8 @@ mod tests {
         state.db.kv_set("segments:v1:external-id:tmdb:42", "tt1234567").await.unwrap();
         state.db.kv_set("cinemeta:series:tt1234567", r#"[{"s":1,"e":1}]"#).await.unwrap();
         state.db.kv_set(
-            "segments:v2:introdb:imdb:tt1234567:1:1",
-            r#"{"response":{"segments":[{"kind":"intro","source":"intro_db","start_ms":1000,"end_ms":40000}]},"confirmed_absent":false}"#,
+            &crate::segments::segment_cache_slot("segments:v2:introdb:imdb:tt1234567:1:1"),
+            r#"{"key":"segments:v2:introdb:imdb:tt1234567:1:1","entry":{"response":{"segments":[{"kind":"intro","source":"intro_db","start_ms":1000,"end_ms":40000}]},"confirmed_absent":false}}"#,
         ).await.unwrap();
         let client = reqwest::Client::new();
         for (tmdb, season, episode) in [("0", "1", "1"), ("42", "0", "1"), ("42", "1", "0"), ("-1", "1", "1")] {
