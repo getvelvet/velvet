@@ -934,6 +934,7 @@ fn merge_timeline(
         && recap.start_ms < opening.start_ms
         && recap.end_ms < opening.end_ms
         && recap.end_ms > opening.start_ms
+        && fit(opening.start_ms, &mut opening.end_ms)
     {
         recap.end_ms = opening.start_ms;
     }
@@ -1624,6 +1625,19 @@ mod tests {
             assert_eq!(result.segments[1].start_ms, 24_000);
             assert_eq!(result.segments[1].end_ms, 80_000);
         }
+    }
+
+    #[test]
+    fn out_of_bounds_intro_does_not_shorten_the_recap() {
+        let intro = parse(
+            r#"{"recap":{"start_ms":0,"end_ms":30000},"intro":{"start_ms":24000,"end_ms":80000}}"#,
+        )
+        .unwrap()
+        .response;
+        let result = merge_timeline(intro, Default::default(), Default::default(), Some(60_000));
+        assert_eq!(result.segments.len(), 1);
+        assert_eq!(result.segments[0].kind, SegmentKind::Recap);
+        assert_eq!(result.segments[0].end_ms, 30_000);
     }
 
     #[test]

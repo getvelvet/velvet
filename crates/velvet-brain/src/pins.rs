@@ -660,6 +660,10 @@ fn boundary(ch: char) -> bool {
 }
 
 fn range(text: &str) -> Option<(u32, u32)> {
+    range_with_tail(text).map(|(episodes, _)| episodes)
+}
+
+fn range_with_tail(text: &str) -> Option<((u32, u32), &str)> {
     let (start, mut rest) = number(text)?;
     let mut end = start;
     while let Some(tail) = rest.strip_prefix('e') {
@@ -692,7 +696,7 @@ fn range(text: &str) -> Option<(u32, u32)> {
     {
         return None;
     }
-    Some((start, end))
+    Some(((start, end), rest))
 }
 
 fn revision_suffix(tail: &str) -> Option<&str> {
@@ -709,14 +713,14 @@ fn has_fraction(tail: &str) -> bool {
     let Some((_, suffix)) = number(fraction) else {
         return false;
     };
+    let digits = fraction.len() - suffix.len();
+    let suffix = revision_suffix(suffix).unwrap_or(suffix);
     let has_channel_component = suffix.strip_prefix('.').is_some_and(|channels| {
         number(channels).is_some_and(|(_, tail)| {
             channels.len() - tail.len() == 1 && tail.chars().next().is_none_or(boundary)
         })
     });
-    fraction.len() - suffix.len() == 1
-        && suffix.chars().next().is_none_or(boundary)
-        && !has_channel_component
+    digits == 1 && suffix.chars().next().is_none_or(boundary) && !has_channel_component
 }
 
 fn untagged_stem(raw: &str) -> Option<String> {
@@ -777,27 +781,40 @@ fn anchored_tokens(stem: &str) -> impl Iterator<Item = &str> {
 }
 
 fn absolute_with_season_label(
-    stem: &str,
+    after_label: &str,
     season: u16,
     (start, end): (u32, u32),
 ) -> Option<(u32, u32)> {
-    let absolute = only_one(
-        anchored_tokens(stem)
-            .filter(|tail| {
-                // A standalone four-digit year is common in scene titles.
-                !number(tail).is_some_and(|(n, rest)| {
-                    (1900..=2099).contains(&n)
-                        && rest.chars().next().is_none_or(char::is_whitespace)
-                })
-            })
-            .map(anchored_range),
-    )
-    .ok()?;
-    match absolute {
-        Some((first, last)) if last - first == end - start => Some((first, last)),
-        None if season == 1 => Some((start, end)),
-        _ => None,
+    // The field next to the S/E label is the only place an absolute
+    // coordinate can be inferred. A numeric title can occupy later fields.
+    let mut fields = after_label.split(" - ");
+    let absolute = if fields.next().is_some_and(|prefix| prefix.trim().is_empty()) {
+        fields.next().and_then(absolute_field)
+    } else {
+        None
+    };
+    let Some((first, last)) = absolute else {
+        return (season == 1).then_some((start, end));
+    };
+    if fields
+        .filter_map(absolute_field)
+        .any(|span| span != (first, last))
+    {
+        return None;
     }
+    let same_width = last - first == end - start;
+    let consistent = if season == 1 {
+        first == start
+    } else {
+        first > start
+    };
+    (same_width && consistent).then_some((first, last))
+}
+
+fn absolute_field(field: &str) -> Option<(u32, u32)> {
+    let ((start, end), rest) = range_with_tail(field.trim())?;
+    // Release years and year ranges can fill a whole field too.
+    (rest.is_empty() && !(1900..=2099).contains(&start)).then_some((start, end))
 }
 
 fn token_offsets(stem: &str, prefix: char) -> impl Iterator<Item = &str> {
@@ -839,7 +856,7 @@ fn infer_span(
     let season_episodes = token_offsets(stem, 's').filter_map(|tail| {
         let (season, tail) = number(tail)?;
         let episodes = tail.strip_prefix('e')?;
-        Some(u16::try_from(season).ok().zip(range(episodes)))
+        Some(u16::try_from(season).ok().zip(range_with_tail(episodes)))
     });
     let x_episodes = stem.char_indices().filter_map(|(index, ch)| {
         if !ch.is_ascii_digit()
@@ -853,15 +870,32 @@ fn infer_span(
         let (season, tail) = number(&stem[index..])?;
         let episodes = tail.strip_prefix('x')?;
         (season <= 99 && episodes.starts_with(|ch: char| ch.is_ascii_digit()))
-            .then(|| range(episodes).map(|range| (season as u16, range)))
+            .then(|| range_with_tail(episodes).map(|range| (season as u16, range)))
     });
-    let explicit = only_one(season_episodes.chain(x_episodes)).ok()?;
-    if let Some((season, episodes)) = explicit {
-        if folder.is_some_and(|folder| folder != season) {
+    let mut explicit: Option<(u16, (u32, u32), &str)> = None;
+    for candidate in season_episodes.chain(x_episodes) {
+        let (season, (episodes, after_label)) = candidate?;
+        if let Some((seen_season, seen_episodes, _)) = explicit
+            && (seen_season, seen_episodes) != (season, episodes)
+        {
+            return None;
+        }
+        // Both spelling variants are valid. Use the first label in the
+        // filename when equivalent labels appear more than once.
+        if explicit.is_none_or(|(_, _, seen_tail)| after_label.len() > seen_tail.len()) {
+            explicit = Some((season, episodes, after_label));
+        }
+    }
+    if let Some((season, episodes, after_label)) = explicit {
+        if folder.is_some_and(|folder| folder != season)
+            || scheme == NumberingScheme::Absolute
+                && season != 0
+                && season_hint.is_some_and(|hint| hint != season)
+        {
             return None;
         }
         let (start, end) = if scheme == NumberingScheme::Absolute && season != 0 {
-            absolute_with_season_label(stem, season, episodes)?
+            absolute_with_season_label(after_label, season, episodes)?
         } else {
             episodes
         };
@@ -914,6 +948,9 @@ fn infer_span(
         return None;
     }
     let context = folder.or(season_hint);
+    if scheme == NumberingScheme::Absolute && context.is_some_and(|season| season > 1) {
+        return None;
+    }
     let season_num = match scheme {
         NumberingScheme::SeasonEp => Some(context?),
         NumberingScheme::CourRelative | NumberingScheme::Absolute => context,
@@ -1343,7 +1380,10 @@ mod tests {
         for fractional in [
             "Show - 12.5.mkv",
             "Show - 12.5.1080p.mkv",
+            "Show - 12.5v2.mkv",
+            "Show - 12.5v2.1080p.mkv",
             "Show.S01E12.5.1080p.mkv",
+            "Show.S01E12.5v2.mkv",
         ] {
             assert!(
                 infer_span(fractional, NumberingScheme::Absolute, None).is_none(),
@@ -1417,11 +1457,28 @@ mod tests {
     fn absolute_season_labels_need_unambiguous_absolute_spans() {
         for (path, expected) in [
             ("Show.S01E05.mkv", Some((5, 5))),
+            ("Show - S01E05 - 005 - Title.mkv", Some((5, 5))),
             ("Show - S01E05 - 2024.mkv", Some((5, 5))),
+            ("Show - S01E05 - 2024.1080p.mkv", Some((5, 5))),
+            ("Show - S01E05 - 2024-WEB-DL.mkv", Some((5, 5))),
+            ("Show - S01E05 - 24 Hours.mkv", Some((5, 5))),
+            ("Show - S01E01 - 1000-Year Blood War.mkv", Some((1, 1))),
+            ("Mob Psycho - 100 - S01E05.mkv", Some((5, 5))),
             ("Show - S02E05 - 066 - Title.mkv", Some((66, 66))),
-            ("Show - S02E05-E06 - 066-067.mkv", Some((66, 67))),
+            ("Show - S02E05 (HD) - 066 - Title.mkv", Some((66, 66))),
+            ("Show - S02E05-E06 - 066-067v2.mkv", Some((66, 67))),
+            ("Show - 2x05 - 066 [1080p].mkv", Some((66, 66))),
+            ("Show - S01E05 - 24 - Title.mkv", None),
             ("Show.S02E05.mkv", None),
             ("Show - S02E05 - 2024.mkv", None),
+            ("Show - S02E05 - 2024.1080p.mkv", None),
+            ("Show - S02E05 - 2024-WEB-DL.mkv", None),
+            ("Show - S02E05 - 24 Hours.mkv", None),
+            ("Show - S02E05 - 3 Days Later.mkv", None),
+            ("Show - S02E05 - 003 - Title.mkv", None),
+            ("Show - S02E05 - 005 - Title.mkv", None),
+            ("Show - S02E05 - Title - 066.mkv", None),
+            ("Mob Psycho - 100 - S02E05.mkv", None),
             ("Show - S02E05 - 066 - 067 - Title.mkv", None),
             ("Show - S02E05-E06 - 066.mkv", None),
             ("Show - S02E05 - 066.5 - Title.mkv", None),
@@ -1430,6 +1487,39 @@ mod tests {
                 infer_span(path, NumberingScheme::Absolute, None)
                     .map(|(span, _)| (span.unit_start, span.unit_end)),
                 expected,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_inventory_quarantines_inferred_relative_numbers_from_season_context() {
+        for (path, hint) in [
+            ("Season 2/Show - E05.mkv", None),
+            ("Season 2/05.mkv", None),
+            ("S02/Show - 05.mkv", None),
+            ("Show - E05.mkv", Some(2)),
+            ("Show.S01E05.mkv", Some(2)),
+        ] {
+            let request: PinUpsertRequest = serde_json::from_value(json!({
+                "info_hash": HASH, "provider_id": "premiumize", "numbering_scheme": "absolute",
+                "season_num": hint, "files": [{"file_idx": 1, "file_path": path, "byte_length": 100}]
+            }))
+            .unwrap();
+            let (files, ignored) = prepare_inventory(&request).ok().unwrap();
+            assert!(ignored.is_empty(), "{path}");
+            assert_eq!(files[0].state, PinFileState::Quarantined, "{path}");
+            assert_eq!(files[0].span, None, "{path}");
+        }
+        for (path, season, start) in [
+            ("Show - 066.mkv", None, 66),
+            ("Season 1/05.mkv", Some(1), 5),
+            ("Season 0/05.mkv", Some(0), 5),
+        ] {
+            let (span, _) = infer_span(path, NumberingScheme::Absolute, None).unwrap();
+            assert_eq!(
+                (span.season_num, span.unit_start),
+                (season, start),
                 "{path}"
             );
         }
@@ -1526,15 +1616,20 @@ mod tests {
             "info_hash": HASH, "provider_id": "premiumize", "numbering_scheme": "absolute",
             "files": [
                 {"file_idx": 1, "file_path": "Season 2/Show - S02E05 - 066 - Title.mkv", "byte_length": 123},
-                {"file_idx": 2, "file_path": "Season 2/Show.S02E06.mkv", "byte_length": 456}
+                {"file_idx": 2, "file_path": "Season 2/Show.S02E06.mkv", "byte_length": 456},
+                {"file_idx": 3, "file_path": "Season 2/07.mkv", "byte_length": 789},
+                {"file_idx": 4, "file_path": "Season 2/Show - S02E08 - 24 Hours.mkv", "byte_length": 321}
             ]
         });
         let response = post_json(&client, &root, "upsert", &request).await;
         assert_eq!(response.status(), StatusCode::OK);
         let pin = state.db.print_pin(work, WatchCut::Default).await.unwrap();
-        assert_eq!(pin.files[1].state, PinFileState::Quarantined);
-        assert_eq!(pin.files[1].span, None);
-        for unit in [5, 6] {
+        assert_eq!(pin.files.len(), 4);
+        for file in &pin.files[1..] {
+            assert_eq!(file.state, PinFileState::Quarantined);
+            assert_eq!(file.span, None);
+        }
+        for unit in [5, 6, 7, 8, 24] {
             let response = post_json(
                 &client,
                 &root,
