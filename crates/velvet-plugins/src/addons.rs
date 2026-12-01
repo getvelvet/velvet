@@ -655,7 +655,7 @@ impl std::fmt::Display for AddonError {
             Self::Status(code) => write!(f, "HTTP {code}"),
             Self::TooLarge => write!(f, "response exceeds {MAX_RESPONSE_BYTES} bytes"),
             Self::InvalidResponse => f.write_str("response is not valid JSON"),
-            Self::NotStremioAddon => f.write_str("manifest does not describe a Stremio stream addon"),
+            Self::NotStremioAddon => f.write_str("manifest does not describe a Stremio stream or subtitles addon"),
         }
     }
 }
