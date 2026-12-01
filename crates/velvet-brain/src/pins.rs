@@ -709,11 +709,14 @@ fn has_fraction(tail: &str) -> bool {
     let Some((_, suffix)) = number(fraction) else {
         return false;
     };
+    let has_channel_component = suffix.strip_prefix('.').is_some_and(|channels| {
+        number(channels).is_some_and(|(_, tail)| {
+            channels.len() - tail.len() == 1 && tail.chars().next().is_none_or(boundary)
+        })
+    });
     fraction.len() - suffix.len() == 1
         && suffix.chars().next().is_none_or(boundary)
-        && !suffix
-            .strip_prefix('.')
-            .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit()))
+        && !has_channel_component
 }
 
 fn untagged_stem(raw: &str) -> Option<String> {
@@ -1306,7 +1309,16 @@ mod tests {
             (span.unit_kind, span.season_num, span.unit_start),
             (UnitKind::Special, Some(0), 1)
         );
-        assert!(infer_span("Show - 12.5.mkv", NumberingScheme::Absolute, None).is_none());
+        for fractional in [
+            "Show - 12.5.mkv",
+            "Show - 12.5.1080p.mkv",
+            "Show.S01E12.5.1080p.mkv",
+        ] {
+            assert!(
+                infer_span(fractional, NumberingScheme::Absolute, None).is_none(),
+                "{fractional}"
+            );
+        }
     }
 
     #[test]
