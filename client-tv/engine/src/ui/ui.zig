@@ -1363,6 +1363,7 @@ pub const VelvetUi = struct {
             .instant_trailer => "Instant trailer previews",
             .auto_play_next => "Auto-play next episode",
             .skip_segments => "Skip intros & recaps",
+            .match_frame_rate => "Match frame rate",
             .reduced_motion => "Reduced motion",
             .sub_default => "Default subtitles",
             .sub_lang => "Preferred language",
@@ -1383,14 +1384,15 @@ pub const VelvetUi = struct {
         };
     }
 
-    fn settingsRowToggleState(app: *const core.AppState, row: core.SettingsRowId) bool {
+    fn settingsRowToggleState(app: *const core.AppState, row: core.SettingsRowId) ?bool {
         return switch (row) {
             .volume_leveling => app.volume_leveling_enabled,
+            .match_frame_rate => app.match_frame_rate,
             .instant_trailer => app.instant_trailer_enabled,
             .auto_play_next => app.auto_play_next_enabled,
             .reduced_motion => app.reduced_motion,
             .sub_speaker_sfx => app.speaker_sfx_styling,
-            else => false,
+            else => null,
         };
     }
 
@@ -1400,14 +1402,10 @@ pub const VelvetUi = struct {
                 self.fmt("Auto · {s}", .{app.runtime.resolved_audio_output.shortLabel()})
             else
                 app.audio_output.label(),
-            .volume_leveling => if (app.volume_leveling_enabled) "On" else "Off",
             .audio_lang => app.audio_lang.label(),
             .nav_sound => app.nav_sound.label(),
             .seek_step => app.seek_step.label(),
-            .instant_trailer => if (app.instant_trailer_enabled) "On" else "Off",
-            .auto_play_next => if (app.auto_play_next_enabled) "On" else "Off",
             .skip_segments => app.skip_segments_mode.label(),
-            .reduced_motion => if (app.reduced_motion) "On" else "Off",
             .sub_default => app.subtitle_default.label(),
             .sub_lang => app.subtitle_lang.label(),
             .sub_style => app.subtitle_style.label(),
@@ -1416,7 +1414,6 @@ pub const VelvetUi = struct {
             .sub_size => app.subtitle_size.label(),
             .sub_position => app.subtitle_position.label(),
             .sub_stream_styling => app.stream_styling.label(),
-            .sub_speaker_sfx => if (app.speaker_sfx_styling) "On" else "Off",
             .phone_pairing => "Open pairing",
             .reconnect_brain => settingsBrainStatusLabel(app),
             .refresh_library => "Refresh",
@@ -1424,6 +1421,7 @@ pub const VelvetUi = struct {
             .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Restore",
             .device_codecs => app.runtime.deviceModel(),
             .about_velvet => self.fmt("v{s}", .{app.runtime.appVersion()}),
+            .volume_leveling, .instant_trailer, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx => "",
         };
     }
 
@@ -1678,7 +1676,6 @@ pub const VelvetUi = struct {
         armed: bool,
     ) void {
         const label = settingsRowLabel(row);
-        const value = self.settingsRowValue(app, row);
         const tucked = row.isTucked();
         const lit = focused or anchored;
         const lamp_ptr: ?*anyopaque = if (focused and armed)
@@ -1711,7 +1708,7 @@ pub const VelvetUi = struct {
             });
             text(label, theme.FONT_REGULAR, theme.SIZE_BODY, if (lit) theme.COLOR_INK else theme.COLOR_BODY, 28);
             growX();
-            self.settingsRowRightSlot(app, row, value, focused, anchored, armed);
+            self.settingsRowRightSlot(app, row, focused, anchored, armed);
             close();
             close();
             return;
@@ -1733,7 +1730,7 @@ pub const VelvetUi = struct {
             (if (lit) theme.COLOR_INK else theme.COLOR_BODY);
         text(label, theme.FONT_REGULAR, theme.SIZE_BUTTON, label_col, 32);
         growX();
-        self.settingsRowRightSlot(app, row, value, focused, anchored, armed);
+        self.settingsRowRightSlot(app, row, focused, anchored, armed);
         close();
     }
 
@@ -1741,15 +1738,15 @@ pub const VelvetUi = struct {
         self: *VelvetUi,
         app: *const core.AppState,
         row: core.SettingsRowId,
-        value: []const u8,
         focused: bool,
         anchored: bool,
         armed: bool,
     ) void {
-        if (row.isToggle()) {
-            settingsToggleSwitch(settingsRowToggleState(app, row), focused);
+        if (settingsRowToggleState(app, row)) |enabled| {
+            settingsToggleSwitch(enabled, focused);
             return;
         }
+        const value = self.settingsRowValue(app, row);
         if (row.isReadOnly()) {
             text(value, theme.FONT_REGULAR, theme.SIZE_BODY, if (focused) theme.COLOR_STONE else theme.COLOR_PEWTER, 28);
             return;
@@ -2092,7 +2089,16 @@ pub const VelvetUi = struct {
                 self.settingsSpecRow("On-demand trailers", "Always available from Details", false, null);
                 settingsInspectorFooter("Keeping this off preserves instant poster browsing on older streaming sticks.");
             },
-            else => {
+            .match_frame_rate => {
+                settingsInspectorHeader(
+                    "DISPLAY REFRESH",
+                    "Match Frame Rate",
+                    "Uses a matching refresh rate during playback when your TV supports it.",
+                    false,
+                );
+                settingsInspectorFooter("The picture may briefly go dark while your TV switches refresh rate.");
+            },
+            .reduced_motion => {
                 settingsInspectorHeader(
                     "ACCESSIBILITY",
                     "Reduced Motion",
@@ -2103,6 +2109,7 @@ pub const VelvetUi = struct {
                 self.settingsSpecRow("Subtitle lift", if (app.reduced_motion) "Instant" else "Smooth safe-area lift", app.reduced_motion, null);
                 settingsInspectorFooter("Persists across restarts for both the TV interface and on-screen subtitles.");
             },
+            else => {},
         }
         close();
     }

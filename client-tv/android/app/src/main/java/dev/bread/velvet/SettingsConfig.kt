@@ -119,4 +119,5 @@ data class PlaybackSettings(
     val autoPlayNext: Boolean = true,
     val reducedMotion: Boolean = false,
     val skipSegments: SkipSegmentsMode = SkipSegmentsMode.ASK,
+    val matchFrameRate: Boolean = false,
 )

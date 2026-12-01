@@ -186,8 +186,11 @@ class MainActivity :
     /** Remaining ranked candidates to auto-try if #1 is a fake/corrupt/unplayable container. */
     private val autoPlayFallbacks = ArrayDeque<JSONObject>()
     private var autoPlayContext: PlayContext? = null
-    private var autoPlayStartSecs = 0.0
-    private var autoPlayStartedFromResume = false
+    private val autoFallbackPosition = AutoFallbackPosition()
+    private var autoFallbackSession: VelvetPlaybackController.Session? = null
+    private var matchFrameRate = false
+    private var cadenceFrameRate = 0f
+    private var originalDisplayModeId: Int? = null
     private var autoPlayProtectedBookmarkSecs = 0.0
     private var autoPlayProtectedSkipOffsetSecs = 0.0
     private var autoPlayFallbackGen = -1
@@ -400,6 +403,7 @@ class MainActivity :
         val videoFrame = buildViews(captionSettings)
         val videoSurface = videoFrame.getChildAt(0) as SurfaceView
         val playbackPrefs = loadPlaybackSettings()
+        matchFrameRate = playbackPrefs.matchFrameRate
         val captionPrefs = captionSettings
         seekStepSecs = playbackPrefs.seekStep.secs.toDouble()
         skipSegmentsMode = playbackPrefs.skipSegments
@@ -464,6 +468,7 @@ class MainActivity :
 
     override fun onStop() {
         started = false
+        restoreDisplayMode()
         enrollmentDialog?.dismiss()
         preferences().unregisterOnSharedPreferenceChangeListener(provisionListener)
         stopBrainDiscovery() // never scan, or hold the multicast lock, from the background
@@ -481,6 +486,7 @@ class MainActivity :
     }
 
     override fun onDestroy() {
+        restoreDisplayMode()
         stopBrainDiscovery()
         brainDiscovery?.shutdown()
         brainDiscovery = null
@@ -575,6 +581,7 @@ class MainActivity :
             autoPlayNext = prefs.getBoolean(PREF_AUTO_PLAY_NEXT, true),
             reducedMotion = prefs.getBoolean(PREF_REDUCED_MOTION, false),
             skipSegments = SkipSegmentsMode.fromWire(prefs.getString(PREF_SKIP_SEGMENTS, null)),
+            matchFrameRate = prefs.getBoolean(PREF_MATCH_FRAME_RATE, false),
         )
     }
 
@@ -588,6 +595,7 @@ class MainActivity :
             .putBoolean(PREF_AUTO_PLAY_NEXT, settings.autoPlayNext)
             .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
             .putString(PREF_SKIP_SEGMENTS, settings.skipSegments.wire)
+            .putBoolean(PREF_MATCH_FRAME_RATE, settings.matchFrameRate)
         val audioOverride = settings.audioOutput.toOverrideWire()
         if (audioOverride == null) {
             editor.remove(PREF_AUDIO_OUTPUT)
@@ -637,6 +645,7 @@ class MainActivity :
             .put("instant_trailer", pb.instantTrailer)
             .put("auto_play_next", pb.autoPlayNext)
             .put("skip_segments", pb.skipSegments.wire)
+            .put("match_frame_rate", pb.matchFrameRate)
             .put("reduced_motion", pb.reducedMotion)
             .put("tray_hint_uses", loadTrayHintUses())
             .put("sub_default", sub.defaultMode.wire)
@@ -782,6 +791,57 @@ class MainActivity :
             for (mode in supportedModes) add(DisplayResolution(mode.physicalWidth, mode.physicalHeight))
             if (activeMode != null) add(DisplayResolution(activeMode.physicalWidth, activeMode.physicalHeight))
         }
+    }
+
+    private fun syncDisplayCadence(snapshot: VelvetPlaybackController.Snapshot) {
+        if (!started || !matchFrameRate || snapshot.mode != VelvetPlaybackController.Mode.MEDIA) {
+            restoreDisplayMode()
+            return
+        }
+        // Keep the current request during a fallback lookup or before a successor's format is
+        // known, avoiding a round trip through the UI mode between sources with the same fps.
+        if (!resumed || snapshot.session == null) return
+        val fps = playback.mediaFrameRate
+        if (fps <= 0f) {
+            if (snapshot.videoVisible) restoreDisplayMode()
+            return
+        }
+        if (fps == cadenceFrameRate) return
+
+        val display = engineView?.display ?: profileDisplay() ?: return
+        val active = try {
+            display.mode
+        } catch (_: IllegalStateException) {
+            return
+        }
+        fun Display.Mode.cadenceMode() =
+            DisplayFrameRateMatcher.Mode(modeId, physicalWidth, physicalHeight, refreshRate)
+        val target = DisplayFrameRateMatcher.match(
+            active.cadenceMode(), display.supportedModes.orEmpty().map { it.cadenceMode() }, fps,
+        )
+        if (target == null) {
+            restoreDisplayMode()
+        } else {
+            val attrs = window.attributes
+            if (target.id != active.modeId || originalDisplayModeId != null) {
+                if (target.id != attrs.preferredDisplayModeId) {
+                    if (originalDisplayModeId == null) originalDisplayModeId = attrs.preferredDisplayModeId
+                    attrs.preferredDisplayModeId = target.id
+                    window.attributes = attrs
+                }
+            }
+        }
+        cadenceFrameRate = fps
+    }
+
+    private fun restoreDisplayMode() {
+        cadenceFrameRate = 0f
+        val previous = originalDisplayModeId ?: return
+        originalDisplayModeId = null
+        val attrs = window.attributes
+        if (attrs.preferredDisplayModeId == previous) return
+        attrs.preferredDisplayModeId = previous
+        window.attributes = attrs
     }
 
     private fun probeCodecs(): CodecSupport {
@@ -1327,6 +1387,8 @@ class MainActivity :
         playGeneration++
         autoPlayFallbacks.clear()
         autoPlayContext = null
+        autoFallbackSession = null
+        autoFallbackPosition.reset()
         autoPlayProtectedBookmarkSecs = 0.0
         autoPlayProtectedSkipOffsetSecs = 0.0
         autoPlayFallbackGen = -1
@@ -1503,6 +1565,7 @@ class MainActivity :
                     autoPlayNext = command.autoPlayNext,
                     reducedMotion = command.reducedMotion,
                     skipSegments = command.skipSegments,
+                    matchFrameRate = command.matchFrameRate ?: matchFrameRate,
                 ),
             )
             is EngineCommand.LoadPlaybackSeason -> loadPlaybackSeason(command)
@@ -1552,6 +1615,8 @@ class MainActivity :
     private fun applyPlaybackSettings(updated: PlaybackSettings) {
         val previousProfile = profile
         savePlaybackSettings(updated)
+        matchFrameRate = updated.matchFrameRate
+        syncDisplayCadence(playback.snapshot())
         seekStepSecs = updated.seekStep.secs.toDouble()
         val skipModeChanged = skipSegmentsMode != updated.skipSegments
         skipSegmentsMode = updated.skipSegments
@@ -2397,6 +2462,8 @@ class MainActivity :
         sources = ResolvedSourceSet(resolveId, context, response, startFromBeginning)
         autoPlayFallbacks.clear()
         autoPlayContext = null
+        autoFallbackSession = null
+        autoFallbackPosition.reset(startSecs)
         autoPlayProtectedBookmarkSecs = 0.0
         autoPlayProtectedSkipOffsetSecs = 0.0
         autoPlayFallbackGen = -1
@@ -2409,8 +2476,6 @@ class MainActivity :
                 autoPlayFallbacks.addLast(cand)
             }
             autoPlayContext = context
-            autoPlayStartSecs = startSecs
-            autoPlayStartedFromResume = startSecs > 0.0
             autoPlayProtectedBookmarkSecs = protectedBookmarkSecs
             autoPlayProtectedSkipOffsetSecs = 0.0
             autoPlayFallbackGen = generation
@@ -2655,6 +2720,7 @@ class MainActivity :
         if (generation != playGeneration || generation != autoPlayFallbackGen) return false
         val context = autoPlayContext ?: return false
         val next = autoPlayFallbacks.removeFirstOrNull() ?: return false
+        val startSecs = autoFallbackPosition.startSecs
         Log.i(TAG, "Auto-falling back to next ranked stream ${next.str("id")} for ${context.title}")
         playPending = true
         if (!resumePromptOpen) showNotice("Trying next source…", persist = true)
@@ -2662,10 +2728,10 @@ class MainActivity :
             next,
             context,
             generation,
-            autoPlayStartSecs,
+            startSecs,
             protectedBookmarkSecs = autoPlayProtectedBookmarkSecs,
             protectedSkipOffsetSecs = autoPlayProtectedSkipOffsetSecs,
-            suppressAutoSkip = autoPlayStartedFromResume,
+            suppressAutoSkip = startSecs > 0.0,
         )
         return true
     }
@@ -2677,6 +2743,7 @@ class MainActivity :
     ): Boolean {
         val wasPlaying = playback.mode == VelvetPlaybackController.Mode.MEDIA
         if (!resumed || !playback.playMedia(session, startAtSecs)) return false
+        autoFallbackSession = session.takeIf { playGeneration == autoPlayFallbackGen }
         finishPendingPlay()
         detailNavGeneration++
         playbackOverlayTrayOpen = false
@@ -2715,7 +2782,7 @@ class MainActivity :
         wasPaused = false
         val ctx = session.context
         if (ctx != null && ctx.season != null && ctx.episode != null) {
-            // Resume suppresses auto-skip for the resumed segment; Start Fresh (even after a fallback) stays armed.
+            // A resume or mid-stream retry suppresses auto-skip for the resumed segment.
             setupEpisodicPlaybackQueue(ctx, session.url, suppressAutoSkip = suppressAutoSkip)
             loadEpisodeSegments(session.url, playbackQueue, playbackQueueGeneration)
         } else {
@@ -3388,6 +3455,7 @@ class MainActivity :
         positionSecs: Double,
         durationSecs: Double,
         ended: Boolean,
+        firstFrameRendered: Boolean,
     ) {
         forgetSources()
         sourcePickerOpen = false
@@ -3399,7 +3467,7 @@ class MainActivity :
         lastTrackCatalog = null
         val wasForcedWatched = session === forcedWatchedSession
         forcedWatchedSession = null
-        if (!wasForcedWatched || ended) {
+        if (ended || (firstFrameRendered && !wasForcedWatched)) {
             reportProgress(session, positionSecs, durationSecs, ended, refreshAfter = true, forceWatched = ended)
         }
         val queue = playbackQueue
@@ -3438,6 +3506,15 @@ class MainActivity :
         if (!replacingEpisodePlayback) clearPlaybackQueueOverlay()
     }
 
+    private fun observeAutoFallbackPosition(snap: VelvetPlaybackController.Snapshot) {
+        if (playGeneration == autoPlayFallbackGen &&
+            snap.mode == VelvetPlaybackController.Mode.MEDIA &&
+            snap.session != null && snap.session === autoFallbackSession
+        ) {
+            autoFallbackPosition.observe(snap.positionSecs, snap.durationSecs, snap.videoVisible)
+        }
+    }
+
     override fun canFallbackFromMediaError(): Boolean {
         if (playPending || playGeneration != autoPlayFallbackGen || autoPlayContext == null || autoPlayFallbacks.isEmpty()) {
             return false
@@ -3451,12 +3528,13 @@ class MainActivity :
         playbackOverlaySkipConsumedMask = 0
         lastSkipOffer = null
         val snap = playback.snapshot()
+        observeAutoFallbackPosition(snap)
         val sess = snap.session
-        if (sess != null) {
+        if (sess != null && sess === autoFallbackSession) {
             autoPlayProtectedSkipOffsetSecs = sess.protectedSkipOffsetSecs
-            if (snap.durationSecs > 0.0 && snap.positionSecs >= 5.0) {
-                autoPlayStartSecs = maxOf(autoPlayStartSecs, snap.positionSecs)
-                reportProgress(sess, snap.positionSecs, snap.durationSecs, ended = false, refreshAfter = false)
+            val lastGoodSecs = autoFallbackPosition.lastKnownGoodSecs
+            if (snap.videoVisible && snap.durationSecs > 0.0 && lastGoodSecs >= 5.0) {
+                reportProgress(sess, lastGoodSecs, snap.durationSecs, ended = false, refreshAfter = false)
             }
         }
         return true
@@ -3523,6 +3601,8 @@ class MainActivity :
     private fun syncPlayback(forcePosition: Boolean = false) {
         if (isDestroyed) return
         val snapshot = playback.snapshot()
+        observeAutoFallbackPosition(snapshot)
+        syncDisplayCadence(snapshot)
         val now = SystemClock.elapsedRealtime()
         val media = snapshot.mode == VelvetPlaybackController.Mode.MEDIA
         val overlayNeedsArt = playbackOverlayTrayOpen || playbackOverlayUpNext || playbackOverlayPostEpisode
@@ -3635,7 +3715,7 @@ class MainActivity :
             val session = snapshot.session
             val justPaused = snapshot.paused && !wasPaused
             val periodic = !snapshot.paused && now - lastProgressAt >= PROGRESS_INTERVAL_MS
-            if (session != null && (justPaused || periodic)) {
+            if (session != null && snapshot.videoVisible && (justPaused || periodic)) {
                 lastProgressAt = now
                 reportProgress(session, snapshot.positionSecs, snapshot.durationSecs)
             }
@@ -3753,6 +3833,7 @@ class MainActivity :
         private const val PREF_SUB_SPEAKER_SFX = "sub_speaker_sfx"
         private const val PREF_REDUCED_MOTION = "reduced_motion"
         private const val PREF_SKIP_SEGMENTS = "skip_segments"
+        private const val PREF_MATCH_FRAME_RATE = "match_frame_rate"
         private const val PREF_NAV_SOUND = "nav_sound"
         private const val PREF_TRAY_HINT_USES = "tray_hint_uses"
         private const val TRAY_HINT_RETIRE_USES = 2

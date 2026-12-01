@@ -525,6 +525,7 @@ class VolumeLevelingControllerTest {
                         positionSecs: Double,
                         durationSecs: Double,
                         ended: Boolean,
+                        firstFrameRendered: Boolean,
                     ) = Unit
 
                     override fun onPlaybackError(mode: VelvetPlaybackController.Mode, message: String) {

@@ -13,7 +13,7 @@ pub fn scrape_stremio(
     Err(e) => return Err(e)
   }
   match get_json("\{base_url}/stream/\{path}") {
-    Ok(body) => Ok(parse_streams(provider, body))
+    Ok(body) => Ok(parse_streams(provider, body, query.episode is Some(_)))
     Err(e) => Err("\{provider}: " + e)
   }
 }
@@ -65,6 +65,7 @@ fn or_else(a : String?, b : String?) -> String? {
 pub fn parse_streams(
   provider : String,
   body : Json,
+  episode : Bool,
 ) -> Array[@types.RawStream] {
   let out : Array[@types.RawStream] = []
   for s in get_arr(body, "streams") {
@@ -92,7 +93,11 @@ pub fn parse_streams(
     }
     let size = match get_u64(hints, "videoSize") {
       Some(v) => Some(v)
-      None => or_size(size_after(text, "💾"), size_after(text, "📦"))
+      None =>
+        match size_after(text, "💾") {
+          None if !episode => size_after(text, "📦")
+          file_size => file_size
+        }
     }
     let seeders = match number_after(text, "👤") {
       Some(n) => Some(n.to_uint())
@@ -126,11 +131,20 @@ pub fn parse_streams(
 }
 
 ///|
-fn or_size(a : UInt64?, b : UInt64?) -> UInt64? {
-  match a {
-    Some(_) => a
-    None => b
-  }
+test "episode sizes exclude whole-pack bytes" {
+  let body = parse_json(
+    #|{"streams":[
+    #|  {"infoHash":"aa","title":"Show\n📦 60 GiB"},
+    #|  {"infoHash":"bb","title":"Show\n💾 1 GiB 📦 60 GiB"},
+    #|  {"infoHash":"cc","title":"Show\n💾 1 GiB 📦 60 GiB","behaviorHints":{"videoSize":1234}}
+    #|]}
+  ).unwrap()
+  let movies = parse_streams("test", body, false)
+  let episodes = parse_streams("test", body, true)
+  assert_eq(movies[0].size_bytes, Some(64424509440UL))
+  assert_eq(episodes[0].size_bytes, None)
+  assert_eq(episodes[1].size_bytes, Some(1073741824UL))
+  assert_eq(episodes[2].size_bytes, Some(1234UL))
 }
 
 ///|

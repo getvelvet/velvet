@@ -502,6 +502,7 @@ pub const SettingsRowId = enum {
     seek_step,
     auto_play_next,
     skip_segments,
+    match_frame_rate,
     instant_trailer,
     reduced_motion,
     // Subtitles
@@ -536,6 +537,7 @@ pub const SettingsRowId = enum {
             .audio_output => "SIGNAL & TRACKS",
             .nav_sound => "INTERFACE SOUND",
             .seek_step => "WATCHING",
+            .match_frame_rate => "PICTURE",
             .instant_trailer => "BROWSING & MOTION",
             .sub_default => "TRACK DEFAULTS",
             .sub_style => "APPEARANCE",
@@ -550,7 +552,7 @@ pub const SettingsRowId = enum {
 
     pub fn isToggle(self: SettingsRowId) bool {
         return switch (self) {
-            .volume_leveling, .instant_trailer, .auto_play_next, .reduced_motion, .sub_speaker_sfx => true,
+            .volume_leveling, .instant_trailer, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx => true,
             else => false,
         };
     }

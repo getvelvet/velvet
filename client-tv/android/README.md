@@ -308,4 +308,6 @@ The tests cover the wire format, input handling and the standalone boot path. Th
 - MKV-chapter credits detection that drives Up Next
 - remote key codes and long-press feel, cold boot time and memory use
 
-There's no frame-rate or display-mode switching for Fire OS 7, and no `MediaSession`, so don't expect Alexa or Assistant transport commands to work.
+Playback → Match frame rate is off by default. During full playback, Velvet requests a same-resolution mode using the decoded video format’s frame rate and restores the previous preference on exit. It uses Android’s window display-mode API on Fire OS 7 and newer Android TV releases. Available modes depend on the display and HDMI chain. The picture may briefly go dark during HDMI resync. Velvet disables Media3’s automatic surface refresh-rate votes so previews and opt-out playback keep the normal display mode.
+
+There’s no `MediaSession`, so don’t expect Alexa or Assistant transport commands to work.

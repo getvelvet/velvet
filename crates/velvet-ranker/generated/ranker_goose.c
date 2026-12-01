@@ -1323,6 +1323,7 @@ struct Release_g {
     uint8_t channels_g;
     uint8_t source_g;
     uint8_t dv_profile_g;
+    uint8_t flags_g;
 };
 
 typedef struct Scored_g Scored_g;
@@ -1352,73 +1353,112 @@ static const uint8_t gs_str17[3] = "2.0";
 static const uint8_t gs_str18[3] = "7 1";
 static const uint8_t gs_str19[3] = "5 1";
 static const uint8_t gs_str20[3] = "2 0";
-static const uint8_t gs_str21[4] = "2160";
-static const uint8_t gs_str22[4] = "1080";
-static const uint8_t gs_str23[3] = "720";
-static const uint8_t gs_str24[3] = "480";
-static const uint8_t gs_str25[3] = "uhd";
-static const uint8_t gs_str26[3] = "av1";
-static const uint8_t gs_str27[3] = "avc";
-static const uint8_t gs_str28[5] = "atmos";
-static const uint8_t gs_str29[3] = "ac3";
-static const uint8_t gs_str30[3] = "aac";
-static const uint8_t gs_str31[6] = "hdr10+";
-static const uint8_t gs_str32[9] = "hdr10plus";
-static const uint8_t gs_str33[5] = "hdr10";
-static const uint8_t gs_str34[3] = "hlg";
-static const uint8_t gs_str35[5] = "hdcam";
-static const uint8_t gs_str36[6] = "hd cam";
-static const uint8_t gs_str37[4] = "hdts";
-static const uint8_t gs_str38[4] = "hevc";
-static const uint8_t gs_str39[4] = "h265";
-static const uint8_t gs_str40[5] = "h.265";
-static const uint8_t gs_str41[4] = "h264";
-static const uint8_t gs_str42[5] = "h.264";
-static const uint8_t gs_str43[6] = "hybrid";
-static const uint8_t gs_str44[4] = "x265";
-static const uint8_t gs_str45[4] = "x264";
-static const uint8_t gs_str46[3] = "dv8";
-static const uint8_t gs_str47[3] = "dv5";
-static const uint8_t gs_str48[6] = "dvdscr";
-static const uint8_t gs_str49[12] = "dolby vision";
-static const uint8_t gs_str50[11] = "dolbyvision";
-static const uint8_t gs_str51[9] = "dts hd ma";
-static const uint8_t gs_str52[6] = "dts hd";
-static const uint8_t gs_str53[7] = "dtshdma";
-static const uint8_t gs_str54[5] = "dtshd";
-static const uint8_t gs_str55[6] = "dts ma";
-static const uint8_t gs_str56[5] = "dts x";
-static const uint8_t gs_str57[4] = "dtsx";
-static const uint8_t gs_str58[3] = "dts";
-static const uint8_t gs_str59[3] = "ddp";
-static const uint8_t gs_str60[3] = "dd+";
-static const uint8_t gs_str61[2] = "dd";
-static const uint8_t gs_str62[4] = "eac3";
-static const uint8_t gs_str63[3] = "fel";
-static const uint8_t gs_str64[4] = "flac";
-static const uint8_t gs_str65[4] = "lpcm";
-static const uint8_t gs_str66[3] = "mel";
-static const uint8_t gs_str67[3] = "pcm";
-static const uint8_t gs_str68[9] = "profile 7";
-static const uint8_t gs_str69[2] = "p8";
-static const uint8_t gs_str70[9] = "profile 8";
-static const uint8_t gs_str71[2] = "p5";
-static const uint8_t gs_str72[9] = "profile 5";
-static const uint8_t gs_str73[2] = "ts";
-static const uint8_t gs_str74[8] = "telesync";
-static const uint8_t gs_str75[6] = "truehd";
-static const uint8_t gs_str76[3] = "scr";
-static const uint8_t gs_str77[8] = "screener";
-static const uint8_t gs_str78[3] = "sdr";
-static const uint8_t gs_str79[3] = "cam";
-static const uint8_t gs_str80[6] = "camrip";
-static const uint8_t gs_str81[5] = "remux";
-static const uint8_t gs_str82[6] = "web dl";
-static const uint8_t gs_str83[5] = "webdl";
-static const uint8_t gs_str84[6] = "webrip";
-static const uint8_t gs_str85[7] = "web rip";
-static const uint8_t gs_str86[6] = "bluray";
-static const uint8_t gs_str87[7] = "blu ray";
+static const uint8_t gs_str21[2] = "dd";
+static const uint8_t gs_str22[4] = "flac";
+static const uint8_t gs_str23[2] = "3d";
+static const uint8_t gs_str24[6] = "3d sbs";
+static const uint8_t gs_str25[5] = "3d ou";
+static const uint8_t gs_str26[6] = "3d hou";
+static const uint8_t gs_str27[6] = "3d mvc";
+static const uint8_t gs_str28[13] = "3d over under";
+static const uint8_t gs_str29[6] = "3d tab";
+static const uint8_t gs_str30[4] = "2160";
+static const uint8_t gs_str31[4] = "1080";
+static const uint8_t gs_str32[3] = "720";
+static const uint8_t gs_str33[3] = "480";
+static const uint8_t gs_str34[3] = "uhd";
+static const uint8_t gs_str35[3] = "av1";
+static const uint8_t gs_str36[3] = "avc";
+static const uint8_t gs_str37[5] = "atmos";
+static const uint8_t gs_str38[1] = "e";
+static const uint8_t gs_str39[3] = "ac3";
+static const uint8_t gs_str40[4] = "ac 3";
+static const uint8_t gs_str41[3] = "aac";
+static const uint8_t gs_str42[6] = "hdr10+";
+static const uint8_t gs_str43[9] = "hdr10plus";
+static const uint8_t gs_str44[5] = "hdr10";
+static const uint8_t gs_str45[3] = "hlg";
+static const uint8_t gs_str46[5] = "hdcam";
+static const uint8_t gs_str47[6] = "hd cam";
+static const uint8_t gs_str48[4] = "hdts";
+static const uint8_t gs_str49[4] = "hevc";
+static const uint8_t gs_str50[4] = "h265";
+static const uint8_t gs_str51[5] = "h.265";
+static const uint8_t gs_str52[4] = "h264";
+static const uint8_t gs_str53[5] = "h.264";
+static const uint8_t gs_str54[6] = "hybrid";
+static const uint8_t gs_str55[4] = "hsbs";
+static const uint8_t gs_str56[5] = "h sbs";
+static const uint8_t gs_str57[8] = "half sbs";
+static const uint8_t gs_str58[4] = "h ou";
+static const uint8_t gs_str59[7] = "half ou";
+static const uint8_t gs_str60[4] = "htab";
+static const uint8_t gs_str61[5] = "h tab";
+static const uint8_t gs_str62[8] = "half tab";
+static const uint8_t gs_str63[3] = "hou";
+static const uint8_t gs_str64[4] = "x265";
+static const uint8_t gs_str65[4] = "x264";
+static const uint8_t gs_str66[3] = "dv8";
+static const uint8_t gs_str67[3] = "dv5";
+static const uint8_t gs_str68[6] = "dvdscr";
+static const uint8_t gs_str69[12] = "dolby vision";
+static const uint8_t gs_str70[11] = "dolbyvision";
+static const uint8_t gs_str71[18] = "dolby digital plus";
+static const uint8_t gs_str72[14] = "dolby digital+";
+static const uint8_t gs_str73[15] = "dolby digital +";
+static const uint8_t gs_str74[13] = "dolby digital";
+static const uint8_t gs_str75[9] = "dts hd ma";
+static const uint8_t gs_str76[7] = "dtshdma";
+static const uint8_t gs_str77[6] = "dts hd";
+static const uint8_t gs_str78[5] = "dtshd";
+static const uint8_t gs_str79[6] = "dts ma";
+static const uint8_t gs_str80[5] = "dts x";
+static const uint8_t gs_str81[4] = "dtsx";
+static const uint8_t gs_str82[3] = "dts";
+static const uint8_t gs_str83[3] = "ddp";
+static const uint8_t gs_str84[3] = "dd+";
+static const uint8_t gs_str85[4] = "eac3";
+static const uint8_t gs_str86[5] = "e ac3";
+static const uint8_t gs_str87[6] = "e ac 3";
+static const uint8_t gs_str88[3] = "fel";
+static const uint8_t gs_str89[4] = "fsbs";
+static const uint8_t gs_str90[8] = "full sbs";
+static const uint8_t gs_str91[4] = "ftab";
+static const uint8_t gs_str92[8] = "full tab";
+static const uint8_t gs_str93[7] = "full ou";
+static const uint8_t gs_str94[4] = "lpcm";
+static const uint8_t gs_str95[3] = "mel";
+static const uint8_t gs_str96[3] = "mvc";
+static const uint8_t gs_str97[10] = "over under";
+static const uint8_t gs_str98[3] = "pcm";
+static const uint8_t gs_str99[9] = "profile 7";
+static const uint8_t gs_str100[2] = "p8";
+static const uint8_t gs_str101[9] = "profile 8";
+static const uint8_t gs_str102[2] = "p5";
+static const uint8_t gs_str103[9] = "profile 5";
+static const uint8_t gs_str104[2] = "ts";
+static const uint8_t gs_str105[8] = "telesync";
+static const uint8_t gs_str106[6] = "truehd";
+static const uint8_t gs_str107[3] = "scr";
+static const uint8_t gs_str108[8] = "screener";
+static const uint8_t gs_str109[3] = "sdr";
+static const uint8_t gs_str110[3] = "sbs";
+static const uint8_t gs_str111[6] = "sbs 3d";
+static const uint8_t gs_str112[10] = "sbs web dl";
+static const uint8_t gs_str113[9] = "sbs webdl";
+static const uint8_t gs_str114[11] = "sbs web rip";
+static const uint8_t gs_str115[10] = "sbs webrip";
+static const uint8_t gs_str116[3] = "cam";
+static const uint8_t gs_str117[6] = "camrip";
+static const uint8_t gs_str118[5] = "remux";
+static const uint8_t gs_str119[6] = "web dl";
+static const uint8_t gs_str120[5] = "webdl";
+static const uint8_t gs_str121[6] = "webrip";
+static const uint8_t gs_str122[7] = "web rip";
+static const uint8_t gs_str123[8] = "bluray3d";
+static const uint8_t gs_str124[9] = "blu ray3d";
+static const uint8_t gs_str125[6] = "bluray";
+static const uint8_t gs_str126[7] = "blu ray";
 #pragma pack(pop)
 
 /* ---- data ---- */
@@ -1465,6 +1505,8 @@ static const gs_i64 HAS_DV_g = 4;
 static const gs_i64 HAS_HDR10_g = 8;
 static const gs_i64 CACHED_g = 16;
 static const gs_i64 HAS_DV_FEL_g = 32;
+static const gs_i64 OPTICAL_COMPAT_g = 1;
+static const gs_i64 STEREOSCOPIC_g = 2;
 static const char gs_file0[] = "goose/ranker.goose";
 static int gs_program_initialized;
 static GS_TLS int gs_entry_state;
@@ -1865,6 +1907,7 @@ GS_API uint8_t gs_slice_pool_trim(gs_rref nodes, void *tree, sl_u8 items, int64_
 /* ---- extern prototypes ---- */
 
 /* ---- prototypes ---- */
+static uint8_t lower_g(uint8_t p0);
 static uint8_t boundary_g(void *p0_data, int64_t p0_len, gs_i64 p1);
 static uint8_t preceded_by_tag_g(void *p0_data, int64_t p0_len, gs_i64 p1, void *p2_data, int64_t p2_len);
 static uint8_t tag_g(void *p0_data, int64_t p0_len, gs_i64 p1, void *p2_data, int64_t p2_len);
@@ -1874,9 +1917,26 @@ static uint8_t profile_tag_g(void *p0_data, int64_t p0_len, gs_i64 p1, void *p2_
 static uint8_t audio_tag_g(r_Release_g p0, void *p1_data, int64_t p1_len, gs_i64 p2, void *p3_data, int64_t p3_len, uint8_t p4);
 static Release_g scan_g(void *p0_data, int64_t p0_len);
 static Release_g velvet_parse_g(void *p0_data, int64_t p0_len, void *p1_data, int64_t p1_len);
-static Scored_g velvet_score_g(r_Release_g p0, gs_u64 p1, gs_u32 p2, gs_u16 p3, gs_u16 p4, uint8_t p5, uint8_t p6);
+static Scored_g velvet_score_g(r_Release_g p0, gs_u64 p1, gs_u32 p2, gs_u32 p3, gs_u16 p4, gs_u16 p5, uint8_t p6, uint8_t p7);
 
 /* ---- code ---- */
+static uint8_t lower_g(uint8_t c_g) {
+    if (!((uint8_t)((uint8_t)((uint8_t)(c_g)) >= (uint8_t)(65)))) goto L0;
+    if (!((uint8_t)((uint8_t)((uint8_t)(c_g)) <= (uint8_t)(90)))) goto L0;
+    {
+        uint8_t t1;
+        t1 = gs_add_u8((uint8_t)(c_g), 32);
+        return t1;
+    }
+    L0:;
+    uint8_t t2;
+    t2 = c_g;
+    return t2;
+    GS_UNREACHABLE(gs_file0, 72);
+    uint8_t t3 = {0};
+    return t3;
+}
+
 static uint8_t boundary_g(void *text_g_data, int64_t text_g_len, gs_i64 pos_g) {
     sl_u8 text_g; text_g.data = text_g_data; text_g.len = text_g_len;
     uint8_t t0;
@@ -1885,56 +1945,45 @@ static uint8_t boundary_g(void *text_g_data, int64_t text_g_len, gs_i64 pos_g) {
         uint8_t t2;
         uint8_t c_g;
         uint8_t *t3 = text_g.data;
-        uint8_t c_g_2 = t3[GS_IDX((int64_t)(pos_g), text_g.len, gs_file0, 99)];
+        uint8_t t4 = lower_g(t3[GS_IDX((int64_t)(pos_g), text_g.len, gs_file0, 103)]);
+        c_g = t4;
         {
-            if (!((uint8_t)((uint8_t)((uint8_t)(c_g_2)) >= (uint8_t)(65)))) goto L5;
-            if (!((uint8_t)((uint8_t)((uint8_t)(c_g_2)) <= (uint8_t)(90)))) goto L5;
-            {
-                c_g = gs_add_u8((uint8_t)(c_g_2), 32);
-                goto L4;
+            uint8_t t6 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(c_g)) >= (uint8_t)(97)) != 0);
+            if (t6) {
+                t6 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(c_g)) <= (uint8_t)(122)) != 0);
             }
-            L5:;
-            c_g = c_g_2;
-            goto L4;
-        }
-        L4:;
-        {
-            uint8_t t7 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(c_g)) >= (uint8_t)(97)) != 0);
-            if (t7) {
-                t7 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(c_g)) <= (uint8_t)(122)) != 0);
-            }
-            uint8_t t8 = (uint8_t)(t7 != 0);
-            if (!t8) {
-                uint8_t t9 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(c_g)) >= (uint8_t)(48)) != 0);
-                if (t9) {
-                    t9 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(c_g)) <= (uint8_t)(57)) != 0);
+            uint8_t t7 = (uint8_t)(t6 != 0);
+            if (!t7) {
+                uint8_t t8 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(c_g)) >= (uint8_t)(48)) != 0);
+                if (t8) {
+                    t8 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(c_g)) <= (uint8_t)(57)) != 0);
                 }
-                t8 = (uint8_t)(t9 != 0);
+                t7 = (uint8_t)(t8 != 0);
             }
-            t2 = t8;
-            goto L6;
+            t2 = t7;
+            goto L5;
         }
-        L6:;
+        L5:;
         t1 = (uint8_t)((uint8_t)(!t2) != 0);
     }
     t0 = t1;
     return t0;
-    GS_UNREACHABLE(gs_file0, 98);
-    uint8_t t10 = {0};
-    return t10;
+    GS_UNREACHABLE(gs_file0, 102);
+    uint8_t t9 = {0};
+    return t9;
 }
 
 static uint8_t preceded_by_tag_g(void *text_g_data, int64_t text_g_len, gs_i64 pos_g, void *alias_g_data, int64_t alias_g_len) {
     sl_u8 text_g; text_g.data = text_g_data; text_g.len = text_g_len;
     sl_u8 alias_g; alias_g.data = alias_g_data; alias_g.len = alias_g_len;
     gs_i64 start_g;
-    start_g = gs_sub_i64((gs_i64)(gs_sub_i64((gs_i64)(pos_g), (alias_g.len), gs_file0, 108)), 1, gs_file0, 108);
+    start_g = gs_sub_i64((gs_i64)(gs_sub_i64((gs_i64)(pos_g), (alias_g.len), gs_file0, 112)), 1, gs_file0, 112);
     uint8_t t0;
     uint8_t t1 = (uint8_t)((uint8_t)((gs_i64)((gs_i64)(start_g)) >= (gs_i64)(0)) != 0);
     if (t1) {
         uint8_t t2 = (uint8_t)((uint8_t)((gs_i64)((gs_i64)(start_g)) == (gs_i64)(0)) != 0);
         if (!t2) {
-            uint8_t t3 = boundary_g(text_g.data, text_g.len, gs_sub_i64((gs_i64)(start_g), 1, gs_file0, 109));
+            uint8_t t3 = boundary_g(text_g.data, text_g.len, gs_sub_i64((gs_i64)(start_g), 1, gs_file0, 113));
             t2 = (uint8_t)(t3 != 0);
         }
         t1 = (uint8_t)(t2 != 0);
@@ -1946,7 +1995,7 @@ static uint8_t preceded_by_tag_g(void *text_g_data, int64_t text_g_len, gs_i64 p
     }
     t0 = t4;
     return t0;
-    GS_UNREACHABLE(gs_file0, 107);
+    GS_UNREACHABLE(gs_file0, 111);
     uint8_t t6 = {0};
     return t6;
 }
@@ -1966,7 +2015,7 @@ static uint8_t tag_g(void *text_g_data, int64_t text_g_len, gs_i64 start_g, void
     }
     t1 = t2;
     return t1;
-    GS_UNREACHABLE(gs_file0, 102);
+    GS_UNREACHABLE(gs_file0, 106);
     uint8_t t4 = {0};
     return t4;
 }
@@ -1989,7 +2038,7 @@ static gs_i64 prefix_end_g(void *text_g_data, int64_t text_g_len, gs_i64 start_g
         }
         if ((uint8_t)((uint8_t)((uint8_t)(expected_g)) == (uint8_t)(32))) {
             uint8_t *t5 = text_g.data;
-            uint8_t c_g = t5[GS_IDX((int64_t)(pos_g), text_g.len, gs_file0, 88)];
+            uint8_t c_g = t5[GS_IDX((int64_t)(pos_g), text_g.len, gs_file0, 92)];
             {
                 if ((uint8_t)((uint8_t)((uint8_t)(c_g)) == (uint8_t)(32))) goto L4;
                 if ((uint8_t)((uint8_t)((uint8_t)(c_g)) == (uint8_t)(46))) goto L4;
@@ -2008,7 +2057,7 @@ static gs_i64 prefix_end_g(void *text_g_data, int64_t text_g_len, gs_i64 start_g
             for (;;) {
                 if (!((uint8_t)((gs_i64)((gs_i64)(pos_g)) < (gs_i64)((text_g.len))))) goto L8;
                 uint8_t *t10 = text_g.data;
-                uint8_t c_g_2 = t10[GS_IDX((int64_t)(pos_g), text_g.len, gs_file0, 89)];
+                uint8_t c_g_2 = t10[GS_IDX((int64_t)(pos_g), text_g.len, gs_file0, 93)];
                 {
                     if ((uint8_t)((uint8_t)((uint8_t)(c_g_2)) == (uint8_t)(32))) goto L12;
                     if ((uint8_t)((uint8_t)((uint8_t)(c_g_2)) == (uint8_t)(46))) goto L12;
@@ -2020,13 +2069,13 @@ static gs_i64 prefix_end_g(void *text_g_data, int64_t text_g_len, gs_i64 start_g
                     goto L11;
                 }
                 L11:;
-                pos_g = gs_add_i64(pos_g, 1, gs_file0, 89);
+                pos_g = gs_add_i64(pos_g, 1, gs_file0, 93);
             }
             L8:;
         } else {
             uint8_t t13;
             uint8_t *t14 = text_g.data;
-            uint8_t c_g_3 = t14[GS_IDX((int64_t)(pos_g), text_g.len, gs_file0, 91)];
+            uint8_t c_g_3 = t14[GS_IDX((int64_t)(pos_g), text_g.len, gs_file0, 95)];
             {
                 if (!((uint8_t)((uint8_t)((uint8_t)(c_g_3)) >= (uint8_t)(65)))) goto L16;
                 if (!((uint8_t)((uint8_t)((uint8_t)(c_g_3)) <= (uint8_t)(90)))) goto L16;
@@ -2043,12 +2092,12 @@ static gs_i64 prefix_end_g(void *text_g_data, int64_t text_g_len, gs_i64 start_g
                 t17 = -1;
                 return t17;
             }
-            pos_g = gs_add_i64(pos_g, 1, gs_file0, 92);
+            pos_g = gs_add_i64(pos_g, 1, gs_file0, 96);
         }
     }
     t18 = pos_g;
     return t18;
-    GS_UNREACHABLE(gs_file0, 83);
+    GS_UNREACHABLE(gs_file0, 87);
     t19 = (gs_i64){0};
     return t19;
 }
@@ -2082,7 +2131,7 @@ static uint8_t profile_group_g(void *text_g_data, int64_t text_g_len, gs_i64 pos
     sl_u8 t40;
     gs_i64 tail_g;
     if ((uint8_t)((gs_i64)((gs_i64)(pos_g)) == (gs_i64)(0))) goto L1;
-    t2 = gs_sub_i64((gs_i64)(pos_g), 1, gs_file0, 113);
+    t2 = gs_sub_i64((gs_i64)(pos_g), 1, gs_file0, 117);
     uint8_t *t3 = text_g.data;
     if (!((uint8_t)(!((uint8_t)((uint8_t)(t3[t2])) == (uint8_t)(45))))) goto L0;
     L1:;
@@ -2150,30 +2199,30 @@ static uint8_t profile_group_g(void *text_g_data, int64_t text_g_len, gs_i64 pos
     for (;;) {
         if (!((uint8_t)((gs_i64)((gs_i64)(tail_g)) < (gs_i64)((text_g.len))))) goto L43;
         uint8_t *t46 = text_g.data;
-        if ((uint8_t)((uint8_t)((uint8_t)(t46[GS_IDX((int64_t)(tail_g), text_g.len, gs_file0, 123)])) == (uint8_t)(32))) goto L45;
+        if ((uint8_t)((uint8_t)((uint8_t)(t46[GS_IDX((int64_t)(tail_g), text_g.len, gs_file0, 127)])) == (uint8_t)(32))) goto L45;
         uint8_t *t47 = text_g.data;
         if (!((uint8_t)((uint8_t)((uint8_t)(t47[tail_g])) == (uint8_t)(9)))) goto L43;
         L45:;
-        tail_g = gs_add_i64(tail_g, 1, gs_file0, 123);
+        tail_g = gs_add_i64(tail_g, 1, gs_file0, 127);
     }
     L43:;
     uint8_t t48;
     uint8_t t49 = (uint8_t)((uint8_t)((gs_i64)((gs_i64)(tail_g)) == (gs_i64)((text_g.len))) != 0);
     if (!t49) {
         uint8_t *t50 = text_g.data;
-        t49 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(t50[GS_IDX((int64_t)(tail_g), text_g.len, gs_file0, 124)])) == (uint8_t)(10)) != 0);
+        t49 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(t50[GS_IDX((int64_t)(tail_g), text_g.len, gs_file0, 128)])) == (uint8_t)(10)) != 0);
     }
     uint8_t t51 = (uint8_t)(t49 != 0);
     if (!t51) {
         uint8_t *t52 = text_g.data;
-        t51 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(t52[GS_IDX((int64_t)(tail_g), text_g.len, gs_file0, 124)])) == (uint8_t)(13)) != 0);
+        t51 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(t52[GS_IDX((int64_t)(tail_g), text_g.len, gs_file0, 128)])) == (uint8_t)(13)) != 0);
     }
     uint8_t t53 = (uint8_t)(t51 != 0);
     if (!t53) {
         uint8_t t54 = (uint8_t)((uint8_t)((gs_i64)((gs_i64)(tail_g)) > (gs_i64)(end_g)) != 0);
         if (t54) {
             uint8_t *t55 = text_g.data;
-            uint8_t t56 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(t55[GS_IDX((int64_t)(tail_g), text_g.len, gs_file0, 125)])) >= (uint8_t)(128)) != 0);
+            uint8_t t56 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(t55[GS_IDX((int64_t)(tail_g), text_g.len, gs_file0, 129)])) >= (uint8_t)(128)) != 0);
             if (!t56) {
                 uint8_t *t57 = text_g.data;
                 t56 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(t57[tail_g])) == (uint8_t)(124)) != 0);
@@ -2189,7 +2238,7 @@ static uint8_t profile_group_g(void *text_g_data, int64_t text_g_len, gs_i64 pos
     }
     t48 = t53;
     return t48;
-    GS_UNREACHABLE(gs_file0, 112);
+    GS_UNREACHABLE(gs_file0, 116);
     uint8_t t60 = {0};
     return t60;
 }
@@ -2239,36 +2288,36 @@ static uint8_t profile_tag_g(void *text_g_data, int64_t text_g_len, gs_i64 start
     }
     L1:;
     if (!(profile8_g)) goto L5;
-    if (!((uint8_t)((gs_i64)((gs_i64)(gs_add_i64((gs_i64)(end_g), 1, gs_file0, 136))) < (gs_i64)((text_g.len))))) goto L5;
+    if (!((uint8_t)((gs_i64)((gs_i64)(gs_add_i64((gs_i64)(end_g), 1, gs_file0, 140))) < (gs_i64)((text_g.len))))) goto L5;
     uint8_t *t6 = text_g.data;
-    if (!((uint8_t)((uint8_t)((uint8_t)(t6[GS_IDX((int64_t)(end_g), text_g.len, gs_file0, 136)])) == (uint8_t)(46)))) goto L5;
-    t8 = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 137);
+    if (!((uint8_t)((uint8_t)((uint8_t)(t6[GS_IDX((int64_t)(end_g), text_g.len, gs_file0, 140)])) == (uint8_t)(46)))) goto L5;
+    t8 = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 141);
     uint8_t *t9 = text_g.data;
-    if ((uint8_t)((uint8_t)((uint8_t)(t9[GS_IDX((int64_t)(t8), text_g.len, gs_file0, 137)])) == (uint8_t)(49))) goto L7;
-    t10 = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 137);
+    if ((uint8_t)((uint8_t)((uint8_t)(t9[GS_IDX((int64_t)(t8), text_g.len, gs_file0, 141)])) == (uint8_t)(49))) goto L7;
+    t10 = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 141);
     uint8_t *t11 = text_g.data;
     if (!((uint8_t)((uint8_t)((uint8_t)(t11[t10])) == (uint8_t)(52)))) goto L5;
     L7:;
-    uint8_t t12 = boundary_g(text_g.data, text_g.len, gs_add_i64((gs_i64)(end_g), 2, gs_file0, 137));
+    uint8_t t12 = boundary_g(text_g.data, text_g.len, gs_add_i64((gs_i64)(end_g), 2, gs_file0, 141));
     if (!(t12)) goto L5;
     {
-        end_g = gs_add_i64(end_g, 2, gs_file0, 138);
+        end_g = gs_add_i64(end_g, 2, gs_file0, 142);
     }
     L5:;
-    if (!((uint8_t)((gs_i64)((gs_i64)(gs_add_i64((gs_i64)(end_g), 1, gs_file0, 142))) < (gs_i64)((text_g.len))))) goto L13;
+    if (!((uint8_t)((gs_i64)((gs_i64)(gs_add_i64((gs_i64)(end_g), 1, gs_file0, 146))) < (gs_i64)((text_g.len))))) goto L13;
     uint8_t *t14 = text_g.data;
-    if (!((uint8_t)((uint8_t)((uint8_t)(t14[GS_IDX((int64_t)(end_g), text_g.len, gs_file0, 142)])) == (uint8_t)(46)))) goto L13;
-    t15 = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 142);
+    if (!((uint8_t)((uint8_t)((uint8_t)(t14[GS_IDX((int64_t)(end_g), text_g.len, gs_file0, 146)])) == (uint8_t)(46)))) goto L13;
+    t15 = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 146);
     uint8_t *t16 = text_g.data;
-    if (!((uint8_t)((uint8_t)((uint8_t)(t16[GS_IDX((int64_t)(t15), text_g.len, gs_file0, 142)])) >= (uint8_t)(48)))) goto L13;
-    t17 = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 142);
+    if (!((uint8_t)((uint8_t)((uint8_t)(t16[GS_IDX((int64_t)(t15), text_g.len, gs_file0, 146)])) >= (uint8_t)(48)))) goto L13;
+    t17 = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 146);
     uint8_t *t18 = text_g.data;
-    if (!((uint8_t)((uint8_t)((uint8_t)(t18[GS_IDX((int64_t)(t17), text_g.len, gs_file0, 142)])) <= (uint8_t)(57)))) goto L13;
+    if (!((uint8_t)((uint8_t)((uint8_t)(t18[GS_IDX((int64_t)(t17), text_g.len, gs_file0, 146)])) <= (uint8_t)(57)))) goto L13;
     {
         uint8_t t19;
         uint8_t t20;
         text_g_2 = text_g;
-        pos_g = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 143);
+        pos_g = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 147);
         {
             t22 = text_g_2;
             t23 = pos_g;
@@ -2313,7 +2362,7 @@ static uint8_t profile_tag_g(void *text_g_data, int64_t text_g_len, gs_i64 start
         uint8_t t46 = (uint8_t)(t20 != 0);
         if (!t46) {
             t47 = text_g;
-            t48 = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 143);
+            t48 = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 147);
             t49.data = ((uint8_t *)gs_str13); t49.len = 5;
             uint8_t t50 = tag_g(t47.data, t47.len, t48, t49.data, t49.len);
             t46 = (uint8_t)(t50 != 0);
@@ -2321,7 +2370,7 @@ static uint8_t profile_tag_g(void *text_g_data, int64_t text_g_len, gs_i64 start
         uint8_t t51 = (uint8_t)(t46 != 0);
         if (!t51) {
             t52 = text_g;
-            t53 = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 143);
+            t53 = gs_add_i64((gs_i64)(end_g), 1, gs_file0, 147);
             t54.data = ((uint8_t *)gs_str14); t54.len = 4;
             uint8_t t55 = tag_g(t52.data, t52.len, t53, t54.data, t54.len);
             t51 = (uint8_t)(t55 != 0);
@@ -2334,7 +2383,7 @@ static uint8_t profile_tag_g(void *text_g_data, int64_t text_g_len, gs_i64 start
     uint8_t t57 = profile_group_g(text_g.data, text_g.len, start_g, end_g);
     t56 = (uint8_t)(!t57);
     return t56;
-    GS_UNREACHABLE(gs_file0, 133);
+    GS_UNREACHABLE(gs_file0, 137);
     uint8_t t58 = {0};
     return t58;
 }
@@ -2376,6 +2425,10 @@ static uint8_t audio_tag_g(r_Release_g result_g, void *text_g_data, int64_t text
     sl_u8 t45;
     gs_i64 t46;
     sl_u8 t47;
+    sl_u8 t53;
+    sl_u8 t54;
+    sl_u8 t56;
+    sl_u8 t57;
     t0 = prefix_end_g(text_g.data, text_g.len, pos_g, alias_g.data, alias_g.len);
     end_g = t0;
     if ((uint8_t)((gs_i64)((gs_i64)(end_g)) < (gs_i64)(0))) {
@@ -2441,7 +2494,7 @@ static uint8_t audio_tag_g(r_Release_g result_g, void *text_g_data, int64_t text
                 goto L21;
             }
             L21:;
-            next_g = gs_add_i64(next_g, 1, gs_file0, 187);
+            next_g = gs_add_i64(next_g, 1, gs_file0, 191);
         }
         L18:;
         text_g_3 = text_g;
@@ -2515,12 +2568,36 @@ static uint8_t audio_tag_g(r_Release_g result_g, void *text_g_data, int64_t text
         }
         L49:;
     }
-    uint8_t t50;
-    t50 = 1;
-    return t50;
-    GS_UNREACHABLE(gs_file0, 180);
-    uint8_t t51 = {0};
-    return t51;
+    if ((uint8_t)((uint8_t)((uint8_t)(audio_g)) == (uint8_t)(4))) goto L51;
+    if (!((uint8_t)((uint8_t)((uint8_t)(audio_g)) == (uint8_t)(3)))) goto L52;
+    if ((uint8_t)(!((uint8_t)((uint8_t)(channels_g)) == (uint8_t)(0)))) goto L51;
+    t53 = alias_g;
+    t54.data = ((uint8_t *)gs_str21); t54.len = 2;
+    uint8_t t55 = t53.len == t54.len;
+    if (t55) {
+        t55 = gs_memeq(t53.data, t54.data, (size_t)((t53.len) * 1));
+    }
+    if ((uint8_t)(!t55)) goto L51;
+    L52:;
+    if (!((uint8_t)((uint8_t)((uint8_t)(audio_g)) == (uint8_t)(2)))) goto L50;
+    t56 = alias_g;
+    t57.data = ((uint8_t *)gs_str22); t57.len = 4;
+    uint8_t t58 = t56.len == t57.len;
+    if (t58) {
+        t58 = gs_memeq(t56.data, t57.data, (size_t)((t56.len) * 1));
+    }
+    if (!((uint8_t)(!t58))) goto L50;
+    L51:;
+    {
+        (*result_g).flags_g = (uint8_t)((*result_g).flags_g | (1));
+    }
+    L50:;
+    uint8_t t59;
+    t59 = 1;
+    return t59;
+    GS_UNREACHABLE(gs_file0, 184);
+    uint8_t t60 = {0};
+    return t60;
 }
 
 static Release_g scan_g(void *text_g_data, int64_t text_g_len) {
@@ -2530,273 +2607,402 @@ static Release_g scan_g(void *text_g_data, int64_t text_g_len) {
     Release_g t1;
     Release_g atmos_g;
     gs_i64 t2;
-    sl_u8 t24;
-    gs_i64 t25;
-    sl_u8 t26;
-    sl_u8 t28;
-    gs_i64 t29;
-    sl_u8 t30;
-    sl_u8 t34;
-    gs_i64 t35;
-    sl_u8 t36;
-    sl_u8 t40;
-    gs_i64 t41;
-    sl_u8 t42;
-    sl_u8 t44;
-    gs_i64 t45;
-    sl_u8 t46;
-    sl_u8 t50;
-    gs_i64 t51;
-    sl_u8 t52;
-    sl_u8 t54;
-    gs_i64 t55;
-    sl_u8 t56;
+    sl_u8 t25;
+    gs_i64 t26;
+    sl_u8 t27;
+    sl_u8 t29;
+    gs_i64 t30;
+    sl_u8 t31;
+    sl_u8 t33;
+    gs_i64 t34;
+    sl_u8 t35;
+    sl_u8 t37;
+    gs_i64 t38;
+    sl_u8 t39;
+    sl_u8 t41;
+    gs_i64 t42;
+    sl_u8 t43;
+    sl_u8 t45;
+    gs_i64 t46;
+    sl_u8 t47;
+    sl_u8 t49;
+    gs_i64 t50;
+    sl_u8 t51;
+    sl_u8 t55;
+    gs_i64 t56;
+    sl_u8 t57;
     sl_u8 t59;
     gs_i64 t60;
     sl_u8 t61;
-    sl_u8 t64;
-    gs_i64 t65;
-    sl_u8 t66;
-    sl_u8 t68;
-    gs_i64 t69;
-    sl_u8 t70;
-    sl_u8 t74;
-    gs_i64 t75;
-    sl_u8 t76;
-    sl_u8 t78;
-    gs_i64 t79;
-    sl_u8 t80;
-    sl_u8 t82;
-    gs_i64 t83;
-    sl_u8 t84;
-    sl_u8 t86;
-    gs_i64 t87;
-    sl_u8 t88;
-    sl_u8 t91;
-    gs_i64 t92;
-    sl_u8 t93;
-    r_Release_g t97;
-    sl_u8 t98;
-    gs_i64 t99;
-    sl_u8 t100;
-    r_Release_g t102;
-    sl_u8 t103;
-    gs_i64 t104;
+    sl_u8 t65;
+    gs_i64 t66;
+    sl_u8 t67;
+    sl_u8 t71;
+    gs_i64 t72;
+    sl_u8 t73;
+    sl_u8 t75;
+    gs_i64 t76;
+    sl_u8 t77;
+    sl_u8 t81;
+    gs_i64 t82;
+    sl_u8 t83;
+    sl_u8 t85;
+    gs_i64 t86;
+    sl_u8 t87;
+    sl_u8 t90;
+    gs_i64 t91;
+    sl_u8 t92;
+    sl_u8 t95;
+    gs_i64 t96;
+    sl_u8 t97;
+    sl_u8 t99;
+    gs_i64 t100;
+    sl_u8 t101;
     sl_u8 t105;
-    r_Release_g t107;
-    sl_u8 t108;
-    gs_i64 t109;
-    sl_u8 t110;
-    sl_u8 t114;
-    gs_i64 t115;
-    sl_u8 t116;
-    sl_u8 t118;
-    gs_i64 t119;
-    sl_u8 t120;
-    sl_u8 t123;
-    gs_i64 t124;
-    sl_u8 t125;
-    sl_u8 t127;
-    gs_i64 t128;
+    gs_i64 t106;
+    sl_u8 t107;
+    sl_u8 t109;
+    gs_i64 t110;
+    sl_u8 t111;
+    sl_u8 t113;
+    gs_i64 t114;
+    sl_u8 t115;
+    sl_u8 t117;
+    gs_i64 t118;
+    sl_u8 t119;
+    sl_u8 t122;
+    gs_i64 t123;
+    sl_u8 t124;
+    r_Release_g t128;
     sl_u8 t129;
-    sl_u8 t133;
-    gs_i64 t134;
-    sl_u8 t135;
-    sl_u8 t137;
-    gs_i64 t138;
-    sl_u8 t139;
-    sl_u8 t141;
-    gs_i64 t142;
-    sl_u8 t143;
+    gs_i64 t130;
+    sl_u8 t131;
+    sl_u8 text_g_2;
+    gs_i64 pos_g;
+    sl_u8 t134;
+    sl_u8 alias_g;
+    gs_i64 start_g;
+    sl_u8 text_g_3;
+    gs_i64 pos_g_2;
+    r_Release_g t147;
     sl_u8 t148;
     gs_i64 t149;
     sl_u8 t150;
-    sl_u8 t152;
-    gs_i64 t153;
-    sl_u8 t154;
-    sl_u8 t156;
-    gs_i64 t157;
+    r_Release_g t152;
+    sl_u8 t153;
+    gs_i64 t154;
+    sl_u8 t155;
+    r_Release_g t157;
     sl_u8 t158;
-    sl_u8 t163;
-    gs_i64 t164;
-    sl_u8 t165;
-    sl_u8 t167;
-    gs_i64 t168;
-    sl_u8 t169;
+    gs_i64 t159;
+    sl_u8 t160;
+    sl_u8 t164;
+    gs_i64 t165;
+    sl_u8 t166;
+    sl_u8 t168;
+    gs_i64 t169;
+    sl_u8 t170;
     sl_u8 t173;
     gs_i64 t174;
     sl_u8 t175;
-    r_Release_g result_g_2;
-    sl_u8 t186;
-    gs_i64 t187;
-    sl_u8 t188;
-    sl_u8 t192;
-    gs_i64 t193;
-    sl_u8 t194;
-    sl_u8 text_g_2;
-    gs_i64 pos_g;
-    sl_u8 t197;
-    gs_i64 t198;
-    sl_u8 t199;
-    sl_u8 t201;
-    gs_i64 t202;
-    sl_u8 t203;
-    sl_u8 t205;
-    gs_i64 t206;
-    sl_u8 t207;
-    r_Release_g result_g_3;
+    sl_u8 t177;
+    gs_i64 t178;
+    sl_u8 t179;
+    sl_u8 t183;
+    gs_i64 t184;
+    sl_u8 t185;
+    sl_u8 t187;
+    gs_i64 t188;
+    sl_u8 t189;
+    sl_u8 t191;
+    gs_i64 t192;
+    sl_u8 t193;
+    sl_u8 t198;
+    gs_i64 t199;
+    sl_u8 t200;
+    sl_u8 t202;
+    gs_i64 t203;
+    sl_u8 t204;
+    sl_u8 t206;
+    gs_i64 t207;
+    sl_u8 t208;
+    sl_u8 t213;
+    gs_i64 t214;
+    sl_u8 t215;
     sl_u8 t217;
     gs_i64 t218;
     sl_u8 t219;
     sl_u8 t223;
     gs_i64 t224;
     sl_u8 t225;
-    sl_u8 t227;
-    gs_i64 t228;
-    sl_u8 t229;
-    sl_u8 t231;
-    gs_i64 t232;
-    sl_u8 t233;
-    sl_u8 t235;
-    gs_i64 t236;
-    sl_u8 t237;
-    r_Release_g t241;
+    r_Release_g result_g_2;
+    sl_u8 t238;
+    gs_i64 t239;
+    sl_u8 t240;
     sl_u8 t242;
     gs_i64 t243;
     sl_u8 t244;
-    r_Release_g t246;
-    sl_u8 t247;
-    gs_i64 t248;
-    sl_u8 t249;
-    r_Release_g t251;
+    sl_u8 t246;
+    gs_i64 t247;
+    sl_u8 t248;
+    sl_u8 t250;
+    gs_i64 t251;
     sl_u8 t252;
-    gs_i64 t253;
     sl_u8 t254;
-    r_Release_g t256;
-    sl_u8 t257;
-    gs_i64 t258;
-    sl_u8 t259;
-    r_Release_g t261;
+    gs_i64 t255;
+    sl_u8 t256;
+    sl_u8 t258;
+    gs_i64 t259;
+    sl_u8 t260;
     sl_u8 t262;
     gs_i64 t263;
     sl_u8 t264;
-    r_Release_g t266;
-    sl_u8 t267;
-    gs_i64 t268;
-    sl_u8 t269;
-    r_Release_g t271;
+    sl_u8 t266;
+    gs_i64 t267;
+    sl_u8 t268;
+    sl_u8 t270;
+    gs_i64 t271;
     sl_u8 t272;
-    gs_i64 t273;
-    sl_u8 t274;
-    r_Release_g t276;
+    sl_u8 t275;
+    gs_i64 t276;
     sl_u8 t277;
-    gs_i64 t278;
-    sl_u8 t279;
-    r_Release_g t281;
-    sl_u8 t282;
-    gs_i64 t283;
-    sl_u8 t284;
-    r_Release_g t286;
-    sl_u8 t287;
-    gs_i64 t288;
-    sl_u8 t289;
-    r_Release_g t291;
+    sl_u8 t281;
+    gs_i64 t282;
+    sl_u8 t283;
+    gs_i64 t286;
+    sl_u8 text_g_4;
+    gs_i64 pos_g_3;
     sl_u8 t292;
     gs_i64 t293;
     sl_u8 t294;
-    r_Release_g t296;
-    sl_u8 t297;
-    gs_i64 t298;
-    sl_u8 t299;
+    sl_u8 t296;
+    gs_i64 t297;
+    sl_u8 t298;
+    sl_u8 t300;
+    gs_i64 t301;
     sl_u8 t302;
-    gs_i64 t303;
-    sl_u8 t304;
-    r_Release_g result_g_4;
-    r_Release_g t315;
+    r_Release_g result_g_3;
+    sl_u8 t312;
+    gs_i64 t313;
+    sl_u8 t314;
     sl_u8 t316;
     gs_i64 t317;
     sl_u8 t318;
-    r_Release_g t320;
-    sl_u8 t321;
-    gs_i64 t322;
-    sl_u8 t323;
+    sl_u8 t322;
+    gs_i64 t323;
+    sl_u8 t324;
     sl_u8 t326;
     gs_i64 t327;
     sl_u8 t328;
-    r_Release_g result_g_5;
-    r_Release_g t339;
-    sl_u8 t340;
-    gs_i64 t341;
+    sl_u8 t330;
+    gs_i64 t331;
+    sl_u8 t332;
+    r_Release_g t336;
+    sl_u8 t337;
+    gs_i64 t338;
+    sl_u8 t339;
+    r_Release_g t341;
     sl_u8 t342;
-    r_Release_g result_g_6;
-    sl_u8 text_g_3;
-    gs_i64 pos_g_2;
+    gs_i64 t343;
+    sl_u8 t344;
+    r_Release_g t346;
     sl_u8 t347;
     gs_i64 t348;
     sl_u8 t349;
-    sl_u8 t351;
-    gs_i64 t352;
-    sl_u8 t353;
-    sl_u8 t357;
-    gs_i64 t358;
-    sl_u8 t359;
-    sl_u8 t361;
-    gs_i64 t362;
+    r_Release_g t351;
+    sl_u8 t352;
+    gs_i64 t353;
+    sl_u8 t354;
+    r_Release_g t357;
+    sl_u8 t358;
+    gs_i64 t359;
+    sl_u8 t360;
+    r_Release_g t362;
     sl_u8 t363;
-    sl_u8 t367;
-    gs_i64 t368;
-    sl_u8 t369;
-    sl_u8 t371;
-    gs_i64 t372;
+    gs_i64 t364;
+    sl_u8 t365;
+    r_Release_g t367;
+    sl_u8 t368;
+    gs_i64 t369;
+    sl_u8 t370;
+    r_Release_g t372;
     sl_u8 t373;
+    gs_i64 t374;
+    sl_u8 t375;
+    r_Release_g t377;
+    sl_u8 t378;
+    gs_i64 t379;
+    sl_u8 t380;
+    r_Release_g t382;
+    sl_u8 t383;
+    gs_i64 t384;
     sl_u8 t385;
-    gs_i64 t386;
-    sl_u8 t387;
-    sl_u8 t389;
-    gs_i64 t390;
-    sl_u8 t391;
-    r_Release_g t394;
+    r_Release_g t387;
+    sl_u8 t388;
+    gs_i64 t389;
+    sl_u8 t390;
+    r_Release_g t392;
+    sl_u8 t393;
+    gs_i64 t394;
     sl_u8 t395;
-    gs_i64 t396;
-    sl_u8 t397;
+    r_Release_g t398;
+    sl_u8 t399;
+    gs_i64 t400;
     sl_u8 t401;
-    gs_i64 t402;
-    sl_u8 t403;
-    sl_u8 t405;
-    gs_i64 t406;
-    sl_u8 t407;
-    sl_u8 t410;
-    gs_i64 t411;
-    sl_u8 t412;
-    sl_u8 t416;
-    gs_i64 t417;
-    sl_u8 t418;
+    r_Release_g t403;
+    sl_u8 t404;
+    gs_i64 t405;
+    sl_u8 t406;
+    r_Release_g t408;
+    sl_u8 t409;
+    gs_i64 t410;
+    sl_u8 t411;
+    r_Release_g t414;
+    sl_u8 t415;
+    gs_i64 t416;
+    sl_u8 t417;
+    r_Release_g t419;
     sl_u8 t420;
     gs_i64 t421;
     sl_u8 t422;
+    r_Release_g t424;
     sl_u8 t425;
     gs_i64 t426;
     sl_u8 t427;
-    sl_u8 t431;
-    gs_i64 t432;
-    sl_u8 t433;
-    sl_u8 t435;
-    gs_i64 t436;
-    sl_u8 t437;
-    sl_u8 t442;
-    gs_i64 t443;
-    sl_u8 t444;
-    sl_u8 t446;
-    gs_i64 t447;
-    sl_u8 t448;
+    sl_u8 t430;
+    gs_i64 t431;
+    sl_u8 t432;
+    r_Release_g result_g_4;
+    r_Release_g t444;
+    sl_u8 t445;
+    gs_i64 t446;
+    sl_u8 t447;
+    sl_u8 t450;
+    gs_i64 t451;
     sl_u8 t452;
-    gs_i64 t453;
     sl_u8 t454;
+    gs_i64 t455;
     sl_u8 t456;
-    gs_i64 t457;
     sl_u8 t458;
-    Release_g t460;
-    Release_g t461;
+    gs_i64 t459;
+    sl_u8 t460;
+    sl_u8 t462;
+    gs_i64 t463;
+    sl_u8 t464;
+    sl_u8 t466;
+    gs_i64 t467;
+    sl_u8 t468;
+    r_Release_g t470;
+    sl_u8 t471;
+    gs_i64 t472;
+    sl_u8 t473;
+    sl_u8 t476;
+    gs_i64 t477;
+    sl_u8 t478;
+    r_Release_g result_g_5;
+    sl_u8 t490;
+    gs_i64 t491;
+    sl_u8 t492;
+    sl_u8 t495;
+    gs_i64 t496;
+    sl_u8 t497;
+    r_Release_g t500;
+    sl_u8 t501;
+    gs_i64 t502;
+    sl_u8 t503;
+    r_Release_g result_g_6;
+    sl_u8 text_g_5;
+    gs_i64 pos_g_4;
+    sl_u8 t508;
+    gs_i64 t509;
+    sl_u8 t510;
+    sl_u8 t512;
+    gs_i64 t513;
+    sl_u8 t514;
+    sl_u8 t518;
+    gs_i64 t519;
+    sl_u8 t520;
+    sl_u8 t522;
+    gs_i64 t523;
+    sl_u8 t524;
+    sl_u8 t528;
+    gs_i64 t529;
+    sl_u8 t530;
+    sl_u8 t532;
+    gs_i64 t533;
+    sl_u8 t534;
+    sl_u8 t546;
+    gs_i64 t547;
+    sl_u8 t548;
+    sl_u8 t550;
+    gs_i64 t551;
+    sl_u8 t552;
+    r_Release_g t555;
+    sl_u8 t556;
+    gs_i64 t557;
+    sl_u8 t558;
+    sl_u8 t562;
+    gs_i64 t563;
+    sl_u8 t564;
+    sl_u8 t566;
+    gs_i64 t567;
+    sl_u8 t568;
+    sl_u8 t571;
+    gs_i64 t572;
+    sl_u8 t573;
+    sl_u8 t575;
+    gs_i64 t576;
+    sl_u8 t577;
+    sl_u8 t581;
+    gs_i64 t582;
+    sl_u8 t583;
+    sl_u8 t585;
+    gs_i64 t586;
+    sl_u8 t587;
+    sl_u8 t589;
+    gs_i64 t590;
+    sl_u8 t591;
+    sl_u8 t593;
+    gs_i64 t594;
+    sl_u8 t595;
+    sl_u8 t597;
+    gs_i64 t598;
+    sl_u8 t599;
+    sl_u8 t603;
+    gs_i64 t604;
+    sl_u8 t605;
+    sl_u8 t607;
+    gs_i64 t608;
+    sl_u8 t609;
+    sl_u8 t612;
+    gs_i64 t613;
+    sl_u8 t614;
+    sl_u8 t618;
+    gs_i64 t619;
+    sl_u8 t620;
+    sl_u8 t622;
+    gs_i64 t623;
+    sl_u8 t624;
+    sl_u8 t629;
+    gs_i64 t630;
+    sl_u8 t631;
+    sl_u8 t633;
+    gs_i64 t634;
+    sl_u8 t635;
+    sl_u8 t639;
+    gs_i64 t640;
+    sl_u8 t641;
+    sl_u8 t643;
+    gs_i64 t644;
+    sl_u8 t645;
+    sl_u8 t650;
+    gs_i64 t651;
+    sl_u8 t652;
+    sl_u8 t654;
+    gs_i64 t655;
+    sl_u8 t656;
+    Release_g t658;
+    Release_g t659;
     GS_MEMZERO(&t0, sizeof(t0));
     result_g = t0;
     GS_MEMZERO(&t1, sizeof(t1));
@@ -2873,916 +3079,1261 @@ static Release_g scan_g(void *text_g_data, int64_t text_g_len) {
         if (!t19) {
             t19 = (uint8_t)((uint8_t)(!((uint8_t)((uint8_t)(result_g.codec_g)) == (uint8_t)(0))) != 0);
         }
-        uint8_t t20 = (uint8_t)(t19 != 0);
+        uint8_t video_metadata_g = t19;
+        uint8_t t20 = (uint8_t)(video_metadata_g != 0);
         if (!t20) {
             t20 = (uint8_t)((uint8_t)(!((uint8_t)((uint8_t)(result_g.hdr_g)) == (uint8_t)(0))) != 0);
         }
         uint8_t metadata_g = t20;
         uint8_t t21 = c_g;
-        if ((uint8_t)(t21) == (uint8_t)50) {
-            t24 = text_g;
-            t25 = i_g;
-            t26.data = ((uint8_t *)gs_str8); t26.len = 5;
-            uint8_t t27 = tag_g(t24.data, t24.len, t25, t26.data, t26.len);
-            if (t27) goto L23;
-            t28 = text_g;
-            t29 = i_g;
-            t30.data = ((uint8_t *)gs_str21); t30.len = 4;
-            uint8_t t31 = tag_g(t28.data, t28.len, t29, t30.data, t30.len);
-            if (!(t31)) goto L22;
+        if ((uint8_t)(t21) == (uint8_t)51) {
+            if (!(video_metadata_g)) goto L24;
+            t25 = text_g;
+            t26 = i_g;
+            t27.data = ((uint8_t *)gs_str23); t27.len = 2;
+            uint8_t t28 = tag_g(t25.data, t25.len, t26, t27.data, t27.len);
+            if (t28) goto L23;
+            L24:;
+            t29 = text_g;
+            t30 = i_g;
+            t31.data = ((uint8_t *)gs_str24); t31.len = 6;
+            uint8_t t32 = tag_g(t29.data, t29.len, t30, t31.data, t31.len);
+            if (t32) goto L23;
+            t33 = text_g;
+            t34 = i_g;
+            t35.data = ((uint8_t *)gs_str25); t35.len = 5;
+            uint8_t t36 = tag_g(t33.data, t33.len, t34, t35.data, t35.len);
+            if (t36) goto L23;
+            t37 = text_g;
+            t38 = i_g;
+            t39.data = ((uint8_t *)gs_str26); t39.len = 6;
+            uint8_t t40 = tag_g(t37.data, t37.len, t38, t39.data, t39.len);
+            if (t40) goto L23;
+            t41 = text_g;
+            t42 = i_g;
+            t43.data = ((uint8_t *)gs_str27); t43.len = 6;
+            uint8_t t44 = tag_g(t41.data, t41.len, t42, t43.data, t43.len);
+            if (t44) goto L23;
+            t45 = text_g;
+            t46 = i_g;
+            t47.data = ((uint8_t *)gs_str28); t47.len = 13;
+            uint8_t t48 = tag_g(t45.data, t45.len, t46, t47.data, t47.len);
+            if (t48) goto L23;
+            t49 = text_g;
+            t50 = i_g;
+            t51.data = ((uint8_t *)gs_str29); t51.len = 6;
+            uint8_t t52 = tag_g(t49.data, t49.len, t50, t51.data, t51.len);
+            if (!(t52)) goto L22;
             L23:;
+            {
+                result_g.flags_g = (uint8_t)(result_g.flags_g | (2));
+            }
+            L22:;
+        } else if ((uint8_t)(t21) == (uint8_t)50) {
+            t55 = text_g;
+            t56 = i_g;
+            t57.data = ((uint8_t *)gs_str8); t57.len = 5;
+            uint8_t t58 = tag_g(t55.data, t55.len, t56, t57.data, t57.len);
+            if (t58) goto L54;
+            t59 = text_g;
+            t60 = i_g;
+            t61.data = ((uint8_t *)gs_str30); t61.len = 4;
+            uint8_t t62 = tag_g(t59.data, t59.len, t60, t61.data, t61.len);
+            if (!(t62)) goto L53;
+            L54:;
             {
                 result_g.height_g = 2160;
             }
-            goto L32;
-            L22:;
+            goto L63;
+            L53:;
             {
-                t34 = text_g;
-                t35 = i_g;
-                t36.data = ((uint8_t *)gs_str17); t36.len = 3;
-                uint8_t t37 = tag_g(t34.data, t34.len, t35, t36.data, t36.len);
-                if (!(t37)) goto L33;
-                if (!((uint8_t)((uint8_t)((uint8_t)(loose_channels_g)) < (uint8_t)(2)))) goto L33;
+                t65 = text_g;
+                t66 = i_g;
+                t67.data = ((uint8_t *)gs_str17); t67.len = 3;
+                uint8_t t68 = tag_g(t65.data, t65.len, t66, t67.data, t67.len);
+                if (!(t68)) goto L64;
+                if (!((uint8_t)((uint8_t)((uint8_t)(loose_channels_g)) < (uint8_t)(2)))) goto L64;
                 {
                     loose_channels_g = 2;
                 }
-                L33:;
+                L64:;
             }
-            L32:;
+            L63:;
         } else if ((uint8_t)(t21) == (uint8_t)49) {
-            if (!((uint8_t)((gs_u16)((gs_u16)(result_g.height_g)) < (gs_u16)(1080)))) goto L38;
-            t40 = text_g;
-            t41 = i_g;
-            t42.data = ((uint8_t *)gs_str9); t42.len = 5;
-            uint8_t t43 = tag_g(t40.data, t40.len, t41, t42.data, t42.len);
-            if (t43) goto L39;
-            t44 = text_g;
-            t45 = i_g;
-            t46.data = ((uint8_t *)gs_str22); t46.len = 4;
-            uint8_t t47 = tag_g(t44.data, t44.len, t45, t46.data, t46.len);
-            if (!(t47)) goto L38;
-            L39:;
+            if (!((uint8_t)((gs_u16)((gs_u16)(result_g.height_g)) < (gs_u16)(1080)))) goto L69;
+            t71 = text_g;
+            t72 = i_g;
+            t73.data = ((uint8_t *)gs_str9); t73.len = 5;
+            uint8_t t74 = tag_g(t71.data, t71.len, t72, t73.data, t73.len);
+            if (t74) goto L70;
+            t75 = text_g;
+            t76 = i_g;
+            t77.data = ((uint8_t *)gs_str31); t77.len = 4;
+            uint8_t t78 = tag_g(t75.data, t75.len, t76, t77.data, t77.len);
+            if (!(t78)) goto L69;
+            L70:;
             {
                 result_g.height_g = 1080;
             }
-            L38:;
+            L69:;
         } else if ((uint8_t)(t21) == (uint8_t)55) {
-            if (!((uint8_t)((gs_u16)((gs_u16)(result_g.height_g)) < (gs_u16)(720)))) goto L48;
-            t50 = text_g;
-            t51 = i_g;
-            t52.data = ((uint8_t *)gs_str10); t52.len = 4;
-            uint8_t t53 = tag_g(t50.data, t50.len, t51, t52.data, t52.len);
-            if (t53) goto L49;
-            t54 = text_g;
-            t55 = i_g;
-            t56.data = ((uint8_t *)gs_str23); t56.len = 3;
-            uint8_t t57 = tag_g(t54.data, t54.len, t55, t56.data, t56.len);
-            if (!(t57)) goto L48;
-            L49:;
+            if (!((uint8_t)((gs_u16)((gs_u16)(result_g.height_g)) < (gs_u16)(720)))) goto L79;
+            t81 = text_g;
+            t82 = i_g;
+            t83.data = ((uint8_t *)gs_str10); t83.len = 4;
+            uint8_t t84 = tag_g(t81.data, t81.len, t82, t83.data, t83.len);
+            if (t84) goto L80;
+            t85 = text_g;
+            t86 = i_g;
+            t87.data = ((uint8_t *)gs_str32); t87.len = 3;
+            uint8_t t88 = tag_g(t85.data, t85.len, t86, t87.data, t87.len);
+            if (!(t88)) goto L79;
+            L80:;
             {
                 result_g.height_g = 720;
             }
-            goto L58;
-            L48:;
+            goto L89;
+            L79:;
             {
-                t59 = text_g;
-                t60 = i_g;
-                t61.data = ((uint8_t *)gs_str15); t61.len = 3;
-                uint8_t t62 = tag_g(t59.data, t59.len, t60, t61.data, t61.len);
-                if (t62) {
+                t90 = text_g;
+                t91 = i_g;
+                t92.data = ((uint8_t *)gs_str15); t92.len = 3;
+                uint8_t t93 = tag_g(t90.data, t90.len, t91, t92.data, t92.len);
+                if (t93) {
                     loose_channels_g = 7;
                 }
             }
-            L58:;
+            L89:;
         } else if ((uint8_t)(t21) == (uint8_t)53) {
-            t64 = text_g;
-            t65 = i_g;
-            t66.data = ((uint8_t *)gs_str16); t66.len = 3;
-            uint8_t t67 = tag_g(t64.data, t64.len, t65, t66.data, t66.len);
-            if (!(t67)) goto L63;
-            if (!((uint8_t)((uint8_t)((uint8_t)(loose_channels_g)) < (uint8_t)(5)))) goto L63;
+            t95 = text_g;
+            t96 = i_g;
+            t97.data = ((uint8_t *)gs_str16); t97.len = 3;
+            uint8_t t98 = tag_g(t95.data, t95.len, t96, t97.data, t97.len);
+            if (!(t98)) goto L94;
+            if (!((uint8_t)((uint8_t)((uint8_t)(loose_channels_g)) < (uint8_t)(5)))) goto L94;
             {
                 loose_channels_g = 5;
             }
-            L63:;
+            L94:;
         } else if ((uint8_t)(t21) == (uint8_t)52) {
-            t68 = text_g;
-            t69 = i_g;
-            t70.data = ((uint8_t *)gs_str12); t70.len = 2;
-            uint8_t t71 = tag_g(t68.data, t68.len, t69, t70.data, t70.len);
-            if (t71) {
+            t99 = text_g;
+            t100 = i_g;
+            t101.data = ((uint8_t *)gs_str12); t101.len = 2;
+            uint8_t t102 = tag_g(t99.data, t99.len, t100, t101.data, t101.len);
+            if (t102) {
                 result_g.height_g = 2160;
             } else {
-                if (!((uint8_t)((gs_u16)((gs_u16)(result_g.height_g)) < (gs_u16)(480)))) goto L72;
-                t74 = text_g;
-                t75 = i_g;
-                t76.data = ((uint8_t *)gs_str11); t76.len = 4;
-                uint8_t t77 = tag_g(t74.data, t74.len, t75, t76.data, t76.len);
-                if (t77) goto L73;
-                t78 = text_g;
-                t79 = i_g;
-                t80.data = ((uint8_t *)gs_str24); t80.len = 3;
-                uint8_t t81 = tag_g(t78.data, t78.len, t79, t80.data, t80.len);
-                if (!(t81)) goto L72;
-                L73:;
+                if (!((uint8_t)((gs_u16)((gs_u16)(result_g.height_g)) < (gs_u16)(480)))) goto L103;
+                t105 = text_g;
+                t106 = i_g;
+                t107.data = ((uint8_t *)gs_str11); t107.len = 4;
+                uint8_t t108 = tag_g(t105.data, t105.len, t106, t107.data, t107.len);
+                if (t108) goto L104;
+                t109 = text_g;
+                t110 = i_g;
+                t111.data = ((uint8_t *)gs_str33); t111.len = 3;
+                uint8_t t112 = tag_g(t109.data, t109.len, t110, t111.data, t111.len);
+                if (!(t112)) goto L103;
+                L104:;
                 {
                     result_g.height_g = 480;
                 }
-                L72:;
+                L103:;
             }
         } else if ((uint8_t)(t21) == (uint8_t)117) {
-            t82 = text_g;
-            t83 = i_g;
-            t84.data = ((uint8_t *)gs_str25); t84.len = 3;
-            uint8_t t85 = tag_g(t82.data, t82.len, t83, t84.data, t84.len);
-            if (t85) {
+            t113 = text_g;
+            t114 = i_g;
+            t115.data = ((uint8_t *)gs_str34); t115.len = 3;
+            uint8_t t116 = tag_g(t113.data, t113.len, t114, t115.data, t115.len);
+            if (t116) {
                 result_g.height_g = 2160;
             }
         } else if ((uint8_t)(t21) == (uint8_t)97) {
-            t86 = text_g;
-            t87 = i_g;
-            t88.data = ((uint8_t *)gs_str26); t88.len = 3;
-            uint8_t t89 = tag_g(t86.data, t86.len, t87, t88.data, t88.len);
-            if (t89) {
+            t117 = text_g;
+            t118 = i_g;
+            t119.data = ((uint8_t *)gs_str35); t119.len = 3;
+            uint8_t t120 = tag_g(t117.data, t117.len, t118, t119.data, t119.len);
+            if (t120) {
                 result_g.codec_g = 3;
             } else {
-                if (!((uint8_t)((uint8_t)((uint8_t)(result_g.codec_g)) < (uint8_t)(1)))) goto L90;
-                t91 = text_g;
-                t92 = i_g;
-                t93.data = ((uint8_t *)gs_str27); t93.len = 3;
-                uint8_t t94 = tag_g(t91.data, t91.len, t92, t93.data, t93.len);
-                if (!(t94)) goto L90;
+                if (!((uint8_t)((uint8_t)((uint8_t)(result_g.codec_g)) < (uint8_t)(1)))) goto L121;
+                t122 = text_g;
+                t123 = i_g;
+                t124.data = ((uint8_t *)gs_str36); t124.len = 3;
+                uint8_t t125 = tag_g(t122.data, t122.len, t123, t124.data, t124.len);
+                if (!(t125)) goto L121;
                 {
                     result_g.codec_g = 1;
                 }
-                goto L95;
-                L90:;
+                goto L126;
+                L121:;
                 {
-                    t97 = &atmos_g;
-                    t98 = text_g;
-                    t99 = i_g;
-                    t100.data = ((uint8_t *)gs_str28); t100.len = 5;
-                    uint8_t t101 = audio_tag_g(t97, t98.data, t98.len, t99, t100.data, t100.len, 7);
-                    if (t101) goto L96;
-                    t102 = &result_g;
-                    t103 = text_g;
-                    t104 = i_g;
-                    t105.data = ((uint8_t *)gs_str29); t105.len = 3;
-                    uint8_t t106 = audio_tag_g(t102, t103.data, t103.len, t104, t105.data, t105.len, 3);
-                    if (t106) goto L96;
+                    t128 = &atmos_g;
+                    t129 = text_g;
+                    t130 = i_g;
+                    t131.data = ((uint8_t *)gs_str37); t131.len = 5;
+                    uint8_t t132 = audio_tag_g(t128, t129.data, t129.len, t130, t131.data, t131.len, 7);
+                    if (t132) goto L127;
+                    text_g_2 = text_g;
+                    pos_g = i_g;
+                    t134.data = ((uint8_t *)gs_str38); t134.len = 1;
+                    alias_g = t134;
                     {
-                        t107 = &result_g;
-                        t108 = text_g;
-                        t109 = i_g;
-                        t110.data = ((uint8_t *)gs_str30); t110.len = 3;
-                        uint8_t t111 = audio_tag_g(t107, t108.data, t108.len, t109, t110.data, t110.len, 1);
+                        start_g = gs_sub_i64((gs_i64)(gs_sub_i64((gs_i64)(pos_g), (alias_g.len), gs_file0, 112)), 1, gs_file0, 112);
+                        if (!((uint8_t)((gs_i64)((gs_i64)(start_g)) >= (gs_i64)(0)))) goto L136;
+                        if ((uint8_t)((gs_i64)((gs_i64)(start_g)) == (gs_i64)(0))) goto L137;
+                        text_g_3 = text_g_2;
+                        pos_g_2 = gs_sub_i64((gs_i64)(start_g), 1, gs_file0, 113);
+                        {
+                            if ((uint8_t)((gs_i64)((gs_i64)(pos_g_2)) == (gs_i64)((text_g_3.len)))) goto L139;
+                            uint8_t c_g_5;
+                            uint8_t *t140 = text_g_3.data;
+                            uint8_t c_g_6 = t140[GS_IDX((int64_t)(pos_g_2), text_g_3.len, gs_file0, 103)];
+                            {
+                                if (!((uint8_t)((uint8_t)((uint8_t)(c_g_6)) >= (uint8_t)(65)))) goto L142;
+                                if (!((uint8_t)((uint8_t)((uint8_t)(c_g_6)) <= (uint8_t)(90)))) goto L142;
+                                {
+                                    c_g_5 = gs_add_u8((uint8_t)(c_g_6), 32);
+                                    goto L141;
+                                }
+                                L142:;
+                                c_g_5 = c_g_6;
+                                goto L141;
+                            }
+                            L141:;
+                            {
+                                if (!((uint8_t)((uint8_t)((uint8_t)(c_g_5)) >= (uint8_t)(97)))) goto L144;
+                                if ((uint8_t)((uint8_t)((uint8_t)(c_g_5)) <= (uint8_t)(122))) goto L136;
+                                L144:;
+                                if (!((uint8_t)((uint8_t)((uint8_t)(c_g_5)) >= (uint8_t)(48)))) goto L145;
+                                if ((uint8_t)((uint8_t)((uint8_t)(c_g_5)) <= (uint8_t)(57))) goto L136;
+                                L145:;
+                                goto L143;
+                            }
+                            L143:;
+                            L139:;
+                            goto L138;
+                        }
+                        L138:;
+                        L137:;
+                        uint8_t t146 = tag_g(text_g_2.data, text_g_2.len, start_g, alias_g.data, alias_g.len);
+                        if (t146) goto L133;
+                        L136:;
+                        goto L135;
                     }
-                    L96:;
+                    L135:;
+                    t147 = &result_g;
+                    t148 = text_g;
+                    t149 = i_g;
+                    t150.data = ((uint8_t *)gs_str39); t150.len = 3;
+                    uint8_t t151 = audio_tag_g(t147, t148.data, t148.len, t149, t150.data, t150.len, 3);
+                    if (t151) goto L127;
+                    t152 = &result_g;
+                    t153 = text_g;
+                    t154 = i_g;
+                    t155.data = ((uint8_t *)gs_str40); t155.len = 4;
+                    uint8_t t156 = audio_tag_g(t152, t153.data, t153.len, t154, t155.data, t155.len, 3);
+                    if (t156) goto L127;
+                    L133:;
+                    {
+                        t157 = &result_g;
+                        t158 = text_g;
+                        t159 = i_g;
+                        t160.data = ((uint8_t *)gs_str41); t160.len = 3;
+                        uint8_t t161 = audio_tag_g(t157, t158.data, t158.len, t159, t160.data, t160.len, 1);
+                    }
+                    L127:;
                 }
-                L95:;
+                L126:;
             }
         } else if ((uint8_t)(t21) == (uint8_t)104) {
-            t114 = text_g;
-            t115 = i_g;
-            t116.data = ((uint8_t *)gs_str31); t116.len = 6;
-            uint8_t t117 = tag_g(t114.data, t114.len, t115, t116.data, t116.len);
-            if (t117) goto L113;
-            t118 = text_g;
-            t119 = i_g;
-            t120.data = ((uint8_t *)gs_str32); t120.len = 9;
-            uint8_t t121 = tag_g(t118.data, t118.len, t119, t120.data, t120.len);
-            if (!(t121)) goto L112;
-            L113:;
+            t164 = text_g;
+            t165 = i_g;
+            t166.data = ((uint8_t *)gs_str42); t166.len = 6;
+            uint8_t t167 = tag_g(t164.data, t164.len, t165, t166.data, t166.len);
+            if (t167) goto L163;
+            t168 = text_g;
+            t169 = i_g;
+            t170.data = ((uint8_t *)gs_str43); t170.len = 9;
+            uint8_t t171 = tag_g(t168.data, t168.len, t169, t170.data, t170.len);
+            if (!(t171)) goto L162;
+            L163:;
             {
                 result_g.hdr_g = (uint8_t)(result_g.hdr_g | (8));
             }
-            goto L122;
-            L112:;
+            goto L172;
+            L162:;
             {
-                t123 = text_g;
-                t124 = i_g;
-                t125.data = ((uint8_t *)gs_str33); t125.len = 5;
-                uint8_t t126 = tag_g(t123.data, t123.len, t124, t125.data, t125.len);
-                if (t126) {
+                t173 = text_g;
+                t174 = i_g;
+                t175.data = ((uint8_t *)gs_str44); t175.len = 5;
+                uint8_t t176 = tag_g(t173.data, t173.len, t174, t175.data, t175.len);
+                if (t176) {
                     result_g.hdr_g = (uint8_t)(result_g.hdr_g | (4));
                 } else {
-                    t127 = text_g;
-                    t128 = i_g;
-                    t129.data = ((uint8_t *)gs_str34); t129.len = 3;
-                    uint8_t t130 = tag_g(t127.data, t127.len, t128, t129.data, t129.len);
-                    if (t130) {
+                    t177 = text_g;
+                    t178 = i_g;
+                    t179.data = ((uint8_t *)gs_str45); t179.len = 3;
+                    uint8_t t180 = tag_g(t177.data, t177.len, t178, t179.data, t179.len);
+                    if (t180) {
                         result_g.hdr_g = (uint8_t)(result_g.hdr_g | (2));
                     } else {
-                        t133 = text_g;
-                        t134 = i_g;
-                        t135.data = ((uint8_t *)gs_str35); t135.len = 5;
-                        uint8_t t136 = tag_g(t133.data, t133.len, t134, t135.data, t135.len);
-                        if (t136) goto L132;
-                        t137 = text_g;
-                        t138 = i_g;
-                        t139.data = ((uint8_t *)gs_str36); t139.len = 6;
-                        uint8_t t140 = tag_g(t137.data, t137.len, t138, t139.data, t139.len);
-                        if (t140) goto L132;
-                        t141 = text_g;
-                        t142 = i_g;
-                        t143.data = ((uint8_t *)gs_str37); t143.len = 4;
-                        uint8_t t144 = tag_g(t141.data, t141.len, t142, t143.data, t143.len);
-                        if (!(t144)) goto L131;
-                        L132:;
+                        t183 = text_g;
+                        t184 = i_g;
+                        t185.data = ((uint8_t *)gs_str46); t185.len = 5;
+                        uint8_t t186 = tag_g(t183.data, t183.len, t184, t185.data, t185.len);
+                        if (t186) goto L182;
+                        t187 = text_g;
+                        t188 = i_g;
+                        t189.data = ((uint8_t *)gs_str47); t189.len = 6;
+                        uint8_t t190 = tag_g(t187.data, t187.len, t188, t189.data, t189.len);
+                        if (t190) goto L182;
+                        t191 = text_g;
+                        t192 = i_g;
+                        t193.data = ((uint8_t *)gs_str48); t193.len = 4;
+                        uint8_t t194 = tag_g(t191.data, t191.len, t192, t193.data, t193.len);
+                        if (!(t194)) goto L181;
+                        L182:;
                         {
                             result_g.source_g = 5;
                         }
-                        goto L145;
-                        L131:;
+                        goto L195;
+                        L181:;
                         {
-                            if (!((uint8_t)((uint8_t)((uint8_t)(result_g.codec_g)) < (uint8_t)(2)))) goto L146;
-                            t148 = text_g;
-                            t149 = i_g;
-                            t150.data = ((uint8_t *)gs_str38); t150.len = 4;
-                            uint8_t t151 = tag_g(t148.data, t148.len, t149, t150.data, t150.len);
-                            if (t151) goto L147;
-                            t152 = text_g;
-                            t153 = i_g;
-                            t154.data = ((uint8_t *)gs_str39); t154.len = 4;
-                            uint8_t t155 = tag_g(t152.data, t152.len, t153, t154.data, t154.len);
-                            if (t155) goto L147;
-                            t156 = text_g;
-                            t157 = i_g;
-                            t158.data = ((uint8_t *)gs_str40); t158.len = 5;
-                            uint8_t t159 = tag_g(t156.data, t156.len, t157, t158.data, t158.len);
-                            if (!(t159)) goto L146;
-                            L147:;
+                            if (!((uint8_t)((uint8_t)((uint8_t)(result_g.codec_g)) < (uint8_t)(2)))) goto L196;
+                            t198 = text_g;
+                            t199 = i_g;
+                            t200.data = ((uint8_t *)gs_str49); t200.len = 4;
+                            uint8_t t201 = tag_g(t198.data, t198.len, t199, t200.data, t200.len);
+                            if (t201) goto L197;
+                            t202 = text_g;
+                            t203 = i_g;
+                            t204.data = ((uint8_t *)gs_str50); t204.len = 4;
+                            uint8_t t205 = tag_g(t202.data, t202.len, t203, t204.data, t204.len);
+                            if (t205) goto L197;
+                            t206 = text_g;
+                            t207 = i_g;
+                            t208.data = ((uint8_t *)gs_str51); t208.len = 5;
+                            uint8_t t209 = tag_g(t206.data, t206.len, t207, t208.data, t208.len);
+                            if (!(t209)) goto L196;
+                            L197:;
                             {
                                 result_g.codec_g = 2;
                             }
-                            goto L160;
-                            L146:;
+                            goto L210;
+                            L196:;
                             {
-                                if (!((uint8_t)((uint8_t)((uint8_t)(result_g.codec_g)) < (uint8_t)(1)))) goto L161;
-                                t163 = text_g;
-                                t164 = i_g;
-                                t165.data = ((uint8_t *)gs_str41); t165.len = 4;
-                                uint8_t t166 = tag_g(t163.data, t163.len, t164, t165.data, t165.len);
-                                if (t166) goto L162;
-                                t167 = text_g;
-                                t168 = i_g;
-                                t169.data = ((uint8_t *)gs_str42); t169.len = 5;
-                                uint8_t t170 = tag_g(t167.data, t167.len, t168, t169.data, t169.len);
-                                if (!(t170)) goto L161;
-                                L162:;
+                                if (!((uint8_t)((uint8_t)((uint8_t)(result_g.codec_g)) < (uint8_t)(1)))) goto L211;
+                                t213 = text_g;
+                                t214 = i_g;
+                                t215.data = ((uint8_t *)gs_str52); t215.len = 4;
+                                uint8_t t216 = tag_g(t213.data, t213.len, t214, t215.data, t215.len);
+                                if (t216) goto L212;
+                                t217 = text_g;
+                                t218 = i_g;
+                                t219.data = ((uint8_t *)gs_str53); t219.len = 5;
+                                uint8_t t220 = tag_g(t217.data, t217.len, t218, t219.data, t219.len);
+                                if (!(t220)) goto L211;
+                                L212:;
                                 {
                                     result_g.codec_g = 1;
                                 }
-                                goto L171;
-                                L161:;
+                                goto L221;
+                                L211:;
                                 {
-                                    if (!(metadata_g)) goto L172;
-                                    t173 = text_g;
-                                    t174 = i_g;
-                                    t175.data = ((uint8_t *)gs_str43); t175.len = 6;
-                                    uint8_t t176 = tag_g(t173.data, t173.len, t174, t175.data, t175.len);
-                                    if (!(t176)) goto L172;
-                                    uint8_t t177 = profile_group_g(text_g.data, text_g.len, i_g, gs_add_i64((gs_i64)(i_g), 6, gs_file0, 273));
-                                    if (t177) goto L172;
+                                    if (!(metadata_g)) goto L222;
+                                    t223 = text_g;
+                                    t224 = i_g;
+                                    t225.data = ((uint8_t *)gs_str54); t225.len = 6;
+                                    uint8_t t226 = tag_g(t223.data, t223.len, t224, t225.data, t225.len);
+                                    if (!(t226)) goto L222;
+                                    uint8_t t227 = profile_group_g(text_g.data, text_g.len, i_g, gs_add_i64((gs_i64)(i_g), 6, gs_file0, 291));
+                                    if (t227) goto L222;
                                     {
                                         result_g_2 = &result_g;
                                         {
-                                            uint8_t t179;
+                                            uint8_t t229;
                                             {
-                                                t179 = 1;
-                                                goto L180;
+                                                t229 = 1;
+                                                goto L230;
                                             }
-                                            L180:;
-                                            uint8_t t181 = t179;
-                                            uint8_t t182;
+                                            L230:;
+                                            uint8_t t231 = t229;
+                                            uint8_t t232;
                                             uint8_t profile_g = (*result_g_2).dv_profile_g;
                                             {
-                                                uint8_t t184 = profile_g;
-                                                if ((uint8_t)(t184) == (uint8_t)9) {
-                                                    t182 = 6;
-                                                } else if ((uint8_t)(t184) == (uint8_t)10) {
-                                                    t182 = 5;
-                                                } else if ((uint8_t)(t184) == (uint8_t)7) {
-                                                    t182 = 4;
-                                                } else if ((uint8_t)(t184) == (uint8_t)8) {
-                                                    t182 = 3;
-                                                } else if ((uint8_t)(t184) == (uint8_t)5) {
-                                                    t182 = 2;
-                                                } else if ((uint8_t)(t184) == (uint8_t)11) {
-                                                    t182 = 1;
+                                                uint8_t t234 = profile_g;
+                                                if ((uint8_t)(t234) == (uint8_t)9) {
+                                                    t232 = 6;
+                                                } else if ((uint8_t)(t234) == (uint8_t)10) {
+                                                    t232 = 5;
+                                                } else if ((uint8_t)(t234) == (uint8_t)7) {
+                                                    t232 = 4;
+                                                } else if ((uint8_t)(t234) == (uint8_t)8) {
+                                                    t232 = 3;
+                                                } else if ((uint8_t)(t234) == (uint8_t)5) {
+                                                    t232 = 2;
+                                                } else if ((uint8_t)(t234) == (uint8_t)11) {
+                                                    t232 = 1;
                                                 } else {
-                                                    t182 = 0;
+                                                    t232 = 0;
                                                 }
-                                                goto L183;
+                                                goto L233;
                                             }
-                                            L183:;
-                                            if ((uint8_t)((uint8_t)(t181) > (uint8_t)(t182))) {
+                                            L233:;
+                                            if ((uint8_t)((uint8_t)(t231) > (uint8_t)(t232))) {
                                                 (*result_g_2).dv_profile_g = 11;
                                             }
                                         }
                                     }
-                                    L172:;
+                                    goto L235;
+                                    L222:;
+                                    {
+                                        t238 = text_g;
+                                        t239 = i_g;
+                                        t240.data = ((uint8_t *)gs_str55); t240.len = 4;
+                                        uint8_t t241 = tag_g(t238.data, t238.len, t239, t240.data, t240.len);
+                                        if (t241) goto L237;
+                                        t242 = text_g;
+                                        t243 = i_g;
+                                        t244.data = ((uint8_t *)gs_str56); t244.len = 5;
+                                        uint8_t t245 = tag_g(t242.data, t242.len, t243, t244.data, t244.len);
+                                        if (t245) goto L237;
+                                        t246 = text_g;
+                                        t247 = i_g;
+                                        t248.data = ((uint8_t *)gs_str57); t248.len = 8;
+                                        uint8_t t249 = tag_g(t246.data, t246.len, t247, t248.data, t248.len);
+                                        if (t249) goto L237;
+                                        t250 = text_g;
+                                        t251 = i_g;
+                                        t252.data = ((uint8_t *)gs_str58); t252.len = 4;
+                                        uint8_t t253 = tag_g(t250.data, t250.len, t251, t252.data, t252.len);
+                                        if (t253) goto L237;
+                                        t254 = text_g;
+                                        t255 = i_g;
+                                        t256.data = ((uint8_t *)gs_str59); t256.len = 7;
+                                        uint8_t t257 = tag_g(t254.data, t254.len, t255, t256.data, t256.len);
+                                        if (t257) goto L237;
+                                        t258 = text_g;
+                                        t259 = i_g;
+                                        t260.data = ((uint8_t *)gs_str60); t260.len = 4;
+                                        uint8_t t261 = tag_g(t258.data, t258.len, t259, t260.data, t260.len);
+                                        if (t261) goto L237;
+                                        t262 = text_g;
+                                        t263 = i_g;
+                                        t264.data = ((uint8_t *)gs_str61); t264.len = 5;
+                                        uint8_t t265 = tag_g(t262.data, t262.len, t263, t264.data, t264.len);
+                                        if (t265) goto L237;
+                                        t266 = text_g;
+                                        t267 = i_g;
+                                        t268.data = ((uint8_t *)gs_str62); t268.len = 8;
+                                        uint8_t t269 = tag_g(t266.data, t266.len, t267, t268.data, t268.len);
+                                        if (t269) goto L237;
+                                        if (!(video_metadata_g)) goto L236;
+                                        t270 = text_g;
+                                        t271 = i_g;
+                                        t272.data = ((uint8_t *)gs_str63); t272.len = 3;
+                                        uint8_t t273 = tag_g(t270.data, t270.len, t271, t272.data, t272.len);
+                                        if (!(t273)) goto L236;
+                                        L237:;
+                                        {
+                                            result_g.flags_g = (uint8_t)(result_g.flags_g | (2));
+                                        }
+                                        L236:;
+                                    }
+                                    L235:;
                                 }
-                                L171:;
+                                L221:;
                             }
-                            L160:;
+                            L210:;
                         }
-                        L145:;
+                        L195:;
                     }
                 }
             }
-            L122:;
+            L172:;
         } else if ((uint8_t)(t21) == (uint8_t)120) {
-            if (!((uint8_t)((uint8_t)((uint8_t)(result_g.codec_g)) < (uint8_t)(2)))) goto L185;
-            t186 = text_g;
-            t187 = i_g;
-            t188.data = ((uint8_t *)gs_str44); t188.len = 4;
-            uint8_t t189 = tag_g(t186.data, t186.len, t187, t188.data, t188.len);
-            if (!(t189)) goto L185;
+            if (!((uint8_t)((uint8_t)((uint8_t)(result_g.codec_g)) < (uint8_t)(2)))) goto L274;
+            t275 = text_g;
+            t276 = i_g;
+            t277.data = ((uint8_t *)gs_str64); t277.len = 4;
+            uint8_t t278 = tag_g(t275.data, t275.len, t276, t277.data, t277.len);
+            if (!(t278)) goto L274;
             {
                 result_g.codec_g = 2;
             }
-            goto L190;
-            L185:;
+            goto L279;
+            L274:;
             {
-                if (!((uint8_t)((uint8_t)((uint8_t)(result_g.codec_g)) < (uint8_t)(1)))) goto L191;
-                t192 = text_g;
-                t193 = i_g;
-                t194.data = ((uint8_t *)gs_str45); t194.len = 4;
-                uint8_t t195 = tag_g(t192.data, t192.len, t193, t194.data, t194.len);
-                if (!(t195)) goto L191;
+                if (!((uint8_t)((uint8_t)((uint8_t)(result_g.codec_g)) < (uint8_t)(1)))) goto L280;
+                t281 = text_g;
+                t282 = i_g;
+                t283.data = ((uint8_t *)gs_str65); t283.len = 4;
+                uint8_t t284 = tag_g(t281.data, t281.len, t282, t283.data, t283.len);
+                if (!(t284)) goto L280;
                 {
                     result_g.codec_g = 1;
                 }
-                L191:;
+                L280:;
             }
-            L190:;
+            L279:;
         } else if ((uint8_t)(t21) == (uint8_t)100) {
             {
-                uint8_t profile_g_2;
-                text_g_2 = text_g;
-                pos_g = i_g;
-                {
-                    t197 = text_g_2;
-                    t198 = pos_g;
-                    t199.data = ((uint8_t *)gs_str3); t199.len = 3;
-                    uint8_t t200 = profile_tag_g(t197.data, t197.len, t198, t199.data, t199.len, 0);
-                    if (t200) {
-                        profile_g_2 = 7;
-                        goto L196;
-                    }
-                    t201 = text_g_2;
-                    t202 = pos_g;
-                    t203.data = ((uint8_t *)gs_str46); t203.len = 3;
-                    uint8_t t204 = profile_tag_g(t201.data, t201.len, t202, t203.data, t203.len, 1);
-                    if (t204) {
-                        profile_g_2 = 8;
-                        goto L196;
-                    }
-                    t205 = text_g_2;
-                    t206 = pos_g;
-                    t207.data = ((uint8_t *)gs_str47); t207.len = 3;
-                    uint8_t t208 = profile_tag_g(t205.data, t205.len, t206, t207.data, t207.len, 0);
-                    if (t208) {
-                        profile_g_2 = 5;
-                        goto L196;
-                    }
-                    profile_g_2 = 0;
-                    goto L196;
+                if ((uint8_t)((gs_i64)((gs_i64)(gs_add_i64((gs_i64)(i_g), 1, gs_file0, 308))) == (gs_i64)((text_g.len)))) {
+                    goto L4;
                 }
-                L196:;
-                if ((uint8_t)(!((uint8_t)((uint8_t)(profile_g_2)) == (uint8_t)(0)))) {
-                    result_g.hdr_g = (uint8_t)(result_g.hdr_g | (16));
-                    result_g_3 = &result_g;
-                    uint8_t profile_g_3 = profile_g_2;
+                uint8_t t285;
+                t286 = gs_add_i64((gs_i64)(i_g), 1, gs_file0, 310);
+                uint8_t *t287 = text_g.data;
+                uint8_t c_g_7 = t287[t286];
+                {
+                    if (!((uint8_t)((uint8_t)((uint8_t)(c_g_7)) >= (uint8_t)(65)))) goto L289;
+                    if (!((uint8_t)((uint8_t)((uint8_t)(c_g_7)) <= (uint8_t)(90)))) goto L289;
                     {
-                        uint8_t t210;
-                        uint8_t profile_g_4 = profile_g_3;
+                        t285 = gs_add_u8((uint8_t)(c_g_7), 32);
+                        goto L288;
+                    }
+                    L289:;
+                    t285 = c_g_7;
+                    goto L288;
+                }
+                L288:;
+                uint8_t t290 = t285;
+                if ((uint8_t)(t290) == (uint8_t)118) {
+                    {
+                        uint8_t profile_g_2;
+                        text_g_4 = text_g;
+                        pos_g_3 = i_g;
                         {
-                            uint8_t t212 = profile_g_4;
-                            if ((uint8_t)(t212) == (uint8_t)9) {
-                                t210 = 6;
-                            } else if ((uint8_t)(t212) == (uint8_t)10) {
-                                t210 = 5;
-                            } else if ((uint8_t)(t212) == (uint8_t)7) {
-                                t210 = 4;
-                            } else if ((uint8_t)(t212) == (uint8_t)8) {
-                                t210 = 3;
-                            } else if ((uint8_t)(t212) == (uint8_t)5) {
-                                t210 = 2;
-                            } else if ((uint8_t)(t212) == (uint8_t)11) {
-                                t210 = 1;
-                            } else {
-                                t210 = 0;
+                            t292 = text_g_4;
+                            t293 = pos_g_3;
+                            t294.data = ((uint8_t *)gs_str3); t294.len = 3;
+                            uint8_t t295 = profile_tag_g(t292.data, t292.len, t293, t294.data, t294.len, 0);
+                            if (t295) {
+                                profile_g_2 = 7;
+                                goto L291;
                             }
-                            goto L211;
-                        }
-                        L211:;
-                        uint8_t t213 = t210;
-                        uint8_t t214;
-                        uint8_t profile_g_5 = (*result_g_3).dv_profile_g;
-                        {
-                            uint8_t t216 = profile_g_5;
-                            if ((uint8_t)(t216) == (uint8_t)9) {
-                                t214 = 6;
-                            } else if ((uint8_t)(t216) == (uint8_t)10) {
-                                t214 = 5;
-                            } else if ((uint8_t)(t216) == (uint8_t)7) {
-                                t214 = 4;
-                            } else if ((uint8_t)(t216) == (uint8_t)8) {
-                                t214 = 3;
-                            } else if ((uint8_t)(t216) == (uint8_t)5) {
-                                t214 = 2;
-                            } else if ((uint8_t)(t216) == (uint8_t)11) {
-                                t214 = 1;
-                            } else {
-                                t214 = 0;
+                            t296 = text_g_4;
+                            t297 = pos_g_3;
+                            t298.data = ((uint8_t *)gs_str66); t298.len = 3;
+                            uint8_t t299 = profile_tag_g(t296.data, t296.len, t297, t298.data, t298.len, 1);
+                            if (t299) {
+                                profile_g_2 = 8;
+                                goto L291;
                             }
-                            goto L215;
+                            t300 = text_g_4;
+                            t301 = pos_g_3;
+                            t302.data = ((uint8_t *)gs_str67); t302.len = 3;
+                            uint8_t t303 = profile_tag_g(t300.data, t300.len, t301, t302.data, t302.len, 0);
+                            if (t303) {
+                                profile_g_2 = 5;
+                                goto L291;
+                            }
+                            profile_g_2 = 0;
+                            goto L291;
                         }
-                        L215:;
-                        if ((uint8_t)((uint8_t)(t213) > (uint8_t)(t214))) {
-                            (*result_g_3).dv_profile_g = profile_g_3;
+                        L291:;
+                        if ((uint8_t)(!((uint8_t)((uint8_t)(profile_g_2)) == (uint8_t)(0)))) {
+                            result_g.hdr_g = (uint8_t)(result_g.hdr_g | (16));
+                            result_g_3 = &result_g;
+                            uint8_t profile_g_3 = profile_g_2;
+                            {
+                                uint8_t t305;
+                                uint8_t profile_g_4 = profile_g_3;
+                                {
+                                    uint8_t t307 = profile_g_4;
+                                    if ((uint8_t)(t307) == (uint8_t)9) {
+                                        t305 = 6;
+                                    } else if ((uint8_t)(t307) == (uint8_t)10) {
+                                        t305 = 5;
+                                    } else if ((uint8_t)(t307) == (uint8_t)7) {
+                                        t305 = 4;
+                                    } else if ((uint8_t)(t307) == (uint8_t)8) {
+                                        t305 = 3;
+                                    } else if ((uint8_t)(t307) == (uint8_t)5) {
+                                        t305 = 2;
+                                    } else if ((uint8_t)(t307) == (uint8_t)11) {
+                                        t305 = 1;
+                                    } else {
+                                        t305 = 0;
+                                    }
+                                    goto L306;
+                                }
+                                L306:;
+                                uint8_t t308 = t305;
+                                uint8_t t309;
+                                uint8_t profile_g_5 = (*result_g_3).dv_profile_g;
+                                {
+                                    uint8_t t311 = profile_g_5;
+                                    if ((uint8_t)(t311) == (uint8_t)9) {
+                                        t309 = 6;
+                                    } else if ((uint8_t)(t311) == (uint8_t)10) {
+                                        t309 = 5;
+                                    } else if ((uint8_t)(t311) == (uint8_t)7) {
+                                        t309 = 4;
+                                    } else if ((uint8_t)(t311) == (uint8_t)8) {
+                                        t309 = 3;
+                                    } else if ((uint8_t)(t311) == (uint8_t)5) {
+                                        t309 = 2;
+                                    } else if ((uint8_t)(t311) == (uint8_t)11) {
+                                        t309 = 1;
+                                    } else {
+                                        t309 = 0;
+                                    }
+                                    goto L310;
+                                }
+                                L310:;
+                                if ((uint8_t)((uint8_t)(t308) > (uint8_t)(t309))) {
+                                    (*result_g_3).dv_profile_g = profile_g_3;
+                                }
+                            }
+                        } else {
+                            t312 = text_g;
+                            t313 = i_g;
+                            t314.data = ((uint8_t *)gs_str68); t314.len = 6;
+                            uint8_t t315 = tag_g(t312.data, t312.len, t313, t314.data, t314.len);
+                            if (t315) {
+                                result_g.source_g = 5;
+                            } else {
+                                t316 = text_g;
+                                t317 = i_g;
+                                t318.data = ((uint8_t *)gs_str0); t318.len = 2;
+                                uint8_t t319 = tag_g(t316.data, t316.len, t317, t318.data, t318.len);
+                                if (t319) {
+                                    result_g.hdr_g = (uint8_t)(result_g.hdr_g | (16));
+                                }
+                            }
                         }
                     }
+                } else if ((uint8_t)(t290) == (uint8_t)111) {
+                    t322 = text_g;
+                    t323 = i_g;
+                    t324.data = ((uint8_t *)gs_str1); t324.len = 4;
+                    uint8_t t325 = tag_g(t322.data, t322.len, t323, t324.data, t324.len);
+                    if (t325) goto L321;
+                    t326 = text_g;
+                    t327 = i_g;
+                    t328.data = ((uint8_t *)gs_str69); t328.len = 12;
+                    uint8_t t329 = tag_g(t326.data, t326.len, t327, t328.data, t328.len);
+                    if (t329) goto L321;
+                    t330 = text_g;
+                    t331 = i_g;
+                    t332.data = ((uint8_t *)gs_str70); t332.len = 11;
+                    uint8_t t333 = tag_g(t330.data, t330.len, t331, t332.data, t332.len);
+                    if (!(t333)) goto L320;
+                    L321:;
+                    {
+                        result_g.hdr_g = (uint8_t)(result_g.hdr_g | (16));
+                    }
+                    goto L334;
+                    L320:;
+                    {
+                        t336 = &result_g;
+                        t337 = text_g;
+                        t338 = i_g;
+                        t339.data = ((uint8_t *)gs_str71); t339.len = 18;
+                        uint8_t t340 = audio_tag_g(t336, t337.data, t337.len, t338, t339.data, t339.len, 5);
+                        if (t340) goto L335;
+                        t341 = &result_g;
+                        t342 = text_g;
+                        t343 = i_g;
+                        t344.data = ((uint8_t *)gs_str72); t344.len = 14;
+                        uint8_t t345 = audio_tag_g(t341, t342.data, t342.len, t343, t344.data, t344.len, 5);
+                        if (t345) goto L335;
+                        t346 = &result_g;
+                        t347 = text_g;
+                        t348 = i_g;
+                        t349.data = ((uint8_t *)gs_str73); t349.len = 15;
+                        uint8_t t350 = audio_tag_g(t346, t347.data, t347.len, t348, t349.data, t349.len, 5);
+                        if (t350) goto L335;
+                        {
+                            t351 = &result_g;
+                            t352 = text_g;
+                            t353 = i_g;
+                            t354.data = ((uint8_t *)gs_str74); t354.len = 13;
+                            uint8_t t355 = audio_tag_g(t351, t352.data, t352.len, t353, t354.data, t354.len, 3);
+                        }
+                        L335:;
+                    }
+                    L334:;
+                } else if ((uint8_t)(t290) == (uint8_t)116) {
+                    t357 = &result_g;
+                    t358 = text_g;
+                    t359 = i_g;
+                    t360.data = ((uint8_t *)gs_str75); t360.len = 9;
+                    uint8_t t361 = audio_tag_g(t357, t358.data, t358.len, t359, t360.data, t360.len, 6);
+                    if (t361) goto L356;
+                    t362 = &result_g;
+                    t363 = text_g;
+                    t364 = i_g;
+                    t365.data = ((uint8_t *)gs_str76); t365.len = 7;
+                    uint8_t t366 = audio_tag_g(t362, t363.data, t363.len, t364, t365.data, t365.len, 6);
+                    if (t366) goto L356;
+                    t367 = &result_g;
+                    t368 = text_g;
+                    t369 = i_g;
+                    t370.data = ((uint8_t *)gs_str77); t370.len = 6;
+                    uint8_t t371 = audio_tag_g(t367, t368.data, t368.len, t369, t370.data, t370.len, 6);
+                    if (t371) goto L356;
+                    t372 = &result_g;
+                    t373 = text_g;
+                    t374 = i_g;
+                    t375.data = ((uint8_t *)gs_str78); t375.len = 5;
+                    uint8_t t376 = audio_tag_g(t372, t373.data, t373.len, t374, t375.data, t375.len, 6);
+                    if (t376) goto L356;
+                    t377 = &result_g;
+                    t378 = text_g;
+                    t379 = i_g;
+                    t380.data = ((uint8_t *)gs_str79); t380.len = 6;
+                    uint8_t t381 = audio_tag_g(t377, t378.data, t378.len, t379, t380.data, t380.len, 6);
+                    if (t381) goto L356;
+                    t382 = &result_g;
+                    t383 = text_g;
+                    t384 = i_g;
+                    t385.data = ((uint8_t *)gs_str80); t385.len = 5;
+                    uint8_t t386 = audio_tag_g(t382, t383.data, t383.len, t384, t385.data, t385.len, 6);
+                    if (t386) goto L356;
+                    t387 = &result_g;
+                    t388 = text_g;
+                    t389 = i_g;
+                    t390.data = ((uint8_t *)gs_str81); t390.len = 4;
+                    uint8_t t391 = audio_tag_g(t387, t388.data, t388.len, t389, t390.data, t390.len, 6);
+                    if (t391) goto L356;
+                    {
+                        t392 = &result_g;
+                        t393 = text_g;
+                        t394 = i_g;
+                        t395.data = ((uint8_t *)gs_str82); t395.len = 3;
+                        uint8_t t396 = audio_tag_g(t392, t393.data, t393.len, t394, t395.data, t395.len, 4);
+                    }
+                    L356:;
+                } else if ((uint8_t)(t290) == (uint8_t)100) {
+                    t398 = &result_g;
+                    t399 = text_g;
+                    t400 = i_g;
+                    t401.data = ((uint8_t *)gs_str83); t401.len = 3;
+                    uint8_t t402 = audio_tag_g(t398, t399.data, t399.len, t400, t401.data, t401.len, 5);
+                    if (t402) goto L397;
+                    t403 = &result_g;
+                    t404 = text_g;
+                    t405 = i_g;
+                    t406.data = ((uint8_t *)gs_str84); t406.len = 3;
+                    uint8_t t407 = audio_tag_g(t403, t404.data, t404.len, t405, t406.data, t406.len, 5);
+                    if (t407) goto L397;
+                    {
+                        t408 = &result_g;
+                        t409 = text_g;
+                        t410 = i_g;
+                        t411.data = ((uint8_t *)gs_str21); t411.len = 2;
+                        uint8_t t412 = audio_tag_g(t408, t409.data, t409.len, t410, t411.data, t411.len, 3);
+                    }
+                    L397:;
                 } else {
-                    t217 = text_g;
-                    t218 = i_g;
-                    t219.data = ((uint8_t *)gs_str48); t219.len = 6;
-                    uint8_t t220 = tag_g(t217.data, t217.len, t218, t219.data, t219.len);
-                    if (t220) {
-                        result_g.source_g = 5;
-                    } else {
-                        t223 = text_g;
-                        t224 = i_g;
-                        t225.data = ((uint8_t *)gs_str0); t225.len = 2;
-                        uint8_t t226 = tag_g(t223.data, t223.len, t224, t225.data, t225.len);
-                        if (t226) goto L222;
-                        t227 = text_g;
-                        t228 = i_g;
-                        t229.data = ((uint8_t *)gs_str1); t229.len = 4;
-                        uint8_t t230 = tag_g(t227.data, t227.len, t228, t229.data, t229.len);
-                        if (t230) goto L222;
-                        t231 = text_g;
-                        t232 = i_g;
-                        t233.data = ((uint8_t *)gs_str49); t233.len = 12;
-                        uint8_t t234 = tag_g(t231.data, t231.len, t232, t233.data, t233.len);
-                        if (t234) goto L222;
-                        t235 = text_g;
-                        t236 = i_g;
-                        t237.data = ((uint8_t *)gs_str50); t237.len = 11;
-                        uint8_t t238 = tag_g(t235.data, t235.len, t236, t237.data, t237.len);
-                        if (!(t238)) goto L221;
-                        L222:;
-                        {
-                            result_g.hdr_g = (uint8_t)(result_g.hdr_g | (16));
-                        }
-                        goto L239;
-                        L221:;
-                        {
-                            t241 = &result_g;
-                            t242 = text_g;
-                            t243 = i_g;
-                            t244.data = ((uint8_t *)gs_str51); t244.len = 9;
-                            uint8_t t245 = audio_tag_g(t241, t242.data, t242.len, t243, t244.data, t244.len, 6);
-                            if (t245) goto L240;
-                            t246 = &result_g;
-                            t247 = text_g;
-                            t248 = i_g;
-                            t249.data = ((uint8_t *)gs_str52); t249.len = 6;
-                            uint8_t t250 = audio_tag_g(t246, t247.data, t247.len, t248, t249.data, t249.len, 6);
-                            if (t250) goto L240;
-                            t251 = &result_g;
-                            t252 = text_g;
-                            t253 = i_g;
-                            t254.data = ((uint8_t *)gs_str53); t254.len = 7;
-                            uint8_t t255 = audio_tag_g(t251, t252.data, t252.len, t253, t254.data, t254.len, 6);
-                            if (t255) goto L240;
-                            t256 = &result_g;
-                            t257 = text_g;
-                            t258 = i_g;
-                            t259.data = ((uint8_t *)gs_str54); t259.len = 5;
-                            uint8_t t260 = audio_tag_g(t256, t257.data, t257.len, t258, t259.data, t259.len, 6);
-                            if (t260) goto L240;
-                            t261 = &result_g;
-                            t262 = text_g;
-                            t263 = i_g;
-                            t264.data = ((uint8_t *)gs_str55); t264.len = 6;
-                            uint8_t t265 = audio_tag_g(t261, t262.data, t262.len, t263, t264.data, t264.len, 6);
-                            if (t265) goto L240;
-                            t266 = &result_g;
-                            t267 = text_g;
-                            t268 = i_g;
-                            t269.data = ((uint8_t *)gs_str56); t269.len = 5;
-                            uint8_t t270 = audio_tag_g(t266, t267.data, t267.len, t268, t269.data, t269.len, 6);
-                            if (t270) goto L240;
-                            t271 = &result_g;
-                            t272 = text_g;
-                            t273 = i_g;
-                            t274.data = ((uint8_t *)gs_str57); t274.len = 4;
-                            uint8_t t275 = audio_tag_g(t271, t272.data, t272.len, t273, t274.data, t274.len, 6);
-                            if (t275) goto L240;
-                            t276 = &result_g;
-                            t277 = text_g;
-                            t278 = i_g;
-                            t279.data = ((uint8_t *)gs_str58); t279.len = 3;
-                            uint8_t t280 = audio_tag_g(t276, t277.data, t277.len, t278, t279.data, t279.len, 4);
-                            if (t280) goto L240;
-                            t281 = &result_g;
-                            t282 = text_g;
-                            t283 = i_g;
-                            t284.data = ((uint8_t *)gs_str59); t284.len = 3;
-                            uint8_t t285 = audio_tag_g(t281, t282.data, t282.len, t283, t284.data, t284.len, 5);
-                            if (t285) goto L240;
-                            t286 = &result_g;
-                            t287 = text_g;
-                            t288 = i_g;
-                            t289.data = ((uint8_t *)gs_str60); t289.len = 3;
-                            uint8_t t290 = audio_tag_g(t286, t287.data, t287.len, t288, t289.data, t289.len, 5);
-                            if (t290) goto L240;
-                            {
-                                t291 = &result_g;
-                                t292 = text_g;
-                                t293 = i_g;
-                                t294.data = ((uint8_t *)gs_str61); t294.len = 2;
-                                uint8_t t295 = audio_tag_g(t291, t292.data, t292.len, t293, t294.data, t294.len, 3);
-                            }
-                            L240:;
-                        }
-                        L239:;
+                    {
                     }
                 }
             }
         } else if ((uint8_t)(t21) == (uint8_t)101) {
+            t414 = &result_g;
+            t415 = text_g;
+            t416 = i_g;
+            t417.data = ((uint8_t *)gs_str85); t417.len = 4;
+            uint8_t t418 = audio_tag_g(t414, t415.data, t415.len, t416, t417.data, t417.len, 5);
+            if (t418) goto L413;
+            t419 = &result_g;
+            t420 = text_g;
+            t421 = i_g;
+            t422.data = ((uint8_t *)gs_str86); t422.len = 5;
+            uint8_t t423 = audio_tag_g(t419, t420.data, t420.len, t421, t422.data, t422.len, 5);
+            if (t423) goto L413;
             {
-                t296 = &result_g;
-                t297 = text_g;
-                t298 = i_g;
-                t299.data = ((uint8_t *)gs_str62); t299.len = 4;
-                uint8_t t300 = audio_tag_g(t296, t297.data, t297.len, t298, t299.data, t299.len, 5);
+                t424 = &result_g;
+                t425 = text_g;
+                t426 = i_g;
+                t427.data = ((uint8_t *)gs_str87); t427.len = 6;
+                uint8_t t428 = audio_tag_g(t424, t425.data, t425.len, t426, t427.data, t427.len, 5);
             }
+            L413:;
         } else if ((uint8_t)(t21) == (uint8_t)102) {
-            if (!(metadata_g)) goto L301;
-            t302 = text_g;
-            t303 = i_g;
-            t304.data = ((uint8_t *)gs_str63); t304.len = 3;
-            uint8_t t305 = tag_g(t302.data, t302.len, t303, t304.data, t304.len);
-            if (!(t305)) goto L301;
-            uint8_t t306 = profile_group_g(text_g.data, text_g.len, i_g, gs_add_i64((gs_i64)(i_g), 3, gs_file0, 309));
-            if (t306) goto L301;
+            if (!(metadata_g)) goto L429;
+            t430 = text_g;
+            t431 = i_g;
+            t432.data = ((uint8_t *)gs_str88); t432.len = 3;
+            uint8_t t433 = tag_g(t430.data, t430.len, t431, t432.data, t432.len);
+            if (!(t433)) goto L429;
+            uint8_t t434 = profile_group_g(text_g.data, text_g.len, i_g, gs_add_i64((gs_i64)(i_g), 3, gs_file0, 357));
+            if (t434) goto L429;
             {
                 result_g_4 = &result_g;
                 {
-                    uint8_t t308;
+                    uint8_t t436;
                     {
-                        t308 = 6;
-                        goto L309;
+                        t436 = 6;
+                        goto L437;
                     }
-                    L309:;
-                    uint8_t t310 = t308;
-                    uint8_t t311;
+                    L437:;
+                    uint8_t t438 = t436;
+                    uint8_t t439;
                     uint8_t profile_g_6 = (*result_g_4).dv_profile_g;
                     {
-                        uint8_t t313 = profile_g_6;
-                        if ((uint8_t)(t313) == (uint8_t)9) {
-                            t311 = 6;
-                        } else if ((uint8_t)(t313) == (uint8_t)10) {
-                            t311 = 5;
-                        } else if ((uint8_t)(t313) == (uint8_t)7) {
-                            t311 = 4;
-                        } else if ((uint8_t)(t313) == (uint8_t)8) {
-                            t311 = 3;
-                        } else if ((uint8_t)(t313) == (uint8_t)5) {
-                            t311 = 2;
-                        } else if ((uint8_t)(t313) == (uint8_t)11) {
-                            t311 = 1;
+                        uint8_t t441 = profile_g_6;
+                        if ((uint8_t)(t441) == (uint8_t)9) {
+                            t439 = 6;
+                        } else if ((uint8_t)(t441) == (uint8_t)10) {
+                            t439 = 5;
+                        } else if ((uint8_t)(t441) == (uint8_t)7) {
+                            t439 = 4;
+                        } else if ((uint8_t)(t441) == (uint8_t)8) {
+                            t439 = 3;
+                        } else if ((uint8_t)(t441) == (uint8_t)5) {
+                            t439 = 2;
+                        } else if ((uint8_t)(t441) == (uint8_t)11) {
+                            t439 = 1;
                         } else {
-                            t311 = 0;
+                            t439 = 0;
                         }
-                        goto L312;
+                        goto L440;
                     }
-                    L312:;
-                    if ((uint8_t)((uint8_t)(t310) > (uint8_t)(t311))) {
+                    L440:;
+                    if ((uint8_t)((uint8_t)(t438) > (uint8_t)(t439))) {
                         (*result_g_4).dv_profile_g = 9;
                     }
                 }
             }
-            goto L314;
-            L301:;
+            goto L442;
+            L429:;
             {
-                t315 = &result_g;
-                t316 = text_g;
-                t317 = i_g;
-                t318.data = ((uint8_t *)gs_str64); t318.len = 4;
-                uint8_t t319 = audio_tag_g(t315, t316.data, t316.len, t317, t318.data, t318.len, 2);
+                t444 = &result_g;
+                t445 = text_g;
+                t446 = i_g;
+                t447.data = ((uint8_t *)gs_str22); t447.len = 4;
+                uint8_t t448 = audio_tag_g(t444, t445.data, t445.len, t446, t447.data, t447.len, 2);
+                if (t448) goto L443;
+                t450 = text_g;
+                t451 = i_g;
+                t452.data = ((uint8_t *)gs_str89); t452.len = 4;
+                uint8_t t453 = tag_g(t450.data, t450.len, t451, t452.data, t452.len);
+                if (t453) goto L449;
+                t454 = text_g;
+                t455 = i_g;
+                t456.data = ((uint8_t *)gs_str90); t456.len = 8;
+                uint8_t t457 = tag_g(t454.data, t454.len, t455, t456.data, t456.len);
+                if (t457) goto L449;
+                t458 = text_g;
+                t459 = i_g;
+                t460.data = ((uint8_t *)gs_str91); t460.len = 4;
+                uint8_t t461 = tag_g(t458.data, t458.len, t459, t460.data, t460.len);
+                if (t461) goto L449;
+                t462 = text_g;
+                t463 = i_g;
+                t464.data = ((uint8_t *)gs_str92); t464.len = 8;
+                uint8_t t465 = tag_g(t462.data, t462.len, t463, t464.data, t464.len);
+                if (t465) goto L449;
+                t466 = text_g;
+                t467 = i_g;
+                t468.data = ((uint8_t *)gs_str93); t468.len = 7;
+                uint8_t t469 = tag_g(t466.data, t466.len, t467, t468.data, t468.len);
+                if (!(t469)) goto L443;
+                L449:;
+                {
+                    result_g.flags_g = (uint8_t)(result_g.flags_g | (2));
+                }
+                L443:;
             }
-            L314:;
+            L442:;
         } else if ((uint8_t)(t21) == (uint8_t)108) {
             {
-                t320 = &result_g;
-                t321 = text_g;
-                t322 = i_g;
-                t323.data = ((uint8_t *)gs_str65); t323.len = 4;
-                uint8_t t324 = audio_tag_g(t320, t321.data, t321.len, t322, t323.data, t323.len, 2);
+                t470 = &result_g;
+                t471 = text_g;
+                t472 = i_g;
+                t473.data = ((uint8_t *)gs_str94); t473.len = 4;
+                uint8_t t474 = audio_tag_g(t470, t471.data, t471.len, t472, t473.data, t473.len, 2);
             }
         } else if ((uint8_t)(t21) == (uint8_t)109) {
-            if (!(metadata_g)) goto L325;
-            t326 = text_g;
-            t327 = i_g;
-            t328.data = ((uint8_t *)gs_str66); t328.len = 3;
-            uint8_t t329 = tag_g(t326.data, t326.len, t327, t328.data, t328.len);
-            if (!(t329)) goto L325;
-            uint8_t t330 = profile_group_g(text_g.data, text_g.len, i_g, gs_add_i64((gs_i64)(i_g), 3, gs_file0, 314));
-            if (t330) goto L325;
+            if (!(metadata_g)) goto L475;
+            t476 = text_g;
+            t477 = i_g;
+            t478.data = ((uint8_t *)gs_str95); t478.len = 3;
+            uint8_t t479 = tag_g(t476.data, t476.len, t477, t478.data, t478.len);
+            if (!(t479)) goto L475;
+            uint8_t t480 = profile_group_g(text_g.data, text_g.len, i_g, gs_add_i64((gs_i64)(i_g), 3, gs_file0, 367));
+            if (t480) goto L475;
             {
                 result_g_5 = &result_g;
                 {
-                    uint8_t t332;
+                    uint8_t t482;
                     {
-                        t332 = 5;
-                        goto L333;
+                        t482 = 5;
+                        goto L483;
                     }
-                    L333:;
-                    uint8_t t334 = t332;
-                    uint8_t t335;
+                    L483:;
+                    uint8_t t484 = t482;
+                    uint8_t t485;
                     uint8_t profile_g_7 = (*result_g_5).dv_profile_g;
                     {
-                        uint8_t t337 = profile_g_7;
-                        if ((uint8_t)(t337) == (uint8_t)9) {
-                            t335 = 6;
-                        } else if ((uint8_t)(t337) == (uint8_t)10) {
-                            t335 = 5;
-                        } else if ((uint8_t)(t337) == (uint8_t)7) {
-                            t335 = 4;
-                        } else if ((uint8_t)(t337) == (uint8_t)8) {
-                            t335 = 3;
-                        } else if ((uint8_t)(t337) == (uint8_t)5) {
-                            t335 = 2;
-                        } else if ((uint8_t)(t337) == (uint8_t)11) {
-                            t335 = 1;
+                        uint8_t t487 = profile_g_7;
+                        if ((uint8_t)(t487) == (uint8_t)9) {
+                            t485 = 6;
+                        } else if ((uint8_t)(t487) == (uint8_t)10) {
+                            t485 = 5;
+                        } else if ((uint8_t)(t487) == (uint8_t)7) {
+                            t485 = 4;
+                        } else if ((uint8_t)(t487) == (uint8_t)8) {
+                            t485 = 3;
+                        } else if ((uint8_t)(t487) == (uint8_t)5) {
+                            t485 = 2;
+                        } else if ((uint8_t)(t487) == (uint8_t)11) {
+                            t485 = 1;
                         } else {
-                            t335 = 0;
+                            t485 = 0;
                         }
-                        goto L336;
+                        goto L486;
                     }
-                    L336:;
-                    if ((uint8_t)((uint8_t)(t334) > (uint8_t)(t335))) {
+                    L486:;
+                    if ((uint8_t)((uint8_t)(t484) > (uint8_t)(t485))) {
                         (*result_g_5).dv_profile_g = 10;
                     }
                 }
             }
-            L325:;
+            goto L488;
+            L475:;
+            {
+                if (!(video_metadata_g)) goto L489;
+                t490 = text_g;
+                t491 = i_g;
+                t492.data = ((uint8_t *)gs_str96); t492.len = 3;
+                uint8_t t493 = tag_g(t490.data, t490.len, t491, t492.data, t492.len);
+                if (!(t493)) goto L489;
+                {
+                    result_g.flags_g = (uint8_t)(result_g.flags_g | (2));
+                }
+                L489:;
+            }
+            L488:;
+        } else if ((uint8_t)(t21) == (uint8_t)111) {
+            if (!(video_metadata_g)) goto L494;
+            t495 = text_g;
+            t496 = i_g;
+            t497.data = ((uint8_t *)gs_str97); t497.len = 10;
+            uint8_t t498 = tag_g(t495.data, t495.len, t496, t497.data, t497.len);
+            if (!(t498)) goto L494;
+            {
+                result_g.flags_g = (uint8_t)(result_g.flags_g | (2));
+            }
+            L494:;
         } else if ((uint8_t)(t21) == (uint8_t)112) {
-            t339 = &result_g;
-            t340 = text_g;
-            t341 = i_g;
-            t342.data = ((uint8_t *)gs_str67); t342.len = 3;
-            uint8_t t343 = audio_tag_g(t339, t340.data, t340.len, t341, t342.data, t342.len, 2);
-            if (t343) goto L338;
-            if (!(metadata_g)) goto L338;
+            t500 = &result_g;
+            t501 = text_g;
+            t502 = i_g;
+            t503.data = ((uint8_t *)gs_str98); t503.len = 3;
+            uint8_t t504 = audio_tag_g(t500, t501.data, t501.len, t502, t503.data, t503.len, 2);
+            if (t504) goto L499;
+            if (!(metadata_g)) goto L499;
             {
                 result_g_6 = &result_g;
                 uint8_t profile_g_8;
-                text_g_3 = text_g;
-                pos_g_2 = i_g;
+                text_g_5 = text_g;
+                pos_g_4 = i_g;
                 {
-                    t347 = text_g_3;
-                    t348 = pos_g_2;
-                    t349.data = ((uint8_t *)gs_str2); t349.len = 2;
-                    uint8_t t350 = profile_tag_g(t347.data, t347.len, t348, t349.data, t349.len, 0);
-                    if (t350) goto L346;
-                    t351 = text_g_3;
-                    t352 = pos_g_2;
-                    t353.data = ((uint8_t *)gs_str68); t353.len = 9;
-                    uint8_t t354 = profile_tag_g(t351.data, t351.len, t352, t353.data, t353.len, 0);
-                    if (!(t354)) goto L345;
-                    L346:;
+                    t508 = text_g_5;
+                    t509 = pos_g_4;
+                    t510.data = ((uint8_t *)gs_str2); t510.len = 2;
+                    uint8_t t511 = profile_tag_g(t508.data, t508.len, t509, t510.data, t510.len, 0);
+                    if (t511) goto L507;
+                    t512 = text_g_5;
+                    t513 = pos_g_4;
+                    t514.data = ((uint8_t *)gs_str99); t514.len = 9;
+                    uint8_t t515 = profile_tag_g(t512.data, t512.len, t513, t514.data, t514.len, 0);
+                    if (!(t515)) goto L506;
+                    L507:;
                     {
                         profile_g_8 = 7;
-                        goto L344;
+                        goto L505;
                     }
-                    L345:;
-                    t357 = text_g_3;
-                    t358 = pos_g_2;
-                    t359.data = ((uint8_t *)gs_str69); t359.len = 2;
-                    uint8_t t360 = profile_tag_g(t357.data, t357.len, t358, t359.data, t359.len, 1);
-                    if (t360) goto L356;
-                    t361 = text_g_3;
-                    t362 = pos_g_2;
-                    t363.data = ((uint8_t *)gs_str70); t363.len = 9;
-                    uint8_t t364 = profile_tag_g(t361.data, t361.len, t362, t363.data, t363.len, 1);
-                    if (!(t364)) goto L355;
-                    L356:;
+                    L506:;
+                    t518 = text_g_5;
+                    t519 = pos_g_4;
+                    t520.data = ((uint8_t *)gs_str100); t520.len = 2;
+                    uint8_t t521 = profile_tag_g(t518.data, t518.len, t519, t520.data, t520.len, 1);
+                    if (t521) goto L517;
+                    t522 = text_g_5;
+                    t523 = pos_g_4;
+                    t524.data = ((uint8_t *)gs_str101); t524.len = 9;
+                    uint8_t t525 = profile_tag_g(t522.data, t522.len, t523, t524.data, t524.len, 1);
+                    if (!(t525)) goto L516;
+                    L517:;
                     {
                         profile_g_8 = 8;
-                        goto L344;
+                        goto L505;
                     }
-                    L355:;
-                    t367 = text_g_3;
-                    t368 = pos_g_2;
-                    t369.data = ((uint8_t *)gs_str71); t369.len = 2;
-                    uint8_t t370 = profile_tag_g(t367.data, t367.len, t368, t369.data, t369.len, 0);
-                    if (t370) goto L366;
-                    t371 = text_g_3;
-                    t372 = pos_g_2;
-                    t373.data = ((uint8_t *)gs_str72); t373.len = 9;
-                    uint8_t t374 = profile_tag_g(t371.data, t371.len, t372, t373.data, t373.len, 0);
-                    if (!(t374)) goto L365;
-                    L366:;
+                    L516:;
+                    t528 = text_g_5;
+                    t529 = pos_g_4;
+                    t530.data = ((uint8_t *)gs_str102); t530.len = 2;
+                    uint8_t t531 = profile_tag_g(t528.data, t528.len, t529, t530.data, t530.len, 0);
+                    if (t531) goto L527;
+                    t532 = text_g_5;
+                    t533 = pos_g_4;
+                    t534.data = ((uint8_t *)gs_str103); t534.len = 9;
+                    uint8_t t535 = profile_tag_g(t532.data, t532.len, t533, t534.data, t534.len, 0);
+                    if (!(t535)) goto L526;
+                    L527:;
                     {
                         profile_g_8 = 5;
-                        goto L344;
+                        goto L505;
                     }
-                    L365:;
+                    L526:;
                     profile_g_8 = 0;
-                    goto L344;
+                    goto L505;
                 }
-                L344:;
+                L505:;
                 {
-                    uint8_t t376;
+                    uint8_t t537;
                     uint8_t profile_g_9 = profile_g_8;
                     {
-                        uint8_t t378 = profile_g_9;
-                        if ((uint8_t)(t378) == (uint8_t)9) {
-                            t376 = 6;
-                        } else if ((uint8_t)(t378) == (uint8_t)10) {
-                            t376 = 5;
-                        } else if ((uint8_t)(t378) == (uint8_t)7) {
-                            t376 = 4;
-                        } else if ((uint8_t)(t378) == (uint8_t)8) {
-                            t376 = 3;
-                        } else if ((uint8_t)(t378) == (uint8_t)5) {
-                            t376 = 2;
-                        } else if ((uint8_t)(t378) == (uint8_t)11) {
-                            t376 = 1;
+                        uint8_t t539 = profile_g_9;
+                        if ((uint8_t)(t539) == (uint8_t)9) {
+                            t537 = 6;
+                        } else if ((uint8_t)(t539) == (uint8_t)10) {
+                            t537 = 5;
+                        } else if ((uint8_t)(t539) == (uint8_t)7) {
+                            t537 = 4;
+                        } else if ((uint8_t)(t539) == (uint8_t)8) {
+                            t537 = 3;
+                        } else if ((uint8_t)(t539) == (uint8_t)5) {
+                            t537 = 2;
+                        } else if ((uint8_t)(t539) == (uint8_t)11) {
+                            t537 = 1;
                         } else {
-                            t376 = 0;
+                            t537 = 0;
                         }
-                        goto L377;
+                        goto L538;
                     }
-                    L377:;
-                    uint8_t t379 = t376;
-                    uint8_t t380;
+                    L538:;
+                    uint8_t t540 = t537;
+                    uint8_t t541;
                     uint8_t profile_g_10 = (*result_g_6).dv_profile_g;
                     {
-                        uint8_t t382 = profile_g_10;
-                        if ((uint8_t)(t382) == (uint8_t)9) {
-                            t380 = 6;
-                        } else if ((uint8_t)(t382) == (uint8_t)10) {
-                            t380 = 5;
-                        } else if ((uint8_t)(t382) == (uint8_t)7) {
-                            t380 = 4;
-                        } else if ((uint8_t)(t382) == (uint8_t)8) {
-                            t380 = 3;
-                        } else if ((uint8_t)(t382) == (uint8_t)5) {
-                            t380 = 2;
-                        } else if ((uint8_t)(t382) == (uint8_t)11) {
-                            t380 = 1;
+                        uint8_t t543 = profile_g_10;
+                        if ((uint8_t)(t543) == (uint8_t)9) {
+                            t541 = 6;
+                        } else if ((uint8_t)(t543) == (uint8_t)10) {
+                            t541 = 5;
+                        } else if ((uint8_t)(t543) == (uint8_t)7) {
+                            t541 = 4;
+                        } else if ((uint8_t)(t543) == (uint8_t)8) {
+                            t541 = 3;
+                        } else if ((uint8_t)(t543) == (uint8_t)5) {
+                            t541 = 2;
+                        } else if ((uint8_t)(t543) == (uint8_t)11) {
+                            t541 = 1;
                         } else {
-                            t380 = 0;
+                            t541 = 0;
                         }
-                        goto L381;
+                        goto L542;
                     }
-                    L381:;
-                    if ((uint8_t)((uint8_t)(t379) > (uint8_t)(t380))) {
+                    L542:;
+                    if ((uint8_t)((uint8_t)(t540) > (uint8_t)(t541))) {
                         (*result_g_6).dv_profile_g = profile_g_8;
                     }
                 }
             }
-            L338:;
+            L499:;
         } else if ((uint8_t)(t21) == (uint8_t)116) {
-            t385 = text_g;
-            t386 = i_g;
-            t387.data = ((uint8_t *)gs_str73); t387.len = 2;
-            uint8_t t388 = tag_g(t385.data, t385.len, t386, t387.data, t387.len);
-            if (t388) goto L384;
-            t389 = text_g;
-            t390 = i_g;
-            t391.data = ((uint8_t *)gs_str74); t391.len = 8;
-            uint8_t t392 = tag_g(t389.data, t389.len, t390, t391.data, t391.len);
-            if (!(t392)) goto L383;
-            L384:;
+            t546 = text_g;
+            t547 = i_g;
+            t548.data = ((uint8_t *)gs_str104); t548.len = 2;
+            uint8_t t549 = tag_g(t546.data, t546.len, t547, t548.data, t548.len);
+            if (t549) goto L545;
+            t550 = text_g;
+            t551 = i_g;
+            t552.data = ((uint8_t *)gs_str105); t552.len = 8;
+            uint8_t t553 = tag_g(t550.data, t550.len, t551, t552.data, t552.len);
+            if (!(t553)) goto L544;
+            L545:;
             {
                 result_g.source_g = 5;
             }
-            goto L393;
-            L383:;
+            goto L554;
+            L544:;
             {
-                t394 = &result_g;
-                t395 = text_g;
-                t396 = i_g;
-                t397.data = ((uint8_t *)gs_str75); t397.len = 6;
-                uint8_t t398 = audio_tag_g(t394, t395.data, t395.len, t396, t397.data, t397.len, 7);
+                t555 = &result_g;
+                t556 = text_g;
+                t557 = i_g;
+                t558.data = ((uint8_t *)gs_str106); t558.len = 6;
+                uint8_t t559 = audio_tag_g(t555, t556.data, t556.len, t557, t558.data, t558.len, 7);
             }
-            L393:;
+            L554:;
         } else if ((uint8_t)(t21) == (uint8_t)115) {
-            t401 = text_g;
-            t402 = i_g;
-            t403.data = ((uint8_t *)gs_str76); t403.len = 3;
-            uint8_t t404 = tag_g(t401.data, t401.len, t402, t403.data, t403.len);
-            if (t404) goto L400;
-            t405 = text_g;
-            t406 = i_g;
-            t407.data = ((uint8_t *)gs_str77); t407.len = 8;
-            uint8_t t408 = tag_g(t405.data, t405.len, t406, t407.data, t407.len);
-            if (!(t408)) goto L399;
-            L400:;
+            t562 = text_g;
+            t563 = i_g;
+            t564.data = ((uint8_t *)gs_str107); t564.len = 3;
+            uint8_t t565 = tag_g(t562.data, t562.len, t563, t564.data, t564.len);
+            if (t565) goto L561;
+            t566 = text_g;
+            t567 = i_g;
+            t568.data = ((uint8_t *)gs_str108); t568.len = 8;
+            uint8_t t569 = tag_g(t566.data, t566.len, t567, t568.data, t568.len);
+            if (!(t569)) goto L560;
+            L561:;
             {
                 result_g.source_g = 5;
             }
-            goto L409;
-            L399:;
+            goto L570;
+            L560:;
             {
-                t410 = text_g;
-                t411 = i_g;
-                t412.data = ((uint8_t *)gs_str78); t412.len = 3;
-                uint8_t t413 = tag_g(t410.data, t410.len, t411, t412.data, t412.len);
-                if (t413) {
+                t571 = text_g;
+                t572 = i_g;
+                t573.data = ((uint8_t *)gs_str109); t573.len = 3;
+                uint8_t t574 = tag_g(t571.data, t571.len, t572, t573.data, t573.len);
+                if (t574) {
                     result_g.hdr_g = (uint8_t)(result_g.hdr_g | (1));
+                } else {
+                    t575 = text_g;
+                    t576 = i_g;
+                    t577.data = ((uint8_t *)gs_str110); t577.len = 3;
+                    uint8_t t578 = tag_g(t575.data, t575.len, t576, t577.data, t577.len);
+                    if (t578) {
+                        t581 = text_g;
+                        t582 = i_g;
+                        t583.data = ((uint8_t *)gs_str111); t583.len = 6;
+                        uint8_t t584 = tag_g(t581.data, t581.len, t582, t583.data, t583.len);
+                        if (t584) goto L580;
+                        if (!(video_metadata_g)) goto L579;
+                        if (!((uint8_t)(!((uint8_t)((uint8_t)(result_g.source_g)) == (uint8_t)(3))))) goto L579;
+                        if (!((uint8_t)(!((uint8_t)((uint8_t)(result_g.source_g)) == (uint8_t)(2))))) goto L579;
+                        t585 = text_g;
+                        t586 = i_g;
+                        t587.data = ((uint8_t *)gs_str112); t587.len = 10;
+                        uint8_t t588 = tag_g(t585.data, t585.len, t586, t587.data, t587.len);
+                        if (t588) goto L579;
+                        t589 = text_g;
+                        t590 = i_g;
+                        t591.data = ((uint8_t *)gs_str113); t591.len = 9;
+                        uint8_t t592 = tag_g(t589.data, t589.len, t590, t591.data, t591.len);
+                        if (t592) goto L579;
+                        t593 = text_g;
+                        t594 = i_g;
+                        t595.data = ((uint8_t *)gs_str114); t595.len = 11;
+                        uint8_t t596 = tag_g(t593.data, t593.len, t594, t595.data, t595.len);
+                        if (t596) goto L579;
+                        t597 = text_g;
+                        t598 = i_g;
+                        t599.data = ((uint8_t *)gs_str115); t599.len = 10;
+                        uint8_t t600 = tag_g(t597.data, t597.len, t598, t599.data, t599.len);
+                        if (t600) goto L579;
+                        L580:;
+                        {
+                            result_g.flags_g = (uint8_t)(result_g.flags_g | (2));
+                        }
+                        L579:;
+                    }
                 }
             }
-            L409:;
+            L570:;
         } else if ((uint8_t)(t21) == (uint8_t)99) {
-            t416 = text_g;
-            t417 = i_g;
-            t418.data = ((uint8_t *)gs_str79); t418.len = 3;
-            uint8_t t419 = tag_g(t416.data, t416.len, t417, t418.data, t418.len);
-            if (t419) goto L415;
-            t420 = text_g;
-            t421 = i_g;
-            t422.data = ((uint8_t *)gs_str80); t422.len = 6;
-            uint8_t t423 = tag_g(t420.data, t420.len, t421, t422.data, t422.len);
-            if (!(t423)) goto L414;
-            L415:;
+            t603 = text_g;
+            t604 = i_g;
+            t605.data = ((uint8_t *)gs_str116); t605.len = 3;
+            uint8_t t606 = tag_g(t603.data, t603.len, t604, t605.data, t605.len);
+            if (t606) goto L602;
+            t607 = text_g;
+            t608 = i_g;
+            t609.data = ((uint8_t *)gs_str117); t609.len = 6;
+            uint8_t t610 = tag_g(t607.data, t607.len, t608, t609.data, t609.len);
+            if (!(t610)) goto L601;
+            L602:;
             {
                 result_g.source_g = 5;
             }
-            L414:;
+            L601:;
         } else if ((uint8_t)(t21) == (uint8_t)114) {
-            if (!((uint8_t)((uint8_t)((uint8_t)(result_g.source_g)) < (uint8_t)(4)))) goto L424;
-            t425 = text_g;
-            t426 = i_g;
-            t427.data = ((uint8_t *)gs_str81); t427.len = 5;
-            uint8_t t428 = tag_g(t425.data, t425.len, t426, t427.data, t427.len);
-            if (!(t428)) goto L424;
+            if (!((uint8_t)((uint8_t)((uint8_t)(result_g.source_g)) < (uint8_t)(4)))) goto L611;
+            t612 = text_g;
+            t613 = i_g;
+            t614.data = ((uint8_t *)gs_str118); t614.len = 5;
+            uint8_t t615 = tag_g(t612.data, t612.len, t613, t614.data, t614.len);
+            if (!(t615)) goto L611;
             {
                 result_g.source_g = 4;
             }
-            L424:;
+            L611:;
         } else if ((uint8_t)(t21) == (uint8_t)119) {
-            if (!((uint8_t)((uint8_t)((uint8_t)(result_g.source_g)) < (uint8_t)(3)))) goto L429;
-            t431 = text_g;
-            t432 = i_g;
-            t433.data = ((uint8_t *)gs_str82); t433.len = 6;
-            uint8_t t434 = tag_g(t431.data, t431.len, t432, t433.data, t433.len);
-            if (t434) goto L430;
-            t435 = text_g;
-            t436 = i_g;
-            t437.data = ((uint8_t *)gs_str83); t437.len = 5;
-            uint8_t t438 = tag_g(t435.data, t435.len, t436, t437.data, t437.len);
-            if (!(t438)) goto L429;
-            L430:;
+            if (!((uint8_t)((uint8_t)((uint8_t)(result_g.source_g)) < (uint8_t)(3)))) goto L616;
+            t618 = text_g;
+            t619 = i_g;
+            t620.data = ((uint8_t *)gs_str119); t620.len = 6;
+            uint8_t t621 = tag_g(t618.data, t618.len, t619, t620.data, t620.len);
+            if (t621) goto L617;
+            t622 = text_g;
+            t623 = i_g;
+            t624.data = ((uint8_t *)gs_str120); t624.len = 5;
+            uint8_t t625 = tag_g(t622.data, t622.len, t623, t624.data, t624.len);
+            if (!(t625)) goto L616;
+            L617:;
             {
                 result_g.source_g = 3;
             }
-            goto L439;
-            L429:;
+            goto L626;
+            L616:;
             {
-                if (!((uint8_t)((uint8_t)((uint8_t)(result_g.source_g)) < (uint8_t)(2)))) goto L440;
-                t442 = text_g;
-                t443 = i_g;
-                t444.data = ((uint8_t *)gs_str84); t444.len = 6;
-                uint8_t t445 = tag_g(t442.data, t442.len, t443, t444.data, t444.len);
-                if (t445) goto L441;
-                t446 = text_g;
-                t447 = i_g;
-                t448.data = ((uint8_t *)gs_str85); t448.len = 7;
-                uint8_t t449 = tag_g(t446.data, t446.len, t447, t448.data, t448.len);
-                if (!(t449)) goto L440;
-                L441:;
+                if (!((uint8_t)((uint8_t)((uint8_t)(result_g.source_g)) < (uint8_t)(2)))) goto L627;
+                t629 = text_g;
+                t630 = i_g;
+                t631.data = ((uint8_t *)gs_str121); t631.len = 6;
+                uint8_t t632 = tag_g(t629.data, t629.len, t630, t631.data, t631.len);
+                if (t632) goto L628;
+                t633 = text_g;
+                t634 = i_g;
+                t635.data = ((uint8_t *)gs_str122); t635.len = 7;
+                uint8_t t636 = tag_g(t633.data, t633.len, t634, t635.data, t635.len);
+                if (!(t636)) goto L627;
+                L628:;
                 {
                     result_g.source_g = 2;
                 }
-                L440:;
+                L627:;
             }
-            L439:;
+            L626:;
         } else if ((uint8_t)(t21) == (uint8_t)98) {
-            if (!((uint8_t)((uint8_t)((uint8_t)(result_g.source_g)) == (uint8_t)(0)))) goto L450;
-            t452 = text_g;
-            t453 = i_g;
-            t454.data = ((uint8_t *)gs_str86); t454.len = 6;
-            uint8_t t455 = tag_g(t452.data, t452.len, t453, t454.data, t454.len);
-            if (t455) goto L451;
-            t456 = text_g;
-            t457 = i_g;
-            t458.data = ((uint8_t *)gs_str87); t458.len = 7;
-            uint8_t t459 = tag_g(t456.data, t456.len, t457, t458.data, t458.len);
-            if (!(t459)) goto L450;
-            L451:;
+            t639 = text_g;
+            t640 = i_g;
+            t641.data = ((uint8_t *)gs_str123); t641.len = 8;
+            uint8_t t642 = tag_g(t639.data, t639.len, t640, t641.data, t641.len);
+            if (t642) goto L638;
+            t643 = text_g;
+            t644 = i_g;
+            t645.data = ((uint8_t *)gs_str124); t645.len = 9;
+            uint8_t t646 = tag_g(t643.data, t643.len, t644, t645.data, t645.len);
+            if (!(t646)) goto L637;
+            L638:;
             {
-                result_g.source_g = 1;
+                result_g.flags_g = (uint8_t)(result_g.flags_g | (2));
+                if ((uint8_t)((uint8_t)((uint8_t)(result_g.source_g)) == (uint8_t)(0))) {
+                    result_g.source_g = 1;
+                }
             }
-            L450:;
+            goto L647;
+            L637:;
+            {
+                if (!((uint8_t)((uint8_t)((uint8_t)(result_g.source_g)) == (uint8_t)(0)))) goto L648;
+                t650 = text_g;
+                t651 = i_g;
+                t652.data = ((uint8_t *)gs_str125); t652.len = 6;
+                uint8_t t653 = tag_g(t650.data, t650.len, t651, t652.data, t652.len);
+                if (t653) goto L649;
+                t654 = text_g;
+                t655 = i_g;
+                t656.data = ((uint8_t *)gs_str126); t656.len = 7;
+                uint8_t t657 = tag_g(t654.data, t654.len, t655, t656.data, t656.len);
+                if (!(t657)) goto L648;
+                L649:;
+                {
+                    result_g.source_g = 1;
+                }
+                L648:;
+            }
+            L647:;
         } else {
             {
             }
@@ -3796,11 +4347,11 @@ static Release_g scan_g(void *text_g_data, int64_t text_g_len) {
     if ((uint8_t)((uint8_t)((uint8_t)(result_g.channels_g)) == (uint8_t)(0))) {
         result_g.channels_g = loose_channels_g;
     }
-    t460 = result_g;
-    return t460;
-    GS_UNREACHABLE(gs_file0, 205);
-    t461 = (Release_g){0};
-    return t461;
+    t658 = result_g;
+    return t658;
+    GS_UNREACHABLE(gs_file0, 213);
+    t659 = (Release_g){0};
+    return t659;
 }
 
 static Release_g velvet_parse_g(void *title_g_data, int64_t title_g_len, void *filename_g_data, int64_t filename_g_len) {
@@ -3812,14 +4363,14 @@ static Release_g velvet_parse_g(void *title_g_data, int64_t title_g_len, void *f
     gs_i64 end_g;
     gs_i64 t1;
     gs_i64 t8;
-    gs_i64 t11;
-    gs_i64 t16;
-    sl_u8 t24;
-    Release_g t25;
+    gs_i64 t10;
+    gs_i64 t13;
+    sl_u8 t20;
+    Release_g t21;
     Release_g label_g;
-    Release_g t27;
-    Release_g t42;
-    Release_g t43;
+    Release_g t23;
+    Release_g t38;
+    Release_g t39;
     path_g = filename_g;
     {
         start_g = 0;
@@ -3830,71 +4381,45 @@ static Release_g velvet_parse_g(void *title_g_data, int64_t title_g_len, void *f
             uint8_t t5 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)(t4[i_g])) == (uint8_t)(47)) != 0);
             uint8_t *t6 = path_g.data;
             if ((uint8_t)(t5 | (uint8_t)((uint8_t)((uint8_t)((uint8_t)(t6[i_g])) == (uint8_t)(92)) != 0))) {
-                start_g = gs_add_i64((gs_i64)(i_g), 1, gs_file0, 370);
+                start_g = gs_add_i64((gs_i64)(i_g), 1, gs_file0, 438);
             }
         }
-        if (!((uint8_t)((gs_i64)((gs_i64)(gs_sub_i64((gs_i64)(end_g), start_g, gs_file0, 373))) >= (gs_i64)(3)))) goto L7;
-        t8 = gs_sub_i64((gs_i64)(end_g), 3, gs_file0, 373);
+        if (!((uint8_t)((gs_i64)((gs_i64)(gs_sub_i64((gs_i64)(end_g), start_g, gs_file0, 441))) >= (gs_i64)(3)))) goto L7;
+        t8 = gs_sub_i64((gs_i64)(end_g), 3, gs_file0, 441);
         uint8_t *t9 = path_g.data;
-        if (!((uint8_t)((uint8_t)((uint8_t)(t9[GS_IDX((int64_t)(t8), path_g.len, gs_file0, 373)])) == (uint8_t)(46)))) goto L7;
-        uint8_t t10;
-        t11 = gs_sub_i64((gs_i64)(end_g), 2, gs_file0, 374);
-        uint8_t *t12 = path_g.data;
-        uint8_t c_g = t12[GS_IDX((int64_t)(t11), path_g.len, gs_file0, 374)];
-        {
-            if (!((uint8_t)((uint8_t)((uint8_t)(c_g)) >= (uint8_t)(65)))) goto L14;
-            if (!((uint8_t)((uint8_t)((uint8_t)(c_g)) <= (uint8_t)(90)))) goto L14;
-            {
-                t10 = gs_add_u8((uint8_t)(c_g), 32);
-                goto L13;
-            }
-            L14:;
-            t10 = c_g;
-            goto L13;
-        }
-        L13:;
-        if (!((uint8_t)((uint8_t)((uint8_t)(t10)) == (uint8_t)(116)))) goto L7;
-        uint8_t t15;
-        t16 = gs_sub_i64((gs_i64)(end_g), 1, gs_file0, 374);
-        uint8_t *t17 = path_g.data;
-        uint8_t c_g_2 = t17[GS_IDX((int64_t)(t16), path_g.len, gs_file0, 374)];
-        {
-            if (!((uint8_t)((uint8_t)((uint8_t)(c_g_2)) >= (uint8_t)(65)))) goto L19;
-            if (!((uint8_t)((uint8_t)((uint8_t)(c_g_2)) <= (uint8_t)(90)))) goto L19;
-            {
-                t15 = gs_add_u8((uint8_t)(c_g_2), 32);
-                goto L18;
-            }
-            L19:;
-            t15 = c_g_2;
-            goto L18;
-        }
-        L18:;
+        if (!((uint8_t)((uint8_t)((uint8_t)(t9[GS_IDX((int64_t)(t8), path_g.len, gs_file0, 441)])) == (uint8_t)(46)))) goto L7;
+        t10 = gs_sub_i64((gs_i64)(end_g), 2, gs_file0, 442);
+        uint8_t *t11 = path_g.data;
+        uint8_t t12 = lower_g(t11[GS_IDX((int64_t)(t10), path_g.len, gs_file0, 442)]);
+        if (!((uint8_t)((uint8_t)((uint8_t)(t12)) == (uint8_t)(116)))) goto L7;
+        t13 = gs_sub_i64((gs_i64)(end_g), 1, gs_file0, 442);
+        uint8_t *t14 = path_g.data;
+        uint8_t t15 = lower_g(t14[GS_IDX((int64_t)(t13), path_g.len, gs_file0, 442)]);
         if (!((uint8_t)((uint8_t)((uint8_t)(t15)) == (uint8_t)(115)))) goto L7;
         {
-            end_g = gs_sub_i64(end_g, 3, gs_file0, 375);
+            end_g = gs_sub_i64(end_g, 3, gs_file0, 443);
         }
         L7:;
-        uint8_t *t20 = path_g.data;
-        int64_t t21 = path_g.len;
-        int64_t t22 = start_g;
-        int64_t t23 = end_g;
-        if (t22 < 0 || t23 < t22 || t23 > t21) gs_abort(GS_E_SLICE, gs_file0, 377);
-        t24.data = t20 + t22; t24.len = t23 - t22;
-        t25 = scan_g(t24.data, t24.len);
-        file_g = t25;
+        uint8_t *t16 = path_g.data;
+        int64_t t17 = path_g.len;
+        int64_t t18 = start_g;
+        int64_t t19 = end_g;
+        if (t18 < 0 || t19 < t18 || t19 > t17) gs_abort(GS_E_SLICE, gs_file0, 445);
+        t20.data = t16 + t18; t20.len = t19 - t18;
+        t21 = scan_g(t20.data, t20.len);
+        file_g = t21;
         goto L0;
     }
     L0:;
-    uint8_t t26 = title_g.len == filename_g.len;
-    if (t26) {
-        t26 = gs_memeq(title_g.data, filename_g.data, (size_t)((title_g.len) * 1));
+    uint8_t t22 = title_g.len == filename_g.len;
+    if (t22) {
+        t22 = gs_memeq(title_g.data, filename_g.data, (size_t)((title_g.len) * 1));
     }
-    if (t26) {
+    if (t22) {
         label_g = file_g;
     } else {
-        t27 = scan_g(title_g.data, title_g.len);
-        label_g = t27;
+        t23 = scan_g(title_g.data, title_g.len);
+        label_g = t23;
     }
     if ((uint8_t)((gs_u16)((gs_u16)(file_g.height_g)) == (gs_u16)(0))) {
         file_g.height_g = label_g.height_g;
@@ -3902,26 +4427,27 @@ static Release_g velvet_parse_g(void *title_g_data, int64_t title_g_len, void *f
     if ((uint8_t)((uint8_t)((uint8_t)(file_g.codec_g)) == (uint8_t)(0))) {
         file_g.codec_g = label_g.codec_g;
     }
-    if (!((uint8_t)((uint8_t)((uint8_t)(file_g.channels_g)) == (uint8_t)(0)))) goto L28;
-    if ((uint8_t)((uint8_t)((uint8_t)(file_g.audio_g)) == (uint8_t)(0))) goto L29;
-    if ((uint8_t)((uint8_t)((uint8_t)(label_g.audio_g)) == (uint8_t)(0))) goto L29;
-    if (!((uint8_t)((uint8_t)((uint8_t)(file_g.audio_g)) == (uint8_t)(label_g.audio_g)))) goto L28;
-    L29:;
+    if (!((uint8_t)((uint8_t)((uint8_t)(file_g.channels_g)) == (uint8_t)(0)))) goto L24;
+    if ((uint8_t)((uint8_t)((uint8_t)(file_g.audio_g)) == (uint8_t)(0))) goto L25;
+    if ((uint8_t)((uint8_t)((uint8_t)(label_g.audio_g)) == (uint8_t)(0))) goto L25;
+    if (!((uint8_t)((uint8_t)((uint8_t)(file_g.audio_g)) == (uint8_t)(label_g.audio_g)))) goto L24;
+    L25:;
     {
         file_g.channels_g = label_g.channels_g;
     }
-    L28:;
+    L24:;
     if ((uint8_t)((uint8_t)((uint8_t)(file_g.audio_g)) == (uint8_t)(0))) {
         file_g.audio_g = label_g.audio_g;
     }
+    file_g.flags_g = (uint8_t)(file_g.flags_g | (label_g.flags_g));
     uint8_t hdr_g = (uint8_t)((uint8_t)((uint8_t)(file_g.hdr_g)) | (uint8_t)(label_g.hdr_g));
-    if (!((uint8_t)(!((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)(hdr_g)) & (uint8_t)(16)))) == (uint8_t)(0))))) goto L30;
-    if (!((uint8_t)(!((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)(hdr_g)) & (uint8_t)(12)))) == (uint8_t)(0))))) goto L30;
+    if (!((uint8_t)(!((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)(hdr_g)) & (uint8_t)(16)))) == (uint8_t)(0))))) goto L26;
+    if (!((uint8_t)(!((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)(hdr_g)) & (uint8_t)(12)))) == (uint8_t)(0))))) goto L26;
     {
         file_g.hdr_g = 20;
     }
-    goto L31;
-    L30:;
+    goto L27;
+    L26:;
     {
         if ((uint8_t)(!((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)(hdr_g)) & (uint8_t)(16)))) == (uint8_t)(0)))) {
             file_g.hdr_g = 16;
@@ -3941,68 +4467,68 @@ static Release_g velvet_parse_g(void *title_g_data, int64_t title_g_len, void *f
             }
         }
     }
-    L31:;
-    if ((uint8_t)((uint8_t)((uint8_t)(label_g.source_g)) == (uint8_t)(5))) goto L33;
-    if (!((uint8_t)((uint8_t)((uint8_t)(file_g.source_g)) == (uint8_t)(0)))) goto L32;
-    L33:;
+    L27:;
+    if ((uint8_t)((uint8_t)((uint8_t)(label_g.source_g)) == (uint8_t)(5))) goto L29;
+    if (!((uint8_t)((uint8_t)((uint8_t)(file_g.source_g)) == (uint8_t)(0)))) goto L28;
+    L29:;
     {
         file_g.source_g = label_g.source_g;
     }
-    L32:;
+    L28:;
     if ((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)(hdr_g)) & (uint8_t)(16)))) == (uint8_t)(0))) {
         file_g.dv_profile_g = 0;
     } else {
-        if ((uint8_t)((uint8_t)((uint8_t)(file_g.dv_profile_g)) == (uint8_t)(0))) goto L35;
-        if (!((uint8_t)((uint8_t)((uint8_t)(file_g.dv_profile_g)) == (uint8_t)(11)))) goto L36;
-        uint8_t t37;
+        if ((uint8_t)((uint8_t)((uint8_t)(file_g.dv_profile_g)) == (uint8_t)(0))) goto L31;
+        if (!((uint8_t)((uint8_t)((uint8_t)(file_g.dv_profile_g)) == (uint8_t)(11)))) goto L32;
+        uint8_t t33;
         uint8_t profile_g = label_g.dv_profile_g;
         {
-            uint8_t t39 = profile_g;
-            if ((uint8_t)(t39) == (uint8_t)9) {
-                t37 = 6;
-            } else if ((uint8_t)(t39) == (uint8_t)10) {
-                t37 = 5;
-            } else if ((uint8_t)(t39) == (uint8_t)7) {
-                t37 = 4;
-            } else if ((uint8_t)(t39) == (uint8_t)8) {
-                t37 = 3;
-            } else if ((uint8_t)(t39) == (uint8_t)5) {
-                t37 = 2;
-            } else if ((uint8_t)(t39) == (uint8_t)11) {
-                t37 = 1;
+            uint8_t t35 = profile_g;
+            if ((uint8_t)(t35) == (uint8_t)9) {
+                t33 = 6;
+            } else if ((uint8_t)(t35) == (uint8_t)10) {
+                t33 = 5;
+            } else if ((uint8_t)(t35) == (uint8_t)7) {
+                t33 = 4;
+            } else if ((uint8_t)(t35) == (uint8_t)8) {
+                t33 = 3;
+            } else if ((uint8_t)(t35) == (uint8_t)5) {
+                t33 = 2;
+            } else if ((uint8_t)(t35) == (uint8_t)11) {
+                t33 = 1;
             } else {
-                t37 = 0;
+                t33 = 0;
             }
-            goto L38;
+            goto L34;
         }
-        L38:;
-        if ((uint8_t)((uint8_t)((uint8_t)(t37)) > (uint8_t)(1))) goto L35;
+        L34:;
+        if ((uint8_t)((uint8_t)((uint8_t)(t33)) > (uint8_t)(1))) goto L31;
+        L32:;
+        if (!((uint8_t)((uint8_t)((uint8_t)(file_g.dv_profile_g)) == (uint8_t)(7)))) goto L30;
+        if ((uint8_t)((uint8_t)((uint8_t)(label_g.dv_profile_g)) == (uint8_t)(9))) goto L36;
+        if (!((uint8_t)((uint8_t)((uint8_t)(label_g.dv_profile_g)) == (uint8_t)(10)))) goto L30;
         L36:;
-        if (!((uint8_t)((uint8_t)((uint8_t)(file_g.dv_profile_g)) == (uint8_t)(7)))) goto L34;
-        if ((uint8_t)((uint8_t)((uint8_t)(label_g.dv_profile_g)) == (uint8_t)(9))) goto L40;
-        if (!((uint8_t)((uint8_t)((uint8_t)(label_g.dv_profile_g)) == (uint8_t)(10)))) goto L34;
-        L40:;
-        L35:;
+        L31:;
         {
             file_g.dv_profile_g = label_g.dv_profile_g;
         }
-        L34:;
+        L30:;
     }
-    if (!((uint8_t)(!((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)(hdr_g)) & (uint8_t)(16)))) == (uint8_t)(0))))) goto L41;
-    if (!((uint8_t)((uint8_t)((uint8_t)(file_g.dv_profile_g)) == (uint8_t)(0)))) goto L41;
-    if (!((uint8_t)((uint8_t)((uint8_t)(file_g.source_g)) == (uint8_t)(4)))) goto L41;
+    if (!((uint8_t)(!((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)(hdr_g)) & (uint8_t)(16)))) == (uint8_t)(0))))) goto L37;
+    if (!((uint8_t)((uint8_t)((uint8_t)(file_g.dv_profile_g)) == (uint8_t)(0)))) goto L37;
+    if (!((uint8_t)((uint8_t)((uint8_t)(file_g.source_g)) == (uint8_t)(4)))) goto L37;
     {
         file_g.dv_profile_g = 12;
     }
-    L41:;
-    t42 = file_g;
-    return t42;
-    GS_UNREACHABLE(gs_file0, 380);
-    t43 = (Release_g){0};
-    return t43;
+    L37:;
+    t38 = file_g;
+    return t38;
+    GS_UNREACHABLE(gs_file0, 448);
+    t39 = (Release_g){0};
+    return t39;
 }
 
-static Scored_g velvet_score_g(r_Release_g release_g, gs_u64 size_bytes_g, gs_u32 seeders_g, gs_u16 max_height_g, gs_u16 max_bitrate_g, uint8_t output_g, uint8_t flags_g) {
+static Scored_g velvet_score_g(r_Release_g release_g, gs_u64 size_bytes_g, gs_u32 seeders_g, gs_u32 duration_secs_g, gs_u16 max_height_g, gs_u16 max_bitrate_g, uint8_t output_g, uint8_t flags_g) {
     Scored_g t0;
     Scored_g result_g;
     gs_i32 t1;
@@ -4014,17 +4540,19 @@ static Scored_g velvet_score_g(r_Release_g release_g, gs_u64 size_bytes_g, gs_u3
     gs_i32 t18;
     gs_i32 t21;
     gs_i32 t22;
-    gs_u64 budget_g;
+    gs_u32 seconds_g;
+    gs_u64 bytes_per_mbps_g;
     gs_u64 t25;
+    gs_u64 bitrate_mbps_g;
     gs_u64 excess_g;
     gs_u64 t26;
     gs_i32 penalty_g;
-    Scored_g t38;
-    Scored_g t39;
+    Scored_g t40;
+    Scored_g t41;
     GS_MEMZERO(&t0, sizeof(t0));
     result_g = t0;
     if ((uint8_t)(!((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)(flags_g)) & (uint8_t)(16)))) == (uint8_t)(0)))) {
-        result_g.score_g = gs_add_i32(result_g.score_g, 1000, gs_file0, 421);
+        result_g.score_g = gs_add_i32(result_g.score_g, 1000, gs_file0, 491);
     }
     t1 = result_g.score_g;
     if ((uint8_t)((gs_u32)((gs_u32)(seeders_g)) > (gs_u32)(80))) {
@@ -4032,7 +4560,7 @@ static Scored_g velvet_score_g(r_Release_g release_g, gs_u64 size_bytes_g, gs_u3
     } else {
         t2 = seeders_g;
     }
-    result_g.score_g = gs_add_i32(t1, (gs_i32)GS_RANGE((int64_t)(t2), (-2147483647 - 1), 2147483647, "i32", gs_file0, 422), gs_file0, 422);
+    result_g.score_g = gs_add_i32(t1, (gs_i32)GS_RANGE((int64_t)(t2), (-2147483647 - 1), 2147483647, "i32", gs_file0, 492), gs_file0, 492);
     t3 = result_g.score_g;
     t5 = (*release_g).height_g;
     if ((gs_u16)(t5) == (gs_u16)2160) {
@@ -4046,11 +4574,11 @@ static Scored_g velvet_score_g(r_Release_g release_g, gs_u64 size_bytes_g, gs_u3
     } else {
         t4 = 0;
     }
-    result_g.score_g = gs_add_i32(t3, t4, gs_file0, 423);
+    result_g.score_g = gs_add_i32(t3, t4, gs_file0, 493);
     if (!((uint8_t)(!((gs_u16)((gs_u16)(max_height_g)) == (gs_u16)(0))))) goto L6;
     if (!((uint8_t)((gs_u16)((gs_u16)((*release_g).height_g)) > (gs_u16)(max_height_g)))) goto L6;
     {
-        result_g.score_g = gs_sub_i32(result_g.score_g, 1600, gs_file0, 426);
+        result_g.score_g = gs_sub_i32(result_g.score_g, 1600, gs_file0, 496);
     }
     L6:;
     if (!((uint8_t)((uint8_t)((uint8_t)((*release_g).codec_g)) == (uint8_t)(3)))) goto L9;
@@ -4060,7 +4588,7 @@ static Scored_g velvet_score_g(r_Release_g release_g, gs_u64 size_bytes_g, gs_u3
     if (!((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)(flags_g)) & (uint8_t)(1)))) == (uint8_t)(0)))) goto L7;
     L8:;
     {
-        result_g.score_g = gs_sub_i32(result_g.score_g, 1800, gs_file0, 429);
+        result_g.score_g = gs_sub_i32(result_g.score_g, 1800, gs_file0, 499);
     }
     L7:;
     uint8_t dolby_vision_g = (uint8_t)(!((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)((*release_g).hdr_g)) & (uint8_t)(16)))) == (uint8_t)(0)));
@@ -4099,12 +4627,12 @@ static Scored_g velvet_score_g(r_Release_g release_g, gs_u64 size_bytes_g, gs_u3
             } else {
                 t18 = -1800;
             }
-            result_g.score_g = gs_add_i32(t17, t18, gs_file0, 439);
+            result_g.score_g = gs_add_i32(t17, t18, gs_file0, 509);
         }
         goto L19;
         L16:;
         {
-            result_g.score_g = gs_add_i32(result_g.score_g, 110, gs_file0, 441);
+            result_g.score_g = gs_add_i32(result_g.score_g, 110, gs_file0, 511);
         }
         L19:;
     }
@@ -4112,16 +4640,16 @@ static Scored_g velvet_score_g(r_Release_g release_g, gs_u64 size_bytes_g, gs_u3
     L15:;
     {
         if (can_use_hdr10_g) {
-            result_g.score_g = gs_add_i32(result_g.score_g, 75, gs_file0, 444);
+            result_g.score_g = gs_add_i32(result_g.score_g, 75, gs_file0, 514);
         } else {
             if (dolby_vision_g) {
-                result_g.score_g = gs_sub_i32(result_g.score_g, 1800, gs_file0, 446);
+                result_g.score_g = gs_sub_i32(result_g.score_g, 1800, gs_file0, 516);
             } else {
                 if (hdr10_g) {
-                    result_g.score_g = gs_sub_i32(result_g.score_g, 120, gs_file0, 448);
+                    result_g.score_g = gs_sub_i32(result_g.score_g, 120, gs_file0, 518);
                 } else {
                     if ((uint8_t)((uint8_t)((uint8_t)((*release_g).hdr_g)) == (uint8_t)(2))) {
-                        result_g.score_g = gs_add_i32(result_g.score_g, 35, gs_file0, 450);
+                        result_g.score_g = gs_add_i32(result_g.score_g, 35, gs_file0, 520);
                     }
                 }
             }
@@ -4141,20 +4669,28 @@ static Scored_g velvet_score_g(r_Release_g release_g, gs_u64 size_bytes_g, gs_u3
     } else {
         t22 = 0;
     }
-    result_g.score_g = gs_add_i32(t21, t22, gs_file0, 453);
-    budget_g = gs_mul_u64((gs_u64)(900000000), max_bitrate_g);
+    result_g.score_g = gs_add_i32(t21, t22, gs_file0, 523);
+    if ((uint8_t)((gs_u32)((gs_u32)(duration_secs_g)) == (gs_u32)(0))) {
+        seconds_g = 7200;
+    } else {
+        seconds_g = duration_secs_g;
+    }
+    bytes_per_mbps_g = gs_mul_u64((gs_u64)((gs_u64)(seconds_g)), 125000);
     if (!((uint8_t)(!((gs_u16)((gs_u16)(max_bitrate_g)) == (gs_u16)(0))))) goto L24;
-    if (!((uint8_t)((gs_u64)((gs_u64)(size_bytes_g)) > (gs_u64)(budget_g)))) goto L24;
+    if (!((uint8_t)(!((gs_u64)((gs_u64)(size_bytes_g)) == (gs_u64)(0))))) goto L24;
     {
-        t25 = (gs_u64)(gs_sub_u64((gs_u64)(gs_sub_u64((gs_u64)(size_bytes_g), budget_g)), 1));
-        excess_g = gs_add_u64((gs_u64)(gs_div_u64(t25, 900000000, gs_file0, 462)), 1);
-        if ((uint8_t)((gs_u64)((gs_u64)(excess_g)) > (gs_u64)(100))) {
-            t26 = 100;
-        } else {
-            t26 = excess_g;
+        t25 = (gs_u64)(gs_sub_u64((gs_u64)(size_bytes_g), 1));
+        bitrate_mbps_g = gs_add_u64((gs_u64)(gs_div_u64(t25, bytes_per_mbps_g, gs_file0, 532)), 1);
+        if ((uint8_t)((gs_u64)((gs_u64)(bitrate_mbps_g)) > (gs_u64)(max_bitrate_g))) {
+            excess_g = gs_sub_u64((gs_u64)(bitrate_mbps_g), max_bitrate_g);
+            if ((uint8_t)((gs_u64)((gs_u64)(excess_g)) > (gs_u64)(100))) {
+                t26 = 100;
+            } else {
+                t26 = excess_g;
+            }
+            penalty_g = (gs_i32)GS_RANGE_U(t26, 2147483647ULL, "i32", gs_file0, 535);
+            result_g.score_g = gs_sub_i32(result_g.score_g, gs_add_i32((gs_i32)(100), gs_mul_i32((gs_i32)(penalty_g), 15, gs_file0, 536), gs_file0, 536), gs_file0, 536);
         }
-        penalty_g = (gs_i32)GS_RANGE_U(t26, 2147483647ULL, "i32", gs_file0, 463);
-        result_g.score_g = gs_sub_i32(result_g.score_g, gs_add_i32((gs_i32)(100), gs_mul_i32((gs_i32)(penalty_g), 15, gs_file0, 464), gs_file0, 464), gs_file0, 464);
     }
     L24:;
     uint8_t t27 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)((*release_g).audio_g)) == (uint8_t)(7)) != 0);
@@ -4173,77 +4709,91 @@ static Scored_g velvet_score_g(r_Release_g release_g, gs_u64 size_bytes_g, gs_u3
     uint8_t optical_native_g = t29;
     if ((uint8_t)((uint8_t)((uint8_t)(output_g)) == (uint8_t)(0))) {
         if (optical_native_g) {
-            result_g.score_g = gs_add_i32(result_g.score_g, 180, gs_file0, 471);
+            result_g.score_g = gs_add_i32(result_g.score_g, 180, gs_file0, 544);
             result_g.badge_g = 1;
         } else {
-            if ((uint8_t)((uint8_t)((uint8_t)((*release_g).audio_g)) == (uint8_t)(5))) {
-                result_g.score_g = gs_sub_i32(result_g.score_g, 40, gs_file0, 474);
-                result_g.badge_g = 2;
-            } else {
-                if (heavy_g) {
-                    result_g.score_g = gs_sub_i32(result_g.score_g, 220, gs_file0, 477);
-                    result_g.badge_g = 3;
+            if (!(heavy_g)) goto L30;
+            if (!((uint8_t)(!((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)((*release_g).flags_g)) & (uint8_t)(1)))) == (uint8_t)(0))))) goto L30;
+            {
+                result_g.score_g = gs_add_i32(result_g.score_g, 60, gs_file0, 547);
+                result_g.badge_g = 1;
+            }
+            goto L31;
+            L30:;
+            {
+                if ((uint8_t)((uint8_t)((uint8_t)((*release_g).audio_g)) == (uint8_t)(5))) {
+                    result_g.score_g = gs_sub_i32(result_g.score_g, 40, gs_file0, 550);
+                    result_g.badge_g = 2;
+                } else {
+                    if (heavy_g) {
+                        result_g.score_g = gs_sub_i32(result_g.score_g, 220, gs_file0, 553);
+                        result_g.badge_g = 3;
+                    }
                 }
             }
+            L31:;
         }
     } else {
         if ((uint8_t)((uint8_t)((uint8_t)(output_g)) == (uint8_t)(1))) {
             if (heavy_g) {
-                result_g.score_g = gs_add_i32(result_g.score_g, 180, gs_file0, 481);
+                result_g.score_g = gs_add_i32(result_g.score_g, 180, gs_file0, 557);
             } else {
                 if ((uint8_t)((uint8_t)((uint8_t)((*release_g).audio_g)) == (uint8_t)(5))) {
-                    result_g.score_g = gs_add_i32(result_g.score_g, 50, gs_file0, 482);
+                    result_g.score_g = gs_add_i32(result_g.score_g, 50, gs_file0, 558);
                 } else {
                     if (optical_native_g) {
-                        result_g.score_g = gs_add_i32(result_g.score_g, 30, gs_file0, 483);
+                        result_g.score_g = gs_add_i32(result_g.score_g, 30, gs_file0, 559);
                     }
                 }
             }
         } else {
             if ((uint8_t)((uint8_t)((uint8_t)(output_g)) == (uint8_t)(2))) {
-                uint8_t t30 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)((*release_g).audio_g)) == (uint8_t)(1)) != 0);
-                if (!t30) {
-                    t30 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)((*release_g).audio_g)) == (uint8_t)(2)) != 0);
+                uint8_t t32 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)((*release_g).audio_g)) == (uint8_t)(1)) != 0);
+                if (!t32) {
+                    t32 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)((*release_g).audio_g)) == (uint8_t)(2)) != 0);
                 }
-                uint8_t t31 = (uint8_t)(t30 != 0);
-                if (!t31) {
-                    t31 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)((*release_g).audio_g)) == (uint8_t)(3)) != 0);
+                uint8_t t33 = (uint8_t)(t32 != 0);
+                if (!t33) {
+                    t33 = (uint8_t)((uint8_t)((uint8_t)((uint8_t)((*release_g).audio_g)) == (uint8_t)(3)) != 0);
                 }
-                uint8_t stereo_friendly_g = t31;
-                if (!(stereo_friendly_g)) goto L32;
-                if (!((uint8_t)((uint8_t)((uint8_t)((*release_g).channels_g)) == (uint8_t)(2)))) goto L32;
+                uint8_t stereo_friendly_g = t33;
+                if (!(stereo_friendly_g)) goto L34;
+                if (!((uint8_t)((uint8_t)((uint8_t)((*release_g).channels_g)) == (uint8_t)(2)))) goto L34;
                 {
-                    result_g.score_g = gs_add_i32(result_g.score_g, 180, gs_file0, 486);
+                    result_g.score_g = gs_add_i32(result_g.score_g, 180, gs_file0, 562);
                 }
-                goto L33;
-                L32:;
+                goto L35;
+                L34:;
                 {
-                    if (!(stereo_friendly_g)) goto L34;
-                    if (!((uint8_t)((uint8_t)((uint8_t)((*release_g).channels_g)) == (uint8_t)(0)))) goto L34;
+                    if (!(stereo_friendly_g)) goto L36;
+                    if (!((uint8_t)((uint8_t)((uint8_t)((*release_g).channels_g)) == (uint8_t)(0)))) goto L36;
                     {
-                        result_g.score_g = gs_add_i32(result_g.score_g, 60, gs_file0, 487);
+                        result_g.score_g = gs_add_i32(result_g.score_g, 60, gs_file0, 563);
                     }
-                    goto L35;
-                    L34:;
+                    goto L37;
+                    L36:;
                     {
-                        if ((uint8_t)((uint8_t)((uint8_t)((*release_g).channels_g)) >= (uint8_t)(5))) goto L37;
-                        if (!(heavy_g)) goto L36;
-                        L37:;
+                        if ((uint8_t)((uint8_t)((uint8_t)((*release_g).channels_g)) >= (uint8_t)(5))) goto L39;
+                        if (!(heavy_g)) goto L38;
+                        L39:;
                         {
-                            result_g.score_g = gs_sub_i32(result_g.score_g, 80, gs_file0, 488);
+                            result_g.score_g = gs_sub_i32(result_g.score_g, 80, gs_file0, 564);
                         }
-                        L36:;
+                        L38:;
                     }
-                    L35:;
+                    L37:;
                 }
-                L33:;
+                L35:;
             }
         }
     }
-    t38 = result_g;
-    return t38;
-    GS_UNREACHABLE(gs_file0, 411);
-    t39 = (Scored_g){0};
-    return t39;
+    if ((uint8_t)(!((uint8_t)((uint8_t)((uint8_t)((uint8_t)((uint8_t)((*release_g).flags_g)) & (uint8_t)(2)))) == (uint8_t)(0)))) {
+        result_g.score_g = (-2147483647 - 1);
+    }
+    t40 = result_g;
+    return t40;
+    GS_UNREACHABLE(gs_file0, 480);
+    t41 = (Scored_g){0};
+    return t41;
 }
 

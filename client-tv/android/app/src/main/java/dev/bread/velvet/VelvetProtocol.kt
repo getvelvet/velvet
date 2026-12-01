@@ -178,6 +178,7 @@ sealed interface EngineCommand {
         val autoPlayNext: Boolean = true,
         val reducedMotion: Boolean,
         val skipSegments: SkipSegmentsMode = SkipSegmentsMode.ASK,
+        val matchFrameRate: Boolean? = null,
     ) : EngineCommand
     data class LoadPlaybackSeason(val mediaId: String, val season: Int) : EngineCommand
     data class PlayNextEpisode(
@@ -324,6 +325,7 @@ sealed interface EngineCommand {
                     autoPlayNext = o.optBoolean("auto_play_next", true),
                     reducedMotion = o.optBoolean("reduced_motion", false),
                     skipSegments = SkipSegmentsMode.fromWire(o.str("skip_segments")),
+                    matchFrameRate = if (o.has("match_frame_rate")) o.optBoolean("match_frame_rate") else null,
                 )
                 "load_playback_season" -> {
                     val id = o.str("media_id")?.takeIf { it.isNotEmpty() }
@@ -868,6 +870,8 @@ object StreamPayloads {
         val picked = ArrayList<JSONObject>(maxFallbacks)
         for (candidate in candidates) {
             if (picked.size >= maxFallbacks) break
+            // The Goose ranker reserves this score for stereoscopic prints.
+            if (candidate.optInt("score") == Int.MIN_VALUE) continue
             val id = candidate.str("id") ?: continue
             val url = directUrlKey(candidate)
             if (id in seenIds || (url != null && url in seenUrls) || isDuplicateHash(candidate)) {

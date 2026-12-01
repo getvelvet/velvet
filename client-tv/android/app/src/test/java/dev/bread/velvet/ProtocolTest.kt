@@ -270,6 +270,8 @@ class ProtocolTest {
         )
         val candidates = listOf(
             primary,
+            // Stereoscopic prints remain selectable manually, but do not consume a fallback slot.
+            JSONObject("""{"id":"stereo","score":-2147483648}"""),
             // Same torrent hash + debrid provider from another scraper (with file_idx): must be skipped.
             JSONObject("""{"id":"torrentio:aaaa:0","info_hash":"AAAA","file_idx":0,"debrid_provider":"premiumize"}"""),
             // Unique torrent hash #2.
@@ -302,5 +304,18 @@ class ProtocolTest {
         )
         val packPicked = StreamPayloads.selectAutoPlayFallbacks(packPrimary, packCandidates, maxFallbacks = 3)
         assertEquals(listOf("torrentio:pack:2"), packPicked.map { it.getString("id") })
+    }
+
+    @Test
+    fun matchFrameRateReadsExplicitValuesAndPreservesLegacySettingsCommands() {
+        assertEquals(false, PlaybackSettings().matchFrameRate)
+        val command = """{"cmd":"set_playback_settings"}"""
+        val legacy = EngineCommand.parse(command) as EngineCommand.SetPlaybackSettings
+        assertNull(legacy.matchFrameRate)
+        for (enabled in listOf(false, true)) {
+            val json = JSONObject(command).put("match_frame_rate", enabled)
+            val parsed = EngineCommand.parse(json.toString()) as EngineCommand.SetPlaybackSettings
+            assertEquals(enabled, parsed.matchFrameRate)
+        }
     }
 }
