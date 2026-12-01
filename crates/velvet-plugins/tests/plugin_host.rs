@@ -243,8 +243,13 @@ async fn loads_every_real_moonbit_component() {
         };
         assert_eq!(p.roles, expected, "roles for {}", p.id);
         assert!(p.path.exists());
-        // The shipping debrid plugins implement velvet:provider@0.2.0.
-        let (version, abi) = if expected == ["debrid"] { ("0.2.0", "0.2") } else { ("0.1.0", "0.1") };
+        // The shipping debrid plugins implement velvet:provider@0.2.0. TMDb stays on the
+        // frozen 0.1 ABI; its 0.2.0 component version marks Studios / Networks shelf support.
+        let (version, abi) = match p.id.as_str() {
+            _ if expected == ["debrid"] => ("0.2.0", "0.2"),
+            "tmdb" => ("0.2.0", "0.1"),
+            _ => ("0.1.0", "0.1"),
+        };
         assert_eq!((p.version.as_str(), p.abi.as_str()), (version, abi), "version for {}", p.id);
     }
     assert!(mock.requests().is_empty(), "loading must not touch the network");
@@ -511,7 +516,7 @@ async fn tmdb_studio_and_network_shelves_send_curated_discover_unions() {
         "/3/discover/tv" => Reply::json(json!({"page": 1, "results": [
             {"id": 1396, "name": "Breaking Bad", "first_air_date": "2008-01-20", "overview": "Chemistry.",
              "genre_ids": [18, 80], "original_language": "en", "poster_path": "/bb.jpg"},
-            // Untagged Japanese anime: the network backstop keeps it in Anime.
+            // Japanese anime is passed through: the Brain filters the final page.
             {"id": 37854, "name": "One Piece", "first_air_date": "1999-10-20", "overview": "Pirates.",
              "genre_ids": [16, 10759], "original_language": "ja", "poster_path": "/op.jpg"}
         ]})),
@@ -524,7 +529,8 @@ async fn tmdb_studio_and_network_shelves_send_curated_discover_unions() {
     assert_eq!(films.len(), 1);
     assert_eq!(films[0].id, "movie:545611");
     let shows = host.fetch_feed("network:tv:4|332|3|100", 1).await.unwrap();
-    assert_eq!(shows.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["series:1396"]);
+    assert_eq!(shows.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["series:1396", "anime:37854"]);
+    assert_eq!(shows[1].kind, MediaKind::Anime);
 
     let reqs = mock.requests();
     let studio = reqs.iter().find(|r| r.url.path() == "/3/discover/movie").unwrap();

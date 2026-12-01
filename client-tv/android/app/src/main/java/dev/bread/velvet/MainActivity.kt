@@ -172,6 +172,8 @@ class MainActivity :
     private val inFlightHistoryRemovals = LinkedHashMap<String, String>()
     private val recentSelfRemovals = HashMap<String, Long>()
     private var discoveryLoaded = false
+    /** The last base `/api/v1/discovery` body applied to the engine (reconnect revalidation compares it). */
+    private var baseDiscoveryRaw: String? = null
 
     private data class ResolvedSourceSet(
         val resolveId: Long,
@@ -1003,7 +1005,12 @@ class MainActivity :
             if (gen != catalogDiscoveryGeneration) return@fetchDiscovery
             result.onSuccess { (raw, catalog) ->
                 val baseCategories = catalog.optJSONArray("categories") ?: return@onSuccess
+                // A reconnect re-checks the catalog (TMDb may have been added or removed, which
+                // decides the Studios / Networks tabs) but leaves an unchanged one alone, so the
+                // promoted tabs never flicker or refetch.
+                if (discoveryLoaded && raw == baseDiscoveryRaw) return@onSuccess
                 discoveryLoaded = true
+                baseDiscoveryRaw = raw
                 engine?.setDiscoveryJson(raw)
                 // Additive anime-native discovery catalog: merges This Season, real Genres,
                 // Studios, and Films when the Brain exposes `/api/v1/anime/discovery`.
@@ -1838,7 +1845,8 @@ class MainActivity :
         if (preferences().getBoolean(PREF_BRAIN_REPIN, false)) {
             preferences().edit().remove(PREF_BRAIN_REPIN).apply()
         }
-        if (!discoveryLoaded) loadDiscovery()
+        // Every verified (re)connect revalidates; loadDiscovery() applies only a changed catalog.
+        loadDiscovery()
     }
 
     override fun onEnrollmentRequired(fingerprint: String) {

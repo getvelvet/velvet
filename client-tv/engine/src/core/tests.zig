@@ -5603,3 +5603,41 @@ test "Back climbs one tier at a time on Movies Studios (A24) and Series Networks
     app.onDpad(.back);
     try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
 }
+
+fn drainHas(app: *state.AppState, needle: []const u8) bool {
+    var found = false;
+    while (app.popCommand()) |c| {
+        if (std.mem.indexOf(u8, c, needle) != null) found = true;
+        app.allocator.free(c);
+    }
+    return found;
+}
+
+test "discovery that promotes Studios while Details is open reloads the shelf on Back" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    app.onDpad(.up);
+    app.onDpad(.right);
+    app.onDpad(.right); // Popular, before any discovery
+    const popular = try feedJson(alloc, "popular_movies", 1, false, 300, 12, "movie");
+    defer alloc.free(popular);
+    try app.setFeedJson(popular, false);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    app.onDpad(.long_select); // Details over Browse
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    drainCmds(&app);
+
+    try app.setDiscoveryJson(STUDIOS_NETWORKS_DISCOVERY);
+    try std.testing.expect(!drainHas(&app, "load_feed")); // nothing loads under Details
+    try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try std.testing.expectEqualStrings("Studios", app.tabLabel(app.tab));
+    try std.testing.expect(drainHas(&app, "\"feed\":\"studio:movie:41077\""));
+    // Consumed once: the next Details round-trip doesn't reload again.
+    try std.testing.expect(!app.browse_feed_stale);
+}

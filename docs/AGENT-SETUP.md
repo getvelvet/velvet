@@ -537,7 +537,7 @@ For non-blocking agent shells, pair `velvet-brain auth <provider> --no-wait --js
   "needs_setup": false,
   "ranker": "goose-c",
   "plugins": [
-    { "id": "tmdb", "name": "TMDb", "version": "0.1.0", "roles": ["catalog"] }
+    { "id": "tmdb", "name": "TMDb", "version": "0.2.0", "roles": ["catalog"] }
   ],
   "slots": [
     { "slot": "tmdb",       "configured": true,  "status": "ok" },

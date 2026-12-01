@@ -336,13 +336,23 @@ def check_discovery_catalog_parity() -> None:
     state_zig = (ROOT / "client-tv/engine/src/core/state.zig").read_text(encoding="utf-8")
     rs_block = re.search(r"fn build_discovery_catalog\(\)[^{]*\{(.*?)DiscoveryCatalog \{ categories", series_rs, re.S)
     assert rs_block, "build_discovery_catalog not found in series.rs"
-    rs_cats = re.findall(r'cat\("([^"]+)",\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]+)"\)', rs_block.group(1))
     zig_block = re.search(r"const BUILTIN_CATEGORIES = \[_\]BuiltinCategory\{(.*?)\n\};", state_zig, re.S)
     assert zig_block, "BUILTIN_CATEGORIES not found in state.zig"
+    # Only active rows count: a commented-out row must read as drift, not as a match.
+    rs_body = strip_comments(rs_block.group(1))
+    zig_body = strip_comments(zig_block.group(1))
+    rs_cats = re.findall(r'\bcat\("([^"]+)",\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]+)"\)', rs_body)
     zig_cats = re.findall(
         r'\.id = "([^"]+)",\s*\.label = "([^"]+)",\s*\.group = "([^"]+)",\s*\.section = "([^"]+)"',
-        zig_block.group(1),
+        zig_body,
     )
+    # Every row the parser can see must parse: a reformatted row can't silently drop out.
+    rs_rows = len(re.findall(r"\bcat\(", rs_body))
+    zig_rows = len(re.findall(r"\.\{\s*\.id\s*=", zig_body))
+    if rs_rows != len(rs_cats) or zig_rows != len(zig_cats):
+        raise AssertionError(
+            f"Unparsed discovery catalog rows: series.rs {len(rs_cats)}/{rs_rows}, state.zig {len(zig_cats)}/{zig_rows}"
+        )
     if not rs_cats or rs_cats != zig_cats:
         only_rs = [c for c in rs_cats if c not in zig_cats]
         only_zig = [c for c in zig_cats if c not in rs_cats]

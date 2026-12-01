@@ -146,10 +146,16 @@ pub fn served_discovery_catalog(tmdb_catalog: bool) -> &'static DiscoveryCatalog
 
 /// True for a `studio:` / `network:` key that is not one of the catalog's
 /// shelves. Only curated keys are served, so a client can neither mint
-/// arbitrary TMDb discover queries nor grow the feed cache with them.
+/// arbitrary TMDb discover queries nor grow the feed cache with them. A
+/// plugin-routed key (`tmdb/studio:…`, which the plugin host would hand
+/// straight to TMDb) is never a catalog shelf, so it is refused too.
 pub fn is_unknown_shelf_feed(feed: &str) -> bool {
-    is_shelf_feed(feed)
-        && !discovery_catalog()
+    let name = feed.rsplit('/').next().unwrap_or(feed);
+    if !is_shelf_feed(name) {
+        return false;
+    }
+    name.len() != feed.len()
+        || !discovery_catalog()
             .categories
             .iter()
             .any(|c| c.id == feed && is_tmdb_only_group(&c.group))
@@ -157,6 +163,34 @@ pub fn is_unknown_shelf_feed(feed: &str) -> bool {
 
 fn is_shelf_feed(feed: &str) -> bool {
     feed.starts_with("studio:") || feed.starts_with("network:")
+}
+
+/// Network shelves never carry anime: a title Velvet opens on the Anime spine
+/// lives in the Anime section. Filtered here, on the final merged rows, rather
+/// than in the plugin: `has_more` is decided from TMDb's unfiltered page, and
+/// detail enrichment or a previously hydrated catalog row can still turn a
+/// discover result into Anime.
+fn keeps_anime_off_shelf(feed: &str) -> bool {
+    feed.starts_with("network:")
+}
+
+/// Oldest TMDb catalog component that answers `studio:` / `network:` feeds.
+const TMDB_SHELVES_MIN_VERSION: (u64, u64, u64) = (0, 2, 0);
+
+/// True when the TMDb catalog can serve Studios / Networks: loaded, keyed and
+/// new enough. An older component would answer every cold shelf with an error.
+pub fn tmdb_serves_shelves(plugins: &velvet_plugins::PluginHost) -> bool {
+    plugins.has_catalog("tmdb")
+        && plugins
+            .loaded_plugins()
+            .iter()
+            .any(|p| p.id == "tmdb" && version_at_least(&p.version, TMDB_SHELVES_MIN_VERSION))
+}
+
+fn version_at_least(version: &str, min: (u64, u64, u64)) -> bool {
+    let nums: Vec<u64> = version.split('.').map_while(|part| part.trim().parse().ok()).collect();
+    let at = |i: usize| nums.get(i).copied().unwrap_or(0);
+    !nums.is_empty() && (at(0), at(1), at(2)) >= min
 }
 
 fn feed_page_ttl_secs(feed: &str) -> u64 {
@@ -468,8 +502,13 @@ async fn build_feed_page(
             crate::anime_enrich::clear_uncovered_legacy_work_ids(state, &mut items).await;
         }
     }
+    if keeps_anime_off_shelf(feed) {
+        items.retain(|item| item.kind != MediaKind::Anime);
+    }
     let page_data = Arc::new(CachedFeedPage { has_more, items });
-    if !page_data.items.is_empty()
+    // An empty answer is normally not cached (a flaky upstream must not blank a
+    // warm page), but a shelf page TMDb confirms is gone replaces the stale copy.
+    if (!page_data.items.is_empty() || is_shelf_feed(feed))
         && let Ok(raw) = serde_json::to_string(&*page_data)
         && state.db.kv_set(cache_key, &raw).await.is_ok()
     {
@@ -2009,15 +2048,38 @@ mod tests {
             "network:tv:49%7C3186",
             "studio:",
             "network:",
+            // Plugin-routed keys would reach TMDb directly: never a catalog shelf.
+            "tmdb/studio:movie:41077",
+            "tmdb/studio:movie:999999",
+            "trakt/network:tv:213",
+            "x/tmdb/network:tv:49|3186",
         ] {
             assert!(is_unknown_shelf_feed(bad), "{bad}");
         }
+        assert!(!is_unknown_shelf_feed("tmdb/trending_movies"));
         for ok in ["studio:movie:41077", "network:tv:4|332|3|100", "genre:movie:53", "popular_tv", "lens:studio:569"] {
             assert!(!is_unknown_shelf_feed(ok), "{ok}");
         }
         assert_eq!(feed_page_ttl_secs("studio:movie:41077"), SHELF_FEED_TTL_SECS);
         assert_eq!(feed_page_ttl_secs("network:tv:213"), SHELF_FEED_TTL_SECS);
         assert_eq!(feed_page_ttl_secs("trending_movies"), FEED_PAGE_TTL_SECS);
+    }
+
+    #[test]
+    fn shelf_support_needs_a_tmdb_component_at_least_0_2_0() {
+        for (v, ok) in [
+            ("0.2.0", true),
+            ("0.2.1", true),
+            ("0.10.0", true),
+            ("1.0", true),
+            ("0.2.0-beta", true),
+            ("0.1.0", false),
+            ("0.1.9", false),
+            ("", false),
+            ("x", false),
+        ] {
+            assert_eq!(version_at_least(v, TMDB_SHELVES_MIN_VERSION), ok, "{v}");
+        }
     }
 
     #[tokio::test]

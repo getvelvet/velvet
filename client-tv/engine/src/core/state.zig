@@ -753,6 +753,8 @@ pub const AppState = struct {
     trending_strip_idx: usize = 0,
     /// Strip selection for a promoted Popular tab (Movies `Studios`, Series `Networks`, Anime `Studios`).
     popular_strip_idx: usize = 0,
+    /// Discovery changed the Browse feed key while Details / Seasons covered it: reload on return.
+    browse_feed_stale: bool = false,
 
     // Detail & Trailer sheet
     detail_item: ?types.MediaItem = null,
@@ -1356,16 +1358,15 @@ pub const AppState = struct {
         self.list_idx = @min(self.list_idx, self.categoryCount(.lists) -| 1);
         self.trending_strip_idx = @min(self.trending_strip_idx, self.categoryCount(.trending) -| 1);
         self.popular_strip_idx = @min(self.popular_strip_idx, self.categoryCount(.popular) -| 1);
-        if (self.screen_mode == .browse and self.section.isBrowsable()) {
-            self.ensureValidBrowseFocus();
-            // When a tab promotion (Anime This Season / Studios, Movies Studios, Series Networks)
-            // arrives or leaves asynchronously after mount, refresh the active feed if its key changed.
-            if (self.tab == .trending or self.tab == .popular) {
-                var new_key_buf: [96]u8 = undefined;
-                const new_key = self.desiredFeedKey(&new_key_buf);
-                if (new_key.len > 0 and !std.mem.eql(u8, old_key_copy[0..old_key_len], new_key)) {
-                    self.requestFeed(1, false);
-                }
+        if (self.screen_mode == .browse and self.section.isBrowsable()) self.ensureValidBrowseFocus();
+        // When a tab promotion (Anime This Season / Studios, Movies Studios, Series Networks)
+        // arrives or leaves asynchronously after mount, refresh the active feed if its key changed:
+        // now on Browse, or on the way back when Details / Seasons covers it.
+        if (self.section.isBrowsable() and (self.tab == .trending or self.tab == .popular)) {
+            var new_key_buf: [96]u8 = undefined;
+            const new_key = self.desiredFeedKey(&new_key_buf);
+            if (new_key.len > 0 and !std.mem.eql(u8, old_key_copy[0..old_key_len], new_key)) {
+                if (self.screen_mode == .browse) self.requestFeed(1, false) else self.browse_feed_stale = true;
             }
         }
     }
@@ -3673,6 +3674,7 @@ pub const AppState = struct {
 
     fn changeSection(self: *AppState, next: types.Section) void {
         self.stopTrailerIfActive();
+        self.browse_feed_stale = false;
         self.section = next;
         self.focused_item_idx = 0;
         self.genre_idx = 0;
@@ -4769,6 +4771,7 @@ pub const AppState = struct {
         self.focus_zone = self.detail_return_zone;
         self.clampSelection();
         self.ensureValidBrowseFocus();
+        self.reloadStaleBrowseFeed();
         if (self.history_needs_refresh_on_detail_close and self.tab == .history and self.section.isBrowsable()) {
             self.history_needs_refresh_on_detail_close = false;
             self.requestFeed(1, false);
@@ -4961,10 +4964,18 @@ pub const AppState = struct {
         } else {
             self.screen_mode = .browse;
             self.focus_zone = self.series_return_zone;
+            self.reloadStaleBrowseFeed();
         }
         self.clampSelection();
         self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
+    }
+
+    /// Back on Browse after discovery re-keyed the promoted tab underneath Details / Seasons.
+    fn reloadStaleBrowseFeed(self: *AppState) void {
+        if (!self.browse_feed_stale) return;
+        self.browse_feed_stale = false;
+        self.retryFeedIfMissing();
     }
 
     fn seriesMatches(self: *const AppState, media_id: []const u8, tmdb: u64, request_id: ?[]const u8) bool {

@@ -26,7 +26,8 @@ pub fn meta() -> @types.PluginMeta {
   {
     id: "tmdb",
     name: "TMDb",
-    version: "0.1.0",
+    // 0.2.0: studio:/network: shelf feeds (the Brain advertises them only from 0.2.0).
+    version: "0.2.0",
     roles: ["catalog", "metadata"],
     allowed_hosts: ["api.themoviedb.org"],
   }
@@ -342,10 +343,10 @@ fn studio_path(union : String, p : UInt) -> String {
 
 ///|
 /// Network shelves keep scripted, animated and documentary series: Kids, News,
-/// Reality, Soap and Talk are excluded. Japanese anime is dropped after parsing
-/// (see `fetch_feed`), not with TMDb's "anime" keyword, which also tags
-/// English-language series Velvet files under Series (Cyberpunk: Edgerunners,
-/// Blood of Zeus, Lazarus, Star Wars: Visions).
+/// Reality, Soap and Talk are excluded. The Brain drops Japanese anime from the
+/// final page (so `has_more` still sees TMDb's full page); TMDb's "anime"
+/// keyword is not used because it also tags English-language series Velvet
+/// files under Series (Cyberpunk: Edgerunners, Blood of Zeus, Lazarus).
 fn network_path(union : String, p : UInt) -> String {
   "/discover/tv?with_networks=\{union}&without_genres=10762%7C10763%7C10764%7C10766%7C10767&vote_count.gte=100&sort_by=popularity.desc&page=\{p}"
 }
@@ -472,19 +473,10 @@ pub fn fetch_feed(
     Ok(b) => b
     Err(e) => return Err(e)
   }
-  // Network shelves never carry anime: a title Velvet opens on the Anime spine
-  // (Animation + Japanese, the same rule that sets kind ANIME) lives in Anime.
-  // At most 3 of 20 per page across every 2026-12 network shelf, so pages stay
-  // above the Brain's 15-item `has_more` floor.
-  let skip_anime = feed.has_prefix("network:")
   let items : Array[@types.CatalogItem] = []
   for r in @common.get_arr(body, "results") {
     match parse_item(r, media, anime) {
-      Some(it) =>
-        match it.kind {
-          ANIME if skip_anime => ()
-          _ => items.push(it)
-        }
+      Some(it) => items.push(it)
       None => ()
     }
   }

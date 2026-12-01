@@ -4500,6 +4500,10 @@ mod tests {
             "studio:movie:41077%26api_key%3Dx",
             "network:tv:49%7C3186%7C1",
             "network:tv:49",
+            // An encoded slash stays in the one path parameter; the plugin host
+            // would route `tmdb/<feed>` straight to TMDb.
+            "tmdb%2Fstudio:movie:999999",
+            "tmdb%2Fstudio:movie:41077",
         ] {
             let res = client.get(format!("{base}/api/v1/feed/{path}?page=1")).send().await.unwrap();
             assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{path}");

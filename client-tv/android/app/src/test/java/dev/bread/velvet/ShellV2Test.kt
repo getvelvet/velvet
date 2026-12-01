@@ -14,6 +14,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -32,6 +33,7 @@ class ShellV2Test {
     private val server = MockWebServer()
     private val identity = TestBrainIdentity()
     private val requests = CopyOnWriteArrayList<Pair<String, String>>()
+    @Volatile private var discoveryBody = """{"categories":[]}"""
 
     @Before
     fun startBrain() {
@@ -44,7 +46,7 @@ class ShellV2Test {
                 }
                 requests += "${request.method} $path" to request.body.readUtf8()
                 val body = when (path) {
-                    "/api/v1/discovery" -> """{"categories":[]}"""
+                    "/api/v1/discovery" -> discoveryBody
                     "/api/v1/series/105248" -> SERIES
                     "/api/v1/feed/genre:movie:53?page=2" -> FEED
                     "/api/v1/streams/resolve" -> """{"candidates":[]}"""
@@ -91,6 +93,29 @@ class ShellV2Test {
         repeat(12) {
             shadowOf(Looper.getMainLooper()).idle()
             Thread.sleep(10)
+        }
+    }
+
+    @Test
+    fun aVerifiedReconnectRevalidatesDiscoveryAndAppliesOnlyAChangedCatalog() {
+        val activity = boot().get()
+        settle()
+        fun count(request: String) = requests.count { it.first == request }
+        val discovery = count("GET /api/v1/discovery")
+        val anime = count("GET /api/v1/anime/discovery")
+        assertTrue("first load merges the anime catalog", anime >= 1)
+
+        // Same catalog on reconnect: re-checked, but nothing is re-applied or re-merged.
+        activity.onBrainVerified()
+        await("revalidation") { count("GET /api/v1/discovery") == discovery + 1 }
+        settle()
+        assertEquals(anime, count("GET /api/v1/anime/discovery"))
+
+        // TMDb was configured meanwhile: the catalog now carries Studios, so it is applied.
+        discoveryBody = """{"categories":[{"id":"studio:movie:41077","label":"A24","group":"studio","section":"movies"}]}"""
+        activity.onBrainVerified()
+        await("changed catalog applied") {
+            count("GET /api/v1/discovery") == discovery + 2 && count("GET /api/v1/anime/discovery") == anime + 1
         }
     }
 

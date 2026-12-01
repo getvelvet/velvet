@@ -62,8 +62,8 @@ async fn run(state: &BrainState, params: LensParams) -> Response {
 /// The legacy `GET /api/v1/discovery` catalog: static, except that the
 /// Studios / Networks shelves only ship when TMDb can actually serve them.
 fn legacy_catalog(state: &BrainState) -> Response {
-    let tmdb = state.plugins.has_catalog("tmdb");
-    Json(crate::series::served_discovery_catalog(tmdb)).into_response()
+    let shelves = crate::series::tmdb_serves_shelves(&state.plugins);
+    Json(crate::series::served_discovery_catalog(shelves)).into_response()
 }
 
 pub async fn discovery_get(
