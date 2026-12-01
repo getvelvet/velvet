@@ -1645,6 +1645,22 @@ struct FanOut<T> {
 /// Convert and dedupe scraper outcomes (in order: first provider wins the
 /// attribution; later duplicates only fill in seeders/size/cached/filename).
 fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostContext>]) -> ScrapeResult {
+    // Every distinct credential value, lowercased once per merge (the
+    // snapshots are usually the same `Arc`).
+    let mut folded: Vec<String> = Vec::new();
+    let mut seen_ctx: Vec<&Arc<HostContext>> = Vec::new();
+    for ctx in secrets {
+        if seen_ctx.iter().any(|s| Arc::ptr_eq(s, ctx)) {
+            continue;
+        }
+        seen_ctx.push(ctx);
+        for v in &ctx.secret_values {
+            let v = String::from_utf8_lossy(v).to_ascii_lowercase();
+            if !folded.contains(&v) {
+                folded.push(v);
+            }
+        }
+    }
     let mut out: Vec<StreamCandidate> = Vec::new();
     // Hash -> (found by a TMDb-numbered route, found by any other route).
     let mut numbering: HashMap<String, (bool, bool)> = HashMap::new();
@@ -1677,17 +1693,12 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
             let reveals = |s: Option<&str>| {
                 s.is_some_and(|s| secrets.iter().any(|ctx| ctx.secret_matcher.contains(s.as_bytes())))
             };
-            // A hash is stored lowercased: it must not be a case-folded
-            // spelling of (part of) a credential either.
+            // A hash is stored lowercased: a valid one must not be a
+            // case-folded spelling of (part of) a credential either. (An
+            // invalid hash never reaches a candidate and is not compared.)
             let hash_folds_a_secret = scraped.raw.info_hash.as_deref().is_some_and(|h| {
                 let h = h.trim().to_ascii_lowercase();
-                !h.is_empty()
-                    && secrets.iter().any(|ctx| {
-                        ctx.secret_values.iter().any(|v| {
-                            let v = String::from_utf8_lossy(v).to_ascii_lowercase();
-                            v.contains(&h) || (v.len() >= 8 && h.contains(&v))
-                        })
-                    })
+                is_valid_info_hash(&h) && folded.iter().any(|v| v.contains(&h) || (v.len() >= 8 && h.contains(v.as_str())))
             });
             if reveals(scraped.raw.info_hash.as_deref())
                 || hash_folds_a_secret

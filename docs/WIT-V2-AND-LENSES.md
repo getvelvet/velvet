@@ -895,6 +895,7 @@ Sol's delta re-check of `2500387` confirmed the playback-rotation P0 and the can
 
 - **Marks follow the torrent, and the newest note wins eviction.** Marks are keyed by the canonical hash (hex and base32 spellings of one torrent share a mark, so an IMDb-numbered find under either spelling clears it), and noting a mark again makes it the most recent (least-recently-noted eviction, stale queue entries skipped lazily and compacted).
 - **Smaller fixes.** Playback re-checks the target and scrubs the filename against one final snapshot (after the pre-cache check against the admitted and current ones); the raw hash cap applies after trimming; the mark update uses a binary search over the producer's sorted list.
+- **Neon's round 6** approved `2500387` (task-local observer isolated per call and covering both ABIs). Its two P2s: the case-folded credential check now compares only a valid info hash (an invalid one never becomes a candidate, so it cannot cause a false drop), and the distinct credential values are lowercased once per merge, with repeated snapshots of one context skipped.
 
 ## Finding map (final re-check, round 6 delta)
 
@@ -904,6 +905,8 @@ Sol's delta re-check of `2500387` confirmed the playback-rotation P0 and the can
 | Sol RC6 P2 two playback snapshots | Rev. 13 |
 | Sol RC6 P2 raw hash cap before trim | Rev. 13 |
 | Sol RC6 P2 quadratic mark update | Rev. 13 |
+| Neon RC6 P2 case-folded check on invalid hashes | Rev. 13 (gated on a valid info hash) |
+| Neon RC6 P2 per-candidate secret folding | Rev. 13 (folded once per merge; contexts deduplicated) |
 
 ## Measurements
 
