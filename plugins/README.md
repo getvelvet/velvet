@@ -10,6 +10,9 @@ one of two ABIs: the frozen [`wit/velvet-provider.wit`](../wit/velvet-provider.w
 | --- | --- | --- |
 | `tmdb` | `catalog-plugin` | Trending and popular movies, TV, and anime; search; artwork; and `details:<movie\|tv>:<id>` enrichment (IMDb id, runtime, certification, clearlogo, trailer key) |
 | `trakt` | `catalog-plugin` | Trending and popular movies, shows, and anime (public API) |
+| `anilist` | `evidence-plugin` @0.2.0 | Zero-key AniList GraphQL anime catalog (`seasonal:<y>:<s>`, `airing`, `trending`, `popular`, `films`, `ova`, `genre:<slug>`, `tag:<slug>`, batch `ids:...`), franchise relations, credits, airing schedules, and spoiler-flagged tags |
+| `seadex` | `scraper-plugin` @0.2.0 | Zero-key SeaDex (`seadex.moe`) PocketBase curated anime release lookup by AniList ID; drops private/redacted hashes and emits `curation-hint` (`seadex:best\|alt[;dual]`) |
+| `nyaa` | `scraper-plugin` @0.2.0 | Zero-key Nyaa (`nyaa.si`) RSS search (`c=1_2`) with zero-DTD XML parsing, bounded 2-query episode + batch lookup, and release-group / `size_scope` extraction |
 | `torrentio` | `scraper-plugin` | Torrentio Stremio addon (`torrentio.strem.fun`) |
 | `comet` | `scraper-plugin` | Comet Stremio addon in torrent-only mode |
 | `torz` | `scraper-plugin` | StremThru Torz Stremio addon (P2P store; MediaFusion uses the same format) |

@@ -145,7 +145,7 @@ fn season_slug(season: AnimeSeason) -> &'static str {
 
 /// Latin-safe display title helper: Velvet's TV font atlas covers Basic Latin
 /// + Latin-1 + Latin Extended-A (`U+0020..=U+017F`). Prefer English, then
-/// Romaji, then any Latin-displayable title, falling back to `canonical_title`.
+///   Romaji, then any Latin-displayable title, falling back to `canonical_title`.
 pub fn is_latin_atlas_safe(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -1007,7 +1007,7 @@ pub async fn fetch_work_detail(
         title_by_work.insert(wid, disp_title.clone());
         let sched = state.db.work_schedule(wid).await.ok().flatten();
         if let Some(ref s) = sched {
-            schedule_by_work.insert(wid, s.clone());
+            schedule_by_work.insert(wid, *s);
         }
         let w_aliases = state.db.get_aliases_for_work(wid).await.unwrap_or_default();
         let w_al = w_aliases

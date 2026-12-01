@@ -35,6 +35,7 @@ pub(crate) struct AnimeCoordinates {
 /// Resolve native anime coordinates from an explicit Foundation 1 `work_id` or
 /// `al:<anilist_id>` (zero TMDb/IMDb required). Falls back to `anime_coordinates`
 /// via TMDb when neither native identifier is supplied.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn anime_coordinates_native(
     db: &VelvetDb,
     work_id: Option<i64>,

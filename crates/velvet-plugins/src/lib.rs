@@ -1783,10 +1783,10 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
                     if existing.filename.is_none() {
                         existing.filename = candidate.filename;
                     }
-                    if existing.release_group.is_none() || plugin_id == "seadex" {
-                        if let Some(g) = candidate.release_group {
-                            existing.release_group = Some(g);
-                        }
+                    if (existing.release_group.is_none() || plugin_id == "seadex")
+                        && let Some(g) = candidate.release_group
+                    {
+                        existing.release_group = Some(g);
                     }
                 }
                 None => {
