@@ -274,9 +274,17 @@ interface evidence-provider {
         cast,
     }
 
+    /// A work named by ids, narrowed by kind and span when one external id
+    /// covers several works (one TMDb show -> several anime cours).
+    record work-ref {
+        ids: external-ids,
+        kind: option<entity-kind>,
+        span: option<alias-span>,
+    }
+
     record credit-assertion {
         /// The work being credited.
-        subject: external-ids,
+        subject: work-ref,
         role: credit-role,
         /// Provider-scoped stable id of the person or studio, e.g.
         /// `anilist:staff:95269`, `tmdb:company:3`.
@@ -301,10 +309,9 @@ interface evidence-provider {
     }
 
     record relation-assertion {
-        subject: external-ids,
+        subject: work-ref,
         kind: relation-kind,
-        target: external-ids,
-        target-kind: option<entity-kind>,
+        target: work-ref,
         target-title: option<string>,
     }
 
@@ -486,11 +493,12 @@ interface debrid-provider {
     }
 
     /// `file-idx` is ALWAYS the 0-based position in the torrent (Stremio
-    /// `fileIdx`, Velvet `release_facts.file_idx`). `provider-file-id` is the
-    /// provider's own opaque id for the file (Real-Debrid: its 1-based file
-    /// id; Premiumize: the in-torrent path).
+    /// `fileIdx`, Velvet `release_facts.file_idx`), and `none` when the
+    /// provider cannot establish torrent order (Premiumize).
+    /// `provider-file-id` is the provider's own opaque id for the file
+    /// (Real-Debrid: its 1-based file id; Premiumize: the in-torrent path).
     record inventory-file {
-        file-idx: u32,
+        file-idx: option<u32>,
         file-path: string,
         byte-length: u64,
         provider-file-id: option<string>,
@@ -512,13 +520,22 @@ interface debrid-provider {
         file-idx-hint: option<u32>,
     }
 
+    /// One exact file. At least one of `file-idx` / `provider-file-id` is
+    /// set; the selected file must match every field that is set, so a
+    /// known `byte-length` cross-checks the identity independently.
+    record exact-file {
+        file-idx: option<u32>,
+        provider-file-id: option<string>,
+        byte-length: option<u64>,
+    }
+
     variant file-selector {
         /// Exactly this video file (e.g. a pinned print). Fails with
-        /// `no-matching-file` when absent or not a video, or `unsupported`
-        /// when the provider cannot prove torrent order.
-        file-idx(u32),
-        /// Exactly this provider file id (from `inspect`). Same failures.
-        provider-file-id(string),
+        /// `no-matching-file` when absent, not a video, or not matching every
+        /// set field; `unsupported` when `file-idx` is set and the provider
+        /// cannot establish torrent order. The host re-checks the identity
+        /// the plugin reports.
+        exact(exact-file),
         /// The best video file for an episode.
         episode(episode-hint),
         /// The largest video file, honouring an optional `fileIdx` hint.
@@ -526,7 +543,7 @@ interface debrid-provider {
     }
 
     record selected-file {
-        file-idx: u32,
+        file-idx: option<u32>,
         provider-file-id: option<string>,
         filename: string,
         byte-length: u64,

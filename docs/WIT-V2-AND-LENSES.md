@@ -1,6 +1,6 @@
 # Foundation 3B: WIT v2, addon `idPrefixes`, and Declarative Lenses
 
-Status: **design, revision 2.** This revision answers the Coding Triad's first design review: GPT-6.2 Sol's REJECT with 13 P0s, and Gemini 4 Neon's APPROVE-WITH-CHANGES with 7 P0s and 7 P1s. Where the reviewers disagreed, the stricter answer won, and the reason is given inline. The finding map at the end traces every finding to the section that resolves it. Sign-offs and measurements are appended once the work is implemented.
+Status: **design, revision 3.** Revision 2 answered the Coding Triad's first design review (GPT-6.2 Sol: REJECT, 13 P0s; Gemini 4 Neon: APPROVE-WITH-CHANGES, 7 P0 / 7 P1). Revision 3 folds in the second round (Sol: REJECT on refinements; Neon: APPROVE-WITH-CHANGES, "no further full round once the surgical fixes land"). Where the reviewers disagreed, the stricter answer won, and the reason is given inline. The two finding maps at the end trace every finding to its resolution. Sign-offs and measurements are appended once the work is implemented.
 
 Foundation 3B adds three things without breaking anything that ships today:
 
@@ -16,7 +16,7 @@ Foundation 3B adds three things without breaking anything that ships today:
    - **Trust boundary:** upstream APIs are trusted not to return credentials in transformed form, and the plugin directory (brain-owned, operator-installed) is trusted for plugin identity.
    - **v2 is stricter:** a v2 plugin may only use the credential slot whose name equals its own plugin id (see A2).
 3. **No speculative account mutation.** v2 `check-cache`, `inspect`, and `account-hashes` run in a **read-only call mode** fixed at `Store` creation, before instantiation. Every credentialed request must be `GET` or `HEAD`, carry no body, and match an **exact** read-only route pattern with validated segments and query keys. Only `resolve` may mutate, and the brain only calls it for a real play. v2 never auto-follows redirects: every hop is a new, fully authorized, metered request.
-4. **The sandbox is bounded at lift time, not after.** Every guest call runs with a per-call Wasmtime **hostcall-lift fuel**, `Store::set_hostcall_fuel`, which charges host allocation for every lifted string and list, including export results. The limits are v2 4 MiB and v1 16 MiB (down from Wasmtime's 128 MiB default). The other limits are unchanged:
+4. **The sandbox is bounded at lift time, not after.** Every v2 guest call runs with a per-call Wasmtime **hostcall-lift allowance**, `Store::set_hostcall_fuel(4 MiB)`. Wasmtime copies it into every `LiftContext`, including export results, and charges each lifted list (native element size) and string (encoded guest bytes) *before* allocating. v1 stores keep Wasmtime's 128 MiB default, so no v1 call that lifts today starts trapping. The 4 MiB figure is an allowance, not a measured peak: host and guest peaks are measured separately (Verification). The other limits are unchanged:
    - one memory (128 MiB), table and instance caps, and epoch preemption;
    - a 64-fetch budget (v1), and per-op allowances in v2;
    - caps on every nested collection.
@@ -68,6 +68,7 @@ Foundation 3B adds three things without breaking anything that ships today:
 | `Mutating(allowance)` | `resolve` | allowlist + SSRF | slot routes (v2 table) |
 | `Standard` | evidence, scrape | allowlist + SSRF, 64 fetches | slot routes (v2 table) |
 
+- **Read-only covers every request.** In `ReadOnly` mode every request, credentialed or not, must be `GET` / `HEAD` with no body. Query keys **and values** are validated (counts, bounded repeats, info-hash syntax).
 - **Exact route patterns.** v2 route tables use `RouteMatch::{Exact, Prefix, Pattern}` with segment validators. `GET /rest/1.0/torrents` is **Exact**, so it no longer opens the subtree. `READ_ONLY_ROUTES` (v2 only):
   - `realdebrid`:
     - `GET /rest/1.0/torrents` (query keys ⊆ `page, limit`)
@@ -78,6 +79,8 @@ Foundation 3B adds three things without breaking anything that ships today:
   - `torbox`: `GET /v1/api/torrents/checkcached`, `GET /v1/api/torrents/mylist`.
   - `alldebrid`: `GET /v4/magnet/status`, `GET /v4/user`.
 - **Premiumize `directdl` is excluded from read-only.** Neon would allow it for `inspect`, but the stricter view wins: Premiumize documents it as link generation, so read-only stays GET-only. Premiumize therefore advertises **no** `inspect`.
+- **Premiumize cache checks stay on GET.** Premiumize documents `POST /api/cache/check`. The stock plugins have used its `GET` form in production since launch, with `items[]` in the query, which is the evidence for keeping read-only calls GET-only rather than parsing request bodies host-side.
+- **Short secrets are refused.** A v2 credential shorter than 8 bytes is refused, because echo redaction only covers secrets of 4 bytes or more.
 - **New v2-only routes.** The v2 credential tables add `GET /rest/1.0/torrents` (Exact). v1 tables are unchanged.
 
 ### A3. Allowances, metering, typed failures (Foundation 2 budget)
@@ -93,7 +96,9 @@ Foundation 3B adds three things without breaking anything that ships today:
 
 - **The one `http.rs` edit.** `resolve_debrid_budgeted` charges `resolve_allowance(provider)` instead of the literal `5.0`.
 - **`CallMeter`.** Atomic counters survive traps and cancellation: requests by op, `refused`, `not_modified`. They come back with every outcome (`DebridCacheCheck.meters`, `DebridResolveOutcome.meter`) and are logged at debug.
-- **Refunds.** Oracle-driven calls refund unused allowance through a new `BudgetPermit::refund(tokens)`. It's clamped to `burst`, wakes waiters, and ignores non-finite or non-positive values. A play resolve doesn't refund, because its permit lives in `http.rs`. That's a documented over-charge of at most one allowance per play.
+- **Refunds.** Oracle-driven calls settle through a one-shot `BudgetPermit::settle(used)`. It consumes the permit and refunds `reserved - used` only to the provider buckets that permit charged. Clamped to `burst` and woken waiters, it can't mint tokens or refund twice. A play resolve doesn't settle, because its permit lives in `http.rs`. That's a documented over-charge of at most one allowance per play.
+- **One dispatch is one network attempt.** The v2 reqwest client disables both redirects and automatic protocol-NACK retries (`reqwest::retry::never()`). A real-socket test proves a same-origin `302` comes back to the guest unfollowed.
+- **Play-path `Retry-After`.** The host remembers the last typed `retry_after` per provider (`PluginHost::retry_after_hint`). `resolve_debrid_budgeted` penalizes for that duration (default 30 s). That's the second, and last, one-line `http.rs` edit.
 - **`DebridFailure`** = `NotCached | NoMatchingFile | RateLimited { retry_after: Option<Duration> } | AuthFailed | Unsupported | Upstream(String) | Host(String)`.
   - `retry_after` is clamped to 1..=600 s.
   - `Upstream` is capped at 512 bytes and redacted.
@@ -110,7 +115,9 @@ Foundation 3B adds three things without breaking anything that ships today:
 
 ### A4. Cache truth and account inventory (kept separate)
 
-- **Durable misses need authority.** `CacheAnswer::Unavailable` is persisted (30 min) **only** from an authoritative, successful, cardinality-checked answer about that specific hash. In practice:
+- **Durable misses need authority.** `CacheAnswer::Unavailable` is persisted (30 min) **only** from an authoritative, successful, cardinality-checked answer about that specific hash.
+  - **The rule:** any v2 provider's typed `unavailable` is persisted, because the ABI defines it as definitive. A legacy v1 `false` maps to `unknown` and is never persisted.
+  - **What the shipped plugins emit:**
   - **Real-Debrid never emits `unavailable`.** `instantAvailability` is gone from RD's public API, so empty variants and disabled answers are `unknown`.
   - **Premiumize** `/api/cache/check` `status=success` with `response.len() == chunk.len()` gives `false` → `unavailable`. Missing or malformed gives `unknown`.
   - `Pending` and `Unknown` are never stored. Newest-wins and `invalidate_ready`'s tombstone are unchanged, and a later `ready` supersedes a negative.
@@ -119,6 +126,7 @@ Foundation 3B adds three things without breaking anything that ships today:
   - **Bound to `PluginHost::credential_generation()`.** It's dropped when that changes, and a refresh flight publishes only if the generation it started under is still current.
   - **Positive-only.** Absence proves nothing. Entries answer only "ready in this account on provider P".
   - **Capped** at 50,000 hashes per provider. Hashes are canonicalized: base32 → hex, lowercase.
+- **Expiry.** Every entry records the sweep that last saw it. Pages accumulate into a staging set that is swapped in only when a sweep completes, so torrents that vanished from the account are retired. A failed play (`NotCached`, `NoMatchingFile` on an exact selector, an `invalidate_ready`) evicts that `(provider, hash)` from the snapshot and from the host's account-ref map. `account-ref` values are capped at 128 bytes of printable ASCII.
 - **Refresh.** Stale-while-revalidate:
   - **Off the foreground path.** A refresh is triggered from `check_cached` when the snapshot is older than 10 min, spawned on a detached task, single-flight per provider, **never awaited**.
   - **Bounded.** Background priority, at most 3 pages per tick. A continuation cursor carries across ticks until the account has been covered, then the cycle restarts.
@@ -129,11 +137,13 @@ Foundation 3B adds three things without breaking anything that ships today:
 
 ### A5. File identity
 
-- **`file-idx` is always 0-based torrent order (normative in the WIT).** `provider-file-id` is the provider's native opaque id:
-  - **RD:** the decimal 1-based file id, with `idx = id.checked_sub(1)`.
-  - **Premiumize:** the in-torrent path. Premiumize can't prove array position is torrent order, so an **exact `file-idx` selector returns `unsupported`** there, and only `provider-file-id` (path) is exact.
-- **Exact selectors** (`file-idx`, `provider-file-id`) must hit a video file (`is_video`) or fail with `no-matching-file`. They never fall back to heuristics.
-- **The host verifies returned identity.** For an exact selector it checks `resolved.file.file-idx` / `provider-file-id` against the request, and a mismatch is an error that's never played.
+- **`file-idx` is `option<u32>` and, when present, always 0-based torrent order (normative in the WIT).** `provider-file-id` is the provider's native opaque id:
+  - **RD:** `file-idx = id - 1`. That's the mapping Velvet has always used for Torrentio's `fileIdx` against RD file ids, and it's empirical, not documented by RD. `provider-file-id` is the decimal RD file id.
+  - **Premiumize:** `file-idx = none`, because array position isn't proven to be torrent order. `provider-file-id` is the in-torrent path. An exact selector with a `file-idx` is `unsupported` there.
+- **Exact selection.** It's `exact(exact-file { file-idx?, provider-file-id?, byte-length? })`, with at least one id set. The plugin must pick the video file matching **every** set field, or fail with `no-matching-file`, and it never falls back to heuristics. A known `byte-length` (3A's pinned prints carry it) cross-checks the identity independently of any provider index mapping.
+- **The host verifies returned identity.** For an exact selector, every set field must equal what the plugin reports in `selected-file`. A mismatch is an error that's never played.
+- **The account-ref fast path is verified in the plugin.** RD checks that the referenced torrent's hash is the requested one, and that the selected file is among the torrent's selected files with its own link, before unrestricting.
+- **Expiry in the memo.** `ResolvedPlayback.expires_at_epoch` is honoured: `ResolveMemo` reuses a result for at most `min(120 s, expiry − 60 s)`.
 - **Bounded inventory.** `torrent-inventory` carries `complete: bool`, so partial views (one availability variant, a host cap of 2,048 files) are flagged.
 - **The memo key in `http.rs` is unchanged.** It already includes `file_idx`, `season`, and `episode`, which is the full heuristic selector, and the memo is cleared on credential change. Exact selectors are only reachable through `resolve_debrid_on`, which has no fallback.
 - **The anime retry chain in `http.rs` is pre-existing and heuristic-only.** It's kept as-is, outside 3B's scope, and the wording in A3 keeps it working.
@@ -142,7 +152,7 @@ Foundation 3B adds three things without breaking anything that ships today:
 
 - **One export.** A component must export exactly **one** `velvet:provider/*-provider@{0.1.x|0.2.x}` interface, or it's rejected.
 - **Same-version imports.** Its `velvet:provider/*` imports must all come from that export's version, so a component can't import both `http@0.1.0` and `http@0.2.0`.
-- **Duplicate ids:** the higher ABI wins. Within one ABI, the first by sorted filename wins, and the others are skipped with a warning.
+- **Duplicate ids:** only components that finished initialization (`meta` and capability probes) compete. The higher ABI wins. Within one ABI, the first by sorted filename wins, and the others are skipped with a warning.
 - **Linker.** One linker registers `http` and `types` for each version exactly once.
 - **Capability probes.** `capabilities()` and `accepted-keys()` are called once at load in the `Init` store and cached on `LoadedPlugin`.
 
@@ -150,6 +160,8 @@ Foundation 3B adds three things without breaking anything that ships today:
 
 - **A host-side handle store, not a signed payload.** Cursors are bounded at 4,096 entries, TTL 30 min, with LRU eviction. A handle is `ec_<32 hex>` from `getrandom`.
 - **What an entry binds:** `{ abi, plugin id, component digest (SHA-256 prefix), credential generation, op, sha256(canonical op args, page excluded), guest cursor }`.
+- **ETags are bound too.** Evidence `etag` validators go back to callers as handles from the same store (kind `et_`), with the same binding, so a caller can never hand a guest an arbitrary validator.
+- **Generation and credentials are one snapshot.** Each `Store` captures the credentials and the credential generation together, and a publication under a stale generation is dropped.
   - **Verification** checks every binding, so a cursor from `search("Naruto")` can't continue `search("Bleach")`. Failures are a fixed `cursor expired or does not match this request` error.
   - **Reuse.** Handles stay usable until expiry, so retrying a page works.
   - **Visibility.** Clients never see guest or upstream tokens.
@@ -506,6 +518,70 @@ Studio, person, tag-rank, and format lenses are arbitrary parameters on any pres
 | Neon P2-16: `StringOrSeq`, `?`, cascade | C1, C7, C2 |
 | Neon P2-17: staging, budgets, refunds | A10, A3 |
 | Sol P2: legacy discovery pin through the router | Inv. 6, C7 |
+
+## Revision 3 amendments (design re-check round 2)
+
+These supersede earlier text where they conflict.
+
+**Part B.**
+- **Clauses, never unions.** A resource keeps `Vec<ResourceRule>` (at most 16), each one `(types, prefixes)` after top-level inheritance. A `(type, id)` candidate matches only if **one** rule accepts both, so `[{movie, tt}, {anime, kitsu:}]` never admits `(anime, tt…)`.
+- **Long-form omission.** A long-form entry with no `idPrefixes` anywhere means "unrestricted" upstream. Velvet deliberately narrows it to `["tt"]`.
+- **Refresh triggers.** Ordinary configured scrapes and subtitle lookups trigger the shared detached refresh when an entry is stale, under the same publication guard as probes.
+- **Subtitle-only addons are valid.** `probe_manifest` accepts manifests offering `stream` **or** `subtitles`. Scrapes skip addons without a stream resource, and subtitle lookups skip addons without a subtitles resource.
+- **Subtitle failures are distinguishable.** `fetch_addon_subtitle` keeps an expired, unknown, or changed ticket (→ 404) apart from a fetch failure (→ 502).
+- **Subtitle fetches.** File fetches send `accept: */*` and go through `send_capped(2 MiB)` and the existing normalizer.
+- **Subtitle caches.** Addon-backed subtitle caches are invalidated when addons change. OpenSubtitles and addon searches fail independently.
+- **Coordinates:**
+  - `resolve_work` uses `movie` for movies and `tv` otherwise;
+  - `relative_episode` = `relative_unit`, else the request episode when the alias has no span, or a season-only span matching the season;
+  - an episode request never emits a bare anime id;
+  - a target alias with its own span is mapped into that numbering, and skipped when the span doesn't cover the episode;
+  - candidate types try `series`, then `anime`, for episodes, and `movie`, then `anime`, for anime films.
+
+**Part C.**
+- **Raw hits are capped before dedupe.** Raw index hits are capped per pinned driver branch *before* grouping or dedupe, and the driver reuses that bounded set.
+- **Walk chunks are debited up front.** Each chunk counts against the visit budget before it's fetched.
+- **Hydration is per-work bounded.** Tags are capped per work, never an unbounded `IN`.
+- **Tests count rows.** Tests assert rows visited, not only plan text.
+- **The cursor freezes traversal choices.** It carries the effective sort and any resolved defaults (the season and season year), and continuation uses them. A `relevance` continuation whose driver no longer fits is a fixed 400: `cursor is stale; restart the lens`.
+- **`total_estimate`:**
+  - driver plan: the filtered count without the cursor predicate, so it's stable across pages;
+  - walk plan: only when it's the first page and `!has_more`;
+  - otherwise: `None`.
+- **`media_id`.**
+  - **Candidate:** an un-spanned confirmed TMDb alias, by the **alias** kind (`movie` → `movie:N` even in the anime domain; `tv` → `anime:N` / `series:N` by domain); else the legacy key rewrite.
+  - **Emission:** only when `catalog_items` holds exactly that id, so the detail route can serve it offline too.
+- **Evidence import:**
+  - **Atomic.** A work and its aliases are created atomically, and tag replacement is atomic, through small additive `pub(crate)` helpers appended to Foundation 1's `impl VelvetDb`.
+  - **Span-aware.** Identity resolves through `resolve_work` (`Resolution::Ambiguous` → skip), and credits and relations name works through `work-ref { ids, kind, span }`.
+  - **Tags are replaced only when the evidence carries tags.**
+  - **Legacy-owned works keep their identity fields but gain empty metadata.**
+- **Smaller fixes:**
+  - tag slugs are `[a-z0-9_-]{1,64}`;
+  - `season` requires `season_year`, but not the reverse;
+  - the studio driver is `DISTINCT`;
+  - partial-index predicates are repeated explicitly;
+  - `relevance` is available whenever any driver fits and positive tags exist.
+
+## Finding map (design review round 2)
+
+| Finding | Resolution |
+| :--- | :--- |
+| Sol R2 P0-1 / Neon R2 P0-1: unknown torrent order | A5 (`option<u32>`, `exact-file` with `byte-length`, host re-check, verified account-ref fast path) |
+| Sol R2 P0-2: v1 lift ceiling | Inv. 4 (v1 keeps 128 MiB) |
+| Sol R2 P0-3: allowance as a transport invariant; one-shot refunds | A3 (`retry::never`, `settle`) |
+| Sol R2 P0-4: Premiumize cache-check route | A2 (GET kept, citing production evidence; body parsing deliberately avoided) |
+| Sol R2 P0-5: SQL input caps before dedupe | Rev. 3, Part C |
+| Sol R2 P0-6 / Neon R2 P1-6: atomic, span-aware import | Rev. 3, Part C; WIT `work-ref` |
+| Sol R2 P1-7 / Neon R2 P1-5: frozen cursor choices; `total_estimate` | Rev. 3, Part C |
+| Sol R2 P1-8 / Neon R2 P2-2: clause matching; refresh triggers | Rev. 3, Part B |
+| Sol R2 P1-9 / Neon R2 P1-2: account expiry and ref eviction | A4 |
+| Sol R2 P1-10 / Neon R2 P0-2: truthful `media_id` | Rev. 3, Part C |
+| Sol R2 round-1 partials: read-only for all requests, query values, short secrets, validator binding, durable-negative rule, memo expiry, duplicate eligibility, play-path `Retry-After` | A2, A3, A4, A5, A6, A7 |
+| Neon R2 P1-1: v2 no-redirect transport split | A3 (`send_no_redirect` on a dedicated client + real-socket test) |
+| Neon R2 P1-3: subtitle-only addons, 404 vs 502, cache invalidation | Rev. 3, Part B |
+| Neon R2 P1-4: coordinates, movie kind, type pairs | Rev. 3, Part B |
+| Neon R2 P2-1 / P2-3 / P2-4: slug regex, DISTINCT, partial predicates, refund caps, page validation | Rev. 3, Part C; A3; A7 |
 
 ## Triad sign-offs and measurements
 
