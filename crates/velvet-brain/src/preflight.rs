@@ -556,6 +556,49 @@ pub fn facts_row(info_hash: &str, file_key: i64, report: &ProbeReport) -> Releas
     }
 }
 
+/// Combine a retry's facts with an earlier row: verified fields survive, and
+/// the retry fills what the earlier probe could not read.
+pub fn merge_facts(old: ReleaseFactsRow, fresh: ReleaseFactsRow) -> ReleaseFactsRow {
+    let fresh_tracks = fresh.evidence & EVIDENCE_TRACKS_COMPLETE != 0;
+    let old_tracks = old.evidence & EVIDENCE_TRACKS_COMPLETE != 0;
+    let keep_old_tracks = old_tracks && !fresh_tracks;
+    ReleaseFactsRow {
+        duration_ms: fresh.duration_ms.or(old.duration_ms),
+        vcodec: fresh.vcodec.or(old.vcodec),
+        width: fresh.width.or(old.width),
+        height: fresh.height.or(old.height),
+        bit_depth: fresh.bit_depth.or(old.bit_depth),
+        fps_num: fresh.fps_num.or(old.fps_num),
+        fps_den: fresh.fps_den.or(old.fps_den),
+        hdr: fresh.hdr.or(old.hdr),
+        dv_profile: fresh.dv_profile.or(old.dv_profile),
+        dv_bl_compat: fresh.dv_bl_compat.or(old.dv_bl_compat),
+        dv_has_el: fresh.dv_has_el || old.dv_has_el,
+        has_cues: if fresh.has_cues == CuesState::Unknown.as_db() {
+            old.has_cues
+        } else {
+            fresh.has_cues
+        },
+        has_font_attachments: fresh.has_font_attachments || old.has_font_attachments,
+        attachment_bytes: fresh.attachment_bytes.max(old.attachment_bytes),
+        has_ordered_chapters: fresh.has_ordered_chapters || old.has_ordered_chapters,
+        os_file_hash: fresh.os_file_hash.or(old.os_file_hash),
+        size_bytes: fresh.size_bytes.or(old.size_bytes),
+        audio_tracks_json: if keep_old_tracks {
+            old.audio_tracks_json
+        } else {
+            fresh.audio_tracks_json
+        },
+        sub_tracks_json: if keep_old_tracks {
+            old.sub_tracks_json
+        } else {
+            fresh.sub_tracks_json
+        },
+        evidence: fresh.evidence | old.evidence,
+        ..fresh
+    }
+}
+
 /// The viewer's languages for one resolve, as two-letter codes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackLanguages {
@@ -630,7 +673,13 @@ pub fn truth_from_facts(
             AudioMode::Original | AudioMode::Sub => original.into_iter().collect(),
         }
     } else {
-        langs.audio.as_deref().into_iter().chain(original).collect()
+        // The TV's order (SettingsConfig.kt): a chosen language, then English;
+        // "Original" means the work's original language.
+        match langs.audio.as_deref() {
+            Some(chosen) if chosen != "en" => vec![chosen, "en"],
+            Some(chosen) => vec![chosen],
+            None => original.into_iter().collect(),
+        }
     };
 
     let mut truth = ContainerTruth {
@@ -1005,20 +1054,33 @@ impl PreflightService {
             // Settled means every read the probe makes succeeded: the track
             // inventory, the Cues lookup and (for files of 128 KiB or more)
             // the OpenSubtitles tail. Anything less is retried after an hour.
-            let settled = match db.release_facts(std::slice::from_ref(&key)).await {
-                Ok(rows) => rows.get(&key).is_some_and(|row| {
+            let existing = db
+                .release_facts(std::slice::from_ref(&key))
+                .await
+                .map(|mut rows| rows.remove(&key));
+            let settled = match &existing {
+                Ok(Some(row)) => {
                     let hash_due = row.size_bytes.is_some_and(|s| s >= OS_HASH_MIN_SIZE as i64);
+                    // Only Matroska has a Cues lookup to complete.
+                    let cues_done =
+                        row.container != "mkv" || row.has_cues != CuesState::Unknown.as_db();
                     let complete = row.evidence & EVIDENCE_TRACKS_COMPLETE != 0
-                        && row.has_cues != CuesState::Unknown.as_db()
+                        && cues_done
                         && (row.os_file_hash.is_some() || !hash_due);
                     complete || Utc::now() - row.probed_at < chrono::Duration::hours(1)
-                }),
+                }
+                Ok(None) => false,
                 Err(_) => true,
             };
             if !settled {
                 match service.prober.probe(&url, &headers).await {
                     Ok(report) => {
-                        let row = facts_row(&key.0, key.1, &report);
+                        let fresh = facts_row(&key.0, key.1, &report);
+                        // A retry fills gaps; it never erases what a fuller probe verified.
+                        let row = match existing {
+                            Ok(Some(old)) => merge_facts(old, fresh),
+                            _ => fresh,
+                        };
                         tracing::debug!(
                             container = row.container,
                             windows = report.windows,

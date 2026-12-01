@@ -749,36 +749,53 @@ async fn resolve_debrid_budgeted(
         Some(id) => vec![id.to_string()],
         None => state.plugins.debrid_provider_ids(),
     };
-    let names: Vec<&str> = providers.iter().map(String::as_str).collect();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-    // A Real-Debrid resolve is about five upstream calls.
-    let _permit = state
-        .preflight
-        .budget
-        .acquire(&names, crate::preflight::budget::Priority::Interactive, 5.0, deadline)
-        .await
-        .map_err(|err| format!("{BUDGET_ERROR_PREFIX}{err}"))?;
-    let result = state
-        .plugins
-        .resolve_debrid(debrid, info_hash, file_idx, season, episode)
-        .await
-        .map_err(|err| format!("{err:#}"));
-    if let Err(err) = &result {
-        // The plugin host joins per-provider failures as `id: message; ...`:
-        // cool down only the providers whose own failure names a rate limit.
-        for provider in &providers {
-            let own = err
-                .split("; ")
-                .map(|part| part.trim_start_matches("debrid resolve failed: "))
-                .any(|part| part.starts_with(&format!("{provider}:")) && is_rate_limited(part));
-            let only = providers.len() == 1 && is_rate_limited(err);
-            if own || only {
-                state.preflight.budget.penalize(provider, RATE_LIMIT_COOLDOWN);
+    if providers.is_empty() {
+        return state
+            .plugins
+            .resolve_debrid(debrid, info_hash, file_idx, season, episode)
+            .await
+            .map_err(|err| format!("{err:#}"));
+    }
+    // Each provider is tried in load order under its own budget, so a provider
+    // cooling down after a 429 is skipped quickly instead of holding the play.
+    let total = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut errors = Vec::new();
+    for provider in &providers {
+        let wait = (tokio::time::Instant::now() + PROVIDER_BUDGET_WAIT).min(total);
+        // A Real-Debrid resolve is about five upstream calls.
+        let permit = match state
+            .preflight
+            .budget
+            .acquire(&[provider.as_str()], crate::preflight::budget::Priority::Interactive, 5.0, wait)
+            .await
+        {
+            Ok(permit) => permit,
+            Err(err) => {
+                errors.push(format!("{provider}: {BUDGET_ERROR_PREFIX}{err}"));
+                continue;
+            }
+        };
+        let result = state
+            .plugins
+            .resolve_debrid(Some(provider), info_hash, file_idx, season, episode)
+            .await;
+        drop(permit);
+        match result {
+            Ok(playback) => return Ok(playback),
+            Err(err) => {
+                let message = format!("{err:#}");
+                if is_rate_limited(&message) {
+                    state.preflight.budget.penalize(provider, RATE_LIMIT_COOLDOWN);
+                }
+                errors.push(format!("{provider}: {message}"));
             }
         }
     }
-    result
+    Err(errors.join("; "))
 }
+
+/// How long one provider's budget may delay a play before the next is tried.
+const PROVIDER_BUDGET_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 const BUDGET_ERROR_PREFIX: &str = "debrid budget: ";
 const RATE_LIMIT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
@@ -788,15 +805,19 @@ fn is_rate_limited(err: &str) -> bool {
     lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
 }
 
-/// Only a real provider answer about this hash may clear its cache truth:
-/// never a budget wait, a rate limit, or a pack with no matching episode.
-fn invalidates_cache_truth(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    !err.starts_with(BUDGET_ERROR_PREFIX)
-        && !err.contains("no file matches")
-        && !is_rate_limited(err)
-        && !lower.contains("timed out")
-        && !lower.contains("timeout")
+/// Providers whose own failure is a definitive "not cached" answer. Budget
+/// waits, rate limits, timeouts, server errors and missing episodes never
+/// clear cache truth.
+fn definitive_misses(err: &str, providers: &[String]) -> Vec<String> {
+    providers
+        .iter()
+        .filter(|provider| {
+            let prefix = format!("{provider}: ");
+            err.split("; ")
+                .any(|part| part.starts_with(&prefix) && part.to_ascii_lowercase().contains("not cached"))
+        })
+        .cloned()
+        .collect()
 }
 
 /// A request a reverse proxy forwarded: its socket peer is the proxy, not the TV.
@@ -978,11 +999,12 @@ async fn play_stream(
         Ok(playback) => playback,
         Err(err) => {
             // A stale `ready` answer must not keep auto-playing a dead print.
-            if invalidates_cache_truth(&err) {
+            let missed = definitive_misses(&err, &providers);
+            if !missed.is_empty() {
                 let db = state.db.clone();
                 let hash = info_hash.clone();
                 tokio::spawn(async move {
-                    crate::preflight::oracle::invalidate_ready(&db, &providers, &hash, resolve_started).await;
+                    crate::preflight::oracle::invalidate_ready(&db, &missed, &hash, resolve_started).await;
                 });
             }
             return Err(api_error(StatusCode::BAD_GATEWAY, err));
@@ -3393,6 +3415,17 @@ mod tests {
             [StatusCode::SWITCHING_PROTOCOLS, StatusCode::UNAUTHORIZED]
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_a_providers_own_not_cached_answer_clears_its_cache_truth() {
+        let providers = vec!["realdebrid".to_string(), "premiumize".to_string()];
+        let err = "realdebrid: real-debrid: torrent is not cached (status: magnet_error); \
+                   premiumize: request timed out after 20000 ms";
+        assert_eq!(definitive_misses(err, &providers), ["realdebrid"]);
+        assert!(definitive_misses("realdebrid: HTTP 503", &providers).is_empty());
+        assert!(definitive_misses("premiumize: debrid budget: debrid budget wait timed out", &providers).is_empty());
+        assert!(is_rate_limited("HTTP 429 Too Many Requests"));
     }
 
     #[tokio::test]

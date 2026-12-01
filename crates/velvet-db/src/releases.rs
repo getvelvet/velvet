@@ -176,7 +176,9 @@ fn upsert_cache_sql(rows: usize) -> String {
         "INSERT INTO debrid_cache_state ({CACHE_COLS}) VALUES {values} \
          ON CONFLICT(provider_id, info_hash) DO UPDATE SET \
              state = excluded.state, observed_at = excluded.observed_at, expires_at = excluded.expires_at \
-         WHERE excluded.observed_at >= debrid_cache_state.observed_at"
+         WHERE excluded.observed_at > debrid_cache_state.observed_at \
+            OR (excluded.observed_at = debrid_cache_state.observed_at \
+                AND debrid_cache_state.state != 'unknown')"
     )
 }
 

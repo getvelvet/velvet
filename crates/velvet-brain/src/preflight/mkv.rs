@@ -473,7 +473,13 @@ fn parse_seekhead(
             ID_CHAPTERS => _ = index.chapters.get_or_insert(at),
             ID_ATTACHMENTS => _ = index.attachments.get_or_insert(at),
             ID_CUES => index.cues = true,
-            ID_SEEKHEAD if at != self_pos => _ = nested.get_or_insert(at),
+            ID_SEEKHEAD if at != self_pos => {
+                // Only one nested SeekHead is followed; a second target is skipped.
+                if nested.is_some_and(|first| first != at) {
+                    clean = false;
+                }
+                _ = nested.get_or_insert(at);
+            }
             _ => {}
         }
     }

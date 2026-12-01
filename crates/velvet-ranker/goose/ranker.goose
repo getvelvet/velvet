@@ -752,6 +752,8 @@ struct Truth {
     lossless_channels: u8,
     // M_* codecs that have an eligible stereo (or mono) track.
     stereo_mask:      u16,
+    // Most channels per codec: 4 bits each, indexed by the M_* bit position.
+    codec_channels:   u64,
 }
 
 struct Caps {
@@ -786,6 +788,7 @@ struct ScoreV2 {
 struct Sound {
     mask:        u16,
     stereo_mask: u16,
+    codec_channels: u64,
     native_ch:   u8,
     best_ch:     u8,
     lossless_ch: u8,
@@ -813,6 +816,7 @@ fn sound_of(release: const Release&, truth: const Truth&, verified: bool) -> Sou
         sound.lossless_ch = truth.lossless_channels;
         sound.stereo_ok = (truth.flags & T_STEREO_AUDIO) != 0;
         sound.stereo_mask = truth.stereo_mask & truth.audio_mask;
+        sound.codec_channels = truth.codec_channels;
         return sound;
     }
     sound.mask = match release.audio {
@@ -883,6 +887,24 @@ fn tv_pick(sound: const Sound&, output: u8) -> u32 {
     return unlisted_pick(mask);
 }
 
+fn class_index(class: u32) -> u64 {
+    return match class {
+        A_AAC => 0, A_AC3 => 1, A_EAC3 => 2, A_DTS => 3, A_DTS_HD => 4, A_TRUEHD => 5,
+        A_PCM => 6, A_FLAC => 7, A_OPUS => 8, _ => 9,
+    };
+}
+
+// The picked track's own channel count: exact when container facts list
+// channels per codec, otherwise the release name's best guess.
+fn picked_channels(sound: const Sound&, class: u32) -> u8 {
+    if sound.codec_channels != 0 {
+        return ((sound.codec_channels >> (class_index(class) * 4)) & 15) as u8;
+    }
+    if class == A_AC3 || class == A_DTS || class == A_PCM { return sound.native_ch; }
+    if class == A_TRUEHD || class == A_DTS_HD || class == A_FLAC { return sound.lossless_ch; }
+    return sound.best_ch;
+}
+
 fn picked_stereo(sound: const Sound&, class: u32) -> bool {
     return sound.stereo_ok && (sound.stereo_mask & class_bit(class)) != 0;
 }
@@ -891,14 +913,9 @@ fn picked_stereo(sound: const Sound&, class: u32) -> bool {
 // with the picked codec's own track when container facts know it.
 fn reported_audio(sound: const Sound&, output: u8) -> u32 {
     let class = tv_pick(sound, output);
-    var channels: u8 = sound.best_ch;
-    if picked_stereo(sound, class) && output != EARC {
-        channels = 2;
-    } else if class == A_AC3 || class == A_DTS || class == A_PCM {
-        channels = sound.native_ch;
-    } else if class == A_TRUEHD || class == A_DTS_HD || class == A_FLAC {
-        channels = sound.lossless_ch;
-    }
+    var channels = picked_channels(sound, class);
+    // Off eARC the TV prefers a codec's stereo track when it has one.
+    if picked_stereo(sound, class) && output != EARC { channels = 2; }
     return class | (channel_class(channels) << 4);
 }
 
@@ -917,15 +934,16 @@ fn movie_audio_fit(sound: const Sound&, output: u8) -> u64 {
         };
     }
     if output == EARC {
-        let surround = sound.lossless_ch == 0 || sound.lossless_ch >= 6;
+        let channels = picked_channels(sound, class);
+        // TrueHD/DTS-HD with unknown channels (a release name) are assumed surround.
         return match class {
-            A_TRUEHD => if surround { 7 } else { 5 },
-            A_DTS_HD => if surround { 7 } else { 5 },
+            A_TRUEHD => if channels == 0 || channels >= 6 { 7 } else { 5 },
+            A_DTS_HD => if channels == 0 || channels >= 6 { 7 } else { 5 },
             A_EAC3 => 6,
             A_AC3 => 5, A_DTS => 5,
-            A_FLAC => if sound.lossless_ch >= 6 { 7 } else { 5 },
-            A_PCM => if sound.lossless_ch >= 6 { 7 } else { 5 },
-            _ => if sound.best_ch >= 6 { 4 } else { 2 },
+            A_FLAC => if channels >= 6 { 7 } else { 5 },
+            A_PCM => if channels >= 6 { 7 } else { 5 },
+            _ => if channels >= 6 { 4 } else { 2 },
         };
     }
     let friendly = class == A_PCM || class == A_AAC || class == A_AC3 || class == A_FLAC || class == A_OPUS;

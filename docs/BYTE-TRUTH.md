@@ -122,8 +122,9 @@ series index keys facts only when the served filename matches the candidate's; o
 facts go to the episode key, and ranking reads both keys (the episode key first, since an
 episode match beats a stale index). A movie's index
 stands unless the names disagree, in which case nothing is stored. A probe that stopped at its
-budget stores partial facts, which may be probed again after an hour. Facts are settled for good
-only when the track inventory, the Cues lookup and (for files of 128 KiB or more) the
+budget stores partial facts, which may be probed again after an hour; a retry merges into the
+earlier row and never erases what a fuller probe verified. Facts are settled for good only when
+the track inventory, the Cues lookup (Matroska only) and (for files of 128 KiB or more) the
 OpenSubtitles tail all completed.
 
 ## 3. Goose v2
@@ -143,9 +144,10 @@ layer; its EL flag cannot tell MEL from FEL, so a name that says MEL or FEL keep
 classification. PQ or HLG seen in the stream without such a record plays as HDR10 or HLG whatever
 the name says, because Media3 signals Dolby Vision only from the record; the name may still add
 HDR10+. Verified SDR colour plays as SDR. A stream with no colour evidence never overrides the
-name. Audio facts come from the language the TV will choose (its preference order, then the
-original language, then the untagged or default track), and a reported codec carries its own
-track's channel count, never the widest track's.
+name. Audio facts come from the language the TV will choose (`SettingsConfig.kt`: a chosen
+language then English, or the original language for "Original"; then the untagged or default
+track), and the kernel receives each codec's own channel count, so the picked track is scored and
+reported on its own channels, never the widest track's.
 
 ### 3.2 Veto bitmask
 
@@ -266,7 +268,9 @@ nobody holds a permit while waiting for tokens.
   a waiter stuck on its own provider's tokens or cooldown never holds back a waiter for other
   providers. Each provider's cache check runs under its own budget in batches of 160 hashes
   (1 token per 40 hashes, so about one token per upstream request); a resolve costs 5. A
-  failure that names a rate limit pauses only the provider that returned it, for 30 s.
+  failure that names a rate limit pauses only the provider that returned it, for 30 s. A play
+  without a pinned provider tries providers in load order, each under its own budget (waiting at
+  most 3 s), so a cooling provider is skipped instead of holding the play.
 - Every acquisition has a deadline. A dropped waiter leaves the queue at once, and a dropped
   permit wakes the next waiter.
 - `penalize(provider, retry_after)` pauses one provider (HTTP 429) without slowing the others.
@@ -280,10 +284,11 @@ today; `unavailable` rows are honoured when present, ready for typed answers in 
 error is never stored. Fresh rows answer first. A fresh `ready` row marks
 the hash cached via that provider (load order wins). A hash every configured provider recently
 called unavailable is known uncached. Only the remaining hashes reach the plugins. A successful
-play refreshes `ready`. A failed play writes an `unknown` marker observed at the play's start. Writes are newest-wins,
-so the marker replaces an older `ready` row and also rejects a slower check's positive observed
-before it, while a newer observation survives. The next resolve then asks the provider live.
-Budget waits, rate limits, timeouts and packs with no matching episode leave cache truth alone.
+play refreshes `ready`. A provider whose own failure is a definitive "not cached" gets an `unknown` marker observed at
+the play's start. Writes are newest-wins and `unknown` wins ties, so the marker replaces an older
+`ready` row and also rejects a slower check's positive observed at or before it, while a newer
+observation survives. The next resolve then asks that provider live. Budget waits, rate limits,
+timeouts, server errors and packs with no matching episode leave cache truth alone.
 
 ### 4.3 Shared play resolves
 
@@ -396,4 +401,10 @@ rows a plain-words reason.
 | A FEL name over a verified P7 without an EL | The verified absence wins (Sol, re-check) |
 | MP4 child headers read past `moov`; settled rows missing Cues or hash; a skipped nested SeekHead | Bounded to the parent; retried after an hour; Cues stay unknown (Sol, re-check) |
 | Loopback peers as LAN | Never: a loopback peer is a local proxy (Sol, re-check) |
+| Waiters blocked through a chain of shared providers | Blocked providers accumulate along the queue (Neon, re-check) |
+| Subtitle hints from the index key only | Episode key, index, then a filename of the same torrent (Neon and Sol, re-check) |
+| One budget acquisition for every provider on an unpinned play | Providers tried in order, each under its own budget (Sol, sign-off) |
+| Invalidation from the joined error string | Per provider, only on its own "not cached"; `unknown` wins ties (Sol, sign-off) |
+| Fit from the widest lossless track | Per-codec channels in the kernel; the TV's language order (Sol, sign-off) |
+| Retries replacing rows; MP4 retried for Cues; a second nested SeekHead target | Merged rows; Cues required for Matroska only; the index stays incomplete (Sol, sign-off) |
 | Outcome writes tied to the request | An owned write task (Sol, re-check) |

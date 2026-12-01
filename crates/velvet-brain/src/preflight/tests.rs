@@ -831,9 +831,16 @@ fn the_viewers_language_decides_which_tracks_count() {
     );
     let truth = truth_from_facts(&row, &langs, MediaKind::Movie, AudioMode::Original, true);
     assert_eq!(truth.audio_codec_mask, AUDIO_TRUEHD);
-    // With no German track, the original-language (French) track plays alone.
+    // With no German track the TV falls back to English (SettingsConfig.kt).
     let langs = TrackLanguages {
         audio: Some("de".into()),
+        ..langs
+    };
+    let truth = truth_from_facts(&row, &langs, MediaKind::Movie, AudioMode::Original, true);
+    assert_eq!(truth.audio_codec_mask, AUDIO_TRUEHD);
+    // "Original" plays the work's original language.
+    let langs = TrackLanguages {
+        audio: None,
         ..langs
     };
     let truth = truth_from_facts(&row, &langs, MediaKind::Movie, AudioMode::Original, true);
@@ -1007,4 +1014,25 @@ async fn a_failed_play_marks_cache_truth_unknown_and_rejects_older_positives() {
     );
     assert_eq!(plan.ask, vec![hash.clone()]);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_retry_fills_gaps_without_erasing_verified_facts() {
+    let mut old = row_with(&[audio(1, "ac3", 6, Some("eng"), false)], &[]);
+    old.has_cues = 1;
+    old.evidence = EVIDENCE_TRACKS_COMPLETE | EVIDENCE_HDR;
+    old.hdr = Some("hdr10".into());
+    old.os_file_hash = None;
+    // The retry hit its budget: no track list, no Cues answer, but it read the hash.
+    let mut fresh = row_with(&[], &[]);
+    fresh.has_cues = -1;
+    fresh.evidence = 0;
+    fresh.hdr = None;
+    fresh.os_file_hash = Some("0123456789abcdef".into());
+    let merged = merge_facts(old.clone(), fresh);
+    assert_eq!(merged.audio_tracks_json, old.audio_tracks_json);
+    assert_eq!(merged.has_cues, 1);
+    assert_eq!(merged.hdr.as_deref(), Some("hdr10"));
+    assert_eq!(merged.os_file_hash.as_deref(), Some("0123456789abcdef"));
+    assert_eq!(merged.evidence, EVIDENCE_TRACKS_COMPLETE | EVIDENCE_HDR);
 }

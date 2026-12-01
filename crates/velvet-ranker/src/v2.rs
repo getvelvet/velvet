@@ -348,6 +348,7 @@ struct KernelTruth {
     lossless_channels: u8,
     pad: u8,
     stereo_mask: u16,
+    codec_channels: u64,
 }
 
 #[repr(C)]
@@ -387,7 +388,8 @@ struct KernelScore {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<KernelTruth>() == 32);
+    assert!(std::mem::size_of::<KernelTruth>() == 40);
+    assert!(std::mem::offset_of!(KernelTruth, codec_channels) == 32);
     assert!(std::mem::offset_of!(KernelTruth, best_channels) == 27);
     assert!(std::mem::offset_of!(KernelTruth, lossless_channels) == 28);
     assert!(std::mem::offset_of!(KernelTruth, stereo_mask) == 30);
@@ -522,6 +524,13 @@ impl From<&ContainerTruth> for KernelTruth {
             lossless_channels: truth.lossless_channels,
             pad: 0,
             stereo_mask: truth.stereo_codecs,
+            codec_channels: truth
+                .channels_by_codec
+                .iter()
+                .enumerate()
+                .fold(0u64, |packed, (i, &ch)| {
+                    packed | (u64::from(ch.min(15)) << (i * 4))
+                }),
         }
     }
 }
@@ -584,14 +593,10 @@ fn score_kernel_v2(
             parsed, &truth, caps, &kroom, &ksignals, size_bytes, seeders, &mut out,
         );
     }
-    let mut why = Why(out.why);
-    if let Some(truth) = signals.truth.as_ref().filter(|t| t.audio_codec_mask != 0) {
-        why = why.with_track_channels(truth);
-    }
     ScoreResult {
         veto: out.veto,
         key: out.key,
-        why: why.0,
+        why: out.why,
     }
 }
 
@@ -862,42 +867,6 @@ impl Why {
             .into();
             parsed.channels = self.channels().unwrap_or_default().into();
         }
-    }
-
-    /// The reported codec's own channel count from container truth (the kernel
-    /// only sees the most channels on any track).
-    fn with_track_channels(self, truth: &ContainerTruth) -> Self {
-        // An empty table means the caller has no per-track channels.
-        if !self.verified() || truth.channels_by_codec == [0; 10] {
-            return self;
-        }
-        let Some(audio) = self.audio() else {
-            return self;
-        };
-        let index = match audio {
-            WhyAudio::Aac => 0,
-            WhyAudio::Ac3 => 1,
-            WhyAudio::Eac3 => 2,
-            WhyAudio::Dts => 3,
-            WhyAudio::DtsHd => 4,
-            WhyAudio::TrueHd => 5,
-            WhyAudio::Pcm => 6,
-            WhyAudio::Flac => 7,
-            WhyAudio::Opus => 8,
-            WhyAudio::Other => 9,
-        };
-        // A stereo pick (clean 2.0 on optical, a stereo output) keeps 2.0 when
-        // that codec really has a stereo track beside a wider one.
-        if self.channels() == Some("2.0") && truth.stereo_codecs & (1 << index) != 0 {
-            return self;
-        }
-        let class = match truth.channels_by_codec[index] {
-            2 => 1,
-            6 => 2,
-            8 => 3,
-            _ => 0,
-        };
-        Self((self.0 & !(0b11 << 16)) | (class << 16))
     }
 
     /// The release's own facts as one display-agnostic line (diagnostics).

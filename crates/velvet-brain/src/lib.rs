@@ -1773,8 +1773,11 @@ impl BrainState {
             }
             keys.push((hash, preflight::file_key(request.kind, request.file_idx, request.season, request.episode)));
         }
+        // The served filename may only stand in for the same torrent.
+        let explicit_hash = keys.first().map(|(hash, _)| hash.clone());
         if let Some(known) = request.filename.as_deref().and_then(|name| self.preflight.release_for_filename(name))
             && !keys.contains(&known)
+            && explicit_hash.as_ref().is_none_or(|hash| hash == &known.0)
         {
             keys.push(known);
         }

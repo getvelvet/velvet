@@ -1313,3 +1313,34 @@ fn a_verified_missing_enhancement_layer_beats_a_fel_name() {
         Some("DV 7 · DD 5.1 · Remux")
     );
 }
+
+#[test]
+fn the_picked_track_is_scored_on_its_own_channels() {
+    // TrueHD 2.0 and PCM 7.1 in one language: eARC lists TrueHD first, so the
+    // TV plays the stereo TrueHD track and PCM's channels never count.
+    let mut channels_by_codec = [0u8; 10];
+    channels_by_codec[5] = 2;
+    channels_by_codec[6] = 8;
+    let tracks = with_truth(ContainerTruth {
+        audio_codec_mask: AUDIO_TRUEHD | AUDIO_PCM,
+        best_channels: 8,
+        lossless_channels: 8,
+        optical_channels: 8,
+        channels_by_codec,
+        stereo_codecs: AUDIO_TRUEHD,
+        has_stereo_audio: true,
+        ..mkv_truth()
+    });
+    let hdmi = score("Film.1080p.BluRay.x264", &earc(), &movie(), &tracks);
+    let why = Why(hdmi.why);
+    assert_eq!(
+        (why.audio(), why.channels(), audio_fit(hdmi)),
+        (Some(WhyAudio::TrueHd), Some("2.0"), 5)
+    );
+    // Optical lists PCM first and plays it.
+    let optical = Why(score("Film.1080p.BluRay.x264", &fire_tv(), &movie(), &tracks).why);
+    assert_eq!(
+        (optical.audio(), optical.channels()),
+        (Some(WhyAudio::Pcm), Some("7.1"))
+    );
+}
