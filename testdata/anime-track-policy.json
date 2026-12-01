@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "description": "Shared anime audio/subtitle track-selection fixtures verified by both Rust (Goose v2 / preflight) and Kotlin (TrackCatalog / Media3).",
   "cases": [
     {
@@ -71,6 +71,39 @@
       ],
       "expect_audio_id": "a2",
       "expect_sub_id": "s2",
+      "expect_sub_enabled": true
+    },
+    {
+      "name": "sub_mode_treats_english_full_plus_songs_as_dialogue_not_signs_only",
+      "mode": "sub",
+      "original_lang": "ja",
+      "preferred_sub_lang": "en",
+      "preferred_audio_lang": "en",
+      "audio": [
+        { "id": "a1", "lang": "jpn", "label": "Japanese 2.0", "codec": "audio/aac", "channels": 2, "default": true }
+      ],
+      "subtitles": [
+        { "id": "s1", "lang": "eng", "label": "Signs & Songs", "mime": "text/x-ssa", "forced": true, "default": false },
+        { "id": "s2", "lang": "eng", "label": "English [Full + Songs]", "mime": "text/x-ssa", "forced": false, "default": true }
+      ],
+      "expect_audio_id": "a1",
+      "expect_sub_id": "s2",
+      "expect_sub_enabled": true
+    },
+    {
+      "name": "dub_mode_falls_back_to_sub_dialogue_when_file_is_japanese_only",
+      "mode": "dub",
+      "original_lang": "ja",
+      "preferred_sub_lang": "en",
+      "preferred_audio_lang": "en",
+      "audio": [
+        { "id": "a1", "lang": "jpn", "label": "Japanese 2.0", "codec": "audio/aac", "channels": 2, "default": true }
+      ],
+      "subtitles": [
+        { "id": "s1", "lang": "eng", "label": "English Dialogue", "mime": "text/x-ssa", "forced": false, "default": true }
+      ],
+      "expect_audio_id": "a1",
+      "expect_sub_id": "s1",
       "expect_sub_enabled": true
     }
   ]

@@ -233,7 +233,10 @@ class MainActivity :
     private var playbackQueueGeneration = 0
     private var historyGeneration = 0
     private var detailNavGeneration = 0
+    private var catalogDiscoveryGeneration = 0
     private var playPending = false
+    private val workSpineByMediaId = HashMap<String, Map<Int, Long>>()
+    private val workDetailCache = HashMap<String, JSONObject>()
 
     private var playbackQueue: PlaybackSeriesQueue? = null
     private var playbackOverlayTrayOpen = false
@@ -848,32 +851,37 @@ class MainActivity :
     }
 
     private fun probeCodecs(): CodecSupport {
-        val decoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-            .filterNot { it.isEncoder }
-        val types = decoders
-            .flatMap { it.supportedTypes.asList() }
-            .map { it.lowercase() }
-            .toSet()
-        val hi10pHw = decoders.any { info ->
-            val name = info.name.lowercase()
-            val isSoft = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isSoftwareOnly) ||
-                name.startsWith("omx.google.") ||
-                name.startsWith("c2.android.")
-            if (isSoft) {
-                false
-            } else {
-                val avcType = info.supportedTypes.firstOrNull { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }
-                if (avcType == null) {
+        val decoders = runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filterNot { it.isEncoder }
+        }.getOrDefault(emptyList())
+        val types = runCatching {
+            decoders
+                .flatMap { it.supportedTypes.asList() }
+                .map { it.lowercase() }
+                .toSet()
+        }.getOrDefault(emptySet())
+        // Hi10P hardware decoding requires explicit API 29+ `isHardwareAccelerated` confirmation;
+        // on API < 29 or software wrappers default to false so Goose v2 vetoes unplayable Hi10P.
+        val hi10pHw = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && runCatching {
+            decoders.any { info ->
+                if (!info.isHardwareAccelerated || info.isSoftwareOnly) {
                     false
                 } else {
-                    runCatching {
-                        info.getCapabilitiesForType(avcType).profileLevels.any {
-                            it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh10
-                        }
-                    }.getOrDefault(false)
+                    val avcType = info.supportedTypes.firstOrNull {
+                        it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)
+                    }
+                    if (avcType == null) {
+                        false
+                    } else {
+                        runCatching {
+                            info.getCapabilitiesForType(avcType).profileLevels.any {
+                                it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh10
+                            }
+                        }.getOrDefault(false)
+                    }
                 }
             }
-        }
+        }.getOrDefault(false)
         @Suppress("DEPRECATION")
         val hdrTypes = try {
             profileDisplay()?.hdrCapabilities?.supportedHdrTypes
@@ -972,6 +980,7 @@ class MainActivity :
         // brain.start() bumps the client epoch and drops prior callbacks (including postProgress
         // onFinally), so clear any gated history actions before reconnecting.
         resetHistoryInFlight()
+        catalogDiscoveryGeneration++
         if (artworkBase != brainUrl) {
             artworkBase = brainUrl
             artwork.reset(brainUrl)
@@ -988,7 +997,9 @@ class MainActivity :
     }
 
     private fun loadDiscovery() {
+        val gen = ++catalogDiscoveryGeneration
         brain.fetchDiscovery { result ->
+            if (gen != catalogDiscoveryGeneration) return@fetchDiscovery
             result.onSuccess { (raw, catalog) ->
                 val baseCategories = catalog.optJSONArray("categories") ?: return@onSuccess
                 discoveryLoaded = true
@@ -996,6 +1007,7 @@ class MainActivity :
                 // Additive anime-native discovery catalog: merges This Season, real Genres,
                 // Studios, and Films when the Brain exposes `/api/v1/anime/discovery`.
                 brain.fetchAnimeDiscovery { animeResult ->
+                    if (gen != catalogDiscoveryGeneration) return@fetchAnimeDiscovery
                     animeResult.onSuccess { animeCatalog ->
                         val animeCats = animeCatalog.optJSONArray("categories") ?: return@onSuccess
                         if (animeCats.length() == 0) return@onSuccess
@@ -1026,12 +1038,15 @@ class MainActivity :
         sources = null
         mediaIndex.clear()
         browsedItems.clear()
+        workSpineByMediaId.clear()
+        workDetailCache.clear()
         episodeProgress.clear()
         responses.clear()
         resetHistoryInFlight()
         shownSeries = null
         seriesRefreshGeneration++
         detailNavGeneration++
+        catalogDiscoveryGeneration++
         discoveryLoaded = false
         feedGeneration++
         feedAppendGeneration++
@@ -1531,6 +1546,8 @@ class MainActivity :
             is EngineCommand.LoadFeed -> loadFeed(command)
             is EngineCommand.LoadSeries -> loadSeries(command)
             is EngineCommand.LoadSeason -> loadSeason(command)
+            is EngineCommand.LoadWork -> loadWork(command)
+            is EngineCommand.LoadWorkSeason -> loadWorkSeason(command)
             EngineCommand.PlaybackToggle -> playback.toggle()
             EngineCommand.PlaybackPlay -> playback.play()
             is EngineCommand.Seek -> {
@@ -2035,6 +2052,66 @@ class MainActivity :
             }.onFailure {
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
                 showNotice("Could not load season ${command.season}: ${it.message}")
+            }
+        }
+    }
+
+    private fun rememberWorkSpine(mediaId: String, adapted: JSONObject) {
+        workDetailCache[mediaId] = adapted
+        val map = HashMap<Int, Long>()
+        for (s in adapted.optJSONArray("seasons")?.objects().orEmpty()) {
+            val sNum = s.intOrNull("season_number") ?: continue
+            val wid = s.longOrNull("work_id")?.takeIf { it > 0L } ?: continue
+            map[sNum] = wid
+        }
+        if (map.isNotEmpty()) {
+            workSpineByMediaId[mediaId] = map
+        }
+        adapted.optJSONObject("item")?.let { item ->
+            indexBrowsed(item)
+            if (item.str("id") != mediaId) {
+                indexBrowsed(JSONObject(item.toString()).put("id", mediaId))
+            }
+        }
+    }
+
+    private fun loadWork(command: EngineCommand.LoadWork) {
+        if (shownSeries?.mediaId != command.mediaId) detailNavGeneration++
+        val generation = ++seriesGeneration
+        seasonGeneration++
+        shownSeries = ShownSeries(0L, command.mediaId, null)
+        brain.fetchWorkDetail(command.mediaId, command.workId) { result ->
+            if (generation != seriesGeneration) return@fetchWorkDetail
+            result.onSuccess { payload ->
+                rememberWorkSpine(command.mediaId, payload.json)
+                shownSeries?.takeIf { it.mediaId == command.mediaId && it.season == null }?.let {
+                    shownSeries = it.copy(season = payload.json.intOrNull("active_season"))
+                }
+                engine?.setSeriesJson(payload.raw)
+                if (engine != null) artwork.prefetchNext(payload.artPlan)
+            }.onFailure {
+                engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
+                showNotice("Could not load anime details: ${it.message}")
+            }
+        }
+    }
+
+    private fun loadWorkSeason(command: EngineCommand.LoadWorkSeason) {
+        val generation = ++seasonGeneration
+        shownSeries = ShownSeries(0L, command.mediaId, command.season)
+        val seasonWorkId = workSpineByMediaId[command.mediaId]?.get(command.season)
+        if (seasonWorkId == null || seasonWorkId <= 0L) {
+            engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
+            return
+        }
+        brain.fetchWorkSeason(seasonWorkId, command.season) { result ->
+            if (generation != seasonGeneration) return@fetchWorkSeason
+            result.onSuccess { payload ->
+                engine?.setSeriesJson(payload.raw)
+                if (engine != null) artwork.prefetchNext(payload.artPlan)
+            }.onFailure {
+                engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
+                showNotice("Could not load part ${command.season}: ${it.message}")
             }
         }
     }
@@ -2900,41 +2977,35 @@ class MainActivity :
                     queue.resolvedSegments(dur).forEach {
                         Log.i(TAG, "Skip segment ${it.kind.wire} ${it.startSecs.toInt()}-${it.endSecs.toInt()}s exact=${it.exact}")
                     }
-                    // Submit MKV chapters + actual duration to Brain so the ±15s duration guard
-                    // and post-credits stinger guard (`suppress_up_next`) refine the timeline.
-                    submitEpisodeTimeline(queue, chapters, dur, generation)
                 }
+                // Submit MKV chapters (even when empty) + actual duration to Brain as soon as
+                // duration is known so AniSkip, the ±15s duration guard, and stinger guard run.
+                maybeSubmitEpisodeTimeline(queue, dur, generation)
                 pushPlaybackQueueJson(queue, dur)
                 sendDeviceStateIfActive()
             }
         }
     }
 
-    private fun submitEpisodeTimeline(
+    private fun maybeSubmitEpisodeTimeline(
         queue: PlaybackSeriesQueue,
-        chapters: List<MkvChapterReader.Chapter>,
         durationSecs: Double,
         generation: Int,
     ) {
+        if (durationSecs < 120.0 || !queue.chaptersSettled || queue.timelineRefinedSent) return
         val season = queue.currentSeason
         val episode = queue.currentEpisode
-        val chArr = JSONArray()
-        for (ch in chapters) {
-            val o = JSONObject()
-                .put("start_ms", (ch.startSecs * 1000.0).roundToLong().coerceAtLeast(0L))
-                .put("title", ch.titles.firstOrNull().orEmpty())
-            if (ch.endSecs != null && ch.endSecs > ch.startSecs) {
-                o.put("end_ms", (ch.endSecs * 1000.0).roundToLong())
-            }
-            chArr.put(o)
-        }
-        val body = JSONObject()
-            .put("actual_duration_ms", (durationSecs * 1000.0).roundToLong())
-            .put("chapters", chArr)
-        brain.postEpisodeTimeline(queue.tmdbId, season, episode, queue.workId, body) { segments ->
+        val workId = queue.workId
+        if ((workId == null || workId <= 0L) && (queue.tmdbId <= 0L || season <= 0 || episode <= 0)) return
+        queue.timelineRefinedSent = true
+        val chapters = queue.streamChaptersSnapshot()
+        val body = TimelinePayloads.buildBody(chapters, durationSecs)
+        val actualDurationMs = (durationSecs * 1000.0).roundToLong().coerceAtLeast(1L)
+        brain.postEpisodeTimeline(queue.tmdbId, season, episode, workId, actualDurationMs, body) { segments ->
+            if (segments == null) return@postEpisodeTimeline
             if (isDestroyed || generation != playbackQueueGeneration || playbackQueue !== queue) return@postEpisodeTimeline
             if (queue.currentSeason != season || queue.currentEpisode != episode) return@postEpisodeTimeline
-            queue.setExternalSegments(segments)
+            queue.setExternalSegments(segments, rank = 2)
             pushPlaybackQueueJson(queue, playback.snapshot().durationSecs)
             sendDeviceStateIfActive()
         }
@@ -2945,11 +3016,14 @@ class MainActivity :
         val season = queue.currentSeason
         val episode = queue.currentEpisode
         val workId = queue.workId
+        val dur = playback.snapshot().durationSecs
+        val actualDurationMs = if (dur >= 120.0) (dur * 1000.0).roundToLong() else null
+        val rank = if (actualDurationMs != null) 2 else 1
         if (workId != null && workId > 0L && episode > 0) {
-            brain.fetchWorkUnitTimeline(workId, episode) { segments ->
+            brain.fetchWorkUnitTimeline(workId, episode, actualDurationMs = actualDurationMs) { segments ->
                 if (isDestroyed || generation != playbackQueueGeneration || playbackQueue !== queue) return@fetchWorkUnitTimeline
                 if (queue.currentSeason != season || queue.currentEpisode != episode) return@fetchWorkUnitTimeline
-                queue.setExternalSegments(segments)
+                queue.setExternalSegments(segments, rank = rank)
                 pushPlaybackQueueJson(queue)
                 sendDeviceStateIfActive()
             }
@@ -2960,10 +3034,10 @@ class MainActivity :
             pushPlaybackQueueJson(queue)
             return
         }
-        brain.fetchEpisodeSegments(queue.tmdbId, season, episode) { segments ->
+        brain.fetchEpisodeSegments(queue.tmdbId, season, episode, actualDurationMs = actualDurationMs) { segments ->
             if (isDestroyed || generation != playbackQueueGeneration || playbackQueue !== queue) return@fetchEpisodeSegments
             if (queue.currentSeason != season || queue.currentEpisode != episode) return@fetchEpisodeSegments
-            queue.setExternalSegments(segments)
+            queue.setExternalSegments(segments, rank = rank)
             pushPlaybackQueueJson(queue)
             sendDeviceStateIfActive()
         }
@@ -2984,7 +3058,12 @@ class MainActivity :
         if (queue.hasSegmentPrefetch(season, episode)) return
         queue.beginSegmentPrefetch(season, episode, null)
         fun current() = !isDestroyed && generation == playbackQueueGeneration && playbackQueue === queue
-        if (queue.tmdbId > 0L && season > 0 && episode > 0) {
+        val seasonWorkId = queue.workIdForSeason(season) ?: queue.workId
+        if (queue.tmdbId <= 0L && seasonWorkId != null && seasonWorkId > 0L && episode > 0) {
+            brain.fetchWorkUnitTimeline(seasonWorkId, episode) { segments ->
+                if (current()) queue.storePrefetchedExternal(season, episode, segments)
+            }
+        } else if (queue.tmdbId > 0L && season > 0 && episode > 0) {
             brain.fetchEpisodeSegments(queue.tmdbId, season, episode) { segments ->
                 if (current()) queue.storePrefetchedExternal(season, episode, segments)
             }
@@ -3119,10 +3198,48 @@ class MainActivity :
             responses.get(ResponseCache.seasonKey(tmdbId, queue.currentSeason))?.let { raw ->
                 runCatching { queue.mergeSeason(queue.currentSeason, JSONObject(raw)) }
             }
+        } else if (queue.seriesId.startsWith("al:") || queue.seriesId.startsWith("work:")) {
+            workDetailCache[queue.seriesId]?.let { cached ->
+                runCatching { queue.mergeSeries(cached) }
+            }
         }
         pushPlaybackQueueJson(queue)
 
-        if (tmdbId <= 0L) return
+        if (tmdbId <= 0L) {
+            if (queue.seriesId.startsWith("al:") || queue.seriesId.startsWith("work:")) {
+                fun maybePreloadNextWorkSeason() {
+                    val preloadSeason = queue.nextSeasonToPreload(todayProvider()) ?: return
+                    val wid = queue.workIdForSeason(preloadSeason) ?: return
+                    fetchQueueWorkSeason(queue, wid, preloadSeason, gen, selectLoadedSeason = false, requestArt = false)
+                }
+                fun afterWorkReady() {
+                    if (gen != playbackQueueGeneration || playbackQueue !== queue) return
+                    if (queue.episodesFor(queue.currentSeason).isEmpty()) {
+                        val wid = queue.workIdForSeason(queue.currentSeason) ?: queue.workId ?: return
+                        fetchQueueWorkSeason(queue, wid, queue.currentSeason, gen, selectLoadedSeason = true, requestArt = false) {
+                            maybePreloadNextWorkSeason()
+                        }
+                    } else {
+                        maybePreloadNextWorkSeason()
+                    }
+                }
+                if (workDetailCache[queue.seriesId] == null) {
+                    brain.fetchWorkDetail(queue.seriesId, queue.workId) { result ->
+                        if (gen != playbackQueueGeneration || playbackQueue !== queue) return@fetchWorkDetail
+                        result.onSuccess { payload ->
+                            rememberWorkSpine(queue.seriesId, payload.json)
+                            queue.mergeSeries(payload.json)
+                            pushPlaybackQueueJson(queue)
+                            sendDeviceStateIfActive()
+                            afterWorkReady()
+                        }
+                    }
+                } else {
+                    afterWorkReady()
+                }
+            }
+            return
+        }
 
         val needSeries = responses.get(ResponseCache.seriesKey(tmdbId)) == null
         fun maybePreloadNextSeason() {
@@ -3188,10 +3305,38 @@ class MainActivity :
         }
     }
 
+    private fun fetchQueueWorkSeason(
+        queue: PlaybackSeriesQueue,
+        workId: Long,
+        season: Int,
+        generation: Int,
+        selectLoadedSeason: Boolean,
+        requestArt: Boolean,
+        onDone: (() -> Unit)? = null,
+    ) {
+        brain.fetchWorkSeason(workId, season) { result ->
+            if (generation != playbackQueueGeneration || playbackQueue !== queue) return@fetchWorkSeason
+            result.onSuccess { payload ->
+                queue.mergeSeason(season, payload.json, selectLoadedSeason = selectLoadedSeason)
+                pushPlaybackQueueJson(queue)
+                if (requestArt) requestQueueOverlayArt(queue)
+                sendDeviceStateIfActive()
+                onDone?.invoke()
+            }
+        }
+    }
+
     private fun loadPlaybackSeason(command: EngineCommand.LoadPlaybackSeason) {
         val queue = playbackQueue ?: return
         if (MediaIds.normalize(queue.seriesId) != MediaIds.normalize(command.mediaId)) return
-        val tmdbId = queue.tmdbId.takeIf { it > 0 } ?: MediaRef.parse(command.mediaId).tmdbId ?: return
+        val tmdbId = queue.tmdbId.takeIf { it > 0 } ?: MediaRef.parse(command.mediaId).tmdbId
+        if (tmdbId == null) {
+            val workId = queue.workIdForSeason(command.season)
+                ?: workSpineByMediaId[command.mediaId]?.get(command.season)
+                ?: return
+            fetchQueueWorkSeason(queue, workId, command.season, playbackQueueGeneration, selectLoadedSeason = true, requestArt = true)
+            return
+        }
         val existingEps = queue.episodesFor(command.season)
         if (existingEps.isNotEmpty()) {
             // Even when episodes are cached in memory, re-merge/select via ResponseCache or select directly.
@@ -3675,20 +3820,35 @@ class MainActivity :
     }
 
     override fun onPlaybackError(mode: VelvetPlaybackController.Mode, message: String) {
+        onPlaybackError(mode, message, playback.session, 0)
+    }
+
+    override fun onPlaybackError(
+        mode: VelvetPlaybackController.Mode,
+        message: String,
+        failedSession: VelvetPlaybackController.Session?,
+        errorCode: Int,
+    ) {
         if (mode == VelvetPlaybackController.Mode.TRAILER) {
             endTrailer()
             if (!lastTrailerMuted) showNotice("Trailer unavailable")
         }
         if (mode == VelvetPlaybackController.Mode.MEDIA && !playPending) {
-            val isNetwork = message.contains("IO", ignoreCase = true) ||
-                message.contains("HTTP", ignoreCase = true) ||
-                message.contains("TIMEOUT", ignoreCase = true) ||
-                message.contains("CONNECTION", ignoreCase = true)
-            reportPlaybackOutcome(
-                session = playback.session,
-                result = if (isNetwork) "network_error" else "decoder_error",
-                errorCode = message,
-            )
+            // Classify strictly by Media3 PlaybackException error code ranges:
+            // 2000..2999 = IO/network, 4000..5999 = decoder/audio-sink. Avoid misattributing
+            // 1xxx generic or 3xxx parsing errors to hardware decoder incompatibility.
+            val outcomeResult = when (errorCode) {
+                in 2000..2999 -> "network_error"
+                in 4000..5999 -> "decoder_error"
+                else -> null
+            }
+            if (outcomeResult != null) {
+                reportPlaybackOutcome(
+                    session = failedSession ?: playback.session,
+                    result = outcomeResult,
+                    errorCode = message,
+                )
+            }
             if (tryNextAutoFallback(playGeneration)) return
             finishPendingPlay()
             closeResumePromptOverlay()
@@ -3775,6 +3935,7 @@ class MainActivity :
                 buffering != lastPushedCreditsSuppressed ||
                 (snapshot.durationSecs >= 120.0 && abs(snapshot.durationSecs - lastPushedQueueDurationSecs) > 2.0)
             ) {
+                maybeSubmitEpisodeTimeline(queue, snapshot.durationSecs, playbackQueueGeneration)
                 pushPlaybackQueueJson(queue, snapshot.durationSecs, suppressCredits = buffering, syncPositionFirst = false)
                 queuePushed = true
             }

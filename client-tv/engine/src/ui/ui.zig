@@ -604,10 +604,10 @@ pub const VelvetUi = struct {
                         if (air_str.len > 0) {
                             if (!first) dot(theme.COLOR_PEWTER, size);
                             const label = if (air.next_episode) |ep|
-                                self.fmt("Ep {d} · {s}", .{ ep, air_str })
+                                self.fmt("E{d} · {s}", .{ ep, air_str })
                             else
                                 self.dupeStr(air_str);
-                            text(label, theme.FONT_REGULAR, size, theme.COLOR_ACCENT, line_h);
+                            text(label, theme.FONT_REGULAR, size, theme.COLOR_STONE, line_h);
                             first = false;
                         }
                     }
@@ -3288,9 +3288,11 @@ pub const VelvetUi = struct {
             close();
             close();
         } else {
-            open(.{ .layout = .{ .sizing = fixed(44, 44), .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
-            text(self.fmt("{d}", .{ep.episode}), theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, theme.COLOR_PEWTER, 44);
-            close();
+            if (!is_slate) {
+                open(.{ .layout = .{ .sizing = fixed(44, 44), .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
+                text(self.fmt("{d}", .{ep.episode}), theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, theme.COLOR_PEWTER, 44);
+                close();
+            }
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(46) } }, .clip = .{ .horizontal = true, .vertical = true } });
             text(self.fitText(ep.title, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, theme.SIZE_EPISODE_TITLE, 560).s, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, if (watched) theme.COLOR_BODY else theme.COLOR_INK, 46);
             close();
@@ -3798,17 +3800,26 @@ pub const VelvetUi = struct {
 
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFixed(850), .height = clay_wrap.sizingFit() }, .childGap = 6, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM }, .clip = .{ .horizontal = true } });
         const verified = (cand.why & 1) != 0;
+        var sz_buf: [24]u8 = undefined;
+        const size_str = self.dupeStr(core.clock.formatFileSize(cand.size_bytes, &sz_buf));
         if (cand.provenance) |prov| {
             const prov_col = if (sel) theme.COLOR_INK else if (verified) theme.COLOR_BODY else theme.COLOR_STONE;
-            text(prov, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(prov_col, row_a), 30);
+            const prov_line = if (cand.size_bytes > 0 and size_str.len > 0)
+                self.fmt("{s}  ·  {s}", .{ prov, size_str })
+            else
+                prov;
+            text(prov_line, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(prov_col, row_a), 30);
         } else {
-            var sz_buf: [24]u8 = undefined;
-            const size_str = self.dupeStr(core.clock.formatFileSize(cand.size_bytes, &sz_buf));
             const hdr = if (cand.parsed.hdr.len > 0 and !std.mem.eql(u8, cand.parsed.hdr, "SDR")) self.fmt("{s}  ·  ", .{cand.parsed.hdr}) else "";
             const kind = if (cand.parsed.is_remux) "Remux  ·  " else if (cand.parsed.is_webdl) "WEB-DL  ·  " else "";
             text(self.fmt("{s}{s}{s}  ·  {s} {s}  ·  {s}", .{ kind, hdr, cand.parsed.codec, cand.parsed.audio, cand.parsed.channels, size_str }), theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(if (sel) theme.COLOR_INK else theme.COLOR_BODY, row_a), 30);
         }
-        if (sel) {
+        if (vetoed) {
+            // Render the plain-English veto reason in the wide middle column at full Stone contrast
+            // (>= 4.5:1) so it never clips inside the narrow right column or fades below legibility.
+            const reason = cand.veto_line orelse "Not recommended for this TV";
+            text(reason, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_STONE, a), 26);
+        } else if (sel) {
             // The raw release filename only on the selected row: quiet, decision-supporting detail.
             const trunc_title = blk: {
                 const max_len: usize = 96;
@@ -3829,7 +3840,7 @@ pub const VelvetUi = struct {
         text(avail, theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(if (cand.cached and !vetoed) theme.COLOR_INK else theme.COLOR_STONE, row_a), 30);
         const proven_here = (cand.why & (@as(u64, 1) << 27)) != 0;
         const sub_status: []const u8 = if (vetoed)
-            (cand.veto_line orelse "Incompatible")
+            ""
         else if (proven_here)
             "Played cleanly here"
         else if (is_optical_room)
@@ -3842,7 +3853,7 @@ pub const VelvetUi = struct {
         else
             "";
         if (sub_status.len > 0) {
-            const sub_col = if (vetoed) theme.COLOR_PEWTER else if (proven_here or cand.optical_badge == .optical_native) theme.COLOR_STONE else theme.COLOR_PEWTER;
+            const sub_col = if (proven_here or cand.optical_badge == .optical_native) theme.COLOR_STONE else theme.COLOR_PEWTER;
             // Monochrome stone hierarchy for codec / optical / provenance specs (zero neon pills)
             text(sub_status, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(sub_col, row_a), 26);
         }

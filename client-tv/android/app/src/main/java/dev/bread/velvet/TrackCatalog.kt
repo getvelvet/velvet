@@ -217,6 +217,8 @@ object TrackCatalog {
     )
 
     private val FORCED_RE = Regex("""\b(forced|signs?\s*(&|and)\s*songs?|foreign\s+parts?)\b""", RegexOption.IGNORE_CASE)
+    private val SIGNS_SONGS_RE = Regex("""\b(signs?|songs?)\b""", RegexOption.IGNORE_CASE)
+    private val FULL_DIALOGUE_RE = Regex("""\b(full|dialogue)\b""", RegexOption.IGNORE_CASE)
     private val SDH_RE = Regex("""\b(sdh|cc|closed\s*captions?|hearing\s*impaired|hi)\b""", RegexOption.IGNORE_CASE)
     private val COMMENTARY_RE = Regex("""\b(commentary|director'?s?\s+commentary)\b""", RegexOption.IGNORE_CASE)
     private val AUDIO_DESC_RE = Regex("""\b(audio\s+description|descriptive|ad)\b""", RegexOption.IGNORE_CASE)
@@ -799,21 +801,30 @@ object TrackCatalog {
         audioTracks: List<AudioInput>,
         subtitleTracks: List<SubtitleInput>,
     ): AnimeTrackSelection {
-        val isDub = mode.equals("dub", ignoreCase = true)
-        val targetAudioLang = if (isDub) preferredAudioLang else originalLang
-        val audioIdx = audioTracks.indices.firstOrNull { i ->
+        val wantsDub = mode.equals("dub", ignoreCase = true)
+        fun findAudio(lang: String): Int? = audioTracks.indices.firstOrNull { i ->
             val t = audioTracks[i]
             !isCommentaryTrack(t.commentaryRole, t.rawLabel) &&
-                matchesLanguage(effectiveLanguage(t.rawLanguage, t.rawLabel), targetAudioLang)
+                matchesLanguage(effectiveLanguage(t.rawLanguage, t.rawLabel), lang)
         }
+        val dubAudioIdx = if (wantsDub) findAudio(preferredAudioLang) else null
+        val audioIdx = if (wantsDub) {
+            dubAudioIdx ?: findAudio(originalLang)
+        } else {
+            findAudio(originalLang)
+        }
+        // If the user wanted Dub but the file only has original-language audio (no dub track),
+        // fall back to full-dialogue subtitles so Japanese-only releases are never played unsubtitled.
+        val effectiveDub = wantsDub && (audioTracks.isEmpty() || dubAudioIdx != null)
         fun isSignsOrForced(s: SubtitleInput): Boolean {
             if (s.forcedFlag) return true
             val lbl = s.rawLabel ?: return false
-            if (FORCED_RE.containsMatchIn(lbl)) return true
-            val low = lbl.lowercase(Locale.ROOT)
-            return Regex("""\b(signs?|songs?)\b""").containsMatchIn(low)
+            // Tracks explicitly titled "English [Full + Songs]" or "Full Dialogue + Signs" carry
+            // full dialogue and must NOT be misclassified as signs-only.
+            if (FULL_DIALOGUE_RE.containsMatchIn(lbl)) return false
+            return FORCED_RE.containsMatchIn(lbl) || SIGNS_SONGS_RE.containsMatchIn(lbl)
         }
-        val subIdx = if (isDub) {
+        val subIdx = if (effectiveDub) {
             subtitleTracks.indices.firstOrNull { i ->
                 val s = subtitleTracks[i]
                 !isCommentaryTrack(s.commentaryRole, s.rawLabel) &&

@@ -8,6 +8,7 @@ import java.time.format.DateTimeParseException
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 // Pure wire-format helpers (no Android types, so they run in JVM unit tests).
 // Canonical structs: crates/velvet-proto/src/lib.rs.
@@ -139,6 +140,8 @@ sealed interface EngineCommand {
     data class LoadFeed(val feed: String, val page: Int, val append: Boolean) : EngineCommand
     data class LoadSeries(val tmdbId: Long, val mediaId: String?) : EngineCommand
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
+    data class LoadWork(val mediaId: String, val workId: Long?) : EngineCommand
+    data class LoadWorkSeason(val mediaId: String, val season: Int) : EngineCommand
     data object PlaybackToggle : EngineCommand
     data object PlaybackPlay : EngineCommand
     data class Seek(
@@ -284,6 +287,13 @@ sealed interface EngineCommand {
                     // Season 0 is the specials.
                     if (tmdbId == null || season == null || season < 0) null else LoadSeason(tmdbId, season)
                 }
+                "load_work" -> o.str("media_id")?.let {
+                    LoadWork(it, o.longOrNull("work_id")?.takeIf { w -> w > 0L })
+                }
+                "load_work_season" -> {
+                    val id = o.str("media_id")
+                    if (id == null || season == null || season <= 0) null else LoadWorkSeason(id, season)
+                }
                 "playback_toggle" -> PlaybackToggle
                 "playback_play" -> PlaybackPlay
                 "seek" -> o.doubleOrNull("secs")?.let {
@@ -352,8 +362,8 @@ sealed interface EngineCommand {
                     postEpisodeActive = o.optBoolean("post_episode_active", false),
                     resumePromptOpen = o.optBoolean("resume_prompt_open", false),
                     skipVisible = o.optBoolean("skip_visible", false),
-                    skipUndoKind = o.str("skip_undo_kind")?.trim()?.lowercase()
-                        ?.takeIf { MkvChapterReader.SegmentKind.fromWire(it) != null },
+                    skipUndoKind = o.str("skip_undo_kind")?.trim()?.lowercase(Locale.ROOT)
+                        ?.let { MkvChapterReader.SegmentKind.fromTimelineWire(it)?.wire },
                     skipUndoSeq = o.intOrNull("skip_undo_seq") ?: 0,
                     skipConsumedMask = o.intOrNull("skip_consumed_mask") ?: 0,
                     playbackId = o.str("playback_id")?.takeIf { p -> p.isNotEmpty() },
@@ -553,6 +563,9 @@ object MediaIds {
      */
     fun canonicalTitleKey(mediaId: String, tmdbId: Long? = null): String {
         val normalized = normalize(mediaId.trim())
+        if (normalized.startsWith("al:") || normalized.startsWith("work:")) {
+            return normalized
+        }
         val ref = MediaRef.parse(normalized)
         val resolvedTmdb = tmdbId?.takeIf { it > 0 } ?: ref.tmdbId
         val raw = normalized.substringAfter(':', "").takeIf { it.isNotEmpty() }
@@ -797,12 +810,16 @@ object StreamPayloads {
      * selector fields are sent flat (what the architecture doc names) plus the whole candidate.
      */
     fun playRequest(candidate: JSONObject, context: PlayContext, deviceId: String): JSONObject {
+        val isNativeWork = context.mediaId.startsWith("al:") || context.mediaId.startsWith("work:")
         val body = JSONObject()
             .put("media_id", context.mediaId)
             .put("device_id", deviceId)
             .put("stream_id", candidate.str("id"))
             .putOpt("season", context.season)
             .putOpt("episode", context.episode)
+        if (isNativeWork && context.episode != null && context.episode > 0) {
+            body.put("unit", context.episode)
+        }
         for (key in listOf("info_hash", "file_idx", "provider", "debrid_provider")) {
             if (!candidate.isNull(key)) body.put(key, candidate.get(key))
         }
@@ -955,7 +972,8 @@ data class PlayContext(
                 .put("tmdb", MediaRef.parse(mediaId).tmdbId ?: JSONObject.NULL)
                 .put("imdb", JSONObject.NULL)
                 .put("trakt", JSONObject.NULL)
-        val workId = item?.longOrNull("work_id")
+        val isNativeWork = mediaId.startsWith("al:") || mediaId.startsWith("work:")
+        val workId = if (isNativeWork) item?.longOrNull("work_id") else null
         return JSONObject()
             .put("media_id", mediaId)
             .put("ids", ids)
@@ -1549,5 +1567,201 @@ object HealthReplies {
         found.id == null -> found.copy(id = reply.brainId)
         found.id == reply.brainId -> found
         else -> null
+    }
+}
+
+/**
+ * Adapts a work-native `WorkDetailResponse` (`/api/v1/works/{id}` or `/api/v1/works/by-media/{id}`)
+ * into the `SeriesDetailResponse` / `SeasonEpisodesResponse` shapes consumed by the Zig TV engine,
+ * `ArtworkPlan`, and `PlaybackSeriesQueue`.
+ *
+ * Each franchise spine entry becomes a 1-based season carrying its own `work_id` and `media_id`
+ * so multi-cour Franchise Spine playback, Episode Tray, and Up Next auto-advance resolve against
+ * the exact cour without requiring TMDb IDs.
+ */
+object WorkDetailAdapter {
+    private const val UNAIRED_SENTINEL_DATE = "2999-12-31"
+
+    fun toSeriesDetailJson(workDetail: JSONObject, fallbackMediaId: String? = null): JSONObject {
+        val workId = workDetail.longOrNull("work_id") ?: 0L
+        val activeWorkId = workDetail.longOrNull("active_work_id") ?: workId
+        val rawItem = workDetail.optJSONObject("item")
+        val item = if (rawItem != null) JSONObject(rawItem.toString()) else JSONObject()
+        val mediaId = item.str("id")
+            ?: fallbackMediaId
+            ?: workDetail.longOrNull("anilist_id")?.let { "al:$it" }
+            ?: "work:$workId"
+        item.put("id", mediaId)
+        if (workId > 0L) item.put("work_id", workId)
+        if (item.str("kind") == null) item.put("kind", "anime")
+
+        val spine = workDetail.optJSONArray("spine")?.objects().orEmpty()
+        val seasonsArr = JSONArray()
+        var activeSeason = 1
+
+        if (spine.isNotEmpty()) {
+            spine.forEachIndexed { idx, entry ->
+                val seasonNum = idx + 1
+                val entryWorkId = entry.longOrNull("work_id") ?: workId
+                if (entryWorkId == activeWorkId) activeSeason = seasonNum
+                val entryMediaId = entry.str("media_id")
+                    ?: entry.longOrNull("anilist_id")?.let { "al:$it" }
+                    ?: "work:$entryWorkId"
+                val epCount = entry.intOrNull("episode_count")
+                    ?: if (entryWorkId == activeWorkId) workDetail.intOrNull("total_units") ?: 0 else 0
+                val seasonObj = JSONObject()
+                    .put("season_number", seasonNum)
+                    .put("work_id", entryWorkId)
+                    .put("media_id", entryMediaId)
+                    .put("name", entry.str("title") ?: "Part $seasonNum")
+                    .put("overview", "")
+                    .put("episode_count", epCount)
+                    .put("poster_path", entry.str("poster_path") ?: JSONObject.NULL)
+                    .put("watched_count", entry.optInt("watched_count", 0))
+                    .put("in_progress_episode", entry.intOrNull("in_progress_unit") ?: JSONObject.NULL)
+                    .put("is_optional", entry.optBoolean("is_optional", false))
+                seasonsArr.put(seasonObj)
+            }
+        } else {
+            val epCount = workDetail.intOrNull("total_units")
+                ?: workDetail.optJSONArray("units")?.length()
+                ?: 0
+            seasonsArr.put(
+                JSONObject()
+                    .put("season_number", 1)
+                    .put("work_id", activeWorkId)
+                    .put("media_id", mediaId)
+                    .put("name", item.str("title") ?: "Season 1")
+                    .put("overview", "")
+                    .put("episode_count", epCount)
+                    .put("poster_path", item.str("poster_path") ?: JSONObject.NULL)
+                    .put("watched_count", 0)
+                    .put("in_progress_episode", JSONObject.NULL),
+            )
+        }
+
+        val episodesArr = adaptUnits(workDetail.optJSONArray("units"), activeSeason)
+        return JSONObject()
+            .put("item", item)
+            .put("seasons", seasonsArr)
+            .put("active_season", activeSeason)
+            .put("episodes", episodesArr)
+    }
+
+    fun toSeasonEpisodesJson(workDetail: JSONObject, seasonNumber: Int): JSONObject {
+        val rawItem = workDetail.optJSONObject("item")
+        val name = rawItem?.str("title") ?: "Part $seasonNumber"
+        val episodesArr = adaptUnits(workDetail.optJSONArray("units"), seasonNumber)
+        return JSONObject()
+            .put("season_number", seasonNumber)
+            .put("name", name)
+            .put("overview", rawItem?.str("overview").orEmpty())
+            .put("episodes", episodesArr)
+    }
+
+    private fun adaptUnits(units: JSONArray?, seasonNumber: Int): JSONArray {
+        val out = JSONArray()
+        for (u in units?.objects().orEmpty()) {
+            val epNum = u.optInt("unit", 1).coerceAtLeast(1)
+            val aired = u.optBoolean("is_aired", true)
+            val airDate: Any = if (!aired) {
+                UNAIRED_SENTINEL_DATE
+            } else {
+                u.str("air_date") ?: JSONObject.NULL
+            }
+            val ep = JSONObject()
+                .put("season", seasonNumber)
+                .put("episode", epNum)
+                .put("title", u.str("title") ?: "Episode $epNum")
+                .put("overview", u.str("overview").orEmpty())
+                .put("air_date", airDate)
+                .put("runtime_mins", u.intOrNull("runtime_mins") ?: JSONObject.NULL)
+                .put("still_path", u.str("still_path") ?: JSONObject.NULL)
+                .put("progress", u.optJSONObject("progress") ?: JSONObject.NULL)
+            out.put(ep)
+        }
+        return out
+    }
+}
+
+/**
+ * Pure JVM-testable serializer for `velvet_proto::timeline::TimelineInput`
+ * (`POST /api/v1/works/{id}/units/{u}/timeline?actual_duration_ms=...` and
+ * `POST /api/v1/series/{tmdb}/season/{s}/episode/{e}/segments?actual_duration_ms=...`).
+ */
+object TimelinePayloads {
+    private const val MAX_CHAPTERS = 256
+    private const val MAX_TITLE_CHARS = 256
+
+    private val POST_CREDITS_RE = Regex(
+        """\b(post[- ]?credits?|after[- ]?credits?|epilogue|stinger|c[- ]?part|omake)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PREVIEW_RE = Regex(
+        """\b(preview|next\s+episode|next\s+time)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val RECAP_RE = Regex(
+        """\b(recap|previously|last\s+time)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val INTRO_RE = Regex(
+        """\b(op|op\s*\d|opening|opening\s+theme|intro|title\s+sequence)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val CREDITS_RE = Regex(
+        """\b(ed|ed\s*\d|ending|ending\s+theme|credits|end\s+credits|outro|closing|staff\s+roll)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun classifyChapterKind(title: String): String? {
+        val cleaned = title.trim()
+        if (cleaned.isEmpty()) return null
+        return when {
+            POST_CREDITS_RE.containsMatchIn(cleaned) -> "post_credits"
+            PREVIEW_RE.containsMatchIn(cleaned) -> "preview"
+            RECAP_RE.containsMatchIn(cleaned) -> "recap"
+            CREDITS_RE.containsMatchIn(cleaned) -> "credits"
+            INTRO_RE.containsMatchIn(cleaned) -> "intro"
+            else -> null
+        }
+    }
+
+    /**
+     * Emits a valid `velvet_proto::timeline::TimelineInput` JSON body (`chapters` with required
+     * `index`, `title`, `start_ms`, `end_ms`, and optional `kind`). Note that `actual_duration_ms`
+     * is carried as a URL query parameter on the Brain routes, NOT inside this JSON body.
+     */
+    fun buildBody(chapters: List<MkvChapterReader.Chapter>, durationSecs: Double): JSONObject {
+        val durationMs = (durationSecs * 1000.0).roundToLong().coerceAtLeast(0L)
+        val chArr = JSONArray()
+        var index = 0
+        for (i in chapters.indices) {
+            if (index >= MAX_CHAPTERS) break
+            val ch = chapters[i]
+            val startMs = (ch.startSecs * 1000.0).roundToLong().coerceAtLeast(0L)
+            val fallbackEndSecs = chapters.getOrNull(i + 1)?.startSecs ?: durationSecs
+            val rawEndSecs = ch.endSecs?.takeIf { it > ch.startSecs } ?: fallbackEndSecs
+            var endMs = (rawEndSecs * 1000.0).roundToLong().coerceAtLeast(0L)
+            if (durationMs > 0L && endMs > durationMs) endMs = durationMs
+            if (endMs <= startMs) continue
+
+            val rawTitle = ch.titles.firstOrNull().orEmpty()
+            val sanitizedTitle = buildString(minOf(rawTitle.length, MAX_TITLE_CHARS)) {
+                for (c in rawTitle) {
+                    if (length >= MAX_TITLE_CHARS) break
+                    if (c.code >= 0x20 && c.code != 0x7F) append(c)
+                }
+            }.trim()
+            val obj = JSONObject()
+                .put("index", index)
+                .put("title", sanitizedTitle)
+                .put("start_ms", startMs)
+                .put("end_ms", endMs)
+            classifyChapterKind(sanitizedTitle)?.let { obj.put("kind", it) }
+            chArr.put(obj)
+            index++
+        }
+        return JSONObject().put("chapters", chArr)
     }
 }

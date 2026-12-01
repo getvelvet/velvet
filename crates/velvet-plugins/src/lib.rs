@@ -354,6 +354,8 @@ struct LoadedPlugin {
     /// SHA-256 prefix of the component bytes (binds evidence handles to
     /// the exact build that minted them).
     digest: [u8; 8],
+    /// Host-verified built-in curation authority (never derived from guest `meta.id` alone).
+    trusted_curation: bool,
 }
 
 impl LoadedPlugin {
@@ -1184,18 +1186,29 @@ impl PluginHost {
         let episode = target.provider_episode().is_some()
             || target.relative_episode.is_some()
             || target.absolute_episode.is_some();
+        let is_anime_target = target.kind == MediaKind::Anime
+            || target.anime.anilist.is_some()
+            || target.anime.mal.is_some()
+            || target.anime.kitsu.is_some()
+            || target.anime.anidb.is_some();
         let builtin: Vec<Arc<LoadedPlugin>> = if self.builtin_scrapers_enabled() {
             self.inner
                 .scrapers
                 .iter()
-                .filter(|p| match &p.kind {
-                    // A v2 scraper is only called when one of its accepted
-                    // key kinds is in its query.
-                    PluginKind::ScraperV2(_, accepted) => {
-                        v2::query_has_accepted_key(&query_v2, accepted)
-                            || query_tmdb.as_ref().as_ref().is_some_and(|q| v2::query_has_accepted_key(q, accepted))
+                .filter(|p| {
+                    // Built-in anime-only scrapers never run on ordinary western Movies/TV.
+                    if (p.info.id == "nyaa" || p.info.id == "seadex") && !is_anime_target {
+                        return false;
                     }
-                    _ => true,
+                    match &p.kind {
+                        // A v2 scraper is only called when one of its accepted
+                        // key kinds is in its query.
+                        PluginKind::ScraperV2(_, accepted) => {
+                            v2::query_has_accepted_key(&query_v2, accepted)
+                                || query_tmdb.as_ref().as_ref().is_some_and(|q| v2::query_has_accepted_key(q, accepted))
+                        }
+                        _ => true,
+                    }
                 })
                 .cloned()
                 .collect()
@@ -1223,13 +1236,13 @@ impl PluginHost {
                         };
                         let inst = pre.instantiate_async(&mut store).await?;
                         let res = inst.velvet_provider_scraper_provider().call_scrape(&mut store, query).await?;
-                        let plugin_id = plugin.info.id.clone();
+                        let trusted_curation = plugin.trusted_curation;
                         Ok(res.map(|streams| {
                             streams
                                 .into_iter()
                                 .take(MAX_GUEST_LIST_ITEMS)
                                 .map(|raw| {
-                                    let (stream, hints) = v2::raw_stream_v1(&plugin_id, raw, episode);
+                                    let (stream, hints) = v2::raw_stream_v1(trusted_curation, raw, episode);
                                     Scraped { tmdb_numbered, hints: Some(hints), ..Scraped::torrent(stream) }
                                 })
                                 .collect::<Vec<_>>()
@@ -1743,6 +1756,7 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
                 }
                 if let Some(h) = hints {
                     let entry = fused_hints.entry(torrent).or_default();
+                    let is_curation_source = h.curation.is_some();
                     // Allowlisted curation (`best` beats `alt`) and SeaDex release group win.
                     let incoming_best = h.curation.as_deref() == Some("best");
                     let existing_best = entry.curation.as_deref() == Some("best");
@@ -1750,9 +1764,11 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
                         entry.curation = h.curation.clone();
                     }
                     entry.dual_audio |= h.dual_audio;
-                    entry.size_is_file |= h.size_is_file;
+                    if h.size_is_file && !entry.size_is_file_indices.contains(&candidate.file_idx) {
+                        entry.size_is_file_indices.push(candidate.file_idx);
+                    }
                     if let Some(group) = h.release_group
-                        && (entry.release_group.is_none() || plugin_id == "seadex")
+                        && (entry.release_group.is_none() || is_curation_source)
                     {
                         entry.release_group = Some(group);
                     }
@@ -2535,6 +2551,11 @@ impl Inner {
             .filter(|h| !h.is_empty() && h != "*" && !h.starts_with("*.*"))
             .collect();
 
+        let trusted_curation = path.file_name().and_then(|n| n.to_str()) == Some("seadex.component.wasm")
+            && meta.id == "seadex"
+            && allowed_hosts.len() == 1
+            && allowed_hosts[0] == "seadex.moe";
+
         Ok(LoadedPlugin {
             info: LoadedPluginInfo {
                 id: meta.id,
@@ -2548,6 +2569,7 @@ impl Inner {
             allowed_hosts: Arc::new(allowed_hosts),
             kind,
             digest,
+            trusted_curation,
         })
     }
 }

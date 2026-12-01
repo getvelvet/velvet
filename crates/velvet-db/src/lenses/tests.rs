@@ -2347,3 +2347,91 @@ async fn release_perf_pages_meet_their_named_p95_budgets() {
     drop(db);
     cleanup(&path);
 }
+
+#[tokio::test]
+async fn top_anime_studios_filters_aggregates_in_sql_and_pins_index() {
+    let (db, path) = open("top_anime_studios").await;
+    let w_a1 = db
+        .create_work(&WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Anime 1"))
+        .await
+        .unwrap();
+    let w_a2 = db
+        .create_work(&WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Anime 2"))
+        .await
+        .unwrap();
+    let w_a3 = db
+        .create_work(&WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Anime 3"))
+        .await
+        .unwrap();
+    let w_tv = db
+        .create_work(&WorkRecord::new(EntityKind::Series, WorkDomain::Tv, "Live Action"))
+        .await
+        .unwrap();
+
+    for (wid, studio_id, name) in [
+        (w_a1, "anilist:11", "Madhouse"),
+        (w_a2, "anilist:11", "Madhouse"),
+        (w_a3, "anilist:858", "Wit Studio"),
+        (w_tv, "tmdb:999", "HBO"),
+    ] {
+        db.upsert_edge(&velvet_proto::EntityEdge {
+            src_kind: EdgeNodeKind::Work,
+            src_id: wid.to_string(),
+            edge_kind: EdgeKind::ProducedBy,
+            dst_kind: EdgeNodeKind::Studio,
+            dst_id: studio_id.to_string(),
+            weight: 1.0,
+            ordinal: None,
+            metadata: serde_json::json!({ "name": name }),
+        })
+        .await
+        .unwrap();
+    }
+
+    let top = db.top_anime_studios(12).await.unwrap();
+    assert_eq!(
+        top,
+        vec![
+            ("anilist:11".to_string(), "Madhouse".to_string(), 2),
+            ("anilist:858".to_string(), "Wit Studio".to_string(), 1),
+        ],
+        "non-anime studios must be excluded and anime studios ranked by count"
+    );
+
+    let conn = db.lock_conn().await.unwrap();
+    let mut rows = conn
+        .query(
+            "EXPLAIN QUERY PLAN \
+             SELECT e.dst_id, MAX(e.metadata_json), COUNT(*) AS cnt \
+             FROM entity_edges AS e INDEXED BY idx_entity_edges_dst \
+             JOIN works AS w ON w.work_id = CAST(e.src_id AS INTEGER) \
+             WHERE e.dst_kind = 'studio' AND e.edge_kind = 'produced_by' \
+               AND e.src_kind = 'work' AND w.domain = 'anime' \
+             GROUP BY e.dst_id \
+             ORDER BY cnt DESC, e.dst_id ASC \
+             LIMIT 12",
+            (),
+        )
+        .await
+        .unwrap();
+    let mut plan = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        if let Ok(detail) = row.get::<String>(3) {
+            plan.push(detail);
+        }
+    }
+    drop(rows);
+    drop(conn);
+    let joined = plan.join(" | ");
+    assert!(
+        joined.contains("idx_entity_edges_dst"),
+        "expected idx_entity_edges_dst in EXPLAIN QUERY PLAN, got: {joined}"
+    );
+    assert!(
+        !joined.contains("SCAN e") && !joined.contains("SCAN entity_edges"),
+        "unexpected full table scan on entity_edges: {joined}"
+    );
+
+    drop(db);
+    cleanup(&path);
+}

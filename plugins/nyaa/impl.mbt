@@ -1,14 +1,18 @@
 // Nyaa.si RSS anime scraper plugin (velvet:provider@0.2.0).
 //
-// Zero API key, zero IMDb dependency. Queries Nyaa's English-translated anime
-// RSS feed (`c=1_2`) using bounded title queries (at most 2 HTTP fetches per
-// scrape) and parses items with a bounded zero-DTD XML tag reader.
+// Zero API key, zero IMDb dependency. Strictly gated to anime queries (never
+// called for ordinary movies/TV). Queries Nyaa's English-translated anime RSS
+// feed (`c=1_2`) with bounded title queries (at most 2 HTTP fetches per scrape)
+// and parses items with a linear, bounded, zero-DTD XML tag scanner.
 
 ///|
 let rss_base = "https://nyaa.si/?page=rss&c=1_2&f=0&q="
 
 ///|
 let max_items = 40
+
+///|
+let max_inspected = 80
 
 ///|
 pub fn meta() -> @types.PluginMeta {
@@ -23,7 +27,42 @@ pub fn meta() -> @types.PluginMeta {
 
 ///|
 pub fn accepted_keys() -> Array[KeyKind] {
-  [TITLE_QUERY]
+  [ANILIST, MAL, KITSU, ANIDB, TITLE_QUERY]
+}
+
+///|
+fn matches_at(s : String, pos : Int, needle : String) -> Bool {
+  let nlen = needle.length()
+  if pos < 0 || pos + nlen > s.length() {
+    return false
+  }
+  let mut j = 0
+  while j < nlen {
+    if s[pos + j] != needle[j] {
+      return false
+    }
+    j = j + 1
+  }
+  true
+}
+
+///|
+fn find_from(s : String, needle : String, start : Int, end_limit : Int) -> Int? {
+  let nlen = needle.length()
+  let lim = if end_limit < s.length() { end_limit } else { s.length() }
+  if nlen == 0 || start < 0 || start + nlen > lim {
+    return None
+  }
+  let first = needle[0]
+  let mut i = start
+  let last_start = lim - nlen
+  while i <= last_start {
+    if s[i] == first && matches_at(s, i, needle) {
+      return Some(i)
+    }
+    i = i + 1
+  }
+  None
 }
 
 ///|
@@ -32,31 +71,35 @@ fn decode_xml_entities(s : String) -> String {
   let mut i = 0
   let n = s.length()
   while i < n {
-    if s.get_char(i) == Some('&') {
-      let rest = s.substring(start=i)
-      if rest.has_prefix("&amp;") {
+    if s[i] == '&' {
+      if matches_at(s, i, "&amp;") {
         out.write_char('&')
         i = i + 5
         continue
       }
-      if rest.has_prefix("&lt;") {
+      if matches_at(s, i, "&lt;") {
         out.write_char('<')
         i = i + 4
         continue
       }
-      if rest.has_prefix("&gt;") {
+      if matches_at(s, i, "&gt;") {
         out.write_char('>')
         i = i + 4
         continue
       }
-      if rest.has_prefix("&quot;") {
+      if matches_at(s, i, "&quot;") {
         out.write_char('"')
         i = i + 6
         continue
       }
-      if rest.has_prefix("&apos;") || rest.has_prefix("&#39;") {
+      if matches_at(s, i, "&apos;") {
         out.write_char('\'')
-        i = i + (if rest.has_prefix("&apos;") { 6 } else { 5 })
+        i = i + 6
+        continue
+      }
+      if matches_at(s, i, "&#39;") {
+        out.write_char('\'')
+        i = i + 5
         continue
       }
     }
@@ -70,22 +113,33 @@ fn decode_xml_entities(s : String) -> String {
 }
 
 ///|
-fn xml_tag_text(block : String, tag : String) -> String? {
+fn xml_tag_text_range(xml : String, from : Int, to : Int, tag : String) -> String? {
   let open = "<" + tag + ">"
   let close = "</" + tag + ">"
-  let start = match block.find(open) {
+  let start = match find_from(xml, open, from, to) {
     Some(p) => p + open.length()
     None => return None
   }
-  let tail = block.substring(start=start)
-  let end = match tail.find(close) {
-    Some(p) => p
+  // If tag body opens with CDATA, scan to `]]>` first so `</tag>` inside CDATA cannot truncate it,
+  // and do NOT entity-decode literal CDATA payload.
+  let mut p = start
+  while p < to && (xml[p] == ' ' || xml[p] == '\t' || xml[p] == '\n' || xml[p] == '\r') {
+    p = p + 1
+  }
+  if matches_at(xml, p, "<![CDATA[") {
+    let cdata_start = p + 9
+    let cdata_end = match find_from(xml, "]]>", cdata_start, to) {
+      Some(ce) => ce
+      None => return None
+    }
+    let raw = xml.substring(start=cdata_start, end=cdata_end).trim().to_string()
+    return if raw.is_empty() { None } else { Some(raw) }
+  }
+  let end = match find_from(xml, close, start, to) {
+    Some(ep) => ep
     None => return None
   }
-  let mut raw = tail.substring(end=end).trim().to_string()
-  if raw.has_prefix("<![CDATA[") && raw.has_suffix("]]>") && raw.length() >= 12 {
-    raw = raw.substring(start=9, end=raw.length() - 3).trim().to_string()
-  }
+  let raw = xml.substring(start=start, end=end).trim().to_string()
   let decoded = decode_xml_entities(raw)
   if decoded.is_empty() {
     None
@@ -105,14 +159,17 @@ fn parse_uint_str(s : String) -> UInt? {
   if t.is_empty() || t.length() > 10 {
     return None
   }
-  let mut acc = 0U
+  let mut acc = 0UL
   for c in t {
     if !c.is_ascii_digit() {
       return None
     }
-    acc = acc * 10U + (c.to_int() - 48).reinterpret_as_uint()
+    acc = acc * 10UL + (c.to_int() - 48).to_uint64()
+    if acc > 4294967295UL {
+      return None
+    }
   }
-  Some(acc)
+  Some(acc.to_uint())
 }
 
 ///|
@@ -173,9 +230,86 @@ fn looks_like_batch(title : String) -> Bool {
 }
 
 ///|
+fn is_ascii_digit_u16(c : UInt16) -> Bool {
+  c >= '0' && c <= '9'
+}
+
+///|
+fn read_ep_num(s : String, pos : Int) -> (UInt, Int)? {
+  let n = s.length()
+  let mut i = pos
+  if i >= n || !is_ascii_digit_u16(s[i]) {
+    return None
+  }
+  let mut acc = 0U
+  let mut digits = 0
+  while i < n && is_ascii_digit_u16(s[i]) && digits < 4 {
+    acc = acc * 10U + (s[i].to_int() - 48).reinterpret_as_uint()
+    i = i + 1
+    digits = digits + 1
+  }
+  // Reject resolutions like 1080p / 720p / 2160p or years like 2024.
+  if i < n && (s[i] == 'p' || s[i] == 'P' || s[i] == 'i' || s[i] == 'I') {
+    return None
+  }
+  if digits == 4 && acc >= 1900U && acc <= 2100U {
+    return None
+  }
+  if acc == 0U {
+    return None
+  }
+  Some((acc, i))
+}
+
+///|
+/// Extracts an explicit single-episode number from common anime release names
+/// (`- 09`, `S01E09`, `EP09`, `Episode 9`). Returns `None` for batches/ranges
+/// (`01-12`, `01~12`) or titles without an unambiguous single episode marker.
+fn extract_single_episode(title : String) -> UInt? {
+  let n = title.length()
+  let mut i = 0
+  while i < n {
+    // Form 1: " - 08" (standard fansub / SubsPlease / Erai-raws separator)
+    if i + 3 < n && title[i] == ' ' && title[i + 1] == '-' && title[i + 2] == ' ' {
+      match read_ep_num(title, i + 3) {
+        Some((ep, next)) => {
+          // If followed by range `-` or `~` + digit, it's a batch range, not a single ep.
+          if next + 1 < n && (title[next] == '-' || title[next] == '~') && is_ascii_digit_u16(title[next + 1]) {
+            return None
+          }
+          if next >= n || title[next] == ' ' || title[next] == '[' || title[next] == '(' || title[next] == '.' || title[next] == 'v' || title[next] == 'V' {
+            return Some(ep)
+          }
+        }
+        None => ()
+      }
+    }
+    // Form 2: S01E08 / E08 (when preceded by digit or separator)
+    if (title[i] == 'E' || title[i] == 'e') && i > 0 {
+      let prev = title[i - 1]
+      if is_ascii_digit_u16(prev) || prev == ' ' || prev == '.' || prev == '_' {
+        match read_ep_num(title, i + 1) {
+          Some((ep, next)) => {
+            if next >= n || title[next] == ' ' || title[next] == '.' || title[next] == '[' || title[next] == '(' || title[next] == 'v' || title[next] == 'V' || title[next] == '-' {
+              if !(next + 1 < n && (title[next] == '-' || title[next] == '~') && is_ascii_digit_u16(title[next + 1])) {
+                return Some(ep)
+              }
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    i = i + 1
+  }
+  None
+}
+
+///|
 fn fetch_rss(
   q : String,
   is_movie : Bool,
+  wanted_ep : UInt?,
   seen : Array[String],
   out : Array[RawStream],
 ) -> Result[Int, String] {
@@ -199,25 +333,34 @@ fn fetch_rss(
   if xml.contains("<!DOCTYPE") || xml.contains("<!ENTITY") {
     return Err("nyaa: unexpected DTD in RSS")
   }
-  let mut cursor = xml
+  let xml_len = xml.length()
+  let mut pos = 0
+  let mut inspected = 0
   let mut added = 0
-  while out.length() < max_items {
-    let start = match cursor.find("<item>") {
+  while out.length() < max_items && inspected < max_inspected && pos < xml_len {
+    let start = match find_from(xml, "<item>", pos, xml_len) {
       Some(p) => p + 6
       None => break
     }
-    let after = cursor.substring(start=start)
-    let end = match after.find("</item>") {
+    let end = match find_from(xml, "</item>", start, xml_len) {
       Some(p) => p
       None => break
     }
-    let block = after.substring(end=end)
-    cursor = after.substring(start=end + 7)
-    let title = match xml_tag_text(block, "title") {
+    pos = end + 7
+    inspected = inspected + 1
+    let title = match xml_tag_text_range(xml, start, end, "title") {
       Some(t) => t
       None => continue
     }
-    let hash = match xml_tag_text(block, "nyaa:infoHash").bind(valid_hash) {
+    let is_batch = looks_like_batch(title)
+    // Never let a single-file release for a DIFFERENT episode survive a sparse bare-title fallback.
+    if !is_movie && !is_batch {
+      match (wanted_ep, extract_single_episode(title)) {
+        (Some(want), Some(got)) if got != want => continue
+        _ => ()
+      }
+    }
+    let hash = match xml_tag_text_range(xml, start, end, "nyaa:infoHash").bind(valid_hash) {
       Some(h) => h
       None => continue
     }
@@ -225,9 +368,9 @@ fn fetch_rss(
       continue
     }
     seen.push(hash)
-    let seeders = xml_tag_text(block, "nyaa:seeders").bind(parse_uint_str)
-    let size_bytes = xml_tag_text(block, "nyaa:size").bind(parse_size_bytes)
-    let size_scope : SizeScope = if looks_like_batch(title) {
+    let seeders = xml_tag_text_range(xml, start, end, "nyaa:seeders").bind(parse_uint_str)
+    let size_bytes = xml_tag_text_range(xml, start, end, "nyaa:size").bind(parse_size_bytes)
+    let size_scope : SizeScope = if is_batch {
       PACK
     } else if is_movie {
       FILE
@@ -267,17 +410,20 @@ fn pad_ep(ep : UInt) -> String {
 
 ///|
 pub fn scrape(query : ScrapeQuery) -> Result[Array[RawStream], String] {
+  // Strictly gate to anime: never scrape nyaa.si for ordinary western Movies/TV.
+  let mut is_anime = match query.kind {
+    ANIME => true
+    _ => false
+  }
   let mut titles : Array[String] = []
   for key in query.keys {
     match key {
-      TitleQuery(tq) => {
-        titles = tq.titles
-        break
-      }
+      Anilist(_) | Mal(_) | Kitsu(_) | Anidb(_) => is_anime = true
+      TitleQuery(tq) => titles = tq.titles
       _ => ()
     }
   }
-  if titles.is_empty() {
+  if !is_anime || titles.is_empty() {
     return Ok([])
   }
   let is_movie = match query.kind {
@@ -303,7 +449,7 @@ pub fn scrape(query : ScrapeQuery) -> Result[Array[RawStream], String] {
   }
   let out : Array[RawStream] = []
   let seen : Array[String] = []
-  let first = fetch_rss(q1, is_movie, seen, out)
+  let first = fetch_rss(q1, is_movie, ep, seen, out)
   // Second query (within our 2-request budget) catches season packs or an
   // alternate romaji/English title when the episode-specific query is sparse.
   let need_second = match first {
@@ -317,13 +463,13 @@ pub fn scrape(query : ScrapeQuery) -> Result[Array[RawStream], String] {
         _ => Some(titles[1])
       }
     } else if ep is Some(_) && !is_movie {
-      // Fall back to a pack/batch search for the title.
+      // Fall back to a pack/batch search for the title (wrong single-ep hits are filtered out).
       Some(primary)
     } else {
       None
     }
     match q2 {
-      Some(q) => ignore(fetch_rss(q, is_movie, seen, out))
+      Some(q) => ignore(fetch_rss(q, is_movie, ep, seen, out))
       None => ()
     }
   }

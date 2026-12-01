@@ -121,6 +121,13 @@ class VelvetPlaybackController(
 
         fun onPlaybackError(mode: Mode, message: String)
 
+        fun onPlaybackError(
+            mode: Mode,
+            message: String,
+            @Suppress("UNUSED_PARAMETER") failedSession: Session?,
+            @Suppress("UNUSED_PARAMETER") errorCode: Int,
+        ) = onPlaybackError(mode, message)
+
         /**
          * True when a feature error can immediately retry another candidate without leaving
          * playback. When true, the controller stops ExoPlayer and holds [Mode.MEDIA] (skipping
@@ -279,18 +286,19 @@ class VelvetPlaybackController(
             Log.w(TAG, "Playback error ${error.errorCodeName}", error)
             if (retryWithoutVolumeLeveling(error)) return
             val failedMode = mode
+            val failedSession = session
             // A trailer failing says nothing about the feature, so only features are kept.
             if (failedMode == Mode.MEDIA) {
                 telemetry.onError(PlaybackErrors.describe(error.errorCodeName, error.message, error.cause?.message))
                 logMediaState("playback_error", "error_code" to error.errorCodeName)
                 if (listener.canFallbackFromMediaError()) {
                     holdMediaForFallback()
-                    listener.onPlaybackError(failedMode, error.errorCodeName)
+                    listener.onPlaybackError(failedMode, error.errorCodeName, failedSession, error.errorCode)
                     return
                 }
             }
             close(ended = false)
-            listener.onPlaybackError(failedMode, error.errorCodeName)
+            listener.onPlaybackError(failedMode, error.errorCodeName, failedSession, error.errorCode)
         }
     }
 
@@ -999,9 +1007,27 @@ class VelvetPlaybackController(
             SubtitleDefaultMode.FORCED_ONLY -> TrackCatalog.pickBestForcedSubtitleIndex(inputs, preferredLangs)
             SubtitleDefaultMode.ON -> {
                 if (isAnime && (audioLang == AudioLanguagePref.ORIGINAL || audioLang == AudioLanguagePref.DEVICE_DEFAULT)) {
-                    val mode = if (audioLang == AudioLanguagePref.ORIGINAL) "sub" else "dub"
                     val prefSub = preferredLangs.firstOrNull() ?: "en"
-                    TrackCatalog.pickAnimeTracks(
+                    // Derive sub/dub mode from the actually selected audio track so Japanese-only
+                    // files under DEVICE_DEFAULT audio still receive full dialogue subtitles.
+                    val selectedAudioLang = tracks.groups
+                        .asSequence()
+                        .filter { it.type == C.TRACK_TYPE_AUDIO }
+                        .flatMap { group ->
+                            (0 until group.length)
+                                .asSequence()
+                                .filter { group.isTrackSelected(it) }
+                                .map { group.getTrackFormat(it) }
+                        }
+                        .mapNotNull { fmt -> TrackCatalog.effectiveLanguage(fmt.language, fmt.label) }
+                        .firstOrNull()
+                    val mode = when {
+                        selectedAudioLang != null ->
+                            if (TrackCatalog.matchesLanguage(selectedAudioLang, prefSub)) "dub" else "sub"
+                        audioLang == AudioLanguagePref.ORIGINAL -> "sub"
+                        else -> "dub"
+                    }
+                    val animePick = TrackCatalog.pickAnimeTracks(
                         mode = mode,
                         originalLang = session?.context?.originalLanguage ?: "ja",
                         preferredAudioLang = prefSub,
@@ -1009,6 +1035,11 @@ class VelvetPlaybackController(
                         audioTracks = emptyList(),
                         subtitleTracks = inputs,
                     ).subtitleIndex
+                    if (animePick != null || mode == "dub") {
+                        animePick
+                    } else {
+                        TrackCatalog.pickBestDefaultSubtitleIndex(inputs, preferredLangs)
+                    }
                 } else {
                     TrackCatalog.pickBestDefaultSubtitleIndex(inputs, preferredLangs)
                 }

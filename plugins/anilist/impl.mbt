@@ -407,7 +407,9 @@ fn parse_work(m : Json) -> WorkAssertion? {
   let runtime_mins = @common.get_uint(m, "duration").filter(fn(d) { d > 0U && d <= 1000U })
   let episode_count = @common.get_uint(m, "episodes").filter(fn(e) { e > 0U })
   let next_obj = @common.get(m, "nextAiringEpisode").unwrap_or(Json::null())
-  let next_airing_at = @common.get_u64(next_obj, "airingAt").filter(fn(t) { t > 0UL })
+  let next_airing_at = @common.get_u64(next_obj, "airingAt").filter(fn(t) {
+    t >= 946684800UL && t <= 4102444800UL
+  })
   let next_airing_episode = @common.get_uint(next_obj, "episode").filter(fn(e) { e > 0U })
   let (next_at, next_ep) = match (next_airing_at, next_airing_episode) {
     (Some(at), Some(ep)) => (Some(at), Some(ep))

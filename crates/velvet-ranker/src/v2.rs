@@ -39,9 +39,9 @@ pub fn veto_line(veto: u32) -> Option<&'static str> {
         return None;
     }
     if veto & (VETO_HI10P_NO_HW_DECODE | VETO_CODEC_UNSUPPORTED | VETO_LEGACY_CONTAINER) != 0 {
-        Some("This TV can't play this video format")
+        Some("This TV can\u{2019}t play this video format")
     } else if veto & VETO_DV_EL_UNSUPPORTED != 0 {
-        Some("Dolby Vision this TV can't show")
+        Some("This TV can\u{2019}t show this Dolby Vision")
     } else if veto & VETO_OVER_RESOLUTION != 0 {
         Some("Higher resolution than this TV plays")
     } else if veto & VETO_OVER_LINK != 0 {
@@ -51,13 +51,13 @@ pub fn veto_line(veto: u32) -> Option<&'static str> {
     } else if veto & VETO_3D_SBS != 0 {
         Some("3D side-by-side picture")
     } else if veto & VETO_NOT_SEEKABLE != 0 {
-        Some("Can't skip or resume in this file")
+        Some("Can\u{2019}t skip or resume in this file")
     } else if veto & VETO_ORDERED_CHAPTERS != 0 {
-        Some("Split across files this TV can't join")
+        Some("Split across files this TV can\u{2019}t join")
     } else if veto & VETO_IDENTITY_AMBIGUOUS != 0 {
         Some("Looks like a different episode")
     } else if veto & VETO_NO_TARGET_SUB_OR_AUDIO != 0 {
-        Some("No English subtitles or dub")
+        Some("No subtitles or dub in your language")
     } else if veto & VETO_OUTCOME_FAILED != 0 {
         Some("Failed to play on this TV twice")
     } else {

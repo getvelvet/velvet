@@ -24,7 +24,7 @@ class AnimeTrackPolicyTest {
     fun sharedAnimeTrackPolicyFixtureMatchesTrackCatalog() {
         val doc = JSONObject(locateFixture().readText())
         val cases = doc.getJSONArray("cases")
-        assertTrue(cases.length() >= 4)
+        assertTrue(cases.length() >= 6)
 
         for (i in 0 until cases.length()) {
             val c = cases.getJSONObject(i)
@@ -187,5 +187,95 @@ class AnimeTrackPolicyTest {
         assertEquals(0.0, engineJson.getDouble("credits_window_secs"), 0.001)
         val ticks = engineJson.getJSONArray("ticks")
         assertTrue("expected Fore-Edge chapter ticks", ticks.length() >= 4)
+
+        // Late rank-1 initial GET must never clobber rank-2 refined timeline.
+        queue.setExternalSegments(parsed, rank = 2)
+        queue.setExternalSegments(VelvetBrainClient.EpisodeSegments.EMPTY, rank = 1)
+        assertEquals(0.0, queue.creditsWindowSecs(1440.0), 0.001)
+        assertEquals(2, queue.resolvedSegments(1440.0).size)
+    }
+
+    @Test
+    fun workDetailAdapterAndCommandsWireNativeAnimeSpineAndUnairedClamp() {
+        val loadWork = EngineCommand.parse("""{"cmd":"load_work","media_id":"al:154587","work_id":42}""")
+            as EngineCommand.LoadWork
+        assertEquals("al:154587", loadWork.mediaId)
+        assertEquals(42L, loadWork.workId)
+
+        val loadWorkSeason = EngineCommand.parse("""{"cmd":"load_work_season","media_id":"al:154587","season":2}""")
+            as EngineCommand.LoadWorkSeason
+        assertEquals("al:154587", loadWorkSeason.mediaId)
+        assertEquals(2, loadWorkSeason.season)
+
+        val workDetail = JSONObject(
+            """
+            {
+              "work_id": 42,
+              "active_work_id": 42,
+              "anilist_id": 154587,
+              "audio_mode": "sub",
+              "total_units": 2,
+              "item": {"id":"al:154587","kind":"anime","title":"Frieren","overview":"Journey","work_id":42},
+              "spine": [
+                {"work_id":42,"anilist_id":154587,"media_id":"al:154587","title":"Frieren Cour 1","entity_kind":"cour","episode_count":28,"watched_count":1,"is_optional":false,"is_airing":true},
+                {"work_id":43,"anilist_id":182255,"media_id":"al:182255","title":"Frieren Cour 2","entity_kind":"cour","episode_count":12,"watched_count":0,"is_optional":false,"is_airing":false}
+              ],
+              "units": [
+                {"work_id":42,"unit_kind":"episode","unit":1,"title":"Episode 1","overview":"","is_aired":true,"runtime_mins":24},
+                {"work_id":42,"unit_kind":"episode","unit":2,"title":"Episode 2","overview":"","is_aired":false,"runtime_mins":24}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val adapted = WorkDetailAdapter.toSeriesDetailJson(workDetail, fallbackMediaId = "al:154587")
+        assertEquals(1, adapted.getInt("active_season"))
+        val seasons = adapted.getJSONArray("seasons")
+        assertEquals(2, seasons.length())
+        assertEquals(42L, seasons.getJSONObject(0).getLong("work_id"))
+        assertEquals(43L, seasons.getJSONObject(1).getLong("work_id"))
+        val eps = adapted.getJSONArray("episodes")
+        assertEquals(2, eps.length())
+        assertTrue(PlaybackSeriesQueue.isAired(eps.getJSONObject(0), "2026-12-01"))
+        assertFalse(PlaybackSeriesQueue.isAired(eps.getJSONObject(1), "2026-12-01"))
+
+        val ctx1 = PlayContext.of("al:154587", adapted.getJSONObject("item"), 1, 1)
+        val queue = PlaybackSeriesQueue(ctx1, tmdbId = 0L)
+        queue.mergeSeries(adapted)
+        // Unaired Episode 2 must not appear as nextEpisode.
+        assertNull(queue.nextEpisode("2026-12-01"))
+        // Building context for cour 2 stamps cour 2's work_id (43) into resolveRequest and unit into playRequest.
+        val ctx2 = queue.buildContextFor(2, 1)
+        val resolveReq = ctx2.resolveRequest("tv-1")
+        assertEquals(43L, resolveReq.getLong("work_id"))
+        assertEquals(1, resolveReq.getInt("unit"))
+        val playReq = StreamPayloads.playRequest(JSONObject().put("id", "s1"), ctx2, "tv-1")
+        assertEquals(1, playReq.getInt("unit"))
+
+        // Legacy anime:<tmdb> must NOT emit work_id/unit so season 2 is never overwritten!
+        val legacyItem = JSONObject().put("id", "anime:105248").put("kind", "anime").put("work_id", 99)
+        val legacyReq = PlayContext.of("anime:105248", legacyItem, 2, 3).resolveRequest("tv-1")
+        assertFalse(legacyReq.has("work_id"))
+        assertFalse(legacyReq.has("unit"))
+    }
+
+    @Test
+    fun timelinePayloadMatchesBrainChapterMarkerContract() {
+        val chapters = listOf(
+            MkvChapterReader.Chapter(startSecs = 0.0, endSecs = null, titles = listOf("Prologue\u0007")),
+            MkvChapterReader.Chapter(startSecs = 90.0, endSecs = 180.0, titles = listOf("Opening")),
+            MkvChapterReader.Chapter(startSecs = 1260.0, endSecs = 1350.0, titles = listOf("Ending")),
+            MkvChapterReader.Chapter(startSecs = 1350.0, endSecs = null, titles = listOf("Post-Credits")),
+        )
+        val body = TimelinePayloads.buildBody(chapters, durationSecs = 1440.0)
+        assertFalse("actual_duration_ms belongs in URL query, not JSON body", body.has("actual_duration_ms"))
+        val arr = body.getJSONArray("chapters")
+        assertEquals(4, arr.length())
+        assertEquals(0, arr.getJSONObject(0).getInt("index"))
+        assertEquals("Prologue", arr.getJSONObject(0).getString("title"))
+        assertEquals(90_000L, arr.getJSONObject(0).getLong("end_ms"))
+        assertEquals("intro", arr.getJSONObject(1).getString("kind"))
+        assertEquals("credits", arr.getJSONObject(2).getString("kind"))
+        assertEquals("post_credits", arr.getJSONObject(3).getString("kind"))
+        assertEquals(1_440_000L, arr.getJSONObject(3).getLong("end_ms"))
     }
 }

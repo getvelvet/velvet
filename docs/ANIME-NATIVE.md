@@ -17,9 +17,9 @@ All three plugins are compiled from MoonBit to sandboxed Wasmtime Components in 
 
 ## 2. Anti-Spoofing Curation Fusion & Goose v2 Signals
 
-- **`crates/velvet-plugins/src/v2.rs`**: Parses WIT v2 `ScrapeHints`, preserves `release_group` and `size_scope`, and enforces **anti-spoofing** — only the built-in `seadex` plugin may assert `curation-hint` tiers; any other plugin's curation hints are dropped before fusion.
-- **`crates/velvet-plugins/src/lib.rs`**: Fuses SeaDex curation hints onto matching canonical `info_hash` candidates from other scrapers (e.g. Nyaa) so a cached Nyaa/debrid candidate inherits `Community pick` / `Dual audio` when its hash matches SeaDex.
-- **`crates/velvet-ranker/src/v2.rs`**: Supplies plain-word `veto_line(veto)` copy (e.g. `"Not supported on this TV (Hi10P)"`, `"Audio not supported on Optical"`, `"Not supported on this TV (AV1)"`) populated on every vetoed `StreamCandidate`.
+- **`crates/velvet-plugins/src/v2.rs`**: Parses WIT v2 `ScrapeHints`, preserves `release_group` and `size_scope` (per-`file_idx`), and enforces **host-verified anti-spoofing** — only the built-in `seadex.component.wasm` component (verified by filename, manifest ID, and `allowed_hosts == ["seadex.moe"]`) may assert `curation-hint` tiers; any other plugin's curation hints are dropped before fusion.
+- **`crates/velvet-plugins/src/lib.rs`**: Fuses SeaDex curation hints onto matching canonical `info_hash` candidates from other scrapers (e.g. Nyaa) so a cached Nyaa/debrid candidate inherits `Community pick` / `Dual audio` when its hash matches SeaDex, and gates `nyaa` / `seadex` strictly to anime targets.
+- **`crates/velvet-ranker/src/v2.rs`**: Supplies plain-word `veto_line(veto)` copy (e.g. `"This TV can’t play this video format"`, `"This TV can’t show this Dolby Vision"`, `"No subtitles or dub in your language"`) populated on every vetoed `StreamCandidate`.
 - **`crates/velvet-brain/src/lib.rs` & `scrape_target.rs`**:
   - `parse_tmdb_id` strictly accepts `movie|series|anime|tv|show` prefixes and never swallows `al:` or `work:`.
   - `scrape_target::anime_coordinates_native` resolves `(work_id, anilist_id, mal_id, title)` directly from the local Works Graph without TMDb.
@@ -36,20 +36,21 @@ Queryless `GET /api/v1/discovery` stays **byte-identical** for legacy clients. A
 | `GET /api/v1/works/by-media/{media_id}` | Resolves `al:<id>`, `work:<id>`, or legacy `anime:<tmdb>` to full `WorkDetailResponse` |
 | `GET /api/v1/works/{work_id}` | Hydrates franchise relations (`ids:...`), studio credits, **Franchise Spine**, unaired-episode clamping, `next_unwatched_unit`, `crosses_format`, and Latin-safe display titles |
 | `GET /api/v1/works/{work_id}/units` | Paginated unit slice for long-running shows |
-| `GET\|POST /api/v1/works/{work_id}/units/{unit}/timeline` | Work-native structural timeline (AniSkip via confirmed MAL alias + MKV chapters + ±15s duration guard + `suppress_up_next` post-credits stinger guard) |
-| `GET\|POST /api/v1/works/{work_id}/prefs` | Per-work `audio_mode` (`sub`, `dub`, `dual`) |
+| `GET\|POST /api/v1/works/{work_id}/units/{unit}/timeline` | Work-native structural timeline (AniSkip via confirmed MAL alias + MKV chapters + `?actual_duration_ms=` ±15s duration guard + `suppress_up_next` post-credits stinger guard) |
+| `GET\|POST /api/v1/works/{work_id}/prefs` | Per-work `audio_mode` (`sub`, `dub`, `dual`) API inherited automatically by `/api/v1/streams/resolve`; TV track selection follows the actually selected audio track language |
 
 ## 4. Living-Room TV & Remote Craft
 
 - **Hardware Truth & Outcome Loop (`client-tv/android/`)**:
-  - `DeviceProfiles` + `MainActivity.probeCodecs()` probes hardware `AVCProfileHigh10` (`has_hi10p_hw`, explicitly `false` on `AFTDCT31` / `sabrina`).
-  - `MainActivity` reports `POST /api/v1/playback/outcome` (`ok` + `ttff_ms` on first frame, `decoder_error` / `network_error` on failure) and skips `veto != 0` candidates in `selectAutoPlayFallbacks`.
-  - `TrackCatalog.pickAnimeTracks` implements the shared Sub / Dub / Signs & Songs / Commentary contract tested identically in Rust and Kotlin against [`testdata/anime-track-policy.json`](../testdata/anime-track-policy.json).
+  - `WorkDetailAdapter` + `LoadWork` / `LoadWorkSeason` route native `al:` / `work:` cards directly to `/api/v1/works/{work_id}` and `/api/v1/works/by-media/{media_id}` — never passing AniList IDs into TMDb `/api/v1/series/{tmdb_id}` — and stamp per-cour `work_id` across multi-cour Franchise Spine playback & Up Next.
+  - `DeviceProfiles` + `MainActivity.probeCodecs()` probes API 29+ hardware-accelerated `AVCProfileHigh10` (`has_hi10p_hw`, explicitly `false` on `AFTDCT31` / `sabrina` and API < 29).
+  - `MainActivity` reports `POST /api/v1/playback/outcome` (`ok` + `ttff_ms` on first frame, `decoder_error` / `network_error` classified strictly by Media3 error code range on captured session) and skips `veto != 0` candidates in `selectAutoPlayFallbacks`.
+  - `TrackCatalog.pickAnimeTracks` implements the shared Sub / Dub / Signs & Songs / Commentary contract (including `"English [Full + Songs]"` and Japanese-only fallback under `"dub"` mode) tested identically in Rust and Kotlin against [`testdata/anime-track-policy.json`](../testdata/anime-track-policy.json).
 - **Projection Room × Monolith UI (`client-tv/engine/`)**:
   - **Anime Discovery Tabs**: Keeps 6 tabs (`Continue Watching · This Season · Studios · Genres · Lists · History`) and automatically falls back to `Trending` / `Popular` when season or studio data is empty — zero empty shells.
-  - **Source Picker**: Displays Goose v2 `provenance` verbatim (Body Ivory when byte-verified, Stone when filename-only), `—` in Pewter when height is unknown (never `SD`), hides `Audio unverified` on non-optical rooms, shows `Played cleanly here` when proven (`why & (1 << 27)`), and dims vetoed rows with `veto_line` + `OK Play anyway`.
+  - **Source Picker**: Displays Goose v2 `provenance` with file size appended (`· {size}`), `—` in Pewter when height is unknown (never `SD`), hides `Audio unverified` on non-optical rooms, shows `Played cleanly here` when proven (`why & (1 << 27)`), and renders `veto_line` in the wide middle column at full Stone contrast (`>= 4.5:1`) with `OK Play anyway`.
   - **Fore-Edge Scrub Bar & Stinger Guard**: Renders 2px vertical chapter ticks in `SCRUB_BAR_FRAG_SRC`, suppresses Up Next / Credit Dark when `suppress_up_next == true`, and labels skip actions contextually (`Skip Opening` / `Watch Opening`, `Skip Credits`, `Skip Preview`) across both TV and Web Remote.
-  - **Editorial Day-0 Slates & Local Airing Clock**: Renders centered Newsreader episode numeral slates when `still_path == null` (deduplicating the row numeral), and formats next-episode times in 12-hour local living-room time (`In 25 min`, `Tonight 11:30 PM`, `Tomorrow 11:30 PM`, `Sat 11:30 PM`). All TV display strings stay within the Latin font atlas (`U+0020..=U+017F`).
+  - **Editorial Day-0 Slates & Local Airing Clock**: Renders centered Newsreader episode numeral slates when `still_path == null` (deduplicating the row numeral on both focused and unfocused rows), and formats next-episode times in 12-hour local living-room time (`E8 · In 25 min`, `Tonight 11:30 PM`, `Tomorrow 11:30 PM`, `Sat 11:30 PM` in Stone). All TV display strings stay within the Latin font atlas (`U+0020..=U+017F`).
 
 ## 5. Verification Proof
 

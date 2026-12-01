@@ -631,6 +631,7 @@ pub const SeriesState = struct {
     load_failed: bool = false,
     loading_secs: f32 = 0.0,
     tmdb_id: u64 = 0,
+    work_id: ?i64 = null,
     media_id_buf: [96]u8 = undefined,
     media_id_len: usize = 0,
 
@@ -659,6 +660,7 @@ pub const SeriesState = struct {
         self.load_failed = false;
         self.loading_secs = 0.0;
         self.tmdb_id = 0;
+        self.work_id = null;
         self.media_id_len = 0;
     }
 
@@ -1305,6 +1307,11 @@ pub const AppState = struct {
     }
 
     pub fn setDiscoveryJson(self: *AppState, json_bytes: []const u8) !void {
+        var old_key_buf: [96]u8 = undefined;
+        const old_key = self.desiredFeedKey(&old_key_buf);
+        const old_key_len = old_key.len;
+        var old_key_copy: [96]u8 = undefined;
+        @memcpy(old_key_copy[0..old_key_len], old_key);
         const cat = try json_parse.parseDiscovery(self.allocator, json_bytes);
         if (self.discovery) |*old| old.deinit(self.allocator);
         self.discovery = cat;
@@ -1312,6 +1319,18 @@ pub const AppState = struct {
         self.list_idx = @min(self.list_idx, self.categoryCount(.lists) -| 1);
         self.anime_season_idx = @min(self.anime_season_idx, self.categoryCount(.trending) -| 1);
         self.anime_studio_idx = @min(self.anime_studio_idx, self.categoryCount(.popular) -| 1);
+        if (self.screen_mode == .browse and self.section.isBrowsable()) {
+            self.ensureValidBrowseFocus();
+            // When Anime's This Season / Studios promotion arrives asynchronously after mount,
+            // refresh the active feed if its desired key changed to a lens feed.
+            if (self.section == .anime and (self.tab == .trending or self.tab == .popular)) {
+                var new_key_buf: [96]u8 = undefined;
+                const new_key = self.desiredFeedKey(&new_key_buf);
+                if (new_key.len > 0 and !std.mem.eql(u8, old_key_copy[0..old_key_len], new_key)) {
+                    self.requestFeed(1, false);
+                }
+            }
+        }
     }
 
     /// Accepts EITHER `SeriesDetailResponse` or `SeasonEpisodesResponse`.
@@ -2320,7 +2339,7 @@ pub const AppState = struct {
         const prompt_bit: u8 = if (self.resume_prompt.open) 8 else 0;
         const skip_bit: u8 = if (self.isSkipChipVisible()) 16 else 0;
         const undo_code: u8 = if (self.seg_undo_active and self.seg_undo_kind != null and self.seg_undo_remaining_secs > 0.0)
-            (if (self.seg_undo_kind == .recap) 1 else 2)
+            @as(u8, @intFromEnum(self.seg_undo_kind.?)) + 1
         else
             0;
         const undo_seq: u32 = if (undo_code != 0) self.seg_undo_seq else 0;
@@ -2343,6 +2362,8 @@ pub const AppState = struct {
         const undo_json: []const u8 = switch (undo_code) {
             1 => "\"recap\"",
             2 => "\"intro\"",
+            3 => "\"credits\"",
+            4 => "\"preview\"",
             else => "null",
         };
         var buf: [448]u8 = undefined;
@@ -4749,7 +4770,9 @@ pub const AppState = struct {
         const copy = item.clone(self.allocator) catch return;
         self.series.clear(self.allocator);
         self.series.item = copy;
-        self.series.tmdb_id = item.ids.tmdb orelse parseTrailingId(item.id);
+        const is_native_work = std.mem.startsWith(u8, item.id, "al:") or std.mem.startsWith(u8, item.id, "work:");
+        self.series.tmdb_id = if (is_native_work) 0 else (item.ids.tmdb orelse parseTrailingId(item.id));
+        self.series.work_id = item.work_id;
         self.series.setMediaId(item.id);
         self.series.loading = true;
         self.series.loading_secs = 0.0;
@@ -4769,9 +4792,19 @@ pub const AppState = struct {
         var buf: [256]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
         const w = fbs.writer();
-        std.fmt.format(w, "{{\"cmd\":\"load_series\",\"tmdb_id\":{d},\"media_id\":", .{self.series.tmdb_id}) catch return;
-        std.json.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
-        w.writeAll("}") catch return;
+        if (self.series.tmdb_id == 0) {
+            // Work-native anime (`al:<id>` / `work:<id>`): NEVER emit `load_series` with a bogus TMDb id.
+            w.writeAll("{\"cmd\":\"load_work\",\"media_id\":") catch return;
+            std.json.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
+            if (self.series.work_id) |wid| {
+                if (wid > 0) std.fmt.format(w, ",\"work_id\":{d}", .{wid}) catch return;
+            }
+            w.writeAll("}") catch return;
+        } else {
+            std.fmt.format(w, "{{\"cmd\":\"load_series\",\"tmdb_id\":{d},\"media_id\":", .{self.series.tmdb_id}) catch return;
+            std.json.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
+            w.writeAll("}") catch return;
+        }
         self.pushCommand(fbs.getWritten());
         self.series.loading = true;
         self.series.load_failed = false;
@@ -4914,9 +4947,18 @@ pub const AppState = struct {
         self.series.loading_secs = 0.0;
         self.episode_idx = 0;
         self.syncSeriesTargets(true);
-        var buf: [128]u8 = undefined;
-        const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"load_season\",\"tmdb_id\":{d},\"season\":{d}}}", .{ self.series.tmdb_id, season }) catch return;
-        self.pushCommand(cmd);
+        var buf: [256]u8 = undefined;
+        if (self.series.tmdb_id == 0) {
+            var fbs = std.io.fixedBufferStream(&buf);
+            const w = fbs.writer();
+            w.writeAll("{\"cmd\":\"load_work_season\",\"media_id\":") catch return;
+            std.json.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
+            std.fmt.format(w, ",\"season\":{d}}}", .{season}) catch return;
+            self.pushCommand(fbs.getWritten());
+        } else {
+            const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"load_season\",\"tmdb_id\":{d},\"season\":{d}}}", .{ self.series.tmdb_id, season }) catch return;
+            self.pushCommand(cmd);
+        }
     }
 
     /// Expansion (0..1) of absolute episode row `idx`; slots alias every 64 rows, so a slot only counts
@@ -7083,11 +7125,24 @@ fn railContains(items: []const types.MediaItem, id: []const u8) bool {
 }
 
 /// Extracts the trailing numeric id from keys like "series:105248" (0 if none).
+/// Parses a TMDb id ONLY from TMDb-prefixed legacy media ids (`movie:`, `series:`, `anime:`, `tv:`, `show:`).
+/// Never parses AniList (`al:`) or canonical work (`work:`) ids as TMDb ids.
 pub fn parseTrailingId(s: []const u8) u64 {
-    var i = s.len;
-    while (i > 0 and std.ascii.isDigit(s[i - 1])) i -= 1;
-    if (i == s.len) return 0;
-    return std.fmt.parseInt(u64, s[i..], 10) catch 0;
+    const colon = std.mem.indexOfScalar(u8, s, ':') orelse {
+        return std.fmt.parseInt(u64, s, 10) catch 0;
+    };
+    const prefix = s[0..colon];
+    if (!std.mem.eql(u8, prefix, "movie") and
+        !std.mem.eql(u8, prefix, "series") and
+        !std.mem.eql(u8, prefix, "anime") and
+        !std.mem.eql(u8, prefix, "tv") and
+        !std.mem.eql(u8, prefix, "show"))
+    {
+        return 0;
+    }
+    const rest = s[colon + 1 ..];
+    if (rest.len == 0) return 0;
+    return std.fmt.parseInt(u64, rest, 10) catch 0;
 }
 
 /// Largest prefix length <= max that ends on a UTF-8 boundary.

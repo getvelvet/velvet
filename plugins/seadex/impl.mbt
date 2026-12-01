@@ -2,7 +2,8 @@
 //
 // Keyed 1:1 by AniList id (`alID`) over SeaDex's public PocketBase REST API.
 // Zero API key required. Emits only hash-bearing public-tracker releases with
-// `seadex:best` / `seadex:alt` curation hints (plus `;dual` when dualAudio).
+// verified `alID` match and `seadex:best` / `seadex:alt` curation hints (plus
+// `;dual` when dualAudio), never fabricating resolution, source, or sub langs.
 
 ///|
 let base_url = "https://seadex.moe/api/collections/entries/records"
@@ -53,10 +54,14 @@ fn valid_hash(h : String) -> String? {
 ///|
 fn is_public_tracker(tracker : String?) -> Bool {
   match tracker {
-    None => true
+    None => false
     Some(t) => {
-      let lower = t.to_lower()
-      lower == "nyaa" || lower == "animetosho" || lower == "anidex" || lower == "tokyotosho" || lower == "public"
+      let lower = t.trim().to_string().to_lower()
+      lower == "nyaa" ||
+      lower == "animetosho" ||
+      lower == "anidex" ||
+      lower == "tokyotosho" ||
+      lower == "public"
     }
   }
 }
@@ -68,23 +73,20 @@ fn build_label(group : String?, dual : Bool, is_best : Bool, tags : Array[String
     Some(g) => parts.push("[" + g + "]")
     None => parts.push("[SeaDex]")
   }
-  parts.push("1080p")
-  let mut has_source = false
   for tag in tags {
-    let low = tag.to_lower()
+    let low = tag.trim().to_string().to_lower()
     if low == "web" || low == "web-dl" {
       parts.push("WEB-DL")
-      has_source = true
       break
     }
-    if low == "bd" || low == "bluray" || low == "bdrip" || low == "remux" {
+    if low == "remux" {
+      parts.push("Remux")
+      break
+    }
+    if low == "bd" || low == "bluray" || low == "bdrip" {
       parts.push("BluRay")
-      has_source = true
       break
     }
-  }
-  if !has_source {
-    parts.push("BluRay")
   }
   if dual {
     parts.push("Dual Audio")
@@ -129,6 +131,11 @@ pub fn scrape(query : ScrapeQuery) -> Result[Array[RawStream], String] {
   let entries = @common.get_arr(reply.body, "items")
   if entries.is_empty() {
     return Ok([])
+  }
+  // Verify PocketBase returned the exact AniList entry we asked for.
+  match @common.get_u64(entries[0], "alID") {
+    Some(got) if got == id => ()
+    _ => return Ok([])
   }
   let trs = match @common.path(entries[0], ["expand", "trs"]) {
     Some(v) => @common.as_arr(v)
@@ -178,7 +185,7 @@ pub fn scrape(query : ScrapeQuery) -> Result[Array[RawStream], String] {
       cached_hint: None,
       sources: [],
       release_group: group,
-      sub_langs: ["en"],
+      sub_langs: [],
       curation_hint: Some(hint),
       matched_key: Some(ANILIST),
     })

@@ -170,7 +170,8 @@ pub const WallClock = struct {
     /// "In 25 min", "Tonight 11:30 PM", "Today 3:00 PM", "Tomorrow 11:30 PM", "Sat 11:30 PM",
     /// "Dec 13", or "Aired Sat" / "Aired today" / "Aired yesterday" for past airings.
     pub fn formatAiring(self: *const WallClock, epoch_secs: i64, buf: []u8) []const u8 {
-        if (epoch_secs <= 0) return "";
+        // Reject out-of-range epochs (before 2000-01-01 or after 2100-01-01) before arithmetic.
+        if (epoch_secs < 946684800 or epoch_secs > 4102444800) return "";
         const local_target = epoch_secs + @as(i64, self.utc_offset_secs);
         const target_days = @divFloor(local_target, 86400);
         const target_date = civilFromDays(target_days);
@@ -190,11 +191,12 @@ pub const WallClock = struct {
             if (past_days <= 6) {
                 return std.fmt.bufPrint(buf, "Aired {s}", .{SHORT_WEEKDAYS[target_date.wday % 7]}) catch "";
             }
-            const mon = MONTHS[std.math.clamp(target_date.month, 1, 12) - 1];
-            return std.fmt.bufPrint(buf, "Aired {s} {d}", .{ mon, target_date.day }) catch "";
+            // Hide stale past airings older than 6 days.
+            return "";
         }
 
-        if (delta_secs < 3600) {
+        // Guard 3570..3599s from rounding to "In 60 min"; roll into Today/Tonight {time12}.
+        if (delta_secs < 3570) {
             const mins: i64 = @max(1, @divTrunc(delta_secs + 30, 60));
             return std.fmt.bufPrint(buf, "In {d} min", .{mins}) catch "";
         }

@@ -558,18 +558,27 @@ pub(crate) fn query_has_accepted_key(query: &s2::ScrapeQuery, accepted: &[s2::Ke
 }
 
 /// Bounded v2 scraper hints preserved across canonical-hash fusion and handed
-/// to Goose v2. Curation claims are only honored for host-allowlisted curation
-/// providers (currently `seadex`).
+/// to Goose v2. Curation claims are only honored for host-verified built-in
+/// curation providers (currently `seadex.component.wasm`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScrapeHints {
     pub release_group: Option<String>,
     pub sub_langs: Vec<String>,
-    /// `"best"` or `"alt"` when asserted by an allowlisted curation provider.
+    /// `"best"` or `"alt"` when asserted by a host-verified curation provider.
     pub curation: Option<String>,
-    /// True when an allowlisted curation provider marked this hash dual-audio.
+    /// True when a host-verified curation provider marked this hash dual-audio.
     pub dual_audio: bool,
-    /// True when `size-scope` explicitly attested a single-file byte size.
+    /// True on a single raw stream when `size-scope` explicitly attested a single-file byte size.
     pub size_is_file: bool,
+    /// Specific `file_idx` values whose `size_bytes` came from `SizeScope::File`, preventing
+    /// torrent-wide provenance bleed across mixed pack/file candidates sharing an info-hash.
+    pub size_is_file_indices: Vec<Option<u32>>,
+}
+
+impl ScrapeHints {
+    pub fn size_is_file_for(&self, file_idx: Option<u32>) -> bool {
+        self.size_is_file_indices.contains(&file_idx)
+    }
 }
 
 const MAX_HINT_STR_BYTES: usize = 128;
@@ -589,9 +598,9 @@ fn cap_hint_str(s: Option<String>) -> Option<String> {
 }
 
 /// Parse SeaDex's closed `curation-hint` grammar (`seadex:best|alt[;dual]`)
-/// strictly for host-allowlisted curation plugins.
-fn parse_curation_hint(plugin_id: &str, hint: Option<&str>) -> (Option<String>, bool) {
-    if plugin_id != "seadex" {
+/// strictly when the host verified the component's built-in curation trust.
+fn parse_curation_hint(trusted_curation: bool, hint: Option<&str>) -> (Option<String>, bool) {
+    if !trusted_curation {
         return (None, false);
     }
     let Some(raw) = hint.map(str::trim) else {
@@ -615,7 +624,7 @@ fn parse_curation_hint(plugin_id: &str, hint: Option<&str>) -> (Option<String>, 
 /// a pack size never does, and an unknown scope keeps v1's rule (counted for
 /// movies, not for episodes).
 pub(crate) fn raw_stream_v1(
-    plugin_id: &str,
+    trusted_curation: bool,
     raw: s2::RawStream,
     episode: bool,
 ) -> (t1::RawStream, ScrapeHints) {
@@ -633,13 +642,15 @@ pub(crate) fn raw_stream_v1(
         .filter_map(|l| cap_hint_str(Some(l)).map(|s| s.to_ascii_lowercase()))
         .take(MAX_SUB_LANGS)
         .collect();
-    let (curation, dual_audio) = parse_curation_hint(plugin_id, raw.curation_hint.as_deref());
+    let (curation, dual_audio) = parse_curation_hint(trusted_curation, raw.curation_hint.as_deref());
+    let file_idx = raw.file_idx;
     let hints = ScrapeHints {
         release_group,
         sub_langs,
         curation,
         dual_audio,
         size_is_file,
+        size_is_file_indices: if size_is_file { vec![file_idx] } else { Vec::new() },
     };
     let stream = t1::RawStream {
         provider: raw.provider,

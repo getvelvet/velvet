@@ -609,17 +609,72 @@ class VelvetBrainClient(
         )
     }
 
+    /** Work-native detail adapted into `SeriesDetailResponse` for the TV engine & playback queue. */
+    fun fetchWorkDetail(mediaId: String, workId: Long?, onResult: (Result<ParsedPayload>) -> Unit) {
+        val url = if (workId != null && workId > 0L) {
+            apiUrl("works", workId.toString())
+        } else {
+            apiUrl("works", "by-media", mediaId)
+        } ?: return onResult(Result.failure(IOException("Bad brain URL")))
+        execute(
+            slow,
+            Request.Builder().url(url).build(),
+            parse = { raw ->
+                val workJson = JSONObject(raw)
+                val adapted = WorkDetailAdapter.toSeriesDetailJson(workJson, fallbackMediaId = mediaId)
+                ParsedPayload(
+                    raw = adapted.toString(),
+                    json = adapted,
+                    artPlan = ArtworkPlan.forSeries(adapted),
+                )
+            },
+            done = onResult,
+        )
+    }
+
+    /** Work-native cour/part units adapted into `SeasonEpisodesResponse`. */
+    fun fetchWorkSeason(workId: Long, seasonNumber: Int, onResult: (Result<ParsedPayload>) -> Unit) {
+        if (workId <= 0L) return onResult(Result.failure(IOException("Invalid work id")))
+        val url = apiUrl("works", workId.toString())
+            ?: return onResult(Result.failure(IOException("Bad brain URL")))
+        execute(
+            slow,
+            Request.Builder().url(url).build(),
+            parse = { raw ->
+                val workJson = JSONObject(raw)
+                val adapted = WorkDetailAdapter.toSeasonEpisodesJson(workJson, seasonNumber)
+                ParsedPayload(
+                    raw = adapted.toString(),
+                    json = adapted,
+                    artPlan = ArtworkPlan.forSeason(adapted),
+                )
+            },
+            done = onResult,
+        )
+    }
+
     /**
      * Intro / recap / outro markers for one episode. Never fails: a 404 (a Brain from before
      * this endpoint), an I/O error, or a bad body all deliver [EpisodeSegments.EMPTY], and the
      * outcome never touches this client's reachability status. [done] runs on the main thread
      * (silently dropped if the brain changes meanwhile; callers keep their own timeout).
      */
-    fun fetchEpisodeSegments(tmdbId: Long, season: Int, episode: Int, done: (EpisodeSegments) -> Unit) {
+    fun fetchEpisodeSegments(
+        tmdbId: Long,
+        season: Int,
+        episode: Int,
+        actualDurationMs: Long? = null,
+        done: (EpisodeSegments) -> Unit,
+    ) {
         // IntroDB / Brain segment route requires season >= 1 (Season 0 specials use local chapters only).
         if (tmdbId <= 0L || season <= 0 || episode <= 0) return done(EpisodeSegments.EMPTY)
-        val url = apiUrl("series", tmdbId.toString(), "season", season.toString(), "episode", episode.toString(), "segments")
+        val base = apiUrl("series", tmdbId.toString(), "season", season.toString(), "episode", episode.toString(), "segments")
             ?: return done(EpisodeSegments.EMPTY)
+        val url = if (actualDurationMs != null && actualDurationMs > 0L) {
+            base.newBuilder().addQueryParameter("actual_duration_ms", actualDurationMs.toString()).build()
+        } else {
+            base
+        }
         if (!verified) return done(EpisodeSegments.EMPTY)
         val token = bearer
         val request = Request.Builder().url(url).apply {
@@ -631,10 +686,20 @@ class VelvetBrainClient(
     }
 
     /** Work-native timeline lookup (zero-TMDb AniSkip + chapters + stinger guard). */
-    fun fetchWorkUnitTimeline(workId: Long, unit: Int, done: (EpisodeSegments) -> Unit) {
+    fun fetchWorkUnitTimeline(
+        workId: Long,
+        unit: Int,
+        actualDurationMs: Long? = null,
+        done: (EpisodeSegments) -> Unit,
+    ) {
         if (workId <= 0L || unit <= 0 || !verified) return done(EpisodeSegments.EMPTY)
-        val url = apiUrl("works", workId.toString(), "units", unit.toString(), "timeline")
+        val base = apiUrl("works", workId.toString(), "units", unit.toString(), "timeline")
             ?: return done(EpisodeSegments.EMPTY)
+        val url = if (actualDurationMs != null && actualDurationMs > 0L) {
+            base.newBuilder().addQueryParameter("actual_duration_ms", actualDurationMs.toString()).build()
+        } else {
+            base
+        }
         val token = bearer
         val request = Request.Builder().url(url).apply {
             if (token != null) header("Authorization", "Bearer $token")
@@ -645,25 +710,33 @@ class VelvetBrainClient(
     }
 
     /**
-     * Submits local MKV chapters and actual duration to the Brain's timeline endpoint so the Brain
-     * runs the ±15s duration guard and `suppress_up_next` post-credits stinger detection.
+     * Submits local MKV chapters and actual duration (`?actual_duration_ms=`) to the Brain's
+     * timeline endpoint so the Brain runs AniSkip, the ±15s duration guard, and `suppress_up_next`
+     * post-credits stinger detection. Returns `null` on failure so callers never overwrite valid
+     * GET segments with empty results.
      */
     fun postEpisodeTimeline(
         tmdbId: Long,
         season: Int,
         episode: Int,
         workId: Long?,
+        actualDurationMs: Long?,
         body: JSONObject,
-        done: (EpisodeSegments) -> Unit,
+        done: (EpisodeSegments?) -> Unit,
     ) {
-        if (!verified) return done(EpisodeSegments.EMPTY)
-        val url = when {
+        if (!verified) return done(null)
+        val base = when {
             workId != null && workId > 0L && episode > 0 ->
                 apiUrl("works", workId.toString(), "units", episode.toString(), "timeline")
             tmdbId > 0L && season > 0 && episode > 0 ->
                 apiUrl("series", tmdbId.toString(), "season", season.toString(), "episode", episode.toString(), "segments")
             else -> null
-        } ?: return done(EpisodeSegments.EMPTY)
+        } ?: return done(null)
+        val url = if (actualDurationMs != null && actualDurationMs > 0L) {
+            base.newBuilder().addQueryParameter("actual_duration_ms", actualDurationMs.toString()).build()
+        } else {
+            base
+        }
         val token = bearer
         val request = Request.Builder()
             .url(url)
@@ -671,7 +744,7 @@ class VelvetBrainClient(
             .apply { if (token != null) header("Authorization", "Bearer $token") }
             .build()
         executeRequest(api, request, toBrain = false, parse = EpisodeSegments::parse) { result ->
-            done(result.getOrNull() ?: EpisodeSegments.EMPTY)
+            done(result.getOrNull())
         }
     }
 

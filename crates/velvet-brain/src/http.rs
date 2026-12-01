@@ -653,6 +653,15 @@ async fn work_prefs_get(
     if work_id <= 0 {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
     }
+    if state
+        .db
+        .get_work(work_id)
+        .await
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
+        .is_none()
+    {
+        return Err(api_error(StatusCode::NOT_FOUND, format!("work {work_id} not found")));
+    }
     let spine = state
         .db
         .franchise_spine(work_id)
@@ -674,6 +683,15 @@ async fn work_prefs_post(
 ) -> Result<Json<velvet_proto::anime::WorkPrefsResponse>, ApiError> {
     if work_id <= 0 {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
+    }
+    if state
+        .db
+        .get_work(work_id)
+        .await
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
+        .is_none()
+    {
+        return Err(api_error(StatusCode::NOT_FOUND, format!("work {work_id} not found")));
     }
     crate::anime::set_work_audio_mode(&state, work_id, &req.audio_mode)
         .await
@@ -864,6 +882,8 @@ struct StreamPlayRequest {
     file_idx: Option<u32>,
     season: Option<u16>,
     episode: Option<u16>,
+    #[serde(default)]
+    unit: Option<u32>,
     direct_url: Option<String>,
     candidate: Option<StreamCandidate>,
     /// The playing TV, for playback-outcome attribution (a device-bound TV
@@ -872,11 +892,11 @@ struct StreamPlayRequest {
     device_id: Option<String>,
 }
 
-/// Media kind implied by a media id (`movie:`, `anime:`, `series:`/`tv:`).
+/// Media kind implied by a media id (`movie:`, `anime:`, `al:`, `work:`, `series:`/`tv:`).
 fn kind_for_media(media_id: Option<&str>, season: Option<u16>, episode: Option<u16>) -> MediaKind {
     match media_id.and_then(|id| id.split_once(':')).map(|(prefix, _)| prefix) {
         Some("movie") => MediaKind::Movie,
-        Some("anime") => MediaKind::Anime,
+        Some("anime" | "al" | "work") => MediaKind::Anime,
         Some(_) => MediaKind::Series,
         None if season.is_some() && episode.is_some() => MediaKind::Series,
         None => MediaKind::Movie,
@@ -1150,7 +1170,32 @@ async fn play_stream(
         ));
     }
 
-    let mapped = match (request.media_id.as_deref(), request.season, request.episode) {
+    if let (Some(ep), Some(u)) = (request.episode, request.unit)
+        && u > 0
+        && u32::from(ep) != u
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("conflicting episode ({ep}) and unit ({u})"),
+        ));
+    }
+    let is_native_media = request
+        .media_id
+        .as_deref()
+        .is_some_and(|m| crate::parse_work_id(m).is_some() || crate::parse_anilist_id(m).is_some());
+    let req_episode = request.episode.or_else(|| {
+        if is_native_media {
+            request.unit.filter(|&u| u > 0).and_then(|u| u16::try_from(u).ok())
+        } else {
+            None
+        }
+    });
+    let req_season = request
+        .season
+        .or_else(|| if is_native_media && req_episode.is_some() { Some(1) } else { None });
+    let mapped = match (request.media_id.as_deref(), req_season, req_episode) {
+        // Native `al:` / `work:` episodes are already cour-relative.
+        _ if is_native_media => None,
         // Found by the TMDb-numbered retry: its files follow TMDb's numbering.
         (Some(media_id), Some(s), Some(e)) if state.preflight.is_tmdb_numbered(media_id, s, e, &info_hash) => None,
         (Some(media_id), Some(s), Some(e)) if !media_id.starts_with("movie:") => {
@@ -1161,7 +1206,7 @@ async fn play_stream(
     };
     let (play_season, play_episode) = match mapped {
         Some(m) => (Some(m.season), Some(m.episode)),
-        None => (request.season, request.episode),
+        None => (req_season, req_episode),
     };
 
     // Identical plays (a double press, an automatic retry) share one resolve.

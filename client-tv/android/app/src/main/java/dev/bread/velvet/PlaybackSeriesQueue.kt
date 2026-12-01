@@ -49,7 +49,9 @@ class PlaybackSeriesQueue(
     )
 
     val seriesId: String = initialContext.mediaId
-    val workId: Long? = initialContext.item?.longOrNull("work_id")
+    private val initialWorkId: Long? = initialContext.item?.longOrNull("work_id")
+    val workId: Long?
+        get() = workIdForSeason(currentSeason) ?: initialWorkId
     var showTitle: String = initialContext.item?.str("title")?.takeIf { it.isNotEmpty() } ?: initialContext.title
         private set
     var isAnime: Boolean = initialContext.kind == "anime" ||
@@ -85,6 +87,12 @@ class PlaybackSeriesQueue(
     /** The Brain's segment lookup for the current episode has answered (or given up). */
     var externalSettled: Boolean = false
         private set
+
+    /** Highest precedence timeline response applied so far (0 = none, 1 = initial GET, 2 = duration-aware GET/POST). */
+    private var externalTimelineRank: Int = 0
+
+    /** True once a duration-aware timeline request (rank >= 2) has been fired for the current episode. */
+    var timelineRefinedSent: Boolean = false
 
     /** Bumped whenever a segment source changes; part of the [resolvedSegments] & credits memo keys. */
     var segVersion: Int = 0
@@ -167,6 +175,8 @@ class PlaybackSeriesQueue(
         segVersion++
     }
 
+    fun streamChaptersSnapshot(): List<MkvChapterReader.Chapter> = streamChapters
+
     /** The chapter probe finished without chapters (non-MKV, none, or an error). */
     fun markChaptersSettled() {
         if (chaptersSettled) return
@@ -175,7 +185,9 @@ class PlaybackSeriesQueue(
     }
 
     /** Stores the Brain's segment markers and marks the external source settled. */
-    fun setExternalSegments(segments: VelvetBrainClient.EpisodeSegments) {
+    fun setExternalSegments(segments: VelvetBrainClient.EpisodeSegments, rank: Int = 1) {
+        if (rank < externalTimelineRank) return
+        externalTimelineRank = rank
         externalSegments = segments
         externalSettled = true
         segVersion++
@@ -202,6 +214,8 @@ class PlaybackSeriesQueue(
         chaptersSettled = false
         externalSegments = VelvetBrainClient.EpisodeSegments.EMPTY
         externalSettled = false
+        externalTimelineRank = 0
+        timelineRefinedSent = false
         seekable = true
         suppressAutoSkip = false
         segVersion++
@@ -576,8 +590,27 @@ class PlaybackSeriesQueue(
         }
     }
 
-    fun buildContextFor(season: Int, episode: Int): PlayContext =
-        PlayContext.of(seriesId, seriesItem, season, episode).withOriginalLanguage(originalLanguage)
+    fun workIdForSeason(season: Int): Long? =
+        seasons.firstOrNull { it.optInt("season_number", -1) == season }
+            ?.longOrNull("work_id")
+            ?.takeIf { it > 0L }
+
+    fun buildContextFor(season: Int, episode: Int): PlayContext {
+        val seasonObj = seasons.firstOrNull { it.optInt("season_number", -1) == season }
+        val seasonWorkId = seasonObj?.longOrNull("work_id")?.takeIf { it > 0L }
+        val isNative = seriesId.startsWith("al:") || seriesId.startsWith("work:")
+        val itemForPlay = if (isNative && seasonWorkId != null) {
+            val base = seriesItem?.let { JSONObject(it.toString()) } ?: JSONObject()
+            base.put("work_id", seasonWorkId)
+            seasonObj.str("name")?.takeIf { it.isNotEmpty() }?.let {
+                if (base.str("title").isNullOrEmpty()) base.put("title", it)
+            }
+            base
+        } else {
+            seriesItem
+        }
+        return PlayContext.of(seriesId, itemForPlay, season, episode).withOriginalLanguage(originalLanguage)
+    }
 
     /** Bounded set of art keys for active overlays so mega-seasons stay light on decode & GLRAM. */
     fun visibleArtPaths(

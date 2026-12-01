@@ -1032,11 +1032,17 @@ fn legacy_work_shape(key: &str, ev: &KeyEvidence, catalog_anime: bool) -> (Entit
     }
 }
 
-/// External id implied by a legacy key, if its raw part is a TMDb or IMDb id.
+/// External id implied by a legacy or native key (`movie:`, `show:`, `al:`, or IMDb `tt…`).
 fn seed_alias_target(
     key: &str,
     domain: WorkDomain,
 ) -> Option<(&'static str, &'static str, String)> {
+    if let Some(raw) = key.strip_prefix("al:") {
+        if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(("anilist", "anime", raw.to_string()));
+        }
+        return None;
+    }
     let (kind, raw) = if let Some(raw) = key.strip_prefix("movie:") {
         ("movie", raw)
     } else if let Some(raw) = key.strip_prefix("show:") {
@@ -1227,6 +1233,17 @@ async fn create_legacy_works(
                 }
             }
         }
+        for (key, _) in &evidence {
+            if !existing.contains_key(key)
+                && let Some(wid) = key
+                    .strip_prefix("work:")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|&id| id > 0)
+                && let Some((_, domain)) = work_shape(conn, wid).await?
+            {
+                existing.insert(key.clone(), (wid, domain));
+            }
+        }
     }
     let show_keys: Vec<&str> = evidence
         .iter()
@@ -1278,32 +1295,48 @@ async fn create_legacy_works(
         }
         let (entity_kind, domain) = shapes[&key];
         let seed = seed_alias_target(&key, domain);
+        let is_anilist_key = key.starts_with("al:");
         let compatible = |kind: EntityKind| match entity_kind {
             EntityKind::Movie => kind == EntityKind::Movie,
+            _ if is_anilist_key => matches!(
+                kind,
+                EntityKind::Series
+                    | EntityKind::Cour
+                    | EntityKind::Ova
+                    | EntityKind::Ona
+                    | EntityKind::Special
+                    | EntityKind::Short
+                    | EntityKind::Movie
+            ),
             _ => kind == EntityKind::Series,
         };
         let probe = seeds.get(&key);
         if let Some(&(work_id, kind, existing_domain)) = probe.and_then(|p| p.adopt.as_ref())
             && compatible(kind)
-            && !pending.is_claimed(cache, work_id)
-            && !has_projection_receipts(conn, work_id).await?
         {
-            alias_rows.push(alias_params(
-                LEGACY_NAMESPACE,
-                LEGACY_ALIAS_KIND,
-                &key,
-                work_id,
-                None,
-                &now,
-            ));
-            let domain = if domain == WorkDomain::Anime && existing_domain == WorkDomain::Tv {
-                promotions.push(work_id);
-                WorkDomain::Anime
-            } else {
-                existing_domain
-            };
-            pending.set(key, LegacyWork { work_id, domain });
-            continue;
+            if !pending.is_claimed(cache, work_id) && !has_projection_receipts(conn, work_id).await? {
+                alias_rows.push(alias_params(
+                    LEGACY_NAMESPACE,
+                    LEGACY_ALIAS_KIND,
+                    &key,
+                    work_id,
+                    None,
+                    &now,
+                ));
+                let domain = if domain == WorkDomain::Anime && existing_domain == WorkDomain::Tv {
+                    promotions.push(work_id);
+                    WorkDomain::Anime
+                } else {
+                    existing_domain
+                };
+                pending.set(key, LegacyWork { work_id, domain });
+                continue;
+            } else if is_anilist_key {
+                // Native `al:<id>` already maps to a real confirmed work: record progress against
+                // it directly rather than spawning a phantom duplicate legacy work.
+                pending.set(key, LegacyWork { work_id, domain: existing_domain });
+                continue;
+            }
         }
         let work_id = ids
             .as_mut()

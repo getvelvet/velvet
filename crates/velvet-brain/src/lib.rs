@@ -87,6 +87,11 @@ pub struct BrainState {
     /// Keys of background jobs in flight (feed refreshes, still prewarms) so
     /// repeated requests never stack duplicate work.
     background_jobs: Mutex<HashSet<String>>,
+    /// Per-state AniList request pacer (24 req/min + Retry-After backoff).
+    pub(crate) anilist_limiter: Mutex<crate::anime::AniListLimiter>,
+    /// Single-flight in-progress anime hydration/lens jobs with waiter notification
+    /// (always cleaned up via RAII Drop guard so HTTP cancellation never leaks locks).
+    pub(crate) single_flight: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// LAN URL resolved at startup and again once the listener is bound
     /// (the UDP routing probe is not free, so it never runs per request).
     lan_url: RwLock<String>,
@@ -339,6 +344,8 @@ impl BrainState {
             palette_cache: Mutex::new(HashMap::new()),
             pending_artwork: Mutex::new(HashMap::new()),
             background_jobs: Mutex::new(HashSet::new()),
+            anilist_limiter: Mutex::new(crate::anime::AniListLimiter::new()),
+            single_flight: Mutex::new(HashMap::new()),
             lan_url: RwLock::new(lan_url),
             catalog_warm: AtomicBool::new(false),
             feed_pages: Mutex::new(HashMap::new()),
@@ -1332,12 +1339,40 @@ impl BrainState {
         let mut original_language: Option<String> = None;
         let mut movie_runtime_mins = None;
 
-        let native_work_id = request
-            .work_id
-            .filter(|&id| id > 0)
-            .or_else(|| parse_work_id(&request.media_id));
+        // Reject conflicting episode vs unit coordinates before scraping or ranking.
+        if let (Some(ep), Some(u)) = (request.episode, request.unit)
+            && u > 0
+            && u32::from(ep) != u
+        {
+            anyhow::bail!("conflicting episode ({ep}) and unit ({u})");
+        }
+        // Only honour native work_id/unit overrides for native `al:` / `work:` IDs (never
+        // override multi-season legacy `anime:<tmdb>` coordinates).
+        let is_native_media_id =
+            parse_work_id(&request.media_id).is_some() || parse_anilist_id(&request.media_id).is_some();
+        let native_work_id = if is_native_media_id {
+            request
+                .work_id
+                .filter(|&id| id > 0)
+                .or_else(|| parse_work_id(&request.media_id))
+        } else {
+            None
+        };
         let native_anilist_id = parse_anilist_id(&request.media_id);
-        let is_native_anime = native_work_id.is_some() || native_anilist_id.is_some();
+        let is_native_anime = is_native_media_id && (native_work_id.is_some() || native_anilist_id.is_some());
+        if is_native_anime {
+            if let Some(u) = request.unit.filter(|&u| u > 0) {
+                if request.episode.is_none() {
+                    request.episode = u16::try_from(u).ok();
+                }
+                if request.season.is_none() && request.kind != MediaKind::Movie {
+                    request.season = Some(1);
+                }
+            }
+        } else {
+            // Legacy `anime:<tmdb>` / `series:<tmdb>` uses `(season, episode)`, not `unit`.
+            request.unit = None;
+        }
 
         // Scrapers (Torrentio, Comet, Torz) resolve by IMDb ID. Catalog feed items #4..20
         // don't include IMDb IDs until details are fetched, so hydrate on demand and cache.
@@ -1444,6 +1479,22 @@ impl BrainState {
         } else {
             scrape_target::AnimeCoordinates::default()
         };
+        // If the client didn't pass an explicit audio_mode, inherit any per-work/franchise
+        // preference stored in Turso (`POST /api/v1/works/{work_id}/prefs`).
+        if request.audio_mode.is_none()
+            && let Some(wid) = anime.work_id
+        {
+            let root_id = self
+                .db
+                .franchise_spine(wid)
+                .await
+                .ok()
+                .and_then(|sp| sp.entries.first().map(|e| e.work.work_id))
+                .unwrap_or(wid);
+            if let Some(stored_mode) = crate::anime::get_work_audio_mode_opt(self, root_id).await {
+                request.audio_mode = Some(stored_mode);
+            }
+        }
         let active_pin = if let Some(wid) = anime.work_id {
             self.db
                 .print_pin(wid, velvet_proto::works::WatchCut::Default)
@@ -1798,7 +1849,7 @@ impl BrainState {
                         }
                 });
                 let size_trusted = c.size_bytes > 0
-                    && (hint.is_some_and(|h| h.size_is_file)
+                    && (hint.is_some_and(|h| h.size_is_file_for(c.file_idx))
                         || kind == MediaKind::Movie
                         || (c.file_idx.is_some()
                             && episode_markers(c.filename.as_deref().unwrap_or(&c.raw_title)).len() <= 1));

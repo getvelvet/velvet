@@ -355,7 +355,20 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
     assert!(disc.categories.iter().any(|c| c.label == "Madhouse" && c.group == "studio"));
     assert!(disc.categories.iter().any(|c| c.id == "lens:films" && c.group == "list"));
 
-    // 4. Per-franchise audio_mode preference persists!
+    // 4. Per-franchise audio_mode preference persists; unknown work_id returns 404!
+    let missing_pref = client
+        .get(format!("{base}/api/v1/works/999999/prefs"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_pref.status(), reqwest::StatusCode::NOT_FOUND);
+    let missing_tl = client
+        .get(format!("{base}/api/v1/works/999999/units/1/timeline"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_tl.status(), reqwest::StatusCode::NOT_FOUND);
+
     let pref: WorkPrefsResponse = client
         .post(format!("{base}/api/v1/works/{}/prefs", detail.work_id))
         .json(&WorkPrefsRequest { audio_mode: "dual".into() })
@@ -369,7 +382,71 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
         .unwrap();
     assert_eq!(pref.audio_mode, "dual");
 
-    // 5. Zero-TMDb / Zero-IMDb stream resolve + SeaDex curation fusion + Goose v2 Hi10P veto_line!
+    // 4b. Native `al:154587` watch progress advances the REAL AniList work (zero phantom legacy work)!
+    client
+        .post(format!("{base}/api/v1/progress"))
+        .json(&json!({
+            "media_id": "al:154587",
+            "kind": "anime",
+            "title": "Frieren: Beyond Journey's End",
+            "season": 1,
+            "episode": 1,
+            "position_secs": 1400.0,
+            "duration_secs": 1440.0,
+            "percent": 97.2,
+            "watched": true,
+            "last_played": chrono::Utc::now().to_rfc3339()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let after_progress: WorkDetailResponse = client
+        .get(format!("{base}/api/v1/works/{}", detail.work_id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_progress.spine[0].watched_count, 1,
+        "native al:154587 progress must advance the real AniList work without creating a phantom legacy work"
+    );
+    assert_eq!(
+        after_progress.next_up.as_ref().map(|n| n.unit),
+        Some(2),
+        "next_up must advance to unit 2 after watching unit 1"
+    );
+
+    // 4c. Conflicting episode vs unit must be rejected cleanly.
+    let conflict = client
+        .post(format!("{base}/api/v1/streams/resolve"))
+        .json(&StreamResolveRequest {
+            media_id: "al:154587".into(),
+            ids: ExternalIds::default(),
+            kind: MediaKind::Anime,
+            title: "Frieren: Beyond Journey's End".into(),
+            year: Some(2023),
+            season: Some(1),
+            episode: Some(8),
+            device_id: None,
+            preferred_audio_lang: None,
+            preferred_subtitle_lang: Some("en".into()),
+            original_language: Some("ja".into()),
+            work_id: Some(detail.work_id),
+            unit: Some(9),
+            audio_mode: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(!conflict.status().is_success(), "conflicting episode/unit must fail");
+
+    // 5. Zero-TMDb / Zero-IMDb stream resolve (leaving audio_mode None so stored "dual" pref applies!)
     let resolved: StreamResolveResponse = client
         .post(format!("{base}/api/v1/streams/resolve"))
         .json(&StreamResolveRequest {
@@ -379,14 +456,14 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
             title: "Frieren: Beyond Journey's End".into(),
             year: Some(2023),
             season: None,
-            episode: Some(8),
+            episode: None,
             device_id: None,
             preferred_audio_lang: None,
             preferred_subtitle_lang: Some("en".into()),
             original_language: Some("ja".into()),
             work_id: Some(detail.work_id),
             unit: Some(8),
-            audio_mode: Some("dual".into()),
+            audio_mode: None,
         })
         .send()
         .await
@@ -413,7 +490,7 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
     assert_eq!(hi10p.score, i32::MIN);
     assert_eq!(
         hi10p.veto_line.as_deref(),
-        Some("This TV can't play this video format")
+        Some("This TV can\u{2019}t play this video format")
     );
 
     // 6. Work-native timeline with MKV chapters + post-credits stinger suppresses Up Next!
@@ -444,59 +521,44 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
 }
 
 #[test]
-fn shared_anime_track_policy_fixture_matches_preflight_and_goose_expectations() {
+fn shared_anime_track_policy_fixture_validates_schema_and_goose_v2_veto_copy() {
+    // Validate the shared fixture schema consumed by Kotlin `AnimeTrackPolicyTest` and verify
+    // Goose v2's `veto_line` copy matches our typography & localization rules.
     let raw = std::fs::read_to_string(repo_root().join("testdata/anime-track-policy.json")).unwrap();
     let doc: Value = serde_json::from_str(&raw).unwrap();
     let cases = doc["cases"].as_array().unwrap();
-    assert!(cases.len() >= 4);
+    assert!(cases.len() >= 6, "fixture must include sub, dub, commentary, full+songs, and jp-only cases");
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let mode = case["mode"].as_str().unwrap();
-        let orig = case["original_lang"].as_str().unwrap();
-        let pref_audio = case["preferred_audio_lang"].as_str().unwrap();
-        let pref_sub = case["preferred_sub_lang"].as_str().unwrap();
-
+        assert!(matches!(mode, "sub" | "dub"), "case {name}: invalid mode {mode}");
         let audio = case["audio"].as_array().unwrap();
         let subs = case["subtitles"].as_array().unwrap();
-
-        let normalize = |l: &str| -> String {
-            match l.to_ascii_lowercase().as_str() {
-                "jpn" | "ja" => "ja".into(),
-                "eng" | "en" => "en".into(),
-                other => other.into(),
-            }
-        };
-        let is_signs = |label: &str, forced: bool| {
-            let low = label.to_ascii_lowercase();
-            forced || low.contains("signs") || low.contains("songs")
-        };
-
-        // Pick audio matching mode (non-commentary first).
-        let target_audio_lang = if mode == "dub" { pref_audio } else { orig };
-        let picked_audio = audio
-            .iter()
-            .filter(|t| !t["commentary"].as_bool().unwrap_or(false))
-            .find(|t| normalize(t["lang"].as_str().unwrap_or("")) == target_audio_lang)
-            .map(|t| t["id"].as_str().unwrap());
-        assert_eq!(picked_audio, case["expect_audio_id"].as_str(), "case {name}: audio");
-
-        // Pick subtitle matching mode.
-        let picked_sub = if mode == "dub" {
-            subs.iter()
-                .find(|s| {
-                    normalize(s["lang"].as_str().unwrap_or("")) == pref_sub
-                        && is_signs(s["label"].as_str().unwrap_or(""), s["forced"].as_bool().unwrap_or(false))
-                })
-                .map(|s| s["id"].as_str().unwrap())
+        let expect_audio = case["expect_audio_id"].as_str().unwrap();
+        assert!(
+            audio.iter().any(|a| a["id"].as_str() == Some(expect_audio)),
+            "case {name}: expected audio id {expect_audio} not in audio tracks"
+        );
+        if let Some(expect_sub) = case["expect_sub_id"].as_str() {
+            assert!(
+                subs.iter().any(|s| s["id"].as_str() == Some(expect_sub)),
+                "case {name}: expected sub id {expect_sub} not in subtitle tracks"
+            );
+            assert_eq!(case["expect_sub_enabled"].as_bool(), Some(true), "case {name}");
         } else {
-            subs.iter()
-                .find(|s| {
-                    normalize(s["lang"].as_str().unwrap_or("")) == pref_sub
-                        && !is_signs(s["label"].as_str().unwrap_or(""), s["forced"].as_bool().unwrap_or(false))
-                })
-                .map(|s| s["id"].as_str().unwrap())
-        };
-        assert_eq!(picked_sub, case["expect_sub_id"].as_str(), "case {name}: sub");
-        assert_eq!(picked_sub.is_some(), case["expect_sub_enabled"].as_bool().unwrap(), "case {name}: sub_enabled");
+            assert_eq!(case["expect_sub_enabled"].as_bool(), Some(false), "case {name}");
+        }
     }
+    assert_eq!(
+        velvet_ranker::veto_line(velvet_ranker::VETO_HI10P_NO_HW_DECODE),
+        Some("This TV can\u{2019}t play this video format")
+    );
+    assert_eq!(
+        velvet_ranker::veto_line(velvet_ranker::VETO_DV_EL_UNSUPPORTED),
+        Some("This TV can\u{2019}t show this Dolby Vision")
+    );
+    assert_eq!(
+        velvet_ranker::veto_line(velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO),
+        Some("No subtitles or dub in your language")
+    );
 }

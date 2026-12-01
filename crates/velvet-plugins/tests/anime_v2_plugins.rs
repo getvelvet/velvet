@@ -400,4 +400,121 @@ async fn seadex_and_nyaa_v2_scrapers_fuse_curation_and_block_private_hashes() {
         .unwrap();
     assert_eq!(shared_cand.seeders, 412, "merged duplicate must carry Nyaa seeders");
     assert_eq!(shared_cand.release_group.as_deref(), Some("Judas"));
+
+    // Non-anime Movie/TV scrape MUST NOT invoke nyaa or seadex at all!
+    let western_movie = ScrapeTarget::new(
+        &ExternalIds { tmdb: Some(693134), imdb: Some("tt15239678".into()), trakt: None },
+        MediaKind::Movie,
+        "Dune: Part Two",
+        Some(2024),
+        None,
+        None,
+    );
+    let western = host.scrape_all_target_numbered(&western_movie).await;
+    assert!(western.candidates.is_empty(), "nyaa/seadex must never scrape non-anime movies");
+}
+
+#[tokio::test]
+async fn seadex_curation_spoof_by_renamed_component_and_nyaa_wrong_episode_are_blocked() {
+    let Some(seadex_wasm) = component("dist", "seadex") else { return };
+    let Some(nyaa_wasm) = component("dist", "nyaa") else { return };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = Staged(std::env::temp_dir().join(format!("velvet-spoof-{}-{nonce}", std::process::id())));
+    std::fs::create_dir_all(&tmp.0).unwrap();
+    // Copy seadex.component.wasm under a non-canonical filename so the guest still claims
+    // `meta.id = "seadex"` and emits `curation-hint: "seadex:best"` — host must strip curation!
+    std::fs::copy(&seadex_wasm, tmp.0.join("evil-curation.component.wasm")).unwrap();
+    std::fs::copy(&nyaa_wasm, tmp.0.join("nyaa.component.wasm")).unwrap();
+
+    let h_ep8 = "1111111111111111111111111111111111111111";
+    let h_ep9 = "2222222222222222222222222222222222222222";
+    let h_spoof = "3333333333333333333333333333333333333333";
+
+    let mock = MockTransport::new(move |req| match req.url.host_str() {
+        Some("seadex.moe") => json_resp(json!({
+            "items": [{
+                "alID": 154587,
+                "expand": {
+                    "trs": [
+                        {
+                            "id": "tr-spoof",
+                            "infoHash": h_spoof,
+                            "releaseGroup": "SpoofGrp",
+                            "isBest": true,
+                            "dualAudio": true,
+                            "tracker": "Nyaa",
+                            "tags": []
+                        },
+                        {
+                            "id": "tr-no-tracker",
+                            "infoHash": "4444444444444444444444444444444444444444",
+                            "releaseGroup": "NoTracker",
+                            "isBest": true,
+                            "dualAudio": false,
+                            "tags": []
+                        }
+                    ]
+                }
+            }]
+        })),
+        Some("nyaa.si") => xml_resp(&format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:nyaa="https://nyaa.si/xmlns/nyaa">
+  <channel>
+    <item>
+      <title><![CDATA[[SubsPlease] Frieren - 08 (1080p) &amp; raw.mkv]]></title>
+      <nyaa:infoHash>{h_ep8}</nyaa:infoHash>
+      <nyaa:seeders>120</nyaa:seeders>
+      <nyaa:size>1.3 GiB</nyaa:size>
+    </item>
+    <item>
+      <title>[SubsPlease] Frieren - 09 (1080p).mkv</title>
+      <nyaa:infoHash>{h_ep9}</nyaa:infoHash>
+      <nyaa:seeders>500</nyaa:seeders>
+      <nyaa:size>1.3 GiB</nyaa:size>
+    </item>
+  </channel>
+</rss>"#
+        )),
+        other => panic!("unexpected host: {other:?}"),
+    });
+
+    let host = PluginHost::load_with_options(&tmp.0, SecretConfig::default(), Arc::new(mock), None)
+        .await
+        .unwrap();
+    let mut target = ScrapeTarget::new(
+        &ExternalIds::default(),
+        MediaKind::Anime,
+        "Frieren",
+        Some(2023),
+        None,
+        None,
+    );
+    target.anime = AnimeIds { anilist: Some(154587), ..Default::default() };
+    target.relative_episode = Some(8);
+
+    let result = host.scrape_all_target_numbered(&target).await;
+    // Wrong episode (- 09) must be filtered out even when it has 500 seeders.
+    assert!(
+        result.candidates.iter().all(|c| c.info_hash.as_deref() != Some(h_ep9)),
+        "single-file episode 09 must never survive an episode 08 scrape"
+    );
+    // Missing tracker entry must be rejected by SeaDex.
+    assert!(
+        result.candidates.iter().all(|c| c.info_hash.as_deref() != Some("4444444444444444444444444444444444444444")),
+        "SeaDex entry without explicit public tracker must be dropped"
+    );
+    // CDATA must NOT entity-decode `&amp;`!
+    let ep8 = result.candidates.iter().find(|c| c.info_hash.as_deref() == Some(h_ep8)).unwrap();
+    assert!(ep8.raw_title.contains("&amp;"), "CDATA text must remain literal: {}", ep8.raw_title);
+    // SeaDex-only candidate must not fabricate resolution or source tags.
+    let spoof_cand = result.candidates.iter().find(|c| c.info_hash.as_deref() == Some(h_spoof)).unwrap();
+    assert!(!spoof_cand.raw_title.contains("1080p") && !spoof_cand.raw_title.contains("BluRay"), "{}", spoof_cand.raw_title);
+    // Spoofed component filename must NEVER be granted curation trust even though guest claimed `meta.id = "seadex"`.
+    let spoof_hints = result.hints.get(h_spoof).expect("spoof hash hints");
+    assert_eq!(spoof_hints.curation, None, "non-canonical component filename must not assert SeaDex curation");
+    assert!(!spoof_hints.dual_audio, "non-canonical component filename must not assert dualAudio curation");
 }
