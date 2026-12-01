@@ -1207,11 +1207,12 @@ async fn play_stream(
     let native_plan: Vec<FileCoords> = match (request.media_id.as_deref(), req_episode) {
         (Some(media_id), Some(unit)) if is_native_media => {
             let local = (Some(1u16), Some(unit));
-            let show = match state.preflight.native_numbering(media_id, unit, &info_hash) {
-                Some(n) => Some(((Some(n.season), Some(n.episode)), n.show_first)),
-                None => state.native_show_coords(media_id, unit).await.map(|(s, e)| ((Some(s), Some(e)), false)),
-            };
-            native_file_plan(local, show)
+            let tmdb_show = state.native_show_coords(media_id, unit).await.map(|(s, e)| (Some(s), Some(e)));
+            let recorded = state
+                .preflight
+                .native_numbering(media_id, unit, &info_hash)
+                .map(|n| ((Some(n.season), Some(n.episode)), n.show_first));
+            native_file_plan(local, recorded, tmdb_show)
         }
         _ => Vec::new(),
     };
@@ -1272,9 +1273,11 @@ async fn play_stream(
             .await;
         }
     }
-    if let (Err(err), Some(&(season, episode))) = (&result, native_plan.get(1))
-        && err.contains("no file matches")
-    {
+    for &(season, episode) in native_plan.iter().skip(1) {
+        let Err(err) = &result else { break };
+        if !err.contains("no file matches") {
+            break;
+        }
         result = resolve_debrid_budgeted(&state, debrid.as_deref(), &info_hash, file_idx, season, episode).await;
     }
     let playback: ResolvedPlayback = result.map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
@@ -1302,15 +1305,45 @@ async fn play_stream(
 /// `(season, episode)` handed to debrid file selection.
 type FileCoords = (Option<u16>, Option<u16>);
 
-/// Debrid file-selection order for a native cour unit: the cour-local
-/// `S01E<unit>` and, when the work is linked to a TMDb show, that show's
-/// coordinates (`show.1`: the torrent was found at them) — show first then.
-fn native_file_plan(local: FileCoords, show: Option<(FileCoords, bool)>) -> Vec<FileCoords> {
-    match show {
-        Some((coords, true)) if coords != local => vec![coords, local],
-        Some((coords, false)) if coords != local => vec![local, coords],
-        _ => vec![local],
+/// Debrid file-selection order for a native cour unit: recorded show numbering
+/// (e.g. IMDb remap S2E05), TMDb span numbering (e.g. S1E30), and cour-local
+/// `S01E<unit>`. When unrecorded (e.g. after a Brain restart), show numbering
+/// is tried first because a cour-local pack cannot contain S01E30 and safely
+/// falls through, whereas a full-show pack must never play S01E02 for cour 2.
+fn native_file_plan(
+    local: FileCoords,
+    recorded: Option<(FileCoords, bool)>,
+    tmdb_show: Option<FileCoords>,
+) -> Vec<FileCoords> {
+    let mut plan = Vec::with_capacity(3);
+    let mut push = |c: FileCoords| {
+        if !plan.contains(&c) {
+            plan.push(c);
+        }
+    };
+    match recorded {
+        Some((coords, true)) => {
+            push(coords);
+            if let Some(show) = tmdb_show {
+                push(show);
+            }
+            push(local);
+        }
+        Some((coords, false)) => {
+            push(local);
+            push(coords);
+            if let Some(show) = tmdb_show {
+                push(show);
+            }
+        }
+        None => {
+            if let Some(show) = tmdb_show {
+                push(show);
+            }
+            push(local);
+        }
     }
+    plan
 }
 
 /// Byte-truth bookkeeping after a successful debrid play (cache truth is

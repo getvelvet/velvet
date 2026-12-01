@@ -1554,9 +1554,6 @@ fn spine_labels(entries: &[(&str, EntityKind)]) -> Vec<Option<String>> {
                     .filter(|n| (1..=99).contains(n) && !rest.starts_with('0'))
                     .map(|n| format!("Season {n}"));
             }
-            if is_year(&rest) {
-                return None;
-            }
             Some(rest)
         })
         .collect();
@@ -1894,7 +1891,18 @@ pub async fn fetch_work_detail(
     let legacy_next = if resume_next.is_some() {
         None
     } else {
-        legacy_frontier(&spine_raw.entries, &overlay, newest_native, &optional_ids)
+        legacy_frontier(&spine_raw.entries, &overlay, newest_native, &optional_ids).filter(|nu| {
+            // If the offered episode is already marked watched in merged history
+            // (e.g. a legacy rewatch of E4 after E5 was watched), let `native_next`
+            // advance past all watched units instead of re-offering E5.
+            nu.resume.is_some()
+                || !nu.unit.is_some_and(|u| {
+                    states_by_work
+                        .get(&nu.work.work_id)
+                        .and_then(|s| s.get(&u))
+                        .is_some_and(|st| st.watched)
+                })
+        })
     };
     // 3. Native receipts with mapped legacy watches merged in: an episode
     //    already watched under the TMDb id is never offered again.

@@ -247,6 +247,9 @@ pub async fn fetch_feed_page(
     if let Err(err) = state.db.attach_latest_progress(&mut items).await {
         tracing::debug!(feed, error = %err, "batched feed progress failed");
     }
+    if section == "anime" {
+        crate::anime_enrich::clear_uncovered_legacy_work_ids(state, &mut items).await;
+    }
 
     Ok(FeedPageResponse {
         feed: feed.into(),
@@ -368,6 +371,9 @@ async fn build_feed_page(
         items = merged;
         for item in &mut items {
             item.progress = None;
+        }
+        if feed_meta(feed).1 == "anime" {
+            crate::anime_enrich::clear_uncovered_legacy_work_ids(state, &mut items).await;
         }
     }
     let page_data = Arc::new(CachedFeedPage { has_more, items });

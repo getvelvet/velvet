@@ -731,14 +731,21 @@ pub(crate) async fn link_anilist_work_to_tmdb(state: &BrainState, work_id: i64) 
         return None;
     }
     let root = franchise_root_cour(state, work_id).await?;
-    if root != work_id
-        && let Some((tmdb, _)) = tmdb_link_for_work(state, root).await
+    // Walk backward from the requested cour so a spine `A -> B -> C` where A
+    // and B have distinct TMDb shows refreshes B's show for unspanned C.
+    if let Ok(spine) = state.db.franchise_spine(work_id).await
+        && let Some(pos) = spine.entries.iter().position(|e| e.work.work_id == work_id)
     {
-        // The franchise is linked but this cour has no span yet (a sequel
-        // AniList learned about later): refresh on the short throttle.
-        let show_root = linked_root(state, tmdb).await.unwrap_or(root);
-        refresh_links_if_stale(state, tmdb, show_root, true).await;
-        return Some(tmdb);
+        for prev in spine.entries[..pos].iter().rev() {
+            if !is_episodic(prev.work.entity_kind) {
+                continue;
+            }
+            if let Some((tmdb, _)) = tmdb_link_for_work(state, prev.work.work_id).await {
+                let show_root = linked_root(state, tmdb).await.unwrap_or(prev.work.work_id);
+                refresh_links_if_stale(state, tmdb, show_root, true).await;
+                return Some(tmdb);
+            }
+        }
     }
     let anilist_root = anilist_id_of(state, root).await?;
     let key = anilist_key(anilist_root);

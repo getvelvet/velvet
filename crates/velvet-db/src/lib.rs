@@ -1354,14 +1354,15 @@ impl VelvetDb {
                     "SELECT 1 FROM entity_aliases AS a JOIN entity_aliases AS t ON t.work_id = a.work_id \
                      WHERE a.namespace = 'anilist' AND a.external_id = ?1 AND a.state = 'confirmed' \
                        AND t.namespace = 'tmdb' AND t.external_id = ?2 AND t.state = 'confirmed' \
-                       AND t.provenance != 'crosswalk' LIMIT 1",
+                       AND t.provenance != 'crosswalk' AND t.span_json IS NULL LIMIT 1",
                     (native.to_string(), tmdb.to_string()),
                 )
                 .await?
             } else {
                 conn.query(
                     "SELECT 1 FROM entity_aliases WHERE work_id = ?1 AND namespace = 'tmdb' \
-                     AND external_id = ?2 AND state = 'confirmed' AND provenance != 'crosswalk' LIMIT 1",
+                     AND external_id = ?2 AND state = 'confirmed' AND provenance != 'crosswalk' \
+                     AND span_json IS NULL LIMIT 1",
                     (i64::try_from(native).unwrap_or(i64::MAX), tmdb.to_string()),
                 )
                 .await?

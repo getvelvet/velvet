@@ -1071,10 +1071,19 @@ impl PreflightService {
     }
 
     /// A resolve of native `media_id` unit `unit` found `info_hash`, whose files
-    /// follow `numbering` in the linked TMDb show.
+    /// follow `numbering` in the linked TMDb show. If the same hash was already
+    /// seen from an IMDb/TMDb-numbered scraper (`show_first = true`), a later
+    /// anime-native hit for the same hash never downgrades it back to cour-local.
     pub fn note_native_numbering(&self, media_id: &str, unit: u16, info_hash: &str, numbering: NativeNumbering) {
         let key = Self::native_numbering_key(media_id, unit, info_hash);
-        self.native_numbering.lock().unwrap_or_else(|e| e.into_inner()).insert(key, numbering);
+        let mut guard = self.native_numbering.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&prev) = guard.get(&key)
+            && prev.show_first
+            && !numbering.show_first
+        {
+            return;
+        }
+        guard.insert(key, numbering);
     }
 
     /// How a play of native `media_id` unit `unit` should select `info_hash`'s
