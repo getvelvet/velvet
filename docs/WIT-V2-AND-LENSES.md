@@ -217,8 +217,8 @@ Foundation 3B adds three things without breaking anything that ships today:
 
 - **ABI-split `common/`.** `json`, `text`, and `files` stay at the top level. `http` and `stremio` move to `common/v1/`, and `common/v2/http.mbt` is the v2 wrapper.
 - **`build.sh`** carries an ABI column per plugin and stages only `common/*.mbt`, `common/<abi>/*.mbt`, and `common/moon.pkg`. Fingerprints cover only that ABI's WIT file, and size budgets are checked on cached builds too:
-  - `realdebrid` ≤ 121,863 B (110,785 B + 10%);
-  - `premiumize` ≤ its measured v1 baseline (107,631 B) + 10%.
+  - `realdebrid` ≤ 133,000 B (**amended by Governor decision (A)**, see "Measurements": the v2 ABI with v1-equivalent features stays within +10% of the v1 baseline; `account-hashes`, read-only `inspect` and the verified account-ref fast path are the rest);
+  - `premiumize` ≤ 118,394 B (its measured v1 baseline, 107,631 B, + 10%).
 - **Real-Debrid v2.**
   - `check-cache` returns typed `ready` / `unknown`.
   - `inspect` reads the user's own `/torrents` (≤ 2 pages) and then `torrents/info`, falling back to `instantAvailability` variants (`complete=false`). It never adds a magnet. A disabled endpoint gives `{unknown, [], complete=false}`.
@@ -445,9 +445,10 @@ Studio, person, tag-rank, and format lenses are arbitrary parameters on any pres
 
 **Ownership.**
 - **Provider fields.** The provider updates `year`, `runtime`, `episode count`, `status`, artwork, `overview`, and `original_lang`. It never touches `sort_title` overrides, and it never touches works that only the legacy bridge owns, beyond adding aliases.
-- **Tags.** Tags are replaced per work on each import, so the last import wins (Foundation 1's tag table has no provenance column; this is documented).
+- **Tags.** Tags are replaced per work on each import (a replacement deletes at most 64 stale rows, so tags left by other writers converge over imports, Rev. 7), so the last import wins (Foundation 1's tag table has no provenance column; this is documented).
 - **Schedule.** The schedule row is replaced.
 - **Deletes.** Edges and aliases are upserted, never deleted. Imports never delete works.
+- **Relations and credits never create works** (Rev. 7): both ends must already resolve to exactly one work.
 
 **Edges.** `<work> directed_by|written_by|scored_by <person:entity-id>`, `<work> produced_by|distributed_by <studio:entity-id>`, `<person> acted_in <work>`. A relation `sequel` reads "target sequel_to subject", and `franchise` reads "subject part_of_franchise target" (only when the target is a franchise work).
 
@@ -692,6 +693,85 @@ These supersede every earlier statement they touch.
 - **Account-served plays aren't cache truth.** `ResolvedPlayback.account_scoped` is set whenever a resolve was handed an account ref. The play path records `mark_ready` only when it's false, a one-condition edit next to the two allowance lines.
 - **Import identity caps raw hits before the span filter:** `SELECT … FROM (SELECT span_json, work_id FROM entity_aliases INDEXED BY idx_entity_aliases_lookup WHERE … AND state = 'confirmed' LIMIT 33) WHERE COALESCE(span_json, '') = ?`. More than 32 raw rows counts as ambiguous.
 
+## Revision 7 amendments (implementation review)
+
+The implementation review (Sol and Neon, both REJECT at `886b7eb`) found divergences between this document and the code, and a few gaps in the document itself. These amendments are what shipped.
+
+- **Credentials and transport.**
+  - The v2 dispatch client never uses an environment proxy (`no_proxy`): the public-only resolver always decides where a credentialed request connects. Own test binary.
+  - Addon subtitle files are refused, never cached or served, when their **decoded** content (after gzip and UTF-16/CP1252 normalization) spells any configured secret, literally, form-encoded or through `%XX` / `\uXXXX`. Long addon URL path segments (≥ 16 bytes) are redaction values on their own.
+  - `secret_values` is longest-first, like the literal needles.
+- **Allowances and metering.**
+  - v1 requests are metered (untagged), so budget settlement charges what a v1 check sent. v1 policy is otherwise unchanged; the v2 metadata limits (id length, 64 hosts, role dedup, name/version caps) apply to v2 components only.
+  - Resolve permits settle against the requests a resolve actually sent (`resolve_debrid_metered`).
+  - **Real-Debrid's worst case fits its allowance and deadline with its cleanup:** account probe + five add-flow requests + `DELETE` = 7 of 7, at 2.5 s per request (17.5 s < 20 s). A failed unrestrict through the account's own link is the answer (no add flow behind it), and the host forgets a ref after any non-rate-limit failure through it.
+  - Never-honourable exact selectors (`file-idx`; RD without `file-path`) are refused before any request.
+- **Rate limits.** Cache checks return a typed `rate-limited` instead of unknowns. `Retry-After` (delta-seconds, ≤ 1 day) is read **host-side** from every 429/503 a call receives and fills a guest's `rate-limited(none)`, for debrid and evidence providers alike. This replaced parsing in each guest, which cost ~4 KB per plugin.
+- **Generations.** A resolve looks its account ref up under the generation of the store it runs with. `account-hashes` reports the generation its page was read under; a refresh drops such pages and stops before spending budget once credentials rotate. A definitive play miss evicts the hash from the account snapshot and the host's ref map **at once**, fenced against in-flight sweeps.
+- **Coordinates and ids.**
+  - `ScrapeTarget.tmdb_episode` carries TMDb's own coordinates when the brain remapped the provider ones for IMDb: `tmdb:` addon ids use them, and the v2 `tmdb` key is withheld when the numbering differs.
+  - Base32 and hex info hashes canonicalize to one key in cache checks, legacy resolves and the brain's `normalize_hash`.
+  - Alias kind `work` (Wikidata) is accepted at the Wasm boundary and documented in the WIT.
+- **Manifest learning (B2 restored).** A cold IMDb target with another id (TMDb or anime) starts the detached manifest fetch, so a `tmdb:`-only addon is learned without a probe. Only a target whose sole id is IMDb never fetches.
+- **Import (C6).**
+  - Spans compare by meaning: an omitted `work-ep-start` and an explicit `1` are one span (canonical on write; the bounded fan-out is decoded and canonicalized on read), and aliases already held by the matched work are not rewritten.
+  - Relations never create works (the Rev. 5 rule): an unresolved end skips the assertion.
+  - Bounded writes: each new title indexes its own tokens (no whole-work rebuild), titles stop at 64 per work, and a tag replacement reads at most `keep + 64` rows in primary-key order and deletes at most 64. The import reads are production constants checked by the plan test.
+- **Smaller fixes.** An empty `conditional` is unconditional; scrape targets carry the TMDb id a media id implies; the v2 JSON helper drops parse errors unformatted (−4.6 KB per v2 plugin).
+
+## Finding map (implementation review)
+
+| Finding | Resolution |
+| :--- | :--- |
+| Sol P0-1 subtitle content echo | Rev. 7 (decoded-content refusal + router test; segment redaction values) |
+| Sol P0-2 env proxy | Rev. 7 (`no_proxy` + `v2_no_proxy` test binary) |
+| Sol P0-3 v1 refund | Rev. 7 (v1 metering; RD v1 meter test) |
+| Sol P0-4 RD cleanup allowance | Rev. 7 (worst case 7/7 with `DELETE`, 2.5 s requests; transport-log test) |
+| Sol P0-5 generation races / Neon P1-6 | Rev. 7 (store-generation lookup; page generation; refresh fence; store redactions; rotation test) |
+| Sol P0-6 remapped TMDb coordinates / Neon P2-11 | Rev. 7 (`tmdb_episode`; key withheld; media-id TMDb id) |
+| Sol P0-7 unbounded import work | Rev. 7 (incremental tokens, title cap, bounded tag deletes; heavy-work test; plan test) |
+| Sol P0-8 relation stub works / Neon P2-9 | Rev. 7 (removed; test corrected) |
+| Sol P0-9 span canonicalization | Rev. 7 (both spellings tested both ways) |
+| Sol P0-10 v1 loader limits | Rev. 7 (v2-only) |
+| Sol P0-11 / Neon P1-7 sizes | Governor decision (A); A10 amended; measurements below |
+| Sol P1-12 / Neon P0-1 rate limits | Rev. 7 (typed failures; host-side `Retry-After`; tests on both shipped components) |
+| Sol P1-13 Wikidata `work` | Rev. 7 |
+| Sol P1-14 cold TMDb-only addons | Rev. 7 (B2 restored; learning test) |
+| Sol test claims (flood, plans, log, perf names, whitespace) | Flood asserts the hostcall-fuel trap; import reads in the plan test; successful echoing download in the log test; `REPRESENTATIVE_P95` / `BUDGET_BOUND_P95`, reported only under the gate; whitespace fixed |
+| Neon P0-2 mutation before `unsupported` | Rev. 7 (refused up front; zero-request tests) |
+| Neon P0-3 failed play vs snapshot | Rev. 7 (synchronous eviction; sweep-fence test) |
+| Neon P1-4 longest-first secrets | Rev. 7 (+ overlap test) |
+| Neon P1-5 base32 | Rev. 7 |
+| Neon P1-8 resolve settlement | Rev. 7 |
+| Neon P2-10 empty conditional | Rev. 7 |
+| Neon P2-12 snapshot for `known_uncached` | Follow-up (no shipped provider emits both) |
+| Neon P2-13 torbox/alldebrid query rules | Follow-up (tighten to `Query::Keys` before either ships) |
+| Neon P2-14 lying-guest e2e | Test through `debrid-v2-probe`: the host refuses a mismatched served file |
+
+## Measurements
+
+**Component sizes** (`plugins/build.sh`, release, `wasm-tools validate`d; clean rebuilds vary by a few bytes):
+
+| Component | Bytes | Budget | vs v1 baseline |
+| :--- | ---: | ---: | ---: |
+| `realdebrid` (v2) | 127,192 | 133,000 | +14.8% (110,785) |
+| `premiumize` (v2) | 114,218 | 118,394 | +6.1% (107,631) |
+| `realdebrid-v1` fixture | 110,785 | — | frozen |
+| `premiumize-v1` fixture | 107,623 | — | frozen |
+
+**Real-Debrid ablation** (what the extra bytes buy). As approved at `886b7eb`: the v2 ABI with v1-equivalent features was **120,656 B (+8.9%)**, and the full plugin 131,705 B; the extra ~11 KB bought `account-hashes`, read-only `inspect` and the verified account-ref fast path. Re-measured on the final source (variants generated from it by stubbing those features; the v2 JSON helper change since then saves ~4.6 KB in every variant):
+
+| Variant | Bytes | Step |
+| :--- | ---: | ---: |
+| v1-equivalent features | 117,633 (+6.2%) | — |
+| + `account-hashes` | 124,023 | +6,390 |
+| + read-only `inspect` | 125,389 | +1,366 |
+| + account-ref fast path (shipped) | 127,186 | +1,797 |
+
+**Runtime heap** (`tests/v2_memory.rs`, counting allocator): 100 rounds of v2 debrid calls (typed check, inspect, account hashes, fast-path resolve, add-flow resolve) after warm-up retain **0 bytes**; 16 concurrent hostile evidence floods each fail with the hostcall-fuel trap at a peak host heap of **0.2 MiB**.
+
+**Lens latency** (release, 5,000 works, p95; `VELVET_PERF_GATES`): see "Gates" for the final run. Representative pages stay under `REPRESENTATIVE_P95` (5 ms). The two budget-bound worst cases (~1% selectivity with an overflowing driver) spend the whole 4,096-row visit budget and are gated at `BUDGET_BOUND_P95` (15 ms): lowering the budget to 2,048 was tried and broke first-chunk progress across 27 partitions (the walk-progress tests), so the budget stays and the bound is named.
+
 ## Triad sign-offs and measurements
 
-_Pending implementation._
+_Pending the final re-check._
