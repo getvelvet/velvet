@@ -830,7 +830,8 @@ Sol rejected `bd5ba9f` (one P0, three P1); these amendments supersede the matchi
 - **Numbering rides each route.** The host reports which hashes only TMDb-numbered routes found (a `tmdb:` addon pair at TMDb's coordinates, or a v2 TMDb-coordinate query) while the target's coordinates are IMDb's (`scrape_all_target_numbered`); the brain marks those from the primary scrape as well as everything the TMDb retry found, in a bounded map sized for several resolves (8,192 marks). A hash an IMDb route also found is not marked.
 - **The rate-limit signal survives the fetch deadline.** Callers' outer guards add 1.5 s to a request's own timeout, so the transport's own timeout (and its 429/503 header-keeping path) always resolves first.
 - **Cleanup is tied to the call's own record.** After an upstream limit, the only request a call may send is an authenticated `DELETE` of a record that same call created: the host records ids from successful creation answers (`CREATED_RECORDS`; Real-Debrid `addMagnet`) and checks the delete route against them.
-- **Smaller fixes.** A title's re-normalization is decided on its own (a language change beside it no longer skips it); scrape resolution is one capped indexed read whose rows are the ones ranked; the cache oracle installs one cooldown per provider with the same precedence as the other paths (header, typed delay, default).
+- **Smaller fixes.** A title's re-normalization is decided on its own (a language change beside it no longer skips it); scrape resolution is one capped indexed read whose rows are the ones ranked; the cache oracle installs one cooldown per provider with the same precedence as the other paths (header, typed delay, a v1 plugin's worded wait, default).
+- **Neon's round-4 additions.** An addon scrape reads its addon URLs and their credentials as one snapshot (under the context lock, in `update_secrets`' order) and that snapshot joins the request-time and current ones in the metadata scrub; a fresh subtitle publish that has to re-validate updates or evicts its own entry; the sandbox test reflects the key escaped (`%XX`, `\u`, `\/`) and proves no spelling reaches a v1 guest's output.
 
 ## Finding map (final re-check, round 3)
 
@@ -861,6 +862,10 @@ Neon approved `009e7e4`; its three P2s are folded here.
 | Sol RC4 P2 hydration outgrowing the probe | Rev. 11 (single capped read) |
 | Sol RC4 P2 oracle cooldowns | Rev. 11 |
 | Sol RC4 P2 oversized metadata | Rev. 11 (dropped whole before scrubbing) |
+| Neon RC4 P0-1, P1-2, P1-3, P2-1, P2-2, P2-3 | Same items as Sol RC4 (Rev. 11) |
+| Neon RC4 P1-1 addon snapshot | Rev. 11 (consistent ctx + routes snapshot in the scrub) |
+| Neon RC4 P2-4 own subtitle entry | Rev. 11 |
+| Neon RC4 P2-5 v1 escape scrub test | Rev. 11 (sandbox test with escaped reflections) |
 
 ## Measurements
 

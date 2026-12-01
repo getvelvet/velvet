@@ -299,7 +299,13 @@ async fn check_provider(
                 tracing::warn!(plugin = %id, error = %err, "debrid cache check failed");
             }
             if meter.rate_limited || typed.is_some() || worded {
-                let wait = meter.retry_after.or(typed.flatten()).unwrap_or(Duration::from_secs(30));
+                let said = match outcome {
+                    Err(DebridFailure::Upstream(text) | DebridFailure::Host(text)) => {
+                        velvet_plugins::retry_after_from_message(text)
+                    }
+                    _ => None,
+                };
+                let wait = meter.retry_after.or(typed.flatten()).or(said).unwrap_or(Duration::from_secs(30));
                 state.preflight.budget.penalize(id, wait);
             }
         }

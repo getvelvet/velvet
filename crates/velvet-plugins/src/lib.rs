@@ -1235,7 +1235,7 @@ impl PluginHost {
             }
         });
         let custom = self.scrape_addons(target);
-        let (outcomes, custom) = tokio::join!(wasm, custom);
+        let (outcomes, (custom, addon_ctx)) = tokio::join!(wasm, custom);
         let mut outcomes: Vec<ScrapeOutcome> =
             outcomes.into_iter().map(|o| (o.id, o.elapsed_ms, o.result)).collect();
         outcomes.extend(custom);
@@ -1243,21 +1243,28 @@ impl PluginHost {
         // when the scrape began and now: an addon can echo its own config
         // into a stream title or filename.
         let current = self.inner.context();
-        merge_scrape_outcomes(outcomes, &[&request_ctx, &current])
+        merge_scrape_outcomes(outcomes, &[&request_ctx, &addon_ctx, &current])
     }
 
     /// Scrape every configured custom addon concurrently, each under its own
     /// timeout, with the first `(type, id)` pair its manifest accepts (see
     /// [`addon_caps`]; one request per addon). Addons without a stream
     /// resource are skipped. Outcomes come back in addon (id) order.
-    async fn scrape_addons(&self, target: &ScrapeTarget) -> Vec<ScrapeOutcome> {
-        let addons = self.inner.routes().addons.clone();
+    async fn scrape_addons(&self, target: &ScrapeTarget) -> (Vec<ScrapeOutcome>, Arc<HostContext>) {
+        // One consistent snapshot: the addon URLs requested and the
+        // credentials they belong to (the order `update_secrets` writes).
+        let (addons, addon_ctx) = {
+            let ctx = self.inner.ctx.read().unwrap();
+            (self.inner.routes().addons.clone(), ctx.clone())
+        };
         if addons.is_empty() {
-            return Vec::new();
+            return (Vec::new(), addon_ctx);
         }
         let candidates = match addon_caps::candidates(target) {
             Ok(candidates) => Arc::new(candidates),
-            Err(err) => return addons.iter().map(|a| (a.id.clone(), 0, Err(format!("{}: {err}", a.id)))).collect(),
+            Err(err) => {
+                return (addons.iter().map(|a| (a.id.clone(), 0, Err(format!("{}: {err}", a.id)))).collect(), addon_ctx);
+            }
         };
         let remapped = target.tmdb_numbering_differs();
         let mut set = JoinSet::new();
@@ -1267,7 +1274,7 @@ impl PluginHost {
             let tickets = self.inner.tickets.clone();
             let proxy_addons = self.inner.proxy_addons.clone();
             let (caps, candidates) = (self.inner.caps.clone(), candidates.clone());
-            let mint_ctx = self.inner.context();
+            let mint_ctx = addon_ctx.clone();
             set.spawn(async move {
                 let started = std::time::Instant::now();
                 // Waiting for a cold manifest (bounded, non-IMDb targets only)
@@ -1319,7 +1326,7 @@ impl PluginHost {
             }
         }
         outcomes.sort_by_key(|(order, ..)| *order);
-        outcomes.into_iter().map(|(_, id, elapsed, res)| (id, elapsed, res)).collect()
+        (outcomes.into_iter().map(|(_, id, elapsed, res)| (id, elapsed, res)).collect(), addon_ctx)
     }
 
     /// Enable or disable the bundled Wasm scrapers (`[scrapers] builtin`).

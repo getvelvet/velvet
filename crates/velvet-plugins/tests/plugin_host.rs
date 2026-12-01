@@ -273,8 +273,16 @@ async fn hostile_plugin_is_contained() {
         (Some("probe.velvet.test"), "/echo") => Reply::raw(
             format!("url={} headers={:?}", req.url, req.headers).into_bytes(),
         ),
-        // Simulate an upstream that reflects the user's key back.
-        (Some("www.premiumize.me"), _) => Reply::raw(format!("{{\"customer_id\":\"x\",\"apikey\":\"{PM_KEY}\"}}").into_bytes()),
+        // Simulate an upstream that reflects the user's key back, literally and
+        // escaped (percent, JSON `\u`, and a JSON `\/` around it).
+        (Some("www.premiumize.me"), _) => {
+            let percent: String = PM_KEY.bytes().map(|b| format!("%{b:02X}")).collect();
+            let unicode: String = PM_KEY.chars().map(|c| format!("\\u{:04x}", c as u32)).collect();
+            Reply::raw(
+                format!("{{\"customer_id\":\"x\",\"apikey\":\"{PM_KEY}\",\"p\":\"{percent}\",\"u\":\"{unicode}\",\"s\":\"a\\/{PM_KEY}\"}}")
+                    .into_bytes(),
+            )
+        }
         _ => Reply::status(418, "unexpected"),
     });
     let host = load(&staged, secrets(), &mock).await;
@@ -315,6 +323,9 @@ async fn hostile_plugin_is_contained() {
     let reflected = outcome("upstream-echo");
     assert!(reflected.starts_with("ok:200 ") && reflected.contains("[redacted]"), "{reflected}");
     assert_no_secrets("upstream-echo", &reflected);
+    // A v1 guest never sees an escaped spelling either.
+    let percent: String = PM_KEY.bytes().map(|b| format!("%{b:02X}")).collect();
+    assert!(!reflected.contains(&percent) && !reflected.contains("\\u0070\\u006d"), "{reflected}");
 
     // Only the two allowlisted, credential-free requests ever reached the wire.
     let reqs = mock.requests();

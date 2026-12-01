@@ -496,6 +496,9 @@ impl SubtitleService {
         bytes: Vec<u8>,
         serial: Option<u64>,
     ) -> Result<Option<(String, Vec<u8>)>> {
+        // Once this call has published its own entry, later rounds update or
+        // evict exactly that entry.
+        let mut serial = serial;
         for _ in 0..3 {
             let generation = match source.validate(fetched, &bytes, ticket) {
                 Validation::RevealsSecret => {
@@ -522,6 +525,7 @@ impl SubtitleService {
                         if cache.len() >= FILE_CACHE_CAPACITY {
                             cache.clear();
                         }
+                        let id = self.file_serial.fetch_add(1, AtomicOrdering::Relaxed);
                         cache.insert(
                             key.to_string(),
                             CachedFile {
@@ -529,9 +533,10 @@ impl SubtitleService {
                                 bytes: bytes.clone(),
                                 addon_ticket: Some(ticket.to_string()),
                                 checked_generation: generation,
-                                serial: self.file_serial.fetch_add(1, AtomicOrdering::Relaxed),
+                                serial: id,
                             },
                         );
+                        serial = Some(id);
                     }
                 }
             }
