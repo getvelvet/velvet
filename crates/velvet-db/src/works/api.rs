@@ -1,0 +1,1903 @@
+//! Public Foundation 1 API on [`VelvetDb`]: works, aliases and resolution,
+//! titles and local search, tags, the typed graph, and watch receipts.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use turso::{Connection, Value as TursoValue};
+use velvet_proto::{
+    EdgeKind, EdgeNodeKind, EntityAlias, EntityEdge, EntityKind, HOUSEHOLD_VIEWER, MediaKind,
+    TitleKind, UnitKind, WatchCut, WatchProgress, WatchReceipt, WorkDomain, WorkRecord, WorkTag,
+    WorkTitle,
+};
+
+use super::text::{self, prefix_successor, query_terms, title_tokens};
+use super::*;
+use crate::{canonical_history_key, in_clause, read};
+
+/// Ordered unit slot used by [`VelvetDb::next_unwatched_unit`].
+struct Slot<'a> {
+    block: usize,
+    unit_kind: UnitKind,
+    season: Option<u16>,
+    unit: Option<u32>,
+    watched: bool,
+    partial: Option<&'a WatchReceipt>,
+}
+
+/// How a spine work's units are enumerated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Numbering {
+    /// Watched in one sitting: a single `film` unit.
+    Single,
+    /// Work-relative `1..=episode_count` (cours, OVAs, ONAs, ...).
+    Relative(u32),
+    /// Known only from receipts; `seasonal` for TMDb-style `series` works.
+    Derived { seasonal: bool },
+}
+
+fn numbering_of(work: &WorkRecord) -> Numbering {
+    let count = work.episode_count;
+    if work.entity_kind == EntityKind::Series {
+        return Numbering::Derived { seasonal: true };
+    }
+    if work.entity_kind.is_single_unit_by_default() && count.is_none_or(|c| c <= 1) {
+        return Numbering::Single;
+    }
+    match count {
+        Some(n) if n >= 1 => Numbering::Relative(n),
+        _ => Numbering::Derived { seasonal: false },
+    }
+}
+
+impl VelvetDb {
+    /// Run `body` in an IMMEDIATE transaction; commit, then publish the
+    /// returned index changes. Rolls back on error.
+    async fn in_write_tx<T>(
+        &self,
+        conn: &Connection,
+        context: &'static str,
+        result: impl std::future::Future<Output = Result<(T, PendingIndex)>>,
+    ) -> Result<T> {
+        conn.execute("BEGIN IMMEDIATE", ())
+            .await
+            .with_context(|| format!("{context}: BEGIN failed"))?;
+        match result.await {
+            Ok((value, pending)) => {
+                self.commit_and_publish(conn, context, || pending.publish(&self.cache))
+                    .await?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Works
+    // -----------------------------------------------------------------------
+
+    /// Create a canonical work and index its canonical title. `work_id` and
+    /// `updated_at` are assigned; an empty `sort_title` is derived.
+    pub async fn create_work(&self, work: &WorkRecord) -> Result<i64> {
+        validate_work(work)?;
+        let mut record = work.clone();
+        record.sort_title = normalized_sort_title(&record);
+        let conn = self.lock_conn().await;
+        self.in_write_tx(&conn, "create work", async {
+            let mut params = work_params(None, &record, &now_ts())?;
+            params.remove(0);
+            let sql = format!(
+                "INSERT INTO works ({}) VALUES ({}) RETURNING work_id",
+                &WORK_COLS["work_id, ".len()..],
+                (1..WORK_INSERT_COLS)
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let mut rows = conn
+                .query(&sql, params)
+                .await
+                .context("failed to insert work")?;
+            let work_id = col_i64(
+                &rows
+                    .next()
+                    .await?
+                    .ok_or_else(|| anyhow!("INSERT returned no work_id"))?,
+                0,
+            )?;
+            drop(rows);
+            reindex_tokens(&conn, work_id).await?;
+            Ok((work_id, PendingIndex::default()))
+        })
+        .await
+    }
+
+    /// Replace a work's fields (by `work_id`). Returns `false` when absent.
+    pub async fn update_work(&self, work: &WorkRecord) -> Result<bool> {
+        validate_work(work)?;
+        ensure!(work.work_id > 0, "update_work needs a work_id");
+        let conn = self.lock_conn().await;
+        let Some(stored) = fetch_work(&conn, work.work_id).await? else {
+            return Ok(false);
+        };
+        let mut record = work.clone();
+        // A sort title still derived from the old canonical title follows a
+        // rename; a custom one is kept (normalized).
+        if normalize_title(&record.sort_title) == sort_title_for(&stored.canonical_title) {
+            record.sort_title.clear();
+        }
+        record.sort_title = normalized_sort_title(&record);
+        let legacy_key = read(&self.cache.works)
+            .key_of(work.work_id)
+            .map(str::to_string);
+        self.in_write_tx(&conn, "update work", async {
+            let params = work_params(Some(record.work_id), &record, &now_ts())?;
+            let changed = conn
+                .execute(
+                    "UPDATE works SET entity_kind = ?2, domain = ?3, canonical_title = ?4, sort_title = ?5, \
+                     year = ?6, runtime_mins = ?7, episode_count = ?8, original_lang = ?9, status = ?10, \
+                     poster_url = ?11, backdrop_url = ?12, overview = ?13, metadata_json = ?14, updated_at = ?15 \
+                     WHERE work_id = ?1",
+                    params,
+                )
+                .await
+                .context("failed to update work")?;
+            let mut pending = PendingIndex::default();
+            if changed > 0 {
+                reindex_tokens(&conn, record.work_id).await?;
+                if let Some(key) = legacy_key {
+                    pending.set(key, LegacyWork { work_id: record.work_id, domain: record.domain });
+                }
+            }
+            Ok((changed > 0, pending))
+        })
+        .await
+    }
+
+    pub async fn get_work(&self, work_id: i64) -> Result<Option<WorkRecord>> {
+        let conn = self.lock_conn().await;
+        fetch_work(&conn, work_id).await
+    }
+
+    /// Works in input order; unknown ids are skipped.
+    pub async fn get_works(&self, ids: &[i64]) -> Result<Vec<WorkRecord>> {
+        let conn = self.lock_conn().await;
+        let map = fetch_works(&conn, ids).await?;
+        Ok(ids.iter().filter_map(|id| map.get(id).cloned()).collect())
+    }
+
+    /// Delete a work with its aliases, titles, tokens, tags, receipts, and
+    /// every graph edge touching it. Legacy-backed works belong to watch
+    /// history and are refused (use `remove_history`).
+    pub async fn delete_work(&self, work_id: i64) -> Result<bool> {
+        let conn = self.lock_conn().await;
+        if read(&self.cache.works).key_of(work_id).is_some() {
+            bail!("work {work_id} is owned by legacy watch history; remove its history instead");
+        }
+        self.in_write_tx(&conn, "delete work", async {
+            let id = work_id.to_string();
+            conn.execute(
+                "DELETE FROM entity_edges WHERE (src_kind = 'work' AND src_id = ?1) OR (dst_kind = 'work' AND dst_id = ?1)",
+                (id,),
+            )
+            .await?;
+            for table in ["entity_aliases", "work_titles", "work_title_tokens", "work_tags", "watch_receipts"] {
+                conn.execute(&format!("DELETE FROM {table} WHERE work_id = ?1"), (work_id,)).await?;
+            }
+            let deleted = conn.execute("DELETE FROM works WHERE work_id = ?1", (work_id,)).await?;
+            let mut pending = PendingIndex::default();
+            pending.removed.push(work_id);
+            Ok((deleted > 0, pending))
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Aliases & resolution
+    // -----------------------------------------------------------------------
+
+    /// Insert or update one alias, idempotent on (namespace, kind, external
+    /// id, work, span). A `user` alias is sticky: automated provenance never
+    /// overwrites it. Returns the alias id.
+    pub async fn upsert_alias(&self, alias: &EntityAlias) -> Result<i64> {
+        validate_vocab("namespace", &alias.namespace)?;
+        ensure!(
+            alias.namespace != LEGACY_NAMESPACE,
+            "the legacy alias namespace is reserved for watch history"
+        );
+        validate_vocab("alias entity_kind", &alias.entity_kind)?;
+        validate_vocab("provenance", &alias.provenance)?;
+        let external_id = alias.external_id.trim();
+        ensure!(
+            !external_id.is_empty() && external_id.len() <= 256,
+            "external_id must be 1-256 chars"
+        );
+        ensure!(
+            alias.confidence.is_finite() && (0.0..=1.0).contains(&alias.confidence),
+            "confidence must be 0..=1"
+        );
+        let span = alias.span.filter(|s| !s.is_empty());
+        if let Some(span) = &span {
+            validate_span(span)?;
+        }
+        let span_key = span.as_ref().map(span_json).unwrap_or_default();
+        let conn = self.lock_conn().await;
+        ensure!(
+            fetch_work(&conn, alias.work_id).await?.is_some(),
+            "work {} does not exist",
+            alias.work_id
+        );
+        let mut rows = conn
+            .query(
+                "SELECT alias_id, provenance FROM entity_aliases WHERE namespace = ?1 AND entity_kind = ?2 \
+                 AND external_id = ?3 AND work_id = ?4 AND COALESCE(span_json, '') = ?5",
+                (alias.namespace.clone(), alias.entity_kind.clone(), external_id.to_string(), alias.work_id, span_key.clone()),
+            )
+            .await?;
+        let existing = match rows.next().await? {
+            Some(row) => Some((col_i64(&row, 0)?, col_text(&row, 1)?)),
+            None => None,
+        };
+        drop(rows);
+        let now = now_ts();
+        match existing {
+            Some((alias_id, provenance))
+                if provenance == USER_PROVENANCE && alias.provenance != USER_PROVENANCE =>
+            {
+                Ok(alias_id)
+            }
+            Some((alias_id, _)) => {
+                conn.execute(
+                    "UPDATE entity_aliases SET confidence = ?2, provenance = ?3, state = ?4, updated_at = ?5 \
+                     WHERE alias_id = ?1",
+                    (alias_id, alias.confidence, alias.provenance.clone(), alias.state.as_str().to_string(), now),
+                )
+                .await
+                .context("failed to update alias")?;
+                Ok(alias_id)
+            }
+            None => {
+                let mut rows = conn
+                    .query(
+                        "INSERT INTO entity_aliases (namespace, entity_kind, external_id, work_id, span_json, \
+                         confidence, provenance, state, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                         RETURNING alias_id",
+                        vec![
+                            text(alias.namespace.clone()),
+                            text(alias.entity_kind.clone()),
+                            text(external_id),
+                            int(alias.work_id),
+                            if span_key.is_empty() { TursoValue::Null } else { text(span_key) },
+                            real(alias.confidence),
+                            text(alias.provenance.clone()),
+                            text(alias.state.as_str()),
+                            text(now),
+                        ],
+                    )
+                    .await
+                    .context("failed to insert alias")?;
+                let row = rows
+                    .next()
+                    .await?
+                    .ok_or_else(|| anyhow!("INSERT returned no alias_id"))?;
+                col_i64(&row, 0)
+            }
+        }
+    }
+
+    pub async fn delete_alias(&self, alias_id: i64) -> Result<bool> {
+        let conn = self.lock_conn().await;
+        let n = conn
+            .execute(
+                "DELETE FROM entity_aliases WHERE alias_id = ?1 AND namespace != 'legacy'",
+                (alias_id,),
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    pub async fn get_aliases_for_work(&self, work_id: i64) -> Result<Vec<EntityAlias>> {
+        let conn = self.lock_conn().await;
+        let mut rows = conn
+            .query(
+                &format!("SELECT {ALIAS_COLS} FROM entity_aliases WHERE work_id = ?1 ORDER BY namespace, entity_kind, external_id, alias_id"),
+                (work_id,),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.extend(decode_alias(&row)?);
+        }
+        Ok(out)
+    }
+
+    /// Every alias of one external id (all works, all spans, all states).
+    pub async fn aliases_for_external(
+        &self,
+        namespace: &str,
+        entity_kind: &str,
+        external_id: &str,
+    ) -> Result<Vec<EntityAlias>> {
+        let conn = self.lock_conn().await;
+        aliases_for_external_conn(&conn, namespace, entity_kind, external_id).await
+    }
+
+    /// Resolve an external id to a canonical work. See [`choose_alias`] for
+    /// the ranking; ambiguity is reported, never guessed.
+    pub async fn resolve_work(
+        &self,
+        namespace: &str,
+        entity_kind: &str,
+        external_id: &str,
+        hint: Option<EpisodeHint>,
+    ) -> Result<Resolution> {
+        let conn = self.lock_conn().await;
+        let candidates =
+            aliases_for_external_conn(&conn, namespace, entity_kind, external_id).await?;
+        Ok(choose_alias(candidates, hint))
+    }
+
+    /// [`Self::resolve_work`] reduced to the work id (`None` when unknown or
+    /// ambiguous).
+    pub async fn resolve_work_id(
+        &self,
+        namespace: &str,
+        entity_kind: &str,
+        external_id: &str,
+        hint: Option<EpisodeHint>,
+    ) -> Result<Option<i64>> {
+        Ok(self
+            .resolve_work(namespace, entity_kind, external_id, hint)
+            .await?
+            .work_id())
+    }
+
+    /// Resolve a legacy Velvet media id (`movie:123`, `series:456`,
+    /// `anime:456`, `tv:456`, bare `456`, or `tt…`). Legacy title keys are
+    /// answered from memory; otherwise TMDb/IMDb aliases are consulted. A
+    /// bare number that names both a TMDb movie and show is ambiguous.
+    pub async fn resolve_legacy_media_id(&self, media_id: &str) -> Result<Option<i64>> {
+        let id = media_id.trim();
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let key = canonical_history_key(id);
+        if let Some(work) = read(&self.cache.works).get(&key) {
+            return Ok(Some(work.work_id));
+        }
+        let (kinds, raw): (&[&str], &str) = if let Some(raw) = id.strip_prefix("movie:") {
+            (&["movie"], raw)
+        } else if let Some(raw) = id
+            .strip_prefix("series:")
+            .or_else(|| id.strip_prefix("anime:"))
+            .or_else(|| id.strip_prefix("tv:"))
+        {
+            (&["tv"], raw)
+        } else {
+            (&["movie", "tv"], id)
+        };
+        let (namespace, external_id) = if is_imdb_id(raw) {
+            ("imdb", raw.to_ascii_lowercase())
+        } else if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+            ("tmdb", raw.to_string())
+        } else {
+            return Ok(None);
+        };
+        let conn = self.lock_conn().await;
+        let mut found = Vec::new();
+        for kind in kinds {
+            let candidates =
+                aliases_for_external_conn(&conn, namespace, kind, &external_id).await?;
+            if let Resolution::Resolved(r) = choose_alias(candidates, None) {
+                found.push(r.work_id);
+            }
+        }
+        found.dedup();
+        Ok(match found.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Titles & local search
+    // -----------------------------------------------------------------------
+
+    /// Insert or update titles of one work (keyed by kind + title) and
+    /// rebuild its search tokens. Returns rows inserted or changed.
+    pub async fn upsert_work_titles(&self, work_id: i64, titles: &[WorkTitle]) -> Result<u64> {
+        for t in titles {
+            ensure!(
+                !t.title.trim().is_empty() && t.title.len() <= 1024,
+                "titles must be 1-1024 bytes"
+            );
+        }
+        let conn = self.lock_conn().await;
+        ensure!(
+            fetch_work(&conn, work_id).await?.is_some(),
+            "work {work_id} does not exist"
+        );
+        self.in_write_tx(&conn, "upsert work titles", async {
+            let mut changed = 0;
+            for t in titles {
+                changed += conn
+                    .prepare_cached(
+                        "INSERT INTO work_titles (work_id, title_kind, lang, title, norm_title) VALUES (?1, ?2, ?3, ?4, ?5) \
+                         ON CONFLICT (work_id, title_kind, title) DO UPDATE SET lang = excluded.lang, \
+                         norm_title = excluded.norm_title \
+                         WHERE work_titles.lang IS NOT excluded.lang OR work_titles.norm_title IS NOT excluded.norm_title",
+                    )
+                    .await?
+                    .execute(vec![
+                        int(work_id),
+                        text(t.title_kind.as_str()),
+                        opt_text(t.lang.as_deref()),
+                        text(t.title.clone()),
+                        text(normalize_title(&t.title)),
+                    ])
+                    .await
+                    .context("failed to upsert work title")?;
+            }
+            if changed > 0 {
+                reindex_tokens(&conn, work_id).await?;
+            }
+            Ok((changed, PendingIndex::default()))
+        })
+        .await
+    }
+
+    pub async fn remove_work_title(
+        &self,
+        work_id: i64,
+        title_kind: TitleKind,
+        title: &str,
+    ) -> Result<bool> {
+        let conn = self.lock_conn().await;
+        self.in_write_tx(&conn, "remove work title", async {
+            let n = conn
+                .execute(
+                    "DELETE FROM work_titles WHERE work_id = ?1 AND title_kind = ?2 AND title = ?3",
+                    (work_id, title_kind.as_str().to_string(), title.to_string()),
+                )
+                .await?;
+            if n > 0 {
+                reindex_tokens(&conn, work_id).await?;
+            }
+            Ok((n > 0, PendingIndex::default()))
+        })
+        .await
+    }
+
+    pub async fn work_titles(&self, work_id: i64) -> Result<Vec<WorkTitle>> {
+        let conn = self.lock_conn().await;
+        let map = fetch_titles(&conn, &[work_id]).await?;
+        Ok(map.into_iter().next().map(|(_, v)| v).unwrap_or_default())
+    }
+
+    /// Works having a title (any kind) whose normalized form equals `title`'s.
+    pub async fn works_by_normalized_title(&self, title: &str) -> Result<Vec<i64>> {
+        let norm = normalize_title(title);
+        if norm.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT DISTINCT work_id FROM work_titles WHERE norm_title = ?1 ORDER BY work_id",
+                (norm,),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(col_i64(&row, 0)?);
+        }
+        Ok(out)
+    }
+
+    /// Local multilingual title search over canonical titles and every
+    /// `work_titles` row: folded, case-insensitive, word-prefix, and CJK
+    /// substring matching. Ranking: exact title matches, then whole-title
+    /// prefixes (shorter matched key first), then word matches (shorter sort
+    /// title first); ties by sort title and id. Each tier is ranked and
+    /// limited inside SQL, so broad prefixes cost the same as narrow ones.
+    pub async fn search_works(
+        &self,
+        query: &str,
+        domain: Option<WorkDomain>,
+        limit: usize,
+    ) -> Result<Vec<WorkSearchHit>> {
+        let q_norm = normalize_title(query);
+        if q_norm.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (terms, compact) = query_terms(query);
+        let q_sort = strip_article(&q_norm).to_string();
+        let domain_param = domain.map_or(TursoValue::Null, |d| text(d.as_str()));
+        let want = limit.min(SEARCH_CANDIDATE_CAP) as i64;
+        let conn = self.lock_conn().await;
+
+        // work_id -> (tier, ranking length, matched title, title kind)
+        let mut ranked: HashMap<i64, (MatchTier, usize, String, Option<TitleKind>)> =
+            HashMap::new();
+        let mut offer =
+            |id: i64, tier: MatchTier, len: usize, title: String, kind: Option<TitleKind>| {
+                let better = ranked.get(&id).is_none_or(|cur| {
+                    (tier, len, u8::from(kind.is_some()))
+                        < (cur.0, cur.1, u8::from(cur.3.is_some()))
+                });
+                if better {
+                    ranked.insert(id, (tier, len, title, kind));
+                }
+            };
+        // Tiers A: whole-title prefixes on the normalized-title and sort-title indexes.
+        if let Some(upper) = prefix_successor(&q_norm) {
+            let mut rows = conn
+                .prepare_cached(
+                    "SELECT t.work_id, t.title_kind, t.title, t.norm_title FROM work_titles t \
+                     JOIN works w ON w.work_id = t.work_id \
+                     WHERE t.norm_title >= ?1 AND t.norm_title < ?2 AND (?3 IS NULL OR w.domain = ?3) \
+                     ORDER BY length(t.norm_title), t.norm_title, t.work_id LIMIT ?4",
+                )
+                .await?
+                .query(vec![text(q_norm.clone()), text(upper), domain_param.clone(), int(want)])
+                .await?;
+            while let Some(row) = rows.next().await? {
+                let norm = col_text(&row, 3)?;
+                let tier = if norm == q_norm || strip_article(&norm) == q_sort {
+                    MatchTier::Exact
+                } else {
+                    MatchTier::Prefix
+                };
+                offer(
+                    col_i64(&row, 0)?,
+                    tier,
+                    norm.chars().count(),
+                    col_text(&row, 2)?,
+                    TitleKind::parse(&col_text(&row, 1)?),
+                );
+            }
+        }
+        if let Some(upper) = prefix_successor(&q_sort) {
+            let mut rows = conn
+                .prepare_cached(
+                    "SELECT work_id, canonical_title, sort_title FROM works \
+                     WHERE sort_title >= ?1 AND sort_title < ?2 AND (?3 IS NULL OR domain = ?3) \
+                     ORDER BY length(sort_title), sort_title, work_id LIMIT ?4",
+                )
+                .await?
+                .query(vec![
+                    text(q_sort.clone()),
+                    text(upper),
+                    domain_param.clone(),
+                    int(want),
+                ])
+                .await?;
+            while let Some(row) = rows.next().await? {
+                let sort = col_text(&row, 2)?;
+                let tier = if sort == q_sort {
+                    MatchTier::Exact
+                } else {
+                    MatchTier::Prefix
+                };
+                offer(
+                    col_i64(&row, 0)?,
+                    tier,
+                    sort.chars().count(),
+                    col_text(&row, 1)?,
+                    None,
+                );
+            }
+        }
+        // Tier B: every term prefixes a token of the work (or the compact form does).
+        let mut words: Vec<(usize, String, i64)> = Vec::new();
+        if ranked.len() < limit {
+            let room = want + ranked.len() as i64;
+            let mut seen = HashSet::new();
+            for probe in [
+                Some(terms.as_slice()),
+                compact.as_ref().map(std::slice::from_ref),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if probe.is_empty() {
+                    continue;
+                }
+                for (id, sort) in word_matches(&conn, probe, &domain_param, room).await? {
+                    if !ranked.contains_key(&id) && seen.insert(id) {
+                        words.push((sort.chars().count(), sort, id));
+                    }
+                }
+            }
+            words.sort();
+            words.truncate(limit - ranked.len());
+        }
+        let word_ids: Vec<i64> = words.iter().map(|w| w.2).collect();
+        let mut ids: Vec<i64> = ranked
+            .keys()
+            .copied()
+            .chain(word_ids.iter().copied())
+            .collect();
+        let works = fetch_works(&conn, &ids).await?;
+        let titles = if word_ids.is_empty() {
+            HashMap::new()
+        } else {
+            fetch_titles(&conn, &word_ids).await?
+        };
+        drop(conn);
+
+        for (len, _, id) in &words {
+            let Some(work) = works.get(id) else { continue };
+            // Report the shortest single title that carries every term.
+            let mut matched: Option<(usize, String, Option<TitleKind>)> = None;
+            let canonical = normalize_title(&work.canonical_title);
+            let candidates =
+                std::iter::once((canonical.as_str(), work.canonical_title.as_str(), None)).chain(
+                    titles
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .map(|t| (t.norm_title.as_str(), t.title.as_str(), Some(t.title_kind))),
+                );
+            for (norm, title, kind) in candidates {
+                if words_match(norm, &terms, compact.as_deref())
+                    && matched.as_ref().is_none_or(|m| norm.len() < m.0)
+                {
+                    matched = Some((norm.len(), title.to_string(), kind));
+                }
+            }
+            let (_, title, kind) = matched.unwrap_or((0, work.canonical_title.clone(), None));
+            ranked.insert(*id, (MatchTier::Words, *len, title, kind));
+        }
+        ids.retain(|id| works.contains_key(id));
+        ids.sort_by(|a, b| {
+            let (ra, rb) = (&ranked[a], &ranked[b]);
+            (ra.0, ra.1, &works[a].sort_title, *a).cmp(&(rb.0, rb.1, &works[b].sort_title, *b))
+        });
+        ids.truncate(limit);
+        Ok(ids
+            .into_iter()
+            .map(|id| {
+                let (tier, _, matched_title, title_kind) = ranked.remove(&id).expect("ranked hit");
+                WorkSearchHit {
+                    work: works[&id].clone(),
+                    matched_title,
+                    title_kind,
+                    tier,
+                }
+            })
+            .collect())
+    }
+
+    // -----------------------------------------------------------------------
+    // Tags
+    // -----------------------------------------------------------------------
+
+    /// Insert or update tags of one work. Returns rows inserted or changed.
+    pub async fn upsert_work_tags(&self, work_id: i64, tags: &[WorkTag]) -> Result<u64> {
+        for t in tags {
+            validate_vocab("tag_slug", &t.tag_slug).or_else(|_| {
+                ensure!(
+                    !t.tag_slug.is_empty()
+                        && t.tag_slug.len() <= 64
+                        && t.tag_slug.bytes().all(|b| b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || b == b'-'
+                            || b == b'_'),
+                    "tag_slug must be 1-64 chars of [a-z0-9_-]"
+                );
+                Ok(())
+            })?;
+            ensure!(!t.tag_name.trim().is_empty(), "tag_name must not be blank");
+            ensure!(t.rank <= 100, "tag rank must be 0..=100");
+        }
+        let conn = self.lock_conn().await;
+        ensure!(
+            fetch_work(&conn, work_id).await?.is_some(),
+            "work {work_id} does not exist"
+        );
+        self.in_write_tx(&conn, "upsert work tags", async {
+            let mut changed = 0;
+            for t in tags {
+                changed += conn
+                    .prepare_cached(
+                        "INSERT INTO work_tags (work_id, tag_slug, tag_name, category, rank, is_spoiler) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (work_id, tag_slug) DO UPDATE SET \
+                         tag_name = excluded.tag_name, category = excluded.category, rank = excluded.rank, \
+                         is_spoiler = excluded.is_spoiler \
+                         WHERE work_tags.tag_name IS NOT excluded.tag_name OR work_tags.category IS NOT excluded.category \
+                            OR work_tags.rank IS NOT excluded.rank OR work_tags.is_spoiler IS NOT excluded.is_spoiler",
+                    )
+                    .await?
+                    .execute(vec![
+                        int(work_id),
+                        text(t.tag_slug.clone()),
+                        text(t.tag_name.clone()),
+                        opt_text(t.category.as_deref()),
+                        int(i64::from(t.rank)),
+                        int(i64::from(t.is_spoiler)),
+                    ])
+                    .await
+                    .context("failed to upsert work tag")?;
+            }
+            Ok((changed, PendingIndex::default()))
+        })
+        .await
+    }
+
+    pub async fn remove_work_tag(&self, work_id: i64, tag_slug: &str) -> Result<bool> {
+        let conn = self.lock_conn().await;
+        let n = conn
+            .execute(
+                "DELETE FROM work_tags WHERE work_id = ?1 AND tag_slug = ?2",
+                (work_id, tag_slug.to_string()),
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    /// Tags of one work, strongest first; spoilers only when asked.
+    pub async fn work_tags(&self, work_id: i64, include_spoilers: bool) -> Result<Vec<WorkTag>> {
+        let conn = self.lock_conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT work_id, tag_slug, tag_name, category, rank, is_spoiler FROM work_tags \
+                 WHERE work_id = ?1 AND (?2 = 1 OR is_spoiler = 0) ORDER BY rank DESC, tag_slug",
+                (work_id, i64::from(include_spoilers)),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(decode_tag(&row)?);
+        }
+        Ok(out)
+    }
+
+    /// `(work_id, rank)` of works carrying a tag at `min_rank` or stronger,
+    /// strongest first (served by `idx_work_tags_slug_rank`).
+    pub async fn works_with_tag(
+        &self,
+        tag_slug: &str,
+        min_rank: u8,
+        include_spoilers: bool,
+        limit: usize,
+    ) -> Result<Vec<(i64, u8)>> {
+        let conn = self.lock_conn().await;
+        let mut out = Vec::new();
+        for spoiler in if include_spoilers {
+            &[0i64, 1][..]
+        } else {
+            &[0i64][..]
+        } {
+            let mut rows = conn
+                .prepare_cached(
+                    "SELECT work_id, rank FROM work_tags WHERE tag_slug = ?1 AND is_spoiler = ?2 AND rank >= ?3 \
+                     ORDER BY rank DESC, work_id LIMIT ?4",
+                )
+                .await?
+                .query((tag_slug.to_string(), *spoiler, i64::from(min_rank), limit as i64))
+                .await?;
+            while let Some(row) = rows.next().await? {
+                out.push((
+                    col_i64(&row, 0)?,
+                    u8::try_from(col_i64(&row, 1)?).unwrap_or(100),
+                ));
+            }
+        }
+        out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        out.dedup_by_key(|x| x.0);
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // Typed graph
+    // -----------------------------------------------------------------------
+
+    /// Insert or update an edge after validating its endpoint kinds, that
+    /// work endpoints exist, that `part_of_franchise` targets a franchise,
+    /// and that no work relates to itself.
+    pub async fn upsert_edge(&self, edge: &EntityEdge) -> Result<()> {
+        let (src_ok, dst_ok) = edge_endpoints(edge.edge_kind);
+        ensure!(
+            src_ok.contains(&edge.src_kind),
+            "{} edges cannot start at a {}",
+            edge.edge_kind,
+            edge.src_kind
+        );
+        ensure!(
+            dst_ok.contains(&edge.dst_kind),
+            "{} edges cannot end at a {}",
+            edge.edge_kind,
+            edge.dst_kind
+        );
+        for id in [&edge.src_id, &edge.dst_id] {
+            ensure!(
+                !id.trim().is_empty() && id.len() <= 256,
+                "edge endpoint ids must be 1-256 chars"
+            );
+        }
+        ensure!(edge.weight.is_finite(), "edge weight must be finite");
+        ensure!(
+            edge.metadata.is_object(),
+            "edge metadata must be a JSON object"
+        );
+        let conn = self.lock_conn().await;
+        let mut work_ids = Vec::new();
+        if edge.src_kind == EdgeNodeKind::Work {
+            work_ids.push(work_id_of(&edge.src_id)?);
+        }
+        if edge.dst_kind == EdgeNodeKind::Work {
+            work_ids.push(work_id_of(&edge.dst_id)?);
+        }
+        if work_ids.len() == 2 {
+            ensure!(work_ids[0] != work_ids[1], "a work cannot relate to itself");
+        }
+        let works = fetch_works(&conn, &work_ids).await?;
+        for id in &work_ids {
+            ensure!(works.contains_key(id), "work {id} does not exist");
+        }
+        if edge.edge_kind == EdgeKind::PartOfFranchise {
+            let dst = &works[&work_id_of(&edge.dst_id)?];
+            ensure!(
+                dst.entity_kind == EntityKind::Franchise,
+                "part_of_franchise must target a franchise work"
+            );
+            let src = &works[&work_id_of(&edge.src_id)?];
+            ensure!(
+                src.entity_kind != EntityKind::Franchise,
+                "a franchise cannot be part of another franchise"
+            );
+        }
+        let src_id = canonical_endpoint(edge.src_kind, &edge.src_id)?;
+        let dst_id = canonical_endpoint(edge.dst_kind, &edge.dst_id)?;
+        conn.execute(
+            "INSERT INTO entity_edges (src_kind, src_id, edge_kind, dst_kind, dst_id, ordinal, weight, metadata_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (src_kind, src_id, edge_kind, dst_kind, dst_id) \
+             DO UPDATE SET ordinal = excluded.ordinal, weight = excluded.weight, metadata_json = excluded.metadata_json",
+            vec![
+                text(edge.src_kind.as_str()),
+                text(src_id),
+                text(edge.edge_kind.as_str()),
+                text(edge.dst_kind.as_str()),
+                text(dst_id),
+                opt_int(edge.ordinal),
+                real(edge.weight),
+                text(serde_json::to_string(&edge.metadata)?),
+            ],
+        )
+        .await
+        .context("failed to upsert edge")?;
+        Ok(())
+    }
+
+    /// Remove the edge with `edge`'s primary key.
+    pub async fn remove_edge(&self, edge: &EntityEdge) -> Result<bool> {
+        let conn = self.lock_conn().await;
+        let n = conn
+            .execute(
+                "DELETE FROM entity_edges WHERE src_kind = ?1 AND src_id = ?2 AND edge_kind = ?3 AND dst_kind = ?4 AND dst_id = ?5",
+                (
+                    edge.src_kind.as_str().to_string(),
+                    canonical_endpoint(edge.src_kind, &edge.src_id)?,
+                    edge.edge_kind.as_str().to_string(),
+                    edge.dst_kind.as_str().to_string(),
+                    canonical_endpoint(edge.dst_kind, &edge.dst_id)?,
+                ),
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    /// Outgoing edges of a node, optionally filtered by kind.
+    pub async fn edges_from(
+        &self,
+        kind: EdgeNodeKind,
+        id: &str,
+        kinds: &[EdgeKind],
+    ) -> Result<Vec<EntityEdge>> {
+        let conn = self.lock_conn().await;
+        edges_conn(
+            &conn,
+            Side::Src,
+            kind,
+            &[canonical_endpoint(kind, id)?],
+            kinds,
+        )
+        .await
+    }
+
+    /// Incoming edges of a node, optionally filtered by kind.
+    pub async fn edges_to(
+        &self,
+        kind: EdgeNodeKind,
+        id: &str,
+        kinds: &[EdgeKind],
+    ) -> Result<Vec<EntityEdge>> {
+        let conn = self.lock_conn().await;
+        edges_conn(
+            &conn,
+            Side::Dst,
+            kind,
+            &[canonical_endpoint(kind, id)?],
+            kinds,
+        )
+        .await
+    }
+
+    /// Credits of a work: `directed_by`, `written_by`, `scored_by`,
+    /// `produced_by`, `distributed_by` (outgoing) and `acted_in` (incoming),
+    /// in billing order.
+    pub async fn work_credits(&self, work_id: i64) -> Result<Vec<EntityEdge>> {
+        let conn = self.lock_conn().await;
+        let id = work_id.to_string();
+        let outgoing: Vec<EdgeKind> = EdgeKind::CREDITS
+            .iter()
+            .copied()
+            .filter(|k| *k != EdgeKind::ActedIn)
+            .collect();
+        let mut out = edges_conn(
+            &conn,
+            Side::Src,
+            EdgeNodeKind::Work,
+            std::slice::from_ref(&id),
+            &outgoing,
+        )
+        .await?;
+        out.extend(
+            edges_conn(
+                &conn,
+                Side::Dst,
+                EdgeNodeKind::Work,
+                &[id],
+                &[EdgeKind::ActedIn],
+            )
+            .await?,
+        );
+        out.sort_by(|a, b| {
+            (
+                a.edge_kind,
+                a.ordinal.unwrap_or(i64::MAX),
+                &a.src_id,
+                &a.dst_id,
+            )
+                .cmp(&(
+                    b.edge_kind,
+                    b.ordinal.unwrap_or(i64::MAX),
+                    &b.src_id,
+                    &b.dst_id,
+                ))
+        });
+        Ok(out)
+    }
+
+    /// Narrative relations touching a work in either direction (sequel,
+    /// prequel, side story, spin-off, alternative, summary, compilation).
+    pub async fn work_relations(&self, work_id: i64) -> Result<Vec<EntityEdge>> {
+        let conn = self.lock_conn().await;
+        let id = work_id.to_string();
+        let mut out = edges_conn(
+            &conn,
+            Side::Src,
+            EdgeNodeKind::Work,
+            std::slice::from_ref(&id),
+            EdgeKind::RELATIONS,
+        )
+        .await?;
+        out.extend(
+            edges_conn(
+                &conn,
+                Side::Dst,
+                EdgeNodeKind::Work,
+                &[id],
+                EdgeKind::RELATIONS,
+            )
+            .await?,
+        );
+        out.sort_by(|a, b| {
+            (
+                a.edge_kind,
+                a.ordinal.unwrap_or(i64::MAX),
+                &a.src_id,
+                &a.dst_id,
+            )
+                .cmp(&(
+                    b.edge_kind,
+                    b.ordinal.unwrap_or(i64::MAX),
+                    &b.src_id,
+                    &b.dst_id,
+                ))
+        });
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Ordered watch spine through a work's franchise (or its sequel chain).
+    /// See [`order_spine`]: chain edges are respected, ordinals then years
+    /// then ids break ties, and cycles are condensed deterministically.
+    pub async fn franchise_spine(&self, work_id: i64) -> Result<FranchiseSpine> {
+        let conn = self.lock_conn().await;
+        franchise_spine_conn(&conn, work_id).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Watch receipts
+    // -----------------------------------------------------------------------
+
+    /// Record a receipt (newer `last_played` wins). A household, default-cut,
+    /// single-unit receipt on a legacy-backed work is in the legacy
+    /// projection space and is written through the legacy path (tombstones
+    /// apply; `source_print` cannot be stored there and is dropped). Returns
+    /// rows changed.
+    pub async fn upsert_watch_receipt(&self, receipt: &WatchReceipt) -> Result<u64> {
+        validate_receipt(receipt)?;
+        let conn = self.lock_conn().await;
+        let domain = work_domain(&conn, receipt.work_id)
+            .await?
+            .ok_or_else(|| anyhow!("work {} does not exist", receipt.work_id))?;
+        let coord = UnitCoord::of_receipt(receipt);
+        let legacy_key = read(&self.cache.works)
+            .key_of(receipt.work_id)
+            .map(str::to_string);
+        if receipt.viewer_id == HOUSEHOLD_VIEWER
+            && receipt.cut == WatchCut::Default
+            && let Some(key) = legacy_key
+            && let Some((season, episode)) = coord.to_legacy()
+        {
+            let canonical = fetch_work(&conn, receipt.work_id)
+                .await?
+                .map(|w| w.canonical_title)
+                .unwrap_or_default();
+            let progress = self.legacy_row_for(receipt, &key, season, episode, domain, &canonical);
+            return self.upsert_watch_progress_locked(&conn, &progress).await;
+        }
+        let changed = conn
+            .prepare_cached(&native_receipt_upsert_sql())
+            .await?
+            .execute(vec![
+                text(receipt.viewer_id.clone()),
+                int(receipt.work_id),
+                text(coord.unit_kind.as_str()),
+                int(coord.season_num),
+                int(coord.unit_start),
+                int(coord.unit_end),
+                text(receipt.cut.as_str()),
+                real(receipt.position_secs),
+                real(encode_duration(receipt.duration_secs)),
+                real(f64::from(receipt.percent)),
+                int(i64::from(receipt.watched)),
+                opt_text(receipt.source_print.as_deref()),
+                text(ts(receipt.last_played)),
+            ])
+            .await
+            .context("failed to upsert watch receipt")?;
+        Ok(changed)
+    }
+
+    /// The legacy row a projection-space receipt becomes: the spelling,
+    /// kind, and title of the coordinate's current winner (else the title's
+    /// newest row, else derived from the key and domain).
+    fn legacy_row_for(
+        &self,
+        receipt: &WatchReceipt,
+        key: &str,
+        season: Option<u16>,
+        episode: Option<u16>,
+        domain: WorkDomain,
+        canonical_title: &str,
+    ) -> WatchProgress {
+        let progress = read(&self.cache.progress);
+        let spellings = spellings_of_key(key);
+        let rows = || spellings.iter().filter_map(|s| progress.get(s)).flatten();
+        let pick = |filter: &dyn Fn(&WatchProgress) -> bool| {
+            rows()
+                .filter(|r| filter(r))
+                .fold(None::<&WatchProgress>, |acc, r| match acc {
+                    Some(a) if !beats(r, a) => Some(a),
+                    _ => Some(r),
+                })
+        };
+        let template = pick(&|r: &WatchProgress| r.season == season && r.episode == episode)
+            .or_else(|| pick(&|_| true));
+        let derived_id = match key.strip_prefix("show:") {
+            Some(raw) if domain == WorkDomain::Anime => format!("anime:{raw}"),
+            Some(raw) => format!("series:{raw}"),
+            None => key.to_string(),
+        };
+        let derived_kind = match domain {
+            WorkDomain::Movie => MediaKind::Movie,
+            WorkDomain::Anime => MediaKind::Anime,
+            WorkDomain::Tv => MediaKind::Series,
+        };
+        let newest_title = pick(&|_| true).map(|r| r.title.clone());
+        WatchProgress {
+            media_id: template.map_or(derived_id, |t| t.media_id.clone()),
+            kind: template.map_or(derived_kind, |t| t.kind),
+            title: newest_title.unwrap_or_else(|| canonical_title.to_string()),
+            season,
+            episode,
+            position_secs: receipt.position_secs,
+            duration_secs: receipt.duration_secs,
+            percent: receipt.percent,
+            watched: receipt.watched,
+            last_played: receipt.last_played,
+        }
+    }
+
+    /// Delete a viewer's native receipts of one work. The household's legacy
+    /// projection is owned by watch history (use `remove_history`) and is
+    /// left untouched. Returns rows deleted.
+    pub async fn delete_watch_receipts(&self, viewer_id: &str, work_id: i64) -> Result<u64> {
+        let conn = self.lock_conn().await;
+        let legacy = read(&self.cache.works).key_of(work_id).is_some();
+        let sql = if legacy && viewer_id == HOUSEHOLD_VIEWER {
+            format!(
+                "DELETE FROM watch_receipts WHERE viewer_id = ?1 AND work_id = ?2 AND NOT (cut = 'default' AND {PROJECTION_PREDICATE})"
+            )
+        } else {
+            "DELETE FROM watch_receipts WHERE viewer_id = ?1 AND work_id = ?2".to_string()
+        };
+        Ok(conn.execute(&sql, (viewer_id.to_string(), work_id)).await?)
+    }
+
+    /// A viewer's receipts of one work, in unit order; `watched` is
+    /// normalized against the work's domain (88% anime, 90% otherwise).
+    pub async fn watch_receipts_for_work(
+        &self,
+        viewer_id: &str,
+        work_id: i64,
+    ) -> Result<Vec<WatchReceipt>> {
+        let conn = self.lock_conn().await;
+        let Some(domain) = work_domain(&conn, work_id).await? else {
+            return Ok(Vec::new());
+        };
+        let mut rows = conn
+            .prepare_cached(&format!(
+                "SELECT {RECEIPT_COLS} FROM watch_receipts WHERE viewer_id = ?1 AND work_id = ?2 \
+                 ORDER BY season_num, unit_start, unit_end, unit_kind, cut"
+            ))
+            .await?
+            .query((viewer_id.to_string(), work_id))
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.extend(decode_receipt(&row, domain)?);
+        }
+        Ok(out)
+    }
+
+    /// A viewer's most recent receipts across all works.
+    pub async fn recent_watch_receipts(
+        &self,
+        viewer_id: &str,
+        limit: usize,
+    ) -> Result<Vec<WatchReceipt>> {
+        let conn = self.lock_conn().await;
+        let cols: Vec<String> = RECEIPT_COLS.split(", ").map(|c| format!("r.{c}")).collect();
+        let mut rows = conn
+            .prepare_cached(&format!(
+                "SELECT {}, w.domain FROM watch_receipts r JOIN works w ON w.work_id = r.work_id \
+                 WHERE r.viewer_id = ?1 ORDER BY r.last_played DESC LIMIT ?2",
+                cols.join(", ")
+            ))
+            .await?
+            .query((viewer_id.to_string(), limit as i64))
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let Some(domain) = WorkDomain::parse(&col_text(&row, 13)?) else {
+                continue;
+            };
+            out.extend(decode_receipt(&row, domain)?);
+        }
+        Ok(out)
+    }
+
+    /// Is `unit` of `season` watched by `viewer`? Merged receipts
+    /// (`unit_start..=unit_end`) satisfy every unit they cover, any cut
+    /// counts, and recaps never satisfy an episode. Episodes and specials
+    /// match each other; `film` matches whole-work receipts.
+    pub async fn unit_watched(
+        &self,
+        viewer_id: &str,
+        work_id: i64,
+        unit_kind: UnitKind,
+        season: Option<u16>,
+        unit: u32,
+    ) -> Result<bool> {
+        let conn = self.lock_conn().await;
+        let Some(domain) = work_domain(&conn, work_id).await? else {
+            return Ok(false);
+        };
+        let (kinds, season_num, unit_num) = match unit_kind {
+            UnitKind::Recap => return Ok(false),
+            UnitKind::Film => ("('film')", -1i64, -1i64),
+            UnitKind::Episode | UnitKind::Special => (
+                "('episode', 'special')",
+                season.map_or(-1, i64::from),
+                i64::from(unit),
+            ),
+        };
+        let mut rows = conn
+            .query(
+                &format!(
+                    "SELECT percent, watched FROM watch_receipts WHERE viewer_id = ?1 AND work_id = ?2 \
+                     AND unit_kind IN {kinds} AND season_num = ?3 AND unit_start <= ?4 AND unit_end >= ?4"
+                ),
+                (viewer_id.to_string(), work_id, if unit_kind == UnitKind::Film { -1 } else { season_num }, unit_num),
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            if domain.is_watched(col_i64(&row, 1)? != 0, col_f64(&row, 0)? as f32) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The next unit to watch through `work_id`'s franchise spine (or the
+    /// work alone). Films and single-unit specials/OVAs are one unit;
+    /// cours/OVAs/ONAs with an `episode_count` enumerate `1..=n` in
+    /// work-relative numbering; seasonal `series` works (and episodic works
+    /// without a count) are known only from receipts, so their next unit is
+    /// flagged `speculative`. Returns `None` when caught up.
+    pub async fn next_unwatched_unit(
+        &self,
+        viewer_id: &str,
+        work_id: i64,
+        policy: NextUnitPolicy,
+    ) -> Result<Option<NextUnit>> {
+        let conn = self.lock_conn().await;
+        let spine = franchise_spine_conn(&conn, work_id).await?;
+        let works: Vec<WorkRecord> = spine
+            .entries
+            .into_iter()
+            .map(|e| e.work)
+            .filter(|w| w.entity_kind != EntityKind::Franchise)
+            .collect();
+        if works.is_empty() {
+            return Ok(None);
+        }
+        let ids: Vec<i64> = works.iter().map(|w| w.work_id).collect();
+        let domains: HashMap<i64, WorkDomain> =
+            works.iter().map(|w| (w.work_id, w.domain)).collect();
+        let mut receipts: HashMap<i64, Vec<WatchReceipt>> = HashMap::new();
+        for chunk in ids.chunks(IN_CHUNK) {
+            let sql = format!(
+                "SELECT {RECEIPT_COLS} FROM watch_receipts WHERE viewer_id = ?1 AND work_id {} AND unit_kind != 'recap'",
+                in_clause_from(chunk.len(), 2)
+            );
+            let mut params = vec![text(viewer_id)];
+            params.extend(chunk.iter().map(|id| int(*id)));
+            let mut rows = conn.query(&sql, params).await?;
+            while let Some(row) = rows.next().await? {
+                let work_id = col_i64(&row, 1)?;
+                if let Some(r) = decode_receipt(&row, domains[&work_id])? {
+                    receipts.entry(work_id).or_default().push(r);
+                }
+            }
+        }
+        drop(conn);
+        for list in receipts.values_mut() {
+            list.sort_by_key(|r| std::cmp::Reverse(r.last_played));
+        }
+        Ok(pick_next_unit(&works, &receipts, policy))
+    }
+}
+
+/// Pure "next unit" selection over spine works and their receipts (newest
+/// first per work).
+pub(super) fn pick_next_unit(
+    works: &[WorkRecord],
+    receipts: &HashMap<i64, Vec<WatchReceipt>>,
+    policy: NextUnitPolicy,
+) -> Option<NextUnit> {
+    let empty = Vec::new();
+    let mut slots: Vec<Slot<'_>> = Vec::new();
+    let numbering: Vec<Numbering> = works.iter().map(numbering_of).collect();
+    for (block, work) in works.iter().enumerate() {
+        let list = receipts.get(&work.work_id).unwrap_or(&empty);
+        match numbering[block] {
+            Numbering::Single => {
+                let watched = list.iter().any(|r| r.watched);
+                let partial = list.iter().find(|r| !r.watched && r.percent > 0.0);
+                slots.push(Slot {
+                    block,
+                    unit_kind: UnitKind::Film,
+                    season: None,
+                    unit: None,
+                    watched,
+                    partial,
+                });
+            }
+            Numbering::Relative(n) => {
+                let relevant: Vec<&WatchReceipt> =
+                    list.iter().filter(|r| r.season.is_none()).collect();
+                for unit in 1..=n {
+                    let covering = || {
+                        relevant
+                            .iter()
+                            .copied()
+                            .filter(move |r| r.covers(None, unit))
+                    };
+                    let watched = covering().any(|r| r.watched);
+                    let partial = covering().find(|r| !r.watched && r.percent > 0.0);
+                    slots.push(Slot {
+                        block,
+                        unit_kind: UnitKind::Episode,
+                        season: None,
+                        unit: Some(unit),
+                        watched,
+                        partial,
+                    });
+                }
+            }
+            Numbering::Derived { seasonal } => {
+                let mut units: Vec<(Option<u16>, u32)> = Vec::new();
+                for r in list
+                    .iter()
+                    .filter(|r| r.unit_kind != UnitKind::Film && (r.season.is_some() == seasonal))
+                {
+                    if let (Some(start), Some(end)) = (r.unit_start, r.unit_end) {
+                        let end = end.min(start.saturating_add(MAX_MERGED_UNITS as u32 - 1));
+                        units.extend((start..=end).map(|u| (r.season, u)));
+                    }
+                }
+                units.sort_unstable();
+                units.dedup();
+                for (season, unit) in units {
+                    let covering = || list.iter().filter(move |r| r.covers(season, unit));
+                    let watched = covering().any(|r| r.watched);
+                    let partial = covering().find(|r| !r.watched && r.percent > 0.0);
+                    let unit_kind = if season == Some(0) {
+                        UnitKind::Special
+                    } else {
+                        UnitKind::Episode
+                    };
+                    slots.push(Slot {
+                        block,
+                        unit_kind,
+                        season,
+                        unit: Some(unit),
+                        watched,
+                        partial,
+                    });
+                }
+            }
+        }
+    }
+    let make = |slot: &Slot<'_>| NextUnit {
+        work: works[slot.block].clone(),
+        unit_kind: slot.unit_kind,
+        season: slot.season,
+        unit: slot.unit,
+        resume: slot.partial.map(|r| ResumePoint {
+            position_secs: r.position_secs,
+            duration_secs: r.duration_secs,
+            percent: r.percent,
+            unit_start: r.unit_start,
+            unit_end: r.unit_end,
+            cut: r.cut,
+        }),
+        speculative: matches!(numbering[slot.block], Numbering::Derived { .. }),
+    };
+    // Speculative first/next unit of a derived block.
+    let speculate = |block: usize, after: Option<&Slot<'_>>| {
+        let Numbering::Derived { seasonal } = numbering[block] else {
+            return None;
+        };
+        let (season, unit) = match after {
+            Some(s) => (s.season, s.unit.unwrap_or(0).saturating_add(1)),
+            None => (seasonal.then_some(1), 1),
+        };
+        Some(NextUnit {
+            work: works[block].clone(),
+            unit_kind: UnitKind::Episode,
+            season,
+            unit: Some(unit),
+            resume: None,
+            speculative: true,
+        })
+    };
+    // First unwatched unit of `block`, or the speculative start of a derived block.
+    let first_open_in = |block: usize| -> Option<NextUnit> {
+        let mut last_in_block = None;
+        for slot in slots.iter().filter(|s| s.block == block) {
+            if !slot.watched {
+                return Some(make(slot));
+            }
+            last_in_block = Some(slot);
+        }
+        match numbering[block] {
+            Numbering::Derived { .. } => speculate(block, last_in_block),
+            _ => None,
+        }
+    };
+    match policy {
+        NextUnitPolicy::FirstIncomplete => (0..works.len()).find_map(first_open_in),
+        NextUnitPolicy::Frontier => {
+            let Some(frontier) = slots.iter().rposition(|s| s.watched) else {
+                return (0..works.len()).find_map(first_open_in);
+            };
+            let block = slots[frontier].block;
+            if let Some(slot) = slots[frontier + 1..]
+                .iter()
+                .take_while(|s| s.block == block)
+                .find(|s| !s.watched)
+            {
+                return Some(make(slot));
+            }
+            if let Numbering::Derived { .. } = numbering[block] {
+                let last = slots[..=frontier].iter().rev().find(|s| s.block == block);
+                return speculate(block, last);
+            }
+            (block + 1..works.len()).find_map(first_open_in)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection-level helpers
+// ---------------------------------------------------------------------------
+
+fn strip_article(norm: &str) -> &str {
+    for article in ["the ", "a ", "an "] {
+        if let Some(rest) = norm.strip_prefix(article)
+            && !rest.is_empty()
+        {
+            return rest;
+        }
+    }
+    norm
+}
+
+/// Stored sort titles are always normalized (searchable via their index).
+fn normalized_sort_title(w: &WorkRecord) -> String {
+    let explicit = normalize_title(&w.sort_title);
+    if explicit.is_empty() {
+        sort_title_for(&w.canonical_title)
+    } else {
+        explicit
+    }
+}
+
+/// Does one normalized title carry every term as a word prefix (or CJK
+/// substring), or start with the compact query form?
+fn words_match(norm: &str, terms: &[String], compact: Option<&str>) -> bool {
+    let term_hits = |term: &str| {
+        norm.split(' ').any(|word| {
+            word.starts_with(term)
+                || word.char_indices().any(|(i, c)| {
+                    i > 0
+                        && c.is_alphanumeric()
+                        && word[i..].starts_with(term)
+                        && script_boundary(word, i)
+                })
+        })
+    };
+    (!terms.is_empty() && terms.iter().all(|t| term_hits(t)))
+        || compact.is_some_and(|c| {
+            norm.chars()
+                .filter(|&ch| ch != ' ')
+                .collect::<String>()
+                .starts_with(c)
+        })
+}
+
+/// A token can start at byte `i` of `word` when the script changes there
+/// or anywhere inside a CJK run (suffix tokens).
+fn script_boundary(word: &str, i: usize) -> bool {
+    let prev = word[..i].chars().next_back();
+    let here = word[i..].chars().next();
+    match (prev, here) {
+        (Some(p), Some(h)) => text::is_cjk(h) || text::is_cjk(p) != text::is_cjk(h),
+        _ => false,
+    }
+}
+
+/// `(work_id, sort_title)` of works whose tokens are prefixed by every
+/// term, shortest sort title first, limited in SQL.
+async fn word_matches(
+    conn: &Connection,
+    terms: &[String],
+    domain: &TursoValue,
+    limit: i64,
+) -> Result<Vec<(i64, String)>> {
+    let mut params: Vec<TursoValue> = Vec::new();
+    let bound = |alias: &str, term: &str, params: &mut Vec<TursoValue>| -> String {
+        params.push(text(term));
+        let lo = params.len();
+        match prefix_successor(term) {
+            Some(hi) => {
+                params.push(text(hi));
+                format!(
+                    "{alias}.token >= ?{lo} AND {alias}.token < ?{}",
+                    params.len()
+                )
+            }
+            None => format!("{alias}.token >= ?{lo}"),
+        }
+    };
+    let mut sql = String::from(
+        "SELECT t0.work_id, w.sort_title FROM work_title_tokens t0 JOIN works w ON w.work_id = t0.work_id WHERE ",
+    );
+    sql.push_str(&bound("t0", &terms[0], &mut params));
+    for (i, term) in terms.iter().enumerate().skip(1) {
+        let alias = format!("t{i}");
+        let cond = bound(&alias, term, &mut params);
+        sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM work_title_tokens {alias} WHERE {alias}.work_id = t0.work_id AND {cond})"
+        ));
+    }
+    params.push(domain.clone());
+    sql.push_str(&format!(
+        " AND (?{0} IS NULL OR w.domain = ?{0})",
+        params.len()
+    ));
+    params.push(int(limit));
+    sql.push_str(&format!(
+        " GROUP BY t0.work_id ORDER BY length(w.sort_title), w.sort_title, t0.work_id LIMIT ?{}",
+        params.len()
+    ));
+    let mut rows = conn
+        .prepare_cached(&sql)
+        .await?
+        .query(params)
+        .await
+        .context("title token search failed")?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        out.push((col_i64(&row, 0)?, col_text(&row, 1)?));
+    }
+    Ok(out)
+}
+
+/// Rebuild the search tokens of one work from its canonical title and
+/// every `work_titles` row.
+pub(super) async fn reindex_tokens(conn: &Connection, work_id: i64) -> Result<()> {
+    conn.prepare_cached("DELETE FROM work_title_tokens WHERE work_id = ?1")
+        .await?
+        .execute((work_id,))
+        .await?;
+    let mut norms = Vec::new();
+    let mut rows = conn
+        .query(
+            "SELECT canonical_title FROM works WHERE work_id = ?1",
+            (work_id,),
+        )
+        .await?;
+    if let Some(row) = rows.next().await? {
+        norms.push(normalize_title(&col_text(&row, 0)?));
+    }
+    drop(rows);
+    let mut rows = conn
+        .query(
+            "SELECT norm_title FROM work_titles WHERE work_id = ?1",
+            (work_id,),
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        norms.push(col_text(&row, 0)?);
+    }
+    drop(rows);
+    let mut tokens = Vec::new();
+    for norm in &norms {
+        title_tokens(norm, &mut tokens);
+    }
+    tokens.sort_unstable();
+    tokens.dedup();
+    insert_tokens(
+        conn,
+        tokens
+            .into_iter()
+            .map(|t| vec![text(t), int(work_id)])
+            .collect(),
+    )
+    .await
+}
+
+pub(super) async fn fetch_work(conn: &Connection, work_id: i64) -> Result<Option<WorkRecord>> {
+    let mut rows = conn
+        .prepare_cached(&format!("SELECT {WORK_COLS} FROM works WHERE work_id = ?1"))
+        .await?
+        .query((work_id,))
+        .await?;
+    match rows.next().await? {
+        Some(row) => decode_work(&row),
+        None => Ok(None),
+    }
+}
+
+pub(super) async fn fetch_works(
+    conn: &Connection,
+    ids: &[i64],
+) -> Result<HashMap<i64, WorkRecord>> {
+    let mut unique: Vec<i64> = ids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let mut out = HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(IN_CHUNK) {
+        let sql = format!(
+            "SELECT {WORK_COLS} FROM works WHERE work_id {}",
+            in_clause(chunk.len())
+        );
+        let params: Vec<TursoValue> = chunk.iter().map(|id| int(*id)).collect();
+        let mut rows = conn.query(&sql, params).await?;
+        while let Some(row) = rows.next().await? {
+            if let Some(work) = decode_work(&row)? {
+                out.insert(work.work_id, work);
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn fetch_titles(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, Vec<WorkTitle>>> {
+    let mut out: HashMap<i64, Vec<WorkTitle>> = HashMap::new();
+    for chunk in ids.chunks(IN_CHUNK) {
+        let sql = format!(
+            "SELECT work_id, title_kind, lang, title, norm_title FROM work_titles WHERE work_id {} \
+             ORDER BY work_id, title_kind, title",
+            in_clause(chunk.len())
+        );
+        let params: Vec<TursoValue> = chunk.iter().map(|id| int(*id)).collect();
+        let mut rows = conn.query(&sql, params).await?;
+        while let Some(row) = rows.next().await? {
+            let Some(title_kind) = TitleKind::parse(&col_text(&row, 1)?) else {
+                continue;
+            };
+            let work_id = col_i64(&row, 0)?;
+            out.entry(work_id).or_default().push(WorkTitle {
+                work_id,
+                title_kind,
+                lang: col_opt_text(&row, 2)?,
+                title: col_text(&row, 3)?,
+                norm_title: col_text(&row, 4)?,
+            });
+        }
+    }
+    Ok(out)
+}
+
+async fn work_domain(conn: &Connection, work_id: i64) -> Result<Option<WorkDomain>> {
+    let mut rows = conn
+        .prepare_cached("SELECT domain FROM works WHERE work_id = ?1")
+        .await?
+        .query((work_id,))
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(WorkDomain::parse(&col_text(&row, 0)?)),
+        None => Ok(None),
+    }
+}
+
+async fn aliases_for_external_conn(
+    conn: &Connection,
+    namespace: &str,
+    entity_kind: &str,
+    external_id: &str,
+) -> Result<Vec<EntityAlias>> {
+    let external_id = if namespace == "imdb" {
+        external_id.trim().to_ascii_lowercase()
+    } else {
+        external_id.trim().to_string()
+    };
+    let mut rows = conn
+        .prepare_cached(&format!(
+            "SELECT {ALIAS_COLS} FROM entity_aliases WHERE namespace = ?1 AND entity_kind = ?2 AND external_id = ?3 \
+             ORDER BY alias_id"
+        ))
+        .await?
+        .query((namespace.to_string(), entity_kind.to_string(), external_id))
+        .await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        out.extend(decode_alias(&row)?);
+    }
+    Ok(out)
+}
+
+fn decode_tag(row: &turso::Row) -> Result<WorkTag> {
+    Ok(WorkTag {
+        work_id: col_i64(row, 0)?,
+        tag_slug: col_text(row, 1)?,
+        tag_name: col_text(row, 2)?,
+        category: col_opt_text(row, 3)?,
+        rank: u8::try_from(col_i64(row, 4)?.clamp(0, 100)).unwrap_or(100),
+        is_spoiler: col_i64(row, 5)? != 0,
+    })
+}
+
+/// Work endpoints are stored in canonical decimal form.
+fn canonical_endpoint(kind: EdgeNodeKind, id: &str) -> Result<String> {
+    Ok(match kind {
+        EdgeNodeKind::Work => work_id_of(id.trim())?.to_string(),
+        _ => id.trim().to_string(),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Src,
+    Dst,
+}
+
+/// `?{first}, ?{first+1}, ...` IN list.
+fn in_clause_from(len: usize, first: usize) -> String {
+    let list: Vec<String> = (first..first + len).map(|i| format!("?{i}")).collect();
+    format!("IN ({})", list.join(", "))
+}
+
+/// Edges whose `side` endpoint is `(kind, id)` for any id in `ids`.
+async fn edges_conn(
+    conn: &Connection,
+    side: Side,
+    kind: EdgeNodeKind,
+    ids: &[String],
+    kinds: &[EdgeKind],
+) -> Result<Vec<EntityEdge>> {
+    let (kind_col, id_col) = match side {
+        Side::Src => ("src_kind", "src_id"),
+        Side::Dst => ("dst_kind", "dst_id"),
+    };
+    let mut out = Vec::new();
+    for chunk in ids.chunks(IN_CHUNK) {
+        let mut sql = format!(
+            "SELECT {EDGE_COLS} FROM entity_edges WHERE {kind_col} = ?1 AND {id_col} {}",
+            in_clause_from(chunk.len(), 2)
+        );
+        let mut params = vec![text(kind.as_str())];
+        params.extend(chunk.iter().map(|id| text(id.clone())));
+        if !kinds.is_empty() {
+            sql.push_str(&format!(
+                " AND edge_kind {}",
+                in_clause_from(kinds.len(), params.len() + 1)
+            ));
+            params.extend(kinds.iter().map(|k| text(k.as_str())));
+        }
+        let mut rows = conn.query(&sql, params).await?;
+        while let Some(row) = rows.next().await? {
+            out.extend(decode_edge(&row)?);
+        }
+    }
+    Ok(out)
+}
+
+async fn franchise_spine_conn(conn: &Connection, work_id: i64) -> Result<FranchiseSpine> {
+    let Some(start) = fetch_work(conn, work_id).await? else {
+        return Ok(FranchiseSpine::default());
+    };
+    let franchise = if start.entity_kind == EntityKind::Franchise {
+        Some(start.clone())
+    } else {
+        let mut parents = edges_conn(
+            conn,
+            Side::Src,
+            EdgeNodeKind::Work,
+            &[start.work_id.to_string()],
+            &[EdgeKind::PartOfFranchise],
+        )
+        .await?;
+        parents.sort_by(|a, b| {
+            b.weight.total_cmp(&a.weight).then_with(|| {
+                a.dst_id
+                    .parse::<i64>()
+                    .unwrap_or(i64::MAX)
+                    .cmp(&b.dst_id.parse().unwrap_or(i64::MAX))
+            })
+        });
+        match parents.first() {
+            Some(edge) => fetch_work(conn, work_id_of(&edge.dst_id)?).await?,
+            None => None,
+        }
+    };
+    let mut ordinals: HashMap<i64, Option<i64>> = HashMap::new();
+    if let Some(f) = &franchise {
+        for edge in edges_conn(
+            conn,
+            Side::Dst,
+            EdgeNodeKind::Work,
+            &[f.work_id.to_string()],
+            &[EdgeKind::PartOfFranchise],
+        )
+        .await?
+        {
+            if let Ok(id) = work_id_of(&edge.src_id) {
+                ordinals.insert(id, edge.ordinal);
+            }
+        }
+    }
+    let mut visited: HashSet<i64> = ordinals.keys().copied().collect();
+    if start.entity_kind != EntityKind::Franchise {
+        visited.insert(start.work_id);
+    }
+    let mut frontier: Vec<i64> = visited.iter().copied().collect();
+    frontier.sort_unstable();
+    let chain = [EdgeKind::SequelTo, EdgeKind::PrequelTo];
+    let mut before_after: HashSet<(i64, i64)> = HashSet::new();
+    let mut truncated = false;
+    while !frontier.is_empty() {
+        let ids: Vec<String> = frontier.iter().map(i64::to_string).collect();
+        let mut edges = edges_conn(conn, Side::Src, EdgeNodeKind::Work, &ids, &chain).await?;
+        edges.extend(edges_conn(conn, Side::Dst, EdgeNodeKind::Work, &ids, &chain).await?);
+        let mut next = Vec::new();
+        for edge in edges {
+            if edge.src_kind != EdgeNodeKind::Work || edge.dst_kind != EdgeNodeKind::Work {
+                continue;
+            }
+            let (Ok(src), Ok(dst)) = (work_id_of(&edge.src_id), work_id_of(&edge.dst_id)) else {
+                continue;
+            };
+            before_after.insert(match edge.edge_kind {
+                EdgeKind::SequelTo => (dst, src),
+                _ => (src, dst),
+            });
+            for id in [src, dst] {
+                if !visited.contains(&id) {
+                    if visited.len() >= MAX_SPINE_WORKS {
+                        truncated = true;
+                        continue;
+                    }
+                    visited.insert(id);
+                    next.push(id);
+                }
+            }
+        }
+        next.sort_unstable();
+        frontier = next;
+    }
+    let ids: Vec<i64> = visited.iter().copied().collect();
+    let works = fetch_works(conn, &ids).await?;
+    let nodes: Vec<(i64, (i64, u16, i64))> = works
+        .values()
+        .filter(|w| w.entity_kind != EntityKind::Franchise)
+        .map(|w| {
+            let ordinal = ordinals.get(&w.work_id).copied().flatten();
+            (
+                w.work_id,
+                (
+                    ordinal.unwrap_or(i64::MAX),
+                    w.year.unwrap_or(u16::MAX),
+                    w.work_id,
+                ),
+            )
+        })
+        .collect();
+    let edges: Vec<(i64, i64)> = before_after.into_iter().collect();
+    let (order, cycle_broken) = order_spine(&nodes, &edges);
+    let entries = order
+        .into_iter()
+        .filter_map(|id| {
+            let work = works.get(&id)?.clone();
+            Some(SpineEntry {
+                ordinal: ordinals.get(&id).copied().flatten(),
+                work,
+            })
+        })
+        .collect();
+    Ok(FranchiseSpine {
+        franchise,
+        entries,
+        cycle_broken,
+        truncated,
+    })
+}
+
+fn native_receipt_upsert_sql() -> String {
+    format!(
+        "INSERT INTO watch_receipts ({RECEIPT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+         ON CONFLICT (viewer_id, work_id, unit_kind, season_num, unit_start, unit_end, cut) DO UPDATE SET \
+         position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, percent = excluded.percent, \
+         watched = excluded.watched, source_print = excluded.source_print, last_played = excluded.last_played \
+         WHERE watch_receipts.last_played <= excluded.last_played AND ( \
+            watch_receipts.position_secs IS NOT excluded.position_secs \
+            OR watch_receipts.duration_secs IS NOT excluded.duration_secs \
+            OR watch_receipts.percent IS NOT excluded.percent \
+            OR watch_receipts.watched IS NOT excluded.watched \
+            OR watch_receipts.source_print IS NOT excluded.source_print \
+            OR watch_receipts.last_played IS NOT excluded.last_played)"
+    )
+}
