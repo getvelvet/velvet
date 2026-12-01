@@ -95,6 +95,8 @@ fn candidate(id: usize, title: &str, size_bytes: u64) -> StreamCandidate {
         veto: 0,
         why: 0,
         provenance: None,
+        veto_line: None,
+        release_group: None,
     }
 }
 

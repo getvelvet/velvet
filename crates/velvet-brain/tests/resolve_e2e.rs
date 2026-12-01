@@ -174,6 +174,9 @@ async fn resolve_ranks_optical_cached_winner_and_play_returns_debrid_url() {
         preferred_audio_lang: None,
         preferred_subtitle_lang: None,
         original_language: None,
+        work_id: None,
+        unit: None,
+        audio_mode: None,
     };
     let resolved: StreamResolveResponse = client
         .post(format!("{base}/api/v1/streams/resolve"))
@@ -388,6 +391,9 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
         preferred_audio_lang: None,
         preferred_subtitle_lang: None,
         original_language: None,
+        work_id: None,
+        unit: None,
+        audio_mode: None,
     };
 
     // 1. First resolve must ignore the legacy `"1"` marker, re-hydrate from TMDb,
@@ -461,6 +467,9 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
         preferred_audio_lang: None,
         preferred_subtitle_lang: None,
         original_language: None,
+        work_id: None,
+        unit: None,
+        audio_mode: None,
     };
     // Because `anime:326247` already has `tt32624700` in catalog_items, `series:326247`
     // also recovers via the series/anime alias fallback even when TMDb returns null!
@@ -678,6 +687,9 @@ async fn closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank() {
                 preferred_audio_lang: None,
                 preferred_subtitle_lang: None,
                 original_language: None,
+                work_id: None,
+                unit: None,
+                audio_mode: None,
             })
             .send()
             .await

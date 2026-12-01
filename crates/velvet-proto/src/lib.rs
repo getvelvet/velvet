@@ -429,6 +429,12 @@ pub struct StreamCandidate {
     /// One quiet line of hardware truth for the source picker, rendered from `why`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<String>,
+    /// Plain-word reason when `veto != 0` (omitted for feasible prints).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub veto_line: Option<String>,
+    /// Release / fansub group when known from v2 scraper metadata or release naming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_group: Option<String>,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -494,6 +500,15 @@ pub struct StreamResolveRequest {
     pub preferred_subtitle_lang: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_language: Option<String>,
+    /// Optional canonical Foundation 1 work id (enables native zero-TMDb anime playback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<i64>,
+    /// Work-relative episode/cut number when resolving a native `work_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<u32>,
+    /// Explicit room audio mode (`original`, `sub`, `dub`, `dual`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

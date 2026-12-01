@@ -60,8 +60,8 @@ pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_fo
 pub use target::{AnimeIds, ScrapeTarget};
 pub use v2::{
     Abi, AccountHash, CacheAnswer, DebridCaps, DebridFailure, FileSelector, HashPage, InventoryFile,
-    MAX_ACCOUNT_HASHES_PER_PAGE, MAX_INVENTORY_FILES, MeterSnapshot, OP_NAMES, SelectedFile, TorrentInventory,
-    canonical_info_hash,
+    MAX_ACCOUNT_HASHES_PER_PAGE, MAX_INVENTORY_FILES, MeterSnapshot, OP_NAMES, ScrapeHints, SelectedFile,
+    TorrentInventory, canonical_info_hash,
 };
 use v2::{CallContext, CallMode};
 pub use evidence::{ChangeEvidence, EvidenceFailure, EvidenceOp, EvidencePage, EvidencePageRequest};
@@ -1223,11 +1223,15 @@ impl PluginHost {
                         };
                         let inst = pre.instantiate_async(&mut store).await?;
                         let res = inst.velvet_provider_scraper_provider().call_scrape(&mut store, query).await?;
+                        let plugin_id = plugin.info.id.clone();
                         Ok(res.map(|streams| {
                             streams
                                 .into_iter()
                                 .take(MAX_GUEST_LIST_ITEMS)
-                                .map(|raw| Scraped { tmdb_numbered, ..Scraped::torrent(v2::raw_stream_v1(raw, episode)) })
+                                .map(|raw| {
+                                    let (stream, hints) = v2::raw_stream_v1(&plugin_id, raw, episode);
+                                    Scraped { tmdb_numbered, hints: Some(hints), ..Scraped::torrent(stream) }
+                                })
                                 .collect::<Vec<_>>()
                         }))
                     }
@@ -1312,7 +1316,7 @@ impl PluginHost {
                         let mut tickets = tickets.lock().unwrap_or_else(|e| e.into_inner());
                         for link in links {
                             let ticket = tickets.mint(&addon, &link);
-                            out.push(Scraped { raw: link.raw, ticket: Some(ticket), tmdb_numbered });
+                            out.push(Scraped { raw: link.raw, ticket: Some(ticket), tmdb_numbered, hints: None });
                         }
                     }
                     out
@@ -1614,21 +1618,26 @@ struct Scraped {
     /// Found through a TMDb id at TMDb's own coordinates while the provider
     /// coordinates were remapped for IMDb: its files follow TMDb numbering.
     tmdb_numbered: bool,
+    /// Host-validated v2 scraper hints (curation, release group, sub langs).
+    hints: Option<ScrapeHints>,
 }
 
 impl Scraped {
     fn torrent(raw: wit_types::RawStream) -> Self {
-        Self { raw, ticket: None, tmdb_numbered: false }
+        Self { raw, ticket: None, tmdb_numbered: false, hints: None }
     }
 }
 
-/// [`PluginHost::scrape_all_target_numbered`]: the merged candidates, and
+/// [`PluginHost::scrape_all_target_numbered`]: the merged candidates,
 /// the info hashes only TMDb-numbered routes found (a `tmdb:` addon pair, or
-/// a v2 TMDb-coordinate query, while the target's coordinates are IMDb's).
+/// a v2 TMDb-coordinate query, while the target's coordinates are IMDb's), and
+/// canonical-hash-fused v2 scraper hints (`seadex` curation, release groups,
+/// subtitle languages).
 #[derive(Debug, Default)]
 pub struct ScrapeResult {
     pub candidates: Vec<StreamCandidate>,
     pub tmdb_numbered: Vec<String>,
+    pub hints: HashMap<String, ScrapeHints>,
 }
 
 /// `(provider id, elapsed ms, streams or error)` for one scraper or addon.
@@ -1665,6 +1674,7 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
     // Torrent (canonical hash) -> (found by a TMDb-numbered route, found by
     // any other route, the spellings it was found under).
     let mut numbering: HashMap<String, (bool, bool, Vec<String>)> = HashMap::new();
+    let mut fused_hints: HashMap<String, ScrapeHints> = HashMap::new();
     let mut index: HashMap<(String, Option<u32>), usize> = HashMap::new();
     for (plugin_id, elapsed_ms, outcome) in outcomes {
         tracing::debug!(
@@ -1711,19 +1721,46 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
                 continue;
             }
             let tmdb_numbered = scraped.tmdb_numbered;
-            let candidate = match scraped.ticket {
+            let hints = scraped.hints;
+            let mut candidate = match scraped.ticket {
                 Some(ticket) => ticket_candidate(&plugin_id, scraped.raw, &ticket),
                 None => match stream_candidate_from_wit(&plugin_id, scraped.raw) {
                     Some(candidate) => candidate,
                     None => continue,
                 },
             };
+            if let Some(ref h) = hints
+                && candidate.release_group.is_none()
+            {
+                candidate.release_group = h.release_group.clone();
+            }
             if let Some(hash) = &candidate.info_hash {
                 let torrent = canonical_info_hash(hash).unwrap_or_else(|| hash.clone());
-                let seen = numbering.entry(torrent).or_default();
+                let seen = numbering.entry(torrent.clone()).or_default();
                 if tmdb_numbered { seen.0 = true } else { seen.1 = true }
                 if !seen.2.contains(hash) {
                     seen.2.push(hash.clone());
+                }
+                if let Some(h) = hints {
+                    let entry = fused_hints.entry(torrent).or_default();
+                    // Allowlisted curation (`best` beats `alt`) and SeaDex release group win.
+                    let incoming_best = h.curation.as_deref() == Some("best");
+                    let existing_best = entry.curation.as_deref() == Some("best");
+                    if incoming_best || (!existing_best && h.curation.is_some()) {
+                        entry.curation = h.curation.clone();
+                    }
+                    entry.dual_audio |= h.dual_audio;
+                    entry.size_is_file |= h.size_is_file;
+                    if let Some(group) = h.release_group
+                        && (entry.release_group.is_none() || plugin_id == "seadex")
+                    {
+                        entry.release_group = Some(group);
+                    }
+                    for lang in h.sub_langs {
+                        if entry.sub_langs.len() < 16 && !entry.sub_langs.contains(&lang) {
+                            entry.sub_langs.push(lang);
+                        }
+                    }
                 }
             }
             // Ticketed streams have neither a hash nor a URL: key them by id.
@@ -1746,11 +1783,27 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
                     if existing.filename.is_none() {
                         existing.filename = candidate.filename;
                     }
+                    if existing.release_group.is_none() || plugin_id == "seadex" {
+                        if let Some(g) = candidate.release_group {
+                            existing.release_group = Some(g);
+                        }
+                    }
                 }
                 None => {
                     index.insert(key, out.len());
                     out.push(candidate);
                 }
+            }
+        }
+    }
+    // Propagate fused SeaDex release_group onto all candidates sharing the canonical hash.
+    for candidate in &mut out {
+        if let Some(hash) = candidate.info_hash.as_deref() {
+            let canon = canonical_info_hash(hash).unwrap_or_else(|| hash.to_string());
+            if let Some(h) = fused_hints.get(&canon)
+                && candidate.release_group.is_none()
+            {
+                candidate.release_group = h.release_group.clone();
             }
         }
     }
@@ -1763,7 +1816,7 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
         .flat_map(|(_, _, spellings)| spellings)
         .collect();
     tmdb_numbered.sort();
-    ScrapeResult { candidates: out, tmdb_numbered }
+    ScrapeResult { candidates: out, tmdb_numbered, hints: fused_hints }
 }
 
 impl PluginHost {
@@ -2739,6 +2792,8 @@ fn ticket_candidate(addon_id: &str, raw: wit_types::RawStream, ticket: &str) -> 
         veto: 0,
         why: 0,
         provenance: None,
+        veto_line: None,
+        release_group: None,
     }
 }
 
@@ -2771,6 +2826,8 @@ fn stream_candidate_from_wit(plugin_id: &str, raw: wit_types::RawStream) -> Opti
         veto: 0,
         why: 0,
         provenance: None,
+        veto_line: None,
+        release_group: None,
     })
 }
 

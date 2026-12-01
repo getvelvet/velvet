@@ -32,6 +32,39 @@ pub const VETO_NO_TARGET_SUB_OR_AUDIO: u32 = 1 << 10;
 pub const VETO_OUTCOME_FAILED: u32 = 1 << 11;
 pub const VETO_OVER_RESOLUTION: u32 = 1 << 12;
 
+/// Plain-word hardware-truth reason for the first active veto bit, for the
+/// source picker's dimmed veto row. Returns `None` when feasible (`veto == 0`).
+pub fn veto_line(veto: u32) -> Option<&'static str> {
+    if veto == 0 {
+        return None;
+    }
+    if veto & (VETO_HI10P_NO_HW_DECODE | VETO_CODEC_UNSUPPORTED | VETO_LEGACY_CONTAINER) != 0 {
+        Some("This TV can't play this video format")
+    } else if veto & VETO_DV_EL_UNSUPPORTED != 0 {
+        Some("Dolby Vision this TV can't show")
+    } else if veto & VETO_OVER_RESOLUTION != 0 {
+        Some("Higher resolution than this TV plays")
+    } else if veto & VETO_OVER_LINK != 0 {
+        Some("Too heavy for this connection")
+    } else if veto & VETO_CAM != 0 {
+        Some("Recorded in a cinema")
+    } else if veto & VETO_3D_SBS != 0 {
+        Some("3D side-by-side picture")
+    } else if veto & VETO_NOT_SEEKABLE != 0 {
+        Some("Can't skip or resume in this file")
+    } else if veto & VETO_ORDERED_CHAPTERS != 0 {
+        Some("Split across files this TV can't join")
+    } else if veto & VETO_IDENTITY_AMBIGUOUS != 0 {
+        Some("Looks like a different episode")
+    } else if veto & VETO_NO_TARGET_SUB_OR_AUDIO != 0 {
+        Some("No English subtitles or dub")
+    } else if veto & VETO_OUTCOME_FAILED != 0 {
+        Some("Failed to play on this TV twice")
+    } else {
+        Some("Not recommended for this TV")
+    }
+}
+
 /// Audio presence bits for [`ContainerTruth::audio_codec_mask`].
 pub const AUDIO_AAC: u16 = 1 << 0;
 pub const AUDIO_AC3: u16 = 1 << 1;
@@ -676,6 +709,7 @@ pub fn rank_candidates_v2(
         candidate.veto = result.veto;
         candidate.why = result.why;
         candidate.provenance = why.line_for(caps, result.veto);
+        candidate.veto_line = veto_line(result.veto).map(str::to_string);
         order.push((result.sort_key(), idx));
     }
     order.sort_by_key(|&(key, _)| Reverse(key));
