@@ -481,7 +481,7 @@ fn span(s: e2::AliasSpan) -> AliasSpan {
 fn alias(a: e2::AliasAssertion) -> Option<EvidenceAlias> {
     let kind = a.kind.trim().to_ascii_lowercase();
     (valid_namespace(&a.namespace)
-        && matches!(kind.as_str(), "movie" | "tv" | "anime")
+        && matches!(kind.as_str(), "movie" | "tv" | "anime" | "work")
         && printable(&a.id, MAX_EXTERNAL_ID_BYTES))
     .then(|| EvidenceAlias { namespace: a.namespace, kind, id: a.id.trim().to_string(), span: a.span.map(span), confidence: confidence(a.confidence) })
 }
@@ -630,5 +630,22 @@ mod tests {
         }
         assert!(validate_op(&EvidenceOp::Search { query: " ".into(), kind: None }).is_err());
         assert!(validate_op(&EvidenceOp::Search { query: "x".repeat(513), kind: None }).is_err());
+    }
+
+    #[test]
+    fn alias_kinds_include_kindless_namespaces() {
+        let assertion = |namespace: &str, kind: &str| e2::AliasAssertion {
+            namespace: namespace.into(),
+            kind: kind.into(),
+            id: "Q1".into(),
+            span: None,
+            confidence: 0.9,
+        };
+        let wikidata = alias(assertion("wikidata", "Work")).expect("a kindless namespace's ids are works");
+        assert_eq!((wikidata.kind.as_str(), wikidata.confidence), ("work", 0.9));
+        for kind in ["movie", "tv", "anime"] {
+            assert!(alias(assertion("tmdb", kind)).is_some(), "{kind}");
+        }
+        assert!(alias(assertion("tmdb", "person")).is_none(), "people are not work aliases");
     }
 }

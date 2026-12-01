@@ -460,10 +460,12 @@ impl Candidates {
     }
 
     /// How a scrape treats an addon whose manifest is not cached: an IMDb
-    /// target never waits (`tt` now; a background fetch only when an anime
-    /// id might suit the addon better), any other target waits briefly.
+    /// target never waits (`tt` now, plus a background fetch whenever another
+    /// id — anime or TMDb — might suit the addon better, so a `tmdb:`-only
+    /// addon is learned without an admin probe); only a target whose sole id
+    /// is IMDb never fetches. Any other target waits briefly.
     pub(crate) fn cold_policy(&self, addon_timeout: Duration) -> Cold {
-        match (self.imdb, self.anime) {
+        match (self.imdb, self.pairs.len() > 1) {
             (true, false) => Cold::Fallback,
             (true, true) => Cold::Refresh,
             (false, _) => Cold::Wait(cold_wait(addon_timeout)),
@@ -516,7 +518,8 @@ pub(crate) fn candidates(target: &ScrapeTarget) -> Result<Candidates, AddonError
     }
     if let Some(tmdb) = target.ids.tmdb.filter(|id| *id > 0) {
         has_id = true;
-        match provider_episode {
+        // TMDb's own numbering, never coordinates remapped for IMDb.
+        match target.tmdb_coordinates() {
             Some((season, episode)) => out.pairs.push(Candidate {
                 target: StremioTarget { kind: "series", id: format!("tmdb:{tmdb}:{season}:{episode}") },
                 episode: true,
@@ -927,6 +930,12 @@ mod tests {
         t.ids.tmdb = None;
         assert_eq!(candidates(&t), Err(AddonError::NeedsEpisode), "ids exist, but no episode in their numbering");
 
+        // Coordinates remapped for IMDb stay with the `tt` id; the TMDb id
+        // keeps TMDb's own numbering.
+        let mut remapped = target(Some("tt2560140"), MediaKind::Anime, Some(2), Some(5));
+        remapped.tmdb_episode = Some((1, 30));
+        assert_eq!(ids(&candidates(&remapped).unwrap()), ["series/tt2560140:2:5", "series/tmdb:1429:1:30"]);
+
         // Anime films: movie, then anime, with no episode part.
         let mut film = target(None, MediaKind::Movie, None, None);
         film.anime.mal = Some(28851);
@@ -937,7 +946,11 @@ mod tests {
     fn candidates_keep_the_imdb_fast_path_and_reject_bad_ids() {
         let c = candidates(&target(Some("tt0133093"), MediaKind::Movie, None, None)).unwrap();
         assert_eq!(ids(&c), ["movie/tt0133093", "movie/tmdb:1429"]);
-        assert_eq!(c.cold_policy(Duration::from_secs(5)), Cold::Fallback, "plain IMDb targets never fetch or wait");
+        assert_eq!(c.cold_policy(Duration::from_secs(5)), Cold::Refresh, "IMDb targets never wait; a TMDb id is learned for");
+        let mut imdb_only = target(Some("tt0133093"), MediaKind::Movie, None, None);
+        imdb_only.ids.tmdb = None;
+        let c = candidates(&imdb_only).unwrap();
+        assert_eq!(c.cold_policy(Duration::from_secs(5)), Cold::Fallback, "a sole IMDb id never fetches or waits");
         let mut bad = target(Some("tt1/../../admin"), MediaKind::Movie, None, None);
         bad.ids.tmdb = None;
         assert_eq!(candidates(&bad), Err(AddonError::MissingId));

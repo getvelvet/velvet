@@ -123,10 +123,12 @@ async fn addon_failures_and_config_problems_never_log_urls() {
     assert_eq!(status("loop"), ProviderStatus::Invalid);
 }
 
-
 /// Manifest refreshes, `kitsu:` routing, subtitle searches and subtitle
 /// fetches (Foundation 3B) log addon ids and fixed texts only, and nothing a
-/// caller gets back (subtitles, tickets, errors) carries the URL.
+/// caller gets back (subtitles, tickets, errors) carries the URL. A file
+/// that downloads fine but echoes the URL in its cues is flagged by the
+/// source's secret check (the brain refuses to serve or cache it; the
+/// router-level test is `velvet-brain`'s `addon_subtitles_e2e`).
 #[tokio::test]
 async fn manifest_and_subtitle_paths_never_log_addon_urls() {
     let _serial = SERIAL.lock().await;
@@ -157,12 +159,16 @@ async fn manifest_and_subtitle_paths_never_log_addon_urls() {
                 200,
                 json!({"subtitles": [
                     {"id": "1", "lang": "eng", "url": format!("https://anime.example.com/{ADDON_SECRET}/sub/1.srt")},
-                    {"id": "2", "lang": "eng", "url": format!("https://anime.example.com/{ADDON_SECRET}/sub/2.srt")}
+                    {"id": "2", "lang": "eng", "url": format!("https://anime.example.com/{ADDON_SECRET}/sub/2.srt")},
+                    {"id": "3", "lang": "eng", "url": format!("https://anime.example.com/{ADDON_SECRET}/sub/3.srt")}
                 ]})
                 .to_string()
                 .into_bytes(),
             ),
             ("anime.example.com", p) if p.ends_with("/sub/1.srt") => (0, 200, b"1\n00:00:01,000 --> 00:00:02,000\nHi\n".to_vec()),
+            ("anime.example.com", p) if p.ends_with("/sub/3.srt") => {
+                (0, 200, format!("1\n00:00:01,000 --> 00:00:02,000\nconfig={ADDON_SECRET}\n").into_bytes())
+            }
             ("anime.example.com", _) => (0, 500, echo.clone()),
             ("down.example.com", _) => (0, 500, echo.clone()),
             ("junk.example.com", _) => (0, 200, format!("not json {ADDON_SECRET}").into_bytes()),
@@ -192,9 +198,13 @@ async fn manifest_and_subtitle_paths_never_log_addon_urls() {
     with_imdb.ids.imdb = Some("tt2560140".into());
     assert!(host.scrape_all_target(&with_imdb).await.is_empty());
     let found = host.addon_subtitles(&kitsu, &["en".to_string()]).await;
-    assert_eq!(found.len(), 2);
-    assert!(host.fetch_addon_subtitle(&found[0].ticket).await.unwrap().is_some());
+    assert_eq!(found.len(), 3);
+    let source = host.addon_subtitle_source();
+    let clean = host.fetch_addon_subtitle(&found[0].ticket).await.unwrap().unwrap();
+    assert!(!source.reveals_secret(&clean), "an ordinary file is served");
     let failed = host.fetch_addon_subtitle(&found[1].ticket).await.unwrap_err();
+    let echoed = host.fetch_addon_subtitle(&found[2].ticket).await.unwrap().unwrap();
+    assert!(source.reveals_secret(&echoed), "a successful download that echoes the addon config is flagged");
     let probed = host.probe_addons().await;
     // Let detached manifest tasks finish logging.
     tokio::time::sleep(Duration::from_millis(50)).await;

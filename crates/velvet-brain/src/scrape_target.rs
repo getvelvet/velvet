@@ -125,7 +125,9 @@ fn usable_id(aliases: &[EntityAlias], namespace: &str, relative_episode: Option<
 }
 
 /// A scrape target for the request coordinates `season` / `episode` (which
-/// may be remapped for IMDb), carrying `coordinates`.
+/// may be remapped for IMDb, in which case `tmdb_episode` holds TMDb's own),
+/// carrying `coordinates`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn target(
     ids: &ExternalIds,
     kind: MediaKind,
@@ -133,11 +135,13 @@ pub(crate) fn target(
     year: Option<u16>,
     season: Option<u16>,
     episode: Option<u16>,
+    tmdb_episode: Option<(u16, u16)>,
     coordinates: &AnimeCoordinates,
 ) -> ScrapeTarget {
     let mut target = ScrapeTarget::new(ids, kind, title, year, season, episode);
     target.anime = coordinates.anime.clone();
     target.relative_episode = coordinates.relative_episode;
+    target.tmdb_episode = tmdb_episode;
     target
 }
 

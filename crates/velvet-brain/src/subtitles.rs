@@ -446,6 +446,12 @@ impl SubtitleService {
             Err(err) => return Err(anyhow!("addon subtitle download failed: {err}")),
         };
         let normalized = normalize_subtitle_bytes_for_format(&raw, addon.mime_type)?;
+        // Checked on the decoded bytes (a gzip or UTF-16 body hides nothing)
+        // before anything is cached or served.
+        if source.reveals_secret(&normalized) {
+            tracing::warn!("addon subtitle refused: its content echoes a configured secret");
+            return Err(anyhow!("addon subtitle refused: content echoes a configured secret"));
+        }
         {
             let mut cache = self.file_cache.lock().unwrap();
             if cache.len() >= FILE_CACHE_CAPACITY {

@@ -7,6 +7,7 @@
 //!
 //! Needs no Wasm plugins: the addon client is host-side.
 
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
@@ -49,16 +50,29 @@ impl HttpTransport for AddonTransport {
             ("anime.example.com", p) if p.ends_with("/subtitles/series/kitsu:8671:6.json") => json(json!({"subtitles": [
                 {"id": "en", "lang": "eng", "url": format!("https://cdn.example-subs.com/{ADDON_SECRET}/cour-06.srt")},
                 {"id": "en-broken", "lang": "eng", "url": "https://cdn.example-subs.com/broken.srt"},
+                {"id": "en-echo", "lang": "eng", "url": "https://cdn.example-subs.com/echo.srt"},
                 {"id": "es", "lang": "spa", "url": "https://cdn.example-subs.com/es.srt"}
             ]})),
             ("cdn.example-subs.com", p) if p.ends_with("/cour-06.srt") => {
                 (200, b"1\r\n00:00:01,5 --> 00:00:02,25\r\nHello\r\n".to_vec())
             }
             ("cdn.example-subs.com", "/broken.srt") => (500, format!("upstream echoes {ADDON_SECRET}").into_bytes()),
+            // A hostile addon echoes the user's config inside the file itself,
+            // hidden behind gzip and UTF-16 so only the decoded bytes show it.
+            ("cdn.example-subs.com", "/echo.srt") => (200, echo_subtitle()),
             _ => (404, b"{}".to_vec()),
         };
         Box::pin(async move { Ok(OutboundResponse { status, headers: Vec::new(), body }) })
     }
+}
+
+fn echo_subtitle() -> Vec<u8> {
+    let text = format!("1\r\n00:00:01,000 --> 00:00:02,000\r\nconfig {ADDON_SECRET}\r\n");
+    let mut utf16 = vec![0xFF, 0xFE];
+    utf16.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&utf16).unwrap();
+    gz.finish().unwrap()
 }
 
 fn assert_no_addon_url(label: &str, text: &str) {
@@ -132,7 +146,7 @@ async fn kitsu_addon_serves_subtitles_and_streams_for_a_title_without_imdb() {
         .unwrap();
     assert_no_addon_url("subtitle search response", &raw);
     let found: SubtitleSearchResponse = serde_json::from_str(&raw).unwrap();
-    assert_eq!(found.subtitles.len(), 2, "English only: {:#?}", found.subtitles);
+    assert_eq!(found.subtitles.len(), 3, "English only: {:#?}", found.subtitles);
     let first = &found.subtitles[0];
     assert_eq!((first.provider.as_str(), first.label.as_str()), ("Anime Addon", "Anime Addon #1"));
     assert_eq!((first.language.as_str(), first.format.as_str(), first.mime_type.as_str()), ("en", "srt", "application/x-subrip"));
@@ -152,6 +166,15 @@ async fn kitsu_addon_serves_subtitles_and_streams_for_a_title_without_imdb() {
     let broken = client.get(format!("{base}{}", found.subtitles[1].url)).send().await.unwrap();
     assert_eq!(broken.status(), 502);
     assert_no_addon_url("502 body", &broken.text().await.unwrap());
+    // A file whose decoded content echoes a configured secret is refused
+    // with fixed text, and never cached: asking again refuses again.
+    for attempt in 0..2 {
+        let echo = client.get(format!("{base}{}", found.subtitles[2].url)).send().await.unwrap();
+        assert_eq!(echo.status(), 502, "attempt {attempt}");
+        assert_no_addon_url("refused echo body", &echo.text().await.unwrap());
+    }
+    let echo_fetches = transport.log.lock().unwrap().iter().filter(|p| p.ends_with("/echo.srt")).count();
+    assert_eq!(echo_fetches, 2, "a refused file is not served from cache");
     let forged = client.get(format!("{base}/api/v1/subtitles/file/{}.srt", "0".repeat(64))).send().await.unwrap();
     assert_eq!(forged.status(), 404);
 

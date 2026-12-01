@@ -4,9 +4,10 @@
 //! * repeated v2 debrid calls (typed check, inspect, account hashes, resolve
 //!   through the account-ref fast path and the add flow) retain no heap once
 //!   warm (reported in MiB, gated at under 5 KiB of growth over 100 rounds);
-//! * sixteen concurrent hostile calls that return far more than the per-call
-//!   lift allowance trap before the host materializes the result, so peak
-//!   host heap stays bounded.
+//! * sixteen concurrent hostile evidence calls that return far more than the
+//!   per-call lift allowance fail with the hostcall-fuel trap at the return
+//!   boundary, before the host materializes the result, so peak host heap
+//!   stays bounded (guest linear memory is bounded by the store's own limit).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
@@ -16,9 +17,9 @@ use std::sync::{Arc, Mutex};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use velvet_plugins::{
-    AnimeIds, FileSelector, HttpTransport, OutboundRequest, OutboundResponse, PluginHost, ScrapeTarget, SecretConfig,
+    EvidenceFailure, EvidenceOp, EvidencePageRequest, FileSelector, HttpTransport, OutboundRequest, OutboundResponse,
+    PluginHost, SecretConfig,
 };
-use velvet_proto::{ExternalIds, MediaKind};
 
 struct Counting;
 
@@ -162,38 +163,39 @@ async fn repeated_v2_debrid_calls_retain_no_heap() {
 #[tokio::test(flavor = "multi_thread")]
 async fn hostile_v2_results_trap_before_the_host_materializes_them() {
     let _serial = SERIAL.lock().await;
-    let Some(dir) = stage("flood", &[("dist-test", "scraper-v2")]) else { return };
+    let Some(dir) = stage("flood", &[("dist-test", "evidence-v2")]) else { return };
     let mock = Mock(Arc::default());
     let host = Arc::new(PluginHost::load_from_dir_with_transport(&dir, SecretConfig::default(), Arc::new(mock)).await.unwrap());
-    let flood = ScrapeTarget {
-        ids: ExternalIds::default(),
-        anime: AnimeIds::default(),
-        kind: MediaKind::Movie,
-        title: "flood".into(),
-        titles: Vec::new(),
-        year: None,
-        season: None,
-        episode: None,
-        relative_episode: None,
-        absolute_episode: None,
+    let flood = EvidenceOp::ReadLens { lens: "flood".into() };
+    let request = EvidencePageRequest { limit: 50, ..Default::default() };
+    // The guest built its whole page and returned it: the call fails at the
+    // return boundary with the hostcall-fuel trap, not a timeout or an
+    // earlier guest trap.
+    let assert_fuel_trap = |result: Result<_, EvidenceFailure>| match result {
+        Err(EvidenceFailure::Host(text)) => {
+            assert!(text.contains("fuel allocated for hostcalls has been exhausted"), "{text}")
+        }
+        other => panic!("expected the lift-fuel trap, got {other:?}"),
     };
     // Warm once so compilation and pools are not counted.
-    assert!(host.scrape_all_target(&flood).await.is_empty());
+    assert_fuel_trap(host.evidence("evidence-v2", &flood, &request).await.0.map(|_| ()));
     let baseline = CURRENT.load(Ordering::Relaxed);
     PEAK.store(baseline, Ordering::Relaxed);
     let calls: Vec<_> = (0..16)
         .map(|_| {
-            let host = host.clone();
-            let flood = flood.clone();
-            tokio::spawn(async move { host.scrape_all_target(&flood).await })
+            let (host, flood, request) = (host.clone(), flood.clone(), request.clone());
+            tokio::spawn(async move { host.evidence("evidence-v2", &flood, &request).await.0.map(|_| ()) })
         })
         .collect();
     for call in calls {
-        assert!(call.await.unwrap().is_empty(), "the flood must trap");
+        assert_fuel_trap(call.await.unwrap());
     }
     let peak = PEAK.load(Ordering::Relaxed).saturating_sub(baseline);
     eprintln!("16 concurrent hostile v2 floods: peak host heap {:.1} MiB", peak as f64 / MIB);
     // Each lift is charged against a 4 MiB allowance before allocating.
     assert!(peak < 16 * 6 * 1024 * 1024, "peak host heap {peak} bytes");
+    // The host carries on: an ordinary page from the same plugin still works.
+    let trending = EvidenceOp::ReadLens { lens: "trending".into() };
+    assert!(host.evidence("evidence-v2", &trending, &request).await.0.is_ok());
     let _ = std::fs::remove_dir_all(dir);
 }

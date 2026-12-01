@@ -27,8 +27,10 @@ impl AnimeIds {
 /// One scrape request.
 ///
 /// Episode coordinates are kept apart because they mean different things:
-/// - `season` + `episode`: provider (TMDb / IMDb) numbering, what `tt…:S:E`
-///   and `tmdb:…:S:E` ids use;
+/// - `season` + `episode`: provider numbering, what `tt…:S:E` ids use
+///   (IMDb's when the brain remapped them for IMDb);
+/// - `tmdb_episode`: TMDb's own `(season, episode)` when that remap changed
+///   them, what `tmdb:…:S:E` ids use;
 /// - `relative_episode`: the resolved work's own numbering (a cour's episode
 ///   6 is TMDb S1E30 of a long show), what `kitsu:` / `anilist:` / `mal:` /
 ///   `anidb:` ids use;
@@ -46,6 +48,9 @@ pub struct ScrapeTarget {
     pub episode: Option<u16>,
     pub relative_episode: Option<u32>,
     pub absolute_episode: Option<u32>,
+    /// TMDb's own coordinates when `season` / `episode` are remapped to
+    /// IMDb numbering; `None` when they are TMDb's too.
+    pub tmdb_episode: Option<(u16, u16)>,
 }
 
 impl ScrapeTarget {
@@ -69,6 +74,7 @@ impl ScrapeTarget {
             episode,
             relative_episode: None,
             absolute_episode: None,
+            tmdb_episode: None,
         }
     }
 
@@ -80,5 +86,17 @@ impl ScrapeTarget {
             (None, Some(episode)) => Some((1, episode)),
             _ => None,
         }
+    }
+
+    /// The coordinates a TMDb id goes with: TMDb's own when the provider
+    /// ones were remapped for IMDb.
+    pub fn tmdb_coordinates(&self) -> Option<(u16, u16)> {
+        self.tmdb_episode.or_else(|| self.provider_episode())
+    }
+
+    /// True when one provider coordinate cannot serve both IMDb and TMDb
+    /// ids (a v2 scrape query carries a single one for all its keys).
+    pub fn tmdb_numbering_differs(&self) -> bool {
+        self.tmdb_episode.is_some_and(|tmdb| Some(tmdb) != self.provider_episode())
     }
 }

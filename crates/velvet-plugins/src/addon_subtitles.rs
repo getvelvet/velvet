@@ -577,6 +577,15 @@ impl AddonSubtitleSource {
     pub async fn fetch(&self, ticket: &str) -> Result<Option<Vec<u8>>, AddonError> {
         fetch(&self.inner, ticket).await
     }
+
+    /// True when decoded subtitle content (decompressed and transcoded to
+    /// UTF-8, exactly what would be served) spells any configured secret —
+    /// an addon's config, a debrid key — literally, form-encoded or through
+    /// `%XX` / `\uXXXX` escapes. Such a file is refused, never cached.
+    pub fn reveals_secret(&self, decoded: &[u8]) -> bool {
+        let ctx = self.inner.context();
+        crate::policy::contains_secret(decoded, &ctx.redactions, &ctx.secret_values)
+    }
 }
 
 #[cfg(test)]

@@ -134,6 +134,16 @@ pub fn read_lens(lens : String, p : PageRequest) -> Result[PageResult, ProviderE
     "lying-not-modified" =>
       Ok({ items: [Work(work(1, "Frieren"))], has_more: false, next_cursor: None, etag: None, not_modified: true })
     "rate-limited" => Err(RateLimited(Some(7U)))
+    // Far more than the host's per-call lift allowance: the host must trap
+    // at the return boundary (hostcall fuel) instead of materializing it.
+    "flood" => {
+      let items : Array[Evidence] = []
+      let title = "flood".repeat(40)
+      for i = 0; i < 30000; i = i + 1 {
+        items.push(Work(work(i, title)))
+      }
+      Ok(page(items, false, None, None))
+    }
     _ => Err(NotFound)
   }
 }

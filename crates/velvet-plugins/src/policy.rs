@@ -839,6 +839,32 @@ fn match_encoded(data: &[u8], start: usize, secret: &[u8]) -> Option<usize> {
     Some(i)
 }
 
+/// True when any configured secret is spelled in `data`: literally,
+/// form-encoded (`needles`, see [`redaction_needles`]), or through `%XX` /
+/// `\uXXXX` escapes (`secrets`, see [`secret_values`]) — the spellings the
+/// redactors replace. For content that is served verbatim (a subtitle file)
+/// and so must be refused rather than rewritten.
+pub(crate) fn contains_secret(data: &[u8], needles: &[Vec<u8>], secrets: &[Vec<u8>]) -> bool {
+    if needles.iter().any(|n| !n.is_empty() && memchr::memmem::find(data, n).is_some()) {
+        return true;
+    }
+    if memchr::memchr2(b'%', b'\\', data).is_none() {
+        return false;
+    }
+    secrets.iter().filter(|s| !s.is_empty()).any(|secret| {
+        let mut from = 0;
+        while from < data.len() {
+            let Some(off) = memchr::memchr3(secret[0], b'%', b'\\', &data[from..]) else { return false };
+            let at = from + off;
+            if match_encoded(data, at, secret).is_some() {
+                return true;
+            }
+            from = at + 1;
+        }
+        false
+    })
+}
+
 /// Replace every spelling of each secret that uses percent (`%41`) or JSON
 /// (`\u0041`) escapes for any of its characters with [`REDACTED`]. A
 /// complement to [`redact_owned`] (which handles the literal and standard
@@ -1025,6 +1051,23 @@ mod v2_tests {
         // Truncated escapes at the end never panic.
         for tail in [&b"rd-SECRET-55aa77e%6"[..], br"\u00", b"%", br"\"] {
             let _ = redact_encoded(tail.to_vec(), &secrets);
+        }
+    }
+
+    #[test]
+    fn verbatim_content_is_checked_for_every_secret_spelling() {
+        let secrets = SecretConfig { realdebrid_api_key: Some("rd-SECRET-55aa77ee".into()), ..Default::default() };
+        let (needles, values) = (redaction_needles(&secrets), secret_values(&secrets));
+        for echo in [
+            &b"1\n00:00:01,000 --> 00:00:02,000\nkey rd-SECRET-55aa77ee\n"[..],
+            b"q=rd-SECRET-55aa77ee%26",
+            b"rd%2DSECRET%2d55aa77ee",
+            br"\u0072d-SECRET-55aa77ee",
+        ] {
+            assert!(contains_secret(echo, &needles, &values), "{}", String::from_utf8_lossy(echo));
+        }
+        for clean in [&b"1\n00:00:01,000 --> 00:00:02,000\nHello 100%\n"[..], b"rd-SECRET-55AA77EE", b"", br"\u00"] {
+            assert!(!contains_secret(clean, &needles, &values), "{}", String::from_utf8_lossy(clean));
         }
     }
 

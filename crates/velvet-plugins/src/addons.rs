@@ -613,6 +613,11 @@ pub(crate) fn redaction_values(addons: &BTreeMap<String, AddonSecret>) -> Vec<St
                 if path.len() >= 16 {
                     values.push(path.to_string());
                 }
+                // A config blob or key is one long segment, and an echo can
+                // spell it alone (`?config=<segment>`).
+                for segment in path.split('/').filter(|s| s.len() >= 16) {
+                    values.push(segment.to_string());
+                }
             }
             // Unparseable entries are still redacted verbatim, unless too
             // short to be anything but a common word.
@@ -2160,6 +2165,14 @@ mod tests {
         assert!(values.contains(&"https://aio.example.com/stremio/uuid/blob".to_string()));
         assert!(values.contains(&"/stremio/uuid/blob".to_string()));
         assert!(!values.iter().any(|v| v.contains("torrentio")), "root URLs carry no secret: {values:?}");
+        // A long config segment is a value on its own; short ones are not.
+        addons.insert(
+            "cfg".to_string(),
+            AddonSecret { url: "https://cfg.example.com/eyJkZWJyaWQiOiJrZXkifQ/manifest.json".into(), ..Default::default() },
+        );
+        let values = redaction_values(&addons);
+        assert!(values.contains(&"eyJkZWJyaWQiOiJrZXkifQ".to_string()), "{values:?}");
+        assert!(!values.iter().any(|v| v == "stremio" || v == "uuid" || v == "blob"), "{values:?}");
     }
 
     #[test]

@@ -157,7 +157,8 @@ interface evidence-provider {
     /// numbering span it covers (Velvet's `entity_aliases`).
     record alias-assertion {
         namespace: string,
-        /// The namespace's own kind: `movie`, `tv`, `anime`.
+        /// The namespace's own kind: `movie`, `tv`, `anime`, or `work` for
+        /// a namespace that does not split ids by kind (Wikidata's `Q...`).
         kind: string,
         id: string,
         span: option<alias-span>,

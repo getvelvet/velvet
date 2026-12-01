@@ -895,6 +895,14 @@ async fn realdebrid_cache_check_and_resolve_flow() {
     assert_eq!(body_str(&reqs[3]), "files=3");
     assert_eq!(body_str(&reqs[5]), "link=https%3A%2F%2Freal-debrid.com%2Fd%2FMATRIXLINK");
 
+    // v1 requests are metered too, so the brain's budget settlement charges
+    // what a v1 check actually sent upstream (never a free refund).
+    let before = mock.requests().len();
+    let check = host.check_debrid_cache_by_provider(&[HASH_A.into()]).await;
+    let sent = (mock.requests().len() - before) as u32;
+    assert!(sent >= 1);
+    assert_eq!(check.meters[0].1.requests, sent, "{:?}", check.meters);
+
     // Uncached torrent: error surfaces and the torrent is cleaned up.
     let err = host.resolve_debrid(Some("realdebrid"), HASH_C, None, None, None).await.unwrap_err();
     assert!(err.to_string().contains("not cached (status: magnet_conversion)"), "{err}");
@@ -1073,7 +1081,9 @@ async fn custom_addon_scrapes_normalized_url_and_never_exposes_its_secret() {
     let host = load(&dir, with_addons(secrets(), &[("aio", addon(&url))]), &mock).await;
 
     let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
-    let reqs = mock.requests();
+    // The cold manifest is learned in the background (a TMDb id could suit
+    // the addon better); the scrape itself asks `tt` once.
+    let reqs: Vec<_> = mock.requests().into_iter().filter(|r| !r.url.path().ends_with("/manifest.json")).collect();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].method, "GET");
     assert_eq!(reqs[0].url.as_str(), format!("https://aio.example.com/stremio/0d3c/{ADDON_SECRET}/stream/movie/tt0133093.json"));
@@ -1290,7 +1300,8 @@ async fn host_parser_matches_moonbit_stremio_parser_on_every_fixture() {
         host.set_builtin_scrapers(false);
         let before = mock.requests().len();
         let custom = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
-        let sent = &mock.requests()[before..];
+        let sent: Vec<_> =
+            mock.requests()[before..].iter().filter(|r| !r.url.path().ends_with("/manifest.json")).cloned().collect();
         assert_eq!(sent.len(), 1, "builtin scrapers disabled: only the addon is queried");
         assert_eq!(sent[0].url.host_str(), Some("mirror.example.com"));
         assert!(custom.iter().all(|s| s.provider == "mirror" && s.direct_url.is_none()));
@@ -1669,6 +1680,17 @@ async fn realdebrid_v2_worst_case_resolve_keeps_its_cleanup_inside_the_allowance
     let before = mock.requests().len();
     let _ = host.resolve_debrid_on("realdebrid", HASH_B, &FileSelector::Best(None)).await;
     assert_eq!(flow_since(before)[0], "POST /torrents/addMagnet", "the failed ref is forgotten");
+
+    // A rate limit kept HASH_A's ref, but a credential rotation retires it:
+    // refs and account pages are bound to the generation they were read under.
+    let generation = host.credential_generation();
+    host.update_secrets(secrets());
+    assert!(host.credential_generation() > generation);
+    let before = mock.requests().len();
+    let _ = host.resolve_debrid_on("realdebrid", HASH_A, &FileSelector::Best(None)).await;
+    assert_eq!(flow_since(before)[0], "POST /torrents/addMagnet", "an old generation's ref is never used");
+    let page = host.debrid_account_hashes("realdebrid", None).await;
+    assert_eq!(page.generation, host.credential_generation());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1743,6 +1765,7 @@ async fn scraper_v2_gets_typed_keys_coordinates_and_size_scopes() {
         episode: Some(5),
         relative_episode: Some(5),
         absolute_episode: None,
+        tmdb_episode: None,
     };
     let mut streams = host.scrape_all_target(&anime).await;
     streams.sort_by(|a, b| a.raw_title.cmp(&b.raw_title));
@@ -1937,9 +1960,10 @@ async fn imdb_targets_never_wait_for_manifests() {
     });
     let host = load(&dir, with_addons(secrets(), &[("anime", addon("https://anime.example.com/x"))]), &mock).await;
 
-    // A plain IMDb target asks exactly what addons were always asked, and
-    // never fetches a manifest for it.
-    let plain = velvet_plugins::ScrapeTarget::new(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None);
+    // A target whose only id is IMDb asks exactly what addons were always
+    // asked, and never fetches a manifest for it.
+    let imdb_only = ExternalIds { tmdb: None, ..matrix_ids() };
+    let plain = velvet_plugins::ScrapeTarget::new(&imdb_only, MediaKind::Movie, "The Matrix", Some(1999), None, None);
     assert_eq!(host.scrape_all_target(&plain).await.len(), 1);
     assert_eq!(sent_since(&mock, 0), ["anime.example.com/x/stream/movie/tt0133093.json"]);
 
@@ -1954,6 +1978,31 @@ async fn imdb_targets_never_wait_for_manifests() {
     host.scrape_all_target(&cour_target(Some("tt2560140"))).await;
     assert_eq!(sent_since(&mock, before), ["anime.example.com/x/stream/anime/kitsu:8671:6.json"], "learned caps win");
     assert_eq!(manifests_sent(&mock, "anime.example.com", "/x/manifest.json"), 1);
+}
+
+/// A cold addon that only takes TMDb ids is learned from ordinary IMDb
+/// scrapes (in the background, never waited for): the next scrape asks it
+/// with the `tmdb:` id, with no admin probe.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tmdb_only_addon_is_learned_from_imdb_scrapes() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => {
+            Reply::json(json!({"id": "t", "resources": ["stream"], "types": ["movie"], "idPrefixes": ["tmdb:"]})).after(600)
+        }
+        "/x/stream/movie/tmdb:603.json" => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+        _ => Reply::status(404, "{}"),
+    });
+    let host = load(&dir, with_addons(secrets(), &[("tonly", addon("https://tmdb-only.example.com/x"))]), &mock).await;
+    let target = velvet_plugins::ScrapeTarget::new(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None);
+    let started = Instant::now();
+    assert!(host.scrape_all_target(&target).await.is_empty(), "cold: `tt` at once, which this addon does not serve");
+    assert!(started.elapsed() < Duration::from_millis(400), "IMDb targets never wait ({:?})", started.elapsed());
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let before = mock.requests().len();
+    assert_eq!(host.scrape_all_target(&target).await.len(), 1);
+    assert_eq!(sent_since(&mock, before), ["tmdb-only.example.com/x/stream/movie/tmdb:603.json"], "learned caps win");
+    assert_eq!(manifests_sent(&mock, "tmdb-only.example.com", "/x/manifest.json"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

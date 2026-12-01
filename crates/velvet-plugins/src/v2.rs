@@ -372,7 +372,11 @@ pub(crate) fn scrape_query(target: &ScrapeTarget) -> s2::ScrapeQuery {
     if let Some(imdb) = target.ids.imdb.as_deref().map(|id| id.trim().to_ascii_lowercase()).filter(|id| valid_imdb(id)) {
         keys.push(s2::ScrapeKey::Imdb(imdb));
     }
-    if let Some(id) = target.ids.tmdb {
+    // One provider coordinate serves every key: when it was remapped for
+    // IMDb, a TMDb key would scrape the wrong episode.
+    if let Some(id) = target.ids.tmdb
+        && !target.tmdb_numbering_differs()
+    {
         keys.push(s2::ScrapeKey::Tmdb(id));
     }
     if let Some(id) = target.anime.tvdb {
@@ -822,6 +826,19 @@ pub fn canonical_info_hash(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tmdb_key_never_rides_coordinates_remapped_for_imdb() {
+        let ids = velvet_proto::ExternalIds { tmdb: Some(1429), imdb: Some("tt2560140".into()), trakt: None };
+        let has_tmdb = |t: &ScrapeTarget| scrape_query(t).keys.iter().any(|k| matches!(k, s2::ScrapeKey::Tmdb(1429)));
+        let mut target = ScrapeTarget::new(&ids, velvet_proto::MediaKind::Anime, "Show", None, Some(2), Some(5));
+        assert!(has_tmdb(&target), "same numbering: both keys");
+        target.tmdb_episode = Some((1, 30));
+        assert!(!has_tmdb(&target), "IMDb S2E5 is TMDb S1E30: the TMDb key is withheld");
+        assert!(scrape_query(&target).keys.iter().any(|k| matches!(k, s2::ScrapeKey::Imdb(_))));
+        target.tmdb_episode = Some((2, 5));
+        assert!(has_tmdb(&target), "a remap that changed nothing keeps the key");
+    }
 
     #[test]
     fn scrubbing_that_lengthens_a_body_past_the_cap_is_refused() {

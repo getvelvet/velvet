@@ -1429,12 +1429,22 @@ impl BrainState {
         } else {
             scrape_target::AnimeCoordinates::default()
         };
-        let target = |season: Option<u16>, episode: Option<u16>| {
-            scrape_target::target(&request.ids, request.kind, &request.title, request.year, season, episode, &anime)
+        let target = |season: Option<u16>, episode: Option<u16>, tmdb_episode: Option<(u16, u16)>| {
+            scrape_target::target(
+                &request.ids,
+                request.kind,
+                &request.title,
+                request.year,
+                season,
+                episode,
+                tmdb_episode,
+                &anime,
+            )
         };
+        // Remapped coordinates are IMDb's: TMDb ids keep the request's own.
         let mut candidates = self
             .plugins
-            .scrape_all_target(&target(scrape_season, scrape_episode))
+            .scrape_all_target(&target(scrape_season, scrape_episode, remapped_from))
             .await;
         if candidates.is_empty()
             && let Some((orig_s, orig_e)) = remapped_from
@@ -1449,7 +1459,7 @@ impl BrainState {
             );
             candidates = self
                 .plugins
-                .scrape_all_target(&target(Some(orig_s), Some(orig_e)))
+                .scrape_all_target(&target(Some(orig_s), Some(orig_e), None))
                 .await;
         }
         let hashes: Vec<String> = candidates
@@ -1777,7 +1787,9 @@ impl BrainState {
             let ids = velvet_proto::ExternalIds { tmdb: request.tmdb_id, imdb: imdb.clone(), trakt: None };
             let (season, episode) =
                 remapped.map_or((request.season, request.episode), |(s, e)| (Some(s), Some(e)));
-            let target = scrape_target::target(&ids, request.kind, "", None, season, episode, &anime);
+            // `tmdb:` ids keep TMDb's own numbering when `tt` ids were remapped.
+            let tmdb_episode = remapped.and(request.season.zip(request.episode));
+            let target = scrape_target::target(&ids, request.kind, "", None, season, episode, tmdb_episode, &anime);
             self.subtitles.search_addons(&self.plugins, &target, &request.languages).await
         };
         let (opensubtitles, addons): (Result<Vec<velvet_proto::ExternalSubtitle>>, _) =
