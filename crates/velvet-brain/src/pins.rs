@@ -435,6 +435,7 @@ fn prepare_inventory(request: &PinUpsertRequest) -> Result<(Vec<PinFile>, Vec<u3
     let mut ignored = Vec::new();
     let mut inferred_episodes = Vec::new();
     let mut source_seasons = HashSet::new();
+    let mut absolute_evidence = Vec::new();
     for file in &request.files {
         let path = normalize_path(&file.file_path)
             .ok_or_else(|| bad_request("invalid torrent file path"))?;
@@ -459,12 +460,24 @@ fn prepare_inventory(request: &PinUpsertRequest) -> Result<(Vec<PinFile>, Vec<u3
         if !(1..=MAX_FILE_BYTES).contains(&file.byte_length) {
             return Err(bad_request("invalid torrent file length"));
         }
-        let classified = classify(
-            file,
-            path,
-            request.spec.numbering_scheme,
-            request.season_num,
-        )?;
+        let placement = file.span.map_or_else(
+            || infer_placement(&path, request.spec.numbering_scheme, request.season_num),
+            |span| Some(Placement::Direct(span, 1.0)),
+        );
+        let candidate = match placement {
+            Some(Placement::Direct(span, confidence)) => Some((span, confidence)),
+            Some(Placement::LaterAbsolute { relative, offset }) => {
+                source_seasons.extend(relative.season_num);
+                absolute_evidence.push(AbsoluteEvidence {
+                    file: files.len(),
+                    relative,
+                    offset,
+                });
+                None
+            }
+            None => None,
+        };
+        let classified = classify(file, path, candidate)?;
         if request.spec.numbering_scheme != NumberingScheme::SeasonEp
             && file.span.is_none()
             && let Some(span) = classified
@@ -489,6 +502,16 @@ fn prepare_inventory(request: &PinUpsertRequest) -> Result<(Vec<PinFile>, Vec<u3
             file.confidence = 0.0;
         }
     }
+    if source_seasons.len() == 1
+        && let Some(offset) = corroborated_absolute_offset(&absolute_evidence)
+    {
+        for evidence in absolute_evidence {
+            let file = &mut files[evidence.file];
+            file.span = Some(translate_absolute(evidence.relative, offset));
+            file.state = PinFileState::Verified;
+            file.confidence = 1.0;
+        }
+    }
     ignored.sort_unstable();
     Ok((files, ignored))
 }
@@ -496,15 +519,8 @@ fn prepare_inventory(request: &PinUpsertRequest) -> Result<(Vec<PinFile>, Vec<u3
 fn classify(
     file: &InventoryFile,
     path: String,
-    scheme: NumberingScheme,
-    season_hint: Option<u16>,
+    placement: Option<(UnitSpan, f64)>,
 ) -> Result<PinFile, ApiError> {
-    // Supplied coordinates can deliberately translate box-set or alternate
-    // numbering into the canonical work, independent of the filename label.
-    let placement = file
-        .span
-        .map(|span| (span, 1.0))
-        .or_else(|| infer_span(&path, scheme, season_hint));
     let (span, confidence, state) = match placement {
         Some((span, confidence)) => (Some(span), confidence, PinFileState::Verified),
         None => (None, 0.0, PinFileState::Quarantined),
@@ -531,6 +547,41 @@ fn classify(
         confidence,
         state,
     })
+}
+
+enum Placement {
+    Direct(UnitSpan, f64),
+    LaterAbsolute {
+        relative: UnitSpan,
+        offset: Option<u32>,
+    },
+}
+
+fn translate_absolute(relative: UnitSpan, offset: u32) -> UnitSpan {
+    UnitSpan {
+        season_num: None,
+        unit_start: relative.unit_start + offset,
+        unit_end: relative.unit_end + offset,
+        ..relative
+    }
+}
+
+struct AbsoluteEvidence {
+    file: usize,
+    relative: UnitSpan,
+    offset: Option<u32>,
+}
+
+fn corroborated_absolute_offset(evidence: &[AbsoluteEvidence]) -> Option<u32> {
+    let offset = evidence.first()?.offset?;
+    if evidence.iter().any(|item| item.offset != Some(offset)) {
+        return None;
+    }
+    // At least two independent files must agree. A second encoding of the
+    // same episode, or one file containing a merged span, cannot confirm it.
+    let earliest_end = evidence.iter().map(|item| item.relative.unit_end).min()?;
+    let latest_start = evidence.iter().map(|item| item.relative.unit_start).max()?;
+    (earliest_end < latest_start).then_some(offset)
 }
 
 fn is_video(path: &str) -> bool {
@@ -639,7 +690,7 @@ fn is_noise(path: &str) -> bool {
     if opening_extra && !bare_short_tag {
         return true;
     }
-    if infer_span(&path, NumberingScheme::CourRelative, None).is_some() {
+    if infer_placement(&path, NumberingScheme::CourRelative, None).is_some() {
         return false;
     }
     raw_stem
@@ -714,13 +765,17 @@ fn has_fraction(tail: &str) -> bool {
         return false;
     };
     let digits = fraction.len() - suffix.len();
-    let suffix = revision_suffix(suffix).unwrap_or(suffix);
     let has_channel_component = suffix.strip_prefix('.').is_some_and(|channels| {
         number(channels).is_some_and(|(_, tail)| {
             channels.len() - tail.len() == 1 && tail.chars().next().is_none_or(boundary)
         })
     });
-    digits == 1 && suffix.chars().next().is_none_or(boundary) && !has_channel_component
+    digits == 1
+        && suffix
+            .chars()
+            .next()
+            .is_none_or(|ch| ch == 'v' || boundary(ch))
+        && !has_channel_component
 }
 
 fn untagged_stem(raw: &str) -> Option<String> {
@@ -780,11 +835,7 @@ fn anchored_tokens(stem: &str) -> impl Iterator<Item = &str> {
         })
 }
 
-fn absolute_with_season_label(
-    after_label: &str,
-    season: u16,
-    (start, end): (u32, u32),
-) -> Option<(u32, u32)> {
+fn absolute_season_offset(after_label: &str, season: u16, (start, end): (u32, u32)) -> Option<u32> {
     // The field next to the S/E label is the only place an absolute
     // coordinate can be inferred. A numeric title can occupy later fields.
     let mut fields = after_label.split(" - ");
@@ -794,7 +845,7 @@ fn absolute_with_season_label(
         None
     };
     let Some((first, last)) = absolute else {
-        return (season == 1).then_some((start, end));
+        return (season == 1).then_some(0);
     };
     if fields
         .filter_map(absolute_field)
@@ -806,9 +857,9 @@ fn absolute_with_season_label(
     let consistent = if season == 1 {
         first == start
     } else {
-        first > start
+        first >= start + u32::from(season - 1)
     };
-    (same_width && consistent).then_some((first, last))
+    (same_width && consistent).then(|| first - start)
 }
 
 fn absolute_field(field: &str) -> Option<(u32, u32)> {
@@ -836,11 +887,11 @@ fn only_one<T: Copy + PartialEq>(
         .ok_or(())
 }
 
-fn infer_span(
+fn infer_placement(
     path: &str,
     scheme: NumberingScheme,
     season_hint: Option<u16>,
-) -> Option<(UnitSpan, f64)> {
+) -> Option<Placement> {
     let lower = path.to_ascii_lowercase();
     let (dirs, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
     let stem = untagged_stem(file.rsplit_once('.')?.0)?;
@@ -894,25 +945,25 @@ fn infer_span(
         {
             return None;
         }
-        let (start, end) = if scheme == NumberingScheme::Absolute && season != 0 {
-            absolute_with_season_label(after_label, season, episodes)?
-        } else {
-            episodes
-        };
         let unit_kind = if season == 0 {
             UnitKind::Special
         } else {
             UnitKind::Episode
         };
-        return Some((
-            UnitSpan {
-                unit_kind,
-                season_num: Some(season),
-                unit_start: start,
-                unit_end: end,
-            },
-            1.0,
-        ));
+        let relative = UnitSpan {
+            unit_kind,
+            season_num: Some(season),
+            unit_start: episodes.0,
+            unit_end: episodes.1,
+        };
+        if scheme == NumberingScheme::Absolute && season != 0 {
+            let offset = absolute_season_offset(after_label, season, episodes);
+            if season > 1 {
+                return Some(Placement::LaterAbsolute { relative, offset });
+            }
+            offset?;
+        }
+        return Some(Placement::Direct(relative, 1.0));
     }
     let tagged = token_offsets(stem, 'e')
         .filter(|tail| tail.starts_with(|ch: char| ch.is_ascii_digit()))
@@ -941,16 +992,25 @@ fn infer_span(
             (range(bare)?, 0.75)
         }
     };
-    if season_hint
-        .zip(folder)
-        .is_some_and(|(hint, folder)| hint != folder)
-    {
-        return None;
-    }
-    let context = folder.or(season_hint);
-    if scheme == NumberingScheme::Absolute && context.is_some_and(|season| season > 1) {
-        return None;
-    }
+    let inline_season = if scheme == NumberingScheme::Absolute {
+        only_one(token_offsets(stem, 's').filter_map(|tail| {
+            let (season, suffix) = number(tail.strip_prefix("eason ").unwrap_or(tail))?;
+            suffix
+                .trim_start()
+                .starts_with("- ")
+                .then_some(u16::try_from(season).ok())
+        }))
+        .ok()?
+    } else {
+        None
+    };
+    let context = only_one(
+        [folder, season_hint, inline_season]
+            .into_iter()
+            .flatten()
+            .map(Some),
+    )
+    .ok()?;
     let season_num = match scheme {
         NumberingScheme::SeasonEp => Some(context?),
         NumberingScheme::CourRelative | NumberingScheme::Absolute => context,
@@ -960,15 +1020,19 @@ fn infer_span(
     } else {
         UnitKind::Episode
     };
-    Some((
-        UnitSpan {
-            unit_kind,
-            season_num,
-            unit_start: start,
-            unit_end: end,
-        },
-        confidence,
-    ))
+    let relative = UnitSpan {
+        unit_kind,
+        season_num,
+        unit_start: start,
+        unit_end: end,
+    };
+    if scheme == NumberingScheme::Absolute && context.is_some_and(|season| season > 1) {
+        return Some(Placement::LaterAbsolute {
+            relative,
+            offset: None,
+        });
+    }
+    Some(Placement::Direct(relative, confidence))
 }
 
 struct VerifiedUrl {
@@ -1242,6 +1306,19 @@ mod tests {
     const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
     const BINDING: &str = "6f4b5f7a-d88d-417b-8b74-78d81b65b5b5";
 
+    fn candidate_span(
+        path: &str,
+        scheme: NumberingScheme,
+        season_hint: Option<u16>,
+    ) -> Option<(UnitSpan, f64)> {
+        match infer_placement(path, scheme, season_hint)? {
+            Placement::Direct(span, confidence) => Some((span, confidence)),
+            Placement::LaterAbsolute { relative, offset } => {
+                Some((translate_absolute(relative, offset?), 1.0))
+            }
+        }
+    }
+
     #[test]
     fn classifies_scene_packs_and_anime_batches_without_title_word_false_positives() {
         for junk in [
@@ -1295,7 +1372,7 @@ mod tests {
             ("Cour/01-02 [Dual Audio].mkv", None, 1, 2),
         ] {
             assert!(!is_noise(path), "{path}");
-            let (span, _) = infer_span(path, NumberingScheme::CourRelative, None)
+            let (span, _) = candidate_span(path, NumberingScheme::CourRelative, None)
                 .unwrap_or_else(|| panic!("{path}"));
             assert_eq!(
                 (span.season_num, span.unit_start, span.unit_end),
@@ -1325,7 +1402,7 @@ mod tests {
             "S00E00.mkv",
         ] {
             assert!(
-                infer_span(ambiguous, NumberingScheme::CourRelative, None).is_none(),
+                candidate_span(ambiguous, NumberingScheme::CourRelative, None).is_none(),
                 "{ambiguous}"
             );
         }
@@ -1342,7 +1419,7 @@ mod tests {
             ("Show.S01E01-1080p.mkv", 1),
             ("Show.S01E01-10bit.mkv", 1),
         ] {
-            let (span, _) = infer_span(file, NumberingScheme::SeasonEp, Some(1)).unwrap();
+            let (span, _) = candidate_span(file, NumberingScheme::SeasonEp, Some(1)).unwrap();
             assert_eq!(
                 (span.season_num, span.unit_start, span.unit_end),
                 (Some(1), start, start),
@@ -1355,7 +1432,7 @@ mod tests {
             "[SubsPlease] Jujutsu Kaisen - 59 (1080p) [S1E23456].mkv",
             "[Group] Show - 59 - 1080p.mkv",
         ] {
-            let (span, _) = infer_span(file, NumberingScheme::Absolute, None).unwrap();
+            let (span, _) = candidate_span(file, NumberingScheme::Absolute, None).unwrap();
             assert_eq!(
                 (span.season_num, span.unit_start, span.unit_end),
                 (None, 59, 59),
@@ -1372,7 +1449,7 @@ mod tests {
         assert!(is_noise("Show.S01E01.WEB-DL.sample.mkv"));
         let special = "Show/Specials/Show.S00E01.mkv";
         assert!(!is_noise(special));
-        let (span, _) = infer_span(special, NumberingScheme::SeasonEp, Some(1)).unwrap();
+        let (span, _) = candidate_span(special, NumberingScheme::SeasonEp, Some(1)).unwrap();
         assert_eq!(
             (span.unit_kind, span.season_num, span.unit_start),
             (UnitKind::Special, Some(0), 1)
@@ -1382,11 +1459,13 @@ mod tests {
             "Show - 12.5.1080p.mkv",
             "Show - 12.5v2.mkv",
             "Show - 12.5v2.1080p.mkv",
+            "Show - 12.5v2.1.mkv",
+            "Show - 12.5v.mkv",
             "Show.S01E12.5.1080p.mkv",
             "Show.S01E12.5v2.mkv",
         ] {
             assert!(
-                infer_span(fractional, NumberingScheme::Absolute, None).is_none(),
+                candidate_span(fractional, NumberingScheme::Absolute, None).is_none(),
                 "{fractional}"
             );
         }
@@ -1477,6 +1556,9 @@ mod tests {
             ("Show - S02E05 - 3 Days Later.mkv", None),
             ("Show - S02E05 - 003 - Title.mkv", None),
             ("Show - S02E05 - 005 - Title.mkv", None),
+            ("Show - S03E01 - 002.mkv", None),
+            ("Show - S03E01 - 003.mkv", Some((3, 3))),
+            ("Show - S12E05 - 006.mkv", None),
             ("Show - S02E05 - Title - 066.mkv", None),
             ("Mob Psycho - 100 - S02E05.mkv", None),
             ("Show - S02E05 - 066 - 067 - Title.mkv", None),
@@ -1484,7 +1566,7 @@ mod tests {
             ("Show - S02E05 - 066.5 - Title.mkv", None),
         ] {
             assert_eq!(
-                infer_span(path, NumberingScheme::Absolute, None)
+                candidate_span(path, NumberingScheme::Absolute, None)
                     .map(|(span, _)| (span.unit_start, span.unit_end)),
                 expected,
                 "{path}"
@@ -1498,6 +1580,7 @@ mod tests {
             ("Season 2/Show - E05.mkv", None),
             ("Season 2/05.mkv", None),
             ("S02/Show - 05.mkv", None),
+            ("[Group] Show S2 - 05.mkv", None),
             ("Show - E05.mkv", Some(2)),
             ("Show.S01E05.mkv", Some(2)),
         ] {
@@ -1516,13 +1599,56 @@ mod tests {
             ("Season 1/05.mkv", Some(1), 5),
             ("Season 0/05.mkv", Some(0), 5),
         ] {
-            let (span, _) = infer_span(path, NumberingScheme::Absolute, None).unwrap();
+            let (span, _) = candidate_span(path, NumberingScheme::Absolute, None).unwrap();
             assert_eq!(
                 (span.season_num, span.unit_start),
                 (season, start),
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn absolute_offset_requires_every_inferred_file_and_independent_ranges() {
+        for paths in [
+            &["Show - S02E05 - 066.mkv"][..],
+            &["Show - S02E05 - 066.mkv", "Show - S02E05 - 066v2.mkv"],
+            &["Show - S02E05-E06 - 066-067.mkv", "Show - S02E06 - 067.mkv"],
+            &["Show - S02E05 - Title.mkv", "Show - S02E08 - 024.mkv"],
+            &[
+                "Show - S02E05 - 066.mkv",
+                "Show - S02E06 - 067.mkv",
+                "Season 2/07.mkv",
+            ],
+        ] {
+            let files: Vec<_> = paths.iter().enumerate().map(|(idx, path)| {
+                json!({"file_idx": idx + 1, "file_path": path, "byte_length": 100})
+            }).collect();
+            let request: PinUpsertRequest = serde_json::from_value(json!({
+                "info_hash": HASH, "provider_id": "premiumize", "numbering_scheme": "absolute",
+                "files": files
+            }))
+            .unwrap();
+            let (files, ignored) = prepare_inventory(&request).ok().unwrap();
+            assert_eq!(files.len(), paths.len());
+            assert!(ignored.is_empty());
+            assert!(
+                files
+                    .iter()
+                    .all(|file| file.state == PinFileState::Quarantined && file.span.is_none()),
+                "{paths:?}"
+            );
+        }
+
+        let request: PinUpsertRequest = serde_json::from_value(json!({
+            "info_hash": HASH, "provider_id": "premiumize", "numbering_scheme": "absolute",
+            "files": [{"file_idx": 1, "file_path": "Show - S02E05.mkv", "byte_length": 100,
+                "span": {"unit_kind": "episode", "unit_start": 66, "unit_end": 66}}]
+        }))
+        .unwrap();
+        let (files, _) = prepare_inventory(&request).ok().unwrap();
+        assert_eq!(files[0].state, PinFileState::Verified);
+        assert_eq!(files[0].span.unwrap().unit_start, 66);
     }
 
     #[test]
@@ -1616,20 +1742,19 @@ mod tests {
             "info_hash": HASH, "provider_id": "premiumize", "numbering_scheme": "absolute",
             "files": [
                 {"file_idx": 1, "file_path": "Season 2/Show - S02E05 - 066 - Title.mkv", "byte_length": 123},
-                {"file_idx": 2, "file_path": "Season 2/Show.S02E06.mkv", "byte_length": 456},
-                {"file_idx": 3, "file_path": "Season 2/07.mkv", "byte_length": 789},
-                {"file_idx": 4, "file_path": "Season 2/Show - S02E08 - 24 Hours.mkv", "byte_length": 321}
+                {"file_idx": 2, "file_path": "Season 2/Show - S02E06-E07 - 067-068 - 24 Hours.mkv", "byte_length": 456}
             ]
         });
         let response = post_json(&client, &root, "upsert", &request).await;
         assert_eq!(response.status(), StatusCode::OK);
         let pin = state.db.print_pin(work, WatchCut::Default).await.unwrap();
-        assert_eq!(pin.files.len(), 4);
-        for file in &pin.files[1..] {
-            assert_eq!(file.state, PinFileState::Quarantined);
-            assert_eq!(file.span, None);
-        }
-        for unit in [5, 6, 7, 8, 24] {
+        assert_eq!(pin.files.len(), 2);
+        assert!(
+            pin.files
+                .iter()
+                .all(|file| file.state == PinFileState::Verified)
+        );
+        for unit in [5, 6, 7, 24] {
             let response = post_json(
                 &client,
                 &root,
@@ -1639,17 +1764,61 @@ mod tests {
             .await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "unit {unit}");
         }
-        let response = post_json(
-            &client,
-            &root,
-            "lookup",
-            &json!({"unit_kind": "episode", "unit": 66}),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let hit: PinHit = response.json().await.unwrap();
-        assert_eq!(hit.file.file_idx, 1);
-        assert_eq!(hit.file.span.unwrap().season_num, None);
+        for (unit, file) in [(66, 1), (67, 2), (68, 2)] {
+            let hit: PinHit = post_json(
+                &client,
+                &root,
+                "lookup",
+                &json!({"unit_kind": "episode", "unit": unit}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+            assert_eq!(hit.file.file_idx, file);
+            assert_eq!(hit.file.span.unwrap().season_num, None);
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn conflicting_absolute_offsets_never_reach_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, work) = test_brain(dir.path()).await;
+        let (origin, task) = server(crate::http::create_router(state.clone())).await;
+        let root = format!("{origin}/api/v1/pins/{work}");
+        let client = reqwest::Client::new();
+        let request = json!({
+            "info_hash": HASH, "provider_id": "premiumize", "numbering_scheme": "absolute",
+            "files": [
+                {"file_idx": 1, "file_path": "Season 2/Show - S02E05 - 066 - Title.mkv", "byte_length": 123},
+                {"file_idx": 2, "file_path": "Season 2/Show - S02E08 - 24.mkv", "byte_length": 321},
+                {"file_idx": 3, "file_path": "Season 2/Show - S02E06 - 067 - Title.mkv", "byte_length": 456}
+            ]
+        });
+        assert_eq!(
+            post_json(&client, &root, "upsert", &request).await.status(),
+            StatusCode::OK
+        );
+        let pin = state.db.print_pin(work, WatchCut::Default).await.unwrap();
+        assert_eq!(pin.files.len(), 3);
+        assert!(
+            pin.files
+                .iter()
+                .all(|file| file.state == PinFileState::Quarantined && file.span.is_none())
+        );
+        for unit in [5, 6, 8, 24, 66, 67] {
+            let response = post_json(
+                &client,
+                &root,
+                "lookup",
+                &json!({"unit_kind": "episode", "unit": unit}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "unit {unit}");
+        }
         task.abort();
     }
 
