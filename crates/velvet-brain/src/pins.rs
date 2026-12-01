@@ -481,8 +481,8 @@ fn prepare_inventory(request: &PinUpsertRequest) -> Result<(Vec<PinFile>, Vec<u3
     }
     for idx in inferred_episodes {
         let file = &mut files[idx];
-        // A single provider season is just an S/E label in cour/absolute
-        // coordinates. Multiple seasons need a curator's explicit mapping.
+        // Counted work coordinates omit the provider season. Multiple
+        // inferred provider seasons need a curator's explicit mapping.
         file.span.as_mut().unwrap().season_num = None;
         if source_seasons.len() > 1 {
             file.state = PinFileState::Quarantined;
@@ -768,6 +768,38 @@ fn anchored_range(text: &str) -> Option<(u32, u32)> {
     range(text)
 }
 
+fn anchored_tokens(stem: &str) -> impl Iterator<Item = &str> {
+    stem.match_indices(" - ")
+        .map(|(idx, sep)| &stem[idx + sep.len()..])
+        .filter(|tail| {
+            tail.starts_with(|ch: char| ch.is_ascii_digit()) && !looks_like_numeric_metadata(tail)
+        })
+}
+
+fn absolute_with_season_label(
+    stem: &str,
+    season: u16,
+    (start, end): (u32, u32),
+) -> Option<(u32, u32)> {
+    let absolute = only_one(
+        anchored_tokens(stem)
+            .filter(|tail| {
+                // A standalone four-digit year is common in scene titles.
+                !number(tail).is_some_and(|(n, rest)| {
+                    (1900..=2099).contains(&n)
+                        && rest.chars().next().is_none_or(char::is_whitespace)
+                })
+            })
+            .map(anchored_range),
+    )
+    .ok()?;
+    match absolute {
+        Some((first, last)) if last - first == end - start => Some((first, last)),
+        None if season == 1 => Some((start, end)),
+        _ => None,
+    }
+}
+
 fn token_offsets(stem: &str, prefix: char) -> impl Iterator<Item = &str> {
     stem.char_indices()
         .filter(move |&(i, ch)| ch == prefix && stem[..i].chars().next_back().is_none_or(boundary))
@@ -824,10 +856,15 @@ fn infer_span(
             .then(|| range(episodes).map(|range| (season as u16, range)))
     });
     let explicit = only_one(season_episodes.chain(x_episodes)).ok()?;
-    if let Some((season, (start, end))) = explicit {
+    if let Some((season, episodes)) = explicit {
         if folder.is_some_and(|folder| folder != season) {
             return None;
         }
+        let (start, end) = if scheme == NumberingScheme::Absolute && season != 0 {
+            absolute_with_season_label(stem, season, episodes)?
+        } else {
+            episodes
+        };
         let unit_kind = if season == 0 {
             UnitKind::Special
         } else {
@@ -846,13 +883,7 @@ fn infer_span(
     let tagged = token_offsets(stem, 'e')
         .filter(|tail| tail.starts_with(|ch: char| ch.is_ascii_digit()))
         .map(range);
-    let anchored = stem
-        .match_indices(" - ")
-        .map(|(idx, sep)| &stem[idx + sep.len()..])
-        .filter(|tail| {
-            tail.starts_with(|ch: char| ch.is_ascii_digit()) && !looks_like_numeric_metadata(tail)
-        })
-        .map(anchored_range);
+    let anchored = anchored_tokens(stem).map(anchored_range);
     let high = only_one(tagged.chain(anchored)).ok()?;
     let ((start, end), confidence) = match high {
         Some(span) => (span, 0.9),
@@ -1350,36 +1381,56 @@ mod tests {
     }
 
     #[test]
-    fn single_season_labels_are_addressable_in_cour_and_absolute_coordinates() {
-        for scheme in ["cour_relative", "absolute"] {
-            let mut request: PinUpsertRequest = serde_json::from_value(json!({
-                "info_hash": HASH, "provider_id":"premiumize", "numbering_scheme":scheme,
-                "files":[
-                    {"file_idx":1,"file_path":"Show.S02E13.mkv","byte_length":500},
-                    {"file_idx":2,"file_path":"Season 2/Show.S02E14.mkv","byte_length":500}
-                ]
-            }))
-            .unwrap();
-            let (files, _) = prepare_inventory(&request).ok().unwrap();
+    fn single_season_labels_are_addressable_in_cour_coordinates() {
+        let mut request: PinUpsertRequest = serde_json::from_value(json!({
+            "info_hash": HASH, "provider_id":"premiumize", "numbering_scheme":"cour_relative",
+            "files":[
+                {"file_idx":1,"file_path":"Show.S02E13.mkv","byte_length":500},
+                {"file_idx":2,"file_path":"Season 2/Show.S02E14.mkv","byte_length":500}
+            ]
+        }))
+        .unwrap();
+        let (files, _) = prepare_inventory(&request).ok().unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| {
+                    let span = file.span.unwrap();
+                    (span.season_num, span.unit_start, file.state)
+                })
+                .collect::<Vec<_>>(),
+            [
+                (None, 13, PinFileState::Verified),
+                (None, 14, PinFileState::Verified)
+            ]
+        );
+        request.files[1].file_path = "Show.S01E14.mkv".into();
+        let (files, _) = prepare_inventory(&request).ok().unwrap();
+        assert!(
+            files
+                .iter()
+                .all(|file| file.state == PinFileState::Quarantined)
+        );
+    }
+
+    #[test]
+    fn absolute_season_labels_need_unambiguous_absolute_spans() {
+        for (path, expected) in [
+            ("Show.S01E05.mkv", Some((5, 5))),
+            ("Show - S01E05 - 2024.mkv", Some((5, 5))),
+            ("Show - S02E05 - 066 - Title.mkv", Some((66, 66))),
+            ("Show - S02E05-E06 - 066-067.mkv", Some((66, 67))),
+            ("Show.S02E05.mkv", None),
+            ("Show - S02E05 - 2024.mkv", None),
+            ("Show - S02E05 - 066 - 067 - Title.mkv", None),
+            ("Show - S02E05-E06 - 066.mkv", None),
+            ("Show - S02E05 - 066.5 - Title.mkv", None),
+        ] {
             assert_eq!(
-                files
-                    .iter()
-                    .map(|file| {
-                        let span = file.span.unwrap();
-                        (span.season_num, span.unit_start, file.state)
-                    })
-                    .collect::<Vec<_>>(),
-                [
-                    (None, 13, PinFileState::Verified),
-                    (None, 14, PinFileState::Verified)
-                ]
-            );
-            request.files[1].file_path = "Show.S01E14.mkv".into();
-            let (files, _) = prepare_inventory(&request).ok().unwrap();
-            assert!(
-                files
-                    .iter()
-                    .all(|file| file.state == PinFileState::Quarantined)
+                infer_span(path, NumberingScheme::Absolute, None)
+                    .map(|(span, _)| (span.unit_start, span.unit_end)),
+                expected,
+                "{path}"
             );
         }
     }
@@ -1462,6 +1513,49 @@ mod tests {
             .send()
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn absolute_pin_lookup_uses_the_absolute_number_in_a_dual_numbered_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, work) = test_brain(dir.path()).await;
+        let (origin, task) = server(crate::http::create_router(state.clone())).await;
+        let root = format!("{origin}/api/v1/pins/{work}");
+        let client = reqwest::Client::new();
+        let request = json!({
+            "info_hash": HASH, "provider_id": "premiumize", "numbering_scheme": "absolute",
+            "files": [
+                {"file_idx": 1, "file_path": "Season 2/Show - S02E05 - 066 - Title.mkv", "byte_length": 123},
+                {"file_idx": 2, "file_path": "Season 2/Show.S02E06.mkv", "byte_length": 456}
+            ]
+        });
+        let response = post_json(&client, &root, "upsert", &request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let pin = state.db.print_pin(work, WatchCut::Default).await.unwrap();
+        assert_eq!(pin.files[1].state, PinFileState::Quarantined);
+        assert_eq!(pin.files[1].span, None);
+        for unit in [5, 6] {
+            let response = post_json(
+                &client,
+                &root,
+                "lookup",
+                &json!({"unit_kind": "episode", "unit": unit}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "unit {unit}");
+        }
+        let response = post_json(
+            &client,
+            &root,
+            "lookup",
+            &json!({"unit_kind": "episode", "unit": 66}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let hit: PinHit = response.json().await.unwrap();
+        assert_eq!(hit.file.file_idx, 1);
+        assert_eq!(hit.file.span.unwrap().season_num, None);
+        task.abort();
     }
 
     #[tokio::test]

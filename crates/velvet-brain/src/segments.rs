@@ -925,7 +925,7 @@ fn merge_timeline(
     let mut rejected_sources = Vec::new();
     let mut candidates = intro.timeline;
     let mut intro_segments = intro.segments;
-    // IntroDB sometimes gives adjacent markers a small shared boundary.
+    // IntroDB sometimes gives the recap and intro a partial overlap.
     // Shorten the recap so legacy clients keep both skip actions without
     // extending either interval or sending overlapping output.
     if let [recap, opening] = intro_segments.as_mut_slice()
@@ -933,7 +933,7 @@ fn merge_timeline(
         && opening.kind == SegmentKind::Intro
         && recap.start_ms < opening.start_ms
         && recap.end_ms < opening.end_ms
-        && (1..=1500).contains(&recap.end_ms.saturating_sub(opening.start_ms))
+        && recap.end_ms > opening.start_ms
     {
         recap.end_ms = opening.start_ms;
     }
@@ -1606,6 +1606,24 @@ mod tests {
         let result = merge_timeline(post, Default::default(), Default::default(), None);
         assert!(result.suppress_up_next);
         assert_eq!(result.outro_start_ms, None);
+    }
+
+    #[test]
+    fn legacy_intro_and_recap_survive_partial_overlap_without_duration() {
+        for recap_end in [25_000, 26_000, 30_000] {
+            let raw = format!(
+                r#"{{"recap":{{"start_ms":0,"end_ms":{recap_end}}},
+                "intro":{{"start_ms":24000,"end_ms":80000}}}}"#
+            );
+            let intro = parse(&raw).unwrap().response;
+            let result = merge_timeline(intro, Default::default(), Default::default(), None);
+            assert_eq!(result.segments.len(), 2);
+            assert_eq!(result.segments[0].kind, SegmentKind::Recap);
+            assert_eq!(result.segments[0].end_ms, 24_000);
+            assert_eq!(result.segments[1].kind, SegmentKind::Intro);
+            assert_eq!(result.segments[1].start_ms, 24_000);
+            assert_eq!(result.segments[1].end_ms, 80_000);
+        }
     }
 
     #[test]
