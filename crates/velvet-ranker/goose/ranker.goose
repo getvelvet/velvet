@@ -225,6 +225,12 @@ fn audio_tag(result: Release&, text: const u8[:], pos: i64, alias: const u8[:], 
     return true;
 }
 
+// The lowercase byte after `pos`, or 0 at the end: arms dispatch on it so a
+// word only tries the aliases that can match it.
+fn next_byte(text: const u8[:], pos: i64) -> u8 {
+    return if pos + 1 < text.len { lower(text[pos + 1]) } else { 0 };
+}
+
 // Episode revisions such as `01v2` or a bare `v3`. Returns 2..9, or 0.
 fn revision_at(text: const u8[:], start: i64) -> u8 {
     var pos = start;
@@ -269,11 +275,14 @@ fn scan(text: const u8[:]) -> Release {
                 }
             },
             '1' => {
-                if result.height < 1080 && (tag(text, i, "1080p") || tag(text, i, "1080")) {
-                    result.height = 1080;
-                } else if tag(text, i, "10bit") || tag(text, i, "10 bit") {
-                    if result.bit_depth < 10 { result.bit_depth = 10; }
-                } else if tag(text, i, "12bit") || tag(text, i, "12 bit") {
+                let next = next_byte(text, i);
+                if next == '0' {
+                    if result.height < 1080 && (tag(text, i, "1080p") || tag(text, i, "1080")) {
+                        result.height = 1080;
+                    } else if tag(text, i, "10bit") || tag(text, i, "10 bit") {
+                        if result.bit_depth < 10 { result.bit_depth = 10; }
+                    }
+                } else if next == '2' && (tag(text, i, "12bit") || tag(text, i, "12 bit")) {
                     result.bit_depth = 12;
                 }
             },
@@ -295,9 +304,11 @@ fn scan(text: const u8[:]) -> Release {
                 }
             },
             'u' => {
-                if tag(text, i, "uhd") {
+                let next = next_byte(text, i);
+                if next == 'h' && tag(text, i, "uhd") {
                     result.height = 2160;
-                } else if tag(text, i, "upscale") || tag(text, i, "upscaled") || tag(text, i, "upscaling") {
+                } else if next == 'p' &&
+                    (tag(text, i, "upscale") || tag(text, i, "upscaled") || tag(text, i, "upscaling")) {
                     result.tags |= TAG_UPSCALE;
                 }
             },
@@ -314,35 +325,59 @@ fn scan(text: const u8[:]) -> Release {
                 }
             },
             'h' => {
-                if tag(text, i, "hdr10+") || tag(text, i, "hdr10plus") {
-                    result.hdr |= HDR10_PLUS;
-                } else if tag(text, i, "hdr10") {
-                    result.hdr |= HDR10;
-                } else if tag(text, i, "hlg") {
-                    result.hdr |= HLG;
-                } else if tag(text, i, "hdcam") || tag(text, i, "hd cam") || tag(text, i, "hdts") {
-                    result.source = CAM;
-                } else if result.codec < HEVC &&
-                    (tag(text, i, "hevc") || tag(text, i, "h265") || tag(text, i, "h.265")) {
-                    result.codec = HEVC;
-                } else if result.codec < AVC && (tag(text, i, "h264") || tag(text, i, "h.264")) {
-                    result.codec = AVC;
-                } else if metadata && tag(text, i, "hybrid") && !profile_group(text, i, i + 6) {
-                    record_profile(result, HYBRID);
-                } else if tag(text, i, "hsbs") || tag(text, i, "h sbs") ||
-                    tag(text, i, "half sbs") || tag(text, i, "h ou") || tag(text, i, "half ou") ||
-                    tag(text, i, "htab") || tag(text, i, "h tab") || tag(text, i, "half tab") ||
-                    (video_metadata && tag(text, i, "hou")) {
-                    result.flags |= STEREOSCOPIC;
-                } else if tag(text, i, "hdtv") || tag(text, i, "hdtvrip") {
-                    result.tags |= TAG_HDTV;
-                } else if tag(text, i, "hi10p") || tag(text, i, "hi10") {
-                    // Hi10P names 10-bit H.264 (High 10 profile).
-                    if result.bit_depth < 10 { result.bit_depth = 10; }
-                    if result.codec == 0 { result.codec = AVC; }
-                } else if tag(text, i, "hardsub") || tag(text, i, "hardsubs") ||
-                    tag(text, i, "hardsubbed") || (metadata && tag(text, i, "hc")) {
-                    result.tags |= TAG_HARDSUB;
+                let next = next_byte(text, i);
+                if next == 'd' {
+                    if tag(text, i, "hdr10+") || tag(text, i, "hdr10plus") {
+                        result.hdr |= HDR10_PLUS;
+                    } else if tag(text, i, "hdr10") {
+                        result.hdr |= HDR10;
+                    } else if tag(text, i, "hdcam") || tag(text, i, "hd cam") || tag(text, i, "hdts") {
+                        result.source = CAM;
+                    } else if tag(text, i, "hdtv") || tag(text, i, "hdtvrip") {
+                        result.tags |= TAG_HDTV;
+                    }
+                } else if next == 'l' {
+                    if tag(text, i, "hlg") { result.hdr |= HLG; }
+                } else if next == 'e' {
+                    if result.codec < HEVC && tag(text, i, "hevc") { result.codec = HEVC; }
+                } else if next == '2' {
+                    if result.codec < HEVC && tag(text, i, "h265") {
+                        result.codec = HEVC;
+                    } else if result.codec < AVC && tag(text, i, "h264") {
+                        result.codec = AVC;
+                    }
+                } else if next == 'y' {
+                    if metadata && tag(text, i, "hybrid") && !profile_group(text, i, i + 6) {
+                        record_profile(result, HYBRID);
+                    }
+                } else if next == 'i' {
+                    if tag(text, i, "hi10p") || tag(text, i, "hi10") {
+                        // Hi10P names 10-bit H.264 (High 10 profile).
+                        if result.bit_depth < 10 { result.bit_depth = 10; }
+                        if result.codec == 0 { result.codec = AVC; }
+                    }
+                } else if next == 'a' {
+                    if tag(text, i, "half sbs") || tag(text, i, "half ou") || tag(text, i, "half tab") {
+                        result.flags |= STEREOSCOPIC;
+                    } else if tag(text, i, "hardsub") || tag(text, i, "hardsubs") || tag(text, i, "hardsubbed") {
+                        result.tags |= TAG_HARDSUB;
+                    }
+                } else if next == 'c' {
+                    if metadata && tag(text, i, "hc") { result.tags |= TAG_HARDSUB; }
+                } else if next == 's' {
+                    if tag(text, i, "hsbs") { result.flags |= STEREOSCOPIC; }
+                } else if next == 't' {
+                    if tag(text, i, "htab") { result.flags |= STEREOSCOPIC; }
+                } else if next == 'o' {
+                    if video_metadata && tag(text, i, "hou") { result.flags |= STEREOSCOPIC; }
+                } else if tag_separator(next) {
+                    if next == '.' && result.codec < HEVC && tag(text, i, "h.265") {
+                        result.codec = HEVC;
+                    } else if next == '.' && result.codec < AVC && tag(text, i, "h.264") {
+                        result.codec = AVC;
+                    } else if tag(text, i, "h sbs") || tag(text, i, "h ou") || tag(text, i, "h tab") {
+                        result.flags |= STEREOSCOPIC;
+                    }
                 }
             },
             'x' => {
@@ -394,10 +429,12 @@ fn scan(text: const u8[:]) -> Release {
                         }
                     },
                     'u' => {
-                        if tag(text, i, "dual audio") || tag(text, i, "dualaudio") ||
-                            (metadata && tag(text, i, "dual")) {
+                        let third = next_byte(text, i + 1);
+                        if third == 'a' && (tag(text, i, "dual audio") || tag(text, i, "dualaudio") ||
+                            (metadata && tag(text, i, "dual"))) {
                             result.tags |= TAG_DUAL_AUDIO;
-                        } else if tag(text, i, "dub") || tag(text, i, "dubs") || tag(text, i, "dubbed") {
+                        } else if third == 'b' &&
+                            (tag(text, i, "dub") || tag(text, i, "dubs") || tag(text, i, "dubbed")) {
                             result.tags |= TAG_DUB;
                         }
                     },
@@ -421,18 +458,24 @@ fn scan(text: const u8[:]) -> Release {
             },
             'l' => { audio_tag(result, text, i, "lpcm", PCM); },
             'm' => {
-                if metadata && tag(text, i, "mel") && !profile_group(text, i, i + 3) { record_profile(result, MEL); }
-                else if video_metadata && tag(text, i, "mvc") { result.flags |= STEREOSCOPIC; }
-                else if tag(text, i, "multi sub") || tag(text, i, "multi subs") ||
-                    tag(text, i, "multisub") || tag(text, i, "multisubs") {
-                    result.tags |= TAG_MULTI_SUB;
-                } else if tag(text, i, "minihd") || (metadata && tag(text, i, "mini")) {
-                    result.tags |= TAG_MINI;
+                let next = next_byte(text, i);
+                if next == 'e' {
+                    if metadata && tag(text, i, "mel") && !profile_group(text, i, i + 3) { record_profile(result, MEL); }
+                } else if next == 'v' {
+                    if video_metadata && tag(text, i, "mvc") { result.flags |= STEREOSCOPIC; }
+                } else if next == 'u' {
+                    if tag(text, i, "multi sub") || tag(text, i, "multi subs") ||
+                        tag(text, i, "multisub") || tag(text, i, "multisubs") {
+                        result.tags |= TAG_MULTI_SUB;
+                    }
+                } else if next == 'i' {
+                    if tag(text, i, "minihd") || (metadata && tag(text, i, "mini")) { result.tags |= TAG_MINI; }
                 }
             },
             'o' => {
-                if video_metadata && tag(text, i, "over under") { result.flags |= STEREOSCOPIC; }
-                else if tag(text, i, "opus") { result.tags |= TAG_OPUS; }
+                let next = next_byte(text, i);
+                if next == 'v' && video_metadata && tag(text, i, "over under") { result.flags |= STEREOSCOPIC; }
+                else if next == 'p' && tag(text, i, "opus") { result.tags |= TAG_OPUS; }
             },
             'p' => {
                 if !audio_tag(result, text, i, "pcm", PCM) && metadata {
@@ -465,8 +508,11 @@ fn scan(text: const u8[:]) -> Release {
                 if tag(text, i, "cam") || tag(text, i, "camrip") { result.source = CAM; }
             },
             'r' => {
-                if result.source < REMUX && tag(text, i, "remux") { result.source = REMUX; }
-                else if tag(text, i, "raws") || (metadata && tag(text, i, "raw")) { result.tags |= TAG_RAW; }
+                let next = next_byte(text, i);
+                if next == 'e' && result.source < REMUX && tag(text, i, "remux") { result.source = REMUX; }
+                else if next == 'a' && (tag(text, i, "raws") || (metadata && tag(text, i, "raw"))) {
+                    result.tags |= TAG_RAW;
+                }
             },
             'v' => {
                 let revision = revision_at(text, i);
@@ -480,14 +526,20 @@ fn scan(text: const u8[:]) -> Release {
                 }
             },
             'b' => {
-                if tag(text, i, "bluray3d") || tag(text, i, "blu ray3d") {
-                    result.flags |= STEREOSCOPIC;
-                    if result.source == 0 { result.source = BLURAY; }
-                } else if result.source == 0 && (tag(text, i, "bluray") || tag(text, i, "blu ray") ||
-                    tag(text, i, "bd") || tag(text, i, "bdrip") || tag(text, i, "bd rip")) {
-                    result.source = BLURAY;
-                } else if result.source < REMUX && tag(text, i, "bdremux") {
-                    result.source = REMUX;
+                let next = next_byte(text, i);
+                if next == 'l' {
+                    if tag(text, i, "bluray3d") || tag(text, i, "blu ray3d") {
+                        result.flags |= STEREOSCOPIC;
+                        if result.source == 0 { result.source = BLURAY; }
+                    } else if result.source == 0 && (tag(text, i, "bluray") || tag(text, i, "blu ray")) {
+                        result.source = BLURAY;
+                    }
+                } else if next == 'd' {
+                    if result.source == 0 && (tag(text, i, "bd") || tag(text, i, "bdrip") || tag(text, i, "bd rip")) {
+                        result.source = BLURAY;
+                    } else if result.source < REMUX && tag(text, i, "bdremux") {
+                        result.source = REMUX;
+                    }
                 }
             },
             _ => {},
@@ -913,10 +965,7 @@ fn picked_stereo(sound: const Sound&, class: u32) -> bool {
 // with the picked codec's own track when container facts know it.
 fn reported_audio(sound: const Sound&, output: u8) -> u32 {
     let class = tv_pick(sound, output);
-    var channels = picked_channels(sound, class);
-    // Off eARC the TV prefers a codec's stereo track when it has one.
-    if picked_stereo(sound, class) && output != EARC { channels = 2; }
-    return class | (channel_class(channels) << 4);
+    return class | (channel_class(picked_channels(sound, class)) << 4);
 }
 
 fn movie_audio_fit(sound: const Sound&, output: u8) -> u64 {

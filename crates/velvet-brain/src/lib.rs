@@ -1657,7 +1657,7 @@ impl BrainState {
                 let fact = key.iter().find_map(|k| facts.get(k).map(|row| (k.1, row)));
                 let truth = fact.map(|(k, row)| {
                     let specific = k != -1 || kind == MediaKind::Movie;
-                    preflight::truth_from_facts(row, &langs, kind, audio_mode, specific)
+                    preflight::truth_from_facts(row, &langs, kind, specific)
                 });
                 let outcome = key.iter().find_map(|k| outcomes.get(k)).map_or_else(OutcomeSignal::default, |row| {
                     OutcomeSignal {

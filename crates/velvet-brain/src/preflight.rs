@@ -36,8 +36,7 @@ use velvet_db::ReleaseFactsRow;
 use velvet_proto::MediaKind;
 use velvet_ranker::{
     AUDIO_AAC, AUDIO_AC3, AUDIO_DTS, AUDIO_DTS_HD, AUDIO_EAC3, AUDIO_FLAC, AUDIO_OPUS, AUDIO_OTHER,
-    AUDIO_PCM, AUDIO_TRUEHD, AudioMode, ContainerTruth, TruthCodec, TruthContainer, TruthCues,
-    TruthHdr,
+    AUDIO_PCM, AUDIO_TRUEHD, ContainerTruth, TruthCodec, TruthContainer, TruthCues, TruthHdr,
 };
 
 pub use model::{AudioCodec, ContainerFacts, CuesState, HdrFormat, SubCodec, VideoCodec};
@@ -561,7 +560,6 @@ pub fn facts_row(info_hash: &str, file_key: i64, report: &ProbeReport) -> Releas
 pub fn merge_facts(old: ReleaseFactsRow, fresh: ReleaseFactsRow) -> ReleaseFactsRow {
     let fresh_tracks = fresh.evidence & EVIDENCE_TRACKS_COMPLETE != 0;
     let old_tracks = old.evidence & EVIDENCE_TRACKS_COMPLETE != 0;
-    let keep_old_tracks = old_tracks && !fresh_tracks;
     ReleaseFactsRow {
         duration_ms: fresh.duration_ms.or(old.duration_ms),
         vcodec: fresh.vcodec.or(old.vcodec),
@@ -584,19 +582,63 @@ pub fn merge_facts(old: ReleaseFactsRow, fresh: ReleaseFactsRow) -> ReleaseFacts
         has_ordered_chapters: fresh.has_ordered_chapters || old.has_ordered_chapters,
         os_file_hash: fresh.os_file_hash.or(old.os_file_hash),
         size_bytes: fresh.size_bytes.or(old.size_bytes),
-        audio_tracks_json: if keep_old_tracks {
-            old.audio_tracks_json
-        } else {
-            fresh.audio_tracks_json
-        },
-        sub_tracks_json: if keep_old_tracks {
-            old.sub_tracks_json
-        } else {
-            fresh.sub_tracks_json
-        },
+        audio_tracks_json: merge_tracks::<AudioTrackJson>(
+            &old.audio_tracks_json,
+            &fresh.audio_tracks_json,
+            old_tracks,
+            fresh_tracks,
+        ),
+        sub_tracks_json: merge_tracks::<SubTrackJson>(
+            &old.sub_tracks_json,
+            &fresh.sub_tracks_json,
+            old_tracks,
+            fresh_tracks,
+        ),
         evidence: fresh.evidence | old.evidence,
         ..fresh
     }
+}
+
+trait TrackId {
+    fn track_idx(&self) -> u32;
+}
+
+impl TrackId for AudioTrackJson {
+    fn track_idx(&self) -> u32 {
+        self.track_idx
+    }
+}
+
+impl TrackId for SubTrackJson {
+    fn track_idx(&self) -> u32 {
+        self.track_idx
+    }
+}
+
+/// A complete inventory supersedes partial ones; two partial inventories
+/// combine by track id (the newer entry wins for the same track).
+fn merge_tracks<T>(old: &str, fresh: &str, old_complete: bool, fresh_complete: bool) -> String
+where
+    T: TrackId + Serialize + for<'de> Deserialize<'de>,
+{
+    if fresh_complete {
+        return fresh.to_string();
+    }
+    if old_complete {
+        return old.to_string();
+    }
+    let mut merged: Vec<T> = serde_json::from_str(old).unwrap_or_default();
+    for track in serde_json::from_str::<Vec<T>>(fresh).unwrap_or_default() {
+        match merged
+            .iter_mut()
+            .find(|t| t.track_idx() == track.track_idx())
+        {
+            Some(slot) => *slot = track,
+            None => merged.push(track),
+        }
+    }
+    merged.sort_by_key(TrackId::track_idx);
+    serde_json::to_string(&merged).unwrap_or_else(|_| fresh.to_string())
 }
 
 /// The viewer's languages for one resolve, as two-letter codes.
@@ -641,7 +683,6 @@ pub fn truth_from_facts(
     row: &ReleaseFactsRow,
     langs: &TrackLanguages,
     kind: MediaKind,
-    mode: AudioMode,
     size_trusted: bool,
 ) -> ContainerTruth {
     let audio: Vec<AudioTrackJson> =
@@ -663,23 +704,13 @@ pub fn truth_from_facts(
             .or_else(|| langs.original.clone())
             .unwrap_or_else(|| langs.subtitle.clone())
     };
-    let wants: Vec<&str> = if anime {
-        match mode {
-            AudioMode::Dub => vec![target_audio.as_str()],
-            AudioMode::DualPreferred => original
-                .into_iter()
-                .chain([target_audio.as_str()])
-                .collect(),
-            AudioMode::Original | AudioMode::Sub => original.into_iter().collect(),
-        }
-    } else {
-        // The TV's order (SettingsConfig.kt): a chosen language, then English;
-        // "Original" means the work's original language.
-        match langs.audio.as_deref() {
-            Some(chosen) if chosen != "en" => vec![chosen, "en"],
-            Some(chosen) => vec![chosen],
-            None => original.into_iter().collect(),
-        }
+    // The language the TV plays, for every kind (SettingsConfig.kt): a chosen
+    // language then English, or the work's original language for "Original".
+    // Dub availability is tracked separately (`has_target_audio`).
+    let wants: Vec<&str> = match langs.audio.as_deref() {
+        Some(chosen) if chosen != "en" => vec![chosen, "en"],
+        Some(chosen) => vec![chosen],
+        None => original.into_iter().collect(),
     };
 
     let mut truth = ContainerTruth {
@@ -785,6 +816,7 @@ pub fn truth_from_facts(
             audio_langs.insert(lang);
         }
     }
+    let mut per_codec = [(false, 0u8); 10];
     for track in chosen {
         let codec = AudioCodec::parse(&track.codec);
         let bit = match codec {
@@ -802,8 +834,12 @@ pub fn truth_from_facts(
         truth.audio_codec_mask |= bit;
         let channels = track.channels.unwrap_or(0);
         truth.best_channels = truth.best_channels.max(channels);
-        let slot = &mut truth.channels_by_codec[bit.trailing_zeros() as usize];
-        *slot = (*slot).max(channels);
+        // Within one codec the TV takes the default track, then the most
+        // channels (TrackCatalog.bestQuality), so that track's count is kept.
+        let index = bit.trailing_zeros() as usize;
+        if (track.is_default, channels) > per_codec[index] {
+            per_codec[index] = (track.is_default, channels);
+        }
         if matches!(codec, AudioCodec::Ac3 | AudioCodec::Dts | AudioCodec::Pcm) {
             truth.optical_channels = truth.optical_channels.max(channels);
         }
@@ -813,16 +849,13 @@ pub fn truth_from_facts(
         ) {
             truth.lossless_channels = truth.lossless_channels.max(channels);
         }
-        if (1..=2).contains(&channels) {
+    }
+    for (index, &(_, channels)) in per_codec.iter().enumerate() {
+        truth.channels_by_codec[index] = channels;
+        let bit = 1u16 << index;
+        if truth.audio_codec_mask & bit != 0 && (1..=2).contains(&channels) {
             truth.stereo_codecs |= bit;
-            if matches!(
-                codec,
-                AudioCodec::Aac
-                    | AudioCodec::Ac3
-                    | AudioCodec::Pcm
-                    | AudioCodec::Flac
-                    | AudioCodec::Opus
-            ) {
+            if bit & (AUDIO_AAC | AUDIO_AC3 | AUDIO_PCM | AUDIO_FLAC | AUDIO_OPUS) != 0 {
                 truth.has_stereo_audio = true;
             }
         }

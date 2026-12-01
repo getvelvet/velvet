@@ -123,7 +123,8 @@ facts go to the episode key, and ranking reads both keys (the episode key first,
 episode match beats a stale index). A movie's index
 stands unless the names disagree, in which case nothing is stored. A probe that stopped at its
 budget stores partial facts, which may be probed again after an hour; a retry merges into the
-earlier row and never erases what a fuller probe verified. Facts are settled for good only when
+earlier row and never erases what a fuller probe verified (two partial track inventories combine
+by track id; a complete one supersedes them). Facts are settled for good only when
 the track inventory, the Cues lookup (Matroska only) and (for files of 128 KiB or more) the
 OpenSubtitles tail all completed.
 
@@ -144,10 +145,11 @@ layer; its EL flag cannot tell MEL from FEL, so a name that says MEL or FEL keep
 classification. PQ or HLG seen in the stream without such a record plays as HDR10 or HLG whatever
 the name says, because Media3 signals Dolby Vision only from the record; the name may still add
 HDR10+. Verified SDR colour plays as SDR. A stream with no colour evidence never overrides the
-name. Audio facts come from the language the TV will choose (`SettingsConfig.kt`: a chosen
-language then English, or the original language for "Original"; then the untagged or default
-track), and the kernel receives each codec's own channel count, so the picked track is scored and
-reported on its own channels, never the widest track's.
+name. Audio facts come from the language the TV will choose, for every kind (`SettingsConfig.kt`:
+a chosen language then English, or the original language for "Original"; then the untagged or
+default track). Within a codec the TV takes the default track, then the most channels
+(`TrackCatalog.bestQuality`), and the kernel receives that track's channel count per codec, so the
+picked track is scored and reported on its own channels.
 
 ### 3.2 Veto bitmask
 
@@ -284,8 +286,9 @@ today; `unavailable` rows are honoured when present, ready for typed answers in 
 error is never stored. Fresh rows answer first. A fresh `ready` row marks
 the hash cached via that provider (load order wins). A hash every configured provider recently
 called unavailable is known uncached. Only the remaining hashes reach the plugins. A successful
-play refreshes `ready`. A provider whose own failure is a definitive "not cached" gets an `unknown` marker observed at
-the play's start. Writes are newest-wins and `unknown` wins ties, so the marker replaces an older
+play refreshes `ready`. Inside the resolve flight, each provider's own answer updates its own cache truth: a success
+refreshes `ready`, and a definitive "torrent is not cached" (the plugins' exact wording) writes an
+`unknown` marker observed at the play's start. Writes are newest-wins and `unknown` wins ties, so the marker replaces an older
 `ready` row and also rejects a slower check's positive observed at or before it, while a newer
 observation survives. The next resolve then asks that provider live. Budget waits, rate limits,
 timeouts, server errors and packs with no matching episode leave cache truth alone.
@@ -407,4 +410,8 @@ rows a plain-words reason.
 | Invalidation from the joined error string | Per provider, only on its own "not cached"; `unknown` wins ties (Sol, sign-off) |
 | Fit from the widest lossless track | Per-codec channels in the kernel; the TV's language order (Sol, sign-off) |
 | Retries replacing rows; MP4 retried for Cues; a second nested SeekHead target | Merged rows; Cues required for Matroska only; the index stays incomplete (Sol, sign-off) |
+| Cache truth classified from the joined error text | Per provider inside the flight, on the plugins' exact "torrent is not cached" (Sol, final sign-off) |
+| Anime playback language by audio mode | The TV's language order for every kind; dub availability separate (Sol, final sign-off) |
+| Most channels per codec | The default track first, then the most channels, as the TV picks (Sol, final sign-off) |
+| Two partial probes replacing each other's tracks | Partial inventories combine by track id (Sol, final sign-off) |
 | Outcome writes tied to the request | An owned write task (Sol, re-check) |

@@ -522,7 +522,7 @@ fn truth_counts_only_tracks_the_viewer_hears() {
         ],
         &[],
     );
-    let truth = truth_from_facts(&remux, &langs, MediaKind::Movie, AudioMode::Original, true);
+    let truth = truth_from_facts(&remux, &langs, MediaKind::Movie, true);
     assert_eq!(truth.audio_codec_mask, AUDIO_TRUEHD);
     // A Spanish AC-3 track does not help an English viewer either...
     let dub = row_with(
@@ -533,8 +533,7 @@ fn truth_counts_only_tracks_the_viewer_hears() {
         &[],
     );
     assert_eq!(
-        truth_from_facts(&dub, &langs, MediaKind::Movie, AudioMode::Original, true)
-            .audio_codec_mask,
+        truth_from_facts(&dub, &langs, MediaKind::Movie, true).audio_codec_mask,
         AUDIO_TRUEHD
     );
     // ...and the TV picks the English track, so an untagged AC-3 beside it
@@ -547,14 +546,7 @@ fn truth_counts_only_tracks_the_viewer_hears() {
         &[],
     );
     assert_eq!(
-        truth_from_facts(
-            &untagged,
-            &langs,
-            MediaKind::Movie,
-            AudioMode::Original,
-            true
-        )
-        .audio_codec_mask,
+        truth_from_facts(&untagged, &langs, MediaKind::Movie, true).audio_codec_mask,
         AUDIO_TRUEHD
     );
     // ...but an English AC-3 track does (the Optical Remux Paradox).
@@ -565,7 +557,7 @@ fn truth_counts_only_tracks_the_viewer_hears() {
         ],
         &[],
     );
-    let truth = truth_from_facts(&core, &langs, MediaKind::Movie, AudioMode::Original, true);
+    let truth = truth_from_facts(&core, &langs, MediaKind::Movie, true);
     assert_eq!(truth.audio_codec_mask, AUDIO_TRUEHD | AUDIO_AC3);
     assert_eq!(
         (
@@ -585,8 +577,7 @@ fn truth_counts_only_tracks_the_viewer_hears() {
     assert_eq!(truth.hdr, None, "no colour evidence stays unknown");
     // A pack-agnostic row never vouches for size.
     assert_eq!(
-        truth_from_facts(&core, &langs, MediaKind::Movie, AudioMode::Original, false)
-            .verified_size_bytes,
+        truth_from_facts(&core, &langs, MediaKind::Movie, false).verified_size_bytes,
         0
     );
 }
@@ -609,7 +600,7 @@ fn anime_truth_reads_signs_songs_dual_audio_and_styled_subtitles() {
             sub(5, "srt", "pt-BR", false),
         ],
     );
-    let truth = truth_from_facts(&row, &langs, MediaKind::Anime, AudioMode::Sub, true);
+    let truth = truth_from_facts(&row, &langs, MediaKind::Anime, true);
     assert!(truth.has_target_sub && truth.has_styled_sub && truth.has_signs_songs);
     assert!(truth.has_target_audio && truth.has_dual_audio);
     // Sub rooms hear the original language: the English dub is not eligible.
@@ -620,10 +611,14 @@ fn anime_truth_reads_signs_songs_dual_audio_and_styled_subtitles() {
         &[audio(1, "flac", 2, Some("jpn"), false)],
         &[sub(3, "ass", "eng", true)],
     );
-    let truth = truth_from_facts(&signs_only, &langs, MediaKind::Anime, AudioMode::Sub, true);
+    let truth = truth_from_facts(&signs_only, &langs, MediaKind::Anime, true);
     assert!(!truth.has_target_sub && truth.has_signs_songs);
-    // Dub rooms hear the dub.
-    let dub = truth_from_facts(&row, &langs, MediaKind::Anime, AudioMode::Dub, true);
+    // Dub rooms chose a dub language, so the TV plays the dub.
+    let dub_langs = TrackLanguages {
+        audio: Some("en".into()),
+        ..langs.clone()
+    };
+    let dub = truth_from_facts(&row, &dub_langs, MediaKind::Anime, true);
     assert_eq!(dub.audio_codec_mask, AUDIO_AAC);
 }
 
@@ -829,26 +824,27 @@ fn the_viewers_language_decides_which_tracks_count() {
         ],
         &[],
     );
-    let truth = truth_from_facts(&row, &langs, MediaKind::Movie, AudioMode::Original, true);
+    let truth = truth_from_facts(&row, &langs, MediaKind::Movie, true);
     assert_eq!(truth.audio_codec_mask, AUDIO_TRUEHD);
     // With no German track the TV falls back to English (SettingsConfig.kt).
     let langs = TrackLanguages {
         audio: Some("de".into()),
         ..langs
     };
-    let truth = truth_from_facts(&row, &langs, MediaKind::Movie, AudioMode::Original, true);
+    let truth = truth_from_facts(&row, &langs, MediaKind::Movie, true);
     assert_eq!(truth.audio_codec_mask, AUDIO_TRUEHD);
     // "Original" plays the work's original language.
     let langs = TrackLanguages {
         audio: None,
         ..langs
     };
-    let truth = truth_from_facts(&row, &langs, MediaKind::Movie, AudioMode::Original, true);
+    let truth = truth_from_facts(&row, &langs, MediaKind::Movie, true);
     assert_eq!(
         (truth.audio_codec_mask, truth.optical_channels),
         (AUDIO_AC3, 6)
     );
-    // FLAC 2.0 and FLAC 5.1 in one language: a stereo pick stays 2.0.
+    // FLAC 5.1 (default) and FLAC 2.0 in one language: the TV takes the default
+    // track, so FLAC reports 5.1 and is not a stereo pick.
     let langs = TrackLanguages {
         subtitle: "en".into(),
         audio: None,
@@ -861,11 +857,39 @@ fn the_viewers_language_decides_which_tracks_count() {
         ],
         &[],
     );
-    let truth = truth_from_facts(&flac, &langs, MediaKind::Anime, AudioMode::Sub, true);
+    let truth = truth_from_facts(&flac, &langs, MediaKind::Anime, true);
+    assert_eq!((truth.channels_by_codec[7], truth.stereo_codecs), (6, 0));
+    // A default TrueHD 2.0 beats a non-default TrueHD 7.1 of the same language.
+    let mut stereo_default = audio(1, "truehd", 2, Some("eng"), false);
+    stereo_default.is_default = true;
+    let mut surround = audio(2, "truehd", 8, Some("eng"), false);
+    surround.is_default = false;
+    let langs = TrackLanguages {
+        subtitle: "en".into(),
+        audio: Some("en".into()),
+        original: Some("en".into()),
+    };
+    let row = row_with(&[stereo_default, surround], &[]);
+    let truth = truth_from_facts(&row, &langs, MediaKind::Movie, true);
     assert_eq!(
-        (truth.channels_by_codec[7], truth.stereo_codecs),
-        (6, AUDIO_FLAC)
+        (truth.channels_by_codec[5], truth.stereo_codecs),
+        (2, AUDIO_TRUEHD)
     );
+    // Anime follows the TV's English fallback: Spanish chosen, no Spanish track.
+    let langs = TrackLanguages {
+        subtitle: "en".into(),
+        audio: Some("es".into()),
+        original: Some("ja".into()),
+    };
+    let row = row_with(
+        &[
+            audio(1, "flac", 2, Some("jpn"), false),
+            audio(2, "aac", 2, Some("eng"), false),
+        ],
+        &[],
+    );
+    let truth = truth_from_facts(&row, &langs, MediaKind::Anime, true);
+    assert_eq!(truth.audio_codec_mask, AUDIO_AAC);
 }
 
 #[tokio::test]
@@ -949,7 +973,7 @@ fn undetermined_tracks_never_prove_a_target_track_is_missing() {
     let mut untagged = sub(3, "ass", "eng", false);
     untagged.lang = None;
     let row = row_with(&[audio(1, "flac", 2, Some("jpn"), false)], &[untagged]);
-    let truth = truth_from_facts(&row, &langs, MediaKind::Anime, AudioMode::Sub, true);
+    let truth = truth_from_facts(&row, &langs, MediaKind::Anime, true);
     assert!(!truth.has_target_sub);
     assert!(
         !truth.tracks_complete,
@@ -960,9 +984,7 @@ fn undetermined_tracks_never_prove_a_target_track_is_missing() {
         &[audio(1, "flac", 2, Some("jpn"), false)],
         &[sub(3, "ass", "pt-BR", false)],
     );
-    assert!(
-        truth_from_facts(&tagged, &langs, MediaKind::Anime, AudioMode::Sub, true).tracks_complete
-    );
+    assert!(truth_from_facts(&tagged, &langs, MediaKind::Anime, true).tracks_complete);
 }
 
 #[tokio::test]
@@ -1035,4 +1057,23 @@ fn a_retry_fills_gaps_without_erasing_verified_facts() {
     assert_eq!(merged.hdr.as_deref(), Some("hdr10"));
     assert_eq!(merged.os_file_hash.as_deref(), Some("0123456789abcdef"));
     assert_eq!(merged.evidence, EVIDENCE_TRACKS_COMPLETE | EVIDENCE_HDR);
+}
+
+#[test]
+fn two_partial_probes_combine_their_track_entries() {
+    let mut old = row_with(&[audio(1, "truehd", 8, Some("eng"), false)], &[]);
+    old.evidence = 0;
+    let mut fresh = row_with(&[audio(2, "ac3", 6, Some("eng"), false)], &[]);
+    fresh.evidence = 0;
+    let merged = merge_facts(old, fresh);
+    let tracks: Vec<AudioTrackJson> = serde_json::from_str(&merged.audio_tracks_json).unwrap();
+    assert_eq!(
+        tracks.iter().map(|t| t.track_idx).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    // A complete inventory supersedes both.
+    let mut complete = row_with(&[audio(3, "eac3", 6, Some("eng"), false)], &[]);
+    complete.evidence = EVIDENCE_TRACKS_COMPLETE;
+    let merged = merge_facts(merged, complete.clone());
+    assert_eq!(merged.audio_tracks_json, complete.audio_tracks_json);
 }

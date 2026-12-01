@@ -759,6 +759,7 @@ async fn resolve_debrid_budgeted(
     // Each provider is tried in load order under its own budget, so a provider
     // cooling down after a 429 is skipped quickly instead of holding the play.
     let total = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let started = chrono::Utc::now();
     let mut errors = Vec::new();
     for provider in &providers {
         let wait = (tokio::time::Instant::now() + PROVIDER_BUDGET_WAIT).min(total);
@@ -780,12 +781,25 @@ async fn resolve_debrid_budgeted(
             .resolve_debrid(Some(provider), info_hash, file_idx, season, episode)
             .await;
         drop(permit);
+        // Each provider's own answer updates its own cache truth, inside the
+        // flight: a success proves `ready`, a definitive miss clears it.
         match result {
-            Ok(playback) => return Ok(playback),
+            Ok(playback) => {
+                let (db, provider, hash) = (state.db.clone(), provider.clone(), info_hash.to_string());
+                tokio::spawn(async move { crate::preflight::oracle::mark_ready(&db, &provider, &hash).await });
+                return Ok(playback);
+            }
             Err(err) => {
                 let message = format!("{err:#}");
                 if is_rate_limited(&message) {
                     state.preflight.budget.penalize(provider, RATE_LIMIT_COOLDOWN);
+                }
+                if is_definitive_miss(&message) {
+                    let db = state.db.clone();
+                    let (provider, hash) = (provider.clone(), info_hash.to_string());
+                    tokio::spawn(async move {
+                        crate::preflight::oracle::invalidate_ready(&db, &[provider], &hash, started).await;
+                    });
                 }
                 errors.push(format!("{provider}: {message}"));
             }
@@ -805,19 +819,11 @@ fn is_rate_limited(err: &str) -> bool {
     lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
 }
 
-/// Providers whose own failure is a definitive "not cached" answer. Budget
-/// waits, rate limits, timeouts, server errors and missing episodes never
-/// clear cache truth.
-fn definitive_misses(err: &str, providers: &[String]) -> Vec<String> {
-    providers
-        .iter()
-        .filter(|provider| {
-            let prefix = format!("{provider}: ");
-            err.split("; ")
-                .any(|part| part.starts_with(&prefix) && part.to_ascii_lowercase().contains("not cached"))
-        })
-        .cloned()
-        .collect()
+/// One provider's own failure is a definitive "not cached" answer (the debrid
+/// plugins' exact wording). Budget waits, rate limits, timeouts, server errors
+/// and missing episodes never clear cache truth.
+fn is_definitive_miss(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("torrent is not cached") && !is_rate_limited(message)
 }
 
 /// A request a reverse proxy forwarded: its socket peer is the proxy, not the TV.
@@ -951,7 +957,6 @@ async fn play_stream(
     };
 
     // Identical plays (a double press, an automatic retry) share one resolve.
-    let resolve_started = chrono::Utc::now();
     let memo_key = (
         debrid.clone(),
         crate::preflight::normalize_hash(&info_hash),
@@ -991,29 +996,10 @@ async fn play_stream(
             .await;
         }
     }
-    let providers = match debrid.as_deref() {
-        Some(id) => vec![id.to_string()],
-        None => state.plugins.debrid_provider_ids(),
-    };
-    let playback: ResolvedPlayback = match result {
-        Ok(playback) => playback,
-        Err(err) => {
-            // A stale `ready` answer must not keep auto-playing a dead print.
-            let missed = definitive_misses(&err, &providers);
-            if !missed.is_empty() {
-                let db = state.db.clone();
-                let hash = info_hash.clone();
-                tokio::spawn(async move {
-                    crate::preflight::oracle::invalidate_ready(&db, &missed, &hash, resolve_started).await;
-                });
-            }
-            return Err(api_error(StatusCode::BAD_GATEWAY, err));
-        }
-    };
+    let playback: ResolvedPlayback = result.map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
     let playback_id = after_debrid_play(
         &state,
         &info_hash,
-        debrid.as_deref(),
         candidate.as_ref(),
         &playback,
         kind_for_media(request.media_id.as_deref(), request.season, request.episode),
@@ -1032,15 +1018,14 @@ async fn play_stream(
     })))
 }
 
-/// Byte-truth bookkeeping after a successful debrid play: refresh the cache
-/// truth, pick the canonical file key for the file actually served, register
+/// Byte-truth bookkeeping after a successful debrid play (cache truth is
+/// updated inside the resolve flight): pick the canonical file key for the file actually served, register
 /// a playback attempt, remember the filename for subtitle lookups, and probe
 /// the container in the background. Returns the attempt id.
 #[allow(clippy::too_many_arguments)]
 async fn after_debrid_play(
     state: &Arc<BrainState>,
     info_hash: &str,
-    debrid: Option<&str>,
     candidate: Option<&StreamCandidate>,
     playback: &ResolvedPlayback,
     kind: MediaKind,
@@ -1050,11 +1035,6 @@ async fn after_debrid_play(
     peer: Option<IpAddr>,
 ) -> Option<String> {
     use crate::preflight::{file_key, normalized_basename};
-    if let Some(provider) = debrid {
-        let db = state.db.clone();
-        let (provider, hash) = (provider.to_string(), info_hash.to_string());
-        tokio::spawn(async move { crate::preflight::oracle::mark_ready(&db, &provider, &hash).await });
-    }
     // A debrid may serve another file than the index asked for when an
     // episode match wins, so a series index only keys facts when the served
     // filename confirms it; otherwise they belong to the episode. Movies have
@@ -3418,13 +3398,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_providers_own_not_cached_answer_clears_its_cache_truth() {
-        let providers = vec!["realdebrid".to_string(), "premiumize".to_string()];
-        let err = "realdebrid: real-debrid: torrent is not cached (status: magnet_error); \
-                   premiumize: request timed out after 20000 ms";
-        assert_eq!(definitive_misses(err, &providers), ["realdebrid"]);
-        assert!(definitive_misses("realdebrid: HTTP 503", &providers).is_empty());
-        assert!(definitive_misses("premiumize: debrid budget: debrid budget wait timed out", &providers).is_empty());
+    fn only_a_definitive_not_cached_answer_clears_cache_truth() {
+        assert!(is_definitive_miss("real-debrid: torrent is not cached (status: magnet_error)"));
+        assert!(is_definitive_miss("premiumize: torrent is not cached"));
+        assert!(!is_definitive_miss("HTTP 503: upstream says the file is not cached yet, retry"));
+        assert!(!is_definitive_miss("request timed out after 20000 ms"));
+        assert!(!is_definitive_miss("HTTP 429: torrent is not cached, too many requests"));
         assert!(is_rate_limited("HTTP 429 Too Many Requests"));
     }
 
