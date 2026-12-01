@@ -14,6 +14,7 @@
 //!
 //! See `docs/BYTE-TRUTH.md` for the full design.
 
+pub mod accounts;
 pub mod budget;
 mod codec;
 mod mkv;
@@ -975,6 +976,8 @@ pub struct PreflightService {
     prober: Prober,
     pub budget: budget::DebridBudgetPool,
     pub memo: oracle::ResolveMemo,
+    /// Hashes already in the user's debrid clouds (never cache truth).
+    pub accounts: Arc<accounts::AccountSnapshots>,
     attempts: Mutex<Bounded<String, PlaybackAttempt>>,
     by_filename: Mutex<Bounded<String, (String, i64)>>,
     probing: Mutex<HashSet<(String, i64)>>,
@@ -991,6 +994,7 @@ impl PreflightService {
             prober,
             budget: budget::DebridBudgetPool::default(),
             memo: oracle::ResolveMemo::default(),
+            accounts: Arc::default(),
             attempts: Mutex::new(Bounded::new(ATTEMPT_CAPACITY)),
             by_filename: Mutex::new(Bounded::new(FILENAME_CAPACITY)),
             probing: Mutex::new(HashSet::new()),

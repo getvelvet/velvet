@@ -302,13 +302,8 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         meter.not_modified.fetch_add(1, Ordering::Relaxed);
         Vec::new()
     } else {
-        policy::redact_encoded(policy::redact_owned(resp.body, needles), encoded)
+        scrub_body(resp.body, needles, encoded, MAX_RESPONSE_BYTES)?
     };
-    // Scrubbing can lengthen a body slightly ("[redacted]" over a short
-    // secret): the cap holds after it too.
-    if body.len() > MAX_RESPONSE_BYTES {
-        return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
-    }
     Ok(h2::Response {
         status: resp.status,
         headers: headers.into_iter().map(|(name, value)| h2::Header { name, value }).collect(),
@@ -317,6 +312,17 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         last_modified,
         not_modified,
     })
+}
+
+/// Scrub literal, form-encoded and escaped secret spellings from a v2 body,
+/// then hold the size cap again: "[redacted]" over a short secret can make
+/// the body longer than the transport's cap allowed.
+pub(crate) fn scrub_body(body: Vec<u8>, needles: &[Vec<u8>], encoded: &[Vec<u8>], cap: usize) -> Result<Vec<u8>, String> {
+    let body = policy::redact_encoded(policy::redact_owned(body, needles), encoded);
+    if body.len() > cap {
+        return Err(format!("response exceeds {cap} bytes"));
+    }
+    Ok(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -786,6 +792,23 @@ pub fn canonical_info_hash(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrubbing_that_lengthens_a_body_past_the_cap_is_refused() {
+        // An 8-byte secret becomes the 10-byte "[redacted]": a body of echoes
+        // just under the cap grows past it after scrubbing.
+        let secret = b"abcd1234".to_vec();
+        let cap = 8 * 1000;
+        let body: Vec<u8> = secret.iter().copied().cycle().take(cap).collect();
+        let err = scrub_body(body.clone(), std::slice::from_ref(&secret), &[], cap).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        // The same echoes escaped are caught by the encoded pass and refused too.
+        let escaped: Vec<u8> = b"%61bcd1234".iter().copied().cycle().take(10 * 800).collect();
+        assert!(scrub_body(escaped, &[], std::slice::from_ref(&secret), 7_999).is_err());
+        // Under the cap, the scrubbed body passes through.
+        let ok = scrub_body(b"x abcd1234 y".to_vec(), std::slice::from_ref(&secret), &[], cap).unwrap();
+        assert_eq!(ok, b"x [redacted] y");
+    }
 
     #[test]
     fn base32_hashes_canonicalize_to_hex() {

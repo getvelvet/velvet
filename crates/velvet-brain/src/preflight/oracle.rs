@@ -1,11 +1,15 @@
 //! Debrid cache truth and shared play resolves.
 //!
 //! `debrid_cache_state` remembers definitive per-provider cache answers:
-//! `ready` for 6 hours, `unavailable` for 30 minutes. Today's plugin interface
-//! answers with plain booleans, and plugins fold rate limits, timeouts and
-//! disabled endpoints into "not cached" (even per chunk inside one batch), so a
-//! `false` proves nothing: only positives are stored. `unavailable` rows are
-//! honoured when present, ready for a typed (WIT v2) answer.
+//! `ready` for 6 hours, `unavailable` for 30 minutes. A `velvet:provider@0.1.0`
+//! plugin answers with plain booleans and folds rate limits, timeouts and
+//! disabled endpoints into "not cached", so its `false` proves nothing and is
+//! never stored. A `@0.2.0` plugin answers with a typed state, and only its
+//! `unavailable` (which the ABI defines as definitive) is stored as a miss.
+//!
+//! Hashes already in the user's own debrid cloud come from the separate,
+//! in-memory account snapshot ([`super::accounts`]): they answer "cached on
+//! that provider" for this check but are never written here.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -16,7 +20,7 @@ use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use velvet_db::{CacheState, CacheStateRow, VelvetDb};
-use velvet_plugins::{DebridCacheCheck, ResolvedPlayback};
+use velvet_plugins::{CacheAnswer, DebridCacheCheck, DebridFailure, ResolvedPlayback};
 
 use super::budget::Priority;
 use crate::BrainState;
@@ -74,7 +78,9 @@ pub fn plan(hashes: &[String], providers: &[String], fresh: &[CacheStateRow]) ->
     out
 }
 
-/// Fold one live check into found hashes and the rows worth persisting.
+/// Fold one live check into found hashes and the rows worth persisting:
+/// `ready` answers (6 h) and typed `unavailable` answers (30 min). `pending`
+/// and `unknown` prove nothing and are not stored.
 pub fn absorb(
     check: &DebridCacheCheck,
     now: DateTime<Utc>,
@@ -82,33 +88,54 @@ pub fn absorb(
     let mut found: HashMap<String, String> = HashMap::new();
     let mut rows = Vec::new();
     let ready_until = now + chrono::Duration::from_std(READY_TTL).unwrap_or_default();
+    let unavailable_until = now + chrono::Duration::from_std(UNAVAILABLE_TTL).unwrap_or_default();
     for (provider, outcome) in &check.outcomes {
-        let Ok(flags) = outcome else { continue };
-        for (hash, _) in check
-            .hashes
-            .iter()
-            .zip(flags)
-            .filter(|(_, cached)| **cached)
-        {
-            found
-                .entry(hash.clone())
-                .or_insert_with(|| provider.clone());
+        let Ok(answers) = outcome else { continue };
+        for (hash, answer) in check.hashes.iter().zip(answers) {
+            let (state, expires_at) = match answer {
+                CacheAnswer::Ready => {
+                    found.entry(hash.clone()).or_insert_with(|| provider.clone());
+                    (CacheState::Ready, ready_until)
+                }
+                CacheAnswer::Unavailable => (CacheState::Unavailable, unavailable_until),
+                CacheAnswer::Pending | CacheAnswer::Unknown => continue,
+            };
             rows.push(CacheStateRow {
                 provider_id: provider.clone(),
                 info_hash: hash.clone(),
-                state: CacheState::Ready,
+                state,
                 observed_at: now,
-                expires_at: ready_until,
+                expires_at,
             });
         }
     }
     (found, rows)
 }
 
-/// Budget tokens for one cache check: plugins batch roughly 40 hashes per
-/// upstream request.
+/// Budget tokens for one cache check: exactly the upstream requests the
+/// plugin host allows it (one per 40 hashes, plus one, at most ten).
 pub fn check_cost(hashes: usize) -> f64 {
-    (1 + hashes / 40).min(10) as f64
+    velvet_plugins::check_cache_allowance(hashes) as f64
+}
+
+/// The hashes of `ask` that `provider` itself has no fresh answer for, so a
+/// provider whose `unavailable` is still fresh isn't asked again because
+/// another provider is unsure.
+pub fn asks_for(provider: &str, ask: &[String], fresh: &[CacheStateRow]) -> Vec<String> {
+    let answered: HashSet<&str> = fresh
+        .iter()
+        .filter(|row| row.provider_id == provider && matches!(row.state, CacheState::Ready | CacheState::Unavailable))
+        .map(|row| row.info_hash.as_str())
+        .collect();
+    ask.iter().filter(|hash| !answered.contains(hash.as_str())).cloned().collect()
+}
+
+/// A newer `unknown` marker (what a failed play writes) for `(provider,
+/// hash)` than `since`: an account positive older than it is stale.
+fn tombstoned(fresh: &[CacheStateRow], provider: &str, hash: &str, since: DateTime<Utc>) -> bool {
+    fresh.iter().any(|row| {
+        row.provider_id == provider && row.info_hash == hash && row.state == CacheState::Unknown && row.observed_at >= since
+    })
 }
 
 /// `info_hash -> debrid provider` for every cached hash, consulting fresh
@@ -137,14 +164,33 @@ pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<Stri
             tracing::warn!(error = %err, "debrid cache state lookup failed; asking providers");
             Vec::new()
         });
-    let plan = plan(&normalized, &providers, &fresh);
+    let mut plan = plan(&normalized, &providers, &fresh);
+    // Hashes already in the user's own clouds (fresh, generation-fenced,
+    // positive-only snapshots) are cached on that provider for this check.
+    let generation = state.plugins.credential_generation();
+    let accounts = &state.preflight.accounts;
+    plan.ask.retain(|hash| {
+        for provider in &providers {
+            let Some(since) = accounts.ready_since(provider, hash, generation, now) else { continue };
+            if tombstoned(&fresh, provider, hash, since) {
+                accounts.invalidate(provider, hash, now);
+                continue;
+            }
+            plan.cached.insert(hash.clone(), provider.clone());
+            return false;
+        }
+        true
+    });
+    refresh_accounts(state, &providers, generation, now);
     let mut cached = plan.cached;
     if !plan.ask.is_empty() {
-        // Each provider is asked under its own budget, in bounded batches, so a
-        // rate-limited provider only delays its own answers.
-        let checks = providers
-            .iter()
-            .map(|provider| check_provider(state, provider, &plan.ask, now));
+        // Each provider is asked under its own budget, in bounded batches,
+        // only for hashes it has no fresh answer for, so a rate-limited
+        // provider only delays its own answers.
+        let checks = providers.iter().map(|provider| {
+            let ask = asks_for(provider, &plan.ask, &fresh);
+            async move { check_provider(state, provider, &ask, now).await }
+        });
         let mut rows = Vec::new();
         // `join_all` keeps provider (load) order, so the first provider wins.
         for (found, provider_rows) in futures::future::join_all(checks).await {
@@ -174,6 +220,25 @@ pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<Stri
         .collect()
 }
 
+/// Start a detached account refresh tick for every provider that offers
+/// account hashes and whose snapshot is stale. Never awaited.
+fn refresh_accounts(state: &BrainState, providers: &[String], generation: u64, now: DateTime<Utc>) {
+    for provider in providers {
+        if !state.plugins.debrid_capabilities(provider).is_some_and(|caps| caps.account_hashes) {
+            continue;
+        }
+        let Some(tick) = state.preflight.accounts.claim(provider, generation, now) else { continue };
+        tokio::spawn(super::accounts::refresh(
+            state.plugins.clone(),
+            state.preflight.budget.clone(),
+            state.preflight.accounts.clone(),
+            provider.clone(),
+            generation,
+            tick,
+        ));
+    }
+}
+
 /// Hashes per cache-check call: about four upstream requests per batch.
 const CHECK_BATCH: usize = 160;
 
@@ -189,6 +254,9 @@ async fn check_provider(
     let mut rows = Vec::new();
     let scope = [provider.to_string()];
     let deadline = tokio::time::Instant::now() + CHECK_BUDGET_WAIT;
+    if hashes.is_empty() {
+        return (found, rows);
+    }
     for batch in hashes.chunks(CHECK_BATCH) {
         let permit = match state
             .preflight
@@ -211,16 +279,24 @@ async fn check_provider(
             .plugins
             .check_debrid_cache_with(Some(&scope), batch)
             .await;
-        drop(permit);
+        // Unused prepaid requests go back to this provider's bucket.
+        let used = check.meters.iter().map(|(_, m)| m.requests).sum::<u32>();
+        permit.settle(used as f64);
         for (id, outcome) in &check.outcomes {
             if let Err(err) = outcome {
                 tracing::warn!(plugin = %id, error = %err, "debrid cache check failed");
-                let lower = err.to_ascii_lowercase();
-                if lower.contains("429")
-                    || lower.contains("rate limit")
-                    || lower.contains("too many requests")
-                {
-                    state.preflight.budget.penalize(id, Duration::from_secs(30));
+                match err {
+                    DebridFailure::RateLimited { retry_after } => {
+                        state.preflight.budget.penalize(id, retry_after.unwrap_or(Duration::from_secs(30)));
+                    }
+                    DebridFailure::Upstream(text) | DebridFailure::Host(text) => {
+                        // v1 providers still report rate limits as text.
+                        let lower = text.to_ascii_lowercase();
+                        if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") {
+                            state.preflight.budget.penalize(id, Duration::from_secs(30));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -307,6 +383,16 @@ pub struct ResolveMemo {
 }
 
 pub const RESOLVE_REUSE: Duration = Duration::from_secs(120);
+
+/// A resolved link that expires within a minute is never reused.
+fn link_expiring(playback: &ResolvedPlayback) -> bool {
+    playback.expires_at_epoch.is_some_and(|expires| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        now + 60 >= expires
+    })
+}
 const MEMO_CAPACITY: usize = 256;
 
 impl ResolveMemo {
@@ -326,7 +412,7 @@ impl ResolveMemo {
         let flight = {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             match slots.get(&key) {
-                Some(Slot::Done(playback, at)) if at.elapsed() < RESOLVE_REUSE => {
+                Some(Slot::Done(playback, at)) if at.elapsed() < RESOLVE_REUSE && !link_expiring(playback) => {
                     return Ok(playback.clone());
                 }
                 Some(Slot::InFlight(_, flight)) => flight.clone(),

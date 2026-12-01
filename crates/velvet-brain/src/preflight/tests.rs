@@ -696,16 +696,19 @@ fn cache_plan_answers_from_fresh_rows_and_asks_about_the_rest() {
 
 #[test]
 fn only_positive_cache_answers_are_stored() {
+    use velvet_plugins::{CacheAnswer, DebridFailure};
     let now = Utc::now();
     let hashes: Vec<String> = ["a", "b"].iter().map(|h| h.repeat(40)).collect();
+    // v1 booleans arrive as Ready / Unknown: a `false` is never a miss.
     let check = DebridCacheCheck {
         hashes: hashes.clone(),
         originals: HashMap::new(),
         outcomes: vec![
-            ("realdebrid".into(), Ok(vec![false, false])),
-            ("premiumize".into(), Ok(vec![true, false])),
-            ("torbox".into(), Err("HTTP 429".into())),
+            ("realdebrid".into(), Ok(vec![CacheAnswer::Unknown, CacheAnswer::Unknown])),
+            ("premiumize".into(), Ok(vec![CacheAnswer::Ready, CacheAnswer::Unknown])),
+            ("torbox".into(), Err(DebridFailure::Upstream("HTTP 429".into()))),
         ],
+        meters: Vec::new(),
     };
     let (found, rows) = oracle::absorb(&check, now);
     assert_eq!(
@@ -724,12 +727,60 @@ fn only_positive_cache_answers_are_stored() {
     assert_eq!(oracle::check_cost(500), 10.0);
 }
 
+#[test]
+fn typed_unavailable_answers_are_stored_as_short_lived_misses() {
+    use velvet_plugins::CacheAnswer;
+    let now = Utc::now();
+    let hashes: Vec<String> = ["a", "b", "c"].iter().map(|h| h.repeat(40)).collect();
+    let check = DebridCacheCheck {
+        hashes: hashes.clone(),
+        originals: HashMap::new(),
+        outcomes: vec![(
+            "premiumize".into(),
+            Ok(vec![CacheAnswer::Ready, CacheAnswer::Unavailable, CacheAnswer::Pending]),
+        )],
+        meters: Vec::new(),
+    };
+    let (found, rows) = oracle::absorb(&check, now);
+    assert_eq!(found.len(), 1);
+    let stored: Vec<_> = rows.iter().map(|r| (r.info_hash.clone(), r.state)).collect();
+    assert_eq!(
+        stored,
+        [(hashes[0].clone(), CacheState::Ready), (hashes[1].clone(), CacheState::Unavailable)],
+        "pending proves nothing"
+    );
+    let ttl = rows[1].expires_at - now;
+    assert!(ttl <= chrono::Duration::minutes(30) && ttl >= chrono::Duration::minutes(29));
+}
+
+#[test]
+fn each_provider_is_only_asked_what_it_has_no_fresh_answer_for() {
+    let now = Utc::now();
+    let hashes: Vec<String> = ["a", "b"].iter().map(|h| h.repeat(40)).collect();
+    let row = |provider: &str, hash: &str, state| CacheStateRow {
+        provider_id: provider.into(),
+        info_hash: hash.into(),
+        state,
+        observed_at: now,
+        expires_at: now + chrono::Duration::minutes(30),
+    };
+    let fresh = vec![
+        row("premiumize", &hashes[0], CacheState::Unavailable),
+        row("realdebrid", &hashes[1], CacheState::Unknown),
+    ];
+    assert_eq!(oracle::asks_for("premiumize", &hashes, &fresh), vec![hashes[1].clone()]);
+    assert_eq!(oracle::asks_for("realdebrid", &hashes, &fresh), hashes, "unknown markers never satisfy an ask");
+}
+
 fn playback(url: &str) -> velvet_plugins::ResolvedPlayback {
     velvet_plugins::ResolvedPlayback {
         direct_url: url.into(),
         filename: None,
         size_bytes: None,
         headers: Vec::new(),
+        selected: None,
+        expires_at_epoch: None,
+        account_scoped: false,
     }
 }
 

@@ -640,6 +640,9 @@ async fn with_timeout<T>(
     }
 }
 
+/// The plugin host. Cheap to clone: every clone shares one engine, plugin
+/// set, credentials and caches.
+#[derive(Clone)]
 pub struct PluginHost {
     inner: Arc<Inner>,
 }

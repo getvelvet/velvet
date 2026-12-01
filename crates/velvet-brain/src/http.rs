@@ -763,11 +763,13 @@ async fn resolve_debrid_budgeted(
     let mut errors = Vec::new();
     for provider in &providers {
         let wait = (tokio::time::Instant::now() + PROVIDER_BUDGET_WAIT).min(total);
-        // A Real-Debrid resolve is about five upstream calls.
+        // Prepay exactly the upstream requests the plugin host allows one
+        // resolve through this provider (five for a v1 Real-Debrid resolve).
+        let cost = state.plugins.resolve_allowance(provider) as f64;
         let permit = match state
             .preflight
             .budget
-            .acquire(&[provider.as_str()], crate::preflight::budget::Priority::Interactive, 5.0, wait)
+            .acquire(&[provider.as_str()], crate::preflight::budget::Priority::Interactive, cost, wait)
             .await
         {
             Ok(permit) => permit,
@@ -785,14 +787,19 @@ async fn resolve_debrid_budgeted(
         // flight: a success proves `ready`, a definitive miss clears it.
         match result {
             Ok(playback) => {
-                let (db, provider, hash) = (state.db.clone(), provider.clone(), info_hash.to_string());
-                tokio::spawn(async move { crate::preflight::oracle::mark_ready(&db, &provider, &hash).await });
+                // A play served from the user's own torrent says nothing about
+                // the provider's shared cache.
+                if !playback.account_scoped {
+                    let (db, provider, hash) = (state.db.clone(), provider.clone(), info_hash.to_string());
+                    tokio::spawn(async move { crate::preflight::oracle::mark_ready(&db, &provider, &hash).await });
+                }
                 return Ok(playback);
             }
             Err(err) => {
                 let message = format!("{err:#}");
                 if is_rate_limited(&message) {
-                    state.preflight.budget.penalize(provider, RATE_LIMIT_COOLDOWN);
+                    let cooldown = velvet_plugins::retry_after_from_message(&message).unwrap_or(RATE_LIMIT_COOLDOWN);
+                    state.preflight.budget.penalize(provider, cooldown);
                 }
                 if is_definitive_miss(provider, &message) {
                     let db = state.db.clone();

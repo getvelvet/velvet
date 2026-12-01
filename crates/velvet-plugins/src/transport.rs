@@ -224,6 +224,10 @@ fn read_capped(
         let mut resp = started.await?;
         let status = resp.status().as_u16();
         let headers = response_headers(&resp);
+        // A declared length over the cap fails before any body is read.
+        if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+            return Err(format!("response exceeds {max_bytes} bytes"));
+        }
         // Size the buffer once from Content-Length (capped) instead of
         // re-growing it chunk by chunk.
         let hint = resp.content_length().map_or(0, |n| n.min(max_bytes as u64) as usize);
@@ -421,6 +425,23 @@ mod tests {
             body: None,
             timeout: Duration::from_secs(5),
         }
+    }
+
+    #[tokio::test]
+    async fn no_redirect_sends_return_the_redirect_and_capped_sends_stop_early() {
+        let (port, server) = serve(ok_json).await;
+        let transport = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        // The ordinary send follows the same-origin hop...
+        let followed = transport.send(get(port, "/hop")).await.unwrap();
+        assert_eq!(followed.status, 200);
+        // ...a v2 send hands the redirect back unfollowed.
+        let raw = transport.send_no_redirect(get(port, "/hop")).await.unwrap();
+        assert_eq!(raw.status, 302);
+        assert!(raw.headers.iter().any(|(n, v)| n == "location" && v.ends_with("/stream/movie/tt1.json")));
+        // A body declared over the cap fails before it is read.
+        let err = transport.send_capped(get(port, "/huge"), 1024).await.unwrap_err();
+        assert_eq!(err, "response exceeds 1024 bytes");
+        server.abort();
     }
 
     #[tokio::test]

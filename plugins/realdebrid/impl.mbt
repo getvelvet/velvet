@@ -374,23 +374,28 @@ fn choose(
     // RD file ids are scoped to one torrent record, and resolve may select
     // on a new one: the in-torrent path must confirm the file.
     Exact({ file_path: None, .. }) => return Err(Unsupported)
-    Exact({ provider_file_id: Some(id), file_path, byte_length, .. }) => {
+    Exact({ provider_file_id: Some(id), file_path: Some(path), byte_length, .. }) => {
+      // The path must name exactly one file of this record.
+      let want = strip_slash(path)
       let mut hit : @common.TorrentFile? = None
+      let mut same_path = 0
       for f in files {
-        let size_ok = match byte_length {
-          Some(len) => f.size == len
-          None => true
-        }
-        let path_ok = match file_path {
-          Some(p) => strip_slash(f.path) == strip_slash(p)
-          None => true
-        }
-        if f.key.to_string() == id && size_ok && path_ok && @common.is_video(f.path) {
-          hit = Some(f)
-          break
+        if strip_slash(f.path) == want {
+          same_path = same_path + 1
+          let size_ok = match byte_length {
+            Some(len) => f.size == len
+            None => true
+          }
+          if f.key.to_string() == id && size_ok && @common.is_video(f.path) {
+            hit = Some(f)
+          }
         }
       }
-      hit
+      if same_path == 1 {
+        hit
+      } else {
+        None
+      }
     }
     Exact(_) => None
     Episode(h) => @common.select_file(files, plus_one(h.file_idx_hint), h.season, Some(h.episode))
@@ -489,6 +494,21 @@ fn from_account(
 }
 
 ///|
+/// True when `info` has exactly one selected file, with id `key`, and
+/// exactly one link (so that link is that file's).
+fn only_selected(info : Json, key : Int) -> Bool {
+  let mut picked = 0
+  let mut id = -1
+  for f in @common.get_arr(info, "files") {
+    if @common.get_num(f, "selected") == Some(1.0) {
+      picked = picked + 1
+      id = @common.get_num(f, "id").unwrap_or(-1.0).to_int()
+    }
+  }
+  picked == 1 && id == key && @common.get_arr(info, "links").length() == 1
+}
+
+///|
 fn unrestrict(link : String, chosen : @common.TorrentFile) -> Result[ResolvedFile, DebridError] {
   let un = match rd(POST, "/unrestrict/link", UNRESTRICT, form=[("link", link)]) {
     Ok(j) => j
@@ -538,6 +558,11 @@ fn resolve_added(id : String, selector : FileSelector) -> Result[ResolvedFile, D
   let link = match (@common.get_str(ready, "status"), link) {
     (Some("downloaded"), Some(l)) => l
     _ => return Err(NotCached)
+  }
+  // An exact selection only plays when the record's one selected file is
+  // the chosen one and it has exactly one link.
+  if selector is Exact(_) && !only_selected(ready, chosen.key) {
+    return Err(NoMatchingFile)
   }
   unrestrict(link, chosen)
 }

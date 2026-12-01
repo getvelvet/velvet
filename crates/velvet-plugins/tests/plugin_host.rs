@@ -825,11 +825,14 @@ fn realdebrid_mock() -> MockTransport {
                 }
             }
             ("GET", "/torrents/info/TID1") => {
+                // After selectFiles, the chosen file is the selected one.
+                let chosen = selected.lock().unwrap().as_deref().and_then(|b| b.strip_prefix("files=")).map(str::to_string);
+                let sel = |id: &str| u8::from(chosen.as_deref() == Some(id));
                 let files = json!([
-                    {"id": 1, "path": "/The.Matrix.1999/Sample/sample.mkv", "bytes": 80_000_000u64, "selected": 0},
-                    {"id": 2, "path": "/The.Matrix.1999/The.Matrix.1999.2160p.UHD.BluRay.mkv", "bytes": 35_000_000_000u64, "selected": 0},
-                    {"id": 3, "path": "/The.Matrix.1999/The.Matrix.1999.1080p.mkv", "bytes": 9_000_000_000u64, "selected": 0},
-                    {"id": 4, "path": "/The.Matrix.1999/readme.nfo", "bytes": 900u64, "selected": 0}
+                    {"id": 1, "path": "/The.Matrix.1999/Sample/sample.mkv", "bytes": 80_000_000u64, "selected": sel("1")},
+                    {"id": 2, "path": "/The.Matrix.1999/The.Matrix.1999.2160p.UHD.BluRay.mkv", "bytes": 35_000_000_000u64, "selected": sel("2")},
+                    {"id": 3, "path": "/The.Matrix.1999/The.Matrix.1999.1080p.mkv", "bytes": 9_000_000_000u64, "selected": sel("3")},
+                    {"id": 4, "path": "/The.Matrix.1999/readme.nfo", "bytes": 900u64, "selected": sel("4")}
                 ]);
                 match selected.lock().unwrap().as_deref() {
                     None => Reply::json(json!({"id": "TID1", "status": "waiting_files_selection", "files": files, "links": []})),
