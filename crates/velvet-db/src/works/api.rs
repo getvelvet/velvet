@@ -96,55 +96,57 @@ impl VelvetDb {
         validate_work(work)?;
         ensure!(work.work_id > 0, "update_work needs a work_id");
         let conn = self.lock_conn().await?;
-        let Some(stored) = fetch_work(&conn, work.work_id).await? else {
-            return Ok(false);
-        };
-        if work.canonical_title != stored.canonical_title {
-            validate_title_length(&work.canonical_title)?;
-        }
-        let mut record = work.clone();
-        // A sort title still derived from the old canonical title follows a
-        // rename; a custom one is kept (normalized).
-        if normalize_title(&record.sort_title) == sort_title_for(&stored.canonical_title) {
-            record.sort_title.clear();
-        }
-        record.sort_title = normalized_sort_title(&record);
-        // Franchise membership edges must stay valid across a kind change.
-        if stored.entity_kind != record.entity_kind {
-            let id = record.work_id.to_string();
-            if stored.entity_kind == EntityKind::Franchise {
-                let members = edges_conn(
-                    &conn,
-                    Side::Dst,
-                    EdgeNodeKind::Work,
-                    std::slice::from_ref(&id),
-                    &[EdgeKind::PartOfFranchise],
-                )
-                .await?;
-                ensure!(
-                    members.is_empty(),
-                    "work {id} still has franchise members; detach them before changing its kind"
-                );
-            }
-            if record.entity_kind == EntityKind::Franchise {
-                let parents = edges_conn(
-                    &conn,
-                    Side::Src,
-                    EdgeNodeKind::Work,
-                    std::slice::from_ref(&id),
-                    &[EdgeKind::PartOfFranchise],
-                )
-                .await?;
-                ensure!(
-                    parents.is_empty(),
-                    "work {id} is part of a franchise and cannot become one"
-                );
-            }
-        }
         let legacy_key = read(&self.cache.works)
             .key_of(work.work_id)
             .map(str::to_string);
+        // Every check reads the stored row inside the write transaction, so
+        // no other connection can change it between check and write.
         self.in_write_tx(&conn, "update work", async {
+            let Some(stored) = fetch_work(&conn, work.work_id).await? else {
+                return Ok((false, PendingIndex::default()));
+            };
+            if work.canonical_title != stored.canonical_title {
+                validate_title_length(&work.canonical_title)?;
+            }
+            let mut record = work.clone();
+            // A sort title still derived from the old canonical title follows a
+            // rename; a custom one is kept (normalized).
+            if normalize_title(&record.sort_title) == sort_title_for(&stored.canonical_title) {
+                record.sort_title.clear();
+            }
+            record.sort_title = normalized_sort_title(&record);
+            // Franchise membership edges must stay valid across a kind change.
+            if stored.entity_kind != record.entity_kind {
+                let id = record.work_id.to_string();
+                if stored.entity_kind == EntityKind::Franchise {
+                    let members = edges_conn(
+                        &conn,
+                        Side::Dst,
+                        EdgeNodeKind::Work,
+                        std::slice::from_ref(&id),
+                        &[EdgeKind::PartOfFranchise],
+                    )
+                    .await?;
+                    ensure!(
+                        members.is_empty(),
+                        "work {id} still has franchise members; detach them before changing its kind"
+                    );
+                }
+                if record.entity_kind == EntityKind::Franchise {
+                    let parents = edges_conn(
+                        &conn,
+                        Side::Src,
+                        EdgeNodeKind::Work,
+                        std::slice::from_ref(&id),
+                        &[EdgeKind::PartOfFranchise],
+                    )
+                    .await?;
+                    ensure!(
+                        parents.is_empty(),
+                        "work {id} is part of a franchise and cannot become one"
+                    );
+                }
+            }
             let params = work_params(Some(record.work_id), &record, &now_ts())?;
             let changed = conn
                 .execute(
@@ -190,15 +192,34 @@ impl VelvetDb {
         }
         self.in_write_tx(&conn, "delete work", async {
             let id = work_id.to_string();
+            // Two indexed deletes (PK prefix, then the dst index) instead of a
+            // cross-column OR that could fall back to a scan.
             conn.execute(
-                "DELETE FROM entity_edges WHERE (src_kind = 'work' AND src_id = ?1) OR (dst_kind = 'work' AND dst_id = ?1)",
+                "DELETE FROM entity_edges WHERE src_kind = 'work' AND src_id = ?1",
+                (id.clone(),),
+            )
+            .await?;
+            conn.execute(
+                "DELETE FROM entity_edges WHERE dst_kind = 'work' AND dst_id = ?1",
                 (id,),
             )
             .await?;
-            for table in ["entity_aliases", "work_titles", "work_title_tokens", "work_tags", "watch_receipts"] {
-                conn.execute(&format!("DELETE FROM {table} WHERE work_id = ?1"), (work_id,)).await?;
+            for table in [
+                "entity_aliases",
+                "work_titles",
+                "work_title_tokens",
+                "work_tags",
+                "watch_receipts",
+            ] {
+                conn.execute(
+                    &format!("DELETE FROM {table} WHERE work_id = ?1"),
+                    (work_id,),
+                )
+                .await?;
             }
-            let deleted = conn.execute("DELETE FROM works WHERE work_id = ?1", (work_id,)).await?;
+            let deleted = conn
+                .execute("DELETE FROM works WHERE work_id = ?1", (work_id,))
+                .await?;
             let mut pending = PendingIndex::default();
             pending.removed.push(work_id);
             Ok((deleted > 0, pending))
@@ -544,47 +565,59 @@ impl VelvetDb {
         // work_id -> (tier, ranking length, matched title, title kind)
         let mut ranked: HashMap<i64, (MatchTier, usize, String, Option<TitleKind>)> =
             HashMap::new();
-        // Tier A: whole-title prefixes of any title (canonical or alternative),
-        // probing the full and the article-stripped query. SQL ranks distinct
-        // works by the final key — matched length (an exact match is the
-        // shortest possible), sort title, id — so `LIMIT` never changes the
-        // winner; merging two top-N lists by the same key stays exact.
-        let mut best_len: HashMap<i64, i64> = HashMap::new();
-        // Full titles are probed with the full query, stripped titles with the
-        // stripped query: exactly the acceptance rule verified below, so no
-        // SQL slot is ever spent on a candidate Rust would reject.
-        let probes = [
-            whole_title_token(TitleForm::Full, &q_norm),
-            whole_title_token(TitleForm::Stripped, &q_sort),
-        ];
-        for probe in &probes {
-            let Some(upper) = prefix_successor(probe) else {
-                continue;
-            };
-            let mut rows = conn
-                .prepare_cached(
-                    "SELECT t.work_id, MIN(length(t.token)) AS len, MIN(w.sort_title) AS st \
-                     FROM work_title_tokens t JOIN works w ON w.work_id = t.work_id \
-                     WHERE t.token >= ?1 AND t.token < ?2 AND (?3 IS NULL OR w.domain = ?3) \
-                     GROUP BY t.work_id ORDER BY len, st, t.work_id LIMIT ?4",
-                )
-                .await?
-                .query(vec![
-                    text(probe.clone()),
-                    text(upper),
-                    domain_param.clone(),
-                    int(want),
-                ])
-                .await?;
-            while let Some(row) = rows.next().await? {
-                let (id, len) = (col_i64(&row, 0)?, col_i64(&row, 1)?);
-                best_len
-                    .entry(id)
-                    .and_modify(|l| *l = (*l).min(len))
-                    .or_insert(len);
+        // Tier A: whole-title prefixes. A title has two forms (full and
+        // article-stripped) and so does the query; every (title form, query
+        // form) pair is one probe, so "A-Team" finds "The A-Team" and
+        // "The A-Team" finds "A-Team". A pair's key is (not exact, matched
+        // length); a work's key is its best pair. Within one probe an exact
+        // match is the shortest possible token, so each probe's SQL order is
+        // that key, and merging per-probe top-N lists by it is exact.
+        let mut qforms = vec![q_norm.clone()];
+        if q_sort != q_norm {
+            qforms.push(q_sort.clone());
+        }
+        // work_id -> (best (not exact, token length) key, sort title)
+        let mut best_key: HashMap<i64, (TitleKey, String)> = HashMap::new();
+        for form in [TitleForm::Full, TitleForm::Stripped] {
+            for q in &qforms {
+                let probe = whole_title_token(form, q);
+                let Some(upper) = prefix_successor(&probe) else {
+                    continue;
+                };
+                let probe_len = probe.chars().count() as i64;
+                let mut rows = conn
+                    .prepare_cached(
+                        "SELECT t.work_id, MIN(length(t.token)) AS len, MIN(w.sort_title) AS st \
+                         FROM work_title_tokens t JOIN works w ON w.work_id = t.work_id \
+                         WHERE t.token >= ?1 AND t.token < ?2 AND (?3 IS NULL OR w.domain = ?3) \
+                         GROUP BY t.work_id ORDER BY len, st, t.work_id LIMIT ?4",
+                    )
+                    .await?
+                    .query(vec![
+                        text(probe.clone()),
+                        text(upper),
+                        domain_param.clone(),
+                        int(want),
+                    ])
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    let (id, len, st) = (col_i64(&row, 0)?, col_i64(&row, 1)?, col_text(&row, 2)?);
+                    let key = (len != probe_len, len);
+                    best_key
+                        .entry(id)
+                        .and_modify(|cur| {
+                            if key < cur.0 {
+                                cur.0 = key;
+                            }
+                        })
+                        .or_insert((key, st));
+                }
             }
         }
-        let prefix_ids: Vec<i64> = best_len.keys().copied().collect();
+        let mut merged: Vec<(i64, (TitleKey, String))> = best_key.into_iter().collect();
+        merged.sort_by(|a, b| (&a.1.0, &a.1.1, a.0).cmp(&(&b.1.0, &b.1.1, b.0)));
+        merged.truncate(want as usize);
+        let prefix_ids: Vec<i64> = merged.into_iter().map(|(id, _)| id).collect();
         if !prefix_ids.is_empty() {
             let works = fetch_works(&conn, &prefix_ids).await?;
             let titles = fetch_titles(&conn, &prefix_ids).await?;
@@ -596,34 +629,28 @@ impl VelvetDb {
                         .chain(titles.get(id).into_iter().flatten().map(|t| {
                             (t.norm_title.as_str(), t.title.as_str(), Some(t.title_kind))
                         }));
-                let mut best: Option<(MatchTier, usize, u8, String, Option<TitleKind>)> = None;
+                // Same pairs, same key as the SQL probes.
+                let mut best: Option<TitleMatch> = None;
                 for (norm, title, kind) in candidates {
-                    let stripped = strip_article(norm);
-                    let tier = if norm == q_norm || stripped == q_sort {
-                        MatchTier::Exact
-                    } else if norm.starts_with(q_norm.as_str())
-                        || stripped.starts_with(q_sort.as_str())
-                    {
-                        MatchTier::Prefix
-                    } else {
-                        continue;
-                    };
-                    // Ranking length: the shortest form of this title that matched.
-                    let len = [(norm, q_norm.as_str()), (stripped, q_sort.as_str())]
-                        .into_iter()
-                        .filter(|(form, q)| form.starts_with(q))
-                        .map(|(form, _)| form.chars().count())
-                        .min()
-                        .unwrap_or(usize::MAX);
-                    let cand = (tier, len, u8::from(kind.is_some()), title.to_string(), kind);
-                    if best
-                        .as_ref()
-                        .is_none_or(|b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2))
-                    {
-                        best = Some(cand);
+                    for form in [norm, strip_article(norm)] {
+                        for q in &qforms {
+                            if !form.starts_with(q.as_str()) {
+                                continue;
+                            }
+                            let key = (form != q.as_str(), form.chars().count());
+                            let cand = (key, u8::from(kind.is_some()), title.to_string(), kind);
+                            if best.as_ref().is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                                best = Some(cand);
+                            }
+                        }
                     }
                 }
-                if let Some((tier, len, _, title, kind)) = best {
+                if let Some(((not_exact, len), _, title, kind)) = best {
+                    let tier = if not_exact {
+                        MatchTier::Prefix
+                    } else {
+                        MatchTier::Exact
+                    };
                     ranked.insert(*id, (tier, len, title, kind));
                 }
             }
@@ -1339,6 +1366,14 @@ impl VelvetDb {
     }
 }
 
+/// Tier-A ranking key of a (title form, query form) pair: (not exact,
+/// matched length). An exact match is the shortest token its probe admits.
+type TitleKey = (bool, i64);
+
+/// Best verified tier-A match of one work: key (not exact, length in
+/// chars), canonical-before-alternative flag, title, and title kind.
+type TitleMatch = ((bool, usize), u8, String, Option<TitleKind>);
+
 /// A unit position in a work's own numbering: season (`None` for
 /// work-relative numbering) and unit.
 type UnitPos = (Option<u16>, u32);
@@ -1704,6 +1739,34 @@ async fn word_matches(
 
 /// Rebuild the search tokens of one work from its canonical title and
 /// every `work_titles` row.
+/// Recompute the stored `norm_title` of every title of one work (used when
+/// the tokenizer version, which also covers normalization, changes).
+pub(super) async fn renormalize_titles(conn: &Connection, work_id: i64) -> Result<()> {
+    let mut stale = Vec::new();
+    let mut rows = conn
+        .query(
+            "SELECT title_kind, title, norm_title FROM work_titles WHERE work_id = ?1",
+            (work_id,),
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        let (kind, title, norm) = (col_text(&row, 0)?, col_text(&row, 1)?, col_text(&row, 2)?);
+        let fresh = normalize_title(&title);
+        if fresh != norm {
+            stale.push((kind, title, fresh));
+        }
+    }
+    drop(rows);
+    for (kind, title, fresh) in stale {
+        conn.execute(
+            "UPDATE work_titles SET norm_title = ?4 WHERE work_id = ?1 AND title_kind = ?2 AND title = ?3",
+            (work_id, kind, title, fresh),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn reindex_tokens(conn: &Connection, work_id: i64) -> Result<()> {
     conn.prepare_cached("DELETE FROM work_title_tokens WHERE work_id = ?1")
         .await?

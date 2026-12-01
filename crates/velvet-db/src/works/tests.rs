@@ -3223,15 +3223,20 @@ async fn a_complete_capped_spine_is_not_reported_as_truncated() {
 #[tokio::test]
 async fn full_and_stripped_title_forms_never_steal_each_others_slots() {
     let (db, path) = open("title-forms").await;
-    let _a_man = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "A Man", None).await;
+    let a_man = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "A Man", None).await;
     let arrival = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Arrival", None).await;
+    // "The A" strips to "a", which prefixes the full titles "a man" and
+    // "arrival": every limit agrees on the same ranked list (shorter first).
+    let full = db.search_works("The A", None, 10).await.unwrap();
+    let ranked: Vec<(i64, MatchTier)> = full.iter().map(|h| (h.work.work_id, h.tier)).collect();
+    assert_eq!(
+        ranked,
+        [(a_man, MatchTier::Prefix), (arrival, MatchTier::Prefix)]
+    );
     for limit in [1, 2] {
         let hits = db.search_works("The A", None, limit).await.unwrap();
-        assert_eq!(
-            hits.first().map(|h| (h.work.work_id, h.tier)),
-            Some((arrival, MatchTier::Prefix)),
-            "limit {limit}"
-        );
+        let got: Vec<(i64, MatchTier)> = hits.iter().map(|h| (h.work.work_id, h.tier)).collect();
+        assert_eq!(got, ranked[..limit], "limit {limit}");
     }
     // Two maximal titles that differ only in their final byte stay distinct.
     let stem = "x".repeat(MAX_TITLE_BYTES - 1);
@@ -3403,5 +3408,223 @@ async fn existing_long_titles_stay_editable_and_legacy_titles_are_never_blank() 
     let mut year_only = legacy.clone();
     year_only.year = Some(2021);
     assert!(db.update_work(&year_only).await.unwrap());
+    cleanup(&path);
+}
+
+// ---------------------------------------------------------------------------
+// Gemini 4 Neon implementation-review regressions (via the Governor)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_empty_episode_hint_resolves_exactly_like_no_hint() {
+    let (db, path) = open("empty-hint").await;
+    let show = new_work(
+        &db,
+        EntityKind::Series,
+        WorkDomain::Anime,
+        "Whole Show",
+        None,
+    )
+    .await;
+    let cour1 = new_work(&db, EntityKind::Cour, WorkDomain::Anime, "Cour 1", Some(12)).await;
+    let cour2 = new_work(&db, EntityKind::Cour, WorkDomain::Anime, "Cour 2", Some(12)).await;
+    db.upsert_alias(&EntityAlias::new("tmdb", "tv", "31", show))
+        .await
+        .unwrap();
+    for (work, start) in [(cour1, 1), (cour2, 13)] {
+        let mut a = EntityAlias::new("tmdb", "tv", "31", work);
+        a.span = Some(AliasSpan {
+            season: Some(1),
+            ep_start: Some(start),
+            ep_end: Some(start + 11),
+            work_ep_start: None,
+        });
+        db.upsert_alias(&a).await.unwrap();
+        let mut only_spans = EntityAlias::new("anilist", "anime", "32", work);
+        only_spans.span = a.span;
+        db.upsert_alias(&only_spans).await.unwrap();
+    }
+    for (ns, kind, ext) in [("tmdb", "tv", "31"), ("anilist", "anime", "32")] {
+        let none = db.resolve_work(ns, kind, ext, None).await.unwrap();
+        let empty = db
+            .resolve_work(ns, kind, ext, Some(EpisodeHint::default()))
+            .await
+            .unwrap();
+        assert_eq!(none, empty, "{ns}");
+    }
+    assert_eq!(
+        db.resolve_work_id("tmdb", "tv", "31", Some(EpisodeHint::new(None, None)))
+            .await
+            .unwrap(),
+        Some(show)
+    );
+    assert!(matches!(
+        db.resolve_work("anilist", "anime", "32", Some(EpisodeHint::default()))
+            .await
+            .unwrap(),
+        Resolution::Ambiguous(_)
+    ));
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn articles_match_across_title_and_query_forms() {
+    let (db, path) = open("article-forms").await;
+    let the_a_team = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "The A-Team",
+        None,
+    )
+    .await;
+    let _team_america = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "Team America",
+        None,
+    )
+    .await;
+    let hit = &db.search_works("A-Team", None, 1).await.unwrap()[0];
+    assert_eq!((hit.work.work_id, hit.tier), (the_a_team, MatchTier::Exact));
+
+    let (db2, path2) = open("article-forms-2").await;
+    let a_team = new_work(&db2, EntityKind::Movie, WorkDomain::Movie, "A-Team", None).await;
+    let _returns = new_work(
+        &db2,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "The A-Team Returns",
+        None,
+    )
+    .await;
+    let hit = &db2.search_works("The A-Team", None, 1).await.unwrap()[0];
+    assert_eq!((hit.work.work_id, hit.tier), (a_team, MatchTier::Exact));
+
+    // Double articles: an exact match outranks a shorter prefix of a more
+    // aggressively stripped query, at every limit.
+    let (db3, path3) = open("article-forms-3").await;
+    let exact = new_work(
+        &db3,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "The A Team",
+        None,
+    )
+    .await;
+    let _teams = new_work(&db3, EntityKind::Movie, WorkDomain::Movie, "Teams", None).await;
+    for limit in [1, 2] {
+        let hit = &db3.search_works("A Team", None, limit).await.unwrap()[0];
+        assert_eq!(
+            (hit.work.work_id, hit.tier),
+            (exact, MatchTier::Exact),
+            "limit {limit}"
+        );
+    }
+    cleanup(&path);
+    cleanup(&path2);
+    cleanup(&path3);
+}
+
+#[tokio::test]
+async fn tokenizer_upgrades_renormalize_stored_title_keys() {
+    let (db, path) = open("renormalize").await;
+    let w = new_work(
+        &db,
+        EntityKind::Series,
+        WorkDomain::Anime,
+        "Placeholder",
+        None,
+    )
+    .await;
+    db.upsert_work_titles(
+        w,
+        &[WorkTitle {
+            work_id: 0,
+            title_kind: TitleKind::Romaji,
+            lang: None,
+            title: "Shingeki no Kyōjin".into(),
+            norm_title: String::new(),
+        }],
+    )
+    .await
+    .unwrap();
+    {
+        // A key normalized by an older tokenizer, under an older version stamp.
+        let conn = db.conn.lock().await;
+        conn.execute(
+            "UPDATE work_titles SET norm_title = 'stale key' WHERE work_id = ?1",
+            (w,),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "UPDATE brain_kv SET value = '0' WHERE key = 'works.tokenizer_version'",
+            (),
+        )
+        .await
+        .unwrap();
+    }
+    drop(db);
+    let db = VelvetDb::open(&path).await.unwrap();
+    assert_eq!(
+        db.work_titles(w).await.unwrap()[0].norm_title,
+        "shingeki no kyojin"
+    );
+    assert_eq!(
+        db.works_by_normalized_title("Shingeki no Kyojin")
+            .await
+            .unwrap(),
+        vec![w]
+    );
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn blank_titles_from_earlier_builds_are_repaired_on_open() {
+    let (db, path) = open("blank-repair").await;
+    db.upsert_watch_progress(&film("movie:808", 10.0, 1))
+        .await
+        .unwrap();
+    let w = legacy_work(&db, "movie:808").await;
+    {
+        let conn = db.conn.lock().await;
+        conn.execute(
+            "UPDATE works SET canonical_title = '   ' WHERE work_id = ?1",
+            (w,),
+        )
+        .await
+        .unwrap();
+    }
+    drop(db);
+    let db = VelvetDb::open(&path).await.unwrap();
+    let repaired = db.get_work(w).await.unwrap().unwrap();
+    assert_eq!(repaired.canonical_title, "movie:808");
+    assert_eq!(
+        db.search_works("movie 808", None, 1).await.unwrap()[0]
+            .work
+            .work_id,
+        w
+    );
+    let mut year_only = repaired;
+    year_only.year = Some(1999);
+    assert!(db.update_work(&year_only).await.unwrap());
+    // A whitespace-only media id and title still yield a printable title.
+    let mut ghost = film("   ", 10.0, 2);
+    ghost.title = "   ".into();
+    db.upsert_watch_progress(&ghost).await.unwrap();
+    let ghost_work = read(&db.cache.works)
+        .get("   ")
+        .expect("legacy work")
+        .work_id;
+    assert_eq!(
+        db.get_work(ghost_work)
+            .await
+            .unwrap()
+            .unwrap()
+            .canonical_title,
+        format!("work {ghost_work}")
+    );
     cleanup(&path);
 }

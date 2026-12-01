@@ -1316,10 +1316,10 @@ async fn create_legacy_works(
                 .trim()
                 .to_string()
         };
-        let title = match bounded(&ev.title) {
-            t if t.is_empty() => bounded(&key),
-            t => t,
-        };
+        let title = [bounded(&ev.title), bounded(&key)]
+            .into_iter()
+            .find(|t| !t.is_empty())
+            .unwrap_or_else(|| format!("work {work_id}"));
         let mut record = WorkRecord::new(entity_kind, domain, title);
         record.sort_title = sort_title_for(&record.canonical_title);
         work_rows.push(work_params(Some(work_id), &record, &now)?);
@@ -1647,14 +1647,60 @@ impl VelvetDb {
         // tokens under a current version stamp.
         ensure_tokenizer_version(&conn).await?;
         let index = load_index(&conn).await?;
+        repair_blank_titles(&conn, &index).await?;
         *write(&self.cache.works) = index;
         reconcile_conn(&conn, &self.cache).await
     }
 }
 
+/// Give every work with a blank canonical title (only ever produced by
+/// earlier builds) a printable one — its legacy title key, else
+/// `work <id>` — and rebuild its tokens, so it is searchable and editable.
+async fn repair_blank_titles(conn: &Connection, index: &WorkIndex) -> Result<()> {
+    let mut blank = Vec::new();
+    let mut rows = conn
+        .query(
+            "SELECT work_id FROM works WHERE trim(canonical_title) = ''",
+            (),
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        blank.push(col_i64(&row, 0)?);
+    }
+    drop(rows);
+    if blank.is_empty() {
+        return Ok(());
+    }
+    conn.execute("BEGIN IMMEDIATE", ())
+        .await
+        .context("failed to begin title repair")?;
+    let result: Result<()> = async {
+        for work_id in blank {
+            let key = index.key_of(work_id).map(str::trim).filter(|k| !k.is_empty());
+            let title = key.map_or_else(|| format!("work {work_id}"), |k| text::clamp_bytes(k, MAX_TITLE_BYTES).to_string());
+            conn.execute(
+                "UPDATE works SET canonical_title = ?2, sort_title = ?3, updated_at = ?4 WHERE work_id = ?1",
+                (work_id, title.clone(), sort_title_for(&title), now_ts()),
+            )
+            .await?;
+            api::reindex_tokens(conn, work_id).await?;
+            tracing::warn!(work_id, %title, "repaired a blank canonical title");
+        }
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => commit_or_rollback(conn, "failed to commit title repair").await,
+        Err(err) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(err)
+        }
+    }
+}
+
 /// Version of `text::title_tokens` / `normalize_title`. Bump it whenever
 /// tokenization changes: the next open rebuilds every work's tokens.
-pub(crate) const TOKENIZER_VERSION: &str = "4";
+pub(crate) const TOKENIZER_VERSION: &str = "5";
 const TOKENIZER_KEY: &str = "works.tokenizer_version";
 
 /// Make the stored tokenizer version current, rebuilding every work's
@@ -1691,6 +1737,7 @@ async fn ensure_tokenizer_version(conn: &Connection) -> Result<()> {
         if !ids.is_empty() {
             tracing::info!(works = ids.len(), from = ?stored, to = TOKENIZER_VERSION, "rebuilding title search tokens");
             for id in ids {
+                api::renormalize_titles(conn, id).await?;
                 api::reindex_tokens(conn, id).await?;
             }
         }
@@ -2275,7 +2322,7 @@ fn alias_rank(a: &EntityAlias, hint: Option<EpisodeHint>) -> AliasRank {
         (false, true) | (true, false) => 1,
     };
     let width = a.span.map_or(u64::MAX, |s| match (s.ep_start, s.ep_end) {
-        (Some(start), Some(end)) => u64::from(end - start),
+        (Some(start), Some(end)) => u64::from(end.saturating_sub(start)),
         _ => u64::MAX - 1,
     });
     (
@@ -2314,6 +2361,9 @@ pub(crate) fn choose_alias(
     mut candidates: Vec<EntityAlias>,
     hint: Option<EpisodeHint>,
 ) -> Resolution {
+    // An empty hint (no season, no episode) carries no information: it must
+    // resolve exactly like no hint at all.
+    let hint = hint.filter(|h| h.season.is_some() || h.episode.is_some());
     if let Some(h) = hint {
         candidates.retain(|a| a.span.is_none_or(|s| s.covers(h.season, h.episode)));
     }

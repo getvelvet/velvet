@@ -25,6 +25,8 @@ Nothing the TV or Web Remote calls changed. Every existing endpoint, JSON contra
 2. Ranking order is state first, then user decisions over automated ones, then a covering span over a whole-show alias (whole-show wins when there's no hint), then confidence, narrower span, and lowest id.
 3. Equally supported aliases of different works come back as `Resolution::Ambiguous`. So do several cour-only matches with no hint. Velvet never guesses an identity.
 
+An empty `EpisodeHint` (no season, no episode) resolves exactly like no hint.
+
 `ResolvedWork.relative_unit` translates a provider episode into the work's own numbering:
 - TMDb S1E30 inside a span starting at 25 is cour episode 6.
 - When one work spans several provider seasons, each season's span carries `work_ep_start`, so TMDb S2E1 can map to work episode 13.
@@ -69,7 +71,7 @@ Aliases with provenance `user` are sticky: an automated import never overwrites 
 Turso 0.8 has no FTS5 in this workspace's configuration. A test asserts that, so the design gets revisited if it ever changes. Search runs on `work_title_tokens` instead:
 
 - **Folding:** titles fold diacritics (romaji macrons included) and full-width forms to ASCII, lowercase, drop apostrophes, and treat other punctuation as spaces.
-- **Tokens:** every word becomes a token. Each title also gets two *whole-title* tokens: one marker plus the complete normalized title, and a second marker plus the article-stripped title. They are never truncated, and titles are bounded at 1,024 bytes on write, so distinct titles never share a token. The full query probes only full titles and the stripped query only stripped titles, which is exactly the acceptance rule. That gives canonical and alternative titles the same exact/prefix tier, independent of custom sort titles.
+- **Tokens:** every word becomes a token. Each title also gets two *whole-title* tokens: one marker plus the complete normalized title, and a second marker plus the article-stripped title. They are never truncated, and titles are bounded at 1,024 bytes on write, so distinct titles never share a token. Both query forms (full and article-stripped) probe both title forms. So "A-Team" finds "The A-Team", and "The A-Team" finds "A-Team". Each work ranks by its best (exact-first, then shorter) pair. That is exactly what SQL orders each probe by, so merging the probes' top-N lists is exact. That gives canonical and alternative titles the same exact/prefix tier, independent of custom sort titles.
 - **Word tokens:** Every suffix of each CJK run does too, so `巨人` finds `進撃の巨人`. A compact form with no spaces is added as well, so `rezero` finds `Re:Zero`.
 - **Ranking:** exact title matches first, then whole-title prefixes, then word matches.
   - Each tier ranks *distinct works* inside SQL, so one work's many titles never crowd out another work.
@@ -79,7 +81,7 @@ On 5,000 works with 4 titles each, release p50 is ≈0.4 ms and p95 ≈1.2 ms. T
 
 `works.tokenizer_version` in `brain_kv` records the tokenizer. It is checked before reconcile on every open. Bumping `TOKENIZER_VERSION`, or finding the stamp missing on a database that already has works (an interrupted upgrade), rebuilds every work's tokens in one transaction.
 
-Titles are bounded at 1,024 bytes when written: on create, or when an update changes the canonical title. Longer titles stored earlier stay editable. Legacy-derived titles are trimmed and clamped, and fall back to their title key when nothing printable is left.
+Titles are bounded at 1,024 bytes when written: on create, or when an update changes the canonical title. Longer titles stored earlier stay editable. Legacy-derived titles are trimmed and clamped, and fall back to their title key — or `work <id>` — when nothing printable is left. Blank titles written by earlier builds are repaired on open.
 
 ## Franchise spines and next units
 
