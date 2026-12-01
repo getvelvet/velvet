@@ -12,7 +12,7 @@ use velvet_proto::{
 };
 
 use super::text::{
-    self, prefix_successor, query_terms, strip_article, title_tokens, whole_title_token,
+    self, TitleForm, prefix_successor, query_terms, strip_article, title_tokens, whole_title_token,
 };
 use super::*;
 use crate::{canonical_history_key, read};
@@ -428,8 +428,8 @@ impl VelvetDb {
     pub async fn upsert_work_titles(&self, work_id: i64, titles: &[WorkTitle]) -> Result<u64> {
         for t in titles {
             ensure!(
-                !t.title.trim().is_empty() && t.title.len() <= 1024,
-                "titles must be 1-1024 bytes"
+                !t.title.trim().is_empty() && t.title.len() <= MAX_TITLE_BYTES,
+                "titles must be 1-{MAX_TITLE_BYTES} bytes"
             );
         }
         let conn = self.lock_conn().await?;
@@ -546,10 +546,13 @@ impl VelvetDb {
         // shortest possible), sort title, id — so `LIMIT` never changes the
         // winner; merging two top-N lists by the same key stays exact.
         let mut best_len: HashMap<i64, i64> = HashMap::new();
-        let mut probes = vec![whole_title_token(&q_norm)];
-        if q_sort != q_norm {
-            probes.push(whole_title_token(&q_sort));
-        }
+        // Full titles are probed with the full query, stripped titles with the
+        // stripped query: exactly the acceptance rule verified below, so no
+        // SQL slot is ever spent on a candidate Rust would reject.
+        let probes = [
+            whole_title_token(TitleForm::Full, &q_norm),
+            whole_title_token(TitleForm::Stripped, &q_sort),
+        ];
         for probe in &probes {
             let Some(upper) = prefix_successor(probe) else {
                 continue;
@@ -1524,15 +1527,26 @@ impl<'a> Block<'a> {
                 .filter(|&u| u <= n)
                 .map(|u| self.unit((None, u))),
             Numbering::Derived { .. } => {
+                let watched = self.watched(season);
                 let next_here = unit
                     .checked_add(1)
-                    .and_then(|from| Self::first_gap(&self.watched(season), from));
-                let covered = |s: Option<u16>, u: u32| self.receipts.iter().any(|r| r.covers(s, u));
-                // 1. A known (played) next unit in this season.
-                if let Some(u) = next_here
-                    && covered(season, u)
-                {
-                    return Some(self.unit((season, u)));
+                    .and_then(|from| Self::first_gap(&watched, from));
+                // 1. The earliest played-but-unwatched unit at or beyond the
+                //    gap in this season (S1E12 partial after S1E10 watched).
+                if let Some(from) = next_here {
+                    let known = self
+                        .receipts
+                        .iter()
+                        .filter(|r| r.season == season && Self::span(r).1 >= from)
+                        .filter_map(|r| {
+                            let (start, end) = Self::span(r);
+                            let u = Self::first_gap(&watched, start.max(from))?;
+                            (u <= end).then_some(u)
+                        })
+                        .min();
+                    if let Some(u) = known {
+                        return Some(self.unit((season, u)));
+                    }
                 }
                 // 2. A later season someone already started (e.g. S2E1 partial
                 //    after S1E10 watched) beats extrapolating this one.

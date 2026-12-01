@@ -1314,6 +1314,8 @@ async fn create_legacy_works(
         } else {
             ev.title.clone()
         };
+        // Legacy titles are not validated on write: bound them like native ones.
+        let title = text::clamp_bytes(&title, MAX_TITLE_BYTES).to_string();
         let mut record = WorkRecord::new(entity_kind, domain, title);
         record.sort_title = sort_title_for(&record.canonical_title);
         work_rows.push(work_params(Some(work_id), &record, &now)?);
@@ -1646,7 +1648,7 @@ impl VelvetDb {
 
 /// Version of `text::title_tokens` / `normalize_title`. Bump it whenever
 /// tokenization changes: the next open rebuilds every work's tokens.
-pub(crate) const TOKENIZER_VERSION: &str = "3";
+pub(crate) const TOKENIZER_VERSION: &str = "4";
 const TOKENIZER_KEY: &str = "works.tokenizer_version";
 
 /// Record the tokenizer version; rebuild all title tokens (one transaction)
@@ -2016,10 +2018,18 @@ fn validate_vocab(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Longest title stored (canonical or alternative), in bytes. Whole-title
+/// search tokens index complete titles, so this bounds the token size.
+pub(crate) const MAX_TITLE_BYTES: usize = 1024;
+
 fn validate_work(w: &WorkRecord) -> Result<()> {
     ensure!(
         !w.canonical_title.trim().is_empty(),
         "canonical_title must not be blank"
+    );
+    ensure!(
+        w.canonical_title.len() <= MAX_TITLE_BYTES,
+        "canonical_title must be at most {MAX_TITLE_BYTES} bytes"
     );
     ensure!(w.metadata.is_object(), "metadata must be a JSON object");
     if let Some(lang) = &w.original_lang {

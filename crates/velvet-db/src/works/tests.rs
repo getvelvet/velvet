@@ -3215,3 +3215,90 @@ async fn a_complete_capped_spine_is_not_reported_as_truncated() {
     }
     cleanup(&path);
 }
+
+// ---------------------------------------------------------------------------
+// Re-check #2 regressions (GPT-6.2 Sol, third pass)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn full_and_stripped_title_forms_never_steal_each_others_slots() {
+    let (db, path) = open("title-forms").await;
+    let _a_man = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "A Man", None).await;
+    let arrival = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Arrival", None).await;
+    for limit in [1, 2] {
+        let hits = db.search_works("The A", None, limit).await.unwrap();
+        assert_eq!(
+            hits.first().map(|h| (h.work.work_id, h.tier)),
+            Some((arrival, MatchTier::Prefix)),
+            "limit {limit}"
+        );
+    }
+    // Two maximal titles that differ only in their final byte stay distinct.
+    let stem = "x".repeat(MAX_TITLE_BYTES - 1);
+    let (ta, tb) = (format!("{stem}a"), format!("{stem}b"));
+    let host_a = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Host A", None).await;
+    let host_b = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Host B", None).await;
+    for (host, title) in [(host_a, &ta), (host_b, &tb)] {
+        db.upsert_work_titles(
+            host,
+            &[WorkTitle {
+                work_id: 0,
+                title_kind: TitleKind::Alt,
+                lang: None,
+                title: title.clone(),
+                norm_title: String::new(),
+            }],
+        )
+        .await
+        .unwrap();
+    }
+    let canon_b = new_work(&db, EntityKind::Movie, WorkDomain::Movie, &tb, None).await;
+    for limit in [1, 2, 3] {
+        let hits = db.search_works(&ta, None, limit).await.unwrap();
+        assert_eq!(
+            (hits[0].work.work_id, hits[0].tier),
+            (host_a, MatchTier::Exact),
+            "limit {limit}"
+        );
+    }
+    let hits = db.search_works(&tb, None, 1).await.unwrap();
+    assert_eq!(hits[0].tier, MatchTier::Exact);
+    assert!([host_b, canon_b].contains(&hits[0].work.work_id));
+    // Over-long canonical titles are rejected on write.
+    let too_long = WorkRecord::new(
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "y".repeat(MAX_TITLE_BYTES + 1),
+    );
+    assert!(db.create_work(&too_long).await.is_err());
+    cleanup(&path);
+}
+
+#[test]
+fn frontier_prefers_known_progress_later_in_the_current_season() {
+    let mut series = WorkRecord::new(EntityKind::Series, WorkDomain::Tv, "Show");
+    series.work_id = 1;
+    let rc = |season, start, end, percent: f32, watched| WatchReceipt {
+        season: Some(season),
+        watched,
+        ..receipt(1, UnitKind::Episode, Some((start, end)), percent, 1)
+    };
+    let receipts = HashMap::from([(
+        1,
+        vec![
+            rc(1, 1, 10, 100.0, true),
+            rc(1, 12, 12, 40.0, false),
+            rc(2, 1, 1, 30.0, false),
+        ],
+    )]);
+    let n = pick_next_unit(
+        std::slice::from_ref(&series),
+        &receipts,
+        NextUnitPolicy::Frontier,
+    )
+    .unwrap();
+    assert_eq!(
+        (n.season, n.unit, n.resume.map(|r| r.percent), n.speculative),
+        (Some(1), Some(12), Some(40.0), false)
+    );
+}

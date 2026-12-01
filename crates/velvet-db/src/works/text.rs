@@ -147,7 +147,7 @@ pub(crate) fn normalize_title(title: &str) -> String {
 }
 
 /// Cut `s` to at most `max` bytes on a char boundary.
-fn clamp_bytes(s: &str, max: usize) -> &str {
+pub(crate) fn clamp_bytes(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
     }
@@ -199,29 +199,52 @@ pub(crate) fn title_tokens(norm_title: &str, out: &mut Vec<String>) {
         out.push(clamp_bytes(&compact, MAX_TOKEN_BYTES).to_string());
     }
     if words > 0 {
-        out.push(whole_title_token(norm_title));
-        out.push(whole_title_token(strip_article(norm_title)));
+        out.push(whole_title_token(TitleForm::Full, norm_title));
+        out.push(whole_title_token(
+            TitleForm::Stripped,
+            strip_article(norm_title),
+        ));
     }
     out.sort_unstable();
     out.dedup();
 }
 
-/// Marks whole-title tokens. Normalization strips control characters, so
-/// word tokens can never start with it and the two ranges never overlap.
-pub(crate) const WHOLE_TITLE_MARK: char = '\u{1}';
+/// Which whole-title form a token carries. Each form has its own marker so
+/// a probe of one form never admits the other: the full query only matches
+/// full titles and the article-stripped query only stripped titles, which
+/// is exactly the acceptance rule `search_works` verifies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TitleForm {
+    Full,
+    Stripped,
+}
 
-/// Longest whole-title token, in bytes: long enough that distinct real
-/// titles never collide (titles are validated to ≤ 1024 bytes).
-pub(crate) const MAX_WHOLE_TITLE_BYTES: usize = 1024;
+impl TitleForm {
+    /// Normalization strips control characters, so word tokens never start
+    /// with a marker and the token ranges never overlap.
+    pub(crate) const fn mark(self) -> char {
+        match self {
+            Self::Full => '\u{1}',
+            Self::Stripped => '\u{2}',
+        }
+    }
+}
 
-/// Whole-title token: the mark plus a normalized title (each title indexes
-/// its full form and its article-stripped form). A prefix probe on it is a
-/// whole-title prefix match for canonical and alternative titles alike.
-pub(crate) fn whole_title_token(norm: &str) -> String {
+/// Is `token` a whole-title token (of either form)?
+#[cfg(test)]
+pub(crate) fn is_whole_title_token(token: &str) -> bool {
+    token.starts_with(TitleForm::Full.mark()) || token.starts_with(TitleForm::Stripped.mark())
+}
+
+/// Whole-title token: a form marker plus the complete normalized title,
+/// never truncated (titles are bounded at 1024 bytes on write), so distinct
+/// titles never share a token. A prefix probe on it is a whole-title prefix
+/// match for canonical and alternative titles alike.
+pub(crate) fn whole_title_token(form: TitleForm, norm: &str) -> String {
     let mut token = String::with_capacity(norm.len() + 1);
-    token.push(WHOLE_TITLE_MARK);
+    token.push(form.mark());
     token.push_str(norm);
-    clamp_bytes(&token, MAX_WHOLE_TITLE_BYTES).to_string()
+    token
 }
 
 /// A normalized title without a leading English article.
@@ -349,22 +372,21 @@ mod tests {
             "{t:?}"
         );
         assert!(
-            tokens("Frieren") == ["\u{1}frieren", "frieren"],
+            tokens("Frieren") == ["\u{1}frieren", "\u{2}frieren", "frieren"],
             "single word: the word plus its whole-title token, no compact duplicate"
         );
         let long = "a".repeat(2000);
         for t in tokens(&long) {
-            let cap = if t.starts_with(WHOLE_TITLE_MARK) {
-                MAX_WHOLE_TITLE_BYTES
+            if is_whole_title_token(&t) {
+                assert_eq!(t.len(), 2001, "whole-title tokens are complete");
             } else {
-                MAX_TOKEN_BYTES
-            };
-            assert!(t.len() <= cap, "{} bytes", t.len());
+                assert!(t.len() <= MAX_TOKEN_BYTES, "{} bytes", t.len());
+            }
         }
         let long_cjk = "巨".repeat(100);
         let cjk_words = tokens(&long_cjk)
             .into_iter()
-            .filter(|t| !t.starts_with(WHOLE_TITLE_MARK))
+            .filter(|t| !is_whole_title_token(t))
             .count();
         assert!(cjk_words <= MAX_CJK_SUFFIXES);
     }
