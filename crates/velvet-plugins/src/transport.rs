@@ -227,22 +227,40 @@ fn read_capped(
         let mut resp = started.await?;
         let status = resp.status().as_u16();
         let headers = response_headers(&resp);
-        // A declared length over the cap fails before any body is read.
-        if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
-            return Err(format!("response exceeds {max_bytes} bytes"));
+        // A rate-limit answer's status and headers are the signal: an
+        // oversized, broken or stalled body (read for at most a second) never
+        // erases them; it only comes back empty.
+        if matches!(status, 429 | 503) {
+            let body = match tokio::time::timeout(RATE_LIMIT_BODY_WAIT, read_body(&mut resp, max_bytes)).await {
+                Ok(Ok(body)) => body,
+                _ => Vec::new(),
+            };
+            return Ok(OutboundResponse { status, headers, body });
         }
-        // Size the buffer once from Content-Length (capped) instead of
-        // re-growing it chunk by chunk.
-        let hint = resp.content_length().map_or(0, |n| n.min(max_bytes as u64) as usize);
-        let mut body = Vec::with_capacity(hint);
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
-            if body.len() + chunk.len() > max_bytes {
-                return Err(format!("response exceeds {max_bytes} bytes"));
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = read_body(&mut resp, max_bytes).await?;
         Ok(OutboundResponse { status, headers, body })
     })
+}
+
+/// Longest a 429/503 body is read before it is dropped (its headers kept).
+const RATE_LIMIT_BODY_WAIT: Duration = Duration::from_secs(1);
+
+async fn read_body(resp: &mut reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    // A declared length over the cap fails before any body is read.
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(format!("response exceeds {max_bytes} bytes"));
+    }
+    // Size the buffer once from Content-Length (capped) instead of
+    // re-growing it chunk by chunk.
+    let hint = resp.content_length().map_or(0, |n| n.min(max_bytes as u64) as usize);
+    let mut body = Vec::with_capacity(hint);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if body.len() + chunk.len() > max_bytes {
+            return Err(format!("response exceeds {max_bytes} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn response_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
@@ -407,6 +425,8 @@ mod tests {
             "/cross" => "HTTP/1.1 302 Found\r\nlocation: http://other.example.com/x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(),
             // Claims a huge body it never sends: only a headers-only read returns.
             "/huge" => "HTTP/1.1 200 OK\r\ncontent-type: video/x-matroska\r\ncontent-length: 100000000\r\n\r\npartial".into(),
+            // A rate limit whose body is oversized and never completes.
+            "/limited" => "HTTP/1.1 503 Service Unavailable\r\nretry-after: 30\r\ncontent-length: 100000000\r\n\r\npartial".into(),
             _ => "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".into(),
         }
     }
@@ -443,6 +463,12 @@ mod tests {
         assert!(raw.headers.iter().any(|(n, v)| n == "location" && v.ends_with("/stream/movie/tt1.json")));
         // A body declared over the cap fails before it is read.
         let err = transport.send_capped(get(port, "/huge"), 1024).await.unwrap_err();
+        // A rate limit keeps its status and Retry-After whatever its body does.
+        let limited = transport.send_capped(get(port, "/limited"), 1024).await.unwrap();
+        assert_eq!((limited.status, limited.body.len()), (503, 0));
+        assert!(limited.headers.iter().any(|(n, v)| n == "retry-after" && v == "30"));
+        let uncapped = transport.send_no_redirect(get(port, "/limited")).await.unwrap();
+        assert_eq!((uncapped.status, uncapped.body.len()), (503, 0), "the same under the default cap");
         assert_eq!(err, "response exceeds 1024 bytes");
         server.abort();
     }

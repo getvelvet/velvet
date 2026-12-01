@@ -543,10 +543,12 @@ impl SubtitleService {
         Err(anyhow!("addon subtitle refused: credentials changed while it was checked"))
     }
 
-    /// Drop the cached entry for `key` (only the one with `serial`, if given).
+    /// Drop the cached entry for `key` that was checked (`serial`); a fresh
+    /// download (`None`) never evicts what another fetch published.
     fn drop_cached(&self, key: &str, serial: Option<u64>) {
+        let Some(serial) = serial else { return };
         let mut cache = self.file_cache.lock().unwrap();
-        if cache.get(key).is_some_and(|e| serial.is_none_or(|s| e.serial == s)) {
+        if cache.get(key).is_some_and(|e| e.serial == serial) {
             cache.remove(key);
         }
     }

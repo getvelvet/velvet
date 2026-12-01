@@ -95,6 +95,13 @@ impl VelvetDb {
         external_id: &str,
         hint: Option<EpisodeHint>,
     ) -> Result<Option<Resolution>> {
+        // Probe exactly the key the resolution below reads.
+        let external_id = if namespace == "imdb" {
+            external_id.trim().to_ascii_lowercase()
+        } else {
+            external_id.trim().to_string()
+        };
+        let external_id = external_id.as_str();
         let conn = self.lock_conn().await?;
         let mut rows = conn
             .prepare_cached(EXTERNAL_ALIAS_PROBE_SQL)
@@ -1788,20 +1795,9 @@ impl VelvetDb {
             n
         };
         // A rebuild deletes the work's whole token range: only when that
-        // range is bounded too (other writers may have left many rows).
-        let tokens_bounded = {
-            let mut rows = conn
-                .prepare_cached(WORK_TOKEN_PROBE_SQL)
-                .await?
-                .query((work_id, (MAX_WORK_TOKENS + 1) as i64))
-                .await?;
-            let mut n = 0usize;
-            while rows.next().await?.is_some() {
-                n += 1;
-            }
-            n <= MAX_WORK_TOKENS
-        };
-        let renormalize = |held: usize| held <= MAX_WORK_TITLES && tokens_bounded;
+        // range is bounded too (other writers may have left many rows). The
+        // probe runs once, and only when a rebuild is actually possible.
+        let mut tokens_bounded: Option<bool> = None;
         let mut changed = 0;
         let mut tokens = Vec::new();
         let mut reindex = false;
@@ -1839,8 +1835,14 @@ impl VelvetDb {
                     held += 1;
                     title_tokens(&norm, &mut tokens);
                 }
-                Some((lang, stored_norm)) if lang != t.lang || (stored_norm != norm && renormalize(held)) => {
-                    let renorm = stored_norm != norm && renormalize(held);
+                Some((lang, stored_norm))
+                    if lang != t.lang
+                        || (stored_norm != norm
+                            && held <= MAX_WORK_TITLES
+                            && tx_tokens_bounded(conn, work_id, &mut tokens_bounded).await?) =>
+                {
+                    let renorm =
+                        stored_norm != norm && held <= MAX_WORK_TITLES && tokens_bounded == Some(true);
                     let norm = if renorm { norm } else { stored_norm };
                     changed += conn
                         .prepare_cached(
@@ -2430,6 +2432,26 @@ pub(super) async fn renormalize_titles(conn: &Connection, work_id: i64) -> Resul
         .await?;
     }
     Ok(())
+}
+
+/// Whether `work_id` holds at most [`MAX_WORK_TOKENS`] token rows, probed
+/// once per transaction (`cache`).
+async fn tx_tokens_bounded(conn: &Connection, work_id: i64, cache: &mut Option<bool>) -> Result<bool> {
+    if let Some(bounded) = *cache {
+        return Ok(bounded);
+    }
+    let mut rows = conn
+        .prepare_cached(WORK_TOKEN_PROBE_SQL)
+        .await?
+        .query((work_id, (MAX_WORK_TOKENS + 1) as i64))
+        .await?;
+    let mut n = 0usize;
+    while rows.next().await?.is_some() {
+        n += 1;
+    }
+    let bounded = n <= MAX_WORK_TOKENS;
+    *cache = Some(bounded);
+    Ok(bounded)
 }
 
 pub(super) async fn reindex_tokens(conn: &Connection, work_id: i64) -> Result<()> {

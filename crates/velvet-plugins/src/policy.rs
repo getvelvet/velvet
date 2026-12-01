@@ -768,7 +768,7 @@ fn redactable_secret(secret: &str) -> bool {
         && secret.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }
 
-/// Raw secret values (at least 4 bytes, ASCII) that [`redact_encoded`]
+/// Raw secret values (at least 4 bytes, any UTF-8) that [`redact_encoded`]
 /// matches through escapes.
 pub(crate) fn secret_values(secrets: &SecretConfig) -> Vec<Vec<u8>> {
     let addon_values = crate::addons::redaction_values(&secrets.addons);
@@ -784,7 +784,7 @@ pub(crate) fn secret_values(secrets: &SecretConfig) -> Vec<Vec<u8>> {
     .chain(secrets.extra_slots.values().map(String::as_str))
     .chain(addon_values.iter().map(String::as_str))
     .map(str::trim)
-    .filter(|v| v.len() >= 4 && v.is_ascii())
+    .filter(|v| v.len() >= 4)
     .map(|v| v.as_bytes().to_vec())
     .collect();
     values.sort();
@@ -795,11 +795,34 @@ pub(crate) fn secret_values(secrets: &SecretConfig) -> Vec<Vec<u8>> {
     values
 }
 
-/// The byte an escape at `i` spells, and where the escape ends: `%XX`
-/// (either hex case), JSON `\uXXXX` of an ASCII character, the standard
-/// JSON escapes (`\/`, `\\`, `\"`, `\b`, `\f`, `\n`, `\r`, `\t`), or the
-/// byte itself.
-fn decode_at(data: &[u8], i: usize) -> (u8, usize) {
+/// One UTF-8 scalar (1..=4 bytes) an escape spells.
+#[derive(Clone, Copy)]
+struct Decoded {
+    bytes: [u8; 4],
+    len: usize,
+}
+
+impl Decoded {
+    fn byte(b: u8) -> Self {
+        Self { bytes: [b, 0, 0, 0], len: 1 }
+    }
+
+    fn scalar(c: char) -> Self {
+        let mut bytes = [0u8; 4];
+        let len = c.encode_utf8(&mut bytes).len();
+        Self { bytes, len }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// What an escape at `i` spells, and where it ends: `%XX` (either hex
+/// case), a JSON `\uXXXX` (any scalar, surrogate pairs joined; a lone
+/// surrogate is left literal), the standard JSON escapes (`\/`, `\\`,
+/// `\"`, `\b`, `\f`, `\n`, `\r`, `\t`), or the byte itself.
+fn decode_at(data: &[u8], i: usize) -> (Decoded, usize) {
     fn hex(b: u8) -> Option<u8> {
         match b {
             b'0'..=b'9' => Some(b - b'0'),
@@ -808,47 +831,60 @@ fn decode_at(data: &[u8], i: usize) -> (u8, usize) {
             _ => None,
         }
     }
+    fn hex4(data: &[u8], at: usize) -> Option<u32> {
+        let digits = data.get(at..at + 4)?;
+        digits.iter().try_fold(0u32, |acc, &b| Some((acc << 4) | hex(b)? as u32))
+    }
     match data[i] {
         b'%' if i + 2 < data.len() => match (hex(data[i + 1]), hex(data[i + 2])) {
-            (Some(h), Some(l)) => ((h << 4) | l, i + 3),
-            _ => (b'%', i + 1),
+            (Some(h), Some(l)) => (Decoded::byte((h << 4) | l), i + 3),
+            _ => (Decoded::byte(b'%'), i + 1),
         },
-        b'\\' if i + 5 < data.len() && data[i + 1] == b'u' => {
-            let mut value: u32 = 0;
-            for &b in &data[i + 2..i + 6] {
-                match hex(b) {
-                    Some(d) => value = (value << 4) | d as u32,
-                    None => return (b'\\', i + 1),
+        b'\\' if data.get(i + 1) == Some(&b'u') => {
+            let Some(unit) = hex4(data, i + 2) else { return (Decoded::byte(b'\\'), i + 1) };
+            if (0xD800..0xDC00).contains(&unit) {
+                // A high surrogate joins the low one that must follow.
+                if data.get(i + 6) == Some(&b'\\') && data.get(i + 7) == Some(&b'u')
+                    && let Some(low) = hex4(data, i + 8).filter(|low| (0xDC00..0xE000).contains(low))
+                    && let Some(c) = char::from_u32(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00))
+                {
+                    return (Decoded::scalar(c), i + 12);
                 }
+                return (Decoded::byte(b'\\'), i + 1);
             }
-            if value < 0x80 { (value as u8, i + 6) } else { (b'\\', i + 1) }
+            match char::from_u32(unit) {
+                Some(c) => (Decoded::scalar(c), i + 6),
+                None => (Decoded::byte(b'\\'), i + 1),
+            }
         }
         b'\\' if i + 1 < data.len() => match data[i + 1] {
-            b'/' => (b'/', i + 2),
-            b'\\' => (b'\\', i + 2),
-            b'"' => (b'"', i + 2),
-            b'b' => (0x08, i + 2),
-            b'f' => (0x0c, i + 2),
-            b'n' => (b'\n', i + 2),
-            b'r' => (b'\r', i + 2),
-            b't' => (b'\t', i + 2),
-            _ => (b'\\', i + 1),
+            b'/' => (Decoded::byte(b'/'), i + 2),
+            b'\\' => (Decoded::byte(b'\\'), i + 2),
+            b'"' => (Decoded::byte(b'"'), i + 2),
+            b'b' => (Decoded::byte(0x08), i + 2),
+            b'f' => (Decoded::byte(0x0c), i + 2),
+            b'n' => (Decoded::byte(b'\n'), i + 2),
+            b'r' => (Decoded::byte(b'\r'), i + 2),
+            b't' => (Decoded::byte(b'\t'), i + 2),
+            _ => (Decoded::byte(b'\\'), i + 1),
         },
-        b => (b, i + 1),
+        b => (Decoded::byte(b), i + 1),
     }
 }
 
 /// Where `secret` ends when it is spelled at `start`, through escapes.
 fn match_encoded(data: &[u8], start: usize, secret: &[u8]) -> Option<usize> {
-    let mut i = start;
-    for &want in secret {
+    let (mut i, mut j) = (start, 0);
+    while j < secret.len() {
         if i >= data.len() {
             return None;
         }
         let (got, next) = decode_at(data, i);
-        if got != want {
+        let got = got.as_slice();
+        if secret.len() - j < got.len() || &secret[j..j + got.len()] != got {
             return None;
         }
+        j += got.len();
         i = next;
     }
     Some(i)
@@ -898,8 +934,8 @@ impl SecretMatcher {
         let mut decoded = Vec::with_capacity(data.len());
         let mut i = 0;
         while i < data.len() {
-            let (byte, next) = decode_at(data, i);
-            decoded.push(byte);
+            let (scalar, next) = decode_at(data, i);
+            decoded.extend_from_slice(scalar.as_slice());
             i = next;
         }
         self.decoded.as_ref().is_some_and(|ac| ac.is_match(&decoded))
@@ -966,8 +1002,8 @@ pub(crate) fn response_last_modified(headers: &[(String, String)]) -> Option<Str
     valid_http_date(value).then(|| value.to_string())
 }
 
-/// A rate-limit answer's `Retry-After` as delta-seconds, capped at a day.
-/// An HTTP-date is not interpreted (the caller's default backoff applies).
+/// A rate-limit answer's `Retry-After`, as delta-seconds or an IMF-fixdate
+/// (see [`retry_after_at`]), capped at a day.
 pub(crate) fn retry_after_secs(headers: &[(String, String)]) -> Option<u32> {
     retry_after_at(headers, std::time::SystemTime::now())
 }
@@ -1156,6 +1192,28 @@ mod v2_tests {
         let mut echo = body.clone();
         echo.extend_from_slice(b"%73ecret-value-0199-abcdefgh");
         assert!(matcher.contains(&echo));
+    }
+
+    #[test]
+    fn unicode_escapes_spell_non_ascii_secrets_including_surrogate_pairs() {
+        let secrets = SecretConfig {
+            extra_slots: [
+                ("a".to_string(), "pässwörd-0123456789".to_string()),
+                ("b".to_string(), "key-😀-0123456789".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let values = secret_values(&secrets);
+        let matcher = SecretMatcher::new(&redaction_needles(&secrets), &values);
+        for echo in [&br#"{"p":"p\u00e4ssw\u00f6rd-0123456789"}"#[..], br#"{"k":"key-\ud83d\ude00-0123456789"}"#] {
+            assert!(matcher.contains(echo), "{}", String::from_utf8_lossy(echo));
+            let out = String::from_utf8(redact_encoded(echo.to_vec(), &values)).unwrap();
+            assert!(out.contains("[redacted]") && !out.contains("0123456789"), "{out}");
+        }
+        // A lone surrogate stays literal and matches nothing.
+        assert!(!matcher.contains(br#"key-\ud83d-0123456789"#));
     }
 
     #[test]

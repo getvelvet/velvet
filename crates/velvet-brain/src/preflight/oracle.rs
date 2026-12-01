@@ -281,10 +281,8 @@ async fn check_provider(
             .plugins
             .check_debrid_cache_with(Some(&scope), batch)
             .await;
-        // Unused prepaid requests go back to this provider's bucket.
-        let used = check.meters.iter().map(|(_, m)| m.requests).sum::<u32>();
-        permit.settle(used as f64);
-        // The upstream itself said to back off (a 429, or a 503 with
+        // Cooldowns go in before the permit refunds and wakes waiters. The
+        // upstream itself said to back off (a 429, or a 503 with
         // Retry-After), even when the check returned partial answers.
         for (id, meter) in &check.meters {
             if meter.rate_limited {
@@ -309,6 +307,9 @@ async fn check_provider(
                 }
             }
         }
+        // Unused prepaid requests go back to this provider's bucket.
+        let used = check.meters.iter().map(|(_, m)| m.requests).sum::<u32>();
+        permit.settle(used as f64);
         let (batch_found, batch_rows) = absorb(&check, now);
         found.extend(batch_found);
         rows.extend(batch_rows);

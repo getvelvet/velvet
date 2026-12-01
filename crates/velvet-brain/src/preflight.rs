@@ -974,6 +974,7 @@ impl<K: std::hash::Hash + Eq + Clone, V> Bounded<K, V> {
 
 const ATTEMPT_CAPACITY: usize = 1_024;
 const FILENAME_CAPACITY: usize = 512;
+const TMDB_NUMBERED_CAPACITY: usize = 512;
 
 pub struct PreflightService {
     prober: Prober,
@@ -985,6 +986,10 @@ pub struct PreflightService {
     by_filename: Mutex<Bounded<String, (String, i64)>>,
     probing: Mutex<HashSet<(String, i64)>>,
     last_prune: Mutex<Option<std::time::Instant>>,
+    /// Torrents a resolve found through the TMDb-numbered retry, by media,
+    /// TMDb episode and hash: their files are numbered like TMDb, so a play
+    /// of them selects the file at TMDb's coordinates (no IMDb remap).
+    tmdb_numbered: Mutex<Bounded<String, ()>>,
 }
 
 impl PreflightService {
@@ -1002,7 +1007,26 @@ impl PreflightService {
             by_filename: Mutex::new(Bounded::new(FILENAME_CAPACITY)),
             probing: Mutex::new(HashSet::new()),
             last_prune: Mutex::new(None),
+            tmdb_numbered: Mutex::new(Bounded::new(TMDB_NUMBERED_CAPACITY)),
         }
+    }
+
+    fn tmdb_numbered_key(media_id: &str, season: u16, episode: u16, info_hash: &str) -> String {
+        format!("{media_id}|{season}|{episode}|{}", normalize_hash(info_hash))
+    }
+
+    /// `info_hash` was found for `media_id` at TMDb's own `season`/`episode`
+    /// (the remap retry).
+    pub fn note_tmdb_numbered(&self, media_id: &str, season: u16, episode: u16, info_hash: &str) {
+        let key = Self::tmdb_numbered_key(media_id, season, episode, info_hash);
+        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).insert(key, ());
+    }
+
+    /// Whether a play of `info_hash` for these TMDb coordinates selects its
+    /// file at TMDb's numbering (see [`Self::note_tmdb_numbered`]).
+    pub fn is_tmdb_numbered(&self, media_id: &str, season: u16, episode: u16, info_hash: &str) -> bool {
+        let key = Self::tmdb_numbered_key(media_id, season, episode, info_hash);
+        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some()
     }
 
     /// True at most once an hour: time to drop expired cache-state rows.

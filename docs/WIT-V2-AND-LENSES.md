@@ -810,6 +810,35 @@ Sol rejected `801a908` (four P0, four P1 on interleavings and bounds); Neon appr
 | Neon RC2 P2-5 scrub fast path | Kept as is (exactness of guest-bound scrubbing) |
 | Neon RC2 P2-6 test gaps | Cached re-check, stale page generation, v1 `resolve_debrid_on` meter, hex + base32 in one call |
 
+## Revision 10 amendments (final re-check, round 3)
+
+Sol rejected `009e7e4` on one P0 (a pre-existing leak through addon stream metadata) and five P1s. These amendments supersede the matching Rev. 9 text.
+
+- **Client-visible stream text is scrubbed.** Every scraped stream's title and filename (addon and Wasm, torrent and ticketed) passes the literal, form-encoded and escape-aware redactors for the credentials in force when the scrape began and at merge, before ranking or returning it.
+- **Escapes spell any UTF-8 scalar.** `\uXXXX` decodes to the full scalar (surrogate pairs joined, a lone surrogate left literal), and secret values are no longer limited to ASCII, in both the verbatim matcher and the guest-bound scrubber. v1 responses now get the same escape-aware scrub as v2 (the v1 WIT and route policy are unchanged; only echoed secrets differ).
+- **Play numbering follows the retry.** A torrent found by the TMDb-numbered retry is recorded (media, TMDb episode, hash; bounded); a play of it selects its file at TMDb's coordinates, never remapped to IMDb's.
+- **The post-limit exception is host-verified.** After an upstream limit only a `DELETE` labelled cleanup in a mutating call may go out (still under the route table).
+- **A rate-limit answer keeps its signal.** For a 429 or 503 the transport returns status and headers even when the body is oversized, broken or stalled (read for at most a second; the body then comes back empty).
+- **Cooldowns before refunds.** The resolve path, the account refresh and the cache oracle install the cooldown before settling the permit, so nothing queued for that provider is woken first.
+- **Smaller fixes.** The bounded scrape resolver normalizes the id exactly as the resolution reads it; a fresh subtitle download never evicts a cached entry another fetch published; the token-range probe runs only when a rebuild is possible, once per transaction; a cooldown takes the upstream's `Retry-After` first and the plugin's own figure when the header has none.
+
+## Finding map (final re-check, round 3)
+
+Neon approved `009e7e4`; its three P2s are folded here.
+
+| Finding | Resolution |
+| :--- | :--- |
+| Sol RC3 P0 stream metadata | Rev. 10 (request + current scrub of titles and filenames; router test with torrent and ticketed echoes) |
+| Sol RC3 P1 Unicode escapes / v1 lowering | Rev. 10 (scalar decoding with surrogate pairs; non-ASCII values; v1 escape-aware scrub; test) |
+| Sol RC3 P1 retry play numbering | Rev. 10 (TMDb-numbered marks; play skips the remap; unit test) |
+| Sol RC3 P1 cleanup label | Rev. 10 (DELETE in a mutating call only) |
+| Sol RC3 P1 broken 429/503 bodies | Rev. 10 (status and headers kept; real-socket test) |
+| Sol RC3 P1 cooldown order | Rev. 10 (penalty before settlement in all three paths) |
+| Sol RC3 P2 / Neon RC3 P2-1 resolver normalization | Rev. 10 (normalized probe; 65-alias overflow test with padded input) |
+| Sol RC3 P2 refused fetch eviction | Rev. 10 (serial-only eviction) |
+| Sol RC3 P2 / Neon RC3 P2-2 eager token probe | Rev. 10 (lazy, once per transaction) |
+| Neon RC3 P2-3 doc comment, guest wait | Rev. 10 |
+
 ## Measurements
 
 **Component sizes** (`plugins/build.sh`, release, `wasm-tools validate`d; clean rebuilds vary by a few bytes):

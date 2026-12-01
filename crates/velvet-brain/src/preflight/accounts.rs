@@ -229,11 +229,18 @@ pub async fn refresh(
             }
         };
         let outcome = plugins.debrid_account_hashes(&provider, cursor.as_deref(), Some(generation)).await;
-        permit.settle(outcome.meter.requests as f64);
-        // The upstream's own backoff, whatever the plugin returned.
-        if outcome.meter.rate_limited {
-            budget.penalize(&provider, outcome.meter.retry_after.unwrap_or(Duration::from_secs(30)));
+        // The cooldown goes in before the permit refunds and wakes waiters:
+        // the upstream's own backoff, else the plugin's typed limit.
+        let typed_wait = match &outcome.result {
+            Err(velvet_plugins::DebridFailure::RateLimited { retry_after }) => Some(*retry_after),
+            _ => None,
+        };
+        if outcome.meter.rate_limited || typed_wait.is_some() {
+            // The upstream's header wins; else the plugin's own figure.
+            let wait = outcome.meter.retry_after.or(typed_wait.flatten()).unwrap_or(Duration::from_secs(30));
+            budget.penalize(&provider, wait);
         }
+        permit.settle(outcome.meter.requests as f64);
         if outcome.generation != generation {
             // Read with rotated credentials: it describes another account.
             break;
@@ -247,11 +254,6 @@ pub async fn refresh(
             }
             Err(failure) => {
                 tracing::debug!(plugin = %provider, error = %failure, "account refresh failed");
-                if let velvet_plugins::DebridFailure::RateLimited { retry_after } = &failure
-                    && !outcome.meter.rate_limited
-                {
-                    budget.penalize(&provider, retry_after.unwrap_or(Duration::from_secs(30)));
-                }
                 failed = true;
                 break;
             }

@@ -801,15 +801,23 @@ async fn resolve_debrid_budgeted(
             .plugins
             .resolve_debrid_metered(Some(provider), info_hash, file_idx, season, episode)
             .await;
+        let (result, generation, meter) = (metered.result, metered.generation, metered.meter);
+        // A cooldown goes in before the permit refunds and wakes waiters, so
+        // nothing queued for this provider slips out first: the upstream's
+        // own backoff (a 429, or a 503 with Retry-After), else a limit the
+        // plugin only reported in words.
+        let reported = result.as_ref().err().map(|err| format!("{err:#}")).filter(|m| is_rate_limited(m));
+        if meter.rate_limited || reported.is_some() {
+            // The upstream's header wins; else the plugin's own figure.
+            let cooldown = meter
+                .retry_after
+                .or_else(|| reported.as_deref().and_then(velvet_plugins::retry_after_from_message))
+                .unwrap_or(RATE_LIMIT_COOLDOWN);
+            state.preflight.budget.penalize(provider, cooldown);
+        }
         // Unused prepaid requests (an account-ref fast path, an early
         // failure) go back to this provider's bucket.
-        permit.settle(metered.meter.requests as f64);
-        let (result, generation, meter) = (metered.result, metered.generation, metered.meter);
-        // The upstream's own backoff (a 429, or a 503 with Retry-After),
-        // however the plugin worded its answer.
-        if meter.rate_limited {
-            state.preflight.budget.penalize(provider, meter.retry_after.unwrap_or(RATE_LIMIT_COOLDOWN));
-        }
+        permit.settle(meter.requests as f64);
         // Each provider's own answer updates its own cache truth, inside the
         // flight: a success proves `ready`, a definitive miss clears it.
         match result {
@@ -824,10 +832,6 @@ async fn resolve_debrid_budgeted(
             }
             Err(err) => {
                 let message = format!("{err:#}");
-                if is_rate_limited(&message) && !meter.rate_limited {
-                    let cooldown = velvet_plugins::retry_after_from_message(&message).unwrap_or(RATE_LIMIT_COOLDOWN);
-                    state.preflight.budget.penalize(provider, cooldown);
-                }
                 if is_definitive_miss(provider, &message) {
                     forget_failed_play(state, provider, info_hash, generation);
                     let db = state.db.clone();
@@ -1011,6 +1015,8 @@ async fn play_stream(
     }
 
     let mapped = match (request.media_id.as_deref(), request.season, request.episode) {
+        // Found by the TMDb-numbered retry: its files follow TMDb's numbering.
+        (Some(media_id), Some(s), Some(e)) if state.preflight.is_tmdb_numbered(media_id, s, e, &info_hash) => None,
         (Some(media_id), Some(s), Some(e)) if !media_id.starts_with("movie:") => {
             let (imdb, tmdb) = state.imdb_and_tmdb_for_media(media_id).await;
             Some(crate::episode_map::resolve_episode(&state, imdb.as_deref(), tmdb, s, e).await)

@@ -1459,6 +1459,11 @@ impl BrainState {
                 "remapped scrape returned 0 candidates; falling back to original TMDb episode"
             );
             candidates = self.plugins.scrape_all_target(&retry).await;
+            // Their files are numbered like TMDb: a play of them must not be
+            // remapped to IMDb's coordinates.
+            for hash in candidates.iter().filter_map(|c| c.info_hash.as_deref()) {
+                self.preflight.note_tmdb_numbered(&request.media_id, orig_s, orig_e, hash);
+            }
         }
         let hashes: Vec<String> = candidates
             .iter()

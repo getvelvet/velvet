@@ -319,9 +319,11 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         policy::apply_injections(&mut url, &mut headers, injections);
     }
     // After an upstream rate limit, a call sends nothing more except the
-    // cleanup of what it already added: the remaining work waits for the
-    // backoff (answers already read are kept by the guest).
-    if meter.rate_limited.load(Ordering::Relaxed) && OP_NAMES[op] != "cleanup" {
+    // cleanup of what it already added: a DELETE labelled cleanup in a
+    // mutating (resolve) call, still subject to the route table below. The
+    // remaining work waits for the backoff (answers read are kept).
+    let cleanup = OP_NAMES[op] == "cleanup" && method == "DELETE" && state.call.mode == CallMode::Mutating;
+    if meter.rate_limited.load(Ordering::Relaxed) && !cleanup {
         return refuse("rate limited by the upstream: no further requests in this call".into());
     }
     // Admission: one dispatch spends one prepaid request.

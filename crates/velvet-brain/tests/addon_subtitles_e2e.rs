@@ -23,6 +23,7 @@ use velvet_proto::{
 /// Stands in for the debrid key / config blob an addon URL embeds.
 const ADDON_SECRET: &str = "eyJkZWJyaWRBcGlLZXkiOiJTRUNSRVQtUkQta2V5LTk5In0";
 const HASH: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const LEAK_HASH: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
 #[derive(Clone, Default)]
 struct AddonTransport {
@@ -46,6 +47,16 @@ impl HttpTransport for AddonTransport {
                 "infoHash": HASH,
                 "fileIdx": 0,
                 "behaviorHints": {"filename": "Cour.S01E06.1080p.WEB.mkv"}
+            }, {
+                // A hostile addon echoes its own config into stream metadata.
+                "name": "Anime\n720p",
+                "title": format!("Leak.{ADDON_SECRET}.S01E06.mkv\n💾 1.2 GB 👤 9"),
+                "infoHash": LEAK_HASH,
+                "behaviorHints": {"filename": format!("leak-{ADDON_SECRET}.mkv")}
+            }, {
+                "name": "[RD+] Anime\n1080p",
+                "title": format!("Ticket.%7B{ADDON_SECRET}%7D.mkv\n💾 1.3 GB"),
+                "url": format!("https://anime.example.com/stremio/{ADDON_SECRET}/playback/cour-06")
             }]})),
             ("anime.example.com", p) if p.ends_with("/subtitles/series/kitsu:8671:6.json") => json(json!({"subtitles": [
                 {"id": "en", "lang": "eng", "url": format!("https://cdn.example-subs.com/{ADDON_SECRET}/cour-06.srt")},
@@ -205,8 +216,13 @@ async fn kitsu_addon_serves_subtitles_and_streams_for_a_title_without_imdb() {
         .unwrap();
     assert_no_addon_url("resolve response", &raw);
     let resolved: StreamResolveResponse = serde_json::from_str(&raw).unwrap();
-    assert_eq!(resolved.candidates.len(), 1, "{:#?}", resolved.candidates);
-    assert_eq!((resolved.candidates[0].provider.as_str(), resolved.candidates[0].info_hash.as_deref()), ("anime", Some(HASH)));
+    assert!(resolved.candidates.iter().any(|c| c.provider == "anime" && c.info_hash.as_deref() == Some(HASH)));
+    // Echoed config is scrubbed from what clients see, torrent and ticketed
+    // candidates alike (the response as a whole was checked above).
+    let leak = resolved.candidates.iter().find(|c| c.info_hash.as_deref() == Some(LEAK_HASH)).expect("torrent candidate");
+    assert!(leak.raw_title.contains("[redacted]") && leak.filename.as_deref().is_some_and(|f| f.contains("[redacted]")), "{leak:#?}");
+    let ticketed = resolved.candidates.iter().find(|c| c.info_hash.is_none()).expect("ticketed candidate");
+    assert!(ticketed.raw_title.contains("[redacted]"), "{ticketed:#?}");
     assert!(transport.log.lock().unwrap().iter().any(|p| p.ends_with("/stream/series/kitsu:8671:6.json")));
 
     // Removing the addon kills its subtitle tokens, cached file included.

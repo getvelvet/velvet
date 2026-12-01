@@ -772,6 +772,17 @@ fn each_provider_is_only_asked_what_it_has_no_fresh_answer_for() {
     assert_eq!(oracle::asks_for("realdebrid", &hashes, &fresh), hashes, "unknown markers never satisfy an ask");
 }
 
+#[test]
+fn torrents_from_the_tmdb_retry_are_played_at_tmdb_numbering() {
+    let preflight = PreflightService::with_prober(Prober::new().unwrap());
+    let hash = "a".repeat(40);
+    assert!(!preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash));
+    preflight.note_tmdb_numbered("anime:1429", 1, 30, &hash.to_uppercase());
+    assert!(preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash), "spelling-insensitive");
+    assert!(!preflight.is_tmdb_numbered("anime:1429", 2, 5, &hash), "only at the TMDb coordinates it was found for");
+    assert!(!preflight.is_tmdb_numbered("anime:9", 1, 30, &hash));
+}
+
 fn playback(url: &str) -> velvet_plugins::ResolvedPlayback {
     velvet_plugins::ResolvedPlayback {
         direct_url: url.into(),

@@ -1960,6 +1960,28 @@ fn cursor_payload_positions_follow_the_last_visited_row() {
     assert_eq!(p.position().unwrap(), at);
 }
 
+/// The play path's bounded resolution: an external id carried by more than
+/// `MAX_WORK_ALIASES` aliases is not resolved, however the id is spelled.
+#[tokio::test]
+async fn scrape_resolution_is_bounded_for_any_spelling_of_the_id() {
+    let (db, path) = open("scrape-resolve").await;
+    let one = db.create_work(&WorkRecord::new(EntityKind::Series, WorkDomain::Tv, "One")).await.unwrap();
+    db.upsert_alias(&EntityAlias::new("imdb", "tv", "tt0000001", one)).await.unwrap();
+    let found = db.scrape_resolve_work("imdb", "tv", " TT0000001 ", None).await.unwrap();
+    assert_eq!(found.and_then(|r| r.work_id()), Some(one));
+    for i in 0..VelvetDb::MAX_WORK_ALIASES {
+        let w = db.create_work(&WorkRecord::new(EntityKind::Series, WorkDomain::Tv, format!("W{i}"))).await.unwrap();
+        let mut alias = EntityAlias::new("imdb", "tv", "tt0000001", w);
+        alias.span = Some(AliasSpan { season: Some(i as u16 + 1), ep_start: None, ep_end: None, work_ep_start: None });
+        db.upsert_alias(&alias).await.unwrap();
+    }
+    for spelling in ["tt0000001", " TT0000001 "] {
+        assert!(db.scrape_resolve_work("imdb", "tv", spelling, None).await.unwrap().is_none(), "{spelling:?}");
+    }
+    drop(db);
+    cleanup(&path);
+}
+
 /// An omitted `work_ep_start` and an explicit `1` are one span: either
 /// spelling finds the work stored under the other, and the equivalent alias
 /// is never written a second time.

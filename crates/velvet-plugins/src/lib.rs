@@ -285,17 +285,21 @@ impl wit_http::Host for PluginState {
         if resp.body.len() > MAX_RESPONSE_BYTES {
             return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
         }
+        // Literal, form-encoded and escaped spellings, as for v2 (the v1 WIT
+        // and route policy are unchanged; only echoed secrets differ).
+        let encoded = &self.ctx.secret_values;
+        let body = v2::scrub_body(resp.body, needles, encoded, MAX_RESPONSE_BYTES)?;
         Ok(wit_http::Response {
             status: resp.status,
             headers: resp
                 .headers
                 .into_iter()
                 .map(|(name, value)| wit_http::Header {
-                    name: policy::redact_string(name, needles),
-                    value: policy::redact_string(value, needles),
+                    name: policy::redact_encoded_string(policy::redact_string(name, needles), encoded),
+                    value: policy::redact_encoded_string(policy::redact_string(value, needles), encoded),
                 })
                 .collect(),
-            body: policy::redact_owned(resp.body, needles),
+            body,
         })
     }
 }
@@ -1165,6 +1169,7 @@ impl PluginHost {
     /// [`Self::scrape_all`] for a full [`ScrapeTarget`] (anime ids and every
     /// episode coordinate).
     pub async fn scrape_all_target(&self, target: &ScrapeTarget) -> Vec<StreamCandidate> {
+        let request_ctx = self.inner.context();
         let query = Arc::new(v1_scrape_query(target));
         let query_v2 = Arc::new(v2::scrape_query(target));
         let query_tmdb = Arc::new(v2::scrape_query_tmdb(target));
@@ -1227,7 +1232,11 @@ impl PluginHost {
         let mut outcomes: Vec<ScrapeOutcome> =
             outcomes.into_iter().map(|o| (o.id, o.elapsed_ms, o.result)).collect();
         outcomes.extend(custom);
-        merge_scrape_outcomes(outcomes)
+        // Client-visible text is scrubbed against the credentials in force
+        // when the scrape began and now: an addon can echo its own config
+        // into a stream title or filename.
+        let current = self.inner.context();
+        merge_scrape_outcomes(outcomes, &[&request_ctx, &current])
     }
 
     /// Scrape every configured custom addon concurrently, each under its own
@@ -1566,7 +1575,7 @@ struct FanOut<T> {
 
 /// Convert and dedupe scraper outcomes (in order: first provider wins the
 /// attribution; later duplicates only fill in seeders/size/cached/filename).
-fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>) -> Vec<StreamCandidate> {
+fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostContext>]) -> Vec<StreamCandidate> {
     let mut out: Vec<StreamCandidate> = Vec::new();
     let mut index: HashMap<(String, Option<u32>), usize> = HashMap::new();
     for (plugin_id, elapsed_ms, outcome) in outcomes {
@@ -1583,7 +1592,9 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>) -> Vec<StreamCandidate> {
                 continue;
             }
         };
-        for scraped in streams {
+        for mut scraped in streams {
+            scraped.raw.title = scrub_visible(std::mem::take(&mut scraped.raw.title), secrets);
+            scraped.raw.filename = scraped.raw.filename.take().map(|f| scrub_visible(f, secrets));
             let candidate = match scraped.ticket {
                 Some(ticket) => ticket_candidate(&plugin_id, scraped.raw, &ticket),
                 None => match stream_candidate_from_wit(&plugin_id, scraped.raw) {
@@ -2538,6 +2549,19 @@ fn dedupe_key(item: &MediaItem) -> String {
     } else {
         format!("{family}:{}:{:?}", item.title.to_lowercase(), item.year)
     }
+}
+
+/// Stream text a client sees (title, filename) without any spelling of a
+/// secret configured in `secrets` (literal, form-encoded, escaped).
+fn scrub_visible(text: String, secrets: &[&Arc<HostContext>]) -> String {
+    let mut seen: Vec<&Arc<HostContext>> = Vec::new();
+    secrets.iter().fold(text, |text, ctx| {
+        if seen.iter().any(|s| Arc::ptr_eq(s, ctx)) {
+            return text;
+        }
+        seen.push(ctx);
+        policy::redact_encoded_string(policy::redact_string(text, &ctx.redactions), &ctx.secret_values)
+    })
 }
 
 /// A lowercase BTIH: 40 hex characters, or 32 base32 characters.
