@@ -1846,7 +1846,7 @@ mod tests {
         state.db.kv_set("segments:v1:external-id:tmdb:42", "tt1234567").await.unwrap();
         state.db.kv_set("cinemeta:series:tt1234567", r#"[{"s":1,"e":1}]"#).await.unwrap();
         state.db.kv_set(
-            "segments:v1:introdb:imdb:tt1234567:1:1",
+            "segments:v2:introdb:imdb:tt1234567:1:1",
             r#"{"response":{"segments":[{"kind":"intro","source":"intro_db","start_ms":1000,"end_ms":40000}]},"confirmed_absent":false}"#,
         ).await.unwrap();
         let client = reqwest::Client::new();
@@ -1863,6 +1863,17 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
         assert_eq!(response.text().await.unwrap(), r#"{"segments":[]}"#);
+        let result: velvet_proto::EpisodeSegmentsResponse = client
+            .post(format!("{base}/api/v1/series/42/season/1/episode/1/segments?actual_duration_ms=600000"))
+            .json(&json!({
+                "chapters": [{"index":0,"title":"Opening","start_ms":1000,"end_ms":20000,"kind":"intro"}],
+                "user_markers": [{"kind":"recap","start_ms":0,"end_ms":1000}],
+            }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(result.chapters.len(), 1);
+        assert_eq!(result.segments[0].source, velvet_proto::SegmentSource::User);
+        assert_eq!(result.segments[1].source, velvet_proto::SegmentSource::Chapter);
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 

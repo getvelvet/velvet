@@ -128,6 +128,7 @@ pub enum PinFault {
     Missing,
     Conflict,
     Quarantined,
+    ProviderUnavailable,
 }
 
 impl std::fmt::Display for PinFault {
@@ -136,6 +137,7 @@ impl std::fmt::Display for PinFault {
             Self::Missing => "pin, playback binding or unit not found",
             Self::Conflict => "pin revision or playback selection changed",
             Self::Quarantined => "pinned unit is quarantined",
+            Self::ProviderUnavailable => "pin provider cannot resolve the selected file",
         })
     }
 }
@@ -181,9 +183,11 @@ async fn pin_tx<T>(conn: &Connection, work: impl Future<Output = Result<T>>) -> 
             Ok(value)
         }
         Err(err) => {
-            conn.execute("ROLLBACK", ())
-                .await
-                .context("rollback print pin transaction")?;
+            if let Err(rollback) = conn.execute("ROLLBACK", ()).await
+                && !conn.is_autocommit().unwrap_or(false)
+            {
+                tracing::warn!(error = %rollback, "print pin rollback deferred to the next connection holder");
+            }
             Err(err)
         }
     }
@@ -691,7 +695,7 @@ impl VelvetDb {
         unit: PinUnit,
         expected: PinRevision,
         playback_id: &str,
-        confirmation: Option<&PinSelection>,
+        mode: PinBindMode<'_>,
     ) -> Result<PinHit> {
         let conn = self.lock_conn().await?;
         pin_tx(&conn, async {
@@ -703,10 +707,7 @@ impl VelvetDb {
                         && hit.pin.revision == expected,
                     PinFault::Conflict
                 );
-                ensure!(
-                    confirmation.is_none_or(|c| *c == hit.selection()),
-                    PinFault::Conflict
-                );
+                mode.validate(&hit)?;
                 validate_hit(&conn, &hit).await?;
                 return Ok(hit);
             }
@@ -715,10 +716,7 @@ impl VelvetDb {
                 .ok_or(PinFault::Missing)?;
             ensure!(pin.revision == expected, PinFault::Conflict);
             let hit = lookup(&conn, pin, unit).await?;
-            ensure!(
-                confirmation.is_none_or(|c| *c == hit.selection()),
-                PinFault::Conflict
-            );
+            mode.validate(&hit)?;
             conn.prepare_cached(
                 "INSERT INTO print_pin_bindings (playback_id, work_id, snapshot)
                 VALUES (?1, ?2, ?3)",
@@ -835,6 +833,27 @@ impl VelvetDb {
             Ok(())
         })
         .await
+    }
+}
+
+/// Check the intended proof route in the same transaction that binds the file.
+pub enum PinBindMode<'a> {
+    Provider(&'a str),
+    Selection(&'a PinSelection),
+}
+
+impl PinBindMode<'_> {
+    fn validate(&self, hit: &PinHit) -> Result<()> {
+        match self {
+            Self::Provider(provider) => ensure!(
+                hit.pin.spec.provider_id == *provider,
+                PinFault::ProviderUnavailable
+            ),
+            Self::Selection(selection) => {
+                ensure!(hit.selection() == **selection, PinFault::Conflict)
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1053,7 +1072,7 @@ mod tests {
                 unit(2),
                 old.revision,
                 "original",
-                None,
+                PinBindMode::Provider("premiumize"),
             )
             .await
             .unwrap();
@@ -1078,7 +1097,7 @@ mod tests {
                 unit(2),
                 old.revision,
                 "original",
-                None
+                PinBindMode::Provider("premiumize")
             )
             .await
             .unwrap(),
@@ -1091,7 +1110,7 @@ mod tests {
                 unit(2),
                 next.revision,
                 "original",
-                None,
+                PinBindMode::Provider("premiumize"),
             )
             .await;
         assert_fault(wrong, PinFault::Conflict);
@@ -1102,7 +1121,7 @@ mod tests {
                 unit(2),
                 next.revision,
                 "explicit-switch",
-                None
+                PinBindMode::Provider("premiumize")
             )
             .await
             .unwrap()
@@ -1182,12 +1201,26 @@ mod tests {
             .unwrap()
             .pin;
         let first = db
-            .bind_print_pin(id, WatchCut::Default, unit(1), old.revision, "first", None)
+            .bind_print_pin(
+                id,
+                WatchCut::Default,
+                unit(1),
+                old.revision,
+                "first",
+                PinBindMode::Provider("premiumize"),
+            )
             .await
             .unwrap();
-        db.bind_print_pin(id, WatchCut::Default, unit(2), old.revision, "second", None)
-            .await
-            .unwrap();
+        db.bind_print_pin(
+            id,
+            WatchCut::Default,
+            unit(2),
+            old.revision,
+            "second",
+            PinBindMode::Provider("premiumize"),
+        )
+        .await
+        .unwrap();
         let (a, b) = tokio::join!(
             db.quarantine_print_file(
                 id,
@@ -1313,6 +1346,21 @@ mod tests {
         let db = VelvetDb::open(":memory:").await.unwrap();
         let conn = db.lock_conn().await.unwrap();
         let cases = [
+            (
+                "SELECT 1 FROM print_pin_units WHERE pin_id = ?1",
+                vec![SqlValue::Integer(1)],
+                "(pin_id=?)",
+            ),
+            (
+                "SELECT 1 FROM print_pin_bindings WHERE work_id = ?1",
+                vec![SqlValue::Integer(1)],
+                "(work_id=?)",
+            ),
+            (
+                "SELECT 1 FROM print_pin_failures WHERE work_id = ?1",
+                vec![SqlValue::Integer(1)],
+                "(work_id=?)",
+            ),
             (
                 ACTIVE,
                 params![1, "default"]

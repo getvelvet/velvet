@@ -14,7 +14,7 @@ use futures::future::BoxFuture;
 use serde::Deserialize;
 use tokio::time::{Instant, timeout};
 use uuid::{Uuid, Variant, Version};
-use velvet_db::pins::{MAX_FILE_BYTES, MAX_PIN_FILES, PinFault, PinFileReport};
+use velvet_db::pins::{MAX_FILE_BYTES, MAX_PIN_FILES, PinBindMode, PinFault, PinFileReport};
 use velvet_proto::pins::{
     FileIdentity, InventoryFile, NumberingScheme, PinClearRequest, PinFile, PinFileState, PinHit,
     PinInventory, PinLookupRequest, PinNextFrom, PinNextRequest, PinQuarantineReport,
@@ -52,6 +52,7 @@ fn pin_error(err: anyhow::Error) -> ApiError {
         Some(PinFault::Missing) => (StatusCode::NOT_FOUND, "PIN_NOT_FOUND"),
         Some(PinFault::Conflict) => (StatusCode::CONFLICT, "PIN_CONFLICT"),
         Some(PinFault::Quarantined) => (StatusCode::CONFLICT, "PIN_QUARANTINED"),
+        Some(PinFault::ProviderUnavailable) => return exact_unavailable(),
         None => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "pin storage failed"),
     };
     coded_error(status, code, err, None)
@@ -280,7 +281,9 @@ async fn resolve_pin(
                     target,
                     expected,
                     id,
-                    confirm_pre_resolved.as_ref(),
+                    confirm_pre_resolved
+                        .as_ref()
+                        .map_or(PinBindMode::Provider(PREMIUMIZE), PinBindMode::Selection),
                 )
                 .await
                 .map_err(pin_error)?;
@@ -422,7 +425,13 @@ fn prepare_inventory(request: &PinUpsertRequest) -> Result<(Vec<PinFile>, Vec<u3
                 "duplicate file identity or invalid provider file id",
             ));
         }
-        if is_noise(&path) || (file.span.is_none() && request.spec.scope == PinScope::Franchise) {
+        if file.span.is_some() {
+            if !is_video(&path) || is_disc_internal(&path) {
+                return Err(bad_request(
+                    "explicit pin span requires a standalone video file",
+                ));
+            }
+        } else if request.spec.scope == PinScope::Franchise || is_noise(&path) {
             ignored.push(file.file_idx);
             continue;
         }
@@ -449,14 +458,15 @@ fn classify(
     scheme: NumberingScheme,
     season_hint: Option<u16>,
 ) -> Result<PinFile, ApiError> {
-    let inferred = infer_span(&path, scheme, season_hint);
-    let (span, confidence, state) = match (file.span, inferred) {
-        (Some(span), Some((parsed, 1.0))) if span != parsed => {
-            (Some(span), 0.0, PinFileState::Quarantined)
-        }
-        (Some(span), _) => (Some(span), 1.0, PinFileState::Verified),
-        (None, Some((span, confidence))) => (Some(span), confidence, PinFileState::Verified),
-        (None, None) => (None, 0.0, PinFileState::Quarantined),
+    // Supplied coordinates can deliberately translate box-set or alternate
+    // numbering into the canonical work, independent of the filename label.
+    let placement = file
+        .span
+        .map(|span| (span, 1.0))
+        .or_else(|| infer_span(&path, scheme, season_hint));
+    let (span, confidence, state) = match placement {
+        Some((span, confidence)) => (Some(span), confidence, PinFileState::Verified),
+        None => (None, 0.0, PinFileState::Quarantined),
     };
     if let Some(span) = span {
         valid_unit(PinUnit {
@@ -520,8 +530,15 @@ fn extra_tag(token: &str) -> bool {
         })
 }
 
+fn is_disc_internal(path: &str) -> bool {
+    path.rsplit_once('/').is_some_and(|(dirs, _)| {
+        dirs.split('/')
+            .any(|dir| dir.trim().eq_ignore_ascii_case("bdmv"))
+    })
+}
+
 fn is_noise(path: &str) -> bool {
-    if !is_video(path) {
+    if !is_video(path) || is_disc_internal(path) {
         return true;
     }
     let path = path.to_ascii_lowercase();
@@ -533,12 +550,10 @@ fn is_noise(path: &str) -> bool {
                 | "extra"
                 | "bonus"
                 | "sp"
-                | "specials"
                 | "samples"
                 | "sample"
                 | "featurettes"
                 | "creditless"
-                | "bdmv"
         )
     }) {
         return true;
@@ -547,10 +562,11 @@ fn is_noise(path: &str) -> bool {
     let stem = strip_tags(raw_stem);
     let technical = |name: &str| {
         [
-            "1080p", "2160p", "720p", "x264", "x265", "h264", "h265", "bluray", "web-dl",
+            "1080p", "2160p", "720p", "x264", "x265", "h264", "h265", "bluray",
         ]
         .into_iter()
         .any(|tag| name.split(['.', ' ', '_', '-']).any(|part| part == tag))
+            || name.split(['.', ' ', '_']).any(|part| part == "web-dl")
     };
     if stem
         .strip_suffix("-sample")
@@ -578,7 +594,8 @@ fn is_noise(path: &str) -> bool {
                 .chars()
                 .next()
                 .is_none_or(|ch| ch.is_ascii_digit()));
-    if opening_extra {
+    let bare_short_tag = matches!(first, "op" | "ed" | "pv" | "cm");
+    if opening_extra && !bare_short_tag {
         return true;
     }
     if infer_span(&path, NumberingScheme::CourRelative, None).is_some() {
@@ -614,31 +631,97 @@ fn range(text: &str) -> Option<(u32, u32)> {
     }
     if let Some(tail) = rest.strip_prefix('-') {
         let tail = tail.strip_prefix('e').unwrap_or(tail);
-        if tail.starts_with(|ch: char| ch.is_ascii_digit()) {
-            let (range_end, tail) = number(tail)?;
+        if let Some((range_end, suffix)) = number(tail)
+            && let Some(suffix) = revision_suffix(suffix)
+            && suffix.chars().next().is_none_or(boundary)
+        {
             if range_end <= end && end != start {
                 return None;
             }
             end = range_end;
-            rest = tail;
+            rest = suffix;
         }
     }
-    if let Some(tail) = rest.strip_prefix('v') {
-        (_, rest) = number(tail)?;
-    }
-    let decimal = rest
-        .strip_prefix('.')
-        .and_then(number)
-        .is_some_and(|(_, tail)| tail.chars().next().is_none_or(boundary));
+    rest = revision_suffix(rest)?;
     if start == 0
         || end < start
         || end - start > 99
-        || decimal
+        || has_fraction(rest)
         || rest.chars().next().is_some_and(|ch| !boundary(ch))
     {
         return None;
     }
     Some((start, end))
+}
+
+fn revision_suffix(tail: &str) -> Option<&str> {
+    match tail.strip_prefix('v') {
+        Some(revision) => Some(number(revision)?.1),
+        None => Some(tail),
+    }
+}
+
+fn has_fraction(tail: &str) -> bool {
+    let Some(fraction) = tail.strip_prefix('.') else {
+        return false;
+    };
+    let Some((_, suffix)) = number(fraction) else {
+        return false;
+    };
+    fraction.len() - suffix.len() == 1
+        && suffix.chars().next().is_none_or(boundary)
+        && !suffix
+            .strip_prefix('.')
+            .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+fn untagged_stem(raw: &str) -> Option<String> {
+    let mut stem = String::with_capacity(raw.len());
+    let mut closers = Vec::new();
+    for ch in raw.chars() {
+        match ch {
+            '[' | '(' => {
+                if closers.is_empty() {
+                    stem.push(' ');
+                }
+                closers.push(if ch == '[' { ']' } else { ')' });
+            }
+            ']' | ')' if !closers.is_empty() => {
+                if closers.pop() != Some(ch) {
+                    return None;
+                }
+            }
+            ch if closers.is_empty() => stem.push(ch),
+            _ => {}
+        }
+    }
+    closers.is_empty().then_some(stem)
+}
+
+fn looks_like_numeric_metadata(tail: &str) -> bool {
+    let Some((_, suffix)) = number(tail) else {
+        return false;
+    };
+    suffix.starts_with(|ch: char| ch.is_ascii_alphabetic() && !matches!(ch, 'e' | 'v'))
+}
+
+fn anchored_range(text: &str) -> Option<(u32, u32)> {
+    let (first, rest) = number(text)?;
+    if (1900..=2099).contains(&first)
+        && rest
+            .strip_prefix('.')
+            .and_then(number)
+            .is_some_and(|(month, tail)| {
+                (1..=12).contains(&month)
+                    && tail
+                        .strip_prefix('.')
+                        .and_then(number)
+                        .is_some_and(|(day, _)| (1..=31).contains(&day))
+            })
+    {
+        return None;
+    }
+    range(text)
 }
 
 fn token_offsets(stem: &str, prefix: char) -> impl Iterator<Item = &str> {
@@ -667,7 +750,8 @@ fn infer_span(
 ) -> Option<(UnitSpan, f64)> {
     let lower = path.to_ascii_lowercase();
     let (dirs, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
-    let stem = strip_tags(file.rsplit_once('.')?.0);
+    let stem = untagged_stem(file.rsplit_once('.')?.0)?;
+    let stem = stem.trim();
     let folder = only_one(dirs.split('/').filter_map(|part| {
         let rest = part
             .strip_prefix("season ")
@@ -676,13 +760,6 @@ fn infer_span(
         tail.is_empty().then_some(u16::try_from(season).ok())
     }))
     .ok()?;
-    if season_hint
-        .zip(folder)
-        .is_some_and(|(hint, folder)| hint != folder)
-    {
-        return None;
-    }
-    let context = folder.or(season_hint);
     let season_episodes = token_offsets(stem, 's').filter_map(|tail| {
         let (season, tail) = number(tail)?;
         let episodes = tail.strip_prefix('e')?;
@@ -704,7 +781,7 @@ fn infer_span(
     });
     let explicit = only_one(season_episodes.chain(x_episodes)).ok()?;
     if let Some((season, (start, end))) = explicit {
-        if context.is_some_and(|hint| hint != season) {
+        if folder.is_some_and(|folder| folder != season) {
             return None;
         }
         let unit_kind = if season == 0 {
@@ -728,8 +805,10 @@ fn infer_span(
     let anchored = stem
         .match_indices(" - ")
         .map(|(idx, sep)| &stem[idx + sep.len()..])
-        .filter(|tail| tail.starts_with(|ch: char| ch.is_ascii_digit()))
-        .map(range);
+        .filter(|tail| {
+            tail.starts_with(|ch: char| ch.is_ascii_digit()) && !looks_like_numeric_metadata(tail)
+        })
+        .map(anchored_range);
     let high = only_one(tagged.chain(anchored)).ok()?;
     let ((start, end), confidence) = match high {
         Some(span) => (span, 0.9),
@@ -753,6 +832,13 @@ fn infer_span(
             (range(bare)?, 0.75)
         }
     };
+    if season_hint
+        .zip(folder)
+        .is_some_and(|(hint, folder)| hint != folder)
+    {
+        return None;
+    }
+    let context = folder.or(season_hint);
     let season_num = match scheme {
         NumberingScheme::SeasonEp => Some(context?),
         NumberingScheme::CourRelative | NumberingScheme::Absolute => context,
@@ -1022,7 +1108,8 @@ fn allowed_link(raw: &str) -> bool {
             && url.password().is_none()
             && match url.host() {
                 Some(url::Host::Domain(name)) => {
-                    name.contains('.') && !name.ends_with(".local") && !name.ends_with(".localhost")
+                    let name = name.trim_end_matches('.');
+                    name.contains('.') && !velvet_proto::net::is_local_hostname(name)
                 }
                 Some(url::Host::Ipv4(ip)) => velvet_proto::net::is_public_ip(ip.into()),
                 Some(url::Host::Ipv6(ip)) => velvet_proto::net::is_public_ip(ip.into()),
@@ -1133,7 +1220,92 @@ mod tests {
     }
 
     #[test]
+    fn scene_metadata_and_crc_groups_are_never_episode_coordinates() {
+        for (file, start) in [
+            ("Fallout.S01E01.2024.2160p.WEB-DL.mkv", 1),
+            ("Show.S01E05.5.1.AAC.mkv", 5),
+            ("Show.S01E05.2.0.FLAC.mkv", 5),
+            ("Show.S01E05.265.mkv", 5),
+            ("Show.S01E05.2024.11.05.mkv", 5),
+            ("Show.S01E01-1080p.mkv", 1),
+            ("Show.S01E01-10bit.mkv", 1),
+        ] {
+            let (span, _) = infer_span(file, NumberingScheme::SeasonEp, Some(1)).unwrap();
+            assert_eq!(
+                (span.season_num, span.unit_start, span.unit_end),
+                (Some(1), start, start),
+                "{file}"
+            );
+        }
+        for file in [
+            "[SubsPlease] Jujutsu Kaisen - 59 (1080p) [E1234567].mkv",
+            "[SubsPlease] Jujutsu Kaisen - 59 (1080p) [E0F12345].mkv",
+            "[SubsPlease] Jujutsu Kaisen - 59 (1080p) [S1E23456].mkv",
+            "[Group] Show - 59 - 1080p.mkv",
+        ] {
+            let (span, _) = infer_span(file, NumberingScheme::Absolute, None).unwrap();
+            assert_eq!(
+                (span.season_num, span.unit_start, span.unit_end),
+                (None, 59, 59),
+                "{file}"
+            );
+        }
+        for file in [
+            "Ed.S01E01.Pilot.mkv",
+            "Ed, Edd n Eddy - S01E01.mkv",
+            "[Group] Ed - 01.mkv",
+        ] {
+            assert!(!is_noise(file), "{file}");
+        }
+        assert!(is_noise("Show.S01E01.WEB-DL.sample.mkv"));
+        let special = "Show/Specials/Show.S00E01.mkv";
+        assert!(!is_noise(special));
+        let (span, _) = infer_span(special, NumberingScheme::SeasonEp, Some(1)).unwrap();
+        assert_eq!(
+            (span.unit_kind, span.season_num, span.unit_start),
+            (UnitKind::Special, Some(0), 1)
+        );
+        assert!(infer_span("Show - 12.5.mkv", NumberingScheme::Absolute, None).is_none());
+    }
+
+    #[test]
+    fn explicit_franchise_placement_can_translate_provider_coordinates() {
+        let request: PinUpsertRequest = serde_json::from_value(json!({
+            "info_hash": HASH, "provider_id":"premiumize", "scope":"franchise",
+            "files":[
+                {"file_idx": 1, "file_path":"Season 1/Show.S01E13.mkv", "byte_length":100,
+                 "span":{"unit_kind":"episode","unit_start":1,"unit_end":1}},
+                {"file_idx": 2, "file_path":"Specials/S00E01.The.Menu.mkv", "byte_length":100,
+                 "span":{"unit_kind":"film","unit_start":1,"unit_end":1}},
+                {"file_idx": 3, "file_path":"Season 1/Show.S01E01.mkv", "byte_length":100}
+            ]
+        }))
+        .unwrap();
+        let (files, ignored) = prepare_inventory(&request).ok().unwrap();
+        assert_eq!(ignored, [3]);
+        assert_eq!(files.len(), 2);
+        assert!(
+            files
+                .iter()
+                .all(|file| file.state == PinFileState::Verified)
+        );
+        assert_eq!(files[0].span.unwrap().season_num, None);
+        assert_eq!(files[1].span.unwrap().unit_kind, UnitKind::Film);
+        let mut invalid = request.clone();
+        invalid.files[0].file_path = "BDMV/STREAM/001.m2ts".into();
+        assert!(prepare_inventory(&invalid).is_err());
+    }
+
+    #[test]
     fn canonical_identity_preserves_torrent_directories_and_ellipses() {
+        for local in [
+            "https://localhost./x",
+            "https://nas.local./x",
+            "https://metadata.google.internal/x",
+            "https://router.lan/x",
+        ] {
+            assert!(!allowed_link(local), "{local}");
+        }
         assert_eq!(
             normalize_path("/./Anime\\S1\\01...mkv").as_deref(),
             Some("Anime/S1/01...mkv")
@@ -1271,6 +1443,15 @@ mod tests {
             before
         );
 
+        let unsupported = json!({"intent":"start","target":unit,"expected":revision,
+            "pin_playback_id":BINDING});
+        assert_eq!(
+            post_json(&client, &root, "resolve", &unsupported)
+                .await
+                .status(),
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert!(state.db.print_pin_binding(work, BINDING).await.is_err());
         let confirm = json!({"intent":"start","target":unit,"expected":revision,
             "pin_playback_id":BINDING,"confirm_pre_resolved":hit.selection()});
         let prepared: PinResolveResponse = post_json(&client, &root, "resolve", &confirm)
@@ -1339,6 +1520,56 @@ mod tests {
                 .await
                 .status(),
             StatusCode::OK
+        );
+        let inspected: PinInventory = client
+            .get(&root)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let quarantine = json!({"from":"active","expected":inspected.pin.revision,
+            "file_idx":42,"reason":"inventory_mismatch"});
+        assert_eq!(
+            post_json(&client, &root, "quarantine", &quarantine)
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            post_json(&client, &root, "lookup", &unit).await.status(),
+            StatusCode::CONFLICT
+        );
+        let stale_clear = json!({"expected":inspected.pin.revision});
+        assert_eq!(
+            post_json(&client, &root, "clear", &stale_clear)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let updated: PinInventory = client
+            .get(&root)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            post_json(
+                &client,
+                &root,
+                "clear",
+                &json!({"expected":updated.pin.revision})
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            client.get(&root).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
         );
         task.abort();
     }

@@ -29,6 +29,7 @@ const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
 const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_COOLDOWN: Duration = Duration::from_secs(HOUR);
 const MAX_EPISODE_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 
 pub(crate) struct SegmentService {
@@ -186,7 +187,7 @@ impl SegmentService {
                 requests.failures.insert(key, now + FAILURE_BACKOFF);
             }
             Err(FetchError::RateLimited(delay)) => {
-                let until = now.checked_add(delay).unwrap_or(now + DEFAULT_COOLDOWN);
+                let until = now + delay.min(MAX_COOLDOWN);
                 requests.cooldown[provider] =
                     Some(requests.cooldown[provider].map_or(until, |current| current.max(until)));
             }
@@ -351,6 +352,29 @@ async fn cached_segments(
     .await
 }
 
+struct RefreshFlight {
+    state: Arc<BrainState>,
+    key: String,
+    provider: usize,
+    outcome: Result<(), FetchError>,
+}
+
+impl RefreshFlight {
+    fn finish(mut self, outcome: Result<(), FetchError>) {
+        self.outcome = outcome;
+    }
+}
+
+impl Drop for RefreshFlight {
+    fn drop(&mut self) {
+        self.state.segments.finish_refresh(
+            std::mem::take(&mut self.key),
+            self.provider,
+            std::mem::replace(&mut self.outcome, Ok(())),
+        );
+    }
+}
+
 async fn cached_provider(
     state: &Arc<BrainState>,
     query: ProviderQuery,
@@ -371,14 +395,21 @@ async fn cached_provider(
     if Instant::now() >= deadline {
         return fallback;
     }
-    let worker = state.clone();
     let Some(mut result) = state.segments.refresh(key.clone(), provider, |sender| {
+        let flight = RefreshFlight {
+            state: state.clone(),
+            key,
+            provider,
+            outcome: Err(FetchError::Transient),
+        };
         // Keep the shared fetch alive even if its first HTTP caller disconnects.
         tokio::spawn(async move {
+            let worker = &flight.state;
+            let key = &flight.key;
             let fetched = timeout_at(deadline, async {
                 // A previous refresh can complete between the initial cache
                 // read and this worker acquiring the in-flight slot.
-                if let Some((entry, updated_at)) = read_cache(&worker, &key).await
+                if let Some((entry, updated_at)) = read_cache(worker, key).await
                     && velvet_db::is_fresh(updated_at, Utc::now(), entry.ttl())
                 {
                     return Ok((entry, false));
@@ -398,13 +429,13 @@ async fn cached_provider(
                     let response = entry.response.clone();
                     let _ = sender.send(Some(response));
                     if from_upstream && let Ok(raw) = serde_json::to_string(&entry) {
-                        let _ = worker.db.kv_set(&key, &raw).await;
+                        let _ = worker.db.kv_set(key, &raw).await;
                     }
                     Ok(())
                 }
                 Err(error) => Err(error),
             };
-            worker.segments.finish_refresh(key, provider, outcome);
+            flight.finish(outcome);
         });
     }) else {
         return fallback;
@@ -852,17 +883,17 @@ fn merge_timeline(
         }
         in_bounds(candidate.interval.start_ms, candidate.interval.end_ms)
     });
-    let raw_outro = intro
-        .outro_start_ms
-        .filter(|start| outro_in_window(*start, actual));
-    let raw_outro = if raw_outro.is_some() && duration_mismatch(intro.reference_duration_ms, actual)
+    let raw_outro = if intro.outro_start_ms.is_some()
+        && duration_mismatch(intro.reference_duration_ms, actual)
     {
         if !rejected_sources.contains(&SegmentSource::IntroDb) {
             rejected_sources.push(SegmentSource::IntroDb);
         }
         None
     } else {
-        raw_outro
+        intro
+            .outro_start_ms
+            .filter(|start| outro_in_window(*start, actual))
     };
     rejected_sources.sort_by_key(|source| source_order(*source));
 
@@ -912,6 +943,18 @@ fn merge_timeline(
                 )
             }),
     );
+    // Structural overlap can hide an interval in the rendered timeline, but
+    // validated narrative after the credits still stops automatic advance.
+    let has_post_credits = candidates.iter().any(|candidate| {
+        !candidate.display_only && candidate.interval.kind == SegmentKind::PostCredits
+    });
+    let latest_preview = candidates
+        .iter()
+        .filter(|candidate| {
+            !candidate.display_only && candidate.interval.kind == SegmentKind::Preview
+        })
+        .map(|candidate| candidate.interval.start_ms)
+        .max();
     candidates.sort_by_key(|candidate| {
         let interval = &candidate.interval;
         let drift = actual.map_or(0, |duration| {
@@ -935,7 +978,7 @@ fn merge_timeline(
     for candidate in candidates {
         let interval = &candidate.interval;
         if winning_source
-            .get(&(interval.kind, candidate.display_only))
+            .get(&interval.kind)
             .is_some_and(|source| *source != interval.source)
             || selected.iter().any(|other| {
                 interval.start_ms < other.interval.end_ms
@@ -944,7 +987,7 @@ fn merge_timeline(
         {
             continue;
         }
-        winning_source.insert((interval.kind, candidate.display_only), interval.source);
+        winning_source.insert(interval.kind, interval.source);
         selected.push(candidate);
     }
     selected.sort_by_key(|candidate| {
@@ -960,21 +1003,20 @@ fn merge_timeline(
         .map(|marker| &marker.interval)
         .max_by_key(|interval| interval.end_ms);
     let credits_end = latest_credits.map(|interval| interval.end_ms).or(raw_outro);
-    let suppress_up_next = selected.iter().any(|marker| {
-        !marker.display_only
-            && (marker.interval.kind == SegmentKind::PostCredits
-                || (marker.interval.kind == SegmentKind::Preview
-                    && credits_end.is_some_and(|end| marker.interval.start_ms >= end)))
-    }) || latest_credits
-        .zip(actual)
-        .is_some_and(|(credits, duration)| duration - credits.end_ms > DURATION_GUARD_MS);
+    let suppress_up_next = has_post_credits
+        || latest_preview
+            .zip(credits_end)
+            .is_some_and(|(start, end)| start >= end)
+        || latest_credits
+            .zip(actual)
+            .is_some_and(|(credits, duration)| duration - credits.end_ms > DURATION_GUARD_MS);
     let outro_start_ms = if suppress_up_next {
         None
     } else {
-        latest_credits
-            .map(|credits| credits.start_ms)
-            .filter(|start| outro_in_window(*start, actual))
-            .or(raw_outro)
+        match latest_credits {
+            Some(credits) => outro_in_window(credits.start_ms, actual).then_some(credits.start_ms),
+            None => raw_outro,
+        }
     };
     let mut segments = Vec::new();
     for kind in [SegmentKind::Recap, SegmentKind::Intro] {
@@ -1488,6 +1530,85 @@ mod tests {
         assert_eq!(result.outro_start_ms, None);
     }
 
+    #[test]
+    fn post_credits_survive_an_overlapping_outline_for_suppression_only() {
+        use velvet_proto::timeline::UserMarker;
+        let intro = parse(r#"{"post_credits":{"start_ms":580000,"end_ms":590000}}"#)
+            .unwrap()
+            .response;
+        let result = merge_timeline(
+            intro,
+            Default::default(),
+            TimelineInput {
+                user_markers: vec![UserMarker {
+                    kind: SegmentKind::Credits,
+                    start_ms: 540_000,
+                    end_ms: 600_000,
+                }],
+                ..Default::default()
+            },
+            Some(600_000),
+        );
+        assert_eq!(result.timeline.len(), 1);
+        assert_eq!(result.timeline[0].interval.kind, SegmentKind::Credits);
+        assert!(result.suppress_up_next);
+        assert_eq!(result.outro_start_ms, None);
+    }
+
+    #[test]
+    fn bounded_actionable_markers_win_over_mixed_and_outro_hints() {
+        use velvet_proto::timeline::UserMarker;
+        let mut intro = parse(r#"{"outro":{"start_ms":540000}}"#).unwrap().response;
+        let ani = EpisodeSegmentsResponse {
+            timeline: vec![
+                marker(
+                    SegmentKind::Intro,
+                    SegmentSource::AniSkip,
+                    130_000,
+                    180_000,
+                    Some(600_000),
+                    true,
+                ),
+                marker(
+                    SegmentKind::Credits,
+                    SegmentSource::AniSkip,
+                    510_000,
+                    535_000,
+                    Some(600_000),
+                    true,
+                ),
+            ],
+            ..Default::default()
+        };
+        let result = merge_timeline(
+            intro.clone(),
+            ani,
+            TimelineInput {
+                user_markers: vec![
+                    UserMarker {
+                        kind: SegmentKind::Intro,
+                        start_ms: 30_000,
+                        end_ms: 120_000,
+                    },
+                    UserMarker {
+                        kind: SegmentKind::Credits,
+                        start_ms: 586_000,
+                        end_ms: 600_000,
+                    },
+                ],
+                ..Default::default()
+            },
+            Some(600_000),
+        );
+        assert_eq!(result.timeline.len(), 2);
+        assert_eq!(result.outro_start_ms, None);
+        assert!(!result.suppress_up_next);
+        intro.outro_start_ms = Some(598_000);
+        intro.reference_duration_ms = Some(620_000);
+        let guarded = merge_timeline(intro, Default::default(), Default::default(), Some(600_000));
+        assert_eq!(guarded.rejected_sources, [SegmentSource::IntroDb]);
+    }
+
     #[tokio::test]
     async fn offline_providers_share_raw_fetches_and_merge_different_file_cuts() {
         let intro_hits = Arc::new(AtomicUsize::new(0));
@@ -1558,6 +1679,76 @@ mod tests {
         );
         server.abort();
         mock.abort();
+    }
+
+    #[tokio::test]
+    async fn aniskip_negative_cache_and_rate_limit_are_provider_local() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mock_calls = calls.clone();
+        let (origin, server) = start_mock(
+            Router::new()
+                .route("/segments", get(|| async { POSITIVE }))
+                .route(
+                    "/v2/skip-times/778/{episode}",
+                    get(
+                        move |axum::extract::Path(episode): axum::extract::Path<u32>| {
+                            let calls = mock_calls.clone();
+                            async move {
+                                calls.fetch_add(1, Ordering::Relaxed);
+                                match episode {
+                                    1 => Response::builder()
+                                        .status(404)
+                                        .body(Body::from(r#"{"found":false,"results":[]}"#))
+                                        .unwrap(),
+                                    2 => Response::builder()
+                                        .status(404)
+                                        .body(Body::from("not upstream JSON"))
+                                        .unwrap(),
+                                    _ => Response::builder()
+                                        .status(429)
+                                        .header("retry-after", "999999999")
+                                        .body(Body::empty())
+                                        .unwrap(),
+                                }
+                            }
+                        },
+                    ),
+                ),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_brain(dir.path(), &origin).await;
+        let deadline = || Instant::now() + LOOKUP_TIMEOUT;
+        for episode in [1, 1, 2, 2, 3, 4] {
+            let response = cached_provider(
+                &state,
+                ProviderQuery::AniSkip(778, episode, 1440),
+                deadline(),
+            )
+            .await;
+            assert!(response.timeline.is_empty());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        let good = read_cache(&state, "segments:v1:aniskip:mal:778:1:1440")
+            .await
+            .unwrap()
+            .0;
+        assert!(good.confirmed_absent);
+        assert!(
+            read_cache(&state, "segments:v1:aniskip:mal:778:2:1440")
+                .await
+                .is_none()
+        );
+        {
+            let requests = state.segments.requests.lock().unwrap();
+            assert!(requests.cooldown[0].is_none());
+            assert!(
+                requests.cooldown[1].is_some_and(|until| until <= Instant::now() + MAX_COOLDOWN)
+            );
+        }
+        let result = cached_segments(&state, IMDB.into(), 1, 1, deadline()).await;
+        assert_eq!(result.segments.len(), 2);
+        server.abort();
     }
 
     #[tokio::test]
