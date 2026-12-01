@@ -6126,6 +6126,7 @@ pub const AppState = struct {
         std.json.encodeJsonString(media_id, .{}, w) catch return;
         if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
         if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        if (season != null and self.seasonIsSpineContext(media_id)) w.writeAll(",\"season_is_spine\":true") catch return;
         std.fmt.format(w, ",\"request_id\":{d}}}", .{req_id}) catch return;
         self.pushCommand(fbs.getWritten());
     }
@@ -6847,6 +6848,20 @@ pub const AppState = struct {
         }
     }
 
+    fn seasonIsSpineContext(self: *const AppState, media_id: []const u8) bool {
+        const is_native = std.mem.startsWith(u8, media_id, "al:") or std.mem.startsWith(u8, media_id, "work:");
+        if (!is_native) return false;
+        if (self.screen_mode == .series_detail and self.series.tmdb_id == 0 and std.mem.eql(u8, self.series.mediaId(), media_id)) {
+            return true;
+        }
+        if (self.playback.active) {
+            if (self.playback_queue.payload) |*q| {
+                if (q.active and std.mem.eql(u8, q.series_id, media_id)) return true;
+            }
+        }
+        return false;
+    }
+
     fn emitPreparePlay(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16) void {
         if (media_id.len == 0) return;
         var buf: [512]u8 = undefined;
@@ -6856,6 +6871,7 @@ pub const AppState = struct {
         std.json.encodeJsonString(media_id, .{}, w) catch return;
         if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
         if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        if (season != null and self.seasonIsSpineContext(media_id)) w.writeAll(",\"season_is_spine\":true") catch return;
         w.writeAll("}") catch return;
         self.pushCommand(fbs.getWritten());
     }
@@ -6921,6 +6937,7 @@ pub const AppState = struct {
         std.json.encodeJsonString(media_id, .{}, w) catch return;
         if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
         if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        if (season != null and self.seasonIsSpineContext(media_id)) w.writeAll(",\"season_is_spine\":true") catch return;
         if (stream_id) |sid| {
             w.writeAll(",\"stream_id\":") catch return;
             std.json.encodeJsonString(sid, .{}, w) catch return;

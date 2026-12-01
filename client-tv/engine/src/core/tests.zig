@@ -5164,6 +5164,11 @@ test "native al: and work: anime cards emit load_work / load_work_season instead
     try std.testing.expectEqual(@as(usize, 1), app.series.episodes.len);
     try std.testing.expect(!app.series.loading);
     try std.testing.expect(!app.series.load_failed);
+
+    // Selecting Part 2 Episode 1 from native Series Detail emits `"season_is_spine":true`!
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"season_is_spine\":true");
 }
 
 test "playback overlay wire emits distinct credits and preview skip_undo_kind values" {

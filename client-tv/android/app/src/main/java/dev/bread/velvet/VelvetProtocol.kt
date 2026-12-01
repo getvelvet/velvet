@@ -97,12 +97,14 @@ sealed interface EngineCommand {
         val startFromBeginning: Boolean = false,
         val resumeConfirmed: Boolean = false,
         val streamId: String? = null,
+        val seasonIsSpine: Boolean = false,
     ) : EngineCommand
 
     data class PreparePlay(
         val mediaId: String,
         val season: Int?,
         val episode: Int?,
+        val seasonIsSpine: Boolean = false,
     ) : EngineCommand
 
     data object CancelPreparePlay : EngineCommand
@@ -112,6 +114,7 @@ sealed interface EngineCommand {
         val season: Int?,
         val episode: Int?,
         val requestId: Int? = null,
+        val seasonIsSpine: Boolean = false,
     ) : EngineCommand
 
     data class PlayStream(
@@ -233,14 +236,15 @@ sealed interface EngineCommand {
                         o.optBoolean("start_from_beginning", false),
                         o.optBoolean("resume_confirmed", false),
                         o.str("stream_id"),
+                        o.optBoolean("season_is_spine", false),
                     )
                 }
                 "prepare_play" -> o.str("media_id")?.let {
-                    PreparePlay(it, season, episode)
+                    PreparePlay(it, season, episode, o.optBoolean("season_is_spine", false))
                 }
                 "cancel_prepare_play" -> CancelPreparePlay
                 "fetch_streams" -> o.str("media_id")?.let {
-                    FetchStreams(it, season, episode, o.intOrNull("request_id"))
+                    FetchStreams(it, season, episode, o.intOrNull("request_id"), o.optBoolean("season_is_spine", false))
                 }
                 "play_stream" -> {
                     val url = o.str("url")
@@ -1122,8 +1126,11 @@ class EpisodeProgress {
     }
 
     companion object {
-        fun tmdbIdOf(context: PlayContext): Long? =
-            context.item?.optJSONObject("ids")?.longOrNull("tmdb") ?: MediaRef.parse(context.mediaId).tmdbId
+        fun tmdbIdOf(context: PlayContext): Long? {
+            // Native `al:` / `work:` items stay on work-native routes even when they carry a TMDb alias.
+            if (context.isNativeWork) return null
+            return context.item?.optJSONObject("ids")?.longOrNull("tmdb") ?: MediaRef.parse(context.mediaId).tmdbId
+        }
     }
 }
 
@@ -1637,10 +1644,16 @@ object WorkDetailAdapter {
         val activeWorkId = workDetail.longOrNull("active_work_id") ?: workId
         val rawItem = workDetail.optJSONObject("item")
         val item = if (rawItem != null) JSONObject(rawItem.toString()) else JSONObject()
-        val mediaId = item.str("id")
-            ?: fallbackMediaId
-            ?: workDetail.longOrNull("anilist_id")?.let { "al:$it" }
-            ?: "work:$workId"
+        val preserveFallback = fallbackMediaId != null &&
+            (fallbackMediaId.startsWith("al:") || fallbackMediaId.startsWith("work:"))
+        val mediaId = if (preserveFallback) {
+            fallbackMediaId
+        } else {
+            item.str("id")
+                ?: fallbackMediaId
+                ?: workDetail.longOrNull("anilist_id")?.let { "al:$it" }
+                ?: "work:$workId"
+        }
         item.put("id", mediaId)
         if (workId > 0L) item.put("work_id", workId)
         if (item.str("kind") == null) item.put("kind", "anime")
@@ -1749,22 +1762,38 @@ object WorkDetailAdapter {
     }
 
     /**
-     * Binds a UI [PlayContext] (`rootMediaId`, display `season` = spine part number, `episode` = unit)
-     * to the selected spine entry's actual wire identity (`work_id`, `media_id`, `kind`, `title`)
-     * so resolve, debrid play, and progress reports always address the real cour/film work.
+     * Binds a UI [PlayContext] (`rootMediaId`, display `season`, `episode` = unit) to the selected
+     * spine entry's actual wire identity (`work_id`, `media_id`, `kind`, `title`) so resolve,
+     * debrid play, and progress reports always address the real cour/film work.
+     *
+     * When [seasonIsSpineIndex] is true (Series Detail or `PlaybackSeriesQueue`), `base.season` is
+     * treated as a 1-based spine index. When false (Continue Watching / Browse / Home card plays,
+     * where native cards carry wire `season = 1`), the spine entry is matched by identity
+     * (`media_id` or `work_id`) so resuming a sequel cour never rebinds to cour 1.
      */
     fun bindSpinePart(
         base: PlayContext,
         adaptedDetail: JSONObject?,
         seasonObjOverride: JSONObject? = null,
+        seasonIsSpineIndex: Boolean = false,
     ): PlayContext {
         if (!base.isNativeWork) return base
-        val targetSeason = base.season ?: adaptedDetail?.intOrNull("active_season") ?: 1
-        val seasonObj = seasonObjOverride ?: adaptedDetail
-            ?.optJSONArray("seasons")
-            ?.objects()
-            ?.firstOrNull { it.optInt("season_number", -1) == targetSeason }
-            ?: return base
+        val seasons = adaptedDetail?.optJSONArray("seasons")?.objects().orEmpty()
+        val seasonObj = when {
+            seasonObjOverride != null -> seasonObjOverride
+            seasonIsSpineIndex -> {
+                val targetSeason = base.season ?: adaptedDetail?.intOrNull("active_season") ?: 1
+                seasons.firstOrNull { it.optInt("season_number", -1) == targetSeason }
+            }
+            else -> {
+                val baseWorkId = base.effectiveWireWorkId
+                seasons.firstOrNull { s ->
+                    s.str("media_id") == base.mediaId ||
+                        (baseWorkId != null && s.longOrNull("work_id") == baseWorkId)
+                }
+            }
+        } ?: return base
+        val spineSeasonNum = seasonObj.intOrNull("season_number") ?: base.season ?: 1
         val partWorkId = seasonObj.longOrNull("work_id")?.takeIf { it > 0L }
         val partMediaId = seasonObj.str("media_id")
             ?: partWorkId?.let { "work:$it" }
@@ -1772,24 +1801,30 @@ object WorkDetailAdapter {
         val partKind = if (seasonObj.str("entity_kind") == "movie") "movie" else "anime"
         val partTitle = seasonObj.str("name")?.takeIf { it.isNotEmpty() } ?: base.title
 
-        var updatedItem = base.item?.let { JSONObject(it.toString()) } ?: JSONObject()
+        val switchedEntry = partMediaId != base.mediaId ||
+            (partWorkId != null && partWorkId != base.item?.longOrNull("work_id"))
+        val updatedItem = base.item?.let { JSONObject(it.toString()) } ?: JSONObject()
         if (partWorkId != null) updatedItem.put("work_id", partWorkId)
+        if (switchedEntry) {
+            // Never inherit the root card's TMDb/IMDb IDs when rebinding to a different spine entry.
+            updatedItem.put("ids", JSONObject())
+        }
         if (base.episode != null && adaptedDetail != null) {
             val epProgress = adaptedDetail.optJSONArray("episodes")
                 ?.objects()
                 ?.firstOrNull {
-                    it.optInt("season", -1) == targetSeason && it.optInt("episode", -1) == base.episode
+                    it.optInt("season", -1) == spineSeasonNum && it.optInt("episode", -1) == base.episode
                 }
                 ?.optJSONObject("progress")
             if (epProgress != null) {
                 val pCopy = JSONObject(epProgress.toString())
-                    .put("season", targetSeason)
+                    .put("season", spineSeasonNum)
                     .put("episode", base.episode)
                 updatedItem.put("progress", pCopy)
             }
         }
         return base.copy(
-            season = if (partKind == "movie") base.season else targetSeason,
+            season = if (partKind == "movie") base.season else spineSeasonNum,
             item = updatedItem,
             wireMediaId = partMediaId,
             wireWorkId = partWorkId,
@@ -1914,7 +1949,7 @@ object TimelinePayloads {
             val cp = Character.codePointAt(raw, idx)
             val charCount = Character.charCount(cp)
             idx += charCount
-            if (cp < 0x20 || cp == 0x7F) continue
+            if (Character.isISOControl(cp)) continue
             val cpBytes = when {
                 cp <= 0x7F -> 1
                 cp <= 0x7FF -> 2

@@ -88,9 +88,14 @@ class VelvetBrainClient(
                     EMPTY
                 }
 
-            /** Strict on top-level JSON framing so POST callers distinguish parse failure (`null`) from valid empty. */
+            /** Strict on top-level JSON framing (rejects trailing junk) so POST callers distinguish failure (`null`) from empty. */
             fun parseStrict(raw: String): EpisodeSegments {
-                val root = JSONObject(raw)
+                val tokener = org.json.JSONTokener(raw)
+                val value = tokener.nextValue()
+                val root = value as? JSONObject ?: throw JSONException("Expected JSON object")
+                if (tokener.nextClean() != '\u0000') {
+                    throw JSONException("Unexpected trailing tokens in timeline JSON")
+                }
                 val suppressUpNext = root.optBoolean("suppress_up_next", false)
                 val out = ArrayList<EpisodeSegment>(4)
                 val timelineArr = root.optJSONArray("timeline")
@@ -615,17 +620,18 @@ class VelvetBrainClient(
 
     /**
      * Synchronously pages `GET /api/v1/works/{workId}/units?from=...&limit=100` on OkHttp's
-     * worker thread up to `total` (capped at 20 pages / 2000 episodes) so multi-cour and
-     * long-running anime load every episode of the selected cour without truncation at 24.
+     * worker thread up to `total` (capped at 20 pages / 2000 episodes). Throws [IOException] if
+     * a subsequent page fails before `total` is reached so truncated slices are never published.
      */
-    private fun fetchAllWorkUnitsSync(workId: Long, token: String?): JSONArray? {
-        if (workId <= 0L) return null
+    private fun fetchAllWorkUnitsSync(workId: Long, token: String?, expectedTotal: Int): JSONArray {
         val all = JSONArray()
         var from = 1
         val pageLimit = 100
         var pages = 0
+        var total = expectedTotal
         while (pages < 20) {
-            val base = apiUrl("works", workId.toString(), "units") ?: break
+            val base = apiUrl("works", workId.toString(), "units")
+                ?: throw IOException("Bad brain URL")
             val url = base.newBuilder()
                 .addQueryParameter("from", from.toString())
                 .addQueryParameter("limit", pageLimit.toString())
@@ -633,27 +639,31 @@ class VelvetBrainClient(
             val req = Request.Builder().url(url).apply {
                 if (token != null) header("Authorization", "Bearer $token")
             }.build()
-            val pageJson = try {
-                slow.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return if (all.length() > 0) all else null
-                    val body = resp.body ?: return if (all.length() > 0) all else null
-                    JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
+            val pageJson = slow.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw HttpFailure(resp.code, url.encodedPath)
                 }
-            } catch (_: Exception) {
-                return if (all.length() > 0) all else null
+                val body = resp.body ?: throw IOException("Empty units response")
+                JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
             }
-            val units = pageJson.optJSONArray("units") ?: break
+            val units = pageJson.optJSONArray("units")
+                ?: throw IOException("Missing units array in page response")
             val count = units.length()
-            if (count == 0) break
             for (i in 0 until count) {
                 units.optJSONObject(i)?.let { all.put(it) }
             }
-            val total = pageJson.optInt("total", all.length())
+            total = pageJson.optInt("total", maxOf(total, all.length()))
+            if (count == 0) {
+                if (all.length() < total) {
+                    throw IOException("Incomplete work units pagination: got ${all.length()} of $total")
+                }
+                break
+            }
             from += count
             pages++
             if (all.length() >= total || count < pageLimit) break
         }
-        return if (all.length() > 0) all else null
+        return all
     }
 
     /** Work-native detail adapted into `SeriesDetailResponse` for the TV engine & playback queue. */
@@ -673,7 +683,7 @@ class VelvetBrainClient(
                 val totalUnits = workJson.optInt("total_units", 0)
                 val inlineCount = workJson.optJSONArray("units")?.length() ?: 0
                 val fullUnits = if (activeWorkId > 0L && totalUnits > inlineCount) {
-                    fetchAllWorkUnitsSync(activeWorkId, token)
+                    fetchAllWorkUnitsSync(activeWorkId, token, totalUnits)
                 } else {
                     null
                 }
@@ -715,10 +725,9 @@ class VelvetBrainClient(
                 val pageJson = JSONObject(raw)
                 val all = JSONArray()
                 val firstUnits = pageJson.optJSONArray("units")
-                if (firstUnits != null) {
-                    for (i in 0 until firstUnits.length()) {
-                        firstUnits.optJSONObject(i)?.let { all.put(it) }
-                    }
+                    ?: throw IOException("Missing units array in page 1 response")
+                for (i in 0 until firstUnits.length()) {
+                    firstUnits.optJSONObject(i)?.let { all.put(it) }
                 }
                 val total = pageJson.optInt("total", all.length())
                 var from = 1 + all.length()
@@ -731,22 +740,19 @@ class VelvetBrainClient(
                     val nextReq = Request.Builder().url(nextUrl).apply {
                         if (token != null) header("Authorization", "Bearer $token")
                     }.build()
-                    val nextPage = try {
-                        slow.newCall(nextReq).execute().use { resp ->
-                            if (!resp.isSuccessful) {
-                                null
-                            } else {
-                                resp.body?.let { body ->
-                                    JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
-                                }
-                            }
+                    val nextPage = slow.newCall(nextReq).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw HttpFailure(resp.code, nextUrl.encodedPath)
                         }
-                    } catch (_: Exception) {
-                        null
-                    } ?: break
-                    val nextUnits = nextPage.optJSONArray("units") ?: break
+                        val body = resp.body ?: throw IOException("Empty units page response")
+                        JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
+                    }
+                    val nextUnits = nextPage.optJSONArray("units")
+                        ?: throw IOException("Missing units array in subsequent page")
                     val n = nextUnits.length()
-                    if (n == 0) break
+                    if (n == 0) {
+                        throw IOException("Incomplete work units pagination: got ${all.length()} of $total")
+                    }
                     for (i in 0 until n) nextUnits.optJSONObject(i)?.let { all.put(it) }
                     from += n
                     pages++

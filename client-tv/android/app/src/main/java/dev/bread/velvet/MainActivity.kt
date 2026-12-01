@@ -1007,24 +1007,47 @@ class MainActivity :
                 engine?.setDiscoveryJson(raw)
                 // Additive anime-native discovery catalog: merges This Season, real Genres,
                 // Studios, and Films when the Brain exposes `/api/v1/anime/discovery`.
-                brain.fetchAnimeDiscovery { animeResult ->
-                    if (gen != catalogDiscoveryGeneration) return@fetchAnimeDiscovery
-                    animeResult.onSuccess { animeCatalog ->
-                        val animeCats = animeCatalog.optJSONArray("categories") ?: return@onSuccess
-                        if (animeCats.length() == 0) return@onSuccess
-                        val merged = JSONArray()
-                        for (i in 0 until baseCategories.length()) {
-                            val obj = baseCategories.optJSONObject(i) ?: continue
-                            if (obj.str("section") != "anime") merged.put(obj)
-                        }
-                        for (i in 0 until animeCats.length()) {
-                            animeCats.optJSONObject(i)?.let { merged.put(it) }
-                        }
-                        val combined = JSONObject(catalog.toString()).put("categories", merged)
-                        engine?.setDiscoveryJson(combined.toString())
-                    }
-                }
+                fetchAndMergeAnimeDiscovery(gen, catalog, baseCategories, allowRetry = true)
             }.onFailure { Log.w(TAG, "Discovery unavailable: ${it.message}") }
+        }
+    }
+
+    private fun fetchAndMergeAnimeDiscovery(
+        gen: Int,
+        catalog: JSONObject,
+        baseCategories: JSONArray,
+        allowRetry: Boolean,
+    ) {
+        brain.fetchAnimeDiscovery { animeResult ->
+            if (isDestroyed || gen != catalogDiscoveryGeneration) return@fetchAnimeDiscovery
+            animeResult.onSuccess { animeCatalog ->
+                val animeCats = animeCatalog.optJSONArray("categories") ?: return@onSuccess
+                if (animeCats.length() == 0) {
+                    // On a cold DB, Brain returns empty while kicking off a background `airing`
+                    // warm; schedule one bounded retry so This Season / Studios promote cleanly.
+                    if (allowRetry) {
+                        main.postDelayed(
+                            {
+                                if (!isDestroyed && gen == catalogDiscoveryGeneration) {
+                                    fetchAndMergeAnimeDiscovery(gen, catalog, baseCategories, allowRetry = false)
+                                }
+                            },
+                            4_000L,
+                        )
+                    }
+                    return@onSuccess
+                }
+                val merged = JSONArray()
+                for (i in 0 until baseCategories.length()) {
+                    val obj = baseCategories.optJSONObject(i) ?: continue
+                    if (obj.str("section") != "anime") merged.put(obj)
+                }
+                for (i in 0 until animeCats.length()) {
+                    animeCats.optJSONObject(i)?.let { merged.put(it) }
+                }
+                val combined = JSONObject(catalog.toString()).put("categories", merged)
+                engine?.setDiscoveryJson(combined.toString())
+            }
         }
     }
 
@@ -1529,8 +1552,14 @@ class MainActivity :
                 startFromBeginning = command.startFromBeginning,
                 resumeConfirmed = command.resumeConfirmed,
                 fromEngine = true,
+                seasonIsSpine = command.seasonIsSpine,
             )
-            is EngineCommand.PreparePlay -> preparePlay(command.mediaId, command.season, command.episode)
+            is EngineCommand.PreparePlay -> preparePlay(
+                command.mediaId,
+                command.season,
+                command.episode,
+                seasonIsSpine = command.seasonIsSpine,
+            )
             EngineCommand.CancelPreparePlay -> cancelPreparePlay()
             is EngineCommand.FetchStreams -> fetchStreams(command)
             is EngineCommand.PlayStream -> playStream(command)
@@ -2099,11 +2128,12 @@ class MainActivity :
         item: JSONObject?,
         season: Int?,
         episode: Int?,
+        seasonIsSpine: Boolean = false,
     ): PlayContext {
         val base = PlayContext.of(mediaId, item, season, episode)
         if (!base.isNativeWork) return episodeProgress.apply(base)
         val detail = workDetailCache[mediaId]
-        val bound = WorkDetailAdapter.bindSpinePart(base, detail)
+        val bound = WorkDetailAdapter.bindSpinePart(base, detail, seasonIsSpineIndex = seasonIsSpine)
         val targetSeason = bound.season ?: 1
         val targetEpisode = bound.episode
         if (targetEpisode != null) {
@@ -2112,14 +2142,24 @@ class MainActivity :
                 ?.firstOrNull { it.optInt("episode", -1) == targetEpisode }
                 ?.optJSONObject("progress")
             if (epProgress != null) {
-                val updated = bound.item?.let { JSONObject(it.toString()) } ?: JSONObject()
-                updated.put(
-                    "progress",
-                    JSONObject(epProgress.toString())
-                        .put("season", targetSeason)
-                        .put("episode", targetEpisode),
-                )
-                return bound.copy(item = updated)
+                val existing = bound.item?.optJSONObject("progress")?.takeIf {
+                    it.intOrNull("episode") == targetEpisode &&
+                        (it.intOrNull("season") == targetSeason || it.intOrNull("season") == 1)
+                }
+                val existingAt = existing?.str("last_played")?.let { runCatching { java.time.Instant.parse(it) }.getOrNull() }
+                val cachedAt = epProgress.str("last_played")?.let { runCatching { java.time.Instant.parse(it) }.getOrNull() }
+                val shouldAdopt = existing == null ||
+                    (cachedAt != null && (existingAt == null || cachedAt.isAfter(existingAt)))
+                if (shouldAdopt) {
+                    val updated = bound.item?.let { JSONObject(it.toString()) } ?: JSONObject()
+                    updated.put(
+                        "progress",
+                        JSONObject(epProgress.toString())
+                            .put("season", targetSeason)
+                            .put("episode", targetEpisode),
+                    )
+                    return bound.copy(item = updated)
+                }
             }
         }
         return bound
@@ -2437,9 +2477,10 @@ class MainActivity :
         isCurrent: () -> Boolean,
         done: (Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
         failed: (String) -> Unit,
+        seasonIsSpine: Boolean = false,
     ) {
         withMedia(mediaId, isCurrent) { item ->
-            val context = buildPlayContext(mediaId, item, season, episode)
+            val context = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine)
             resolveContext(context, requestId, unsolicited, overVideo, isCurrent, done, failed)
         }
     }
@@ -2499,7 +2540,7 @@ class MainActivity :
     private fun prepareKey(mediaId: String, season: Int?, episode: Int?): PrepareKey =
         PrepareKey(MediaIds.normalize(mediaId), season, episode)
 
-    private fun preparePlay(mediaId: String, season: Int?, episode: Int?) {
+    private fun preparePlay(mediaId: String, season: Int?, episode: Int?, seasonIsSpine: Boolean = false) {
         if (!resumed || playPending) return
         val key = prepareKey(mediaId, season, episode)
         val existing = preparedPlay
@@ -2533,6 +2574,7 @@ class MainActivity :
                 clearPreparedPlay()
                 retry?.invoke()
             },
+            seasonIsSpine = seasonIsSpine,
         )
     }
 
@@ -2550,6 +2592,7 @@ class MainActivity :
         resumeConfirmed: Boolean = false,
         fromEngine: Boolean = false,
         markPreviousEpisodeWatched: Boolean? = null,
+        seasonIsSpine: Boolean = false,
     ) {
         if (!resumed) {
             cancelPending()
@@ -2560,7 +2603,7 @@ class MainActivity :
         val now = SystemClock.elapsedRealtime()
         fun matchesEpisode(context: PlayContext): Boolean {
             val item = MediaIds.lookup(mediaIndex, mediaId) ?: context.item
-            val effective = buildPlayContext(mediaId, item, season, episode)
+            val effective = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine)
             return prepareKey(context.mediaId, context.season, context.episode) ==
                 prepareKey(mediaId, effective.season, effective.episode) &&
                 context.effectiveWireMediaId == effective.effectiveWireMediaId &&
@@ -2618,7 +2661,7 @@ class MainActivity :
                     cancelPending()
                     return@withMedia
                 }
-                val context = buildPlayContext(mediaId, item, season, episode)
+                val context = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine)
                 if (canPrompt && context.resumeSecs() > 0.0) {
                     val promptJson = EnginePayloads.resumePrompt(context, streamId)
                     if (engine?.setResumePromptJson(promptJson) == true) {
@@ -2626,7 +2669,7 @@ class MainActivity :
                         resumePromptOpen = true
                         main.removeCallbacks(hideNotice)
                         hideNotice.run()
-                        preparePlay(mediaId, season, episode)
+                        preparePlay(mediaId, season, episode, seasonIsSpine = seasonIsSpine)
                         return@withMedia
                     }
                 }
@@ -2793,6 +2836,7 @@ class MainActivity :
                 isCurrent = isCurrent,
                 done = done,
                 failed = failed,
+                seasonIsSpine = command.seasonIsSpine,
             )
         }
     }
@@ -3517,6 +3561,7 @@ class MainActivity :
             resumeConfirmed = !startFromBeginning,
             fromEngine = true,
             markPreviousEpisodeWatched = markCurrentWatched,
+            seasonIsSpine = true,
         )
     }
 
@@ -3971,9 +4016,21 @@ class MainActivity :
         }
         val report = ProgressReports.build(context, positionSecs, durationSecs, ended, forceWatched = forceWatched) ?: return
         // Replaying right away must resume from here, even before the home refresh lands.
-        mediaIndex[context.mediaId]?.put("progress", report)
+        // Keep the on-screen spine season on local UI echoes while sending wire season = 1 to Brain.
+        val localEcho = if (context.isNativeWork && context.season != null && context.season != report.intOrNull("season")) {
+            JSONObject(report.toString()).put("season", context.season)
+        } else {
+            report
+        }
+        mediaIndex[context.mediaId]?.put("progress", localEcho)
         if (context.effectiveWireMediaId != context.mediaId) {
             mediaIndex[context.effectiveWireMediaId]?.put("progress", report)
+        }
+        if (context.isNativeWork && context.season != null && context.episode != null) {
+            workSeasonEpisodesCache[context.mediaId to context.season]
+                ?.objects()
+                ?.firstOrNull { it.optInt("episode", -1) == context.episode }
+                ?.put("progress", localEcho)
         }
         val tmdbId = EpisodeProgress.tmdbIdOf(context)
         episodeProgress.remember(tmdbId, context.season, context.episode, report)

@@ -194,15 +194,17 @@ class AnimeTrackPolicyTest {
         assertEquals(0.0, queue.creditsWindowSecs(1440.0), 0.001)
         assertEquals(2, queue.resolvedSegments(1440.0).size)
 
-        // parseStrict distinguishes malformed JSON from valid empty timeline.
+        // parseStrict distinguishes malformed JSON and trailing junk from valid empty timeline.
         assertEquals(0, VelvetBrainClient.EpisodeSegments.parseStrict("{}").segments.size)
-        var threw = false
-        try {
-            VelvetBrainClient.EpisodeSegments.parseStrict("{not-json")
-        } catch (_: org.json.JSONException) {
-            threw = true
+        for (bad in listOf("{not-json", "{}truncated", "[]")) {
+            var threw = false
+            try {
+                VelvetBrainClient.EpisodeSegments.parseStrict(bad)
+            } catch (_: org.json.JSONException) {
+                threw = true
+            }
+            assertTrue("parseStrict must throw on malformed input: $bad", threw)
         }
-        assertTrue("parseStrict must throw on malformed JSON", threw)
     }
 
     @Test
@@ -299,6 +301,45 @@ class AnimeTrackPolicyTest {
         assertTrue(filmResolve.isNull("episode"))
         assertFalse(filmResolve.has("unit"))
 
+        // Continue Watching sequel cour resume (`al:182255`, season=1, ep=3) with cached multi-cour
+        // spine MUST keep Cour 2 (`al:182255`, work_id=43) — NEVER rebind to Cour 1 (`al:154587`)!
+        val s2Card = JSONObject()
+            .put("id", "al:182255")
+            .put("work_id", 43)
+            .put("kind", "anime")
+            .put("title", "Frieren Cour 2")
+            .put("ids", JSONObject().put("tmdb", 209867))
+        val cwBase = PlayContext.of("al:182255", s2Card, season = 1, episode = 3)
+        // EpisodeProgress.tmdbIdOf must return null for native works even when they carry a TMDb alias.
+        assertNull(EpisodeProgress.tmdbIdOf(cwBase))
+        val cwBound = WorkDetailAdapter.bindSpinePart(cwBase, adapted, seasonIsSpineIndex = false)
+        assertEquals("al:182255", cwBound.effectiveWireMediaId)
+        assertEquals(43L, cwBound.effectiveWireWorkId)
+        assertEquals(2, cwBound.season) // seeds PlaybackSeriesQueue.currentSeason = spine part 2
+        val cwResolve = cwBound.resolveRequest("tv-1")
+        assertEquals("al:182255", cwResolve.getString("media_id"))
+        assertEquals(1, cwResolve.getInt("season"))
+        assertEquals(3, cwResolve.getInt("episode"))
+        assertEquals(3, cwResolve.getInt("unit"))
+
+        // Rebinding from root Cour 1 (carrying ids.tmdb=209867) to Cour 2 via series detail
+        // (`seasonIsSpineIndex = true`) must NOT leak Cour 1's TMDb/IMDb IDs onto Cour 2!
+        val rootWithTmdb = JSONObject(adapted.getJSONObject("item").toString())
+            .put("ids", JSONObject().put("tmdb", 209867).put("imdb", "tt22248376"))
+        val detailCour2 = WorkDetailAdapter.bindSpinePart(
+            PlayContext.of("al:154587", rootWithTmdb, season = 2, episode = 1),
+            adapted,
+            seasonIsSpineIndex = true,
+        )
+        assertEquals("al:182255", detailCour2.effectiveWireMediaId)
+        assertFalse(detailCour2.resolveRequest("tv-1").getJSONObject("ids").has("tmdb"))
+        assertFalse(detailCour2.resolveRequest("tv-1").getJSONObject("ids").has("imdb"))
+
+        // Opening a `work:42` card whose Brain detail carries canonical `al:154587` preserves `work:42`
+        // as the adapted item `id` so Zig's `seriesMatches` never discards the response.
+        val workIdAdapted = WorkDetailAdapter.toSeriesDetailJson(workDetail, fallbackMediaId = "work:42")
+        assertEquals("work:42", workIdAdapted.getJSONObject("item").getString("id"))
+
         // Legacy anime:<tmdb> must NOT emit work_id/unit and PlaybackSeriesQueue.workId must be null!
         val legacyItem = JSONObject().put("id", "anime:105248").put("kind", "anime").put("work_id", 99)
         val legacyCtx = PlayContext.of("anime:105248", legacyItem, 2, 3)
@@ -314,7 +355,7 @@ class AnimeTrackPolicyTest {
     fun timelinePayloadMatchesBrainChapterMarkerContractAndUtf8ByteCap() {
         val longJapanese = "葬送のフリーレン".repeat(20) // 160 chars = 480 UTF-8 bytes
         val chapters = listOf(
-            MkvChapterReader.Chapter(startSecs = 0.0, endSecs = null, titles = listOf("Prologue\u0007")),
+            MkvChapterReader.Chapter(startSecs = 0.0, endSecs = null, titles = listOf("Prologue\u0007\u0085\u009B")),
             MkvChapterReader.Chapter(startSecs = 90.0, endSecs = 180.0, titles = listOf("Opening")),
             MkvChapterReader.Chapter(startSecs = 180.0, endSecs = 1260.0, titles = listOf(longJapanese)),
             MkvChapterReader.Chapter(startSecs = 1260.0, endSecs = 1350.0, titles = listOf("Ending")),

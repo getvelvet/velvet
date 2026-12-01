@@ -920,8 +920,15 @@ pub async fn fetch_lens_feed(
             LENS_WARM_TTL_SECS
         };
         if result.items.is_empty() {
-            let (imported, waited) = import_anilist_lens_inner(state, al_lens, 1, ttl).await;
-            if imported > 0 || waited {
+            let has_anilist = state
+                .plugins
+                .evidence_provider_ids()
+                .iter()
+                .any(|id| id == "anilist");
+            if has_anilist {
+                let _ = import_anilist_lens_inner(state, al_lens, 1, ttl).await;
+                // Always re-read once after cold warm attempt (even if a concurrent warm just
+                // stamped the KV key before we entered `import_anilist_lens_inner`).
                 result = state.db.discover_params(&params, Utc::now()).await?;
             }
         } else {
