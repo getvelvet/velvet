@@ -17,6 +17,7 @@ use velvet_proto::{
 
 mod releases;
 mod works;
+pub mod pins;
 
 pub use releases::{
     CacheState, CacheStateRow, OutcomeReport, PlaybackOutcomeKind, ReleaseFactsRow,
@@ -531,6 +532,7 @@ impl VelvetDb {
             .await?;
         }
         works::migrate(&conn).await?;
+        pins::migrate(&conn).await?;
         releases::init_schema(&conn).await?;
         Ok(())
     }
