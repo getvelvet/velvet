@@ -6,6 +6,7 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 
 - **[Architecture & Interface Contract](ARCHITECTURE.md)** — Split-brain layout, `:7420` HTTP and WebSocket API, headless-first module boundaries, security model, and v2 visual direction.
 - **[Provider Plugins](PLUGINS.md)** — Wasmtime 51 Component Model host, the 7 shipped MoonBit plugins, capability-gated `auth-slot` injection, and authoring guide (pairs with [`plugins/README.md`](../plugins/README.md) and [`wit/velvet-provider.wit`](../wit/velvet-provider.wit)).
+- **[Work Identity, Aliases, Graph & Watch Receipts](WORK-IDENTITY.md)** — Canonical works, non-1:1 external aliases, multilingual local title search, the typed franchise/credit graph, audience-aware receipts, and the zero-disruption bridge from `watch_progress`.
 - **[Goose Ranker Kernel](../crates/velvet-ranker/goose/BUILD.md)** — Zero-allocation C release parser and optical/HDR/codec scorer embedded in `crates/velvet-ranker`.
 
 ## TV client & companion remote

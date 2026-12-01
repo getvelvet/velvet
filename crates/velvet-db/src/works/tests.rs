@@ -460,9 +460,9 @@ async fn alias_state_precedence_user_stickiness_and_ambiguity() {
         x.provenance = provenance.into();
         x
     };
-    db.upsert_alias(&alias(a, AliasState::Contested, 1.0, "fribb"))
-        .await
-        .unwrap();
+    let mut upper = alias(a, AliasState::Contested, 1.0, "fribb");
+    upper.external_id = " TT1375666 ".into();
+    db.upsert_alias(&upper).await.unwrap();
     assert_eq!(
         db.resolve_work_id("imdb", "movie", "tt1375666", None)
             .await

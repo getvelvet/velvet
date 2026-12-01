@@ -210,7 +210,13 @@ impl VelvetDb {
         );
         validate_vocab("alias entity_kind", &alias.entity_kind)?;
         validate_vocab("provenance", &alias.provenance)?;
-        let external_id = alias.external_id.trim();
+        // IMDb ids are case-insensitive (`tt…`); resolution lowercases too.
+        let external_id = if alias.namespace == "imdb" {
+            alias.external_id.trim().to_ascii_lowercase()
+        } else {
+            alias.external_id.trim().to_string()
+        };
+        let external_id = external_id.as_str();
         ensure!(
             !external_id.is_empty() && external_id.len() <= 256,
             "external_id must be 1-256 chars"
