@@ -1016,6 +1016,8 @@ pub struct DeviceProfilePatchRequest {
     pub supports_ordered_chapters: Option<bool>,
 }
 
+pub mod lenses;
+
 #[cfg(test)]
 mod tests {
     use super::*;

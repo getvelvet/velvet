@@ -122,7 +122,8 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/identity/challenge", post(identity_challenge))
         .route("/api/v1/ws/ticket", post(ws_ticket))
         .route("/api/v1/home", get(home))
-        .route("/api/v1/discovery", get(discovery))
+        .route("/api/v1/discovery", crate::lenses::discovery_route())
+        .route("/api/v1/discovery/lenses", get(crate::lenses::lens_presets))
         .route("/api/v1/feed/{feed}", get(feed_page))
         .route("/api/v1/series/{tmdb_id}", get(series_detail))
         .route("/api/v1/series/{tmdb_id}/season/{season}", get(season_episodes))
@@ -526,10 +527,6 @@ async fn home(
         .await
         .map(Json)
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
-}
-
-async fn discovery() -> Json<&'static velvet_proto::DiscoveryCatalog> {
-    Json(crate::series::discovery_catalog())
 }
 
 #[derive(Debug, Deserialize)]

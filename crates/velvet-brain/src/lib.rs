@@ -7,6 +7,7 @@ mod pins;
 mod segments;
 pub mod http;
 mod identity;
+pub mod lenses;
 pub mod mdns;
 pub mod preflight;
 pub mod providers;
