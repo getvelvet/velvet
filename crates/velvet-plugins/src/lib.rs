@@ -136,6 +136,18 @@ pub struct ResolvedPlayback {
     pub headers: Vec<(String, String)>,
 }
 
+/// Per-provider debrid cache answers for one batch of hashes.
+#[derive(Debug, Clone, Default)]
+pub struct DebridCacheCheck {
+    /// Normalized (lowercase) hashes in the order each answer lists them.
+    pub hashes: Vec<String>,
+    /// Normalized hash -> the caller's original spelling.
+    pub originals: HashMap<String, String>,
+    /// `(provider id, answer)` in plugin load order. An `Ok` holds one flag per
+    /// hash; an `Err` is a failed or malformed check, never "not cached".
+    pub outcomes: Vec<(String, Result<Vec<bool>, String>)>,
+}
+
 // ---------------------------------------------------------------------------
 // Store state + capability-gated http host import
 // ---------------------------------------------------------------------------
@@ -1255,24 +1267,65 @@ impl PluginHost {
     /// instantly cached. Returns `info_hash -> debrid plugin id`, preferring
     /// plugins in load order when several have the same hash cached.
     pub async fn check_debrid_cache(&self, info_hashes: &[String]) -> HashMap<String, String> {
-        let mut originals: HashMap<String, String> = HashMap::new();
-        let mut normalized: Vec<String> = Vec::new();
-        for h in info_hashes {
-            let n = h.trim().to_ascii_lowercase();
-            if is_valid_info_hash(&n) && !originals.contains_key(&n) {
-                originals.insert(n.clone(), h.clone());
-                normalized.push(n);
+        let check = self.check_debrid_cache_by_provider(info_hashes).await;
+        let mut out = HashMap::new();
+        for (id, outcome) in &check.outcomes {
+            match outcome {
+                Ok(flags) => {
+                    for (hash, cached) in check.hashes.iter().zip(flags) {
+                        if *cached {
+                            out.entry(check.originals[hash].clone()).or_insert_with(|| id.clone());
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(plugin = %id, error = %e, "debrid cache check failed"),
             }
         }
-        let mut out = HashMap::new();
-        if normalized.is_empty() {
-            return out;
+        out
+    }
+
+    /// Configured debrid plugin ids, in load order.
+    pub fn debrid_provider_ids(&self) -> Vec<String> {
+        self.debrids().iter().map(|p| p.info.id.clone()).collect()
+    }
+
+    /// Ask every configured debrid plugin (in parallel) which of `info_hashes`
+    /// are cached, keeping each provider's answer (or error) separate so the
+    /// brain can tell a definitive "not cached" from a failed check.
+    pub async fn check_debrid_cache_by_provider(&self, info_hashes: &[String]) -> DebridCacheCheck {
+        self.check_debrid_cache_with(None, info_hashes).await
+    }
+
+    /// [`Self::check_debrid_cache_by_provider`] limited to `providers` (all
+    /// configured debrid plugins when `None`), so each provider can be checked
+    /// under its own budget.
+    pub async fn check_debrid_cache_with(
+        &self,
+        providers: Option<&[String]>,
+        info_hashes: &[String],
+    ) -> DebridCacheCheck {
+        let mut check = DebridCacheCheck::default();
+        for h in info_hashes {
+            let n = h.trim().to_ascii_lowercase();
+            if is_valid_info_hash(&n) && !check.originals.contains_key(&n) {
+                check.originals.insert(n.clone(), h.clone());
+                check.hashes.push(n);
+            }
         }
-        let hashes = Arc::new(normalized);
-        let hashes_for_fanout = hashes.clone();
+        if check.hashes.is_empty() {
+            return check;
+        }
+        let hashes = Arc::new(check.hashes.clone());
+        let debrids: Vec<Arc<LoadedPlugin>> = self
+            .debrids()
+            .iter()
+            .filter(|p| providers.is_none_or(|ids| ids.iter().any(|id| id == &p.info.id)))
+            .cloned()
+            .collect();
+        // fan_out returns answers in plugin load order.
         let outcomes = self
-            .fan_out(&self.debrids(), CACHE_CHECK_TIMEOUT, move |plugin, mut store| {
-                let hashes = hashes_for_fanout.clone();
+            .fan_out(&debrids, CACHE_CHECK_TIMEOUT, move |plugin, mut store| {
+                let hashes = hashes.clone();
                 async move {
                     let PluginKind::Debrid(pre) = &plugin.kind else { unreachable!() };
                     let inst = pre.instantiate_async(&mut store).await?;
@@ -1282,20 +1335,21 @@ impl PluginHost {
                 }
             })
             .await;
-
-        for (id, _, outcome) in outcomes {
-            match outcome {
-                Ok(flags) => {
-                    for (hash, cached) in hashes.iter().zip(flags) {
-                        if cached {
-                            out.entry(originals[hash].clone()).or_insert_with(|| id.clone());
-                        }
+        let expected = check.hashes.len();
+        check.outcomes = outcomes
+            .into_iter()
+            .map(|(id, _, outcome)| {
+                let outcome = outcome.and_then(|flags| {
+                    if flags.len() == expected {
+                        Ok(flags)
+                    } else {
+                        Err(format!("returned {} flags for {expected} hashes", flags.len()))
                     }
-                }
-                Err(e) => tracing::warn!(plugin = %id, error = %e, "debrid cache check failed"),
-            }
-        }
-        out
+                });
+                (id, outcome)
+            })
+            .collect();
+        check
     }
 
     /// Resolve an info-hash to a direct CDN URL through `debrid_id`, or through
@@ -1551,7 +1605,8 @@ fn dedupe_key(item: &MediaItem) -> String {
     }
 }
 
-fn is_valid_info_hash(h: &str) -> bool {
+/// A lowercase BTIH: 40 hex characters, or 32 base32 characters.
+pub fn is_valid_info_hash(h: &str) -> bool {
     (h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         || (h.len() == 32 && h.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')))
 }
@@ -1574,6 +1629,9 @@ fn ticket_candidate(addon_id: &str, raw: wit_types::RawStream, ticket: &str) -> 
         parsed: ParsedRelease::default(),
         score: 0,
         optical_badge: OpticalAudioBadge::Unknown,
+        veto: 0,
+        why: 0,
+        provenance: None,
     }
 }
 
@@ -1603,6 +1661,9 @@ fn stream_candidate_from_wit(plugin_id: &str, raw: wit_types::RawStream) -> Opti
         parsed: ParsedRelease::default(),
         score: 0,
         optical_badge: OpticalAudioBadge::Unknown,
+        veto: 0,
+        why: 0,
+        provenance: None,
     })
 }
 

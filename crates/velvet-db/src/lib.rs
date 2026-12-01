@@ -15,8 +15,13 @@ use velvet_proto::{
     UpNextRef, WatchProgress,
 };
 
+mod releases;
 mod works;
 
+pub use releases::{
+    CacheState, CacheStateRow, OutcomeReport, PlaybackOutcomeKind, ReleaseFactsRow,
+    ReleaseOutcomeRow,
+};
 pub use works::{
     EpisodeHint, FranchiseSpine, LEGACY_NAMESPACE, MAX_SPINE_WORKS, MatchTier, NextUnit,
     NextUnitPolicy, ReconcileReport, Resolution, ResolvedWork, ResumePoint, SpineEntry,
@@ -526,6 +531,7 @@ impl VelvetDb {
             .await?;
         }
         works::migrate(&conn).await?;
+        releases::init_schema(&conn).await?;
         Ok(())
     }
 

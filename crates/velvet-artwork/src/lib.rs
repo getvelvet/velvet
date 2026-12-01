@@ -537,10 +537,19 @@ pub fn decode_limited(bytes: &[u8]) -> Result<DynamicImage> {
 /// loopback / RFC1918 / link-local / metadata / CGNAT / multicast /
 /// IPv4-mapped tricks) and a redirect policy that re-validates every hop.
 pub fn public_artwork_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    public_client_builder()
         .user_agent(concat!("velvet-artwork/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(3))
         .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .context("failed to build artwork HTTP client")
+}
+
+/// A client builder with the same public-IP-only resolver and per-hop
+/// redirect validation as [`public_artwork_client`], for other outbound
+/// fetches of untrusted URLs (byte-truth preflight Range probes).
+pub fn public_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
         .dns_resolver(std::sync::Arc::new(PublicOnlyResolver))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if redirect_allowed(attempt.url(), attempt.previous().len()) {
@@ -549,8 +558,6 @@ pub fn public_artwork_client() -> Result<reqwest::Client> {
                 attempt.stop()
             }
         }))
-        .build()
-        .context("failed to build artwork HTTP client")
 }
 
 /// A redirect hop is followed only while under the hop limit and only to a
