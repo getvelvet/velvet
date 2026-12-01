@@ -347,8 +347,11 @@ impl WorkRecord {
 
 /// The part of an external entity an alias covers, in that namespace's own
 /// numbering (e.g. TMDb season 1, episodes 25..=47 → one anime cour).
-/// Serialized with a fixed field order so identical spans compare equal in
-/// the database's identity index.
+/// `work_ep_start` is the work-relative episode at `ep_start` (default 1),
+/// so one work spanning several provider seasons maps each season's span
+/// onto its own numbering (TMDb S2E1 → work episode 13). Serialized with a
+/// fixed field order so identical spans compare equal in the database's
+/// identity index.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AliasSpan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,11 +360,23 @@ pub struct AliasSpan {
     pub ep_start: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ep_end: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_ep_start: Option<u32>,
 }
 
 impl AliasSpan {
     pub const fn is_empty(&self) -> bool {
-        self.season.is_none() && self.ep_start.is_none() && self.ep_end.is_none()
+        self.season.is_none()
+            && self.ep_start.is_none()
+            && self.ep_end.is_none()
+            && self.work_ep_start.is_none()
+    }
+
+    /// Work-relative episode of a covered provider episode.
+    pub fn relative_episode(&self, episode: u32) -> Option<u32> {
+        let start = self.ep_start?;
+        let offset = episode.checked_sub(start)?;
+        self.work_ep_start.unwrap_or(1).checked_add(offset)
     }
 
     /// Does this span cover `(season, episode)` in its namespace's numbering?
@@ -393,7 +408,9 @@ pub struct EntityAlias {
     /// `tmdb`, `imdb`, `trakt`, `tvdb`, `anilist`, `mal`, `anidb`, `kitsu`,
     /// `wikidata`, `legacy`, ...
     pub namespace: String,
-    /// The namespace's own kind: `movie`, `tv`, `anime`, `person`, `studio`, `work`.
+    /// The namespace's own kind of the external entity: `movie`, `tv`,
+    /// `anime`, or `work` (aliases always point at works; people and studios
+    /// are graph nodes, not aliases).
     pub entity_kind: String,
     pub external_id: String,
     pub work_id: i64,
@@ -651,6 +668,7 @@ mod tests {
             season: Some(1),
             ep_start: Some(25),
             ep_end: Some(47),
+            work_ep_start: None,
         };
         assert_eq!(
             serde_json::to_string(&span).unwrap(),
@@ -673,6 +691,23 @@ mod tests {
                 && !span.covers(Some(1), Some(48))
         );
         assert!(AliasSpan::default().is_empty() && AliasSpan::default().covers(Some(9), Some(999)));
+        // One 24-episode work spanning TMDb S1 (12) + S2 (12): S2E1 → work episode 13.
+        let s2 = AliasSpan {
+            season: Some(2),
+            ep_start: Some(1),
+            ep_end: Some(12),
+            work_ep_start: Some(13),
+        };
+        assert_eq!(
+            serde_json::to_string(&s2).unwrap(),
+            r#"{"season":2,"ep_start":1,"ep_end":12,"work_ep_start":13}"#
+        );
+        assert_eq!(
+            (s2.relative_episode(1), s2.relative_episode(12)),
+            (Some(13), Some(24))
+        );
+        assert_eq!(span.relative_episode(30), Some(6));
+        assert_eq!(span.relative_episode(3), None, "before the span");
     }
 
     #[test]

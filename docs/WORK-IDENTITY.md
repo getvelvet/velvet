@@ -24,7 +24,9 @@ Nothing the TV or Web Remote calls changed. Every existing endpoint, JSON contra
 2. Ranking order is state first, then user decisions over automated ones, then a covering span over a whole-show alias (whole-show wins when there's no hint), then confidence, narrower span, and lowest id.
 3. Equally supported aliases of different works come back as `Resolution::Ambiguous`. So do several cour-only matches with no hint. Velvet never guesses an identity.
 
-`ResolvedWork.relative_unit` translates a provider episode into the work's own numbering: TMDb S1E30 inside a span starting at 25 is cour episode 6.
+`ResolvedWork.relative_unit` translates a provider episode into the work's own numbering:
+- TMDb S1E30 inside a span starting at 25 is cour episode 6.
+- When one work spans several provider seasons, each season's span carries `work_ep_start`, so TMDb S2E1 can map to work episode 13.
 
 `resolve_legacy_media_id` accepts `movie:123`, `series:456`, `anime:456`, `tv:456`, a bare number, or `tt…`. Legacy titles are answered from memory.
 
@@ -36,6 +38,7 @@ Aliases with provenance `user` are sticky: an automated import never overwrites 
 
 - **One work per legacy title.** Every legacy title key gets one work, recorded as `('legacy', 'work', '<title key>')` with the same key `history_tombstones` use, such as `movie:27205` or `show:95479`.
   - TMDb and IMDb ids also get a `seed` alias. If a confirmed work already exists for that id, it is adopted instead of duplicated.
+  - If something else already maps the id, such as a curated franchise or a cour span, the seed is only `proposed`, so it never creates an ambiguity.
   - A work belongs to at most one legacy key, and the database enforces this.
 - **The projection space.** This is viewer `household`, cut `default`, on a legacy-backed work, at a coordinate a legacy row can express:
   - an episode row maps to `episode`;
@@ -49,8 +52,12 @@ Aliases with provenance `user` are sticky: an automated import never overwrites 
   Receipts store the reported `watched` flag. Reads apply 88% for anime and 90% otherwise, so a later tv → anime promotion takes effect without rewriting anything.
 - **Single, batch, remove, and restore** each update the projection in the same transaction, under the same connection lock, as the legacy write.
   - A native `upsert_watch_receipt` that lands inside the projection space is routed through the legacy write path instead, so tombstones apply.
+  - Only shapes every legacy reader understands can be routed: a whole film, a seasonal episode (season ≥ 1), or a season-0 special. Other projection-space coordinates are rejected.
   - Receipts outside the space are native: other viewers, other cuts, merged ranges, recaps, and non-legacy works. History removal, tombstones, and reconcile never touch them.
 - **Domain promotion.** A catalog write that shows a tv-domain title is anime promotes its work atomically, on all four catalog write paths. Promotion only goes tv → anime, never back.
+- **Removal scope (a deliberate decision).** `remove_history` clears the legacy rows and their projection, and nothing else.
+  - This keeps `removed_rows`, Undo tokens, and the TV's Undo gate byte-identical.
+  - No native household writer exists yet. A future one must extend `remove_history` to snapshot its own receipts under the same `removal_id`.
 - **Every open reconciles** the projection against `watch_progress`.
   - On first open this is the backfill.
   - After a pre-Foundation-1 binary has written history, it is the repair.
@@ -65,6 +72,8 @@ Turso 0.8 has no FTS5 in this workspace's configuration. A test asserts that, so
 - **Ranking:** exact title matches first, then whole-title prefixes, then word matches. Each tier is ranked and limited inside SQL.
 
 On 5,000 works with 4 titles each, release p50 is ≈0.4 ms and p95 ≈1.2 ms. The gate is p95 < 5 ms.
+
+`works.tokenizer_version` in `brain_kv` records the tokenizer. Bumping `TOKENIZER_VERSION` rebuilds every work's tokens once, on the next open.
 
 ## Franchise spines and next units
 
@@ -90,3 +99,5 @@ A partial merged receipt reports its whole unit range in `ResumePoint`.
 - a COMMIT whose cache publish never ran makes the caches reload from disk.
 
 Every cache-publishing commit goes through `commit_and_publish`, which brackets the COMMIT so an interruption is detectable.
+
+Receipt timestamps are fixed-width UTC (`…T12:00:00.000000000Z`), so text comparison and `ORDER BY` in SQL are always chronological.

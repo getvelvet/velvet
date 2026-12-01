@@ -302,6 +302,7 @@ async fn one_tmdb_show_spans_several_cours_without_duplicate_aliases() {
             season: Some(s),
             ep_start: Some(a),
             ep_end: Some(b),
+            work_ep_start: None,
         })
     };
     let mut coarse = EntityAlias::new("tmdb", "tv", "1429", franchise);
@@ -2331,5 +2332,233 @@ async fn hot_paths_stay_memory_only_and_dual_writes_stay_fast() {
     }
     let w = legacy_work(&db, "series:1000").await;
     assert_eq!(projection(&db, w).await.last().unwrap().2, 50.0);
+    cleanup(&path);
+}
+
+// ---------------------------------------------------------------------------
+// Triad-review hardening (Gemini 4 Neon / GPT-6.2 Sol)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn legacy_seeds_never_compete_with_curated_mappings_and_spans_carry_work_offsets() {
+    let (db, path) = open("seeds").await;
+    // A curated franchise already owns the coarse TMDb id.
+    let franchise = new_work(
+        &db,
+        EntityKind::Franchise,
+        WorkDomain::Anime,
+        "Curated",
+        None,
+    )
+    .await;
+    db.upsert_alias(&EntityAlias::new("tmdb", "tv", "777", franchise))
+        .await
+        .unwrap();
+    db.upsert_watch_progress(&ep("series:777", MediaKind::Series, 1, 1, 50.0, 1))
+        .await
+        .unwrap();
+    let legacy = legacy_work(&db, "series:777").await;
+    assert_ne!(
+        legacy, franchise,
+        "a franchise is not a series: no adoption"
+    );
+    let seed = db
+        .get_aliases_for_work(legacy)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.namespace == "tmdb")
+        .unwrap();
+    assert_eq!(
+        seed.state,
+        AliasState::Proposed,
+        "the seed defers to the curated mapping"
+    );
+    assert_eq!(
+        db.resolve_work_id("tmdb", "tv", "777", None).await.unwrap(),
+        Some(franchise)
+    );
+    // An unmapped id still gets a confirmed seed.
+    db.upsert_watch_progress(&film("movie:778", 10.0, 2))
+        .await
+        .unwrap();
+    let movie = legacy_work(&db, "movie:778").await;
+    assert_eq!(
+        db.get_aliases_for_work(movie)
+            .await
+            .unwrap()
+            .iter()
+            .find(|a| a.namespace == "tmdb")
+            .unwrap()
+            .state,
+        AliasState::Confirmed
+    );
+
+    // One 24-episode work spanning TMDb S1 (12) + S2 (12).
+    let cour = new_work(
+        &db,
+        EntityKind::Cour,
+        WorkDomain::Anime,
+        "Long Cour",
+        Some(24),
+    )
+    .await;
+    for (season, offset) in [(1, None), (2, Some(13))] {
+        let mut alias = EntityAlias::new("tmdb", "tv", "9000", cour);
+        alias.span = Some(AliasSpan {
+            season: Some(season),
+            ep_start: Some(1),
+            ep_end: Some(12),
+            work_ep_start: offset,
+        });
+        db.upsert_alias(&alias).await.unwrap();
+    }
+    match db
+        .resolve_work(
+            "tmdb",
+            "tv",
+            "9000",
+            Some(EpisodeHint::new(Some(2), Some(1))),
+        )
+        .await
+        .unwrap()
+    {
+        Resolution::Resolved(r) => assert_eq!((r.work_id, r.relative_unit), (cour, Some(13))),
+        other => panic!("{other:?}"),
+    }
+    let mut bad = EntityAlias::new("tmdb", "tv", "9001", cour);
+    bad.span = Some(AliasSpan {
+        season: Some(1),
+        ep_start: None,
+        ep_end: None,
+        work_ep_start: Some(3),
+    });
+    assert!(
+        db.upsert_alias(&bad).await.is_err(),
+        "work_ep_start needs ep_start"
+    );
+    // `show:` keys resolve like their spellings.
+    assert_eq!(
+        db.resolve_legacy_media_id("show:777").await.unwrap(),
+        Some(legacy)
+    );
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn only_legacy_readable_shapes_route_into_watch_history() {
+    let (db, path) = open("route-shapes").await;
+    db.upsert_watch_progress(&ep("series:31", MediaKind::Series, 1, 1, 30.0, 1))
+        .await
+        .unwrap();
+    let w = legacy_work(&db, "series:31").await;
+    // Season-less episode and seasonal film are legacy-owned but not writable natively.
+    let seasonless = receipt(w, UnitKind::Episode, Some((2, 2)), 40.0, 2);
+    assert!(db.upsert_watch_receipt(&seasonless).await.is_err());
+    let mut seasonal_film = receipt(w, UnitKind::Film, None, 40.0, 2);
+    seasonal_film.season = Some(1);
+    assert!(db.upsert_watch_receipt(&seasonal_film).await.is_err());
+    // The same coordinates for another viewer are native and fine.
+    let mut guest = seasonless.clone();
+    guest.viewer_id = "guest".into();
+    assert_eq!(db.upsert_watch_receipt(&guest).await.unwrap(), 1);
+    // Specials route as season 0.
+    let mut special = receipt(w, UnitKind::Special, Some((1, 1)), 100.0, 3);
+    special.season = Some(0);
+    assert_eq!(db.upsert_watch_receipt(&special).await.unwrap(), 1);
+    assert!(
+        db.watch_progress("series:31", Some(0), Some(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Receipt timestamps are fixed-width UTC (text order == time order).
+    let raw = {
+        let conn = db.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT last_played FROM watch_receipts WHERE viewer_id = 'guest'",
+                (),
+            )
+            .await
+            .unwrap();
+        rows.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap()
+    };
+    assert_eq!((raw.len(), raw.ends_with('Z')), (30, true), "{raw}");
+    cleanup(&path);
+}
+
+#[test]
+fn specials_never_move_a_seasonal_frontier() {
+    let mut series = WorkRecord::new(EntityKind::Series, WorkDomain::Tv, "Show");
+    series.work_id = 1;
+    let mut special = receipt(1, UnitKind::Special, Some((3, 3)), 100.0, 9);
+    special.season = Some(0);
+    special.watched = true;
+    let receipts = HashMap::from([(1, vec![special])]);
+    let next = pick_next_unit(
+        std::slice::from_ref(&series),
+        &receipts,
+        NextUnitPolicy::Frontier,
+    )
+    .unwrap();
+    assert_eq!(
+        (next.season, next.unit, next.speculative),
+        (Some(1), Some(1), true)
+    );
+}
+
+#[tokio::test]
+async fn tokenizer_version_bumps_rebuild_title_tokens_once() {
+    let (db, path) = open("tokenizer").await;
+    let w = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "Princess Mononoke",
+        None,
+    )
+    .await;
+    let version = |db: VelvetDb| async move { db.kv_get("works.tokenizer_version").await.unwrap() };
+    assert_eq!(
+        version(db.clone()).await.as_deref(),
+        Some(TOKENIZER_VERSION)
+    );
+    {
+        // Simulate tokens built by an older tokenizer.
+        let conn = db.conn.lock().await;
+        conn.execute("DELETE FROM work_title_tokens WHERE work_id = ?1", (w,))
+            .await
+            .unwrap();
+        conn.execute(
+            "UPDATE brain_kv SET value = '0' WHERE key = 'works.tokenizer_version'",
+            (),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        db.search_works("mononoke", None, 5)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(db);
+    let db = VelvetDb::open(&path).await.unwrap();
+    assert_eq!(
+        db.search_works("mononoke", None, 5).await.unwrap()[0]
+            .work
+            .work_id,
+        w
+    );
+    assert_eq!(
+        version(db.clone()).await.as_deref(),
+        Some(TOKENIZER_VERSION)
+    );
     cleanup(&path);
 }

@@ -380,6 +380,7 @@ impl VelvetDb {
             .strip_prefix("series:")
             .or_else(|| id.strip_prefix("anime:"))
             .or_else(|| id.strip_prefix("tv:"))
+            .or_else(|| id.strip_prefix("show:"))
         {
             (&["tv"], raw)
         } else {
@@ -1053,6 +1054,20 @@ impl VelvetDb {
             && let Some(key) = legacy_key
             && let Some((season, episode)) = coord.to_legacy()
         {
+            // Only shapes every legacy reader understands are routed: a whole
+            // film, a seasonal episode, or a season-0 special. Season-less or
+            // seasonal-film coordinates are legacy-owned but not writable here.
+            ensure!(
+                matches!(
+                    (coord.unit_kind, season, episode),
+                    (UnitKind::Film, None, None)
+                        | (UnitKind::Episode, Some(1..), Some(_))
+                        | (UnitKind::Special, Some(0), Some(_))
+                ),
+                "household default-cut receipts on legacy-backed work {} must be a film, a seasonal episode, \
+                 or a season-0 special",
+                receipt.work_id
+            );
             let canonical = fetch_work(&conn, receipt.work_id)
                 .await?
                 .map(|w| w.canonical_title)
@@ -1345,7 +1360,13 @@ pub(super) fn pick_next_unit(
                 let mut units: Vec<(Option<u16>, u32)> = Vec::new();
                 for r in list
                     .iter()
-                    .filter(|r| r.unit_kind != UnitKind::Film && (r.season.is_some() == seasonal))
+                    // Season-0 specials are side content: they never move a
+                    // seasonal frontier.
+                    .filter(|r| {
+                        r.unit_kind != UnitKind::Film
+                            && r.season.is_some() == seasonal
+                            && r.season != Some(0)
+                    })
                 {
                     if let (Some(start), Some(end)) = (r.unit_start, r.unit_end) {
                         let end = end.min(start.saturating_add(MAX_MERGED_UNITS as u32 - 1));
@@ -1829,6 +1850,11 @@ async fn franchise_spine_conn(conn: &Connection, work_id: i64) -> Result<Franchi
         let ids: Vec<String> = frontier.iter().map(i64::to_string).collect();
         let mut edges = edges_conn(conn, Side::Src, EdgeNodeKind::Work, &ids, &chain).await?;
         edges.extend(edges_conn(conn, Side::Dst, EdgeNodeKind::Work, &ids, &chain).await?);
+        // Deterministic traversal (and cap) regardless of SQL row order.
+        edges.sort_by(|a, b| {
+            (&a.src_id, a.edge_kind, &a.dst_id).cmp(&(&b.src_id, b.edge_kind, &b.dst_id))
+        });
+        edges.dedup();
         let mut next = Vec::new();
         for edge in edges {
             if edge.src_kind != EdgeNodeKind::Work || edge.dst_kind != EdgeNodeKind::Work {

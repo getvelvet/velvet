@@ -266,8 +266,10 @@ fn col_opt_text(row: &turso::Row, idx: usize) -> Result<Option<String>> {
     Ok(nullable_text(row.get_value(idx)?))
 }
 
+/// Fixed-width UTC timestamps (`2026-10-01T12:00:00.000000000Z`) so text
+/// comparison and `ORDER BY` in SQL are always chronological.
 fn ts(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339()
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
 fn now_ts() -> String {
@@ -1048,14 +1050,22 @@ async fn catalog_anime_keys(conn: &Connection, keys: &[&str]) -> Result<HashSet<
     Ok(out)
 }
 
-/// Existing alias → work matches for a batch of `(key, namespace, kind,
-/// external id)` probes, restricted to confirmed, unspanned aliases; only
-/// unambiguous matches are returned. One indexed query per
-/// (namespace, kind) chunk.
-async fn adoptable_works(
+/// What a legacy key's TMDb/IMDb id already maps to.
+#[derive(Default)]
+struct SeedProbe {
+    /// The unique confirmed, unspanned work of that id, if exactly one.
+    adopt: Option<(i64, EntityKind, WorkDomain)>,
+    /// Some alias (any state or span) already maps that id.
+    mapped: bool,
+}
+
+/// Probe existing aliases for a batch of `(key, namespace, kind, external
+/// id)` seeds: one indexed query per (namespace, kind) chunk; works are
+/// read only for confirmed, unspanned hits.
+async fn probe_seed_aliases(
     conn: &Connection,
     probes: &[(String, &'static str, &'static str, String)],
-) -> Result<HashMap<String, (i64, EntityKind, WorkDomain)>> {
+) -> Result<HashMap<String, SeedProbe>> {
     let mut groups: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
     for (key, namespace, kind, external_id) in probes {
         groups
@@ -1063,7 +1073,8 @@ async fn adoptable_works(
             .or_default()
             .push((key.as_str(), external_id.as_str()));
     }
-    let mut hits: HashMap<String, Vec<(i64, EntityKind, WorkDomain)>> = HashMap::new();
+    let mut out: HashMap<String, SeedProbe> = HashMap::new();
+    let mut candidates: HashMap<String, Vec<(i64, EntityKind, WorkDomain)>> = HashMap::new();
     for ((namespace, kind), list) in groups {
         let mut keys_by_ext: HashMap<&str, Vec<&str>> = HashMap::new();
         for (key, ext) in &list {
@@ -1074,8 +1085,8 @@ async fn adoptable_works(
             let mut params = vec![text(namespace), text(kind)];
             params.extend(chunk.iter().map(|e| text(*e)));
             let sql = format!(
-                "SELECT external_id, work_id FROM entity_aliases WHERE namespace = ?1 AND entity_kind = ?2 \
-                 AND external_id {} AND state = 'confirmed' AND span_json IS NULL",
+                "SELECT external_id, work_id, state = 'confirmed' AND span_json IS NULL FROM entity_aliases \
+                 WHERE namespace = ?1 AND entity_kind = ?2 AND external_id {}",
                 padded_in(3, chunk.len(), &mut params)
             );
             let mut found = Vec::new();
@@ -1084,33 +1095,43 @@ async fn adoptable_works(
                 .await?
                 .query(params)
                 .await
-                .context("failed to probe adoptable works")?;
+                .context("failed to probe seed aliases")?;
             while let Some(row) = rows.next().await? {
-                found.push((col_text(&row, 0)?, col_i64(&row, 1)?));
+                found.push((
+                    col_text(&row, 0)?,
+                    col_i64(&row, 1)?,
+                    col_i64(&row, 2)? != 0,
+                ));
             }
             drop(rows);
-            for (ext, work_id) in found {
-                let Some((entity_kind, domain)) = work_shape(conn, work_id).await? else {
-                    continue;
+            for (ext, work_id, adoptable) in found {
+                let keys = keys_by_ext.get(ext.as_str()).into_iter().flatten();
+                let shape = if adoptable {
+                    work_shape(conn, work_id).await?
+                } else {
+                    None
                 };
-                for key in keys_by_ext.get(ext.as_str()).into_iter().flatten() {
-                    hits.entry((*key).to_string()).or_default().push((
-                        work_id,
-                        entity_kind,
-                        domain,
-                    ));
+                for key in keys {
+                    out.entry((*key).to_string()).or_default().mapped = true;
+                    if let Some((entity_kind, domain)) = shape {
+                        candidates.entry((*key).to_string()).or_default().push((
+                            work_id,
+                            entity_kind,
+                            domain,
+                        ));
+                    }
                 }
             }
         }
     }
-    Ok(hits
-        .into_iter()
-        .filter_map(|(key, mut found)| {
-            found.sort_unstable_by_key(|h| h.0);
-            found.dedup_by_key(|h| h.0);
-            (found.len() == 1).then(|| (key, found[0]))
-        })
-        .collect())
+    for (key, mut found) in candidates {
+        found.sort_unstable_by_key(|h| h.0);
+        found.dedup_by_key(|h| h.0);
+        if found.len() == 1 {
+            out.entry(key).or_default().adopt = Some(found[0]);
+        }
+    }
+    Ok(out)
 }
 
 /// Create (or adopt) the canonical work of every key in `evidence`.
@@ -1169,10 +1190,10 @@ async fn create_legacy_works(
         }
         shapes.insert(key.clone(), shape);
     }
-    let adopt = if probes.is_empty() {
+    let seeds = if probes.is_empty() {
         HashMap::new()
     } else {
-        adoptable_works(conn, &probes).await?
+        probe_seed_aliases(conn, &probes).await?
     };
 
     let mut next_id = if shapes.is_empty() {
@@ -1199,7 +1220,8 @@ async fn create_legacy_works(
             EntityKind::Movie => kind == EntityKind::Movie,
             _ => kind == EntityKind::Series,
         };
-        if let Some(&(work_id, kind, existing_domain)) = adopt.get(&key)
+        let probe = seeds.get(&key);
+        if let Some(&(work_id, kind, existing_domain)) = probe.and_then(|p| p.adopt.as_ref())
             && compatible(kind)
             && taken.insert(work_id)
         {
@@ -1240,7 +1262,16 @@ async fn create_legacy_works(
             &now,
         ));
         if let Some((ns, kind, ext)) = seed {
-            alias_rows.push(alias_params(ns, kind, &ext, work_id, None, &now));
+            // Never compete with an existing mapping of the same id (a curated
+            // franchise or cour alias): the seed is only a proposal then.
+            let state = if probe.is_some_and(|p| p.mapped) {
+                AliasState::Proposed
+            } else {
+                AliasState::Confirmed
+            };
+            let mut row = alias_params(ns, kind, &ext, work_id, None, &now);
+            row[7] = text(state.as_str());
+            alias_rows.push(row);
         }
         let mut tokens = Vec::new();
         title_tokens(&normalize_title(&record.canonical_title), &mut tokens);
@@ -1475,7 +1506,66 @@ impl VelvetDb {
         let conn = self.lock_conn().await;
         let index = load_index(&conn).await?;
         *write(&self.cache.works) = index;
-        reconcile_conn(&conn, &self.cache).await
+        let report = reconcile_conn(&conn, &self.cache).await?;
+        ensure_tokenizer_version(&conn).await?;
+        Ok(report)
+    }
+}
+
+/// Version of `text::title_tokens` / `normalize_title`. Bump it whenever
+/// tokenization changes: the next open rebuilds every work's tokens.
+pub(crate) const TOKENIZER_VERSION: &str = "1";
+const TOKENIZER_KEY: &str = "works.tokenizer_version";
+
+/// Record the tokenizer version; rebuild all title tokens (one transaction)
+/// when the stored version is older. A database without a stored version
+/// only ever saw this tokenizer.
+async fn ensure_tokenizer_version(conn: &Connection) -> Result<()> {
+    let mut rows = conn
+        .query(
+            "SELECT value FROM brain_kv WHERE key = ?1",
+            (TOKENIZER_KEY,),
+        )
+        .await?;
+    let stored = match rows.next().await? {
+        Some(row) => col_opt_text(&row, 0)?,
+        None => None,
+    };
+    drop(rows);
+    if stored.as_deref() == Some(TOKENIZER_VERSION) {
+        return Ok(());
+    }
+    conn.execute("BEGIN IMMEDIATE", ())
+        .await
+        .context("failed to begin tokenizer upgrade")?;
+    let result: Result<()> = async {
+        if stored.is_some() {
+            let mut ids = Vec::new();
+            let mut rows = conn.query("SELECT work_id FROM works ORDER BY work_id", ()).await?;
+            while let Some(row) = rows.next().await? {
+                ids.push(col_i64(&row, 0)?);
+            }
+            drop(rows);
+            tracing::info!(works = ids.len(), from = ?stored, to = TOKENIZER_VERSION, "rebuilding title search tokens");
+            for id in ids {
+                api::reindex_tokens(conn, id).await?;
+            }
+        }
+        conn.execute(
+            "INSERT INTO brain_kv (key, value, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            (TOKENIZER_KEY, TOKENIZER_VERSION, now_ts()),
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => commit_or_rollback(conn, "failed to commit tokenizer upgrade").await,
+        Err(err) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(err)
+        }
     }
 }
 
@@ -1818,6 +1908,10 @@ fn validate_span(span: &AliasSpan) -> Result<()> {
             "alias span ep_start {start} is after ep_end {end}"
         );
     }
+    ensure!(
+        span.work_ep_start.is_none() || span.ep_start.is_some(),
+        "alias span work_ep_start needs ep_start"
+    );
     Ok(())
 }
 
@@ -2088,11 +2182,8 @@ pub(crate) fn choose_alias(
     if contested.iter().any(|a| a.work_id != best.work_id) {
         return Resolution::Ambiguous(contested);
     }
-    let relative_unit = match (
-        hint.and_then(|h| h.episode),
-        best.span.and_then(|s| s.ep_start),
-    ) {
-        (Some(ep), Some(start)) if ep >= start => Some(ep - start + 1),
+    let relative_unit = match (hint.and_then(|h| h.episode), best.span) {
+        (Some(ep), Some(span)) => span.relative_episode(ep),
         _ => None,
     };
     Resolution::Resolved(ResolvedWork {
