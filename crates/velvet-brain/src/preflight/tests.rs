@@ -1077,3 +1077,23 @@ fn two_partial_probes_combine_their_track_entries() {
     let merged = merge_facts(merged, complete.clone());
     assert_eq!(merged.audio_tracks_json, complete.audio_tracks_json);
 }
+
+#[test]
+fn a_sparser_retry_keeps_verified_track_flags() {
+    let mut commentary = audio(2, "ac3", 2, Some("eng"), true);
+    commentary.title = Some("Director's commentary".into());
+    let mut old = row_with(&[commentary], &[sub(3, "ass", "eng", true)]);
+    old.evidence = 0;
+    // The retry saw the same tracks but missed their titles and flags.
+    let mut bare = audio(2, "ac3", 2, None, false);
+    bare.title = None;
+    let mut fresh = row_with(&[bare], &[sub(3, "ass", "eng", false)]);
+    fresh.evidence = 0;
+    let merged = merge_facts(old, fresh);
+    let audio: Vec<AudioTrackJson> = serde_json::from_str(&merged.audio_tracks_json).unwrap();
+    assert!(audio[0].is_commentary);
+    assert_eq!(audio[0].lang.as_deref(), Some("eng"));
+    assert_eq!(audio[0].title.as_deref(), Some("Director's commentary"));
+    let subs: Vec<SubTrackJson> = serde_json::from_str(&merged.sub_tracks_json).unwrap();
+    assert!(subs[0].is_forced);
+}

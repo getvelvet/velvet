@@ -806,6 +806,8 @@ struct Truth {
     stereo_mask:      u16,
     // Most channels per codec: 4 bits each, indexed by the M_* bit position.
     codec_channels:   u64,
+    // M_* codecs whose chosen track carries the container's default flag.
+    default_mask:     u16,
 }
 
 struct Caps {
@@ -840,6 +842,7 @@ struct ScoreV2 {
 struct Sound {
     mask:        u16,
     stereo_mask: u16,
+    default_mask: u16,
     codec_channels: u64,
     native_ch:   u8,
     best_ch:     u8,
@@ -869,6 +872,7 @@ fn sound_of(release: const Release&, truth: const Truth&, verified: bool) -> Sou
         sound.stereo_ok = (truth.flags & T_STEREO_AUDIO) != 0;
         sound.stereo_mask = truth.stereo_mask & truth.audio_mask;
         sound.codec_channels = truth.codec_channels;
+        sound.default_mask = truth.default_mask & truth.audio_mask;
         return sound;
     }
     sound.mask = match release.audio {
@@ -898,19 +902,26 @@ fn class_bit(class: u32) -> u16 {
     };
 }
 
-// Codecs the TV leaves unlisted for an output, most channels first.
-fn unlisted_pick(mask: u16) -> u32 {
-    if (mask & M_TRUEHD) != 0 { return A_TRUEHD; }
-    if (mask & M_DTS_HD) != 0 { return A_DTS_HD; }
-    if (mask & M_FLAC) != 0 { return A_FLAC; }
-    if (mask & M_PCM) != 0 { return A_PCM; }
-    if (mask & M_EAC3) != 0 { return A_EAC3; }
-    if (mask & M_AC3) != 0 { return A_AC3; }
-    if (mask & M_DTS) != 0 { return A_DTS; }
-    if (mask & M_OPUS) != 0 { return A_OPUS; }
-    if (mask & M_AAC) != 0 { return A_AAC; }
-    if (mask & M_OTHER) != 0 { return A_OTHER; }
-    return 0;
+// Codecs the TV leaves unlisted for an output share one MIME rank, so the TV
+// breaks the tie by the default flag, then channel count (TrackCatalog.kt),
+// then a fixed order. `codec_channels` is zero for release names.
+fn unlisted_pick(sound: const Sound&, mask: u16) -> u32 {
+    var best: u32 = 0;
+    var best_default = false;
+    var best_ch: u64 = 0;
+    for code in [A_TRUEHD, A_DTS_HD, A_FLAC, A_PCM, A_EAC3, A_AC3, A_DTS, A_OPUS, A_AAC, A_OTHER] {
+        let class = code as u32;
+        let bit = class_bit(class);
+        if (mask & bit) == 0 { continue; }
+        let is_default = (sound.default_mask & bit) != 0;
+        let ch = (sound.codec_channels >> (class_index(class) * 4)) & 15;
+        if best == 0 || (is_default && !best_default) || (is_default == best_default && ch > best_ch) {
+            best = class;
+            best_default = is_default;
+            best_ch = ch;
+        }
+    }
+    return best;
 }
 
 // The track the TV plays for this output: its preferred MIME order per output
@@ -936,7 +947,7 @@ fn tv_pick(sound: const Sound&, output: u8) -> u32 {
         if (mask & M_AAC) != 0 { return A_AAC; }
         if (mask & M_AC3) != 0 { return A_AC3; }
     }
-    return unlisted_pick(mask);
+    return unlisted_pick(sound, mask);
 }
 
 fn class_index(class: u32) -> u64 {

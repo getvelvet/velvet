@@ -148,8 +148,9 @@ HDR10+. Verified SDR colour plays as SDR. A stream with no colour evidence never
 name. Audio facts come from the language the TV will choose, for every kind (`SettingsConfig.kt`:
 a chosen language then English, or the original language for "Original"; then the untagged or
 default track). Within a codec the TV takes the default track, then the most channels
-(`TrackCatalog.bestQuality`), and the kernel receives that track's channel count per codec, so the
-picked track is scored and reported on its own channels.
+(`TrackCatalog.bestQuality`); across codecs it uses its per-output MIME order and breaks ties
+between equally ranked codecs the same way. The kernel receives each codec's chosen-track channel
+count and default flag, so the picked track is scored and reported on its own channels.
 
 ### 3.2 Veto bitmask
 
@@ -414,4 +415,7 @@ rows a plain-words reason.
 | Anime playback language by audio mode | The TV's language order for every kind; dub availability separate (Sol, final sign-off) |
 | Most channels per codec | The default track first, then the most channels, as the TV picks (Sol, final sign-off) |
 | Two partial probes replacing each other's tracks | Partial inventories combine by track id (Sol, final sign-off) |
+| A "not cached" substring anywhere in an error | Only a guest reason that starts with the miss wording (Sol, closing sign-off) |
+| A fixed order for codecs the TV ranks equally | The TV's tie-break: default track, then channels (Sol, closing sign-off) |
+| A sparser retry overwriting a track's flags | Same-id entries merge field by field (Sol, closing sign-off) |
 | Outcome writes tied to the request | An owned write task (Sol, re-check) |

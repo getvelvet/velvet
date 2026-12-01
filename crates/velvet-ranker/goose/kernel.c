@@ -45,6 +45,7 @@ struct velvet_truth {
     uint8_t lossless_channels, pad;
     uint16_t stereo_mask;
     uint64_t codec_channels;
+    uint16_t default_mask, pad2[3];
 };
 
 struct velvet_caps {
@@ -67,7 +68,8 @@ struct velvet_score_v2 {
     uint32_t veto, why;
 };
 
-_Static_assert(sizeof(struct velvet_truth) == 40, "velvet_truth ABI size");
+_Static_assert(sizeof(struct velvet_truth) == 48, "velvet_truth ABI size");
+_Static_assert(offsetof(struct velvet_truth, default_mask) == 40, "velvet_truth default offset");
 _Static_assert(offsetof(struct velvet_truth, codec_channels) == 32, "velvet_truth codec channels offset");
 _Static_assert(offsetof(struct velvet_truth, best_channels) == 27, "velvet_truth channels offset");
 _Static_assert(offsetof(struct velvet_truth, lossless_channels) == 28, "velvet_truth lossless offset");
@@ -108,7 +110,7 @@ void velvet_kernel_score_v2(const struct velvet_release *parsed, const struct ve
         t->size_bytes, t->duration_secs, t->flags, t->height, t->audio_mask, t->codec,
         t->bit_depth, t->hdr, t->dv_profile, t->dv_bl_compat, t->container,
         t->optical_channels, t->best_channels, t->lossless_channels, t->stereo_mask,
-        t->codec_channels,
+        t->codec_channels, t->default_mask,
     };
     Caps_g caps = { c->flags, c->max_height, c->max_bitrate, c->output };
     Room_g room = { r->duration_secs, r->domain, r->audio_mode };

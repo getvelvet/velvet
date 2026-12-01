@@ -185,8 +185,10 @@ pub struct ContainerTruth {
     /// Most channels per codec, indexed by the bit position of its `AUDIO_*`
     /// flag, so a reported codec always carries its own track's channels.
     pub channels_by_codec: [u8; 10],
-    /// `AUDIO_*` flags of codecs that have an eligible stereo (or mono) track.
+    /// `AUDIO_*` flags of codecs whose chosen track is stereo (or mono).
     pub stereo_codecs: u16,
+    /// `AUDIO_*` flags of codecs whose chosen track is the container default.
+    pub default_codecs: u16,
     /// An eligible 2.0 track exists.
     pub has_stereo_audio: bool,
     /// Every track entry was read, so absences are meaningful.
@@ -349,6 +351,8 @@ struct KernelTruth {
     pad: u8,
     stereo_mask: u16,
     codec_channels: u64,
+    default_mask: u16,
+    pad2: [u16; 3],
 }
 
 #[repr(C)]
@@ -388,7 +392,8 @@ struct KernelScore {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<KernelTruth>() == 40);
+    assert!(std::mem::size_of::<KernelTruth>() == 48);
+    assert!(std::mem::offset_of!(KernelTruth, default_mask) == 40);
     assert!(std::mem::offset_of!(KernelTruth, codec_channels) == 32);
     assert!(std::mem::offset_of!(KernelTruth, best_channels) == 27);
     assert!(std::mem::offset_of!(KernelTruth, lossless_channels) == 28);
@@ -531,6 +536,8 @@ impl From<&ContainerTruth> for KernelTruth {
                 .fold(0u64, |packed, (i, &ch)| {
                     packed | (u64::from(ch.min(15)) << (i * 4))
                 }),
+            default_mask: truth.default_codecs,
+            pad2: [0; 3],
         }
     }
 }

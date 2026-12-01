@@ -1344,3 +1344,42 @@ fn the_picked_track_is_scored_on_its_own_channels() {
         (Some(WhyAudio::Pcm), Some("7.1"))
     );
 }
+
+#[test]
+fn equally_ranked_codecs_break_ties_like_the_tv() {
+    // Stereo output leaves FLAC and Opus unlisted (one MIME rank): the TV takes
+    // the default Opus 2.0 over a non-default FLAC 5.1.
+    let mut channels_by_codec = [0u8; 10];
+    channels_by_codec[7] = 6;
+    channels_by_codec[8] = 2;
+    let tracks = with_truth(ContainerTruth {
+        audio_codec_mask: AUDIO_FLAC | AUDIO_OPUS,
+        best_channels: 6,
+        lossless_channels: 6,
+        channels_by_codec,
+        stereo_codecs: AUDIO_OPUS,
+        default_codecs: AUDIO_OPUS,
+        has_stereo_audio: true,
+        ..mkv_truth()
+    });
+    let stereo = DeviceCaps {
+        audio_output: AudioOutputProfile::StereoPcm,
+        ..fire_tv()
+    };
+    let result = score("Film.1080p.BluRay.x265", &stereo, &movie(), &tracks);
+    let why = Why(result.why);
+    assert_eq!(
+        (why.audio(), why.channels(), audio_fit(result)),
+        (Some(WhyAudio::Opus), Some("2.0"), 7)
+    );
+    // Without a default, the most channels win.
+    let no_default = with_truth(ContainerTruth {
+        default_codecs: 0,
+        ..tracks.truth.clone().unwrap()
+    });
+    let why = Why(score("Film.1080p.BluRay.x265", &stereo, &movie(), &no_default).why);
+    assert_eq!(
+        (why.audio(), why.channels()),
+        (Some(WhyAudio::Flac), Some("5.1"))
+    );
+}

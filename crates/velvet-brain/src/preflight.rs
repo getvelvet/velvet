@@ -601,11 +601,23 @@ pub fn merge_facts(old: ReleaseFactsRow, fresh: ReleaseFactsRow) -> ReleaseFacts
 
 trait TrackId {
     fn track_idx(&self) -> u32;
+    /// Fold a sparser observation of the same track in: what it saw wins, and
+    /// what it missed (a title, a language, a commentary or forced flag) stays.
+    fn absorb(&mut self, newer: Self);
 }
 
 impl TrackId for AudioTrackJson {
     fn track_idx(&self) -> u32 {
         self.track_idx
+    }
+
+    fn absorb(&mut self, newer: Self) {
+        self.codec = newer.codec;
+        self.channels = newer.channels.or(self.channels);
+        self.lang = newer.lang.or(self.lang.take());
+        self.title = newer.title.or(self.title.take());
+        self.is_default |= newer.is_default;
+        self.is_commentary |= newer.is_commentary;
     }
 }
 
@@ -613,10 +625,19 @@ impl TrackId for SubTrackJson {
     fn track_idx(&self) -> u32 {
         self.track_idx
     }
+
+    fn absorb(&mut self, newer: Self) {
+        self.codec = newer.codec;
+        self.lang = newer.lang.or(self.lang.take());
+        self.title = newer.title.or(self.title.take());
+        self.is_default |= newer.is_default;
+        self.is_forced |= newer.is_forced;
+        self.is_sdh |= newer.is_sdh;
+    }
 }
 
 /// A complete inventory supersedes partial ones; two partial inventories
-/// combine by track id (the newer entry wins for the same track).
+/// combine by track id, field by field.
 fn merge_tracks<T>(old: &str, fresh: &str, old_complete: bool, fresh_complete: bool) -> String
 where
     T: TrackId + Serialize + for<'de> Deserialize<'de>,
@@ -633,7 +654,7 @@ where
             .iter_mut()
             .find(|t| t.track_idx() == track.track_idx())
         {
-            Some(slot) => *slot = track,
+            Some(slot) => slot.absorb(track),
             None => merged.push(track),
         }
     }
@@ -850,9 +871,12 @@ pub fn truth_from_facts(
             truth.lossless_channels = truth.lossless_channels.max(channels);
         }
     }
-    for (index, &(_, channels)) in per_codec.iter().enumerate() {
+    for (index, &(is_default, channels)) in per_codec.iter().enumerate() {
         truth.channels_by_codec[index] = channels;
         let bit = 1u16 << index;
+        if truth.audio_codec_mask & bit != 0 && is_default {
+            truth.default_codecs |= bit;
+        }
         if truth.audio_codec_mask & bit != 0 && (1..=2).contains(&channels) {
             truth.stereo_codecs |= bit;
             if bit & (AUDIO_AAC | AUDIO_AC3 | AUDIO_PCM | AUDIO_FLAC | AUDIO_OPUS) != 0 {
