@@ -302,13 +302,23 @@ class AnimeTrackPolicyTest {
         assertFalse(filmResolve.has("unit"))
 
         // Continue Watching sequel cour resume (`al:182255`, season=1, ep=3) with cached multi-cour
-        // spine MUST keep Cour 2 (`al:182255`, work_id=43) — NEVER rebind to Cour 1 (`al:154587`)!
+        // spine MUST keep Cour 2 (`al:182255`, work_id=43) — NEVER rebind to Cour 1 (`al:154587`) —
+        // and MUST preserve the card's 600s bookmark even when `adapted.episodes` holds Cour 1!
         val s2Card = JSONObject()
             .put("id", "al:182255")
             .put("work_id", 43)
             .put("kind", "anime")
             .put("title", "Frieren Cour 2")
             .put("ids", JSONObject().put("tmdb", 209867))
+            .put(
+                "progress",
+                JSONObject()
+                    .put("season", 1)
+                    .put("episode", 3)
+                    .put("position_secs", 600.0)
+                    .put("duration_secs", 1440.0)
+                    .put("watched", false),
+            )
         val cwBase = PlayContext.of("al:182255", s2Card, season = 1, episode = 3)
         // EpisodeProgress.tmdbIdOf must return null for native works even when they carry a TMDb alias.
         assertNull(EpisodeProgress.tmdbIdOf(cwBase))
@@ -316,11 +326,43 @@ class AnimeTrackPolicyTest {
         assertEquals("al:182255", cwBound.effectiveWireMediaId)
         assertEquals(43L, cwBound.effectiveWireWorkId)
         assertEquals(2, cwBound.season) // seeds PlaybackSeriesQueue.currentSeason = spine part 2
+        assertEquals(600.0, cwBound.resumeSecs(), 0.01)
         val cwResolve = cwBound.resolveRequest("tv-1")
         assertEquals("al:182255", cwResolve.getString("media_id"))
         assertEquals(1, cwResolve.getInt("season"))
         assertEquals(3, cwResolve.getInt("episode"))
         assertEquals(3, cwResolve.getInt("unit"))
+
+        // Cold-start Continue Watching sequel cour resume (`workDetailCache` empty, so `cwBase` has
+        // `wireWorkId == null && wireMediaId == null` and wire `season == 1`): once `mergeSeries`
+        // loads the multi-cour spine, the queue MUST re-anchor to Part 2 (`currentSeason == 2`,
+        // `workId == 43`) so Up Next advances to Part 2 E4 (`al:182255`) instead of Part 1 E4!
+        val coldQueue = PlaybackSeriesQueue(cwBase, tmdbId = 0L)
+        assertEquals(1, coldQueue.currentSeason)
+        coldQueue.mergeSeries(adapted)
+        assertEquals(2, coldQueue.currentSeason)
+        assertEquals(2, coldQueue.loadedSeason)
+        assertEquals(43L, coldQueue.workId)
+        val part2WithEp3And4 = WorkDetailAdapter.toSeasonEpisodesJson(
+            units = org.json.JSONArray()
+                .put(JSONObject().put("unit", 3).put("title", "Episode 3").put("is_aired", true))
+                .put(JSONObject().put("unit", 4).put("title", "Episode 4").put("is_aired", true)),
+            seasonNumber = 2,
+            rootMediaId = "al:182255",
+            name = "Frieren Cour 2",
+        )
+        coldQueue.mergeSeason(2, part2WithEp3And4)
+        val coldNext = coldQueue.nextEpisode("2026-12-01")!!
+        assertEquals(2, coldNext.season)
+        assertEquals(4, coldNext.episode)
+        val coldNextCtx = coldQueue.buildContextFor(coldNext.season, coldNext.episode)
+        assertEquals("al:182255", coldNextCtx.effectiveWireMediaId)
+        assertEquals(43L, coldNextCtx.effectiveWireWorkId)
+        val coldNextResolve = coldNextCtx.resolveRequest("tv-1")
+        assertEquals("al:182255", coldNextResolve.getString("media_id"))
+        assertEquals(1, coldNextResolve.getInt("season"))
+        assertEquals(4, coldNextResolve.getInt("episode"))
+        assertEquals(4, coldNextResolve.getInt("unit"))
 
         // Rebinding from root Cour 1 (carrying ids.tmdb=209867) to Cour 2 via series detail
         // (`seasonIsSpineIndex = true`) must NOT leak Cour 1's TMDb/IMDb IDs onto Cour 2!
@@ -395,5 +437,27 @@ class AnimeTrackPolicyTest {
             subtitleTracks = subs,
         )
         assertEquals("s-full", pick.subtitleIndex?.let { subs[it].id })
+    }
+
+    @Test
+    fun timelineParseStrictRejectsLiteralNulAndTrailingTokens() {
+        var threwNul = false
+        try {
+            VelvetBrainClient.EpisodeSegments.parseStrict("{}\u0000")
+        } catch (_: org.json.JSONException) {
+            threwNul = true
+        }
+        assertTrue("parseStrict must reject literal NUL byte", threwNul)
+
+        var threwTrailing = false
+        try {
+            VelvetBrainClient.EpisodeSegments.parseStrict("{} extra")
+        } catch (_: org.json.JSONException) {
+            threwTrailing = true
+        }
+        assertTrue("parseStrict must reject trailing tokens", threwTrailing)
+
+        val valid = VelvetBrainClient.EpisodeSegments.parseStrict("""{"timeline":[]}""")
+        assertTrue(valid.segments.isEmpty())
     }
 }

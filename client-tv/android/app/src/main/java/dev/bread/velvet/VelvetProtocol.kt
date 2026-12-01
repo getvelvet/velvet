@@ -1809,8 +1809,8 @@ object WorkDetailAdapter {
             // Never inherit the root card's TMDb/IMDb IDs when rebinding to a different spine entry.
             updatedItem.put("ids", JSONObject())
         }
-        if (base.episode != null && adaptedDetail != null) {
-            val epProgress = adaptedDetail.optJSONArray("episodes")
+        if (base.episode != null) {
+            val epProgress = adaptedDetail?.optJSONArray("episodes")
                 ?.objects()
                 ?.firstOrNull {
                     it.optInt("season", -1) == spineSeasonNum && it.optInt("episode", -1) == base.episode
@@ -1821,6 +1821,18 @@ object WorkDetailAdapter {
                     .put("season", spineSeasonNum)
                     .put("episode", base.episode)
                 updatedItem.put("progress", pCopy)
+            } else if (!seasonIsSpineIndex && partKind != "movie") {
+                val existingProgress = updatedItem.optJSONObject("progress")
+                val existingSeason = existingProgress?.intOrNull("season")
+                if (existingProgress != null &&
+                    existingProgress.intOrNull("episode") == base.episode &&
+                    (existingSeason == 1 || existingSeason == null) &&
+                    existingSeason != spineSeasonNum
+                ) {
+                    val pCopy = JSONObject(existingProgress.toString())
+                        .put("season", spineSeasonNum)
+                    updatedItem.put("progress", pCopy)
+                }
             }
         }
         return base.copy(

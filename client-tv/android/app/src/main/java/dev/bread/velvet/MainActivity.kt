@@ -2144,7 +2144,7 @@ class MainActivity :
             if (epProgress != null) {
                 val existing = bound.item?.optJSONObject("progress")?.takeIf {
                     it.intOrNull("episode") == targetEpisode &&
-                        (it.intOrNull("season") == targetSeason || it.intOrNull("season") == 1)
+                        (it.intOrNull("season") == targetSeason || (!seasonIsSpine && it.intOrNull("season") == 1))
                 }
                 val existingAt = existing?.str("last_played")?.let { runCatching { java.time.Instant.parse(it) }.getOrNull() }
                 val cachedAt = epProgress.str("last_played")?.let { runCatching { java.time.Instant.parse(it) }.getOrNull() }
@@ -4017,8 +4017,19 @@ class MainActivity :
         val report = ProgressReports.build(context, positionSecs, durationSecs, ended, forceWatched = forceWatched) ?: return
         // Replaying right away must resume from here, even before the home refresh lands.
         // Keep the on-screen spine season on local UI echoes while sending wire season = 1 to Brain.
-        val localEcho = if (context.isNativeWork && context.season != null && context.season != report.intOrNull("season")) {
-            JSONObject(report.toString()).put("season", context.season)
+        val spineSeason = if (context.isNativeWork) {
+            if (context.wireWorkId != null || context.wireMediaId != null) {
+                context.season
+            } else {
+                playbackQueue?.takeIf {
+                    MediaIds.normalize(it.seriesId) == MediaIds.normalize(context.mediaId) && it.seasonsCount() > 0
+                }?.currentSeason
+            }
+        } else {
+            context.season
+        }
+        val localEcho = if (context.isNativeWork && spineSeason != null && spineSeason != report.intOrNull("season")) {
+            JSONObject(report.toString()).put("season", spineSeason)
         } else {
             report
         }
@@ -4026,8 +4037,8 @@ class MainActivity :
         if (context.effectiveWireMediaId != context.mediaId) {
             mediaIndex[context.effectiveWireMediaId]?.put("progress", report)
         }
-        if (context.isNativeWork && context.season != null && context.episode != null) {
-            workSeasonEpisodesCache[context.mediaId to context.season]
+        if (context.isNativeWork && spineSeason != null && context.episode != null) {
+            workSeasonEpisodesCache[context.mediaId to spineSeason]
                 ?.objects()
                 ?.firstOrNull { it.optInt("episode", -1) == context.episode }
                 ?.put("progress", localEcho)

@@ -53,10 +53,15 @@ class PlaybackSeriesQueue(
         seriesId.startsWith("al:") || seriesId.startsWith("work:")
     private val initialWorkId: Long? =
         if (isNativeWorkSeries) {
-            (initialContext.wireWorkId ?: initialContext.item?.longOrNull("work_id"))?.takeIf { it > 0L }
+            (initialContext.wireWorkId
+                ?: initialContext.item?.longOrNull("work_id")
+                ?: seriesId.takeIf { it.startsWith("work:") }?.removePrefix("work:")?.toLongOrNull())
+                ?.takeIf { it > 0L }
         } else {
             null
         }
+    private var needsInitialSpineAnchor: Boolean =
+        isNativeWorkSeries && initialContext.wireWorkId == null && initialContext.wireMediaId == null
     val workId: Long?
         get() = if (isNativeWorkSeries) (workIdForSeason(currentSeason) ?: initialWorkId) else null
     var showTitle: String = initialContext.item?.str("title")?.takeIf { it.isNotEmpty() } ?: initialContext.title
@@ -140,6 +145,7 @@ class PlaybackSeriesQueue(
      * [streamUrl] matches the prefetched URL) and then cleared.
      */
     fun advanceTo(context: PlayContext, streamUrl: String? = null): PlaybackSeriesQueue {
+        needsInitialSpineAnchor = false
         currentSeason = context.season ?: currentSeason
         currentEpisode = context.episode ?: currentEpisode
         loadedSeason = currentSeason
@@ -381,6 +387,19 @@ class PlaybackSeriesQueue(
         if (parsedSeasons.isNotEmpty()) {
             seasons.clear()
             seasons.addAll(parsedSeasons)
+            if (needsInitialSpineAnchor) {
+                needsInitialSpineAnchor = false
+                val matchedSeason = parsedSeasons.firstOrNull { s ->
+                    (initialWorkId != null && s.longOrNull("work_id") == initialWorkId) ||
+                        s.str("media_id") == seriesId
+                }?.intOrNull("season_number")
+                if (matchedSeason != null && matchedSeason != currentSeason) {
+                    if (loadedSeason == currentSeason) {
+                        loadedSeason = matchedSeason
+                    }
+                    currentSeason = matchedSeason
+                }
+            }
         }
         val activeSeason = detail.intOrNull("active_season")
         val eps = detail.optJSONArray("episodes")?.objects().orEmpty()

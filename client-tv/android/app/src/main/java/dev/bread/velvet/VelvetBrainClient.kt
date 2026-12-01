@@ -90,6 +90,9 @@ class VelvetBrainClient(
 
             /** Strict on top-level JSON framing (rejects trailing junk) so POST callers distinguish failure (`null`) from empty. */
             fun parseStrict(raw: String): EpisodeSegments {
+                if (raw.indexOf('\u0000') >= 0) {
+                    throw JSONException("Unexpected NUL byte in timeline JSON")
+                }
                 val tokener = org.json.JSONTokener(raw)
                 val value = tokener.nextValue()
                 val root = value as? JSONObject ?: throw JSONException("Expected JSON object")
@@ -663,6 +666,9 @@ class VelvetBrainClient(
             pages++
             if (all.length() >= total || count < pageLimit) break
         }
+        if (all.length() < total) {
+            throw IOException("Incomplete work units pagination: got ${all.length()} of $total")
+        }
         return all
     }
 
@@ -756,6 +762,9 @@ class VelvetBrainClient(
                     for (i in 0 until n) nextUnits.optJSONObject(i)?.let { all.put(it) }
                     from += n
                     pages++
+                }
+                if (all.length() < total) {
+                    throw IOException("Incomplete work units pagination: got ${all.length()} of $total")
                 }
                 val adapted = WorkDetailAdapter.toSeasonEpisodesJson(
                     units = all,
