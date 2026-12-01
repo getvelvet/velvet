@@ -39,7 +39,7 @@ use velvet_proto::{
 
 use crate::{BrainState, ClientAccess, DeviceRegistration};
 
-struct ApiError(StatusCode, ApiErrorBody);
+pub(crate) struct ApiError(StatusCode, ApiErrorBody);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -47,7 +47,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn api_error(status: StatusCode, err: impl std::fmt::Display) -> ApiError {
+pub(crate) fn api_error(status: StatusCode, err: impl std::fmt::Display) -> ApiError {
     let code = match status {
         StatusCode::UNAUTHORIZED => "UNAUTHORIZED",
         StatusCode::FORBIDDEN => "FORBIDDEN",
@@ -61,7 +61,7 @@ fn api_error(status: StatusCode, err: impl std::fmt::Display) -> ApiError {
     coded_error(status, code, err, None)
 }
 
-fn coded_error(
+pub(crate) fn coded_error(
     status: StatusCode,
     code: &str,
     err: impl std::fmt::Display,
@@ -128,7 +128,8 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/series/{tmdb_id}/season/{season}", get(season_episodes))
         .route(
             "/api/v1/series/{tmdb_id}/season/{season}/episode/{episode}/segments",
-            get(episode_segments),
+            get(episode_segments).post(episode_timeline)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
         )
         .route("/api/v1/search", get(search))
         .route("/api/v1/media/{id}", get(media_detail))
@@ -142,6 +143,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/history/remove", post(history_remove))
         .route("/api/v1/history/restore", post(history_restore))
         .route("/api/v1/devices/register", post(register_device))
+        .merge(crate::pins::routes())
         .merge(admin::routes())
         .layer(compression())
         // WebSocket upgrades stay outside the compression layer.
@@ -566,16 +568,36 @@ async fn season_episodes(
         .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
 }
 
+type EpisodePath = Result<AxumPath<(u64, u16, u16)>, axum::extract::rejection::PathRejection>;
+
 async fn episode_segments(
     State(state): State<Arc<BrainState>>,
-    path: Result<AxumPath<(u64, u16, u16)>, axum::extract::rejection::PathRejection>,
+    path: EpisodePath,
+    Query(query): Query<crate::segments::TimelineQuery>,
+) -> impl IntoResponse {
+    segments_response(state, path, query, Default::default()).await
+}
+
+async fn episode_timeline(
+    State(state): State<Arc<BrainState>>,
+    path: EpisodePath,
+    Query(query): Query<crate::segments::TimelineQuery>,
+    Json(input): Json<velvet_proto::timeline::TimelineInput>,
+) -> impl IntoResponse {
+    segments_response(state, path, query, input).await
+}
+
+async fn segments_response(
+    state: Arc<BrainState>,
+    path: EpisodePath,
+    query: crate::segments::TimelineQuery,
+    input: velvet_proto::timeline::TimelineInput,
 ) -> impl IntoResponse {
     let response = match path {
-        Ok(AxumPath((tmdb_id, season, episode))) if tmdb_id > 0 && season > 0 && episode > 0 => {
-            Json(crate::segments::episode_segments(&state, tmdb_id, season, episode).await)
-                .into_response()
+        Ok(AxumPath(coords @ (1.., 1.., 1..))) if query.valid() && crate::segments::valid_input(&input) => {
+            Json(crate::segments::episode_timeline(&state, coords, query, input).await).into_response()
         }
-        _ => api_error(StatusCode::BAD_REQUEST, "invalid episode coordinates").into_response(),
+        _ => api_error(StatusCode::BAD_REQUEST, "invalid episode coordinates or timeline input").into_response(),
     };
     ([(header::CACHE_CONTROL, "private, no-store")], response)
 }
@@ -1831,8 +1853,8 @@ mod tests {
         state.db.kv_set("segments:v1:external-id:tmdb:42", "tt1234567").await.unwrap();
         state.db.kv_set("cinemeta:series:tt1234567", r#"[{"s":1,"e":1}]"#).await.unwrap();
         state.db.kv_set(
-            "segments:v1:introdb:imdb:tt1234567:1:1",
-            r#"{"response":{"segments":[{"kind":"intro","source":"intro_db","start_ms":1000,"end_ms":40000}]},"confirmed_absent":false}"#,
+            &crate::segments::segment_cache_slot("segments:v2:introdb:imdb:tt1234567:1:1"),
+            r#"{"key":"segments:v2:introdb:imdb:tt1234567:1:1","entry":{"response":{"segments":[{"kind":"intro","source":"intro_db","start_ms":1000,"end_ms":40000}]},"confirmed_absent":false}}"#,
         ).await.unwrap();
         let client = reqwest::Client::new();
         for (tmdb, season, episode) in [("0", "1", "1"), ("42", "0", "1"), ("42", "1", "0"), ("-1", "1", "1")] {
@@ -1848,6 +1870,17 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
         assert_eq!(response.text().await.unwrap(), r#"{"segments":[]}"#);
+        let result: velvet_proto::EpisodeSegmentsResponse = client
+            .post(format!("{base}/api/v1/series/42/season/1/episode/1/segments?actual_duration_ms=600000"))
+            .json(&json!({
+                "chapters": [{"index":0,"title":"Opening","start_ms":1000,"end_ms":20000,"kind":"intro"}],
+                "user_markers": [{"kind":"recap","start_ms":0,"end_ms":1000}],
+            }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(result.chapters.len(), 1);
+        assert_eq!(result.segments[0].source, velvet_proto::SegmentSource::User);
+        assert_eq!(result.segments[1].source, velvet_proto::SegmentSource::Chapter);
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 
