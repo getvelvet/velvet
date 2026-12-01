@@ -794,7 +794,7 @@ async fn resolve_debrid_budgeted(
                 if is_rate_limited(&message) {
                     state.preflight.budget.penalize(provider, RATE_LIMIT_COOLDOWN);
                 }
-                if is_definitive_miss(&message) {
+                if is_definitive_miss(provider, &message) {
                     let db = state.db.clone();
                     let (provider, hash) = (provider.clone(), info_hash.to_string());
                     tokio::spawn(async move {
@@ -819,18 +819,30 @@ fn is_rate_limited(err: &str) -> bool {
     lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
 }
 
-/// One provider's own failure is a definitive "not cached" answer (the debrid
-/// plugins' exact wording). Budget waits, rate limits, timeouts, server errors
-/// and missing episodes never clear cache truth.
-fn is_definitive_miss(message: &str) -> bool {
-    // The host wraps a guest error as `debrid resolve failed: <guest>: <reason>`;
-    // only a reason that *starts* with the guests' miss wording counts, so an
-    // HTTP error whose body happens to quote it never does.
-    let guest = message.trim().strip_prefix("debrid resolve failed: ").unwrap_or(message.trim());
-    guest
-        .split_once(": ")
-        .is_some_and(|(_, reason)| reason.to_ascii_lowercase().starts_with("torrent is not cached"))
-        && !is_rate_limited(message)
+/// One provider's own failure is a definitive "not cached" answer. The plugin
+/// host wraps a guest error as `debrid resolve failed: {plugin_id}: {guest}`,
+/// and both debrid guests write `{slug}: torrent is not cached ...`. Only that
+/// exact shape counts: a host-made trap or timeout, a rate limit, or an HTTP
+/// error that merely quotes the wording never clears cache truth.
+fn is_definitive_miss(provider: &str, message: &str) -> bool {
+    let rest = message.trim();
+    let rest = rest.strip_prefix("debrid resolve failed: ").unwrap_or(rest);
+    let Some(guest) = rest.strip_prefix(&format!("{provider}: ")) else {
+        return false;
+    };
+    if guest.starts_with("trapped: ") || guest.starts_with("timed out") {
+        return false;
+    }
+    let reason = match guest.split_once(": ") {
+        Some((slug, reason))
+            if !slug.is_empty()
+                && slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+        {
+            reason
+        }
+        _ => guest,
+    };
+    reason.to_ascii_lowercase().starts_with("torrent is not cached") && !is_rate_limited(message)
 }
 
 /// A request a reverse proxy forwarded: its socket peer is the proxy, not the TV.
@@ -3406,12 +3418,34 @@ mod tests {
 
     #[test]
     fn only_a_definitive_not_cached_answer_clears_cache_truth() {
-        assert!(is_definitive_miss("real-debrid: torrent is not cached (status: magnet_error)"));
-        assert!(is_definitive_miss("debrid resolve failed: premiumize: torrent is not cached"));
-        assert!(!is_definitive_miss("HTTP 503: upstream says the file is not cached yet, retry"));
-        assert!(!is_definitive_miss("real-debrid: HTTP 503 <html>torrent is not cached</html>"));
-        assert!(!is_definitive_miss("request timed out after 20000 ms"));
-        assert!(!is_definitive_miss("HTTP 429: torrent is not cached, too many requests"));
+        // The exact shapes the plugin host produces for both guests.
+        assert!(is_definitive_miss(
+            "realdebrid",
+            "debrid resolve failed: realdebrid: real-debrid: torrent is not cached (status: magnet_conversion)"
+        ));
+        assert!(is_definitive_miss(
+            "premiumize",
+            "debrid resolve failed: premiumize: premiumize: torrent is not cached"
+        ));
+        // Another provider's miss, HTTP errors quoting the wording, traps and timeouts never count.
+        assert!(!is_definitive_miss(
+            "premiumize",
+            "debrid resolve failed: realdebrid: real-debrid: torrent is not cached"
+        ));
+        assert!(!is_definitive_miss(
+            "realdebrid",
+            "debrid resolve failed: realdebrid: HTTP 503: torrent is not cached"
+        ));
+        assert!(!is_definitive_miss(
+            "realdebrid",
+            "debrid resolve failed: realdebrid: real-debrid: HTTP 503 <html>torrent is not cached</html>"
+        ));
+        assert!(!is_definitive_miss("realdebrid", "debrid resolve failed: realdebrid: trapped: torrent is not cached"));
+        assert!(!is_definitive_miss("realdebrid", "debrid resolve failed: realdebrid: timed out after 20000 ms"));
+        assert!(!is_definitive_miss(
+            "realdebrid",
+            "debrid resolve failed: realdebrid: real-debrid: torrent is not cached, HTTP 429 too many requests"
+        ));
         assert!(is_rate_limited("HTTP 429 Too Many Requests"));
     }
 
