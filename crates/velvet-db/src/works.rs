@@ -693,9 +693,10 @@ impl LegacyBridge {
         if self.is_noop() {
             return Ok(());
         }
-        // 1. Removals: rebuild each cleared title's projection from the rows
-        //    that survive the removal (spellings it did not delete) and are
-        //    newer than its new tombstone — usually none.
+        // 1. Removals: rebuild each cleared title's projection from ALL rows
+        //    resolving to the same canonical `work_id` that survive the removal
+        //    (other spellings like `work:<id>` when `al:<id>` is removed) and
+        //    are newer than their own key's tombstone.
         for (key, deleted, cleared_through) in std::mem::take(&mut self.cleared) {
             let Some(work) = self.pending.lookup(cache, &key) else {
                 continue;
@@ -711,18 +712,28 @@ impl LegacyBridge {
                 .context("failed to clear projected receipts")?;
             let survivors: Vec<Vec<TursoValue>> = {
                 let progress = read(&cache.progress);
+                let tombstones = read(&cache.tombstones);
                 let mut winners: HashMap<UnitCoord, &WatchProgress> = HashMap::new();
-                for spelling in spellings_of_key(&key)
-                    .iter()
-                    .filter(|s| !deleted.contains(s))
-                {
-                    for row in progress.get(spelling).into_iter().flatten() {
-                        if row.last_played <= cleared_through {
-                            continue;
-                        }
-                        let coord = UnitCoord::from_legacy(row.season, row.episode);
-                        if winners.get(&coord).is_none_or(|cur| beats(row, cur)) {
-                            winners.insert(coord, row);
+                for related_key in keys_for_work(&self.pending, cache, work.work_id, &key) {
+                    let key_cutoff = if related_key == key {
+                        Some(cleared_through)
+                    } else if self.lifted.contains(&related_key) {
+                        None
+                    } else {
+                        tombstones.get(&related_key).copied()
+                    };
+                    for spelling in spellings_of_key(&related_key)
+                        .iter()
+                        .filter(|s| !deleted.contains(s))
+                    {
+                        for row in progress.get(spelling).into_iter().flatten() {
+                            if key_cutoff.is_some_and(|t| row.last_played <= t) {
+                                continue;
+                            }
+                            let coord = UnitCoord::from_legacy(row.season, row.episode);
+                            if winners.get(&coord).is_none_or(|cur| beats(row, cur)) {
+                                winners.insert(coord, row);
+                            }
                         }
                     }
                 }
@@ -812,7 +823,7 @@ impl LegacyBridge {
                 .pending
                 .lookup(cache, &key)
                 .ok_or_else(|| anyhow!("legacy work for {key} vanished mid-transaction"))?;
-            match self.winner(cache, &key, season, episode) {
+            match self.winner(cache, work.work_id, &key, season, episode) {
                 Some(row) => {
                     upserts.push(projection_params(work.work_id, coord, &Projected::of(&row)))
                 }
@@ -822,38 +833,42 @@ impl LegacyBridge {
         upsert_projected(conn, upserts).await
     }
 
-    /// Winning legacy row of `(key, season, episode)` inside this
-    /// transaction: overlay first, then the cache; tombstone-covered rows
-    /// never win.
+    /// Winning legacy row of `(work_id, season, episode)` across all history keys
+    /// resolving to `work_id`: overlay first, then the cache; each key's own
+    /// tombstone is honored.
     fn winner(
         &self,
         cache: &DbCache,
+        work_id: i64,
         key: &str,
         season: Option<u16>,
         episode: Option<u16>,
     ) -> Option<WatchProgress> {
-        let cleared_through = if self.lifted.contains(key) {
-            None
-        } else {
-            read(&cache.tombstones).get(key).copied()
-        };
+        let tombstones = read(&cache.tombstones);
         let progress = read(&cache.progress);
         let mut best: Option<WatchProgress> = None;
-        for spelling in spellings_of_key(key) {
-            let overlay = self.written.get(&(spelling.clone(), season, episode));
-            let row = overlay.cloned().or_else(|| {
-                progress
-                    .get(&spelling)?
-                    .iter()
-                    .find(|r| r.season == season && r.episode == episode)
-                    .cloned()
-            });
-            let Some(row) = row else { continue };
-            if cleared_through.is_some_and(|t| row.last_played <= t) {
-                continue;
-            }
-            if best.as_ref().is_none_or(|b| beats(&row, b)) {
-                best = Some(row);
+        for related_key in keys_for_work(&self.pending, cache, work_id, key) {
+            let cleared_through = if self.lifted.contains(&related_key) {
+                None
+            } else {
+                tombstones.get(&related_key).copied()
+            };
+            for spelling in spellings_of_key(&related_key) {
+                let overlay = self.written.get(&(spelling.clone(), season, episode));
+                let row = overlay.cloned().or_else(|| {
+                    progress
+                        .get(&spelling)?
+                        .iter()
+                        .find(|r| r.season == season && r.episode == episode)
+                        .cloned()
+                });
+                let Some(row) = row else { continue };
+                if cleared_through.is_some_and(|t| row.last_played <= t) {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|b| beats(&row, b)) {
+                    best = Some(row);
+                }
             }
         }
         best
@@ -862,6 +877,31 @@ impl LegacyBridge {
     pub(crate) fn publish(self, cache: &DbCache) {
         self.pending.publish(cache);
     }
+}
+
+/// Every canonical history key currently mapped to `work_id` (always including `seed_key`).
+fn keys_for_work(
+    pending: &PendingIndex,
+    cache: &DbCache,
+    work_id: i64,
+    seed_key: &str,
+) -> Vec<String> {
+    let mut keys: Vec<String> = vec![seed_key.to_string()];
+    let index = read(&cache.works);
+    for (k, w) in index.by_key.iter() {
+        if w.work_id == work_id
+            && !pending.removed.contains(&work_id)
+            && !keys.iter().any(|existing| existing == k)
+        {
+            keys.push(k.clone());
+        }
+    }
+    for (k, w) in &pending.upserts {
+        if w.work_id == work_id && !keys.iter().any(|existing| existing == k) {
+            keys.push(k.clone());
+        }
+    }
+    keys
 }
 
 /// Title/kind evidence for a key from its rows written in this transaction
@@ -1830,6 +1870,7 @@ pub(crate) async fn reconcile_conn(conn: &Connection, cache: &DbCache) -> Result
             }
         }
         let mut actual = actual;
+        let mut by_work: HashMap<i64, HashMap<UnitCoord, &WatchProgress>> = HashMap::new();
         for (key, (coords, anime)) in &expected {
             let Some(work) = index.get(key) else {
                 let newest = coords
@@ -1851,17 +1892,25 @@ pub(crate) async fn reconcile_conn(conn: &Connection, cache: &DbCache) -> Result
             if work.domain == WorkDomain::Tv && *anime {
                 promotions.push((key.clone(), work));
             }
-            let have = actual.remove(&work.work_id).unwrap_or_default();
-            for (coord, row) in coords {
+            let merged = by_work.entry(work.work_id).or_default();
+            for (&coord, &row) in coords {
+                if merged.get(&coord).is_none_or(|cur| beats(row, cur)) {
+                    merged.insert(coord, row);
+                }
+            }
+        }
+        for (work_id, coords) in by_work {
+            let have = actual.remove(&work_id).unwrap_or_default();
+            for (coord, row) in &coords {
                 let want = Projected::of(row);
                 if have.get(coord).is_none_or(|got| !got.same_as(&want)) {
-                    upserts.push(projection_params(work.work_id, *coord, &want));
+                    upserts.push(projection_params(work_id, *coord, &want));
                 }
             }
             deletes.extend(
                 have.into_keys()
                     .filter(|c| !coords.contains_key(c))
-                    .map(|c| (work.work_id, c)),
+                    .map(|c| (work_id, c)),
             );
         }
         // Legacy works without surviving legacy rows: their projection is empty.

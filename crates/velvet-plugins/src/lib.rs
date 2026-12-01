@@ -1684,6 +1684,7 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
         }
     }
     let mut out: Vec<StreamCandidate> = Vec::new();
+    let mut out_file_scoped: Vec<bool> = Vec::new();
     // Torrent (canonical hash) -> (found by a TMDb-numbered route, found by
     // any other route, the spellings it was found under).
     let mut numbering: HashMap<String, (bool, bool, Vec<String>)> = HashMap::new();
@@ -1742,6 +1743,8 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
                     None => continue,
                 },
             };
+            let incoming_file_scoped =
+                hints.as_ref().is_some_and(|h| h.size_is_file) && candidate.size_bytes > 0;
             if let Some(ref h) = hints
                 && candidate.release_group.is_none()
             {
@@ -1764,9 +1767,6 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
                         entry.curation = h.curation.clone();
                     }
                     entry.dual_audio |= h.dual_audio;
-                    if h.size_is_file && !entry.size_is_file_indices.contains(&candidate.file_idx) {
-                        entry.size_is_file_indices.push(candidate.file_idx);
-                    }
                     if let Some(group) = h.release_group
                         && (entry.release_group.is_none() || is_curation_source)
                     {
@@ -1792,8 +1792,14 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
                 Some(&i) => {
                     let existing = &mut out[i];
                     existing.seeders = existing.seeders.max(candidate.seeders);
-                    if existing.size_bytes == 0 {
+                    // Prefer positive file-scoped bytes over an earlier scraper's torrent/pack size
+                    // so `size_bytes` and `size_is_file` stay strictly synchronized per `(hash, file_idx)`.
+                    if incoming_file_scoped && !out_file_scoped[i] {
                         existing.size_bytes = candidate.size_bytes;
+                        out_file_scoped[i] = true;
+                    } else if existing.size_bytes == 0 && candidate.size_bytes > 0 {
+                        existing.size_bytes = candidate.size_bytes;
+                        out_file_scoped[i] = incoming_file_scoped;
                     }
                     existing.cached |= candidate.cached;
                     if existing.filename.is_none() {
@@ -1808,14 +1814,38 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
                 None => {
                     index.insert(key, out.len());
                     out.push(candidate);
+                    out_file_scoped.push(incoming_file_scoped);
                 }
             }
         }
     }
-    // Propagate fused SeaDex release_group onto all candidates sharing the canonical hash.
-    for candidate in &mut out {
+    // Synchronize file-scoped sizes across canonical-hash spellings (hex / base32) per `(canon, file_idx)`,
+    // populate `size_is_file_indices` only for surviving file-scoped bytes, and propagate fused SeaDex `release_group`.
+    let mut best_file_size: HashMap<(String, Option<u32>), u64> = HashMap::new();
+    for (candidate, &file_scoped) in out.iter().zip(out_file_scoped.iter()) {
+        if file_scoped
+            && candidate.size_bytes > 0
+            && let Some(hash) = candidate.info_hash.as_deref()
+        {
+            let canon = canonical_info_hash(hash).unwrap_or_else(|| hash.to_string());
+            best_file_size.entry((canon, candidate.file_idx)).or_insert(candidate.size_bytes);
+        }
+    }
+    for (candidate, file_scoped) in out.iter_mut().zip(out_file_scoped.iter_mut()) {
         if let Some(hash) = candidate.info_hash.as_deref() {
             let canon = canonical_info_hash(hash).unwrap_or_else(|| hash.to_string());
+            if !*file_scoped
+                && let Some(&fs_bytes) = best_file_size.get(&(canon.clone(), candidate.file_idx))
+            {
+                candidate.size_bytes = fs_bytes;
+                *file_scoped = true;
+            }
+            if *file_scoped && candidate.size_bytes > 0 {
+                let entry = fused_hints.entry(canon.clone()).or_default();
+                if !entry.size_is_file_indices.contains(&candidate.file_idx) {
+                    entry.size_is_file_indices.push(candidate.file_idx);
+                }
+            }
             if let Some(h) = fused_hints.get(&canon)
                 && candidate.release_group.is_none()
             {

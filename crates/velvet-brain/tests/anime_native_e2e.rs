@@ -421,8 +421,61 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
         Some(2),
         "next_up must advance to unit 2 after watching unit 1"
     );
+    assert!(
+        after_progress.units[0].progress.as_ref().is_some_and(|p| p.watched),
+        "unit 1 progress must be populated directly on WorkDetailResponse.units"
+    );
+    assert_eq!(
+        after_progress.units.len(),
+        28,
+        "initial work detail must carry full 28-episode cour (not truncate at 24)"
+    );
 
-    // 4c. Conflicting episode vs unit must be rejected cleanly.
+    // 4b-2. Removing `al:154587` history must NOT erase surviving `work:<id>` receipts!
+    let work_media_id = format!("work:{}", detail.work_id);
+    client
+        .post(format!("{base}/api/v1/progress"))
+        .json(&json!({
+            "media_id": work_media_id,
+            "kind": "anime",
+            "title": "Frieren: Beyond Journey's End",
+            "season": 1,
+            "episode": 2,
+            "position_secs": 1400.0,
+            "duration_secs": 1440.0,
+            "percent": 97.2,
+            "watched": true,
+            "last_played": chrono::Utc::now().to_rfc3339()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .post(format!("{base}/api/v1/history/remove"))
+        .json(&json!({ "media_id": "al:154587" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let after_mixed_remove: WorkDetailResponse = client
+        .get(format!("{base}/api/v1/works/{}", detail.work_id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        after_mixed_remove.units[1].progress.as_ref().is_some_and(|p| p.watched),
+        "removing al:154587 history must preserve surviving work:<id> receipts"
+    );
+
+    // 4c. Conflicting episode vs unit must be rejected cleanly on BOTH resolve and play (even direct_url).
     let conflict = client
         .post(format!("{base}/api/v1/streams/resolve"))
         .json(&StreamResolveRequest {
@@ -445,6 +498,22 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
         .await
         .unwrap();
     assert!(!conflict.status().is_success(), "conflicting episode/unit must fail");
+    let play_conflict = client
+        .post(format!("{base}/api/v1/streams/play"))
+        .json(&json!({
+            "media_id": "al:154587",
+            "direct_url": "https://cdn.example.com/frieren-08.mkv",
+            "episode": 8,
+            "unit": 9
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        play_conflict.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "conflicting episode/unit must fail before direct_url/ticket return in /streams/play"
+    );
 
     // 5. Zero-TMDb / Zero-IMDb stream resolve (leaving audio_mode None so stored "dual" pref applies!)
     let resolved: StreamResolveResponse = client

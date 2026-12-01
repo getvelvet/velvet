@@ -49,9 +49,16 @@ class PlaybackSeriesQueue(
     )
 
     val seriesId: String = initialContext.mediaId
-    private val initialWorkId: Long? = initialContext.item?.longOrNull("work_id")
+    private val isNativeWorkSeries: Boolean =
+        seriesId.startsWith("al:") || seriesId.startsWith("work:")
+    private val initialWorkId: Long? =
+        if (isNativeWorkSeries) {
+            (initialContext.wireWorkId ?: initialContext.item?.longOrNull("work_id"))?.takeIf { it > 0L }
+        } else {
+            null
+        }
     val workId: Long?
-        get() = workIdForSeason(currentSeason) ?: initialWorkId
+        get() = if (isNativeWorkSeries) (workIdForSeason(currentSeason) ?: initialWorkId) else null
     var showTitle: String = initialContext.item?.str("title")?.takeIf { it.isNotEmpty() } ?: initialContext.title
         private set
     var isAnime: Boolean = initialContext.kind == "anime" ||
@@ -595,21 +602,15 @@ class PlaybackSeriesQueue(
             ?.longOrNull("work_id")
             ?.takeIf { it > 0L }
 
+    fun seasonNameFor(season: Int): String? =
+        seasons.firstOrNull { it.optInt("season_number", -1) == season }
+            ?.str("name")
+
     fun buildContextFor(season: Int, episode: Int): PlayContext {
+        val base = PlayContext.of(seriesId, seriesItem, season, episode).withOriginalLanguage(originalLanguage)
+        if (!isNativeWorkSeries) return base
         val seasonObj = seasons.firstOrNull { it.optInt("season_number", -1) == season }
-        val seasonWorkId = seasonObj?.longOrNull("work_id")?.takeIf { it > 0L }
-        val isNative = seriesId.startsWith("al:") || seriesId.startsWith("work:")
-        val itemForPlay = if (isNative && seasonWorkId != null) {
-            val base = seriesItem?.let { JSONObject(it.toString()) } ?: JSONObject()
-            base.put("work_id", seasonWorkId)
-            seasonObj.str("name")?.takeIf { it.isNotEmpty() }?.let {
-                if (base.str("title").isNullOrEmpty()) base.put("title", it)
-            }
-            base
-        } else {
-            seriesItem
-        }
-        return PlayContext.of(seriesId, itemForPlay, season, episode).withOriginalLanguage(originalLanguage)
+        return WorkDetailAdapter.bindSpinePart(base, adaptedDetail = null, seasonObjOverride = seasonObj)
     }
 
     /** Bounded set of art keys for active overlays so mega-seasons stay light on decode & GLRAM. */

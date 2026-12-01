@@ -188,11 +188,21 @@ class AnimeTrackPolicyTest {
         val ticks = engineJson.getJSONArray("ticks")
         assertTrue("expected Fore-Edge chapter ticks", ticks.length() >= 4)
 
-        // Late rank-1 initial GET must never clobber rank-2 refined timeline.
-        queue.setExternalSegments(parsed, rank = 2)
-        queue.setExternalSegments(VelvetBrainClient.EpisodeSegments.EMPTY, rank = 1)
+        // Late rank-2 duration GET must never clobber rank-3 chapter POST (suppress_up_next).
+        queue.setExternalSegments(parsed, rank = 3)
+        queue.setExternalSegments(VelvetBrainClient.EpisodeSegments.EMPTY, rank = 2)
         assertEquals(0.0, queue.creditsWindowSecs(1440.0), 0.001)
         assertEquals(2, queue.resolvedSegments(1440.0).size)
+
+        // parseStrict distinguishes malformed JSON from valid empty timeline.
+        assertEquals(0, VelvetBrainClient.EpisodeSegments.parseStrict("{}").segments.size)
+        var threw = false
+        try {
+            VelvetBrainClient.EpisodeSegments.parseStrict("{not-json")
+        } catch (_: org.json.JSONException) {
+            threw = true
+        }
+        assertTrue("parseStrict must throw on malformed JSON", threw)
     }
 
     @Test
@@ -215,13 +225,15 @@ class AnimeTrackPolicyTest {
               "anilist_id": 154587,
               "audio_mode": "sub",
               "total_units": 2,
+              "next_up": {"work_id": 43, "unit_kind": "episode", "unit": 1, "title": "Episode 1", "work_title": "Frieren Cour 2", "resume_secs": 120.0, "is_resume": true, "crosses_format": false},
               "item": {"id":"al:154587","kind":"anime","title":"Frieren","overview":"Journey","work_id":42},
               "spine": [
                 {"work_id":42,"anilist_id":154587,"media_id":"al:154587","title":"Frieren Cour 1","entity_kind":"cour","episode_count":28,"watched_count":1,"is_optional":false,"is_airing":true},
-                {"work_id":43,"anilist_id":182255,"media_id":"al:182255","title":"Frieren Cour 2","entity_kind":"cour","episode_count":12,"watched_count":0,"is_optional":false,"is_airing":false}
+                {"work_id":43,"anilist_id":182255,"media_id":"al:182255","title":"Frieren Cour 2","entity_kind":"cour","episode_count":12,"watched_count":0,"is_optional":false,"is_airing":false},
+                {"work_id":44,"anilist_id":190000,"media_id":"al:190000","title":"Frieren Film","entity_kind":"movie","episode_count":1,"watched_count":0,"is_optional":false,"is_airing":false}
               ],
               "units": [
-                {"work_id":42,"unit_kind":"episode","unit":1,"title":"Episode 1","overview":"","is_aired":true,"runtime_mins":24},
+                {"work_id":42,"unit_kind":"episode","unit":1,"title":"Episode 1","overview":"","is_aired":true,"runtime_mins":24,"progress":{"media_id":"al:154587","kind":"anime","title":"Frieren","season":1,"episode":1,"position_secs":1400.0,"duration_secs":1440.0,"percent":97.2,"watched":true,"last_played":"2026-12-01T00:00:00Z"}},
                 {"work_id":42,"unit_kind":"episode","unit":2,"title":"Episode 2","overview":"","is_aired":false,"runtime_mins":24}
               ]
             }
@@ -229,53 +241,118 @@ class AnimeTrackPolicyTest {
         )
         val adapted = WorkDetailAdapter.toSeriesDetailJson(workDetail, fallbackMediaId = "al:154587")
         assertEquals(1, adapted.getInt("active_season"))
+        val nextUp = adapted.getJSONObject("next_up")
+        assertEquals(2, nextUp.getInt("season"))
+        assertEquals(1, nextUp.getInt("episode"))
+        assertTrue(nextUp.getBoolean("is_resume"))
         val seasons = adapted.getJSONArray("seasons")
-        assertEquals(2, seasons.length())
+        assertEquals(3, seasons.length())
         assertEquals(42L, seasons.getJSONObject(0).getLong("work_id"))
         assertEquals(43L, seasons.getJSONObject(1).getLong("work_id"))
         val eps = adapted.getJSONArray("episodes")
         assertEquals(2, eps.length())
+        assertTrue(eps.getJSONObject(0).getJSONObject("progress").getBoolean("watched"))
         assertTrue(PlaybackSeriesQueue.isAired(eps.getJSONObject(0), "2026-12-01"))
         assertFalse(PlaybackSeriesQueue.isAired(eps.getJSONObject(1), "2026-12-01"))
+
+        // SeasonEpisodesResponse adapter must carry media_id, tmdb_id=0, and season=2 for Zig!
+        val part2Season = WorkDetailAdapter.toSeasonEpisodesJson(
+            units = org.json.JSONArray().put(JSONObject().put("unit", 1).put("title", "Episode 1").put("is_aired", true)),
+            seasonNumber = 2,
+            rootMediaId = "al:154587",
+            name = "Frieren Cour 2",
+        )
+        assertEquals("al:154587", part2Season.getString("media_id"))
+        assertEquals(0, part2Season.getInt("tmdb_id"))
+        assertEquals(2, part2Season.getInt("season"))
 
         val ctx1 = PlayContext.of("al:154587", adapted.getJSONObject("item"), 1, 1)
         val queue = PlaybackSeriesQueue(ctx1, tmdbId = 0L)
         queue.mergeSeries(adapted)
         // Unaired Episode 2 must not appear as nextEpisode.
         assertNull(queue.nextEpisode("2026-12-01"))
-        // Building context for cour 2 stamps cour 2's work_id (43) into resolveRequest and unit into playRequest.
+
+        // Building context for cour 2 binds wire identity to Cour 2 (`al:182255`, `work_id=43`, `season=1`, `unit=1`)!
         val ctx2 = queue.buildContextFor(2, 1)
         val resolveReq = ctx2.resolveRequest("tv-1")
+        assertEquals("al:182255", resolveReq.getString("media_id"))
         assertEquals(43L, resolveReq.getLong("work_id"))
+        assertEquals(1, resolveReq.getInt("season"))
+        assertEquals(1, resolveReq.getInt("episode"))
         assertEquals(1, resolveReq.getInt("unit"))
         val playReq = StreamPayloads.playRequest(JSONObject().put("id", "s1"), ctx2, "tv-1")
+        assertEquals("al:182255", playReq.getString("media_id"))
+        assertEquals(1, playReq.getInt("season"))
+        assertEquals(1, playReq.getInt("episode"))
         assertEquals(1, playReq.getInt("unit"))
+        val progress = ProgressReports.build(ctx2, positionSecs = 1400.0, durationSecs = 1440.0)!!
+        assertEquals("al:182255", progress.getString("media_id"))
+        assertEquals(1, progress.getInt("season"))
+        assertEquals(1, progress.getInt("episode"))
 
-        // Legacy anime:<tmdb> must NOT emit work_id/unit so season 2 is never overwritten!
+        // Canon film part on the spine binds as kind="movie" with null season/episode.
+        val filmCtx = queue.buildContextFor(3, 1)
+        val filmResolve = filmCtx.resolveRequest("tv-1")
+        assertEquals("al:190000", filmResolve.getString("media_id"))
+        assertEquals("movie", filmResolve.getString("kind"))
+        assertTrue(filmResolve.isNull("season"))
+        assertTrue(filmResolve.isNull("episode"))
+        assertFalse(filmResolve.has("unit"))
+
+        // Legacy anime:<tmdb> must NOT emit work_id/unit and PlaybackSeriesQueue.workId must be null!
         val legacyItem = JSONObject().put("id", "anime:105248").put("kind", "anime").put("work_id", 99)
-        val legacyReq = PlayContext.of("anime:105248", legacyItem, 2, 3).resolveRequest("tv-1")
+        val legacyCtx = PlayContext.of("anime:105248", legacyItem, 2, 3)
+        val legacyReq = legacyCtx.resolveRequest("tv-1")
         assertFalse(legacyReq.has("work_id"))
         assertFalse(legacyReq.has("unit"))
+        assertEquals(2, legacyReq.getInt("season"))
+        val legacyQueue = PlaybackSeriesQueue(legacyCtx, tmdbId = 105248L)
+        assertNull("legacy anime:<tmdb> queue must not route timelines through workId", legacyQueue.workId)
     }
 
     @Test
-    fun timelinePayloadMatchesBrainChapterMarkerContract() {
+    fun timelinePayloadMatchesBrainChapterMarkerContractAndUtf8ByteCap() {
+        val longJapanese = "葬送のフリーレン".repeat(20) // 160 chars = 480 UTF-8 bytes
         val chapters = listOf(
             MkvChapterReader.Chapter(startSecs = 0.0, endSecs = null, titles = listOf("Prologue\u0007")),
             MkvChapterReader.Chapter(startSecs = 90.0, endSecs = 180.0, titles = listOf("Opening")),
+            MkvChapterReader.Chapter(startSecs = 180.0, endSecs = 1260.0, titles = listOf(longJapanese)),
             MkvChapterReader.Chapter(startSecs = 1260.0, endSecs = 1350.0, titles = listOf("Ending")),
             MkvChapterReader.Chapter(startSecs = 1350.0, endSecs = null, titles = listOf("Post-Credits")),
         )
         val body = TimelinePayloads.buildBody(chapters, durationSecs = 1440.0)
         assertFalse("actual_duration_ms belongs in URL query, not JSON body", body.has("actual_duration_ms"))
         val arr = body.getJSONArray("chapters")
-        assertEquals(4, arr.length())
+        assertEquals(5, arr.length())
         assertEquals(0, arr.getJSONObject(0).getInt("index"))
         assertEquals("Prologue", arr.getJSONObject(0).getString("title"))
         assertEquals(90_000L, arr.getJSONObject(0).getLong("end_ms"))
         assertEquals("intro", arr.getJSONObject(1).getString("kind"))
-        assertEquals("credits", arr.getJSONObject(2).getString("kind"))
-        assertEquals("post_credits", arr.getJSONObject(3).getString("kind"))
-        assertEquals(1_440_000L, arr.getJSONObject(3).getLong("end_ms"))
+        val truncatedTitle = arr.getJSONObject(2).getString("title")
+        val utf8Len = truncatedTitle.toByteArray(Charsets.UTF_8).size
+        assertTrue("UTF-8 byte cap violated: $utf8Len", utf8Len in 1..256)
+        assertEquals("credits", arr.getJSONObject(3).getString("kind"))
+        assertEquals("post_credits", arr.getJSONObject(4).getString("kind"))
+        assertEquals(1_440_000L, arr.getJSONObject(4).getLong("end_ms"))
+    }
+
+    @Test
+    fun untaggedOriginalAudioUnderDubPreferenceKeepsFullDialogueSubtitles() {
+        val audio = listOf(
+            TrackCatalog.AudioInput("a1", 1, "und", "Track 1", "audio/aac", 2, true, false, false, true),
+        )
+        val subs = listOf(
+            TrackCatalog.SubtitleInput("s-signs", 1, "en", "English [Signs & Songs]", "text/x-ssa", null, true, false, false, false, false, false),
+            TrackCatalog.SubtitleInput("s-full", 2, "en", "English [Full]", "text/x-ssa", null, false, true, false, false, false, false),
+        )
+        val pick = TrackCatalog.pickAnimeTracks(
+            mode = "dub",
+            originalLang = "ja",
+            preferredAudioLang = "en",
+            preferredSubLang = "en",
+            audioTracks = audio,
+            subtitleTracks = subs,
+        )
+        assertEquals("s-full", pick.subtitleIndex?.let { subs[it].id })
     }
 }

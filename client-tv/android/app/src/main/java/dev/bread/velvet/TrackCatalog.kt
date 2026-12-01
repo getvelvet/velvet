@@ -807,14 +807,19 @@ object TrackCatalog {
             !isCommentaryTrack(t.commentaryRole, t.rawLabel) &&
                 matchesLanguage(effectiveLanguage(t.rawLanguage, t.rawLabel), lang)
         }
-        val dubAudioIdx = if (wantsDub) findAudio(preferredAudioLang) else null
+        val dubAudioIdx = if (wantsDub && !matchesLanguage(preferredAudioLang, originalLang)) {
+            findAudio(preferredAudioLang)
+        } else {
+            null
+        }
         val audioIdx = if (wantsDub) {
             dubAudioIdx ?: findAudio(originalLang)
         } else {
             findAudio(originalLang)
         }
-        // If the user wanted Dub but the file only has original-language audio (no dub track),
-        // fall back to full-dialogue subtitles so Japanese-only releases are never played unsubtitled.
+        // Only apply dub/signs-only subtitle policy when the audio track is positively identified
+        // as a non-original dub (or when caller explicitly passed emptyList() after verifying dub).
+        // Untagged (`und`) or original-only releases fall back to full-dialogue subtitles.
         val effectiveDub = wantsDub && (audioTracks.isEmpty() || dubAudioIdx != null)
         fun isSignsOrForced(s: SubtitleInput): Boolean {
             if (s.forcedFlag) return true

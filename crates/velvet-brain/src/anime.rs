@@ -224,14 +224,16 @@ pub fn normalize_audio_mode(raw: &str) -> Option<&'static str> {
 
 /// Import up to `max_pages` of one AniList `read-lens` into Foundation 1/3B.
 /// Respects the paced AniList rate limiter and single-flight job lock.
-pub async fn import_anilist_lens(
+/// Returns `(imported_count, waited_on_leader)` so cold-feed single-flight
+/// followers always re-read the DB after awaiting the leader's completion.
+async fn import_anilist_lens_inner(
     state: &Arc<BrainState>,
     lens: &str,
     max_pages: usize,
     ttl_secs: u64,
-) -> usize {
+) -> (usize, bool) {
     if !is_valid_anilist_lens(lens) {
-        return 0;
+        return (0, false);
     }
     if !state
         .plugins
@@ -239,19 +241,19 @@ pub async fn import_anilist_lens(
         .iter()
         .any(|id| id == "anilist")
     {
-        return 0;
+        return (0, false);
     }
     let stamp_key = format!("anime:lens_warm:{lens}");
     if let Ok(Some((_, updated_at))) = state.db.kv_get_with_updated_at(&stamp_key).await
         && velvet_db::is_fresh(updated_at, Utc::now(), ttl_secs)
     {
-        return 0;
+        return (0, false);
     }
     let _guard = match enter_single_flight(state, &stamp_key) {
         SingleFlight::Leader(g) => g,
         SingleFlight::Follower(notify) => {
             let _ = tokio::time::timeout(Duration::from_secs(8), notify.notified()).await;
-            return 0;
+            return (0, true);
         }
     };
     let mut imported = 0usize;
@@ -301,7 +303,18 @@ pub async fn import_anilist_lens(
     if imported > 0 {
         let _ = state.db.kv_set(&stamp_key, &imported.to_string()).await;
     }
-    imported
+    (imported, false)
+}
+
+pub async fn import_anilist_lens(
+    state: &Arc<BrainState>,
+    lens: &str,
+    max_pages: usize,
+    ttl_secs: u64,
+) -> usize {
+    import_anilist_lens_inner(state, lens, max_pages, ttl_secs)
+        .await
+        .0
 }
 
 /// Hydrate one AniList work + its immediate anime relation targets + studio/staff
@@ -445,14 +458,18 @@ pub async fn hydrate_anilist_work(state: &Arc<BrainState>, anilist_id: u64) -> O
                             .await;
                         match hres {
                             Ok(hpage) => {
-                                let _ = crate::lenses::import_evidence_page(
+                                if crate::lenses::import_evidence_page(
                                     state,
                                     "anilist",
                                     &hpage.works,
                                     &[],
                                     &[],
                                 )
-                                .await;
+                                .await
+                                .is_err()
+                                {
+                                    targets_ok = false;
+                                }
                             }
                             Err(velvet_plugins::EvidenceFailure::RateLimited { retry_after }) => {
                                 note_anilist_rate_limit(state, retry_after);
@@ -464,14 +481,18 @@ pub async fn hydrate_anilist_work(state: &Arc<BrainState>, anilist_id: u64) -> O
                             }
                         }
                     }
-                    let _ = crate::lenses::import_evidence_page(
+                    if crate::lenses::import_evidence_page(
                         state,
                         "anilist",
                         &[],
                         &[],
                         &rel_page.relations,
                     )
-                    .await;
+                    .await
+                    .is_err()
+                    {
+                        targets_ok = false;
+                    }
                 }
                 rels_ok = targets_ok;
             }
@@ -496,17 +517,19 @@ pub async fn hydrate_anilist_work(state: &Arc<BrainState>, anilist_id: u64) -> O
             .await;
         match res {
             Ok(cred_page) => {
-                if !cred_page.credits.is_empty() {
-                    let _ = crate::lenses::import_evidence_page(
+                creds_ok = if cred_page.credits.is_empty() {
+                    true
+                } else {
+                    crate::lenses::import_evidence_page(
                         state,
                         "anilist",
                         &[],
                         &cred_page.credits,
                         &[],
                     )
-                    .await;
-                }
-                creds_ok = true;
+                    .await
+                    .is_ok()
+                };
             }
             Err(velvet_plugins::EvidenceFailure::RateLimited { retry_after }) => {
                 note_anilist_rate_limit(state, retry_after);
@@ -542,22 +565,28 @@ pub async fn anime_discovery_catalog(state: &Arc<BrainState>) -> AnimeDiscoveryC
         .evidence_provider_ids()
         .iter()
         .any(|id| id == "anilist");
-    if !has_anilist {
-        let probe = LensParams {
-            domain: Some(vec!["anime".into()]),
-            limit: Some(1),
-            ..Default::default()
-        };
-        let has_local = state
-            .db
-            .discover_params(&probe, Utc::now())
-            .await
-            .is_ok_and(|p| !p.items.is_empty());
-        if !has_local {
-            return AnimeDiscoveryCatalog {
-                categories: Vec::new(),
-            };
+    let probe = LensParams {
+        domain: Some(vec!["anime".into()]),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let has_local = state
+        .db
+        .discover_params(&probe, Utc::now())
+        .await
+        .is_ok_and(|p| !p.items.is_empty());
+    if !has_local {
+        // Avoid exposing empty `This Season` / `Studios` shells when AniList is installed
+        // but unreachable or still cold; kick off a non-blocking warm so the next visit is live.
+        if has_anilist {
+            let bg_state = state.clone();
+            tokio::spawn(async move {
+                let _ = import_anilist_lens(&bg_state, "airing", 1, AIRING_WARM_TTL_SECS).await;
+            });
         }
+        return AnimeDiscoveryCatalog {
+            categories: Vec::new(),
+        };
     }
     let (cur_season, cur_year) = current_anime_season();
     let (p1_s, p1_y) = prev_season(cur_season, cur_year);
@@ -891,7 +920,8 @@ pub async fn fetch_lens_feed(
             LENS_WARM_TTL_SECS
         };
         if result.items.is_empty() {
-            if import_anilist_lens(state, al_lens, 1, ttl).await > 0 {
+            let (imported, waited) = import_anilist_lens_inner(state, al_lens, 1, ttl).await;
+            if imported > 0 || waited {
                 result = state.db.discover_params(&params, Utc::now()).await?;
             }
         } else {
@@ -1033,6 +1063,8 @@ fn max_aired_episode(work: &WorkRecord, schedule: Option<&WorkSchedule>) -> Opti
 fn build_units_slice(
     work: &WorkRecord,
     schedule: Option<&WorkSchedule>,
+    media_id: &str,
+    receipts: &[velvet_proto::WatchReceipt],
     from: u32,
     limit: u32,
 ) -> (Vec<WorkUnitItem>, u32) {
@@ -1040,8 +1072,32 @@ fn build_units_slice(
         work.entity_kind,
         EntityKind::Movie | EntityKind::Special
     ) && work.episode_count.unwrap_or(1) <= 1;
+    let kind = if work.entity_kind == EntityKind::Movie {
+        MediaKind::Movie
+    } else {
+        MediaKind::Anime
+    };
 
     if is_single {
+        if from > 1 {
+            return (Vec::new(), 1);
+        }
+        let progress = receipts
+            .iter()
+            .filter(|r| r.unit_kind != UnitKind::Recap)
+            .max_by_key(|r| r.last_played)
+            .map(|r| velvet_proto::WatchProgress {
+                media_id: media_id.to_string(),
+                kind,
+                title: work.canonical_title.clone(),
+                season: if kind == MediaKind::Movie { None } else { Some(1) },
+                episode: if kind == MediaKind::Movie { None } else { Some(1) },
+                position_secs: r.position_secs,
+                duration_secs: r.duration_secs,
+                percent: r.percent,
+                watched: r.watched,
+                last_played: r.last_played,
+            });
         let unit = WorkUnitItem {
             work_id: work.work_id,
             unit_kind: if work.entity_kind == EntityKind::Movie {
@@ -1056,7 +1112,7 @@ fn build_units_slice(
             runtime_mins: work.runtime_mins,
             still_path: work.backdrop_url.clone(),
             is_aired: work.status != Some(WorkStatus::Upcoming),
-            progress: None,
+            progress,
         };
         return (vec![unit], 1);
     }
@@ -1079,6 +1135,27 @@ fn build_units_slice(
     };
     let mut out = Vec::with_capacity((end - start + 1) as usize);
     for ep in start..=end {
+        let progress = receipts
+            .iter()
+            .filter(|r| {
+                r.unit_kind != UnitKind::Recap
+                    && (r.season.is_none() || r.season == Some(1))
+                    && r.unit_start.is_some_and(|s| s <= ep)
+                    && r.unit_end.is_some_and(|e| ep <= e)
+            })
+            .max_by_key(|r| r.last_played)
+            .map(|r| velvet_proto::WatchProgress {
+                media_id: media_id.to_string(),
+                kind,
+                title: work.canonical_title.clone(),
+                season: Some(1),
+                episode: u16::try_from(ep).ok(),
+                position_secs: r.position_secs,
+                duration_secs: r.duration_secs,
+                percent: r.percent,
+                watched: r.watched,
+                last_played: r.last_played,
+            });
         out.push(WorkUnitItem {
             work_id: work.work_id,
             unit_kind,
@@ -1090,7 +1167,7 @@ fn build_units_slice(
             // No still path for pure AniList Day-0 episodes → TV renders typographic numeral slate.
             still_path: None,
             is_aired: ep <= aired_cap && work.status != Some(WorkStatus::Upcoming),
-            progress: None,
+            progress,
         });
     }
     (out, total)
@@ -1288,7 +1365,18 @@ pub async fn fetch_work_detail(
         .await?
         .unwrap_or_else(|| work.clone());
     let active_sched = schedule_by_work.get(&active_work_id);
-    let (units, total_units) = build_units_slice(&active_work, active_sched, 1, 24);
+    let active_media_id = spine
+        .iter()
+        .find(|s| s.work_id == active_work_id)
+        .and_then(|s| s.media_id.clone())
+        .unwrap_or_else(|| format!("work:{active_work_id}"));
+    let active_receipts = state
+        .db
+        .watch_receipts_for_work(HOUSEHOLD_VIEWER, active_work_id)
+        .await
+        .unwrap_or_default();
+    let (units, total_units) =
+        build_units_slice(&active_work, active_sched, &active_media_id, &active_receipts, 1, 100);
 
     let active_pin = state
         .db
@@ -1390,7 +1478,18 @@ pub async fn fetch_work_units(
         .await?
         .ok_or_else(|| anyhow!("work {work_id} not found"))?;
     let sched = state.db.work_schedule(work_id).await.ok().flatten();
-    let (units, total) = build_units_slice(&work, sched.as_ref(), from, limit);
+    let aliases = state.db.get_aliases_for_work(work_id).await.unwrap_or_default();
+    let media_id = aliases
+        .iter()
+        .find(|a| a.namespace == "anilist" && a.state == AliasState::Confirmed)
+        .map(|a| format!("al:{}", a.external_id))
+        .unwrap_or_else(|| format!("work:{work_id}"));
+    let receipts = state
+        .db
+        .watch_receipts_for_work(HOUSEHOLD_VIEWER, work_id)
+        .await
+        .unwrap_or_default();
+    let (units, total) = build_units_slice(&work, sched.as_ref(), &media_id, &receipts, from, limit);
     Ok(WorkUnitsResponse {
         work_id,
         from: from.max(1),

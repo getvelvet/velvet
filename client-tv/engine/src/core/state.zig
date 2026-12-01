@@ -1345,9 +1345,14 @@ pub const AppState = struct {
                     payload.deinit(self.allocator);
                     return;
                 }
-                const tmdb = d.item.ids.tmdb orelse self.series.tmdb_id;
                 const keep_id_buf = self.series.media_id_buf;
                 const keep_id_len = self.series.media_id_len;
+                const effective_id = if (keep_id_len > 0) keep_id_buf[0..keep_id_len] else d.item.id;
+                const is_native_work = std.mem.startsWith(u8, effective_id, "al:") or
+                    std.mem.startsWith(u8, effective_id, "work:");
+                // Native `al:` / `work:` details keep `tmdb_id = 0` even when a confirmed
+                // TMDb alias exists on the work, so season switches stay on `load_work_season`.
+                const tmdb: u64 = if (is_native_work) 0 else (d.item.ids.tmdb orelse self.series.tmdb_id);
                 self.series.clear(self.allocator);
                 self.series.item = d.item;
                 self.series.seasons = d.seasons;

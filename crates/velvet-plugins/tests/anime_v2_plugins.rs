@@ -465,7 +465,7 @@ async fn seadex_curation_spoof_by_renamed_component_and_nyaa_wrong_episode_are_b
 <rss version="2.0" xmlns:nyaa="https://nyaa.si/xmlns/nyaa">
   <channel>
     <item>
-      <title><![CDATA[[SubsPlease] Frieren - 08 (1080p) &amp; raw.mkv]]></title>
+      <title><![CDATA[[SubsPlease] Frieren - 08 (1080p) &amp; raw <nyaa:infoHash>9999999999999999999999999999999999999999</nyaa:infoHash>.mkv]]></title>
       <nyaa:infoHash>{h_ep8}</nyaa:infoHash>
       <nyaa:seeders>120</nyaa:seeders>
       <nyaa:size>1.3 GiB</nyaa:size>
@@ -475,6 +475,18 @@ async fn seadex_curation_spoof_by_renamed_component_and_nyaa_wrong_episode_are_b
       <nyaa:infoHash>{h_ep9}</nyaa:infoHash>
       <nyaa:seeders>500</nyaa:seeders>
       <nyaa:size>1.3 GiB</nyaa:size>
+    </item>
+    <item>
+      <title>[Erai-raws] Frieren EP09 [1080p].mkv</title>
+      <nyaa:infoHash>5555555555555555555555555555555555555555</nyaa:infoHash>
+      <nyaa:seeders>400</nyaa:seeders>
+      <nyaa:size>1.2 GiB</nyaa:size>
+    </item>
+    <item>
+      <title>[Group] Frieren Episode 9 (1080p).mkv</title>
+      <nyaa:infoHash>6666666666666666666666666666666666666666</nyaa:infoHash>
+      <nyaa:seeders>350</nyaa:seeders>
+      <nyaa:size>1.2 GiB</nyaa:size>
     </item>
   </channel>
 </rss>"#
@@ -497,11 +509,19 @@ async fn seadex_curation_spoof_by_renamed_component_and_nyaa_wrong_episode_are_b
     target.relative_episode = Some(8);
 
     let result = host.scrape_all_target_numbered(&target).await;
-    // Wrong episode (- 09) must be filtered out even when it has 500 seeders.
-    assert!(
-        result.candidates.iter().all(|c| c.info_hash.as_deref() != Some(h_ep9)),
-        "single-file episode 09 must never survive an episode 08 scrape"
-    );
+    // Wrong episodes (`- 09`, `EP09`, `Episode 9`) must be filtered out even with high seeders,
+    // and literal `<nyaa:infoHash>` inside `<![CDATA[...]]>` must NEVER be treated as the item hash.
+    for blocked in [
+        h_ep9,
+        "5555555555555555555555555555555555555555",
+        "6666666666666666666666666666666666666666",
+        "9999999999999999999999999999999999999999",
+    ] {
+        assert!(
+            result.candidates.iter().all(|c| c.info_hash.as_deref() != Some(blocked)),
+            "hash {blocked} must never survive an episode 08 scrape"
+        );
+    }
     // Missing tracker entry must be rejected by SeaDex.
     assert!(
         result.candidates.iter().all(|c| c.info_hash.as_deref() != Some("4444444444444444444444444444444444444444")),

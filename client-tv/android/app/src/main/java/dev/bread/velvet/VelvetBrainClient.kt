@@ -81,12 +81,16 @@ class VelvetBrainClient(
             private const val MAX_CHAPTERS = 32
 
             /** Lenient: unknown kinds and malformed spans are dropped; a bad body is [EMPTY]. */
-            fun parse(raw: String): EpisodeSegments {
-                val root = try {
-                    JSONObject(raw)
+            fun parse(raw: String): EpisodeSegments =
+                try {
+                    parseStrict(raw)
                 } catch (_: JSONException) {
-                    return EMPTY
+                    EMPTY
                 }
+
+            /** Strict on top-level JSON framing so POST callers distinguish parse failure (`null`) from valid empty. */
+            fun parseStrict(raw: String): EpisodeSegments {
+                val root = JSONObject(raw)
                 val suppressUpNext = root.optBoolean("suppress_up_next", false)
                 val out = ArrayList<EpisodeSegment>(4)
                 val timelineArr = root.optJSONArray("timeline")
@@ -609,6 +613,49 @@ class VelvetBrainClient(
         )
     }
 
+    /**
+     * Synchronously pages `GET /api/v1/works/{workId}/units?from=...&limit=100` on OkHttp's
+     * worker thread up to `total` (capped at 20 pages / 2000 episodes) so multi-cour and
+     * long-running anime load every episode of the selected cour without truncation at 24.
+     */
+    private fun fetchAllWorkUnitsSync(workId: Long, token: String?): JSONArray? {
+        if (workId <= 0L) return null
+        val all = JSONArray()
+        var from = 1
+        val pageLimit = 100
+        var pages = 0
+        while (pages < 20) {
+            val base = apiUrl("works", workId.toString(), "units") ?: break
+            val url = base.newBuilder()
+                .addQueryParameter("from", from.toString())
+                .addQueryParameter("limit", pageLimit.toString())
+                .build()
+            val req = Request.Builder().url(url).apply {
+                if (token != null) header("Authorization", "Bearer $token")
+            }.build()
+            val pageJson = try {
+                slow.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return if (all.length() > 0) all else null
+                    val body = resp.body ?: return if (all.length() > 0) all else null
+                    JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
+                }
+            } catch (_: Exception) {
+                return if (all.length() > 0) all else null
+            }
+            val units = pageJson.optJSONArray("units") ?: break
+            val count = units.length()
+            if (count == 0) break
+            for (i in 0 until count) {
+                units.optJSONObject(i)?.let { all.put(it) }
+            }
+            val total = pageJson.optInt("total", all.length())
+            from += count
+            pages++
+            if (all.length() >= total || count < pageLimit) break
+        }
+        return if (all.length() > 0) all else null
+    }
+
     /** Work-native detail adapted into `SeriesDetailResponse` for the TV engine & playback queue. */
     fun fetchWorkDetail(mediaId: String, workId: Long?, onResult: (Result<ParsedPayload>) -> Unit) {
         val url = if (workId != null && workId > 0L) {
@@ -616,12 +663,25 @@ class VelvetBrainClient(
         } else {
             apiUrl("works", "by-media", mediaId)
         } ?: return onResult(Result.failure(IOException("Bad brain URL")))
+        val token = bearer
         execute(
             slow,
             Request.Builder().url(url).build(),
             parse = { raw ->
                 val workJson = JSONObject(raw)
-                val adapted = WorkDetailAdapter.toSeriesDetailJson(workJson, fallbackMediaId = mediaId)
+                val activeWorkId = workJson.longOrNull("active_work_id") ?: workJson.longOrNull("work_id") ?: 0L
+                val totalUnits = workJson.optInt("total_units", 0)
+                val inlineCount = workJson.optJSONArray("units")?.length() ?: 0
+                val fullUnits = if (activeWorkId > 0L && totalUnits > inlineCount) {
+                    fetchAllWorkUnitsSync(activeWorkId, token)
+                } else {
+                    null
+                }
+                val adapted = WorkDetailAdapter.toSeriesDetailJson(
+                    workDetail = workJson,
+                    fallbackMediaId = mediaId,
+                    allUnitsOverride = fullUnits,
+                )
                 ParsedPayload(
                     raw = adapted.toString(),
                     json = adapted,
@@ -632,17 +692,71 @@ class VelvetBrainClient(
         )
     }
 
-    /** Work-native cour/part units adapted into `SeasonEpisodesResponse`. */
-    fun fetchWorkSeason(workId: Long, seasonNumber: Int, onResult: (Result<ParsedPayload>) -> Unit) {
+    /** Work-native cour/part units adapted into `SeasonEpisodesResponse` (paging full cour units). */
+    fun fetchWorkSeason(
+        workId: Long,
+        seasonNumber: Int,
+        rootMediaId: String,
+        partName: String? = null,
+        onResult: (Result<ParsedPayload>) -> Unit,
+    ) {
         if (workId <= 0L) return onResult(Result.failure(IOException("Invalid work id")))
-        val url = apiUrl("works", workId.toString())
+        val base = apiUrl("works", workId.toString(), "units")
             ?: return onResult(Result.failure(IOException("Bad brain URL")))
+        val url = base.newBuilder()
+            .addQueryParameter("from", "1")
+            .addQueryParameter("limit", "100")
+            .build()
+        val token = bearer
         execute(
             slow,
             Request.Builder().url(url).build(),
             parse = { raw ->
-                val workJson = JSONObject(raw)
-                val adapted = WorkDetailAdapter.toSeasonEpisodesJson(workJson, seasonNumber)
+                val pageJson = JSONObject(raw)
+                val all = JSONArray()
+                val firstUnits = pageJson.optJSONArray("units")
+                if (firstUnits != null) {
+                    for (i in 0 until firstUnits.length()) {
+                        firstUnits.optJSONObject(i)?.let { all.put(it) }
+                    }
+                }
+                val total = pageJson.optInt("total", all.length())
+                var from = 1 + all.length()
+                var pages = 1
+                while (all.length() < total && pages < 20) {
+                    val nextUrl = base.newBuilder()
+                        .addQueryParameter("from", from.toString())
+                        .addQueryParameter("limit", "100")
+                        .build()
+                    val nextReq = Request.Builder().url(nextUrl).apply {
+                        if (token != null) header("Authorization", "Bearer $token")
+                    }.build()
+                    val nextPage = try {
+                        slow.newCall(nextReq).execute().use { resp ->
+                            if (!resp.isSuccessful) {
+                                null
+                            } else {
+                                resp.body?.let { body ->
+                                    JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        null
+                    } ?: break
+                    val nextUnits = nextPage.optJSONArray("units") ?: break
+                    val n = nextUnits.length()
+                    if (n == 0) break
+                    for (i in 0 until n) nextUnits.optJSONObject(i)?.let { all.put(it) }
+                    from += n
+                    pages++
+                }
+                val adapted = WorkDetailAdapter.toSeasonEpisodesJson(
+                    units = all,
+                    seasonNumber = seasonNumber,
+                    rootMediaId = rootMediaId,
+                    name = partName,
+                )
                 ParsedPayload(
                     raw = adapted.toString(),
                     json = adapted,
@@ -743,7 +857,7 @@ class VelvetBrainClient(
             .post(body.toString().toRequestBody(JSON))
             .apply { if (token != null) header("Authorization", "Bearer $token") }
             .build()
-        executeRequest(api, request, toBrain = false, parse = EpisodeSegments::parse) { result ->
+        executeRequest(api, request, toBrain = false, parse = EpisodeSegments::parseStrict) { result ->
             done(result.getOrNull())
         }
     }

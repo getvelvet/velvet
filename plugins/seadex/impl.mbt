@@ -132,9 +132,9 @@ pub fn scrape(query : ScrapeQuery) -> Result[Array[RawStream], String] {
   if entries.is_empty() {
     return Ok([])
   }
-  // Verify PocketBase returned the exact AniList entry we asked for.
-  match @common.get_u64(entries[0], "alID") {
-    Some(got) if got == id => ()
+  // Verify PocketBase returned the exact integer AniList entry we asked for (reject fractional numbers like 42.9).
+  match @common.get_num(entries[0], "alID") {
+    Some(n) if n >= 0.0 && n <= 9007199254740991.0 && n.floor() == n && n.to_uint64() == id => ()
     _ => return Ok([])
   }
   let trs = match @common.path(entries[0], ["expand", "trs"]) {

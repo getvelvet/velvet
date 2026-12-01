@@ -1445,22 +1445,33 @@ impl BrainState {
         let has_scrapers = (self.plugins.builtin_scrapers_enabled()
             && self.plugins.builtin_scraper_count() > 0)
             || self.plugins.active_addon_count() > 0;
-        let (scrape_season, scrape_episode, remapped_from) = match (request.season, request.episode)
-        {
-            (Some(s), Some(e)) if request.kind != MediaKind::Movie && has_scrapers => {
-                let tmdb_id = request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id));
-                let mapped = episode_map::resolve_episode(
-                    self,
-                    request.ids.imdb.as_deref(),
-                    tmdb_id,
-                    s,
-                    e,
-                )
-                .await;
-                let orig = mapped.remapped.then_some((s, e));
-                (Some(mapped.season), Some(mapped.episode), orig)
+        let is_native_work = native_work_id.is_some() || native_anilist_id.is_some();
+        let (scrape_season, scrape_episode, remapped_from) = if is_native_work {
+            if request.kind == MediaKind::Movie {
+                (None, None, None)
+            } else {
+                let ep = request
+                    .episode
+                    .or_else(|| request.unit.filter(|&u| u > 0).and_then(|u| u16::try_from(u).ok()));
+                (ep.map(|_| 1), ep, None)
             }
-            (s, e) => (s, e, None),
+        } else {
+            match (request.season, request.episode) {
+                (Some(s), Some(e)) if request.kind != MediaKind::Movie && has_scrapers => {
+                    let tmdb_id = request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id));
+                    let mapped = episode_map::resolve_episode(
+                        self,
+                        request.ids.imdb.as_deref(),
+                        tmdb_id,
+                        s,
+                        e,
+                    )
+                    .await;
+                    let orig = mapped.remapped.then_some((s, e));
+                    (Some(mapped.season), Some(mapped.episode), orig)
+                }
+                (s, e) => (s, e, None),
+            }
         };
         // Anime ids and the work-relative episode come from native `work_id` /
         // `al:<id>` first, falling back to the request's TMDb coordinates.

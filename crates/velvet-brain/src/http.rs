@@ -1082,6 +1082,15 @@ async fn play_stream(
     Json(request): Json<StreamPlayRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
+    if let (Some(ep), Some(u)) = (request.episode, request.unit)
+        && u > 0
+        && u32::from(ep) != u
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("conflicting episode ({ep}) and unit ({u})"),
+        ));
+    }
     let device_id = requesting_device(access.as_ref().map(|Extension(a)| a), request.device_id.as_deref());
     let candidate = request.candidate;
     // Debrid-mode addon streams carry neither a hash nor a URL, only a
@@ -1170,15 +1179,6 @@ async fn play_stream(
         ));
     }
 
-    if let (Some(ep), Some(u)) = (request.episode, request.unit)
-        && u > 0
-        && u32::from(ep) != u
-    {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            format!("conflicting episode ({ep}) and unit ({u})"),
-        ));
-    }
     let is_native_media = request
         .media_id
         .as_deref()
@@ -1190,9 +1190,14 @@ async fn play_stream(
             None
         }
     });
-    let req_season = request
-        .season
-        .or_else(|| if is_native_media && req_episode.is_some() { Some(1) } else { None });
+    // Native `al:` / `work:` episodes are work-relative (cour-local): always normalize
+    // season to `Some(1)` for debrid file matching so synthetic spine part indices (`S02E01`)
+    // never miss a cour-relative `S01E01` file inside a pack.
+    let req_season = if is_native_media {
+        req_episode.map(|_| 1)
+    } else {
+        request.season
+    };
     let mapped = match (request.media_id.as_deref(), req_season, req_episode) {
         // Native `al:` / `work:` episodes are already cour-relative.
         _ if is_native_media => None,

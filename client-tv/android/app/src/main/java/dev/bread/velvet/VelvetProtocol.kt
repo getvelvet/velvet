@@ -810,15 +810,23 @@ object StreamPayloads {
      * selector fields are sent flat (what the architecture doc names) plus the whole candidate.
      */
     fun playRequest(candidate: JSONObject, context: PlayContext, deviceId: String): JSONObject {
-        val isNativeWork = context.mediaId.startsWith("al:") || context.mediaId.startsWith("work:")
+        val wireMediaId = context.effectiveWireMediaId
+        val wireKind = context.effectiveWireKind
+        val isNativeWork = context.isNativeWork
+        val wireSeason = if (isNativeWork) {
+            if (wireKind == "movie") null else 1
+        } else {
+            context.season
+        }
+        val wireEpisode = if (isNativeWork && wireKind == "movie") null else context.episode
         val body = JSONObject()
-            .put("media_id", context.mediaId)
+            .put("media_id", wireMediaId)
             .put("device_id", deviceId)
             .put("stream_id", candidate.str("id"))
-            .putOpt("season", context.season)
-            .putOpt("episode", context.episode)
-        if (isNativeWork && context.episode != null && context.episode > 0) {
-            body.put("unit", context.episode)
+            .putOpt("season", wireSeason)
+            .putOpt("episode", wireEpisode)
+        if (isNativeWork && wireEpisode != null && wireEpisode > 0) {
+            body.put("unit", wireEpisode)
         }
         for (key in listOf("info_hash", "file_idx", "provider", "debrid_provider")) {
             if (!candidate.isNull(key)) body.put(key, candidate.get(key))
@@ -930,7 +938,24 @@ data class PlayContext(
     val episode: Int?,
     val item: JSONObject?,
     val originalLanguage: String? = null,
+    /** Spine part wire identity (e.g. cour 2's `al:<id>` / `work:<id>` / `"movie"`) kept distinct from UI `mediaId`/`season`. */
+    val wireMediaId: String? = null,
+    val wireWorkId: Long? = null,
+    val wireKind: String? = null,
+    val wireTitle: String? = null,
 ) {
+    val effectiveWireMediaId: String get() = wireMediaId ?: mediaId
+    val effectiveWireKind: String get() = wireKind ?: kind
+    val effectiveWireTitle: String get() = wireTitle ?: title
+    val isNativeWork: Boolean
+        get() = effectiveWireMediaId.startsWith("al:") || effectiveWireMediaId.startsWith("work:") ||
+            mediaId.startsWith("al:") || mediaId.startsWith("work:")
+    val effectiveWireWorkId: Long?
+        get() = if (isNativeWork) {
+            (wireWorkId ?: item?.longOrNull("work_id"))?.takeIf { it > 0L }
+        } else {
+            null
+        }
     /** Upgrades [originalLanguage] when Brain hydration supplies a valid language tag. */
     fun withOriginalLanguage(lang: String?): PlayContext {
         val normalized = TrackCatalog.normalizeLanguageTag(lang) ?: return this
@@ -972,16 +997,24 @@ data class PlayContext(
                 .put("tmdb", MediaRef.parse(mediaId).tmdbId ?: JSONObject.NULL)
                 .put("imdb", JSONObject.NULL)
                 .put("trakt", JSONObject.NULL)
-        val isNativeWork = mediaId.startsWith("al:") || mediaId.startsWith("work:")
-        val workId = if (isNativeWork) item?.longOrNull("work_id") else null
+        val wireId = effectiveWireMediaId
+        val wireK = effectiveWireKind
+        val wireT = effectiveWireTitle
+        val workId = effectiveWireWorkId
+        val wireSeason: Any = if (isNativeWork) {
+            if (wireK == "movie") JSONObject.NULL else 1
+        } else {
+            season ?: JSONObject.NULL
+        }
+        val wireEpisode: Int? = if (isNativeWork && wireK == "movie") null else episode
         return JSONObject()
-            .put("media_id", mediaId)
+            .put("media_id", wireId)
             .put("ids", ids)
-            .put("kind", kind)
-            .put("title", title)
+            .put("kind", wireK)
+            .put("title", wireT)
             .put("year", item?.intOrNull("year") ?: JSONObject.NULL)
-            .put("season", season ?: JSONObject.NULL)
-            .put("episode", episode ?: JSONObject.NULL)
+            .put("season", wireSeason)
+            .put("episode", wireEpisode ?: JSONObject.NULL)
             .put("device_id", deviceId)
             .apply {
                 if (!preferredAudioLang.isNullOrBlank()) put("preferred_audio_lang", preferredAudioLang)
@@ -989,7 +1022,7 @@ data class PlayContext(
                 if (!originalLanguage.isNullOrBlank()) put("original_language", originalLanguage)
                 if (workId != null && workId > 0L) {
                     put("work_id", workId)
-                    if (episode != null && episode > 0) put("unit", episode)
+                    if (wireEpisode != null && wireEpisode > 0) put("unit", wireEpisode)
                 }
                 if (!audioMode.isNullOrBlank()) put("audio_mode", audioMode)
             }
@@ -1307,13 +1340,26 @@ object ProgressReports {
         if (durationSecs <= 0 || (!ended && !forceWatched && positionSecs < 5)) return null
         val position = if (ended) durationSecs else positionSecs.coerceIn(0.0, durationSecs)
         val percent = (position / durationSecs * 100).coerceIn(0.0, 100.0)
-        val threshold = if (context.kind == "anime") WATCHED_PERCENT_ANIME else WATCHED_PERCENT_TV
+        val wireMediaId = context.effectiveWireMediaId
+        val wireKind = context.effectiveWireKind
+        val wireTitle = context.effectiveWireTitle
+        val wireSeason: Any = if (context.isNativeWork) {
+            if (wireKind == "movie") JSONObject.NULL else 1
+        } else {
+            context.season ?: JSONObject.NULL
+        }
+        val wireEpisode: Any = if (context.isNativeWork && wireKind == "movie") {
+            JSONObject.NULL
+        } else {
+            context.episode ?: JSONObject.NULL
+        }
+        val threshold = if (wireKind == "anime" || context.isNativeWork) WATCHED_PERCENT_ANIME else WATCHED_PERCENT_TV
         return JSONObject()
-            .put("media_id", context.mediaId)
-            .put("kind", context.kind)
-            .put("title", context.title)
-            .put("season", context.season ?: JSONObject.NULL)
-            .put("episode", context.episode ?: JSONObject.NULL)
+            .put("media_id", wireMediaId)
+            .put("kind", wireKind)
+            .put("title", wireTitle)
+            .put("season", wireSeason)
+            .put("episode", wireEpisode)
             .put("position_secs", position)
             .put("duration_secs", durationSecs)
             .put("percent", percent)
@@ -1582,7 +1628,11 @@ object HealthReplies {
 object WorkDetailAdapter {
     private const val UNAIRED_SENTINEL_DATE = "2999-12-31"
 
-    fun toSeriesDetailJson(workDetail: JSONObject, fallbackMediaId: String? = null): JSONObject {
+    fun toSeriesDetailJson(
+        workDetail: JSONObject,
+        fallbackMediaId: String? = null,
+        allUnitsOverride: JSONArray? = null,
+    ): JSONObject {
         val workId = workDetail.longOrNull("work_id") ?: 0L
         val activeWorkId = workDetail.longOrNull("active_work_id") ?: workId
         val rawItem = workDetail.optJSONObject("item")
@@ -1597,12 +1647,14 @@ object WorkDetailAdapter {
 
         val spine = workDetail.optJSONArray("spine")?.objects().orEmpty()
         val seasonsArr = JSONArray()
+        val seasonIndexByWorkId = HashMap<Long, Int>()
         var activeSeason = 1
 
         if (spine.isNotEmpty()) {
             spine.forEachIndexed { idx, entry ->
                 val seasonNum = idx + 1
                 val entryWorkId = entry.longOrNull("work_id") ?: workId
+                seasonIndexByWorkId[entryWorkId] = seasonNum
                 if (entryWorkId == activeWorkId) activeSeason = seasonNum
                 val entryMediaId = entry.str("media_id")
                     ?: entry.longOrNull("anilist_id")?.let { "al:$it" }
@@ -1613,6 +1665,7 @@ object WorkDetailAdapter {
                     .put("season_number", seasonNum)
                     .put("work_id", entryWorkId)
                     .put("media_id", entryMediaId)
+                    .put("entity_kind", entry.str("entity_kind") ?: "cour")
                     .put("name", entry.str("title") ?: "Part $seasonNum")
                     .put("overview", "")
                     .put("episode_count", epCount)
@@ -1623,6 +1676,7 @@ object WorkDetailAdapter {
                 seasonsArr.put(seasonObj)
             }
         } else {
+            seasonIndexByWorkId[activeWorkId] = 1
             val epCount = workDetail.intOrNull("total_units")
                 ?: workDetail.optJSONArray("units")?.length()
                 ?: 0
@@ -1631,6 +1685,7 @@ object WorkDetailAdapter {
                     .put("season_number", 1)
                     .put("work_id", activeWorkId)
                     .put("media_id", mediaId)
+                    .put("entity_kind", if (item.str("kind") == "movie") "movie" else "cour")
                     .put("name", item.str("title") ?: "Season 1")
                     .put("overview", "")
                     .put("episode_count", epCount)
@@ -1640,23 +1695,107 @@ object WorkDetailAdapter {
             )
         }
 
-        val episodesArr = adaptUnits(workDetail.optJSONArray("units"), activeSeason)
-        return JSONObject()
+        val episodesArr = adaptUnits(allUnitsOverride ?: workDetail.optJSONArray("units"), activeSeason)
+        val out = JSONObject()
             .put("item", item)
             .put("seasons", seasonsArr)
             .put("active_season", activeSeason)
             .put("episodes", episodesArr)
+
+        workDetail.optJSONObject("next_up")?.let { nu ->
+            val nuWorkId = nu.longOrNull("work_id") ?: activeWorkId
+            val nuSeason = seasonIndexByWorkId[nuWorkId] ?: activeSeason
+            val nuUnit = nu.optInt("unit", 1).coerceAtLeast(1)
+            out.put(
+                "next_up",
+                JSONObject()
+                    .put("season", nuSeason)
+                    .put("episode", nuUnit)
+                    .put("title", nu.str("title") ?: "Episode $nuUnit")
+                    .put("resume_secs", nu.doubleOrNull("resume_secs") ?: 0.0)
+                    .put("is_resume", nu.optBoolean("is_resume", false)),
+            )
+        }
+        return out
     }
 
-    fun toSeasonEpisodesJson(workDetail: JSONObject, seasonNumber: Int): JSONObject {
-        val rawItem = workDetail.optJSONObject("item")
-        val name = rawItem?.str("title") ?: "Part $seasonNumber"
-        val episodesArr = adaptUnits(workDetail.optJSONArray("units"), seasonNumber)
+    fun toSeasonEpisodesJson(
+        units: JSONArray?,
+        seasonNumber: Int,
+        rootMediaId: String,
+        name: String? = null,
+        overview: String = "",
+    ): JSONObject {
+        val episodesArr = adaptUnits(units, seasonNumber)
         return JSONObject()
+            .put("media_id", rootMediaId)
+            .put("tmdb_id", 0)
+            .put("season", seasonNumber)
             .put("season_number", seasonNumber)
-            .put("name", name)
-            .put("overview", rawItem?.str("overview").orEmpty())
+            .put("name", name ?: "Part $seasonNumber")
+            .put("overview", overview)
             .put("episodes", episodesArr)
+    }
+
+    fun toSeasonEpisodesJson(workDetail: JSONObject, seasonNumber: Int, rootMediaId: String): JSONObject {
+        val rawItem = workDetail.optJSONObject("item")
+        return toSeasonEpisodesJson(
+            units = workDetail.optJSONArray("units"),
+            seasonNumber = seasonNumber,
+            rootMediaId = rootMediaId,
+            name = rawItem?.str("title") ?: "Part $seasonNumber",
+            overview = rawItem?.str("overview").orEmpty(),
+        )
+    }
+
+    /**
+     * Binds a UI [PlayContext] (`rootMediaId`, display `season` = spine part number, `episode` = unit)
+     * to the selected spine entry's actual wire identity (`work_id`, `media_id`, `kind`, `title`)
+     * so resolve, debrid play, and progress reports always address the real cour/film work.
+     */
+    fun bindSpinePart(
+        base: PlayContext,
+        adaptedDetail: JSONObject?,
+        seasonObjOverride: JSONObject? = null,
+    ): PlayContext {
+        if (!base.isNativeWork) return base
+        val targetSeason = base.season ?: adaptedDetail?.intOrNull("active_season") ?: 1
+        val seasonObj = seasonObjOverride ?: adaptedDetail
+            ?.optJSONArray("seasons")
+            ?.objects()
+            ?.firstOrNull { it.optInt("season_number", -1) == targetSeason }
+            ?: return base
+        val partWorkId = seasonObj.longOrNull("work_id")?.takeIf { it > 0L }
+        val partMediaId = seasonObj.str("media_id")
+            ?: partWorkId?.let { "work:$it" }
+            ?: base.mediaId
+        val partKind = if (seasonObj.str("entity_kind") == "movie") "movie" else "anime"
+        val partTitle = seasonObj.str("name")?.takeIf { it.isNotEmpty() } ?: base.title
+
+        var updatedItem = base.item?.let { JSONObject(it.toString()) } ?: JSONObject()
+        if (partWorkId != null) updatedItem.put("work_id", partWorkId)
+        if (base.episode != null && adaptedDetail != null) {
+            val epProgress = adaptedDetail.optJSONArray("episodes")
+                ?.objects()
+                ?.firstOrNull {
+                    it.optInt("season", -1) == targetSeason && it.optInt("episode", -1) == base.episode
+                }
+                ?.optJSONObject("progress")
+            if (epProgress != null) {
+                val pCopy = JSONObject(epProgress.toString())
+                    .put("season", targetSeason)
+                    .put("episode", base.episode)
+                updatedItem.put("progress", pCopy)
+            }
+        }
+        return base.copy(
+            season = if (partKind == "movie") base.season else targetSeason,
+            item = updatedItem,
+            wireMediaId = partMediaId,
+            wireWorkId = partWorkId,
+            wireKind = partKind,
+            wireTitle = partTitle,
+        )
     }
 
     private fun adaptUnits(units: JSONArray?, seasonNumber: Int): JSONArray {
@@ -1669,6 +1808,11 @@ object WorkDetailAdapter {
             } else {
                 u.str("air_date") ?: JSONObject.NULL
             }
+            val progressObj: Any = u.optJSONObject("progress")?.let { p ->
+                JSONObject(p.toString())
+                    .put("season", seasonNumber)
+                    .put("episode", epNum)
+            } ?: JSONObject.NULL
             val ep = JSONObject()
                 .put("season", seasonNumber)
                 .put("episode", epNum)
@@ -1677,7 +1821,7 @@ object WorkDetailAdapter {
                 .put("air_date", airDate)
                 .put("runtime_mins", u.intOrNull("runtime_mins") ?: JSONObject.NULL)
                 .put("still_path", u.str("still_path") ?: JSONObject.NULL)
-                .put("progress", u.optJSONObject("progress") ?: JSONObject.NULL)
+                .put("progress", progressObj)
             out.put(ep)
         }
         return out
@@ -1691,7 +1835,7 @@ object WorkDetailAdapter {
  */
 object TimelinePayloads {
     private const val MAX_CHAPTERS = 256
-    private const val MAX_TITLE_CHARS = 256
+    private const val MAX_TITLE_UTF8_BYTES = 256
 
     private val POST_CREDITS_RE = Regex(
         """\b(post[- ]?credits?|after[- ]?credits?|epilogue|stinger|c[- ]?part|omake)\b""",
@@ -1747,12 +1891,7 @@ object TimelinePayloads {
             if (endMs <= startMs) continue
 
             val rawTitle = ch.titles.firstOrNull().orEmpty()
-            val sanitizedTitle = buildString(minOf(rawTitle.length, MAX_TITLE_CHARS)) {
-                for (c in rawTitle) {
-                    if (length >= MAX_TITLE_CHARS) break
-                    if (c.code >= 0x20 && c.code != 0x7F) append(c)
-                }
-            }.trim()
+            val sanitizedTitle = truncateSanitizedUtf8(rawTitle, MAX_TITLE_UTF8_BYTES)
             val obj = JSONObject()
                 .put("index", index)
                 .put("title", sanitizedTitle)
@@ -1763,5 +1902,29 @@ object TimelinePayloads {
             index++
         }
         return JSONObject().put("chapters", chArr)
+    }
+
+    /** Strips ASCII control chars and trims to at most [maxBytes] UTF-8 bytes on a clean codepoint boundary. */
+    private fun truncateSanitizedUtf8(raw: String, maxBytes: Int): String {
+        val sb = StringBuilder(minOf(raw.length, maxBytes))
+        var utf8Bytes = 0
+        var idx = 0
+        val len = raw.length
+        while (idx < len) {
+            val cp = Character.codePointAt(raw, idx)
+            val charCount = Character.charCount(cp)
+            idx += charCount
+            if (cp < 0x20 || cp == 0x7F) continue
+            val cpBytes = when {
+                cp <= 0x7F -> 1
+                cp <= 0x7FF -> 2
+                cp <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (utf8Bytes + cpBytes > maxBytes) break
+            sb.appendCodePoint(cp)
+            utf8Bytes += cpBytes
+        }
+        return sb.toString().trim()
     }
 }

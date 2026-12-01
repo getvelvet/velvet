@@ -63,9 +63,15 @@ SHIPPED_PLUGINS=(tmdb trakt anilist torrentio comet torz seadex nyaa premiumize 
 prebuilt=(plugins/dist/*.component.wasm)
 
 all_shipped_present() {
-  local p
+  local p f magic
   for p in "${SHIPPED_PLUGINS[@]}"; do
-    [[ -f "plugins/dist/$p.component.wasm" ]] || return 1
+    f="plugins/dist/$p.component.wasm"
+    [[ -s "$f" ]] || return 1
+    magic="$(od -An -tx1 -N4 "$f" | tr -d ' \n')"
+    [[ "$magic" == "0061736d" ]] || return 1
+    if command -v wasm-tools >/dev/null 2>&1; then
+      wasm-tools validate "$f" >/dev/null 2>&1 || return 1
+    fi
   done
 }
 

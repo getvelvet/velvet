@@ -113,10 +113,40 @@ fn decode_xml_entities(s : String) -> String {
 }
 
 ///|
+/// Linear tag finder that skips over `<![CDATA[...]]>` spans so literal XML-like
+/// markup inside a CDATA title can never match as an RSS element tag.
+fn find_tag_outside_cdata(s : String, needle : String, start : Int, end_limit : Int) -> Int? {
+  let nlen = needle.length()
+  let lim = if end_limit < s.length() { end_limit } else { s.length() }
+  if nlen == 0 || start < 0 || start + nlen > lim {
+    return None
+  }
+  let first = needle[0]
+  let mut i = start
+  let last_start = lim - nlen
+  while i <= last_start {
+    if s[i] == '<' && matches_at(s, i, "<![CDATA[") {
+      match find_from(s, "]]>", i + 9, lim) {
+        Some(ce) => {
+          i = ce + 3
+          continue
+        }
+        None => return None
+      }
+    }
+    if s[i] == first && matches_at(s, i, needle) {
+      return Some(i)
+    }
+    i = i + 1
+  }
+  None
+}
+
+///|
 fn xml_tag_text_range(xml : String, from : Int, to : Int, tag : String) -> String? {
   let open = "<" + tag + ">"
   let close = "</" + tag + ">"
-  let start = match find_from(xml, open, from, to) {
+  let start = match find_tag_outside_cdata(xml, open, from, to) {
     Some(p) => p + open.length()
     None => return None
   }
@@ -135,7 +165,7 @@ fn xml_tag_text_range(xml : String, from : Int, to : Int, tag : String) -> Strin
     let raw = xml.substring(start=cdata_start, end=cdata_end).trim().to_string()
     return if raw.is_empty() { None } else { Some(raw) }
   }
-  let end = match find_from(xml, close, start, to) {
+  let end = match find_tag_outside_cdata(xml, close, start, to) {
     Some(ep) => ep
     None => return None
   }
@@ -262,8 +292,36 @@ fn read_ep_num(s : String, pos : Int) -> (UInt, Int)? {
 }
 
 ///|
+fn is_ep_sep(c : UInt16) -> Bool {
+  c == ' ' || c == '.' || c == '_' || c == '[' || c == '(' || c == '-'
+}
+
+///|
+fn is_ep_end(c : UInt16) -> Bool {
+  c == ' ' || c == '.' || c == '_' || c == '[' || c == ']' || c == '(' || c == ')' || c == 'v' || c == 'V' || c == '-'
+}
+
+///|
+fn matches_ascii_ci(s : String, pos : Int, lower_needle : String) -> Bool {
+  let nlen = lower_needle.length()
+  if pos < 0 || pos + nlen > s.length() {
+    return false
+  }
+  let mut j = 0
+  while j < nlen {
+    let sc = s[pos + j]
+    let lc = if sc >= 'A' && sc <= 'Z' { (sc.to_int() + 32).to_uint16() } else { sc }
+    if lc != lower_needle[j] {
+      return false
+    }
+    j = j + 1
+  }
+  true
+}
+
+///|
 /// Extracts an explicit single-episode number from common anime release names
-/// (`- 09`, `S01E09`, `EP09`, `Episode 9`). Returns `None` for batches/ranges
+/// (`- 09`, `S01E09`, `EP09`, `Ep 09`, `Episode 9`). Returns `None` for batches/ranges
 /// (`01-12`, `01~12`) or titles without an unambiguous single episode marker.
 fn extract_single_episode(title : String) -> UInt? {
   let n = title.length()
@@ -277,20 +335,58 @@ fn extract_single_episode(title : String) -> UInt? {
           if next + 1 < n && (title[next] == '-' || title[next] == '~') && is_ascii_digit_u16(title[next + 1]) {
             return None
           }
-          if next >= n || title[next] == ' ' || title[next] == '[' || title[next] == '(' || title[next] == '.' || title[next] == 'v' || title[next] == 'V' {
+          if next >= n || is_ep_end(title[next]) {
             return Some(ep)
           }
         }
         None => ()
       }
     }
-    // Form 2: S01E08 / E08 (when preceded by digit or separator)
+    // Form 2: "Episode 9" / "Episode.09"
+    if (i == 0 || is_ep_sep(title[i - 1])) && matches_ascii_ci(title, i, "episode") {
+      let mut p = i + 7
+      if p < n && (title[p] == ' ' || title[p] == '.' || title[p] == '_' || title[p] == '-') {
+        while p < n && (title[p] == ' ' || title[p] == '.' || title[p] == '_' || title[p] == '-') {
+          p = p + 1
+        }
+        match read_ep_num(title, p) {
+          Some((ep, next)) => {
+            if next + 1 < n && (title[next] == '-' || title[next] == '~') && is_ascii_digit_u16(title[next + 1]) {
+              return None
+            }
+            if next >= n || is_ep_end(title[next]) {
+              return Some(ep)
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    // Form 3: "EP09" / "Ep 09" / "EP.09"
+    if (i == 0 || is_ep_sep(title[i - 1])) && matches_ascii_ci(title, i, "ep") {
+      let mut p = i + 2
+      if p < n && (title[p] == ' ' || title[p] == '.' || title[p] == '_' || title[p] == '-') {
+        p = p + 1
+      }
+      match read_ep_num(title, p) {
+        Some((ep, next)) => {
+          if next + 1 < n && (title[next] == '-' || title[next] == '~') && is_ascii_digit_u16(title[next + 1]) {
+            return None
+          }
+          if next >= n || is_ep_end(title[next]) {
+            return Some(ep)
+          }
+        }
+        None => ()
+      }
+    }
+    // Form 4: S01E08 / E08 (when preceded by digit or separator)
     if (title[i] == 'E' || title[i] == 'e') && i > 0 {
       let prev = title[i - 1]
-      if is_ascii_digit_u16(prev) || prev == ' ' || prev == '.' || prev == '_' {
+      if is_ascii_digit_u16(prev) || is_ep_sep(prev) {
         match read_ep_num(title, i + 1) {
           Some((ep, next)) => {
-            if next >= n || title[next] == ' ' || title[next] == '.' || title[next] == '[' || title[next] == '(' || title[next] == 'v' || title[next] == 'V' || title[next] == '-' {
+            if next >= n || is_ep_end(title[next]) {
               if !(next + 1 < n && (title[next] == '-' || title[next] == '~') && is_ascii_digit_u16(title[next + 1])) {
                 return Some(ep)
               }
@@ -338,11 +434,11 @@ fn fetch_rss(
   let mut inspected = 0
   let mut added = 0
   while out.length() < max_items && inspected < max_inspected && pos < xml_len {
-    let start = match find_from(xml, "<item>", pos, xml_len) {
+    let start = match find_tag_outside_cdata(xml, "<item>", pos, xml_len) {
       Some(p) => p + 6
       None => break
     }
-    let end = match find_from(xml, "</item>", start, xml_len) {
+    let end = match find_tag_outside_cdata(xml, "</item>", start, xml_len) {
       Some(p) => p
       None => break
     }

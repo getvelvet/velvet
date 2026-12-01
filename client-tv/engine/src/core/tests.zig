@@ -5133,21 +5133,37 @@ test "native al: and work: anime cards emit load_work / load_work_season instead
     try std.testing.expectEqual(@as(?i64, 42), app.series.work_id);
     try expectCmd(&app, "\"cmd\":\"load_work\",\"media_id\":\"al:154587\",\"work_id\":42");
 
-    // Switching season on a work-native detail screen emits load_work_season (never load_season with tmdb_id=0).
+    // Even when a native work detail carries a confirmed TMDb alias in `item.ids.tmdb`,
+    // `series.tmdb_id` must remain 0 so switching parts emits `load_work_season` (never `load_season`).
     try app.setSeriesJson(
-        \\{"item":{"id":"al:154587","ids":{},"kind":"anime","title":"Frieren","overview":"Journey","year":2023,"work_id":42},
+        \\{"item":{"id":"al:154587","ids":{"tmdb":209867},"kind":"anime","title":"Frieren","overview":"Journey","year":2023,"work_id":42},
         \\ "active_season":1,
+        \\ "next_up":{"season":1,"episode":2,"title":"Episode 2","resume_secs":0.0,"is_resume":false},
         \\ "seasons":[
         \\   {"season_number":1,"name":"Cour 1","overview":"","episode_count":28},
         \\   {"season_number":2,"name":"Cour 2","overview":"","episode_count":12}
         \\ ],
         \\ "episodes":[{"season":1,"episode":1,"title":"Episode 1","overview":""}]}
     );
+    try std.testing.expectEqual(@as(u64, 0), app.series.tmdb_id);
     drainCmds(&app);
     app.onDpad(.left); // episodes -> seasons
     app.onDpad(.down); // season 1 -> season 2
     app.onDpad(.select);
     try expectCmd(&app, "\"cmd\":\"load_work_season\",\"media_id\":\"al:154587\",\"season\":2");
+    try std.testing.expect(app.series.loading);
+
+    // Feed the exact adapted Part-2 SeasonEpisodesResponse JSON back in and verify it resolves cleanly!
+    try app.setSeriesJson(
+        \\{"media_id":"al:154587","tmdb_id":0,"season":2,"name":"Cour 2","overview":"",
+        \\ "episodes":[
+        \\   {"season":2,"episode":1,"title":"Episode 1","overview":"","runtime_mins":24}
+        \\ ]}
+    );
+    try std.testing.expectEqual(@as(u16, 2), app.series.active_season);
+    try std.testing.expectEqual(@as(usize, 1), app.series.episodes.len);
+    try std.testing.expect(!app.series.loading);
+    try std.testing.expect(!app.series.load_failed);
 }
 
 test "playback overlay wire emits distinct credits and preview skip_undo_kind values" {

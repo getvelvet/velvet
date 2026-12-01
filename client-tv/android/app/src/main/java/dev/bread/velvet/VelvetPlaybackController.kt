@@ -1008,8 +1008,10 @@ class VelvetPlaybackController(
             SubtitleDefaultMode.ON -> {
                 if (isAnime && (audioLang == AudioLanguagePref.ORIGINAL || audioLang == AudioLanguagePref.DEVICE_DEFAULT)) {
                     val prefSub = preferredLangs.firstOrNull() ?: "en"
-                    // Derive sub/dub mode from the actually selected audio track so Japanese-only
-                    // files under DEVICE_DEFAULT audio still receive full dialogue subtitles.
+                    val origLang = session?.context?.originalLanguage ?: "ja"
+                    // Only apply dub/signs-only subtitle mode when the selected audio track is
+                    // positively identified as a non-original preferred-language dub. Untagged /
+                    // `und` audio defaults to `"sub"` so full-dialogue subtitles stay enabled.
                     val selectedAudioLang = tracks.groups
                         .asSequence()
                         .filter { it.type == C.TRACK_TYPE_AUDIO }
@@ -1021,15 +1023,13 @@ class VelvetPlaybackController(
                         }
                         .mapNotNull { fmt -> TrackCatalog.effectiveLanguage(fmt.language, fmt.label) }
                         .firstOrNull()
-                    val mode = when {
-                        selectedAudioLang != null ->
-                            if (TrackCatalog.matchesLanguage(selectedAudioLang, prefSub)) "dub" else "sub"
-                        audioLang == AudioLanguagePref.ORIGINAL -> "sub"
-                        else -> "dub"
-                    }
+                    val isPositiveDub = selectedAudioLang != null &&
+                        TrackCatalog.matchesLanguage(selectedAudioLang, prefSub) &&
+                        !TrackCatalog.matchesLanguage(selectedAudioLang, origLang)
+                    val mode = if (isPositiveDub) "dub" else "sub"
                     val animePick = TrackCatalog.pickAnimeTracks(
                         mode = mode,
-                        originalLang = session?.context?.originalLanguage ?: "ja",
+                        originalLang = origLang,
                         preferredAudioLang = prefSub,
                         preferredSubLang = prefSub,
                         audioTracks = emptyList(),
