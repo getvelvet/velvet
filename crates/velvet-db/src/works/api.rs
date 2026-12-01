@@ -11,19 +11,11 @@ use velvet_proto::{
     WorkTitle,
 };
 
-use super::text::{self, prefix_successor, query_terms, title_tokens};
+use super::text::{
+    self, prefix_successor, query_terms, strip_article, title_tokens, whole_title_token,
+};
 use super::*;
 use crate::{canonical_history_key, read};
-
-/// Ordered unit slot used by [`VelvetDb::next_unwatched_unit`].
-struct Slot<'a> {
-    block: usize,
-    unit_kind: UnitKind,
-    season: Option<u16>,
-    unit: Option<u32>,
-    watched: bool,
-    partial: Option<&'a WatchReceipt>,
-}
 
 /// How a spine work's units are enumerated.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,30 +77,13 @@ impl VelvetDb {
         validate_work(work)?;
         let mut record = work.clone();
         record.sort_title = normalized_sort_title(&record);
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         self.in_write_tx(&conn, "create work", async {
-            let mut params = work_params(None, &record, &now_ts())?;
-            params.remove(0);
-            let sql = format!(
-                "INSERT INTO works ({}) VALUES ({}) RETURNING work_id",
-                &WORK_COLS["work_id, ".len()..],
-                (1..WORK_INSERT_COLS)
-                    .map(|i| format!("?{i}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            let mut rows = conn
-                .query(&sql, params)
-                .await
-                .context("failed to insert work")?;
-            let work_id = col_i64(
-                &rows
-                    .next()
-                    .await?
-                    .ok_or_else(|| anyhow!("INSERT returned no work_id"))?,
-                0,
-            )?;
-            drop(rows);
+            let mut ids = WorkIdAllocator::load(&conn).await?;
+            let work_id = ids.next_id();
+            insert_works_with_ids(&conn, vec![work_params(Some(work_id), &record, &now_ts())?])
+                .await?;
+            ids.persist(&conn).await?;
             reindex_tokens(&conn, work_id).await?;
             Ok((work_id, PendingIndex::default()))
         })
@@ -119,7 +94,7 @@ impl VelvetDb {
     pub async fn update_work(&self, work: &WorkRecord) -> Result<bool> {
         validate_work(work)?;
         ensure!(work.work_id > 0, "update_work needs a work_id");
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let Some(stored) = fetch_work(&conn, work.work_id).await? else {
             return Ok(false);
         };
@@ -130,6 +105,38 @@ impl VelvetDb {
             record.sort_title.clear();
         }
         record.sort_title = normalized_sort_title(&record);
+        // Franchise membership edges must stay valid across a kind change.
+        if stored.entity_kind != record.entity_kind {
+            let id = record.work_id.to_string();
+            if stored.entity_kind == EntityKind::Franchise {
+                let members = edges_conn(
+                    &conn,
+                    Side::Dst,
+                    EdgeNodeKind::Work,
+                    std::slice::from_ref(&id),
+                    &[EdgeKind::PartOfFranchise],
+                )
+                .await?;
+                ensure!(
+                    members.is_empty(),
+                    "work {id} still has franchise members; detach them before changing its kind"
+                );
+            }
+            if record.entity_kind == EntityKind::Franchise {
+                let parents = edges_conn(
+                    &conn,
+                    Side::Src,
+                    EdgeNodeKind::Work,
+                    std::slice::from_ref(&id),
+                    &[EdgeKind::PartOfFranchise],
+                )
+                .await?;
+                ensure!(
+                    parents.is_empty(),
+                    "work {id} is part of a franchise and cannot become one"
+                );
+            }
+        }
         let legacy_key = read(&self.cache.works)
             .key_of(work.work_id)
             .map(str::to_string);
@@ -158,13 +165,13 @@ impl VelvetDb {
     }
 
     pub async fn get_work(&self, work_id: i64) -> Result<Option<WorkRecord>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         fetch_work(&conn, work_id).await
     }
 
     /// Works in input order; unknown ids are skipped.
     pub async fn get_works(&self, ids: &[i64]) -> Result<Vec<WorkRecord>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let map = fetch_works(&conn, ids).await?;
         Ok(ids.iter().filter_map(|id| map.get(id).cloned()).collect())
     }
@@ -173,7 +180,7 @@ impl VelvetDb {
     /// every graph edge touching it. Legacy-backed works belong to watch
     /// history and are refused (use `remove_history`).
     pub async fn delete_work(&self, work_id: i64) -> Result<bool> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         if read(&self.cache.works).key_of(work_id).is_some() {
             bail!("work {work_id} is owned by legacy watch history; remove its history instead");
         }
@@ -230,7 +237,7 @@ impl VelvetDb {
             validate_span(span)?;
         }
         let span_key = span.as_ref().map(span_json).unwrap_or_default();
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         ensure!(
             fetch_work(&conn, alias.work_id).await?.is_some(),
             "work {} does not exist",
@@ -295,7 +302,7 @@ impl VelvetDb {
     }
 
     pub async fn delete_alias(&self, alias_id: i64) -> Result<bool> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let n = conn
             .execute(
                 "DELETE FROM entity_aliases WHERE alias_id = ?1 AND namespace != 'legacy'",
@@ -306,7 +313,7 @@ impl VelvetDb {
     }
 
     pub async fn get_aliases_for_work(&self, work_id: i64) -> Result<Vec<EntityAlias>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
                 &format!("SELECT {ALIAS_COLS} FROM entity_aliases WHERE work_id = ?1 ORDER BY namespace, entity_kind, external_id, alias_id"),
@@ -327,7 +334,7 @@ impl VelvetDb {
         entity_kind: &str,
         external_id: &str,
     ) -> Result<Vec<EntityAlias>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         aliases_for_external_conn(&conn, namespace, entity_kind, external_id).await
     }
 
@@ -340,7 +347,7 @@ impl VelvetDb {
         external_id: &str,
         hint: Option<EpisodeHint>,
     ) -> Result<Resolution> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let candidates =
             aliases_for_external_conn(&conn, namespace, entity_kind, external_id).await?;
         Ok(choose_alias(candidates, hint))
@@ -393,13 +400,16 @@ impl VelvetDb {
         } else {
             return Ok(None);
         };
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let mut found = Vec::new();
         for kind in kinds {
             let candidates =
                 aliases_for_external_conn(&conn, namespace, kind, &external_id).await?;
-            if let Resolution::Resolved(r) = choose_alias(candidates, None) {
-                found.push(r.work_id);
+            match choose_alias(candidates, None) {
+                Resolution::Resolved(r) => found.push(r.work_id),
+                // An ambiguous kind makes the whole lookup ambiguous.
+                Resolution::Ambiguous(_) => return Ok(None),
+                Resolution::Unknown => {}
             }
         }
         found.dedup();
@@ -422,7 +432,7 @@ impl VelvetDb {
                 "titles must be 1-1024 bytes"
             );
         }
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         ensure!(
             fetch_work(&conn, work_id).await?.is_some(),
             "work {work_id} does not exist"
@@ -462,7 +472,7 @@ impl VelvetDb {
         title_kind: TitleKind,
         title: &str,
     ) -> Result<bool> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         self.in_write_tx(&conn, "remove work title", async {
             let n = conn
                 .execute(
@@ -479,7 +489,7 @@ impl VelvetDb {
     }
 
     pub async fn work_titles(&self, work_id: i64) -> Result<Vec<WorkTitle>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let map = fetch_titles(&conn, &[work_id]).await?;
         Ok(map.into_iter().next().map(|(_, v)| v).unwrap_or_default())
     }
@@ -490,7 +500,7 @@ impl VelvetDb {
         if norm.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
                 "SELECT DISTINCT work_id FROM work_titles WHERE norm_title = ?1 ORDER BY work_id",
@@ -507,9 +517,10 @@ impl VelvetDb {
     /// Local multilingual title search over canonical titles and every
     /// `work_titles` row: folded, case-insensitive, word-prefix, and CJK
     /// substring matching. Ranking: exact title matches, then whole-title
-    /// prefixes (shorter matched key first), then word matches (shorter sort
-    /// title first); ties by sort title and id. Each tier is ranked and
-    /// limited inside SQL, so broad prefixes cost the same as narrow ones.
+    /// prefixes (shorter title first), then word matches (shorter sort title
+    /// first); ties by sort title and id. Both tiers rank distinct works and
+    /// apply `LIMIT` inside SQL, so broad prefixes cost the same as narrow
+    /// ones and one work's many titles never crowd out another work.
     pub async fn search_works(
         &self,
         query: &str,
@@ -524,78 +535,74 @@ impl VelvetDb {
         let q_sort = strip_article(&q_norm).to_string();
         let domain_param = domain.map_or(TursoValue::Null, |d| text(d.as_str()));
         let want = limit.min(SEARCH_CANDIDATE_CAP) as i64;
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
 
         // work_id -> (tier, ranking length, matched title, title kind)
         let mut ranked: HashMap<i64, (MatchTier, usize, String, Option<TitleKind>)> =
             HashMap::new();
-        let mut offer =
-            |id: i64, tier: MatchTier, len: usize, title: String, kind: Option<TitleKind>| {
-                let better = ranked.get(&id).is_none_or(|cur| {
-                    (tier, len, u8::from(kind.is_some()))
-                        < (cur.0, cur.1, u8::from(cur.3.is_some()))
-                });
-                if better {
-                    ranked.insert(id, (tier, len, title, kind));
-                }
-            };
-        // Tiers A: whole-title prefixes on the normalized-title and sort-title indexes.
-        if let Some(upper) = prefix_successor(&q_norm) {
+        // Tier A: whole-title prefixes of any title (canonical or alternative),
+        // one row per work.
+        let probe = whole_title_token(&q_sort);
+        let mut prefix_ids: Vec<i64> = Vec::new();
+        if let Some(upper) = prefix_successor(&probe) {
             let mut rows = conn
                 .prepare_cached(
-                    "SELECT t.work_id, t.title_kind, t.title, t.norm_title FROM work_titles t \
+                    "SELECT t.work_id, MIN(length(t.token)) AS len FROM work_title_tokens t \
                      JOIN works w ON w.work_id = t.work_id \
-                     WHERE t.norm_title >= ?1 AND t.norm_title < ?2 AND (?3 IS NULL OR w.domain = ?3) \
-                     ORDER BY length(t.norm_title), t.norm_title, t.work_id LIMIT ?4",
-                )
-                .await?
-                .query(vec![text(q_norm.clone()), text(upper), domain_param.clone(), int(want)])
-                .await?;
-            while let Some(row) = rows.next().await? {
-                let norm = col_text(&row, 3)?;
-                let tier = if norm == q_norm || strip_article(&norm) == q_sort {
-                    MatchTier::Exact
-                } else {
-                    MatchTier::Prefix
-                };
-                offer(
-                    col_i64(&row, 0)?,
-                    tier,
-                    norm.chars().count(),
-                    col_text(&row, 2)?,
-                    TitleKind::parse(&col_text(&row, 1)?),
-                );
-            }
-        }
-        if let Some(upper) = prefix_successor(&q_sort) {
-            let mut rows = conn
-                .prepare_cached(
-                    "SELECT work_id, canonical_title, sort_title FROM works \
-                     WHERE sort_title >= ?1 AND sort_title < ?2 AND (?3 IS NULL OR domain = ?3) \
-                     ORDER BY length(sort_title), sort_title, work_id LIMIT ?4",
+                     WHERE t.token >= ?1 AND t.token < ?2 AND (?3 IS NULL OR w.domain = ?3) \
+                     GROUP BY t.work_id ORDER BY len, t.work_id LIMIT ?4",
                 )
                 .await?
                 .query(vec![
-                    text(q_sort.clone()),
+                    text(probe.clone()),
                     text(upper),
                     domain_param.clone(),
                     int(want),
                 ])
                 .await?;
             while let Some(row) = rows.next().await? {
-                let sort = col_text(&row, 2)?;
-                let tier = if sort == q_sort {
-                    MatchTier::Exact
-                } else {
-                    MatchTier::Prefix
-                };
-                offer(
-                    col_i64(&row, 0)?,
-                    tier,
-                    sort.chars().count(),
-                    col_text(&row, 1)?,
-                    None,
-                );
+                prefix_ids.push(col_i64(&row, 0)?);
+            }
+        }
+        if !prefix_ids.is_empty() {
+            let works = fetch_works(&conn, &prefix_ids).await?;
+            let titles = fetch_titles(&conn, &prefix_ids).await?;
+            for id in &prefix_ids {
+                let Some(work) = works.get(id) else { continue };
+                let canonical = normalize_title(&work.canonical_title);
+                let candidates =
+                    std::iter::once((canonical.as_str(), work.canonical_title.as_str(), None))
+                        .chain(titles.get(id).into_iter().flatten().map(|t| {
+                            (t.norm_title.as_str(), t.title.as_str(), Some(t.title_kind))
+                        }));
+                let mut best: Option<(MatchTier, usize, u8, String, Option<TitleKind>)> = None;
+                for (norm, title, kind) in candidates {
+                    let stripped = strip_article(norm);
+                    let tier = if stripped == q_sort {
+                        MatchTier::Exact
+                    } else if stripped.starts_with(q_sort.as_str()) {
+                        MatchTier::Prefix
+                    } else {
+                        continue;
+                    };
+                    let cand = (
+                        tier,
+                        stripped.chars().count(),
+                        u8::from(kind.is_some()),
+                        title.to_string(),
+                        kind,
+                    );
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2))
+                    {
+                        best = Some(cand);
+                    }
+                }
+                // A clamped token can over-match a very long query: verified above.
+                if let Some((tier, len, _, title, kind)) = best {
+                    ranked.insert(*id, (tier, len, title, kind));
+                }
             }
         }
         // Tier B: every term prefixes a token of the work (or the compact form does).
@@ -701,7 +708,7 @@ impl VelvetDb {
             ensure!(!t.tag_name.trim().is_empty(), "tag_name must not be blank");
             ensure!(t.rank <= 100, "tag rank must be 0..=100");
         }
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         ensure!(
             fetch_work(&conn, work_id).await?.is_some(),
             "work {work_id} does not exist"
@@ -736,7 +743,7 @@ impl VelvetDb {
     }
 
     pub async fn remove_work_tag(&self, work_id: i64, tag_slug: &str) -> Result<bool> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let n = conn
             .execute(
                 "DELETE FROM work_tags WHERE work_id = ?1 AND tag_slug = ?2",
@@ -748,7 +755,7 @@ impl VelvetDb {
 
     /// Tags of one work, strongest first; spoilers only when asked.
     pub async fn work_tags(&self, work_id: i64, include_spoilers: bool) -> Result<Vec<WorkTag>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
                 "SELECT work_id, tag_slug, tag_name, category, rank, is_spoiler FROM work_tags \
@@ -772,7 +779,7 @@ impl VelvetDb {
         include_spoilers: bool,
         limit: usize,
     ) -> Result<Vec<(i64, u8)>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let mut out = Vec::new();
         for spoiler in if include_spoilers {
             &[0i64, 1][..]
@@ -832,7 +839,7 @@ impl VelvetDb {
             edge.metadata.is_object(),
             "edge metadata must be a JSON object"
         );
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let mut work_ids = Vec::new();
         if edge.src_kind == EdgeNodeKind::Work {
             work_ids.push(work_id_of(&edge.src_id)?);
@@ -883,7 +890,7 @@ impl VelvetDb {
 
     /// Remove the edge with `edge`'s primary key.
     pub async fn remove_edge(&self, edge: &EntityEdge) -> Result<bool> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let n = conn
             .execute(
                 "DELETE FROM entity_edges WHERE src_kind = ?1 AND src_id = ?2 AND edge_kind = ?3 AND dst_kind = ?4 AND dst_id = ?5",
@@ -906,7 +913,7 @@ impl VelvetDb {
         id: &str,
         kinds: &[EdgeKind],
     ) -> Result<Vec<EntityEdge>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         edges_conn(
             &conn,
             Side::Src,
@@ -924,7 +931,7 @@ impl VelvetDb {
         id: &str,
         kinds: &[EdgeKind],
     ) -> Result<Vec<EntityEdge>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         edges_conn(
             &conn,
             Side::Dst,
@@ -939,7 +946,7 @@ impl VelvetDb {
     /// `produced_by`, `distributed_by` (outgoing) and `acted_in` (incoming),
     /// in billing order.
     pub async fn work_credits(&self, work_id: i64) -> Result<Vec<EntityEdge>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let id = work_id.to_string();
         let outgoing: Vec<EdgeKind> = EdgeKind::CREDITS
             .iter()
@@ -984,7 +991,7 @@ impl VelvetDb {
     /// Narrative relations touching a work in either direction (sequel,
     /// prequel, side story, spin-off, alternative, summary, compilation).
     pub async fn work_relations(&self, work_id: i64) -> Result<Vec<EntityEdge>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let id = work_id.to_string();
         let mut out = edges_conn(
             &conn,
@@ -1026,7 +1033,7 @@ impl VelvetDb {
     /// See [`order_spine`]: chain edges are respected, ordinals then years
     /// then ids break ties, and cycles are condensed deterministically.
     pub async fn franchise_spine(&self, work_id: i64) -> Result<FranchiseSpine> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         franchise_spine_conn(&conn, work_id).await
     }
 
@@ -1041,7 +1048,7 @@ impl VelvetDb {
     /// rows changed.
     pub async fn upsert_watch_receipt(&self, receipt: &WatchReceipt) -> Result<u64> {
         validate_receipt(receipt)?;
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let domain = work_domain(&conn, receipt.work_id)
             .await?
             .ok_or_else(|| anyhow!("work {} does not exist", receipt.work_id))?;
@@ -1152,7 +1159,7 @@ impl VelvetDb {
     /// projection is owned by watch history (use `remove_history`) and is
     /// left untouched. Returns rows deleted.
     pub async fn delete_watch_receipts(&self, viewer_id: &str, work_id: i64) -> Result<u64> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let legacy = read(&self.cache.works).key_of(work_id).is_some();
         let sql = if legacy && viewer_id == HOUSEHOLD_VIEWER {
             format!(
@@ -1171,7 +1178,7 @@ impl VelvetDb {
         viewer_id: &str,
         work_id: i64,
     ) -> Result<Vec<WatchReceipt>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let Some(domain) = work_domain(&conn, work_id).await? else {
             return Ok(Vec::new());
         };
@@ -1196,7 +1203,7 @@ impl VelvetDb {
         viewer_id: &str,
         limit: usize,
     ) -> Result<Vec<WatchReceipt>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let cols: Vec<String> = RECEIPT_COLS.split(", ").map(|c| format!("r.{c}")).collect();
         let mut rows = conn
             .prepare_cached(&format!(
@@ -1229,7 +1236,7 @@ impl VelvetDb {
         season: Option<u16>,
         unit: u32,
     ) -> Result<bool> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let Some(domain) = work_domain(&conn, work_id).await? else {
             return Ok(false);
         };
@@ -1271,7 +1278,7 @@ impl VelvetDb {
         work_id: i64,
         policy: NextUnitPolicy,
     ) -> Result<Option<NextUnit>> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let spine = franchise_spine_conn(&conn, work_id).await?;
         let works: Vec<WorkRecord> = spine
             .entries
@@ -1309,6 +1316,206 @@ impl VelvetDb {
     }
 }
 
+/// A unit position in a work's own numbering: season (`None` for
+/// work-relative numbering) and unit.
+type UnitPos = (Option<u16>, u32);
+
+/// One spine work with its receipts, answering interval queries in the
+/// work's numbering. Nothing is enumerated per unit, so a huge (or
+/// hostile) `episode_count` or a long merged range costs nothing extra.
+struct Block<'a> {
+    work: &'a WorkRecord,
+    numbering: Numbering,
+    /// Receipts in this work's coordinate system, newest first.
+    receipts: Vec<&'a WatchReceipt>,
+}
+
+impl<'a> Block<'a> {
+    fn new(work: &'a WorkRecord, all: &'a [WatchReceipt]) -> Self {
+        let numbering = numbering_of(work);
+        let ranged = |r: &WatchReceipt| {
+            r.unit_kind != UnitKind::Film && r.unit_start.is_some() && r.unit_end.is_some()
+        };
+        let receipts = all
+            .iter()
+            .filter(|r| match numbering {
+                Numbering::Single => true,
+                Numbering::Relative(_) | Numbering::Derived { seasonal: false } => {
+                    r.season.is_none() && ranged(r)
+                }
+                // Season-0 specials are side content: never part of the main run.
+                Numbering::Derived { seasonal: true } => {
+                    r.season.is_some_and(|s| s >= 1) && ranged(r)
+                }
+            })
+            .collect();
+        Self {
+            work,
+            numbering,
+            receipts,
+        }
+    }
+
+    fn span(r: &WatchReceipt) -> (u32, u32) {
+        (r.unit_start.unwrap_or(0), r.unit_end.unwrap_or(0))
+    }
+
+    /// Sorted, merged watched intervals of one season.
+    fn watched(&self, season: Option<u16>) -> Vec<(u32, u32)> {
+        let mut spans: Vec<(u32, u32)> = self
+            .receipts
+            .iter()
+            .filter(|r| r.watched && r.season == season)
+            .map(|r| Self::span(r))
+            .collect();
+        spans.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            match merged.last_mut() {
+                Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        merged
+    }
+
+    /// First unit `>= from` not covered by `watched`; `None` past `u32::MAX`.
+    fn first_gap(watched: &[(u32, u32)], from: u32) -> Option<u32> {
+        let mut unit = from;
+        for &(start, end) in watched {
+            if end < unit {
+                continue;
+            }
+            if start > unit {
+                break;
+            }
+            unit = end.checked_add(1)?;
+        }
+        Some(unit)
+    }
+
+    fn seasons(&self) -> Vec<Option<u16>> {
+        let mut seasons: Vec<Option<u16>> = self.receipts.iter().map(|r| r.season).collect();
+        seasons.sort_unstable();
+        seasons.dedup();
+        seasons
+    }
+
+    fn max_end(&self, season: Option<u16>) -> u32 {
+        self.receipts
+            .iter()
+            .filter(|r| r.season == season)
+            .map(|r| Self::span(r).1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Furthest watched position (`Single` works report unit 0).
+    fn furthest_watched(&self) -> Option<UnitPos> {
+        match self.numbering {
+            Numbering::Single => self.receipts.iter().any(|r| r.watched).then_some((None, 0)),
+            Numbering::Relative(n) => self
+                .receipts
+                .iter()
+                .filter(|r| r.watched && Self::span(r).0 <= n)
+                .map(|r| (None, Self::span(r).1.min(n)))
+                .max(),
+            Numbering::Derived { .. } => self
+                .receipts
+                .iter()
+                .filter(|r| r.watched)
+                .map(|r| (r.season, Self::span(r).1))
+                .max(),
+        }
+    }
+
+    fn resume(r: &WatchReceipt) -> ResumePoint {
+        ResumePoint {
+            position_secs: r.position_secs,
+            duration_secs: r.duration_secs,
+            percent: r.percent,
+            unit_start: r.unit_start,
+            unit_end: r.unit_end,
+            cut: r.cut,
+        }
+    }
+
+    fn unit(&self, (season, unit): UnitPos) -> NextUnit {
+        let covering = || self.receipts.iter().filter(move |r| r.covers(season, unit));
+        NextUnit {
+            work: self.work.clone(),
+            unit_kind: if season == Some(0) {
+                UnitKind::Special
+            } else {
+                UnitKind::Episode
+            },
+            season,
+            unit: Some(unit),
+            resume: covering()
+                .find(|r| !r.watched && r.percent > 0.0)
+                .map(|r| Self::resume(r)),
+            // Derived works only know units someone has played.
+            speculative: matches!(self.numbering, Numbering::Derived { .. })
+                && covering().next().is_none(),
+        }
+    }
+
+    fn film(&self) -> NextUnit {
+        NextUnit {
+            work: self.work.clone(),
+            unit_kind: UnitKind::Film,
+            season: None,
+            unit: None,
+            resume: self
+                .receipts
+                .iter()
+                .find(|r| !r.watched && r.percent > 0.0)
+                .map(|r| Self::resume(r)),
+            speculative: false,
+        }
+    }
+
+    /// First unwatched unit of the work, gaps included.
+    fn first_open(&self) -> Option<NextUnit> {
+        match self.numbering {
+            Numbering::Single => (!self.receipts.iter().any(|r| r.watched)).then(|| self.film()),
+            Numbering::Relative(n) => Self::first_gap(&self.watched(None), 1)
+                .filter(|&u| u <= n)
+                .map(|u| self.unit((None, u))),
+            Numbering::Derived { seasonal } => {
+                let seasons = self.seasons();
+                for &season in &seasons {
+                    if let Some(unit) = Self::first_gap(&self.watched(season), 1)
+                        && unit <= self.max_end(season)
+                    {
+                        return Some(self.unit((season, unit)));
+                    }
+                }
+                let next = match seasons.last() {
+                    Some(&season) => (season, self.max_end(season).checked_add(1)?),
+                    None => (seasonal.then_some(1), 1),
+                };
+                Some(self.unit(next))
+            }
+        }
+    }
+
+    /// First unwatched unit after `from` within the work.
+    fn after(&self, (season, unit): UnitPos) -> Option<NextUnit> {
+        let from = unit.checked_add(1)?;
+        match self.numbering {
+            Numbering::Single => None,
+            Numbering::Relative(n) => Self::first_gap(&self.watched(None), from)
+                .filter(|&u| u <= n)
+                .map(|u| self.unit((None, u))),
+            // Unknown episode counts: the run continues in the same season.
+            Numbering::Derived { .. } => {
+                Self::first_gap(&self.watched(season), from).map(|u| self.unit((season, u)))
+            }
+        }
+    }
+}
+
 /// Pure "next unit" selection over spine works and their receipts (newest
 /// first per work).
 pub(super) fn pick_next_unit(
@@ -1316,152 +1523,24 @@ pub(super) fn pick_next_unit(
     receipts: &HashMap<i64, Vec<WatchReceipt>>,
     policy: NextUnitPolicy,
 ) -> Option<NextUnit> {
-    let empty = Vec::new();
-    let mut slots: Vec<Slot<'_>> = Vec::new();
-    let numbering: Vec<Numbering> = works.iter().map(numbering_of).collect();
-    for (block, work) in works.iter().enumerate() {
-        let list = receipts.get(&work.work_id).unwrap_or(&empty);
-        match numbering[block] {
-            Numbering::Single => {
-                let watched = list.iter().any(|r| r.watched);
-                let partial = list.iter().find(|r| !r.watched && r.percent > 0.0);
-                slots.push(Slot {
-                    block,
-                    unit_kind: UnitKind::Film,
-                    season: None,
-                    unit: None,
-                    watched,
-                    partial,
-                });
-            }
-            Numbering::Relative(n) => {
-                let relevant: Vec<&WatchReceipt> =
-                    list.iter().filter(|r| r.season.is_none()).collect();
-                for unit in 1..=n {
-                    let covering = || {
-                        relevant
-                            .iter()
-                            .copied()
-                            .filter(move |r| r.covers(None, unit))
-                    };
-                    let watched = covering().any(|r| r.watched);
-                    let partial = covering().find(|r| !r.watched && r.percent > 0.0);
-                    slots.push(Slot {
-                        block,
-                        unit_kind: UnitKind::Episode,
-                        season: None,
-                        unit: Some(unit),
-                        watched,
-                        partial,
-                    });
-                }
-            }
-            Numbering::Derived { seasonal } => {
-                let mut units: Vec<(Option<u16>, u32)> = Vec::new();
-                for r in list
-                    .iter()
-                    // Season-0 specials are side content: they never move a
-                    // seasonal frontier.
-                    .filter(|r| {
-                        r.unit_kind != UnitKind::Film
-                            && r.season.is_some() == seasonal
-                            && r.season != Some(0)
-                    })
-                {
-                    if let (Some(start), Some(end)) = (r.unit_start, r.unit_end) {
-                        let end = end.min(start.saturating_add(MAX_MERGED_UNITS as u32 - 1));
-                        units.extend((start..=end).map(|u| (r.season, u)));
-                    }
-                }
-                units.sort_unstable();
-                units.dedup();
-                for (season, unit) in units {
-                    let covering = || list.iter().filter(move |r| r.covers(season, unit));
-                    let watched = covering().any(|r| r.watched);
-                    let partial = covering().find(|r| !r.watched && r.percent > 0.0);
-                    let unit_kind = if season == Some(0) {
-                        UnitKind::Special
-                    } else {
-                        UnitKind::Episode
-                    };
-                    slots.push(Slot {
-                        block,
-                        unit_kind,
-                        season,
-                        unit: Some(unit),
-                        watched,
-                        partial,
-                    });
-                }
-            }
-        }
-    }
-    let make = |slot: &Slot<'_>| NextUnit {
-        work: works[slot.block].clone(),
-        unit_kind: slot.unit_kind,
-        season: slot.season,
-        unit: slot.unit,
-        resume: slot.partial.map(|r| ResumePoint {
-            position_secs: r.position_secs,
-            duration_secs: r.duration_secs,
-            percent: r.percent,
-            unit_start: r.unit_start,
-            unit_end: r.unit_end,
-            cut: r.cut,
-        }),
-        speculative: matches!(numbering[slot.block], Numbering::Derived { .. }),
-    };
-    // Speculative first/next unit of a derived block.
-    let speculate = |block: usize, after: Option<&Slot<'_>>| {
-        let Numbering::Derived { seasonal } = numbering[block] else {
-            return None;
-        };
-        let (season, unit) = match after {
-            Some(s) => (s.season, s.unit.unwrap_or(0).saturating_add(1)),
-            None => (seasonal.then_some(1), 1),
-        };
-        Some(NextUnit {
-            work: works[block].clone(),
-            unit_kind: UnitKind::Episode,
-            season,
-            unit: Some(unit),
-            resume: None,
-            speculative: true,
-        })
-    };
-    // First unwatched unit of `block`, or the speculative start of a derived block.
-    let first_open_in = |block: usize| -> Option<NextUnit> {
-        let mut last_in_block = None;
-        for slot in slots.iter().filter(|s| s.block == block) {
-            if !slot.watched {
-                return Some(make(slot));
-            }
-            last_in_block = Some(slot);
-        }
-        match numbering[block] {
-            Numbering::Derived { .. } => speculate(block, last_in_block),
-            _ => None,
-        }
-    };
+    let blocks: Vec<Block<'_>> = works
+        .iter()
+        .map(|w| Block::new(w, receipts.get(&w.work_id).map_or(&[][..], Vec::as_slice)))
+        .collect();
     match policy {
-        NextUnitPolicy::FirstIncomplete => (0..works.len()).find_map(first_open_in),
+        NextUnitPolicy::FirstIncomplete => blocks.iter().find_map(Block::first_open),
         NextUnitPolicy::Frontier => {
-            let Some(frontier) = slots.iter().rposition(|s| s.watched) else {
-                return (0..works.len()).find_map(first_open_in);
-            };
-            let block = slots[frontier].block;
-            if let Some(slot) = slots[frontier + 1..]
+            let Some((index, furthest)) = blocks
                 .iter()
-                .take_while(|s| s.block == block)
-                .find(|s| !s.watched)
-            {
-                return Some(make(slot));
-            }
-            if let Numbering::Derived { .. } = numbering[block] {
-                let last = slots[..=frontier].iter().rev().find(|s| s.block == block);
-                return speculate(block, last);
-            }
-            (block + 1..works.len()).find_map(first_open_in)
+                .enumerate()
+                .rev()
+                .find_map(|(i, b)| b.furthest_watched().map(|pos| (i, pos)))
+            else {
+                return blocks.iter().find_map(Block::first_open);
+            };
+            blocks[index]
+                .after(furthest)
+                .or_else(|| blocks[index + 1..].iter().find_map(Block::first_open))
         }
     }
 }
@@ -1469,17 +1548,6 @@ pub(super) fn pick_next_unit(
 // ---------------------------------------------------------------------------
 // Connection-level helpers
 // ---------------------------------------------------------------------------
-
-fn strip_article(norm: &str) -> &str {
-    for article in ["the ", "a ", "an "] {
-        if let Some(rest) = norm.strip_prefix(article)
-            && !rest.is_empty()
-        {
-            return rest;
-        }
-    }
-    norm
-}
 
 /// Stored sort titles are always normalized (searchable via their index).
 fn normalized_sort_title(w: &WorkRecord) -> String {
@@ -1837,15 +1905,26 @@ async fn franchise_spine_conn(conn: &Connection, work_id: i64) -> Result<Franchi
             }
         }
     }
-    let mut visited: HashSet<i64> = ordinals.keys().copied().collect();
+    // The cap covers direct members too: keep the first MAX_SPINE_WORKS in
+    // franchise order (ordinal, then id; unordered last).
+    let mut members: Vec<(i64, Option<i64>)> = ordinals.iter().map(|(id, o)| (*id, *o)).collect();
+    members.sort_unstable_by_key(|&(id, ordinal)| (ordinal.unwrap_or(i64::MAX), id));
+    let mut truncated = false;
+    let mut visited: HashSet<i64> = HashSet::new();
     if start.entity_kind != EntityKind::Franchise {
         visited.insert(start.work_id);
+    }
+    for (id, _) in members {
+        if visited.len() >= MAX_SPINE_WORKS {
+            truncated = true;
+            break;
+        }
+        visited.insert(id);
     }
     let mut frontier: Vec<i64> = visited.iter().copied().collect();
     frontier.sort_unstable();
     let chain = [EdgeKind::SequelTo, EdgeKind::PrequelTo];
     let mut before_after: HashSet<(i64, i64)> = HashSet::new();
-    let mut truncated = false;
     while !frontier.is_empty() {
         let ids: Vec<String> = frontier.iter().map(i64::to_string).collect();
         let mut edges = edges_conn(conn, Side::Src, EdgeNodeKind::Work, &ids, &chain).await?;

@@ -8,6 +8,7 @@ Nothing the TV or Web Remote calls changed. Every existing endpoint, JSON contra
 
 | Table | Holds |
 | :--- | :--- |
+| `work_id_sequence` | Durable, monotonic work-id allocator. A deleted work's id is never handed out again, so a delayed alias or receipt can't land on another title. |
 | `works` | One row per franchise, movie, series, cour, OVA, ONA, special, short, or extra. Anime structure is first-class: a franchise holds cours and films directly, with no synthetic `season` row. `domain` (`movie` / `tv` / `anime`) sets the watched threshold. |
 | `entity_aliases` | External ids → works, deliberately **not** 1:1. One TMDb show can map to several anime cours, each with a `span_json` such as `{"season":1,"ep_start":25,"ep_end":47}`. Uniqueness is `(namespace, entity_kind, external_id, work_id, COALESCE(span_json, ''))`, so re-imports never duplicate. Each alias carries `confidence`, `provenance`, and a `state` of `confirmed`, `proposed`, or `contested`. |
 | `work_titles` | Localized titles (`en`, `romaji`, `native`, `synonym`, `alt`) plus a folded `norm_title` key. |
@@ -37,8 +38,8 @@ Aliases with provenance `user` are sticky: an automated import never overwrites 
 `watch_progress` stays the source of truth for everything the legacy API can express.
 
 - **One work per legacy title.** Every legacy title key gets one work, recorded as `('legacy', 'work', '<title key>')` with the same key `history_tombstones` use, such as `movie:27205` or `show:95479`.
-  - TMDb and IMDb ids also get a `seed` alias. If a confirmed work already exists for that id, it is adopted instead of duplicated.
-  - If something else already maps the id, such as a curated franchise or a cour span, the seed is only `proposed`, so it never creates an ambiguity.
+  - TMDb and IMDb ids also get a `seed` alias. If a confirmed work already exists for that id, it is adopted instead of duplicated — unless that work already holds household/default receipts at legacy coordinates. Those native receipts would otherwise be handed to the projection.
+  - If something else already maps the id — a curated franchise, a cour span, or another spelling earlier in the same batch — the seed is only `proposed`, so it never creates an ambiguity.
   - A work belongs to at most one legacy key, and the database enforces this.
 - **The projection space.** This is viewer `household`, cut `default`, on a legacy-backed work, at a coordinate a legacy row can express:
   - an episode row maps to `episode`;
@@ -55,7 +56,7 @@ Aliases with provenance `user` are sticky: an automated import never overwrites 
   - Only shapes every legacy reader understands can be routed: a whole film, a seasonal episode (season ≥ 1), or a season-0 special. Other projection-space coordinates are rejected.
   - Receipts outside the space are native: other viewers, other cuts, merged ranges, recaps, and non-legacy works. History removal, tombstones, and reconcile never touch them.
 - **Domain promotion.** A catalog write that shows a tv-domain title is anime promotes its work atomically, on all four catalog write paths. Promotion only goes tv → anime, never back.
-- **Removal scope (a deliberate decision).** `remove_history` clears the legacy rows and their projection, and nothing else.
+- **Removal scope (a deliberate decision).** `remove_history` deletes the legacy rows and rebuilds the title's projection from the rows that survive. That means spellings it doesn't remove, such as `show:<raw>`, that are newer than the new tombstone — usually none. Nothing else is touched.
   - This keeps `removed_rows`, Undo tokens, and the TV's Undo gate byte-identical.
   - No native household writer exists yet. A future one must extend `remove_history` to snapshot its own receipts under the same `removal_id`.
 - **Every open reconciles** the projection against `watch_progress`.
@@ -68,8 +69,9 @@ Aliases with provenance `user` are sticky: an automated import never overwrites 
 Turso 0.8 has no FTS5 in this workspace's configuration. A test asserts that, so the design gets revisited if it ever changes. Search runs on `work_title_tokens` instead:
 
 - **Folding:** titles fold diacritics (romaji macrons included) and full-width forms to ASCII, lowercase, drop apostrophes, and treat other punctuation as spaces.
-- **Tokens:** every word becomes a token. Every suffix of each CJK run does too, so `巨人` finds `進撃の巨人`. A compact form with no spaces is added as well, so `rezero` finds `Re:Zero`.
-- **Ranking:** exact title matches first, then whole-title prefixes, then word matches. Each tier is ranked and limited inside SQL.
+- **Tokens:** every word becomes a token. Each title also gets one *whole-title* token: a marker character plus the title with its leading article stripped. That gives canonical and alternative titles the same exact/prefix tier, independent of custom sort titles.
+- **Word tokens:** Every suffix of each CJK run does too, so `巨人` finds `進撃の巨人`. A compact form with no spaces is added as well, so `rezero` finds `Re:Zero`.
+- **Ranking:** exact title matches first, then whole-title prefixes, then word matches. Each tier ranks *distinct works* and applies `LIMIT` inside SQL, so one work's many titles never crowd out another work.
 
 On 5,000 works with 4 titles each, release p50 is ≈0.4 ms and p95 ≈1.2 ms. The gate is p95 < 5 ms.
 
@@ -88,6 +90,7 @@ On 5,000 works with 4 titles each, release p50 is ≈0.4 ms and p95 ≈1.2 ms. T
 - **Counted works:** cours, OVAs and ONAs with an `episode_count` enumerate `1..=n` in work-relative numbering.
 - **Seasonal series:** TMDb-style `series` works are known only from their receipts, so their next unit is flagged `speculative`.
 - **Policies:** `Frontier` means catch-up — the first unwatched unit after the furthest watched one. `FirstIncomplete` means the first gap, for screening plans.
+- **No per-unit enumeration:** selection works on merged receipt intervals. A merged range of any length counts in full, and a huge `episode_count` costs nothing.
 
 A partial merged receipt reports its whole unit range in `ResumePoint`.
 

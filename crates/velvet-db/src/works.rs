@@ -68,8 +68,6 @@ pub const MAX_SPINE_WORKS: usize = 512;
 /// Title-search candidates ranked per query (exact/prefix hits are found
 /// before this cap applies).
 const SEARCH_CANDIDATE_CAP: usize = 2_000;
-/// Units expanded per merged receipt when deriving seasonal units.
-const MAX_MERGED_UNITS: i64 = 64;
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS works (
@@ -89,7 +87,13 @@ CREATE TABLE IF NOT EXISTS works (
     metadata_json    TEXT NOT NULL DEFAULT '{}',
     updated_at       TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_works_sort_title ON works(sort_title);
+
+-- Durable, monotonic work id allocator: a deleted work's id is never
+-- reassigned, so a delayed alias or receipt can never land on another title.
+CREATE TABLE IF NOT EXISTS work_id_sequence (
+    singleton  INTEGER PRIMARY KEY CHECK (singleton = 1),
+    next_id    INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS entity_aliases (
     alias_id     INTEGER PRIMARY KEY,
@@ -400,25 +404,29 @@ impl WorkIndex {
 #[derive(Default)]
 #[must_use = "pending index changes must be published after COMMIT"]
 pub(crate) struct PendingIndex {
-    upserts: Vec<(String, LegacyWork)>,
+    upserts: HashMap<String, LegacyWork>,
+    /// Work ids that became legacy-backed in this transaction.
+    claimed: HashSet<i64>,
     removed: Vec<i64>,
 }
 
 impl PendingIndex {
     fn get(&self, key: &str) -> Option<LegacyWork> {
-        self.upserts
-            .iter()
-            .rev()
-            .find(|(k, _)| k == key)
-            .map(|(_, w)| *w)
+        self.upserts.get(key).copied()
     }
 
     fn lookup(&self, cache: &DbCache, key: &str) -> Option<LegacyWork> {
         self.get(key).or_else(|| read(&cache.works).get(key))
     }
 
+    /// Is `work_id` legacy-backed (on disk or in this transaction)?
+    fn is_claimed(&self, cache: &DbCache, work_id: i64) -> bool {
+        self.claimed.contains(&work_id) || read(&cache.works).key_of(work_id).is_some()
+    }
+
     fn set(&mut self, key: String, work: LegacyWork) {
-        self.upserts.push((key, work));
+        self.claimed.insert(work.work_id);
+        self.upserts.insert(key, work);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -539,6 +547,8 @@ fn spelling_rank(media_id: &str) -> u8 {
         1
     } else if media_id.starts_with("tv:") {
         2
+    } else if media_id.starts_with("show:") {
+        3
     } else {
         0
     }
@@ -619,8 +629,9 @@ pub(crate) struct LegacyBridge {
     written: HashMap<(String, Option<u16>, Option<u16>), WatchProgress>,
     /// Write order of `written` keys (first occurrence).
     order: Vec<(String, Option<u16>, Option<u16>)>,
-    /// Title keys whose rows were all deleted in this transaction.
-    cleared: Vec<String>,
+    /// History removals in this transaction: title key, the spellings whose
+    /// rows were deleted, and the new tombstone.
+    cleared: Vec<(String, Vec<String>, DateTime<Utc>)>,
     /// Title keys whose tombstone was deleted in this transaction.
     lifted: HashSet<String>,
     pending: PendingIndex,
@@ -646,9 +657,16 @@ impl LegacyBridge {
         self.written.insert(key, row.clone());
     }
 
-    /// Every legacy row of `title_key` was deleted (history removal).
-    pub(crate) fn note_cleared(&mut self, title_key: &str) {
-        self.cleared.push(title_key.to_string());
+    /// History removal deleted the rows of `deleted` spellings of
+    /// `title_key` and tombstoned it through `cleared_through`.
+    pub(crate) fn note_cleared(
+        &mut self,
+        title_key: &str,
+        deleted: &[String],
+        cleared_through: DateTime<Utc>,
+    ) {
+        self.cleared
+            .push((title_key.to_string(), deleted.to_vec(), cleared_through));
     }
 
     /// `title_key`'s tombstone was deleted (history restore).
@@ -666,20 +684,45 @@ impl LegacyBridge {
         if self.is_noop() {
             return Ok(());
         }
-        // 1. Removals: drop the whole projection of each cleared title.
-        for key in std::mem::take(&mut self.cleared) {
-            if let Some(work) = self.pending.lookup(cache, &key) {
-                let sql = format!(
-                    "DELETE FROM watch_receipts WHERE viewer_id = 'household' AND cut = 'default' \
-                     AND work_id = ?1 AND {PROJECTION_PREDICATE}"
-                );
-                conn.prepare_cached(&sql)
-                    .await?
-                    .execute((work.work_id,))
-                    .await
-                    .context("failed to clear projected receipts")?;
-            }
-            // Rows written after the clear (none today) still project below.
+        // 1. Removals: rebuild each cleared title's projection from the rows
+        //    that survive the removal (spellings it did not delete) and are
+        //    newer than its new tombstone — usually none.
+        for (key, deleted, cleared_through) in std::mem::take(&mut self.cleared) {
+            let Some(work) = self.pending.lookup(cache, &key) else {
+                continue;
+            };
+            let sql = format!(
+                "DELETE FROM watch_receipts WHERE viewer_id = 'household' AND cut = 'default' \
+                 AND work_id = ?1 AND {PROJECTION_PREDICATE}"
+            );
+            conn.prepare_cached(&sql)
+                .await?
+                .execute((work.work_id,))
+                .await
+                .context("failed to clear projected receipts")?;
+            let survivors: Vec<Vec<TursoValue>> = {
+                let progress = read(&cache.progress);
+                let mut winners: HashMap<UnitCoord, &WatchProgress> = HashMap::new();
+                for spelling in spellings_of_key(&key)
+                    .iter()
+                    .filter(|s| !deleted.contains(s))
+                {
+                    for row in progress.get(spelling).into_iter().flatten() {
+                        if row.last_played <= cleared_through {
+                            continue;
+                        }
+                        let coord = UnitCoord::from_legacy(row.season, row.episode);
+                        if winners.get(&coord).is_none_or(|cur| beats(row, cur)) {
+                            winners.insert(coord, row);
+                        }
+                    }
+                }
+                winners
+                    .into_iter()
+                    .map(|(coord, row)| projection_params(work.work_id, coord, &Projected::of(row)))
+                    .collect()
+            };
+            upsert_projected(conn, survivors).await?;
         }
         if self.written.is_empty() && self.lifted.is_empty() {
             return Ok(());
@@ -840,12 +883,15 @@ fn key_evidence(
 }
 
 /// All `watch_progress.media_id` spellings of a canonical title key.
+/// Includes `show:<raw>` itself: legacy accepts it as a media id and
+/// `canonical_history_key` groups it with the other three.
 fn spellings_of_key(key: &str) -> Vec<String> {
     match key.strip_prefix("show:") {
         Some(raw) => vec![
             format!("series:{raw}"),
             format!("anime:{raw}"),
             format!("tv:{raw}"),
+            key.to_string(),
         ],
         None => vec![key.to_string()],
     }
@@ -1016,12 +1062,15 @@ fn is_imdb_id(raw: &str) -> bool {
 async fn catalog_anime_keys(conn: &Connection, keys: &[&str]) -> Result<HashSet<String>> {
     let mut ids = Vec::new();
     for key in keys {
-        if let Some(raw) = key.strip_prefix("show:") {
-            ids.extend([
+        match key.strip_prefix("show:") {
+            Some(raw) => ids.extend([
                 format!("anime:{raw}"),
                 format!("series:{raw}"),
                 format!("tv:{raw}"),
-            ]);
+                (*key).to_string(),
+            ]),
+            // Bare or otherwise unprefixed legacy keys are catalog ids verbatim.
+            None => ids.push((*key).to_string()),
         }
     }
     let mut out = HashSet::new();
@@ -1169,7 +1218,7 @@ async fn create_legacy_works(
     }
     let show_keys: Vec<&str> = evidence
         .iter()
-        .filter(|(k, ev)| k.starts_with("show:") && !ev.any_anime && !existing.contains_key(k))
+        .filter(|(k, ev)| !k.starts_with("movie:") && !ev.any_anime && !existing.contains_key(k))
         .map(|(k, _)| k.as_str())
         .collect();
     let catalog_anime = if show_keys.is_empty() {
@@ -1196,19 +1245,20 @@ async fn create_legacy_works(
         probe_seed_aliases(conn, &probes).await?
     };
 
-    let mut next_id = if shapes.is_empty() {
-        0
+    let mut ids = if shapes.is_empty() {
+        None
     } else {
-        max_work_id(conn).await?
+        Some(WorkIdAllocator::load(conn).await?)
     };
+    // Seed tuples handed out in this call: a second spelling of the same id
+    // (e.g. `movie:tt…` and a bare `tt…` in one batch) only proposes.
+    let mut seeded: HashSet<(&'static str, &'static str, String)> = HashSet::new();
     let mut work_rows = Vec::new();
     let mut alias_rows = Vec::new();
     let mut token_rows = Vec::new();
     let mut promotions = Vec::new();
     // A work belongs to at most one legacy title key (also enforced by
     // `idx_entity_aliases_legacy_work`): never adopt one that is taken.
-    let mut taken: HashSet<i64> = pending.upserts.iter().map(|(_, w)| w.work_id).collect();
-    taken.extend(read(&cache.works).key_by_work.keys().copied());
     for (key, ev) in evidence {
         if let Some(&(work_id, domain)) = existing.get(&key) {
             pending.set(key, LegacyWork { work_id, domain });
@@ -1223,7 +1273,8 @@ async fn create_legacy_works(
         let probe = seeds.get(&key);
         if let Some(&(work_id, kind, existing_domain)) = probe.and_then(|p| p.adopt.as_ref())
             && compatible(kind)
-            && taken.insert(work_id)
+            && !pending.is_claimed(cache, work_id)
+            && !has_projection_receipts(conn, work_id).await?
         {
             alias_rows.push(alias_params(
                 LEGACY_NAMESPACE,
@@ -1242,8 +1293,10 @@ async fn create_legacy_works(
             pending.set(key, LegacyWork { work_id, domain });
             continue;
         }
-        next_id += 1;
-        let work_id = next_id;
+        let work_id = ids
+            .as_mut()
+            .expect("an allocator exists whenever a work may be created")
+            .next_id();
         let title = if ev.title.trim().is_empty() {
             key.clone()
         } else {
@@ -1252,7 +1305,6 @@ async fn create_legacy_works(
         let mut record = WorkRecord::new(entity_kind, domain, title);
         record.sort_title = sort_title_for(&record.canonical_title);
         work_rows.push(work_params(Some(work_id), &record, &now)?);
-        taken.insert(work_id);
         alias_rows.push(alias_params(
             LEGACY_NAMESPACE,
             LEGACY_ALIAS_KIND,
@@ -1264,7 +1316,8 @@ async fn create_legacy_works(
         if let Some((ns, kind, ext)) = seed {
             // Never compete with an existing mapping of the same id (a curated
             // franchise or cour alias): the seed is only a proposal then.
-            let state = if probe.is_some_and(|p| p.mapped) {
+            let fresh = seeded.insert((ns, kind, ext.clone()));
+            let state = if probe.is_some_and(|p| p.mapped) || !fresh {
                 AliasState::Proposed
             } else {
                 AliasState::Confirmed
@@ -1279,6 +1332,9 @@ async fn create_legacy_works(
         pending.set(key, LegacyWork { work_id, domain });
     }
     insert_works_with_ids(conn, work_rows).await?;
+    if let Some(ids) = &ids {
+        ids.persist(conn).await?;
+    }
     // Plain INSERT: legacy keys were checked above, adopted works are
     // untaken, and seed aliases of brand-new works cannot collide, so any
     // conflict is a real fault and aborts the transaction.
@@ -1304,6 +1360,68 @@ async fn work_shape(conn: &Connection, work_id: i64) -> Result<Option<(EntityKin
         return Ok(None);
     };
     Ok(EntityKind::parse(&col_text(&row, 0)?).zip(WorkDomain::parse(&col_text(&row, 1)?)))
+}
+
+/// Hands out never-before-used work ids inside one transaction; call
+/// [`Self::persist`] before COMMIT.
+pub(super) struct WorkIdAllocator {
+    next: i64,
+    start: i64,
+}
+
+impl WorkIdAllocator {
+    pub(super) async fn load(conn: &Connection) -> Result<Self> {
+        let mut rows = conn
+            .prepare_cached("SELECT next_id FROM work_id_sequence WHERE singleton = 1")
+            .await?
+            .query(())
+            .await?;
+        let stored = match rows.next().await? {
+            Some(row) => Some(col_i64(&row, 0)?),
+            None => None,
+        };
+        drop(rows);
+        // Never below the highest existing id (works inserted by any path).
+        let floor = max_work_id(conn).await? + 1;
+        let next = stored.unwrap_or(floor).max(floor);
+        Ok(Self { next, start: next })
+    }
+
+    pub(super) fn next_id(&mut self) -> i64 {
+        let id = self.next;
+        self.next += 1;
+        id
+    }
+
+    pub(super) async fn persist(&self, conn: &Connection) -> Result<()> {
+        if self.next == self.start {
+            return Ok(());
+        }
+        conn.prepare_cached(
+            "INSERT INTO work_id_sequence (singleton, next_id) VALUES (1, ?1) \
+             ON CONFLICT (singleton) DO UPDATE SET next_id = excluded.next_id",
+        )
+        .await?
+        .execute((self.next,))
+        .await
+        .context("failed to advance the work id sequence")?;
+        Ok(())
+    }
+}
+
+/// Does `work_id` hold household/default receipts at legacy-expressible
+/// coordinates? Adopting such a work would hand those native receipts to
+/// the legacy projection (which would overwrite or delete them).
+async fn has_projection_receipts(conn: &Connection, work_id: i64) -> Result<bool> {
+    static SQL: OnceLock<String> = OnceLock::new();
+    let sql = cached_shape(&SQL, || {
+        format!(
+            "SELECT 1 FROM watch_receipts WHERE viewer_id = 'household' AND cut = 'default' \
+             AND work_id = ?1 AND {PROJECTION_PREDICATE} LIMIT 1"
+        )
+    });
+    let mut rows = conn.prepare_cached(sql).await?.query((work_id,)).await?;
+    Ok(rows.next().await?.is_some())
 }
 
 async fn max_work_id(conn: &Connection) -> Result<i64> {
@@ -1442,15 +1560,17 @@ pub(crate) async fn promote_catalog_domains(
     Ok(pending)
 }
 
-/// Would a catalog write of `items` promote any legacy work? (Memory only.)
-pub(crate) fn catalog_needs_promotion(cache: &DbCache, items: &[MediaItem]) -> bool {
+/// Could a catalog write of `items` promote a legacy work? True when a
+/// non-movie item belongs to a tv-domain legacy title — whether it is anime
+/// is decided from the *merged* item inside the write transaction (a sparse
+/// incoming item can still merge into an anime one). Memory only.
+pub(crate) fn catalog_may_promote(cache: &DbCache, items: &[MediaItem]) -> bool {
     let index = read(&cache.works);
     if index.len() == 0 {
         return false;
     }
     items.iter().any(|item| {
         item.kind != MediaKind::Movie
-            && item_is_anime(item)
             && index
                 .get(&canonical_history_key(&item.id))
                 .is_some_and(|w| w.domain == WorkDomain::Tv)
@@ -1458,9 +1578,9 @@ pub(crate) fn catalog_needs_promotion(cache: &DbCache, items: &[MediaItem]) -> b
 }
 
 /// Can a legacy write of `progress` change anything? Mirrors the SQL of
-/// `upsert_watch_progress_conn` against the authoritative progress cache so
-/// proven no-ops skip the dual-write transaction. A wrong `false` is safe:
-/// the caller still runs the legacy statement and mirrors any change.
+/// `upsert_watch_progress_conn` against the authoritative progress cache
+/// (comparing instants, not text), so proven no-ops and stale writes skip
+/// the database entirely and never reach a half-applied dual write.
 pub(crate) fn predicts_change(cache: &DbCache, progress: &WatchProgress) -> bool {
     let map = read(&cache.progress);
     let Some(stored) = map.get(&progress.media_id).and_then(|rows| {
@@ -1503,7 +1623,7 @@ impl VelvetDb {
     /// mirrors `watch_progress` exactly (see the module docs). Runs on every
     /// open; a consistent database costs two narrow scans and no writes.
     pub(crate) async fn reconcile_works(&self) -> Result<ReconcileReport> {
-        let conn = self.lock_conn().await;
+        let conn = self.lock_conn().await?;
         let index = load_index(&conn).await?;
         *write(&self.cache.works) = index;
         let report = reconcile_conn(&conn, &self.cache).await?;
@@ -1514,7 +1634,7 @@ impl VelvetDb {
 
 /// Version of `text::title_tokens` / `normalize_title`. Bump it whenever
 /// tokenization changes: the next open rebuilds every work's tokens.
-pub(crate) const TOKENIZER_VERSION: &str = "1";
+pub(crate) const TOKENIZER_VERSION: &str = "2";
 const TOKENIZER_KEY: &str = "works.tokenizer_version";
 
 /// Record the tokenizer version; rebuild all title tokens (one transaction)
@@ -2171,7 +2291,13 @@ pub(crate) fn choose_alias(
     let best_support = support(&best);
     let spanned_only_without_hint = hint.is_none() && best.span.is_some();
     let contested: Vec<EntityAlias> = if spanned_only_without_hint {
-        candidates.clone()
+        // Several equally trusted spans (cours) and no episode: no guess.
+        // Weaker whole-entity aliases never make a lone span ambiguous.
+        candidates
+            .iter()
+            .filter(|a| a.span.is_some() && a.state == best.state)
+            .cloned()
+            .collect()
     } else {
         candidates
             .iter()

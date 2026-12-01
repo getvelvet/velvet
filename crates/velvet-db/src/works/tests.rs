@@ -226,7 +226,6 @@ async fn migration_is_idempotent_and_queries_hit_their_indexes() {
         "idx_entity_edges_dst",
         "idx_watch_receipts_viewer_recent",
         "idx_watch_receipts_work",
-        "idx_works_sort_title",
     ] {
         assert!(names.iter().any(|n| n == want), "missing {want}: {names:?}");
     }
@@ -1535,9 +1534,28 @@ fn seasonal_series_next_unit_is_speculative_and_frontier_based() {
         NextUnitPolicy::FirstIncomplete,
     )
     .unwrap();
+    // The first gap: S1E1..E8 were never played (speculative: no receipt).
     assert_eq!(
-        (n.season, n.unit, n.resume.map(|r| r.percent)),
-        (Some(1), Some(9), Some(40.0))
+        (n.season, n.unit, n.resume.is_some(), n.speculative),
+        (Some(1), Some(1), false, true)
+    );
+    // Once S1E1..=E8 are watched, the partial S1E9 is the first gap and resumes.
+    let mut filled = receipts[&1].clone();
+    filled.push(WatchReceipt {
+        unit_start: Some(1),
+        unit_end: Some(8),
+        ..r(1, 1, 100.0, true, 4)
+    });
+    let filled = HashMap::from([(1, filled)]);
+    let n = pick_next_unit(
+        std::slice::from_ref(&series),
+        &filled,
+        NextUnitPolicy::FirstIncomplete,
+    )
+    .unwrap();
+    assert_eq!(
+        (n.season, n.unit, n.resume.map(|r| r.percent), n.speculative),
+        (Some(1), Some(9), Some(40.0), false)
     );
 }
 
@@ -2559,6 +2577,428 @@ async fn tokenizer_version_bumps_rebuild_title_tokens_once() {
     assert_eq!(
         version(db.clone()).await.as_deref(),
         Some(TOKENIZER_VERSION)
+    );
+    cleanup(&path);
+}
+
+// ---------------------------------------------------------------------------
+// Implementation-review regressions (GPT-6.2 Sol probes)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn adoption_never_takes_over_native_household_receipts() {
+    let (db, path) = open("adopt-guard").await;
+    let native = new_work(
+        &db,
+        EntityKind::Series,
+        WorkDomain::Tv,
+        "Native Series",
+        None,
+    )
+    .await;
+    db.upsert_alias(&EntityAlias::new("tmdb", "tv", "4242", native))
+        .await
+        .unwrap();
+    for (ep, minute) in [(1, 1), (2, 2)] {
+        let mut r = receipt(native, UnitKind::Episode, Some((ep, ep)), 100.0, minute);
+        r.season = Some(1);
+        r.source_print = Some(format!("hash:{ep}"));
+        r.watched = true;
+        db.upsert_watch_receipt(&r).await.unwrap();
+    }
+    db.upsert_watch_progress(&ep("series:4242", MediaKind::Series, 1, 1, 10.0, 0))
+        .await
+        .unwrap();
+    let legacy = legacy_work(&db, "series:4242").await;
+    assert_ne!(
+        legacy, native,
+        "a work holding native household receipts is never adopted"
+    );
+    drop(db);
+    let db = VelvetDb::open(&path).await.unwrap();
+    let kept = db
+        .watch_receipts_for_work(HOUSEHOLD_VIEWER, native)
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 2, "reconcile leaves the native work alone");
+    assert!(kept.iter().all(|r| r.source_print.is_some() && r.watched));
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn stale_writes_never_touch_either_store_even_with_foreign_offsets() {
+    let (db, path) = open("offsets").await;
+    {
+        // A legacy row stored with a non-UTC offset (12:30 UTC written as 10:30-02:00).
+        let conn = db.conn.lock().await;
+        conn.execute(
+            "INSERT INTO watch_progress (media_id, kind, title, season, episode, position_secs, duration_secs, \
+             percent, watched, last_played) VALUES ('movie:91', 'movie', 'Offset', -1, -1, 100, 7200, 33, 0, \
+             '2026-10-01T10:30:00-02:00')",
+            (),
+        )
+        .await
+        .unwrap();
+    }
+    drop(db);
+    let db = VelvetDb::open(&path).await.unwrap();
+    let w = legacy_work(&db, "movie:91").await;
+    // 12:00 UTC is older than 12:30 UTC, although its text sorts after "10:30-02:00".
+    let mut stale = film("movie:91", 80.0, 0);
+    stale.last_played = Utc.with_ymd_and_hms(2026, 10, 1, 12, 0, 0).unwrap();
+    assert_eq!(db.upsert_watch_progress(&stale).await.unwrap(), 0);
+    assert_eq!(
+        db.watch_progress("movie:91", None, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .percent,
+        33.0
+    );
+    assert_eq!(projection(&db, w).await[0].2, 33.0);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT CAST(percent AS INTEGER) FROM watch_progress WHERE media_id = 'movie:91'"
+        )
+        .await,
+        33,
+        "disk untouched"
+    );
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn deleted_work_ids_are_never_reassigned() {
+    let (db, path) = open("ids").await;
+    let a = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "A", None).await;
+    assert!(db.delete_work(a).await.unwrap());
+    let b = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "B", None).await;
+    assert!(b > a, "native ids are monotonic ({a} then {b})");
+    assert!(db.delete_work(b).await.unwrap());
+    db.upsert_watch_progress(&film("movie:5", 10.0, 1))
+        .await
+        .unwrap();
+    let c = legacy_work(&db, "movie:5").await;
+    assert!(c > b, "legacy creation shares the allocator ({b} then {c})");
+    // A delayed write for the deleted work fails instead of attaching to another title.
+    assert!(
+        db.upsert_alias(&EntityAlias::new("tmdb", "movie", "1", a))
+            .await
+            .is_err()
+    );
+    drop(db);
+    let db = VelvetDb::open(&path).await.unwrap();
+    let d = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "D", None).await;
+    assert!(d > c, "the sequence survives reopen");
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn show_spellings_project_live_and_removal_matches_reconcile() {
+    let (db, path) = open("show-spelling").await;
+    db.upsert_watch_progress(&ep("show:42", MediaKind::Series, 1, 1, 40.0, 1))
+        .await
+        .unwrap();
+    let w = legacy_work(&db, "series:42").await;
+    assert_eq!(
+        projection(&db, w).await.len(),
+        1,
+        "projected live, not only after reopen"
+    );
+    db.upsert_watch_progress(&ep("series:42", MediaKind::Series, 1, 2, 50.0, 2))
+        .await
+        .unwrap();
+    let removed = db.remove_history("series:42").await.unwrap();
+    assert_eq!(
+        removed.removed_rows, 1,
+        "legacy removal semantics unchanged (show:42 is not an alias)"
+    );
+    assert!(
+        projection(&db, w).await.is_empty(),
+        "the surviving show:42 row is tombstoned"
+    );
+    drop(db);
+    let db = VelvetDb::open(&path).await.unwrap();
+    assert!(
+        db.reconcile_works().await.unwrap().is_clean(),
+        "live and reopen agree"
+    );
+    db.restore_history(&removed.removal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(projection(&db, w).await.len(), 2);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn resolution_is_independent_of_batching_and_never_hides_ambiguity() {
+    let (db, path) = open("resolution").await;
+    // Two spellings of one IMDb title in one batch: one confirmed seed only.
+    db.upsert_watch_progress_batch(&[film("movie:tt0111161", 10.0, 1), film("tt0111161", 20.0, 2)])
+        .await
+        .unwrap();
+    let first = legacy_work(&db, "movie:tt0111161").await;
+    assert_eq!(
+        db.resolve_work_id("imdb", "movie", "tt0111161", None)
+            .await
+            .unwrap(),
+        Some(first)
+    );
+    // A single confirmed cour beside a proposed whole-show seed resolves to the cour.
+    let cour = new_work(
+        &db,
+        EntityKind::Cour,
+        WorkDomain::Anime,
+        "Only Cour",
+        Some(12),
+    )
+    .await;
+    let mut span = EntityAlias::new("tmdb", "tv", "5150", cour);
+    span.span = Some(AliasSpan {
+        season: Some(1),
+        ep_start: Some(1),
+        ep_end: Some(12),
+        work_ep_start: None,
+    });
+    db.upsert_alias(&span).await.unwrap();
+    db.upsert_watch_progress(&ep("series:5150", MediaKind::Series, 1, 1, 10.0, 3))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.resolve_work_id("tmdb", "tv", "5150", None)
+            .await
+            .unwrap(),
+        Some(cour)
+    );
+    // A bare TMDb id whose movie side is ambiguous is ambiguous overall.
+    let m1 = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "M1", None).await;
+    let m2 = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "M2", None).await;
+    let show = new_work(&db, EntityKind::Series, WorkDomain::Tv, "S", None).await;
+    for (kind, work) in [("movie", m1), ("movie", m2), ("tv", show)] {
+        db.upsert_alias(&EntityAlias::new("tmdb", kind, "8080", work))
+            .await
+            .unwrap();
+    }
+    assert_eq!(db.resolve_legacy_media_id("8080").await.unwrap(), None);
+    cleanup(&path);
+}
+
+#[test]
+fn next_unit_handles_gaps_long_merged_ranges_and_huge_counts() {
+    let mut cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Cour");
+    cour.work_id = 1;
+    cour.episode_count = Some(u32::MAX);
+    let watched = |start, end| WatchReceipt {
+        watched: true,
+        ..receipt(1, UnitKind::Episode, Some((start, end)), 100.0, 1)
+    };
+    let receipts = HashMap::from([(1, vec![watched(1, 65)])]);
+    let n = pick_next_unit(
+        std::slice::from_ref(&cour),
+        &receipts,
+        NextUnitPolicy::Frontier,
+    )
+    .unwrap();
+    assert_eq!(n.unit, Some(66), "a long merged range counts in full");
+    let receipts = HashMap::from([(1, vec![watched(3, 3)])]);
+    assert_eq!(
+        pick_next_unit(
+            std::slice::from_ref(&cour),
+            &receipts,
+            NextUnitPolicy::FirstIncomplete
+        )
+        .unwrap()
+        .unit,
+        Some(1)
+    );
+    assert_eq!(
+        pick_next_unit(
+            std::slice::from_ref(&cour),
+            &receipts,
+            NextUnitPolicy::Frontier
+        )
+        .unwrap()
+        .unit,
+        Some(4)
+    );
+    let receipts = HashMap::from([(1, vec![watched(1, u32::MAX)])]);
+    assert_eq!(
+        pick_next_unit(
+            std::slice::from_ref(&cour),
+            &receipts,
+            NextUnitPolicy::Frontier
+        ),
+        None
+    );
+    // Seasonal: only S1E3 watched → first gap S1E1.
+    let mut series = WorkRecord::new(EntityKind::Series, WorkDomain::Tv, "Show");
+    series.work_id = 2;
+    let s1e3 = WatchReceipt {
+        season: Some(1),
+        watched: true,
+        ..receipt(2, UnitKind::Episode, Some((3, 3)), 100.0, 1)
+    };
+    let receipts = HashMap::from([(2, vec![s1e3])]);
+    let n = pick_next_unit(
+        std::slice::from_ref(&series),
+        &receipts,
+        NextUnitPolicy::FirstIncomplete,
+    )
+    .unwrap();
+    assert_eq!((n.season, n.unit), (Some(1), Some(1)));
+}
+
+#[tokio::test]
+async fn franchise_caps_and_kind_changes_keep_the_graph_valid() {
+    let (db, path) = open("franchise-cap").await;
+    let f = new_work(&db, EntityKind::Franchise, WorkDomain::Anime, "Huge", None).await;
+    let n = MAX_SPINE_WORKS as i64 + 1;
+    {
+        let conn = db.conn.lock().await;
+        conn.execute("BEGIN", ()).await.unwrap();
+        for i in 0..n {
+            let id = 10_000 + i;
+            conn.execute(
+                "INSERT INTO works (work_id, entity_kind, domain, canonical_title, sort_title, updated_at) \
+                 VALUES (?1, 'ova', 'anime', 'x', 'x', 'now')",
+                (id,),
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO entity_edges (src_kind, src_id, edge_kind, dst_kind, dst_id, ordinal) \
+                 VALUES ('work', ?1, 'part_of_franchise', 'work', ?2, ?3)",
+                (id.to_string(), f.to_string(), i),
+            )
+            .await
+            .unwrap();
+        }
+        conn.execute("COMMIT", ()).await.unwrap();
+    }
+    let spine = db.franchise_spine(f).await.unwrap();
+    assert!(spine.truncated);
+    assert_eq!(spine.entries.len(), MAX_SPINE_WORKS);
+    assert_eq!(
+        spine.entries[0].ordinal,
+        Some(0),
+        "the first members in franchise order are kept"
+    );
+    // A franchise with members cannot stop being one; a member cannot become one.
+    let mut demoted = db.get_work(f).await.unwrap().unwrap();
+    demoted.entity_kind = EntityKind::Movie;
+    assert!(db.update_work(&demoted).await.is_err());
+    let mut promoted = db.get_work(10_000).await.unwrap().unwrap();
+    promoted.entity_kind = EntityKind::Franchise;
+    assert!(db.update_work(&promoted).await.is_err());
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn search_ranks_distinct_works_and_ignores_custom_sort_titles() {
+    let (db, path) = open("search-rank").await;
+    let busy = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "Godzilla Minus One",
+        None,
+    )
+    .await;
+    db.upsert_work_titles(
+        busy,
+        &[
+            WorkTitle {
+                work_id: 0,
+                title_kind: TitleKind::Alt,
+                lang: None,
+                title: "Godzilla -1.0".into(),
+                norm_title: String::new(),
+            },
+            WorkTitle {
+                work_id: 0,
+                title_kind: TitleKind::Romaji,
+                lang: None,
+                title: "Gojira -1.0".into(),
+                norm_title: String::new(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let other = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "Godzilla vs. Kong",
+        None,
+    )
+    .await;
+    let hits = db.search_works("godzilla", None, 2).await.unwrap();
+    let tiers: Vec<(i64, MatchTier)> = hits.iter().map(|h| (h.work.work_id, h.tier)).collect();
+    assert_eq!(tiers.len(), 2);
+    assert!(
+        tiers.contains(&(busy, MatchTier::Prefix)) && tiers.contains(&(other, MatchTier::Prefix)),
+        "{tiers:?}"
+    );
+    // A custom sort title does not hide the canonical exact match.
+    let mut godfather = WorkRecord::new(EntityKind::Movie, WorkDomain::Movie, "The Godfather");
+    godfather.sort_title = "Godfather, The (1972)".into();
+    let gf = db.create_work(&godfather).await.unwrap();
+    let hit = &db.search_works("the godfather", None, 3).await.unwrap()[0];
+    assert_eq!(
+        (hit.work.work_id, hit.tier, hit.title_kind),
+        (gf, MatchTier::Exact, None)
+    );
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn sparse_catalog_writes_promote_from_the_merged_item() {
+    let (db, path) = open("sparse-catalog").await;
+    // Catalog evidence stored under a bare legacy key decides the domain at creation.
+    db.upsert_catalog_item(&catalog_item("tt0903747", MediaKind::Anime, &[]))
+        .await
+        .unwrap();
+    db.upsert_watch_progress(&ep("tt0903747", MediaKind::Series, 1, 1, 88.5, 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get_work(legacy_work(&db, "tt0903747").await)
+            .await
+            .unwrap()
+            .unwrap()
+            .domain,
+        WorkDomain::Anime
+    );
+    // A stored anime catalog item (written by an old build) + a sparse update.
+    db.upsert_watch_progress(&ep("series:61", MediaKind::Series, 1, 1, 50.0, 2))
+        .await
+        .unwrap();
+    let w = legacy_work(&db, "series:61").await;
+    {
+        let conn = db.conn.lock().await;
+        let payload =
+            serde_json::to_string(&catalog_item("series:61", MediaKind::Anime, &["Anime"]))
+                .unwrap();
+        conn.execute(
+            "INSERT INTO catalog_items (id, kind, payload, updated_at) VALUES ('series:61', 'anime', ?1, 'now')",
+            (payload,),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        db.get_work(w).await.unwrap().unwrap().domain,
+        WorkDomain::Tv
+    );
+    db.upsert_catalog_item(&catalog_item("series:61", MediaKind::Series, &[]))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get_work(w).await.unwrap().unwrap().domain,
+        WorkDomain::Anime
     );
     cleanup(&path);
 }

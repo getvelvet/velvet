@@ -198,8 +198,37 @@ pub(crate) fn title_tokens(norm_title: &str, out: &mut Vec<String>) {
         let compact: String = norm_title.chars().filter(|&c| c != ' ').collect();
         out.push(clamp_bytes(&compact, MAX_TOKEN_BYTES).to_string());
     }
+    if words > 0 {
+        out.push(whole_title_token(strip_article(norm_title)));
+    }
     out.sort_unstable();
     out.dedup();
+}
+
+/// Marks whole-title tokens. Normalization strips control characters, so
+/// word tokens can never start with it and the two ranges never overlap.
+pub(crate) const WHOLE_TITLE_MARK: char = '\u{1}';
+
+/// Whole-title token: the mark plus the article-stripped normalized title,
+/// clamped like every token. A prefix probe on it is a whole-title prefix
+/// match for canonical and alternative titles alike.
+pub(crate) fn whole_title_token(stripped_norm: &str) -> String {
+    let mut token = String::with_capacity(stripped_norm.len() + 1);
+    token.push(WHOLE_TITLE_MARK);
+    token.push_str(stripped_norm);
+    clamp_bytes(&token, MAX_TOKEN_BYTES).to_string()
+}
+
+/// A normalized title without a leading English article.
+pub(crate) fn strip_article(norm: &str) -> &str {
+    for article in ["the ", "a ", "an "] {
+        if let Some(rest) = norm.strip_prefix(article)
+            && !rest.is_empty()
+        {
+            return rest;
+        }
+    }
+    norm
 }
 
 /// Search terms for a query: normalized words (CJK runs kept whole so a
@@ -232,15 +261,7 @@ pub(crate) fn query_terms(query: &str) -> (Vec<String>, Option<String>) {
 
 /// Sort key: normalized title without a leading English article.
 pub(crate) fn sort_title_for(title: &str) -> String {
-    let norm = normalize_title(title);
-    for article in ["the ", "a ", "an "] {
-        if let Some(rest) = norm.strip_prefix(article)
-            && !rest.is_empty()
-        {
-            return rest.to_string();
-        }
-    }
-    norm
+    strip_article(&normalize_title(title)).to_string()
 }
 
 /// Smallest string greater than every string starting with `prefix`
@@ -323,8 +344,8 @@ mod tests {
             "{t:?}"
         );
         assert!(
-            tokens("Frieren") == ["frieren"],
-            "single word has no compact duplicate"
+            tokens("Frieren") == ["\u{1}frieren", "frieren"],
+            "single word: the word plus its whole-title token, no compact duplicate"
         );
         let long = "a".repeat(200);
         assert!(tokens(&long).iter().all(|t| t.len() <= MAX_TOKEN_BYTES));
