@@ -142,6 +142,10 @@ fn stereoscopic_veto_recognizes_metadata_and_leaves_title_words_alone() {
         "Film.1080p.Over-Under",
         "Film.3D.MVC.1080p",
         "Film.3D.SBS.1080p",
+        "Film.3D.FSBS.1080p",
+        "Film.2010.3D.Full.SBS.1080p",
+        "Film.3D.TAB.1080p",
+        "Film.HTAB.1080p",
         "Film.BluRay3D.1080p",
         "Film.2160p.BluRay.3D.REMUX.HDR10.AC3",
     ] {

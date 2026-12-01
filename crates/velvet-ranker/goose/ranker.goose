@@ -228,7 +228,7 @@ fn scan(text: const u8[:]) -> Release {
             '3' => {
                 if (video_metadata && tag(text, i, "3d")) || tag(text, i, "3d sbs") ||
                     tag(text, i, "3d ou") || tag(text, i, "3d hou") || tag(text, i, "3d mvc") ||
-                    tag(text, i, "3d over under") {
+                    tag(text, i, "3d over under") || tag(text, i, "3d tab") {
                     result.flags |= STEREOSCOPIC;
                 }
             },
@@ -292,6 +292,7 @@ fn scan(text: const u8[:]) -> Release {
                     record_profile(result, HYBRID);
                 } else if tag(text, i, "hsbs") || tag(text, i, "h sbs") ||
                     tag(text, i, "half sbs") || tag(text, i, "h ou") || tag(text, i, "half ou") ||
+                    tag(text, i, "htab") || tag(text, i, "h tab") || tag(text, i, "half tab") ||
                     (video_metadata && tag(text, i, "hou")) {
                     result.flags |= STEREOSCOPIC;
                 }
@@ -353,8 +354,13 @@ fn scan(text: const u8[:]) -> Release {
                 }
             },
             'f' => {
-                if metadata && tag(text, i, "fel") && !profile_group(text, i, i + 3) { record_profile(result, FEL); }
-                else { audio_tag(result, text, i, "flac", PCM); }
+                if metadata && tag(text, i, "fel") && !profile_group(text, i, i + 3) {
+                    record_profile(result, FEL);
+                } else if !audio_tag(result, text, i, "flac", PCM) &&
+                    (tag(text, i, "fsbs") || tag(text, i, "full sbs") ||
+                        tag(text, i, "ftab") || tag(text, i, "full tab") || tag(text, i, "full ou")) {
+                    result.flags |= STEREOSCOPIC;
+                }
             },
             'l' => { audio_tag(result, text, i, "lpcm", PCM); },
             'm' => {
