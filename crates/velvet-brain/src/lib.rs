@@ -10,6 +10,7 @@ pub mod mdns;
 pub mod preflight;
 pub mod providers;
 pub mod remote;
+mod scrape_target;
 pub mod series;
 pub mod setup;
 pub mod subtitles;
@@ -614,6 +615,7 @@ impl BrainState {
     fn publish_secrets(&self, secrets: SecretConfig) {
         let mut current = self.secrets.write().unwrap();
         self.plugins.update_secrets(secrets.clone());
+        self.subtitles.forget_dead_addon_subtitles();
         // Memoized play resolves were made with the old credentials.
         self.preflight.memo.clear();
         *current = secrets;
@@ -1411,16 +1413,26 @@ impl BrainState {
             }
             (s, e) => (s, e, None),
         };
+        // Anime ids and the work-relative episode come from the request's own
+        // TMDb coordinates; `tt`/`tmdb` ids use the (possibly remapped) ones.
+        let anime = if has_scrapers {
+            scrape_target::anime_coordinates(
+                &self.db,
+                request.kind,
+                request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id)),
+                request.season,
+                request.episode,
+            )
+            .await
+        } else {
+            scrape_target::AnimeCoordinates::default()
+        };
+        let target = |season: Option<u16>, episode: Option<u16>| {
+            scrape_target::target(&request.ids, request.kind, &request.title, request.year, season, episode, &anime)
+        };
         let mut candidates = self
             .plugins
-            .scrape_all(
-                &request.ids,
-                request.kind,
-                &request.title,
-                request.year,
-                scrape_season,
-                scrape_episode,
-            )
+            .scrape_all_target(&target(scrape_season, scrape_episode))
             .await;
         if candidates.is_empty()
             && let Some((orig_s, orig_e)) = remapped_from
@@ -1435,14 +1447,7 @@ impl BrainState {
             );
             candidates = self
                 .plugins
-                .scrape_all(
-                    &request.ids,
-                    request.kind,
-                    &request.title,
-                    request.year,
-                    Some(orig_s),
-                    Some(orig_e),
-                )
+                .scrape_all_target(&target(Some(orig_s), Some(orig_e)))
                 .await;
         }
         let hashes: Vec<String> = candidates
@@ -1691,13 +1696,17 @@ impl BrainState {
         candidates
     }
 
-    /// Search external online subtitles for a playing title, resolving its IMDb
-    /// id from the local catalog / TMDb if the caller only passed a TMDb id, and
-    /// remapping TMDb multi-season anime coordinates to Cinemeta/IMDb numbering.
+    /// Search external online subtitles for a playing title: OpenSubtitles
+    /// (resolving the IMDb id from the local catalog / TMDb if the caller only
+    /// passed a TMDb id, and remapping TMDb multi-season anime coordinates to
+    /// Cinemeta/IMDb numbering) and, in parallel, every custom addon that
+    /// offers subtitles for one of the title's ids (anime ids from Foundation
+    /// 1, so addons work without an IMDb id). The two fail independently.
     pub async fn search_subtitles(
         self: &Arc<Self>,
         request: SubtitleSearchRequest,
     ) -> Result<SubtitleSearchResponse> {
+        let started = Instant::now();
         let mut imdb = request
             .imdb_id
             .as_deref()
@@ -1723,36 +1732,58 @@ impl BrainState {
             }
         }
 
-        let Some(imdb_id) = imdb else {
-            return Ok(SubtitleSearchResponse {
-                elapsed_ms: 0,
-                subtitles: Vec::new(),
-            });
+        // Cinemeta/IMDb coordinates for OpenSubtitles and `tt` ids.
+        let remapped = match (imdb.as_deref(), request.season, request.episode) {
+            (Some(imdb_id), Some(s), Some(e)) if request.kind != MediaKind::Movie => {
+                let mapped = episode_map::resolve_episode(self, Some(imdb_id), request.tmdb_id, s, e).await;
+                mapped.remapped.then_some((mapped.season, mapped.episode))
+            }
+            _ => None,
         };
-        let hint = self.subtitle_hint(&request).await;
 
-        if request.kind != MediaKind::Movie
-            && let (Some(s), Some(e)) = (request.season, request.episode)
-        {
-            let mapped = episode_map::resolve_episode(
-                self,
-                Some(&imdb_id),
-                request.tmdb_id,
-                s,
-                e,
-            )
-            .await;
-            if mapped.remapped {
+        let opensubtitles = async {
+            let Some(imdb_id) = imdb.as_deref() else {
+                return Ok(Vec::new());
+            };
+            let hint = self.subtitle_hint(&request).await;
+            if let Some((season, episode)) = remapped {
                 let mut mapped_req = request.clone();
-                mapped_req.season = Some(mapped.season);
-                mapped_req.episode = Some(mapped.episode);
-                let resp = self.subtitles.search_with_hint(&mapped_req, &imdb_id, &hint).await?;
+                mapped_req.season = Some(season);
+                mapped_req.episode = Some(episode);
+                let resp = self.subtitles.search_with_hint(&mapped_req, imdb_id, &hint).await?;
                 if !resp.subtitles.is_empty() {
-                    return Ok(resp);
+                    return Ok(resp.subtitles);
                 }
             }
-        }
-        self.subtitles.search_with_hint(&request, &imdb_id, &hint).await
+            self.subtitles
+                .search_with_hint(&request, imdb_id, &hint)
+                .await
+                .map(|resp| resp.subtitles)
+        };
+        let addons = async {
+            if self.plugins.active_addon_count() == 0 {
+                return Vec::new();
+            }
+            let anime = scrape_target::anime_coordinates(
+                &self.db,
+                request.kind,
+                request.tmdb_id,
+                request.season,
+                request.episode,
+            )
+            .await;
+            let ids = velvet_proto::ExternalIds { tmdb: request.tmdb_id, imdb: imdb.clone(), trakt: None };
+            let (season, episode) =
+                remapped.map_or((request.season, request.episode), |(s, e)| (Some(s), Some(e)));
+            let target = scrape_target::target(&ids, request.kind, "", None, season, episode, &anime);
+            self.subtitles.search_addons(&self.plugins, &target, &request.languages).await
+        };
+        let (opensubtitles, addons): (Result<Vec<velvet_proto::ExternalSubtitle>>, _) =
+            tokio::join!(opensubtitles, addons);
+        Ok(SubtitleSearchResponse {
+            subtitles: subtitles::combine_results(opensubtitles, addons, &request.languages)?,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
     }
 
     /// Byte truth for the playing file (by its release key, or by the filename

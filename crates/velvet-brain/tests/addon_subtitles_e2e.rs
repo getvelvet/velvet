@@ -1,0 +1,197 @@
+//! Foundation 3B end to end through the Brain HTTP API: a custom Stremio
+//! addon whose manifest only takes `kitsu` ids serves a title that has no
+//! IMDb id, through Foundation 1 aliases:
+//!   POST /api/v1/subtitles/search -> addon subtitles (tickets, never URLs)
+//!   GET  /api/v1/subtitles/file/<token>.<ext> -> fetched + normalized (404 / 502)
+//!   POST /api/v1/streams/resolve -> `kitsu:<id>:<work-relative episode>`
+//!
+//! Needs no Wasm plugins: the addon client is host-side.
+
+use std::sync::{Arc, Mutex};
+
+use futures::future::BoxFuture;
+use serde_json::json;
+use velvet_brain::BrainState;
+use velvet_brain::config::BrainConfig;
+use velvet_plugins::{AddonSecret, HttpTransport, OutboundRequest, OutboundResponse, SecretConfig};
+use velvet_proto::works::{AliasSpan, EntityAlias, EntityKind, WorkDomain, WorkRecord};
+use velvet_proto::{
+    ExternalIds, MediaKind, StreamResolveRequest, StreamResolveResponse, SubtitleSearchRequest, SubtitleSearchResponse,
+};
+
+/// Stands in for the debrid key / config blob an addon URL embeds.
+const ADDON_SECRET: &str = "eyJkZWJyaWRBcGlLZXkiOiJTRUNSRVQtUkQta2V5LTk5In0";
+const HASH: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+#[derive(Clone, Default)]
+struct AddonTransport {
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl HttpTransport for AddonTransport {
+    fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let host = req.url.host_str().unwrap_or_default().to_string();
+        let path = req.url.path().to_string();
+        self.log.lock().unwrap().push(format!("{host}{path}"));
+        let json = |value: serde_json::Value| (200, serde_json::to_vec(&value).unwrap());
+        let (status, body) = match (host.as_str(), path.as_str()) {
+            ("anime.example.com", p) if p.ends_with("/manifest.json") => json(json!({
+                "id": "anime", "version": "1.0.0", "name": "Anime",
+                "resources": ["stream", "subtitles"], "types": ["series"], "idPrefixes": ["kitsu"]
+            })),
+            ("anime.example.com", p) if p.ends_with("/stream/series/kitsu:8671:6.json") => json(json!({"streams": [{
+                "name": "Anime\n1080p",
+                "title": "Cour.S01E06.1080p.WEB.mkv\n💾 1.4 GB 👤 50",
+                "infoHash": HASH,
+                "fileIdx": 0,
+                "behaviorHints": {"filename": "Cour.S01E06.1080p.WEB.mkv"}
+            }]})),
+            ("anime.example.com", p) if p.ends_with("/subtitles/series/kitsu:8671:6.json") => json(json!({"subtitles": [
+                {"id": "en", "lang": "eng", "url": format!("https://cdn.example-subs.com/{ADDON_SECRET}/cour-06.srt")},
+                {"id": "en-broken", "lang": "eng", "url": "https://cdn.example-subs.com/broken.srt"},
+                {"id": "es", "lang": "spa", "url": "https://cdn.example-subs.com/es.srt"}
+            ]})),
+            ("cdn.example-subs.com", p) if p.ends_with("/cour-06.srt") => {
+                (200, b"1\r\n00:00:01,5 --> 00:00:02,25\r\nHello\r\n".to_vec())
+            }
+            ("cdn.example-subs.com", "/broken.srt") => (500, format!("upstream echoes {ADDON_SECRET}").into_bytes()),
+            _ => (404, b"{}".to_vec()),
+        };
+        Box::pin(async move { Ok(OutboundResponse { status, headers: Vec::new(), body }) })
+    }
+}
+
+fn assert_no_addon_url(label: &str, text: &str) {
+    for needle in [ADDON_SECRET, "anime.example.com", "example-subs"] {
+        assert!(!text.contains(needle), "{label} leaked {needle:?}: {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kitsu_addon_serves_subtitles_and_streams_for_a_title_without_imdb() {
+    let root = std::env::temp_dir().join(format!("velvet-addon-subs-e2e-{}", uuid::Uuid::new_v4()));
+    let plugins_dir = root.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    let config = BrainConfig {
+        data_dir: root.join("data"),
+        plugins_dir,
+        secrets_path: root.join("secrets.toml"),
+        enable_mdns: Some(false),
+        require_auth: false,
+        ..Default::default()
+    };
+    let addon = AddonSecret {
+        url: format!("https://anime.example.com/stremio/{ADDON_SECRET}/manifest.json"),
+        name: Some("Anime Addon".into()),
+        ..Default::default()
+    };
+    let secrets = SecretConfig { addons: [("anime".to_string(), addon)].into_iter().collect(), ..Default::default() };
+    let transport = AddonTransport::default();
+    let state = Arc::new(
+        BrainState::new_with_plugin_transport(config.clone(), secrets, Arc::new(transport.clone())).await.unwrap(),
+    );
+
+    // Foundation 1: TMDb show 1429 S1E25..47 is a cour with a kitsu id, so
+    // TMDb S1E30 is the cour's (and kitsu's) episode 6.
+    let cour = state.db.create_work(&WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Cour 2")).await.unwrap();
+    let mut tmdb = EntityAlias::new("tmdb", "tv", "1429", cour);
+    tmdb.span = Some(AliasSpan { season: Some(1), ep_start: Some(25), ep_end: Some(47), work_ep_start: None });
+    state.db.upsert_alias(&tmdb).await.unwrap();
+    state.db.upsert_alias(&EntityAlias::new("kitsu", "anime", "8671", cour)).await.unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_state = state.clone();
+    let server = tokio::spawn(async move {
+        let _ = velvet_brain::http::serve(listener, server_state).await;
+    });
+    let client = reqwest::Client::new();
+
+    // No IMDb id: OpenSubtitles is skipped, the addon still answers.
+    let search = SubtitleSearchRequest {
+        kind: MediaKind::Anime,
+        imdb_id: None,
+        tmdb_id: Some(1429),
+        season: Some(1),
+        episode: Some(30),
+        languages: vec!["en".into()],
+        filename: None,
+        info_hash: None,
+        file_idx: None,
+    };
+    let raw = client
+        .post(format!("{base}/api/v1/subtitles/search"))
+        .json(&search)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_no_addon_url("subtitle search response", &raw);
+    let found: SubtitleSearchResponse = serde_json::from_str(&raw).unwrap();
+    assert_eq!(found.subtitles.len(), 2, "English only: {:#?}", found.subtitles);
+    let first = &found.subtitles[0];
+    assert_eq!((first.provider.as_str(), first.label.as_str()), ("Anime Addon", "Anime Addon #1"));
+    assert_eq!((first.language.as_str(), first.format.as_str(), first.mime_type.as_str()), ("en", "srt", "application/x-subrip"));
+    assert!(first.url.starts_with("/api/v1/subtitles/file/") && first.url.ends_with(".srt"), "{}", first.url);
+    assert!(
+        transport.log.lock().unwrap().iter().any(|p| p.ends_with("/subtitles/series/kitsu:8671:6.json")),
+        "the addon was asked with the kitsu id and the work-relative episode"
+    );
+
+    // The file endpoint fetches through the plugin host and normalizes.
+    let file = client.get(format!("{base}{}", first.url)).send().await.unwrap();
+    assert_eq!(file.status(), 200);
+    let content_type = file.headers()["content-type"].to_str().unwrap().to_string();
+    assert!(content_type.starts_with("application/x-subrip"), "{content_type}");
+    assert_eq!(file.text().await.unwrap(), "1\n00:00:01,500 --> 00:00:02,250\nHello\n");
+    // A failed upstream fetch is a 502 with fixed text; a forged token a 404.
+    let broken = client.get(format!("{base}{}", found.subtitles[1].url)).send().await.unwrap();
+    assert_eq!(broken.status(), 502);
+    assert_no_addon_url("502 body", &broken.text().await.unwrap());
+    let forged = client.get(format!("{base}/api/v1/subtitles/file/{}.srt", "0".repeat(64))).send().await.unwrap();
+    assert_eq!(forged.status(), 404);
+
+    // Streams resolve with the same kitsu pair.
+    let resolve = StreamResolveRequest {
+        media_id: "anime:1429".into(),
+        ids: ExternalIds { tmdb: Some(1429), imdb: None, trakt: None },
+        kind: MediaKind::Anime,
+        title: "Cour".into(),
+        year: Some(2013),
+        season: Some(1),
+        episode: Some(30),
+        device_id: None,
+        preferred_audio_lang: None,
+        preferred_subtitle_lang: None,
+        original_language: None,
+    };
+    let raw = client
+        .post(format!("{base}/api/v1/streams/resolve"))
+        .json(&resolve)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_no_addon_url("resolve response", &raw);
+    let resolved: StreamResolveResponse = serde_json::from_str(&raw).unwrap();
+    assert_eq!(resolved.candidates.len(), 1, "{:#?}", resolved.candidates);
+    assert_eq!((resolved.candidates[0].provider.as_str(), resolved.candidates[0].info_hash.as_deref()), ("anime", Some(HASH)));
+    assert!(transport.log.lock().unwrap().iter().any(|p| p.ends_with("/stream/series/kitsu:8671:6.json")));
+
+    // Removing the addon kills its subtitle tokens, cached file included.
+    std::fs::write(&config.secrets_path, "").unwrap();
+    state.reload_secrets_from_disk().unwrap();
+    let gone = client.get(format!("{base}{}", first.url)).send().await.unwrap();
+    assert_eq!(gone.status(), 404, "a cached file is only served while its ticket resolves");
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}

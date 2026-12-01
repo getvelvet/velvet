@@ -9,9 +9,11 @@
 //! memory"), and LAN addons would need holes in the plugin URL policy
 //! (https-only, port 443, no IP literals). Keeping the client here leaves the
 //! Wasm sandbox untouched; this module applies its own, stricter-by-default
-//! network policy to the one URL shape it ever requests:
-//! `GET <base>/stream/<type>/<imdb>[:s:e].json` (and `<base>/manifest.json`
-//! for validation).
+//! network policy to the few URL shapes it ever requests:
+//! `GET <base>/stream/<type>/<id>.json`, `GET <base>/subtitles/<type>/<id>.json`
+//! (ids are the `(type, id)` pairs the addon's manifest accepts, see
+//! [`crate::addon_caps`]) and `<base>/manifest.json` (validation and
+//! capabilities).
 //!
 //! Secret handling rules enforced here:
 //! - the URL is only held by [`AddonSecret`] / [`AddonUrl`], whose `Debug`
@@ -25,6 +27,8 @@
 //!   candidate carries only an opaque ticket id, and at play time the brain
 //!   follows the link to its first cross-origin redirect (the debrid CDN
 //!   file) and hands out only that URL;
+//! - subtitle URLs stay behind host-side subtitle tickets the same way
+//!   ([`crate::addon_subtitles`]);
 //! - the only display surface is [`velvet_proto::AddonInfo`]
 //!   (id, label, `scheme://host[:port]`).
 
@@ -142,7 +146,7 @@ impl AddonSecret {
 }
 
 /// Which destinations an addon may reach.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NetworkScope {
     /// https only; DNS answers and IP literals must be globally routable.
     Public,
@@ -263,6 +267,10 @@ impl AddonUrl {
 
     pub(crate) fn stream_url(&self, target: &StremioTarget) -> Url {
         self.join(&["stream", target.kind, &format!("{}.json", target.id)])
+    }
+
+    pub(crate) fn subtitles_url(&self, target: &StremioTarget) -> Url {
+        self.join(&["subtitles", target.kind, &format!("{}.json", target.id)])
     }
 
     fn join(&self, segments: &[&str]) -> Url {
@@ -623,7 +631,9 @@ pub(crate) fn redaction_values(addons: &BTreeMap<String, AddonSecret>) -> Vec<St
 /// upstream body, never a formatted transport error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddonError {
-    MissingImdb,
+    /// No `(type, id)` pair of the title is one the addon's manifest accepts
+    /// (or the title has no usable id at all).
+    MissingId,
     NeedsEpisode,
     Blocked,
     Timeout(u64),
@@ -637,7 +647,7 @@ pub enum AddonError {
 impl std::fmt::Display for AddonError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MissingImdb => f.write_str("an IMDb id (tt1234567) is required for Stremio addons"),
+            Self::MissingId => f.write_str("no id this addon accepts"),
             Self::NeedsEpisode => f.write_str("series/anime scrape requires an episode reference"),
             Self::Blocked => f.write_str("destination refused by the addon network policy"),
             Self::Timeout(ms) => write!(f, "timed out after {ms} ms"),
@@ -676,24 +686,26 @@ impl AddonError {
     }
 }
 
-/// `movie/tt0133093.json` or `series/tt0944947:1:2.json` (the episode is a
-/// path segment, so it is percent-encoded by the url crate if needed).
+/// `movie/tt0133093.json`, `series/tt0944947:1:2.json` or
+/// `anime/kitsu:7442:6.json` (the id is a path segment, so it is
+/// percent-encoded by the url crate if needed; every component is digits or
+/// `tt` + digits, see [`crate::addon_caps::candidates`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StremioTarget {
     pub(crate) kind: &'static str,
     pub(crate) id: String,
 }
 
-/// Mirror of `stremio_path` in `plugins/common/stremio.mbt`, with a strict
-/// IMDb id check (the id comes from the client request and becomes a path
-/// segment).
+/// The IMDb pair: a mirror of `stremio_path` in `plugins/common/stremio.mbt`,
+/// with a strict IMDb id check (the id comes from the client request and
+/// becomes a path segment).
 pub(crate) fn stremio_target(
     imdb: Option<&str>,
     kind: MediaKind,
     season: Option<u16>,
     episode: Option<u16>,
 ) -> Result<StremioTarget, AddonError> {
-    let imdb = imdb.map(str::trim).filter(|id| valid_imdb_id(id)).ok_or(AddonError::MissingImdb)?;
+    let imdb = imdb.map(str::trim).filter(|id| valid_imdb_id(id)).ok_or(AddonError::MissingId)?;
     let episode = match (season, episode) {
         (Some(season), Some(episode)) => Some((season, episode)),
         (None, Some(episode)) => Some((1, episode)),
@@ -714,27 +726,51 @@ fn valid_imdb_id(id: &str) -> bool {
 }
 
 /// Largest manifest accepted (manifests are a few KiB; the cap bounds the
-/// cost of a hostile one).
-const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+/// cost of a hostile one). Enforced by the transport while streaming.
+pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
-/// GET `url` under `scope` and return the (size-capped) body bytes with lone
-/// surrogate escapes repaired.
-async fn get_body(
+/// GET `url` under `scope` and return the (size-capped) JSON body bytes with
+/// lone surrogate escapes repaired.
+pub(crate) async fn get_body(
     transport: &dyn HttpTransport,
     url: Url,
     scope: NetworkScope,
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, AddonError> {
+    let body = get_raw(transport, url, scope, timeout, max_bytes, "application/json").await?;
+    Ok(match replace_lone_surrogates(&body) {
+        std::borrow::Cow::Borrowed(_) => body,
+        std::borrow::Cow::Owned(fixed) => fixed,
+    })
+}
+
+/// GET `url` under `scope` and return the raw body. Caps below the
+/// transport-wide [`MAX_RESPONSE_BYTES`] go through
+/// [`HttpTransport::send_capped`], so a small-capped body (a manifest, a
+/// subtitle file) is refused while streaming instead of after an 8 MiB read.
+pub(crate) async fn get_raw(
+    transport: &dyn HttpTransport,
+    url: Url,
+    scope: NetworkScope,
+    timeout: Duration,
+    max_bytes: usize,
+    accept: &str,
+) -> Result<Vec<u8>, AddonError> {
     check_host(&url, scope).map_err(|_| AddonError::Blocked)?;
     let request = OutboundRequest {
         method: "GET".into(),
         url,
-        headers: vec![("accept".into(), "application/json".into())],
+        headers: vec![("accept".into(), accept.into())],
         body: None,
         timeout,
     };
-    let response = match tokio::time::timeout(timeout, transport.send(request)).await {
+    let sent = if max_bytes < MAX_RESPONSE_BYTES {
+        transport.send_capped(request, max_bytes)
+    } else {
+        transport.send(request)
+    };
+    let response = match tokio::time::timeout(timeout, sent).await {
         Ok(Ok(response)) => response,
         // Transport errors are URL-stripped already, but they are never
         // surfaced: a closed classification is all callers get.
@@ -749,10 +785,7 @@ async fn get_body(
     if response.body.len() > max_bytes {
         return Err(AddonError::TooLarge);
     }
-    Ok(match replace_lone_surrogates(&response.body) {
-        std::borrow::Cow::Borrowed(_) => response.body,
-        std::borrow::Cow::Owned(fixed) => fixed,
-    })
+    Ok(response.body)
 }
 
 /// Replace `\uD800`-`\uDFFF` escapes that are not part of a valid surrogate
@@ -805,14 +838,17 @@ impl StremioAddon {
     /// embeds its secret) and `cached_hint: None`: an addon's `[RD+]`/`⚡`
     /// marker describes *its* debrid account, not Velvet's, and must not make
     /// a stream auto-play eligible. Velvet's own debrid check decides.
+    ///
+    /// `episode` selects episode size semantics (a pack's size is not the
+    /// episode's file size).
     pub(crate) async fn scrape(
         &self,
         transport: &dyn HttpTransport,
         target: &StremioTarget,
+        episode: bool,
     ) -> Result<AddonScrape, AddonError> {
         let body = get_body(transport, self.url.stream_url(target), self.scope, self.timeout, MAX_RESPONSE_BYTES).await?;
         let decoded = decode_streams(&body)?;
-        let episode = target.kind == "series";
         let mut torrents = parse_streams(&self.id, &decoded, episode);
         for stream in &mut torrents {
             stream.direct_url = None;
@@ -873,19 +909,49 @@ pub struct ManifestProbe {
     pub name: Option<String>,
 }
 
+/// A fetched manifest: what probes report and what scrapes route by.
+#[derive(Debug)]
+pub(crate) struct FetchedManifest {
+    pub(crate) probe: ManifestProbe,
+    /// `None` when the manifest has no `resources` array (not a manifest).
+    pub(crate) caps: Option<crate::addon_caps::ManifestCaps>,
+}
+
+impl FetchedManifest {
+    /// A usable addon offers `stream` or `subtitles` (subtitle-only addons
+    /// are valid).
+    pub(crate) fn usable(&self) -> Result<ManifestProbe, AddonError> {
+        match &self.caps {
+            Some(caps) if caps.stream.is_some() || caps.subtitles.is_some() => Ok(self.probe.clone()),
+            _ => Err(AddonError::NotStremioAddon),
+        }
+    }
+}
+
+/// Fetch and decode `<base>/manifest.json` (capped at 1 MiB by the
+/// transport) into its name and capabilities.
+pub(crate) async fn fetch_manifest(
+    transport: &dyn HttpTransport,
+    url: &AddonUrl,
+    scope: NetworkScope,
+) -> Result<FetchedManifest, AddonError> {
+    let body = get_body(transport, url.manifest_url(), scope, MANIFEST_TIMEOUT, MAX_MANIFEST_BYTES).await?;
+    let manifest: WireManifest = serde_json::from_slice(&body).map_err(|_| AddonError::InvalidResponse)?;
+    drop(body);
+    if !manifest.is_object {
+        return Err(AddonError::NotStremioAddon);
+    }
+    Ok(FetchedManifest { probe: ManifestProbe { name: manifest.name.as_deref().and_then(sanitize_label) }, caps: manifest.caps() })
+}
+
 /// Fetch `<base>/manifest.json` and require a Stremio manifest that offers
-/// the `stream` resource.
+/// the `stream` or the `subtitles` resource.
 pub(crate) async fn probe_manifest(
     transport: &dyn HttpTransport,
     url: &AddonUrl,
     scope: NetworkScope,
 ) -> Result<ManifestProbe, AddonError> {
-    let body = get_body(transport, url.manifest_url(), scope, MANIFEST_TIMEOUT, MAX_MANIFEST_BYTES).await?;
-    let manifest: WireManifest = serde_json::from_slice(&body).map_err(|_| AddonError::InvalidResponse)?;
-    if !manifest.is_object || !manifest.offers_streams {
-        return Err(AddonError::NotStremioAddon);
-    }
-    Ok(ManifestProbe { name: manifest.name.as_deref().and_then(sanitize_label) })
+    fetch_manifest(transport, url, scope).await?.usable()
 }
 
 // ---------------------------------------------------------------------------
@@ -928,12 +994,12 @@ pub(crate) fn decode_streams(body: &[u8]) -> Result<WireResponse, AddonError> {
 }
 
 /// Skip whatever value a visitor was handed.
-fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+pub(crate) fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
     while seq.next_element::<IgnoredAny>()?.is_some() {}
     Ok(())
 }
 
-fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+pub(crate) fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
     while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
     Ok(())
 }
@@ -955,9 +1021,10 @@ macro_rules! lenient_visitor {
         }
     };
 }
+pub(crate) use lenient_visitor;
 
 /// A string field: `Some` only for a non-empty JSON string (`get_str`).
-struct LenientStr(Option<String>);
+pub(crate) struct LenientStr(pub(crate) Option<String>);
 
 impl<'de> Deserialize<'de> for LenientStr {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -1210,88 +1277,30 @@ impl<'de> Deserialize<'de> for WireResponse {
     }
 }
 
-/// A manifest: whether it is an object, its `name`, and whether `resources`
-/// lists `"stream"` (as a string or an object with that `name`).
+/// A manifest: whether it is an object, its `name`, the top-level `types` /
+/// `idPrefixes`, and its `resources` (see [`crate::addon_caps`]).
+/// Inheritance is resolved in [`WireManifest::caps`], after the whole object
+/// has been read, because key order is arbitrary. Duplicate keys keep the
+/// last value, like a JSON object.
 #[derive(Default)]
-struct WireManifest {
+pub(crate) struct WireManifest {
     is_object: bool,
     name: Option<String>,
+    /// Any `resources` entry is the stream resource.
     offers_streams: bool,
+    /// Any `resources` entry is the subtitles resource.
+    offers_subtitles: bool,
+    types: Option<Vec<String>>,
+    id_prefixes: Option<crate::addon_caps::Prefixes>,
+    resources: Option<crate::addon_caps::WireResources>,
 }
 
-/// One `resources` entry: `true` when it is the stream resource.
-struct IsStreamResource(bool);
-
-impl<'de> Deserialize<'de> for IsStreamResource {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = bool;
-            lenient_visitor!(bool);
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
-                Ok(v == "stream")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<bool, A::Error> {
-                drain_seq(seq).map(|_| false)
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-                let mut stream = false;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "name" {
-                        stream = map.next_value::<LenientStr>()?.0.as_deref() == Some("stream");
-                    } else {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(stream)
-            }
-        }
-        d.deserialize_any(V).map(IsStreamResource)
-    }
-}
-
-/// `resources`: `true` when any entry is the stream resource.
-struct OffersStreams(bool);
-
-impl<'de> Deserialize<'de> for OffersStreams {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = bool;
-            lenient_visitor!(bool);
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<bool, A::Error> {
-                drain_map(map).map(|_| false)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
-                let mut any = false;
-                while let Some(IsStreamResource(stream)) = seq.next_element()? {
-                    any |= stream;
-                }
-                Ok(any)
-            }
-        }
-        d.deserialize_any(V).map(OffersStreams)
+impl WireManifest {
+    /// Per-resource rules after top-level inheritance; `None` without a
+    /// `resources` array.
+    pub(crate) fn caps(&self) -> Option<crate::addon_caps::ManifestCaps> {
+        let resources = self.resources.as_ref().filter(|_| self.is_object)?;
+        Some(resources.resolve(self.types.as_deref(), self.id_prefixes.as_ref()))
     }
 }
 
@@ -1317,16 +1326,21 @@ impl<'de> Deserialize<'de> for WireManifest {
                 drain_seq(seq).map(|_| WireManifest::default())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<WireManifest, A::Error> {
+                use crate::addon_caps::{MaybeResources, WirePrefixes, WireTypes};
                 let mut out = WireManifest { is_object: true, ..Default::default() };
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "name" => out.name = map.next_value::<LenientStr>()?.0,
-                        "resources" => out.offers_streams = map.next_value::<OffersStreams>()?.0,
+                        "types" => out.types = map.next_value::<WireTypes>()?.0,
+                        "idPrefixes" => out.id_prefixes = map.next_value::<WirePrefixes>()?.0,
+                        "resources" => out.resources = map.next_value::<MaybeResources>()?.0,
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
                     }
                 }
+                out.offers_streams = out.resources.as_ref().is_some_and(|r| r.stream.is_some());
+                out.offers_subtitles = out.resources.as_ref().is_some_and(|r| r.subtitles.is_some());
                 Ok(out)
             }
         }
@@ -1567,10 +1581,29 @@ fn host_key(url: &Url) -> Option<String> {
     url.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase())
 }
 
-/// Url-only streams that can be played through a ticket: an absolute
-/// http(s) link without userinfo, at most [`MAX_LINK_BYTES`] once parsed,
-/// reachable under its [`link_scope`], and with size evidence. A pack size can
-/// distinguish an episode link from a notice without becoming its file size.
+/// An addon-supplied link (playback or subtitle) the host may request later:
+/// an absolute http(s) URL without userinfo, at most `max_bytes` raw and once
+/// parsed, reachable under its [`link_scope`] (plain http only on the addon's
+/// own host and port under a private-network opt-in).
+pub(crate) fn admit_link(base: &AddonUrl, scope: NetworkScope, raw: &str, max_bytes: usize) -> Option<Url> {
+    if raw.len() > max_bytes {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    let scope = link_scope(base, scope, &url);
+    (url.as_str().len() <= max_bytes && link_reachable(&url, scope)).then_some(url)
+}
+
+/// Scheme, userinfo and host checks for a link held to `scope`.
+pub(crate) fn link_reachable(url: &Url, scope: NetworkScope) -> bool {
+    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && scope == NetworkScope::PrivateOptIn);
+    scheme_ok && url.username().is_empty() && url.password().is_none() && check_host(url, scope).is_ok()
+}
+
+/// Url-only streams that can be played through a ticket: an admitted link
+/// ([`admit_link`], at most [`MAX_LINK_BYTES`]) with size evidence. A pack
+/// size can distinguish an episode link from a notice without becoming its
+/// file size.
 pub(crate) fn parse_playback_links(
     provider: &str,
     body: &WireResponse,
@@ -1581,21 +1614,7 @@ pub(crate) fn parse_playback_links(
     body.links
         .iter()
         .filter_map(|s| {
-            let raw_url = s.url.as_deref()?;
-            if raw_url.len() > MAX_LINK_BYTES {
-                return None;
-            }
-            let url = Url::parse(raw_url).ok()?;
-            let scope = link_scope(base, scope, &url);
-            let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && scope == NetworkScope::PrivateOptIn);
-            if url.as_str().len() > MAX_LINK_BYTES
-                || !scheme_ok
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || check_host(&url, scope).is_err()
-            {
-                return None;
-            }
+            let url = admit_link(base, scope, s.url.as_deref()?, MAX_LINK_BYTES)?;
             let (mut raw, has_size_evidence) = describe(provider, s, episode);
             if !has_size_evidence {
                 return None;
@@ -1666,8 +1685,8 @@ pub(crate) fn ticket_from_stream_id(stream_id: &str) -> Option<&str> {
         .then_some(ticket)
 }
 
-/// HMAC-SHA256 (RFC 2104).
-fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
+/// HMAC-SHA256 (RFC 2104), with each part length-prefixed.
+pub(crate) fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut block = [0u8; 64];
     block[..32].copy_from_slice(key);
@@ -1986,7 +2005,7 @@ mod tests {
         assert_eq!(anime_ep, StremioTarget { kind: "series", id: "tt1:1:7".into() });
         assert_eq!(stremio_target(Some("tt1"), MediaKind::Series, None, None), Err(AddonError::NeedsEpisode));
         for bad in [None, Some(""), Some("123"), Some("tt"), Some("tt12/../x"), Some("tt1?x=1"), Some("tt1234567890123")] {
-            assert_eq!(stremio_target(bad, MediaKind::Movie, None, None), Err(AddonError::MissingImdb), "{bad:?}");
+            assert_eq!(stremio_target(bad, MediaKind::Movie, None, None), Err(AddonError::MissingId), "{bad:?}");
         }
     }
 
