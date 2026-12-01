@@ -814,6 +814,51 @@ pub(crate) async fn episode_timeline(
     merge_timeline(intro, ani, input, query.actual_duration_ms)
 }
 
+/// Work-native timeline composer for `GET|POST /api/v1/works/{work_id}/units/{unit}/timeline`.
+/// Runs AniSkip directly via a confirmed MAL alias (zero TMDb required), runs
+/// IntroDB only when a confirmed TMDb coordinate exists, and merges local
+/// chapters + user markers through the exact same ±15s duration guard and
+/// `suppress_up_next` post-credits logic as [`episode_timeline`].
+pub(crate) async fn work_timeline(
+    state: &Arc<BrainState>,
+    mal_coords: Option<(u64, u32)>,
+    tmdb_fallback: Option<(u64, u16, u16)>,
+    query: TimelineQuery,
+    input: TimelineInput,
+) -> EpisodeSegmentsResponse {
+    let deadline = Instant::now() + LOOKUP_TIMEOUT;
+    let (intro, ani) = if state.config.segments_online {
+        tokio::join!(
+            async {
+                match tmdb_fallback {
+                    Some((tmdb_id, s, e)) if tmdb_id > 0 && s > 0 && e > 0 => {
+                        intro_segments(state, tmdb_id, s, e).await
+                    }
+                    _ => EpisodeSegmentsResponse::default(),
+                }
+            },
+            async {
+                let Some(duration) = query.actual_duration_ms else {
+                    return EpisodeSegmentsResponse::default();
+                };
+                let Some((id, episode)) = query.mal_id.zip(query.mal_episode).or(mal_coords) else {
+                    return EpisodeSegmentsResponse::default();
+                };
+                let seconds = (((duration + 2500) / 5000) * 5).max(1);
+                cached_provider(
+                    state,
+                    ProviderQuery::AniSkip(id, episode, seconds),
+                    deadline,
+                )
+                .await
+            }
+        )
+    } else {
+        Default::default()
+    };
+    merge_timeline(intro, ani, input, query.actual_duration_ms)
+}
+
 fn from_work(span: Option<AliasSpan>, unit: u32) -> Option<u32> {
     let Some(span) = span else { return Some(unit) };
     let start = span.ep_start.unwrap_or(1);

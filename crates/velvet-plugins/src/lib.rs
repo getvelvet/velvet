@@ -2707,6 +2707,8 @@ fn media_item_from_wit(item: wit_types::CatalogItem) -> MediaItem {
         palette: AdaptivePalette::default(),
         progress: None,
         up_next: None,
+        work_id: None,
+        airing: None,
     }
 }
 

@@ -1656,6 +1656,52 @@ impl VelvetDb {
             .await?;
         Ok(n > 0)
     }
+
+    /// Top animation studios ordered by anime work count (bounded, index-pinned
+    /// on `idx_entity_edges_dst`). Returns `(entity_id, display_name, work_count)`.
+    pub async fn top_anime_studios(&self, limit: usize) -> Result<Vec<(String, String, u64)>> {
+        let cap = limit.clamp(1, 24);
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .prepare_cached(
+                "SELECT e.dst_id, e.metadata_json, w.domain \
+                 FROM entity_edges AS e INDEXED BY idx_entity_edges_dst \
+                 JOIN works AS w ON w.work_id = CAST(e.src_id AS INTEGER) \
+                 WHERE e.dst_kind = 'studio' AND e.edge_kind = 'produced_by' \
+                   AND e.src_kind = 'work' \
+                 LIMIT 2048",
+            )
+            .await?
+            .query(())
+            .await?;
+        let mut counts: HashMap<String, (String, u64)> = HashMap::new();
+        while let Some(row) = rows.next().await? {
+            if text_of(&row.get_value(2)?).as_deref() != Some("anime") {
+                continue;
+            }
+            let Some(studio_id) = text_of(&row.get_value(0)?) else {
+                continue;
+            };
+            let meta_raw = text_of(&row.get_value(1)?).unwrap_or_default();
+            let name = serde_json::from_str::<serde_json::Value>(&meta_raw)
+                .ok()
+                .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| studio_id.clone());
+            let entry = counts.entry(studio_id).or_insert_with(|| (name.clone(), 0));
+            if entry.0.is_empty() {
+                entry.0 = name;
+            }
+            entry.1 += 1;
+        }
+        let mut out: Vec<(String, String, u64)> = counts
+            .into_iter()
+            .map(|(id, (name, count))| (id, name, count))
+            .collect();
+        out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+        out.truncate(cap);
+        Ok(out)
+    }
 }
 
 /// Replace (or, when empty, delete) one schedule row on `conn`.

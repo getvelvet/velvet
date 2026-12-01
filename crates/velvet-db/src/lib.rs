@@ -2513,6 +2513,8 @@ fn fallback_item_for_progress(progress: &WatchProgress) -> MediaItem {
         palette: Default::default(),
         progress: Some(progress.clone()),
         up_next: None,
+        work_id: None,
+        airing: None,
     }
 }
 
@@ -2836,6 +2838,8 @@ mod tests {
             palette: AdaptivePalette::default(),
             progress: None,
             up_next: None,
+            work_id: None,
+            airing: None,
         };
         db.upsert_catalog_item(&item).await.unwrap();
         assert_eq!(
@@ -3620,6 +3624,8 @@ mod tests {
             palette: AdaptivePalette::default(),
             progress: None,
             up_next: None,
+            work_id: None,
+            airing: None,
         };
         let mut items = vec![
             make("movie:693134", MediaKind::Movie),
@@ -3675,6 +3681,8 @@ mod tests {
             palette,
             progress: None,
             up_next: None,
+            work_id: None,
+            airing: None,
         };
         db.upsert_catalog_item(&hydrated).await.unwrap();
 
@@ -3707,6 +3715,8 @@ mod tests {
             palette: AdaptivePalette::default(),
             progress: None,
             up_next: None,
+            work_id: None,
+            airing: None,
         };
 
         // 1. Batch feed upsert preserves hydrated fields while applying non-empty updates.
@@ -3823,6 +3833,8 @@ mod tests {
             palette: AdaptivePalette::default(),
             progress: None,
             up_next: None,
+            work_id: None,
+            airing: None,
         }
     }
 

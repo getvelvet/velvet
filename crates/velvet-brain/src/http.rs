@@ -124,6 +124,20 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/home", get(home))
         .route("/api/v1/discovery", crate::lenses::discovery_route())
         .route("/api/v1/discovery/lenses", get(crate::lenses::lens_presets))
+        .route("/api/v1/anime/discovery", get(anime_discovery))
+        .route("/api/v1/works/by-media/{media_id}", get(work_by_media))
+        .route("/api/v1/works/{work_id}", get(work_detail))
+        .route("/api/v1/works/{work_id}/units", get(work_units))
+        .route(
+            "/api/v1/works/{work_id}/units/{unit}/timeline",
+            get(work_unit_timeline_get)
+                .post(work_unit_timeline_post)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/api/v1/works/{work_id}/prefs",
+            get(work_prefs_get).post(work_prefs_post),
+        )
         .route("/api/v1/feed/{feed}", get(feed_page))
         .route("/api/v1/series/{tmdb_id}", get(series_detail))
         .route("/api/v1/series/{tmdb_id}/season/{season}", get(season_episodes))
@@ -543,6 +557,128 @@ async fn feed_page(
         .await
         .map(Json)
         .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
+}
+
+async fn anime_discovery(
+    State(state): State<Arc<BrainState>>,
+) -> Json<velvet_proto::anime::AnimeDiscoveryCatalog> {
+    Json(crate::anime::anime_discovery_catalog(&state).await)
+}
+
+async fn work_detail(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(work_id): AxumPath<i64>,
+) -> Result<Json<velvet_proto::anime::WorkDetailResponse>, ApiError> {
+    if work_id <= 0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
+    }
+    crate::anime::fetch_work_detail(&state, work_id)
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))
+}
+
+async fn work_by_media(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(media_id): AxumPath<String>,
+) -> Result<Json<velvet_proto::anime::WorkDetailResponse>, ApiError> {
+    let work_id = crate::anime::resolve_media_to_work_id(&state, &media_id)
+        .await
+        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))?;
+    crate::anime::fetch_work_detail(&state, work_id)
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkUnitsQuery {
+    from: Option<u32>,
+    limit: Option<u32>,
+}
+
+async fn work_units(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(work_id): AxumPath<i64>,
+    Query(q): Query<WorkUnitsQuery>,
+) -> Result<Json<velvet_proto::anime::WorkUnitsResponse>, ApiError> {
+    if work_id <= 0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
+    }
+    crate::anime::fetch_work_units(&state, work_id, q.from.unwrap_or(1), q.limit.unwrap_or(24))
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))
+}
+
+async fn work_unit_timeline_get(
+    State(state): State<Arc<BrainState>>,
+    AxumPath((work_id, unit)): AxumPath<(i64, u32)>,
+    Query(query): Query<crate::segments::TimelineQuery>,
+) -> impl IntoResponse {
+    work_unit_timeline_response(state, work_id, unit, query, Default::default()).await
+}
+
+async fn work_unit_timeline_post(
+    State(state): State<Arc<BrainState>>,
+    AxumPath((work_id, unit)): AxumPath<(i64, u32)>,
+    Query(query): Query<crate::segments::TimelineQuery>,
+    Json(input): Json<velvet_proto::timeline::TimelineInput>,
+) -> impl IntoResponse {
+    work_unit_timeline_response(state, work_id, unit, query, input).await
+}
+
+async fn work_unit_timeline_response(
+    state: Arc<BrainState>,
+    work_id: i64,
+    unit: u32,
+    query: crate::segments::TimelineQuery,
+    input: velvet_proto::timeline::TimelineInput,
+) -> impl IntoResponse {
+    let response = if work_id > 0 && unit > 0 && query.valid() && crate::segments::valid_input(&input) {
+        match crate::anime::fetch_work_unit_timeline(&state, work_id, unit, query, input).await {
+            Ok(seg) => Json(seg).into_response(),
+            Err(err) => api_error(StatusCode::NOT_FOUND, err).into_response(),
+        }
+    } else {
+        api_error(StatusCode::BAD_REQUEST, "invalid work timeline coordinates or input").into_response()
+    };
+    ([(header::CACHE_CONTROL, "private, no-store")], response)
+}
+
+async fn work_prefs_get(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(work_id): AxumPath<i64>,
+) -> Result<Json<velvet_proto::anime::WorkPrefsResponse>, ApiError> {
+    if work_id <= 0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
+    }
+    let spine = state
+        .db
+        .franchise_spine(work_id)
+        .await
+        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))?;
+    let root_id = spine
+        .entries
+        .first()
+        .map(|e| e.work.work_id)
+        .unwrap_or(work_id);
+    let audio_mode = crate::anime::get_work_audio_mode(&state, root_id).await;
+    Ok(Json(velvet_proto::anime::WorkPrefsResponse { work_id, audio_mode }))
+}
+
+async fn work_prefs_post(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(work_id): AxumPath<i64>,
+    Json(req): Json<velvet_proto::anime::WorkPrefsRequest>,
+) -> Result<Json<velvet_proto::anime::WorkPrefsResponse>, ApiError> {
+    if work_id <= 0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
+    }
+    crate::anime::set_work_audio_mode(&state, work_id, &req.audio_mode)
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::BAD_REQUEST, err))
 }
 
 async fn series_detail(

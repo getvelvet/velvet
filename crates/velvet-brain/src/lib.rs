@@ -1,3 +1,4 @@
+pub mod anime;
 pub mod cli;
 pub mod config;
 pub mod demo;
@@ -3016,6 +3017,8 @@ mod tests {
             palette: AdaptivePalette::default(),
             progress: None,
             up_next: None,
+            work_id: None,
+            airing: None,
         }
     }
 

@@ -1,3 +1,4 @@
+pub mod anime;
 pub mod pins;
 pub mod timeline;
 
@@ -176,6 +177,12 @@ pub struct MediaItem {
     pub progress: Option<WatchProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub up_next: Option<UpNextRef>,
+    /// Canonical Foundation 1 work id when this card maps directly to a work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<i64>,
+    /// Seasonal / broadcast airing metadata for Anime cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub airing: Option<anime::AnimeAiringInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

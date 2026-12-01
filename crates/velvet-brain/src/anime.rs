@@ -1,0 +1,1262 @@
+//! First-Class Anime Brain engine built on top of Foundations 1–3:
+//!
+//! - AniList WIT v2 evidence ingestion (rate-limited, single-flight, zero API key)
+//! - Relation-graph hydration (`ids:...` batching + edge replay into `franchise_spine`)
+//! - Dynamic Anime discovery catalog (`This Season`, real `Genres`, `Studios`, `Lists`)
+//! - Lens-backed `lens:*` feeds with materialized artwork, palettes, and airing metadata
+//! - Franchise Spine & Work-Native detail / units / timeline / audio-mode prefs APIs
+//!   with unaired-episode clamping and Latin-safe TV display titles.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use chrono::{Datelike, Utc};
+use velvet_db::{NextUnitPolicy, Resolution};
+use velvet_proto::anime::{
+    AnimeAiringInfo, AnimeDiscoveryCatalog, FranchiseSpineEntry, WorkDetailResponse, WorkNextUp,
+    WorkPrefsResponse, WorkUnitItem, WorkUnitsResponse,
+};
+use velvet_proto::lenses::{
+    AnimeSeason, EvidenceIds, LensItem, LensParams, LensPreset, LensSort, WorkSchedule,
+};
+use velvet_proto::works::{
+    AliasState, EdgeKind, EntityKind, TitleKind, UnitKind, WatchCut, WorkRecord, WorkStatus,
+};
+use velvet_proto::{
+    AdaptivePalette, DiscoveryCategory, ExternalIds, FeedPageResponse, MediaItem, MediaKind,
+};
+
+use crate::BrainState;
+
+/// Rolling rate-limit budget for public AniList GraphQL calls (paced below
+/// AniList's degraded 30/min threshold, honoring explicit `Retry-After`).
+const ANILIST_MAX_PER_MIN: usize = 24;
+const LENS_WARM_TTL_SECS: u64 = 3 * 3600;
+const AIRING_WARM_TTL_SECS: u64 = 45 * 60;
+const WORK_HYDRATE_TTL_SECS: u64 = 12 * 3600;
+const HOUSEHOLD_VIEWER: &str = "household";
+
+struct AniListLimiter {
+    starts: VecDeque<Instant>,
+    paused_until: Option<Instant>,
+}
+
+impl AniListLimiter {
+    fn new() -> Self {
+        Self {
+            starts: VecDeque::new(),
+            paused_until: None,
+        }
+    }
+
+    fn try_acquire(&mut self, now: Instant) -> bool {
+        if let Some(until) = self.paused_until
+            && now < until
+        {
+            return false;
+        }
+        let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        while self.starts.front().is_some_and(|&t| t < cutoff) {
+            self.starts.pop_front();
+        }
+        if self.starts.len() >= ANILIST_MAX_PER_MIN {
+            return false;
+        }
+        self.starts.push_back(now);
+        true
+    }
+
+    fn pause_for(&mut self, now: Instant, duration: Duration) {
+        let until = now + duration;
+        self.paused_until = Some(self.paused_until.map_or(until, |prev| prev.max(until)));
+    }
+}
+
+fn anilist_limiter() -> &'static Mutex<AniListLimiter> {
+    static LIMITER: OnceLock<Mutex<AniListLimiter>> = OnceLock::new();
+    LIMITER.get_or_init(|| Mutex::new(AniListLimiter::new()))
+}
+
+fn acquire_anilist_slot() -> bool {
+    anilist_limiter()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .try_acquire(Instant::now())
+}
+
+fn note_anilist_rate_limit(retry_after: Option<Duration>) {
+    let wait = retry_after.unwrap_or(Duration::from_secs(60));
+    anilist_limiter()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pause_for(Instant::now(), wait);
+}
+
+/// Current Japanese anime broadcast season and year from the UTC clock.
+pub fn current_anime_season() -> (AnimeSeason, u16) {
+    let now = Utc::now();
+    let year = u16::try_from(now.year()).unwrap_or(2026);
+    let season = match now.month() {
+        1..=3 => AnimeSeason::Winter,
+        4..=6 => AnimeSeason::Spring,
+        7..=9 => AnimeSeason::Summer,
+        _ => AnimeSeason::Fall,
+    };
+    (season, year)
+}
+
+fn prev_season(season: AnimeSeason, year: u16) -> (AnimeSeason, u16) {
+    match season {
+        AnimeSeason::Winter => (AnimeSeason::Fall, year.saturating_sub(1)),
+        AnimeSeason::Spring => (AnimeSeason::Winter, year),
+        AnimeSeason::Summer => (AnimeSeason::Spring, year),
+        AnimeSeason::Fall => (AnimeSeason::Summer, year),
+    }
+}
+
+fn next_season(season: AnimeSeason, year: u16) -> (AnimeSeason, u16) {
+    match season {
+        AnimeSeason::Winter => (AnimeSeason::Spring, year),
+        AnimeSeason::Spring => (AnimeSeason::Summer, year),
+        AnimeSeason::Summer => (AnimeSeason::Fall, year),
+        AnimeSeason::Fall => (AnimeSeason::Winter, year.saturating_add(1)),
+    }
+}
+
+fn season_label(season: AnimeSeason) -> &'static str {
+    match season {
+        AnimeSeason::Winter => "Winter",
+        AnimeSeason::Spring => "Spring",
+        AnimeSeason::Summer => "Summer",
+        AnimeSeason::Fall => "Fall",
+    }
+}
+
+fn season_slug(season: AnimeSeason) -> &'static str {
+    match season {
+        AnimeSeason::Winter => "winter",
+        AnimeSeason::Spring => "spring",
+        AnimeSeason::Summer => "summer",
+        AnimeSeason::Fall => "fall",
+    }
+}
+
+/// Latin-safe display title helper: Velvet's TV font atlas covers Basic Latin
+/// + Latin-1 + Latin Extended-A (`U+0020..=U+017F`). Prefer English, then
+/// Romaji, then any Latin-displayable title, falling back to `canonical_title`.
+pub fn is_latin_atlas_safe(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii() || ('\u{00A0}'..='\u{017F}').contains(&c) || matches!(c, '–' | '—' | '‘' | '’' | '“' | '”' | '…' | '·'))
+}
+
+pub async fn latin_display_title(state: &BrainState, work: &WorkRecord) -> String {
+    if let Ok(titles) = state.db.work_titles(work.work_id).await {
+        for wanted in [TitleKind::En, TitleKind::Romaji, TitleKind::Alt, TitleKind::Synonym] {
+            if let Some(found) = titles
+                .iter()
+                .find(|t| t.title_kind == wanted && is_latin_atlas_safe(&t.title))
+            {
+                return found.title.clone();
+            }
+        }
+    }
+    work.canonical_title.clone()
+}
+
+/// Normalize a requested room audio mode string (`original`, `sub`, `dub`, `dual`).
+pub fn normalize_audio_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sub" | "subbed" => Some("sub"),
+        "dub" | "dubbed" => Some("dub"),
+        "dual" | "dual_preferred" | "dual-preferred" => Some("dual"),
+        "original" => Some("original"),
+        _ => None,
+    }
+}
+
+/// Import up to `max_pages` of one AniList `read-lens` into Foundation 1/3B.
+/// Respects the paced AniList rate limiter and single-flight job lock.
+pub async fn import_anilist_lens(
+    state: &Arc<BrainState>,
+    lens: &str,
+    max_pages: usize,
+    ttl_secs: u64,
+) -> usize {
+    if !state
+        .plugins
+        .evidence_provider_ids()
+        .iter()
+        .any(|id| id == "anilist")
+    {
+        return 0;
+    }
+    let stamp_key = format!("anime:lens_warm:{lens}");
+    if let Ok(Some((_, updated_at))) = state.db.kv_get_with_updated_at(&stamp_key).await
+        && velvet_db::is_fresh(updated_at, Utc::now(), ttl_secs)
+    {
+        return 0;
+    }
+    if !state.try_begin_job(&stamp_key) {
+        return 0;
+    }
+    let mut imported = 0usize;
+    let mut cursor: Option<String> = None;
+    for _ in 0..max_pages.clamp(1, 3) {
+        if !acquire_anilist_slot() {
+            break;
+        }
+        let op = velvet_plugins::EvidenceOp::ReadLens {
+            lens: lens.to_string(),
+        };
+        let req = velvet_plugins::EvidencePageRequest {
+            cursor: cursor.clone(),
+            ..Default::default()
+        };
+        let (res, _meter) = state.plugins.evidence("anilist", &op, &req).await;
+        match res {
+            Ok(page) => {
+                if !page.works.is_empty()
+                    && let Ok(report) = crate::lenses::import_evidence_page(
+                        state,
+                        "anilist",
+                        &page.works,
+                        &page.credits,
+                        &page.relations,
+                    )
+                    .await
+                {
+                    imported += usize::try_from(report.created + report.updated).unwrap_or(0);
+                }
+                if page.has_more && page.next_cursor.is_some() {
+                    cursor = page.next_cursor;
+                } else {
+                    break;
+                }
+            }
+            Err(velvet_plugins::EvidenceFailure::RateLimited { retry_after }) => {
+                note_anilist_rate_limit(retry_after);
+                break;
+            }
+            Err(err) => {
+                tracing::debug!(lens, error = %err, "anilist lens import skipped");
+                break;
+            }
+        }
+    }
+    if imported > 0 {
+        let _ = state.db.kv_set(&stamp_key, &imported.to_string()).await;
+    }
+    state.end_job(&stamp_key);
+    imported
+}
+
+/// Hydrate one AniList work + its immediate anime relation targets + studio/staff
+/// credits into Foundation 1 (`works`, `entity_edges`, `work_tags`, `work_schedule`).
+pub async fn hydrate_anilist_work(state: &Arc<BrainState>, anilist_id: u64) -> Option<i64> {
+    if anilist_id == 0 {
+        return None;
+    }
+    let existing = match state
+        .db
+        .resolve_work("anilist", "anime", &anilist_id.to_string(), None)
+        .await
+    {
+        Ok(Resolution::Resolved(r)) => Some(r.work_id),
+        _ => None,
+    };
+    let stamp_key = format!("anime:work_hydrated:{anilist_id}");
+    if let Some(wid) = existing
+        && let Ok(Some((_, updated_at))) = state.db.kv_get_with_updated_at(&stamp_key).await
+        && velvet_db::is_fresh(updated_at, Utc::now(), WORK_HYDRATE_TTL_SECS)
+    {
+        return Some(wid);
+    }
+    if !state
+        .plugins
+        .evidence_provider_ids()
+        .iter()
+        .any(|id| id == "anilist")
+    {
+        return existing;
+    }
+    if !state.try_begin_job(&stamp_key) {
+        return existing;
+    }
+
+    let ids = EvidenceIds {
+        anilist: Some(anilist_id),
+        ..Default::default()
+    };
+
+    // 1. Lookup the work itself (includes overview, tags, schedule).
+    if acquire_anilist_slot() {
+        let op = velvet_plugins::EvidenceOp::Lookup {
+            ids: ids.clone(),
+            kind: Some(MediaKind::Anime),
+        };
+        let (res, _) = state
+            .plugins
+            .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
+            .await;
+        match res {
+            Ok(page) => {
+                let _ = crate::lenses::import_evidence_page(
+                    state,
+                    "anilist",
+                    &page.works,
+                    &page.credits,
+                    &page.relations,
+                )
+                .await;
+            }
+            Err(velvet_plugins::EvidenceFailure::RateLimited { retry_after }) => {
+                note_anilist_rate_limit(retry_after);
+            }
+            Err(err) => {
+                tracing::debug!(anilist_id, error = %err, "anilist work lookup failed");
+            }
+        }
+    }
+
+    // 2. Fetch relations, batch-hydrate missing target works via `ids:...`,
+    //    then replay relations so `franchise_spine` has both endpoints!
+    if acquire_anilist_slot() {
+        let op = velvet_plugins::EvidenceOp::Relations {
+            ids: ids.clone(),
+            kind: Some(MediaKind::Anime),
+        };
+        let (res, _) = state
+            .plugins
+            .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
+            .await;
+        if let Ok(rel_page) = res
+            && !rel_page.relations.is_empty()
+        {
+            let mut missing: Vec<u64> = Vec::new();
+            for rel in &rel_page.relations {
+                if rel.target.primary.namespace == "anilist"
+                    && let Ok(tid) = rel.target.primary.id.parse::<u64>()
+                    && tid > 0
+                    && tid != anilist_id
+                    && !missing.contains(&tid)
+                {
+                    let known = matches!(
+                        state
+                            .db
+                            .resolve_work("anilist", "anime", &tid.to_string(), None)
+                            .await,
+                        Ok(Resolution::Resolved(_))
+                    );
+                    if !known {
+                        missing.push(tid);
+                    }
+                }
+            }
+            missing.sort_unstable();
+            missing.truncate(10);
+            for chunk in missing.chunks(5) {
+                if !acquire_anilist_slot() {
+                    break;
+                }
+                let id_list: Vec<String> = chunk.iter().map(u64::to_string).collect();
+                let lens = format!("ids:{}", id_list.join(":"));
+                let hop = velvet_plugins::EvidenceOp::ReadLens { lens };
+                let (hres, _) = state
+                    .plugins
+                    .evidence(
+                        "anilist",
+                        &hop,
+                        &velvet_plugins::EvidencePageRequest::default(),
+                    )
+                    .await;
+                if let Ok(hpage) = hres {
+                    let _ = crate::lenses::import_evidence_page(
+                        state,
+                        "anilist",
+                        &hpage.works,
+                        &[],
+                        &[],
+                    )
+                    .await;
+                }
+            }
+            let _ = crate::lenses::import_evidence_page(
+                state,
+                "anilist",
+                &[],
+                &[],
+                &rel_page.relations,
+            )
+            .await;
+        }
+    }
+
+    // 3. Fetch studio + staff credits (populates `produced_by` for Studios tab).
+    if acquire_anilist_slot() {
+        let op = velvet_plugins::EvidenceOp::Credits {
+            ids,
+            kind: Some(MediaKind::Anime),
+        };
+        let (res, _) = state
+            .plugins
+            .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
+            .await;
+        if let Ok(cred_page) = res
+            && !cred_page.credits.is_empty()
+        {
+            let _ = crate::lenses::import_evidence_page(
+                state,
+                "anilist",
+                &[],
+                &cred_page.credits,
+                &[],
+            )
+            .await;
+        }
+    }
+
+    let _ = state.db.kv_set(&stamp_key, "1").await;
+    state.end_job(&stamp_key);
+
+    match state
+        .db
+        .resolve_work("anilist", "anime", &anilist_id.to_string(), None)
+        .await
+    {
+        Ok(Resolution::Resolved(r)) => Some(r.work_id),
+        _ => existing,
+    }
+}
+
+/// Build the dynamic Anime discovery catalog (`GET /api/v1/anime/discovery`).
+/// Leaves legacy `GET /api/v1/discovery` (no query string) byte-identical.
+pub async fn anime_discovery_catalog(state: &Arc<BrainState>) -> AnimeDiscoveryCatalog {
+    let (cur_season, cur_year) = current_anime_season();
+    let (p1_s, p1_y) = prev_season(cur_season, cur_year);
+    let (p2_s, p2_y) = prev_season(p1_s, p1_y);
+    let (p3_s, p3_y) = prev_season(p2_s, p2_y);
+    let (next_s, next_y) = next_season(cur_season, cur_year);
+
+    let mut cats: Vec<DiscoveryCategory> = vec![
+        // This Season (group = "season")
+        cat("lens:on_air", "On Air", "season", "anime"),
+        cat(
+            &format!("lens:season:{cur_year}:{}", season_slug(cur_season)),
+            &format!("{} {cur_year}", season_label(cur_season)),
+            "season",
+            "anime",
+        ),
+        cat(
+            &format!("lens:season:{p1_y}:{}", season_slug(p1_s)),
+            &format!("{} {p1_y}", season_label(p1_s)),
+            "season",
+            "anime",
+        ),
+        cat(
+            &format!("lens:season:{p2_y}:{}", season_slug(p2_s)),
+            &format!("{} {p2_y}", season_label(p2_s)),
+            "season",
+            "anime",
+        ),
+        cat(
+            &format!("lens:season:{p3_y}:{}", season_slug(p3_s)),
+            &format!("{} {p3_y}", season_label(p3_s)),
+            "season",
+            "anime",
+        ),
+        cat(
+            &format!("lens:season:{next_y}:{}", season_slug(next_s)),
+            &format!("Coming in {}", season_label(next_s)),
+            "season",
+            "anime",
+        ),
+        // Real Anime Genres & Demographics (group = "genre")
+        cat("lens:tag:shounen", "Sh\u{014d}nen", "genre", "anime"),
+        cat("lens:tag:seinen", "Seinen", "genre", "anime"),
+        cat("lens:tag:shoujo", "Sh\u{014d}jo", "genre", "anime"),
+        cat("lens:tag:isekai", "Isekai", "genre", "anime"),
+        cat("lens:tag:mecha", "Mecha", "genre", "anime"),
+        cat("lens:tag:slice-of-life", "Slice of Life", "genre", "anime"),
+        cat("lens:tag:sports", "Sports", "genre", "anime"),
+        cat("lens:tag:romance", "Romance", "genre", "anime"),
+        cat("lens:tag:psychological", "Psychological", "genre", "anime"),
+        cat("lens:tag:music", "Music", "genre", "anime"),
+    ];
+
+    // Studios (group = "studio"): dynamically populated from imported `produced_by` edges.
+    if let Ok(studios) = state.db.top_anime_studios(12).await {
+        for (entity_id, name, _count) in studios {
+            if is_latin_atlas_safe(&name) {
+                cats.push(cat(
+                    &format!("lens:studio:{entity_id}"),
+                    &name,
+                    "studio",
+                    "anime",
+                ));
+            }
+        }
+    }
+
+    // Lists (group = "list")
+    cats.extend([
+        cat("lens:films", "Films", "list", "anime"),
+        cat("lens:ova", "OVAs & Specials", "list", "anime"),
+        cat("lens:short_runs", "Short Runs", "list", "anime"),
+        cat("trending_anime", "Trending", "list", "anime"),
+        cat("popular_anime", "All-Time Popular", "list", "anime"),
+    ]);
+
+    AnimeDiscoveryCatalog { categories: cats }
+}
+
+fn cat(id: &str, label: &str, group: &str, section: &str) -> DiscoveryCategory {
+    DiscoveryCategory {
+        id: id.into(),
+        label: label.into(),
+        group: group.into(),
+        section: section.into(),
+    }
+}
+
+/// Translate a `lens:*` feed key into `(title, LensParams, optional AniList warm lens)`.
+fn resolve_lens_feed(feed: &str) -> Option<(String, LensParams, Option<String>)> {
+    let spec = feed.strip_prefix("lens:")?;
+    if spec == "on_air" {
+        return Some((
+            "On Air".into(),
+            LensParams {
+                preset: Some(LensPreset::CurrentlyAiring.as_str().into()),
+                limit: Some(24),
+                ..Default::default()
+            },
+            Some("airing".into()),
+        ));
+    }
+    if spec == "films" {
+        return Some((
+            "Films".into(),
+            LensParams {
+                preset: Some(LensPreset::AnimeFilms.as_str().into()),
+                limit: Some(24),
+                ..Default::default()
+            },
+            Some("films".into()),
+        ));
+    }
+    if spec == "ova" {
+        return Some((
+            "OVAs & Specials".into(),
+            LensParams {
+                preset: Some(LensPreset::AnimeOvaOna.as_str().into()),
+                limit: Some(24),
+                ..Default::default()
+            },
+            Some("ova".into()),
+        ));
+    }
+    if spec == "short_runs" {
+        return Some((
+            "Short Runs".into(),
+            LensParams {
+                domain: Some(vec!["anime".into()]),
+                formats: Some(vec!["cour".into()]),
+                airing_status: Some("finished".into()),
+                max_episodes: Some(13),
+                sort: Some(LensSort::YearDesc.as_str().into()),
+                limit: Some(24),
+                ..Default::default()
+            },
+            Some("popular".into()),
+        ));
+    }
+    if let Some(rest) = spec.strip_prefix("season:") {
+        let (year_str, season_str) = rest.split_once(':')?;
+        let year = year_str.parse::<u16>().ok()?;
+        let season = AnimeSeason::parse(season_str)?;
+        return Some((
+            format!("{} {year}", season_label(season)),
+            LensParams {
+                preset: Some(LensPreset::SeasonalAnime.as_str().into()),
+                season: Some(season.as_str().into()),
+                season_year: Some(i64::from(year)),
+                limit: Some(24),
+                ..Default::default()
+            },
+            Some(format!("seasonal:{year}:{}", season_slug(season))),
+        ));
+    }
+    if let Some(slug) = spec.strip_prefix("tag:") {
+        let slug = slug.trim().to_ascii_lowercase();
+        if slug.is_empty() || slug.len() > 64 {
+            return None;
+        }
+        let warm = match slug.as_str() {
+            "action" | "adventure" | "comedy" | "drama" | "fantasy" | "horror" | "mecha"
+            | "music" | "mystery" | "psychological" | "romance" | "sci-fi"
+            | "slice-of-life" | "sports" | "supernatural" | "thriller" => {
+                format!("genre:{slug}")
+            }
+            _ => format!("tag:{slug}"),
+        };
+        let label = match slug.as_str() {
+            "shounen" => "Sh\u{014d}nen".to_string(),
+            "shoujo" => "Sh\u{014d}jo".to_string(),
+            "slice-of-life" => "Slice of Life".to_string(),
+            "sci-fi" => "Sci-Fi".to_string(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+                    None => other.to_string(),
+                }
+            }
+        };
+        return Some((
+            label,
+            LensParams {
+                domain: Some(vec!["anime".into()]),
+                tags_any: Some(vec![slug]),
+                min_tag_rank: Some(60),
+                sort: Some(LensSort::Relevance.as_str().into()),
+                limit: Some(24),
+                ..Default::default()
+            },
+            Some(warm),
+        ));
+    }
+    if let Some(studio_id) = spec.strip_prefix("studio:") {
+        let studio_id = studio_id.trim();
+        if studio_id.is_empty() || studio_id.len() > 256 {
+            return None;
+        }
+        return Some((
+            studio_id.to_string(),
+            LensParams {
+                domain: Some(vec!["anime".into()]),
+                studio_id: Some(studio_id.to_string()),
+                sort: Some(LensSort::YearDesc.as_str().into()),
+                limit: Some(24),
+                ..Default::default()
+            },
+            None,
+        ));
+    }
+    None
+}
+
+async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> MediaItem {
+    let aliases = state
+        .db
+        .get_aliases_for_work(item.work_id)
+        .await
+        .unwrap_or_default();
+    let anilist_id = aliases
+        .iter()
+        .find(|a| a.namespace == "anilist" && a.state == AliasState::Confirmed)
+        .and_then(|a| a.external_id.parse::<u64>().ok());
+    let tmdb_id = aliases
+        .iter()
+        .find(|a| a.namespace == "tmdb" && a.state == AliasState::Confirmed && a.span.is_none())
+        .and_then(|a| a.external_id.parse::<u64>().ok());
+    let imdb_id = aliases
+        .iter()
+        .find(|a| a.namespace == "imdb" && a.state == AliasState::Confirmed && a.span.is_none())
+        .map(|a| a.external_id.clone());
+
+    let id = item
+        .media_id
+        .clone()
+        .or_else(|| anilist_id.map(|al| format!("al:{al}")))
+        .unwrap_or_else(|| format!("work:{}", item.work_id));
+
+    let kind = if item.kind == EntityKind::Movie && item.domain != velvet_proto::WorkDomain::Anime {
+        MediaKind::Movie
+    } else if item.domain == velvet_proto::WorkDomain::Anime {
+        MediaKind::Anime
+    } else {
+        MediaKind::Series
+    };
+
+    let work_rec = state.db.get_work(item.work_id).await.ok().flatten();
+    let title = match &work_rec {
+        Some(w) => latin_display_title(state, w).await,
+        None => item.title.clone(),
+    };
+    let overview = work_rec
+        .as_ref()
+        .and_then(|w| w.overview.clone())
+        .unwrap_or_default();
+    let backdrop = item.backdrop_url.clone().or_else(|| item.poster_url.clone());
+
+    let airing = Some(AnimeAiringInfo {
+        next_episode: item.next_episode,
+        next_airing_at: item.next_airing_at.and_then(|t| u64::try_from(t).ok()),
+        episode_count: item.episode_count,
+        status: item.status,
+        season: item.season,
+        season_year: item.season_year,
+    });
+
+    MediaItem {
+        id,
+        ids: ExternalIds {
+            tmdb: tmdb_id,
+            imdb: imdb_id,
+            trakt: None,
+        },
+        kind,
+        title,
+        year: item.year,
+        premiered: None,
+        overview,
+        rating: None,
+        mdblist_score: None,
+        runtime_mins: item.runtime_mins,
+        certification: None,
+        director: None,
+        genres: item.tags.iter().map(|t| t.name.clone()).collect(),
+        poster_path: item.poster_url.clone(),
+        landscape_path: backdrop.clone(),
+        backdrop_path: backdrop,
+        clearlogo_path: None,
+        trailer_youtube_key: None,
+        original_language: Some("ja".into()),
+        palette: AdaptivePalette::default(),
+        progress: None,
+        up_next: None,
+        work_id: Some(item.work_id),
+        airing,
+    }
+}
+
+/// Execute a `lens:*` discovery feed page (`GET /api/v1/feed/lens:...`),
+/// warming the local Turso works graph from AniList on cold miss and
+/// materializing artwork + palettes for the TV.
+pub async fn fetch_lens_feed(
+    state: &Arc<BrainState>,
+    feed: &str,
+    page: u32,
+) -> Result<FeedPageResponse> {
+    let page = page.max(1);
+    let (title, mut params, warm_lens) =
+        resolve_lens_feed(feed).ok_or_else(|| anyhow!("unknown lens feed '{feed}'"))?;
+
+    let mut result = state.db.discover_params(&params, Utc::now()).await?;
+    if page == 1
+        && result.items.is_empty()
+        && let Some(ref al_lens) = warm_lens
+    {
+        let ttl = if al_lens == "airing" {
+            AIRING_WARM_TTL_SECS
+        } else {
+            LENS_WARM_TTL_SECS
+        };
+        if import_anilist_lens(state, al_lens, 1, ttl).await > 0 {
+            result = state.db.discover_params(&params, Utc::now()).await?;
+        }
+    }
+
+    // Walk cursor forward for pages > 1 (bounded to <= 5 pages for TV scroll).
+    for _ in 1..page.min(5) {
+        let Some(cursor) = result.next_cursor.clone() else {
+            result.items.clear();
+            result.has_more = false;
+            break;
+        };
+        params.cursor = Some(cursor);
+        result = state.db.discover_params(&params, Utc::now()).await?;
+    }
+
+    let mut raw_items = Vec::with_capacity(result.items.len());
+    for li in &result.items {
+        raw_items.push(lens_item_to_media_item(state, li).await);
+    }
+    let mut items = state.materialize_catalog_items(raw_items).await;
+    let _ = state.db.attach_latest_progress(&mut items).await;
+
+    Ok(FeedPageResponse {
+        feed: feed.to_string(),
+        title,
+        section: "anime".into(),
+        page,
+        has_more: result.has_more,
+        items,
+    })
+}
+
+/// Resolve a `media_id` (`work:<id>`, `al:<id>`, or legacy `anime:<tmdb>`/`series:<tmdb>`)
+/// to its canonical Foundation 1 `work_id`, cold-hydrating via AniList for `al:<id>`.
+pub async fn resolve_media_to_work_id(state: &Arc<BrainState>, media_id: &str) -> Result<i64> {
+    if let Some(wid) = crate::parse_work_id(media_id) {
+        if state.db.get_work(wid).await?.is_some() {
+            return Ok(wid);
+        }
+        return Err(anyhow!("work {wid} not found"));
+    }
+    if let Some(al_id) = crate::parse_anilist_id(media_id) {
+        if let Some(wid) = hydrate_anilist_work(state, al_id).await {
+            return Ok(wid);
+        }
+        return Err(anyhow!("anilist work {al_id} could not be resolved"));
+    }
+    if let Some(tmdb_id) = crate::parse_tmdb_id(media_id) {
+        let kind = if media_id.starts_with("movie:") {
+            "movie"
+        } else {
+            "tv"
+        };
+        if let Resolution::Resolved(r) = state
+            .db
+            .resolve_work("tmdb", kind, &tmdb_id.to_string(), None)
+            .await?
+        {
+            return Ok(r.work_id);
+        }
+    }
+    Err(anyhow!("no canonical work mapped for '{media_id}'"))
+}
+
+fn work_pref_key(root_work_id: i64) -> String {
+    format!("anime:pref:work:{root_work_id}")
+}
+
+pub async fn get_work_audio_mode(state: &BrainState, root_work_id: i64) -> String {
+    state
+        .db
+        .kv_get(&work_pref_key(root_work_id))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| normalize_audio_mode(&v).map(str::to_string))
+        .unwrap_or_else(|| "sub".to_string())
+}
+
+pub async fn set_work_audio_mode(
+    state: &BrainState,
+    work_id: i64,
+    raw_mode: &str,
+) -> Result<WorkPrefsResponse> {
+    let mode = normalize_audio_mode(raw_mode)
+        .ok_or_else(|| anyhow!("invalid audio_mode '{raw_mode}'; expected original|sub|dub|dual"))?;
+    let spine = state.db.franchise_spine(work_id).await?;
+    let root_id = spine
+        .entries
+        .first()
+        .map(|e| e.work.work_id)
+        .unwrap_or(work_id);
+    state.db.kv_set(&work_pref_key(root_id), mode).await?;
+    Ok(WorkPrefsResponse {
+        work_id,
+        audio_mode: mode.to_string(),
+    })
+}
+
+fn max_aired_episode(work: &WorkRecord, schedule: Option<&WorkSchedule>) -> Option<u32> {
+    if work.status == Some(WorkStatus::Releasing)
+        && let Some(next_ep) = schedule.and_then(|s| s.next_episode)
+        && next_ep > 1
+    {
+        return Some(next_ep - 1);
+    }
+    work.episode_count
+}
+
+fn build_units_slice(
+    work: &WorkRecord,
+    schedule: Option<&WorkSchedule>,
+    from: u32,
+    limit: u32,
+) -> (Vec<WorkUnitItem>, u32) {
+    let is_single = matches!(
+        work.entity_kind,
+        EntityKind::Movie | EntityKind::Special
+    ) && work.episode_count.unwrap_or(1) <= 1;
+
+    if is_single {
+        let unit = WorkUnitItem {
+            work_id: work.work_id,
+            unit_kind: if work.entity_kind == EntityKind::Movie {
+                UnitKind::Film
+            } else {
+                UnitKind::Special
+            },
+            unit: 1,
+            title: work.canonical_title.clone(),
+            overview: work.overview.clone().unwrap_or_default(),
+            air_date: work.year.map(|y| y.to_string()),
+            runtime_mins: work.runtime_mins,
+            still_path: work.backdrop_url.clone(),
+            is_aired: work.status != Some(WorkStatus::Upcoming),
+            progress: None,
+        };
+        return (vec![unit], 1);
+    }
+
+    let total = work
+        .episode_count
+        .or_else(|| schedule.and_then(|s| s.next_episode))
+        .unwrap_or(12)
+        .clamp(1, 5000);
+    let aired_cap = max_aired_episode(work, schedule).unwrap_or(total);
+    let start = from.max(1).min(total);
+    let end = start.saturating_add(limit.clamp(1, 100)).saturating_sub(1).min(total);
+    let unit_kind = if work.entity_kind == EntityKind::Special {
+        UnitKind::Special
+    } else {
+        UnitKind::Episode
+    };
+    let mut out = Vec::with_capacity((end - start + 1) as usize);
+    for ep in start..=end {
+        out.push(WorkUnitItem {
+            work_id: work.work_id,
+            unit_kind,
+            unit: ep,
+            title: format!("Episode {ep}"),
+            overview: String::new(),
+            air_date: None,
+            runtime_mins: work.runtime_mins,
+            // No still path for pure AniList Day-0 episodes → TV renders typographic numeral slate.
+            still_path: None,
+            is_aired: ep <= aired_cap && work.status != Some(WorkStatus::Upcoming),
+            progress: None,
+        });
+    }
+    (out, total)
+}
+
+/// Build the full Franchise Spine detail response for `GET /api/v1/works/{work_id}`.
+pub async fn fetch_work_detail(
+    state: &Arc<BrainState>,
+    work_id: i64,
+) -> Result<WorkDetailResponse> {
+    let work = state
+        .db
+        .get_work(work_id)
+        .await?
+        .ok_or_else(|| anyhow!("work {work_id} not found"))?;
+    let aliases = state.db.get_aliases_for_work(work_id).await?;
+    let anilist_id = aliases
+        .iter()
+        .find(|a| a.namespace == "anilist" && a.state == AliasState::Confirmed)
+        .and_then(|a| a.external_id.parse::<u64>().ok());
+
+    // Best-effort lazy relation/credit hydration if this AniList work hasn't been hydrated yet.
+    if let Some(al_id) = anilist_id {
+        let _ = hydrate_anilist_work(state, al_id).await;
+    }
+
+    let work = state
+        .db
+        .get_work(work_id)
+        .await?
+        .unwrap_or(work);
+    let aliases = state.db.get_aliases_for_work(work_id).await?;
+    let mal_id = aliases
+        .iter()
+        .find(|a| a.namespace == "mal" && a.state == AliasState::Confirmed)
+        .and_then(|a| a.external_id.parse::<u64>().ok());
+    let tmdb_id = aliases
+        .iter()
+        .find(|a| a.namespace == "tmdb" && a.state == AliasState::Confirmed && a.span.is_none())
+        .and_then(|a| a.external_id.parse::<u64>().ok());
+    let imdb_id = aliases
+        .iter()
+        .find(|a| a.namespace == "imdb" && a.state == AliasState::Confirmed && a.span.is_none())
+        .map(|a| a.external_id.clone());
+
+    let spine_raw = state.db.franchise_spine(work_id).await?;
+    let root_id = spine_raw
+        .entries
+        .first()
+        .map(|e| e.work.work_id)
+        .unwrap_or(work_id);
+    let audio_mode = get_work_audio_mode(state, root_id).await;
+
+    // Identify optional/recap works via incoming/outgoing relation edges.
+    let mut optional_ids: HashSet<i64> = HashSet::new();
+    for entry in &spine_raw.entries {
+        if let Ok(rels) = state.db.work_relations(entry.work.work_id).await {
+            for edge in rels {
+                if matches!(
+                    edge.edge_kind,
+                    EdgeKind::SummaryOf | EdgeKind::CompilationOf | EdgeKind::SideStoryOf
+                ) && let Ok(src_id) = edge.src_id.parse::<i64>()
+                {
+                    optional_ids.insert(src_id);
+                }
+            }
+        }
+    }
+
+    let mut spine: Vec<FranchiseSpineEntry> = Vec::with_capacity(spine_raw.entries.len());
+    let mut kind_by_work: HashMap<i64, EntityKind> = HashMap::new();
+    let mut title_by_work: HashMap<i64, String> = HashMap::new();
+    let mut schedule_by_work: HashMap<i64, WorkSchedule> = HashMap::new();
+
+    for entry in &spine_raw.entries {
+        if entry.work.entity_kind == EntityKind::Franchise {
+            continue;
+        }
+        let w = &entry.work;
+        let wid = w.work_id;
+        kind_by_work.insert(wid, w.entity_kind);
+        let disp_title = latin_display_title(state, w).await;
+        title_by_work.insert(wid, disp_title.clone());
+        let sched = state.db.work_schedule(wid).await.ok().flatten();
+        if let Some(ref s) = sched {
+            schedule_by_work.insert(wid, s.clone());
+        }
+        let w_aliases = state.db.get_aliases_for_work(wid).await.unwrap_or_default();
+        let w_al = w_aliases
+            .iter()
+            .find(|a| a.namespace == "anilist" && a.state == AliasState::Confirmed)
+            .and_then(|a| a.external_id.parse::<u64>().ok());
+        let w_mal = w_aliases
+            .iter()
+            .find(|a| a.namespace == "mal" && a.state == AliasState::Confirmed)
+            .and_then(|a| a.external_id.parse::<u64>().ok());
+        let w_media = w_al
+            .map(|id| format!("al:{id}"))
+            .or_else(|| Some(format!("work:{wid}")));
+
+        let receipts = state
+            .db
+            .watch_receipts_for_work(HOUSEHOLD_VIEWER, wid)
+            .await
+            .unwrap_or_default();
+        let mut watched_count = 0u32;
+        let mut in_progress_unit: Option<u32> = None;
+        for r in &receipts {
+            if r.watched || r.percent >= 88.0 {
+                let span_len = r
+                    .unit_end
+                    .and_then(|e| r.unit_start.map(|s| e.saturating_sub(s) + 1))
+                    .unwrap_or(1);
+                watched_count = watched_count.saturating_add(span_len);
+            } else if r.position_secs > 5.0
+                && let Some(u) = r.unit_start
+            {
+                in_progress_unit = Some(u);
+            }
+        }
+
+        spine.push(FranchiseSpineEntry {
+            work_id: wid,
+            anilist_id: w_al,
+            mal_id: w_mal,
+            media_id: w_media,
+            title: disp_title,
+            entity_kind: w.entity_kind,
+            year: w.year,
+            season: sched.as_ref().and_then(|s| s.season),
+            season_year: sched.as_ref().and_then(|s| s.season_year),
+            runtime_mins: w.runtime_mins,
+            episode_count: w.episode_count,
+            watched_count,
+            in_progress_unit,
+            is_optional: optional_ids.contains(&wid),
+            is_airing: w.status == Some(WorkStatus::Releasing),
+            next_airing_at: sched
+                .as_ref()
+                .and_then(|s| s.next_airing_at)
+                .and_then(|t| u64::try_from(t).ok()),
+            next_airing_episode: sched.as_ref().and_then(|s| s.next_episode),
+            poster_path: w.poster_url.clone(),
+            backdrop_path: w.backdrop_url.clone(),
+        });
+    }
+
+    // Compute franchise Next Up via Foundation 1, clamped to aired episodes!
+    let next_up = match state
+        .db
+        .next_unwatched_unit(HOUSEHOLD_VIEWER, work_id, NextUnitPolicy::Frontier)
+        .await?
+    {
+        Some(nu) => {
+            let sched = schedule_by_work.get(&nu.work.work_id);
+            let unit_num = nu.unit.unwrap_or(1);
+            let aired_cap = max_aired_episode(&nu.work, sched);
+            let is_aired = nu.work.status != Some(WorkStatus::Upcoming)
+                && aired_cap.is_none_or(|cap| unit_num <= cap);
+            if is_aired && !optional_ids.contains(&nu.work.work_id) {
+                let target_title = title_by_work
+                    .get(&nu.work.work_id)
+                    .cloned()
+                    .unwrap_or_else(|| nu.work.canonical_title.clone());
+                let ep_label = if nu.unit_kind == UnitKind::Film {
+                    target_title.clone()
+                } else {
+                    format!("Episode {unit_num}")
+                };
+                let crosses_format = kind_by_work
+                    .get(&nu.work.work_id)
+                    .is_some_and(|&k| k != work.entity_kind);
+                Some(WorkNextUp {
+                    work_id: nu.work.work_id,
+                    unit_kind: nu.unit_kind,
+                    unit: unit_num,
+                    season: nu.season,
+                    title: ep_label,
+                    work_title: target_title,
+                    resume_secs: nu.resume.as_ref().map_or(0.0, |r| r.position_secs),
+                    is_resume: nu.resume.is_some(),
+                    crosses_format,
+                })
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+
+    let active_work_id = next_up.as_ref().map_or(work_id, |nu| nu.work_id);
+    let active_work = state
+        .db
+        .get_work(active_work_id)
+        .await?
+        .unwrap_or_else(|| work.clone());
+    let active_sched = schedule_by_work.get(&active_work_id);
+    let (units, total_units) = build_units_slice(&active_work, active_sched, 1, 24);
+
+    let active_pin = state
+        .db
+        .print_pin(active_work_id, WatchCut::Default)
+        .await
+        .ok()
+        .map(|inv| inv.pin.spec);
+
+    let tags = state
+        .db
+        .work_tags(work_id, false)
+        .await
+        .unwrap_or_default();
+    let sched = schedule_by_work.get(&work_id);
+    let disp_title = title_by_work
+        .get(&work_id)
+        .cloned()
+        .unwrap_or_else(|| work.canonical_title.clone());
+    let media_id = anilist_id
+        .map(|id| format!("al:{id}"))
+        .unwrap_or_else(|| format!("work:{work_id}"));
+    let backdrop = work.backdrop_url.clone().or_else(|| work.poster_url.clone());
+
+    let raw_item = MediaItem {
+        id: media_id,
+        ids: ExternalIds {
+            tmdb: tmdb_id,
+            imdb: imdb_id,
+            trakt: None,
+        },
+        kind: MediaKind::Anime,
+        title: disp_title,
+        year: work.year,
+        premiered: None,
+        overview: work.overview.clone().unwrap_or_default(),
+        rating: None,
+        mdblist_score: None,
+        runtime_mins: work.runtime_mins,
+        certification: None,
+        director: None,
+        genres: tags.into_iter().take(6).map(|t| t.tag_name).collect(),
+        poster_path: work.poster_url.clone(),
+        landscape_path: backdrop.clone(),
+        backdrop_path: backdrop,
+        clearlogo_path: None,
+        trailer_youtube_key: None,
+        original_language: work.original_lang.clone().or_else(|| Some("ja".into())),
+        palette: AdaptivePalette::default(),
+        progress: None,
+        up_next: None,
+        work_id: Some(work_id),
+        airing: Some(AnimeAiringInfo {
+            next_episode: sched.and_then(|s| s.next_episode),
+            next_airing_at: sched
+                .and_then(|s| s.next_airing_at)
+                .and_then(|t| u64::try_from(t).ok()),
+            episode_count: work.episode_count,
+            status: work.status,
+            season: sched.and_then(|s| s.season),
+            season_year: sched.and_then(|s| s.season_year),
+        }),
+    };
+    let item = state
+        .materialize_catalog_items(vec![raw_item])
+        .await
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("failed to materialize work item"))?;
+
+    Ok(WorkDetailResponse {
+        work_id,
+        item,
+        anilist_id,
+        mal_id,
+        audio_mode,
+        pinned_group: active_pin.as_ref().and_then(|s| s.release_group.clone()),
+        pinned_hash: active_pin.map(|s| s.info_hash),
+        spine,
+        active_work_id,
+        units,
+        total_units,
+        next_up,
+    })
+}
+
+pub async fn fetch_work_units(
+    state: &Arc<BrainState>,
+    work_id: i64,
+    from: u32,
+    limit: u32,
+) -> Result<WorkUnitsResponse> {
+    let work = state
+        .db
+        .get_work(work_id)
+        .await?
+        .ok_or_else(|| anyhow!("work {work_id} not found"))?;
+    let sched = state.db.work_schedule(work_id).await.ok().flatten();
+    let (units, total) = build_units_slice(&work, sched.as_ref(), from, limit);
+    Ok(WorkUnitsResponse {
+        work_id,
+        from: from.max(1),
+        limit: limit.clamp(1, 100),
+        total,
+        units,
+    })
+}
+
+/// Resolve a work-native unit's structural timeline (AniSkip via confirmed MAL
+/// alias + optional IntroDB + local chapters + ±15s guard + `suppress_up_next`).
+pub(crate) async fn fetch_work_unit_timeline(
+    state: &Arc<BrainState>,
+    work_id: i64,
+    unit: u32,
+    query: crate::segments::TimelineQuery,
+    input: velvet_proto::timeline::TimelineInput,
+) -> Result<velvet_proto::EpisodeSegmentsResponse> {
+    let aliases = state.db.get_aliases_for_work(work_id).await?;
+    let mal_coords = aliases
+        .iter()
+        .find(|a| a.namespace == "mal" && a.state == AliasState::Confirmed)
+        .and_then(|a| a.external_id.parse::<u64>().ok())
+        .map(|mal_id| (mal_id, unit));
+    let tmdb_fallback = aliases
+        .iter()
+        .find(|a| a.namespace == "tmdb" && a.state == AliasState::Confirmed)
+        .and_then(|a| {
+            let tmdb_id = a.external_id.parse::<u64>().ok()?;
+            let season = a.span.as_ref().and_then(|s| s.season).unwrap_or(1);
+            let ep = match a.span.as_ref() {
+                Some(s) => {
+                    let start = s.ep_start.unwrap_or(1);
+                    let wstart = s.work_ep_start.unwrap_or(1);
+                    start.checked_add(unit.checked_sub(wstart)?)?
+                }
+                None => unit,
+            };
+            u16::try_from(ep).ok().map(|e| (tmdb_id, season, e))
+        });
+    Ok(crate::segments::work_timeline(state, mal_coords, tmdb_fallback, query, input).await)
+}
