@@ -281,30 +281,26 @@ async fn check_provider(
             .plugins
             .check_debrid_cache_with(Some(&scope), batch)
             .await;
-        // Cooldowns go in before the permit refunds and wakes waiters. The
-        // upstream itself said to back off (a 429, or a 503 with
-        // Retry-After), even when the check returned partial answers.
-        for (id, meter) in &check.meters {
-            if meter.rate_limited {
-                state.preflight.budget.penalize(id, meter.retry_after.unwrap_or(Duration::from_secs(30)));
-            }
-        }
+        // One cooldown per provider, installed before the permit refunds and
+        // wakes waiters: the upstream's own Retry-After (a 429, or a 503 with
+        // a wait), else the plugin's typed delay, else the default; a v1
+        // plugin that only words its limit gets the default.
         for (id, outcome) in &check.outcomes {
+            let meter = check.meters.iter().find(|(m, _)| m == id).map(|(_, m)| *m).unwrap_or_default();
+            let typed = match outcome {
+                Err(DebridFailure::RateLimited { retry_after }) => Some(*retry_after),
+                _ => None,
+            };
+            let worded = matches!(outcome, Err(DebridFailure::Upstream(text) | DebridFailure::Host(text)) if {
+                let lower = text.to_ascii_lowercase();
+                lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests")
+            });
             if let Err(err) = outcome {
                 tracing::warn!(plugin = %id, error = %err, "debrid cache check failed");
-                match err {
-                    DebridFailure::RateLimited { retry_after } => {
-                        state.preflight.budget.penalize(id, retry_after.unwrap_or(Duration::from_secs(30)));
-                    }
-                    DebridFailure::Upstream(text) | DebridFailure::Host(text) => {
-                        // v1 providers still report rate limits as text.
-                        let lower = text.to_ascii_lowercase();
-                        if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") {
-                            state.preflight.budget.penalize(id, Duration::from_secs(30));
-                        }
-                    }
-                    _ => {}
-                }
+            }
+            if meter.rate_limited || typed.is_some() || worded {
+                let wait = meter.retry_after.or(typed.flatten()).unwrap_or(Duration::from_secs(30));
+                state.preflight.budget.penalize(id, wait);
             }
         }
         // Unused prepaid requests go back to this provider's bucket.

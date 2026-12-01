@@ -2132,6 +2132,24 @@ async fn small_imports_do_bounded_work_on_heavily_populated_works() {
     db.import_evidence("tmdb", &[small.clone()], &[], &[]).await.unwrap();
     assert!(!token("zzold").await, "the old form's tokens are dropped");
     assert!(token("quixotic").await && token("legacy").await, "every title is indexed again");
+    // A language change alongside a stale normal form updates both.
+    {
+        let conn = db.lock_conn().await.unwrap();
+        conn.execute(
+            "UPDATE work_titles SET norm_title = 'zzolder quixotic heavy' WHERE work_id = ?1 AND title = 'Quixotic Heavy'",
+            (work,),
+        )
+        .await
+        .unwrap();
+        conn.execute("INSERT INTO work_title_tokens (token, work_id) VALUES ('zzolder', ?1)", (work,)).await.unwrap();
+    }
+    let mut both = small.clone();
+    both.titles[0].lang = Some("en".into());
+    db.import_evidence("tmdb", &[both], &[], &[]).await.unwrap();
+    assert!(!token("zzolder").await, "re-normalized despite the language change");
+    let retitled = db.work_titles(work).await.unwrap().into_iter().find(|t| t.title == "Quixotic Heavy").unwrap();
+    assert_eq!(retitled.lang.as_deref(), Some("en"));
+    assert_ne!(retitled.norm_title, "zzolder quixotic heavy");
     // A rebuild deletes the work's whole token range, so it only happens
     // while that range is bounded: past MAX_WORK_TOKENS rows (left by other
     // writers) the stored form is kept and nothing is deleted.

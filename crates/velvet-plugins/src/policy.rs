@@ -623,6 +623,25 @@ const READ_ONLY_ROUTES: &[(&str, &[Route])] = &[
     ),
 ];
 
+/// An account record a mutating call can create, and the route that
+/// deletes one. After an upstream rate limit, the only request a call may
+/// still send is the delete of a record that same call created (its cleanup).
+pub(crate) struct CreatedRecord {
+    pub(crate) slot: &'static str,
+    /// A successful `POST` here answers JSON whose `id_field` names the record.
+    pub(crate) create_path: &'static str,
+    pub(crate) id_field: &'static str,
+    /// `DELETE <delete_prefix><id>` removes it.
+    pub(crate) delete_prefix: &'static str,
+}
+
+pub(crate) const CREATED_RECORDS: &[CreatedRecord] = &[CreatedRecord {
+    slot: "realdebrid",
+    create_path: "/rest/1.0/torrents/addMagnet",
+    id_field: "id",
+    delete_prefix: "/rest/1.0/torrents/delete/",
+}];
+
 fn is_hash_segment(seg: &str) -> bool {
     (seg.len() == 40 && seg.bytes().all(|b| b.is_ascii_hexdigit()))
         || (seg.len() == 32 && seg.bytes().all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'2'..=b'7')))

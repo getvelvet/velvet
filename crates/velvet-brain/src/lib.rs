@@ -1446,7 +1446,15 @@ impl BrainState {
             remapped_from,
             &anime,
         );
-        let mut candidates = self.plugins.scrape_all_target(&primary).await;
+        let scraped = self.plugins.scrape_all_target_numbered(&primary).await;
+        let mut candidates = scraped.candidates;
+        // Torrents only TMDb-numbered routes found (a `tmdb:` addon pair at
+        // TMDb's coordinates) are played at TMDb's numbering.
+        if let (Some((tmdb_s, tmdb_e)), Some(_)) = (remapped_from, primary.tmdb_episode) {
+            for hash in &scraped.tmdb_numbered {
+                self.preflight.note_tmdb_numbered(&request.media_id, tmdb_s, tmdb_e, hash);
+            }
+        }
         if candidates.is_empty()
             && let (Some((orig_s, orig_e)), Some(retry)) = (remapped_from, retry)
         {

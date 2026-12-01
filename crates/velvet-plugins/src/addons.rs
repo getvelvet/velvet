@@ -1716,7 +1716,9 @@ pub(crate) fn parse_playback_links(
             }
             raw.info_hash = None;
             raw.direct_url = None;
-            raw.filename = raw.filename.map(|f| f.chars().take(MAX_TICKET_FILENAME_CHARS).collect());
+            // Longer filenames are dropped whole, never cut: a cut could keep
+            // part of a credential the scrubber then no longer recognizes.
+            raw.filename = raw.filename.filter(|f| f.chars().count() <= MAX_TICKET_FILENAME_CHARS);
             Some(PlaybackLink { raw, url })
         })
         .collect()

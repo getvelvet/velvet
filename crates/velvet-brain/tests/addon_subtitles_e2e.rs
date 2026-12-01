@@ -35,6 +35,11 @@ impl HttpTransport for AddonTransport {
         let host = req.url.host_str().unwrap_or_default().to_string();
         let path = req.url.path().to_string();
         self.log.lock().unwrap().push(format!("{host}{path}"));
+        // The ticketed link redirects to a clean CDN URL.
+        if host == "anime.example.com" && path.ends_with("/playback/cour-06") {
+            let headers = vec![("location".to_string(), "https://cdn.example-video.com/cour-06.mkv".to_string())];
+            return Box::pin(async move { Ok(OutboundResponse { status: 302, headers, body: Vec::new() }) });
+        }
         let json = |value: serde_json::Value| (200, serde_json::to_vec(&value).unwrap());
         let (status, body) = match (host.as_str(), path.as_str()) {
             ("anime.example.com", p) if p.ends_with("/manifest.json") => json(json!({
@@ -56,7 +61,8 @@ impl HttpTransport for AddonTransport {
             }, {
                 "name": "[RD+] Anime\n1080p",
                 "title": format!("Ticket.%7B{ADDON_SECRET}%7D.mkv\n💾 1.3 GB"),
-                "url": format!("https://anime.example.com/stremio/{ADDON_SECRET}/playback/cour-06")
+                "url": format!("https://anime.example.com/stremio/{ADDON_SECRET}/playback/cour-06"),
+                "behaviorHints": {"filename": format!("cour-06-{ADDON_SECRET}.mkv")}
             }]})),
             ("anime.example.com", p) if p.ends_with("/subtitles/series/kitsu:8671:6.json") => json(json!({"subtitles": [
                 {"id": "en", "lang": "eng", "url": format!("https://cdn.example-subs.com/{ADDON_SECRET}/cour-06.srt")},
@@ -223,6 +229,20 @@ async fn kitsu_addon_serves_subtitles_and_streams_for_a_title_without_imdb() {
     assert!(leak.raw_title.contains("[redacted]") && leak.filename.as_deref().is_some_and(|f| f.contains("[redacted]")), "{leak:#?}");
     let ticketed = resolved.candidates.iter().find(|c| c.info_hash.is_none()).expect("ticketed candidate");
     assert!(ticketed.raw_title.contains("[redacted]"), "{ticketed:#?}");
+    // ...and through play: the ticket kept a scrubbed filename, and the
+    // whole play response carries nothing of the addon's config.
+    let played = client
+        .post(format!("{base}/api/v1/streams/play"))
+        .json(&json!({"media_id": "anime:1429", "stream_id": ticketed.id, "candidate": ticketed}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(played.status(), 200);
+    let text = played.text().await.unwrap();
+    assert_no_addon_url("play response", &text);
+    let played: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(played["direct_url"], "https://cdn.example-video.com/cour-06.mkv");
+    assert!(played["filename"].as_str().is_some_and(|f| f.contains("[redacted]")), "{played}");
     assert!(transport.log.lock().unwrap().iter().any(|p| p.ends_with("/stream/series/kitsu:8671:6.json")));
 
     // Removing the addon kills its subtitle tokens, cached file included.

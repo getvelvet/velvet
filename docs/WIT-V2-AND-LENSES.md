@@ -822,6 +822,16 @@ Sol rejected `009e7e4` on one P0 (a pre-existing leak through addon stream metad
 - **Cooldowns before refunds.** The resolve path, the account refresh and the cache oracle install the cooldown before settling the permit, so nothing queued for that provider is woken first.
 - **Smaller fixes.** The bounded scrape resolver normalizes the id exactly as the resolution reads it; a fresh subtitle download never evicts a cached entry another fetch published; the token-range probe runs only when a rebuild is possible, once per transaction; a cooldown takes the upstream's `Retry-After` first and the plugin's own figure when the header has none.
 
+## Revision 11 amendments (final re-check, round 4)
+
+Sol rejected `bd5ba9f` (one P0, three P1); these amendments supersede the matching Rev. 10 text.
+
+- **Every client-visible addon field is scrubbed or refused.** A ticket's title and filename are scrubbed before it is minted (an over-long filename is dropped whole, never cut), and the play path scrubs the filename again with the current credentials. A playback redirect target that spells a credential (decoded config values included) is refused (`LeaksSecret`). A stream whose info hash or URL spells a credential is dropped. Fields over the candidate cap are dropped whole before scrubbing, so the work stays bounded.
+- **Numbering rides each route.** The host reports which hashes only TMDb-numbered routes found (a `tmdb:` addon pair at TMDb's coordinates, or a v2 TMDb-coordinate query) while the target's coordinates are IMDb's (`scrape_all_target_numbered`); the brain marks those from the primary scrape as well as everything the TMDb retry found, in a bounded map sized for several resolves (8,192 marks). A hash an IMDb route also found is not marked.
+- **The rate-limit signal survives the fetch deadline.** Callers' outer guards add 1.5 s to a request's own timeout, so the transport's own timeout (and its 429/503 header-keeping path) always resolves first.
+- **Cleanup is tied to the call's own record.** After an upstream limit, the only request a call may send is an authenticated `DELETE` of a record that same call created: the host records ids from successful creation answers (`CREATED_RECORDS`; Real-Debrid `addMagnet`) and checks the delete route against them.
+- **Smaller fixes.** A title's re-normalization is decided on its own (a language change beside it no longer skips it); scrape resolution is one capped indexed read whose rows are the ones ranked; the cache oracle installs one cooldown per provider with the same precedence as the other paths (header, typed delay, default).
+
 ## Finding map (final re-check, round 3)
 
 Neon approved `009e7e4`; its three P2s are folded here.
@@ -838,6 +848,19 @@ Neon approved `009e7e4`; its three P2s are folded here.
 | Sol RC3 P2 refused fetch eviction | Rev. 10 (serial-only eviction) |
 | Sol RC3 P2 / Neon RC3 P2-2 eager token probe | Rev. 10 (lazy, once per transaction) |
 | Neon RC3 P2-3 doc comment, guest wait | Rev. 10 |
+
+## Finding map (final re-check, round 4)
+
+| Finding | Resolution |
+| :--- | :--- |
+| Sol RC4 P0 ticket / hash / redirect disclosure | Rev. 11 (scrub at mint and play; dropped credential hashes; refused targets; play-path router test; hash test) |
+| Sol RC4 P1 play numbering | Rev. 11 (per-route reporting; primary and retry marks; 8,192-mark map; route test; capacity test) |
+| Sol RC4 P1 stalled body at the deadline | Rev. 11 (outer guard grace; stalled-429 socket test) |
+| Sol RC4 P1 cleanup target | Rev. 11 (created-record table; refusal test with the probe; worst-case test keeps the allowed cleanup) |
+| Sol RC4 P2 language vs re-normalization | Rev. 11 (combined-change test) |
+| Sol RC4 P2 hydration outgrowing the probe | Rev. 11 (single capped read) |
+| Sol RC4 P2 oracle cooldowns | Rev. 11 |
+| Sol RC4 P2 oversized metadata | Rev. 11 (dropped whole before scrubbing) |
 
 ## Measurements
 

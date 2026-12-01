@@ -274,7 +274,7 @@ impl wit_http::Host for PluginState {
         self.call.meter.dispatched_untagged();
         let outbound = OutboundRequest { method, url, headers, body: req.body, timeout };
         let needles = &self.ctx.redactions;
-        let resp = match tokio::time::timeout(timeout, self.ctx.transport.send(outbound)).await {
+        let resp = match tokio::time::timeout(timeout + transport::TRANSPORT_GRACE, self.ctx.transport.send(outbound)).await {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => return Err(policy::redact_str(&e, needles)),
             Err(_) => return Err(format!("request timed out after {} ms", timeout.as_millis())),
@@ -1169,6 +1169,13 @@ impl PluginHost {
     /// [`Self::scrape_all`] for a full [`ScrapeTarget`] (anime ids and every
     /// episode coordinate).
     pub async fn scrape_all_target(&self, target: &ScrapeTarget) -> Vec<StreamCandidate> {
+        self.scrape_all_target_numbered(target).await.candidates
+    }
+
+    /// [`Self::scrape_all_target`], plus which hashes only TMDb-numbered
+    /// routes found (see [`ScrapeResult`]), so a play of them can select the
+    /// file at TMDb's numbering.
+    pub async fn scrape_all_target_numbered(&self, target: &ScrapeTarget) -> ScrapeResult {
         let request_ctx = self.inner.context();
         let query = Arc::new(v1_scrape_query(target));
         let query_v2 = Arc::new(v2::scrape_query(target));
@@ -1209,9 +1216,9 @@ impl PluginHost {
                         }))
                     }
                     PluginKind::ScraperV2(pre, accepted) => {
-                        let query = match query_tmdb.as_ref() {
-                            Some(tmdb) if !v2::query_has_accepted_key(&query_v2, accepted) => tmdb,
-                            _ => &*query_v2,
+                        let (query, tmdb_numbered) = match query_tmdb.as_ref() {
+                            Some(tmdb) if !v2::query_has_accepted_key(&query_v2, accepted) => (tmdb, true),
+                            _ => (&*query_v2, false),
                         };
                         let inst = pre.instantiate_async(&mut store).await?;
                         let res = inst.velvet_provider_scraper_provider().call_scrape(&mut store, query).await?;
@@ -1219,7 +1226,7 @@ impl PluginHost {
                             streams
                                 .into_iter()
                                 .take(MAX_GUEST_LIST_ITEMS)
-                                .map(|raw| Scraped::torrent(v2::raw_stream_v1(raw, episode)))
+                                .map(|raw| Scraped { tmdb_numbered, ..Scraped::torrent(v2::raw_stream_v1(raw, episode)) })
                                 .collect::<Vec<_>>()
                         }))
                     }
@@ -1252,6 +1259,7 @@ impl PluginHost {
             Ok(candidates) => Arc::new(candidates),
             Err(err) => return addons.iter().map(|a| (a.id.clone(), 0, Err(format!("{}: {err}", a.id)))).collect(),
         };
+        let remapped = target.tmdb_numbering_differs();
         let mut set = JoinSet::new();
         for (order, addon) in addons.iter().cloned().enumerate() {
             let transport = self.inner.addon_transports.for_scope(addon.scope);
@@ -1259,6 +1267,7 @@ impl PluginHost {
             let tickets = self.inner.tickets.clone();
             let proxy_addons = self.inner.proxy_addons.clone();
             let (caps, candidates) = (self.inner.caps.clone(), candidates.clone());
+            let mint_ctx = self.inner.context();
             set.spawn(async move {
                 let started = std::time::Instant::now();
                 // Waiting for a cold manifest (bounded, non-IMDb targets only)
@@ -1268,23 +1277,31 @@ impl PluginHost {
                     let caps = addon_caps::caps_for(&caps, &addon, &transport, cold).await;
                     let pair = candidates.for_streams(caps.as_deref()).ok_or(AddonError::MissingId)?;
                     let _permit = permits.acquire().await.map_err(|_| AddonError::Network)?;
-                    addon.scrape(transport.as_ref(), &pair.target, pair.episode).await
+                    let tmdb_numbered = remapped && pair.target.id.starts_with("tmdb:");
+                    Ok((addon.scrape(transport.as_ref(), &pair.target, pair.episode).await?, tmdb_numbered))
                 };
                 let res = match tokio::time::timeout(addon.timeout, scrape).await {
                     Ok(res) => res,
                     Err(_) => Err(AddonError::Timeout(addon.timeout.as_millis() as u64)),
                 }
-                .map(|found| {
-                    let mut out: Vec<Scraped> = found.torrents.into_iter().map(Scraped::torrent).collect();
+                .map(|(found, tmdb_numbered)| {
+                    let mut out: Vec<Scraped> = found
+                        .torrents
+                        .into_iter()
+                        .map(|raw| Scraped { tmdb_numbered, ..Scraped::torrent(raw) })
+                        .collect();
                     let proxied = proxy_addons
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .contains(addon.url.secret_str());
                     if !proxied {
                         let mut tickets = tickets.lock().unwrap_or_else(|e| e.into_inner());
-                        for link in found.links {
+                        for mut link in found.links {
+                            // What the ticket keeps (and `/streams/play` hands
+                            // out) is scrubbed before it is minted.
+                            scrub_raw(&mut link.raw, &[&mint_ctx]);
                             let ticket = tickets.mint(&addon, &link);
-                            out.push(Scraped { raw: link.raw, ticket: Some(ticket) });
+                            out.push(Scraped { raw: link.raw, ticket: Some(ticket), tmdb_numbered });
                         }
                     }
                     out
@@ -1453,10 +1470,17 @@ impl PluginHost {
                 }
             }
         };
+        // Neither the target nor the ticket's filename may spell a credential
+        // configured now (decoded config values included).
+        let ctx = self.inner.context();
+        if ctx.secret_matcher.contains(target.as_str().as_bytes()) {
+            tracing::warn!(addon = %addon.id, "addon playback target carries a configured credential; refused");
+            return Err(PlaybackError::LeaksSecret);
+        }
         tracing::debug!(addon = %addon.id, "addon playback link resolved");
         Ok(ResolvedPlayback {
             direct_url: target.to_string(),
-            filename: entry.filename,
+            filename: entry.filename.map(|f| scrub_visible(f, &[&ctx])),
             size_bytes: entry.size_bytes,
             headers: Vec::new(),
             selected: None,
@@ -1554,12 +1578,24 @@ impl AddonProber {
 struct Scraped {
     raw: wit_types::RawStream,
     ticket: Option<String>,
+    /// Found through a TMDb id at TMDb's own coordinates while the provider
+    /// coordinates were remapped for IMDb: its files follow TMDb numbering.
+    tmdb_numbered: bool,
 }
 
 impl Scraped {
     fn torrent(raw: wit_types::RawStream) -> Self {
-        Self { raw, ticket: None }
+        Self { raw, ticket: None, tmdb_numbered: false }
     }
+}
+
+/// [`PluginHost::scrape_all_target_numbered`]: the merged candidates, and
+/// the info hashes only TMDb-numbered routes found (a `tmdb:` addon pair, or
+/// a v2 TMDb-coordinate query, while the target's coordinates are IMDb's).
+#[derive(Debug, Default)]
+pub struct ScrapeResult {
+    pub candidates: Vec<StreamCandidate>,
+    pub tmdb_numbered: Vec<String>,
 }
 
 /// `(provider id, elapsed ms, streams or error)` for one scraper or addon.
@@ -1575,8 +1611,10 @@ struct FanOut<T> {
 
 /// Convert and dedupe scraper outcomes (in order: first provider wins the
 /// attribution; later duplicates only fill in seeders/size/cached/filename).
-fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostContext>]) -> Vec<StreamCandidate> {
+fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostContext>]) -> ScrapeResult {
     let mut out: Vec<StreamCandidate> = Vec::new();
+    // Hash -> (found by a TMDb-numbered route, found by any other route).
+    let mut numbering: HashMap<String, (bool, bool)> = HashMap::new();
     let mut index: HashMap<(String, Option<u32>), usize> = HashMap::new();
     for (plugin_id, elapsed_ms, outcome) in outcomes {
         tracing::debug!(
@@ -1593,8 +1631,16 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
             }
         };
         for mut scraped in streams {
-            scraped.raw.title = scrub_visible(std::mem::take(&mut scraped.raw.title), secrets);
-            scraped.raw.filename = scraped.raw.filename.take().map(|f| scrub_visible(f, secrets));
+            scrub_raw(&mut scraped.raw, secrets);
+            // A hash or URL that spells a credential is not a stream.
+            let reveals = |s: Option<&str>| {
+                s.is_some_and(|s| secrets.iter().any(|ctx| ctx.secret_matcher.contains(s.as_bytes())))
+            };
+            if reveals(scraped.raw.info_hash.as_deref()) || reveals(scraped.raw.direct_url.as_deref()) {
+                tracing::warn!(plugin = %plugin_id, "stream dropped: its hash or URL carries a configured credential");
+                continue;
+            }
+            let tmdb_numbered = scraped.tmdb_numbered;
             let candidate = match scraped.ticket {
                 Some(ticket) => ticket_candidate(&plugin_id, scraped.raw, &ticket),
                 None => match stream_candidate_from_wit(&plugin_id, scraped.raw) {
@@ -1602,6 +1648,10 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
                     None => continue,
                 },
             };
+            if let Some(hash) = &candidate.info_hash {
+                let seen = numbering.entry(hash.clone()).or_default();
+                if tmdb_numbered { seen.0 = true } else { seen.1 = true }
+            }
             // Ticketed streams have neither a hash nor a URL: key them by id.
             let key = (
                 candidate
@@ -1630,7 +1680,11 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
             }
         }
     }
-    out
+    // Only where every route that found a hash numbers like TMDb.
+    let mut tmdb_numbered: Vec<String> =
+        numbering.into_iter().filter(|(_, (tmdb, other))| *tmdb && !*other).map(|(hash, _)| hash).collect();
+    tmdb_numbered.sort();
+    ScrapeResult { candidates: out, tmdb_numbered }
 }
 
 impl PluginHost {
@@ -2549,6 +2603,20 @@ fn dedupe_key(item: &MediaItem) -> String {
     } else {
         format!("{family}:{}:{:?}", item.title.to_lowercase(), item.year)
     }
+}
+
+/// Scrub a stream's client-visible text (title, filename). A field larger
+/// than the candidate cap is dropped whole first: scrubbing stays bounded,
+/// and no truncation can leave part of a credential behind.
+fn scrub_raw(raw: &mut wit_types::RawStream, secrets: &[&Arc<HostContext>]) {
+    if raw.title.len() > MAX_GUEST_STRING_BYTES {
+        raw.title = String::new();
+    }
+    if raw.filename.as_ref().is_some_and(|f| f.len() > MAX_GUEST_STRING_BYTES) {
+        raw.filename = None;
+    }
+    raw.title = scrub_visible(std::mem::take(&mut raw.title), secrets);
+    raw.filename = raw.filename.take().map(|f| scrub_visible(f, secrets));
 }
 
 /// Stream text a client sees (title, filename) without any spelling of a

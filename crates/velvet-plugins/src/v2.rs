@@ -114,6 +114,8 @@ pub struct CallMeter {
     retry_after: AtomicU32,
     /// A 429, or a 503 asking for a wait, was received.
     rate_limited: std::sync::atomic::AtomicBool,
+    /// Account records this call created (see [`policy::CREATED_RECORDS`]).
+    created: std::sync::Mutex<Vec<String>>,
 }
 
 impl CallMeter {
@@ -135,6 +137,17 @@ impl CallMeter {
         if status == 429 || wait.is_some() {
             self.rate_limited.store(true, Ordering::Relaxed);
         }
+    }
+
+    fn record_created(&self, id: String) {
+        let mut created = self.created.lock().unwrap_or_else(|e| e.into_inner());
+        if created.len() < 8 {
+            created.push(id);
+        }
+    }
+
+    fn created(&self, id: &str) -> bool {
+        self.created.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c == id)
     }
 
     /// A v1 request reached the transport (v1 has no op tags).
@@ -319,10 +332,17 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         policy::apply_injections(&mut url, &mut headers, injections);
     }
     // After an upstream rate limit, a call sends nothing more except the
-    // cleanup of what it already added: a DELETE labelled cleanup in a
-    // mutating (resolve) call, still subject to the route table below. The
-    // remaining work waits for the backoff (answers read are kept).
-    let cleanup = OP_NAMES[op] == "cleanup" && method == "DELETE" && state.call.mode == CallMode::Mutating;
+    // cleanup of what it already added: an authenticated DELETE (route
+    // table above) in a mutating call, of a record this very call created.
+    // The remaining work waits for the backoff (answers read are kept).
+    let slot = req.auth_slot.as_deref();
+    let cleanup = method == "DELETE"
+        && state.call.mode == CallMode::Mutating
+        && slot.is_some_and(|slot| {
+            policy::CREATED_RECORDS.iter().any(|record| {
+                record.slot == slot && url.path().strip_prefix(record.delete_prefix).is_some_and(|id| meter.created(id))
+            })
+        });
     if meter.rate_limited.load(Ordering::Relaxed) && !cleanup {
         return refuse("rate limited by the upstream: no further requests in this call".into());
     }
@@ -338,9 +358,13 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         ms => Duration::from_millis(ms as u64).min(MAX_FETCH_TIMEOUT),
     };
     tracing::debug!(plugin = %state.plugin_id, method, op = OP_NAMES[op], host = url.host_str().unwrap_or(""), "plugin fetch (v2)");
+    let url_path = url.path().to_string();
     let outbound = OutboundRequest { method: method.to_string(), url, headers, body: req.body, timeout };
     let needles = &state.ctx.redactions;
-    let resp = match tokio::time::timeout(timeout, state.ctx.transport.send_no_redirect(outbound)).await {
+    // The transport enforces `timeout` itself and, for a 429/503, returns
+    // status and headers even when the body stalls past it; the outer guard
+    // only backs that up, so it never cuts the rate-limit signal short.
+    let resp = match tokio::time::timeout(timeout + crate::transport::TRANSPORT_GRACE, state.ctx.transport.send_no_redirect(outbound)).await {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => return Err(policy::redact_str(&e, needles)),
         Err(_) => return Err(format!("request timed out after {} ms", timeout.as_millis())),
@@ -362,6 +386,10 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         })
         .collect();
     meter.observe(resp.status, &headers);
+    let created_by = (200..300).contains(&resp.status) && method == "POST";
+    let creating = slot.and_then(|slot| {
+        policy::CREATED_RECORDS.iter().find(|r| created_by && r.slot == slot && url_path == r.create_path)
+    });
     let etag = policy::response_etag(&headers);
     let last_modified = policy::response_last_modified(&headers);
     let not_modified = conditional && resp.status == 304;
@@ -371,6 +399,15 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     } else {
         scrub_body(resp.body, needles, encoded, MAX_RESPONSE_BYTES)?
     };
+    if let Some(record) = creating
+        && let Ok(answer) = serde_json::from_slice::<serde_json::Value>(&body)
+        && let Some(id) = answer.get(record.id_field).and_then(|v| v.as_str())
+        && !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        meter.record_created(id.to_string());
+    }
     Ok(h2::Response {
         status: resp.status,
         headers: headers.into_iter().map(|(name, value)| h2::Header { name, value }).collect(),

@@ -974,7 +974,8 @@ impl<K: std::hash::Hash + Eq + Clone, V> Bounded<K, V> {
 
 const ATTEMPT_CAPACITY: usize = 1_024;
 const FILENAME_CAPACITY: usize = 512;
-const TMDB_NUMBERED_CAPACITY: usize = 512;
+/// Marks kept (oldest evicted first): a few resolves' worth of candidates.
+const TMDB_NUMBERED_CAPACITY: usize = 8_192;
 
 pub struct PreflightService {
     prober: Prober,

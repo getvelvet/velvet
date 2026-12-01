@@ -31,7 +31,8 @@ pub(crate) const IMPORT_TITLE_COUNT_SQL: &str = "SELECT 1 FROM work_titles WHERE
 pub(crate) const ALIAS_IDENTITY_SQL: &str = "SELECT COALESCE(span_json, '') FROM entity_aliases \
      INDEXED BY idx_entity_aliases_identity \
      WHERE namespace = ?1 AND entity_kind = ?2 AND external_id = ?3 AND work_id = ?4 LIMIT ?5";
-pub(crate) const EXTERNAL_ALIAS_PROBE_SQL: &str = "SELECT 1 FROM entity_aliases INDEXED BY idx_entity_aliases_lookup \
+pub(crate) const EXTERNAL_ALIAS_PROBE_SQL: &str = "SELECT alias_id, namespace, entity_kind, external_id, work_id, \
+     span_json, confidence, provenance, state, updated_at FROM entity_aliases INDEXED BY idx_entity_aliases_lookup \
      WHERE namespace = ?1 AND entity_kind = ?2 AND external_id = ?3 LIMIT ?4";
 pub(crate) const WORK_TOKEN_PROBE_SQL: &str =
     "SELECT 1 FROM work_title_tokens INDEXED BY idx_work_title_tokens_work WHERE work_id = ?1 LIMIT ?2";
@@ -102,6 +103,8 @@ impl VelvetDb {
             external_id.trim().to_string()
         };
         let external_id = external_id.as_str();
+        // One capped, indexed read: the rows resolution ranks are exactly
+        // the rows counted (ordered here, by id, as `resolve_work` reads them).
         let conn = self.lock_conn().await?;
         let mut rows = conn
             .prepare_cached(EXTERNAL_ALIAS_PROBE_SQL)
@@ -113,15 +116,16 @@ impl VelvetDb {
                 int((MAX_WORK_ALIASES + 1) as i64),
             ])
             .await?;
-        let mut n = 0usize;
-        while rows.next().await?.is_some() {
-            n += 1;
+        let mut seen = 0usize;
+        let mut candidates = Vec::new();
+        while let Some(row) = rows.next().await? {
+            seen += 1;
+            candidates.extend(decode_alias(&row)?);
         }
-        drop(rows);
-        if n > MAX_WORK_ALIASES {
+        if seen > MAX_WORK_ALIASES {
             return Ok(None);
         }
-        let candidates = aliases_for_external_conn(&conn, namespace, entity_kind, external_id).await?;
+        candidates.sort_by_key(|a| a.alias_id);
         Ok(Some(choose_alias(candidates, hint)))
     }
 
@@ -1835,14 +1839,15 @@ impl VelvetDb {
                     held += 1;
                     title_tokens(&norm, &mut tokens);
                 }
-                Some((lang, stored_norm))
-                    if lang != t.lang
-                        || (stored_norm != norm
-                            && held <= MAX_WORK_TITLES
-                            && tx_tokens_bounded(conn, work_id, &mut tokens_bounded).await?) =>
-                {
-                    let renorm =
-                        stored_norm != norm && held <= MAX_WORK_TITLES && tokens_bounded == Some(true);
+                Some((lang, stored_norm)) => {
+                    // Decided on its own, so a language change alongside it
+                    // never skips the re-normalization.
+                    let renorm = stored_norm != norm
+                        && held <= MAX_WORK_TITLES
+                        && tx_tokens_bounded(conn, work_id, &mut tokens_bounded).await?;
+                    if lang == t.lang && !renorm {
+                        continue;
+                    }
                     let norm = if renorm { norm } else { stored_norm };
                     changed += conn
                         .prepare_cached(
@@ -1861,7 +1866,6 @@ impl VelvetDb {
                         .context("failed to update work title")?;
                     reindex |= renorm;
                 }
-                Some(_) => {}
             }
         }
         if reindex {

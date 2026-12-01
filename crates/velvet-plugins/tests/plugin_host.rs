@@ -1835,6 +1835,91 @@ fn hex_to_base32(hex: &str) -> String {
     out
 }
 
+/// While a target's coordinates are IMDb's, hashes found only through a
+/// TMDb id at TMDb's own coordinates are reported TMDb-numbered (a play
+/// selects their file at TMDb's numbering); a hash an IMDb route found too
+/// is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn tmdb_numbered_routes_are_reported_per_hash() {
+    const TMDB_ONLY: &str = "1111111111111111111111111111111111111111";
+    const BOTH: &str = "2222222222222222222222222222222222222222";
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match (req.url.host_str(), req.url.path()) {
+        (Some("tmdb.example.com"), p) if p.ends_with("/manifest.json") => Reply::json(
+            json!({"id": "t", "resources": ["stream"], "types": ["series"], "idPrefixes": ["tmdb:"]}),
+        ),
+        (Some(_), p) if p.ends_with("/manifest.json") => {
+            Reply::json(json!({"id": "i", "resources": ["stream"], "types": ["series"], "idPrefixes": ["tt"]}))
+        }
+        (Some("tmdb.example.com"), "/x/stream/series/tmdb:1429:1:30.json") => {
+            Reply::json(json!({"streams": [addon_stream(TMDB_ONLY, 3), addon_stream(BOTH, 2)]}))
+        }
+        (Some("imdb.example.com"), "/x/stream/series/tt2560140:2:5.json") => {
+            Reply::json(json!({"streams": [addon_stream(BOTH, 9)]}))
+        }
+        _ => Reply::status(404, "{}"),
+    });
+    let addons = [("tonly", addon("https://tmdb.example.com/x")), ("ionly", addon("https://imdb.example.com/x"))];
+    let host = load(&dir, with_addons(secrets(), &addons), &mock).await;
+    host.probe_addons().await;
+    let ids = ExternalIds { tmdb: Some(1429), imdb: Some("tt2560140".into()), trakt: None };
+    // TMDb S1E30 is IMDb S2E5.
+    let mut target = velvet_plugins::ScrapeTarget::new(&ids, MediaKind::Series, "Show", None, Some(2), Some(5));
+    target.tmdb_episode = Some((1, 30));
+    let scraped = host.scrape_all_target_numbered(&target).await;
+    let hashes: Vec<_> = scraped.candidates.iter().filter_map(|c| c.info_hash.as_deref()).collect();
+    assert!(hashes.contains(&TMDB_ONLY) && hashes.contains(&BOTH), "{hashes:?}");
+    assert_eq!(scraped.tmdb_numbered, vec![TMDB_ONLY.to_string()]);
+    // Without a remap nothing is TMDb-numbered.
+    target.tmdb_episode = None;
+    assert!(host.scrape_all_target_numbered(&target).await.tmdb_numbered.is_empty());
+}
+
+/// A stream whose hash (or URL) spells a configured credential is dropped:
+/// it would carry the credential in `info_hash` and the candidate id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_whose_hash_spells_a_credential_is_dropped() {
+    const KEY_HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        p if p.ends_with("/manifest.json") => {
+            Reply::json(json!({"id": "x", "resources": ["stream"], "types": ["movie"], "idPrefixes": ["tt"]}))
+        }
+        _ => Reply::json(json!({"streams": [
+            addon_stream(ADDON_HASH_A, 1),
+            {"name": "x", "title": "leak\n💾 1 GB", "infoHash": KEY_HASH}
+        ]})),
+    });
+    let mut configured = secrets();
+    configured.realdebrid_api_key = Some(KEY_HASH.into());
+    let host = load(&dir, with_addons(configured, &[("aio", addon("https://aio.example.com/x"))]), &mock).await;
+    let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    assert!(streams.iter().any(|c| c.info_hash.as_deref() == Some(ADDON_HASH_A)));
+    assert!(!streams.iter().any(|c| c.id.contains(KEY_HASH)), "a credential is never a stream");
+}
+
+/// After an upstream limit a call may still delete only a record that same
+/// call created (its cleanup): the probe's delete of an unrelated record,
+/// and its other requests, are refused by the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_limit_only_a_record_this_call_created_may_be_deleted() {
+    use velvet_plugins::FileSelector;
+    let staged = staged!("dist-test" / "debrid-v2-probe");
+    let mock = MockTransport::new(|req| match (req.method.as_str(), req.url.path()) {
+        ("POST", "/rest/1.0/torrents/addMagnet") => {
+            Reply::status(429, r#"{"error":"too_many_requests","error_code":34}"#)
+        }
+        _ => Reply::json(json!({"ok": true})),
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    let resolved = host.resolve_debrid_on("realdebrid", HASH_A, &FileSelector::Best(None)).await;
+    let filename = resolved.result.unwrap().filename.unwrap();
+    assert!(filename.contains("mut-add => ok:429"), "{filename}");
+    assert!(filename.contains("mut-delete => err:rate limited by the upstream"), "{filename}");
+    assert!(filename.contains("mut-conditional-good => err:rate limited by the upstream"), "{filename}");
+    assert!(!mock.requests().iter().any(|r| r.method == "DELETE"), "nothing unrelated was deleted");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn debrid_v2_probe_is_contained_by_read_only_mode_and_allowances() {
     use velvet_plugins::FileSelector;

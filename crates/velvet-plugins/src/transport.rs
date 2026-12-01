@@ -245,6 +245,10 @@ fn read_capped(
 /// Longest a 429/503 body is read before it is dropped (its headers kept).
 const RATE_LIMIT_BODY_WAIT: Duration = Duration::from_secs(1);
 
+/// Slack callers add to a request's own timeout for their outer guard: the
+/// transport's timeout (and its 429/503 header-keeping path) always wins.
+pub(crate) const TRANSPORT_GRACE: Duration = Duration::from_millis(1500);
+
 async fn read_body(resp: &mut reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
     // A declared length over the cap fails before any body is read.
     if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
@@ -448,6 +452,35 @@ mod tests {
             body: None,
             timeout: Duration::from_secs(5),
         }
+    }
+
+    /// A 429 whose body never completes still comes back (status and
+    /// Retry-After, empty body) at the request's own deadline.
+    #[tokio::test]
+    async fn a_rate_limit_keeps_its_headers_when_the_body_stalls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let head = b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 7\r\ncontent-length: 10\r\n\r\npar";
+            socket.write_all(head).await.unwrap();
+            // Stall, holding the connection open.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(socket);
+        });
+        let transport = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        let mut request = get(port, "/limited-stall");
+        request.timeout = Duration::from_millis(400);
+        let started = std::time::Instant::now();
+        let resp = transport.send_no_redirect(request).await.unwrap();
+        assert_eq!((resp.status, resp.body.len()), (429, 0));
+        assert!(resp.headers.iter().any(|(n, v)| n == "retry-after" && v == "7"));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_millis(400) + TRANSPORT_GRACE, "inside the callers' guard");
+        server.abort();
     }
 
     #[tokio::test]
