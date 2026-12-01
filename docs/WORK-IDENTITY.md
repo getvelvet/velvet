@@ -77,11 +77,11 @@ Turso 0.8 has no FTS5 in this workspace's configuration. A test asserts that, so
   - Each tier ranks *distinct works* inside SQL, so one work's many titles never crowd out another work.
   - SQL orders by the same key the final ranking uses (matched length, sort title, id) before `LIMIT`, so the limit never changes the winner.
 
-On 5,000 works with 4 titles each, release p50 is ≈0.4 ms and p95 ≈1.2 ms. The gate is p95 < 5 ms.
+Search returns at most 2,000 hits per query; larger limits are clamped, and every tier applies the same limit. On 5,000 works with 4 titles each, release p50 is ≈0.4 ms and p95 ≈1.2 ms. The gate is p95 < 5 ms.
 
 `works.tokenizer_version` in `brain_kv` records the tokenizer. It is checked before reconcile on every open. Bumping `TOKENIZER_VERSION`, or finding the stamp missing on a database that already has works (an interrupted upgrade), rebuilds every work's tokens in one transaction.
 
-Titles are bounded at 1,024 bytes when written: on create, or when an update changes the canonical title. Longer titles stored earlier stay editable. Legacy-derived titles are trimmed and clamped, and fall back to their title key — or `work <id>` — when nothing printable is left. Blank titles written by earlier builds are repaired on open.
+Titles are bounded at 1,024 bytes when written: on create, or when an update changes the canonical title. Longer titles stored earlier stay editable. Legacy-derived titles are trimmed and clamped, and fall back to their title key — or `work <id>` — when nothing printable is left. Blank titles written by earlier builds — including titles made only of Unicode whitespace — are repaired during the tokenizer rebuild that a version bump forces.
 
 ## Franchise spines and next units
 

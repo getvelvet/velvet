@@ -191,6 +191,20 @@ impl VelvetDb {
             bail!("work {work_id} is owned by legacy watch history; remove its history instead");
         }
         self.in_write_tx(&conn, "delete work", async {
+            // The cache can be stale for another handle on the same file:
+            // the persisted legacy alias is authoritative.
+            let mut owned = conn
+                .query(
+                    "SELECT 1 FROM entity_aliases WHERE namespace = 'legacy' AND work_id = ?1 LIMIT 1",
+                    (work_id,),
+                )
+                .await?;
+            let legacy_owned = owned.next().await?.is_some();
+            drop(owned);
+            ensure!(
+                !legacy_owned,
+                "work {work_id} is owned by legacy watch history; remove its history instead"
+            );
             let id = work_id.to_string();
             // Two indexed deletes (PK prefix, then the dst index) instead of a
             // cross-column OR that could fall back to a scan.
@@ -553,13 +567,15 @@ impl VelvetDb {
         limit: usize,
     ) -> Result<Vec<WorkSearchHit>> {
         let q_norm = normalize_title(query);
+        // One effective limit for every tier (documented cap).
+        let limit = limit.min(SEARCH_CANDIDATE_CAP);
         if q_norm.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let (terms, compact) = query_terms(query);
         let q_sort = strip_article(&q_norm).to_string();
         let domain_param = domain.map_or(TursoValue::Null, |d| text(d.as_str()));
-        let want = limit.min(SEARCH_CANDIDATE_CAP) as i64;
+        let want = limit as i64;
         let conn = self.lock_conn().await?;
 
         // work_id -> (tier, ranking length, matched title, title kind)
@@ -889,7 +905,6 @@ impl VelvetDb {
             edge.metadata.is_object(),
             "edge metadata must be a JSON object"
         );
-        let conn = self.lock_conn().await?;
         let mut work_ids = Vec::new();
         if edge.src_kind == EdgeNodeKind::Work {
             work_ids.push(work_id_of(&edge.src_id)?);
@@ -900,42 +915,49 @@ impl VelvetDb {
         if work_ids.len() == 2 {
             ensure!(work_ids[0] != work_ids[1], "a work cannot relate to itself");
         }
-        let works = fetch_works(&conn, &work_ids).await?;
-        for id in &work_ids {
-            ensure!(works.contains_key(id), "work {id} does not exist");
-        }
-        if edge.edge_kind == EdgeKind::PartOfFranchise {
-            let dst = &works[&work_id_of(&edge.dst_id)?];
-            ensure!(
-                dst.entity_kind == EntityKind::Franchise,
-                "part_of_franchise must target a franchise work"
-            );
-            let src = &works[&work_id_of(&edge.src_id)?];
-            ensure!(
-                src.entity_kind != EntityKind::Franchise,
-                "a franchise cannot be part of another franchise"
-            );
-        }
         let src_id = canonical_endpoint(edge.src_kind, &edge.src_id)?;
         let dst_id = canonical_endpoint(edge.dst_kind, &edge.dst_id)?;
-        conn.execute(
-            "INSERT INTO entity_edges (src_kind, src_id, edge_kind, dst_kind, dst_id, ordinal, weight, metadata_json) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (src_kind, src_id, edge_kind, dst_kind, dst_id) \
-             DO UPDATE SET ordinal = excluded.ordinal, weight = excluded.weight, metadata_json = excluded.metadata_json",
-            vec![
-                text(edge.src_kind.as_str()),
-                text(src_id),
-                text(edge.edge_kind.as_str()),
-                text(edge.dst_kind.as_str()),
-                text(dst_id),
-                opt_int(edge.ordinal),
-                real(edge.weight),
-                text(serde_json::to_string(&edge.metadata)?),
-            ],
-        )
+        let metadata = serde_json::to_string(&edge.metadata)?;
+        let conn = self.lock_conn().await?;
+        // Endpoint reads, kind checks, and the insert share one IMMEDIATE
+        // transaction: no other connection can change an endpoint between.
+        self.in_write_tx(&conn, "upsert edge", async {
+            let works = fetch_works(&conn, &work_ids).await?;
+            for id in &work_ids {
+                ensure!(works.contains_key(id), "work {id} does not exist");
+            }
+            if edge.edge_kind == EdgeKind::PartOfFranchise {
+                let dst = &works[&work_id_of(&edge.dst_id)?];
+                ensure!(
+                    dst.entity_kind == EntityKind::Franchise,
+                    "part_of_franchise must target a franchise work"
+                );
+                let src = &works[&work_id_of(&edge.src_id)?];
+                ensure!(
+                    src.entity_kind != EntityKind::Franchise,
+                    "a franchise cannot be part of another franchise"
+                );
+            }
+            conn.execute(
+                "INSERT INTO entity_edges (src_kind, src_id, edge_kind, dst_kind, dst_id, ordinal, weight, metadata_json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (src_kind, src_id, edge_kind, dst_kind, dst_id) \
+                 DO UPDATE SET ordinal = excluded.ordinal, weight = excluded.weight, metadata_json = excluded.metadata_json",
+                vec![
+                    text(edge.src_kind.as_str()),
+                    text(src_id.clone()),
+                    text(edge.edge_kind.as_str()),
+                    text(edge.dst_kind.as_str()),
+                    text(dst_id.clone()),
+                    opt_int(edge.ordinal),
+                    real(edge.weight),
+                    text(metadata.clone()),
+                ],
+            )
+            .await
+            .context("failed to upsert edge")?;
+            Ok(((), PendingIndex::default()))
+        })
         .await
-        .context("failed to upsert edge")?;
-        Ok(())
     }
 
     /// Remove the edge with `edge`'s primary key.

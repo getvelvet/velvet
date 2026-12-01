@@ -3588,7 +3588,17 @@ async fn blank_titles_from_earlier_builds_are_repaired_on_open() {
         .await
         .unwrap();
     let w = legacy_work(&db, "movie:808").await;
+    let nbsp = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "placeholder",
+        None,
+    )
+    .await;
     {
+        // Blank titles (ASCII and Unicode whitespace) written by an earlier
+        // build, stamped with that build's tokenizer version.
         let conn = db.conn.lock().await;
         conn.execute(
             "UPDATE works SET canonical_title = '   ' WHERE work_id = ?1",
@@ -3596,9 +3606,25 @@ async fn blank_titles_from_earlier_builds_are_repaired_on_open() {
         )
         .await
         .unwrap();
+        conn.execute(
+            "UPDATE works SET canonical_title = ?2 WHERE work_id = ?1",
+            (nbsp, "\t\u{a0}\u{3000}"),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "UPDATE brain_kv SET value = '5' WHERE key = 'works.tokenizer_version'",
+            (),
+        )
+        .await
+        .unwrap();
     }
     drop(db);
     let db = VelvetDb::open(&path).await.unwrap();
+    assert_eq!(
+        db.get_work(nbsp).await.unwrap().unwrap().canonical_title,
+        format!("work {nbsp}")
+    );
     let repaired = db.get_work(w).await.unwrap().unwrap();
     assert_eq!(repaired.canonical_title, "movie:808");
     assert_eq!(
@@ -3626,5 +3652,53 @@ async fn blank_titles_from_earlier_builds_are_repaired_on_open() {
             .canonical_title,
         format!("work {ghost_work}")
     );
+    cleanup(&path);
+}
+
+// ---------------------------------------------------------------------------
+// Re-check #5 changes (GPT-6.2 Sol)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn legacy_ownership_is_checked_on_disk_across_handles() {
+    let (a, path) = open("two-handles").await;
+    let b = VelvetDb::open(&path).await.unwrap();
+    a.upsert_watch_progress(&film("movie:515", 10.0, 1))
+        .await
+        .unwrap();
+    let w = legacy_work(&a, "movie:515").await;
+    // Handle B never saw the adoption in its cache; the delete still refuses.
+    assert!(b.delete_work(w).await.is_err());
+    assert!(a.get_work(w).await.unwrap().is_some());
+    assert_eq!(projection(&a, w).await.len(), 1);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn limits_above_the_cap_never_downgrade_exact_matches() {
+    let (db, path) = open("search-cap").await;
+    let n = SEARCH_CANDIDATE_CAP as i64 + 1;
+    {
+        let conn = db.conn.lock().await;
+        conn.execute("BEGIN", ()).await.unwrap();
+        for id in 1..=n {
+            conn.execute(
+                "INSERT INTO works (work_id, entity_kind, domain, canonical_title, sort_title, updated_at) \
+                 VALUES (?1, 'movie', 'movie', 'Twin', 'twin', 'now')",
+                (id,),
+            )
+            .await
+            .unwrap();
+            reindex_tokens(&conn, id).await.unwrap();
+        }
+        conn.execute("COMMIT", ()).await.unwrap();
+    }
+    let hits = db.search_works("twin", None, n as usize).await.unwrap();
+    assert_eq!(
+        hits.len(),
+        SEARCH_CANDIDATE_CAP,
+        "clamped to the documented cap"
+    );
+    assert!(hits.iter().all(|h| h.tier == MatchTier::Exact));
     cleanup(&path);
 }

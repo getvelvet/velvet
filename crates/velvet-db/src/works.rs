@@ -65,8 +65,8 @@ const CHUNK: usize = 32;
 const IN_CHUNK: usize = 500;
 /// Hard cap on works visited by a franchise spine traversal.
 pub const MAX_SPINE_WORKS: usize = 512;
-/// Title-search candidates ranked per query (exact/prefix hits are found
-/// before this cap applies).
+/// Most search hits returned per query (larger limits are clamped); every
+/// ranking tier applies the same effective limit.
 const SEARCH_CANDIDATE_CAP: usize = 2_000;
 
 pub(crate) const SCHEMA: &str = r#"
@@ -1647,60 +1647,61 @@ impl VelvetDb {
         // tokens under a current version stamp.
         ensure_tokenizer_version(&conn).await?;
         let index = load_index(&conn).await?;
-        repair_blank_titles(&conn, &index).await?;
         *write(&self.cache.works) = index;
         reconcile_conn(&conn, &self.cache).await
     }
 }
 
-/// Give every work with a blank canonical title (only ever produced by
-/// earlier builds) a printable one — its legacy title key, else
-/// `work <id>` — and rebuild its tokens, so it is searchable and editable.
-async fn repair_blank_titles(conn: &Connection, index: &WorkIndex) -> Result<()> {
-    let mut blank = Vec::new();
+/// Give a work whose canonical title is blank (Unicode-whitespace only;
+/// only ever written by earlier builds) a printable one — its legacy title
+/// key, else `work <id>`. Runs inside the tokenizer rebuild transaction,
+/// which visits every work and is forced by a version bump.
+async fn repair_blank_title(conn: &Connection, work_id: i64) -> Result<()> {
     let mut rows = conn
         .query(
-            "SELECT work_id FROM works WHERE trim(canonical_title) = ''",
-            (),
+            "SELECT canonical_title FROM works WHERE work_id = ?1",
+            (work_id,),
         )
         .await?;
-    while let Some(row) = rows.next().await? {
-        blank.push(col_i64(&row, 0)?);
-    }
+    let blank = match rows.next().await? {
+        Some(row) => col_text(&row, 0)?.trim().is_empty(),
+        None => false,
+    };
     drop(rows);
-    if blank.is_empty() {
+    if !blank {
         return Ok(());
     }
-    conn.execute("BEGIN IMMEDIATE", ())
-        .await
-        .context("failed to begin title repair")?;
-    let result: Result<()> = async {
-        for work_id in blank {
-            let key = index.key_of(work_id).map(str::trim).filter(|k| !k.is_empty());
-            let title = key.map_or_else(|| format!("work {work_id}"), |k| text::clamp_bytes(k, MAX_TITLE_BYTES).to_string());
-            conn.execute(
-                "UPDATE works SET canonical_title = ?2, sort_title = ?3, updated_at = ?4 WHERE work_id = ?1",
-                (work_id, title.clone(), sort_title_for(&title), now_ts()),
-            )
-            .await?;
-            api::reindex_tokens(conn, work_id).await?;
-            tracing::warn!(work_id, %title, "repaired a blank canonical title");
-        }
-        Ok(())
-    }
-    .await;
-    match result {
-        Ok(()) => commit_or_rollback(conn, "failed to commit title repair").await,
-        Err(err) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(err)
-        }
-    }
+    let mut rows = conn
+        .query(
+            "SELECT external_id FROM entity_aliases WHERE namespace = 'legacy' AND work_id = ?1",
+            (work_id,),
+        )
+        .await?;
+    let key = match rows.next().await? {
+        Some(row) => Some(col_text(&row, 0)?),
+        None => None,
+    };
+    drop(rows);
+    let title = key
+        .map(|k| {
+            text::clamp_bytes(k.trim(), MAX_TITLE_BYTES)
+                .trim()
+                .to_string()
+        })
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| format!("work {work_id}"));
+    conn.execute(
+        "UPDATE works SET canonical_title = ?2, sort_title = ?3, updated_at = ?4 WHERE work_id = ?1",
+        (work_id, title.clone(), sort_title_for(&title), now_ts()),
+    )
+    .await?;
+    tracing::warn!(work_id, %title, "repaired a blank canonical title");
+    Ok(())
 }
 
 /// Version of `text::title_tokens` / `normalize_title`. Bump it whenever
 /// tokenization changes: the next open rebuilds every work's tokens.
-pub(crate) const TOKENIZER_VERSION: &str = "5";
+pub(crate) const TOKENIZER_VERSION: &str = "6";
 const TOKENIZER_KEY: &str = "works.tokenizer_version";
 
 /// Make the stored tokenizer version current, rebuilding every work's
@@ -1737,6 +1738,7 @@ async fn ensure_tokenizer_version(conn: &Connection) -> Result<()> {
         if !ids.is_empty() {
             tracing::info!(works = ids.len(), from = ?stored, to = TOKENIZER_VERSION, "rebuilding title search tokens");
             for id in ids {
+                repair_blank_title(conn, id).await?;
                 api::renormalize_titles(conn, id).await?;
                 api::reindex_tokens(conn, id).await?;
             }
