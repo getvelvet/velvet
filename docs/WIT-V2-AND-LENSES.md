@@ -949,4 +949,49 @@ Sol's narrow confirmation of `2f407c4` found five of the six round-6 items resol
 
 ## Triad sign-offs and measurements
 
-_Pending the final re-check._
+**Design** (revisions 1–6): Gemini 4 Neon approved with changes at round 4 (zero P0s); GPT-6.2 Sol approved with changes at round 6 (no P0s).
+
+**Implementation** (revisions 7–14). Where the reviewers disagreed, the stricter answer won; from round 6 on, the Governor scoped each check to the delta since the last one.
+
+| Round | Commit | GPT-6.2 Sol (xhigh) | Gemini 4 Neon (high) |
+| :--- | :--- | :--- | :--- |
+| Implementation review | `886b7eb` | REJECT | REJECT |
+| Final re-check 1 | `886b249` | REJECT | APPROVE-WITH-CHANGES |
+| Final re-check 2 | `801a908` | REJECT | APPROVE-WITH-CHANGES |
+| Final re-check 3 | `009e7e4` | REJECT | APPROVE |
+| Final re-check 4 | `bd5ba9f` | REJECT | REJECT |
+| Final re-check 5 | `1dec060` | REJECT (1 P0, 2 P1) | APPROVE-WITH-CHANGES (1 P1) |
+| Round 6 delta (`1dec060..`) | `2500387` | REJECT (1 P1 partial) | **APPROVE** (2 P2) |
+| Round 6b delta (`2500387..`) | `2f407c4` | REJECT (1 P1) | — |
+| Round 6c delta (`2f407c4..`) | `8c8c35f` | **APPROVE** | — |
+| Round 6b delta (`2500387..`) | `2fb6dab` | — | **APPROVE** (no findings) |
+
+Every finding is traced to its resolution in the finding maps above. Open follow-ups (none blocks the merge): the `known_uncached` snapshot (Neon P2-12); TorBox and AllDebrid `Query::Keys`; moving 3A's Premiumize pin resolver onto `resolve_debrid_on`; v2 scraper hints on `StreamCandidate`; a production evidence plugin (F4); the v1 client's proxy behaviour; Real-Debrid's id−1 heuristic.
+
+### Gates
+
+Run unpiped on `2fb6dab` (the code of the pushed head; later commits touch only this document):
+
+| Gate | Result |
+| :--- | :--- |
+| `./scripts/verify.sh --tier2` | exit 0 in 129 s: 629 Rust tests (strict Wasm plugins, CLI, MCP), Zig core + UI, Android armv7 + arm64 cross-compile, contracts |
+| `./scripts/verify.sh --perf` | exit 0 (release) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | exit 0 |
+| `git merge-tree --write-tree origin/master HEAD` | clean against `3a83bc4` (PR #53 merge) |
+
+**Lens latency** (release, 5,000 works, `VELVET_PERF_GATES`):
+
+| Page | p50 | p95 | Gate |
+| :--- | ---: | ---: | ---: |
+| Representative overall (all presets and drivers) | 1.14 ms | **3.26 ms** (max 3.61) | 5 ms |
+| Unfiltered `year_desc`, 27 partitions | 1.13 ms | 2.13 ms | 5 ms |
+| Seasonal anime (season driver) | 1.16 ms | 1.23 ms | 5 ms |
+| `tags_any` relevance (driver) | 3.27 ms | 3.53 ms | 5 ms |
+| Studio driver, `title_asc` | 2.22 ms | 2.32 ms | 5 ms |
+| Deep page 6, unfiltered | 1.17 ms | 1.21 ms | 5 ms |
+| `tags_all` + finished, 27 partitions (budget-bound, `partial`) | 9.75 ms | 10.07 ms | 15 ms |
+| `tags_all` + finished, anime only (exhaustive walk) | 8.61 ms | 9.15 ms | 15 ms |
+
+Other release gates in the same run: ranking 500 candidates in 0.67 ms (v2 median 0.31 ms); 500-key release-facts lookup 3.43 ms; 500-row cache-state upsert 3.26 ms; dual-write heartbeat p95 0.17 ms.
+
+**Components and heap:** `realdebrid` v2 127,203 B (budget 133,000), `premiumize` v2 114,242 B (budget 118,394); 100 rounds of v2 debrid calls retain 0 bytes; 16 concurrent hostile v2 floods peak at 0.2 MiB of host heap; a 1 MiB hostile manifest peaks at 1.03 MiB and retains nothing.
