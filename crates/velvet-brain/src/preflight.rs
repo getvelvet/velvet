@@ -972,6 +972,38 @@ impl<K: std::hash::Hash + Eq + Clone, V> Bounded<K, V> {
     }
 }
 
+/// TMDb-numbering marks, least recently noted evicted first: noting a mark
+/// again makes it the newest (stale queue entries are skipped lazily and
+/// compacted), so a torrent still on screen is never the next to go.
+#[derive(Default)]
+struct Marks {
+    map: HashMap<String, (bool, u64)>,
+    order: VecDeque<(String, u64)>,
+    stamp: u64,
+}
+
+impl Marks {
+    fn note(&mut self, key: String, marked: bool, capacity: usize) {
+        self.stamp += 1;
+        self.map.insert(key.clone(), (marked, self.stamp));
+        self.order.push_back((key, self.stamp));
+        while self.map.len() > capacity {
+            let Some((old, stamp)) = self.order.pop_front() else { break };
+            if self.map.get(&old).is_some_and(|(_, s)| *s == stamp) {
+                self.map.remove(&old);
+            }
+        }
+        if self.order.len() > capacity.saturating_mul(2) {
+            let map = &self.map;
+            self.order.retain(|(k, s)| map.get(k).is_some_and(|(_, current)| current == s));
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<bool> {
+        self.map.get(key).map(|(marked, _)| *marked)
+    }
+}
+
 const ATTEMPT_CAPACITY: usize = 1_024;
 const FILENAME_CAPACITY: usize = 512;
 /// Marks kept (oldest evicted first): a few resolves' worth of candidates.
@@ -990,7 +1022,7 @@ pub struct PreflightService {
     /// Torrents a resolve found through the TMDb-numbered retry, by media,
     /// TMDb episode and hash: their files are numbered like TMDb, so a play
     /// of them selects the file at TMDb's coordinates (no IMDb remap).
-    tmdb_numbered: Mutex<Bounded<String, bool>>,
+    tmdb_numbered: Mutex<Marks>,
 }
 
 impl PreflightService {
@@ -1008,27 +1040,31 @@ impl PreflightService {
             by_filename: Mutex::new(Bounded::new(FILENAME_CAPACITY)),
             probing: Mutex::new(HashSet::new()),
             last_prune: Mutex::new(None),
-            tmdb_numbered: Mutex::new(Bounded::new(TMDB_NUMBERED_CAPACITY)),
+            tmdb_numbered: Mutex::new(Marks::default()),
         }
     }
 
+    /// Keyed by the canonical hash: hex and base32 spellings of one torrent
+    /// share a mark.
     fn tmdb_numbered_key(media_id: &str, season: u16, episode: u16, info_hash: &str) -> String {
-        format!("{media_id}|{season}|{episode}|{}", normalize_hash(info_hash))
+        let hash = velvet_plugins::canonical_info_hash(info_hash).unwrap_or_else(|| normalize_hash(info_hash));
+        format!("{media_id}|{season}|{episode}|{hash}")
     }
 
     /// `info_hash` was found for `media_id` at TMDb's own `season`/`episode`
     /// (the remap retry).
     pub fn note_tmdb_numbered(&self, media_id: &str, season: u16, episode: u16, info_hash: &str) {
         let key = Self::tmdb_numbered_key(media_id, season, episode, info_hash);
-        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).insert(key, true);
+        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).note(key, true, TMDB_NUMBERED_CAPACITY);
     }
 
     /// A later scrape found `info_hash` through an IMDb-numbered route too:
     /// an earlier mark no longer holds (nothing is added when unmarked).
     pub fn forget_tmdb_numbered(&self, media_id: &str, season: u16, episode: u16, info_hash: &str) {
         let key = Self::tmdb_numbered_key(media_id, season, episode, info_hash);
-        if let Some(marked) = self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
-            *marked = false;
+        let mut marks = self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner());
+        if marks.get(&key).is_some() {
+            marks.note(key, false, TMDB_NUMBERED_CAPACITY);
         }
     }
 
@@ -1036,7 +1072,7 @@ impl PreflightService {
     /// file at TMDb's numbering (see [`Self::note_tmdb_numbered`]).
     pub fn is_tmdb_numbered(&self, media_id: &str, season: u16, episode: u16, info_hash: &str) -> bool {
         let key = Self::tmdb_numbered_key(media_id, season, episode, info_hash);
-        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(&true)
+        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(true)
     }
 
     /// True at most once an hour: time to drop expired cache-state rows.

@@ -785,6 +785,23 @@ fn torrents_from_the_tmdb_retry_are_played_at_tmdb_numbering() {
     preflight.forget_tmdb_numbered("anime:1429", 1, 30, &hash);
     assert!(!preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash));
     preflight.note_tmdb_numbered("anime:1429", 1, 30, &hash);
+    // Hex and base32 spellings of one torrent share a mark.
+    let hex = "61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c9";
+    let base32 = "medf5iivw7gd5dnz7nnld5xte7yixuoj";
+    assert_eq!(velvet_plugins::canonical_info_hash(base32).as_deref(), Some(hex));
+    preflight.note_tmdb_numbered("anime:1429", 1, 30, base32);
+    assert!(preflight.is_tmdb_numbered("anime:1429", 1, 30, hex));
+    preflight.forget_tmdb_numbered("anime:1429", 1, 30, hex);
+    assert!(!preflight.is_tmdb_numbered("anime:1429", 1, 30, base32), "an IMDb find under the other spelling clears it");
+    // Noting a mark again makes it the newest: a refreshed mark survives a
+    // full turnover of newer ones.
+    preflight.note_tmdb_numbered("anime:1429", 1, 30, &hash);
+    for i in 0..TMDB_NUMBERED_CAPACITY as u32 - 1 {
+        preflight.note_tmdb_numbered("anime:7", 1, 1, &format!("{i:040x}"));
+    }
+    preflight.note_tmdb_numbered("anime:1429", 1, 30, &hash);
+    preflight.note_tmdb_numbered("anime:7", 2, 2, &"f".repeat(40));
+    assert!(preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash), "refreshed, so not the oldest");
     // A large result set keeps every mark (several resolves' worth).
     for i in 0..2_000u32 {
         preflight.note_tmdb_numbered("anime:1429", 1, 30, &format!("{i:040x}"));

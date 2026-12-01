@@ -1504,7 +1504,12 @@ impl PluginHost {
                 }
             }
         };
+        // One final snapshot for both fields: the target is checked against
+        // it again (cheap) and the filename scrubbed with it.
         let current = self.inner.context();
+        if current.secret_matcher.contains(target.as_str().as_bytes()) {
+            return Err(PlaybackError::LeaksSecret);
+        }
         tracing::debug!(addon = %addon.id, "addon playback link resolved");
         Ok(ResolvedPlayback {
             direct_url: target.to_string(),
@@ -1666,7 +1671,7 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
             if scraped.raw.direct_url.as_ref().is_some_and(|u| u.len() > MAX_GUEST_STRING_BYTES) {
                 scraped.raw.direct_url = None;
             }
-            if scraped.raw.info_hash.as_ref().is_some_and(|h| h.len() > 64) {
+            if scraped.raw.info_hash.as_ref().is_some_and(|h| h.trim().len() > 64) {
                 scraped.raw.info_hash = None;
             }
             let reveals = |s: Option<&str>| {

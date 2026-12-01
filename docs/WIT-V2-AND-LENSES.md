@@ -889,6 +889,22 @@ Sol rejected `1dec060` on one P0 and two P1s (round 5 counted only defects reach
 | Neon RC5 P2-1 v1 boundary test | Rev. 12 (escaped echo through the v1 TMDb catalog plugin) |
 | Neon RC5 P2-2 bounded / case-folded hash checks | Rev. 12 (test with an upper-case configured key) |
 
+## Revision 13 amendments (final re-check, round 6 delta)
+
+Sol's delta re-check of `2500387` confirmed the playback-rotation P0 and the cancelled-call rate-limit P1 resolved, and left the numbering P1 partial.
+
+- **Marks follow the torrent, and the newest note wins eviction.** Marks are keyed by the canonical hash (hex and base32 spellings of one torrent share a mark, so an IMDb-numbered find under either spelling clears it), and noting a mark again makes it the most recent (least-recently-noted eviction, stale queue entries skipped lazily and compacted).
+- **Smaller fixes.** Playback re-checks the target and scrubs the filename against one final snapshot (after the pre-cache check against the admitted and current ones); the raw hash cap applies after trimming; the mark update uses a binary search over the producer's sorted list.
+
+## Finding map (final re-check, round 6 delta)
+
+| Finding | Resolution |
+| :--- | :--- |
+| Sol RC6 P1 (partial) numbering marks | Rev. 13 (canonical keys; refresh-on-note eviction; spelling and turnover tests) |
+| Sol RC6 P2 two playback snapshots | Rev. 13 |
+| Sol RC6 P2 raw hash cap before trim | Rev. 13 |
+| Sol RC6 P2 quadratic mark update | Rev. 13 |
+
 ## Measurements
 
 **Component sizes** (`plugins/build.sh`, release, `wasm-tools validate`d; clean rebuilds vary by a few bytes):

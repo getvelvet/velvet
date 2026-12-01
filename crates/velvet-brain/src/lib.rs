@@ -1455,7 +1455,7 @@ impl BrainState {
         // torrent.
         if let (Some((tmdb_s, tmdb_e)), Some(_)) = (remapped_from, primary.tmdb_episode) {
             for hash in candidates.iter().filter_map(|c| c.info_hash.as_deref()) {
-                if scraped.tmdb_numbered.iter().any(|h| h == hash) {
+                if scraped.tmdb_numbered.binary_search_by(|h| h.as_str().cmp(hash)).is_ok() {
                     self.preflight.note_tmdb_numbered(&request.media_id, tmdb_s, tmdb_e, hash);
                 } else {
                     self.preflight.forget_tmdb_numbered(&request.media_id, tmdb_s, tmdb_e, hash);
