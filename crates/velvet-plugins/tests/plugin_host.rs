@@ -1416,6 +1416,33 @@ fn debrid_mock() -> MockTransport {
     })
 }
 
+/// A playback redirect that spells a credential decoded from the addon's
+/// base64 JSON config is refused, though the URL heuristic only knows the
+/// encoded blob.
+#[tokio::test]
+async fn a_redirect_carrying_a_decoded_config_credential_is_refused() {
+    // {"debridKey":"DECODED-rd-key-0123456789","lang":"en"}
+    const CONFIG: &str = "eyJkZWJyaWRLZXkiOiJERUNPREVELXJkLWtleS0wMTIzNDU2Nzg5IiwibGFuZyI6ImVuIn0";
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        p if p.ends_with("/stream/movie/tt0133093.json") => Reply::json(json!({"streams": [{
+            "name": "[RD+] AIO\n2160p",
+            "description": "📄 The.Matrix.1999.2160p.mkv\n💾 20 GB 👤 4",
+            "url": format!("https://aio.example.com/{CONFIG}/playback/1")
+        }]})),
+        p if p.ends_with("/playback/1") => {
+            Reply::redirect("https://cdn.example-debrid.com/DECODED-rd-key-0123456789/The.Matrix.1999.2160p.mkv")
+        }
+        _ => Reply::status(404, "{}"),
+    });
+    let host = load(&dir, with_addons(secrets(), &[("aio", addon(&format!("https://aio.example.com/{CONFIG}/manifest.json")))]), &mock).await;
+    let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
+    let ticket = streams.iter().find(|s| PluginHost::is_playback_stream(&s.id)).expect("a ticketed link");
+    assert_eq!(host.resolve_playback(&ticket.id).await.unwrap_err(), velvet_plugins::PlaybackError::LeaksSecret);
+    // Refused before caching: asking again checks again.
+    assert_eq!(host.resolve_playback(&ticket.id).await.unwrap_err(), velvet_plugins::PlaybackError::LeaksSecret);
+}
+
 #[tokio::test]
 async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_link() {
     let dir = empty_plugin_dir();

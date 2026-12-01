@@ -990,7 +990,7 @@ pub struct PreflightService {
     /// Torrents a resolve found through the TMDb-numbered retry, by media,
     /// TMDb episode and hash: their files are numbered like TMDb, so a play
     /// of them selects the file at TMDb's coordinates (no IMDb remap).
-    tmdb_numbered: Mutex<Bounded<String, ()>>,
+    tmdb_numbered: Mutex<Bounded<String, bool>>,
 }
 
 impl PreflightService {
@@ -1020,14 +1020,23 @@ impl PreflightService {
     /// (the remap retry).
     pub fn note_tmdb_numbered(&self, media_id: &str, season: u16, episode: u16, info_hash: &str) {
         let key = Self::tmdb_numbered_key(media_id, season, episode, info_hash);
-        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).insert(key, ());
+        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).insert(key, true);
+    }
+
+    /// A later scrape found `info_hash` through an IMDb-numbered route too:
+    /// an earlier mark no longer holds (nothing is added when unmarked).
+    pub fn forget_tmdb_numbered(&self, media_id: &str, season: u16, episode: u16, info_hash: &str) {
+        let key = Self::tmdb_numbered_key(media_id, season, episode, info_hash);
+        if let Some(marked) = self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
+            *marked = false;
+        }
     }
 
     /// Whether a play of `info_hash` for these TMDb coordinates selects its
     /// file at TMDb's numbering (see [`Self::note_tmdb_numbered`]).
     pub fn is_tmdb_numbered(&self, media_id: &str, season: u16, episode: u16, info_hash: &str) -> bool {
         let key = Self::tmdb_numbered_key(media_id, season, episode, info_hash);
-        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some()
+        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(&true)
     }
 
     /// True at most once an hour: time to drop expired cache-state rows.

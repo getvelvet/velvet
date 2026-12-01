@@ -364,7 +364,8 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     // The transport enforces `timeout` itself and, for a 429/503, returns
     // status and headers even when the body stalls past it; the outer guard
     // only backs that up, so it never cuts the rate-limit signal short.
-    let resp = match tokio::time::timeout(timeout + crate::transport::TRANSPORT_GRACE, state.ctx.transport.send_no_redirect(outbound)).await {
+    let send = crate::transport::RESPONSE_OBSERVER.scope(meter.clone(), state.ctx.transport.send_no_redirect(outbound));
+    let resp = match tokio::time::timeout(timeout + crate::transport::TRANSPORT_GRACE, send).await {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => return Err(policy::redact_str(&e, needles)),
         Err(_) => return Err(format!("request timed out after {} ms", timeout.as_millis())),

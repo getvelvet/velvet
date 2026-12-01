@@ -274,7 +274,8 @@ impl wit_http::Host for PluginState {
         self.call.meter.dispatched_untagged();
         let outbound = OutboundRequest { method, url, headers, body: req.body, timeout };
         let needles = &self.ctx.redactions;
-        let resp = match tokio::time::timeout(timeout + transport::TRANSPORT_GRACE, self.ctx.transport.send(outbound)).await {
+        let send = transport::RESPONSE_OBSERVER.scope(self.call.meter.clone(), self.ctx.transport.send(outbound));
+        let resp = match tokio::time::timeout(timeout + transport::TRANSPORT_GRACE, send).await {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => return Err(policy::redact_str(&e, needles)),
             Err(_) => return Err(format!("request timed out after {} ms", timeout.as_millis())),
@@ -1302,11 +1303,14 @@ impl PluginHost {
                         .unwrap_or_else(|e| e.into_inner())
                         .contains(addon.url.secret_str());
                     if !proxied {
-                        let mut tickets = tickets.lock().unwrap_or_else(|e| e.into_inner());
-                        for mut link in found.links {
-                            // What the ticket keeps (and `/streams/play` hands
-                            // out) is scrubbed before it is minted.
+                        // What a ticket keeps (and `/streams/play` hands out)
+                        // is scrubbed before it is minted, outside the lock.
+                        let mut links = found.links;
+                        for link in &mut links {
                             scrub_raw(&mut link.raw, &[&mint_ctx]);
+                        }
+                        let mut tickets = tickets.lock().unwrap_or_else(|e| e.into_inner());
+                        for link in links {
                             let ticket = tickets.mint(&addon, &link);
                             out.push(Scraped { raw: link.raw, ticket: Some(ticket), tmdb_numbered });
                         }
@@ -1438,20 +1442,38 @@ impl PluginHost {
         if stream_id != addons::ticket_stream_id(&entry.addon_id, ticket) {
             return Err(PlaybackError::Expired);
         }
-        let addon = self
-            .inner
-            .routes()
-            .addons
-            .iter()
-            .find(|a| a.id == entry.addon_id && a.url.secret_str() == &*entry.addon_base)
-            .cloned()
-            .ok_or(PlaybackError::AddonChanged)?;
+        // The admitted route and the credentials it belongs to, as one snapshot.
+        let (addon, admitted) = {
+            let ctx = self.inner.ctx.read().unwrap();
+            let addon = self
+                .inner
+                .routes()
+                .addons
+                .iter()
+                .find(|a| a.id == entry.addon_id && a.url.secret_str() == &*entry.addon_base)
+                .cloned();
+            (addon, ctx.clone())
+        };
+        let addon = addon.ok_or(PlaybackError::AddonChanged)?;
+        // A target may spell neither the admitted credentials nor the
+        // current ones (decoded config values included).
+        let leaks = |target: &url::Url| {
+            let current = self.inner.context();
+            [&admitted, &current].iter().any(|ctx| ctx.secret_matcher.contains(target.as_str().as_bytes()))
+        };
         if self.inner.proxy_addons.lock().unwrap_or_else(|e| e.into_inner()).contains(&*entry.addon_base) {
             return Err(PlaybackError::ProxyOnly);
         }
         let mut cached = entry.resolved.lock().await;
         let target = match cached.as_ref() {
-            Some((target, at)) if at.elapsed() < PLAYBACK_REUSE => target.clone(),
+            Some((target, at)) if at.elapsed() < PLAYBACK_REUSE => {
+                if leaks(target) {
+                    *cached = None;
+                    tracing::warn!(addon = %addon.id, "cached addon playback target carries a configured credential; refused");
+                    return Err(PlaybackError::LeaksSecret);
+                }
+                target.clone()
+            }
             _ => {
                 let _permit = tokio::time::timeout(PLAYBACK_TIMEOUT, self.inner.playback_permits.acquire())
                     .await
@@ -1460,6 +1482,11 @@ impl PluginHost {
                 let scope = addons::link_scope(&addon.url, addon.scope, &entry.url);
                 let transport = self.inner.addon_transports.for_scope(scope);
                 match addons::resolve_playback(transport.as_ref(), &addon, &entry.url).await {
+                    // Checked before it is cached or returned.
+                    Ok(target) if leaks(&target) => {
+                        tracing::warn!(addon = %addon.id, "addon playback target carries a configured credential; refused");
+                        return Err(PlaybackError::LeaksSecret);
+                    }
                     Ok(target) => {
                         *cached = Some((target.clone(), std::time::Instant::now()));
                         target
@@ -1477,17 +1504,11 @@ impl PluginHost {
                 }
             }
         };
-        // Neither the target nor the ticket's filename may spell a credential
-        // configured now (decoded config values included).
-        let ctx = self.inner.context();
-        if ctx.secret_matcher.contains(target.as_str().as_bytes()) {
-            tracing::warn!(addon = %addon.id, "addon playback target carries a configured credential; refused");
-            return Err(PlaybackError::LeaksSecret);
-        }
+        let current = self.inner.context();
         tracing::debug!(addon = %addon.id, "addon playback link resolved");
         Ok(ResolvedPlayback {
             direct_url: target.to_string(),
-            filename: entry.filename.map(|f| scrub_visible(f, &[&ctx])),
+            filename: entry.filename.map(|f| scrub_visible(f, &[&admitted, &current])),
             size_bytes: entry.size_bytes,
             headers: Vec::new(),
             selected: None,
@@ -1643,7 +1664,12 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
             let reveals = |s: Option<&str>| {
                 s.is_some_and(|s| secrets.iter().any(|ctx| ctx.secret_matcher.contains(s.as_bytes())))
             };
-            if reveals(scraped.raw.info_hash.as_deref()) || reveals(scraped.raw.direct_url.as_deref()) {
+            // The hash as given and as it will be stored (lowercased).
+            let lowered = scraped.raw.info_hash.as_deref().map(|h| h.trim().to_ascii_lowercase());
+            if reveals(scraped.raw.info_hash.as_deref())
+                || reveals(lowered.as_deref())
+                || reveals(scraped.raw.direct_url.as_deref())
+            {
                 tracing::warn!(plugin = %plugin_id, "stream dropped: its hash or URL carries a configured credential");
                 continue;
             }
@@ -2250,6 +2276,7 @@ impl PluginHost {
 /// (`… retry after 12 s`), so a string-based caller can honour the delay of
 /// the attempt that produced it.
 pub fn retry_after_from_message(message: &str) -> Option<Duration> {
+    let message = message.to_ascii_lowercase();
     let rest = &message[message.rfind("retry after ")? + "retry after ".len()..];
     let secs: u64 = rest.split(' ').next()?.parse().ok()?;
     Some(Duration::from_secs(secs).clamp(Duration::from_secs(1), Duration::from_secs(600)))
@@ -3013,6 +3040,7 @@ mod tests {
         assert_eq!(retry_after_from_message(text), Some(Duration::from_secs(12)));
         assert_eq!(retry_after_from_message("realdebrid: rate limited (HTTP 429)"), None);
         assert_eq!(retry_after_from_message("retry after 99999 s"), Some(Duration::from_secs(600)));
+        assert_eq!(retry_after_from_message("Rate limited. Retry after 90 s"), Some(Duration::from_secs(90)), "any case");
         assert_eq!(check_cache_allowance(1), 1);
         assert_eq!(check_cache_allowance(160), 5);
         assert_eq!(check_cache_allowance(10_000), 10);

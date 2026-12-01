@@ -867,6 +867,24 @@ Neon approved `009e7e4`; its three P2s are folded here.
 | Neon RC4 P2-4 own subtitle entry | Rev. 11 |
 | Neon RC4 P2-5 v1 escape scrub test | Rev. 11 (sandbox test with escaped reflections) |
 
+## Revision 12 amendments (final re-check, round 5)
+
+Sol rejected `1dec060` on one P0 and two P1s (round 5 counted only defects reachable in ordinary deployments as P0/P1).
+
+- **Playback targets are checked against the admitted credentials too.** The ticket's route and its credential context are read as one snapshot; the redirect target must spell neither those credentials nor the current ones, and is checked before it is cached or returned (a cached target is checked again). The ticket filename is scrubbed against both.
+- **Each primary scrape decides its own marks.** For every hash a remapped primary scrape found, the mark is set when only TMDb-numbered routes found it and cleared otherwise, so an earlier scrape's mark never outlives an IMDb-numbered find of the same torrent. (Eviction needs more than 8,192 newer marks, which only TMDb-only finds under a remap create.)
+- **A rate limit is recorded when its headers arrive.** The transport reports status and headers to the calling guest's meter through a task-local the moment they are received, so a whole-call deadline (the 5 s cache check) that cancels the call while the body stalls still leaves the backoff signal; the fan-out reads the meter after a timeout.
+- **Smaller fixes.** A scraped hash is checked as given and as stored (lowercased); the worded-wait parser is case-insensitive; ticket metadata is scrubbed outside the ticket lock.
+
+## Finding map (final re-check, round 5)
+
+| Finding | Resolution |
+| :--- | :--- |
+| Sol RC5 P0 playback rotation | Rev. 12 (admitted + current check before caching; decoded-credential redirect test) |
+| Sol RC5 P1 stale marks | Rev. 12 (note / clear per scrape; unit test) |
+| Sol RC5 P1 whole-call deadline | Rev. 12 (header-time observation; cancelled-call socket test) |
+| Sol RC5 P2 lowercase hash, worded case, ticket lock | Rev. 12 |
+
 ## Measurements
 
 **Component sizes** (`plugins/build.sh`, release, `wasm-tools validate`d; clean rebuilds vary by a few bytes):

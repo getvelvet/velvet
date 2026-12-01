@@ -227,6 +227,7 @@ fn read_capped(
         let mut resp = started.await?;
         let status = resp.status().as_u16();
         let headers = response_headers(&resp);
+        let _ = RESPONSE_OBSERVER.try_with(|meter| meter.observe(status, &headers));
         // A rate-limit answer's status and headers are the signal: an
         // oversized, broken or stalled body (read for at most a second) never
         // erases them; it only comes back empty.
@@ -244,6 +245,13 @@ fn read_capped(
 
 /// Longest a 429/503 body is read before it is dropped (its headers kept).
 const RATE_LIMIT_BODY_WAIT: Duration = Duration::from_secs(1);
+
+tokio::task_local! {
+    /// The guest call a request belongs to: its status and headers are
+    /// reported the moment they arrive, so a rate limit survives even when
+    /// the call itself is cancelled before the body (or the call) finishes.
+    pub(crate) static RESPONSE_OBSERVER: Arc<crate::v2::CallMeter>;
+}
 
 /// Slack callers add to a request's own timeout for their outer guard: the
 /// transport's timeout (and its 429/503 header-keeping path) always wins.
@@ -480,6 +488,34 @@ mod tests {
         assert!(resp.headers.iter().any(|(n, v)| n == "retry-after" && v == "7"));
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
         assert!(started.elapsed() < Duration::from_millis(400) + TRANSPORT_GRACE, "inside the callers' guard");
+        server.abort();
+    }
+
+    /// The call's meter learns of a rate limit when its headers arrive: a
+    /// call cancelled while the body stalls still backs off.
+    #[tokio::test]
+    async fn a_rate_limit_reaches_the_meter_before_the_body_even_if_the_call_is_cancelled() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let head = b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 9\r\ncontent-length: 10\r\n\r\np";
+            socket.write_all(head).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(socket);
+        });
+        let transport = ReqwestTransport::for_addons_with_lookup(NetworkScope::PrivateOptIn, Arc::new(Rebind)).unwrap();
+        let meter = Arc::new(crate::v2::CallMeter::default());
+        let call = RESPONSE_OBSERVER.scope(meter.clone(), transport.send_no_redirect(get(port, "/limited-cancel")));
+        // The enclosing call gives up long before the body (or the 5 s
+        // request timeout) would end.
+        assert!(tokio::time::timeout(Duration::from_millis(300), call).await.is_err());
+        let seen = meter.snapshot();
+        assert!(seen.rate_limited, "{seen:?}");
+        assert_eq!(seen.retry_after, Some(Duration::from_secs(9)));
         server.abort();
     }
 

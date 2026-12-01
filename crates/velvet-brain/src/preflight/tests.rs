@@ -781,6 +781,10 @@ fn torrents_from_the_tmdb_retry_are_played_at_tmdb_numbering() {
     assert!(preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash), "spelling-insensitive");
     assert!(!preflight.is_tmdb_numbered("anime:1429", 2, 5, &hash), "only at the TMDb coordinates it was found for");
     assert!(!preflight.is_tmdb_numbered("anime:9", 1, 30, &hash));
+    // A later IMDb-numbered find of the same torrent retires the mark.
+    preflight.forget_tmdb_numbered("anime:1429", 1, 30, &hash);
+    assert!(!preflight.is_tmdb_numbered("anime:1429", 1, 30, &hash));
+    preflight.note_tmdb_numbered("anime:1429", 1, 30, &hash);
     // A large result set keeps every mark (several resolves' worth).
     for i in 0..2_000u32 {
         preflight.note_tmdb_numbered("anime:1429", 1, 30, &format!("{i:040x}"));

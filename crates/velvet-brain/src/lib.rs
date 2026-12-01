@@ -1450,9 +1450,16 @@ impl BrainState {
         let mut candidates = scraped.candidates;
         // Torrents only TMDb-numbered routes found (a `tmdb:` addon pair at
         // TMDb's coordinates) are played at TMDb's numbering.
+        // Every hash this scrape found is decided again: a mark from an
+        // earlier scrape never outlives an IMDb-numbered find of the same
+        // torrent.
         if let (Some((tmdb_s, tmdb_e)), Some(_)) = (remapped_from, primary.tmdb_episode) {
-            for hash in &scraped.tmdb_numbered {
-                self.preflight.note_tmdb_numbered(&request.media_id, tmdb_s, tmdb_e, hash);
+            for hash in candidates.iter().filter_map(|c| c.info_hash.as_deref()) {
+                if scraped.tmdb_numbered.iter().any(|h| h == hash) {
+                    self.preflight.note_tmdb_numbered(&request.media_id, tmdb_s, tmdb_e, hash);
+                } else {
+                    self.preflight.forget_tmdb_numbered(&request.media_id, tmdb_s, tmdb_e, hash);
+                }
             }
         }
         if candidates.is_empty()
