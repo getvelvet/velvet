@@ -1,0 +1,1469 @@
+//! Pack file classification, source-stable playback and exact URL resolution.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use futures::future::BoxFuture;
+use serde::Deserialize;
+use tokio::time::{Instant, timeout};
+use uuid::{Uuid, Variant, Version};
+use velvet_db::pins::{MAX_FILE_BYTES, MAX_PIN_FILES, PinFault, PinFileReport};
+use velvet_proto::pins::{
+    FileIdentity, InventoryFile, NumberingScheme, PinClearRequest, PinFile, PinFileState, PinHit,
+    PinInventory, PinLookupRequest, PinNextFrom, PinNextRequest, PinQuarantineReport,
+    PinQuarantineRequest, PinResolveRequest, PinResolveResponse, PinScope, PinUnit,
+    PinUpsertRequest, PinUpsertResponse, ResolvedPinUrl, UnitSpan,
+};
+use velvet_proto::{UnitKind, WatchCut};
+
+use crate::BrainState;
+use crate::http::{ApiError, api_error, coded_error};
+use crate::preflight::budget::{DebridBudgetPool, Priority};
+
+const PREMIUMIZE: &str = "premiumize";
+const PREMIUMIZE_ENDPOINT: &str = "https://www.premiumize.me/api/transfer/directdl";
+const MAX_PROVIDER_BODY: usize = 4 * 1024 * 1024;
+const MAX_PATH_BYTES: usize = 1024;
+
+pub(crate) fn routes() -> Router<Arc<BrainState>> {
+    Router::new()
+        .route("/api/v1/pins/{work_id}", get(inspect))
+        .route(
+            "/api/v1/pins/{work_id}/upsert",
+            post(upsert).layer(DefaultBodyLimit::max(6 * 1024 * 1024)),
+        )
+        .route("/api/v1/pins/{work_id}/clear", post(clear))
+        .route("/api/v1/pins/{work_id}/lookup", post(lookup))
+        .route("/api/v1/pins/{work_id}/next", post(next))
+        .route("/api/v1/pins/{work_id}/quarantine", post(quarantine))
+        .route("/api/v1/pins/{work_id}/forgive", post(forgive))
+        .route("/api/v1/pins/{work_id}/resolve", post(resolve))
+}
+
+fn pin_error(err: anyhow::Error) -> ApiError {
+    let (status, code) = match err.downcast_ref::<PinFault>() {
+        Some(PinFault::Missing) => (StatusCode::NOT_FOUND, "PIN_NOT_FOUND"),
+        Some(PinFault::Conflict) => (StatusCode::CONFLICT, "PIN_CONFLICT"),
+        Some(PinFault::Quarantined) => (StatusCode::CONFLICT, "PIN_QUARANTINED"),
+        None => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "pin storage failed"),
+    };
+    coded_error(status, code, err, None)
+}
+
+fn bad_request(message: &'static str) -> ApiError {
+    api_error(StatusCode::BAD_REQUEST, message)
+}
+
+fn valid_work(work_id: i64) -> Result<(), ApiError> {
+    (work_id > 0)
+        .then_some(())
+        .ok_or_else(|| bad_request("invalid work id"))
+}
+
+fn valid_unit(unit: PinUnit) -> Result<(), ApiError> {
+    let valid = unit.unit > 0
+        && match unit.unit_kind {
+            UnitKind::Film => unit.unit == 1 && unit.season_num.is_none(),
+            UnitKind::Episode => unit.season_num != Some(0),
+            _ => true,
+        };
+    valid
+        .then_some(())
+        .ok_or_else(|| bad_request("invalid pin unit"))
+}
+
+fn playback_id(raw: &str) -> Result<&str, ApiError> {
+    let id = Uuid::parse_str(raw).map_err(|_| bad_request("invalid pin playback id"))?;
+    if id.get_version() != Some(Version::Random)
+        || id.get_variant() != Variant::RFC4122
+        || id.to_string() != raw
+    {
+        return Err(bad_request("invalid pin playback id"));
+    }
+    Ok(raw)
+}
+
+#[derive(Deserialize)]
+struct PinQuery {
+    #[serde(default)]
+    cut: WatchCut,
+}
+
+async fn inspect(
+    State(state): State<Arc<BrainState>>,
+    Path(work): Path<i64>,
+    Query(query): Query<PinQuery>,
+) -> Result<Json<PinInventory>, ApiError> {
+    valid_work(work)?;
+    state
+        .db
+        .print_pin(work, query.cut)
+        .await
+        .map(Json)
+        .map_err(pin_error)
+}
+
+async fn upsert(
+    State(state): State<Arc<BrainState>>,
+    Path(work): Path<i64>,
+    Json(mut req): Json<PinUpsertRequest>,
+) -> Result<Json<PinUpsertResponse>, ApiError> {
+    valid_work(work)?;
+    req.spec.info_hash =
+        normalize_hash(&req.spec.info_hash).ok_or_else(|| bad_request("invalid torrent hash"))?;
+    if !identifier(&req.spec.provider_id)
+        || !optional_text(&req.spec.release_group)
+        || !(1..=MAX_PIN_FILES).contains(&req.files.len())
+    {
+        return Err(bad_request("invalid pin metadata or inventory size"));
+    }
+    let (files, ignored_file_indices) = prepare_inventory(&req)?;
+    let inventory = state
+        .db
+        .install_print_pin(work, req.expected, req.spec, files)
+        .await
+        .map_err(pin_error)?;
+    Ok(Json(PinUpsertResponse {
+        inventory,
+        ignored_file_indices,
+    }))
+}
+
+async fn clear(
+    State(state): State<Arc<BrainState>>,
+    Path(work): Path<i64>,
+    Json(req): Json<PinClearRequest>,
+) -> Result<StatusCode, ApiError> {
+    valid_work(work)?;
+    state
+        .db
+        .clear_print_pin(work, req.cut, req.expected)
+        .await
+        .map_err(pin_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn lookup(
+    State(state): State<Arc<BrainState>>,
+    Path(work): Path<i64>,
+    Json(req): Json<PinLookupRequest>,
+) -> Result<Json<PinHit>, ApiError> {
+    valid_work(work)?;
+    valid_unit(req.unit)?;
+    state
+        .db
+        .lookup_print_pin(work, req.cut, req.unit)
+        .await
+        .map(Json)
+        .map_err(pin_error)
+}
+
+async fn next(
+    State(state): State<Arc<BrainState>>,
+    Path(work): Path<i64>,
+    Json(req): Json<PinNextRequest>,
+) -> Result<Json<PinHit>, ApiError> {
+    valid_work(work)?;
+    match &req.from {
+        PinNextFrom::Target { target } => valid_unit(*target)?,
+        PinNextFrom::Unit { current } => valid_unit(*current)?,
+        PinNextFrom::Binding { pin_playback_id } => {
+            playback_id(pin_playback_id)?;
+        }
+    }
+    state
+        .db
+        .next_print_pin(work, req.cut, req.from)
+        .await
+        .map(Json)
+        .map_err(pin_error)
+}
+
+async fn quarantine(
+    State(state): State<Arc<BrainState>>,
+    Path(work): Path<i64>,
+    Json(req): Json<PinQuarantineRequest>,
+) -> Result<StatusCode, ApiError> {
+    valid_work(work)?;
+    let report = match &req.report {
+        PinQuarantineReport::Binding { pin_playback_id } => {
+            PinFileReport::Binding(playback_id(pin_playback_id)?)
+        }
+        PinQuarantineReport::Active {
+            cut,
+            expected,
+            file_idx,
+        } => PinFileReport::Active {
+            cut: *cut,
+            expected: *expected,
+            file_idx: *file_idx,
+        },
+    };
+    state
+        .db
+        .quarantine_print_file(work, report, req.reason)
+        .await
+        .map_err(pin_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn forgive(
+    State(state): State<Arc<BrainState>>,
+    Path(work): Path<i64>,
+    Json(identity): Json<FileIdentity>,
+) -> Result<StatusCode, ApiError> {
+    valid_work(work)?;
+    let identity = normalize_identity(identity)?;
+    state
+        .db
+        .forgive_print_file(work, &identity)
+        .await
+        .map_err(pin_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn resolve(
+    State(state): State<Arc<BrainState>>,
+    Path(work): Path<i64>,
+    Json(req): Json<PinResolveRequest>,
+) -> impl IntoResponse {
+    let response = match resolve_pin(&state, work, req).await {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => error.into_response(),
+    };
+    ([(header::CACHE_CONTROL, "private, no-store")], response)
+}
+
+async fn resolve_pin(
+    state: &BrainState,
+    work: i64,
+    req: PinResolveRequest,
+) -> Result<PinResolveResponse, ApiError> {
+    valid_work(work)?;
+    let (hit, binding, confirm) = match req {
+        PinResolveRequest::CreditsWindow { cut, target } => {
+            valid_unit(target)?;
+            (
+                state
+                    .db
+                    .lookup_print_pin(work, cut, target)
+                    .await
+                    .map_err(pin_error)?,
+                None,
+                false,
+            )
+        }
+        PinResolveRequest::Start {
+            cut,
+            target,
+            expected,
+            pin_playback_id,
+            mut confirm_pre_resolved,
+        } => {
+            valid_unit(target)?;
+            let id = playback_id(&pin_playback_id)?;
+            if let Some(selection) = &mut confirm_pre_resolved {
+                selection.identity = normalize_identity(selection.identity.clone())?;
+            }
+            let hit = state
+                .db
+                .bind_print_pin(
+                    work,
+                    cut,
+                    target,
+                    expected,
+                    id,
+                    confirm_pre_resolved.as_ref(),
+                )
+                .await
+                .map_err(pin_error)?;
+            (hit, Some(id.to_owned()), confirm_pre_resolved.is_some())
+        }
+        PinResolveRequest::Resume { pin_playback_id } => {
+            let id = playback_id(&pin_playback_id)?;
+            (
+                state
+                    .db
+                    .print_pin_binding(work, id)
+                    .await
+                    .map_err(pin_error)?,
+                Some(id.to_owned()),
+                false,
+            )
+        }
+    };
+    let (primary, fallback_url) = if confirm {
+        (None, None)
+    } else {
+        let credits_window = binding.is_none();
+        let adapter = premiumize_adapter(state, &hit, credits_window)?;
+        let (main, fallback) = hedged_exact(&hit, credits_window, &adapter, None).await?;
+        (Some(main), fallback)
+    };
+    if let Some(id) = binding {
+        state
+            .db
+            .finish_print_pin_play(work, &id)
+            .await
+            .map_err(pin_error)?;
+    } else {
+        let current = state
+            .db
+            .lookup_print_pin(work, hit.pin.spec.cut, hit.unit)
+            .await
+            .map_err(pin_error)?;
+        if current.selection() != hit.selection() {
+            return Err(pin_error(PinFault::Conflict.into()));
+        }
+    }
+    Ok(PinResolveResponse {
+        pin_hit: hit,
+        resolved_at: Utc::now(),
+        primary,
+        fallback_url,
+    })
+}
+
+fn identifier(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+fn optional_text(value: &Option<String>) -> bool {
+    value
+        .as_ref()
+        .is_none_or(|text| (1..=128).contains(&text.len()) && !text.chars().any(char::is_control))
+}
+
+fn normalize_identity(identity: FileIdentity) -> Result<FileIdentity, ApiError> {
+    let info_hash =
+        normalize_hash(&identity.info_hash).ok_or_else(|| bad_request("invalid torrent hash"))?;
+    let file_path = normalize_path(&identity.file_path)
+        .ok_or_else(|| bad_request("invalid torrent file path"))?;
+    if !(1..=MAX_FILE_BYTES).contains(&identity.byte_length) {
+        return Err(bad_request("invalid torrent file length"));
+    }
+    Ok(FileIdentity {
+        info_hash,
+        file_path,
+        byte_length: identity.byte_length,
+    })
+}
+
+fn normalize_hash(hash: &str) -> Option<String> {
+    let hash = hash.trim();
+    if hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Some(hash.to_ascii_lowercase());
+    }
+    if hash.len() != 32 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(20);
+    let (mut buffer, mut bits) = (0u16, 0);
+    for byte in hash.bytes().map(|byte| byte.to_ascii_lowercase()) {
+        let digit = match byte {
+            b'a'..=b'z' => byte - b'a',
+            b'2'..=b'7' => byte - b'2' + 26,
+            _ => return None,
+        };
+        buffer = (buffer << 5) | u16::from(digit);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(hex::encode(out))
+}
+
+fn normalize_path(raw: &str) -> Option<String> {
+    if raw.len() > MAX_PATH_BYTES || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let normalized = raw.replace('\\', "/");
+    let parts = normalized
+        .split('/')
+        .skip_while(|part| matches!(*part, "" | "."));
+    let mut canonical = String::with_capacity(normalized.len());
+    for part in parts {
+        if matches!(part, "" | "." | "..") {
+            return None;
+        }
+        if !canonical.is_empty() {
+            canonical.push('/');
+        }
+        canonical.push_str(part);
+    }
+    (!canonical.is_empty()).then_some(canonical)
+}
+
+fn prepare_inventory(request: &PinUpsertRequest) -> Result<(Vec<PinFile>, Vec<u32>), ApiError> {
+    let mut seen_indices = HashSet::new();
+    let mut seen_paths = HashSet::new();
+    let mut files = Vec::new();
+    let mut ignored = Vec::new();
+    for file in &request.files {
+        let path = normalize_path(&file.file_path)
+            .ok_or_else(|| bad_request("invalid torrent file path"))?;
+        if !seen_indices.insert(file.file_idx)
+            || !seen_paths.insert(path.clone())
+            || !optional_text(&file.provider_file_id)
+        {
+            return Err(bad_request(
+                "duplicate file identity or invalid provider file id",
+            ));
+        }
+        if is_noise(&path) || (file.span.is_none() && request.spec.scope == PinScope::Franchise) {
+            ignored.push(file.file_idx);
+            continue;
+        }
+        if !(1..=MAX_FILE_BYTES).contains(&file.byte_length) {
+            return Err(bad_request("invalid torrent file length"));
+        }
+        files.push(classify(
+            file,
+            path,
+            request.spec.numbering_scheme,
+            request.season_num,
+        )?);
+    }
+    if files.is_empty() {
+        return Err(bad_request("inventory has no selected video files"));
+    }
+    ignored.sort_unstable();
+    Ok((files, ignored))
+}
+
+fn classify(
+    file: &InventoryFile,
+    path: String,
+    scheme: NumberingScheme,
+    season_hint: Option<u16>,
+) -> Result<PinFile, ApiError> {
+    let inferred = infer_span(&path, scheme, season_hint);
+    let (span, confidence, state) = match (file.span, inferred) {
+        (Some(span), Some((parsed, 1.0))) if span != parsed => {
+            (Some(span), 0.0, PinFileState::Quarantined)
+        }
+        (Some(span), _) => (Some(span), 1.0, PinFileState::Verified),
+        (None, Some((span, confidence))) => (Some(span), confidence, PinFileState::Verified),
+        (None, None) => (None, 0.0, PinFileState::Quarantined),
+    };
+    if let Some(span) = span {
+        valid_unit(PinUnit {
+            unit_kind: span.unit_kind,
+            season_num: span.season_num,
+            unit: span.unit_start,
+        })?;
+        if span.unit_end < span.unit_start
+            || span.unit_end - span.unit_start > 99
+            || span.unit_kind == UnitKind::Film && span.unit_end != 1
+        {
+            return Err(bad_request("invalid pin file span"));
+        }
+    }
+    Ok(PinFile {
+        file_idx: file.file_idx,
+        file_path: path,
+        byte_length: file.byte_length,
+        provider_file_id: file.provider_file_id.clone(),
+        span,
+        confidence,
+        state,
+    })
+}
+
+fn is_video(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "mkv" | "mp4" | "avi" | "m4v" | "mov" | "webm" | "ts" | "m2ts" | "mpg" | "mpeg"
+        )
+    })
+}
+
+fn strip_tags(mut stem: &str) -> &str {
+    stem = stem.trim();
+    while let Some(suffix) = stem
+        .strip_prefix('[')
+        .and_then(|text| text.split_once(']'))
+        .map(|(_, suffix)| suffix)
+    {
+        stem = suffix.trim_start();
+    }
+    stem
+}
+
+fn extra_tag(token: &str) -> bool {
+    ["ncop", "nced", "op", "ed", "pv", "cm"]
+        .into_iter()
+        .any(|prefix| {
+            let Some(tail) = token.strip_prefix(prefix) else {
+                return false;
+            };
+            let (digits, revision) = tail.split_once('v').unwrap_or((tail, ""));
+            digits.len() <= 2
+                && digits.bytes().all(|c| c.is_ascii_digit())
+                && (revision.len() < tail.len()
+                    && !revision.is_empty()
+                    && revision.bytes().all(|c| c.is_ascii_digit())
+                    || tail == digits)
+        })
+}
+
+fn is_noise(path: &str) -> bool {
+    if !is_video(path) {
+        return true;
+    }
+    let path = path.to_ascii_lowercase();
+    let (directories, file) = path.rsplit_once('/').unwrap_or(("", &path));
+    if directories.split('/').any(|dir| {
+        matches!(
+            dir.trim(),
+            "extras"
+                | "extra"
+                | "bonus"
+                | "sp"
+                | "specials"
+                | "samples"
+                | "sample"
+                | "featurettes"
+                | "creditless"
+                | "bdmv"
+        )
+    }) {
+        return true;
+    }
+    let raw_stem = file.rsplit_once('.').unwrap().0;
+    let stem = strip_tags(raw_stem);
+    let technical = |name: &str| {
+        [
+            "1080p", "2160p", "720p", "x264", "x265", "h264", "h265", "bluray", "web-dl",
+        ]
+        .into_iter()
+        .any(|tag| name.split(['.', ' ', '_', '-']).any(|part| part == tag))
+    };
+    if stem
+        .strip_suffix("-sample")
+        .is_some_and(|prefix| !prefix.ends_with(' '))
+        || stem.strip_suffix(".sample").is_some_and(technical)
+        || stem.starts_with("sample-")
+    {
+        return true;
+    }
+    let extras = |token: &str| {
+        extra_tag(token)
+            || matches!(
+                token,
+                "menu" | "preview" | "creditless" | "sample" | "trailer" | "featurette"
+            )
+    };
+    let first = stem
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or_default();
+    let opening_extra = extras(first)
+        && (extra_tag(first)
+            || stem[first.len()..]
+                .trim_matches(|ch: char| !ch.is_ascii_alphanumeric())
+                .chars()
+                .next()
+                .is_none_or(|ch| ch.is_ascii_digit()));
+    if opening_extra {
+        return true;
+    }
+    if infer_span(&path, NumberingScheme::CourRelative, None).is_some() {
+        return false;
+    }
+    raw_stem
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(extras)
+}
+
+fn number(text: &str) -> Option<(u32, &str)> {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=5).contains(&digits) {
+        return None;
+    }
+    Some((text[..digits].parse().ok()?, &text[digits..]))
+}
+
+fn boundary(ch: char) -> bool {
+    !ch.is_alphanumeric()
+}
+
+fn range(text: &str) -> Option<(u32, u32)> {
+    let (start, mut rest) = number(text)?;
+    let mut end = start;
+    while let Some(tail) = rest.strip_prefix('e') {
+        let (unit, tail) = number(tail)?;
+        if unit != end + 1 {
+            return None;
+        }
+        end = unit;
+        rest = tail;
+    }
+    if let Some(tail) = rest.strip_prefix('-') {
+        let tail = tail.strip_prefix('e').unwrap_or(tail);
+        if tail.starts_with(|ch: char| ch.is_ascii_digit()) {
+            let (range_end, tail) = number(tail)?;
+            if range_end <= end && end != start {
+                return None;
+            }
+            end = range_end;
+            rest = tail;
+        }
+    }
+    if let Some(tail) = rest.strip_prefix('v') {
+        (_, rest) = number(tail)?;
+    }
+    let decimal = rest
+        .strip_prefix('.')
+        .and_then(number)
+        .is_some_and(|(_, tail)| tail.chars().next().is_none_or(boundary));
+    if start == 0
+        || end < start
+        || end - start > 99
+        || decimal
+        || rest.chars().next().is_some_and(|ch| !boundary(ch))
+    {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn token_offsets(stem: &str, prefix: char) -> impl Iterator<Item = &str> {
+    stem.char_indices()
+        .filter(move |&(i, ch)| ch == prefix && stem[..i].chars().next_back().is_none_or(boundary))
+        .map(|(i, _)| &stem[i + 1..])
+}
+
+fn only_one<T: Copy + PartialEq>(
+    mut candidates: impl Iterator<Item = Option<T>>,
+) -> Result<Option<T>, ()> {
+    let Some(first) = candidates.next() else {
+        return Ok(None);
+    };
+    let first = first.ok_or(())?;
+    candidates
+        .all(|candidate| candidate == Some(first))
+        .then_some(Some(first))
+        .ok_or(())
+}
+
+fn infer_span(
+    path: &str,
+    scheme: NumberingScheme,
+    season_hint: Option<u16>,
+) -> Option<(UnitSpan, f64)> {
+    let lower = path.to_ascii_lowercase();
+    let (dirs, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
+    let stem = strip_tags(file.rsplit_once('.')?.0);
+    let folder = only_one(dirs.split('/').filter_map(|part| {
+        let rest = part
+            .strip_prefix("season ")
+            .or_else(|| part.strip_prefix('s'))?;
+        let (season, tail) = number(rest)?;
+        tail.is_empty().then_some(u16::try_from(season).ok())
+    }))
+    .ok()?;
+    if season_hint
+        .zip(folder)
+        .is_some_and(|(hint, folder)| hint != folder)
+    {
+        return None;
+    }
+    let context = folder.or(season_hint);
+    let season_episodes = token_offsets(stem, 's').filter_map(|tail| {
+        let (season, tail) = number(tail)?;
+        let episodes = tail.strip_prefix('e')?;
+        Some(u16::try_from(season).ok().zip(range(episodes)))
+    });
+    let x_episodes = stem.char_indices().filter_map(|(index, ch)| {
+        if !ch.is_ascii_digit()
+            || stem[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !boundary(ch))
+        {
+            return None;
+        }
+        let (season, tail) = number(&stem[index..])?;
+        let episodes = tail.strip_prefix('x')?;
+        (season <= 99 && episodes.starts_with(|ch: char| ch.is_ascii_digit()))
+            .then(|| range(episodes).map(|range| (season as u16, range)))
+    });
+    let explicit = only_one(season_episodes.chain(x_episodes)).ok()?;
+    if let Some((season, (start, end))) = explicit {
+        if context.is_some_and(|hint| hint != season) {
+            return None;
+        }
+        let unit_kind = if season == 0 {
+            UnitKind::Special
+        } else {
+            UnitKind::Episode
+        };
+        return Some((
+            UnitSpan {
+                unit_kind,
+                season_num: Some(season),
+                unit_start: start,
+                unit_end: end,
+            },
+            1.0,
+        ));
+    }
+    let tagged = token_offsets(stem, 'e')
+        .filter(|tail| tail.starts_with(|ch: char| ch.is_ascii_digit()))
+        .map(range);
+    let anchored = stem
+        .match_indices(" - ")
+        .map(|(idx, sep)| &stem[idx + sep.len()..])
+        .filter(|tail| tail.starts_with(|ch: char| ch.is_ascii_digit()))
+        .map(range);
+    let high = only_one(tagged.chain(anchored)).ok()?;
+    let ((start, end), confidence) = match high {
+        Some(span) => (span, 0.9),
+        None => {
+            let bare = stem
+                .split_once([' ', '[', '('])
+                .map_or(stem, |(head, _)| head);
+            if !bare
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || b"-v".contains(&byte))
+            {
+                return None;
+            }
+            if bare.len() == 4
+                && bare
+                    .parse::<u32>()
+                    .is_ok_and(|year| (1900..=2099).contains(&year))
+            {
+                return None;
+            }
+            (range(bare)?, 0.75)
+        }
+    };
+    let season_num = match scheme {
+        NumberingScheme::SeasonEp => Some(context?),
+        NumberingScheme::CourRelative | NumberingScheme::Absolute => context,
+    };
+    let unit_kind = if season_num == Some(0) {
+        UnitKind::Special
+    } else {
+        UnitKind::Episode
+    };
+    Some((
+        UnitSpan {
+            unit_kind,
+            season_num,
+            unit_start: start,
+            unit_end: end,
+        },
+        confidence,
+    ))
+}
+
+struct VerifiedUrl {
+    identity: FileIdentity,
+    url: ResolvedPinUrl,
+}
+
+trait ExactResolver: Sync {
+    fn mutates_account(&self) -> bool;
+    fn resolve<'a>(&'a self, hit: &'a PinHit) -> BoxFuture<'a, Result<VerifiedUrl, ApiError>>;
+}
+
+async fn check_resolved(
+    resolver: &dyn ExactResolver,
+    hit: &PinHit,
+) -> Result<ResolvedPinUrl, ApiError> {
+    let verified = resolver.resolve(hit).await?;
+    if verified.identity != hit.identity() {
+        return Err(upstream_error("provider did not verify the selected file"));
+    }
+    if !allowed_link(&verified.url.direct_url)
+        || verified
+            .url
+            .expires_at
+            .is_some_and(|expires| expires <= Utc::now())
+    {
+        return Err(upstream_error(
+            "provider returned an ineligible or expired URL",
+        ));
+    }
+    Ok(verified.url)
+}
+
+async fn hedged_exact(
+    hit: &PinHit,
+    credits_window: bool,
+    primary: &dyn ExactResolver,
+    secondary: Option<&dyn ExactResolver>,
+) -> Result<(ResolvedPinUrl, Option<ResolvedPinUrl>), ApiError> {
+    if credits_window && primary.mutates_account() {
+        return Err(exact_unavailable());
+    }
+    let Some(secondary) =
+        secondary.filter(|resolver| !resolver.mutates_account() && !primary.mutates_account())
+    else {
+        return check_resolved(primary, hit).await.map(|url| (url, None));
+    };
+    let mut first = std::pin::pin!(check_resolved(primary, hit));
+    if let Ok(outcome) = timeout(Duration::from_millis(120), &mut first).await {
+        return match outcome {
+            Ok(url) => Ok((url, None)),
+            Err(_) => check_resolved(secondary, hit).await.map(|url| (url, None)),
+        };
+    }
+    let mut second = std::pin::pin!(check_resolved(secondary, hit));
+    let (winner, remaining) = tokio::select! {
+        biased;
+        result = &mut first => (result, &mut second),
+        result = &mut second => (result, &mut first),
+    };
+    match winner {
+        Ok(url) => {
+            let fallback = timeout(Duration::from_millis(35), remaining)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .filter(|other| other.direct_url != url.direct_url);
+            Ok((url, fallback))
+        }
+        Err(_) => remaining.await.map(|url| (url, None)),
+    }
+}
+
+fn upstream_error(message: &'static str) -> ApiError {
+    coded_error(StatusCode::BAD_GATEWAY, "PIN_PROVIDER_ERROR", message, None)
+}
+
+fn exact_unavailable() -> ApiError {
+    coded_error(
+        StatusCode::NOT_IMPLEMENTED,
+        "PIN_EXACT_PROVIDER_UNAVAILABLE",
+        "pin provider has no eligible exact-file resolver",
+        None,
+    )
+}
+
+struct Premiumize<'a> {
+    client: &'a reqwest::Client,
+    budget: &'a DebridBudgetPool,
+    endpoint: &'a str,
+    secret: String,
+    priority: Priority,
+}
+
+fn premiumize_adapter<'a>(
+    state: &'a BrainState,
+    hit: &PinHit,
+    credits_window: bool,
+) -> Result<Premiumize<'a>, ApiError> {
+    if hit.pin.spec.provider_id != PREMIUMIZE {
+        return Err(exact_unavailable());
+    }
+    let secret = velvet_plugins::secret_for_slot(PREMIUMIZE, &state.secrets.read().unwrap())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            coded_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PIN_PROVIDER_UNCONFIGURED",
+                "Premiumize is not configured",
+                None,
+            )
+        })?;
+    Ok(Premiumize {
+        client: &state.provider_http,
+        budget: &state.preflight.budget,
+        endpoint: PREMIUMIZE_ENDPOINT,
+        secret,
+        priority: if credits_window {
+            Priority::Background
+        } else {
+            Priority::Interactive
+        },
+    })
+}
+
+#[derive(Deserialize)]
+struct DirectDownload {
+    status: String,
+    #[serde(default)]
+    content: Vec<DirectFile>,
+}
+
+#[derive(Deserialize)]
+struct DirectFile {
+    path: String,
+    size: Option<u64>,
+    link: Option<String>,
+}
+
+impl ExactResolver for Premiumize<'_> {
+    fn mutates_account(&self) -> bool {
+        false
+    }
+
+    fn resolve<'a>(&'a self, hit: &'a PinHit) -> BoxFuture<'a, Result<VerifiedUrl, ApiError>> {
+        Box::pin(async move {
+            let _permit = self
+                .budget
+                .acquire(
+                    &[PREMIUMIZE],
+                    self.priority,
+                    1.0,
+                    Instant::now() + Duration::from_millis(500),
+                )
+                .await
+                .map_err(|_| {
+                    coded_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "PIN_PROVIDER_BUSY",
+                        "provider resolution budget unavailable",
+                        None,
+                    )
+                })?;
+            let identity = hit.identity();
+            let magnet = format!("magnet:?xt=urn:btih:{}", identity.info_hash);
+            let request = self.client.post(self.endpoint).form(&[("src", magnet)]);
+            let request = if self.secret.len() >= 32 {
+                request.bearer_auth(&self.secret)
+            } else {
+                request.query(&[("apikey", self.secret.as_str())])
+            };
+            let mut response = request
+                .send()
+                .await
+                .map_err(|_| upstream_error("provider request failed"))?;
+            if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                let retry = response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|header| header.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(60)
+                    .min(3600);
+                self.budget.penalize(PREMIUMIZE, Duration::from_secs(retry));
+            }
+            if !response.status().is_success()
+                || response
+                    .content_length()
+                    .is_some_and(|bytes| bytes > MAX_PROVIDER_BODY as u64)
+            {
+                return Err(upstream_error("provider inventory unavailable"));
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| upstream_error("provider response failed"))?
+            {
+                if chunk.len() > MAX_PROVIDER_BODY - body.len() {
+                    return Err(upstream_error("provider inventory too large"));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let data: DirectDownload = serde_json::from_slice(&body)
+                .map_err(|_| upstream_error("invalid provider inventory"))?;
+            exact_link(data, identity)
+        })
+    }
+}
+
+fn exact_link(data: DirectDownload, identity: FileIdentity) -> Result<VerifiedUrl, ApiError> {
+    if data.status != "success" {
+        return Err(upstream_error("provider inventory unavailable"));
+    }
+    let mut matched = data.content.into_iter().filter(|file| {
+        file.size == Some(identity.byte_length)
+            && normalize_path(&file.path).is_some_and(|path| path == identity.file_path)
+    });
+    let file = matched
+        .next()
+        .ok_or_else(|| upstream_error("provider inventory is missing the selected file"))?;
+    if matched.next().is_some() {
+        return Err(upstream_error(
+            "provider inventory contains ambiguous file identities",
+        ));
+    }
+    let direct_url = file
+        .link
+        .filter(|link| allowed_link(link))
+        .ok_or_else(|| upstream_error("selected file has no eligible download URL"))?;
+    Ok(VerifiedUrl {
+        identity,
+        url: ResolvedPinUrl {
+            direct_url,
+            provider_id: PREMIUMIZE.into(),
+            headers: Vec::new(),
+            expires_at: None,
+        },
+    })
+}
+
+fn allowed_link(raw: &str) -> bool {
+    if raw.len() > 8192 || raw.chars().any(char::is_control) {
+        return false;
+    }
+    url::Url::parse(raw).ok().is_some_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && match url.host() {
+                Some(url::Host::Domain(name)) => {
+                    name.contains('.') && !name.ends_with(".local") && !name.ends_with(".localhost")
+                }
+                Some(url::Host::Ipv4(ip)) => velvet_proto::net::is_public_ip(ip.into()),
+                Some(url::Host::Ipv6(ip)) => velvet_proto::net::is_public_ip(ip.into()),
+                None => false,
+            }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::Form;
+    use serde_json::{Value, json};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use velvet_proto::{EntityKind, WorkDomain, WorkRecord};
+
+    const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+    const BINDING: &str = "6f4b5f7a-d88d-417b-8b74-78d81b65b5b5";
+
+    #[test]
+    fn classifies_scene_packs_and_anime_batches_without_title_word_false_positives() {
+        for junk in [
+            "Show/NCOP01.mkv",
+            "Show/NCED2v2.mkv",
+            "Show/PV01.mkv",
+            "Show/CM1.mkv",
+            "Show/OP01.mkv",
+            "Show/ED2.mkv",
+            "Show/Menu 01.mkv",
+            "Show/Preview.mkv",
+            "Show/Creditless.mkv",
+            "Show/Trailer 1.mkv",
+            "Show/Featurette.mkv",
+            "Show/Extras/E05.mkv",
+            "Show/Bonus/05.mp4",
+            "Show/SP/05.mkv",
+            "Show/Sample/Show.S01E01.mkv",
+            "Show/BDMV/STREAM/00001.m2ts",
+            "Show/Show.S01E01.1080p.BluRay.x264-GRP-sample.mkv",
+            "Show/Show.S01E01.1080p.sample.mkv",
+            "[NCOP01].mkv",
+            "payload.exe",
+        ] {
+            assert!(is_noise(junk), "{junk}");
+        }
+        for (path, season, start, end) in [
+            ("The.Show.S01E05.Operation.Sunset.1080p.mkv", Some(1), 5, 5),
+            ("The.Show.S01E06-Edition.mkv", Some(1), 6, 6),
+            ("The.Show.S01E01-E02.2160p.mkv", Some(1), 1, 2),
+            ("The.Show.S01E01E02.mkv", Some(1), 1, 2),
+            ("The.Show.1x03.Sample.mkv", Some(1), 3, 3),
+            ("The.Show.S00E01.Preview.mkv", Some(0), 1, 1),
+            ("Season 2/[Group] Show - 05v2 (Menu).mkv", Some(2), 5, 5),
+            (
+                "[SubsPlease] Mob Psycho 100 - 05 (1080p) [12345678].mkv",
+                None,
+                5,
+                5,
+            ),
+            ("[Group] 86 - 01 - Sample.mkv", None, 1, 1),
+            ("[Group] Steins;Gate 0 - 12v3.mkv", None, 12, 12),
+            (
+                "Batch/[SubsPlease] Jujutsu Kaisen - 59 (1080p) [EC8F1EBF].mkv",
+                None,
+                59,
+                59,
+            ),
+            ("Cour/E05.mkv", None, 5, 5),
+            ("Cour/05.mkv", None, 5, 5),
+            ("Cour/01-02 [Dual Audio].mkv", None, 1, 2),
+        ] {
+            assert!(!is_noise(path), "{path}");
+            let (span, _) = infer_span(path, NumberingScheme::CourRelative, None)
+                .unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(
+                (span.season_num, span.unit_start, span.unit_end),
+                (season, start, end),
+                "{path}"
+            );
+            assert_eq!(
+                span.unit_kind,
+                if season == Some(0) {
+                    UnitKind::Special
+                } else {
+                    UnitKind::Episode
+                }
+            );
+        }
+        for ambiguous in [
+            "Show.S01E01E03.mkv",
+            "Show.S01E05-E02.mkv",
+            "Show - 12.5.mkv",
+            "Season 2/Show.S01E01.mkv",
+            "Season 1/Season 2/01.mkv",
+            "Show - 2024-01.mkv",
+            "Show 3840x2160 10bit.mkv",
+            "Show - E01 - 03.mkv",
+            "Show - 2024.11.05.mkv",
+            "2024.mkv",
+            "S00E00.mkv",
+        ] {
+            assert!(
+                infer_span(ambiguous, NumberingScheme::CourRelative, None).is_none(),
+                "{ambiguous}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_identity_preserves_torrent_directories_and_ellipses() {
+        assert_eq!(
+            normalize_path("/./Anime\\S1\\01...mkv").as_deref(),
+            Some("Anime/S1/01...mkv")
+        );
+        for invalid in [
+            "",
+            ".",
+            "/",
+            "show/../episode.mkv",
+            "show//episode.mkv",
+            "show/\0.mkv",
+        ] {
+            assert_eq!(normalize_path(invalid), None, "{invalid:?}");
+        }
+        assert_eq!(
+            normalize_hash("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap(),
+            "0".repeat(40)
+        );
+        assert_eq!(normalize_hash(&HASH.to_ascii_uppercase()).unwrap(), HASH);
+        assert!(normalize_hash("$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$").is_none());
+    }
+
+    async fn server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        (
+            origin,
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
+        )
+    }
+
+    async fn test_brain(dir: &std::path::Path) -> (Arc<BrainState>, i64) {
+        let state = Arc::new(
+            BrainState::new(
+                crate::config::BrainConfig {
+                    data_dir: dir.to_owned(),
+                    plugins_dir: dir.join("plugins"),
+                    ..Default::default()
+                },
+                velvet_plugins::SecretConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let work = state
+            .db
+            .create_work(&WorkRecord::new(
+                EntityKind::Cour,
+                WorkDomain::Anime,
+                "Pin fixture",
+            ))
+            .await
+            .unwrap();
+        (state, work)
+    }
+
+    async fn post_json(
+        client: &reqwest::Client,
+        root: &str,
+        action: &str,
+        body: &Value,
+    ) -> reqwest::Response {
+        client
+            .post(format!("{root}/{action}"))
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn routes_keep_the_bound_file_across_replacement_and_block_mutating_prefetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, work) = test_brain(dir.path()).await;
+        let (origin, task) = server(crate::http::create_router(state.clone())).await;
+        let root = format!("{origin}/api/v1/pins/{work}");
+        let client = reqwest::Client::new();
+        let request = json!({
+            "info_hash": HASH, "provider_id": "realdebrid", "numbering_scheme": "cour_relative",
+            "files": [
+                {"file_idx": 1, "file_path": "Show - 01-02.mkv", "byte_length": 123},
+                {"file_idx": 2, "file_path": "Show - 03.mkv", "byte_length": 456},
+                {"file_idx": 3, "file_path": "NCOP01.mkv", "byte_length": 77}
+            ]
+        });
+        let response = post_json(&client, &root, "upsert", &request).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            response.text().await.unwrap()
+        );
+        let size = state
+            .db
+            .print_pin(work, WatchCut::Default)
+            .await
+            .unwrap()
+            .files
+            .len();
+        assert_eq!(size, 2);
+        let unit = json!({"unit_kind": "episode", "unit": 2});
+        let hit: PinHit = post_json(&client, &root, "lookup", &unit)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hit.file.file_idx, 1);
+        let revision = hit.pin.revision;
+        let next: PinHit = post_json(
+            &client,
+            &root,
+            "next",
+            &json!({"from":"unit", "current":unit}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!((next.unit.unit, next.file.file_idx), (3, 2));
+        let before = state.db.print_pin(work, WatchCut::Default).await.unwrap();
+        let credits = post_json(
+            &client,
+            &root,
+            "resolve",
+            &json!({"intent":"credits_window","target":unit}),
+        )
+        .await;
+        assert_eq!(credits.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            credits.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        assert_eq!(
+            state.db.print_pin(work, WatchCut::Default).await.unwrap(),
+            before
+        );
+
+        let confirm = json!({"intent":"start","target":unit,"expected":revision,
+            "pin_playback_id":BINDING,"confirm_pre_resolved":hit.selection()});
+        let prepared: PinResolveResponse = post_json(&client, &root, "resolve", &confirm)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(prepared.pin_hit.selection(), hit.selection());
+        assert!(prepared.primary.is_none());
+        let mut replacement = request.clone();
+        replacement["expected"] = serde_json::to_value(revision).unwrap();
+        replacement["info_hash"] = json!("a".repeat(40));
+        replacement["files"][0]["file_idx"] = json!(42);
+        assert_eq!(
+            post_json(&client, &root, "upsert", &replacement)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let replay: PinResolveResponse = post_json(&client, &root, "resolve", &confirm)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(replay.pin_hit.selection(), hit.selection());
+        let bound_next: PinHit = post_json(
+            &client,
+            &root,
+            "next",
+            &json!({"from":"binding","pin_playback_id":BINDING}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(bound_next.pin.spec.info_hash, "a".repeat(40));
+        assert_eq!(bound_next.unit.unit, 3);
+
+        let failure =
+            json!({"from":"binding","pin_playback_id":BINDING,"reason":"corrupt_container"});
+        assert_eq!(
+            post_json(&client, &root, "quarantine", &failure)
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            post_json(&client, &root, "resolve", &confirm)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            post_json(
+                &client,
+                &root,
+                "forgive",
+                &serde_json::to_value(hit.identity()).unwrap()
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            post_json(&client, &root, "resolve", &confirm)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn exact_premiumize_verification_uses_full_path_and_length_in_mock_http() {
+        let app = Router::new().route(
+            "/directdl",
+            post(
+                |Query(query): Query<HashMap<String, String>>,
+                 Form(form): Form<HashMap<String, String>>| async move {
+                    assert_eq!(query["apikey"], "fixture");
+                    assert_eq!(form["src"], format!("magnet:?xt=urn:btih:{HASH}"));
+                    Json(json!({"status":"success","content":[
+                        {"path":"Other/E01.mkv","size":500,"link":"https://cdn.example/other"},
+                        {"path":"/./Pack\\E01.mkv","size":500,"link":"https://cdn.example/right",
+                         "stream_link":"https://cdn.example/wrong"}
+                    ]}))
+                },
+            ),
+        );
+        let (origin, task) = server(app).await;
+        let hit = fixture_hit();
+        let client = crate::providers::client().unwrap();
+        let budget = DebridBudgetPool::default();
+        let endpoint = format!("{origin}/directdl");
+        let adapter = Premiumize {
+            client: &client,
+            budget: &budget,
+            endpoint: &endpoint,
+            secret: "fixture".into(),
+            priority: Priority::Background,
+        };
+        let (resolved, fallback) = hedged_exact(&hit, true, &adapter, None).await.ok().unwrap();
+        assert_eq!(resolved.direct_url, "https://cdn.example/right");
+        assert!(fallback.is_none());
+        for body in [
+            json!({"status":"success","content":[{"path":"WrongRoot/Pack/E01.mkv","size":500,"link":"https://cdn.example/wrong"}]}),
+            json!({"status":"success","content":[{"path":"Pack/E01.mkv","size":501,"link":"https://cdn.example/wrong"}]}),
+            json!({"status":"success","content":[{"path":"Pack/E01.mkv","size":500,"link":"https://127.0.0.1/wrong"}]}),
+            json!({"status":"success","content":[{"path":"Pack/E01.mkv","size":500},{"path":"Pack/E01.mkv","size":500,"link":"https://cdn.example/right"}]}),
+        ] {
+            assert!(exact_link(serde_json::from_value(body).unwrap(), hit.identity()).is_err());
+        }
+        task.abort();
+    }
+
+    fn fixture_hit() -> PinHit {
+        serde_json::from_value(json!({
+            "pin":{"pin_id":1,"revision":0,"work_id":1,"info_hash":HASH,"provider_id":"premiumize",
+                   "pinned_at":"2025-01-01T00:00:00Z","last_used_at":"2025-01-01T00:00:00Z"},
+            "file":{"file_idx":0,"file_path":"Pack/E01.mkv","byte_length":500,"confidence":1.0,"state":"verified"},
+            "unit":{"unit_kind":"episode","unit":1}
+        })).unwrap()
+    }
+
+    struct MockResolver {
+        mutating: bool,
+        delay: Duration,
+        calls: AtomicUsize,
+        url: &'static str,
+    }
+
+    impl ExactResolver for MockResolver {
+        fn mutates_account(&self) -> bool {
+            self.mutating
+        }
+
+        fn resolve<'a>(&'a self, hit: &'a PinHit) -> BoxFuture<'a, Result<VerifiedUrl, ApiError>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(self.delay).await;
+                Ok(VerifiedUrl {
+                    identity: hit.identity(),
+                    url: ResolvedPinUrl {
+                        direct_url: self.url.into(),
+                        provider_id: "fixture".into(),
+                        headers: Vec::new(),
+                        expires_at: None,
+                    },
+                })
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hedge_is_deterministic_and_mutating_resolvers_never_run_in_background() {
+        let hit = fixture_hit();
+        let mutating = MockResolver {
+            mutating: true,
+            delay: Duration::ZERO,
+            calls: 0.into(),
+            url: "https://cdn.example/mutating",
+        };
+        let slow = MockResolver {
+            mutating: false,
+            delay: Duration::from_millis(145),
+            calls: 0.into(),
+            url: "https://cdn.example/slow",
+        };
+        let fast = MockResolver {
+            mutating: false,
+            delay: Duration::ZERO,
+            calls: 0.into(),
+            url: "https://cdn.example/fast",
+        };
+        assert!(
+            hedged_exact(&hit, true, &mutating, Some(&fast))
+                .await
+                .is_err()
+        );
+        assert_eq!(mutating.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(fast.calls.load(Ordering::Relaxed), 0);
+        let (winner, fallback) = hedged_exact(&hit, false, &mutating, Some(&fast))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(winner.direct_url, mutating.url);
+        assert!(fallback.is_none());
+        assert_eq!(fast.calls.load(Ordering::Relaxed), 0);
+        let (winner, fallback) = hedged_exact(&hit, true, &slow, Some(&fast))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(winner.direct_url, fast.url);
+        assert_eq!(fallback.unwrap().direct_url, slow.url);
+    }
+}

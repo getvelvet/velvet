@@ -3,6 +3,7 @@ pub mod config;
 pub mod demo;
 mod embed;
 pub(crate) mod episode_map;
+mod pins;
 mod segments;
 pub mod http;
 mod identity;

@@ -1,3 +1,6 @@
+pub mod pins;
+pub mod timeline;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -563,34 +566,7 @@ pub struct PairingInfo {
     pub remote_url: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SegmentKind {
-    Recap,
-    Intro,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SegmentSource {
-    Chapter,
-    IntroDb,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SkipSegment {
-    pub kind: SegmentKind,
-    pub source: SegmentSource,
-    pub start_ms: u64,
-    pub end_ms: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EpisodeSegmentsResponse {
-    pub segments: Vec<SkipSegment>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outro_start_ms: Option<u64>,
-}
+pub use timeline::{EpisodeSegmentsResponse, SegmentKind, SegmentSource, SkipSegment};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkipOffer {
