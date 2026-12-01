@@ -1,6 +1,6 @@
 # Foundation 3B: WIT v2, addon `idPrefixes`, and Declarative Lenses
 
-Status: **design, revision 4.** Revision 4 folds in the third round (Sol: REJECT on a short list of precise blockers; Neon: APPROVE-WITH-CHANGES, "implementation can proceed without another full design round"); its amendments supersede everything above them. Revision 2 answered the Coding Triad's first design review (GPT-6.2 Sol: REJECT, 13 P0s; Gemini 4 Neon: APPROVE-WITH-CHANGES, 7 P0 / 7 P1). Revision 3 folds in the second round (Sol: REJECT on refinements; Neon: APPROVE-WITH-CHANGES, "no further full round once the surgical fixes land"). Where the reviewers disagreed, the stricter answer won, and the reason is given inline. The two finding maps at the end trace every finding to its resolution. Sign-offs and measurements are appended once the work is implemented.
+Status: **design, revision 5.** Revision 5 closes the fourth round (Neon: APPROVE-WITH-CHANGES, zero P0s; Sol: two remaining P0s, both now implemented and tested). Revision 4 folded in the third round (Sol: REJECT on a short list of precise blockers; Neon: APPROVE-WITH-CHANGES, "implementation can proceed without another full design round"); its amendments supersede everything above them. Revision 2 answered the Coding Triad's first design review (GPT-6.2 Sol: REJECT, 13 P0s; Gemini 4 Neon: APPROVE-WITH-CHANGES, 7 P0 / 7 P1). Revision 3 folds in the second round (Sol: REJECT on refinements; Neon: APPROVE-WITH-CHANGES, "no further full round once the surgical fixes land"). Where the reviewers disagreed, the stricter answer won, and the reason is given inline. The two finding maps at the end trace every finding to its resolution. Sign-offs and measurements are appended once the work is implemented.
 
 Foundation 3B adds three things without breaking anything that ships today:
 
@@ -646,6 +646,39 @@ These supersede every earlier statement they touch.
 | Neon R3 P1-2 `kind` on credits, relations, changes | Rev. 4 A (WIT) |
 | Neon R3 P2-1 cursor `fp` order | Rev. 4 C |
 | Neon R3 P2-2 tag hydration index | Rev. 4 C |
+
+## Revision 5 amendments (design re-check round 4)
+
+- **The echo guarantee is enforced by scanning every encoding, not only argued from the charset.** Every v2 response header and body goes through two scrubbers before it's lowered into guest memory:
+  - the literal and form-encoded scrubber, as before;
+  - `policy::redact_encoded`, which matches each configured secret spelled with **any** mix of `%XX` (either hex case) and JSON `\uXXXX` escapes.
+
+  Candidates are found with `memchr`, and a buffer without `%` or `\` is returned untouched, with no scan or allocation. The v2 credential charset narrows to `[A-Za-z0-9._-]`: `~` is dropped because form encoding escapes it.
+- **Real-Debrid exact selection fails closed without a stable identity.** RD file ids are scoped to one torrent record, and `resolve` may select on a new record. So an exact selector on RD must carry `provider-file-id` **and** a stable in-torrent identity: `file-path` (new optional field on `exact-file`) or `byte-length`. The plugin verifies both on the record it selects, and returns `unsupported` without them.
+- **The ETag wording in the WIT** now says the handle for *this same page* (same cursor, same page size).
+- **Durable cache rows are provider-global truth.** `debrid_cache_state` rows come only from check-cache answers and resolve outcomes, which describe the provider's cache, not one account. Account-derived positives live only in the in-memory, generation-fenced snapshot and are never persisted.
+- **Edges attach only through a unique primary match.** A credit or relation attaches only when its `work-ref.primary` alias resolves to exactly one work. Corroborating ids can only **veto**, and when colliding namespaces (TMDb, Trakt) need an entity kind, it comes from `work-ref.kind`, else `primary.kind`.
+- **Index use:**
+  - **Import identity** seeks `idx_entity_aliases_lookup (namespace, entity_kind, external_id, state = 'confirmed')` and filters `COALESCE(span_json, '')`. That's bounded by one external id's alias fan-out, capped at 32 rows, and overflow is ambiguous.
+  - **Tag hydration** with spoilers included is two 5-row seeks on `idx_work_tags_work_rank` (`is_spoiler` 0 and 1), merged in Rust.
+  - **`media_id` hydration** reads only the legacy partial index (`idx_entity_aliases_legacy_work`, at most 1 row) and a new lens-owned partial index, `idx_entity_aliases_work_tmdb ON entity_aliases(work_id) WHERE namespace = 'tmdb' AND state = 'confirmed' AND span_json IS NULL`, with `LIMIT 2`: one row emits, two suppress. That replaces the 8-row cap, which could falsely suppress well-mapped works.
+- **Coordinates:**
+  - **Anime keys are withheld** from v2 queries and addon targets whenever the request has a provider episode but no `relative_episode`.
+  - **Identity-offset spanned aliases** are also checked for `[ep_start, ep_end]` containment.
+
+## Finding map (design review round 4)
+
+| Finding | Resolution |
+| :--- | :--- |
+| Sol R4 P0 v2 echo guarantee | Rev. 5 (`redact_encoded` on every v2 header and body + tests; charset without `~`) |
+| Sol R4 P0 RD file-id scope | Rev. 5 (`exact-file.file-path` / `byte-length` required on RD, verified on the selected record) |
+| Sol R4 P1 ETag page binding | Rev. 5 (WIT wording; binding per Rev. 4) |
+| Sol R4 P1 account fencing / durable rows | Rev. 5 (durable rows provider-global; snapshot in memory and fenced) |
+| Sol R4 P1 unique primary match | Rev. 5 |
+| Sol R4 P1 index bounds / Neon R4 P2-1, P2-2 | Rev. 5 |
+| Neon R4 P1-1 `~` in the charset | Rev. 5 |
+| Neon R4 P1-2 targeted `media_id` hydration | Rev. 5 |
+| Neon R4 P2-3 coordinate edge cases | Rev. 5 |
 
 ## Triad sign-offs and measurements
 
