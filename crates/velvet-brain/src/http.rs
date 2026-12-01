@@ -1207,12 +1207,16 @@ async fn play_stream(
     let native_plan: Vec<FileCoords> = match (request.media_id.as_deref(), req_episode) {
         (Some(media_id), Some(unit)) if is_native_media => {
             let local = (Some(1u16), Some(unit));
-            let tmdb_show = state.native_show_coords(media_id, unit).await.map(|(s, e)| (Some(s), Some(e)));
+            let (primary_show, tmdb_span) = match state.native_show_coords(media_id, unit).await {
+                Some(((ps, pe), Some((ts, te)))) => (Some((Some(ps), Some(pe))), Some((Some(ts), Some(te)))),
+                Some(((ps, pe), None)) => (Some((Some(ps), Some(pe))), None),
+                None => (None, None),
+            };
             let recorded = state
                 .preflight
                 .native_numbering(media_id, unit, &info_hash)
                 .map(|n| ((Some(n.season), Some(n.episode)), n.show_first));
-            native_file_plan(local, recorded, tmdb_show)
+            native_file_plan(local, recorded, primary_show, tmdb_span)
         }
         _ => Vec::new(),
     };
@@ -1306,16 +1310,18 @@ async fn play_stream(
 type FileCoords = (Option<u16>, Option<u16>);
 
 /// Debrid file-selection order for a native cour unit: recorded show numbering
-/// (e.g. IMDb remap S2E05), TMDb span numbering (e.g. S1E30), and cour-local
-/// `S01E<unit>`. When unrecorded (e.g. after a Brain restart), show numbering
-/// is tried first because a cour-local pack cannot contain S01E30 and safely
-/// falls through, whereas a full-show pack must never play S01E02 for cour 2.
+/// (e.g. IMDb remap S2E05), original TMDb span numbering (e.g. S1E30), and
+/// cour-local `S01E<unit>`. When unrecorded (e.g. after a Brain restart), show
+/// numbering is tried first because a cour-local pack cannot contain S01E30
+/// and safely falls through, whereas a full-show pack must never play S01E02
+/// for cour 2.
 fn native_file_plan(
     local: FileCoords,
     recorded: Option<(FileCoords, bool)>,
-    tmdb_show: Option<FileCoords>,
+    primary_show: Option<FileCoords>,
+    tmdb_span: Option<FileCoords>,
 ) -> Vec<FileCoords> {
-    let mut plan = Vec::with_capacity(3);
+    let mut plan = Vec::with_capacity(4);
     let mut push = |c: FileCoords| {
         if !plan.contains(&c) {
             plan.push(c);
@@ -1324,21 +1330,30 @@ fn native_file_plan(
     match recorded {
         Some((coords, true)) => {
             push(coords);
-            if let Some(show) = tmdb_show {
+            if let Some(show) = primary_show {
                 push(show);
+            }
+            if let Some(span) = tmdb_span {
+                push(span);
             }
             push(local);
         }
         Some((coords, false)) => {
             push(local);
             push(coords);
-            if let Some(show) = tmdb_show {
+            if let Some(show) = primary_show {
                 push(show);
+            }
+            if let Some(span) = tmdb_span {
+                push(span);
             }
         }
         None => {
-            if let Some(show) = tmdb_show {
+            if let Some(show) = primary_show {
                 push(show);
+            }
+            if let Some(span) = tmdb_span {
+                push(span);
             }
             push(local);
         }

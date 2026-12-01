@@ -2175,10 +2175,16 @@ impl BrainState {
         })
     }
 
-    /// The linked TMDb show's `(season, episode)` for a native `al:` / `work:`
-    /// media unit (the debrid file-selection fallback when a play has no
-    /// numbering recorded by its resolve).
-    pub(crate) async fn native_show_coords(self: &Arc<Self>, media_id: &str, unit: u16) -> Option<(u16, u16)> {
+    /// The linked show's `(primary, tmdb_span_fallback)` coordinates for a
+    /// native `al:` / `work:` media unit: `primary` is IMDb-remapped when
+    /// Cinemeta renumbers the show (`S02E05`), and `tmdb_span_fallback` carries
+    /// the original TMDb span (`Some((1, 30))`) so a TMDb-numbered pack is
+    /// still tried before falling back to cour-local `S01E<unit>`.
+    pub(crate) async fn native_show_coords(
+        self: &Arc<Self>,
+        media_id: &str,
+        unit: u16,
+    ) -> Option<((u16, u16), Option<(u16, u16)>)> {
         let work_id = match parse_work_id(media_id) {
             Some(wid) => wid,
             None => match self.db.scrape_resolve_work("anilist", "anime", &parse_anilist_id(media_id)?.to_string(), None).await {
@@ -2187,7 +2193,7 @@ impl BrainState {
             },
         };
         let xw = self.crosswalk_scrape_coords(Some(work_id), Some(unit)).await?;
-        Some((xw.season, xw.episode))
+        Some(((xw.season, xw.episode), xw.remapped_from))
     }
 
     /// Resolves cached `(imdb_id, tmdb_id)` for a `media_id` (checking `series:`/`anime:` aliases).
