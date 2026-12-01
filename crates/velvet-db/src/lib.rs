@@ -531,6 +531,7 @@ impl VelvetDb {
             .await?;
         }
         works::migrate(&conn).await?;
+        lenses::init_schema(&conn).await?;
         releases::init_schema(&conn).await?;
         Ok(())
     }
@@ -2742,6 +2743,8 @@ async fn upsert_catalog_items_conn(
     }
     Ok(merged_items)
 }
+
+pub mod lenses;
 
 #[cfg(test)]
 mod tests {
