@@ -408,8 +408,10 @@ fn read_seek_index(bytes: &SparseBytes, scan: &Scan, seg_data: u64) -> SeekIndex
                 (&[][..], false)
             }
         };
-        complete &= full;
-        let nested = parse_seekhead(payload, seg_data, at, &mut index);
+        let (nested, clean) = parse_seekhead(payload, seg_data, at, &mut index);
+        // An entry cap, a malformed child or an unusable Seek leaves the index
+        // incomplete, so a missing Cues entry is never treated as verified.
+        complete &= full && clean;
         if !followed_nested && nested.is_some() {
             followed_nested = true;
             next = nested;
@@ -419,21 +421,35 @@ fn read_seek_index(bytes: &SparseBytes, scan: &Scan, seg_data: u64) -> SeekIndex
     index
 }
 
-/// Record the targets of one SeekHead; returns a nested SeekHead's position.
+/// Record the targets of one SeekHead. Returns a nested SeekHead's position and
+/// whether every entry was read cleanly (no cap, no malformed child or entry).
 fn parse_seekhead(
     payload: &[u8],
     seg_data: u64,
     self_pos: u64,
     index: &mut SeekIndex,
-) -> Option<u64> {
+) -> (Option<u64>, bool) {
     let mut nested = None;
-    for seek in leaves(payload)
-        .filter(|c| c.id == ID_SEEK)
-        .take(MAX_SEEK_ENTRIES)
-    {
+    let mut children = Children::new(payload);
+    let mut clean = true;
+    let mut entries = 0usize;
+    for seek in children.by_ref() {
+        if !seek.complete {
+            clean = false;
+            break;
+        }
+        if seek.id != ID_SEEK {
+            continue;
+        }
+        entries += 1;
+        if entries > MAX_SEEK_ENTRIES {
+            clean = false;
+            break;
+        }
         let mut target = None;
         let mut position = None;
-        for c in leaves(seek.data) {
+        let mut fields = Children::new(seek.data);
+        for c in fields.by_ref() {
             match c.id {
                 ID_SEEK_ID if (1..=4).contains(&c.data.len()) => {
                     target = Some(c.data.iter().fold(0u32, |id, b| (id << 8) | u32::from(*b)));
@@ -444,8 +460,10 @@ fn parse_seekhead(
         }
         let (Some(target), Some(at)) = (target, position.and_then(|p| seg_data.checked_add(p)))
         else {
+            clean = false;
             continue;
         };
+        clean &= fields.clean();
         match target {
             ID_INFO => _ = index.info.get_or_insert(at),
             ID_TRACKS => _ = index.tracks.get_or_insert(at),
@@ -456,7 +474,7 @@ fn parse_seekhead(
             _ => {}
         }
     }
-    nested
+    (nested, clean && children.clean())
 }
 
 /// One top-level element: its payload (complete or the fetched prefix) and the window
@@ -843,7 +861,9 @@ fn apply_video(main: &TrackRec<'_>, tracks: &[TrackRec<'_>], facts: &mut Contain
     facts.vcodec = vcodec;
     facts.width = main.width.or(cfg.width);
     facts.height = main.height.or(cfg.height);
-    facts.bit_depth = main.bits_per_channel.or(cfg.bit_depth).or(match vcodec {
+    // The bitstream's own configuration beats container metadata, so a
+    // mis-muxed BitsPerChannel can never hide 10-bit H.264 (Hi10P).
+    facts.bit_depth = cfg.bit_depth.or(main.bits_per_channel).or(match vcodec {
         // MPEG-2 Video and VC-1 only code 8-bit samples.
         Some(VideoCodec::Mpeg2 | VideoCodec::Vc1) => Some(8),
         _ => None,
@@ -902,7 +922,9 @@ fn audio_track(t: &TrackRec<'_>) -> AudioTrack {
         _ if id.starts_with(b"A_AAC") => AudioCodec::Aac,
         _ if id.starts_with(b"A_AC3") => AudioCodec::Ac3,
         b"A_EAC3" => AudioCodec::Eac3,
-        b"A_DTS/LOSSLESS" | b"A_DTS/EXPRESS" => AudioCodec::DtsHd,
+        // DTS Express is a low-bitrate lossy secondary codec, not DTS-HD MA.
+        b"A_DTS/EXPRESS" => AudioCodec::Dts,
+        b"A_DTS/LOSSLESS" => AudioCodec::DtsHd,
         // mkvmerge writes plain A_DTS for DTS-HD MA/HRA as well; its name and channel
         // count (cores stop at 5.1/6.1) are the only header-level evidence.
         b"A_DTS" if title.is_some_and(names_dts_hd) || channels.is_some_and(|c| c > 6) => {

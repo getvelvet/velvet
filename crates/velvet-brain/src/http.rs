@@ -751,17 +751,47 @@ async fn resolve_debrid_budgeted(
     };
     let names: Vec<&str> = providers.iter().map(String::as_str).collect();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    // A Real-Debrid resolve is about five upstream calls.
     let _permit = state
         .preflight
         .budget
-        .acquire(&names, crate::preflight::budget::Priority::Interactive, 3.0, deadline)
+        .acquire(&names, crate::preflight::budget::Priority::Interactive, 5.0, deadline)
         .await
-        .map_err(|err| err.to_string())?;
-    state
+        .map_err(|err| format!("{BUDGET_ERROR_PREFIX}{err}"))?;
+    let result = state
         .plugins
         .resolve_debrid(debrid, info_hash, file_idx, season, episode)
         .await
-        .map_err(|err| format!("{err:#}"))
+        .map_err(|err| format!("{err:#}"));
+    if let Err(err) = &result
+        && is_rate_limited(err)
+    {
+        for provider in &providers {
+            state.preflight.budget.penalize(provider, RATE_LIMIT_COOLDOWN);
+        }
+    }
+    result
+}
+
+const BUDGET_ERROR_PREFIX: &str = "debrid budget: ";
+const RATE_LIMIT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn is_rate_limited(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
+}
+
+/// Only a real provider answer about this hash may clear its cache truth:
+/// never a budget wait, a rate limit, or a pack with no matching episode.
+fn invalidates_cache_truth(err: &str) -> bool {
+    !err.starts_with(BUDGET_ERROR_PREFIX) && !err.contains("no file matches") && !is_rate_limited(err)
+}
+
+/// A request a reverse proxy forwarded: its socket peer is the proxy, not the TV.
+fn forwarded(headers: &HeaderMap) -> bool {
+    ["forwarded", "x-forwarded-for", "x-real-ip", "tailscale-user-login"]
+        .iter()
+        .any(|name| headers.contains_key(*name))
 }
 
 fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
@@ -783,9 +813,10 @@ async fn play_stream(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     Json(request): Json<StreamPlayRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let peer = peer_ip(connect.as_ref());
+    let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
     let device_id = requesting_device(access.as_ref().map(|Extension(a)| a), request.device_id.as_deref());
     let candidate = request.candidate;
     // Debrid-mode addon streams carry neither a hash nor a URL, only a
@@ -935,11 +966,13 @@ async fn play_stream(
         Ok(playback) => playback,
         Err(err) => {
             // A stale `ready` answer must not keep auto-playing a dead print.
-            let db = state.db.clone();
-            let hash = info_hash.clone();
-            tokio::spawn(async move {
-                crate::preflight::oracle::invalidate_ready(&db, &providers, &hash, resolve_started).await;
-            });
+            if invalidates_cache_truth(&err) {
+                let db = state.db.clone();
+                let hash = info_hash.clone();
+                tokio::spawn(async move {
+                    crate::preflight::oracle::invalidate_ready(&db, &providers, &hash, resolve_started).await;
+                });
+            }
             return Err(api_error(StatusCode::BAD_GATEWAY, err));
         }
     };
@@ -988,14 +1021,19 @@ async fn after_debrid_play(
         let (provider, hash) = (provider.to_string(), info_hash.to_string());
         tokio::spawn(async move { crate::preflight::oracle::mark_ready(&db, &provider, &hash).await });
     }
-    // A debrid may serve another file than the index asked for (an episode
-    // match wins); facts then belong to the episode, never to that index.
+    // A debrid may serve another file than the index asked for when an
+    // episode match wins, so a series index only keys facts when the served
+    // filename confirms it; otherwise they belong to the episode. Movies have
+    // no episode match, so their index stands unless the names disagree.
     let served = playback.filename.as_deref().and_then(normalized_basename);
     let expected = candidate.and_then(|c| c.filename.as_deref()).and_then(normalized_basename);
+    let confirmed = matches!((&served, &expected), (Some(a), Some(b)) if a == b);
     let mismatch = matches!((&served, &expected), (Some(a), Some(b)) if a != b);
-    let key = match (file_idx, mismatch, kind) {
-        (Some(_), true, MediaKind::Movie) => None,
-        (Some(_), true, _) => Some(file_key(kind, None, season, episode)).filter(|k| *k != -1),
+    let key = match (file_idx, kind) {
+        (Some(_), MediaKind::Movie) if mismatch => None,
+        (Some(_), MediaKind::Series | MediaKind::Anime) if !confirmed => {
+            Some(file_key(kind, None, season, episode)).filter(|k| *k != -1)
+        }
         _ => Some(file_key(kind, file_idx, season, episode)),
     }?;
     if kind != MediaKind::Movie && key == -1 {
@@ -1064,18 +1102,26 @@ async fn playback_outcome(
     if request.drops_per_min.is_some_and(|d| !d.is_finite() || d < 0.0) {
         return Err(api_error(StatusCode::BAD_REQUEST, "drops_per_min must be a finite, non-negative number"));
     }
-    let (info_hash, file_idx, device_model) = match request.playback_id.as_deref().map(str::trim) {
-        Some(id) if !id.is_empty() => match state.preflight.claim_attempt(id) {
+    let attempt_id = request.playback_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
+    let (info_hash, file_idx, device_model) = match attempt_id {
+        Some(id) => match state.preflight.claim_attempt(id) {
             Some(attempt) => (attempt.info_hash, attempt.file_key, attempt.device_model),
             // Unknown, expired or already reported: never double-count.
             None => return Ok(Json(json!({ "ok": true, "recorded": false }))),
         },
-        _ => {
+        // A repeated decoder report could veto a release, so it needs an attempt id.
+        None if kind == velvet_db::PlaybackOutcomeKind::DecoderError => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "decoder_error reports need the playback_id from /streams/play",
+            ));
+        }
+        None => {
             let hash = request
                 .info_hash
                 .as_deref()
                 .map(crate::preflight::normalize_hash)
-                .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .filter(|h| velvet_plugins::is_valid_info_hash(h))
                 .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "playback_id or a 40-hex info_hash is required"))?;
             let device_id = requesting_device(access.as_ref().map(|Extension(a)| a), request.device_id.as_deref())
                 .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "device_id is required"))?;
@@ -1096,15 +1142,23 @@ async fn playback_outcome(
         device_model,
         kind,
         ttff_ms: request.ttff_ms.map(|ms| ms.min(600_000) as i64),
-        drops_per_min: request.drops_per_min,
+        // Frame drops describe a clean play; a failed one says nothing about them.
+        drops_per_min: request
+            .drops_per_min
+            .filter(|_| kind == velvet_db::PlaybackOutcomeKind::Ok),
         error_code: request.error_code.map(|code| code.chars().take(64).collect()),
         at: chrono::Utc::now(),
     };
-    let row = state
-        .db
-        .record_release_outcome(&report)
-        .await
-        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    let row = match state.db.record_release_outcome(&report).await {
+        Ok(row) => row,
+        Err(err) => {
+            // Let the client retry the same attempt after a transient failure.
+            if let Some(id) = attempt_id {
+                state.preflight.release_attempt(id);
+            }
+            return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
+        }
+    };
     Ok(Json(json!({
         "ok": true,
         "recorded": true,

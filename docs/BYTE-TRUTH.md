@@ -92,7 +92,8 @@ Top-level boxes are walked by size, and a `moov` after `mdat` costs one hop. A `
   prompt, next-episode prefetch, MCP). So probes only read URLs the TV is already playing:
   `/streams/play` resolves the stream, and the brain then probes it in the background.
 - Probes run only when the requesting TV shares the brain's LAN. A debrid then sees one public
-  IP, never the brain at home and a remote TV at once.
+  IP, never the brain at home and a remote TV at once. A request carrying proxy headers
+  (`Forwarded`, `X-Forwarded-For`, `X-Real-IP`, Tailscale identity) never counts as local.
 - Budget: 2.5 s per probe including queueing, at most 6 windows including the OpenSubtitles
   tail, 4 MiB per targeted window, 8 MiB buffered, 4 probes in flight.
 - The Range client uses the same public-IP-only resolver and per-hop redirect validation as
@@ -112,11 +113,14 @@ non-null key:
 | :--- | :--- |
 | `>= 0` | The torrent file index |
 | `-1` | A movie's whole torrent |
-| `-(1,000,000 + season * 10,000 + episode)` | A season pack played without an index |
+| `-(1,000,000,000 + season * 65,536 + episode)` | An episode of a season pack (distinct for every `u16` pair) |
 
-A debrid may serve a different file than the index asked for when an episode match wins. When
-the served filename differs from the candidate's, the facts go to the episode key (series) or
-are not stored (movies).
+A debrid may serve a different file than the index asked for when an episode match wins. So a
+series index keys facts only when the served filename matches the candidate's; otherwise the
+facts go to the episode key, and ranking reads both keys (the index first). A movie's index
+stands unless the names disagree, in which case nothing is stored. A probe that stopped at its
+budget stores partial facts (`tracks_complete` false), which may be probed again after an hour;
+complete facts never are.
 
 ## 3. Goose v2
 
@@ -131,9 +135,12 @@ are not stored (movies).
 | `CandidateSignals` | Cache state, identity tier, language/track fit, curation, pin lineage, legacy container, size trust, outcome on this device model, container truth |
 
 Truth merges field by field. A Dolby Vision configuration record is definitive about the base
-layer. PQ or HLG seen in the stream without such a record plays as HDR10 or HLG whatever the name
-says, because Media3 signals Dolby Vision only from the record; the name may still add HDR10+. A
-stream with no colour evidence never overrides the name. A reported codec always carries its own
+layer; its EL flag cannot tell MEL from FEL, so a name that says MEL or FEL keeps that
+classification. PQ or HLG seen in the stream without such a record plays as HDR10 or HLG whatever
+the name says, because Media3 signals Dolby Vision only from the record; the name may still add
+HDR10+. Verified SDR colour plays as SDR. A stream with no colour evidence never overrides the
+name. Audio facts come from the language the TV will choose (its preference order, then the
+original language, then the untagged or default track), and a reported codec carries its own
 track's channel count, never the widest track's.
 
 ### 3.2 Veto bitmask
@@ -147,14 +154,14 @@ vetoed print in the Source Picker.
 | 0 | `VETO_CODEC_UNSUPPORTED` | HEVC or AV1 without device support |
 | 1 | `VETO_HI10P_NO_HW_DECODE` | AVC at 10 bits or more (explicit `Hi10P`, AVC plus `10bit`, or `avcC`) without `has_hi10p_hw` |
 | 2 | `VETO_DV_EL_UNSUPPORTED` | Explicit profile 7/FEL, or a verified EL, with no HDR10 base on a DV display without FEL support; DV without an HDR10 base on a non-DV display. An inferred profile 7 (a DV remux with no profile tag) is demoted, not vetoed. MEL plays as single-layer DV |
-| 3 | `VETO_OVER_LINK` | Bitrate above `max_bitrate_mbps * 1.15`, only when both the size (one file, never a pack) and the runtime (metadata, never a fallback) are trusted |
+| 3 | `VETO_OVER_LINK` | Bitrate above `max_bitrate_mbps * 1.15`, only when both the size (one file: a movie, or an episode with an explicit index and a single-episode name; never a pack) and the runtime (metadata, never a fallback) are trusted |
 | 4 | `VETO_CAM` | CAM, TS, telesync, screener |
 | 5 | `VETO_3D_SBS` | Stereoscopic release tags (with the Phase 0 `SBS` broadcaster guard) or Matroska `StereoMode` |
 | 6 | `VETO_LEGACY_CONTAINER` | AVI, XviD, DivX |
 | 7 | `VETO_NOT_SEEKABLE` | Verified Matroska with no `Cues` |
 | 8 | `VETO_ORDERED_CHAPTERS` | Verified ordered chapters on a device without support |
 | 9 | `VETO_IDENTITY_AMBIGUOUS` | A single `SxxEyy` marker naming another episode (series only; anime numbering disagrees with TMDb too often) |
-| 10 | `VETO_NO_TARGET_SUB_OR_AUDIO` | Anime only: a `RAW` print, or a complete verified track list with neither a dialogue subtitle nor a dub for the room's audio mode |
+| 10 | `VETO_NO_TARGET_SUB_OR_AUDIO` | Anime only: a `RAW` print, or a complete verified track list with neither a dialogue subtitle nor a dub for the room's audio mode. An undetermined-language track (Matroska's schema default is English) keeps the list incomplete |
 | 11 | `VETO_OUTCOME_FAILED` | Two decoder failures since the last successful play on this device model |
 | 12 | `VETO_OVER_RESOLUTION` | Resolution tier above the device's `max_height` |
 
@@ -247,36 +254,45 @@ provider and a resolve costs 3. Permits and tokens are granted together under on
 nobody holds a permit while waiting for tokens.
 
 - A background request is never granted while an interactive request waits, and never takes
-  reserved permits or tokens. Waiters in the same class are served in arrival order.
+  reserved permits or tokens. Waiters in the same class are served in arrival order, except that
+  a waiter stuck on its own provider's tokens or cooldown never holds back a waiter for other
+  providers. A cache check costs 1 token per 40 hashes (up to 10) per provider; a resolve costs
+  5. A resolve failure that names a rate limit pauses that provider for 30 s.
 - Every acquisition has a deadline. A dropped waiter leaves the queue at once, and a dropped
   permit wakes the next waiter.
 - `penalize(provider, retry_after)` pauses one provider (HTTP 429) without slowing the others.
 
 ### 4.2 `debrid_cache_state`
 
-Definitive per-provider answers are stored with a TTL: `ready` 6 h, `unavailable` 30 min. A
-provider error is never stored. Neither is a batch where a provider said "not cached" for every
-hash, because some plugins report rate limits and disabled endpoints that way; only a batch with
-at least one positive proves its negatives. Fresh rows answer first. A fresh `ready` row marks
+Definitive per-provider answers are stored with a TTL: `ready` 6 h, `unavailable` 30 min. The
+current plugin interface answers with booleans, and plugins fold rate limits, timeouts and
+disabled endpoints into `false` (even for one chunk inside a batch), so only positives are stored
+today; `unavailable` rows are honoured when present, ready for typed answers in WIT v2. A provider
+error is never stored. Fresh rows answer first. A fresh `ready` row marks
 the hash cached via that provider (load order wins). A hash every configured provider recently
 called unavailable is known uncached. Only the remaining hashes reach the plugins. A successful
-play refreshes `ready`. A failed play drops `ready` rows observed before it started, and newer
-observations survive.
+play refreshes `ready`. A failed play drops that provider's `ready` row only if it was observed
+before the play started, in one guarded statement, so a newer observation survives. Budget waits,
+rate limits and packs with no matching episode leave cache truth alone.
 
 ### 4.3 Shared play resolves
 
 `/streams/play` resolves through a single-flight memo keyed by `(debrid, hash, file_idx, season,
-episode)`. A double press or an automatic retry joins the resolve already running, or reuses its
-result for 2 minutes. Errors are never memoized, and a credential change clears the memo.
+episode)`. Each flight runs on its own task, so a play whose caller disconnects still finishes and
+releases its debrid permit. A double press or an automatic retry joins the resolve already
+running, or reuses its result for 2 minutes. Errors are never memoized, and a credential change
+clears the memo.
 
 ## 5. Closed loop
 
 `/streams/play` returns a `playback_id` when it knows the playing TV (a device-bound TV bearer, or
 `device_id` in the request) and the file's key. `POST /api/v1/playback/outcome` takes
 `{playback_id, result: ok | decoder_error | network_error, ttff_ms?, drops_per_min?,
-error_code?}`. Each attempt records at most one outcome, so retries never double-count. Clients
-without an attempt id may send `info_hash`, `file_idx`, `media_id`, season and episode with a
-registered `device_id`. The device model always comes from the registered profile. Rows feed
+error_code?}`. Each attempt records at most one outcome, so retries never double-count, and a report the
+database could not store can be retried. Clients without an attempt id may report `ok` or
+`network_error` with `info_hash`, `file_idx`, `media_id`, season, episode and a registered
+`device_id`; a `decoder_error`, which can veto a release, needs the attempt id. Frame drops count
+only on clean plays. The device model always comes from the registered profile. Rows feed
 `outcome_bonus` and `VETO_OUTCOME_FAILED`. `decoder_fails` is a streak that a successful play
 resets, so a firmware or player fix can clear a veto.
 
@@ -346,3 +362,18 @@ rows a plain-words reason.
 | A name's DV over a checked PQ stream with no DV record | Plays and reports as HDR10 (Fable, UI/UX review) |
 | Widest-track channels on the reported codec | Each codec carries its own track's channels; lossless surround needs lossless channels (Fable) |
 | Unknown DV profiles as profile 8 | No profile code (Fable) |
+| Shared resolve futures driven only by callers | Owned flight tasks, so cancelled plays never strand permits (Sol, final review) |
+| Negatives from boolean cache answers | Positives only until typed answers (Sol, final review) |
+| Read-then-delete cache invalidation | One guarded delete; budget waits and rate limits never invalidate (Sol, final review) |
+| Requested index as the facts key for packs | Index only when the served filename confirms it; ranking reads index and episode keys (Sol, final review) |
+| Audio pooled across languages | The TV's language choice first, then codec (Sol, final review) |
+| Malformed SeekHead entries counted as complete | Any capped, malformed or unusable entry keeps cues unknown (Sol, final review) |
+| Outcome claims consumed before the write | Released on failure; decoder reports need an attempt id (Sol, final review) |
+| Socket peer trusted behind a proxy | Forwarded requests never count as local (Sol, final review) |
+| Undetermined subtitle/dub languages as verified absence | Keep the track list incomplete, so no raw-anime veto (Neon, final review) |
+| Pack filenames as single-file size proof | Series sizes need an explicit index and a single-episode name (Neon, final review) |
+| Stereo pick by codec preference across tracks | Only codecs that have a stereo track can be the stereo pick (Neon, final review) |
+| Release-name foreign guess over verified tracks | Verified target tracks win (Neon, final review) |
+| Hex-only hashes in the brain | The plugin host's validator, base32 included (Neon, final review) |
+| DTS Express as DTS-HD; `BitsPerChannel` over the bitstream | Lossy DTS; the bitstream's bit depth wins (Neon, final review) |
+| Expired cache rows kept forever | Pruned at most hourly on cache checks (Neon, final review) |

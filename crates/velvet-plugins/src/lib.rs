@@ -1589,7 +1589,8 @@ fn dedupe_key(item: &MediaItem) -> String {
     }
 }
 
-fn is_valid_info_hash(h: &str) -> bool {
+/// A lowercase BTIH: 40 hex characters, or 32 base32 characters.
+pub fn is_valid_info_hash(h: &str) -> bool {
     (h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         || (h.len() == 32 && h.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')))
 }

@@ -198,6 +198,8 @@ static SELECT_FRESH_CACHE_SQL: LazyLock<String> = LazyLock::new(|| {
 const DELETE_CACHE_SQL: &str =
     "DELETE FROM debrid_cache_state WHERE provider_id = ?1 AND info_hash = ?2";
 const PRUNE_CACHE_SQL: &str = "DELETE FROM debrid_cache_state WHERE expires_at <= ?1";
+const DELETE_READY_BEFORE_SQL: &str = "DELETE FROM debrid_cache_state \
+     WHERE provider_id = ?1 AND info_hash = ?2 AND state = 'ready' AND observed_at < ?3";
 
 /// Probed container facts for one file of a release.
 ///
@@ -622,6 +624,30 @@ impl VelvetDb {
         // implementation that would emit a row once per padded duplicate key.
         out.dedup_by(|a, b| a.info_hash == b.info_hash && a.provider_id == b.provider_id);
         Ok(out)
+    }
+
+    /// Drop a provider's `ready` row for a hash only if it was observed before
+    /// `before` (a failed resolve started then). A newer observation survives,
+    /// and the check and the delete are one statement. Returns rows removed.
+    pub async fn delete_ready_debrid_cache_state_before(
+        &self,
+        provider_id: &str,
+        info_hash: &str,
+        before: DateTime<Utc>,
+    ) -> Result<u64> {
+        let params = (
+            provider_id.trim().to_string(),
+            normalize_info_hash(info_hash),
+            fmt_ts(before),
+        );
+        let conn = self.conn.lock().await;
+        heal_abandoned_tx(&conn).await?;
+        let mut stmt = conn.prepare_cached(DELETE_READY_BEFORE_SQL).await?;
+        let removed = stmt
+            .execute(params)
+            .await
+            .context("failed to delete stale debrid cache state")?;
+        Ok(removed)
     }
 
     /// Forget one provider's answer for a hash (a failed resolve clears its `ready` row).
@@ -2161,5 +2187,43 @@ mod tests {
         }
         drop(db);
         cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn guarded_ready_delete_spares_newer_observations() {
+        let (db, dir) = test_db("guarded-delete").await;
+        let t0 = Utc::now() - chrono::Duration::minutes(10);
+        let row = |provider: &str, at: DateTime<Utc>| CacheStateRow {
+            provider_id: provider.into(),
+            info_hash: "A".repeat(40),
+            state: CacheState::Ready,
+            observed_at: at,
+            expires_at: at + chrono::Duration::hours(6),
+        };
+        db.upsert_debrid_cache_states(&[row("realdebrid", t0), row("premiumize", Utc::now())])
+            .await
+            .unwrap();
+        let started = Utc::now() - chrono::Duration::minutes(1);
+        // Observed before the failed play started: removed.
+        assert_eq!(
+            db.delete_ready_debrid_cache_state_before("realdebrid", &"a".repeat(40), started)
+                .await
+                .unwrap(),
+            1
+        );
+        // Refreshed after it started: kept.
+        assert_eq!(
+            db.delete_ready_debrid_cache_state_before("premiumize", &"a".repeat(40), started)
+                .await
+                .unwrap(),
+            0
+        );
+        let left = db
+            .fresh_debrid_cache_states(&["a".repeat(40)], Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].provider_id, "premiumize");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

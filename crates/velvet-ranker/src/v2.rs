@@ -185,6 +185,8 @@ pub struct ContainerTruth {
     /// Most channels per codec, indexed by the bit position of its `AUDIO_*`
     /// flag, so a reported codec always carries its own track's channels.
     pub channels_by_codec: [u8; 10],
+    /// `AUDIO_*` flags of codecs that have an eligible stereo (or mono) track.
+    pub stereo_codecs: u16,
     /// An eligible 2.0 track exists.
     pub has_stereo_audio: bool,
     /// Every track entry was read, so absences are meaningful.
@@ -344,7 +346,8 @@ struct KernelTruth {
     optical_channels: u8,
     best_channels: u8,
     lossless_channels: u8,
-    pad: [u8; 3],
+    pad: u8,
+    stereo_mask: u16,
 }
 
 #[repr(C)]
@@ -387,6 +390,7 @@ const _: () = {
     assert!(std::mem::size_of::<KernelTruth>() == 32);
     assert!(std::mem::offset_of!(KernelTruth, best_channels) == 27);
     assert!(std::mem::offset_of!(KernelTruth, lossless_channels) == 28);
+    assert!(std::mem::offset_of!(KernelTruth, stereo_mask) == 30);
     assert!(std::mem::size_of::<KernelCaps>() == 12);
     assert!(std::mem::size_of::<KernelRoom>() == 8);
     assert!(std::mem::size_of::<KernelSignals>() == 8);
@@ -516,7 +520,8 @@ impl From<&ContainerTruth> for KernelTruth {
             optical_channels: truth.optical_channels,
             best_channels: truth.best_channels,
             lossless_channels: truth.lossless_channels,
-            pad: [0; 3],
+            pad: 0,
+            stereo_mask: truth.stereo_codecs,
         }
     }
 }
@@ -881,6 +886,11 @@ impl Why {
             WhyAudio::Opus => 8,
             WhyAudio::Other => 9,
         };
+        // A stereo pick (clean 2.0 on optical, a stereo output) keeps 2.0 when
+        // that codec really has a stereo track beside a wider one.
+        if self.channels() == Some("2.0") && truth.stereo_codecs & (1 << index) != 0 {
+            return self;
+        }
         let class = match truth.channels_by_codec[index] {
             2 => 1,
             6 => 2,

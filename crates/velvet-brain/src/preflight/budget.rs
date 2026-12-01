@@ -84,9 +84,17 @@ struct Bucket {
 struct State {
     available: usize,
     buckets: HashMap<String, Bucket>,
-    interactive: VecDeque<u64>,
-    background: VecDeque<u64>,
+    interactive: VecDeque<Waiter>,
+    background: VecDeque<Waiter>,
     next_ticket: u64,
+}
+
+/// A queued request: who it is and what it needs.
+#[derive(Debug, Clone)]
+struct Waiter {
+    id: u64,
+    providers: Vec<String>,
+    cost: f64,
 }
 
 struct Inner {
@@ -135,7 +143,7 @@ impl Drop for Ticket<'_> {
             Priority::Interactive => &mut state.interactive,
             Priority::Background => &mut state.background,
         };
-        queue.retain(|&id| id != self.id);
+        queue.retain(|waiter| waiter.id != self.id);
         drop(state);
         // The next waiter in line may now be at the head of its queue.
         self.inner.released.notify_waiters();
@@ -194,9 +202,14 @@ impl DebridBudgetPool {
             let mut state = self.lock();
             let id = state.next_ticket;
             state.next_ticket += 1;
+            let waiter = Waiter {
+                id,
+                providers: providers.iter().map(|p| (*p).to_string()).collect(),
+                cost,
+            };
             match priority {
-                Priority::Interactive => state.interactive.push_back(id),
-                Priority::Background => state.background.push_back(id),
+                Priority::Interactive => state.interactive.push_back(waiter),
+                Priority::Background => state.background.push_back(waiter),
             }
             Ticket {
                 inner: &self.inner,
@@ -272,27 +285,19 @@ impl DebridBudgetPool {
         bucket
     }
 
-    fn try_grant(&self, id: u64, priority: Priority, providers: &[&str], cost: f64) -> Grant {
-        let config = &self.inner.config;
-        let now = Instant::now();
-        let mut state = self.lock();
-        let (head, permit_floor, token_floor) = match priority {
-            Priority::Interactive => (state.interactive.front() == Some(&id), 0, 0.0),
-            Priority::Background => (
-                state.interactive.is_empty() && state.background.front() == Some(&id),
-                config.reserve_permits,
-                config.reserve_tokens,
-            ),
-        };
-        if !head {
-            return Grant::WaitUntil(None);
-        }
-        if state.available <= permit_floor {
-            return Grant::WaitUntil(None);
-        }
+    /// When `waiter`'s own buckets can serve it, `None`; otherwise the instant
+    /// they could (a refill or a cooldown ending).
+    fn blocked_until(
+        state: &mut State,
+        config: &BudgetConfig,
+        providers: &[String],
+        cost: f64,
+        token_floor: f64,
+        now: Instant,
+    ) -> Option<Instant> {
         let mut retry: Option<Instant> = None;
         for provider in providers {
-            let bucket = Self::bucket(&mut state, config, provider, now);
+            let bucket = Self::bucket(state, config, provider, now);
             if let Some(until) = bucket.cooldown_until {
                 retry = Some(retry.map_or(until, |at| at.max(until)));
                 continue;
@@ -303,16 +308,64 @@ impl DebridBudgetPool {
                 retry = Some(retry.map_or(at, |r| r.max(at)));
             }
         }
-        if retry.is_some() {
-            return Grant::WaitUntil(retry);
+        retry
+    }
+
+    fn try_grant(&self, id: u64, priority: Priority, providers: &[&str], cost: f64) -> Grant {
+        let config = &self.inner.config;
+        let now = Instant::now();
+        let mut state = self.lock();
+        let (permit_floor, token_floor) = match priority {
+            Priority::Interactive => (0, 0.0),
+            Priority::Background => (config.reserve_permits, config.reserve_tokens),
+        };
+        // Everyone ahead of this waiter: earlier waiters in its class, and for
+        // background work every interactive waiter. One of them holds this
+        // waiter back unless it is stuck on its own providers' tokens or
+        // cooldown and shares no provider with this waiter, so a rate-limited
+        // provider never stalls the others.
+        let mine: Vec<String> = providers.iter().map(|p| (*p).to_string()).collect();
+        let mut ahead: Vec<(Waiter, f64)> = Vec::new();
+        if priority == Priority::Background {
+            ahead.extend(state.interactive.iter().cloned().map(|w| (w, 0.0)));
         }
-        for provider in providers {
+        let own = match priority {
+            Priority::Interactive => &state.interactive,
+            Priority::Background => &state.background,
+        };
+        let Some(position) = own.iter().position(|w| w.id == id) else {
+            return Grant::WaitUntil(None);
+        };
+        ahead.extend(own.iter().take(position).cloned().map(|w| (w, token_floor)));
+        for (waiter, floor) in &ahead {
+            let shares = waiter.providers.iter().any(|p| mine.contains(p));
+            let stuck = Self::blocked_until(
+                &mut state,
+                config,
+                &waiter.providers,
+                waiter.cost,
+                *floor,
+                now,
+            )
+            .is_some();
+            if shares || !stuck {
+                return Grant::WaitUntil(None);
+            }
+        }
+        if state.available <= permit_floor {
+            return Grant::WaitUntil(None);
+        }
+        if let Some(retry) = Self::blocked_until(&mut state, config, &mine, cost, token_floor, now)
+        {
+            return Grant::WaitUntil(Some(retry));
+        }
+        for provider in &mine {
             Self::bucket(&mut state, config, provider, now).tokens -= cost;
         }
         state.available -= 1;
         match priority {
-            Priority::Interactive => state.interactive.pop_front(),
-            Priority::Background => state.background.pop_front(),
+            Priority::Interactive => state.interactive.retain(|w| w.id != id),
+            Priority::Background => state.background.retain(|w| w.id != id),
         };
         Grant::Granted
     }
@@ -576,6 +629,42 @@ mod tests {
                 .unwrap(),
         );
         assert!(started.elapsed() >= Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cooling_provider_never_stalls_waiters_for_other_providers() {
+        let pool = pool(4, 1);
+        pool.penalize("rd", Duration::from_secs(30));
+        // Real-Debrid is first in line but cooling down...
+        let rd = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                pool.acquire(&["rd"], Priority::Interactive, 1.0, soon(60))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        // ...so a Premiumize request behind it, interactive or background, proceeds.
+        let started = Instant::now();
+        drop(
+            pool.acquire(&["pm"], Priority::Interactive, 1.0, soon(5))
+                .await
+                .unwrap(),
+        );
+        drop(
+            pool.acquire(&["pm"], Priority::Background, 1.0, soon(5))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        // A request that shares the cooling provider still waits its turn.
+        let shared = pool
+            .acquire(&["pm", "rd"], Priority::Interactive, 1.0, Instant::now())
+            .await;
+        assert_eq!(shared.err(), Some(BudgetError::TimedOut));
+        assert!(!rd.is_finished());
+        assert!(rd.await.unwrap().is_ok());
+        assert!(started.elapsed() >= Duration::from_secs(29));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

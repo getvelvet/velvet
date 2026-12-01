@@ -1,10 +1,11 @@
 //! Debrid cache truth and shared play resolves.
 //!
 //! `debrid_cache_state` remembers definitive per-provider cache answers:
-//! `ready` for 6 hours, `unavailable` for 30 minutes. A provider error is never
-//! stored, and neither is a batch where a provider answered "not cached" for
-//! every hash: some plugins report rate limits and disabled endpoints that way,
-//! so only a batch with at least one positive proves its negatives.
+//! `ready` for 6 hours, `unavailable` for 30 minutes. Today's plugin interface
+//! answers with plain booleans, and plugins fold rate limits, timeouts and
+//! disabled endpoints into "not cached" (even per chunk inside one batch), so a
+//! `false` proves nothing: only positives are stored. `unavailable` rows are
+//! honoured when present, ready for a typed (WIT v2) answer.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -81,36 +82,33 @@ pub fn absorb(
     let mut found: HashMap<String, String> = HashMap::new();
     let mut rows = Vec::new();
     let ready_until = now + chrono::Duration::from_std(READY_TTL).unwrap_or_default();
-    let unavailable_until = now + chrono::Duration::from_std(UNAVAILABLE_TTL).unwrap_or_default();
     for (provider, outcome) in &check.outcomes {
         let Ok(flags) = outcome else { continue };
-        let definitive = flags.iter().any(|&cached| cached);
-        for (hash, &cached) in check.hashes.iter().zip(flags) {
-            if cached {
-                found
-                    .entry(hash.clone())
-                    .or_insert_with(|| provider.clone());
-            }
-            if cached || definitive {
-                rows.push(CacheStateRow {
-                    provider_id: provider.clone(),
-                    info_hash: hash.clone(),
-                    state: if cached {
-                        CacheState::Ready
-                    } else {
-                        CacheState::Unavailable
-                    },
-                    observed_at: now,
-                    expires_at: if cached {
-                        ready_until
-                    } else {
-                        unavailable_until
-                    },
-                });
-            }
+        for (hash, _) in check
+            .hashes
+            .iter()
+            .zip(flags)
+            .filter(|(_, cached)| **cached)
+        {
+            found
+                .entry(hash.clone())
+                .or_insert_with(|| provider.clone());
+            rows.push(CacheStateRow {
+                provider_id: provider.clone(),
+                info_hash: hash.clone(),
+                state: CacheState::Ready,
+                observed_at: now,
+                expires_at: ready_until,
+            });
         }
     }
     (found, rows)
+}
+
+/// Budget tokens for one cache check: plugins batch roughly 40 hashes per
+/// upstream request.
+pub fn check_cost(hashes: usize) -> f64 {
+    (1 + hashes / 40).min(10) as f64
 }
 
 /// `info_hash -> debrid provider` for every cached hash, consulting fresh
@@ -122,8 +120,7 @@ pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<Stri
     let mut normalized = Vec::new();
     for hash in hashes {
         let n = super::normalize_hash(hash);
-        if n.len() == 40 && n.bytes().all(|b| b.is_ascii_hexdigit()) && !originals.contains_key(&n)
-        {
+        if velvet_plugins::is_valid_info_hash(&n) && !originals.contains_key(&n) {
             originals.insert(n.clone(), hash.clone());
             normalized.push(n);
         }
@@ -148,7 +145,12 @@ pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<Stri
         match state
             .preflight
             .budget
-            .acquire(&names, Priority::Interactive, 1.0, deadline)
+            .acquire(
+                &names,
+                Priority::Interactive,
+                check_cost(plan.ask.len()),
+                deadline,
+            )
             .await
         {
             Ok(permit) => {
@@ -166,11 +168,17 @@ pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<Stri
                 for (hash, provider) in found {
                     cached.entry(hash).or_insert(provider);
                 }
-                if !rows.is_empty() {
+                let prune = state.preflight.take_prune_slot();
+                if !rows.is_empty() || prune {
                     let db = state.db.clone();
                     tokio::spawn(async move {
-                        if let Err(err) = db.upsert_debrid_cache_states(&rows).await {
+                        if !rows.is_empty()
+                            && let Err(err) = db.upsert_debrid_cache_states(&rows).await
+                        {
                             tracing::warn!(error = %err, "failed to store debrid cache state");
+                        }
+                        if prune && let Err(err) = db.prune_debrid_cache_states(Utc::now()).await {
+                            tracing::debug!(error = %err, "failed to prune debrid cache state");
                         }
                     });
                 }
@@ -211,19 +219,11 @@ pub async fn invalidate_ready(
     started: DateTime<Utc>,
 ) {
     let hash = super::normalize_hash(info_hash);
-    let Ok(rows) = db
-        .fresh_debrid_cache_states(std::slice::from_ref(&hash), Utc::now())
-        .await
-    else {
-        return;
-    };
-    for row in rows {
-        if row.state == CacheState::Ready
-            && row.observed_at < started
-            && providers.iter().any(|p| p == &row.provider_id)
-            && let Err(err) = db
-                .delete_debrid_cache_state(&row.provider_id, &row.info_hash)
-                .await
+    for provider in providers {
+        // One guarded statement: a newer `ready` written meanwhile survives.
+        if let Err(err) = db
+            .delete_ready_debrid_cache_state_before(provider, &hash, started)
+            .await
         {
             tracing::debug!(error = %err, "failed to clear debrid cache state");
         }
@@ -264,6 +264,9 @@ pub const RESOLVE_REUSE: Duration = Duration::from_secs(120);
 const MEMO_CAPACITY: usize = 256;
 
 impl ResolveMemo {
+    /// Resolve once per key. The flight runs on its own task, so a play whose
+    /// caller disconnects still finishes (and releases its debrid permit)
+    /// instead of sitting suspended in the memo.
     pub async fn resolve<F, Fut>(
         &self,
         key: ResolveKey,
@@ -279,12 +282,15 @@ impl ResolveMemo {
                 Some(Slot::Done(playback, at)) if at.elapsed() < RESOLVE_REUSE => {
                     return Ok(playback.clone());
                 }
-                Some(Slot::InFlight(id, flight)) => (*id, flight.clone()),
+                Some(Slot::InFlight(id, flight)) if flight.peek().is_none_or(Result::is_ok) => {
+                    (*id, flight.clone())
+                }
                 _ => {
                     if slots.len() >= MEMO_CAPACITY {
                         slots.retain(|_, slot| match slot {
                             Slot::Done(_, at) => at.elapsed() < RESOLVE_REUSE,
-                            Slot::InFlight(..) => true,
+                            // A finished flight nobody collected is stale too.
+                            Slot::InFlight(_, flight) => flight.peek().is_none(),
                         });
                     }
                     let id = {
@@ -292,7 +298,13 @@ impl ResolveMemo {
                         *next += 1;
                         *next
                     };
-                    let flight = start().boxed().shared();
+                    let task = tokio::spawn(start());
+                    let flight = async move {
+                        task.await
+                            .unwrap_or_else(|err| Err(format!("resolve task failed: {err}")))
+                    }
+                    .boxed()
+                    .shared();
                     slots.insert(key.clone(), Slot::InFlight(id, flight.clone()));
                     (id, flight)
                 }

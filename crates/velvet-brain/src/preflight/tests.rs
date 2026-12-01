@@ -407,8 +407,14 @@ fn file_keys_are_canonical_and_never_collide_across_episodes() {
     assert_eq!(file_key(MediaKind::Movie, None, None, None), -1);
     assert_eq!(
         file_key(MediaKind::Series, None, Some(1), Some(2)),
-        -1_010_002
+        -(EPISODE_KEY_BASE + 65_538)
     );
+    // Every (u16 season, u16 episode) pair is distinct.
+    assert_ne!(
+        file_key(MediaKind::Series, None, Some(0), Some(10_000)),
+        file_key(MediaKind::Series, None, Some(1), Some(0))
+    );
+    assert!(file_key(MediaKind::Series, None, Some(u16::MAX), Some(u16::MAX)) < -EPISODE_KEY_BASE);
     assert_ne!(
         file_key(MediaKind::Anime, None, Some(1), Some(2)),
         file_key(MediaKind::Anime, None, Some(1), Some(3))
@@ -527,11 +533,31 @@ fn truth_counts_only_tracks_the_viewer_hears() {
             .audio_codec_mask,
         AUDIO_TRUEHD
     );
-    // ...but an undetermined or matching AC-3 core does (the Optical Remux Paradox).
-    let core = row_with(
+    // ...and the TV picks the English track, so an untagged AC-3 beside it
+    // does not count either...
+    let untagged = row_with(
         &[
             audio(1, "truehd", 8, Some("eng"), false),
             audio(2, "ac3", 6, None, false),
+        ],
+        &[],
+    );
+    assert_eq!(
+        truth_from_facts(
+            &untagged,
+            &langs,
+            MediaKind::Movie,
+            AudioMode::Original,
+            true
+        )
+        .audio_codec_mask,
+        AUDIO_TRUEHD
+    );
+    // ...but an English AC-3 track does (the Optical Remux Paradox).
+    let core = row_with(
+        &[
+            audio(1, "truehd", 8, Some("eng"), false),
+            audio(2, "ac3", 6, Some("eng"), false),
         ],
         &[],
     );
@@ -613,14 +639,14 @@ fn facts_rows_store_unknown_hdr_as_null() {
     };
     let row = facts_row(
         "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
-        -1_010_002,
+        -1_000_065_538,
         &report,
     );
     assert_eq!(row.info_hash, "abcdef0123456789abcdef0123456789abcdef01");
     assert_eq!(row.hdr, None);
     assert_eq!(row.has_cues, -1);
     assert_eq!(row.evidence, EVIDENCE_TRACKS_COMPLETE);
-    assert_eq!(row.file_idx, -1_010_002);
+    assert_eq!(row.file_idx, -1_000_065_538);
     let verified = ProbeReport {
         facts: ContainerFacts {
             hdr_evidence: true,
@@ -670,7 +696,7 @@ fn cache_plan_answers_from_fresh_rows_and_asks_about_the_rest() {
 }
 
 #[test]
-fn all_false_batches_are_never_stored_as_unavailable() {
+fn only_positive_cache_answers_are_stored() {
     let now = Utc::now();
     let hashes: Vec<String> = ["a", "b"].iter().map(|h| h.repeat(40)).collect();
     let check = DebridCacheCheck {
@@ -688,19 +714,15 @@ fn all_false_batches_are_never_stored_as_unavailable() {
         Some("premiumize")
     );
     assert!(!found.contains_key(&hashes[1]));
+    // A boolean `false` can hide a rate-limited chunk, so it is never stored.
     let stored: Vec<_> = rows
         .iter()
         .map(|r| (r.provider_id.as_str(), r.info_hash == hashes[0], r.state))
         .collect();
-    assert_eq!(
-        stored,
-        [
-            ("premiumize", true, CacheState::Ready),
-            ("premiumize", false, CacheState::Unavailable)
-        ]
-    );
+    assert_eq!(stored, [("premiumize", true, CacheState::Ready)]);
     assert!(rows[0].expires_at - now >= chrono::Duration::hours(6) - chrono::Duration::seconds(1));
-    assert!(rows[1].expires_at - now <= chrono::Duration::minutes(30));
+    assert_eq!(oracle::check_cost(1), 1.0);
+    assert_eq!(oracle::check_cost(500), 10.0);
 }
 
 fn playback(url: &str) -> velvet_plugins::ResolvedPlayback {
@@ -780,9 +802,154 @@ fn playback_attempts_record_exactly_one_outcome() {
         "a retry never double-counts"
     );
     assert!(service.claim_attempt("unknown").is_none());
-    service.remember_filename("/x/Show.S01E02.mkv", "DEF", -1_010_002);
+    service.remember_filename("/x/Show.S01E02.mkv", "DEF", -1_000_065_538);
     assert_eq!(
         service.release_for_filename("show.s01e02.MKV"),
-        Some(("def".into(), -1_010_002))
+        Some(("def".into(), -1_000_065_538))
+    );
+}
+
+#[test]
+fn the_viewers_language_decides_which_tracks_count() {
+    // Preferred English TrueHD beside an original-language (French) AC-3 track:
+    // the TV plays the English track, so optical-native must not be claimed.
+    let langs = TrackLanguages {
+        subtitle: "en".into(),
+        audio: Some("en".into()),
+        original: Some("fr".into()),
+    };
+    let row = row_with(
+        &[
+            audio(1, "truehd", 8, Some("eng"), false),
+            audio(2, "ac3", 6, Some("fre"), false),
+        ],
+        &[],
+    );
+    let truth = truth_from_facts(&row, &langs, MediaKind::Movie, AudioMode::Original, true);
+    assert_eq!(truth.audio_codec_mask, AUDIO_TRUEHD);
+    // With no German track, the original-language (French) track plays alone.
+    let langs = TrackLanguages {
+        audio: Some("de".into()),
+        ..langs
+    };
+    let truth = truth_from_facts(&row, &langs, MediaKind::Movie, AudioMode::Original, true);
+    assert_eq!(
+        (truth.audio_codec_mask, truth.optical_channels),
+        (AUDIO_AC3, 6)
+    );
+    // FLAC 2.0 and FLAC 5.1 in one language: a stereo pick stays 2.0.
+    let langs = TrackLanguages {
+        subtitle: "en".into(),
+        audio: None,
+        original: Some("ja".into()),
+    };
+    let flac = row_with(
+        &[
+            audio(1, "flac", 6, Some("jpn"), false),
+            audio(2, "flac", 2, Some("jpn"), false),
+        ],
+        &[],
+    );
+    let truth = truth_from_facts(&flac, &langs, MediaKind::Anime, AudioMode::Sub, true);
+    assert_eq!(
+        (truth.channels_by_codec[7], truth.stereo_codecs),
+        (6, AUDIO_FLAC)
+    );
+}
+
+#[tokio::test]
+async fn an_abandoned_play_still_finishes_its_resolve() {
+    let memo = Arc::new(oracle::ResolveMemo::default());
+    let finished = Arc::new(AtomicUsize::new(0));
+    let key: oracle::ResolveKey = (None, "c".repeat(40), Some(0), None, None);
+    let caller = {
+        let memo = memo.clone();
+        let finished = finished.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            memo.resolve(key, move || async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                finished.fetch_add(1, Ordering::SeqCst);
+                Ok(playback("https://cdn.example/c.mkv"))
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    caller.abort();
+    let _ = caller.await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        finished.load(Ordering::SeqCst),
+        1,
+        "the flight ran to completion"
+    );
+    // The next play collects the finished result without a second resolve.
+    let again = memo
+        .resolve(key, || async {
+            Err::<velvet_plugins::ResolvedPlayback, _>("must not run".to_string())
+        })
+        .await;
+    assert_eq!(again.unwrap().direct_url, "https://cdn.example/c.mkv");
+}
+
+#[test]
+fn a_seekhead_with_an_unusable_entry_never_proves_cues_absent() {
+    let info = el(INFO, &uint(0x2AD7B1, 1_000_000));
+    let tracks = remux_tracks();
+    let build = |broken: bool| {
+        let seek_head_len = |entries: &[Vec<u8>]| el(SEEK_HEAD, &entries.concat()).len() as u64;
+        let mut entries = vec![seek(INFO, 0), seek(TRACKS, 0)];
+        if broken {
+            // A Seek with an id but no position.
+            entries.push(el(0x4DBB, &el(0x53AB, &id_bytes(CHAPTERS))));
+        }
+        let head_len = seek_head_len(&entries);
+        entries[0] = seek(INFO, head_len);
+        entries[1] = seek(TRACKS, head_len + info.len() as u64);
+        let segment = cat(&[
+            el(SEEK_HEAD, &entries.concat()),
+            info.clone(),
+            tracks.clone(),
+            el(CLUSTER, &[0u8; 64]),
+        ]);
+        cat(&[ebml_header(), el(SEGMENT, &segment)])
+    };
+    let cues = |bytes: Vec<u8>| {
+        let mut sparse = SparseBytes::new(Some(bytes.len() as u64));
+        sparse.insert(0, bytes);
+        match mkv::parse_mkv(&sparse) {
+            Step::Done(facts) => facts.cues,
+            other => panic!("expected facts, got {other:?}"),
+        }
+    };
+    assert_eq!(cues(build(false)), CuesState::Absent);
+    assert_eq!(cues(build(true)), CuesState::Unknown);
+}
+
+#[test]
+fn undetermined_tracks_never_prove_a_target_track_is_missing() {
+    let langs = TrackLanguages {
+        subtitle: "en".into(),
+        audio: None,
+        original: Some("ja".into()),
+    };
+    // An English subtitle muxed without a Language element (schema default `eng`).
+    let mut untagged = sub(3, "ass", "eng", false);
+    untagged.lang = None;
+    let row = row_with(&[audio(1, "flac", 2, Some("jpn"), false)], &[untagged]);
+    let truth = truth_from_facts(&row, &langs, MediaKind::Anime, AudioMode::Sub, true);
+    assert!(!truth.has_target_sub);
+    assert!(
+        !truth.tracks_complete,
+        "absence is unproven, so no raw-anime veto"
+    );
+    // Fully tagged and truly missing: the inventory is complete.
+    let tagged = row_with(
+        &[audio(1, "flac", 2, Some("jpn"), false)],
+        &[sub(3, "ass", "pt-BR", false)],
+    );
+    assert!(
+        truth_from_facts(&tagged, &langs, MediaKind::Anime, AudioMode::Sub, true).tracks_complete
     );
 }

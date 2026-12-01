@@ -750,6 +750,8 @@ struct Truth {
     optical_channels: u8,
     best_channels:    u8,
     lossless_channels: u8,
+    // M_* codecs that have an eligible stereo (or mono) track.
+    stereo_mask:      u16,
 }
 
 struct Caps {
@@ -783,6 +785,7 @@ struct ScoreV2 {
 // The audio a print offers, from container facts or the release name.
 struct Sound {
     mask:        u16,
+    stereo_mask: u16,
     native_ch:   u8,
     best_ch:     u8,
     lossless_ch: u8,
@@ -809,6 +812,7 @@ fn sound_of(release: const Release&, truth: const Truth&, verified: bool) -> Sou
         sound.best_ch = truth.best_channels;
         sound.lossless_ch = truth.lossless_channels;
         sound.stereo_ok = (truth.flags & T_STEREO_AUDIO) != 0;
+        sound.stereo_mask = truth.stereo_mask & truth.audio_mask;
         return sound;
     }
     sound.mask = match release.audio {
@@ -826,6 +830,7 @@ fn sound_of(release: const Release&, truth: const Truth&, verified: bool) -> Sou
     sound.native_ch = if (sound.mask & (M_AC3 | M_DTS | M_PCM)) != 0 { sound.best_ch } else { 0 };
     sound.stereo_ok = sound.best_ch == 2 &&
         (sound.mask & (M_AAC | M_PCM | M_AC3 | M_FLAC | M_OPUS)) != 0;
+    sound.stereo_mask = if sound.stereo_ok { sound.mask } else { 0 };
     return sound;
 }
 
@@ -834,12 +839,14 @@ fn optical_native(sound: const Sound&) -> bool {
 }
 
 fn clean_stereo(sound: const Sound&) -> bool {
-    return sound.stereo_ok && (sound.mask & (M_FLAC | M_OPUS | M_AAC | M_PCM | M_AC3)) != 0;
+    return sound.stereo_ok && (sound.stereo_mask & (M_FLAC | M_OPUS | M_AAC | M_PCM | M_AC3)) != 0;
 }
 
+// TrueHD/DTS-HD with unknown channels (a release name) are assumed surround;
+// counted channels must show it.
 fn lossless_surround(sound: const Sound&) -> bool {
-    return (sound.mask & (M_TRUEHD | M_DTS_HD)) != 0 ||
-        ((sound.mask & (M_PCM | M_FLAC)) != 0 && sound.lossless_ch >= 6);
+    return ((sound.mask & (M_TRUEHD | M_DTS_HD)) != 0 && sound.lossless_ch == 0) ||
+        ((sound.mask & (M_TRUEHD | M_DTS_HD | M_PCM | M_FLAC)) != 0 && sound.lossless_ch >= 6);
 }
 
 fn stereo_class(mask: u16) -> u32 {
@@ -873,11 +880,11 @@ fn reported_audio(sound: const Sound&, output: u8) -> u32 {
         if (sound.mask & M_AC3) != 0 { class = A_AC3; channels = sound.native_ch; }
         else if (sound.mask & M_DTS) != 0 { class = A_DTS; channels = sound.native_ch; }
         else if (sound.mask & M_PCM) != 0 { class = A_PCM; channels = sound.native_ch; }
-        else if clean_stereo(sound) { class = stereo_class(sound.mask); channels = 2; }
+        else if clean_stereo(sound) { class = stereo_class(sound.stereo_mask); channels = 2; }
         else if (sound.mask & M_EAC3) != 0 { class = A_EAC3; }
         else { class = best_class(sound.mask); }
     } else if output == STEREO_PCM && sound.stereo_ok {
-        class = stereo_class(sound.mask);
+        class = stereo_class(sound.stereo_mask);
         channels = 2;
     } else {
         class = best_class(sound.mask);
@@ -1047,8 +1054,18 @@ export fn velvet_score_v2(
             // A Dolby Vision configuration record is definitive about the base layer.
             hdr = truth.hdr;
             // Profiles 4, 9 and 10 (AVC/AV1 bases) carry no profile code here.
-            dv_profile = match truth.dv_profile { 5 => PROFILE_5, 7 => PROFILE_7, 8 => PROFILE_8, _ => 0 };
-            needs_fel = (truth.flags & T_DV_EL) != 0;
+            // The record's EL flag cannot tell MEL from FEL, so a name that
+            // says MEL or FEL keeps that classification.
+            let named_layer = release.dv_profile == MEL || release.dv_profile == FEL;
+            // A profile 7 record without an enhancement layer plays single-layer, like MEL.
+            let has_el = (truth.flags & T_DV_EL) != 0;
+            dv_profile = match truth.dv_profile {
+                5 => PROFILE_5,
+                7 => if named_layer { release.dv_profile } else if has_el { PROFILE_7 } else { MEL },
+                8 => PROFILE_8,
+                _ => 0,
+            };
+            needs_fel = (truth.flags & T_DV_EL) != 0 && dv_profile != MEL;
             inferred_fel = false;
             dv_compat = match truth.dv_bl_compat { 1 => 1, 6 => 1, 2 => 2, 4 => 3, _ => 0 };
         } else if (truth.hdr & (HDR10 | HDR10_PLUS | HLG)) != 0 {
@@ -1056,6 +1073,12 @@ export fn velvet_score_v2(
             // player signals Dolby Vision only from that record, so this plays
             // as HDR10 whatever the name says. The name may still add HDR10+.
             hdr = if ((truth.hdr | release.hdr) & HDR10_PLUS) != 0 && truth.hdr != HLG { HDR10_PLUS } else { truth.hdr };
+            dv_profile = 0;
+            needs_fel = false;
+            inferred_fel = false;
+        } else if truth.hdr == SDR {
+            // Verified SDR colour (BT.709/601) with no DV record plays as SDR.
+            hdr = SDR;
             dv_profile = 0;
             needs_fel = false;
             inferred_fel = false;

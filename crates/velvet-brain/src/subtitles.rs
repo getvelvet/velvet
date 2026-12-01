@@ -177,6 +177,10 @@ impl SubtitleService {
         if let Some((hash, size)) = hashed {
             cache_key.push_str(&format!(":h={hash}:{size}"));
         }
+        // The frame rate reorders results, so it scopes the cache too.
+        if let Some(fps) = hint.fps_milli {
+            cache_key.push_str(&format!(":fps={fps}"));
+        }
         if let Some(hit) = self.cached_search(&cache_key) {
             return Ok(SubtitleSearchResponse {
                 elapsed_ms: started.elapsed().as_millis() as u64,

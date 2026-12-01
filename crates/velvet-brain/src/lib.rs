@@ -1587,14 +1587,22 @@ impl BrainState {
             original: native_lang.clone(),
         };
 
-        let keys: Vec<Option<(String, i64)>> = candidates
+        // A series file index keys facts only when a play confirmed it served
+        // that file; otherwise the play stored them under the episode key, so
+        // read both (the index first).
+        let keys: Vec<Vec<(String, i64)>> = candidates
             .iter()
             .map(|c| {
-                let hash = c.info_hash.as_deref()?;
-                Some((
-                    preflight::normalize_hash(hash),
-                    preflight::file_key(kind, c.file_idx, request.season, request.episode),
-                ))
+                let Some(hash) = c.info_hash.as_deref().map(preflight::normalize_hash) else {
+                    return Vec::new();
+                };
+                let primary = preflight::file_key(kind, c.file_idx, request.season, request.episode);
+                let episode = preflight::file_key(kind, None, request.season, request.episode);
+                let mut keys = vec![(hash.clone(), primary)];
+                if kind != MediaKind::Movie && c.file_idx.is_some() && episode != -1 {
+                    keys.push((hash, episode));
+                }
+                keys
             })
             .collect();
         let unique: Vec<(String, i64)> = keys
@@ -1644,12 +1652,12 @@ impl BrainState {
                     native_lang.as_deref(),
                     &title_tokens,
                 );
-                let specific = key.as_ref().is_some_and(|(_, k)| *k != -1 || kind == MediaKind::Movie);
-                let truth = key
-                    .as_ref()
-                    .and_then(|k| facts.get(k))
-                    .map(|row| preflight::truth_from_facts(row, &langs, kind, audio_mode, specific));
-                let outcome = key.as_ref().and_then(|k| outcomes.get(k)).map_or_else(OutcomeSignal::default, |row| {
+                let fact = key.iter().find_map(|k| facts.get(k).map(|row| (k.1, row)));
+                let truth = fact.map(|(k, row)| {
+                    let specific = k != -1 || kind == MediaKind::Movie;
+                    preflight::truth_from_facts(row, &langs, kind, audio_mode, specific)
+                });
+                let outcome = key.iter().find_map(|k| outcomes.get(k)).map_or_else(OutcomeSignal::default, |row| {
                     OutcomeSignal {
                         plays_ok: u32::try_from(row.plays_ok).unwrap_or(0),
                         decoder_fails: u32::try_from(row.decoder_fails).unwrap_or(0),
@@ -1662,10 +1670,15 @@ impl BrainState {
                 });
                 CandidateSignals {
                     identity,
-                    lang_fit: if foreign { 0 } else if verified_tracks { 3 } else { 2 },
+                    // Verified tracks outrank the release-name language guess.
+                    lang_fit: if verified_tracks { 3 } else if foreign { 0 } else { 2 },
                     legacy_container: is_legacy_release(&c.raw_title, c.filename.as_deref()),
+                    // A series size describes one file only with an explicit index
+                    // and a single-episode name; packs never vouch for a bitrate.
                     size_trusted: c.size_bytes > 0
-                        && (kind == MediaKind::Movie || c.file_idx.is_some() || c.filename.is_some()),
+                        && (kind == MediaKind::Movie
+                            || (c.file_idx.is_some()
+                                && episode_markers(c.filename.as_deref().unwrap_or(&c.raw_title)).len() <= 1)),
                     outcome,
                     truth,
                     ..CandidateSignals::default()
@@ -1747,7 +1760,7 @@ impl BrainState {
             .info_hash
             .as_deref()
             .map(preflight::normalize_hash)
-            .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .filter(|h| velvet_plugins::is_valid_info_hash(h))
             .map(|hash| {
                 let key = preflight::file_key(request.kind, request.file_idx, request.season, request.episode);
                 (hash, key)
@@ -2992,6 +3005,25 @@ mod tests {
         assert_eq!(veto("wrong"), velvet_ranker::VETO_IDENTITY_AMBIGUOUS);
         assert_eq!(veto("xvid"), velvet_ranker::VETO_LEGACY_CONTAINER);
         assert!(ranked[2..].iter().all(|c| c.score == i32::MIN));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pack_sizes_never_veto_a_print_for_its_bitrate() {
+        let (brain, dir) = v2_brain().await;
+        let device = DeviceProfile::fire_tv_aftdct31("tv");
+        let request = v2_request(MediaKind::Series, "Show", Some(1), Some(1));
+        // A 60 GB eight-episode pack against a trusted 45-minute runtime.
+        let mut pack = v2_candidate("pack", "Show.S01E01-E08.2160p.WEB-DL.HEVC.AC3.5.1", 'a', 60_000_000_000);
+        pack.file_idx = None;
+        pack.filename = Some("Show.S01E01-E08.2160p.WEB-DL.HEVC.AC3.5.1".into());
+        let mut indexed_pack = pack.clone();
+        indexed_pack.id = "indexed".into();
+        indexed_pack.file_idx = Some(0);
+        let ranked = brain
+            .rank_with_goose_v2(vec![pack, indexed_pack], &request, &device, None, (2700, true), (Some(1), Some(1)))
+            .await;
+        assert!(ranked.iter().all(|c| c.veto & velvet_ranker::VETO_OVER_LINK == 0), "{:?}", ranked.iter().map(|c| c.veto).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(dir);
     }
 

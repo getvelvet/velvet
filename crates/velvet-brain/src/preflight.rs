@@ -207,7 +207,7 @@ impl Prober {
                             Some(size) => len.min(size - offset),
                             None => len,
                         };
-                        if sparse.buffered_bytes() + len > MAX_BUFFERED {
+                        if sparse.buffered_bytes().saturating_add(len) > MAX_BUFFERED {
                             return settle(sparse, windows, "probe buffer budget exhausted");
                         }
                         let reply = match self.fetch(url, headers, offset, len, deadline).await {
@@ -268,7 +268,10 @@ impl Prober {
         len: u64,
         deadline: Instant,
     ) -> Result<RangeReply> {
-        let end = offset + len - 1;
+        let end = offset
+            .checked_add(len)
+            .and_then(|end| end.checked_sub(1))
+            .ok_or_else(|| anyhow!("range {offset}+{len} overflows"))?;
         let mut request = self
             .http
             .get(url)
@@ -395,12 +398,16 @@ pub fn file_key(
 ) -> i64 {
     match (file_idx, kind, season, episode) {
         (Some(idx), _, _, _) => i64::from(idx),
+        // Distinct for every (u16 season, u16 episode) pair.
         (None, MediaKind::Series | MediaKind::Anime, Some(s), Some(e)) => {
-            -(1_000_000 + i64::from(s) * 10_000 + i64::from(e))
+            -(EPISODE_KEY_BASE + i64::from(s) * 65_536 + i64::from(e))
         }
         _ => -1,
     }
 }
+
+/// Synthetic per-episode keys start below this value.
+pub const EPISODE_KEY_BASE: i64 = 1_000_000_000;
 
 pub fn normalize_hash(hash: &str) -> String {
     hash.trim().to_ascii_lowercase()
@@ -688,15 +695,37 @@ pub fn truth_from_facts(
         }
     }
 
-    let eligible_audio = |t: &&AudioTrackJson| -> bool {
-        if t.is_commentary {
-            return false;
-        }
-        match lang_code(t.lang.as_deref()) {
-            None => true,
-            Some(lang) => wants.is_empty() || wants.contains(&lang.as_str()),
-        }
-    };
+    // The TV picks a language first (its preference order), then the best
+    // codec for the output within that language, so only that language's
+    // tracks can describe what plays. Mirrors TrackCatalog's audio choice.
+    let main: Vec<&AudioTrackJson> = audio.iter().filter(|t| !t.is_commentary).collect();
+    let chosen: Vec<&AudioTrackJson> = wants
+        .iter()
+        .find_map(|want| {
+            let matching: Vec<&AudioTrackJson> = main
+                .iter()
+                .copied()
+                .filter(|t| lang_code(t.lang.as_deref()).as_deref() == Some(*want))
+                .collect();
+            (!matching.is_empty()).then_some(matching)
+        })
+        .or_else(|| {
+            let untagged_default: Vec<&AudioTrackJson> = main
+                .iter()
+                .copied()
+                .filter(|t| t.is_default && lang_code(t.lang.as_deref()).is_none())
+                .collect();
+            (!untagged_default.is_empty()).then_some(untagged_default)
+        })
+        .unwrap_or_else(|| {
+            let defaults: Vec<&AudioTrackJson> =
+                main.iter().copied().filter(|t| t.is_default).collect();
+            if defaults.is_empty() {
+                main.clone()
+            } else {
+                defaults
+            }
+        });
     let mut audio_langs: HashSet<String> = HashSet::new();
     for track in &audio {
         if !track.is_commentary
@@ -705,7 +734,7 @@ pub fn truth_from_facts(
             audio_langs.insert(lang);
         }
     }
-    for track in audio.iter().filter(eligible_audio) {
+    for track in chosen {
         let codec = AudioCodec::parse(&track.codec);
         let bit = match codec {
             AudioCodec::Aac => AUDIO_AAC,
@@ -733,22 +762,30 @@ pub fn truth_from_facts(
         ) {
             truth.lossless_channels = truth.lossless_channels.max(channels);
         }
-        if (1..=2).contains(&channels)
-            && matches!(
+        if (1..=2).contains(&channels) {
+            truth.stereo_codecs |= bit;
+            if matches!(
                 codec,
                 AudioCodec::Aac
                     | AudioCodec::Ac3
                     | AudioCodec::Pcm
                     | AudioCodec::Flac
                     | AudioCodec::Opus
-            )
-        {
-            truth.has_stereo_audio = true;
+            ) {
+                truth.has_stereo_audio = true;
+            }
         }
     }
     truth.has_target_audio = audio_langs.contains(&target_audio);
     truth.has_dual_audio = original.is_some_and(|o| audio_langs.contains(o) && o != target_audio)
         && truth.has_target_audio;
+    // An undetermined track might be the one the viewer wants (Matroska's
+    // schema default is English, and muxers omit it), so it never lets the
+    // inventory prove that a target track is absent.
+    let undetermined_sub = subs
+        .iter()
+        .any(|t| !t.is_forced && lang_code(t.lang.as_deref()).is_none());
+    let undetermined_audio = main.iter().any(|t| lang_code(t.lang.as_deref()).is_none());
     for sub in &subs {
         if lang_code(sub.lang.as_deref()).as_deref() != Some(langs.subtitle.as_str()) {
             continue;
@@ -762,6 +799,11 @@ pub fn truth_from_facts(
                 truth.has_styled_sub = true;
             }
         }
+    }
+    if (undetermined_sub && !truth.has_target_sub)
+        || (undetermined_audio && !truth.has_target_audio)
+    {
+        truth.tracks_complete = false;
     }
     truth
 }
@@ -828,6 +870,7 @@ pub struct PreflightService {
     attempts: Mutex<Bounded<String, PlaybackAttempt>>,
     by_filename: Mutex<Bounded<String, (String, i64)>>,
     probing: Mutex<HashSet<(String, i64)>>,
+    last_prune: Mutex<Option<std::time::Instant>>,
 }
 
 impl PreflightService {
@@ -843,7 +886,18 @@ impl PreflightService {
             attempts: Mutex::new(Bounded::new(ATTEMPT_CAPACITY)),
             by_filename: Mutex::new(Bounded::new(FILENAME_CAPACITY)),
             probing: Mutex::new(HashSet::new()),
+            last_prune: Mutex::new(None),
         }
+    }
+
+    /// True at most once an hour: time to drop expired cache-state rows.
+    pub fn take_prune_slot(&self) -> bool {
+        let mut last = self.last_prune.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(3600)) {
+            return false;
+        }
+        *last = Some(std::time::Instant::now());
+        true
     }
 
     pub fn prober(&self) -> &Prober {
@@ -876,6 +930,18 @@ impl PreflightService {
         }
         attempt.reported = true;
         Some(attempt.clone())
+    }
+
+    /// Undo a claim whose report could not be stored, so a retry can record it.
+    pub fn release_attempt(&self, playback_id: &str) {
+        if let Some(attempt) = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&playback_id.to_string())
+        {
+            attempt.reported = false;
+        }
     }
 
     /// Remember which release a served filename belongs to, so a subtitle search
@@ -917,13 +983,31 @@ impl PreflightService {
         {
             return;
         }
-        let service = self.clone();
+        // Clears the in-flight key however the task ends (panics included).
+        struct InFlight(Arc<PreflightService>, (String, i64));
+        impl Drop for InFlight {
+            fn drop(&mut self) {
+                self.0
+                    .probing
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.1);
+            }
+        }
+        let guard = InFlight(self.clone(), key);
         tokio::spawn(async move {
-            let known = db
-                .release_facts(std::slice::from_ref(&key))
-                .await
-                .map(|rows| !rows.is_empty());
-            if !matches!(known, Ok(true)) {
+            let key = guard.1.clone();
+            let service = guard.0.clone();
+            // Complete facts are immutable. A partial row (a probe that hit its
+            // budget) may be filled in again after a cool-down.
+            let settled = match db.release_facts(std::slice::from_ref(&key)).await {
+                Ok(rows) => rows.get(&key).is_some_and(|row| {
+                    row.evidence & EVIDENCE_TRACKS_COMPLETE != 0
+                        || Utc::now() - row.probed_at < chrono::Duration::hours(1)
+                }),
+                Err(_) => true,
+            };
+            if !settled {
                 match service.prober.probe(&url, &headers).await {
                     Ok(report) => {
                         let row = facts_row(&key.0, key.1, &report);
@@ -940,11 +1024,7 @@ impl PreflightService {
                     Err(err) => tracing::debug!(error = %err, "preflight probe skipped"),
                 }
             }
-            service
-                .probing
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
+            drop(guard);
         });
     }
 }

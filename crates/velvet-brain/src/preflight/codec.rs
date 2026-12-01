@@ -368,7 +368,7 @@ fn hevc_sps(r: &mut Bits<'_>, cfg: &mut VideoConfig) -> Option<()> {
     }
     cfg.bit_depth = Some(8 + bit_depth_luma_minus8 as u8);
     r.ue()?; // bit_depth_chroma_minus8
-    let log2_max_poc_lsb = r.ue()? + 4;
+    let log2_max_poc_lsb = r.ue()?.checked_add(4)?;
     if log2_max_poc_lsb > 16 {
         return None;
     }

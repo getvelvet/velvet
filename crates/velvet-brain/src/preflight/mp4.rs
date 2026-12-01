@@ -463,11 +463,13 @@ fn parse_stts(body: &[u8], complete: bool) -> Option<Stts> {
     let (entries, _) = body.get(8..)?.as_chunks::<8>();
     for entry in entries.iter().take(count.min(MAX_STTS_ENTRIES)) {
         let n = u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]);
-        last_delta = u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]);
+        let delta = u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]);
         frames += u128::from(n);
-        ticks += u128::from(n) * u128::from(last_delta);
+        ticks += u128::from(n) * u128::from(delta);
         if n > 0 {
-            quantum = codec::gcd(quantum, u128::from(last_delta));
+            // A zero-sample entry describes no sample, so it never sets the last delta.
+            last_delta = delta;
+            quantum = codec::gcd(quantum, u128::from(delta));
         }
         read += 1;
     }
@@ -730,7 +732,9 @@ fn audio_codec(format: [u8; 4], object_type: Option<u8>) -> AudioCodec {
         b"Opus" => AudioCodec::Opus,
         b"fLaC" => AudioCodec::Flac,
         b"dtsc" => AudioCodec::Dts,
-        b"dtsh" | b"dtsl" | b"dtse" | b"dtsx" | b"dtsy" => AudioCodec::DtsHd,
+        // DTS Express (`dtse`) is a low-bitrate lossy secondary codec.
+        b"dtse" => AudioCodec::Dts,
+        b"dtsh" | b"dtsl" | b"dtsx" | b"dtsy" => AudioCodec::DtsHd,
         b"mlpa" => AudioCodec::TrueHd,
         b"ipcm" | b"lpcm" | b"sowt" | b"twos" | b"in24" | b"in32" | b"fl32" | b"fl64" | b"raw " => {
             AudioCodec::Pcm
@@ -858,7 +862,7 @@ fn apply_video(main: &Trak, movie: &Movie, facts: &mut ContainerFacts) {
         let timescale = u128::from(main.timescale);
         if s.complete && s.frames > 1 {
             let g = codec::gcd(s.quantum, timescale).max(1);
-            let ticks = s.ticks - u128::from(s.last_delta);
+            let ticks = s.ticks.checked_sub(u128::from(s.last_delta))?;
             codec::frame_rate(u64::try_from(timescale / g).ok()?, ticks / g, s.frames - 1)
         } else {
             codec::frame_rate(u64::from(main.timescale), u128::from(s.first_delta), 1)

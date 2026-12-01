@@ -1131,3 +1131,134 @@ fn reported_audio_carries_its_own_tracks_channels() {
         (Some(WhyAudio::Ac3), Some("5.1"))
     );
 }
+
+#[test]
+fn verified_colour_and_layers_beat_release_names() {
+    let fire = fire_tv();
+    let room = movie();
+    let no_dv = DeviceCaps {
+        supports_dolby_vision: false,
+        supports_hdr10: false,
+        ..fire
+    };
+    // A name claiming DV over bytes that show BT.709 SDR plays as SDR, not a veto.
+    let sdr = with_truth(ContainerTruth {
+        hdr: Some(TruthHdr::Sdr),
+        ..mkv_truth()
+    });
+    let named = "Film.2160p.WEB-DL.DV.HEVC.DDP5.1";
+    assert_eq!(
+        score(named, &no_dv, &room, &plain()).veto,
+        VETO_DV_EL_UNSUPPORTED
+    );
+    let checked = score(named, &no_dv, &room, &sdr);
+    assert_eq!((checked.veto, Why(checked.why).hdr_class()), (0, 0));
+    // A P7 record cannot tell MEL from FEL; a name that says MEL keeps it playable.
+    let p7 = with_truth(ContainerTruth {
+        hdr: Some(TruthHdr::DvHdr10),
+        dv_profile: Some(7),
+        dv_bl_compat: Some(6),
+        dv_has_el: true,
+        ..mkv_truth()
+    });
+    let mel = score(
+        "Film.2160p.BluRay.REMUX.DV.P7.MEL.HEVC.AC3.5.1",
+        &fire,
+        &room,
+        &p7,
+    );
+    assert_eq!(
+        (hdr_fit(mel), Why(mel.why).dv_profile()),
+        (7, Some(velvet_proto::DolbyVisionProfile::Mel))
+    );
+    let fel = score(
+        "Film.2160p.BluRay.REMUX.DV.P7.FEL.HEVC.AC3.5.1",
+        &fire,
+        &room,
+        &p7,
+    );
+    assert_eq!(hdr_fit(fel), 4);
+    // Counted stereo TrueHD is not lossless surround on eARC.
+    let mut channels_by_codec = [0u8; 10];
+    channels_by_codec[5] = 2;
+    let stereo_truehd = with_truth(ContainerTruth {
+        audio_codec_mask: AUDIO_TRUEHD,
+        best_channels: 2,
+        lossless_channels: 2,
+        channels_by_codec,
+        stereo_codecs: AUDIO_TRUEHD,
+        ..mkv_truth()
+    });
+    assert_eq!(
+        audio_fit(score(
+            "Film.1080p.BluRay.x264",
+            &earc(),
+            &room,
+            &stereo_truehd
+        )),
+        2
+    );
+    assert_eq!(
+        audio_fit(score("Film.1080p.BluRay.TrueHD", &earc(), &room, &plain())),
+        7,
+        "unknown channels assume surround"
+    );
+}
+
+#[test]
+fn stereo_picks_name_the_codec_that_has_the_stereo_track() {
+    // FLAC 5.1 beside AAC 2.0: optical and stereo outputs play the AAC 2.0 track.
+    let mut channels_by_codec = [0u8; 10];
+    channels_by_codec[7] = 6;
+    channels_by_codec[0] = 2;
+    let tracks = with_truth(ContainerTruth {
+        audio_codec_mask: AUDIO_FLAC | AUDIO_AAC,
+        best_channels: 6,
+        lossless_channels: 6,
+        channels_by_codec,
+        stereo_codecs: AUDIO_AAC,
+        has_stereo_audio: true,
+        ..mkv_truth()
+    });
+    let title = "[G] Show - 01 [1080p BD HEVC]";
+    for caps in [
+        fire_tv(),
+        DeviceCaps {
+            audio_output: AudioOutputProfile::StereoPcm,
+            ..fire_tv()
+        },
+    ] {
+        let why = Why(score(title, &caps, &anime(AudioMode::Sub), &tracks).why);
+        assert_eq!(
+            (why.audio(), why.channels()),
+            (Some(WhyAudio::Aac), Some("2.0")),
+            "{:?}",
+            caps.audio_output
+        );
+    }
+    // eARC plays the lossless surround track.
+    let why = Why(score(title, &earc(), &anime(AudioMode::Sub), &tracks).why);
+    assert_eq!(
+        (why.audio(), why.channels()),
+        (Some(WhyAudio::Flac), Some("5.1"))
+    );
+    // A profile 7 record without an enhancement layer plays as single-layer DV.
+    let single = with_truth(ContainerTruth {
+        hdr: Some(TruthHdr::DvHdr10),
+        dv_profile: Some(7),
+        dv_bl_compat: Some(6),
+        dv_has_el: false,
+        ..mkv_truth()
+    });
+    let result = score(
+        "Film.2160p.BluRay.REMUX.HEVC.AC3.5.1",
+        &fire_tv(),
+        &movie(),
+        &single,
+    );
+    assert_eq!((result.veto, hdr_fit(result)), (0, 7));
+    assert_eq!(
+        Why(result.why).line_for(&fire_tv(), result.veto).as_deref(),
+        Some("DV 7 · DD 5.1 · Remux")
+    );
+}
