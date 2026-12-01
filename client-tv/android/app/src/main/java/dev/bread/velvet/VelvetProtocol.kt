@@ -473,12 +473,16 @@ object BrainUrls {
         url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
 }
 
-/** "movie:474350" -> (movie, 474350). */
+/** "movie:474350" -> (movie, 474350); "al:154587" / "work:42" -> (anime, null). */
 data class MediaRef(val kind: String, val tmdbId: Long?) {
     companion object {
         fun parse(mediaId: String): MediaRef {
             val parts = MediaIds.normalize(mediaId).split(':')
-            val kind = parts.first().takeIf { it == "movie" || it == "series" || it == "anime" } ?: "movie"
+            val prefix = parts.firstOrNull().orEmpty()
+            if (prefix == "al" || prefix == "work") {
+                return MediaRef("anime", null)
+            }
+            val kind = prefix.takeIf { it == "movie" || it == "series" || it == "anime" } ?: "movie"
             return MediaRef(kind, parts.getOrNull(1)?.toLongOrNull())
         }
     }
@@ -870,8 +874,10 @@ object StreamPayloads {
         val picked = ArrayList<JSONObject>(maxFallbacks)
         for (candidate in candidates) {
             if (picked.size >= maxFallbacks) break
-            // The Goose ranker reserves this score for stereoscopic prints.
+            // The Goose ranker reserves Int.MIN_VALUE for stereoscopic prints and `veto != 0` for
+            // hardware-unplayable streams (e.g. Hi10P on devices without HW High10 decode).
             if (candidate.optInt("score") == Int.MIN_VALUE) continue
+            if (candidate.optInt("veto", 0) != 0) continue
             val id = candidate.str("id") ?: continue
             val url = directUrlKey(candidate)
             if (id in seenIds || (url != null && url in seenUrls) || isDuplicateHash(candidate)) {
@@ -942,12 +948,14 @@ data class PlayContext(
         deviceId: String,
         preferredAudioLang: String? = null,
         preferredSubtitleLang: String? = null,
+        audioMode: String? = null,
     ): JSONObject {
         val ids = item?.optJSONObject("ids")
             ?: JSONObject()
                 .put("tmdb", MediaRef.parse(mediaId).tmdbId ?: JSONObject.NULL)
                 .put("imdb", JSONObject.NULL)
                 .put("trakt", JSONObject.NULL)
+        val workId = item?.longOrNull("work_id")
         return JSONObject()
             .put("media_id", mediaId)
             .put("ids", ids)
@@ -961,6 +969,11 @@ data class PlayContext(
                 if (!preferredAudioLang.isNullOrBlank()) put("preferred_audio_lang", preferredAudioLang)
                 if (!preferredSubtitleLang.isNullOrBlank()) put("preferred_subtitle_lang", preferredSubtitleLang)
                 if (!originalLanguage.isNullOrBlank()) put("original_language", originalLanguage)
+                if (workId != null && workId > 0L) {
+                    put("work_id", workId)
+                    if (episode != null && episode > 0) put("unit", episode)
+                }
+                if (!audioMode.isNullOrBlank()) put("audio_mode", audioMode)
             }
     }
 
@@ -990,7 +1003,7 @@ data class PlayContext(
             val progress = item?.optJSONObject("progress")
             val episodic = kind != "movie"
             val origLang = TrackCatalog.normalizeLanguageTag(item?.str("original_language"))
-                ?: if (kind == "anime" || mediaId.startsWith("anime:")) "ja" else null
+                ?: if (kind == "anime" || mediaId.startsWith("anime:") || mediaId.startsWith("al:") || mediaId.startsWith("work:")) "ja" else null
             val defaultSource = if (season == null && episode == null) upNext ?: progress else progress
             return PlayContext(
                 mediaId = mediaId,

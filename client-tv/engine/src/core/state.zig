@@ -712,6 +712,8 @@ pub const AppState = struct {
     discovery: ?types.DiscoveryCatalog = null,
     genre_idx: usize = 0,
     list_idx: usize = 0,
+    anime_season_idx: usize = 0,
+    anime_studio_idx: usize = 0,
 
     // Detail & Trailer sheet
     detail_item: ?types.MediaItem = null,
@@ -1308,6 +1310,8 @@ pub const AppState = struct {
         self.discovery = cat;
         self.genre_idx = @min(self.genre_idx, self.categoryCount(.genres) -| 1);
         self.list_idx = @min(self.list_idx, self.categoryCount(.lists) -| 1);
+        self.anime_season_idx = @min(self.anime_season_idx, self.categoryCount(.trending) -| 1);
+        self.anime_studio_idx = @min(self.anime_studio_idx, self.categoryCount(.popular) -| 1);
     }
 
     /// Accepts EITHER `SeriesDetailResponse` or `SeasonEpisodesResponse`.
@@ -1847,7 +1851,7 @@ pub const AppState = struct {
                 },
                 .movies, .tv_shows, .anime => switch (z) {
                     .top_tabs => true,
-                    .category_strip => self.tab.hasCategoryStrip(),
+                    .category_strip => self.tabHasCategoryStrip(self.tab),
                     .content_grid => self.gridCount() > 0,
                     else => false,
                 },
@@ -1861,7 +1865,7 @@ pub const AppState = struct {
             .detail => .detail_actions,
             .browse => if (self.drawer.open)
                 .drawer
-            else if (self.section.isBrowsable() and self.tab.hasCategoryStrip())
+            else if (self.section.isBrowsable() and self.tabHasCategoryStrip(self.tab))
                 .category_strip
             else
                 self.sectionHomeZone(),
@@ -1908,7 +1912,7 @@ pub const AppState = struct {
         if (!self.playback.active) return false;
         const q = if (self.playback_queue.payload) |*p| p else return false;
         if (!q.active or q.next_episode == null) return false;
-        if (q.credits_window_secs <= 0.0 or self.playback.dur_secs < 120.0) return false;
+        if (q.suppress_up_next or q.credits_window_secs <= 0.0 or self.playback.dur_secs < 120.0) return false;
         const remaining = self.playback.dur_secs - self.playback.pos_secs;
         return remaining <= q.credits_window_secs;
     }
@@ -2908,31 +2912,65 @@ pub const AppState = struct {
         self.search_query_len = n;
     }
 
+    /// True when the active discovery catalog provides categories for `(section, group)`.
+    pub fn hasDiscoveredGroup(self: *const AppState, group: []const u8) bool {
+        const d = self.discovery orelse return false;
+        const sec = self.section.railSectionKey();
+        for (d.categories) |c| {
+            if (std.mem.eql(u8, c.section, sec) and std.mem.eql(u8, c.group, group)) return true;
+        }
+        return false;
+    }
+
+    /// Context-aware tab label: Anime promotes `This Season` and `Studios` once discovery has data,
+    /// gracefully falling back to `Trending` / `Popular` when empty (never showing an empty shell).
+    pub fn tabLabel(self: *const AppState, tab: types.FilterTab) []const u8 {
+        if (self.section == .anime) {
+            if (tab == .trending and self.hasDiscoveredGroup("season")) return "This Season";
+            if (tab == .popular and self.hasDiscoveredGroup("studio")) return "Studios";
+        }
+        return tab.label();
+    }
+
+    pub fn tabHasCategoryStrip(self: *const AppState, tab: types.FilterTab) bool {
+        if (tab.hasCategoryStrip()) return true;
+        if (self.section == .anime) {
+            if (tab == .trending and self.hasDiscoveredGroup("season")) return true;
+            if (tab == .popular and self.hasDiscoveredGroup("studio")) return true;
+        }
+        return false;
+    }
+
     /// Writes the feed key the current (section, tab, category) wants into `buf`; "" for Continue Watching.
     pub fn desiredFeedKey(self: *const AppState, buf: []u8) []const u8 {
         if (!self.section.isBrowsable()) return "";
         const sec = self.section.railSectionKey();
+        if (self.tabHasCategoryStrip(self.tab)) {
+            const cat = self.selectedCategory(self.tab) orelse return "";
+            const n = @min(cat.id.len, buf.len);
+            @memcpy(buf[0..n], cat.id[0..n]);
+            return buf[0..n];
+        }
         return switch (self.tab) {
             .continue_watching => "",
             .trending => std.fmt.bufPrint(buf, "trending_{s}", .{sec}) catch "",
             .popular => std.fmt.bufPrint(buf, "popular_{s}", .{sec}) catch "",
             .history => std.fmt.bufPrint(buf, "history_{s}", .{sec}) catch "",
-            .genres, .lists => blk: {
-                const cat = self.selectedCategory(self.tab) orelse break :blk "";
-                const n = @min(cat.id.len, buf.len);
-                @memcpy(buf[0..n], cat.id[0..n]);
-                break :blk buf[0..n];
-            },
+            .genres, .lists => "",
         };
     }
 
-    fn groupKey(tab: types.FilterTab) []const u8 {
+    fn groupKey(self: *const AppState, tab: types.FilterTab) []const u8 {
+        if (self.section == .anime) {
+            if (tab == .trending) return "season";
+            if (tab == .popular) return "studio";
+        }
         return if (tab == .lists) "list" else "genre";
     }
 
     pub fn categories(self: *const AppState, tab: types.FilterTab) CategoryIterator {
         const discovered = if (self.discovery) |d| d.categories else &.{};
-        return .{ .discovered = discovered, .section = self.section.railSectionKey(), .group = groupKey(tab) };
+        return .{ .discovered = discovered, .section = self.section.railSectionKey(), .group = self.groupKey(tab) };
     }
 
     pub const CategoryIterator = struct {
@@ -2977,7 +3015,12 @@ pub const AppState = struct {
     }
 
     pub fn categoryIndex(self: *const AppState, tab: types.FilterTab) usize {
-        return if (tab == .lists) self.list_idx else self.genre_idx;
+        return switch (tab) {
+            .lists => self.list_idx,
+            .trending => self.anime_season_idx,
+            .popular => self.anime_studio_idx,
+            else => self.genre_idx,
+        };
     }
 
     pub fn selectedCategory(self: *const AppState, tab: types.FilterTab) ?CategoryRef {
@@ -3001,7 +3044,7 @@ pub const AppState = struct {
             if (self.feed) |*f| {
                 if (want.len > 0 and std.mem.eql(u8, f.id, want)) return f;
             }
-            if (self.tab.hasCategoryStrip() or self.tab == .history) return null; // awaiting feed; never fall through to warm Trending/Popular on History
+            if (self.tabHasCategoryStrip(self.tab) or self.tab == .history) return null; // awaiting feed; never fall through to warm Trending/Popular on History
         }
 
         const home = &(self.home orelse return null);
@@ -3494,6 +3537,8 @@ pub const AppState = struct {
         self.focused_item_idx = 0;
         self.genre_idx = 0;
         self.list_idx = 0;
+        self.anime_season_idx = 0;
+        self.anime_studio_idx = 0;
         self.settings_tab = .audio;
         self.settings_idx = 0;
         self.settings_option_idx = 0;
@@ -3535,7 +3580,7 @@ pub const AppState = struct {
                 if (cur + 1 < types.FilterTab.count) self.setTab(@enumFromInt(cur + 1));
             },
             .down, .select => {
-                if (self.tab.hasCategoryStrip()) {
+                if (self.tabHasCategoryStrip(self.tab)) {
                     self.focus_zone = .category_strip;
                 } else if (self.gridCount() > 0) {
                     self.focus_zone = .content_grid;
@@ -3554,7 +3599,12 @@ pub const AppState = struct {
 
     fn handleCategoryStripDpad(self: *AppState, action: types.DpadAction) void {
         const count = self.categoryCount(self.tab);
-        const idx_ptr: *usize = if (self.tab == .lists) &self.list_idx else &self.genre_idx;
+        const idx_ptr: *usize = switch (self.tab) {
+            .lists => &self.list_idx,
+            .trending => &self.anime_season_idx,
+            .popular => &self.anime_studio_idx,
+            else => &self.genre_idx,
+        };
         switch (action) {
             .left => {
                 if (idx_ptr.* > 0) {
@@ -3631,7 +3681,7 @@ pub const AppState = struct {
                 if (self.focused_item_idx < cols) {
                     if (in_search) return;
                     self.stopTrailerIfActive();
-                    self.focus_zone = if (self.tab.hasCategoryStrip()) .category_strip else .top_tabs;
+                    self.focus_zone = if (self.tabHasCategoryStrip(self.tab)) .category_strip else .top_tabs;
                 } else {
                     self.focused_item_idx -= cols;
                     self.onFocusedCardMoved();

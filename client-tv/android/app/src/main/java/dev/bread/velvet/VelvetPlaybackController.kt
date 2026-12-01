@@ -74,6 +74,12 @@ class VelvetPlaybackController(
          * fresh start followed by Back does not wipe the saved resume point.
          */
         val protectedBookmarkSecs: Double = 0.0,
+        /** Brain `/api/v1/streams/play` correlation id for `POST /api/v1/playback/outcome`. */
+        val brainPlaybackId: String? = null,
+        /** Candidate info-hash for Goose v2 outcome reporting when `brainPlaybackId` is absent. */
+        val infoHash: String? = null,
+        /** Candidate file index inside a multi-file pack, when known. */
+        val fileIdx: Int? = null,
     ) {
         /**
          * Cumulative seconds jumped forward via Skip Intro / Skip Recap in this session.
@@ -877,13 +883,35 @@ class VelvetPlaybackController(
         val originalLang = session?.context?.originalLanguage
         val preferredLangs = audioLang.preferredLanguages(localeLang, originalLang).toList()
         val fallbackLangs = AudioLanguagePref.DEVICE_DEFAULT.preferredLanguages(localeLang).toList()
-        val chosenIdx = TrackCatalog.pickBestDefaultAudioIndex(
-            tracks = inputs,
-            preferredLangs = preferredLangs,
-            audioOutput = audioOutput,
-            preferContainerDefaultOnNoMatch = audioLang == AudioLanguagePref.ORIGINAL,
-            fallbackLangs = fallbackLangs,
-        ) ?: return
+        val isAnime = session?.context?.let {
+            it.kind == "anime" || it.mediaId.startsWith("anime:") || it.mediaId.startsWith("al:") || it.mediaId.startsWith("work:")
+        } == true
+        val chosenIdx = if (isAnime && (audioLang == AudioLanguagePref.ORIGINAL || audioLang == AudioLanguagePref.DEVICE_DEFAULT)) {
+            val mode = if (audioLang == AudioLanguagePref.ORIGINAL) "sub" else "dub"
+            val prefAudio = fallbackLangs.firstOrNull() ?: "en"
+            TrackCatalog.pickAnimeTracks(
+                mode = mode,
+                originalLang = originalLang ?: "ja",
+                preferredAudioLang = prefAudio,
+                preferredSubLang = prefAudio,
+                audioTracks = inputs,
+                subtitleTracks = emptyList(),
+            ).audioIndex ?: TrackCatalog.pickBestDefaultAudioIndex(
+                tracks = inputs,
+                preferredLangs = preferredLangs,
+                audioOutput = audioOutput,
+                preferContainerDefaultOnNoMatch = audioLang == AudioLanguagePref.ORIGINAL,
+                fallbackLangs = fallbackLangs,
+            )
+        } else {
+            TrackCatalog.pickBestDefaultAudioIndex(
+                tracks = inputs,
+                preferredLangs = preferredLangs,
+                audioOutput = audioOutput,
+                preferContainerDefaultOnNoMatch = audioLang == AudioLanguagePref.ORIGINAL,
+                fallbackLangs = fallbackLangs,
+            )
+        } ?: return
         val (_, group, tIdx) = supported[chosenIdx]
         if (!group.isTrackSelected(tIdx)) {
             p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
@@ -963,10 +991,28 @@ class VelvetPlaybackController(
             toSubtitleInput(gIdx, group, tIdx, idx + 1)
         }
         val preferredLangs = subtitleLang.preferredLanguages(Locale.getDefault().language).toList()
+        val isAnime = session?.context?.let {
+            it.kind == "anime" || it.mediaId.startsWith("anime:") || it.mediaId.startsWith("al:") || it.mediaId.startsWith("work:")
+        } == true
 
         val chosenIdx = when (subtitleDefaultMode) {
             SubtitleDefaultMode.FORCED_ONLY -> TrackCatalog.pickBestForcedSubtitleIndex(inputs, preferredLangs)
-            SubtitleDefaultMode.ON -> TrackCatalog.pickBestDefaultSubtitleIndex(inputs, preferredLangs)
+            SubtitleDefaultMode.ON -> {
+                if (isAnime && (audioLang == AudioLanguagePref.ORIGINAL || audioLang == AudioLanguagePref.DEVICE_DEFAULT)) {
+                    val mode = if (audioLang == AudioLanguagePref.ORIGINAL) "sub" else "dub"
+                    val prefSub = preferredLangs.firstOrNull() ?: "en"
+                    TrackCatalog.pickAnimeTracks(
+                        mode = mode,
+                        originalLang = session?.context?.originalLanguage ?: "ja",
+                        preferredAudioLang = prefSub,
+                        preferredSubLang = prefSub,
+                        audioTracks = emptyList(),
+                        subtitleTracks = inputs,
+                    ).subtitleIndex
+                } else {
+                    TrackCatalog.pickBestDefaultSubtitleIndex(inputs, preferredLangs)
+                }
+            }
             SubtitleDefaultMode.OFF -> null
         }
 

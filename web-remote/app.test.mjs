@@ -242,6 +242,20 @@ test("skip and undo use the contextual slot and send the offered IDs to the sele
   skip.dispatch("click");
   assert.deepEqual(remote.socket.sent.at(-1), { ...command, offer_id: "recap-1" });
 
+  reportPlayback(remote, device, {
+    ...withNext,
+    skip_offer: { ...withNext.skip_offer, label: "Skip opening", kind: "intro", offer_id: "op-1", is_undo: false },
+  });
+  assert.equal(label.textContent, "Skip opening");
+  assert.equal(icon.getAttribute("href"), "#i-skip-segment");
+
+  reportPlayback(remote, device, {
+    ...withNext,
+    skip_offer: { ...withNext.skip_offer, label: "Skip credits", kind: "credits", offer_id: "ed-1", is_undo: false },
+  });
+  assert.equal(label.textContent, "Skip credits");
+  assert.equal(icon.getAttribute("href"), "#i-skip-segment");
+
   reportPlayback(remote, device, { ...withNext, skip_offer: null });
   assert.equal(skip.hidden, true);
   assert.equal(label.textContent, "");

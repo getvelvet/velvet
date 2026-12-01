@@ -779,4 +779,55 @@ object TrackCatalog {
             audioTracks = audioItems,
         )
     }
+
+    /**
+     * Anime-aware Sub / Dub / Signs & Songs track selector matching `testdata/anime-track-policy.json`:
+     * - Always skips commentary audio when a non-commentary track exists.
+     * - `sub` mode: original-language audio + preferred-language full-dialogue subtitle (never Signs & Songs / Forced when full dialogue exists).
+     * - `dub` mode: preferred-language audio + preferred-language Signs & Songs / Forced subtitle (or `null` — text disabled — if only full dialogue exists).
+     */
+    data class AnimeTrackSelection(
+        val audioIndex: Int?,
+        val subtitleIndex: Int?,
+    )
+
+    fun pickAnimeTracks(
+        mode: String,
+        originalLang: String,
+        preferredAudioLang: String,
+        preferredSubLang: String,
+        audioTracks: List<AudioInput>,
+        subtitleTracks: List<SubtitleInput>,
+    ): AnimeTrackSelection {
+        val isDub = mode.equals("dub", ignoreCase = true)
+        val targetAudioLang = if (isDub) preferredAudioLang else originalLang
+        val audioIdx = audioTracks.indices.firstOrNull { i ->
+            val t = audioTracks[i]
+            !isCommentaryTrack(t.commentaryRole, t.rawLabel) &&
+                matchesLanguage(effectiveLanguage(t.rawLanguage, t.rawLabel), targetAudioLang)
+        }
+        fun isSignsOrForced(s: SubtitleInput): Boolean {
+            if (s.forcedFlag) return true
+            val lbl = s.rawLabel ?: return false
+            if (FORCED_RE.containsMatchIn(lbl)) return true
+            val low = lbl.lowercase(Locale.ROOT)
+            return Regex("""\b(signs?|songs?)\b""").containsMatchIn(low)
+        }
+        val subIdx = if (isDub) {
+            subtitleTracks.indices.firstOrNull { i ->
+                val s = subtitleTracks[i]
+                !isCommentaryTrack(s.commentaryRole, s.rawLabel) &&
+                    matchesLanguage(effectiveLanguage(s.rawLanguage, s.rawLabel), preferredSubLang) &&
+                    isSignsOrForced(s)
+            }
+        } else {
+            subtitleTracks.indices.firstOrNull { i ->
+                val s = subtitleTracks[i]
+                !isCommentaryTrack(s.commentaryRole, s.rawLabel) &&
+                    matchesLanguage(effectiveLanguage(s.rawLanguage, s.rawLabel), preferredSubLang) &&
+                    !isSignsOrForced(s)
+            }
+        }
+        return AnimeTrackSelection(audioIndex = audioIdx, subtitleIndex = subIdx)
+    }
 }

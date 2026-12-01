@@ -49,6 +49,10 @@ const WEEKDAYS = [_][]const u8{
     "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
 };
 
+const SHORT_WEEKDAYS = [_][]const u8{
+    "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat",
+};
+
 const MONTHS = [_][]const u8{
     "Jan", "Feb", "Mar", "Apr", "May", "Jun",
     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -160,6 +164,55 @@ pub const WallClock = struct {
             return std.fmt.bufPrint(buf, "{s} {d}", .{ mon, item_date.day }) catch "";
         }
         return std.fmt.bufPrint(buf, "{s} {d}, {d}", .{ mon, item_date.day, item_date.year }) catch "";
+    }
+
+    /// Formats an airing UTC epoch relative to the local wall clock in 12-hour living-room time:
+    /// "In 25 min", "Tonight 11:30 PM", "Today 3:00 PM", "Tomorrow 11:30 PM", "Sat 11:30 PM",
+    /// "Dec 13", or "Aired Sat" / "Aired today" / "Aired yesterday" for past airings.
+    pub fn formatAiring(self: *const WallClock, epoch_secs: i64, buf: []u8) []const u8 {
+        if (epoch_secs <= 0) return "";
+        const local_target = epoch_secs + @as(i64, self.utc_offset_secs);
+        const target_days = @divFloor(local_target, 86400);
+        const target_date = civilFromDays(target_days);
+        const target_secs_day: u64 = @intCast(@mod(local_target, 86400));
+        const target_hour: u8 = @intCast((target_secs_day / 3600) % 24);
+        const target_min: u8 = @intCast((target_secs_day / 60) % 60);
+
+        const today_days = daysFromCivil(self.year, self.month, self.day);
+        const local_now = today_days * 86400 + @as(i64, self.hour) * 3600 + @as(i64, self.minute) * 60;
+        const delta_secs = local_target - local_now;
+        const day_diff = target_days - today_days;
+
+        if (delta_secs < 0) {
+            const past_days = -day_diff;
+            if (past_days <= 0) return "Aired today";
+            if (past_days == 1) return "Aired yesterday";
+            if (past_days <= 6) {
+                return std.fmt.bufPrint(buf, "Aired {s}", .{SHORT_WEEKDAYS[target_date.wday % 7]}) catch "";
+            }
+            const mon = MONTHS[std.math.clamp(target_date.month, 1, 12) - 1];
+            return std.fmt.bufPrint(buf, "Aired {s} {d}", .{ mon, target_date.day }) catch "";
+        }
+
+        if (delta_secs < 3600) {
+            const mins: i64 = @max(1, @divTrunc(delta_secs + 30, 60));
+            return std.fmt.bufPrint(buf, "In {d} min", .{mins}) catch "";
+        }
+
+        var tbuf: [16]u8 = undefined;
+        const t12 = formatTime12(target_hour, target_min, &tbuf);
+        if (day_diff == 0) {
+            const prefix = if (target_hour >= 18) "Tonight" else "Today";
+            return std.fmt.bufPrint(buf, "{s} {s}", .{ prefix, t12 }) catch "";
+        }
+        if (day_diff == 1) {
+            return std.fmt.bufPrint(buf, "Tomorrow {s}", .{t12}) catch "";
+        }
+        if (day_diff <= 6) {
+            return std.fmt.bufPrint(buf, "{s} {s}", .{ SHORT_WEEKDAYS[target_date.wday % 7], t12 }) catch "";
+        }
+        const mon = MONTHS[std.math.clamp(target_date.month, 1, 12) - 1];
+        return std.fmt.bufPrint(buf, "{s} {d}", .{ mon, target_date.day }) catch "";
     }
 
     /// Formats e.g. "2:27 AM" or "9:15 PM" (matches 10-foot living-room reference captures).

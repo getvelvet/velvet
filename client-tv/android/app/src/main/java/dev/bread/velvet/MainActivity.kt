@@ -10,6 +10,7 @@ import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -244,6 +245,8 @@ class MainActivity :
 
     /** Per-playback id the phone remote echoes back with `skip_segment`, so stale taps miss. */
     private var playbackSessionId = ""
+    private var playbackStartElapsedMs = 0L
+    private var playbackOutcomeReported = false
 
     /** Last [PlaybackSeriesQueue.segmentPhase] and [PlaybackSeriesQueue.segVersion] pushed to the engine. */
     private var lastSegmentPhase = -1
@@ -845,11 +848,32 @@ class MainActivity :
     }
 
     private fun probeCodecs(): CodecSupport {
-        val types = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        val decoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
             .filterNot { it.isEncoder }
+        val types = decoders
             .flatMap { it.supportedTypes.asList() }
             .map { it.lowercase() }
             .toSet()
+        val hi10pHw = decoders.any { info ->
+            val name = info.name.lowercase()
+            val isSoft = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isSoftwareOnly) ||
+                name.startsWith("omx.google.") ||
+                name.startsWith("c2.android.")
+            if (isSoft) {
+                false
+            } else {
+                val avcType = info.supportedTypes.firstOrNull { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }
+                if (avcType == null) {
+                    false
+                } else {
+                    runCatching {
+                        info.getCapabilitiesForType(avcType).profileLevels.any {
+                            it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh10
+                        }
+                    }.getOrDefault(false)
+                }
+            }
+        }
         @Suppress("DEPRECATION")
         val hdrTypes = try {
             profileDisplay()?.hdrCapabilities?.supportedHdrTypes
@@ -862,6 +886,7 @@ class MainActivity :
             av1 = "video/av01" in types,
             dolbyVision = "video/dolby-vision" in types,
             hdr10 = hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true,
+            hi10pHw = hi10pHw,
         )
     }
 
@@ -965,9 +990,27 @@ class MainActivity :
     private fun loadDiscovery() {
         brain.fetchDiscovery { result ->
             result.onSuccess { (raw, catalog) ->
-                if (catalog.optJSONArray("categories") == null) return@onSuccess
+                val baseCategories = catalog.optJSONArray("categories") ?: return@onSuccess
                 discoveryLoaded = true
                 engine?.setDiscoveryJson(raw)
+                // Additive anime-native discovery catalog: merges This Season, real Genres,
+                // Studios, and Films when the Brain exposes `/api/v1/anime/discovery`.
+                brain.fetchAnimeDiscovery { animeResult ->
+                    animeResult.onSuccess { animeCatalog ->
+                        val animeCats = animeCatalog.optJSONArray("categories") ?: return@onSuccess
+                        if (animeCats.length() == 0) return@onSuccess
+                        val merged = JSONArray()
+                        for (i in 0 until baseCategories.length()) {
+                            val obj = baseCategories.optJSONObject(i) ?: continue
+                            if (obj.str("section") != "anime") merged.put(obj)
+                        }
+                        for (i in 0 until animeCats.length()) {
+                            animeCats.optJSONObject(i)?.let { merged.put(it) }
+                        }
+                        val combined = JSONObject(catalog.toString()).put("categories", merged)
+                        engine?.setDiscoveryJson(combined.toString())
+                    }
+                }
             }.onFailure { Log.w(TAG, "Discovery unavailable: ${it.message}") }
         }
     }
@@ -2682,6 +2725,9 @@ class MainActivity :
                 context,
                 releaseFilename = StreamPayloads.releaseFilename(candidate, playResponse),
                 protectedBookmarkSecs = protectedBookmarkSecs,
+                brainPlaybackId = playResponse?.str("playback_id"),
+                infoHash = candidate.str("info_hash"),
+                fileIdx = candidate.intOrNull("file_idx"),
             ).apply { this.protectedSkipOffsetSecs = protectedSkipOffsetSecs }
             if (!startPlayback(session, startAtSecs, suppressAutoSkip = suppressAutoSkip) && !tryNextAutoFallback(generation)) {
                 finishPendingPlay()
@@ -2752,6 +2798,8 @@ class MainActivity :
         lastCreditsWindowEntered = false
         lastPushedQueueDurationSecs = 0.0
         playbackSessionId = UUID.randomUUID().toString()
+        playbackStartElapsedMs = SystemClock.elapsedRealtime()
+        playbackOutcomeReported = false
         lastSegmentPhase = -1
         lastSegmentVersion = -1
         playbackOverlaySkipVisible = false
@@ -2852,6 +2900,9 @@ class MainActivity :
                     queue.resolvedSegments(dur).forEach {
                         Log.i(TAG, "Skip segment ${it.kind.wire} ${it.startSecs.toInt()}-${it.endSecs.toInt()}s exact=${it.exact}")
                     }
+                    // Submit MKV chapters + actual duration to Brain so the ±15s duration guard
+                    // and post-credits stinger guard (`suppress_up_next`) refine the timeline.
+                    submitEpisodeTimeline(queue, chapters, dur, generation)
                 }
                 pushPlaybackQueueJson(queue, dur)
                 sendDeviceStateIfActive()
@@ -2859,10 +2910,51 @@ class MainActivity :
         }
     }
 
+    private fun submitEpisodeTimeline(
+        queue: PlaybackSeriesQueue,
+        chapters: List<MkvChapterReader.Chapter>,
+        durationSecs: Double,
+        generation: Int,
+    ) {
+        val season = queue.currentSeason
+        val episode = queue.currentEpisode
+        val chArr = JSONArray()
+        for (ch in chapters) {
+            val o = JSONObject()
+                .put("start_ms", (ch.startSecs * 1000.0).roundToLong().coerceAtLeast(0L))
+                .put("title", ch.titles.firstOrNull().orEmpty())
+            if (ch.endSecs != null && ch.endSecs > ch.startSecs) {
+                o.put("end_ms", (ch.endSecs * 1000.0).roundToLong())
+            }
+            chArr.put(o)
+        }
+        val body = JSONObject()
+            .put("actual_duration_ms", (durationSecs * 1000.0).roundToLong())
+            .put("chapters", chArr)
+        brain.postEpisodeTimeline(queue.tmdbId, season, episode, queue.workId, body) { segments ->
+            if (isDestroyed || generation != playbackQueueGeneration || playbackQueue !== queue) return@postEpisodeTimeline
+            if (queue.currentSeason != season || queue.currentEpisode != episode) return@postEpisodeTimeline
+            queue.setExternalSegments(segments)
+            pushPlaybackQueueJson(queue, playback.snapshot().durationSecs)
+            sendDeviceStateIfActive()
+        }
+    }
+
     private fun fetchExternalSegments(queue: PlaybackSeriesQueue, generation: Int) {
         if (queue.externalSettled) return
         val season = queue.currentSeason
         val episode = queue.currentEpisode
+        val workId = queue.workId
+        if (workId != null && workId > 0L && episode > 0) {
+            brain.fetchWorkUnitTimeline(workId, episode) { segments ->
+                if (isDestroyed || generation != playbackQueueGeneration || playbackQueue !== queue) return@fetchWorkUnitTimeline
+                if (queue.currentSeason != season || queue.currentEpisode != episode) return@fetchWorkUnitTimeline
+                queue.setExternalSegments(segments)
+                pushPlaybackQueueJson(queue)
+                sendDeviceStateIfActive()
+            }
+            return
+        }
         if (queue.tmdbId <= 0L || season <= 0 || episode <= 0) {
             queue.markExternalSettled()
             pushPlaybackQueueJson(queue)
@@ -2920,11 +3012,17 @@ class MainActivity :
             if (cached != null && cached.playbackId == playbackSessionId && cached.offerId == offerId) {
                 return cached
             }
+            val undoLabel = when (undoKind) {
+                MkvChapterReader.SegmentKind.RECAP.wire -> "Watch recap"
+                MkvChapterReader.SegmentKind.CREDITS.wire -> "Watch credits"
+                MkvChapterReader.SegmentKind.PREVIEW.wire -> "Watch preview"
+                else -> if (queue.isAnime) "Watch opening" else "Watch intro"
+            }
             return SkipOffer(
                 playbackSessionId,
                 offerId,
                 undoKind,
-                if (undoKind == MkvChapterReader.SegmentKind.RECAP.wire) "Watch recap" else "Watch intro",
+                undoLabel,
                 isUndo = true,
             ).also { lastSkipOffer = it }
         }
@@ -2951,11 +3049,17 @@ class MainActivity :
         if (cached != null && cached.playbackId == playbackSessionId && cached.offerId == offerId) {
             return cached
         }
+        val skipLabel = when (seg.kind) {
+            MkvChapterReader.SegmentKind.RECAP -> "Skip recap"
+            MkvChapterReader.SegmentKind.INTRO -> if (queue.isAnime) "Skip opening" else "Skip intro"
+            MkvChapterReader.SegmentKind.CREDITS -> "Skip credits"
+            MkvChapterReader.SegmentKind.PREVIEW -> "Skip preview"
+        }
         return SkipOffer(
             playbackSessionId,
             offerId,
             seg.kind.wire,
-            if (seg.kind == MkvChapterReader.SegmentKind.RECAP) "Skip recap" else "Skip intro",
+            skipLabel,
             isUndo = false,
         ).also { lastSkipOffer = it }
     }
@@ -3542,12 +3646,49 @@ class MainActivity :
 
     override fun onTrailerFinished() = endTrailer()
 
+    private fun reportPlaybackOutcome(
+        session: VelvetPlaybackController.Session?,
+        result: String,
+        ttffMs: Long? = null,
+        errorCode: String? = null,
+    ) {
+        if (playbackOutcomeReported || session == null) return
+        val playbackId = session.brainPlaybackId
+        val infoHash = session.infoHash
+        if (playbackId.isNullOrBlank() && infoHash.isNullOrBlank()) return
+        playbackOutcomeReported = true
+        val ctx = session.context
+        val body = JSONObject()
+            .put("result", result)
+            .put("device_id", profile.deviceId)
+        if (!playbackId.isNullOrBlank()) body.put("playback_id", playbackId)
+        if (!infoHash.isNullOrBlank()) body.put("info_hash", infoHash)
+        if (session.fileIdx != null) body.put("file_idx", session.fileIdx)
+        if (ctx != null) {
+            body.put("media_id", ctx.mediaId)
+            if (ctx.season != null) body.put("season", ctx.season)
+            if (ctx.episode != null) body.put("episode", ctx.episode)
+        }
+        if (ttffMs != null && ttffMs >= 0L) body.put("ttff_ms", ttffMs)
+        if (!errorCode.isNullOrBlank()) body.put("error_code", errorCode)
+        brain.postPlaybackOutcome(body)
+    }
+
     override fun onPlaybackError(mode: VelvetPlaybackController.Mode, message: String) {
         if (mode == VelvetPlaybackController.Mode.TRAILER) {
             endTrailer()
             if (!lastTrailerMuted) showNotice("Trailer unavailable")
         }
         if (mode == VelvetPlaybackController.Mode.MEDIA && !playPending) {
+            val isNetwork = message.contains("IO", ignoreCase = true) ||
+                message.contains("HTTP", ignoreCase = true) ||
+                message.contains("TIMEOUT", ignoreCase = true) ||
+                message.contains("CONNECTION", ignoreCase = true)
+            reportPlaybackOutcome(
+                session = playback.session,
+                result = if (isNetwork) "network_error" else "decoder_error",
+                errorCode = message,
+            )
             if (tryNextAutoFallback(playGeneration)) return
             finishPendingPlay()
             closeResumePromptOverlay()
@@ -3605,6 +3746,10 @@ class MainActivity :
         syncDisplayCadence(snapshot)
         val now = SystemClock.elapsedRealtime()
         val media = snapshot.mode == VelvetPlaybackController.Mode.MEDIA
+        if (media && snapshot.videoVisible && !playbackOutcomeReported) {
+            val ttff = if (playbackStartElapsedMs > 0L) (now - playbackStartElapsedMs).coerceAtLeast(0L) else null
+            reportPlaybackOutcome(snapshot.session, result = "ok", ttffMs = ttff)
+        }
         val overlayNeedsArt = playbackOverlayTrayOpen || playbackOverlayUpNext || playbackOverlayPostEpisode
         artwork.setPaused(media && !overlayNeedsArt)
         val badge = if (media && engine == null && now < trackNoteUntil) trackNote ?: snapshot.badge else snapshot.badge

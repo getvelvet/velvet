@@ -49,10 +49,13 @@ class PlaybackSeriesQueue(
     )
 
     val seriesId: String = initialContext.mediaId
+    val workId: Long? = initialContext.item?.longOrNull("work_id")
     var showTitle: String = initialContext.item?.str("title")?.takeIf { it.isNotEmpty() } ?: initialContext.title
         private set
     var isAnime: Boolean = initialContext.kind == "anime" ||
         initialContext.mediaId.startsWith("anime:") ||
+        initialContext.mediaId.startsWith("al:") ||
+        initialContext.mediaId.startsWith("work:") ||
         hasAnimeGenre(initialContext.item)
         private set
     var backdropPath: String? =
@@ -254,18 +257,58 @@ class PlaybackSeriesQueue(
             mkv.firstOrNull { it.kind == kind }?.let { return it }
             return externalSegments.segments
                 .asSequence()
-                .filter { it.kind == kind }
+                .filter { !it.displayOnly && it.kind == kind }
                 .filter { MkvChapterReader.withinSegmentBounds(kind, it.startSecs, it.endSecs, durationSecs) }
-                .filter { it.endSecs <= durationSecs - 15.0 }
+                .filter {
+                    // Opening/recap must end >= 15s before EOF; credits/preview under post-credits
+                    // stinger suppression may end closer to the stinger.
+                    kind == MkvChapterReader.SegmentKind.CREDITS ||
+                        kind == MkvChapterReader.SegmentKind.PREVIEW ||
+                        it.endSecs <= durationSecs - 15.0
+                }
                 .filter { ext -> mkv.none { overlapSecs(ext.startSecs, ext.endSecs, it.startSecs, it.endSecs) > 1.0 } }
                 .minByOrNull { it.startSecs }
                 ?.let { MkvChapterReader.SkipSegment(kind, it.startSecs, it.endSecs, exact = false) }
         }
-        val combined = MkvChapterReader.combineRecapAndIntro(
-            pick(MkvChapterReader.SegmentKind.RECAP),
-            pick(MkvChapterReader.SegmentKind.INTRO),
+        val out = ArrayList<MkvChapterReader.SkipSegment>(MAX_SEGMENTS)
+        out.addAll(
+            MkvChapterReader.combineRecapAndIntro(
+                pick(MkvChapterReader.SegmentKind.RECAP),
+                pick(MkvChapterReader.SegmentKind.INTRO),
+            ),
         )
-        return combined.take(MAX_SEGMENTS)
+        // When a post-credits stinger suppresses Up Next, offer manual Skip Credits / Skip Preview
+        // instead of cutting across the stinger.
+        if (externalSegments.suppressUpNext) {
+            pick(MkvChapterReader.SegmentKind.CREDITS)?.let { out += it }
+            pick(MkvChapterReader.SegmentKind.PREVIEW)?.let { out += it }
+        }
+        return out.take(MAX_SEGMENTS)
+    }
+
+    /** Normalized chapter tick fractions (0.02..0.98, max 16, min 1.5% spacing) for Fore-Edge scrub bar. */
+    fun chapterTickFractions(durationSecs: Double): List<Double> {
+        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS) return emptyList()
+        val rawStarts = ArrayList<Double>(24)
+        for (ch in streamChapters) {
+            if (ch.startSecs > 0.0) rawStarts += ch.startSecs
+        }
+        for (ch in externalSegments.chapters) {
+            if (ch.startSecs > 0.0) rawStarts += ch.startSecs
+        }
+        if (rawStarts.isEmpty()) return emptyList()
+        rawStarts.sort()
+        val ticks = ArrayList<Double>(MAX_CHAPTER_TICKS)
+        var last = -1.0
+        for (s in rawStarts) {
+            val u = s / durationSecs
+            if (u < 0.02 || u > 0.98) continue
+            if (last >= 0.0 && (u - last) < 0.015) continue
+            ticks += round3(u)
+            last = u
+            if (ticks.size >= MAX_CHAPTER_TICKS) break
+        }
+        return ticks
     }
 
     /**
@@ -450,7 +493,7 @@ class PlaybackSeriesQueue(
         if (durKey == creditsCacheDur && segVersion == creditsCacheVersion) return
         creditsCacheDur = durKey
         creditsCacheVersion = segVersion
-        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS) {
+        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS || externalSegments.suppressUpNext) {
             creditsCacheExact = false
             creditsCacheWindowSecs = 0.0
             return
@@ -612,6 +655,11 @@ class PlaybackSeriesQueue(
             )
         }
 
+        val ticksArr = JSONArray()
+        for (u in chapterTickFractions(durationSecs)) {
+            ticksArr.put(u)
+        }
+
         return JSONObject()
             .put("active", true)
             .put("series_id", seriesId)
@@ -620,8 +668,9 @@ class PlaybackSeriesQueue(
             .put("current_season", currentSeason)
             .put("current_episode", currentEpisode)
             .put("episode_title", episodeTitle)
-            .put("credits_window_secs", if (suppressCredits) 0.0 else creditsWindowSecs(durationSecs))
-            .put("credits_exact", hasExactCreditsChapter(durationSecs))
+            .put("credits_window_secs", if (suppressCredits || externalSegments.suppressUpNext) 0.0 else creditsWindowSecs(durationSecs))
+            .put("credits_exact", !externalSegments.suppressUpNext && hasExactCreditsChapter(durationSecs))
+            .put("suppress_up_next", externalSegments.suppressUpNext)
             .put("ended", ended)
             .put("current_still_path", currentStillPath ?: JSONObject.NULL)
             .put("backdrop_path", backdropPath ?: JSONObject.NULL)
@@ -630,6 +679,7 @@ class PlaybackSeriesQueue(
             .put("episodes", episodesArr)
             .put("next_episode", nextObj)
             .put("segments", segmentsArr)
+            .put("ticks", ticksArr)
             .put("segments_settled", segmentsSettled)
             .put("seekable", seekable)
             .put("suppress_auto_skip", suppressAutoSkip)
@@ -651,6 +701,7 @@ class PlaybackSeriesQueue(
         private const val PRE_RESOLVE_WINDOW_SECS = 90.0
         private const val MAX_OVERLAY_ART_KEYS = 16
         private const val MAX_SEGMENTS = 4
+        private const val MAX_CHAPTER_TICKS = 16
 
         private fun round3(v: Double): Double = (v * 1000.0).roundToLong() / 1000.0
 

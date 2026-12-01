@@ -1,0 +1,191 @@
+package dev.bread.velvet
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class AnimeTrackPolicyTest {
+
+    private fun locateFixture(): File {
+        var dir = File(System.getProperty("user.dir") ?: ".").absoluteFile
+        repeat(6) {
+            val candidate = File(dir, "testdata/anime-track-policy.json")
+            if (candidate.exists()) return candidate
+            dir = dir.parentFile ?: return@repeat
+        }
+        error("Could not locate testdata/anime-track-policy.json from ${System.getProperty("user.dir")}")
+    }
+
+    @Test
+    fun sharedAnimeTrackPolicyFixtureMatchesTrackCatalog() {
+        val doc = JSONObject(locateFixture().readText())
+        val cases = doc.getJSONArray("cases")
+        assertTrue(cases.length() >= 4)
+
+        for (i in 0 until cases.length()) {
+            val c = cases.getJSONObject(i)
+            val name = c.getString("name")
+            val mode = c.getString("mode")
+            val orig = c.getString("original_lang")
+            val prefAudio = c.getString("preferred_audio_lang")
+            val prefSub = c.getString("preferred_sub_lang")
+
+            val audioArr = c.getJSONArray("audio")
+            val audioInputs = (0 until audioArr.length()).map { idx ->
+                val a = audioArr.getJSONObject(idx)
+                TrackCatalog.AudioInput(
+                    id = a.getString("id"),
+                    containerIndex = idx + 1,
+                    rawLanguage = a.optString("lang", null),
+                    rawLabel = a.optString("label", null),
+                    sampleMimeType = "audio/aac",
+                    channelCount = 2,
+                    defaultFlag = idx == 0,
+                    commentaryRole = a.optBoolean("commentary", false),
+                    audioDescriptionRole = false,
+                    selected = false,
+                )
+            }
+
+            val subArr = c.getJSONArray("subtitles")
+            val subInputs = (0 until subArr.length()).map { idx ->
+                val s = subArr.getJSONObject(idx)
+                TrackCatalog.SubtitleInput(
+                    id = s.getString("id"),
+                    containerIndex = idx + 1,
+                    rawLanguage = s.optString("lang", null),
+                    rawLabel = s.optString("label", null),
+                    sampleMimeType = "text/x-ssa",
+                    codecs = null,
+                    forcedFlag = s.optBoolean("forced", false),
+                    defaultFlag = idx == 0,
+                    captionRole = false,
+                    sdhRole = false,
+                    commentaryRole = false,
+                    selected = false,
+                )
+            }
+
+            val picked = TrackCatalog.pickAnimeTracks(
+                mode = mode,
+                originalLang = orig,
+                preferredAudioLang = prefAudio,
+                preferredSubLang = prefSub,
+                audioTracks = audioInputs,
+                subtitleTracks = subInputs,
+            )
+
+            val expectedAudio = if (c.isNull("expect_audio_id")) null else c.getString("expect_audio_id")
+            val expectedSub = if (c.isNull("expect_sub_id")) null else c.getString("expect_sub_id")
+            assertEquals("case $name audio", expectedAudio, picked.audioIndex?.let { audioInputs[it].id })
+            assertEquals("case $name subtitle", expectedSub, picked.subtitleIndex?.let { subInputs[it].id })
+        }
+    }
+
+    @Test
+    fun deviceProfileSerializesHi10pHardwareFlag() {
+        val fireTv = DeviceProfiles.resolve(
+            model = "AFTDCT31",
+            device = "sheldon",
+            deviceId = "fire-tv",
+            probe = { CodecSupport(hevc = true, av1 = true, dolbyVision = true, hdr10 = true, hi10pHw = true) },
+        )
+        assertFalse(fireTv.hasHi10pHw)
+        assertFalse(fireTv.toJson().getBoolean("has_hi10p_hw"))
+
+        val custom = DeviceProfiles.resolve(
+            model = "CustomTV",
+            device = "custom",
+            deviceId = "custom-tv",
+            probe = { CodecSupport(hevc = true, av1 = false, dolbyVision = false, hdr10 = true, hi10pHw = true) },
+        )
+        assertTrue(custom.hasHi10pHw)
+        assertTrue(custom.toJson().getBoolean("has_hi10p_hw"))
+    }
+
+    @Test
+    fun mediaRefAndAutoPlayFallbacksRespectAnimeNativeIdsAndVeto() {
+        val al = MediaRef.parse("al:154587")
+        assertEquals("anime", al.kind)
+        assertNull(al.tmdbId)
+
+        val work = MediaRef.parse("work:42")
+        assertEquals("anime", work.kind)
+        assertNull(work.tmdbId)
+
+        val vetoed = JSONObject()
+            .put("id", "c-hi10p")
+            .put("info_hash", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .put("veto", 8)
+            .put("score", -2000)
+        val playable = JSONObject()
+            .put("id", "c-good")
+            .put("info_hash", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .put("veto", 0)
+            .put("score", 900)
+        val fallbacks = StreamPayloads.selectAutoPlayFallbacks(null, listOf(vetoed, playable), 4)
+        assertEquals(1, fallbacks.size)
+        assertEquals("c-good", fallbacks[0].getString("id"))
+    }
+
+    @Test
+    fun postCreditsStingerSuppressesUpNextAndEmitsManualCreditsSkipAndChapterTicks() {
+        val item = JSONObject()
+            .put("id", "al:154587")
+            .put("work_id", 77)
+            .put("kind", "anime")
+            .put("title", "Frieren: Beyond Journey's End")
+        val ctx = PlayContext.of("al:154587", item, season = 1, episode = 8)
+        assertEquals("ja", ctx.originalLanguage)
+        val req = ctx.resolveRequest("fire-tv", audioMode = "sub")
+        assertEquals(77L, req.getLong("work_id"))
+        assertEquals(8, req.getInt("unit"))
+        assertEquals("sub", req.getString("audio_mode"))
+
+        val queue = PlaybackSeriesQueue(ctx, tmdbId = 0L)
+        assertTrue(queue.isAnime)
+        assertEquals(77L, queue.workId)
+
+        val brainTimeline = """
+            {
+              "suppress_up_next": true,
+              "outro_start_ms": 1300000,
+              "chapters": [
+                {"start_ms": 0, "end_ms": 95000, "title": "Prologue"},
+                {"start_ms": 95000, "end_ms": 185000, "title": "OP"},
+                {"start_ms": 185000, "end_ms": 720000, "title": "Part A"},
+                {"start_ms": 720000, "end_ms": 1300000, "title": "Part B"},
+                {"start_ms": 1300000, "end_ms": 1390000, "title": "ED"},
+                {"start_ms": 1390000, "end_ms": 1440000, "title": "After Credits"}
+              ],
+              "timeline": [
+                {"kind": "opening", "source": "chapter", "start_ms": 95000, "end_ms": 185000, "display_only": false},
+                {"kind": "ending", "source": "chapter", "start_ms": 1300000, "end_ms": 1390000, "display_only": false}
+              ]
+            }
+        """.trimIndent()
+        val parsed = VelvetBrainClient.EpisodeSegments.parse(brainTimeline)
+        assertTrue(parsed.suppressUpNext)
+        assertEquals(6, parsed.chapters.size)
+
+        queue.markChaptersSettled()
+        queue.setExternalSegments(parsed)
+
+        assertEquals(0.0, queue.creditsWindowSecs(1440.0), 0.001)
+        val segs = queue.resolvedSegments(1440.0)
+        assertEquals(2, segs.size)
+        assertEquals(MkvChapterReader.SegmentKind.INTRO, segs[0].kind)
+        assertEquals(MkvChapterReader.SegmentKind.CREDITS, segs[1].kind)
+        assertFalse(segs[1].exact)
+
+        val engineJson = JSONObject(queue.toEngineJson(1440.0))
+        assertTrue(engineJson.getBoolean("suppress_up_next"))
+        assertEquals(0.0, engineJson.getDouble("credits_window_secs"), 0.001)
+        val ticks = engineJson.getJSONArray("ticks")
+        assertTrue("expected Fore-Edge chapter ticks", ticks.length() >= 4)
+    }
+}
