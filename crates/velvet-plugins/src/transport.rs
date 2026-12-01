@@ -146,10 +146,13 @@ impl ReqwestTransport {
             .build()?;
         // One admitted dispatch is exactly one network attempt: no redirect
         // hops and no automatic protocol-NACK retries, so a prepaid request
-        // allowance is a transport invariant.
+        // allowance is a transport invariant. v2 requests carry host-injected
+        // credentials, so they never ride an environment proxy either: the
+        // public-only resolver must be the one deciding where they connect.
         let no_redirect = builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .no_proxy()
             .build()?;
         Ok(Self { client, no_redirect })
     }

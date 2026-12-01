@@ -165,11 +165,15 @@ impl std::fmt::Display for EvidenceFailure {
 impl std::error::Error for EvidenceFailure {}
 
 impl EvidenceFailure {
-    pub(crate) fn from_wit(error: e2::ProviderError, needles: &[Vec<u8>]) -> Self {
+    /// `observed`: the `Retry-After` the host read during the call.
+    pub(crate) fn from_wit(error: e2::ProviderError, needles: &[Vec<u8>], observed: Option<Duration>) -> Self {
         match error {
             e2::ProviderError::NotFound => Self::NotFound,
             e2::ProviderError::RateLimited(secs) => Self::RateLimited {
-                retry_after: secs.map(|s| Duration::from_secs(s as u64).clamp(Duration::from_secs(1), Duration::from_secs(600))),
+                retry_after: secs
+                    .map(|s| Duration::from_secs(s as u64))
+                    .or(observed)
+                    .map(|d| d.clamp(Duration::from_secs(1), Duration::from_secs(600))),
             },
             e2::ProviderError::AuthFailed => Self::AuthFailed,
             e2::ProviderError::Unsupported => Self::Unsupported,

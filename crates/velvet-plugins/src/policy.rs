@@ -899,6 +899,16 @@ pub(crate) fn response_last_modified(headers: &[(String, String)]) -> Option<Str
     valid_http_date(value).then(|| value.to_string())
 }
 
+/// A rate-limit answer's `Retry-After` as delta-seconds, capped at a day.
+/// An HTTP-date is not interpreted (the caller's default backoff applies).
+pub(crate) fn retry_after_secs(headers: &[(String, String)]) -> Option<u32> {
+    let value = header_value(headers, "retry-after")?;
+    if value.is_empty() || value.len() > 9 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u32>().ok().map(|s| s.min(86_400))
+}
+
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
 }
@@ -1064,6 +1074,18 @@ mod v2_tests {
         assert_eq!(response_etag(&headers).as_deref(), Some("W/\"v1\""));
         assert!(response_last_modified(&headers).is_some());
         assert_eq!(response_etag(&[("etag".into(), "\"a\", \"b\"".into())]), None);
+    }
+
+    #[test]
+    fn retry_after_is_read_as_bounded_delta_seconds() {
+        let h = |v: &str| vec![("Retry-After".to_string(), v.to_string())];
+        assert_eq!(retry_after_secs(&h("12")), Some(12));
+        assert_eq!(retry_after_secs(&h(" 7 ")), Some(7));
+        assert_eq!(retry_after_secs(&h("999999999")), Some(86_400), "capped at a day");
+        for bad in ["", "-1", "1.5", "12s", "1234567890", "Wed, 21 Oct 2015 07:28:00 GMT"] {
+            assert_eq!(retry_after_secs(&h(bad)), None, "{bad:?}");
+        }
+        assert_eq!(retry_after_secs(&[]), None);
     }
 }
 

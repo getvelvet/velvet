@@ -268,6 +268,8 @@ impl wit_http::Host for PluginState {
             ms => Duration::from_millis(ms as u64).min(MAX_FETCH_TIMEOUT),
         };
         tracing::debug!(plugin = %self.plugin_id, %method, host = url.host_str().unwrap_or(""), "plugin fetch");
+        // Counted for the caller's budget settlement; v1 policy is unchanged.
+        self.call.meter.dispatched_untagged();
         let outbound = OutboundRequest { method, url, headers, body: req.body, timeout };
         let needles = &self.ctx.redactions;
         let resp = match tokio::time::timeout(timeout, self.ctx.transport.send(outbound)).await {
@@ -1646,7 +1648,7 @@ impl PluginHost {
                             let inst = pre.instantiate_async(&mut store).await?;
                             match inst.velvet_provider_debrid_provider().call_check_cache(&mut store, &hashes).await? {
                                 Ok(states) => Ok(states.into_iter().map(CacheAnswer::from_wit).collect()),
-                                Err(e) => Err(DebridFailure::from_wit(e, &needles)),
+                                Err(e) => Err(DebridFailure::from_wit(e, &needles, store.data().call.meter.retry_after())),
                             }
                         }
                         _ => unreachable!("only debrid plugins are routed here"),
@@ -1805,12 +1807,15 @@ impl PluginHost {
             Ok(s) => s,
             Err(failure) => return DebridResolveOutcome { result: Err(failure), meter: MeterSnapshot::default() },
         };
-        let ctx = self.inner.context();
-        let account_ref =
-            self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner()).get(id, hash, ctx.generation);
+        // The ref is looked up under the generation of the credentials this
+        // very call runs with: a rotation between the lookup and the store
+        // can never hand one account's ref to another account's key.
         let mut store = self.inner.plugin_store_with(plugin, CallMode::Mutating, Some(self.resolve_allowance(id)));
+        let generation = store.data().ctx.generation;
+        let account_ref =
+            self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner()).get(id, hash, generation);
         let meter = store.data().call.meter.clone();
-        let needles = ctx.redactions.clone();
+        let needles = store.data().ctx.redactions.clone();
         let res = with_timeout(&self.inner, id, RESOLVE_TIMEOUT, async {
             let inst = pre.instantiate_async(&mut store).await?;
             let answer = inst
@@ -1839,12 +1844,15 @@ impl PluginHost {
                     })
                 }
             }
-            Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles)),
+            Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles, meter.retry_after())),
             Err(host) => Err(DebridFailure::Host(host)),
         };
+        // A play through the ref failed (and, having tried the account's own
+        // link, the plugin did not fall back to the add flow): the next play
+        // takes the add flow instead. A rate limit says nothing about the ref.
         if let Err(failure) = &result
             && account_ref.is_some()
-            && matches!(failure, DebridFailure::NotCached | DebridFailure::NoMatchingFile)
+            && !matches!(failure, DebridFailure::RateLimited { .. })
         {
             self.forget_account_ref(id, hash);
         }
@@ -1877,7 +1885,7 @@ impl PluginHost {
         .await;
         let result = match res {
             Ok(Ok(inv)) => Ok(TorrentInventory::from_wit(inv)),
-            Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles)),
+            Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles, meter.retry_after())),
             Err(host) => Err(DebridFailure::Host(host)),
         };
         (result, meter.snapshot())
@@ -1887,22 +1895,23 @@ impl PluginHost {
     /// that advertises `account-hashes` (read-only, one upstream request).
     /// Account refs on the page are kept for the resolve fast path, bound to
     /// the credential generation the page was read under.
-    pub async fn debrid_account_hashes(
-        &self,
-        provider: &str,
-        cursor: Option<&str>,
-    ) -> (Result<HashPage, DebridFailure>, MeterSnapshot) {
+    pub async fn debrid_account_hashes(&self, provider: &str, cursor: Option<&str>) -> AccountHashesOutcome {
+        let failed = |failure| AccountHashesOutcome {
+            result: Err(failure),
+            meter: MeterSnapshot::default(),
+            generation: self.credential_generation(),
+        };
         if cursor.is_some_and(|c| !v2::printable(c, v2::MAX_GUEST_CURSOR_BYTES)) {
-            return (Err(DebridFailure::Host("invalid cursor".into())), MeterSnapshot::default());
+            return failed(DebridFailure::Host("invalid cursor".into()));
         }
         let Some(plugin) = self.debrids().iter().find(|p| p.info.id == provider).cloned() else {
-            return (Err(DebridFailure::Host(format!("no configured debrid plugin '{provider}'"))), MeterSnapshot::default());
+            return failed(DebridFailure::Host(format!("no configured debrid plugin '{provider}'")));
         };
         let PluginKind::DebridV2(pre, caps) = &plugin.kind else {
-            return (Err(DebridFailure::Unsupported), MeterSnapshot::default());
+            return failed(DebridFailure::Unsupported);
         };
         if !caps.account_hashes {
-            return (Err(DebridFailure::Unsupported), MeterSnapshot::default());
+            return failed(DebridFailure::Unsupported);
         }
         let mut store = self.inner.plugin_store_with(&plugin, CallMode::ReadOnly, Some(ACCOUNT_PAGE_ALLOWANCE));
         let generation = store.data().ctx.generation;
@@ -1915,7 +1924,7 @@ impl PluginHost {
         .await;
         let result = match res {
             Ok(Ok(page)) => Ok(HashPage::from_wit(page)),
-            Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles)),
+            Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles, meter.retry_after())),
             Err(host) => Err(DebridFailure::Host(host)),
         };
         match &result {
@@ -1929,7 +1938,7 @@ impl PluginHost {
             }
             _ => {}
         }
-        (result, meter.snapshot())
+        AccountHashesOutcome { result, meter: meter.snapshot(), generation }
     }
 }
 
@@ -2015,7 +2024,7 @@ impl PluginHost {
                 let mut handles = self.inner.evidence_handles.lock().unwrap_or_else(|e| e.into_inner());
                 evidence::accept_page(&mut handles, &binding, op, page, page_result)
             }
-            Ok(Err(e)) => Err(EvidenceFailure::from_wit(e, &needles)),
+            Ok(Err(e)) => Err(EvidenceFailure::from_wit(e, &needles, meter.retry_after())),
             Err(host) => Err(EvidenceFailure::Host(host)),
         };
         (result, meter.snapshot())
@@ -2043,6 +2052,16 @@ pub fn check_cache_allowance(hashes: usize) -> u32 {
 pub struct DebridResolveOutcome {
     pub result: Result<ResolvedPlayback, DebridFailure>,
     pub meter: MeterSnapshot,
+}
+
+/// One `account-hashes` page, what it cost, and the credential generation
+/// the page was read under: a snapshot built from it is only valid for that
+/// generation.
+#[derive(Debug)]
+pub struct AccountHashesOutcome {
+    pub result: Result<HashPage, DebridFailure>,
+    pub meter: MeterSnapshot,
+    pub generation: u64,
 }
 
 fn valid_direct_url(url: &str) -> bool {
@@ -2134,7 +2153,10 @@ impl Inner {
             .await
             .map_err(|_| anyhow!("meta() timed out"))?
             .map_err(|e| anyhow!("meta() trapped: {e:#}"))?;
-        if meta.id.trim().is_empty() || meta.id.contains('/') || meta.id.len() > 64 {
+        // The v2 metadata limits apply to v2 components only: every v1
+        // component that loaded before keeps loading the same way.
+        let v2 = kind.abi() == Abi::V2;
+        if meta.id.trim().is_empty() || meta.id.contains('/') || (v2 && meta.id.len() > 64) {
             bail!("invalid plugin id '{}'", meta.id);
         }
 
@@ -2146,14 +2168,16 @@ impl Inner {
             .filter(|r| world_roles.contains(&r.as_str()))
             .cloned()
             .collect();
-        roles.dedup();
+        if v2 {
+            roles.dedup();
+        }
         if roles.is_empty() {
             roles.push(world_roles[0].to_string());
         }
         let allowed_hosts: Vec<String> = meta
             .allowed_hosts
             .iter()
-            .take(64)
+            .take(if v2 { 64 } else { usize::MAX })
             .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
             .filter(|h| !h.is_empty() && h != "*" && !h.starts_with("*.*"))
             .collect();
@@ -2161,8 +2185,8 @@ impl Inner {
         Ok(LoadedPlugin {
             info: LoadedPluginInfo {
                 id: meta.id,
-                name: cap_str(meta.name),
-                version: cap_str(meta.version),
+                name: if v2 { cap_str(meta.name) } else { meta.name },
+                version: if v2 { cap_str(meta.version) } else { meta.version },
                 roles: roles.clone(),
                 path: path.to_path_buf(),
                 abi: abi.as_str().to_string(),

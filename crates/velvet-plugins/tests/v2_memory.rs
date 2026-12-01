@@ -132,8 +132,7 @@ async fn round(host: &PluginHost) {
     assert!(check.outcomes[0].1.is_ok());
     let (inv, _) = host.inspect_debrid("realdebrid", HASH_B).await;
     assert!(inv.is_ok());
-    let (page, _) = host.debrid_account_hashes("realdebrid", None).await;
-    assert!(page.is_ok());
+    assert!(host.debrid_account_hashes("realdebrid", None).await.result.is_ok());
     let fast = host.resolve_debrid(Some("realdebrid"), HASH_B, None, None, None).await.unwrap();
     assert!(fast.account_scoped);
     let added = host.resolve_debrid_on("realdebrid", HASH_A, &FileSelector::Best(None)).await;

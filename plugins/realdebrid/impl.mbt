@@ -58,6 +58,7 @@ fn classify(status : UInt, body : Json) -> DebridError {
     return AuthFailed
   }
   if status == 429U || code == 34.0 || code == 5.0 {
+    // The host reads the answer's `Retry-After` itself.
     return RateLimited(None)
   }
   let what = if error.is_empty() { "HTTP \{status}" } else { error }
@@ -77,11 +78,12 @@ fn rd(
   op : @http.OpTag,
   form~ : Array[(String, String)] = [],
 ) -> Result[Json, DebridError] {
-  // Five resolve requests plus cleanup fit under the host's 20-second budget.
+  // The worst-case resolve (account probe, five add-flow requests and the
+  // cleanup) fits under the host's 20-second budget.
   let reply = if form.is_empty() {
-    @common.fetch_reply(method_, api + path, op~, slot=Some("realdebrid"), timeout_ms=3000)
+    @common.fetch_reply(method_, api + path, op~, slot=Some("realdebrid"), timeout_ms=2500)
   } else {
-    @common.form_reply(api + path, form, op~, slot=Some("realdebrid"), timeout_ms=3000)
+    @common.form_reply(api + path, form, op~, slot=Some("realdebrid"), timeout_ms=2500)
   }
   match reply {
     Ok(r) => if failed(r) { Err(classify(r.status, r.body)) } else { Ok(r.body) }
@@ -151,8 +153,8 @@ pub fn check_cache(info_hashes : Array[String]) -> Result[Array[CacheState], Deb
         if failed(r) {
           match classify(r.status, r.body) {
             AuthFailed => return Err(AuthFailed)
-            // Every later chunk would be refused too.
-            RateLimited(_) => break
+            // Every later chunk would be refused too: say so, with the wait.
+            RateLimited(s) => return Err(RateLimited(s))
             _ => if endpoint_closed(r.status, r.body) { break }
           }
         } else {
@@ -350,6 +352,7 @@ fn discard(id : String) -> Unit {
       api + "/torrents/delete/" + @common.url_encode(id),
       op=CLEANUP,
       slot=Some("realdebrid"),
+      timeout_ms=2500,
     ),
   )
 }
@@ -485,11 +488,11 @@ fn from_account(
     Some(l) => l
     None => return Ok(None)
   }
+  // Once the account's link was tried, the add flow and its cleanup no
+  // longer fit the call's request allowance: the failure is the answer.
   match unrestrict(link, chosen) {
     Ok(file) => Ok(Some(file))
-    Err(AuthFailed) => Err(AuthFailed)
-    Err(RateLimited(s)) => Err(RateLimited(s))
-    Err(_) => Ok(None)
+    Err(e) => Err(e)
   }
 }
 

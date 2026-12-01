@@ -80,7 +80,7 @@ PLUGINS=(
 default_budget() {
   case "$1" in
     realdebrid) echo 133000 ;;
-    premiumize) echo 120500 ;;
+    premiumize) echo 118394 ;;
     *) echo 262144 ;;
   esac
 }

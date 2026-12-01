@@ -94,7 +94,11 @@ pub fn fetch_reply(
   let json = if text.trim().is_empty() {
     Json::null()
   } else {
-    parse_json(text).unwrap_or(Json::null())
+    // The parse error is dropped unformatted: formatting it would link the
+    // JSON error printer into every v2 plugin.
+    try @json.parse(text) catch {
+      _ => Json::null()
+    }
   }
   Ok({ status: resp.status, headers: resp.headers, body: json })
 }

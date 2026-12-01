@@ -41,6 +41,7 @@ fn classify(status : UInt, body : Json) -> DebridError {
     return AuthFailed
   }
   if status == 429U || lower.contains("too many") || lower.contains("rate limit") {
+    // The host reads the answer's `Retry-After` itself.
     return RateLimited(None)
   }
   let what = if message.is_empty() { "HTTP \{status}" } else { message }
@@ -81,7 +82,8 @@ pub fn check_cache(info_hashes : Array[String]) -> Result[Array[CacheState], Deb
     let end = (start + batch).min(count)
     let parts : Array[String] = []
     for i = start; i < end; i = i + 1 {
-      parts.push("items%5B%5D=" + @common.url_encode(info_hashes[i].to_lower()))
+      // The host hands over canonical lowercase hex hashes.
+      parts.push("items%5B%5D=" + info_hashes[i])
     }
     let url = api + "/cache/check?" + parts.join("&")
     match @common.fetch_reply(GET, url, op=CACHE_CHECK, slot=Some("premiumize")) {
@@ -95,7 +97,7 @@ pub fn check_cache(info_hashes : Array[String]) -> Result[Array[CacheState], Deb
         } else {
           match classify(r.status, r.body) {
             AuthFailed => return Err(AuthFailed)
-            RateLimited(_) => break
+            RateLimited(s) => return Err(RateLimited(s))
             _ => ()
           }
         }
@@ -125,18 +127,16 @@ fn choose(
 ) -> Result[@common.TorrentFile, DebridError] {
   let found = match selector {
     Exact({ file_idx: Some(_), .. }) => return Err(Unsupported)
-    Exact({ provider_file_id: Some(path), file_path, byte_length, .. }) => {
+    // The in-torrent path is the exact handle (the provider file id is the
+    // same path); the host re-verifies every field of the served file.
+    Exact({ provider_file_id: Some(path), byte_length, .. }) => {
       let mut hit : @common.TorrentFile? = None
       for f in files {
         let size_ok = match byte_length {
           Some(len) => f.size == len
           None => true
         }
-        let path_ok = match file_path {
-          Some(p) => p == f.path
-          None => true
-        }
-        if f.path == path && path_ok && size_ok && @common.is_video(f.path) {
+        if f.path == path && size_ok && @common.is_video(f.path) {
           hit = Some(f)
           break
         }
@@ -160,7 +160,7 @@ pub fn resolve(
   account_ref : String?,
 ) -> Result[ResolvedFile, DebridError] {
   ignore(account_ref)
-  let magnet = "magnet:?xt=urn:btih:" + info_hash.to_lower()
+  let magnet = "magnet:?xt=urn:btih:" + info_hash
   let reply = match
     @common.form_reply(
       api + "/transfer/directdl",

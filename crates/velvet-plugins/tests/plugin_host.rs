@@ -1544,8 +1544,9 @@ async fn realdebrid_v2_typed_cache_inspect_account_and_exact_resolve() {
     assert_eq!((missing.cache, missing.complete, missing.files.len()), (CacheAnswer::Unknown, false, 0));
 
     // Account hashes: canonical hashes, typed states, X-Total-Count paging.
-    let (page, meter) = host.debrid_account_hashes("realdebrid", None).await;
-    let page = page.unwrap();
+    let outcome = host.debrid_account_hashes("realdebrid", None).await;
+    assert_eq!(outcome.generation, host.credential_generation());
+    let (page, meter) = (outcome.result.unwrap(), outcome.meter);
     assert_eq!(meter.op("account"), 1);
     assert!(!page.has_more && page.next_cursor.is_none());
     assert_eq!(page.hashes.len(), 2, "invalid hashes are dropped");
@@ -1587,6 +1588,87 @@ async fn realdebrid_v2_typed_cache_inspect_account_and_exact_resolve() {
     for r in mock.requests() {
         assert_eq!(header(&r, "authorization"), Some(format!("Bearer {RD_KEY}").as_str()));
     }
+}
+
+/// The worst-case v2 Real-Debrid resolve keeps its cleanup inside the
+/// prepaid allowance: an account probe that cannot prove the file, the five
+/// add-flow requests, and the DELETE of the torrent it added (7 of 7). Once
+/// the account's own link was tried, its failure is the answer (no add flow
+/// whose cleanup could be refused), and the ref is forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn realdebrid_v2_worst_case_resolve_keeps_its_cleanup_inside_the_allowance() {
+    use velvet_plugins::{DebridFailure, FileSelector};
+    let staged = staged!("dist" / "realdebrid");
+    let inner = realdebrid_mock().handler.clone();
+    let mock = MockTransport::new(move |req| {
+        let path = req.url.path().trim_start_matches("/rest/1.0");
+        match (req.method.as_str(), path) {
+            ("GET", "/torrents") => Reply::json(json!([
+                {"id": "TTWO", "hash": HASH_A, "status": "downloaded"},
+                {"id": "TONE", "hash": HASH_B, "status": "downloaded"}
+            ]))
+            .header("X-Total-Count", "2"),
+            // Two selected files and two links: the record cannot prove the file.
+            ("GET", "/torrents/info/TTWO") => Reply::json(json!({
+                "id": "TTWO", "hash": HASH_A, "status": "downloaded",
+                "files": [
+                    {"id": 3, "path": "/The.Matrix.1999/The.Matrix.1999.1080p.mkv", "bytes": 9_000_000_000u64, "selected": 1},
+                    {"id": 2, "path": "/The.Matrix.1999/The.Matrix.1999.2160p.UHD.BluRay.mkv", "bytes": 35_000_000_000u64, "selected": 1}
+                ],
+                "links": ["https://real-debrid.com/d/L1", "https://real-debrid.com/d/L2"]
+            })),
+            ("GET", "/torrents/info/TONE") => Reply::json(json!({
+                "id": "TONE", "hash": HASH_B, "status": "downloaded",
+                "files": [{"id": 1, "path": "/B.Movie.2020/B.Movie.2020.1080p.mkv", "bytes": 4_000_000_000u64, "selected": 1}],
+                "links": ["https://real-debrid.com/d/ACCLINK"]
+            })),
+            ("POST", "/unrestrict/link") if body_str(req).contains("ACCLINK") => {
+                Reply::status(503, r#"{"error":"hoster_unavailable","error_code":19}"#)
+            }
+            ("POST", "/unrestrict/link") => {
+                Reply::status(429, r#"{"error":"too_many_requests","error_code":34}"#).header("Retry-After", "12")
+            }
+            _ => inner(req),
+        }
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    assert!(host.debrid_account_hashes("realdebrid", None).await.result.is_ok());
+    let flow_since = |before: usize| -> Vec<String> {
+        mock.requests()[before..]
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path().trim_start_matches("/rest/1.0")))
+            .collect()
+    };
+
+    let before = mock.requests().len();
+    let worst = host.resolve_debrid_on("realdebrid", HASH_A, &FileSelector::Best(None)).await;
+    assert_eq!(
+        flow_since(before),
+        [
+            "GET /torrents/info/TTWO",
+            "POST /torrents/addMagnet",
+            "GET /torrents/info/TID1",
+            "POST /torrents/selectFiles/TID1",
+            "GET /torrents/info/TID1",
+            "POST /unrestrict/link",
+            "DELETE /torrents/delete/TID1",
+        ],
+        "the cleanup must reach the transport"
+    );
+    assert_eq!((worst.meter.requests, worst.meter.refused, worst.meter.op("cleanup")), (7, 0, 1), "{:?}", worst.meter);
+    // The plugin reports rate-limited(none); the host read the wait itself.
+    assert_eq!(worst.meter.retry_after, Some(Duration::from_secs(12)));
+    assert_eq!(worst.result.unwrap_err(), DebridFailure::RateLimited { retry_after: Some(Duration::from_secs(12)) });
+
+    let before = mock.requests().len();
+    let direct = host.resolve_debrid_on("realdebrid", HASH_B, &FileSelector::Best(None)).await;
+    assert_eq!(flow_since(before), ["GET /torrents/info/TONE", "POST /unrestrict/link"]);
+    let err = direct.result.unwrap_err();
+    assert!(matches!(&err, DebridFailure::Upstream(text) if text.contains("hoster_unavailable")), "{err:?}");
+    assert_eq!(direct.meter.retry_after, None, "a 503 without Retry-After carries no wait");
+    let before = mock.requests().len();
+    let _ = host.resolve_debrid_on("realdebrid", HASH_B, &FileSelector::Best(None)).await;
+    assert_eq!(flow_since(before)[0], "POST /torrents/addMagnet", "the failed ref is forgotten");
 }
 
 #[tokio::test(flavor = "multi_thread")]

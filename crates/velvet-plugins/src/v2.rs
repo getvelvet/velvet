@@ -110,12 +110,19 @@ pub struct CallMeter {
     refused: AtomicU32,
     not_modified: AtomicU32,
     by_op: [AtomicU32; 13],
+    /// Longest `Retry-After` (seconds) on a 429/503 answer; 0 when none.
+    retry_after: AtomicU32,
 }
 
 impl CallMeter {
     fn dispatched(&self, op: usize) {
         self.requests.fetch_add(1, Ordering::Relaxed);
         self.by_op[op].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A v1 request reached the transport (v1 has no op tags).
+    pub(crate) fn dispatched_untagged(&self) {
+        self.dispatched(OP_NAMES.len() - 1);
     }
 
     fn refuse(&self) {
@@ -126,12 +133,23 @@ impl CallMeter {
         self.requests.load(Ordering::Relaxed)
     }
 
+    /// The upstream's own backoff, read host-side from the answers this call
+    /// received, so a guest that reports `rate-limited(none)` still carries
+    /// the wait without parsing headers itself.
+    pub(crate) fn retry_after(&self) -> Option<Duration> {
+        match self.retry_after.load(Ordering::Relaxed) {
+            0 => None,
+            secs => Some(Duration::from_secs(secs as u64)),
+        }
+    }
+
     pub fn snapshot(&self) -> MeterSnapshot {
         MeterSnapshot {
             requests: self.requests.load(Ordering::Relaxed),
             refused: self.refused.load(Ordering::Relaxed),
             not_modified: self.not_modified.load(Ordering::Relaxed),
             by_op: std::array::from_fn(|i| self.by_op[i].load(Ordering::Relaxed)),
+            retry_after: self.retry_after(),
         }
     }
 }
@@ -145,6 +163,8 @@ pub struct MeterSnapshot {
     pub refused: u32,
     pub not_modified: u32,
     pub by_op: [u32; 13],
+    /// Longest `Retry-After` the upstream sent on a 429/503 during the call.
+    pub retry_after: Option<Duration>,
 }
 
 impl MeterSnapshot {
@@ -295,6 +315,11 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
             (name, value)
         })
         .collect();
+    if matches!(resp.status, 429 | 503)
+        && let Some(secs) = policy::retry_after_secs(&headers)
+    {
+        meter.retry_after.fetch_max(secs, Ordering::Relaxed);
+    }
     let etag = policy::response_etag(&headers);
     let last_modified = policy::response_last_modified(&headers);
     let not_modified = conditional && resp.status == 304;
@@ -503,12 +528,17 @@ pub enum DebridFailure {
 }
 
 impl DebridFailure {
-    pub(crate) fn from_wit(error: d2::DebridError, needles: &[Vec<u8>]) -> Self {
+    /// `observed` is the `Retry-After` the host itself read during the call
+    /// ([`CallMeter::retry_after`]); the guest's own figure wins when given.
+    pub(crate) fn from_wit(error: d2::DebridError, needles: &[Vec<u8>], observed: Option<Duration>) -> Self {
         match error {
             d2::DebridError::NotCached => Self::NotCached,
             d2::DebridError::NoMatchingFile => Self::NoMatchingFile,
             d2::DebridError::RateLimited(secs) => Self::RateLimited {
-                retry_after: secs.map(|s| Duration::from_secs(s as u64).clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER)),
+                retry_after: secs
+                    .map(|s| Duration::from_secs(s as u64))
+                    .or(observed)
+                    .map(|d| d.clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER)),
             },
             d2::DebridError::AuthFailed => Self::AuthFailed,
             d2::DebridError::Unsupported => Self::Unsupported,

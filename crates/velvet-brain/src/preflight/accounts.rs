@@ -216,9 +216,13 @@ pub async fn refresh(
                 break;
             }
         };
-        let (page, meter) = plugins.debrid_account_hashes(&provider, cursor.as_deref()).await;
-        permit.settle(meter.requests as f64);
-        match page {
+        let outcome = plugins.debrid_account_hashes(&provider, cursor.as_deref()).await;
+        permit.settle(outcome.meter.requests as f64);
+        if outcome.generation != generation {
+            // Read with rotated credentials: it describes another account.
+            break;
+        }
+        match outcome.result {
             Ok(page) => {
                 if !accounts.publish(&provider, generation, tick.sweep_started, &page, Utc::now()) {
                     break;
