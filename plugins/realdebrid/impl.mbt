@@ -1,11 +1,16 @@
 // Real-Debrid resolver, velvet:provider@0.2.0.
 //   check-cache     GET  /torrents/instantAvailability/<h1>/<h2>...      read-only
-//   inspect         GET  /torrents (the user's own list) -> /torrents/info/{id},
-//                   else instantAvailability variants                    read-only
+//   inspect         GET  /torrents (the user's own list) -> /torrents/info/{id}  read-only
 //   account-hashes  GET  /torrents?page=N&limit=500                      read-only
-//   resolve         POST /torrents/addMagnet -> GET /torrents/info/{id}
+//   resolve         GET  /torrents/info/{account-ref} -> POST /unrestrict/link when the
+//                   user's existing torrent already serves exactly the chosen file;
+//                   otherwise POST /torrents/addMagnet -> GET /torrents/info/{id}
 //                   POST /torrents/selectFiles/{id} -> GET /torrents/info/{id}
 //                   POST /unrestrict/link (DELETE /torrents/delete/{id} on failure)
+// File identity: Real-Debrid file ids enumerate the torrent's files, and
+// `id - 1` has always matched scrapers' 0-based fileIdx; that mapping is only
+// used for heuristic hints. Exact selection goes by the RD file id
+// (provider-file-id), so `file-idx` is reported as `none`.
 // Read-only calls never add a magnet: the host refuses any credentialed
 // request outside Real-Debrid's read-only routes while they run. The
 // "realdebrid" auth slot makes the host add `Authorization: Bearer` for
@@ -95,33 +100,6 @@ fn endpoint_closed(status : UInt, body : Json) -> Bool {
 }
 
 ///|
-fn variant_files(entry : Json) -> Array[@common.TorrentFile] {
-  let files : Array[@common.TorrentFile] = []
-  for v in @common.get_arr(entry, "rd") {
-    match v {
-      Object(m) =>
-        for id, f in m {
-          match @common.parse_u64(id) {
-            Some(n) if n >= 1UL && n <= 1000000UL => {
-              let key = n.to_int()
-              if !files.iter().any(fn(x) { x.key == key }) {
-                files.push({
-                  key,
-                  path: @common.get_str(f, "filename").unwrap_or(""),
-                  size: @common.get_u64(f, "filesize").unwrap_or(0),
-                })
-              }
-            }
-            _ => ()
-          }
-        }
-      _ => ()
-    }
-  }
-  files
-}
-
-///|
 fn variant_cached(entry : Json) -> Bool {
   for v in @common.get_arr(entry, "rd") {
     match v {
@@ -141,10 +119,11 @@ fn availability_entry(body : Json, hash : String) -> Json? {
 }
 
 ///|
-/// A present entry is a definitive answer; an absent one proves nothing.
+/// Only a positive answer is trusted: instantAvailability is no longer part
+/// of Real-Debrid's public API, so an empty or missing entry proves nothing.
 fn availability(body : Json, hash : String) -> CacheState {
   match availability_entry(body, hash) {
-    Some(e) => if variant_cached(e) { READY } else { UNAVAILABLE }
+    Some(e) => if variant_cached(e) { READY } else { UNKNOWN }
     None => UNKNOWN
   }
 }
@@ -202,8 +181,15 @@ fn state_of(status : String) -> CacheState {
 
 ///|
 fn is_btih(h : String) -> Bool {
-  h.length() == 40 &&
-  h.iter().all(fn(c) { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') })
+  if h.length() != 40 {
+    return false
+  }
+  for c in h {
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+      return false
+    }
+  }
+  true
 }
 
 ///|
@@ -220,6 +206,14 @@ fn torrent_files(info : Json) -> Array[@common.TorrentFile] {
 }
 
 ///|
+fn lower_str(j : Json, key : String) -> String? {
+  match @common.get_str(j, key) {
+    Some(v) => Some(v.to_lower())
+    None => None
+  }
+}
+
+///|
 fn strip_slash(p : String) -> String {
   match p.strip_prefix("/") {
     Some(rest) => rest.to_string()
@@ -228,16 +222,19 @@ fn strip_slash(p : String) -> String {
 }
 
 ///|
-/// Real-Debrid file ids are 1-based in torrent order; Stremio `fileIdx` is 0-based.
+/// Real-Debrid cannot prove torrent order, so the 0-based index stays unset;
+/// the RD file id is the exact handle.
 fn inventory(files : Array[@common.TorrentFile]) -> Array[InventoryFile] {
-  files.map(fn(f) {
-    {
-      file_idx: (f.key - 1).reinterpret_as_uint(),
+  let out : Array[InventoryFile] = []
+  for f in files {
+    out.push({
+      file_idx: None,
       file_path: strip_slash(f.path),
       byte_length: f.size,
       provider_file_id: Some(f.key.to_string()),
-    }
-  })
+    })
+  }
+  out
 }
 
 ///|
@@ -277,13 +274,13 @@ pub fn inspect(info_hash : String) -> Result[TorrentInventory, DebridError] {
     match torrent_page(page, INVENTORY) {
       Ok((items, more)) => {
         for t in items {
-          if @common.get_str(t, "hash").map(fn(h) { h.to_lower() }) == Some(hash) {
+          if lower_str(t, "hash") == Some(hash) {
             match @common.get_str(t, "id") {
               Some(id) =>
                 match rd(GET, "/torrents/info/" + @common.url_encode(id), INVENTORY) {
                   Ok(info) => {
                     let state = state_of(@common.get_str(info, "status").unwrap_or(""))
-                    return Ok({ cache: state, files: inventory(torrent_files(info)) })
+                    return Ok({ cache: state, files: inventory(torrent_files(info)), complete: true })
                   }
                   Err(AuthFailed) => return Err(AuthFailed)
                   Err(RateLimited(s)) => return Err(RateLimited(s))
@@ -303,32 +300,9 @@ pub fn inspect(info_hash : String) -> Result[TorrentInventory, DebridError] {
     }
     page = page + 1
   }
-  // 2) Instant availability variants, where the endpoint still answers.
-  let url = api + "/torrents/instantAvailability/" + @common.url_encode(hash)
-  match @common.fetch_reply(GET, url, op=INVENTORY, slot=Some("realdebrid"), timeout_ms=3000) {
-    Ok(r) =>
-      if failed(r) {
-        match classify(r.status, r.body) {
-          AuthFailed => Err(AuthFailed)
-          RateLimited(s) => Err(RateLimited(s))
-          _ => Ok({ cache: UNKNOWN, files: [] })
-        }
-      } else {
-        match availability_entry(r.body, hash) {
-          Some(e) => {
-            let files = variant_files(e)
-            if files.is_empty() {
-              Ok({ cache: UNAVAILABLE, files: [] })
-            } else {
-              files.sort_by_key(fn(f) { f.key })
-              Ok({ cache: READY, files: inventory(files) })
-            }
-          }
-          None => Ok({ cache: UNKNOWN, files: [] })
-        }
-      }
-    Err(_) => Ok({ cache: UNKNOWN, files: [] })
-  }
+  // Not in the account: no read-only source of the file list remains
+  // (instantAvailability is gone from Real-Debrid's public API).
+  Ok({ cache: UNKNOWN, files: [], complete: false })
 }
 
 ///|
@@ -351,7 +325,11 @@ pub fn account_hashes(cursor : String?) -> Result[HashPage, DebridError] {
       Some(h) => {
         let h = h.to_lower()
         if is_btih(h) {
-          hashes.push({ info_hash: h, state: state_of(@common.get_str(t, "status").unwrap_or("")) })
+          hashes.push({
+            info_hash: h,
+            state: state_of(@common.get_str(t, "status").unwrap_or("")),
+            account_ref: @common.get_str(t, "id"),
+          })
         }
       }
       None => ()
@@ -392,11 +370,29 @@ fn choose(
   selector : FileSelector,
 ) -> Result[@common.TorrentFile, DebridError] {
   let found = match selector {
-    FileIdx(i) => {
-      let key = i.reinterpret_as_int() + 1
-      files.iter().find_first(fn(f) { f.key == key })
+    Exact({ file_idx: Some(_), .. }) => return Err(Unsupported)
+    // RD file ids are scoped to one torrent record, and resolve may select
+    // on a new one: the in-torrent path must confirm the file.
+    Exact({ file_path: None, .. }) => return Err(Unsupported)
+    Exact({ provider_file_id: Some(id), file_path, byte_length, .. }) => {
+      let mut hit : @common.TorrentFile? = None
+      for f in files {
+        let size_ok = match byte_length {
+          Some(len) => f.size == len
+          None => true
+        }
+        let path_ok = match file_path {
+          Some(p) => strip_slash(f.path) == strip_slash(p)
+          None => true
+        }
+        if f.key.to_string() == id && size_ok && path_ok && @common.is_video(f.path) {
+          hit = Some(f)
+          break
+        }
+      }
+      hit
     }
-    ProviderFileId(id) => files.iter().find_first(fn(f) { f.key.to_string() == id })
+    Exact(_) => None
     Episode(h) => @common.select_file(files, plus_one(h.file_idx_hint), h.season, Some(h.episode))
     Best(hint) => @common.select_file(files, plus_one(hint), None, None)
   }
@@ -407,7 +403,20 @@ fn choose(
 }
 
 ///|
-pub fn resolve(info_hash : String, selector : FileSelector) -> Result[ResolvedFile, DebridError] {
+pub fn resolve(
+  info_hash : String,
+  selector : FileSelector,
+  account_ref : String?,
+) -> Result[ResolvedFile, DebridError] {
+  match account_ref {
+    Some(r) =>
+      match from_account(r, info_hash, selector) {
+        Ok(Some(file)) => return Ok(file)
+        Ok(None) => ()
+        Err(e) => return Err(e)
+      }
+    None => ()
+  }
   let magnet = "magnet:?xt=urn:btih:" + info_hash.to_lower()
   let added = match rd(POST, "/torrents/addMagnet", RESOLVE, form=[("magnet", magnet)]) {
     Ok(j) => j
@@ -422,6 +431,85 @@ pub fn resolve(info_hash : String, selector : FileSelector) -> Result[ResolvedFi
     discard(id)
   }
   result
+}
+
+///|
+/// Serve the play from the user's existing torrent when it provably holds
+/// exactly the chosen file: the same hash, downloaded, one selected file
+/// which is the chosen one, and one link. Anything else returns `None` and
+/// the add flow runs instead.
+fn from_account(
+  account_ref : String,
+  info_hash : String,
+  selector : FileSelector,
+) -> Result[ResolvedFile?, DebridError] {
+  let info = match rd(GET, "/torrents/info/" + @common.url_encode(account_ref), RESOLVE) {
+    Ok(j) => j
+    Err(AuthFailed) => return Err(AuthFailed)
+    Err(RateLimited(s)) => return Err(RateLimited(s))
+    Err(_) => return Ok(None)
+  }
+  if lower_str(info, "hash") != Some(info_hash.to_lower()) ||
+    @common.get_str(info, "status") != Some("downloaded") {
+    return Ok(None)
+  }
+  let files = torrent_files(info)
+  let mut selected : Json? = None
+  let mut picked = 0
+  for f in @common.get_arr(info, "files") {
+    if @common.get_num(f, "selected") == Some(1.0) {
+      selected = Some(f)
+      picked = picked + 1
+    }
+  }
+  let links = @common.get_arr(info, "links")
+  let selected = match selected {
+    Some(f) if picked == 1 && links.length() == 1 => f
+    _ => return Ok(None)
+  }
+  let chosen = match choose(files, selector) {
+    Ok(f) => f
+    Err(Unsupported) => return Err(Unsupported)
+    Err(_) => return Ok(None)
+  }
+  match @common.get_num(selected, "id") {
+    Some(n) if n.to_int() == chosen.key => ()
+    _ => return Ok(None)
+  }
+  let link = match @common.as_str(links[0]) {
+    Some(l) => l
+    None => return Ok(None)
+  }
+  match unrestrict(link, chosen) {
+    Ok(file) => Ok(Some(file))
+    Err(AuthFailed) => Err(AuthFailed)
+    Err(RateLimited(s)) => Err(RateLimited(s))
+    Err(_) => Ok(None)
+  }
+}
+
+///|
+fn unrestrict(link : String, chosen : @common.TorrentFile) -> Result[ResolvedFile, DebridError] {
+  let un = match rd(POST, "/unrestrict/link", UNRESTRICT, form=[("link", link)]) {
+    Ok(j) => j
+    Err(e) => return Err(e)
+  }
+  let direct = match @common.get_str(un, "download") {
+    Some(d) => d
+    None => return Err(Upstream("real-debrid: unrestrict returned no download url"))
+  }
+  Ok({
+    direct_url: direct,
+    file: {
+      file_idx: None,
+      provider_file_id: Some(chosen.key.to_string()),
+      file_path: Some(strip_slash(chosen.path)),
+      filename: @common.get_str(un, "filename").unwrap_or(@common.basename(chosen.path)),
+      byte_length: @common.get_u64(un, "filesize").unwrap_or(chosen.size),
+    },
+    expires_at_epoch: None,
+    headers: [],
+  })
 }
 
 ///|
@@ -451,25 +539,7 @@ fn resolve_added(id : String, selector : FileSelector) -> Result[ResolvedFile, D
     (Some("downloaded"), Some(l)) => l
     _ => return Err(NotCached)
   }
-  let un = match rd(POST, "/unrestrict/link", UNRESTRICT, form=[("link", link)]) {
-    Ok(j) => j
-    Err(e) => return Err(e)
-  }
-  let direct = match @common.get_str(un, "download") {
-    Some(d) => d
-    None => return Err(Upstream("real-debrid: unrestrict returned no download url"))
-  }
-  Ok({
-    direct_url: direct,
-    file: {
-      file_idx: (chosen.key - 1).reinterpret_as_uint(),
-      provider_file_id: Some(chosen.key.to_string()),
-      filename: @common.get_str(un, "filename").unwrap_or(@common.basename(chosen.path)),
-      byte_length: @common.get_u64(un, "filesize").unwrap_or(chosen.size),
-    },
-    expires_at_epoch: None,
-    headers: [],
-  })
+  unrestrict(link, chosen)
 }
 
 ///|
@@ -478,8 +548,8 @@ test "cache answers are typed: present entries are definitive, absent ones unkno
     "{\"aaaa\":{\"rd\":[{\"1\":{\"filename\":\"a.mkv\",\"filesize\":10}}]},\"bbbb\":[],\"cccc\":{\"rd\":[]}}",
   ).unwrap()
   assert_true(availability(body, "AAAA") is READY)
-  assert_true(availability(body, "bbbb") is UNAVAILABLE)
-  assert_true(availability(body, "cccc") is UNAVAILABLE)
+  assert_true(availability(body, "bbbb") is UNKNOWN)
+  assert_true(availability(body, "cccc") is UNKNOWN)
   assert_true(availability(body, "dddd") is UNKNOWN)
 }
 
@@ -500,16 +570,34 @@ test "exact selectors never fall back to heuristics" {
     { key: 1, path: "/Show.S01E01.mkv", size: 100 },
     { key: 2, path: "/Show.S01E02.mkv", size: 200 },
   ]
-  assert_true(choose(files, FileIdx(1U)) is Ok({ key: 2, .. }))
-  assert_true(choose(files, FileIdx(5U)) is Err(NoMatchingFile))
-  assert_true(choose(files, ProviderFileId("1")) is Ok({ key: 1, .. }))
-  assert_true(choose(files, ProviderFileId("9")) is Err(NoMatchingFile))
+  let exact = fn(idx : UInt?, id : String?, len : UInt64?) {
+    Exact({ file_idx: idx, provider_file_id: id, file_path: None, byte_length: len })
+  }
+  assert_true(choose(files, exact(Some(1U), None, None)) is Err(Unsupported))
+  // A bare RD file id cannot be trusted on another torrent record.
+  assert_true(choose(files, exact(None, Some("1"), None)) is Err(Unsupported))
+  assert_true(
+    choose(files, Exact({ file_idx: None, provider_file_id: Some("1"), file_path: Some("Show.S01E01.mkv"), byte_length: None })) is
+    Ok({ key: 1, .. }),
+  )
+  assert_true(
+    choose(files, Exact({ file_idx: None, provider_file_id: Some("1"), file_path: Some("Other.mkv"), byte_length: None })) is
+    Err(NoMatchingFile),
+  )
+  // A size alone cannot tell two equally sized files apart.
+  assert_true(choose(files, exact(None, Some("1"), Some(100UL))) is Err(Unsupported))
+  let with_path = fn(id : String, path : String, len : UInt64?) {
+    Exact({ file_idx: None, provider_file_id: Some(id), file_path: Some(path), byte_length: len })
+  }
+  assert_true(choose(files, with_path("2", "/Show.S01E02.mkv", Some(200UL))) is Ok({ key: 2, .. }))
+  assert_true(choose(files, with_path("2", "Show.S01E02.mkv", Some(201UL))) is Err(NoMatchingFile))
+  assert_true(choose(files, with_path("9", "Show.S01E02.mkv", None)) is Err(NoMatchingFile))
   assert_true(
     choose(files, Episode({ season: Some(1U), episode: 1U, file_idx_hint: Some(1U) })) is Ok({ key: 1, .. }),
   )
   assert_true(choose(files, Best(None)) is Ok({ key: 2, .. }))
   let inv = inventory(files)
-  assert_true(inv[0].file_idx == 0U && inv[0].file_path == "Show.S01E01.mkv")
+  assert_true(inv[0].file_idx is None && inv[0].file_path == "Show.S01E01.mkv")
   assert_true(inv[1].provider_file_id == Some("2"))
 }
 

@@ -120,8 +120,8 @@ pub trait HttpTransport: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
-    /// The same client configuration with redirects disabled
-    /// ([`HttpTransport::send_no_redirect`]).
+    /// The same client configuration with redirects and automatic retries
+    /// disabled ([`HttpTransport::send_no_redirect`]).
     no_redirect: reqwest::Client,
 }
 
@@ -144,7 +144,13 @@ impl ReqwestTransport {
                 if allowed { attempt.follow() } else { attempt.stop() }
             }))
             .build()?;
-        let no_redirect = builder().redirect(reqwest::redirect::Policy::none()).build()?;
+        // One admitted dispatch is exactly one network attempt: no redirect
+        // hops and no automatic protocol-NACK retries, so a prepaid request
+        // allowance is a transport invariant.
+        let no_redirect = builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
         Ok(Self { client, no_redirect })
     }
 }
@@ -176,7 +182,13 @@ impl ReqwestTransport {
                 if allowed { attempt.follow() } else { attempt.stop() }
             }))
             .build()?;
-        let no_redirect = builder().redirect(reqwest::redirect::Policy::none()).build()?;
+        // One admitted dispatch is exactly one network attempt: no redirect
+        // hops and no automatic protocol-NACK retries, so a prepaid request
+        // allowance is a transport invariant.
+        let no_redirect = builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
         Ok(Self { client, no_redirect })
     }
 }

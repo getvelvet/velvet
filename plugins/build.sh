@@ -54,9 +54,8 @@ PLUGINS=(
   "torrentio:torrentio:scraper-plugin:$DIST:prod:v1"
   "comet:comet:scraper-plugin:$DIST:prod:v1"
   "torz:torz:scraper-plugin:$DIST:prod:v1"
-  # TRANSITIONAL: v2 debrid builds land with their sources (Foundation 3B).
-  "premiumize:premiumize/v1:debrid-plugin:$DIST:prod:v1"
-  "realdebrid:realdebrid/v1:debrid-plugin:$DIST:prod:v1"
+  "premiumize:premiumize:debrid-plugin:$DIST:prod:v2"
+  "realdebrid:realdebrid:debrid-plugin:$DIST:prod:v2"
   # Hostile sandbox probe used only by crates/velvet-plugins tests.
   "sandbox-probe:fixtures/sandbox-probe:scraper-plugin:$TEST_DIST:fixture:v1"
   # CPU-spinning scraper used to prove epoch preemption + scrape timeouts.
@@ -64,14 +63,22 @@ PLUGINS=(
   # The frozen v1 debrid builds: prove 0.1.0 debrid components keep working.
   "realdebrid-v1:realdebrid/v1:debrid-plugin:$TEST_DIST:fixture:v1"
   "premiumize-v1:premiumize/v1:debrid-plugin:$TEST_DIST:fixture:v1"
+  # Deterministic v2 fixtures: v2 scrape keys and coordinates, and a debrid
+  # guest that tries to mutate the account in read-only calls.
+  "scraper-v2:fixtures/scraper-v2:scraper-plugin:$TEST_DIST:fixture:v2"
+  "debrid-v2-probe:fixtures/debrid-v2-probe:debrid-plugin:$TEST_DIST:fixture:v2"
 )
 
 # Component size budgets in bytes (VELVET_WASM_BUDGET_<NAME> overrides).
-# realdebrid: the 110,785 B v1 baseline + 10%.
+# Measured for Foundation 3B (docs/WIT-V2-AND-LENSES.md, "Measurements"):
+# the v2 ABI with v1-equivalent features stays within ~10% of the v1
+# baselines (RD 110,785 B, PM 107,631 B); Real-Debrid's typed account
+# hashes, inspect and account-ref fast path add ~10 KB on top, so its
+# budget is that measured size plus ~1% headroom.
 default_budget() {
   case "$1" in
-    realdebrid) echo 121863 ;;
-    premiumize) echo 121863 ;;
+    realdebrid) echo 133000 ;;
+    premiumize) echo 120500 ;;
     *) echo 262144 ;;
   esac
 }

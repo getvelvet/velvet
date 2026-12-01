@@ -21,6 +21,7 @@ mod bindings;
 mod policy;
 mod target;
 mod transport;
+mod v2;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -50,8 +51,15 @@ pub use addons::{
     normalize_addon_url, sanitize_label, valid_addon_id,
 };
 use bindings::{catalog, debrid, scraper, wit_http, wit_types};
+use bindings::v2 as b2;
 pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
 pub use target::{AnimeIds, ScrapeTarget};
+pub use v2::{
+    Abi, AccountHash, CacheAnswer, DebridCaps, DebridFailure, FileSelector, HashPage, InventoryFile,
+    MAX_ACCOUNT_HASHES_PER_PAGE, MAX_INVENTORY_FILES, MeterSnapshot, OP_NAMES, SelectedFile, TorrentInventory,
+    canonical_info_hash,
+};
+use v2::{CallContext, CallMode};
 pub use transport::{
     ADDON_POLICY_REFUSAL, HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, OutboundResponse, ReqwestTransport,
 };
@@ -61,11 +69,21 @@ pub const SCRAPE_TIMEOUT: Duration = Duration::from_secs(3);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Budget for a v2 `inspect` or one `account-hashes` page.
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Prepaid upstream requests for one v2 `inspect` call.
+pub const INSPECT_ALLOWANCE: u32 = 4;
+/// Prepaid upstream requests for one v2 `account-hashes` page.
+pub const ACCOUNT_PAGE_ALLOWANCE: u32 = 1;
+/// v1 debrid resolves keep today's charge.
+pub const V1_RESOLVE_ALLOWANCE: u32 = 5;
+/// Account refs kept for the account-ref resolve fast path.
+const MAX_ACCOUNT_REFS: usize = 16_384;
 const META_TIMEOUT: Duration = Duration::from_secs(2);
-const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_FETCHES_PER_CALL: u32 = 64;
-const MAX_REQUEST_BODY: usize = 1024 * 1024;
+pub(crate) const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const MAX_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const MAX_FETCHES_PER_CALL: u32 = 64;
+pub(crate) const MAX_REQUEST_BODY: usize = 1024 * 1024;
 const MAX_PLUGIN_MEMORY: usize = 128 * 1024 * 1024;
 /// Largest `.component.wasm` file the host will compile.
 pub const MAX_PLUGIN_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -128,6 +146,9 @@ pub struct LoadedPluginInfo {
     pub version: String,
     pub roles: Vec<String>,
     pub path: PathBuf,
+    /// Provider ABI the component implements: `0.1` or `0.2`.
+    #[serde(default)]
+    pub abi: String,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +157,14 @@ pub struct ResolvedPlayback {
     pub filename: Option<String>,
     pub size_bytes: Option<u64>,
     pub headers: Vec<(String, String)>,
+    /// The file a v2 provider says it served (`None` from v1 providers).
+    pub selected: Option<SelectedFile>,
+    /// When the direct URL stops working (Unix seconds), when known.
+    pub expires_at_epoch: Option<u64>,
+    /// The play may have been served from a torrent already in the user's
+    /// account (an account-ref resolve): its success says nothing about the
+    /// provider's shared cache, so it must not be recorded as cache truth.
+    pub account_scoped: bool,
 }
 
 /// Per-provider debrid cache answers for one batch of hashes.
@@ -145,9 +174,11 @@ pub struct DebridCacheCheck {
     pub hashes: Vec<String>,
     /// Normalized hash -> the caller's original spelling.
     pub originals: HashMap<String, String>,
-    /// `(provider id, answer)` in plugin load order. An `Ok` holds one flag per
-    /// hash; an `Err` is a failed or malformed check, never "not cached".
-    pub outcomes: Vec<(String, Result<Vec<bool>, String>)>,
+    /// `(provider id, answer)` in plugin load order. An `Ok` holds one answer
+    /// per hash; an `Err` is a failed or malformed check, never "not cached".
+    pub outcomes: Vec<(String, Result<Vec<CacheAnswer>, DebridFailure>)>,
+    /// `(provider id, upstream requests)` for each provider asked.
+    pub meters: Vec<(String, MeterSnapshot)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -158,6 +189,11 @@ struct HostContext {
     secrets: SecretConfig,
     transport: Arc<dyn HttpTransport>,
     redactions: Vec<Vec<u8>>,
+    /// Raw secret values matched through escapes in v2 responses.
+    secret_values: Vec<Vec<u8>>,
+    /// Bumped on every credential change; captured with `secrets` so a call
+    /// always sees one consistent pair.
+    generation: u64,
 }
 
 /// Transports for custom addons, one per [`NetworkScope`].
@@ -194,6 +230,8 @@ struct PluginState {
     ctx: Arc<HostContext>,
     limits: StoreLimits,
     fetches: u32,
+    /// ABI, network mode, prepaid allowance and meter of this call.
+    call: CallContext,
 }
 
 impl wit_http::Host for PluginState {
@@ -261,15 +299,32 @@ enum PluginKind {
     Catalog(catalog::CatalogPluginPre<PluginState>),
     Scraper(scraper::ScraperPluginPre<PluginState>),
     Debrid(debrid::DebridPluginPre<PluginState>),
+    ScraperV2(b2::scraper::ScraperPluginPre<PluginState>, Arc<Vec<b2::wit_scraper::KeyKind>>),
+    DebridV2(b2::debrid::DebridPluginPre<PluginState>, DebridCaps),
 }
 
 impl PluginKind {
     fn world_roles(&self) -> &'static [&'static str] {
         match self {
             PluginKind::Catalog(_) => policy::CATALOG_ROLES,
-            PluginKind::Scraper(_) => &["scraper"],
-            PluginKind::Debrid(_) => policy::DEBRID_ROLES,
+            PluginKind::Scraper(_) | PluginKind::ScraperV2(..) => &["scraper"],
+            PluginKind::Debrid(_) | PluginKind::DebridV2(..) => policy::DEBRID_ROLES,
         }
+    }
+
+    fn abi(&self) -> Abi {
+        match self {
+            PluginKind::Catalog(_) | PluginKind::Scraper(_) | PluginKind::Debrid(_) => Abi::V1,
+            PluginKind::ScraperV2(..) | PluginKind::DebridV2(..) => Abi::V2,
+        }
+    }
+
+    fn is_scraper(&self) -> bool {
+        matches!(self, PluginKind::Scraper(_) | PluginKind::ScraperV2(..))
+    }
+
+    fn is_debrid(&self) -> bool {
+        matches!(self, PluginKind::Debrid(_) | PluginKind::DebridV2(..))
     }
 }
 
@@ -278,6 +333,17 @@ struct LoadedPlugin {
     roles: Arc<Vec<String>>,
     allowed_hosts: Arc<Vec<String>>,
     kind: PluginKind,
+}
+
+impl LoadedPlugin {
+    /// The network contract for a call to this plugin: v1 plugins always run
+    /// under the frozen v1 rules; v2 plugins under `mode` and `allowance`.
+    fn call(&self, mode: CallMode, allowance: Option<u32>) -> CallContext {
+        match self.kind.abi() {
+            Abi::V1 => CallContext::v1(),
+            Abi::V2 => CallContext::v2(mode, allowance),
+        }
+    }
 }
 
 /// Credential-dependent plugin routing, swapped atomically with secrets.
@@ -318,6 +384,54 @@ struct Inner {
     /// Base URLs of addons whose links turned out to stream through their
     /// own proxy: their links are skipped instead of offered.
     proxy_addons: Arc<Mutex<HashSet<String>>>,
+    /// Credential generation (see [`HostContext::generation`]).
+    generation: std::sync::atomic::AtomicU64,
+    /// `(provider, info hash) -> (account ref, generation)` from v2
+    /// `account-hashes`, handed back to `resolve`.
+    account_refs: Mutex<AccountRefs>,
+}
+
+/// Bounded map of account refs (oldest evicted first).
+#[derive(Default)]
+struct AccountRefs {
+    map: HashMap<(String, String), (String, u64)>,
+    order: std::collections::VecDeque<(String, String)>,
+}
+
+impl AccountRefs {
+    fn insert(&mut self, provider: &str, hash: &str, account_ref: String, generation: u64) {
+        let key = (provider.to_string(), hash.to_string());
+        if self.map.insert(key.clone(), (account_ref, generation)).is_none() {
+            self.order.push_back(key);
+        }
+        while self.map.len() > MAX_ACCOUNT_REFS {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.map.remove(&old);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn get(&self, provider: &str, hash: &str, generation: u64) -> Option<String> {
+        self.map
+            .get(&(provider.to_string(), hash.to_string()))
+            .filter(|(_, g)| *g == generation)
+            .map(|(r, _)| r.clone())
+    }
+
+    fn remove(&mut self, provider: &str, hash: &str) {
+        let key = (provider.to_string(), hash.to_string());
+        if self.map.remove(&key).is_some() {
+            self.order.retain(|k| k != &key);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
 }
 
 impl Drop for Inner {
@@ -411,7 +525,14 @@ impl Drop for ActiveCall {
 }
 
 impl Inner {
-    fn store(&self, plugin_id: &str, roles: Arc<Vec<String>>, allowed_hosts: Arc<Vec<String>>) -> Store<PluginState> {
+    fn store(
+        &self,
+        plugin_id: &str,
+        roles: Arc<Vec<String>>,
+        allowed_hosts: Arc<Vec<String>>,
+        call: CallContext,
+    ) -> Store<PluginState> {
+        let abi = call.abi;
         let state = PluginState {
             plugin_id: plugin_id.to_string(),
             roles,
@@ -419,9 +540,16 @@ impl Inner {
             ctx: self.context(),
             limits: plugin_store_limits(),
             fetches: 0,
+            call,
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
+        // v2 lifts (import arguments and export results) are charged against
+        // a per-call allowance before the host allocates; v1 keeps Wasmtime's
+        // default so no existing v1 call changes behaviour.
+        if abi == Abi::V2 {
+            store.set_hostcall_fuel(v2::V2_LIFT_ALLOWANCE);
+        }
         // Yield back to the executor on every epoch tick so tokio timeouts
         // can cancel CPU-bound guests.
         store.set_epoch_deadline(1);
@@ -430,7 +558,11 @@ impl Inner {
     }
 
     fn plugin_store(&self, plugin: &LoadedPlugin) -> Store<PluginState> {
-        self.store(&plugin.info.id, plugin.roles.clone(), plugin.allowed_hosts.clone())
+        self.plugin_store_with(plugin, CallMode::Standard, None)
+    }
+
+    fn plugin_store_with(&self, plugin: &LoadedPlugin, mode: CallMode, allowance: Option<u32>) -> Store<PluginState> {
+        self.store(&plugin.info.id, plugin.roles.clone(), plugin.allowed_hosts.clone(), plugin.call(mode, allowance))
     }
 
     fn context(&self) -> Arc<HostContext> {
@@ -457,7 +589,7 @@ impl Inner {
         let debrids: Vec<_> = self
             .plugins
             .iter()
-            .filter(|p| matches!(p.kind, PluginKind::Debrid(_)) && slot_configured(&p.info.id, secrets))
+            .filter(|p| p.kind.is_debrid() && slot_configured(&p.info.id, secrets))
             .cloned()
             .collect();
         let plugin_ids: HashSet<String> = self.plugins.iter().map(|p| p.info.id.clone()).collect();
@@ -528,12 +660,26 @@ impl PluginHost {
             .retain(|base| routes.addons.iter().any(|a| a.url.secret_str() == base));
         let mut ctx = self.inner.ctx.write().unwrap();
         let transport = ctx.transport.clone();
+        let generation = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let secret_values = policy::secret_values(&secrets);
         *ctx = Arc::new(HostContext {
             secrets,
             transport,
             redactions,
+            secret_values,
+            generation,
         });
         *self.inner.routes.write().unwrap() = routes;
+        drop(ctx);
+        // Refs belong to the old credentials.
+        self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Bumped on every credential change. Anything derived from provider
+    /// answers (an account snapshot) is only valid for the generation it was
+    /// observed under.
+    pub fn credential_generation(&self) -> u64 {
+        self.inner.context().generation
     }
 
     pub fn secrets_snapshot(&self) -> SecretConfig {
@@ -591,17 +737,26 @@ impl PluginHost {
         let ticker = EpochTicker::spawn(engine.clone())?;
 
         let redactions = policy::redaction_needles(&secrets);
+        let secret_values = policy::secret_values(&secrets);
         let ctx = Arc::new(RwLock::new(Arc::new(HostContext {
             secrets,
             transport,
             redactions,
+            secret_values,
+            generation: 0,
         })));
 
+        // One linker hosts both ABIs: `velvet:provider/http@0.1.0` and
+        // `@0.2.0` are distinct instance names, each registered once.
         let mut linker: Linker<PluginState> = Linker::new(&engine);
         wit_http::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
             .map_err(|e| anyhow!("link http: {e:#}"))?;
         wit_types::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
             .map_err(|e| anyhow!("link types: {e:#}"))?;
+        b2::wit_http::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
+            .map_err(|e| anyhow!("link http@0.2: {e:#}"))?;
+        b2::wit_types::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
+            .map_err(|e| anyhow!("link types@0.2: {e:#}"))?;
 
         let mut inner = Inner {
             engine: engine.clone(),
@@ -619,6 +774,8 @@ impl PluginHost {
             )),
             playback_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PLAYBACK_RESOLVES)),
             proxy_addons: Arc::default(),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            account_refs: Mutex::default(),
         };
 
         let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
@@ -670,7 +827,7 @@ impl PluginHost {
         }
         compiled.sort_by_key(|(idx, _, _)| *idx);
 
-        let mut seen_ids = HashSet::new();
+        let mut loaded: Vec<LoadedPlugin> = Vec::new();
         let mut live_artifacts = HashSet::new();
         let mut compiled_fresh = false;
         for (_, path, component) in compiled {
@@ -686,16 +843,21 @@ impl PluginHost {
                 }
             };
             match inner.instantiate_plugin(&linker, &component, &path).await {
-                Ok(plugin) => {
-                    if !seen_ids.insert(plugin.info.id.clone()) {
-                        tracing::warn!(id = %plugin.info.id, path = %path.display(), "duplicate plugin id; skipping");
-                        continue;
-                    }
-                    tracing::info!(id = %plugin.info.id, roles = ?plugin.roles, hosts = ?plugin.allowed_hosts, "loaded plugin");
-                    inner.plugins.push(Arc::new(plugin));
-                }
+                Ok(plugin) => loaded.push(plugin),
                 Err(e) => tracing::warn!(path = %path.display(), error = %e, "failed to load plugin; skipping"),
             }
+        }
+        // Only components that finished initialization compete for an id:
+        // the highest ABI wins, then the first by sorted path.
+        for plugin in select_unique_ids(loaded) {
+            tracing::info!(
+                id = %plugin.info.id,
+                abi = plugin.kind.abi().as_str(),
+                roles = ?plugin.roles,
+                hosts = ?plugin.allowed_hosts,
+                "loaded plugin"
+            );
+            inner.plugins.push(Arc::new(plugin));
         }
         if let Some(cache_dir) = &cache_dir {
             prune_cache_dir(cache_dir, &live_artifacts);
@@ -706,7 +868,7 @@ impl PluginHost {
             release_freed_heap();
         }
 
-        inner.scrapers = inner.plugins.iter().filter(|p| matches!(p.kind, PluginKind::Scraper(_))).cloned().collect();
+        inner.scrapers = inner.plugins.iter().filter(|p| p.kind.is_scraper()).cloned().collect();
         let routes = inner.compute_routes(&inner.context().secrets);
         inner.routes = RwLock::new(Arc::new(routes));
         Ok(Self { inner: Arc::new(inner) })
@@ -768,13 +930,16 @@ impl PluginHost {
     }
 
     /// Run `call` across `plugins` concurrently with per-plugin `timeout` and
-    /// return `(plugin_id, elapsed_ms, result)` sorted in plugin load order.
+    /// return one [`FanOut`] per plugin, sorted in plugin load order. v2
+    /// plugins run under `mode` and `allowance`; v1 plugins under the frozen
+    /// v1 rules.
     async fn fan_out<T, F, Fut>(
         &self,
         plugins: &[Arc<LoadedPlugin>],
         timeout: Duration,
+        (mode, allowance): (CallMode, Option<u32>),
         call: F,
-    ) -> Vec<(String, u64, Result<T, String>)>
+    ) -> Vec<FanOut<T>>
     where
         T: Send + 'static,
         F: Fn(Arc<LoadedPlugin>, Store<PluginState>) -> Fut + Send + Sync + Clone + 'static,
@@ -786,29 +951,30 @@ impl PluginHost {
             let call = call.clone();
             set.spawn(async move {
                 let started = std::time::Instant::now();
-                let store = inner.plugin_store(&plugin);
+                let store = inner.plugin_store_with(&plugin, mode, allowance);
+                let meter = store.data().call.meter.clone();
                 let id = plugin.info.id.clone();
-                let res = with_timeout(&inner, &id, timeout, call(plugin, store)).await;
-                (order, id, started.elapsed().as_millis() as u64, res)
+                let result = with_timeout(&inner, &id, timeout, call(plugin, store)).await;
+                (order, FanOut { id, elapsed_ms: started.elapsed().as_millis() as u64, result, meter: meter.snapshot() })
             });
         }
         let mut outcomes = Vec::new();
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok((order, id, elapsed_ms, res)) => outcomes.push((order, id, elapsed_ms, res)),
+                Ok(outcome) => outcomes.push(outcome),
                 Err(e) => outcomes.push((
                     usize::MAX,
-                    "<task>".into(),
-                    0,
-                    Err(format!("plugin task failed: {e}")),
+                    FanOut {
+                        id: "<task>".into(),
+                        elapsed_ms: 0,
+                        result: Err(format!("plugin task failed: {e}")),
+                        meter: MeterSnapshot::default(),
+                    },
                 )),
             }
         }
-        outcomes.sort_by_key(|(order, _, _, _)| *order);
-        outcomes
-            .into_iter()
-            .map(|(_, id, elapsed_ms, res)| (id, elapsed_ms, res))
-            .collect()
+        outcomes.sort_by_key(|(order, _)| *order);
+        outcomes.into_iter().map(|(_, outcome)| outcome).collect()
     }
 
     /// Search every configured catalog plugin in parallel; TMDb results first,
@@ -821,7 +987,7 @@ impl PluginHost {
         let wit_kind = kind.map(media_kind_to_wit);
         let query = Arc::<str>::from(query);
         let outcomes = self
-            .fan_out(&catalogs, CATALOG_TIMEOUT, move |plugin, mut store| {
+            .fan_out(&catalogs, CATALOG_TIMEOUT, (CallMode::Standard, None), move |plugin, mut store| {
                 let query = query.clone();
                 async move {
                     let PluginKind::Catalog(pre) = &plugin.kind else { unreachable!() };
@@ -840,8 +1006,8 @@ impl PluginHost {
 
         let mut results = Vec::new();
         let mut errors = Vec::new();
-        for (_, _, outcome) in outcomes {
-            match outcome {
+        for outcome in outcomes {
+            match outcome.result {
                 Ok(items) => results.push(items),
                 Err(e) => errors.push(e),
             }
@@ -886,24 +1052,57 @@ impl PluginHost {
             year: target.year,
             episode: target.provider_episode().map(|(season, episode)| wit_types::EpisodeRef { season, episode }),
         });
-        let builtin: &[Arc<LoadedPlugin>] = if self.builtin_scrapers_enabled() { &self.inner.scrapers } else { &[] };
-        let wasm = self.fan_out(builtin, SCRAPE_TIMEOUT, move |plugin, mut store| {
+        let query_v2 = Arc::new(v2::scrape_query(target));
+        let episode = target.provider_episode().is_some()
+            || target.relative_episode.is_some()
+            || target.absolute_episode.is_some();
+        let builtin: Vec<Arc<LoadedPlugin>> = if self.builtin_scrapers_enabled() {
+            self.inner
+                .scrapers
+                .iter()
+                .filter(|p| match &p.kind {
+                    // A v2 scraper is only called when one of its accepted
+                    // key kinds is in the query.
+                    PluginKind::ScraperV2(_, accepted) => v2::query_has_accepted_key(&query_v2, accepted),
+                    _ => true,
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let wasm = self.fan_out(&builtin, SCRAPE_TIMEOUT, (CallMode::Standard, None), move |plugin, mut store| {
             let query = query.clone();
+            let query_v2 = query_v2.clone();
             async move {
-                let PluginKind::Scraper(pre) = &plugin.kind else { unreachable!() };
-                let inst = pre.instantiate_async(&mut store).await?;
-                let res = inst
-                    .velvet_provider_scraper_provider()
-                    .call_scrape(&mut store, &query)
-                    .await?;
-                Ok(res.map(|mut streams| {
-                    streams.truncate(MAX_GUEST_LIST_ITEMS);
-                    streams.into_iter().map(Scraped::torrent).collect::<Vec<_>>()
-                }))
+                match &plugin.kind {
+                    PluginKind::Scraper(pre) => {
+                        let inst = pre.instantiate_async(&mut store).await?;
+                        let res = inst.velvet_provider_scraper_provider().call_scrape(&mut store, &query).await?;
+                        Ok(res.map(|mut streams| {
+                            streams.truncate(MAX_GUEST_LIST_ITEMS);
+                            streams.into_iter().map(Scraped::torrent).collect::<Vec<_>>()
+                        }))
+                    }
+                    PluginKind::ScraperV2(pre, _) => {
+                        let inst = pre.instantiate_async(&mut store).await?;
+                        let res = inst.velvet_provider_scraper_provider().call_scrape(&mut store, &query_v2).await?;
+                        Ok(res.map(|streams| {
+                            streams
+                                .into_iter()
+                                .take(MAX_GUEST_LIST_ITEMS)
+                                .map(|raw| Scraped::torrent(v2::raw_stream_v1(raw, episode)))
+                                .collect::<Vec<_>>()
+                        }))
+                    }
+                    _ => unreachable!("only scrapers are fanned out"),
+                }
             }
         });
         let custom = self.scrape_addons(ids.imdb.as_deref(), target.kind, target.season, target.episode);
-        let (mut outcomes, custom) = tokio::join!(wasm, custom);
+        let (outcomes, custom) = tokio::join!(wasm, custom);
+        let mut outcomes: Vec<ScrapeOutcome> =
+            outcomes.into_iter().map(|o| (o.id, o.elapsed_ms, o.result)).collect();
         outcomes.extend(custom);
         merge_scrape_outcomes(outcomes)
     }
@@ -1128,6 +1327,9 @@ impl PluginHost {
             filename: entry.filename,
             size_bytes: entry.size_bytes,
             headers: Vec::new(),
+            selected: None,
+            expires_at_epoch: None,
+            account_scoped: false,
         })
     }
 
@@ -1209,6 +1411,14 @@ impl Scraped {
 /// `(provider id, elapsed ms, streams or error)` for one scraper or addon.
 type ScrapeOutcome = (String, u64, Result<Vec<Scraped>, String>);
 
+/// One plugin's answer in a fan-out.
+struct FanOut<T> {
+    id: String,
+    elapsed_ms: u64,
+    result: Result<T, String>,
+    meter: MeterSnapshot,
+}
+
 /// Convert and dedupe scraper outcomes (in order: first provider wins the
 /// attribution; later duplicates only fill in seeders/size/cached/filename).
 fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>) -> Vec<StreamCandidate> {
@@ -1276,9 +1486,9 @@ impl PluginHost {
         let mut out = HashMap::new();
         for (id, outcome) in &check.outcomes {
             match outcome {
-                Ok(flags) => {
-                    for (hash, cached) in check.hashes.iter().zip(flags) {
-                        if *cached {
+                Ok(answers) => {
+                    for (hash, answer) in check.hashes.iter().zip(answers) {
+                        if *answer == CacheAnswer::Ready {
                             out.entry(check.originals[hash].clone()).or_insert_with(|| id.clone());
                         }
                     }
@@ -1294,6 +1504,38 @@ impl PluginHost {
         self.debrids().iter().map(|p| p.info.id.clone()).collect()
     }
 
+    /// What a configured debrid provider can do (`None` when it isn't one).
+    pub fn debrid_capabilities(&self, provider: &str) -> Option<DebridCaps> {
+        self.debrids().iter().find(|p| p.info.id == provider).map(|p| match &p.kind {
+            PluginKind::DebridV2(_, caps) => *caps,
+            _ => DebridCaps::default(),
+        })
+    }
+
+    /// Upstream requests one resolve through `provider` may make, which is
+    /// what the brain prepays from its debrid budget. v1 providers keep
+    /// today's charge; v2 providers are capped at exactly this many.
+    pub fn resolve_allowance(&self, provider: &str) -> u32 {
+        match self.inner.plugins.iter().find(|p| p.info.id == provider).map(|p| p.kind.abi()) {
+            Some(Abi::V2) => match provider {
+                // directdl, plus one spare.
+                "premiumize" => 2,
+                // account-ref probe + addMagnet, info, selectFiles, info,
+                // unrestrict + cleanup.
+                _ => 7,
+            },
+            _ => V1_RESOLVE_ALLOWANCE,
+        }
+    }
+
+    /// Forget an account ref (the play through it failed, or the account no
+    /// longer lists the hash).
+    pub fn forget_account_ref(&self, provider: &str, info_hash: &str) {
+        if let Some(hash) = canonical_info_hash(info_hash) {
+            self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner()).remove(provider, &hash);
+        }
+    }
+
     /// Ask every configured debrid plugin (in parallel) which of `info_hashes`
     /// are cached, keeping each provider's answer (or error) separate so the
     /// brain can tell a definitive "not cached" from a failed check.
@@ -1303,7 +1545,8 @@ impl PluginHost {
 
     /// [`Self::check_debrid_cache_by_provider`] limited to `providers` (all
     /// configured debrid plugins when `None`), so each provider can be checked
-    /// under its own budget.
+    /// under its own budget. v2 providers run read-only under
+    /// [`check_cache_allowance`] upstream requests.
     pub async fn check_debrid_cache_with(
         &self,
         providers: Option<&[String]>,
@@ -1327,38 +1570,56 @@ impl PluginHost {
             .filter(|p| providers.is_none_or(|ids| ids.iter().any(|id| id == &p.info.id)))
             .cloned()
             .collect();
+        let needles = Arc::new(self.inner.context().redactions.clone());
+        let allowance = check_cache_allowance(check.hashes.len());
         // fan_out returns answers in plugin load order.
         let outcomes = self
-            .fan_out(&debrids, CACHE_CHECK_TIMEOUT, move |plugin, mut store| {
+            .fan_out(&debrids, CACHE_CHECK_TIMEOUT, (CallMode::ReadOnly, Some(allowance)), move |plugin, mut store| {
                 let hashes = hashes.clone();
+                let needles = needles.clone();
                 async move {
-                    let PluginKind::Debrid(pre) = &plugin.kind else { unreachable!() };
-                    let inst = pre.instantiate_async(&mut store).await?;
-                    inst.velvet_provider_debrid_provider()
-                        .call_check_cache(&mut store, &hashes)
-                        .await
+                    let answer: Result<Vec<CacheAnswer>, DebridFailure> = match &plugin.kind {
+                        PluginKind::Debrid(pre) => {
+                            let inst = pre.instantiate_async(&mut store).await?;
+                            match inst.velvet_provider_debrid_provider().call_check_cache(&mut store, &hashes).await? {
+                                Ok(flags) => Ok(flags.into_iter().map(CacheAnswer::from_v1).collect()),
+                                Err(e) => Err(DebridFailure::Upstream(cap_str(e))),
+                            }
+                        }
+                        PluginKind::DebridV2(pre, _) => {
+                            let inst = pre.instantiate_async(&mut store).await?;
+                            match inst.velvet_provider_debrid_provider().call_check_cache(&mut store, &hashes).await? {
+                                Ok(states) => Ok(states.into_iter().map(CacheAnswer::from_wit).collect()),
+                                Err(e) => Err(DebridFailure::from_wit(e, &needles)),
+                            }
+                        }
+                        _ => unreachable!("only debrid plugins are routed here"),
+                    };
+                    Ok(Ok(answer))
                 }
             })
             .await;
         let expected = check.hashes.len();
-        check.outcomes = outcomes
-            .into_iter()
-            .map(|(id, _, outcome)| {
-                let outcome = outcome.and_then(|flags| {
-                    if flags.len() == expected {
-                        Ok(flags)
-                    } else {
-                        Err(format!("returned {} flags for {expected} hashes", flags.len()))
-                    }
-                });
-                (id, outcome)
-            })
-            .collect();
+        for outcome in outcomes {
+            check.meters.push((outcome.id.clone(), outcome.meter));
+            let answer = match outcome.result {
+                Ok(Ok(answers)) if answers.len() == expected => Ok(answers),
+                Ok(Ok(answers)) => {
+                    Err(DebridFailure::Host(format!("returned {} answers for {expected} hashes", answers.len())))
+                }
+                Ok(Err(failure)) => Err(failure),
+                Err(host) => Err(DebridFailure::Host(host)),
+            };
+            check.outcomes.push((outcome.id, answer));
+        }
         check
     }
 
     /// Resolve an info-hash to a direct CDN URL through `debrid_id`, or through
-    /// each configured debrid plugin in order until one succeeds.
+    /// each configured debrid plugin in order until one succeeds. v2 plugins
+    /// get the matching heuristic [`FileSelector`] and keep the error wording
+    /// the brain's play path parses (`torrent is not cached`, `no file
+    /// matches`, `rate limit`).
     pub async fn resolve_debrid(
         &self,
         debrid_id: Option<&str>,
@@ -1372,59 +1633,279 @@ impl PluginHost {
             bail!("invalid info hash '{info_hash}'");
         }
         let debrids = self.debrids();
-        let candidates: &[Arc<LoadedPlugin>] = match debrid_id {
+        let candidates: Vec<Arc<LoadedPlugin>> = match debrid_id {
             Some(id) => {
                 let p = self
                     .inner
                     .plugins
                     .iter()
-                    .find(|p| p.info.id == id && matches!(p.kind, PluginKind::Debrid(_)))
+                    .find(|p| p.info.id == id && p.kind.is_debrid())
                     .ok_or_else(|| anyhow!("no debrid plugin '{id}' loaded"))?;
                 if !self.inner.slot_configured(id) {
                     bail!("debrid plugin '{id}' has no credential configured");
                 }
-                std::slice::from_ref(p)
+                vec![p.clone()]
             }
-            None => &debrids,
+            None => debrids.to_vec(),
         };
         if candidates.is_empty() {
             bail!("no configured debrid plugins loaded");
         }
+        let selector = FileSelector::heuristic(file_idx, season, episode);
         let mut errors = Vec::new();
-        for plugin in candidates {
-            let PluginKind::Debrid(pre) = &plugin.kind else { continue };
-            let mut store = self.inner.plugin_store(plugin);
-            let res = with_timeout(&self.inner, &plugin.info.id, RESOLVE_TIMEOUT, async {
-                let inst = pre.instantiate_async(&mut store).await?;
-                inst.velvet_provider_debrid_provider()
-                    .call_resolve(&mut store, &hash, file_idx, season, episode)
-                    .await
-            })
-            .await;
-            match res {
-                Ok(stream) if stream.direct_url.starts_with("https://") || stream.direct_url.starts_with("http://") => {
-                    if stream.direct_url.len() > MAX_GUEST_STRING_BYTES {
-                        errors.push(format!("{}: direct url too long", plugin.info.id));
-                        continue;
+        for plugin in &candidates {
+            match &plugin.kind {
+                PluginKind::Debrid(pre) => {
+                    let mut store = self.inner.plugin_store(plugin);
+                    let res = with_timeout(&self.inner, &plugin.info.id, RESOLVE_TIMEOUT, async {
+                        let inst = pre.instantiate_async(&mut store).await?;
+                        inst.velvet_provider_debrid_provider()
+                            .call_resolve(&mut store, &hash, file_idx, season, episode)
+                            .await
+                    })
+                    .await;
+                    match res {
+                        Ok(stream) if valid_direct_url(&stream.direct_url) => {
+                            return Ok(ResolvedPlayback {
+                                direct_url: stream.direct_url,
+                                filename: cap_opt_str(stream.filename),
+                                size_bytes: stream.size_bytes,
+                                headers: cap_headers(stream.headers),
+                                selected: None,
+                                expires_at_epoch: stream.expires_at_epoch,
+                                account_scoped: false,
+                            });
+                        }
+                        Ok(stream) if stream.direct_url.len() > MAX_GUEST_STRING_BYTES => {
+                            errors.push(format!("{}: direct url too long", plugin.info.id));
+                        }
+                        Ok(stream) => {
+                            errors.push(format!("{}: invalid direct url '{}'", plugin.info.id, stream.direct_url))
+                        }
+                        Err(e) => errors.push(e),
                     }
-                    return Ok(ResolvedPlayback {
-                        direct_url: stream.direct_url,
-                        filename: cap_opt_str(stream.filename),
-                        size_bytes: stream.size_bytes,
-                        headers: stream
-                            .headers
-                            .into_iter()
-                            .take(32)
-                            .map(|(k, v)| (cap_str(k), cap_str(v)))
-                            .collect(),
-                    });
                 }
-                Ok(stream) => errors.push(format!("{}: invalid direct url '{}'", plugin.info.id, stream.direct_url)),
-                Err(e) => errors.push(e),
+                PluginKind::DebridV2(..) => {
+                    let outcome = self.resolve_v2(plugin, &hash, &selector).await;
+                    match outcome.result {
+                        Ok(playback) => return Ok(playback),
+                        Err(failure) => errors.push(format!(
+                            "{}: {}",
+                            plugin.info.id,
+                            failure.legacy_text(selector.is_episode())
+                        )),
+                    }
+                }
+                _ => {}
             }
         }
         bail!("debrid resolve failed: {}", errors.join("; "))
     }
+
+    /// Resolve through one v2 debrid provider with an explicit selector,
+    /// keeping the typed failure and the request meter. Exact selectors never
+    /// fall back to heuristics, and the identity the plugin reports is
+    /// re-checked against the request before the URL is returned.
+    pub async fn resolve_debrid_on(&self, provider: &str, info_hash: &str, selector: &FileSelector) -> DebridResolveOutcome {
+        let failed = |failure| DebridResolveOutcome { result: Err(failure), meter: MeterSnapshot::default() };
+        let Some(hash) = canonical_info_hash(info_hash) else {
+            return failed(DebridFailure::Host("invalid info hash".into()));
+        };
+        let Some(plugin) = self.debrids().iter().find(|p| p.info.id == provider).cloned() else {
+            return failed(DebridFailure::Host(format!("no configured debrid plugin '{provider}'")));
+        };
+        match &plugin.kind {
+            PluginKind::DebridV2(..) => self.resolve_v2(&plugin, &hash, selector).await,
+            // v1 has no exact selection: only heuristic selectors map onto it.
+            _ => match selector {
+                FileSelector::Exact { .. } => failed(DebridFailure::Unsupported),
+                FileSelector::Episode { season, episode, file_idx_hint } => DebridResolveOutcome {
+                    result: self
+                        .resolve_debrid(Some(provider), &hash, *file_idx_hint, *season, Some(*episode))
+                        .await
+                        .map_err(|e| DebridFailure::Upstream(cap_str(format!("{e:#}")))),
+                    meter: MeterSnapshot::default(),
+                },
+                FileSelector::Best(hint) => DebridResolveOutcome {
+                    result: self
+                        .resolve_debrid(Some(provider), &hash, *hint, None, None)
+                        .await
+                        .map_err(|e| DebridFailure::Upstream(cap_str(format!("{e:#}")))),
+                    meter: MeterSnapshot::default(),
+                },
+            },
+        }
+    }
+
+    async fn resolve_v2(&self, plugin: &LoadedPlugin, hash: &str, selector: &FileSelector) -> DebridResolveOutcome {
+        let PluginKind::DebridV2(pre, _) = &plugin.kind else {
+            return DebridResolveOutcome {
+                result: Err(DebridFailure::Host("not a v2 debrid plugin".into())),
+                meter: MeterSnapshot::default(),
+            };
+        };
+        let id = plugin.info.id.as_str();
+        let wit_selector = match selector.to_wit() {
+            Ok(s) => s,
+            Err(failure) => return DebridResolveOutcome { result: Err(failure), meter: MeterSnapshot::default() },
+        };
+        let ctx = self.inner.context();
+        let account_ref =
+            self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner()).get(id, hash, ctx.generation);
+        let mut store = self.inner.plugin_store_with(plugin, CallMode::Mutating, Some(self.resolve_allowance(id)));
+        let meter = store.data().call.meter.clone();
+        let needles = ctx.redactions.clone();
+        let res = with_timeout(&self.inner, id, RESOLVE_TIMEOUT, async {
+            let inst = pre.instantiate_async(&mut store).await?;
+            let answer = inst
+                .velvet_provider_debrid_provider()
+                .call_resolve(&mut store, hash, &wit_selector, account_ref.as_deref())
+                .await?;
+            Ok(Ok(answer))
+        })
+        .await;
+        let result = match res {
+            Ok(Ok(file)) => {
+                let selected = SelectedFile::from_wit(file.file);
+                if !valid_direct_url(&file.direct_url) {
+                    Err(DebridFailure::Host("invalid direct url".into()))
+                } else if !selector.verify(&selected) {
+                    Err(DebridFailure::Host("served file does not match the exact selection".into()))
+                } else {
+                    Ok(ResolvedPlayback {
+                        direct_url: file.direct_url,
+                        filename: Some(selected.filename.clone()),
+                        size_bytes: Some(selected.byte_length),
+                        headers: cap_headers(file.headers),
+                        selected: Some(selected),
+                        expires_at_epoch: file.expires_at_epoch,
+                        account_scoped: account_ref.is_some(),
+                    })
+                }
+            }
+            Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles)),
+            Err(host) => Err(DebridFailure::Host(host)),
+        };
+        if let Err(failure) = &result
+            && account_ref.is_some()
+            && matches!(failure, DebridFailure::NotCached | DebridFailure::NoMatchingFile)
+        {
+            self.forget_account_ref(id, hash);
+        }
+        DebridResolveOutcome { result, meter: meter.snapshot() }
+    }
+
+    /// A torrent's file inventory from a v2 provider that advertises
+    /// `inspect`, read without adding the torrent to the account (the call
+    /// runs read-only under [`INSPECT_ALLOWANCE`] requests).
+    pub async fn inspect_debrid(&self, provider: &str, info_hash: &str) -> (Result<TorrentInventory, DebridFailure>, MeterSnapshot) {
+        let Some(hash) = canonical_info_hash(info_hash) else {
+            return (Err(DebridFailure::Host("invalid info hash".into())), MeterSnapshot::default());
+        };
+        let Some(plugin) = self.debrids().iter().find(|p| p.info.id == provider).cloned() else {
+            return (Err(DebridFailure::Host(format!("no configured debrid plugin '{provider}'"))), MeterSnapshot::default());
+        };
+        let PluginKind::DebridV2(pre, caps) = &plugin.kind else {
+            return (Err(DebridFailure::Unsupported), MeterSnapshot::default());
+        };
+        if !caps.inspect {
+            return (Err(DebridFailure::Unsupported), MeterSnapshot::default());
+        }
+        let mut store = self.inner.plugin_store_with(&plugin, CallMode::ReadOnly, Some(INSPECT_ALLOWANCE));
+        let meter = store.data().call.meter.clone();
+        let needles = self.inner.context().redactions.clone();
+        let res = with_timeout(&self.inner, provider, INSPECT_TIMEOUT, async {
+            let inst = pre.instantiate_async(&mut store).await?;
+            Ok(Ok(inst.velvet_provider_debrid_provider().call_inspect(&mut store, &hash).await?))
+        })
+        .await;
+        let result = match res {
+            Ok(Ok(inv)) => Ok(TorrentInventory::from_wit(inv)),
+            Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles)),
+            Err(host) => Err(DebridFailure::Host(host)),
+        };
+        (result, meter.snapshot())
+    }
+
+    /// One page of the hashes already in the user's cloud on a v2 provider
+    /// that advertises `account-hashes` (read-only, one upstream request).
+    /// Account refs on the page are kept for the resolve fast path, bound to
+    /// the credential generation the page was read under.
+    pub async fn debrid_account_hashes(
+        &self,
+        provider: &str,
+        cursor: Option<&str>,
+    ) -> (Result<HashPage, DebridFailure>, MeterSnapshot) {
+        if cursor.is_some_and(|c| !v2::printable(c, v2::MAX_GUEST_CURSOR_BYTES)) {
+            return (Err(DebridFailure::Host("invalid cursor".into())), MeterSnapshot::default());
+        }
+        let Some(plugin) = self.debrids().iter().find(|p| p.info.id == provider).cloned() else {
+            return (Err(DebridFailure::Host(format!("no configured debrid plugin '{provider}'"))), MeterSnapshot::default());
+        };
+        let PluginKind::DebridV2(pre, caps) = &plugin.kind else {
+            return (Err(DebridFailure::Unsupported), MeterSnapshot::default());
+        };
+        if !caps.account_hashes {
+            return (Err(DebridFailure::Unsupported), MeterSnapshot::default());
+        }
+        let mut store = self.inner.plugin_store_with(&plugin, CallMode::ReadOnly, Some(ACCOUNT_PAGE_ALLOWANCE));
+        let generation = store.data().ctx.generation;
+        let meter = store.data().call.meter.clone();
+        let needles = store.data().ctx.redactions.clone();
+        let res = with_timeout(&self.inner, provider, INSPECT_TIMEOUT, async {
+            let inst = pre.instantiate_async(&mut store).await?;
+            Ok(Ok(inst.velvet_provider_debrid_provider().call_account_hashes(&mut store, cursor).await?))
+        })
+        .await;
+        let result = match res {
+            Ok(Ok(page)) => Ok(HashPage::from_wit(page)),
+            Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles)),
+            Err(host) => Err(DebridFailure::Host(host)),
+        };
+        match &result {
+            Ok(page) if self.inner.context().generation == generation => {
+                let mut refs = self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner());
+                for hash in &page.hashes {
+                    if let Some(account_ref) = &hash.account_ref {
+                        refs.insert(provider, &hash.info_hash, account_ref.clone(), generation);
+                    }
+                }
+            }
+            _ => {}
+        }
+        (result, meter.snapshot())
+    }
+}
+
+/// The `Retry-After` a v2 rate-limit failure carries in its legacy text
+/// (`… retry after 12 s`), so a string-based caller can honour the delay of
+/// the attempt that produced it.
+pub fn retry_after_from_message(message: &str) -> Option<Duration> {
+    let rest = &message[message.rfind("retry after ")? + "retry after ".len()..];
+    let secs: u64 = rest.split(' ').next()?.parse().ok()?;
+    Some(Duration::from_secs(secs).clamp(Duration::from_secs(1), Duration::from_secs(600)))
+}
+
+/// Upstream requests one cache check of `hashes` hashes may make: one per
+/// 40 hashes plus one, at most 10. The brain prepays exactly this.
+pub fn check_cache_allowance(hashes: usize) -> u32 {
+    (1 + hashes / 40).min(10) as u32
+}
+
+/// A resolve through one provider: the playback or the typed failure, and
+/// what it cost upstream.
+#[derive(Debug)]
+pub struct DebridResolveOutcome {
+    pub result: Result<ResolvedPlayback, DebridFailure>,
+    pub meter: MeterSnapshot,
+}
+
+fn valid_direct_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://")) && url.len() <= MAX_GUEST_STRING_BYTES
+}
+
+fn cap_headers(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    headers.into_iter().take(32).map(|(k, v)| (cap_str(k), cap_str(v))).collect()
 }
 
 impl Inner {
@@ -1434,48 +1915,71 @@ impl Inner {
         component: &Component,
         path: &Path,
     ) -> Result<LoadedPlugin> {
+        let ty = component.component_type();
+        let exports: Vec<String> = ty.exports(&self.engine).map(|(name, _)| name.to_string()).collect();
+        let imports: Vec<String> = ty.imports(&self.engine).map(|(name, _)| name.to_string()).collect();
+        let (iface, abi) = provider_export(&exports, &imports)?;
         let pre = linker.instantiate_pre(component).map_err(|e| anyhow!("link: {e:#}"))?;
-        let exports: Vec<String> = component
-            .component_type()
-            .exports(&self.engine)
-            .map(|(name, _)| name.to_string())
-            .collect();
-        let has = |iface: &str| exports.iter().any(|e| e.starts_with(&format!("velvet:provider/{iface}@")));
-        let kind = if has("catalog-provider") {
-            PluginKind::Catalog(catalog::CatalogPluginPre::new(pre).map_err(|e| anyhow!("{e:#}"))?)
-        } else if has("scraper-provider") {
-            PluginKind::Scraper(scraper::ScraperPluginPre::new(pre).map_err(|e| anyhow!("{e:#}"))?)
-        } else if has("debrid-provider") {
-            PluginKind::Debrid(debrid::DebridPluginPre::new(pre).map_err(|e| anyhow!("{e:#}"))?)
-        } else {
-            bail!("component exports no velvet:provider interface (exports: {exports:?})");
-        };
 
-        // meta() runs with an empty allowlist: it cannot reach the network.
-        let mut store = self.store("<loading>", Arc::new(Vec::new()), Arc::new(Vec::new()));
+        // meta() and capability probes run with an empty allowlist in an
+        // `Init` store: they cannot reach the network.
+        let init = match abi {
+            Abi::V1 => CallContext::v1(),
+            Abi::V2 => CallContext::v2(CallMode::Init, None),
+        };
+        let mut store = self.store("<loading>", Arc::new(Vec::new()), Arc::new(Vec::new()), init);
         let _active = self.ticker.enter();
         let fut = async {
-            let meta = match &kind {
-                PluginKind::Catalog(pre) => {
+            let loaded: (PluginKind, wit_types::PluginMeta) = match (abi, iface.as_str()) {
+                (Abi::V1, "catalog-provider") => {
+                    let pre = catalog::CatalogPluginPre::new(pre).map_err(|e| wasmtime::Error::msg(format!("{e:#}")))?;
                     let inst = pre.instantiate_async(&mut store).await?;
-                    inst.velvet_provider_catalog_provider().call_meta(&mut store).await?
+                    let meta = inst.velvet_provider_catalog_provider().call_meta(&mut store).await?;
+                    (PluginKind::Catalog(pre), meta)
                 }
-                PluginKind::Scraper(pre) => {
+                (Abi::V1, "scraper-provider") => {
+                    let pre = scraper::ScraperPluginPre::new(pre).map_err(|e| wasmtime::Error::msg(format!("{e:#}")))?;
                     let inst = pre.instantiate_async(&mut store).await?;
-                    inst.velvet_provider_scraper_provider().call_meta(&mut store).await?
+                    let meta = inst.velvet_provider_scraper_provider().call_meta(&mut store).await?;
+                    (PluginKind::Scraper(pre), meta)
                 }
-                PluginKind::Debrid(pre) => {
+                (Abi::V1, "debrid-provider") => {
+                    let pre = debrid::DebridPluginPre::new(pre).map_err(|e| wasmtime::Error::msg(format!("{e:#}")))?;
                     let inst = pre.instantiate_async(&mut store).await?;
-                    inst.velvet_provider_debrid_provider().call_meta(&mut store).await?
+                    let meta = inst.velvet_provider_debrid_provider().call_meta(&mut store).await?;
+                    (PluginKind::Debrid(pre), meta)
+                }
+                (Abi::V2, "scraper-provider") => {
+                    let pre = b2::scraper::ScraperPluginPre::new(pre).map_err(|e| wasmtime::Error::msg(format!("{e:#}")))?;
+                    let inst = pre.instantiate_async(&mut store).await?;
+                    let guest = inst.velvet_provider_scraper_provider();
+                    let meta = guest.call_meta(&mut store).await?;
+                    let mut keys = guest.call_accepted_keys(&mut store).await?;
+                    keys.truncate(16);
+                    (PluginKind::ScraperV2(pre, Arc::new(keys)), v1_meta(meta))
+                }
+                (Abi::V2, "debrid-provider") => {
+                    let pre = b2::debrid::DebridPluginPre::new(pre).map_err(|e| wasmtime::Error::msg(format!("{e:#}")))?;
+                    let inst = pre.instantiate_async(&mut store).await?;
+                    let guest = inst.velvet_provider_debrid_provider();
+                    let meta = guest.call_meta(&mut store).await?;
+                    let caps = guest.call_capabilities(&mut store).await?;
+                    (PluginKind::DebridV2(pre, DebridCaps::from_wit(&caps)), v1_meta(meta))
+                }
+                (abi, other) => {
+                    return Err(wasmtime::Error::msg(format!(
+                        "velvet:provider/{other}@{} is not supported by this host",
+                        abi.as_str()
+                    )));
                 }
             };
-            Ok::<_, wasmtime::Error>(meta)
+            Ok::<_, wasmtime::Error>(loaded)
         };
-        let meta = tokio::time::timeout(META_TIMEOUT, fut)
+        let (kind, meta) = tokio::time::timeout(META_TIMEOUT, fut)
             .await
             .map_err(|_| anyhow!("meta() timed out"))?
             .map_err(|e| anyhow!("meta() trapped: {e:#}"))?;
-        if meta.id.trim().is_empty() || meta.id.contains('/') {
+        if meta.id.trim().is_empty() || meta.id.contains('/') || meta.id.len() > 64 {
             bail!("invalid plugin id '{}'", meta.id);
         }
 
@@ -1487,12 +1991,14 @@ impl Inner {
             .filter(|r| world_roles.contains(&r.as_str()))
             .cloned()
             .collect();
+        roles.dedup();
         if roles.is_empty() {
             roles.push(world_roles[0].to_string());
         }
         let allowed_hosts: Vec<String> = meta
             .allowed_hosts
             .iter()
+            .take(64)
             .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
             .filter(|h| !h.is_empty() && h != "*" && !h.starts_with("*.*"))
             .collect();
@@ -1500,15 +2006,94 @@ impl Inner {
         Ok(LoadedPlugin {
             info: LoadedPluginInfo {
                 id: meta.id,
-                name: meta.name,
-                version: meta.version,
+                name: cap_str(meta.name),
+                version: cap_str(meta.version),
                 roles: roles.clone(),
                 path: path.to_path_buf(),
+                abi: abi.as_str().to_string(),
             },
             roles: Arc::new(roles),
             allowed_hosts: Arc::new(allowed_hosts),
             kind,
         })
+    }
+}
+
+/// The `velvet:provider/*-provider@<ver>` interface a component exports,
+/// and its ABI. A v2 (or mixed) component must export exactly one provider
+/// interface; a v1-only component keeps the historical choice among several
+/// (catalog, then scraper, then debrid). A component importing
+/// `velvet:provider/*` from another version than it exports (e.g. both
+/// `http@0.1.0` and `http@0.2.0`) mixes ABIs and is refused.
+fn provider_export(exports: &[String], imports: &[String]) -> Result<(String, Abi)> {
+    let abi_of = |version: &str| match version.split('.').take(2).collect::<Vec<_>>().as_slice() {
+        ["0", "1"] => Some(Abi::V1),
+        ["0", "2"] => Some(Abi::V2),
+        _ => None,
+    };
+    let provided: Vec<(&str, &str)> = exports
+        .iter()
+        .filter_map(|name| name.strip_prefix("velvet:provider/"))
+        .filter_map(|rest| rest.split_once('@'))
+        .filter(|(iface, _)| iface.ends_with("-provider"))
+        .collect();
+    let all_v1 = !provided.is_empty() && provided.iter().all(|(_, v)| abi_of(v) == Some(Abi::V1));
+    let (iface, version) = match provided.as_slice() {
+        [one] => *one,
+        [] => bail!("component exports no velvet:provider interface (exports: {exports:?})"),
+        // v1-only components keep the historical choice: catalog, then
+        // scraper, then debrid.
+        many if all_v1 => ["catalog-provider", "scraper-provider", "debrid-provider"]
+            .iter()
+            .find_map(|want| many.iter().find(|(iface, _)| iface == want).copied())
+            .ok_or_else(|| anyhow!("component exports no supported velvet:provider@0.1 interface: {many:?}"))?,
+        many => bail!("component exports several velvet:provider interfaces: {many:?}"),
+    };
+    let abi = abi_of(version).ok_or_else(|| anyhow!("unsupported velvet:provider version {version}"))?;
+    for name in imports {
+        if let Some((_, imported)) = name.strip_prefix("velvet:provider/").and_then(|rest| rest.split_once('@'))
+            && abi_of(imported) != Some(abi)
+        {
+            bail!("component exports velvet:provider@{version} but imports {name}");
+        }
+    }
+    Ok((iface.to_string(), abi))
+}
+
+/// Pick one plugin per id: the highest ABI wins, then the first by path
+/// (paths arrive sorted). Losers are logged.
+fn select_unique_ids(loaded: Vec<LoadedPlugin>) -> Vec<LoadedPlugin> {
+    let mut best: HashMap<String, usize> = HashMap::new();
+    for (i, plugin) in loaded.iter().enumerate() {
+        match best.get(&plugin.info.id) {
+            Some(&j) if loaded[j].kind.abi() >= plugin.kind.abi() => {}
+            _ => {
+                best.insert(plugin.info.id.clone(), i);
+            }
+        }
+    }
+    loaded
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, plugin)| {
+            if best.get(&plugin.info.id) == Some(&i) {
+                Some(plugin)
+            } else {
+                tracing::warn!(id = %plugin.info.id, path = %plugin.info.path.display(), "duplicate plugin id; skipping");
+                None
+            }
+        })
+        .collect()
+}
+
+/// v2 `plugin-meta` in the v1 shape (identical fields).
+fn v1_meta(meta: b2::wit_types::PluginMeta) -> wit_types::PluginMeta {
+    wit_types::PluginMeta {
+        id: meta.id,
+        name: meta.name,
+        version: meta.version,
+        roles: meta.roles.into_iter().take(8).collect(),
+        allowed_hosts: meta.allowed_hosts,
     }
 }
 

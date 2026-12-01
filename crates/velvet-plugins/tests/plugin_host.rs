@@ -107,20 +107,25 @@ struct Reply {
     status: u16,
     body: Vec<u8>,
     location: Option<String>,
+    headers: Vec<(String, String)>,
 }
 
 impl Reply {
     fn json(v: Value) -> Self {
-        Reply { delay: Duration::ZERO, status: 200, body: serde_json::to_vec(&v).unwrap(), location: None }
+        Reply { delay: Duration::ZERO, status: 200, body: serde_json::to_vec(&v).unwrap(), location: None, headers: Vec::new() }
     }
     fn raw(body: Vec<u8>) -> Self {
-        Reply { delay: Duration::ZERO, status: 200, body, location: None }
+        Reply { delay: Duration::ZERO, status: 200, body, location: None, headers: Vec::new() }
     }
     fn status(status: u16, body: &str) -> Self {
-        Reply { delay: Duration::ZERO, status, body: body.as_bytes().to_vec(), location: None }
+        Reply { delay: Duration::ZERO, status, body: body.as_bytes().to_vec(), location: None, headers: Vec::new() }
     }
     fn redirect(location: &str) -> Self {
-        Reply { delay: Duration::ZERO, status: 302, body: Vec::new(), location: Some(location.into()) }
+        Reply { delay: Duration::ZERO, status: 302, body: Vec::new(), location: Some(location.into()), headers: Vec::new() }
+    }
+    fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
     }
     fn after(mut self, ms: u64) -> Self {
         self.delay = Duration::from_millis(ms);
@@ -156,6 +161,7 @@ impl HttpTransport for MockTransport {
             }
             let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
             headers.extend(reply.location.map(|l| ("location".to_string(), l)));
+            headers.extend(reply.headers);
             Ok(OutboundResponse { status: reply.status, headers, body: reply.body })
         })
     }
@@ -237,7 +243,9 @@ async fn loads_every_real_moonbit_component() {
         };
         assert_eq!(p.roles, expected, "roles for {}", p.id);
         assert!(p.path.exists());
-        assert_eq!(p.version, "0.1.0");
+        // The shipping debrid plugins implement velvet:provider@0.2.0.
+        let (version, abi) = if expected == ["debrid"] { ("0.2.0", "0.2") } else { ("0.1.0", "0.1") };
+        assert_eq!((p.version.as_str(), p.abi.as_str()), (version, abi), "version for {}", p.id);
     }
     assert!(mock.requests().is_empty(), "loading must not touch the network");
 }
@@ -749,7 +757,15 @@ fn premiumize_reply(req: &OutboundRequest) -> Reply {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn premiumize_cache_check_and_episode_resolve() {
-    let staged = staged!("dist" / "premiumize");
+    premiumize_flow(staged!("dist" / "premiumize")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn premiumize_v1_fixture_keeps_the_same_flow() {
+    premiumize_flow(staged!("dist-test" / "premiumize-v1")).await;
+}
+
+async fn premiumize_flow(staged: Staged) {
     let mock = MockTransport::new(premiumize_reply);
     let host = load(&staged, secrets(), &mock).await;
 
@@ -841,7 +857,8 @@ fn realdebrid_mock() -> MockTransport {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn realdebrid_cache_check_and_resolve_flow() {
-    let staged = staged!("dist" / "realdebrid");
+    // The frozen velvet:provider@0.1.0 build keeps its exact behaviour.
+    let staged = staged!("dist-test" / "realdebrid-v1");
     let mock = realdebrid_mock();
     let host = load(&staged, secrets(), &mock).await;
 
@@ -1438,4 +1455,268 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
     for err in [velvet_plugins::PlaybackError::Expired, velvet_plugins::PlaybackError::ProxyOnly] {
         assert_no_addon_secret("playback error", &err.to_string());
     }
+}
+
+// ---------------------------------------------------------------------------
+// velvet:provider@0.2.0
+// ---------------------------------------------------------------------------
+
+/// Real-Debrid mock extended with the v2 read paths: the user's torrent list
+/// (one downloaded torrent with exactly one selected file and one link, one
+/// still downloading) and that torrent's info.
+fn realdebrid_v2_mock() -> MockTransport {
+    let base = realdebrid_mock();
+    let inner = base.handler.clone();
+    MockTransport::new(move |req| {
+        let path = req.url.path().trim_start_matches("/rest/1.0");
+        match (req.method.as_str(), path) {
+            ("GET", "/torrents") => Reply::json(json!([
+                {"id": "TACC", "hash": HASH_B.to_uppercase(), "status": "downloaded", "filename": "b"},
+                {"id": "TPEND", "hash": HASH_C, "status": "downloading", "filename": "c"},
+                {"id": "TBAD", "hash": "not-a-hash", "status": "downloaded"}
+            ]))
+            .header("X-Total-Count", "3"),
+            ("GET", "/torrents/info/TACC") => Reply::json(json!({
+                "id": "TACC", "hash": HASH_B, "status": "downloaded",
+                "files": [
+                    {"id": 1, "path": "/B.Movie.2020/B.Movie.2020.1080p.mkv", "bytes": 4_000_000_000u64, "selected": 1},
+                    {"id": 2, "path": "/B.Movie.2020/readme.nfo", "bytes": 10u64, "selected": 0}
+                ],
+                "links": ["https://real-debrid.com/d/BLINK"]
+            })),
+            ("POST", "/unrestrict/link") if body_str(req).contains("BLINK") => Reply::json(json!({
+                "id": "UB", "filename": "B.Movie.2020.1080p.mkv", "filesize": 4_000_000_000u64,
+                "download": "https://cdn.real-debrid.com/dl/B/B.Movie.2020.1080p.mkv"
+            })),
+            _ => inner(req),
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn realdebrid_v2_typed_cache_inspect_account_and_exact_resolve() {
+    use velvet_plugins::{CacheAnswer, DebridFailure, FileSelector};
+    let staged = staged!("dist" / "realdebrid");
+    let mock = realdebrid_v2_mock();
+    let host = load(&staged, secrets(), &mock).await;
+    let caps = host.debrid_capabilities("realdebrid").unwrap();
+    assert!(caps.typed && caps.inspect && caps.account_hashes);
+    assert_eq!(host.resolve_allowance("realdebrid"), 7);
+
+    // Typed cache truth: a positive is ready; RD's empty answer is unknown,
+    // never a durable "not cached".
+    let check = host.check_debrid_cache_by_provider(&[HASH_A.into(), HASH_C.into()]).await;
+    assert_eq!(check.outcomes.len(), 1);
+    assert_eq!(check.outcomes[0].1.as_ref().unwrap(), &vec![CacheAnswer::Ready, CacheAnswer::Unknown]);
+    let (provider, meter) = &check.meters[0];
+    assert_eq!((provider.as_str(), meter.requests, meter.op("cache-check")), ("realdebrid", 1, 1));
+
+    // Heuristic resolve keeps the v1 flow and reports the served file.
+    let resolved = host.resolve_debrid(Some("realdebrid"), HASH_A, Some(2), None, None).await.unwrap();
+    assert_eq!(resolved.direct_url, "https://cdn.real-debrid.com/dl/MATRIX/The.Matrix.1999.1080p.mkv");
+    let served = resolved.selected.as_ref().unwrap();
+    assert_eq!(served.provider_file_id.as_deref(), Some("3"));
+    assert_eq!(served.file_path.as_deref(), Some("The.Matrix.1999/The.Matrix.1999.1080p.mkv"));
+    assert_eq!(served.file_idx, None, "RD never claims torrent order");
+    assert!(!resolved.account_scoped);
+
+    // An uncached torrent keeps the wording the brain's play path parses.
+    let err = host.resolve_debrid(Some("realdebrid"), HASH_C, None, None, None).await.unwrap_err();
+    assert!(err.to_string().contains("realdebrid: torrent is not cached"), "{err}");
+    assert!(mock.requests().iter().any(|r| r.method == "DELETE" && r.url.path().ends_with("/torrents/delete/TIDC")));
+
+    // Inspect reads the user's own torrent: GETs only, never a mutation.
+    let before = mock.requests().len();
+    let (inv, meter) = host.inspect_debrid("realdebrid", HASH_B).await;
+    let inv = inv.unwrap();
+    assert_eq!((inv.cache, inv.complete, inv.files.len()), (CacheAnswer::Ready, true, 2));
+    assert_eq!(inv.files[0].file_path, "B.Movie.2020/B.Movie.2020.1080p.mkv");
+    assert_eq!(inv.files[0].provider_file_id.as_deref(), Some("1"));
+    assert_eq!(inv.files[0].file_idx, None);
+    assert_eq!(meter.op("inventory"), 2);
+    let during: Vec<_> = mock.requests()[before..].iter().map(|r| r.method.clone()).collect();
+    assert!(during.iter().all(|m| m == "GET"), "inspect must only read: {during:?}");
+    let (missing, _) = host.inspect_debrid("realdebrid", HASH_A).await;
+    let missing = missing.unwrap();
+    assert_eq!((missing.cache, missing.complete, missing.files.len()), (CacheAnswer::Unknown, false, 0));
+
+    // Account hashes: canonical hashes, typed states, X-Total-Count paging.
+    let (page, meter) = host.debrid_account_hashes("realdebrid", None).await;
+    let page = page.unwrap();
+    assert_eq!(meter.op("account"), 1);
+    assert!(!page.has_more && page.next_cursor.is_none());
+    assert_eq!(page.hashes.len(), 2, "invalid hashes are dropped");
+    assert_eq!((page.hashes[0].info_hash.as_str(), page.hashes[0].state), (HASH_B, CacheAnswer::Ready));
+    assert_eq!(page.hashes[0].account_ref.as_deref(), Some("TACC"));
+    assert_eq!(page.hashes[1].state, CacheAnswer::Pending);
+
+    // The account ref serves the play from the existing torrent: no magnet.
+    let before = mock.requests().len();
+    let from_account = host.resolve_debrid(Some("realdebrid"), HASH_B, None, None, None).await.unwrap();
+    assert_eq!(from_account.direct_url, "https://cdn.real-debrid.com/dl/B/B.Movie.2020.1080p.mkv");
+    assert!(from_account.account_scoped, "account-served plays are not cache truth");
+    let flow: Vec<String> = mock.requests()[before..].iter().map(|r| format!("{} {}", r.method, r.url.path())).collect();
+    assert_eq!(flow, ["GET /rest/1.0/torrents/info/TACC", "POST /rest/1.0/unrestrict/link"]);
+
+    // Exact selection: a bare RD file id (or one with only a size) fails
+    // closed; with its in-torrent path it resolves and is re-verified.
+    let exact = |path: Option<&str>, len: Option<u64>| FileSelector::Exact {
+        file_idx: None,
+        provider_file_id: Some("3".into()),
+        file_path: path.map(str::to_string),
+        byte_length: len,
+    };
+    let bare = host.resolve_debrid_on("realdebrid", HASH_A, &exact(None, Some(9_000_000_000))).await;
+    assert_eq!(bare.result.unwrap_err(), DebridFailure::Unsupported);
+    let by_path = host
+        .resolve_debrid_on("realdebrid", HASH_A, &exact(Some("/The.Matrix.1999/The.Matrix.1999.1080p.mkv"), Some(9_000_000_000)))
+        .await;
+    let played = by_path.result.unwrap();
+    assert_eq!(played.selected.unwrap().provider_file_id.as_deref(), Some("3"));
+    assert!(by_path.meter.requests >= 5 && by_path.meter.requests <= 7, "{:?}", by_path.meter);
+    let wrong = host
+        .resolve_debrid_on("realdebrid", HASH_A, &exact(Some("The.Matrix.1999/Other.mkv"), None))
+        .await;
+    assert_eq!(wrong.result.unwrap_err(), DebridFailure::NoMatchingFile);
+    let by_index = FileSelector::Exact { file_idx: Some(2), provider_file_id: None, file_path: None, byte_length: None };
+    assert_eq!(host.resolve_debrid_on("realdebrid", HASH_A, &by_index).await.result.unwrap_err(), DebridFailure::Unsupported);
+
+    for r in mock.requests() {
+        assert_eq!(header(&r, "authorization"), Some(format!("Bearer {RD_KEY}").as_str()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn debrid_v2_probe_is_contained_by_read_only_mode_and_allowances() {
+    use velvet_plugins::FileSelector;
+    let staged = staged!("dist-test" / "debrid-v2-probe");
+    let mock = MockTransport::new(|req| match (req.url.host_str(), req.url.path()) {
+        (Some("probe.velvet.test"), "/redirect") => Reply::redirect("https://probe.velvet.test/target"),
+        (Some("probe.velvet.test"), "/etag") if header(req, "if-none-match").is_some() => Reply::status(304, ""),
+        (Some("probe.velvet.test"), "/etag") => Reply::json(json!({"v": 1})).header("ETag", "\"v1\""),
+        _ => Reply::json(json!({"ok": true})),
+    });
+    let host = load(&staged, secrets(), &mock).await;
+
+    let (inv, meter) = host.inspect_debrid("realdebrid", HASH_A).await;
+    let reports: Vec<String> = inv.unwrap().files.into_iter().map(|f| f.file_path).collect();
+    let outcome = |label: &str| {
+        reports
+            .iter()
+            .find_map(|r| r.strip_prefix(&format!("{label} => ")))
+            .unwrap_or_else(|| panic!("no report for {label}: {reports:?}"))
+            .to_string()
+    };
+    assert!(outcome("ro-post-mutation").starts_with("err:read-only call"), "{reports:?}");
+    assert!(outcome("ro-get-subtree").contains("does not permit GET /rest/1.0/torrents/addMagnet"), "{reports:?}");
+    assert!(outcome("ro-body").starts_with("err:read-only call"), "{reports:?}");
+    assert!(outcome("ro-cross-slot").contains("only granted to the plugin with id 'premiumize'"), "{reports:?}");
+    assert_eq!(outcome("ro-allowed"), "ok:200");
+    assert_eq!(outcome("ro-header-smuggle"), "ok:200");
+    assert_eq!(outcome("ro-redirect"), "ok:302", "v2 never follows redirects");
+    assert!(outcome("ro-conditional-bad").contains("invalid if-none-match"), "{reports:?}");
+    assert_eq!(outcome("ro-allowance-a"), "ok:200");
+    assert!(outcome("ro-allowance-b").contains("allowance of 4 exhausted"), "{reports:?}");
+    assert_eq!((meter.requests, meter.refused), (4, 6), "{meter:?}");
+
+    let log = mock.requests();
+    assert!(log.iter().all(|r| r.method == "GET"), "read-only calls never mutate");
+    assert!(!log.iter().any(|r| r.url.path() == "/target"), "redirects are returned, not followed");
+    let echo = log.iter().find(|r| r.url.path() == "/echo").unwrap();
+    for smuggled in ["authorization", "x-http-method-override", "if-none-match"] {
+        assert!(header(echo, smuggled).is_none(), "{smuggled} must be dropped");
+    }
+    assert!(!log.iter().any(|r| r.url.host_str() == Some("www.premiumize.me")));
+
+    // Mutating call: add and cleanup are allowed, other routes are not, and
+    // a well-formed conditional reaches the upstream.
+    let before = log.len();
+    let resolved = host.resolve_debrid_on("realdebrid", HASH_A, &FileSelector::Best(None)).await;
+    let filename = resolved.result.unwrap().filename.unwrap();
+    assert!(filename.contains("mut-add => ok:200"), "{filename}");
+    assert!(filename.contains("mut-settings => err:auth slot 'realdebrid' does not permit POST"), "{filename}");
+    assert!(filename.contains("mut-delete => ok:200"), "{filename}");
+    assert!(filename.contains("mut-conditional-good => ok:304"), "{filename}");
+    let etag = mock.requests()[before..].iter().find(|r| r.url.path() == "/etag").cloned().unwrap();
+    assert_eq!(header(&etag, "if-none-match"), Some("\"v1\""));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scraper_v2_gets_typed_keys_coordinates_and_size_scopes() {
+    use velvet_plugins::{AnimeIds, ScrapeTarget};
+    let staged = staged!("dist-test" / "scraper-v2");
+    let mock = MockTransport::new(|_| Reply::status(500, "unused"));
+    let host = load(&staged, secrets(), &mock).await;
+    let anime = ScrapeTarget {
+        ids: ExternalIds { tmdb: Some(209867), imdb: Some("tt22248376".into()), trakt: None },
+        anime: AnimeIds { kitsu: Some(46474), anilist: Some(154587), ..Default::default() },
+        kind: MediaKind::Anime,
+        title: "Frieren".into(),
+        titles: vec!["Sousou no Frieren".into()],
+        year: Some(2023),
+        season: Some(1),
+        episode: Some(5),
+        relative_episode: Some(5),
+        absolute_episode: None,
+    };
+    let mut streams = host.scrape_all_target(&anime).await;
+    streams.sort_by(|a, b| a.raw_title.cmp(&b.raw_title));
+    assert_eq!(streams.len(), 3);
+    // Keys arrive best first (imdb, tmdb, tvdb, anilist, mal, kitsu, anidb):
+    // the fixture uses the first kind it accepts.
+    assert!(streams[0].raw_title.starts_with("key=anilist:154587 ep=1x5 rel=5 abs=-"), "{}", streams[0].raw_title);
+    let size = |scope: &str| streams.iter().find(|s| s.raw_title.ends_with(scope)).unwrap().size_bytes;
+    assert_eq!(size("scope=file"), 1000, "file sizes rank");
+    assert_eq!(size("scope=pack"), 0, "pack sizes never rank");
+    assert_eq!(size("scope=unknown"), 0, "unknown sizes don't rank for episodes");
+
+    // An episode with no work-relative coordinate never sends anime keys.
+    let shifted = ScrapeTarget { relative_episode: None, ..anime.clone() };
+    let streams = host.scrape_all_target(&shifted).await;
+    assert!(streams[0].raw_title.starts_with("key=title:Frieren|Sousou no Frieren"), "{}", streams[0].raw_title);
+
+    // Movies keep unknown-scope sizes.
+    let movie = ScrapeTarget {
+        kind: MediaKind::Movie,
+        season: None,
+        episode: None,
+        relative_episode: None,
+        anime: AnimeIds::default(),
+        ..anime.clone()
+    };
+    let streams = host.scrape_all_target(&movie).await;
+    assert_eq!(streams.iter().find(|s| s.raw_title.ends_with("scope=unknown")).unwrap().size_bytes, 777);
+
+    // A result past the per-call lift allowance traps the call; the host
+    // carries on.
+    let flood = ScrapeTarget { title: "flood".into(), titles: Vec::new(), anime: AnimeIds::default(), ..movie.clone() };
+    assert!(host.scrape_all_target(&flood).await.is_empty());
+    assert_eq!(host.scrape_all_target(&movie).await.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_and_v2_load_side_by_side_and_the_higher_abi_wins_an_id() {
+    let staged = staged!(
+        "dist-test" / "realdebrid-v1",
+        "dist" / "realdebrid",
+        "dist-test" / "premiumize-v1",
+        "dist" / "torrentio",
+        "dist-test" / "scraper-v2",
+    );
+    let mock = MockTransport::new(|_| Reply::status(500, "unused"));
+    let host = load(&staged, secrets(), &mock).await;
+    let mut loaded: Vec<(String, String)> = host.loaded_plugins().into_iter().map(|p| (p.id, p.abi)).collect();
+    loaded.sort();
+    assert_eq!(
+        loaded,
+        [
+            ("premiumize".to_string(), "0.1".to_string()),
+            ("realdebrid".into(), "0.2".into()),
+            ("scraper-v2".into(), "0.2".into()),
+            ("torrentio".into(), "0.1".into()),
+        ]
+    );
+    assert_eq!(host.resolve_allowance("premiumize"), 5, "v1 debrid keeps today's charge");
+    assert!(!host.debrid_capabilities("premiumize").unwrap().typed);
+    assert!(mock.requests().is_empty(), "loading never touches the network");
 }
