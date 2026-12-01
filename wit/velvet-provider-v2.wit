@@ -344,8 +344,10 @@ interface evidence-provider {
         /// The plugin's own `next-cursor` from the previous page. The host
         /// only ever passes back a cursor it issued for this plugin and op.
         cursor: option<string>,
-        /// The `etag` handle the host returned for this same page (same
-        /// cursor, same page size), to revalidate it.
+        /// The validator this plugin itself reported for this same page.
+        /// Callers outside the host only ever hold an opaque handle for it;
+        /// the host verifies that handle (same plugin, op, arguments, cursor
+        /// and page size) and passes the plugin its own earlier `etag` here.
         if-none-match: option<string>,
         /// Requested page size (the host caps lists at 500 items).
         limit: u32,
@@ -527,9 +529,9 @@ interface debrid-provider {
 
     /// One exact file. At least one of `file-idx` / `provider-file-id` is
     /// set; the selected file must match every field that is set. A provider
-    /// whose file ids are scoped to one torrent record (Real-Debrid) needs a
-    /// stable in-torrent identity too (`file-path` or `byte-length`) and
-    /// fails closed without one, since `resolve` may select on a new record.
+    /// whose file ids are scoped to one torrent record (Real-Debrid) also
+    /// needs `file-path`, the stable in-torrent identity, and fails closed
+    /// without it, since `resolve` may select on a new record.
     record exact-file {
         file-idx: option<u32>,
         provider-file-id: option<string>,
@@ -554,6 +556,9 @@ interface debrid-provider {
     record selected-file {
         file-idx: option<u32>,
         provider-file-id: option<string>,
+        /// The served file's path inside the torrent (no leading `/`), so
+        /// the host can verify an exact `file-path` selection.
+        file-path: option<string>,
         filename: string,
         byte-length: u64,
     }

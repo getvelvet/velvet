@@ -1,6 +1,6 @@
 # Foundation 3B: WIT v2, addon `idPrefixes`, and Declarative Lenses
 
-Status: **design, revision 5.** Revision 5 closes the fourth round (Neon: APPROVE-WITH-CHANGES, zero P0s; Sol: two remaining P0s, both now implemented and tested). Revision 4 folded in the third round (Sol: REJECT on a short list of precise blockers; Neon: APPROVE-WITH-CHANGES, "implementation can proceed without another full design round"); its amendments supersede everything above them. Revision 2 answered the Coding Triad's first design review (GPT-6.2 Sol: REJECT, 13 P0s; Gemini 4 Neon: APPROVE-WITH-CHANGES, 7 P0 / 7 P1). Revision 3 folds in the second round (Sol: REJECT on refinements; Neon: APPROVE-WITH-CHANGES, "no further full round once the surgical fixes land"). Where the reviewers disagreed, the stricter answer won, and the reason is given inline. The two finding maps at the end trace every finding to its resolution. Sign-offs and measurements are appended once the work is implemented.
+Status: **design, revision 6.** Revision 6 closes Sol's fifth-round items (one P0: verifiable path identity). Revision 5 closed the fourth round (Neon: APPROVE-WITH-CHANGES, zero P0s; Sol: two remaining P0s, both now implemented and tested). Revision 4 folded in the third round (Sol: REJECT on a short list of precise blockers; Neon: APPROVE-WITH-CHANGES, "implementation can proceed without another full design round"); its amendments supersede everything above them. Revision 2 answered the Coding Triad's first design review (GPT-6.2 Sol: REJECT, 13 P0s; Gemini 4 Neon: APPROVE-WITH-CHANGES, 7 P0 / 7 P1). Revision 3 folds in the second round (Sol: REJECT on refinements; Neon: APPROVE-WITH-CHANGES, "no further full round once the surgical fixes land"). Where the reviewers disagreed, the stricter answer won, and the reason is given inline. The two finding maps at the end trace every finding to its resolution. Sign-offs and measurements are appended once the work is implemented.
 
 Foundation 3B adds three things without breaking anything that ships today:
 
@@ -679,6 +679,18 @@ These supersede every earlier statement they touch.
 | Neon R4 P1-1 `~` in the charset | Rev. 5 |
 | Neon R4 P1-2 targeted `media_id` hydration | Rev. 5 |
 | Neon R4 P2-3 coordinate edge cases | Rev. 5 |
+
+## Revision 6 amendments (design re-check round 5)
+
+- **Path identity is verifiable end to end.** `selected-file` carries `file-path` (in-torrent, no leading `/`). For an exact selector with a `file-path`, the host requires that path to match the plugin's report.
+  - **Real-Debrid exact selection requires `file-path`.** A byte length alone can't tell two equally sized files apart after ids are reassigned on a new record, so a size-only exact selector is `unsupported`. The size remains an optional extra check.
+- **The ETag boundary is stated in the WIT.** Callers outside the host hold only an opaque handle. The host verifies it (plugin, op, arguments, cursor, page size) and hands the guest **its own earlier validator** in `page-request.if-none-match`.
+- **The encoding-aware scrubber keeps bounded scratch space.**
+  - **No position list.** It makes one copy-on-first-match pass per secret and never records match positions.
+  - **The response cap holds after scrubbing** ("[redacted]" can lengthen a body over a short secret).
+  - **Tested** against a body made entirely of escaped echoes.
+- **Account-served plays aren't cache truth.** `ResolvedPlayback.account_scoped` is set whenever a resolve was handed an account ref. The play path records `mark_ready` only when it's false, a one-condition edit next to the two allowance lines.
+- **Import identity caps raw hits before the span filter:** `SELECT … FROM (SELECT span_json, work_id FROM entity_aliases INDEXED BY idx_entity_aliases_lookup WHERE … AND state = 'confirmed' LIMIT 33) WHERE COALESCE(span_json, '') = ?`. More than 32 raw rows counts as ambiguous.
 
 ## Triad sign-offs and measurements
 
