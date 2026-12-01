@@ -540,7 +540,8 @@ async fn tmdb_studio_and_network_shelves_send_curated_discover_unions() {
     let network = reqs.iter().find(|r| r.url.path() == "/3/discover/tv").unwrap();
     assert!(network.url.query().unwrap().contains("with_networks=4%7C332%7C3%7C100&"), "{}", network.url);
     assert_eq!(query(network, "without_genres").as_deref(), Some("10762|10763|10764|10766|10767"));
-    assert_eq!(query(network, "without_keywords").as_deref(), Some("210024"));
+    // No keyword filter: TMDb's "anime" keyword also tags English-language series.
+    assert_eq!(query(network, "without_keywords"), None);
     assert_eq!(query(network, "vote_count.gte").as_deref(), Some("100"));
     for r in &reqs {
         assert_eq!(query(r, "api_key").as_deref(), Some(TMDB_KEY), "host injects the key");

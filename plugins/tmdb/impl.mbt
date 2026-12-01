@@ -342,10 +342,12 @@ fn studio_path(union : String, p : UInt) -> String {
 
 ///|
 /// Network shelves keep scripted, animated and documentary series: Kids, News,
-/// Reality, Soap and Talk are excluded, and Japanese anime (TMDb keyword 210024)
-/// stays in Velvet's Anime section.
+/// Reality, Soap and Talk are excluded. Japanese anime is dropped after parsing
+/// (see `fetch_feed`), not with TMDb's "anime" keyword, which also tags
+/// English-language series Velvet files under Series (Cyberpunk: Edgerunners,
+/// Blood of Zeus, Lazarus, Star Wars: Visions).
 fn network_path(union : String, p : UInt) -> String {
-  "/discover/tv?with_networks=\{union}&without_genres=10762%7C10763%7C10764%7C10766%7C10767&without_keywords=210024&vote_count.gte=100&sort_by=popularity.desc&page=\{p}"
+  "/discover/tv?with_networks=\{union}&without_genres=10762%7C10763%7C10764%7C10766%7C10767&vote_count.gte=100&sort_by=popularity.desc&page=\{p}"
 }
 
 ///|
@@ -471,7 +473,9 @@ pub fn fetch_feed(
     Err(e) => return Err(e)
   }
   // Network shelves never carry anime: a title Velvet opens on the Anime spine
-  // lives in Anime (backstop for anime TMDb has not keyword-tagged).
+  // (Animation + Japanese, the same rule that sets kind ANIME) lives in Anime.
+  // At most 3 of 20 per page across every 2026-12 network shelf, so pages stay
+  // above the Brain's 15-item `has_more` floor.
   let skip_anime = feed.has_prefix("network:")
   let items : Array[@types.CatalogItem] = []
   for r in @common.get_arr(body, "results") {

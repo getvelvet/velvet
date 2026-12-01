@@ -110,9 +110,9 @@ const SIM_DISCOVERY_JSON =
     \\ {"id":"top_rated_movies","label":"Top Rated Classics","group":"list","section":"movies"},
     \\ {"id":"now_playing_movies","label":"In Theaters Now","group":"list","section":"movies"},
     \\ {"id":"studio:movie:41077","label":"A24","group":"studio","section":"movies"},
-    \\ {"id":"studio:movie:90733","label":"NEON","group":"studio","section":"movies"},
     \\ {"id":"studio:movie:127929|43","label":"Searchlight","group":"studio","section":"movies"},
     \\ {"id":"studio:movie:10146","label":"Focus Features","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:90733","label":"NEON","group":"studio","section":"movies"},
     \\ {"id":"studio:movie:3172","label":"Blumhouse","group":"studio","section":"movies"},
     \\ {"id":"studio:movie:3","label":"Pixar","group":"studio","section":"movies"},
     \\ {"id":"studio:movie:10342","label":"Studio Ghibli","group":"studio","section":"movies"},
@@ -958,15 +958,15 @@ pub fn main() !void {
     sim.settle(30);
     try sim.shot("v2-movies-studios.png", .none, null);
     sim.dpad(.back); // wall -> strip
-    sim.dpad(.right); // NEON answers with nothing
-    const neon = try buildMovieFeedJson(allocator, "studio:movie:90733", "NEON", 0, 0);
-    defer allocator.free(neon);
-    eng.setFeedJson(neon, false);
-    sim.settle(30);
-    try sim.shot("v2-movies-studios-empty.png", .none, null);
     sim.dpad(.right); // Searchlight: still arriving
     sim.settle(20);
     try sim.shot("v2-movies-studios-waiting.png", .none, null);
+    sim.dpad(.right); // Focus Features answers with nothing
+    const empty_shelf = try buildMovieFeedJson(allocator, "studio:movie:10146", "Focus Features", 0, 0);
+    defer allocator.free(empty_shelf);
+    eng.setFeedJson(empty_shelf, false);
+    sim.settle(30);
+    try sim.shot("v2-movies-studios-empty.png", .none, null);
     sim.dpad(.left);
     sim.dpad(.left); // back on A24 (strip tier) for the drawer hop below
     sim.settle(10);
@@ -1002,6 +1002,10 @@ pub fn main() !void {
     sim.dpad(.back); // wall -> strip
     sim.settle(20);
     try sim.shot("v2-series-networks-strip.png", .none, null);
+    // The strip scrolled to its end: left-edge fade, `Paramount+` whole, Adult Swim still arriving.
+    while (eng.state.popular_strip_idx + 1 < eng.state.categoryCount(.popular)) sim.dpad(.right);
+    sim.settle(30);
+    try sim.shot("v2-series-networks-strip-end.png", .none, null);
 
     // 6. Resume Cue (The Cue) over Browse + Detail & Auto-Trailer sheet:
     //    Movies -> Continue Watching -> OK opens The Cue; Back returns to grid; long-press opens Detail.

@@ -191,11 +191,12 @@ fn build_discovery_catalog() -> DiscoveryCatalog {
         cat("genre:movie:99", "Documentary", "genre", "movies"),
         // Movies — Studios (TMDb company ids, `|` = OR; verified against TMDb's
         // production_company_ids export and live /discover, 2026-12-01).
-        // Auteur houses lead, then animation, the majors, franchise houses last.
+        // Auteur houses lead, then animation, the majors, franchise houses last. NEON sits
+        // fourth: TMDb indexes only its ~9 produced features, not its distribution slate.
         cat("studio:movie:41077", "A24", "studio", "movies"),
-        cat("studio:movie:90733", "NEON", "studio", "movies"),
         cat("studio:movie:127929|43", "Searchlight", "studio", "movies"),
         cat("studio:movie:10146", "Focus Features", "studio", "movies"),
+        cat("studio:movie:90733", "NEON", "studio", "movies"),
         cat("studio:movie:3172", "Blumhouse", "studio", "movies"),
         cat("studio:movie:3", "Pixar", "studio", "movies"),
         cat("studio:movie:10342", "Studio Ghibli", "studio", "movies"),
@@ -1897,9 +1898,11 @@ mod tests {
             shelf("studio"),
             [
                 ("A24", "studio:movie:41077"),
-                ("NEON", "studio:movie:90733"),
                 ("Searchlight", "studio:movie:127929|43"),
                 ("Focus Features", "studio:movie:10146"),
+                // NEON's famous releases are distribution credits TMDb's company filter
+                // can't see (~9 produced features), so it sits behind the deeper shelves.
+                ("NEON", "studio:movie:90733"),
                 ("Blumhouse", "studio:movie:3172"),
                 ("Pixar", "studio:movie:3"),
                 ("Studio Ghibli", "studio:movie:10342"),
