@@ -115,7 +115,8 @@ pub(crate) fn spawn_tmdb_art_warm(state: &Arc<BrainState>, tmdb_ids: Vec<u64>) {
     if tmdb_ids.is_empty() || !state.has_secret("tmdb") {
         return;
     }
-    for tmdb_id in tmdb_ids.into_iter().take(ART_WARM_PER_PAGE) {
+    let mut seen = HashSet::new();
+    for tmdb_id in tmdb_ids.into_iter().filter(|t| seen.insert(*t)).take(ART_WARM_PER_PAGE) {
         let job = format!("tmdb-art:{tmdb_id}");
         if !state.try_begin_job(&job) {
             continue;
@@ -177,9 +178,21 @@ pub(crate) async fn streaming_episodes(state: &BrainState, anilist_id: u64) -> V
             .and_then(|(raw, _)| serde_json::from_str::<Vec<StreamingEpisode>>(raw).ok())
             .unwrap_or_default()
     };
-    if !state.plugins.evidence_provider_ids().iter().any(|id| id == "anilist")
-        || !crate::anime::acquire_anilist_slot(state)
-    {
+    if !state.plugins.evidence_provider_ids().iter().any(|id| id == "anilist") {
+        return stale();
+    }
+    // One fetch per work: concurrent detail/units opens share the leader's result.
+    let _guard = match crate::anime::enter_single_flight(state, &key) {
+        crate::anime::SingleFlight::Leader(guard) => guard,
+        crate::anime::SingleFlight::Follower(notify) => {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(6), notify.notified()).await;
+            return match state.db.kv_get(&key).await.ok().flatten() {
+                Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+                None => stale(),
+            };
+        }
+    };
+    if !crate::anime::acquire_anilist_slot(state) {
         return stale();
     }
     let op = velvet_plugins::EvidenceOp::ReadLens { lens: format!("episodes:{anilist_id}") };
@@ -233,11 +246,11 @@ pub(crate) async fn enrich_units(state: &Arc<BrainState>, work: &WorkRecord, uni
 
     // 1. TMDb episodes via the crosswalk.
     if state.has_secret("tmdb")
-        && let Some((tmdb_id, span)) = crate::anime_crosswalk::tmdb_link_for_work(state, work.work_id).await
+        && let Some((tmdb_id, spans)) = crate::anime_crosswalk::tmdb_spans_for_work(state, work.work_id).await
     {
         let coords: Vec<Option<(u16, u32)>> = units
             .iter()
-            .map(|u| crate::anime_crosswalk::unit_tmdb_coords(span.as_ref(), u.unit))
+            .map(|u| crate::anime_crosswalk::unit_tmdb_coords_any(&spans, u.unit))
             .collect();
         let seasons: HashSet<u16> = coords.iter().flatten().map(|(s, _)| *s).collect();
         let mut episodes: HashMap<(u16, u32), crate::series::TmdbEpisodeEntry> = HashMap::new();
@@ -363,10 +376,13 @@ fn is_anime_card(item: &MediaItem) -> bool {
     item.kind == MediaKind::Anime || velvet_db::is_native_media_id(&item.id) || item.id.starts_with("anime:")
 }
 
-/// One unified anime identity on every surface: attach the known AniList
-/// `work_id` to anime cards (so the TV opens the Franchise Spine directly)
-/// and give them titles the Latin atlas can draw.
-pub(crate) async fn unify_anime_cards(state: &BrainState, items: &mut [MediaItem]) {
+/// One anime identity on every surface: attach the known AniList `work_id`
+/// to anime cards (so the TV opens the Franchise Spine directly) and give them
+/// titles the Latin atlas can draw. A legacy card whose newest bookmark no
+/// crosswalk span covers keeps opening the legacy TMDb view. `bg` (when the
+/// caller holds the shared state) warms uncached Latin titles off the request
+/// path; without it a tiny bounded synchronous budget applies.
+pub(crate) async fn unify_anime_cards(state: &BrainState, items: &mut [MediaItem], bg: Option<&Arc<BrainState>>) {
     let ids: Vec<&str> = items
         .iter()
         .filter(|i| i.work_id.is_none() && i.kind != MediaKind::Movie && is_anime_card(i))
@@ -376,10 +392,16 @@ pub(crate) async fn unify_anime_cards(state: &BrainState, items: &mut [MediaItem
         && let Ok(found) = state.db.native_work_ids_for_media(&ids).await
     {
         for item in items.iter_mut().filter(|i| i.work_id.is_none()) {
-            item.work_id = found.get(&item.id).copied();
+            let Some(&wid) = found.get(&item.id) else { continue };
+            if let Some(tmdb) = velvet_db::parse_tmdb_media_id(&item.id)
+                && !crate::anime_crosswalk::legacy_progress_covered(state, tmdb).await
+            {
+                continue;
+            }
+            item.work_id = Some(wid);
         }
     }
-    latinize_anime_titles(state, items).await;
+    latinize_anime_titles(state, items, bg).await;
 }
 
 /// One anime, one card: a legacy `anime:<tmdb>` card and a native `al:` /
@@ -433,44 +455,88 @@ pub(crate) async fn dedupe_anime_identities(state: &BrainState, items: &mut Vec<
     });
 }
 
-/// Latin title for one card, or `None` when nothing better is known.
-async fn latin_title_for(state: &BrainState, item: &MediaItem) -> Option<String> {
+/// Latin title for one card from local data only (the linked work's titles or
+/// a cached TMDb alternative title). `Err(tmdb)` = a TMDb lookup could help.
+async fn cached_latin_title(state: &BrainState, item: &MediaItem) -> Result<Option<String>, u64> {
     if let Some(wid) = item.work_id
         && let Ok(Some(work)) = state.db.get_work(wid).await
     {
         let title = crate::anime::latin_display_title(state, &work).await;
         if is_latin_atlas_safe(title.trim()) {
-            return Some(title);
+            return Ok(Some(title));
         }
     }
-    let tmdb = velvet_db::parse_tmdb_media_id(&item.id)
+    let Some(tmdb) = velvet_db::parse_tmdb_media_id(&item.id)
         .or(item.ids.tmdb)
-        .filter(|_| !velvet_db::is_native_media_id(&item.id))?;
-    if !state.has_secret("tmdb") {
-        return None;
+        .filter(|_| !velvet_db::is_native_media_id(&item.id))
+    else {
+        return Ok(None);
+    };
+    match crate::series::tmdb_alt_titles_cached(state, tmdb).await {
+        Some(raw) => Ok(pick_latin_alt_title(&raw)),
+        None if state.has_secret("tmdb") => Err(tmdb),
+        None => Ok(None),
     }
-    let raw = crate::series::tmdb_alt_titles_raw(state, tmdb).await.ok()?;
-    pick_latin_alt_title(&raw)
 }
 
+/// Uncached TMDb alternative-title lookups allowed inline when no background
+/// task can be spawned, and how long they may take together.
+const LATIN_SYNC_BUDGET: usize = 2;
+const LATIN_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+/// Background alternative-title warms started per response.
+const LATIN_WARM_PER_CALL: usize = 8;
+
 /// Replace titles the TV's Latin font atlas can't draw on anime cards with
-/// the linked work's English/Romaji title or a Latin TMDb alternative title
-/// (both cached; lookups run concurrently).
-pub(crate) async fn latinize_anime_titles(state: &BrainState, items: &mut [MediaItem]) {
+/// the linked work's English/Romaji title or a Latin TMDb alternative title.
+/// Never blocks a response on TMDb: cached titles apply immediately, misses
+/// warm in the background (or within a tiny bounded budget).
+pub(crate) async fn latinize_anime_titles(state: &BrainState, items: &mut [MediaItem], bg: Option<&Arc<BrainState>>) {
     let needs: Vec<usize> = items
         .iter()
         .enumerate()
         .filter(|(_, i)| is_anime_card(i) && !is_latin_atlas_safe(i.title.trim()))
         .map(|(idx, _)| idx)
         .collect();
-    if needs.is_empty() {
+    let mut misses: Vec<(usize, u64)> = Vec::new();
+    for idx in needs {
+        match cached_latin_title(state, &items[idx]).await {
+            Ok(Some(title)) => items[idx].title = title,
+            Ok(None) => tracing::debug!(id = %items[idx].id, "no Latin title known for anime card"),
+            Err(tmdb) => misses.push((idx, tmdb)),
+        }
+    }
+    if misses.is_empty() {
         return;
     }
-    let titles = futures::future::join_all(needs.iter().map(|&idx| latin_title_for(state, &items[idx]))).await;
-    for (idx, title) in needs.into_iter().zip(titles) {
-        match title {
-            Some(title) => items[idx].title = title,
-            None => tracing::debug!(id = %items[idx].id, "no Latin title known for anime card"),
+    match bg {
+        Some(shared) => {
+            let mut seen = HashSet::new();
+            for (_, tmdb) in misses.into_iter().filter(|(_, t)| seen.insert(*t)).take(LATIN_WARM_PER_CALL) {
+                let job = format!("tmdb-alt:{tmdb}");
+                if !shared.try_begin_job(&job) {
+                    continue;
+                }
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let _ = crate::series::tmdb_alt_titles_raw(&shared, tmdb).await;
+                    shared.end_job(&job);
+                });
+            }
+        }
+        None => {
+            let budget: Vec<(usize, u64)> = misses.into_iter().take(LATIN_SYNC_BUDGET).collect();
+            let fetched = tokio::time::timeout(
+                LATIN_SYNC_TIMEOUT,
+                futures::future::join_all(budget.iter().map(|(_, tmdb)| crate::series::tmdb_alt_titles_raw(state, *tmdb))),
+            )
+            .await;
+            if let Ok(results) = fetched {
+                for ((idx, _), raw) in budget.into_iter().zip(results) {
+                    if let Some(title) = raw.ok().as_deref().and_then(pick_latin_alt_title) {
+                        items[idx].title = title;
+                    }
+                }
+            }
         }
     }
 }

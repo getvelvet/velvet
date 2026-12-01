@@ -1553,7 +1553,13 @@ impl VelvetDb {
         F: Fn(&ShowWatchState<'_>) -> Option<UpNextPick>,
     {
         let in_progress = |r: &WatchProgress| !r.watched && r.percent > 1.0 && r.percent < 95.0;
-        let raw_groups = self.raw_continue_groups();
+        let mut raw_groups = self.raw_continue_groups();
+        // A legacy `anime:<tmdb>` bookmark whose AniList franchise has newer native
+        // progress (even a finished franchise) is history, never a card to replay.
+        let superseded = self.legacy_groups_superseded_by_native(&raw_groups).await?;
+        if !superseded.is_empty() {
+            raw_groups.retain(|g| !superseded.contains(&g.key));
+        }
 
         // Pre-filter purely in memory before querying `catalog_items` so completed movies and
         // caught-up shows with no Up Next episode never hit SQL or JSON deserialization.
@@ -1567,6 +1573,9 @@ impl VelvetDb {
             /// Non-`anime:` show with a row in 88.0..90.0%: catalog metadata (`item_is_anime`)
             /// decides whether it crosses the 88% anime watched threshold.
             NeedsCatalog(RawContinueGroup),
+            /// Watched native `al:` / `work:` title: Up Next comes from the Franchise
+            /// Spine (next unit of the cour, or the next main cour's first episode).
+            NativeUpNext { group: RawContinueGroup, work_id: i64 },
         }
 
         let mut kept = Vec::new();
@@ -1609,17 +1618,37 @@ impl VelvetDb {
                     sort_at,
                     up_next,
                 });
+            } else if is_native_media_id(&group.key)
+                && group.rows[group.winning].watched
+                && let Some(work_id) = self.native_work_for_key(&group.key)
+            {
+                kept.push(PreEvaluated::NativeUpNext { group, work_id });
             }
         }
 
-        let keys: Vec<&str> = kept
+        // Native Up Next targets resolved up front so their catalog rows load in one batch.
+        let mut native_next: HashMap<String, (NextUnit, String)> = HashMap::new();
+        for entry in &kept {
+            if let PreEvaluated::NativeUpNext { group, work_id } = entry
+                && let Some(next) = self.native_up_next(*work_id).await?
+            {
+                let target_id = if next.work.work_id == *work_id {
+                    group.key.clone()
+                } else {
+                    self.native_media_id_for_work(next.work.work_id).await?
+                };
+                native_next.insert(group.key.clone(), (next, target_id));
+            }
+        }
+        let mut keys: Vec<&str> = kept
             .iter()
             .map(|entry| match entry {
-                PreEvaluated::Ready { group, .. } | PreEvaluated::NeedsCatalog(group) => {
-                    group.key.as_str()
-                }
+                PreEvaluated::Ready { group, .. }
+                | PreEvaluated::NeedsCatalog(group)
+                | PreEvaluated::NativeUpNext { group, .. } => group.key.as_str(),
             })
             .collect();
+        keys.extend(native_next.values().map(|(_, target)| target.as_str()));
         let payloads = self.fetch_catalog_payloads_for_keys(&keys).await?;
 
         let mut cards = Vec::with_capacity(kept.len());
@@ -1646,6 +1675,26 @@ impl VelvetDb {
                     };
                     (group, progress, sort_at, up_next, item)
                 }
+                PreEvaluated::NativeUpNext { group, .. } => {
+                    let Some((next, target_id)) = native_next.remove(&group.key) else {
+                        continue;
+                    };
+                    let anchor = group.rows[group.winning].clone();
+                    let item = if target_id == group.key {
+                        Self::materialize_continue_item(&group, &payloads)
+                    } else {
+                        // The next main cour is its own card (its own id, art and title).
+                        Self::catalog_item_for_history_key(&target_id, true, &payloads)
+                            .unwrap_or_else(|| native_fallback_item(&target_id, &next.work))
+                    };
+                    let up_next = UpNextRef {
+                        season: 1,
+                        episode: next.unit.and_then(|u| u16::try_from(u).ok()).unwrap_or(1),
+                        air_date: None,
+                    };
+                    let sort_at = anchor.last_played;
+                    (group, anchor, sort_at, Some(up_next), item)
+                }
             };
             let _ = group;
             item.progress = Some(progress);
@@ -1654,6 +1703,10 @@ impl VelvetDb {
         }
 
         cards.sort_unstable_by(|(a, item_a), (b, item_b)| (b, &item_b.id).cmp(&(a, &item_a.id)));
+        // One card per id (a cour's own in-progress card beats the previous cour's
+        // Up Next pointing at it): the most recent sort wins.
+        let mut seen_ids = HashSet::new();
+        cards.retain(|(_, item)| seen_ids.insert(item.id.clone()));
         let mut counts = [0; 3];
         Ok(cards
             .into_iter()
@@ -1669,6 +1722,104 @@ impl VelvetDb {
                 (counts[bucket] <= CONTINUE_RAIL_LIMIT).then_some(item)
             })
             .collect())
+    }
+
+    /// Canonical work behind a native `al:` / `work:` progress key (legacy bridge).
+    fn native_work_for_key(&self, key: &str) -> Option<i64> {
+        read(&self.cache.works).get(key).map(|w| w.work_id)
+    }
+
+    /// `al:<anilist id>` for a work with a confirmed AniList alias, else `work:<id>`.
+    async fn native_media_id_for_work(&self, work_id: i64) -> Result<String> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT external_id FROM entity_aliases WHERE work_id = ?1 AND namespace = 'anilist' \
+                 AND state = 'confirmed' ORDER BY alias_id LIMIT 1",
+                (work_id,),
+            )
+            .await?;
+        Ok(match rows.next().await? {
+            Some(row) => format!("al:{}", row.get::<String>(0)?),
+            None => format!("work:{work_id}"),
+        })
+    }
+
+    /// Next aired unit on the Franchise Spine after a native work's watched
+    /// frontier: the next episode of the cour, else the next main entry's first.
+    /// Never an unaired, upcoming, out-of-range or guessed (speculative) unit.
+    pub async fn native_up_next(&self, work_id: i64) -> Result<Option<NextUnit>> {
+        let Some(next) = self
+            .next_unwatched_unit(velvet_proto::works::HOUSEHOLD_VIEWER, work_id, NextUnitPolicy::Frontier)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if next.speculative || next.work.status == Some(velvet_proto::works::WorkStatus::Upcoming) {
+            return Ok(None);
+        }
+        let unit = next.unit.unwrap_or(1);
+        if next.work.episode_count.is_some_and(|n| unit > n) {
+            return Ok(None);
+        }
+        if next.work.status == Some(velvet_proto::works::WorkStatus::Releasing)
+            && let Some(next_ep) = self.work_schedule(next.work.work_id).await?.and_then(|s| s.next_episode)
+            && unit >= next_ep
+        {
+            return Ok(None);
+        }
+        Ok(Some(next))
+    }
+
+    /// Legacy show groups (`show:<tmdb>`) whose crosswalk-linked AniList
+    /// franchise has newer native progress than the legacy rows themselves.
+    async fn legacy_groups_superseded_by_native(&self, groups: &[RawContinueGroup]) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        let native_latest: Vec<(i64, DateTime<Utc>)> = groups
+            .iter()
+            .filter(|g| is_native_media_id(&g.key))
+            .filter_map(|g| Some((self.native_work_for_key(&g.key)?, g.rows[g.winning].last_played)))
+            .collect();
+        if native_latest.is_empty() {
+            return Ok(out);
+        }
+        for group in groups {
+            let Some(tmdb) = parse_tmdb_media_id(&group.key) else { continue };
+            if group.is_movie {
+                continue;
+            }
+            let linked = self.crosswalk_works_for_tmdb(tmdb).await?;
+            let Some(&first) = linked.first() else { continue };
+            let mut members: HashSet<i64> = linked.iter().copied().collect();
+            if let Ok(spine) = self.franchise_spine(first).await {
+                members.extend(spine.entries.iter().map(|e| e.work.work_id));
+            }
+            let legacy_latest = group.rows.iter().map(|r| r.last_played).max();
+            if native_latest
+                .iter()
+                .any(|(wid, at)| members.contains(wid) && legacy_latest.is_none_or(|l| *at > l))
+            {
+                out.insert(group.key.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Works the TMDb → AniList crosswalk linked a TMDb TV show onto.
+    async fn crosswalk_works_for_tmdb(&self, tmdb: u64) -> Result<Vec<i64>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT DISTINCT work_id FROM entity_aliases WHERE namespace = 'tmdb' AND entity_kind = 'tv' \
+                 AND external_id = ?1 AND provenance = 'crosswalk' AND state = 'confirmed' ORDER BY work_id",
+                (tmdb.to_string(),),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(row.get::<i64>(0)?);
+        }
+        Ok(out)
     }
 
     pub async fn watched_series_candidates(&self) -> Result<Vec<(u64, u16, DateTime<Utc>)>> {
@@ -2709,6 +2860,46 @@ fn fallback_item_for_progress(progress: &WatchProgress) -> MediaItem {
         progress: Some(progress.clone()),
         up_next: None,
         work_id: None,
+        airing: None,
+        poster_has_title: true,
+    }
+}
+
+/// Minimal card for a native work no catalog row describes yet (Continue
+/// Watching hydration fills its art and title from AniList).
+fn native_fallback_item(media_id: &str, work: &velvet_proto::works::WorkRecord) -> MediaItem {
+    MediaItem {
+        id: media_id.to_string(),
+        ids: ExternalIds {
+            tmdb: None,
+            imdb: None,
+            trakt: None,
+        },
+        kind: if work.entity_kind == velvet_proto::works::EntityKind::Movie {
+            MediaKind::Movie
+        } else {
+            MediaKind::Anime
+        },
+        title: work.canonical_title.clone(),
+        year: work.year,
+        premiered: None,
+        overview: work.overview.clone().unwrap_or_default(),
+        rating: None,
+        mdblist_score: None,
+        runtime_mins: work.runtime_mins,
+        certification: None,
+        director: None,
+        genres: Vec::new(),
+        poster_path: None,
+        landscape_path: None,
+        backdrop_path: None,
+        clearlogo_path: None,
+        trailer_youtube_key: None,
+        original_language: None,
+        palette: Default::default(),
+        progress: None,
+        up_next: None,
+        work_id: Some(work.work_id),
         airing: None,
         poster_has_title: true,
     }
@@ -4714,6 +4905,104 @@ mod tests {
         assert!(!found.contains_key("anime:555"));
         assert!(!found.contains_key("al:206814"));
         assert!(!found.contains_key("movie:209867"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Two AniList cours (12 + 12) linked by `sequel_to`, both crosswalk-linked to
+    /// TMDb show `tmdb` with one flat 24-episode TMDb season.
+    async fn two_cour_franchise(db: &VelvetDb, tmdb: &str) -> (i64, i64) {
+        use velvet_proto::AliasSpan;
+        use velvet_proto::works::{EdgeKind, EntityAlias, EntityEdge, EntityKind, WorkDomain, WorkRecord};
+        let mut c1 = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Cour One");
+        c1.episode_count = Some(12);
+        let mut c2 = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Cour Two");
+        c2.episode_count = Some(12);
+        let c1 = db.create_work(&c1).await.unwrap();
+        let c2 = db.create_work(&c2).await.unwrap();
+        db.upsert_alias(&EntityAlias::new("anilist", "anime", "600", c1)).await.unwrap();
+        db.upsert_alias(&EntityAlias::new("anilist", "anime", "601", c2)).await.unwrap();
+        db.upsert_edge(&EntityEdge::between_works(c2, EdgeKind::SequelTo, c1)).await.unwrap();
+        for (wid, start, end) in [(c1, 1, 12), (c2, 13, 24)] {
+            let mut a = EntityAlias::new("tmdb", "tv", tmdb, wid);
+            a.provenance = "crosswalk".into();
+            a.span = Some(AliasSpan { season: Some(1), ep_start: Some(start), ep_end: Some(end), work_ep_start: Some(1) });
+            db.upsert_alias(&a).await.unwrap();
+        }
+        (c1, c2)
+    }
+
+    #[tokio::test]
+    async fn native_only_shows_stay_in_continue_watching_with_spine_up_next() {
+        let (db, path) = test_db("native-cw-up-next").await;
+        let (_c1, c2) = two_cour_franchise(&db, "900").await;
+        // Finished cour 1 episode 1 natively: Up Next is episode 2 of the same cour.
+        db.upsert_watch_progress(&episode_progress("al:600", MediaKind::Anime, 1, 1, 100.0, true, 10))
+            .await
+            .unwrap();
+        let cw = db.continue_watching_items().await.unwrap();
+        let card = cw.iter().find(|i| i.id == "al:600").expect("native show stays in Continue Watching");
+        assert_eq!(card.up_next.as_ref().map(|u| (u.season, u.episode)), Some((1, 2)));
+
+        // Finished the whole cour: Up Next is the next main cour's first episode, as its own card.
+        for ep in 2..=12 {
+            db.upsert_watch_progress(&episode_progress("al:600", MediaKind::Anime, 1, ep, 100.0, true, 10 + u32::from(ep)))
+                .await
+                .unwrap();
+        }
+        let cw = db.continue_watching_items().await.unwrap();
+        assert!(!cw.iter().any(|i| i.id == "al:600"), "{:?}", cw.iter().map(|i| &i.id).collect::<Vec<_>>());
+        let next = cw.iter().find(|i| i.id == "al:601").expect("next cour card");
+        assert_eq!(next.up_next.as_ref().map(|u| u.episode), Some(1));
+        assert_eq!(next.work_id, Some(c2));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn finished_native_progress_never_resurrects_older_legacy_bookmarks() {
+        let (db, path) = test_db("native-cw-supersede").await;
+        let (_c1, _c2) = two_cour_franchise(&db, "900").await;
+        // TMDb-era bookmark S1E3 (older), then episodes 1..=4 finished natively on the spine.
+        db.upsert_watch_progress(&episode_progress("anime:900", MediaKind::Anime, 1, 3, 40.0, false, 5))
+            .await
+            .unwrap();
+        for ep in 1..=4 {
+            db.upsert_watch_progress(&episode_progress("al:600", MediaKind::Anime, 1, ep, 100.0, true, 6))
+                .await
+                .unwrap();
+        }
+        let cw = db.continue_watching_items().await.unwrap();
+        let ids: Vec<&str> = cw.iter().map(|i| i.id.as_str()).collect();
+        assert!(!ids.iter().any(|id| id.ends_with(":900")), "legacy S1E3 must not resurface: {ids:?}");
+        assert_eq!(cw.iter().find(|i| i.id == "al:600").and_then(|i| i.up_next.as_ref()).map(|u| u.episode), Some(5));
+
+        // TMDb S1E14 partial (cour 2 E2), then cour 2 E2 finished natively.
+        db.upsert_watch_progress(&episode_progress("anime:900", MediaKind::Anime, 1, 14, 50.0, false, 20))
+            .await
+            .unwrap();
+        db.upsert_watch_progress(&episode_progress("al:601", MediaKind::Anime, 1, 2, 100.0, true, 21))
+            .await
+            .unwrap();
+        let cw = db.continue_watching_items().await.unwrap();
+        let ids: Vec<&str> = cw.iter().map(|i| i.id.as_str()).collect();
+        assert!(!ids.iter().any(|id| id.ends_with(":900")), "legacy S1E14 must not resurface: {ids:?}");
+        assert_eq!(cw.iter().find(|i| i.id == "al:601").and_then(|i| i.up_next.as_ref()).map(|u| u.episode), Some(3));
+
+        // Finishing the franchise natively still keeps the older legacy card away.
+        for ep in 3..=12 {
+            db.upsert_watch_progress(&episode_progress("al:601", MediaKind::Anime, 1, ep, 100.0, true, 22))
+                .await
+                .unwrap();
+        }
+        let cw = db.continue_watching_items().await.unwrap();
+        let ids: Vec<&str> = cw.iter().map(|i| i.id.as_str()).collect();
+        assert!(!ids.iter().any(|id| id.ends_with(":900") || id.starts_with("al:60")), "{ids:?}");
+
+        // A newer legacy row (watched elsewhere) wins back its card.
+        db.upsert_watch_progress(&episode_progress("anime:900", MediaKind::Anime, 1, 15, 30.0, false, 28))
+            .await
+            .unwrap();
+        let cw = db.continue_watching_items().await.unwrap();
+        assert!(cw.iter().any(|i| i.id.ends_with(":900")));
         let _ = std::fs::remove_file(path);
     }
 }

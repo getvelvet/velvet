@@ -33,6 +33,10 @@ pub struct BrainConfig {
     pub builtin_scrapers: bool,
     /// Allow online episode timestamp lookups through IntroDB.
     pub segments_online: bool,
+    /// TMDb v3 API base for the brain's own TMDb calls (crosswalk, seasons,
+    /// alternative titles). `None` = `https://api.themoviedb.org/3`. Never
+    /// read from config files: an internal seam for local test doubles.
+    pub tmdb_api_base: Option<String>,
 }
 
 impl Default for BrainConfig {
@@ -53,6 +57,7 @@ impl Default for BrainConfig {
             enable_mdns: None,
             builtin_scrapers: true,
             segments_online: true,
+            tmdb_api_base: None,
         }
     }
 }

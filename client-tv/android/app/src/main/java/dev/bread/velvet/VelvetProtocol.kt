@@ -1696,7 +1696,10 @@ object WorkDetailAdapter {
                     .put("work_id", entryWorkId)
                     .put("media_id", entryMediaId)
                     .put("entity_kind", entry.str("entity_kind") ?: "cour")
-                    .put("name", entry.str("title") ?: "Part $seasonNum")
+                    // Rail label (shared franchise prefix stripped, e.g. "Season 2"); the full
+                    // work title rides along for playback and stream resolve.
+                    .put("name", entry.str("label") ?: entry.str("title") ?: "Part $seasonNum")
+                    .put("work_title", entry.str("title") ?: JSONObject.NULL)
                     .put("overview", "")
                     .put("episode_count", epCount)
                     .put("poster_path", entry.str("poster_path") ?: JSONObject.NULL)
@@ -1820,7 +1823,9 @@ object WorkDetailAdapter {
             ?: partWorkId?.let { "work:$it" }
             ?: base.mediaId
         val partKind = if (seasonObj.str("entity_kind") == "movie") "movie" else "anime"
-        val partTitle = seasonObj.str("name")?.takeIf { it.isNotEmpty() } ?: base.title
+        val partTitle = seasonObj.str("work_title")?.takeIf { it.isNotEmpty() }
+            ?: seasonObj.str("name")?.takeIf { it.isNotEmpty() }
+            ?: base.title
 
         val switchedEntry = partMediaId != base.mediaId ||
             (partWorkId != null && partWorkId != base.item?.longOrNull("work_id"))

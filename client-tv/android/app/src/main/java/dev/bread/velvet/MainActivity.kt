@@ -2195,7 +2195,9 @@ class MainActivity :
                     return@fetchWorkDetail
                 }
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
-                showNotice("Could not load anime details: ${it.message}")
+                // Viewer copy stays plain (no HTTP codes or paths); the cause goes to the log.
+                Log.w(TAG, "work detail ${command.mediaId} failed", it)
+                showNotice("Couldn’t load this anime right now")
             }
         }
     }
@@ -2219,7 +2221,8 @@ class MainActivity :
                 if (engine != null) artwork.prefetchNext(payload.artPlan)
             }.onFailure {
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
-                showNotice("Could not load part ${command.season}: ${it.message}")
+                Log.w(TAG, "work part ${command.season} of ${command.mediaId} failed", it)
+                showNotice("Couldn’t load this part right now")
             }
         }
     }

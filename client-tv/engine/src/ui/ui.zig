@@ -542,6 +542,12 @@ pub const VelvetUi = struct {
 
     /// Bottom remote hints: `← Menu` left, contextual OK hints right (always above peek-row scrim).
     fn buildHints(self: *VelvetUi, left: []const u8, ok_label: []const u8, hold_label: []const u8, z: i16) void {
+        self.buildHintsEx(null, left, ok_label, hold_label, z);
+    }
+
+    /// `left_control` names the remote key (`Back`) in bold ink before `left`, the
+    /// place it steps out to; without it the left hint keeps its arrow glyph.
+    fn buildHintsEx(self: *VelvetUi, left_control: ?[]const u8, left: []const u8, ok_label: []const u8, hold_label: []const u8, z: i16) void {
         open(.{
             .layout = .{
                 .sizing = fixed(CONTENT_W, 36),
@@ -552,7 +558,11 @@ pub const VelvetUi = struct {
             .floating = rootFloat(PAD_X, HINTS_Y, @max(z, 12)),
         });
         if (left.len > 0) {
-            self.icon(.arrow_left, 22, theme.N_STONE);
+            if (left_control) |key| {
+                text(key, theme.FONT_BOLD, theme.SIZE_HINT, theme.COLOR_INK, 30);
+            } else {
+                self.icon(.arrow_left, 22, theme.N_STONE);
+            }
             text(left, theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_STONE, 30);
         }
         growX();
@@ -710,13 +720,14 @@ pub const VelvetUi = struct {
                 const focused = app.focusedItem();
                 const from_cw = app.tab == .continue_watching;
                 if (app.drawerT() < 0.35) {
+                    // Back names the tier it steps out to: grid -> category (or tabs) -> tabs -> menu.
                     switch (app.focus_zone) {
                         .top_tabs => {
                             const can_enter = app.tabHasCategoryStrip(app.tab) or focused != null;
-                            self.buildHints("Menu", if (can_enter) "Browse" else "", "Left / Right  Switch tab", 10);
+                            self.buildHintsEx("Back", "Menu", if (can_enter) "Browse" else "", "Left / Right  Switch tab", 10);
                         },
                         .category_strip => {
-                            self.buildHints("Menu", if (focused != null) "Browse" else "", "Left / Right  Switch category", 10);
+                            self.buildHintsEx("Back", "Tabs", if (focused != null) "Browse" else "", "Left / Right  Switch category", 10);
                         },
                         else => {
                             const ok_label: []const u8 = if (focused) |it|
@@ -727,7 +738,11 @@ pub const VelvetUi = struct {
                                 (if (from_cw or app.tab == .history) "Hold OK  Details · Remove" else "Hold OK for details")
                             else
                                 "";
-                            self.buildHints("Menu", ok_label, hold_label, 10);
+                            const back_to: []const u8 = if (app.tabHasCategoryStrip(app.tab))
+                                (if (app.selectedCategory(app.tab)) |cat| cat.label else "Tabs")
+                            else
+                                "Tabs";
+                            self.buildHintsEx("Back", back_to, ok_label, hold_label, 10);
                         },
                     }
                 }
@@ -2903,7 +2918,14 @@ pub const VelvetUi = struct {
             });
             close();
         } else {
-            const still = item.backdrop_path orelse item.landscape_path orelse item.poster_path orelse item.id;
+            // Anime hero backdrops are composed for the left-text hero window (top-pinned
+            // banners, right-flush covers), so the centered 16:9 stage takes their centered
+            // landscape framing; everything else keeps the sharper 1280px backdrop.
+            const prefer_landscape = item.kind == .anime or core.state.isNativeWorkId(item.id);
+            const still = if (prefer_landscape)
+                item.landscape_path orelse item.backdrop_path orelse item.poster_path orelse item.id
+            else
+                item.backdrop_path orelse item.landscape_path orelse item.poster_path orelse item.id;
             const elem = custom.CustomElement{ .kind = .media_card, .payload = .{ .media_card = .{
                 .art_key = still,
                 .fallback_title = "",

@@ -7177,14 +7177,14 @@ fn railContains(items: []const types.MediaItem, id: []const u8) bool {
     return false;
 }
 
-/// Extracts the trailing numeric id from keys like "series:105248" (0 if none).
-/// Parses a TMDb id ONLY from TMDb-prefixed legacy media ids (`movie:`, `series:`, `anime:`, `tv:`, `show:`).
-/// Never parses AniList (`al:`) or canonical work (`work:`) ids as TMDb ids.
 /// Work-graph media ids (`al:<anilist>` / `work:<velvet work>`): the AniList Franchise Spine.
 pub fn isNativeWorkId(id: []const u8) bool {
     return std.mem.startsWith(u8, id, "al:") or std.mem.startsWith(u8, id, "work:");
 }
 
+/// Extracts the trailing numeric id from keys like "series:105248" (0 if none).
+/// Parses a TMDb id ONLY from TMDb-prefixed legacy media ids (`movie:`, `series:`, `anime:`, `tv:`, `show:`).
+/// Never parses AniList (`al:`) or canonical work (`work:`) ids as TMDb ids.
 pub fn parseTrailingId(s: []const u8) u64 {
     const colon = std.mem.indexOfScalar(u8, s, ':') orelse {
         return std.fmt.parseInt(u64, s, 10) catch 0;

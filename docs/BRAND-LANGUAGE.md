@@ -550,8 +550,10 @@ that delays the user's next D-pad press.
 - Use real Clearlogos. Fall back to Newsreader set in ivory, never to a generic sans.
 - Show progress as slim champagne bars (4px) or radial rings. Show watched as a quiet check.
 - State hardware truth plainly in source rows: optical badge, cached state, remux, size.
-- Put remote hints at the bottom in 22px Stone, with the key name (`OK`) in Bold ivory: `← Menu`
-  on the left, contextual `OK` / `Hold OK` on the right.
+- Put remote hints at the bottom in 22px Stone, with the key name (`OK`, `Back`) in Bold ivory:
+  on Browse the left hint names where Back steps out to (`Back  Summer 2026` from the grid,
+  `Back  Tabs` from the strip, `Back  Menu` from the tabs; other screens keep `← Menu`),
+  contextual `OK` / `Hold OK` on the right.
 
 **Don't**
 - No oxblood, neon, saturated badges or pill clusters.

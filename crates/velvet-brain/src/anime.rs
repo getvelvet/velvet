@@ -38,6 +38,8 @@ const LENS_WARM_TTL_SECS: u64 = 3 * 3600;
 const AIRING_WARM_TTL_SECS: u64 = 45 * 60;
 const WORK_HYDRATE_TTL_SECS: u64 = 12 * 3600;
 const HOUSEHOLD_VIEWER: &str = "household";
+/// Longest a Work detail open waits for a first-time AniList → TMDb link.
+const REVERSE_LINK_BUDGET: Duration = Duration::from_secs(3);
 
 pub(crate) struct AniListLimiter {
     starts: VecDeque<Instant>,
@@ -96,7 +98,7 @@ pub(crate) fn note_anilist_rate_limit(state: &BrainState, retry_after: Option<Du
 /// waiters on drop even if the leading HTTP request is cancelled mid-flight.
 type SingleFlightMap = std::sync::Mutex<HashMap<String, Arc<Notify>>>;
 
-struct SingleFlightGuard {
+pub(crate) struct SingleFlightGuard {
     map: Arc<SingleFlightMap>,
     key: String,
     notify: Arc<Notify>,
@@ -111,12 +113,12 @@ impl Drop for SingleFlightGuard {
     }
 }
 
-enum SingleFlight {
+pub(crate) enum SingleFlight {
     Leader(SingleFlightGuard),
     Follower(Arc<Notify>),
 }
 
-fn enter_single_flight(state: &BrainState, key: &str) -> SingleFlight {
+pub(crate) fn enter_single_flight(state: &BrainState, key: &str) -> SingleFlight {
     let mut map = state.single_flight.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(notify) = map.get(key) {
         return SingleFlight::Follower(notify.clone());
@@ -150,7 +152,7 @@ pub const FLAGSHIP_STUDIOS: &[(u64, &str)] = &[
     (43, "ufotable"),
     (11, "Madhouse"),
     (2, "Kyoto Animation"),
-    (858, "WIT STUDIO"),
+    (858, "Wit Studio"),
     (6222, "CloverWorks"),
     (4, "Bones"),
     (561, "A-1 Pictures"),
@@ -999,7 +1001,7 @@ pub(crate) async fn hydrate_native_media_item(state: &BrainState, media_id: &str
 
 /// Lens card plus the linked TMDb show whose art isn't cached yet (warmed in
 /// the background so the next load is rich).
-async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaItem, Option<u64>) {
+async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaItem, LensWarm) {
     let ext = work_external_ids(state, item.work_id).await;
 
     let id = item
@@ -1069,14 +1071,24 @@ async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaI
         // Raw AniList `coverImage` key art is usually textless.
         poster_has_title: item.poster_url.is_none(),
     };
-    let mut warm = None;
-    if let Some(tmdb) = ext.tmdb_link {
-        match crate::anime_enrich::cached_tmdb_art(state, tmdb).await {
+    let mut warm = LensWarm::default();
+    match ext.tmdb_link {
+        Some(tmdb) => match crate::anime_enrich::cached_tmdb_art(state, tmdb).await {
             Some(art) => crate::anime_enrich::apply_tmdb_art(&mut media, &art),
-            None => warm = Some(tmdb),
-        }
+            None => warm.art = Some(tmdb),
+        },
+        None if item.kind != EntityKind::Movie => warm.reverse_link = Some(item.work_id),
+        None => {}
     }
     (media, warm)
+}
+
+/// Background work a lens card asks for: TMDb art for a linked show, or a
+/// first AniList → TMDb link for a work without one.
+#[derive(Debug, Default)]
+struct LensWarm {
+    art: Option<u64>,
+    reverse_link: Option<i64>,
 }
 
 /// Execute a `lens:*` discovery feed page (`GET /api/v1/feed/lens:...`),
@@ -1159,12 +1171,15 @@ pub async fn fetch_lens_feed(
 
     let mut raw_items = Vec::with_capacity(result.items.len());
     let mut warm_art = Vec::new();
+    let mut warm_links = Vec::new();
     for li in &result.items {
         let (item, warm) = lens_item_to_media_item(state, li).await;
         raw_items.push(item);
-        warm_art.extend(warm);
+        warm_art.extend(warm.art);
+        warm_links.extend(warm.reverse_link);
     }
     crate::anime_enrich::spawn_tmdb_art_warm(state, warm_art);
+    crate::anime_crosswalk::spawn_reverse_link_warm(state, warm_links);
     let items = state.materialize_catalog_items(raw_items).await;
     // Persist the page's cards so Continue Watching / History / detail have
     // instant local metadata the moment one of them is opened or played.
@@ -1410,12 +1425,89 @@ fn build_units_slice(
     (out, total)
 }
 
+fn is_main_cour(kind: EntityKind) -> bool {
+    matches!(kind, EntityKind::Cour | EntityKind::Series | EntityKind::Ona | EntityKind::Short)
+}
+
+/// The rest of `title` after the franchise root title, compared on folded
+/// letters and digits (curly vs straight apostrophes, case and punctuation
+/// don't matter), split only at a word boundary. `Some("")` = the same title.
+fn strip_franchise_prefix<'a>(root: &str, title: &'a str) -> Option<&'a str> {
+    let mut root_chars = root.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).peekable();
+    root_chars.peek()?;
+    let mut iter = title.char_indices().peekable();
+    while root_chars.peek().is_some() {
+        let (_, c) = iter.next()?;
+        if !c.is_alphanumeric() {
+            continue;
+        }
+        for lc in c.to_lowercase() {
+            if root_chars.next() != Some(lc) {
+                return None;
+            }
+        }
+    }
+    match iter.peek() {
+        None => Some(""),
+        Some((idx, c)) if !c.is_alphanumeric() => Some(&title[*idx..]),
+        Some(_) => None,
+    }
+}
+
+/// Season-rail labels for a Franchise Spine: the shared franchise prefix is
+/// stripped so every part reads distinctly (`Season 1`, `Season 2`,
+/// `The Final Season Part 2`, `Movie: The Last Attack`). Entries that don't
+/// share the root's title keep their full title (`None`). A single-entry
+/// spine needs no labels.
+fn spine_labels(entries: &[(&str, EntityKind)]) -> Vec<Option<String>> {
+    if entries.len() < 2 {
+        return vec![None; entries.len()];
+    }
+    let Some(root) = entries.iter().find(|(_, k)| is_main_cour(*k)).or(entries.first()).map(|(t, _)| *t) else {
+        return vec![None; entries.len()];
+    };
+    entries
+        .iter()
+        .map(|(title, kind)| {
+            let rest = strip_franchise_prefix(root, title)?
+                .trim_start_matches(|c: char| !c.is_alphanumeric())
+                .trim_end();
+            let movie = *kind == EntityKind::Movie;
+            if rest.is_empty() {
+                return if movie {
+                    Some("Movie".to_string())
+                } else if is_main_cour(*kind) {
+                    Some("Season 1".to_string())
+                } else {
+                    None
+                };
+            }
+            Some(if rest.chars().all(|c| c.is_ascii_digit()) {
+                format!("Season {rest}")
+            } else if movie {
+                format!("Movie: {rest}")
+            } else {
+                rest.to_string()
+            })
+        })
+        .collect()
+}
+
 /// Per-unit watch state merged from native receipts and legacy overlay rows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct UnitState {
     watched: bool,
     position_secs: f64,
+    percent: f32,
+    duration_secs: Option<f64>,
     last_played: chrono::DateTime<Utc>,
+}
+
+impl UnitState {
+    /// Started but not finished: a real resume point.
+    fn in_progress(&self) -> bool {
+        !self.watched && (self.percent > 1.0 || self.position_secs > 5.0)
+    }
 }
 
 /// Longest merged receipt range expanded per work (huge ranges are counted
@@ -1442,6 +1534,8 @@ fn merged_unit_states(
                 UnitState {
                     watched: r.watched || r.percent >= 88.0,
                     position_secs: r.position_secs,
+                    percent: r.percent,
+                    duration_secs: r.duration_secs,
                     last_played: r.last_played,
                 },
             );
@@ -1450,10 +1544,51 @@ fn merged_unit_states(
     for (unit, p) in overlay.into_iter().flatten() {
         put(
             *unit,
-            UnitState { watched: p.watched, position_secs: p.position_secs, last_played: p.last_played },
+            UnitState {
+                watched: p.watched,
+                position_secs: p.position_secs,
+                percent: p.percent,
+                duration_secs: p.duration_secs,
+                last_played: p.last_played,
+            },
         );
     }
     out
+}
+
+/// The newest in-progress unit across the spine (native receipts and mapped
+/// legacy rows alike), unless a unit was finished after it.
+fn newest_partial(
+    entries: &[velvet_db::SpineEntry],
+    states: &HashMap<i64, std::collections::BTreeMap<u32, UnitState>>,
+    optional_ids: &HashSet<i64>,
+) -> Option<velvet_db::NextUnit> {
+    let newest_watched = states.values().flat_map(|m| m.values()).filter(|u| u.watched).map(|u| u.last_played).max();
+    let (wid, unit, st) = states
+        .iter()
+        .filter(|(wid, _)| !optional_ids.contains(wid))
+        .flat_map(|(wid, m)| m.iter().filter(|(_, u)| u.in_progress()).map(move |(unit, u)| (*wid, *unit, *u)))
+        .max_by_key(|(_, unit, u)| (u.last_played, *unit))?;
+    if newest_watched.is_some_and(|w| w > st.last_played) {
+        return None;
+    }
+    let work = entries.iter().find(|e| e.work.work_id == wid)?.work.clone();
+    let unit_kind = if work.entity_kind == EntityKind::Movie { UnitKind::Film } else { UnitKind::Episode };
+    Some(velvet_db::NextUnit {
+        work,
+        unit_kind,
+        season: None,
+        unit: Some(unit),
+        resume: Some(velvet_db::ResumePoint {
+            position_secs: st.position_secs,
+            duration_secs: st.duration_secs,
+            percent: st.percent,
+            unit_start: Some(unit),
+            unit_end: Some(unit),
+            cut: WatchCut::Default,
+        }),
+        speculative: false,
+    })
 }
 
 /// Next Up from legacy TMDb progress when it is the newest franchise activity:
@@ -1524,6 +1659,13 @@ pub async fn fetch_work_detail(
     if let Some(al_id) = anilist_id {
         let _ = hydrate_anilist_work(state, al_id).await;
     }
+    // AniList-discovered works learn their TMDb show on first open (16:9 art,
+    // clearlogo, titled poster, episode stills), bounded so detail stays fast.
+    let _ = tokio::time::timeout(
+        REVERSE_LINK_BUDGET,
+        crate::anime_crosswalk::link_anilist_work_to_tmdb(state, work_id),
+    )
+    .await;
 
     let work = state
         .db
@@ -1579,6 +1721,7 @@ pub async fn fetch_work_detail(
     let spine_ids: Vec<i64> = spine_raw.entries.iter().map(|e| e.work.work_id).collect();
     let overlay = crate::anime_crosswalk::legacy_overlay(state, &spine_ids).await;
     let mut newest_native: Option<chrono::DateTime<Utc>> = None;
+    let mut states_by_work: HashMap<i64, std::collections::BTreeMap<u32, UnitState>> = HashMap::new();
 
     let mut spine: Vec<FranchiseSpineEntry> = Vec::with_capacity(spine_raw.entries.len());
     let mut kind_by_work: HashMap<i64, EntityKind> = HashMap::new();
@@ -1623,9 +1766,10 @@ pub async fn fetch_work_detail(
         let watched_count = u32::try_from(units.values().filter(|u| u.watched).count()).unwrap_or(u32::MAX);
         let in_progress_unit = units
             .iter()
-            .filter(|(_, u)| !u.watched && u.position_secs > 5.0)
+            .filter(|(_, u)| u.in_progress())
             .max_by_key(|(_, u)| u.last_played)
             .map(|(unit, _)| *unit);
+        states_by_work.insert(wid, units);
 
         spine.push(FranchiseSpineEntry {
             work_id: wid,
@@ -1650,14 +1794,30 @@ pub async fn fetch_work_detail(
             next_airing_episode: sched.as_ref().and_then(|s| s.next_episode),
             poster_path: w.poster_url.clone(),
             backdrop_path: w.backdrop_url.clone(),
+            label: None,
         });
+    }
+    // Distinct rail labels: "Frieren: Beyond Journey's End" and "...Season 2"
+    // would both ellipsize to the same text in the 370px season rail.
+    let labels = spine_labels(&spine.iter().map(|e| (e.title.as_str(), e.entity_kind)).collect::<Vec<_>>());
+    for (entry, label) in spine.iter_mut().zip(labels) {
+        entry.label = label;
     }
 
     // Compute franchise Next Up via Foundation 1, clamped to aired episodes!
     // When the newest activity is a legacy TMDb row (crosswalk overlay), the
     // frontier comes from it instead, so a TMDb-era bookmark keeps its place.
-    let legacy_next = legacy_frontier(&spine_raw.entries, &overlay, newest_native, &optional_ids);
-    let native_next = if legacy_next.is_some() {
+    // 1. The newest started-but-unfinished unit (native or mapped legacy) wins
+    //    when nothing was finished after it: stopping mid Cour 2 E2 resumes there.
+    // 2. Else the newest finished activity's frontier: legacy when the legacy
+    //    row is newest, native receipts otherwise.
+    let resume_next = newest_partial(&spine_raw.entries, &states_by_work, &optional_ids);
+    let legacy_next = if resume_next.is_some() {
+        None
+    } else {
+        legacy_frontier(&spine_raw.entries, &overlay, newest_native, &optional_ids)
+    };
+    let native_next = if resume_next.is_some() || legacy_next.is_some() {
         None
     } else {
         state
@@ -1665,7 +1825,7 @@ pub async fn fetch_work_detail(
             .next_unwatched_unit(HOUSEHOLD_VIEWER, work_id, NextUnitPolicy::Frontier)
             .await?
     };
-    let next_up = match legacy_next.or(native_next) {
+    let next_up = match resume_next.or(legacy_next).or(native_next) {
         Some(nu) => {
             let sched = schedule_by_work.get(&nu.work.work_id);
             let unit_num = nu.unit.unwrap_or(1);
@@ -1853,6 +2013,9 @@ pub async fn fetch_work_units(
         .watch_receipts_for_work(HOUSEHOLD_VIEWER, work_id)
         .await
         .unwrap_or_default();
+    if crate::anime_crosswalk::tmdb_link_for_work(state, work_id).await.is_none() {
+        crate::anime_crosswalk::spawn_reverse_link_warm(state, vec![work_id]);
+    }
     let overlay = crate::anime_crosswalk::legacy_overlay(state, &[work_id]).await;
     let (mut units, total) = build_units_slice(
         &work,
@@ -1908,4 +2071,58 @@ pub(crate) async fn fetch_work_unit_timeline(
             u16::try_from(ep).ok().map(|e| (tmdb_id, season, e))
         });
     Ok(crate::segments::work_timeline(state, mal_coords, tmdb_fallback, query, input).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spine_labels_strip_the_shared_franchise_prefix() {
+        let frieren = spine_labels(&[
+            ("Frieren: Beyond Journey's End", EntityKind::Cour),
+            ("Frieren: Beyond Journey’s End Season 2", EntityKind::Cour),
+        ]);
+        assert_eq!(frieren, [Some("Season 1".to_string()), Some("Season 2".to_string())]);
+        let aot = spine_labels(&[
+            ("Attack on Titan", EntityKind::Cour),
+            ("Attack on Titan Season 2", EntityKind::Cour),
+            ("Attack on Titan Season 3 Part 2", EntityKind::Cour),
+            ("Attack on Titan: The Final Season Part 2", EntityKind::Cour),
+            ("Attack on Titan: The Last Attack", EntityKind::Movie),
+            ("Attack on Titan 3", EntityKind::Cour),
+            ("Lost Girls", EntityKind::Ova),
+            ("Attack on Titans", EntityKind::Cour),
+        ]);
+        assert_eq!(
+            aot,
+            [
+                Some("Season 1".to_string()),
+                Some("Season 2".to_string()),
+                Some("Season 3 Part 2".to_string()),
+                Some("The Final Season Part 2".to_string()),
+                Some("Movie: The Last Attack".to_string()),
+                Some("Season 3".to_string()),
+                None,
+                None,
+            ]
+        );
+        // Labels stay short enough for the 370px rail and are all distinct.
+        let distinct: std::collections::HashSet<_> = frieren.iter().collect();
+        assert_eq!(distinct.len(), frieren.len());
+        assert!(aot.iter().flatten().all(|l| l.chars().count() <= 24));
+        assert_eq!(spine_labels(&[("Solo", EntityKind::Cour)]), [None]);
+    }
+
+    #[test]
+    fn studio_roster_uses_brand_casing_and_verified_ids() {
+        let roster = merge_studio_roster(&[]);
+        assert_eq!(roster.len(), 14);
+        assert!(roster.iter().any(|(id, name)| id == "anilist:studio:858" && name == "Wit Studio"));
+        assert!(roster.iter().any(|(id, name)| id == "anilist:studio:6222" && name == "CloverWorks"));
+        let discovered = vec![("anilist:studio:858".to_string(), "WIT STUDIO".to_string(), 9)];
+        let merged = merge_studio_roster(&discovered);
+        assert_eq!(merged[0], ("anilist:studio:858".to_string(), "Wit Studio".to_string()));
+        assert_eq!(merged.iter().filter(|(id, _)| id == "anilist:studio:858").count(), 1);
+    }
 }

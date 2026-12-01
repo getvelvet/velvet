@@ -507,6 +507,26 @@ class AnimeTrackPolicyTest {
         assertEquals(600.0, nextUp.getDouble("resume_secs"), 0.001)
         assertEquals(600.0, adapted.getJSONArray("episodes").getJSONObject(0).getJSONObject("progress").getDouble("position_secs"), 0.001)
 
+        // Rail labels are distinct; playback keeps the full cour title for scrapers.
+        val labeled = WorkDetailAdapter.toSeriesDetailJson(
+            JSONObject(workDetail.toString()).apply {
+                getJSONArray("spine").getJSONObject(0).put("label", "Season 1")
+                getJSONArray("spine").getJSONObject(1).put("label", "Season 2")
+            },
+            fallbackMediaId = "al:154587",
+        )
+        val rail = labeled.getJSONArray("seasons")
+        assertEquals("Season 1", rail.getJSONObject(0).getString("name"))
+        assertEquals("Season 2", rail.getJSONObject(1).getString("name"))
+        assertEquals("Frieren Season 2", rail.getJSONObject(1).getString("work_title"))
+        val cour2 = WorkDetailAdapter.bindSpinePart(
+            PlayContext.of("al:154587", labeled.getJSONObject("item"), 2, 1),
+            labeled,
+            seasonIsSpineIndex = true,
+        )
+        assertEquals("Frieren Season 2", cour2.effectiveWireTitle)
+        assertEquals("al:182255", cour2.effectiveWireMediaId)
+
         assertTrue(MediaIds.isNativeWork("al:154587"))
         assertTrue(MediaIds.isNativeWork("work:9"))
         assertFalse(MediaIds.isNativeWork("anime:209867"))

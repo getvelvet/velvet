@@ -1380,8 +1380,11 @@ async fn hydrate(
 
         let tmdb = stmts
             .rows(
+                // Crosswalk links (TMDb show → AniList cour) never turn a native `al:` card back
+                // into the legacy `anime:<tmdb>` id.
                 "SELECT entity_kind, external_id FROM entity_aliases INDEXED BY idx_entity_aliases_work_tmdb \
-                 WHERE work_id = ?1 AND namespace = 'tmdb' AND state = 'confirmed' AND span_json IS NULL LIMIT 2",
+                 WHERE work_id = ?1 AND namespace = 'tmdb' AND state = 'confirmed' AND span_json IS NULL \
+                 AND provenance != 'crosswalk' LIMIT 2",
                 true,
                 vec![TursoValue::Integer(*id)],
                 stats,

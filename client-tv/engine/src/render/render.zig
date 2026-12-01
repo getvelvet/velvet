@@ -791,17 +791,17 @@ pub const GlesRenderer = struct {
             // Textless key art: the title sits low on the card over its obsidian bottom scrim
             // (shader-rounded with the card), Newsreader in Warm Ivory, at most two lines, never
             // under the 20px TV floor, and scaled with the focus spring like the art itself.
-            const pad: f32 = 16.0 * card.scale;
+            // In-progress cards lift the text above the champagne progress pill.
+            const box = custom.posterCaptionBox(sx, sy, sw, sh, card.scale, card.progress >= 0.0);
             const base: f32 = @floatFromInt(@max(20, card.fallback_title_size -| 4));
             const fsize: u16 = @intFromFloat(@max(20.0, base * card.scale));
-            const zone_h = sh * 0.36;
             const alpha = std.math.clamp(0.62 + 0.38 * card.luminance, 0.0, 1.0) * card.alpha;
             self.drawWrappedSerif(
                 card.fallback_title,
-                sx + pad,
-                sy + sh - zone_h,
-                sw - pad * 2.0,
-                zone_h - pad,
+                box.x,
+                box.y,
+                box.w,
+                box.h,
                 fsize,
                 2,
                 true,

@@ -324,7 +324,7 @@ async fn fetch_history_feed_page(
     }
 
     if section == "anime" {
-        crate::anime_enrich::unify_anime_cards(state, &mut items).await;
+        crate::anime_enrich::unify_anime_cards(state, &mut items, Some(state)).await;
         crate::anime_enrich::dedupe_anime_identities(state, &mut items).await;
     }
 
@@ -358,7 +358,7 @@ async fn build_feed_page(
     }
     if feed_meta(feed).1 == "anime" {
         // Popular / Trending anime open the same AniList Franchise Spine as This Season.
-        crate::anime_enrich::unify_anime_cards(state, &mut items).await;
+        crate::anime_enrich::unify_anime_cards(state, &mut items, Some(state)).await;
     }
     // Serve and cache the merged rows so previously hydrated fields (Anime
     // kind, clearlogos, IMDb ids, ...) survive bare feed entries.
@@ -973,6 +973,17 @@ pub(crate) async fn tmdb_show_raw(state: &BrainState, tmdb_id: u64) -> Result<St
         show_ttl_secs,
     )
     .await
+}
+
+/// Alternative titles already in `brain_kv` (fresh or stale), never fetched.
+pub(crate) async fn tmdb_alt_titles_cached(state: &BrainState, tmdb_id: u64) -> Option<String> {
+    state
+        .db
+        .kv_get(&format!("tmdb:tv:{tmdb_id}:alt"))
+        .await
+        .ok()
+        .flatten()
+        .filter(|raw| !raw.is_empty())
 }
 
 /// Cached TMDb `/tv/{id}/alternative_titles` JSON (Latin title fallback).

@@ -305,3 +305,125 @@ async fn live_polish_poison_heal_studios_episode_stills_and_tmdb_spine() {
     let _ = ExternalIds::default();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Local TMDb double: `/search/tv`, `/tv/209867` (one flat 38-episode season,
+/// Frieren's real layout) and `/tv/209867/season/1`.
+async fn spawn_tmdb_double() -> String {
+    use axum::extract::{Path as AxPath, Query};
+    use axum::routing::get;
+    use std::collections::HashMap;
+    async fn search(Query(q): Query<HashMap<String, String>>) -> axum::Json<Value> {
+        let query = q.get("query").cloned().unwrap_or_default();
+        let results = if query.starts_with("Frieren") || query.starts_with("Sousou no Frieren") {
+            json!([
+                { "id": 209867, "name": "Frieren: Beyond Journey's End", "original_name": "葬送のフリーレン",
+                  "first_air_date": "2023-09-29", "original_language": "ja", "origin_country": ["JP"], "genre_ids": [16, 10759] },
+                { "id": 1, "name": "Frieren: Beyond Journey's End", "original_name": "Frieren",
+                  "first_air_date": "2030-01-01", "original_language": "en", "origin_country": ["US"], "genre_ids": [18] }
+            ])
+        } else {
+            json!([])
+        };
+        axum::Json(json!({ "page": 1, "results": results }))
+    }
+    async fn show(AxPath(id): AxPath<u64>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "id": id, "name": "Frieren: Beyond Journey's End", "original_name": "葬送のフリーレン",
+            "first_air_date": "2023-09-29", "status": "Ended", "in_production": false,
+            "seasons": [{ "season_number": 1, "episode_count": 38, "name": "Season 1" }]
+        }))
+    }
+    async fn season(AxPath((_id, season)): AxPath<(u64, u16)>) -> axum::Json<Value> {
+        let episodes: Vec<Value> = (1..=38)
+            .map(|n| json!({ "season_number": season, "episode_number": n, "name": format!("TMDb Title {n}"),
+                             "overview": format!("Overview {n}"), "air_date": "2023-09-29", "runtime": 24,
+                             "still_path": format!("/still{n}.jpg") }))
+            .collect();
+        axum::Json(json!({ "name": "Season 1", "air_date": "2023-09-29", "episodes": episodes }))
+    }
+    let app = axum::Router::new()
+        .route("/search/tv", get(search))
+        .route("/tv/{id}", get(show))
+        .route("/tv/{id}/season/{season}", get(season));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn anilist_discovered_works_link_to_tmdb_and_partial_cour_resume_wins() {
+    let dir = std::env::temp_dir().join(format!("velvet-anime-reverse-{}", uuid::Uuid::new_v4()));
+    let plugins_dir = dir.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    if !copy_component(&plugins_dir, "anilist") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let tmdb_base = spawn_tmdb_double().await;
+    let config = BrainConfig {
+        data_dir: dir.clone(),
+        plugins_dir,
+        secrets_path: dir.join("secrets.toml"),
+        enable_mdns: Some(false),
+        require_auth: false,
+        segments_online: false,
+        prewarm_artwork: false,
+        tmdb_api_base: Some(tmdb_base),
+        ..Default::default()
+    };
+    let secrets = SecretConfig { tmdb_api_key: Some("0123456789abcdef0123456789abcdef".into()), ..Default::default() };
+    let state = Arc::new(BrainState::new_with_plugin_transport(config, secrets, Arc::new(MockAniList)).await.unwrap());
+    state.initialize().await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = state.clone();
+    tokio::spawn(async move {
+        let _ = velvet_brain::http::serve(listener, served).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Opening an AniList-discovered work links its TMDb show (reverse crosswalk).
+    let detail: WorkDetailResponse = get_json(&client, format!("{base}/api/v1/works/by-media/al:154587")).await;
+    assert_eq!(detail.spine.len(), 2);
+    let (cour1, cour2) = (detail.spine[0].work_id, detail.spine[1].work_id);
+    let links = state.db.aliases_for_external("tmdb", "tv", "209867").await.unwrap();
+    let mut spans: Vec<(i64, Option<u32>, Option<u32>)> = links
+        .iter()
+        .filter(|a| a.provenance == "crosswalk")
+        .map(|a| (a.work_id, a.span.and_then(|s| s.ep_start), a.span.and_then(|s| s.ep_end)))
+        .collect();
+    spans.sort();
+    assert_eq!(spans, vec![(cour1, Some(1), Some(28)), (cour2, Some(29), Some(38))], "flat TMDb season split by cour");
+    assert!(state.db.aliases_for_external("tmdb", "tv", "1").await.unwrap().is_empty(), "the non-anime same-title show is rejected");
+    // Episode titles and stills now come from TMDb, through the span.
+    assert_eq!(detail.units[0].title, "TMDb Title 1");
+    assert!(detail.units[0].still_path.as_deref().is_some_and(|p| p.starts_with("/api/v1/artwork/landscape/")));
+    assert_eq!(detail.units[0].overview, "Overview 1");
+    let cour2_units: WorkUnitsResponse =
+        get_json(&client, format!("{base}/api/v1/works/{cour2}/units?from=1&limit=3")).await;
+    assert_eq!(cour2_units.units[1].title, "TMDb Title 30", "cour 2 episode 2 is TMDb S1E30");
+    // Rail labels stay distinct under the shared franchise title.
+    assert_eq!(detail.spine[0].label.as_deref(), Some("Season 1"));
+    assert_eq!(detail.spine[1].label.as_deref(), Some("Season 2"));
+    assert_eq!(detail.spine[1].title, "Frieren: Beyond Journey's End Season 2", "full title kept");
+
+    // GPT's sequence: legacy S1E29 watched, legacy S1E30 partial, then Cour 2 E2
+    // resumed natively and stopped midway. The spine must stay on Cour 2 E2.
+    state.db.upsert_watch_progress(&progress("anime:209867", 1, 29, 97.0, true, 3)).await.unwrap();
+    state.db.upsert_watch_progress(&progress("anime:209867", 1, 30, 50.0, false, 2)).await.unwrap();
+    state.db.upsert_watch_progress(&progress("al:182255", 1, 2, 40.0, false, 1)).await.unwrap();
+    let resumed: WorkDetailResponse = get_json(&client, format!("{base}/api/v1/works/{cour1}")).await;
+    let next = resumed.next_up.expect("a resume target");
+    assert_eq!((next.work_id, next.unit, next.is_resume), (cour2, 2, true));
+    assert_eq!(resumed.active_work_id, cour2);
+    assert!((next.resume_secs - 40.0 * 14.4).abs() < 1.0, "native position wins: {}", next.resume_secs);
+    // Opening by the legacy id lands on the same cour.
+    let by_legacy: WorkDetailResponse = get_json(&client, format!("{base}/api/v1/works/by-media/anime:209867")).await;
+    assert_eq!(by_legacy.active_work_id, cour2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

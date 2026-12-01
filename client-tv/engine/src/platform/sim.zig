@@ -366,8 +366,15 @@ fn buildTextlessPosterFeedJson(allocator: std.mem.Allocator, feed: []const u8) !
         if (i > 0) try w.writeAll(",");
         try std.fmt.format(w,
             \\{{"id":"al:{d}","kind":"anime","title":"{s}","year":2024,"overview":"","poster_path":"/sim/poster/textless{d}",
-            \\"poster_has_title":{s},"palette":{{"focus_rgb":[150,170,200],"ambient_rgb":[16,20,30],"on_focus_rgb":[8,8,8]}}}}
-        , .{ 154587 + i, t, i % 4, if (i % 3 == 1) "true" else "false" });
+            \\"poster_has_title":{s},{s}"palette":{{"focus_rgb":[150,170,200],"ambient_rgb":[16,20,30],"on_focus_rgb":[8,8,8]}}}}
+        , .{
+            154587 + i,
+            t,
+            i % 4,
+            if (i % 3 == 1) "true" else "false",
+            // Textless posters 0 and 3 are mid-episode: their captions must clear the progress pill.
+            if (i == 0 or i == 3) "\"progress\":{\"position_secs\":640,\"duration_secs\":1440,\"percent\":44.0,\"watched\":false}," else "",
+        });
     }
     try w.writeAll("]}");
     return list.toOwnedSlice();
