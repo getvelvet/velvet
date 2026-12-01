@@ -1923,7 +1923,7 @@ async fn tmdb_numbered_routes_are_reported_per_hash() {
 
 /// Numbering is decided per torrent, not per spelling: an IMDb route's find
 /// under one spelling (base32 or hex) clears every spelling the TMDb route
-/// found it under, whichever addon answers first; a torrent only the TMDb
+/// found it under, in either merge order; a torrent only the TMDb
 /// route found is listed under each of its spellings.
 #[tokio::test(flavor = "multi_thread")]
 async fn tmdb_numbering_is_decided_per_torrent_across_spellings() {
@@ -1949,7 +1949,8 @@ async fn tmdb_numbering_is_decided_per_torrent_across_spellings() {
         }
         _ => Reply::status(404, "{}"),
     });
-    // Addons answer in id order: the TMDb route first, then last.
+    // Outcomes merge in addon id order (responses arrive concurrently): the
+    // TMDb route's outcome is merged first, then last.
     let (tmdb, imdb) = (addon("https://tmdb.example.com/x"), addon("https://imdb.example.com/x"));
     for order in [[("a-tmdb", tmdb.clone()), ("b-imdb", imdb.clone())], [("a-imdb", imdb.clone()), ("b-tmdb", tmdb.clone())]] {
         let dir = empty_plugin_dir();
