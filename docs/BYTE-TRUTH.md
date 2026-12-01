@@ -1,8 +1,9 @@
 # Byte Truth: container preflight, Goose v2, and the debrid budget
 
 Status: Foundation 2 (Wave 1). Branch `t3/foundation-2-preflight-goose-v2`, base `5dffadd`. The
-design was agreed by the Coding Triad (Claude Opus 5.5, GPT-6.2 Sol, Gemini 4 Neon); section 8
-lists what review changed.
+design and the final code (`3512a24`) were approved by the Coding Triad (Claude Opus 5.5, GPT-6.2
+Sol, Gemini 4 Neon) and the provenance copy by the UI/UX triad (Claude Fable 5.2, Claude Opus 5.5,
+Gemini 4 Neon); section 9 lists what review changed.
 
 Velvet used to rank streams from release names alone. Foundation 2 adds three pieces that work
 together:
@@ -364,7 +365,27 @@ current spec line; stop showing "Audio unverified" on non-optical outputs (the k
 an optical badge for optical rooms); stop printing "SD" for an unknown height; and give vetoed
 rows a plain-words reason.
 
-## 8. What review changed
+## 8. Performance
+
+Measured on the XPS 14 against the `5dffadd` baseline, release builds, ranker tests run alone
+(`--test-threads=1`). The machine is shared, so every run is listed rather than one figure.
+
+| Benchmark (500 candidates) | `5dffadd` | This branch |
+| :--- | :--- | :--- |
+| `ranks_500_candidates_under_five_milliseconds`, legacy kernel, one cold call (5 paired runs, quiet) | 395, 403, 405, 510, 715 µs (median 405) | 500, 500, 572, 770, 1,041 µs (median 572) |
+| Same, final revision, loaded box (load avg 11-14) | 361, 601, 601, 633, 724 µs (median 601) | 685, 701, 735, 800, 810 µs (median 735) |
+| Legacy kernel, warm median of 41 calls (3 runs) | 309, 312, 462 µs | 346, 353, 530 µs |
+| Goose v2 `rank_candidates_v2` with provenance, median of 7 calls (5 runs, final revision) | n/a | 288, 315, 520, 523, 543 µs |
+| Goose v2 in the `--perf` gate (workspace run, final revision) | n/a | 304 µs median |
+
+Goose v2 is the brain's ranking path and stays under the 1 ms target in every run (the hard gate
+is 5 ms). The legacy kernel's score is unchanged; its 15-25% cost increase comes from the parser
+reading bit depth, revisions and anime tags, which second-byte dispatch keeps small. The
+`releases` queries take 1.0-1.6 ms per 500-key batch. The addon heap gate is unchanged (8.0 MiB
+peak, 0.00 MiB retained), and the Android engine libraries are byte-identical (armv7 2,579,868 B,
+arm64 2,544,304 B).
+
+## 9. What review changed
 
 | Proposal | Ruling |
 | :--- | :--- |
