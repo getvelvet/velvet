@@ -2472,6 +2472,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_v1_wit_is_frozen() {
+        // velvet:provider@0.1.0 never changes: every shipped v1 component
+        // was built against exactly these bytes.
+        let wit = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/velvet-provider.wit")).unwrap();
+        assert_eq!(
+            hex(&sha2::Sha256::digest(&wit)),
+            "67c18d3fed8117d230dd7cb6c1a1d8046c57ddd6a394643483f5a3d5ee61ea81"
+        );
+    }
+
+    #[test]
+    fn provider_exports_are_selected_by_abi() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let v1 = names(&["velvet:provider/http@0.1.0", "velvet:provider/types@0.1.0"]);
+        let v2 = names(&["velvet:provider/http@0.2.0", "velvet:provider/types@0.2.0"]);
+        assert_eq!(
+            provider_export(&names(&["velvet:provider/debrid-provider@0.2.0"]), &v2).unwrap(),
+            ("debrid-provider".to_string(), Abi::V2)
+        );
+        // A v1-only component exporting several interfaces keeps the
+        // historical choice: catalog, then scraper, then debrid.
+        assert_eq!(
+            provider_export(&names(&["velvet:provider/debrid-provider@0.1.0", "velvet:provider/scraper-provider@0.1.0"]), &v1)
+                .unwrap(),
+            ("scraper-provider".to_string(), Abi::V1)
+        );
+        // v2 (or mixed) components must export exactly one.
+        assert!(provider_export(&names(&["velvet:provider/debrid-provider@0.2.0", "velvet:provider/scraper-provider@0.2.0"]), &v2).is_err());
+        assert!(provider_export(&names(&["velvet:provider/debrid-provider@0.2.0", "velvet:provider/scraper-provider@0.1.0"]), &v2).is_err());
+        // Imports from another ABI than the export are refused.
+        let mixed = names(&["velvet:provider/http@0.1.0", "velvet:provider/http@0.2.0"]);
+        assert!(provider_export(&names(&["velvet:provider/debrid-provider@0.2.0"]), &mixed).is_err());
+        assert!(provider_export(&names(&["velvet:provider/debrid-provider@0.3.0"]), &[]).is_err());
+        assert!(provider_export(&names(&["wasi:cli/run@0.2.0"]), &[]).is_err());
+    }
+
+    #[test]
+    fn retry_after_is_read_from_the_attempts_own_text() {
+        let text = "debrid resolve failed: realdebrid: rate limited (HTTP 429), retry after 12 s";
+        assert_eq!(retry_after_from_message(text), Some(Duration::from_secs(12)));
+        assert_eq!(retry_after_from_message("realdebrid: rate limited (HTTP 429)"), None);
+        assert_eq!(retry_after_from_message("retry after 99999 s"), Some(Duration::from_secs(600)));
+        assert_eq!(check_cache_allowance(1), 1);
+        assert_eq!(check_cache_allowance(160), 5);
+        assert_eq!(check_cache_allowance(10_000), 10);
+    }
+
+    #[test]
     fn info_hash_validation() {
         assert!(is_valid_info_hash("61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c9"));
         assert!(!is_valid_info_hash("61065ea115b7cc3e8db9fb5ab1f6f327f08bd1cz"));
