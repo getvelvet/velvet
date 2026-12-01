@@ -29,3 +29,14 @@ support. Without usable HDR10 fallback, these releases receive the
 incompatible-video penalty.
 Clients that can decode and composite FEL can advertise `supports_dv_fel`
 alongside `supports_dolby_vision` for full DV credit.
+
+## Goose v2
+
+`velvet_score_v2` returns `{ veto: u32, key: u64, why: u32 }` for one release. It takes the parsed
+release, optional container truth (`release_facts` reduced in Rust), device capabilities, room
+preferences, and per-candidate signals (cache, identity, language fit, curation, outcomes). The
+parser also reads bit depth, episode revisions and anime release tags into `Release.bit_depth`,
+`Release.revision` and `Release.tags`; the legacy score ignores them, so `velvet_score` is
+unchanged. `kernel.c` mirrors every v2 struct with naturally aligned C types and static size
+assertions, and `src/v2.rs` asserts the same layouts on the Rust side. Veto bits, key layout and
+provenance bits are documented in [`docs/BYTE-TRUTH.md`](../../../docs/BYTE-TRUTH.md).

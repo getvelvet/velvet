@@ -1,0 +1,953 @@
+//! Byte-truth preflight: read what a stream's container actually holds and
+//! feed it, with playback outcomes and debrid cache answers, into Goose v2.
+//!
+//! * [`Prober`] reads the first 64 KiB of a resolved stream with an HTTP Range
+//!   request (plus at most a few targeted `SeekHead` jumps) and runs the pure
+//!   parsers in [`mkv`]/[`mp4`] over the fetched windows. It never reads
+//!   `Attachments` or `Cues` payloads, never blocks playback, and gives up
+//!   quietly at its 2.5 s deadline.
+//! * [`truth_from_facts`] reduces stored facts to the kernel's
+//!   [`ContainerTruth`], counting only tracks the viewer would actually hear
+//!   or read.
+//! * [`budget::DebridBudgetPool`] and [`oracle`] keep debrid API work inside
+//!   one priority budget and remember cache answers.
+//!
+//! See `docs/BYTE-TRUTH.md` for the full design.
+
+pub mod budget;
+mod codec;
+mod mkv;
+pub mod model;
+mod mp4;
+pub mod oracle;
+mod oshash;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
+use velvet_db::ReleaseFactsRow;
+use velvet_proto::MediaKind;
+use velvet_ranker::{
+    AUDIO_AAC, AUDIO_AC3, AUDIO_DTS, AUDIO_DTS_HD, AUDIO_EAC3, AUDIO_FLAC, AUDIO_OPUS, AUDIO_OTHER,
+    AUDIO_PCM, AUDIO_TRUEHD, AudioMode, ContainerTruth, TruthCodec, TruthContainer, TruthCues,
+    TruthHdr,
+};
+
+pub use model::{AudioCodec, ContainerFacts, CuesState, HdrFormat, SubCodec, VideoCodec};
+use model::{AudioTrack, Container, SparseBytes, Step, SubTrack};
+
+/// First window of every probe (live probes: 5 of 6 real files fit in one RTT).
+pub const HEAD_WINDOW: u64 = 64 * 1024;
+/// Whole-probe deadline, queueing included.
+pub const PROBE_BUDGET: Duration = Duration::from_millis(2_500);
+/// Fetched windows per probe, the OpenSubtitles tail included.
+pub const MAX_WINDOWS: usize = 6;
+/// Largest single targeted window (a `Tracks` or `Chapters` element).
+pub const MAX_NEED: u64 = 4 * 1024 * 1024;
+/// Smallest targeted window: one round trip is worth a few KiB.
+const MIN_NEED: u64 = 16 * 1024;
+/// Total bytes a probe may buffer.
+const MAX_BUFFERED: u64 = 8 * 1024 * 1024;
+/// Probes in flight across the brain.
+const MAX_CONCURRENT_PROBES: usize = 4;
+/// OpenSubtitles hashes need distinct head and tail windows.
+const OS_HASH_MIN_SIZE: u64 = 128 * 1024;
+/// Header names a debrid resolve may ask us to forward on a probe.
+const FORWARDED_HEADERS: &[&str] = &["authorization", "cookie", "referer", "user-agent"];
+
+/// What one probe learned.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeReport {
+    pub facts: ContainerFacts,
+    pub os_file_hash: Option<String>,
+    pub windows: usize,
+    pub elapsed: Duration,
+}
+
+/// Bounded HTTP Range prober.
+pub struct Prober {
+    http: reqwest::Client,
+    allow_private: bool,
+    permits: Arc<Semaphore>,
+    budget: Duration,
+}
+
+struct RangeReply {
+    offset: u64,
+    bytes: Vec<u8>,
+    total: Option<u64>,
+    /// The server honoured `Range` (206). A 200 reply is only a prefix.
+    partial: bool,
+    validator: Option<String>,
+}
+
+impl Prober {
+    /// Production prober: public-IP-only DNS, per-hop redirect validation,
+    /// identity encoding (Range offsets must map 1:1 to file bytes).
+    pub fn new() -> Result<Self> {
+        let http = velvet_artwork::public_client_builder()
+            .user_agent(concat!("velvet-preflight/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(PROBE_BUDGET)
+            .no_gzip()
+            .build()
+            .context("failed to build preflight HTTP client")?;
+        Ok(Self::with_client(http, false))
+    }
+
+    /// A prober that may reach loopback and LAN hosts (tests and local fixtures).
+    #[doc(hidden)]
+    pub fn for_local_testing() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(PROBE_BUDGET)
+            .no_gzip()
+            .build()
+            .expect("plain reqwest client");
+        Self::with_client(http, true)
+    }
+
+    fn with_client(http: reqwest::Client, allow_private: bool) -> Self {
+        Self {
+            http,
+            allow_private,
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
+            budget: PROBE_BUDGET,
+        }
+    }
+
+    pub fn allows_private(&self) -> bool {
+        self.allow_private
+    }
+
+    /// Probe one stream URL. Errors are expected (unsupported containers,
+    /// slow CDNs, servers that ignore `Range`) and never reach the viewer.
+    pub async fn probe(&self, url: &str, headers: &[(String, String)]) -> Result<ProbeReport> {
+        let started = Instant::now();
+        let deadline = started + self.budget;
+        if !self.allow_private {
+            velvet_artwork::validate_artwork_url(url).context("stream url is not probeable")?;
+        }
+        let _permit = tokio::time::timeout_at(deadline, self.permits.acquire())
+            .await
+            .map_err(|_| anyhow!("preflight queue timed out"))?
+            .map_err(|_| anyhow!("preflight closed"))?;
+
+        let head = self.fetch(url, headers, 0, HEAD_WINDOW, deadline).await?;
+        let mut sparse = SparseBytes::new(head.total);
+        let partial_ok = head.partial;
+        let validator = head.validator.clone();
+        let total = head.total;
+        sparse.insert(0, head.bytes);
+        let mut windows = 1;
+
+        type Partial = fn(&SparseBytes) -> Option<ContainerFacts>;
+        let (parse, partial): (fn(&SparseBytes) -> Step, Partial) =
+            match sniff(sparse.available_from(0)) {
+                Container::Mkv => (mkv::parse_mkv, mkv::parse_mkv_partial),
+                Container::Mp4 => (mp4::parse_mp4, mp4::parse_mp4_partial),
+                other => {
+                    let facts = ContainerFacts {
+                        container: other,
+                        size_bytes: total,
+                        ..ContainerFacts::default()
+                    };
+                    return Ok(ProbeReport {
+                        facts,
+                        os_file_hash: None,
+                        windows,
+                        elapsed: started.elapsed(),
+                    });
+                }
+            };
+
+        // The OpenSubtitles tail runs beside the parser's hops.
+        let tail = match total {
+            Some(size) if partial_ok && size >= OS_HASH_MIN_SIZE => {
+                windows += 1;
+                let fetch = self.fetch(url, headers, size - HEAD_WINDOW, HEAD_WINDOW, deadline);
+                Some(fetch)
+            }
+            _ => None,
+        };
+        let parse_loop = async {
+            let mut windows = windows;
+            // When a budget ends the probe early, keep what was read: unread
+            // parts stay unknown (`tracks_complete` false, cues unknown).
+            let settle = |sparse: SparseBytes, windows: usize, why: &str| {
+                let mut facts = partial(&sparse).ok_or_else(|| anyhow!("{why}"))?;
+                facts.size_bytes = facts.size_bytes.or(total);
+                Ok((facts, sparse, windows))
+            };
+            loop {
+                match parse(&sparse) {
+                    Step::Done(mut facts) => {
+                        facts.size_bytes = facts.size_bytes.or(total);
+                        return Ok((facts, sparse, windows));
+                    }
+                    Step::Fail(reason) => bail!("container parse failed: {reason}"),
+                    Step::Need { offset, len } => {
+                        if !partial_ok {
+                            return settle(sparse, windows, "server ignores Range");
+                        }
+                        if windows >= MAX_WINDOWS {
+                            return settle(sparse, windows, "probe window budget exhausted");
+                        }
+                        let len = len.clamp(MIN_NEED, MAX_NEED);
+                        let len = match total {
+                            Some(size) if offset >= size => {
+                                bail!("parser asked past the end of the file")
+                            }
+                            Some(size) => len.min(size - offset),
+                            None => len,
+                        };
+                        if sparse.buffered_bytes() + len > MAX_BUFFERED {
+                            return settle(sparse, windows, "probe buffer budget exhausted");
+                        }
+                        let reply = match self.fetch(url, headers, offset, len, deadline).await {
+                            Ok(reply) => reply,
+                            Err(err) => return settle(sparse, windows, &format!("{err:#}")),
+                        };
+                        if reply.total != total
+                            || (validator.is_some() && reply.validator != validator)
+                        {
+                            bail!("stream changed between range requests");
+                        }
+                        sparse.insert(reply.offset, reply.bytes);
+                        windows += 1;
+                    }
+                }
+            }
+        };
+        let (facts, sparse, windows) = match tail {
+            None => parse_loop.await?,
+            Some(tail) => {
+                let (parsed, tail) = tokio::join!(parse_loop, tail);
+                let (facts, sparse, windows) = parsed?;
+                let os_file_hash = tail.ok().and_then(|reply| {
+                    let size = total?;
+                    let consistent = reply.total == total
+                        && reply.offset == size - HEAD_WINDOW
+                        && reply.bytes.len() as u64 == HEAD_WINDOW
+                        && (validator.is_none() || reply.validator == validator);
+                    consistent.then_some(())?;
+                    oshash::opensubtitles_hash(
+                        sparse.head(HEAD_WINDOW as usize)?,
+                        &reply.bytes,
+                        size,
+                    )
+                });
+                return Ok(ProbeReport {
+                    facts,
+                    os_file_hash,
+                    windows,
+                    elapsed: started.elapsed(),
+                });
+            }
+        };
+        let _ = sparse;
+        Ok(ProbeReport {
+            facts,
+            os_file_hash: None,
+            windows,
+            elapsed: started.elapsed(),
+        })
+    }
+
+    async fn fetch(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        offset: u64,
+        len: u64,
+        deadline: Instant,
+    ) -> Result<RangeReply> {
+        let end = offset + len - 1;
+        let mut request = self
+            .http
+            .get(url)
+            .header(reqwest::header::RANGE, format!("bytes={offset}-{end}"))
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
+        for (name, value) in headers {
+            if FORWARDED_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+                request = request.header(name.as_str(), value.as_str());
+            }
+        }
+        let mut response = tokio::time::timeout_at(deadline, request.send())
+            .await
+            .map_err(|_| anyhow!("range request timed out"))?
+            .context("range request failed")?;
+        if response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
+        {
+            bail!("encoded range responses cannot be mapped to file offsets");
+        }
+        let validator = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .or_else(|| response.headers().get(reqwest::header::LAST_MODIFIED))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let (start, expected, total, partial) = match response.status().as_u16() {
+            206 => {
+                let range = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range)
+                    .ok_or_else(|| anyhow!("206 without a usable Content-Range"))?;
+                if range.0 != offset || range.1 > end {
+                    bail!(
+                        "server returned bytes {}-{} for {offset}-{end}",
+                        range.0,
+                        range.1
+                    );
+                }
+                (range.0, range.1 - range.0 + 1, range.2, true)
+            }
+            200 if offset == 0 => (0, len, response.content_length(), false),
+            status => bail!("range request returned HTTP {status}"),
+        };
+        let mut bytes = Vec::with_capacity(expected.min(MAX_NEED) as usize);
+        while (bytes.len() as u64) < expected {
+            let chunk = tokio::time::timeout_at(deadline, response.chunk())
+                .await
+                .map_err(|_| anyhow!("range body timed out"))?
+                .context("range body failed")?;
+            let Some(chunk) = chunk else { break };
+            let room = (expected - bytes.len() as u64) as usize;
+            bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+        if partial && bytes.len() as u64 != expected {
+            bail!("range body ended after {} of {expected} bytes", bytes.len());
+        }
+        Ok(RangeReply {
+            offset: start,
+            bytes,
+            total,
+            partial,
+            validator,
+        })
+    }
+}
+
+/// `bytes a-b/total` (total may be `*`).
+fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = raw.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (a, b) = range.split_once('-')?;
+    let (a, b) = (a.trim().parse::<u64>().ok()?, b.trim().parse::<u64>().ok()?);
+    if b < a {
+        return None;
+    }
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse::<u64>().ok()?),
+    };
+    if total.is_some_and(|t| b >= t) {
+        return None;
+    }
+    Some((a, b, total))
+}
+
+fn sniff(head: &[u8]) -> Container {
+    if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Container::Mkv;
+    }
+    if head.len() >= 8
+        && matches!(
+            &head[4..8],
+            b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide"
+        )
+    {
+        return Container::Mp4;
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..11] == b"AVI" {
+        return Container::Avi;
+    }
+    if head.len() > 376 && head[0] == 0x47 && head[188] == 0x47 && head[376] == 0x47 {
+        return Container::Ts;
+    }
+    Container::Unknown
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+/// Canonical `release_facts`/`release_outcome` file key, never ambiguous:
+/// an explicit torrent file index (>= 0), -1 for a movie's whole torrent, and
+/// a synthetic per-episode key for season packs played without an index.
+pub fn file_key(
+    kind: MediaKind,
+    file_idx: Option<u32>,
+    season: Option<u16>,
+    episode: Option<u16>,
+) -> i64 {
+    match (file_idx, kind, season, episode) {
+        (Some(idx), _, _, _) => i64::from(idx),
+        (None, MediaKind::Series | MediaKind::Anime, Some(s), Some(e)) => {
+            -(1_000_000 + i64::from(s) * 10_000 + i64::from(e))
+        }
+        _ => -1,
+    }
+}
+
+pub fn normalize_hash(hash: &str) -> String {
+    hash.trim().to_ascii_lowercase()
+}
+
+/// Lowercase basename, for comparing a candidate's filename with the file a
+/// debrid actually served.
+pub fn normalized_basename(name: &str) -> Option<String> {
+    let base = name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
+    (!base.is_empty()).then_some(base)
+}
+
+/// A peer that shares the brain's LAN (and so its public IP). Tailscale's
+/// CGNAT range may be anywhere, so it does not count.
+pub fn peer_on_lan(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return peer_on_lan(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_loopback() || (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Facts <-> rows <-> truth
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioTrackJson {
+    pub track_idx: u32,
+    pub codec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_commentary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubTrackJson {
+    pub track_idx: u32,
+    pub codec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_forced: bool,
+    #[serde(default)]
+    pub is_sdh: bool,
+}
+
+impl From<&AudioTrack> for AudioTrackJson {
+    fn from(t: &AudioTrack) -> Self {
+        Self {
+            track_idx: t.track_idx,
+            codec: t.codec.as_str().into(),
+            channels: t.channels,
+            lang: t.lang.clone(),
+            title: t.title.clone(),
+            is_default: t.is_default,
+            is_commentary: t.is_commentary,
+        }
+    }
+}
+
+impl From<&SubTrack> for SubTrackJson {
+    fn from(t: &SubTrack) -> Self {
+        Self {
+            track_idx: t.track_idx,
+            codec: t.codec.as_str().into(),
+            lang: t.lang.clone(),
+            title: t.title.clone(),
+            is_default: t.is_default,
+            is_forced: t.is_forced,
+            is_sdh: t.is_sdh,
+        }
+    }
+}
+
+/// `release_facts.evidence` bits: what the probe could verify.
+pub const EVIDENCE_HDR: i64 = 1;
+pub const EVIDENCE_TRACKS_COMPLETE: i64 = 2;
+pub const EVIDENCE_STEREO_3D: i64 = 4;
+
+/// A `release_facts` row for one probe of `(info_hash, file_key)`.
+pub fn facts_row(info_hash: &str, file_key: i64, report: &ProbeReport) -> ReleaseFactsRow {
+    let f = &report.facts;
+    let audio: Vec<AudioTrackJson> = f.audio_tracks.iter().map(AudioTrackJson::from).collect();
+    let subs: Vec<SubTrackJson> = f.sub_tracks.iter().map(SubTrackJson::from).collect();
+    let mut evidence = 0;
+    if f.hdr_evidence {
+        evidence |= EVIDENCE_HDR;
+    }
+    if f.tracks_complete {
+        evidence |= EVIDENCE_TRACKS_COMPLETE;
+    }
+    if f.stereo_3d {
+        evidence |= EVIDENCE_STEREO_3D;
+    }
+    let to_i64 = |v: Option<u32>| v.map(i64::from);
+    ReleaseFactsRow {
+        info_hash: normalize_hash(info_hash),
+        file_idx: file_key,
+        container: f.container.as_str().into(),
+        duration_ms: f.duration_ms.and_then(|ms| i64::try_from(ms).ok()),
+        vcodec: f.vcodec.map(|c| c.as_str().into()),
+        width: to_i64(f.width),
+        height: to_i64(f.height),
+        bit_depth: f.bit_depth.map(i64::from),
+        fps_num: to_i64(f.fps_num),
+        fps_den: to_i64(f.fps_den),
+        // NULL means "no colour evidence", never "verified SDR".
+        hdr: f.hdr_evidence.then(|| f.hdr.as_str().into()),
+        dv_profile: f.dv_profile.map(i64::from),
+        dv_bl_compat: f.dv_bl_compat.map(i64::from),
+        dv_has_el: f.dv_has_el,
+        has_cues: f.cues.as_db(),
+        has_font_attachments: f.has_font_attachments,
+        attachment_bytes: i64::try_from(f.attachment_bytes).unwrap_or(i64::MAX),
+        has_ordered_chapters: f.has_ordered_chapters,
+        os_file_hash: report.os_file_hash.clone(),
+        size_bytes: f.size_bytes.and_then(|s| i64::try_from(s).ok()),
+        audio_tracks_json: serde_json::to_string(&audio).unwrap_or_else(|_| "[]".into()),
+        sub_tracks_json: serde_json::to_string(&subs).unwrap_or_else(|_| "[]".into()),
+        evidence,
+        probed_at: Utc::now(),
+    }
+}
+
+/// The viewer's languages for one resolve, as two-letter codes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackLanguages {
+    /// Subtitle language the viewer reads (default English).
+    pub subtitle: String,
+    /// Audio language the viewer asked for, if any.
+    pub audio: Option<String>,
+    /// The work's original language.
+    pub original: Option<String>,
+}
+
+/// Resolution tier from both pixel dimensions, so a `3840x1600` scope crop
+/// stays 2160p and `1920x1088` macroblock padding stays 1080p.
+pub fn resolution_tier(width: Option<i64>, height: Option<i64>) -> u16 {
+    let (w, h) = (width.unwrap_or(0), height.unwrap_or(0));
+    if w >= 3_400 || h >= 2_000 {
+        2160
+    } else if w >= 1_700 || h >= 1_000 {
+        1080
+    } else if w >= 1_100 || h >= 650 {
+        720
+    } else if h >= 560 {
+        576
+    } else if h > 0 || w > 0 {
+        480
+    } else {
+        0
+    }
+}
+
+fn lang_code(raw: Option<&str>) -> Option<String> {
+    raw.and_then(crate::subtitles::normalize_lang_code)
+}
+
+/// Reduce stored facts to what the kernel needs for this viewer. Only tracks
+/// the viewer would hear or read count: the requested or original language (or
+/// undetermined), never commentary. `size_trusted` is false when the row could
+/// describe another episode of a pack.
+pub fn truth_from_facts(
+    row: &ReleaseFactsRow,
+    langs: &TrackLanguages,
+    kind: MediaKind,
+    mode: AudioMode,
+    size_trusted: bool,
+) -> ContainerTruth {
+    let audio: Vec<AudioTrackJson> =
+        serde_json::from_str(&row.audio_tracks_json).unwrap_or_default();
+    let subs: Vec<SubTrackJson> = serde_json::from_str(&row.sub_tracks_json).unwrap_or_default();
+    let anime = kind == MediaKind::Anime;
+    let original = langs.original.as_deref();
+    // The language a dub would be in, and the language the viewer listens in.
+    let target_audio = if anime {
+        langs
+            .audio
+            .clone()
+            .filter(|a| Some(a.as_str()) != original)
+            .unwrap_or_else(|| langs.subtitle.clone())
+    } else {
+        langs
+            .audio
+            .clone()
+            .or_else(|| langs.original.clone())
+            .unwrap_or_else(|| langs.subtitle.clone())
+    };
+    let wants: Vec<&str> = if anime {
+        match mode {
+            AudioMode::Dub => vec![target_audio.as_str()],
+            AudioMode::DualPreferred => original
+                .into_iter()
+                .chain([target_audio.as_str()])
+                .collect(),
+            AudioMode::Original | AudioMode::Sub => original.into_iter().collect(),
+        }
+    } else {
+        langs.audio.as_deref().into_iter().chain(original).collect()
+    };
+
+    let mut truth = ContainerTruth {
+        container: match row.container.as_str() {
+            "mkv" => TruthContainer::Mkv,
+            "mp4" => TruthContainer::Mp4,
+            "ts" => TruthContainer::Ts,
+            "avi" => TruthContainer::Avi,
+            _ => TruthContainer::Unknown,
+        },
+        vcodec: row
+            .vcodec
+            .as_deref()
+            .and_then(VideoCodec::parse)
+            .map(|c| match c {
+                VideoCodec::Avc => TruthCodec::Avc,
+                VideoCodec::Hevc => TruthCodec::Hevc,
+                VideoCodec::Av1 => TruthCodec::Av1,
+                VideoCodec::Vp9 => TruthCodec::Vp9,
+                VideoCodec::Mpeg2 => TruthCodec::Mpeg2,
+                VideoCodec::Vc1 => TruthCodec::Vc1,
+            }),
+        height: resolution_tier(row.width, row.height),
+        bit_depth: row
+            .bit_depth
+            .and_then(|b| u8::try_from(b).ok())
+            .unwrap_or(0),
+        hdr: row
+            .hdr
+            .as_deref()
+            .and_then(HdrFormat::parse)
+            .map(|h| match h {
+                HdrFormat::Sdr => TruthHdr::Sdr,
+                HdrFormat::Hlg => TruthHdr::Hlg,
+                HdrFormat::Hdr10 => TruthHdr::Hdr10,
+                HdrFormat::Hdr10Plus => TruthHdr::Hdr10Plus,
+                HdrFormat::Dv => TruthHdr::Dv,
+                HdrFormat::DvHdr10 => TruthHdr::DvHdr10,
+            }),
+        dv_profile: row.dv_profile.and_then(|p| u8::try_from(p).ok()),
+        dv_bl_compat: row.dv_bl_compat.and_then(|p| u8::try_from(p).ok()),
+        dv_has_el: row.dv_has_el,
+        cues: match CuesState::from_db(row.has_cues) {
+            CuesState::Present => TruthCues::Present,
+            CuesState::Absent => TruthCues::Absent,
+            CuesState::Unknown => TruthCues::Unknown,
+        },
+        has_ordered_chapters: row.has_ordered_chapters,
+        stereo_3d: row.evidence & EVIDENCE_STEREO_3D != 0,
+        tracks_complete: row.evidence & EVIDENCE_TRACKS_COMPLETE != 0,
+        ..ContainerTruth::default()
+    };
+    if size_trusted {
+        truth.verified_size_bytes = row
+            .size_bytes
+            .and_then(|s| u64::try_from(s).ok())
+            .unwrap_or(0);
+        truth.verified_duration_secs = row
+            .duration_ms
+            .and_then(|ms| u32::try_from(ms / 1000).ok())
+            .unwrap_or(0);
+        if truth.verified_duration_secs == 0 {
+            truth.verified_size_bytes = 0;
+        }
+    }
+
+    let eligible_audio = |t: &&AudioTrackJson| -> bool {
+        if t.is_commentary {
+            return false;
+        }
+        match lang_code(t.lang.as_deref()) {
+            None => true,
+            Some(lang) => wants.is_empty() || wants.contains(&lang.as_str()),
+        }
+    };
+    let mut audio_langs: HashSet<String> = HashSet::new();
+    for track in &audio {
+        if !track.is_commentary
+            && let Some(lang) = lang_code(track.lang.as_deref())
+        {
+            audio_langs.insert(lang);
+        }
+    }
+    for track in audio.iter().filter(eligible_audio) {
+        let codec = AudioCodec::parse(&track.codec);
+        let bit = match codec {
+            AudioCodec::Aac => AUDIO_AAC,
+            AudioCodec::Ac3 => AUDIO_AC3,
+            AudioCodec::Eac3 => AUDIO_EAC3,
+            AudioCodec::Dts => AUDIO_DTS,
+            AudioCodec::DtsHd => AUDIO_DTS_HD,
+            AudioCodec::TrueHd => AUDIO_TRUEHD,
+            AudioCodec::Pcm => AUDIO_PCM,
+            AudioCodec::Flac => AUDIO_FLAC,
+            AudioCodec::Opus => AUDIO_OPUS,
+            AudioCodec::Mp3 | AudioCodec::Vorbis | AudioCodec::Other => AUDIO_OTHER,
+        };
+        truth.audio_codec_mask |= bit;
+        let channels = track.channels.unwrap_or(0);
+        truth.best_channels = truth.best_channels.max(channels);
+        let slot = &mut truth.channels_by_codec[bit.trailing_zeros() as usize];
+        *slot = (*slot).max(channels);
+        if matches!(codec, AudioCodec::Ac3 | AudioCodec::Dts | AudioCodec::Pcm) {
+            truth.optical_channels = truth.optical_channels.max(channels);
+        }
+        if matches!(
+            codec,
+            AudioCodec::Pcm | AudioCodec::Flac | AudioCodec::TrueHd | AudioCodec::DtsHd
+        ) {
+            truth.lossless_channels = truth.lossless_channels.max(channels);
+        }
+        if (1..=2).contains(&channels)
+            && matches!(
+                codec,
+                AudioCodec::Aac
+                    | AudioCodec::Ac3
+                    | AudioCodec::Pcm
+                    | AudioCodec::Flac
+                    | AudioCodec::Opus
+            )
+        {
+            truth.has_stereo_audio = true;
+        }
+    }
+    truth.has_target_audio = audio_langs.contains(&target_audio);
+    truth.has_dual_audio = original.is_some_and(|o| audio_langs.contains(o) && o != target_audio)
+        && truth.has_target_audio;
+    for sub in &subs {
+        if lang_code(sub.lang.as_deref()).as_deref() != Some(langs.subtitle.as_str()) {
+            continue;
+        }
+        if sub.is_forced {
+            // Signs & Songs never cover the full dialogue.
+            truth.has_signs_songs = true;
+        } else {
+            truth.has_target_sub = true;
+            if SubCodec::parse(&sub.codec) == SubCodec::Ass {
+                truth.has_styled_sub = true;
+            }
+        }
+    }
+    truth
+}
+
+// ---------------------------------------------------------------------------
+// The brain-side service
+// ---------------------------------------------------------------------------
+
+/// A play the TV may later report an outcome for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaybackAttempt {
+    pub info_hash: String,
+    pub file_key: i64,
+    pub device_model: String,
+    pub reported: bool,
+}
+
+/// Bounded insertion-ordered map (oldest evicted first).
+struct Bounded<K, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+    capacity: usize,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V> Bounded<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.map.insert(key.clone(), value).is_none() {
+            self.order.push_back(key);
+        }
+        while self.map.len() > self.capacity {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.map.remove(&old);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.map.get_mut(key)
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
+    }
+}
+
+const ATTEMPT_CAPACITY: usize = 1_024;
+const FILENAME_CAPACITY: usize = 512;
+
+pub struct PreflightService {
+    prober: Prober,
+    pub budget: budget::DebridBudgetPool,
+    pub memo: oracle::ResolveMemo,
+    attempts: Mutex<Bounded<String, PlaybackAttempt>>,
+    by_filename: Mutex<Bounded<String, (String, i64)>>,
+    probing: Mutex<HashSet<(String, i64)>>,
+}
+
+impl PreflightService {
+    pub fn new() -> Result<Self> {
+        Ok(Self::with_prober(Prober::new()?))
+    }
+
+    pub fn with_prober(prober: Prober) -> Self {
+        Self {
+            prober,
+            budget: budget::DebridBudgetPool::default(),
+            memo: oracle::ResolveMemo::default(),
+            attempts: Mutex::new(Bounded::new(ATTEMPT_CAPACITY)),
+            by_filename: Mutex::new(Bounded::new(FILENAME_CAPACITY)),
+            probing: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn prober(&self) -> &Prober {
+        &self.prober
+    }
+
+    /// Register a play and return its attempt id for outcome reports.
+    pub fn register_attempt(&self, info_hash: &str, file_key: i64, device_model: &str) -> String {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let attempt = PlaybackAttempt {
+            info_hash: normalize_hash(info_hash),
+            file_key,
+            device_model: device_model.to_string(),
+            reported: false,
+        };
+        self.attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), attempt);
+        id
+    }
+
+    /// Claim the single terminal report an attempt may make. `None` when the id
+    /// is unknown or was already reported (retries never double-count).
+    pub fn claim_attempt(&self, playback_id: &str) -> Option<PlaybackAttempt> {
+        let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        let attempt = attempts.get_mut(&playback_id.to_string())?;
+        if attempt.reported {
+            return None;
+        }
+        attempt.reported = true;
+        Some(attempt.clone())
+    }
+
+    /// Remember which release a served filename belongs to, so a subtitle search
+    /// that only knows the filename can still use the release's byte truth.
+    pub fn remember_filename(&self, filename: &str, info_hash: &str, file_key: i64) {
+        if let Some(name) = normalized_basename(filename) {
+            self.by_filename
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(name, (normalize_hash(info_hash), file_key));
+        }
+    }
+
+    pub fn release_for_filename(&self, filename: &str) -> Option<(String, i64)> {
+        let name = normalized_basename(filename)?;
+        self.by_filename
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&name)
+            .cloned()
+    }
+
+    /// Probe a resolved URL in the background and store its facts, unless facts
+    /// already exist or the same file is being probed. Never fails playback.
+    pub fn spawn_probe(
+        self: &Arc<Self>,
+        db: velvet_db::VelvetDb,
+        url: String,
+        headers: Vec<(String, String)>,
+        info_hash: String,
+        file_key: i64,
+    ) {
+        let key = (normalize_hash(&info_hash), file_key);
+        if !self
+            .probing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone())
+        {
+            return;
+        }
+        let service = self.clone();
+        tokio::spawn(async move {
+            let known = db
+                .release_facts(std::slice::from_ref(&key))
+                .await
+                .map(|rows| !rows.is_empty());
+            if !matches!(known, Ok(true)) {
+                match service.prober.probe(&url, &headers).await {
+                    Ok(report) => {
+                        let row = facts_row(&key.0, key.1, &report);
+                        tracing::debug!(
+                            container = row.container,
+                            windows = report.windows,
+                            elapsed_ms = report.elapsed.as_millis() as u64,
+                            "preflight stored release facts"
+                        );
+                        if let Err(err) = db.upsert_release_facts(&row).await {
+                            tracing::warn!(error = %err, "failed to store release facts");
+                        }
+                    }
+                    Err(err) => tracing::debug!(error = %err, "preflight probe skipped"),
+                }
+            }
+            service
+                .probing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,1017 @@
+//! Goose v2: a hard veto bitmask, a lexicographic `u64` key and a `u32`
+//! provenance word for every candidate.
+//!
+//! Container facts (`ContainerTruth`) override release-name guesses field by
+//! field inside the kernel. The key layout, veto table and provenance bits are
+//! documented in `docs/BYTE-TRUTH.md` and mirrored as constants in
+//! `goose/ranker.goose`.
+
+use std::cmp::Reverse;
+
+use velvet_proto::{
+    AudioOutputProfile, DeviceProfile, DolbyVisionProfile, OpticalAudioBadge, StreamCandidate,
+};
+
+use crate::{KernelRelease, MOVIE_DEFAULT_DURATION_SECS};
+
+// ---------------------------------------------------------------------------
+// Veto bits
+// ---------------------------------------------------------------------------
+
+pub const VETO_CODEC_UNSUPPORTED: u32 = 1 << 0;
+pub const VETO_HI10P_NO_HW_DECODE: u32 = 1 << 1;
+pub const VETO_DV_EL_UNSUPPORTED: u32 = 1 << 2;
+pub const VETO_OVER_LINK: u32 = 1 << 3;
+pub const VETO_CAM: u32 = 1 << 4;
+pub const VETO_3D_SBS: u32 = 1 << 5;
+pub const VETO_LEGACY_CONTAINER: u32 = 1 << 6;
+pub const VETO_NOT_SEEKABLE: u32 = 1 << 7;
+pub const VETO_ORDERED_CHAPTERS: u32 = 1 << 8;
+pub const VETO_IDENTITY_AMBIGUOUS: u32 = 1 << 9;
+pub const VETO_NO_TARGET_SUB_OR_AUDIO: u32 = 1 << 10;
+pub const VETO_OUTCOME_FAILED: u32 = 1 << 11;
+pub const VETO_OVER_RESOLUTION: u32 = 1 << 12;
+
+/// Audio presence bits for [`ContainerTruth::audio_codec_mask`].
+pub const AUDIO_AAC: u16 = 1 << 0;
+pub const AUDIO_AC3: u16 = 1 << 1;
+pub const AUDIO_EAC3: u16 = 1 << 2;
+pub const AUDIO_DTS: u16 = 1 << 3;
+pub const AUDIO_DTS_HD: u16 = 1 << 4;
+pub const AUDIO_TRUEHD: u16 = 1 << 5;
+pub const AUDIO_PCM: u16 = 1 << 6;
+pub const AUDIO_FLAC: u16 = 1 << 7;
+pub const AUDIO_OPUS: u16 = 1 << 8;
+pub const AUDIO_OTHER: u16 = 1 << 9;
+
+// Truth.flags, mirrored from ranker.goose.
+const T_PRESENT: u32 = 1;
+const T_CUES_PRESENT: u32 = 2;
+const T_CUES_ABSENT: u32 = 4;
+const T_ORDERED_CHAPTERS: u32 = 8;
+const T_DV_EL: u32 = 16;
+const T_TRACKS_KNOWN: u32 = 32;
+const T_TARGET_AUDIO: u32 = 64;
+const T_TARGET_SUB: u32 = 128;
+const T_STYLED_SUB: u32 = 256;
+const T_SIGNS_SONGS: u32 = 512;
+const T_DUAL_AUDIO: u32 = 1024;
+const T_STEREO_AUDIO: u32 = 2048;
+const T_STEREO_3D: u32 = 4096;
+const T_DV_CONFIG: u32 = 8192;
+const T_SIZE_TRUSTED: u32 = 16384;
+
+// Caps.flags (bits 0..5 match the legacy kernel's flags byte).
+const C_HEVC: u32 = 1;
+const C_AV1: u32 = 2;
+const C_DV: u32 = 4;
+const C_HDR10: u32 = 8;
+const C_DV_FEL: u32 = 32;
+const C_HI10P: u32 = 64;
+const C_ORDERED_CHAPTERS: u32 = 128;
+
+// Signals.flags
+const S_CACHED: u8 = 1;
+const S_PIN: u8 = 2;
+const S_LEGACY: u8 = 4;
+const S_HEAVY_DROPS: u8 = 8;
+const S_SIZE_TRUSTED: u8 = 16;
+const S_DURATION_TRUSTED: u8 = 32;
+
+// ---------------------------------------------------------------------------
+// Public inputs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Domain {
+    #[default]
+    Movie,
+    Tv,
+    Anime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioMode {
+    /// Original audio with subtitles in the viewer's language.
+    #[default]
+    Original,
+    Sub,
+    Dub,
+    DualPreferred,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CurationTier {
+    #[default]
+    None,
+    Alt,
+    Best,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IdentityTier {
+    /// Conflicting episode or work evidence: always vetoed.
+    Ambiguous,
+    /// No conflicting evidence.
+    #[default]
+    Plausible,
+    /// Title, year or episode explicitly match.
+    Exact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TruthContainer {
+    Mkv,
+    Mp4,
+    Ts,
+    Avi,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TruthCodec {
+    Avc,
+    Hevc,
+    Av1,
+    Vp9,
+    Mpeg2,
+    Vc1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TruthHdr {
+    Sdr,
+    Hlg,
+    Hdr10,
+    Hdr10Plus,
+    Dv,
+    DvHdr10,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TruthCues {
+    Present,
+    Absent,
+    #[default]
+    Unknown,
+}
+
+/// Verified container facts for one file, already reduced to what the kernel
+/// needs. Audio and subtitle evidence only counts *eligible* tracks: the
+/// viewer's or the original language (or undetermined), never commentary.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ContainerTruth {
+    pub container: TruthContainer,
+    pub vcodec: Option<TruthCodec>,
+    /// Resolution tier (2160/1080/720/576/480) from both pixel dimensions, or 0.
+    pub height: u16,
+    pub bit_depth: u8,
+    /// `None` when the container held no colour evidence at all.
+    pub hdr: Option<TruthHdr>,
+    pub dv_profile: Option<u8>,
+    pub dv_bl_compat: Option<u8>,
+    pub dv_has_el: bool,
+    pub cues: TruthCues,
+    pub has_ordered_chapters: bool,
+    pub stereo_3d: bool,
+    pub audio_codec_mask: u16,
+    /// Most channels on an eligible AC-3/DTS/PCM track.
+    pub optical_channels: u8,
+    /// Most channels on any eligible track.
+    pub best_channels: u8,
+    /// Most channels on an eligible PCM/FLAC/TrueHD/DTS-HD track.
+    pub lossless_channels: u8,
+    /// Most channels per codec, indexed by the bit position of its `AUDIO_*`
+    /// flag, so a reported codec always carries its own track's channels.
+    pub channels_by_codec: [u8; 10],
+    /// An eligible 2.0 track exists.
+    pub has_stereo_audio: bool,
+    /// Every track entry was read, so absences are meaningful.
+    pub tracks_complete: bool,
+    pub has_target_audio: bool,
+    pub has_target_sub: bool,
+    /// A target-language subtitle is ASS/SSA.
+    pub has_styled_sub: bool,
+    pub has_signs_songs: bool,
+    pub has_dual_audio: bool,
+    /// Byte size and duration of exactly this file (never a pack aggregate).
+    pub verified_size_bytes: u64,
+    pub verified_duration_secs: u32,
+}
+
+/// Decoder and output capabilities of one TV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceCaps {
+    pub supports_hevc: bool,
+    pub supports_av1: bool,
+    pub supports_dolby_vision: bool,
+    pub supports_dv_fel: bool,
+    pub supports_hdr10: bool,
+    pub has_hi10p_hw: bool,
+    pub supports_ordered_chapters: bool,
+    pub audio_output: AudioOutputProfile,
+    pub max_height: u16,
+    pub max_bitrate_mbps: u16,
+}
+
+impl From<&DeviceProfile> for DeviceCaps {
+    fn from(profile: &DeviceProfile) -> Self {
+        Self {
+            supports_hevc: profile.supports_hevc,
+            supports_av1: profile.supports_av1,
+            supports_dolby_vision: profile.supports_dolby_vision,
+            supports_dv_fel: profile.supports_dv_fel,
+            supports_hdr10: profile.supports_hdr10,
+            has_hi10p_hw: profile.has_hi10p_hw,
+            supports_ordered_chapters: profile.supports_ordered_chapters,
+            audio_output: profile.audio_output,
+            max_height: profile.max_height,
+            max_bitrate_mbps: profile.max_bitrate_mbps,
+        }
+    }
+}
+
+/// What the room asked for: one value per resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RoomPrefs {
+    pub domain: Domain,
+    pub audio_mode: AudioMode,
+    /// Runtime of the requested movie or episode, 0 for the two-hour default.
+    pub duration_secs: u32,
+    /// The runtime came from metadata, not a fallback guess. Only then can a
+    /// release-name size veto a print for its bitrate.
+    pub duration_trusted: bool,
+}
+
+/// Playback history of one file on this device model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OutcomeSignal {
+    pub plays_ok: u32,
+    /// Decoder failures since the last successful play (a streak).
+    pub decoder_fails: u32,
+    pub heavy_drops: bool,
+}
+
+/// Per-candidate evidence gathered by the brain before ranking.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CandidateSignals {
+    pub identity: IdentityTier,
+    /// Language and track fit, 0..=3: 0 foreign-only, 2 neutral, 3 verified.
+    pub lang_fit: u8,
+    pub curation: CurationTier,
+    pub pin_lineage_match: bool,
+    /// AVI, XviD or DivX in the release text.
+    pub legacy_container: bool,
+    /// `size_bytes` describes exactly this file (not a season pack).
+    pub size_trusted: bool,
+    pub outcome: OutcomeSignal,
+    pub truth: Option<ContainerTruth>,
+}
+
+impl Default for CandidateSignals {
+    fn default() -> Self {
+        Self {
+            identity: IdentityTier::Plausible,
+            lang_fit: 2,
+            curation: CurationTier::None,
+            pin_lineage_match: false,
+            legacy_container: false,
+            size_trusted: true,
+            outcome: OutcomeSignal::default(),
+            truth: None,
+        }
+    }
+}
+
+/// The kernel's verdict for one candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScoreResult {
+    pub veto: u32,
+    pub key: u64,
+    pub why: u32,
+}
+
+impl ScoreResult {
+    pub const fn feasible(&self) -> bool {
+        self.veto == 0
+    }
+
+    /// The `i32` the wire contract has always carried. Feasible prints get a
+    /// positive value that follows the key; every vetoed print gets `i32::MIN`,
+    /// the value the TV's automatic fallback already skips.
+    pub const fn compat_score(&self) -> i32 {
+        if self.veto != 0 {
+            i32::MIN
+        } else {
+            // The key spans bits 34..0, so `key >> 5` fits in 30 bits.
+            1 + (self.key >> 5) as i32
+        }
+    }
+
+    /// Total order used by [`rank_candidates_v2`]: feasible first, then key.
+    pub const fn sort_key(&self) -> u64 {
+        if self.veto == 0 {
+            (1 << 63) | self.key
+        } else {
+            self.key
+        }
+    }
+
+    pub fn optical_badge(&self) -> OpticalAudioBadge {
+        Why(self.why).optical_badge()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FFI
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+#[repr(C)]
+struct KernelTruth {
+    size_bytes: u64,
+    duration_secs: u32,
+    flags: u32,
+    height: u16,
+    audio_mask: u16,
+    codec: u8,
+    bit_depth: u8,
+    hdr: u8,
+    dv_profile: u8,
+    dv_bl_compat: u8,
+    container: u8,
+    optical_channels: u8,
+    best_channels: u8,
+    lossless_channels: u8,
+    pad: [u8; 3],
+}
+
+#[repr(C)]
+struct KernelCaps {
+    flags: u32,
+    max_height: u16,
+    max_bitrate: u16,
+    output: u8,
+    pad: [u8; 3],
+}
+
+#[repr(C)]
+struct KernelRoom {
+    duration_secs: u32,
+    domain: u8,
+    audio_mode: u8,
+    pad: [u8; 2],
+}
+
+#[repr(C)]
+struct KernelSignals {
+    flags: u8,
+    identity: u8,
+    lang_fit: u8,
+    curation: u8,
+    plays_ok: u8,
+    decoder_fails: u8,
+    pad: [u8; 2],
+}
+
+#[derive(Default)]
+#[repr(C)]
+struct KernelScore {
+    key: u64,
+    veto: u32,
+    why: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<KernelTruth>() == 32);
+    assert!(std::mem::offset_of!(KernelTruth, best_channels) == 27);
+    assert!(std::mem::offset_of!(KernelTruth, lossless_channels) == 28);
+    assert!(std::mem::size_of::<KernelCaps>() == 12);
+    assert!(std::mem::size_of::<KernelRoom>() == 8);
+    assert!(std::mem::size_of::<KernelSignals>() == 8);
+    assert!(std::mem::size_of::<KernelScore>() == 16);
+};
+
+unsafe extern "C" {
+    fn velvet_kernel_score_v2(
+        parsed: *const KernelRelease,
+        truth: *const KernelTruth,
+        caps: *const KernelCaps,
+        room: *const KernelRoom,
+        signals: *const KernelSignals,
+        size_bytes: u64,
+        seeders: u32,
+        out: *mut KernelScore,
+    );
+}
+
+impl From<&DeviceCaps> for KernelCaps {
+    fn from(caps: &DeviceCaps) -> Self {
+        let mut flags = 0;
+        for (on, bit) in [
+            (caps.supports_hevc, C_HEVC),
+            (caps.supports_av1, C_AV1),
+            (caps.supports_dolby_vision, C_DV),
+            (caps.supports_hdr10, C_HDR10),
+            (caps.supports_dv_fel, C_DV_FEL),
+            (caps.has_hi10p_hw, C_HI10P),
+            (caps.supports_ordered_chapters, C_ORDERED_CHAPTERS),
+        ] {
+            if on {
+                flags |= bit;
+            }
+        }
+        Self {
+            flags,
+            max_height: caps.max_height,
+            max_bitrate: caps.max_bitrate_mbps,
+            output: match caps.audio_output {
+                AudioOutputProfile::OpticalSpdif => 0,
+                AudioOutputProfile::HdmiEarc => 1,
+                AudioOutputProfile::StereoPcm => 2,
+            },
+            pad: [0; 3],
+        }
+    }
+}
+
+impl From<&RoomPrefs> for KernelRoom {
+    fn from(room: &RoomPrefs) -> Self {
+        Self {
+            duration_secs: room.duration_secs,
+            domain: match room.domain {
+                Domain::Movie => 0,
+                Domain::Tv => 1,
+                Domain::Anime => 2,
+            },
+            audio_mode: match room.audio_mode {
+                AudioMode::Original => 0,
+                AudioMode::Sub => 1,
+                AudioMode::Dub => 2,
+                AudioMode::DualPreferred => 3,
+            },
+            pad: [0; 2],
+        }
+    }
+}
+
+impl From<&ContainerTruth> for KernelTruth {
+    fn from(truth: &ContainerTruth) -> Self {
+        let mut flags = T_PRESENT;
+        for (on, bit) in [
+            (truth.cues == TruthCues::Present, T_CUES_PRESENT),
+            (truth.cues == TruthCues::Absent, T_CUES_ABSENT),
+            (truth.has_ordered_chapters, T_ORDERED_CHAPTERS),
+            (truth.dv_has_el, T_DV_EL),
+            (truth.tracks_complete, T_TRACKS_KNOWN),
+            (truth.has_target_audio, T_TARGET_AUDIO),
+            (truth.has_target_sub, T_TARGET_SUB),
+            (truth.has_styled_sub, T_STYLED_SUB),
+            (truth.has_signs_songs, T_SIGNS_SONGS),
+            (truth.has_dual_audio, T_DUAL_AUDIO),
+            (truth.has_stereo_audio, T_STEREO_AUDIO),
+            (truth.stereo_3d, T_STEREO_3D),
+            (truth.dv_profile.is_some(), T_DV_CONFIG),
+            (truth.verified_size_bytes != 0, T_SIZE_TRUSTED),
+        ] {
+            if on {
+                flags |= bit;
+            }
+        }
+        Self {
+            size_bytes: truth.verified_size_bytes,
+            duration_secs: truth.verified_duration_secs,
+            flags,
+            height: truth.height,
+            audio_mask: truth.audio_codec_mask,
+            codec: match truth.vcodec {
+                Some(TruthCodec::Avc) => 1,
+                Some(TruthCodec::Hevc) => 2,
+                Some(TruthCodec::Av1) => 3,
+                Some(TruthCodec::Vp9) => 4,
+                Some(TruthCodec::Mpeg2) => 5,
+                Some(TruthCodec::Vc1) => 6,
+                None => 0,
+            },
+            bit_depth: truth.bit_depth,
+            hdr: match truth.hdr {
+                Some(TruthHdr::Sdr) => 1,
+                Some(TruthHdr::Hlg) => 2,
+                Some(TruthHdr::Hdr10) => 4,
+                Some(TruthHdr::Hdr10Plus) => 8,
+                Some(TruthHdr::Dv) => 16,
+                Some(TruthHdr::DvHdr10) => 20,
+                None => 0,
+            },
+            dv_profile: truth.dv_profile.unwrap_or(0),
+            dv_bl_compat: truth.dv_bl_compat.unwrap_or(0),
+            container: match truth.container {
+                TruthContainer::Mkv => 1,
+                TruthContainer::Mp4 => 2,
+                TruthContainer::Ts => 3,
+                TruthContainer::Avi => 4,
+                TruthContainer::Unknown => 0,
+            },
+            optical_channels: truth.optical_channels,
+            best_channels: truth.best_channels,
+            lossless_channels: truth.lossless_channels,
+            pad: [0; 3],
+        }
+    }
+}
+
+fn kernel_signals(signals: &CandidateSignals, cached: bool, room: &RoomPrefs) -> KernelSignals {
+    let mut flags = 0;
+    for (on, bit) in [
+        (cached, S_CACHED),
+        (signals.pin_lineage_match, S_PIN),
+        (signals.legacy_container, S_LEGACY),
+        (signals.outcome.heavy_drops, S_HEAVY_DROPS),
+        (signals.size_trusted, S_SIZE_TRUSTED),
+        (room.duration_trusted, S_DURATION_TRUSTED),
+    ] {
+        if on {
+            flags |= bit;
+        }
+    }
+    KernelSignals {
+        flags,
+        identity: match signals.identity {
+            IdentityTier::Ambiguous => 0,
+            IdentityTier::Plausible => 1,
+            IdentityTier::Exact => 2,
+        },
+        lang_fit: signals.lang_fit.min(3),
+        curation: match signals.curation {
+            CurationTier::None => 0,
+            CurationTier::Alt => 1,
+            CurationTier::Best => 2,
+        },
+        plays_ok: signals.outcome.plays_ok.min(255) as u8,
+        decoder_fails: signals.outcome.decoder_fails.min(255) as u8,
+        pad: [0; 2],
+    }
+}
+
+fn score_kernel_v2(
+    parsed: &KernelRelease,
+    signals: &CandidateSignals,
+    caps: &KernelCaps,
+    room: &RoomPrefs,
+    size_bytes: u64,
+    seeders: u32,
+    cached: bool,
+) -> ScoreResult {
+    let truth = signals
+        .truth
+        .as_ref()
+        .map(KernelTruth::from)
+        .unwrap_or_default();
+    let kroom = KernelRoom::from(room);
+    let ksignals = kernel_signals(signals, cached, room);
+    let mut out = KernelScore::default();
+    // SAFETY: every pointer refers to a live, initialized #[repr(C)] value whose
+    // layout is asserted on both sides of the boundary. The kernel reads the
+    // inputs, writes `out` once, and retains no pointer.
+    unsafe {
+        velvet_kernel_score_v2(
+            parsed, &truth, caps, &kroom, &ksignals, size_bytes, seeders, &mut out,
+        );
+    }
+    let mut why = Why(out.why);
+    if let Some(truth) = signals.truth.as_ref().filter(|t| t.audio_codec_mask != 0) {
+        why = why.with_track_channels(truth);
+    }
+    ScoreResult {
+        veto: out.veto,
+        key: out.key,
+        why: why.0,
+    }
+}
+
+/// Parse and score one release with Goose v2.
+#[allow(clippy::too_many_arguments)]
+pub fn score_release_v2(
+    title: &str,
+    filename: Option<&str>,
+    size_bytes: u64,
+    seeders: u32,
+    cached: bool,
+    caps: &DeviceCaps,
+    room: &RoomPrefs,
+    signals: &CandidateSignals,
+) -> ScoreResult {
+    let parsed = KernelRelease::parse(title, filename);
+    score_kernel_v2(
+        &parsed,
+        signals,
+        &KernelCaps::from(caps),
+        room,
+        size_bytes,
+        seeders,
+        cached,
+    )
+}
+
+/// Parse, score and order candidates with Goose v2: feasible prints first, then
+/// the lexicographic key, with ties keeping their input order. `signals[i]`
+/// describes `candidates[i]`; missing entries use [`CandidateSignals::default`].
+///
+/// Each candidate gets its compatible `score`, `optical_badge`, `veto`, `why`
+/// and `provenance`, and its `parsed` fields reflect container truth.
+pub fn rank_candidates_v2(
+    candidates: &mut [StreamCandidate],
+    caps: &DeviceCaps,
+    room: &RoomPrefs,
+    signals: &[CandidateSignals],
+) {
+    let kcaps = KernelCaps::from(caps);
+    let room = RoomPrefs {
+        duration_secs: if room.duration_secs == 0 {
+            MOVIE_DEFAULT_DURATION_SECS
+        } else {
+            room.duration_secs
+        },
+        ..*room
+    };
+    let fallback = CandidateSignals::default();
+    let mut order: Vec<(u64, usize)> = Vec::with_capacity(candidates.len());
+    for (idx, candidate) in candidates.iter_mut().enumerate() {
+        let signal = signals.get(idx).unwrap_or(&fallback);
+        let parsed = KernelRelease::parse(&candidate.raw_title, candidate.filename.as_deref());
+        let result = score_kernel_v2(
+            &parsed,
+            signal,
+            &kcaps,
+            &room,
+            candidate.size_bytes,
+            candidate.seeders,
+            candidate.cached,
+        );
+        let why = Why(result.why);
+        candidate.parsed = parsed.into();
+        if why.verified() {
+            why.overlay(&mut candidate.parsed);
+        }
+        candidate.score = result.compat_score();
+        candidate.optical_badge = why.optical_badge();
+        candidate.veto = result.veto;
+        candidate.why = result.why;
+        candidate.provenance = why.line_for(caps, result.veto);
+        order.push((result.sort_key(), idx));
+    }
+    order.sort_by_key(|&(key, _)| Reverse(key));
+    apply_order(candidates, order.into_iter().map(|(_, idx)| idx));
+}
+
+/// Move `candidates` so position `i` holds the element that was at `order[i]`.
+fn apply_order<T>(items: &mut [T], order: impl Iterator<Item = usize>) {
+    let n = items.len();
+    // pos[original] = current position; at[position] = original index there.
+    let mut pos: Vec<usize> = (0..n).collect();
+    let mut at: Vec<usize> = (0..n).collect();
+    for (target, want) in order.enumerate() {
+        let current = pos[want];
+        if current != target {
+            items.swap(target, current);
+            let displaced = at[target];
+            at[current] = displaced;
+            pos[displaced] = current;
+            at[target] = want;
+            pos[want] = target;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provenance
+// ---------------------------------------------------------------------------
+
+/// Decoder for the `why: u32` provenance word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Why(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhyAudio {
+    Aac,
+    Pcm,
+    Flac,
+    Opus,
+    Ac3,
+    Eac3,
+    Dts,
+    DtsHd,
+    TrueHd,
+    Other,
+}
+
+impl Why {
+    const fn bits(self, shift: u32, width: u32) -> u32 {
+        (self.0 >> shift) & ((1 << width) - 1)
+    }
+
+    pub const fn verified(self) -> bool {
+        self.bits(0, 1) == 1
+    }
+
+    /// Resolution tier height, or 0 when unknown.
+    pub const fn height(self) -> u16 {
+        match self.bits(1, 3) {
+            5 => 2160,
+            4 => 1080,
+            3 => 720,
+            2 => 576,
+            1 => 480,
+            _ => 0,
+        }
+    }
+
+    /// 0 SDR, 1 HLG, 2 HDR10, 3 HDR10+, 4 DV, 5 DV with an HDR10 base.
+    pub const fn hdr_class(self) -> u32 {
+        self.bits(4, 3)
+    }
+
+    pub fn dv_profile(self) -> Option<DolbyVisionProfile> {
+        Some(match self.bits(7, 3) {
+            1 => DolbyVisionProfile::Profile5,
+            2 => DolbyVisionProfile::Profile7,
+            3 => DolbyVisionProfile::Profile8,
+            4 => DolbyVisionProfile::Fel,
+            5 => DolbyVisionProfile::Mel,
+            6 => DolbyVisionProfile::Hybrid,
+            7 => DolbyVisionProfile::LikelyProfile7,
+            _ => return None,
+        })
+    }
+
+    /// Dolby Vision base-layer compatibility: 1 HDR10 (x.1), 2 SDR (x.2), 3 HLG (x.4).
+    pub const fn dv_compat(self) -> u32 {
+        self.bits(10, 2)
+    }
+
+    pub const fn audio(self) -> Option<WhyAudio> {
+        Some(match self.bits(12, 4) {
+            1 => WhyAudio::Aac,
+            2 => WhyAudio::Pcm,
+            3 => WhyAudio::Flac,
+            4 => WhyAudio::Opus,
+            5 => WhyAudio::Ac3,
+            6 => WhyAudio::Eac3,
+            7 => WhyAudio::Dts,
+            8 => WhyAudio::DtsHd,
+            9 => WhyAudio::TrueHd,
+            10 => WhyAudio::Other,
+            _ => return None,
+        })
+    }
+
+    /// "2.0", "5.1" or "7.1".
+    pub const fn channels(self) -> Option<&'static str> {
+        match self.bits(16, 2) {
+            1 => Some("2.0"),
+            2 => Some("5.1"),
+            3 => Some("7.1"),
+            _ => None,
+        }
+    }
+
+    /// 1 BD encode, 2 WEBRip, 3 WEB-DL, 4 Remux, 5 HDTV.
+    pub const fn source_class(self) -> u32 {
+        self.bits(18, 3)
+    }
+
+    pub const fn curation(self) -> CurationTier {
+        match self.bits(21, 2) {
+            1 => CurationTier::Alt,
+            2 => CurationTier::Best,
+            _ => CurationTier::None,
+        }
+    }
+
+    pub const fn optical_badge(self) -> OpticalAudioBadge {
+        match self.bits(23, 2) {
+            1 => OpticalAudioBadge::OpticalNative,
+            2 => OpticalAudioBadge::OpticalDownmix,
+            3 => OpticalAudioBadge::OpticalHeavy,
+            _ => OpticalAudioBadge::Unknown,
+        }
+    }
+
+    pub const fn ten_bit(self) -> bool {
+        self.bits(25, 1) == 1
+    }
+
+    pub const fn cached(self) -> bool {
+        self.bits(26, 1) == 1
+    }
+
+    /// Played cleanly on this device model before.
+    pub const fn proven(self) -> bool {
+        self.bits(27, 1) == 1
+    }
+
+    pub const fn dual_audio(self) -> bool {
+        self.bits(28, 1) == 1
+    }
+
+    pub const fn signs_songs(self) -> bool {
+        self.bits(29, 1) == 1
+    }
+
+    pub const fn domain(self) -> Domain {
+        match self.bits(30, 2) {
+            1 => Domain::Tv,
+            2 => Domain::Anime,
+            _ => Domain::Movie,
+        }
+    }
+
+    /// Write verified container facts over the release-name parse, keeping the
+    /// protocol's existing vocabulary.
+    fn overlay(self, parsed: &mut velvet_proto::ParsedRelease) {
+        if self.height() != 0 {
+            parsed.resolution = self.height();
+        }
+        parsed.hdr = match self.hdr_class() {
+            1 => "HLG",
+            2 => "HDR10",
+            3 => "HDR10+",
+            4 => "DV",
+            5 => "DV+HDR10",
+            _ => "SDR",
+        }
+        .into();
+        parsed.dv_profile = self.dv_profile();
+        if let Some(audio) = self.audio() {
+            parsed.audio = match audio {
+                WhyAudio::Aac => "AAC",
+                WhyAudio::Pcm | WhyAudio::Flac => "PCM",
+                WhyAudio::Ac3 => "AC3",
+                WhyAudio::Eac3 => "EAC3",
+                WhyAudio::Dts => "DTS",
+                WhyAudio::DtsHd => "DTS-HD",
+                WhyAudio::TrueHd => "TRUEHD",
+                WhyAudio::Opus | WhyAudio::Other => "UNKNOWN",
+            }
+            .into();
+            parsed.channels = self.channels().unwrap_or_default().into();
+        }
+    }
+
+    /// The reported codec's own channel count from container truth (the kernel
+    /// only sees the most channels on any track).
+    fn with_track_channels(self, truth: &ContainerTruth) -> Self {
+        // An empty table means the caller has no per-track channels.
+        if !self.verified() || truth.channels_by_codec == [0; 10] {
+            return self;
+        }
+        let Some(audio) = self.audio() else {
+            return self;
+        };
+        let index = match audio {
+            WhyAudio::Aac => 0,
+            WhyAudio::Ac3 => 1,
+            WhyAudio::Eac3 => 2,
+            WhyAudio::Dts => 3,
+            WhyAudio::DtsHd => 4,
+            WhyAudio::TrueHd => 5,
+            WhyAudio::Pcm => 6,
+            WhyAudio::Flac => 7,
+            WhyAudio::Opus => 8,
+            WhyAudio::Other => 9,
+        };
+        let class = match truth.channels_by_codec[index] {
+            2 => 1,
+            6 => 2,
+            8 => 3,
+            _ => 0,
+        };
+        Self((self.0 & !(0b11 << 16)) | (class << 16))
+    }
+
+    /// The release's own facts as one display-agnostic line (diagnostics).
+    pub fn line(self) -> Option<String> {
+        self.render(self.release_dynamic_range())
+    }
+
+    /// One quiet line of hardware truth for a source-picker row on this TV:
+    /// `[dynamic range] · [audio] · [Dual audio] · [Community pick | source]`.
+    ///
+    /// Copy follows the UI/UX triad ruling against `docs/BRAND-LANGUAGE.md`:
+    /// the row already shows resolution, so the line does not; dynamic range is
+    /// what this display will actually show; audio names the track Velvet
+    /// selects for the room's output (the optical badge says what reaches the
+    /// soundbar); and container-checked facts carry no word of their own (the
+    /// client styles them from `why & 1`).
+    pub fn line_for(self, caps: &DeviceCaps, veto: u32) -> Option<String> {
+        self.render(self.shown_dynamic_range(caps, veto))
+    }
+
+    fn render(self, dynamic_range: Option<&'static str>) -> Option<String> {
+        let mut line = String::with_capacity(48);
+        let mut push = |token: &str| {
+            if !line.is_empty() {
+                line.push_str(" · ");
+            }
+            line.push_str(token);
+        };
+        if let Some(range) = dynamic_range {
+            push(range);
+        }
+        if let Some(label) = self.audio().and_then(WhyAudio::label) {
+            match self.channels() {
+                Some(channels) => push(&format!("{label} {channels}")),
+                None => push(label),
+            }
+        }
+        if self.domain() == Domain::Anime && self.dual_audio() {
+            push("Dual audio");
+        }
+        let origin = match (self.curation(), self.source_class()) {
+            (CurationTier::Best, _) => Some("Community pick"),
+            (_, 1) => Some("Blu-ray"),
+            (_, 2) => Some("WEBRip"),
+            (_, 3) => Some("WEB-DL"),
+            (_, 4) => Some("Remux"),
+            (_, 5) => Some("HDTV"),
+            _ => None,
+        };
+        if let Some(origin) = origin {
+            push(origin);
+        }
+        (!line.is_empty()).then_some(line)
+    }
+
+    fn release_dynamic_range(self) -> Option<&'static str> {
+        match self.hdr_class() {
+            1 => Some("HLG"),
+            2 => Some("HDR10"),
+            3 => Some("HDR10+"),
+            4 | 5 => Some(self.dolby_vision_label()),
+            _ => None,
+        }
+    }
+
+    /// `DV 7 FEL` for full enhancement layers, `DV 7` for other profile 7
+    /// layers, `DV` otherwise: the digits after 8 or 5 never change a choice.
+    fn dolby_vision_label(self) -> &'static str {
+        match self.dv_profile() {
+            Some(DolbyVisionProfile::Fel) => "DV 7 FEL",
+            Some(DolbyVisionProfile::Profile7 | DolbyVisionProfile::Mel) => "DV 7",
+            _ => "DV",
+        }
+    }
+
+    /// The dynamic range this display will show. A vetoed print keeps its
+    /// release label, which is the reason it was vetoed.
+    fn shown_dynamic_range(self, caps: &DeviceCaps, veto: u32) -> Option<&'static str> {
+        let class = self.hdr_class();
+        if veto & VETO_DV_EL_UNSUPPORTED != 0 {
+            return self.release_dynamic_range();
+        }
+        let hdr10_base = class == 5;
+        let hdr_display = caps.supports_hdr10 || caps.supports_dolby_vision;
+        match class {
+            4 | 5 if caps.supports_dolby_vision => {
+                let enhancement = matches!(
+                    self.dv_profile(),
+                    Some(
+                        DolbyVisionProfile::Fel
+                            | DolbyVisionProfile::Profile7
+                            | DolbyVisionProfile::LikelyProfile7
+                    )
+                );
+                if enhancement && !caps.supports_dv_fel {
+                    // The base layer plays.
+                    (hdr10_base || self.dv_profile() == Some(DolbyVisionProfile::LikelyProfile7))
+                        .then_some("HDR10")
+                } else {
+                    Some(self.dolby_vision_label())
+                }
+            }
+            4 | 5 => (hdr10_base && caps.supports_hdr10).then_some("HDR10"),
+            2 | 3 if !caps.supports_hdr10 => None,
+            1 if !hdr_display => None,
+            _ => self.release_dynamic_range(),
+        }
+    }
+}
+
+impl WhyAudio {
+    /// The names printed on the viewer's own equipment.
+    pub const fn label(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Aac => "AAC",
+            Self::Pcm => "PCM",
+            Self::Flac => "FLAC",
+            Self::Opus => "Opus",
+            Self::Ac3 => "DD",
+            Self::Eac3 => "DD+",
+            Self::Dts => "DTS",
+            Self::DtsHd => "DTS-HD",
+            Self::TrueHd => "TrueHD",
+            Self::Other => return None,
+        })
+    }
+}

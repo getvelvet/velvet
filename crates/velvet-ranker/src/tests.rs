@@ -38,6 +38,9 @@ fn candidate(
         parsed: ParsedRelease::default(),
         score: 0,
         optical_badge: Unknown,
+        veto: 0,
+        why: 0,
+        provenance: None,
     }
 }
 

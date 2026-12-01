@@ -18,6 +18,24 @@ const MAX_SUBTITLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESULTS_PER_SEARCH: usize = 8;
 const MAX_FILENAME_CHARS: usize = 200;
 
+/// Byte truth about the playing file, from `release_facts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VideoHint {
+    /// OpenSubtitles 64-bit file hash, 16 lowercase hex characters.
+    pub os_hash: Option<String>,
+    pub size_bytes: Option<u64>,
+    /// Frame rate in thousandths (23976, 25000, ...).
+    pub fps_milli: Option<u32>,
+}
+
+impl VideoHint {
+    fn hash_and_size(&self) -> Option<(&str, u64)> {
+        let hash = self.os_hash.as_deref()?;
+        let size = self.size_bytes.filter(|&s| s > 0)?;
+        (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some((hash, size))
+    }
+}
+
 #[derive(Clone)]
 struct RegisteredSubtitle {
     upstream_url: String,
@@ -115,6 +133,18 @@ impl SubtitleService {
         request: &SubtitleSearchRequest,
         imdb_id: &str,
     ) -> Result<SubtitleSearchResponse> {
+        self.search_with_hint(request, imdb_id, &VideoHint::default()).await
+    }
+
+    /// Search with byte truth about the playing file: a known OpenSubtitles
+    /// hash scopes the query (`videoHash`/`videoSize`), hash matches (`m == "h"`)
+    /// rank first, and subtitles timed for another frame rate rank lower.
+    pub async fn search_with_hint(
+        &self,
+        request: &SubtitleSearchRequest,
+        imdb_id: &str,
+        hint: &VideoHint,
+    ) -> Result<SubtitleSearchResponse> {
         let started = Instant::now();
         let imdb = imdb_id.trim();
         if !imdb.starts_with("tt") || imdb.len() < 4 {
@@ -137,12 +167,16 @@ impl SubtitleService {
             .filename
             .as_deref()
             .and_then(normalize_release_filename);
-        let cache_key = build_cache_key(
+        let hashed = hint.hash_and_size();
+        let mut cache_key = build_cache_key(
             stremio_type,
             &resource_id,
             &wanted,
             normalized_filename.as_deref(),
         );
+        if let Some((hash, size)) = hashed {
+            cache_key.push_str(&format!(":h={hash}:{size}"));
+        }
         if let Some(hit) = self.cached_search(&cache_key) {
             return Ok(SubtitleSearchResponse {
                 elapsed_ms: started.elapsed().as_millis() as u64,
@@ -150,7 +184,33 @@ impl SubtitleService {
             });
         }
 
-        let (ranked, registrations) = if let Some(ref fname) = normalized_filename {
+        let hashed_hit = match hashed {
+            Some((hash, size)) => {
+                let url = build_hashed_search_url(
+                    &self.opensubtitles_base,
+                    stremio_type,
+                    &resource_id,
+                    hash,
+                    size,
+                    normalized_filename.as_deref(),
+                );
+                match self
+                    .fetch_and_rank(&url, &resource_id, &wanted, normalized_filename.as_deref(), hint)
+                    .await
+                {
+                    Ok(hit) if !hit.0.is_empty() => Some(hit),
+                    Ok(_) => None,
+                    Err(err) => {
+                        tracing::debug!(resource_id = %resource_id, error = %err, "hash-scoped subtitle query failed");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let (ranked, registrations) = if let Some(hit) = hashed_hit {
+            hit
+        } else if let Some(ref fname) = normalized_filename {
             let scoped_url = build_search_url(
                 &self.opensubtitles_base,
                 stremio_type,
@@ -158,14 +218,14 @@ impl SubtitleService {
                 Some(fname),
             );
             match self
-                .fetch_and_rank(&scoped_url, &resource_id, &wanted, Some(fname))
+                .fetch_and_rank(&scoped_url, &resource_id, &wanted, Some(fname), hint)
                 .await
             {
                 Ok(hit) if !hit.0.is_empty() => hit,
                 Ok(_) => {
                     let bare_url =
                         build_search_url(&self.opensubtitles_base, stremio_type, &resource_id, None);
-                    self.fetch_and_rank(&bare_url, &resource_id, &wanted, Some(fname))
+                    self.fetch_and_rank(&bare_url, &resource_id, &wanted, Some(fname), hint)
                         .await?
                 }
                 Err(err) => {
@@ -176,14 +236,14 @@ impl SubtitleService {
                     );
                     let bare_url =
                         build_search_url(&self.opensubtitles_base, stremio_type, &resource_id, None);
-                    self.fetch_and_rank(&bare_url, &resource_id, &wanted, Some(fname))
+                    self.fetch_and_rank(&bare_url, &resource_id, &wanted, Some(fname), hint)
                         .await?
                 }
             }
         } else {
             let bare_url =
                 build_search_url(&self.opensubtitles_base, stremio_type, &resource_id, None);
-            self.fetch_and_rank(&bare_url, &resource_id, &wanted, None)
+            self.fetch_and_rank(&bare_url, &resource_id, &wanted, None, hint)
                 .await?
         };
 
@@ -214,6 +274,7 @@ impl SubtitleService {
         resource_id: &str,
         wanted: &[String],
         filename: Option<&str>,
+        hint: &VideoHint,
     ) -> Result<(Vec<ExternalSubtitle>, Vec<(String, RegisteredSubtitle)>)> {
         let mut resp = self
             .http
@@ -249,7 +310,7 @@ impl SubtitleService {
         let parsed: StremioSubtitlesEnvelope = serde_json::from_slice(&body)
             .context("invalid subtitle search JSON")?;
         let raw_subs = parsed.subtitles.unwrap_or_default();
-        Ok(self.rank_and_register(raw_subs, wanted, filename))
+        Ok(self.rank_and_register(raw_subs, wanted, filename, hint))
     }
 
     /// Fetch, normalize to UTF-8, and serve a previously registered subtitle file.
@@ -331,6 +392,7 @@ impl SubtitleService {
         raw: Vec<StremioSubtitleEntry>,
         wanted: &[String],
         filename: Option<&str>,
+        hint: &VideoHint,
     ) -> (Vec<ExternalSubtitle>, Vec<(String, RegisteredSubtitle)>) {
         let file_tokens: HashSet<String> = filename
             .map(|f| {
@@ -392,6 +454,13 @@ impl SubtitleService {
             }
             if forced {
                 score -= 20;
+            }
+            // OpenSubtitles marks hash matches `m: "h"`: timed to this exact file.
+            if entry.m.as_deref() == Some("h") && hint.hash_and_size().is_some() {
+                score += HASH_MATCH_BONUS;
+            }
+            if let (Some(video), Some(sub)) = (hint.fps_milli, entry.fps_milli()) {
+                score += fps_adjustment(video, sub);
             }
             if !file_tokens.is_empty() {
                 let overlap = meta_lower
@@ -492,6 +561,55 @@ struct StremioSubtitleEntry {
     id: Option<String>,
     url: String,
     lang: String,
+    /// `h` for a file-hash match, `i` for an IMDb-only match.
+    #[serde(default)]
+    m: Option<String>,
+    /// Frame rate the subtitle was timed for, in thousandths (0 = unknown).
+    #[serde(default, rename = "fpsMilli")]
+    fps_milli: Option<serde_json::Value>,
+}
+
+impl StremioSubtitleEntry {
+    fn fps_milli(&self) -> Option<u32> {
+        let raw = match self.fps_milli.as_ref()? {
+            serde_json::Value::Number(n) => n.as_u64()?,
+            serde_json::Value::String(s) => s.trim().parse::<u64>().ok()?,
+            _ => return None,
+        };
+        u32::try_from(raw).ok().filter(|&v| v > 0)
+    }
+}
+
+/// Below one language-preference step (200), so a hash match never outranks
+/// a subtitle in a language the viewer prefers more.
+const HASH_MATCH_BONUS: i32 = 180;
+
+/// A subtitle timed for another frame rate drifts (25 fps PAL speed-up runs 4%
+/// fast against 23.976). Within 0.1% counts as the same rate.
+fn fps_adjustment(video_milli: u32, sub_milli: u32) -> i32 {
+    let (video, sub) = (i64::from(video_milli), i64::from(sub_milli));
+    if (video - sub).abs() * 1000 <= video {
+        40
+    } else {
+        -150
+    }
+}
+
+/// `/subtitles/{type}/{id}/videoHash=..&videoSize=..[&filename=..].json`
+fn build_hashed_search_url(
+    base: &str,
+    stremio_type: &str,
+    resource_id: &str,
+    hash: &str,
+    size: u64,
+    normalized_filename: Option<&str>,
+) -> String {
+    let mut extra = format!("videoHash={hash}&videoSize={size}");
+    if let Some(name) = normalized_filename {
+        extra.push_str("&filename=");
+        extra.push_str(&percent_encode_path_value(name));
+    }
+    format!("{base}/subtitles/{stremio_type}/{resource_id}/{extra}.json")
 }
 
 /// Sanitize a release filename before placing it in a Stremio OpenSubtitles v3
@@ -993,6 +1111,8 @@ mod tests {
                     season: None,
                     episode: None,
                     languages: vec!["en".into()],
+                    info_hash: None,
+                    file_idx: None,
                     filename: Some("Constantine.2005.2160p.BluRay.mkv".into()),
                 },
                 "tt0360486",
@@ -1136,9 +1256,13 @@ mod tests {
             episode: None,
             languages: vec!["en".into()],
             filename: Some("/movies/The Matrix [2160p].mkv".into()),
+            info_hash: None,
+            file_idx: None,
         };
         let req_b = SubtitleSearchRequest {
             filename: Some("The.Matrix.1080p.REMUX.mkv".into()),
+            info_hash: None,
+            file_idx: None,
             ..req_a.clone()
         };
 
@@ -1243,6 +1367,8 @@ mod tests {
                     season: None,
                     episode: None,
                     languages: vec!["en".into()],
+                    info_hash: None,
+                    file_idx: None,
                     filename: Some("Rare.Release.mkv".into()),
                 },
                 "tt1111111",
@@ -1261,6 +1387,8 @@ mod tests {
                     season: Some(1),
                     episode: Some(3),
                     languages: vec!["en".into()],
+                    info_hash: None,
+                    file_idx: None,
                     filename: Some("Show.S01E03.mkv".into()),
                 },
                 "tt2222222",
@@ -1280,6 +1408,8 @@ mod tests {
                     episode: None,
                     languages: vec!["en".into()],
                     filename: None,
+                    info_hash: None,
+                    file_idx: None,
                 },
                 "tt3333333",
             )

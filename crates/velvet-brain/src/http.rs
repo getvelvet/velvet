@@ -134,6 +134,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/media/{id}", get(media_detail))
         .route("/api/v1/streams/resolve", post(resolve_stream))
         .route("/api/v1/streams/play", post(play_stream))
+        .route("/api/v1/playback/outcome", post(playback_outcome))
         .route("/api/v1/subtitles/search", post(search_subtitles))
         .route("/api/v1/trailer/{kind}/{tmdb_id}", get(trailer))
         .route("/api/v1/progress", post(progress))
@@ -710,6 +711,57 @@ struct StreamPlayRequest {
     episode: Option<u16>,
     direct_url: Option<String>,
     candidate: Option<StreamCandidate>,
+    /// The playing TV, for playback-outcome attribution (a device-bound TV
+    /// bearer always speaks for its own device).
+    #[serde(default)]
+    device_id: Option<String>,
+}
+
+/// Media kind implied by a media id (`movie:`, `anime:`, `series:`/`tv:`).
+fn kind_for_media(media_id: Option<&str>, season: Option<u16>, episode: Option<u16>) -> MediaKind {
+    match media_id.and_then(|id| id.split_once(':')).map(|(prefix, _)| prefix) {
+        Some("movie") => MediaKind::Movie,
+        Some("anime") => MediaKind::Anime,
+        Some(_) => MediaKind::Series,
+        None if season.is_some() && episode.is_some() => MediaKind::Series,
+        None => MediaKind::Movie,
+    }
+}
+
+/// The device a request speaks for: a device-bound TV bearer always wins.
+fn requesting_device(access: Option<&ClientAccess>, claimed: Option<&str>) -> Option<String> {
+    match access {
+        Some(ClientAccess::Enrolled(EnrolledRole::Tv(device_id))) => Some(device_id.clone()),
+        _ => claimed.map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned),
+    }
+}
+
+/// One debrid resolve through the interactive debrid budget.
+async fn resolve_debrid_budgeted(
+    state: &Arc<BrainState>,
+    debrid: Option<&str>,
+    info_hash: &str,
+    file_idx: Option<u32>,
+    season: Option<u16>,
+    episode: Option<u16>,
+) -> Result<ResolvedPlayback, String> {
+    let providers = match debrid {
+        Some(id) => vec![id.to_string()],
+        None => state.plugins.debrid_provider_ids(),
+    };
+    let names: Vec<&str> = providers.iter().map(String::as_str).collect();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let _permit = state
+        .preflight
+        .budget
+        .acquire(&names, crate::preflight::budget::Priority::Interactive, 3.0, deadline)
+        .await
+        .map_err(|err| err.to_string())?;
+    state
+        .plugins
+        .resolve_debrid(debrid, info_hash, file_idx, season, episode)
+        .await
+        .map_err(|err| format!("{err:#}"))
 }
 
 fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
@@ -729,8 +781,12 @@ fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
 
 async fn play_stream(
     State(state): State<Arc<BrainState>>,
+    access: Option<Extension<ClientAccess>>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(request): Json<StreamPlayRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let peer = peer_ip(connect.as_ref());
+    let device_id = requesting_device(access.as_ref().map(|Extension(a)| a), request.device_id.as_deref());
     let candidate = request.candidate;
     // Debrid-mode addon streams carry neither a hash nor a URL, only a
     // ticketed id: the brain follows the addon's link (which embeds its
@@ -830,16 +886,24 @@ async fn play_stream(
         None => (request.season, request.episode),
     };
 
-    let mut result = state
-        .plugins
-        .resolve_debrid(
-            debrid.as_deref(),
-            &info_hash,
-            file_idx,
-            play_season,
-            play_episode,
-        )
-        .await;
+    // Identical plays (a double press, an automatic retry) share one resolve.
+    let resolve_started = chrono::Utc::now();
+    let memo_key = (
+        debrid.clone(),
+        crate::preflight::normalize_hash(&info_hash),
+        file_idx,
+        play_season,
+        play_episode,
+    );
+    let mut result: Result<ResolvedPlayback, String> = {
+        let state = state.clone();
+        let debrid = debrid.clone();
+        let hash = info_hash.clone();
+        state.clone().preflight.memo.resolve(memo_key, move || async move {
+            resolve_debrid_budgeted(&state, debrid.as_deref(), &hash, file_idx, play_season, play_episode).await
+        })
+        .await
+    };
     if let (Err(err), Some(m)) = (&result, mapped)
         && m.remapped
         && err.to_string().contains("no file matches")
@@ -847,33 +911,205 @@ async fn play_stream(
         // Anime batch packs sometimes use absolute numbering (e.g. "- 59") or TMDb's S01E59;
         // retry with absolute episode then original TMDb coordinates before failing.
         if let Some(abs_ep) = m.absolute {
-            result = state
-                .plugins
-                .resolve_debrid(debrid.as_deref(), &info_hash, file_idx, None, Some(abs_ep))
-                .await;
+            result = resolve_debrid_budgeted(&state, debrid.as_deref(), &info_hash, file_idx, None, Some(abs_ep)).await;
         }
         if let Err(err2) = &result
-            && err2.to_string().contains("no file matches")
+            && err2.contains("no file matches")
         {
-            result = state
-                .plugins
-                .resolve_debrid(
-                    debrid.as_deref(),
-                    &info_hash,
-                    file_idx,
-                    request.season,
-                    request.episode,
-                )
-                .await;
+            result = resolve_debrid_budgeted(
+                &state,
+                debrid.as_deref(),
+                &info_hash,
+                file_idx,
+                request.season,
+                request.episode,
+            )
+            .await;
         }
     }
-    let playback: ResolvedPlayback =
-        result.map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
+    let providers = match debrid.as_deref() {
+        Some(id) => vec![id.to_string()],
+        None => state.plugins.debrid_provider_ids(),
+    };
+    let playback: ResolvedPlayback = match result {
+        Ok(playback) => playback,
+        Err(err) => {
+            // A stale `ready` answer must not keep auto-playing a dead print.
+            let db = state.db.clone();
+            let hash = info_hash.clone();
+            tokio::spawn(async move {
+                crate::preflight::oracle::invalidate_ready(&db, &providers, &hash, resolve_started).await;
+            });
+            return Err(api_error(StatusCode::BAD_GATEWAY, err));
+        }
+    };
+    let playback_id = after_debrid_play(
+        &state,
+        &info_hash,
+        debrid.as_deref(),
+        candidate.as_ref(),
+        &playback,
+        kind_for_media(request.media_id.as_deref(), request.season, request.episode),
+        file_idx,
+        (request.season, request.episode),
+        device_id.as_deref(),
+        peer,
+    )
+    .await;
     Ok(Json(json!({
         "direct_url": playback.direct_url,
         "filename": playback.filename,
         "size_bytes": playback.size_bytes,
         "headers": playback.headers,
+        "playback_id": playback_id,
+    })))
+}
+
+/// Byte-truth bookkeeping after a successful debrid play: refresh the cache
+/// truth, pick the canonical file key for the file actually served, register
+/// a playback attempt, remember the filename for subtitle lookups, and probe
+/// the container in the background. Returns the attempt id.
+#[allow(clippy::too_many_arguments)]
+async fn after_debrid_play(
+    state: &Arc<BrainState>,
+    info_hash: &str,
+    debrid: Option<&str>,
+    candidate: Option<&StreamCandidate>,
+    playback: &ResolvedPlayback,
+    kind: MediaKind,
+    file_idx: Option<u32>,
+    (season, episode): (Option<u16>, Option<u16>),
+    device_id: Option<&str>,
+    peer: Option<IpAddr>,
+) -> Option<String> {
+    use crate::preflight::{file_key, normalized_basename};
+    if let Some(provider) = debrid {
+        let db = state.db.clone();
+        let (provider, hash) = (provider.to_string(), info_hash.to_string());
+        tokio::spawn(async move { crate::preflight::oracle::mark_ready(&db, &provider, &hash).await });
+    }
+    // A debrid may serve another file than the index asked for (an episode
+    // match wins); facts then belong to the episode, never to that index.
+    let served = playback.filename.as_deref().and_then(normalized_basename);
+    let expected = candidate.and_then(|c| c.filename.as_deref()).and_then(normalized_basename);
+    let mismatch = matches!((&served, &expected), (Some(a), Some(b)) if a != b);
+    let key = match (file_idx, mismatch, kind) {
+        (Some(_), true, MediaKind::Movie) => None,
+        (Some(_), true, _) => Some(file_key(kind, None, season, episode)).filter(|k| *k != -1),
+        _ => Some(file_key(kind, file_idx, season, episode)),
+    }?;
+    if kind != MediaKind::Movie && key == -1 {
+        // A pack with neither an index nor episode coordinates: ambiguous.
+        return None;
+    }
+    if let Some(name) = playback.filename.as_deref() {
+        state.preflight.remember_filename(name, info_hash, key);
+    }
+    // Probe only from the viewer's own network: a debrid sees one public IP,
+    // never the brain at home and a remote TV at once.
+    let local_peer = peer.is_some_and(crate::preflight::peer_on_lan) || state.preflight.prober().allows_private();
+    if local_peer {
+        state.preflight.spawn_probe(
+            state.db.clone(),
+            playback.direct_url.clone(),
+            playback.headers.clone(),
+            info_hash.to_string(),
+            key,
+        );
+    }
+    let model = match device_id {
+        Some(id) => state.db.get_device(id).await.ok().flatten().map(|profile| profile.model),
+        None => None,
+    }?;
+    Some(state.preflight.register_attempt(info_hash, key, &model))
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaybackOutcomeRequest {
+    /// From `/streams/play`. Each attempt records at most one outcome.
+    #[serde(default)]
+    playback_id: Option<String>,
+    #[serde(default)]
+    info_hash: Option<String>,
+    #[serde(default)]
+    file_idx: Option<u32>,
+    #[serde(default)]
+    media_id: Option<String>,
+    #[serde(default)]
+    season: Option<u16>,
+    #[serde(default)]
+    episode: Option<u16>,
+    #[serde(default)]
+    device_id: Option<String>,
+    /// `ok`, `decoder_error` or `network_error`.
+    result: String,
+    #[serde(default)]
+    ttff_ms: Option<u64>,
+    #[serde(default)]
+    drops_per_min: Option<f64>,
+    #[serde(default)]
+    error_code: Option<String>,
+}
+
+/// Closed-loop playback telemetry: the TV reports how a print actually played
+/// on its hardware, and Goose v2 reads it back per device model.
+async fn playback_outcome(
+    State(state): State<Arc<BrainState>>,
+    access: Option<Extension<ClientAccess>>,
+    Json(request): Json<PlaybackOutcomeRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let kind = velvet_db::PlaybackOutcomeKind::parse(request.result.trim()).ok_or_else(|| {
+        api_error(StatusCode::BAD_REQUEST, "result must be ok, decoder_error or network_error")
+    })?;
+    if request.drops_per_min.is_some_and(|d| !d.is_finite() || d < 0.0) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "drops_per_min must be a finite, non-negative number"));
+    }
+    let (info_hash, file_idx, device_model) = match request.playback_id.as_deref().map(str::trim) {
+        Some(id) if !id.is_empty() => match state.preflight.claim_attempt(id) {
+            Some(attempt) => (attempt.info_hash, attempt.file_key, attempt.device_model),
+            // Unknown, expired or already reported: never double-count.
+            None => return Ok(Json(json!({ "ok": true, "recorded": false }))),
+        },
+        _ => {
+            let hash = request
+                .info_hash
+                .as_deref()
+                .map(crate::preflight::normalize_hash)
+                .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "playback_id or a 40-hex info_hash is required"))?;
+            let device_id = requesting_device(access.as_ref().map(|Extension(a)| a), request.device_id.as_deref())
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "device_id is required"))?;
+            let profile = state
+                .db
+                .get_device(&device_id)
+                .await
+                .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "device is not registered"))?;
+            let kind = kind_for_media(request.media_id.as_deref(), request.season, request.episode);
+            let key = crate::preflight::file_key(kind, request.file_idx, request.season, request.episode);
+            (hash, key, profile.model)
+        }
+    };
+    let report = velvet_db::OutcomeReport {
+        info_hash,
+        file_idx,
+        device_model,
+        kind,
+        ttff_ms: request.ttff_ms.map(|ms| ms.min(600_000) as i64),
+        drops_per_min: request.drops_per_min,
+        error_code: request.error_code.map(|code| code.chars().take(64).collect()),
+        at: chrono::Utc::now(),
+    };
+    let row = state
+        .db
+        .record_release_outcome(&report)
+        .await
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    Ok(Json(json!({
+        "ok": true,
+        "recorded": true,
+        "plays_ok": row.plays_ok,
+        "decoder_fails": row.decoder_fails,
     })))
 }
 

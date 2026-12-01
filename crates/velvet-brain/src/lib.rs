@@ -7,6 +7,7 @@ mod segments;
 pub mod http;
 mod identity;
 pub mod mdns;
+pub mod preflight;
 pub mod providers;
 pub mod remote;
 pub mod series;
@@ -98,6 +99,9 @@ pub struct BrainState {
     /// Recent custom-addon validation probes (they make outbound requests to
     /// caller-supplied hosts), for [`ADDON_PROBES_PER_MINUTE`].
     addon_probes: Mutex<VecDeque<Instant>>,
+    /// Byte-truth preflight, the debrid budget, shared play resolves and
+    /// playback attempts (Foundation 2, `docs/BYTE-TRUTH.md`).
+    pub preflight: Arc<preflight::PreflightService>,
 }
 
 /// Custom-addon manifest probes allowed per minute across all callers
@@ -337,7 +341,17 @@ impl BrainState {
             remote_root: RwLock::new(remote_root),
             remote_assets: Mutex::new(HashMap::new()),
             addon_probes: Mutex::new(VecDeque::new()),
+            preflight: Arc::new(preflight::PreflightService::new()?),
         })
+    }
+
+    /// Let preflight probe loopback/LAN stream URLs (local fixtures and tests).
+    #[doc(hidden)]
+    pub fn with_local_preflight(mut self) -> Self {
+        self.preflight = Arc::new(preflight::PreflightService::with_prober(
+            preflight::Prober::for_local_testing(),
+        ));
+        self
     }
 
     /// Canonical web-remote root, retried until the directory exists.
@@ -600,6 +614,8 @@ impl BrainState {
     fn publish_secrets(&self, secrets: SecretConfig) {
         let mut current = self.secrets.write().unwrap();
         self.plugins.update_secrets(secrets.clone());
+        // Memoized play resolves were made with the old credentials.
+        self.preflight.memo.clear();
         *current = secrets;
     }
 
@@ -1433,7 +1449,9 @@ impl BrainState {
             .iter()
             .filter_map(|c| c.info_hash.clone())
             .collect();
-        let cache = self.plugins.check_debrid_cache(&hashes).await;
+        // Fresh `debrid_cache_state` rows answer first; only the rest reach the
+        // debrid plugins, through the interactive debrid budget.
+        let cache = preflight::oracle::check_cached(self, &hashes).await;
         for candidate in &mut candidates {
             if let Some(hash) = &candidate.info_hash
                 && let Some(provider) = cache.get(hash)
@@ -1442,8 +1460,10 @@ impl BrainState {
                 candidate.debrid_provider = Some(provider.clone());
             }
         }
-        if !candidates.is_empty() {
-            let duration_secs = match request.kind {
+        let candidates = if candidates.is_empty() {
+            candidates
+        } else {
+            let duration = match request.kind {
                 MediaKind::Movie => {
                     let runtime_mins = match movie_runtime_mins {
                         Some(mins) => Some(mins),
@@ -1457,7 +1477,7 @@ impl BrainState {
                     };
                     runtime_mins
                         .filter(|&mins| mins > 0)
-                        .map_or(7200, |mins| u32::from(mins) * 60)
+                        .map_or((7200, false), |mins| (u32::from(mins) * 60, true))
                 }
                 MediaKind::Series | MediaKind::Anime => {
                     let runtime = match (
@@ -1474,28 +1494,23 @@ impl BrainState {
                         }
                         _ => None,
                     };
-                    runtime.unwrap_or(if request.kind == MediaKind::Anime {
-                        1440
-                    } else {
-                        2700
-                    })
+                    match runtime {
+                        Some(secs) => (secs, true),
+                        None if request.kind == MediaKind::Anime => (1440, false),
+                        None => (2700, false),
+                    }
                 }
             };
-            velvet_ranker::rank_candidates_for_duration(&mut candidates, &device, duration_secs);
-        }
-        let preferred_lang = request
-            .preferred_subtitle_lang
-            .as_deref()
-            .or(request.preferred_audio_lang.as_deref());
-        let candidates = refine_ranked_candidates_with_languages(
-            candidates,
-            request.kind,
-            &request.title,
-            request.year,
-            preferred_lang,
-            request.preferred_audio_lang.as_deref(),
-            original_language.as_deref(),
-        );
+            self.rank_with_goose_v2(
+                candidates,
+                &request,
+                &device,
+                original_language.as_deref(),
+                duration,
+                (scrape_season, scrape_episode),
+            )
+            .await
+        };
         // Only auto-play a top pick that is instantly cached and scored positive
         // (never a CAM-only or penalized release).
         let auto_play = candidates
@@ -1508,6 +1523,157 @@ impl BrainState {
             candidates,
             original_language,
         })
+    }
+
+    /// Goose v2 ranking with every pre-rank signal in place: work and episode
+    /// identity, language and track fit, legacy containers, stored container
+    /// facts and this device model's playback outcomes. Nothing re-sorts the
+    /// list afterwards, so the kernel's order is final.
+    async fn rank_with_goose_v2(
+        &self,
+        mut candidates: Vec<StreamCandidate>,
+        request: &StreamResolveRequest,
+        device: &DeviceProfile,
+        original_language: Option<&str>,
+        (duration_secs, duration_trusted): (u32, bool),
+        (scrape_season, scrape_episode): (Option<u16>, Option<u16>),
+    ) -> Vec<StreamCandidate> {
+        use velvet_ranker::{AudioMode, CandidateSignals, DeviceCaps, Domain, IdentityTier, OutcomeSignal, RoomPrefs};
+        let kind = request.kind;
+        let mut exact_movie = false;
+        if kind == MediaKind::Movie {
+            let wanted = significant_title_tokens(&request.title);
+            let mask: Vec<bool> = candidates
+                .iter()
+                .map(|c| movie_candidate_matches_tokens(&wanted, request.year, &c.raw_title, c.filename.as_deref()))
+                .collect();
+            if mask.iter().any(|&keep| keep) {
+                let mut keep = mask.into_iter();
+                candidates.retain(|_| keep.next().unwrap_or(false));
+                exact_movie = !wanted.is_empty();
+            }
+        }
+
+        let normalize = |raw: Option<&str>| raw.and_then(subtitles::normalize_lang_code);
+        let subtitle_lang = normalize(request.preferred_subtitle_lang.as_deref()).unwrap_or_else(|| "en".to_string());
+        let audio_lang = normalize(request.preferred_audio_lang.as_deref());
+        let native_lang = normalize(original_language);
+        // The foreign-only test keeps the legacy refinement's language choice.
+        let wanted_lang = normalize(
+            request
+                .preferred_subtitle_lang
+                .as_deref()
+                .or(request.preferred_audio_lang.as_deref()),
+        )
+        .unwrap_or_else(|| "en".to_string());
+        let audio_mode = match kind {
+            MediaKind::Anime if audio_lang.is_some() && audio_lang != native_lang => AudioMode::Dub,
+            MediaKind::Anime => AudioMode::Sub,
+            _ => AudioMode::Original,
+        };
+        let room = RoomPrefs {
+            domain: match kind {
+                MediaKind::Movie => Domain::Movie,
+                MediaKind::Series => Domain::Tv,
+                MediaKind::Anime => Domain::Anime,
+            },
+            audio_mode,
+            duration_secs,
+            duration_trusted,
+        };
+        let langs = preflight::TrackLanguages {
+            subtitle: subtitle_lang.clone(),
+            audio: audio_lang.clone(),
+            original: native_lang.clone(),
+        };
+
+        let keys: Vec<Option<(String, i64)>> = candidates
+            .iter()
+            .map(|c| {
+                let hash = c.info_hash.as_deref()?;
+                Some((
+                    preflight::normalize_hash(hash),
+                    preflight::file_key(kind, c.file_idx, request.season, request.episode),
+                ))
+            })
+            .collect();
+        let unique: Vec<(String, i64)> = keys
+            .iter()
+            .flatten()
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let (facts, outcomes) = if unique.is_empty() {
+            Default::default()
+        } else {
+            let facts = self.db.release_facts(&unique).await.unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "release facts lookup failed; ranking from names");
+                HashMap::new()
+            });
+            let outcomes = self.db.release_outcomes(&device.model, &unique).await.unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "release outcome lookup failed");
+                HashMap::new()
+            });
+            (facts, outcomes)
+        };
+
+        let title_tokens: HashSet<String> = release_tokens(&request.title).collect();
+        let wanted_episodes: Vec<(u16, u16)> = [(request.season, request.episode), (scrape_season, scrape_episode)]
+            .into_iter()
+            .filter_map(|pair| match pair {
+                (Some(s), Some(e)) => Some((s, e)),
+                _ => None,
+            })
+            .collect();
+        let signals: Vec<CandidateSignals> = candidates
+            .iter()
+            .zip(&keys)
+            .map(|(c, key)| {
+                let identity = match kind {
+                    MediaKind::Movie if exact_movie => IdentityTier::Exact,
+                    MediaKind::Movie => IdentityTier::Plausible,
+                    _ => episode_identity(&c.raw_title, c.filename.as_deref(), &wanted_episodes, kind),
+                };
+                let foreign = is_foreign_only_release(
+                    &c.raw_title,
+                    c.filename.as_deref(),
+                    kind,
+                    &wanted_lang,
+                    audio_lang.as_deref(),
+                    native_lang.as_deref(),
+                    &title_tokens,
+                );
+                let specific = key.as_ref().is_some_and(|(_, k)| *k != -1 || kind == MediaKind::Movie);
+                let truth = key
+                    .as_ref()
+                    .and_then(|k| facts.get(k))
+                    .map(|row| preflight::truth_from_facts(row, &langs, kind, audio_mode, specific));
+                let outcome = key.as_ref().and_then(|k| outcomes.get(k)).map_or_else(OutcomeSignal::default, |row| {
+                    OutcomeSignal {
+                        plays_ok: u32::try_from(row.plays_ok).unwrap_or(0),
+                        decoder_fails: u32::try_from(row.decoder_fails).unwrap_or(0),
+                        heavy_drops: row.avg_drops_pmin.is_some_and(|d| d > 30.0),
+                    }
+                });
+                let verified_tracks = truth.as_ref().is_some_and(|t| match kind {
+                    MediaKind::Anime => t.has_target_sub || t.has_target_audio,
+                    _ => t.has_target_audio,
+                });
+                CandidateSignals {
+                    identity,
+                    lang_fit: if foreign { 0 } else if verified_tracks { 3 } else { 2 },
+                    legacy_container: is_legacy_release(&c.raw_title, c.filename.as_deref()),
+                    size_trusted: c.size_bytes > 0
+                        && (kind == MediaKind::Movie || c.file_idx.is_some() || c.filename.is_some()),
+                    outcome,
+                    truth,
+                    ..CandidateSignals::default()
+                }
+            })
+            .collect();
+        velvet_ranker::rank_candidates_v2(&mut candidates, &DeviceCaps::from(device), &room, &signals);
+        candidates
     }
 
     /// Search external online subtitles for a playing title, resolving its IMDb
@@ -1548,6 +1714,7 @@ impl BrainState {
                 subtitles: Vec::new(),
             });
         };
+        let hint = self.subtitle_hint(&request).await;
 
         if request.kind != MediaKind::Movie
             && let (Some(s), Some(e)) = (request.season, request.episode)
@@ -1564,13 +1731,47 @@ impl BrainState {
                 let mut mapped_req = request.clone();
                 mapped_req.season = Some(mapped.season);
                 mapped_req.episode = Some(mapped.episode);
-                let resp = self.subtitles.search(&mapped_req, &imdb_id).await?;
+                let resp = self.subtitles.search_with_hint(&mapped_req, &imdb_id, &hint).await?;
                 if !resp.subtitles.is_empty() {
                     return Ok(resp);
                 }
             }
         }
-        self.subtitles.search(&request, &imdb_id).await
+        self.subtitles.search_with_hint(&request, &imdb_id, &hint).await
+    }
+
+    /// Byte truth for the playing file (by its release key, or by the filename
+    /// `/streams/play` served), for hash-matched subtitles.
+    async fn subtitle_hint(&self, request: &SubtitleSearchRequest) -> subtitles::VideoHint {
+        let explicit = request
+            .info_hash
+            .as_deref()
+            .map(preflight::normalize_hash)
+            .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|hash| {
+                let key = preflight::file_key(request.kind, request.file_idx, request.season, request.episode);
+                (hash, key)
+            });
+        let Some(key) = explicit.or_else(|| {
+            request.filename.as_deref().and_then(|name| self.preflight.release_for_filename(name))
+        }) else {
+            return subtitles::VideoHint::default();
+        };
+        let Ok(rows) = self.db.release_facts(std::slice::from_ref(&key)).await else {
+            return subtitles::VideoHint::default();
+        };
+        let Some(row) = rows.get(&key) else {
+            return subtitles::VideoHint::default();
+        };
+        let fps_milli = match (row.fps_num, row.fps_den) {
+            (Some(num), Some(den)) if num > 0 && den > 0 => u32::try_from((num * 1000 + den / 2) / den).ok(),
+            _ => None,
+        };
+        subtitles::VideoHint {
+            os_hash: row.os_file_hash.clone(),
+            size_bytes: row.size_bytes.and_then(|s| u64::try_from(s).ok()),
+            fps_milli,
+        }
     }
 
     /// Resolves cached `(imdb_id, tmdb_id)` for a `media_id` (checking `series:`/`anime:` aliases).
@@ -1832,7 +2033,8 @@ fn device_override_key(id: &str) -> String {
 macro_rules! device_fields {
     ($field:ident, $($args:ident),+) => {
         $field!($($args),+; name, model, max_width, max_height, supports_hevc, supports_av1,
-            supports_dolby_vision, supports_dv_fel, supports_hdr10, audio_output, max_bitrate_mbps);
+            supports_dolby_vision, supports_dv_fel, supports_hdr10, audio_output, max_bitrate_mbps,
+            has_hi10p_hw, supports_ordered_chapters);
     };
 }
 
@@ -2182,6 +2384,87 @@ fn is_foreign_only_release(
     !tagged_langs.contains(&wanted_lang)
 }
 
+/// Episode identity from an explicit `SxxEyy` marker in the filename (or the
+/// label's first line). A single marker naming another episode is ambiguous;
+/// ranges and multi-episode files stay plausible. Anime numbering (absolute,
+/// cour splits) disagrees with TMDb too often to veto on, so anime never
+/// becomes ambiguous.
+fn episode_identity(
+    raw_title: &str,
+    filename: Option<&str>,
+    wanted: &[(u16, u16)],
+    kind: MediaKind,
+) -> velvet_ranker::IdentityTier {
+    use velvet_ranker::IdentityTier;
+    let text = filename.unwrap_or_else(|| raw_title.lines().next().unwrap_or_default());
+    let markers = episode_markers(text);
+    if markers.is_empty() || wanted.is_empty() {
+        return IdentityTier::Plausible;
+    }
+    if markers.iter().any(|m| wanted.contains(m)) {
+        return IdentityTier::Exact;
+    }
+    if markers.len() == 1 && kind == MediaKind::Series {
+        IdentityTier::Ambiguous
+    } else {
+        IdentityTier::Plausible
+    }
+}
+
+/// Every `SxxEyy` (and `SxxEyyEzz`/`SxxEyy-Ezz` range member) in `text`.
+fn episode_markers(text: &str) -> Vec<(u16, u16)> {
+    let bytes = text.as_bytes();
+    let digits = |at: usize, max: usize| -> Option<(u16, usize)> {
+        let mut end = at;
+        while end < bytes.len() && end - at < max && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        (end > at).then(|| (text[at..end].parse().unwrap_or(0), end))
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary
+            && bytes[i].eq_ignore_ascii_case(&b's')
+            && let Some((season, end)) = digits(i + 1, 2)
+            && end < bytes.len()
+            && bytes[end].eq_ignore_ascii_case(&b'e')
+            && let Some((first, mut end)) = digits(end + 1, 3)
+        {
+            let mut last = first;
+            // S01E01E02, S01E01-E03 or S01E01-03.
+            loop {
+                let dash = end < bytes.len() && bytes[end] == b'-';
+                let next = if dash { end + 1 } else { end };
+                let next = if next < bytes.len() && bytes[next].eq_ignore_ascii_case(&b'e') {
+                    next + 1
+                } else if dash {
+                    next
+                } else {
+                    break;
+                };
+                match digits(next, 3) {
+                    Some((episode, after)) if episode >= last => {
+                        last = episode;
+                        end = after;
+                    }
+                    _ => break,
+                }
+            }
+            if end >= bytes.len() || !bytes[end].is_ascii_digit() {
+                for episode in first..=last.min(first.saturating_add(400)) {
+                    out.push((season, episode));
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 fn static_lang_code(code: &str) -> Option<&'static str> {
     match code {
         "en" => Some("en"),
@@ -2358,6 +2641,9 @@ mod tests {
             parsed: ParsedRelease::default(),
             score,
             optical_badge: OpticalAudioBadge::Unknown,
+            veto: 0,
+            why: 0,
+            provenance: None,
         }
     }
 
@@ -2564,6 +2850,165 @@ mod tests {
         assert!(constant_time_eq(b"123456", b"123456"));
         assert!(!constant_time_eq(b"123456", b"123457"));
         assert!(!constant_time_eq(b"12345", b"123456"));
+    }
+
+    fn v2_request(kind: MediaKind, title: &str, season: Option<u16>, episode: Option<u16>) -> StreamResolveRequest {
+        StreamResolveRequest {
+            media_id: format!("{}:1", kind.as_str()),
+            ids: velvet_proto::ExternalIds::default(),
+            kind,
+            title: title.into(),
+            year: Some(2024),
+            season,
+            episode,
+            device_id: None,
+            preferred_audio_lang: None,
+            preferred_subtitle_lang: None,
+            original_language: None,
+        }
+    }
+
+    fn v2_candidate(id: &str, raw_title: &str, hash: char, size_bytes: u64) -> StreamCandidate {
+        let mut c = candidate(raw_title, None, 0, true);
+        c.id = id.into();
+        c.info_hash = Some(hash.to_string().repeat(40));
+        c.file_idx = Some(0);
+        c.size_bytes = size_bytes;
+        c
+    }
+
+    async fn v2_brain() -> (Arc<BrainState>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("velvet-goose-v2-{}", uuid::Uuid::new_v4()));
+        let brain = BrainState::new(
+            BrainConfig { data_dir: dir.clone(), plugins_dir: dir.join("plugins"), ..Default::default() },
+            SecretConfig::default(),
+        )
+        .await
+        .unwrap();
+        (Arc::new(brain), dir)
+    }
+
+    fn remux_facts(hash: char) -> velvet_db::ReleaseFactsRow {
+        velvet_db::ReleaseFactsRow {
+            info_hash: hash.to_string().repeat(40),
+            file_idx: 0,
+            container: "mkv".into(),
+            duration_ms: Some(7_200_000),
+            vcodec: Some("hevc".into()),
+            width: Some(3840),
+            height: Some(2160),
+            bit_depth: Some(10),
+            fps_num: Some(24_000),
+            fps_den: Some(1_001),
+            hdr: Some("hdr10".into()),
+            dv_profile: None,
+            dv_bl_compat: None,
+            dv_has_el: false,
+            has_cues: 1,
+            has_font_attachments: false,
+            attachment_bytes: 0,
+            has_ordered_chapters: false,
+            os_file_hash: None,
+            size_bytes: Some(50_000_000_000),
+            audio_tracks_json: r#"[{"track_idx":2,"codec":"truehd","channels":8,"lang":"eng","is_default":true},
+                {"track_idx":3,"codec":"ac3","channels":6,"lang":"eng"},
+                {"track_idx":4,"codec":"ac3","channels":2,"lang":"eng","is_commentary":true}]"#
+                .into(),
+            sub_tracks_json: "[]".into(),
+            evidence: preflight::EVIDENCE_HDR | preflight::EVIDENCE_TRACKS_COMPLETE,
+            probed_at: chrono::Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn goose_v2_resolves_the_optical_remux_paradox_from_stored_facts() {
+        let (brain, dir) = v2_brain().await;
+        let device = DeviceProfile::fire_tv_aftdct31("optical");
+        let remux = "Film.2024.2160p.BluRay.REMUX.HDR10.HEVC.TrueHD.7.1-GRP";
+        let webdl = "Film.2024.2160p.WEB-DL.HDR10.HEVC.AC3.5.1-GRP";
+        let candidates = || vec![v2_candidate("remux", remux, 'a', 50_000_000_000), v2_candidate("web", webdl, 'b', 16_000_000_000)];
+        let request = v2_request(MediaKind::Movie, "Film", None, None);
+        let rank = |brain: Arc<BrainState>| {
+            let request = request.clone();
+            let device = device.clone();
+            async move {
+                brain
+                    .rank_with_goose_v2(candidates(), &request, &device, Some("en"), (7200, true), (None, None))
+                    .await
+            }
+        };
+        // From names alone, the TrueHD-only remux is heavy on optical.
+        let named = rank(brain.clone()).await;
+        assert_eq!(named[0].id, "web");
+        assert_eq!(named[1].optical_badge, velvet_proto::OpticalAudioBadge::OpticalHeavy);
+
+        // Its bytes show an English AC-3 5.1 track beside TrueHD (the commentary does not count).
+        brain.db.upsert_release_facts(&remux_facts('a')).await.unwrap();
+        let verified = rank(brain.clone()).await;
+        assert_eq!(verified[0].id, "remux");
+        assert_eq!(verified[0].optical_badge, velvet_proto::OpticalAudioBadge::OpticalNative);
+        assert_eq!(verified[0].parsed.audio, "AC3");
+        assert_eq!(verified[0].provenance.as_deref(), Some("HDR10 · DD 5.1 · Remux"));
+
+        // Two decoder failures on this model veto it again, and a clean play clears the streak.
+        let report = |kind| velvet_db::OutcomeReport {
+            info_hash: "a".repeat(40),
+            file_idx: 0,
+            device_model: "AFTDCT31".into(),
+            kind,
+            ttff_ms: Some(900),
+            drops_per_min: None,
+            error_code: Some("ERROR_CODE_DECODER_INIT_FAILED".into()),
+            at: chrono::Utc::now(),
+        };
+        for _ in 0..2 {
+            brain.db.record_release_outcome(&report(velvet_db::PlaybackOutcomeKind::DecoderError)).await.unwrap();
+        }
+        let failed = rank(brain.clone()).await;
+        assert_eq!(failed[0].id, "web");
+        assert_eq!((failed[1].veto, failed[1].score), (velvet_ranker::VETO_OUTCOME_FAILED, i32::MIN));
+        brain.db.record_release_outcome(&report(velvet_db::PlaybackOutcomeKind::Ok)).await.unwrap();
+        assert_eq!(rank(brain.clone()).await[0].id, "remux");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn goose_v2_vetoes_wrong_episodes_and_legacy_containers_before_ranking() {
+        let (brain, dir) = v2_brain().await;
+        let device = DeviceProfile::fire_tv_aftdct31("tv");
+        let request = v2_request(MediaKind::Series, "Show", Some(1), Some(3));
+        let mut wrong = v2_candidate("wrong", "Show.S01E04.2160p.WEB-DL.HEVC.AC3.5.1", 'c', 4_000_000_000);
+        wrong.file_idx = None;
+        let right = v2_candidate("right", "Show.S01E03.720p.WEB-DL.AC3.5.1", 'd', 1_000_000_000);
+        let pack = v2_candidate("pack", "Show.S01E01-E08.1080p.WEB-DL.AC3.5.1", 'e', 9_000_000_000);
+        let xvid = v2_candidate("xvid", "Show.S01E03.XviD.AC3", 'f', 400_000_000);
+        let ranked = brain
+            .rank_with_goose_v2(vec![wrong, xvid, pack, right], &request, &device, None, (2700, true), (Some(1), Some(3)))
+            .await;
+        let ids: Vec<_> = ranked.iter().map(|c| c.id.as_str()).collect();
+        // Both name episode 3; the 1080p pack outranks the 720p single.
+        assert_eq!(ids[..2], ["pack", "right"]);
+        let veto = |id: &str| ranked.iter().find(|c| c.id == id).unwrap().veto;
+        assert_eq!(veto("wrong"), velvet_ranker::VETO_IDENTITY_AMBIGUOUS);
+        assert_eq!(veto("xvid"), velvet_ranker::VETO_LEGACY_CONTAINER);
+        assert!(ranked[2..].iter().all(|c| c.score == i32::MIN));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn episode_markers_cover_ranges_and_ignore_lookalikes() {
+        assert_eq!(episode_markers("Show.S01E03.1080p"), [(1, 3)]);
+        assert_eq!(episode_markers("Show S02E01E02 720p"), [(2, 1), (2, 2)]);
+        assert_eq!(episode_markers("Show.S01E01-E03.mkv"), [(1, 1), (1, 2), (1, 3)]);
+        assert_eq!(episode_markers("Show.S01E09-11"), [(1, 9), (1, 10), (1, 11)]);
+        assert!(episode_markers("Show.S01.Complete.1080p").is_empty());
+        assert!(episode_markers("XS01E03").is_empty());
+        assert!(episode_markers("Show.S01E0345").is_empty());
+        assert_eq!(
+            episode_identity("Show.S01E04", None, &[(1, 3)], MediaKind::Anime),
+            velvet_ranker::IdentityTier::Plausible,
+            "anime numbering never vetoes"
+        );
     }
 
     #[tokio::test]

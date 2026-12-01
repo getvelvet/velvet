@@ -34,10 +34,12 @@ const REMUX: u8 = 4;
 const CAM: u8 = 5;
 const MOVIE_DEFAULT_DURATION_SECS: u32 = 7200;
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 #[repr(C)]
-struct KernelRelease {
+pub(crate) struct KernelRelease {
     height: u16,
+    /// Goose v2 evidence tags (`TAG_*` in `ranker.goose`).
+    tags: u16,
     codec: u8,
     hdr: u8,
     audio: u8,
@@ -45,12 +47,15 @@ struct KernelRelease {
     source: u8,
     dv_profile: u8,
     flags: u8,
+    bit_depth: u8,
+    revision: u8,
+    pad: u8,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<KernelRelease>() == 10);
-    assert!(std::mem::offset_of!(KernelRelease, dv_profile) == 7);
-    assert!(std::mem::offset_of!(KernelRelease, flags) == 8);
+    assert!(std::mem::size_of::<KernelRelease>() == 14);
+    assert!(std::mem::offset_of!(KernelRelease, dv_profile) == 9);
+    assert!(std::mem::offset_of!(KernelRelease, revision) == 12);
 };
 
 unsafe extern "C" {
@@ -76,7 +81,7 @@ unsafe extern "C" {
 }
 
 impl KernelRelease {
-    fn parse(title: &str, filename: Option<&str>) -> Self {
+    pub(crate) fn parse(title: &str, filename: Option<&str>) -> Self {
         let filename = filename.unwrap_or_default();
         let mut parsed = Self::default();
         // SAFETY: both byte ranges are valid for the call and fit in i64, and
@@ -162,6 +167,10 @@ impl From<&ParsedRelease> for KernelRelease {
                 .unwrap_or(0) as u8,
             channels: lookup_code(&CHANNELS, &parsed.channels),
             flags: 0,
+            tags: 0,
+            bit_depth: 0,
+            revision: 0,
+            pad: 0,
             source: if parsed.is_cam {
                 CAM
             } else if parsed.is_remux {
@@ -327,5 +336,10 @@ pub fn kernel_engine_name() -> &'static str {
     "goose-c"
 }
 
+mod v2;
+pub use v2::*;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v2;

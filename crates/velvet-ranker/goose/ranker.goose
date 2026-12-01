@@ -53,6 +53,18 @@ const HAS_DV_FEL = 32;
 const OPTICAL_COMPAT = 1;
 const STEREOSCOPIC = 2;
 
+// Release.tags: evidence the legacy score ignores and Goose v2 reads.
+const TAG_DUAL_AUDIO = 1;
+const TAG_MULTI_SUB = 2;
+const TAG_RAW = 4;
+const TAG_HARDSUB = 8;
+const TAG_MINI = 16;
+const TAG_UPSCALE = 32;
+const TAG_HDTV = 64;
+const TAG_DUB = 128;
+const TAG_FLAC = 256;
+const TAG_OPUS = 512;
+
 struct Release {
     height:     u16,
     codec:      u8,
@@ -62,6 +74,9 @@ struct Release {
     source:     u8,
     dv_profile: u8,
     flags:      u8,
+    bit_depth:  u8,
+    revision:   u8,
+    tags:       u16,
 }
 
 struct Scored {
@@ -210,6 +225,16 @@ fn audio_tag(result: Release&, text: const u8[:], pos: i64, alias: const u8[:], 
     return true;
 }
 
+// Episode revisions such as `01v2` or a bare `v3`. Returns 2..9, or 0.
+fn revision_at(text: const u8[:], start: i64) -> u8 {
+    var pos = start;
+    while pos < text.len && text[pos] >= '0' && text[pos] <= '9' { pos++; }
+    if pos + 1 >= text.len || lower(text[pos]) != 'v' { return 0; }
+    let digit = text[pos + 1];
+    if digit < '2' || digit > '9' || !boundary(text, pos + 2) { return 0; }
+    return digit - '0';
+}
+
 fn scan(text: const u8[:]) -> Release {
     var result = default<Release>();
     var atmos = default<Release>();
@@ -224,6 +249,10 @@ fn scan(text: const u8[:]) -> Release {
         // Bare profile aliases also need DV evidence, checked after merging.
         let video_metadata = result.height != 0 || result.source != 0 || result.codec != 0;
         let metadata = video_metadata || result.hdr != 0;
+        if c >= '0' && c <= '9' {
+            let revision = revision_at(text, i);
+            if revision > result.revision { result.revision = revision; }
+        }
         match c {
             '3' => {
                 if (video_metadata && tag(text, i, "3d")) || tag(text, i, "3d sbs") ||
@@ -242,6 +271,10 @@ fn scan(text: const u8[:]) -> Release {
             '1' => {
                 if result.height < 1080 && (tag(text, i, "1080p") || tag(text, i, "1080")) {
                     result.height = 1080;
+                } else if tag(text, i, "10bit") || tag(text, i, "10 bit") {
+                    if result.bit_depth < 10 { result.bit_depth = 10; }
+                } else if tag(text, i, "12bit") || tag(text, i, "12 bit") {
+                    result.bit_depth = 12;
                 }
             },
             '7' => {
@@ -261,7 +294,13 @@ fn scan(text: const u8[:]) -> Release {
                     result.height = 480;
                 }
             },
-            'u' => { if tag(text, i, "uhd") { result.height = 2160; } },
+            'u' => {
+                if tag(text, i, "uhd") {
+                    result.height = 2160;
+                } else if tag(text, i, "upscale") || tag(text, i, "upscaled") || tag(text, i, "upscaling") {
+                    result.tags |= TAG_UPSCALE;
+                }
+            },
             'a' => {
                 if tag(text, i, "av1") {
                     result.codec = AV1;
@@ -295,6 +334,15 @@ fn scan(text: const u8[:]) -> Release {
                     tag(text, i, "htab") || tag(text, i, "h tab") || tag(text, i, "half tab") ||
                     (video_metadata && tag(text, i, "hou")) {
                     result.flags |= STEREOSCOPIC;
+                } else if tag(text, i, "hdtv") || tag(text, i, "hdtvrip") {
+                    result.tags |= TAG_HDTV;
+                } else if tag(text, i, "hi10p") || tag(text, i, "hi10") {
+                    // Hi10P names 10-bit H.264 (High 10 profile).
+                    if result.bit_depth < 10 { result.bit_depth = 10; }
+                    if result.codec == 0 { result.codec = AVC; }
+                } else if tag(text, i, "hardsub") || tag(text, i, "hardsubs") ||
+                    tag(text, i, "hardsubbed") || (metadata && tag(text, i, "hc")) {
+                    result.tags |= TAG_HARDSUB;
                 }
             },
             'x' => {
@@ -345,6 +393,14 @@ fn scan(text: const u8[:]) -> Release {
                             audio_tag(result, text, i, "dd", AC3);
                         }
                     },
+                    'u' => {
+                        if tag(text, i, "dual audio") || tag(text, i, "dualaudio") ||
+                            (metadata && tag(text, i, "dual")) {
+                            result.tags |= TAG_DUAL_AUDIO;
+                        } else if tag(text, i, "dub") || tag(text, i, "dubs") || tag(text, i, "dubbed") {
+                            result.tags |= TAG_DUB;
+                        }
+                    },
                     _ => {},
                 }
             },
@@ -356,9 +412,10 @@ fn scan(text: const u8[:]) -> Release {
             'f' => {
                 if metadata && tag(text, i, "fel") && !profile_group(text, i, i + 3) {
                     record_profile(result, FEL);
-                } else if !audio_tag(result, text, i, "flac", PCM) &&
-                    (tag(text, i, "fsbs") || tag(text, i, "full sbs") ||
-                        tag(text, i, "ftab") || tag(text, i, "full tab") || tag(text, i, "full ou")) {
+                } else if audio_tag(result, text, i, "flac", PCM) {
+                    result.tags |= TAG_FLAC;
+                } else if tag(text, i, "fsbs") || tag(text, i, "full sbs") ||
+                    tag(text, i, "ftab") || tag(text, i, "full tab") || tag(text, i, "full ou") {
                     result.flags |= STEREOSCOPIC;
                 }
             },
@@ -366,9 +423,16 @@ fn scan(text: const u8[:]) -> Release {
             'm' => {
                 if metadata && tag(text, i, "mel") && !profile_group(text, i, i + 3) { record_profile(result, MEL); }
                 else if video_metadata && tag(text, i, "mvc") { result.flags |= STEREOSCOPIC; }
+                else if tag(text, i, "multi sub") || tag(text, i, "multi subs") ||
+                    tag(text, i, "multisub") || tag(text, i, "multisubs") {
+                    result.tags |= TAG_MULTI_SUB;
+                } else if tag(text, i, "minihd") || (metadata && tag(text, i, "mini")) {
+                    result.tags |= TAG_MINI;
+                }
             },
             'o' => {
                 if video_metadata && tag(text, i, "over under") { result.flags |= STEREOSCOPIC; }
+                else if tag(text, i, "opus") { result.tags |= TAG_OPUS; }
             },
             'p' => {
                 if !audio_tag(result, text, i, "pcm", PCM) && metadata {
@@ -402,6 +466,11 @@ fn scan(text: const u8[:]) -> Release {
             },
             'r' => {
                 if result.source < REMUX && tag(text, i, "remux") { result.source = REMUX; }
+                else if tag(text, i, "raws") || (metadata && tag(text, i, "raw")) { result.tags |= TAG_RAW; }
+            },
+            'v' => {
+                let revision = revision_at(text, i);
+                if revision > result.revision { result.revision = revision; }
             },
             'w' => {
                 if result.source < WEBDL && (tag(text, i, "web dl") || tag(text, i, "webdl")) {
@@ -414,8 +483,11 @@ fn scan(text: const u8[:]) -> Release {
                 if tag(text, i, "bluray3d") || tag(text, i, "blu ray3d") {
                     result.flags |= STEREOSCOPIC;
                     if result.source == 0 { result.source = BLURAY; }
-                } else if result.source == 0 && (tag(text, i, "bluray") || tag(text, i, "blu ray")) {
+                } else if result.source == 0 && (tag(text, i, "bluray") || tag(text, i, "blu ray") ||
+                    tag(text, i, "bd") || tag(text, i, "bdrip") || tag(text, i, "bd rip")) {
                     result.source = BLURAY;
+                } else if result.source < REMUX && tag(text, i, "bdremux") {
+                    result.source = REMUX;
                 }
             },
             _ => {},
@@ -455,6 +527,9 @@ export fn velvet_parse(title: const u8[:], filename: const u8[:]) -> Release {
     }
     if file.audio == 0 { file.audio = label.audio; }
     file.flags |= label.flags;
+    file.tags |= label.tags;
+    if file.bit_depth < label.bit_depth { file.bit_depth = label.bit_depth; }
+    if file.revision < label.revision { file.revision = label.revision; }
     // A filename may omit the HDR10 layer advertised by the scraper.
     let hdr = file.hdr | label.hdr;
     if (hdr & DV) != 0 && (hdr & (HDR10 | HDR10_PLUS)) != 0 { file.hdr = DV_HDR10; }
@@ -567,4 +642,575 @@ export fn velvet_score(
     // in the source picker for a viewer who explicitly chooses it.
     if (release.flags & STEREOSCOPIC) != 0 { result.score = -2147483647 - 1; }
     return result;
+}
+
+// ---------------------------------------------------------------------------
+// Goose v2: a hard veto bitmask, a lexicographic u64 key and a provenance word.
+// The key is packed into bits 34..0 (MSB first):
+//   cached | identity_exact | pin_lineage | lang_fit(2) | domain block(18) |
+//   outcome(4) | seekable(1) | seeders(7)
+// Movie/TV block: curation(2) height(3) hdr(3) audio(3) source(3) bitrate(4)
+// Anime block:    curation(2) anti_upscale(2) source(3) res(2) sub_dub(3) audio(2) revision(2), then 2 zero bits
+// ---------------------------------------------------------------------------
+
+// Truth.codec adds video codecs the filename parser never emits.
+const VP9 = 4;
+const MPEG2 = 5;
+const VC1 = 6;
+
+// Truth.container
+const MKV = 1;
+const MP4 = 2;
+const AVI = 4;
+
+// Truth.flags
+const T_PRESENT = 1;
+const T_CUES_PRESENT = 2;
+const T_CUES_ABSENT = 4;
+const T_ORDERED_CHAPTERS = 8;
+const T_DV_EL = 16;
+const T_TRACKS_KNOWN = 32;
+const T_TARGET_AUDIO = 64;
+const T_TARGET_SUB = 128;
+const T_STYLED_SUB = 256;
+const T_SIGNS_SONGS = 512;
+const T_DUAL_AUDIO = 1024;
+const T_STEREO_AUDIO = 2048;
+const T_STEREO_3D = 4096;
+const T_DV_CONFIG = 8192;
+const T_SIZE_TRUSTED = 16384;
+
+// Audio presence masks (Truth.audio_mask and the filename view).
+const M_AAC = 1;
+const M_AC3 = 2;
+const M_EAC3 = 4;
+const M_DTS = 8;
+const M_DTS_HD = 16;
+const M_TRUEHD = 32;
+const M_PCM = 64;
+const M_FLAC = 128;
+const M_OPUS = 256;
+const M_OTHER = 512;
+
+// Caps.flags: bits 0..5 match the legacy flags byte (CACHED unused here).
+const C_HI10P = 64;
+const C_ORDERED_CHAPTERS = 128;
+
+const DOMAIN_MOVIE = 0;
+const DOMAIN_ANIME = 2;
+const MODE_DUB = 2;
+const MODE_DUAL = 3;
+
+// Signals.flags
+const S_CACHED = 1;
+const S_PIN = 2;
+const S_LEGACY = 4;
+const S_HEAVY_DROPS = 8;
+const S_SIZE_TRUSTED = 16;
+const S_DURATION_TRUSTED = 32;
+
+const VETO_CODEC_UNSUPPORTED = 1;
+const VETO_HI10P_NO_HW_DECODE = 2;
+const VETO_DV_EL_UNSUPPORTED = 4;
+const VETO_OVER_LINK = 8;
+const VETO_CAM = 16;
+const VETO_3D_SBS = 32;
+const VETO_LEGACY_CONTAINER = 64;
+const VETO_NOT_SEEKABLE = 128;
+const VETO_ORDERED_CHAPTERS = 256;
+const VETO_IDENTITY_AMBIGUOUS = 512;
+const VETO_NO_TARGET_SUB_OR_AUDIO = 1024;
+const VETO_OUTCOME_FAILED = 2048;
+const VETO_OVER_RESOLUTION = 4096;
+
+// Provenance audio classes (why bits 12..15).
+const A_AAC = 1;
+const A_PCM = 2;
+const A_FLAC = 3;
+const A_OPUS = 4;
+const A_AC3 = 5;
+const A_EAC3 = 6;
+const A_DTS = 7;
+const A_DTS_HD = 8;
+const A_TRUEHD = 9;
+const A_OTHER = 10;
+
+struct Truth {
+    size_bytes:       u64,
+    duration_secs:    u32,
+    flags:            u32,
+    height:           u16,
+    audio_mask:       u16,
+    codec:            u8,
+    bit_depth:        u8,
+    hdr:              u8,
+    dv_profile:       u8,
+    dv_bl_compat:     u8,
+    container:        u8,
+    optical_channels: u8,
+    best_channels:    u8,
+    lossless_channels: u8,
+}
+
+struct Caps {
+    flags:       u32,
+    max_height:  u16,
+    max_bitrate: u16,
+    output:      u8,
+}
+
+struct Room {
+    duration_secs: u32,
+    domain:        u8,
+    audio_mode:    u8,
+}
+
+struct Signals {
+    flags:         u8,
+    identity:      u8,
+    lang_fit:      u8,
+    curation:      u8,
+    plays_ok:      u8,
+    decoder_fails: u8,
+}
+
+struct ScoreV2 {
+    key:  u64,
+    veto: u32,
+    why:  u32,
+}
+
+// The audio a print offers, from container facts or the release name.
+struct Sound {
+    mask:        u16,
+    native_ch:   u8,
+    best_ch:     u8,
+    lossless_ch: u8,
+    stereo_ok: bool,
+    compat:    bool,
+}
+
+fn channel_count(code: u8) -> u8 {
+    return match code { STEREO => 2, SURROUND_51 => 6, SURROUND_71 => 8, _ => 0 };
+}
+
+fn channel_class(count: u8) -> u32 {
+    if count == 2 { return 1; }
+    if count == 6 { return 2; }
+    if count == 8 { return 3; }
+    return 0;
+}
+
+fn sound_of(release: const Release&, truth: const Truth&, verified: bool) -> Sound {
+    var sound = default<Sound>();
+    if verified && truth.audio_mask != 0 {
+        sound.mask = truth.audio_mask;
+        sound.native_ch = truth.optical_channels;
+        sound.best_ch = truth.best_channels;
+        sound.lossless_ch = truth.lossless_channels;
+        sound.stereo_ok = (truth.flags & T_STEREO_AUDIO) != 0;
+        return sound;
+    }
+    sound.mask = match release.audio {
+        AAC => M_AAC, AC3 => M_AC3, DTS => M_DTS, EAC3 => M_EAC3,
+        DTS_HD => M_DTS_HD, TRUEHD => M_TRUEHD, _ => 0,
+    };
+    if release.audio == PCM {
+        sound.mask = if (release.tags & TAG_FLAC) != 0 { M_FLAC } else { M_PCM };
+    }
+    if (release.tags & TAG_OPUS) != 0 { sound.mask |= M_OPUS; }
+    sound.compat = (release.flags & OPTICAL_COMPAT) != 0;
+    sound.best_ch = channel_count(release.channels);
+    sound.lossless_ch = sound.best_ch;
+    // A compatibility track named beside heavy main audio has unknown channels.
+    sound.native_ch = if (sound.mask & (M_AC3 | M_DTS | M_PCM)) != 0 { sound.best_ch } else { 0 };
+    sound.stereo_ok = sound.best_ch == 2 &&
+        (sound.mask & (M_AAC | M_PCM | M_AC3 | M_FLAC | M_OPUS)) != 0;
+    return sound;
+}
+
+fn optical_native(sound: const Sound&) -> bool {
+    return sound.compat || (sound.mask & (M_AC3 | M_DTS | M_PCM)) != 0;
+}
+
+fn clean_stereo(sound: const Sound&) -> bool {
+    return sound.stereo_ok && (sound.mask & (M_FLAC | M_OPUS | M_AAC | M_PCM | M_AC3)) != 0;
+}
+
+fn lossless_surround(sound: const Sound&) -> bool {
+    return (sound.mask & (M_TRUEHD | M_DTS_HD)) != 0 ||
+        ((sound.mask & (M_PCM | M_FLAC)) != 0 && sound.lossless_ch >= 6);
+}
+
+fn stereo_class(mask: u16) -> u32 {
+    if (mask & M_FLAC) != 0 { return A_FLAC; }
+    if (mask & M_PCM) != 0 { return A_PCM; }
+    if (mask & M_OPUS) != 0 { return A_OPUS; }
+    if (mask & M_AAC) != 0 { return A_AAC; }
+    if (mask & M_AC3) != 0 { return A_AC3; }
+    return 0;
+}
+
+fn best_class(mask: u16) -> u32 {
+    if (mask & M_TRUEHD) != 0 { return A_TRUEHD; }
+    if (mask & M_DTS_HD) != 0 { return A_DTS_HD; }
+    if (mask & M_FLAC) != 0 { return A_FLAC; }
+    if (mask & M_PCM) != 0 { return A_PCM; }
+    if (mask & M_EAC3) != 0 { return A_EAC3; }
+    if (mask & M_AC3) != 0 { return A_AC3; }
+    if (mask & M_DTS) != 0 { return A_DTS; }
+    if (mask & M_OPUS) != 0 { return A_OPUS; }
+    if (mask & M_AAC) != 0 { return A_AAC; }
+    if (mask & M_OTHER) != 0 { return A_OTHER; }
+    return 0;
+}
+
+// The track the TV would play for this output, as (audio class, channel count).
+fn reported_audio(sound: const Sound&, output: u8) -> u32 {
+    var class: u32 = 0;
+    var channels: u8 = sound.best_ch;
+    if output == OPTICAL {
+        if (sound.mask & M_AC3) != 0 { class = A_AC3; channels = sound.native_ch; }
+        else if (sound.mask & M_DTS) != 0 { class = A_DTS; channels = sound.native_ch; }
+        else if (sound.mask & M_PCM) != 0 { class = A_PCM; channels = sound.native_ch; }
+        else if clean_stereo(sound) { class = stereo_class(sound.mask); channels = 2; }
+        else if (sound.mask & M_EAC3) != 0 { class = A_EAC3; }
+        else { class = best_class(sound.mask); }
+    } else if output == STEREO_PCM && sound.stereo_ok {
+        class = stereo_class(sound.mask);
+        channels = 2;
+    } else {
+        class = best_class(sound.mask);
+    }
+    return class | (channel_class(channels) << 4);
+}
+
+fn movie_audio_fit(sound: const Sound&, output: u8) -> u64 {
+    if output == OPTICAL {
+        if optical_native(sound) { return 7; }
+        if clean_stereo(sound) { return 6; }
+        if (sound.mask & M_EAC3) != 0 { return 5; }
+        if sound.mask == 0 { return 4; }
+        if (sound.mask & (M_AAC | M_OPUS | M_FLAC | M_OTHER)) != 0 { return 3; }
+        return 1;
+    }
+    if output == EARC {
+        if lossless_surround(sound) { return 7; }
+        if (sound.mask & M_EAC3) != 0 { return 6; }
+        if (sound.mask & (M_AC3 | M_DTS | M_PCM | M_FLAC)) != 0 { return 5; }
+        if (sound.mask & (M_AAC | M_OPUS)) != 0 && sound.best_ch >= 6 { return 4; }
+        if sound.mask == 0 { return 3; }
+        return 2;
+    }
+    if sound.stereo_ok { return 7; }
+    if (sound.mask & (M_AAC | M_PCM | M_AC3 | M_FLAC | M_OPUS)) != 0 && sound.best_ch == 0 { return 5; }
+    if sound.mask == 0 { return 4; }
+    return 1;
+}
+
+fn anime_audio_fit(sound: const Sound&, output: u8) -> u64 {
+    if sound.mask == 0 { return 1; }
+    if output == OPTICAL {
+        // FLAC/Opus/AAC 2.0 decode to clean LPCM stereo over S/PDIF.
+        if optical_native(sound) || clean_stereo(sound) ||
+            ((sound.mask & (M_FLAC | M_OPUS)) != 0 && sound.best_ch == 0) { return 3; }
+        if (sound.mask & M_EAC3) != 0 { return 2; }
+        return 0;
+    }
+    if output == EARC {
+        if (sound.mask & (M_TRUEHD | M_DTS_HD | M_FLAC | M_PCM)) != 0 { return 3; }
+        return 2;
+    }
+    if sound.stereo_ok { return 3; }
+    if sound.best_ch == 0 { return 2; }
+    return 0;
+}
+
+fn height_tier(height: u16) -> u64 {
+    return match height { 2160 => 5, 1080 => 4, 720 => 3, 576 => 2, 480 => 2, _ => 1 };
+}
+
+fn resolution_class(height: u16) -> u32 {
+    return match height { 2160 => 5, 1080 => 4, 720 => 3, 576 => 2, 480 => 1, _ => 0 };
+}
+
+fn dv_class(profile: u8) -> u32 {
+    return match profile {
+        PROFILE_5 => 1, PROFILE_7 => 2, PROFILE_8 => 3, FEL => 4, MEL => 5, HYBRID => 6,
+        LIKELY_PROFILE_7 => 7, _ => 0,
+    };
+}
+
+fn hdr_class(hdr: u8) -> u32 {
+    if hdr == DV_HDR10 { return 5; }
+    if (hdr & DV) != 0 { return 4; }
+    if (hdr & HDR10_PLUS) != 0 { return 3; }
+    if (hdr & HDR10) != 0 { return 2; }
+    if hdr == HLG { return 1; }
+    return 0;
+}
+
+fn source_class(source: u8, tags: u16) -> u32 {
+    return match source {
+        BLURAY => 1, WEBRIP => 2, WEBDL => 3, REMUX => 4,
+        _ => if (tags & TAG_HDTV) != 0 { 5 } else { 0 },
+    };
+}
+
+fn sub_dub_fit(release: const Release&, truth: const Truth&, verified: bool, mode: u8) -> u64 {
+    let target_sub = (truth.flags & T_TARGET_SUB) != 0;
+    let styled = (truth.flags & T_STYLED_SUB) != 0;
+    let signs = (truth.flags & T_SIGNS_SONGS) != 0;
+    let target_audio = (truth.flags & T_TARGET_AUDIO) != 0;
+    let dual = (truth.flags & T_DUAL_AUDIO) != 0;
+    let complete = (truth.flags & T_TRACKS_KNOWN) != 0;
+    if verified && (complete || target_sub || target_audio) {
+        if mode == MODE_DUB {
+            if target_audio && signs { return 7; }
+            if target_audio { return 6; }
+            if target_sub { return 2; }
+        } else if mode == MODE_DUAL {
+            if dual && target_sub { return 7; }
+            if dual { return 6; }
+            if target_audio { return 5; }
+            if target_sub { return 4; }
+        } else {
+            if target_sub && styled && signs { return 7; }
+            if target_sub && styled { return 6; }
+            if target_sub { return 5; }
+            if target_audio { return 2; }
+        }
+        return 0;
+    }
+    let tags = release.tags;
+    if (tags & TAG_RAW) != 0 { return 0; }
+    if mode == MODE_DUB {
+        if (tags & (TAG_DUB | TAG_DUAL_AUDIO)) != 0 { return 5; }
+        if (tags & TAG_MULTI_SUB) != 0 { return 2; }
+        return 3;
+    }
+    if mode == MODE_DUAL {
+        if (tags & TAG_DUAL_AUDIO) != 0 { return 5; }
+        if (tags & TAG_DUB) != 0 { return 4; }
+        return 3;
+    }
+    if (tags & (TAG_MULTI_SUB | TAG_DUAL_AUDIO)) != 0 { return 4; }
+    return 3;
+}
+
+// Bitrate as a percentage of the device link budget, or -1 when unknown.
+fn link_percent(size_bytes: u64, seconds: u32, max_bitrate: u16) -> i64 {
+    if size_bytes == 0 || seconds == 0 || max_bitrate == 0 { return -1; }
+    let bytes_per_sec = size_bytes / seconds;
+    // kbps = bytes/s * 8 / 1000; clamp first so the multiply cannot wrap.
+    let kbps = if bytes_per_sec > 1000000000000 { 8000000000000 } else { bytes_per_sec * 8 / 1000 };
+    let pct = kbps * 100 / ((max_bitrate as u64) * 1000);
+    return if pct > 100000 { 100000 } else { pct as i64 };
+}
+
+fn bitrate_fit(pct: i64) -> u64 {
+    if pct < 0 { return 6; }
+    if pct <= 60 { return 7 + (pct as u64) * 8 / 60; }
+    if pct <= 85 { return 15; }
+    if pct <= 100 { return 15 - ((pct - 85) as u64) * 5 / 15; }
+    if pct <= 115 { return 2; }
+    return 1;
+}
+
+export fn velvet_score_v2(
+    release: const Release&,
+    truth:   const Truth&,
+    caps:    const Caps&,
+    room:    const Room&,
+    signals: const Signals&,
+    size_bytes: u64,
+    seeders:    u32,
+) -> ScoreV2 {
+    var out = default<ScoreV2>();
+    let verified = (truth.flags & T_PRESENT) != 0;
+    let anime = room.domain == DOMAIN_ANIME;
+
+    // Container facts override release-name guesses field by field.
+    var height = release.height;
+    var codec = release.codec;
+    var bit_depth = release.bit_depth;
+    var hdr = release.hdr;
+    var dv_profile = release.dv_profile;
+    var needs_fel = dv_profile == PROFILE_7 || dv_profile == FEL;
+    var inferred_fel = dv_profile == LIKELY_PROFILE_7 || (dv_profile == 0 && release.source == REMUX);
+    var dv_compat: u32 = 0;
+    if verified {
+        if truth.height != 0 { height = truth.height; }
+        if truth.codec != 0 { codec = truth.codec; }
+        if truth.bit_depth != 0 { bit_depth = truth.bit_depth; }
+        if (truth.flags & T_DV_CONFIG) != 0 {
+            // A Dolby Vision configuration record is definitive about the base layer.
+            hdr = truth.hdr;
+            // Profiles 4, 9 and 10 (AVC/AV1 bases) carry no profile code here.
+            dv_profile = match truth.dv_profile { 5 => PROFILE_5, 7 => PROFILE_7, 8 => PROFILE_8, _ => 0 };
+            needs_fel = (truth.flags & T_DV_EL) != 0;
+            inferred_fel = false;
+            dv_compat = match truth.dv_bl_compat { 1 => 1, 6 => 1, 2 => 2, 4 => 3, _ => 0 };
+        } else if (truth.hdr & (HDR10 | HDR10_PLUS | HLG)) != 0 {
+            // PQ/HLG seen in the stream and no DV configuration record: the
+            // player signals Dolby Vision only from that record, so this plays
+            // as HDR10 whatever the name says. The name may still add HDR10+.
+            hdr = if ((truth.hdr | release.hdr) & HDR10_PLUS) != 0 && truth.hdr != HLG { HDR10_PLUS } else { truth.hdr };
+            dv_profile = 0;
+            needs_fel = false;
+            inferred_fel = false;
+        }
+    }
+
+    // ---- vetoes ----
+    if (release.flags & STEREOSCOPIC) != 0 || (verified && (truth.flags & T_STEREO_3D) != 0) {
+        out.veto |= VETO_3D_SBS;
+    }
+    if release.source == CAM { out.veto |= VETO_CAM; }
+    if (signals.flags & S_LEGACY) != 0 || (verified && truth.container == AVI) {
+        out.veto |= VETO_LEGACY_CONTAINER;
+    }
+    if (codec == AV1 && (caps.flags & HAS_AV1) == 0) || (codec == HEVC && (caps.flags & HAS_HEVC) == 0) {
+        out.veto |= VETO_CODEC_UNSUPPORTED;
+    }
+    if codec == AVC && bit_depth >= 10 && (caps.flags & C_HI10P) == 0 {
+        out.veto |= VETO_HI10P_NO_HW_DECODE;
+    }
+    if caps.max_height != 0 && height > caps.max_height { out.veto |= VETO_OVER_RESOLUTION; }
+    if verified && truth.container == MKV && (truth.flags & T_CUES_ABSENT) != 0 {
+        out.veto |= VETO_NOT_SEEKABLE;
+    }
+    if verified && (truth.flags & T_ORDERED_CHAPTERS) != 0 && (caps.flags & C_ORDERED_CHAPTERS) == 0 {
+        out.veto |= VETO_ORDERED_CHAPTERS;
+    }
+    if signals.identity == 0 { out.veto |= VETO_IDENTITY_AMBIGUOUS; }
+    if signals.decoder_fails >= 2 { out.veto |= VETO_OUTCOME_FAILED; }
+
+    // ---- picture fit (device-aware) ----
+    let dv = (hdr & DV) != 0;
+    let hdr10 = (hdr & (HDR10 | HDR10_PLUS)) != 0;
+    let has_dv = (caps.flags & HAS_DV) != 0;
+    let has_hdr10 = (caps.flags & HAS_HDR10) != 0;
+    var hdr_fit: u64 = 2;
+    if has_dv || has_hdr10 {
+        if dv && has_dv {
+            if (needs_fel || inferred_fel) && (caps.flags & HAS_DV_FEL) == 0 {
+                if hdr10 && has_hdr10 { hdr_fit = 4; }
+                else if inferred_fel && has_hdr10 { hdr_fit = 3; }
+                else { hdr_fit = 0; out.veto |= VETO_DV_EL_UNSUPPORTED; }
+            } else {
+                hdr_fit = 7;
+            }
+        } else if dv {
+            if hdr10 && has_hdr10 { hdr_fit = 5; }
+            else { hdr_fit = 0; out.veto |= VETO_DV_EL_UNSUPPORTED; }
+        } else if hdr10 {
+            hdr_fit = if !has_hdr10 { 1 } else if (hdr & HDR10_PLUS) != 0 { 6 } else { 5 };
+        } else if hdr == HLG {
+            hdr_fit = 3;
+        }
+    } else {
+        // SDR display: SDR first, HLG degrades gracefully, PQ needs tone mapping.
+        if dv { hdr_fit = 0; out.veto |= VETO_DV_EL_UNSUPPORTED; }
+        else if hdr10 { hdr_fit = 1; }
+        else if hdr == HLG { hdr_fit = 2; }
+        else { hdr_fit = 3; }
+    }
+
+    // ---- link budget ----
+    var link_size = size_bytes;
+    var size_trusted = (signals.flags & S_SIZE_TRUSTED) != 0;
+    var seconds = room.duration_secs;
+    var duration_trusted = (signals.flags & S_DURATION_TRUSTED) != 0 && seconds != 0;
+    if verified && (truth.flags & T_SIZE_TRUSTED) != 0 {
+        if truth.size_bytes != 0 { link_size = truth.size_bytes; size_trusted = true; }
+        if truth.duration_secs != 0 { seconds = truth.duration_secs; duration_trusted = true; }
+    }
+    if seconds == 0 { seconds = 7200; }
+    let pct = link_percent(link_size, seconds, caps.max_bitrate);
+    if pct > 115 && size_trusted && duration_trusted { out.veto |= VETO_OVER_LINK; }
+
+    // ---- audio ----
+    let sound = sound_of(release, truth, verified);
+    let reported = reported_audio(sound, caps.output);
+
+    // ---- domain block ----
+    let curation = (if signals.curation > 3 { 3 } else { signals.curation }) as u64;
+    var bits: u64 = 0;
+    var sub_fit: u64 = 0;
+    if anime {
+        let upscaled = (release.tags & TAG_UPSCALE) != 0;
+        let anti_upscale: u64 = if upscaled { 1 }
+            else if height == 2160 && release.source != REMUX && (hdr & (HDR10 | HDR10_PLUS | DV)) == 0 { 2 }
+            else { 3 };
+        let tags = release.tags;
+        let source: u64 = if (tags & TAG_HARDSUB) != 0 { 0 }
+            else if (tags & TAG_HDTV) != 0 { 1 }
+            else if (tags & TAG_MINI) != 0 { 2 }
+            else if release.source == BLURAY || release.source == REMUX { 5 }
+            else if release.source == WEBDL || release.source == WEBRIP { 4 }
+            else { 3 };
+        let res: u64 = match height { 2160 => 3, 1080 => 3, 720 => 2, 480 => 0, _ => 1 };
+        sub_fit = sub_dub_fit(release, truth, verified, room.audio_mode);
+        if sub_fit == 0 { out.veto |= VETO_NO_TARGET_SUB_OR_AUDIO; }
+        let revision: u64 = if release.revision >= 4 { 3 } else if release.revision >= 2 { release.revision - 1 } else { 0 };
+        bits = (curation << 16) | (anti_upscale << 14) | (source << 11) | (res << 9) |
+            (sub_fit << 6) | (anime_audio_fit(sound, caps.output) << 4) | (revision << 2);
+    } else {
+        let source: u64 = match release.source {
+            REMUX => 5, BLURAY => 4, WEBDL => 4, WEBRIP => 3,
+            _ => if (release.tags & TAG_HDTV) != 0 { 1 } else { 2 },
+        };
+        let height_fit: u64 = if (out.veto & VETO_OVER_RESOLUTION) != 0 { 0 } else { height_tier(height) };
+        bits = (curation << 16) | (height_fit << 13) | (hdr_fit << 10) |
+            (movie_audio_fit(sound, caps.output) << 7) | (source << 4) | bitrate_fit(pct);
+    }
+
+    // ---- shared bits ----
+    var outcome: i64 = 8;
+    outcome += (if signals.plays_ok > 4 { 4 } else { signals.plays_ok }) as i64;
+    if signals.decoder_fails >= 1 { outcome -= 4; }
+    if (signals.flags & S_HEAVY_DROPS) != 0 { outcome -= 2; }
+    if outcome < 0 { outcome = 0; }
+    if outcome > 15 { outcome = 15; }
+    let seekable = verified && (truth.container == MP4 || (truth.flags & T_CUES_PRESENT) != 0);
+    let lang_fit = (if signals.lang_fit > 3 { 3 } else { signals.lang_fit }) as u64;
+
+    var key: u64 = 0;
+    if (signals.flags & S_CACHED) != 0 { key |= 1 << 34; }
+    if signals.identity >= 2 { key |= 1 << 33; }
+    if (signals.flags & S_PIN) != 0 { key |= 1 << 32; }
+    key |= lang_fit << 30;
+    key |= bits << 12;
+    key |= (outcome as u64) << 8;
+    if seekable { key |= 1 << 7; }
+    key |= (if seeders > 127 { 127 } else { seeders }) as u64;
+    out.key = key;
+
+    // ---- provenance ----
+    var badge: u32 = 0;
+    if caps.output == OPTICAL {
+        if optical_native(sound) || clean_stereo(sound) { badge = OPTICAL_NATIVE; }
+        else if (sound.mask & M_EAC3) != 0 { badge = OPTICAL_DOWNMIX; }
+        else if (sound.mask & (M_TRUEHD | M_DTS_HD)) != 0 { badge = OPTICAL_HEAVY; }
+    }
+    let dual = (release.tags & TAG_DUAL_AUDIO) != 0 || (verified && (truth.flags & T_DUAL_AUDIO) != 0);
+    var why: u32 = 0;
+    if verified { why |= 1; }
+    why |= resolution_class(height) << 1;
+    why |= hdr_class(hdr) << 4;
+    if dv { why |= dv_class(dv_profile) << 7; why |= dv_compat << 10; }
+    why |= (reported & 15) << 12;
+    why |= (reported >> 4) << 16;
+    why |= source_class(release.source, release.tags) << 18;
+    why |= ((if signals.curation > 3 { 3 } else { signals.curation }) as u32) << 21;
+    why |= badge << 23;
+    if bit_depth >= 10 { why |= 1 << 25; }
+    if (signals.flags & S_CACHED) != 0 { why |= 1 << 26; }
+    if signals.plays_ok > 0 && signals.decoder_fails == 0 { why |= 1 << 27; }
+    if dual { why |= 1 << 28; }
+    if verified && (truth.flags & T_SIGNS_SONGS) != 0 { why |= 1 << 29; }
+    why |= ((room.domain & 3) as u32) << 30;
+    out.why = why;
+    return out;
 }

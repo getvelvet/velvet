@@ -336,6 +336,12 @@ pub struct DeviceProfile {
     pub audio_output: AudioOutputProfile,
     /// Preferred max bitrate in Mbps (e.g. 60 for Wi-Fi 5GHz living room)
     pub max_bitrate_mbps: u16,
+    /// Hardware decode for 10-bit H.264 (Hi10P). Almost no TV SoC has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_hi10p_hw: bool,
+    /// The player follows Matroska ordered-chapter editions (Media3 does not).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_ordered_chapters: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +371,8 @@ impl DeviceProfile {
             supports_hdr10: true,
             audio_output: AudioOutputProfile::OpticalSpdif,
             max_bitrate_mbps: 65,
+            has_hi10p_hw: false,
+            supports_ordered_chapters: false,
         }
     }
 
@@ -382,6 +390,8 @@ impl DeviceProfile {
             supports_hdr10: true,
             audio_output: AudioOutputProfile::OpticalSpdif,
             max_bitrate_mbps: 65,
+            has_hi10p_hw: false,
+            supports_ordered_chapters: false,
         }
     }
 }
@@ -403,6 +413,20 @@ pub struct StreamCandidate {
     pub parsed: ParsedRelease,
     pub score: i32,
     pub optical_badge: OpticalAudioBadge,
+    /// Goose v2 hard-veto bitmask. Non-zero never auto-plays (the score is then
+    /// `i32::MIN`, which the TV's automatic fallback already skips).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub veto: u32,
+    /// Goose v2 provenance word (see `velvet_ranker::Why`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub why: u32,
+    /// One quiet line of hardware truth for the source picker, rendered from `why`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,6 +514,11 @@ pub struct SubtitleSearchRequest {
     pub languages: Vec<String>,
     #[serde(default)]
     pub filename: Option<String>,
+    /// The playing release, so the brain can use its byte-truth OpenSubtitles hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_idx: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1002,6 +1031,10 @@ pub struct DeviceProfilePatchRequest {
     pub supports_hdr10: Option<bool>,
     pub audio_output: Option<AudioOutputProfile>,
     pub max_bitrate_mbps: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_hi10p_hw: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_ordered_chapters: Option<bool>,
 }
 
 #[cfg(test)]

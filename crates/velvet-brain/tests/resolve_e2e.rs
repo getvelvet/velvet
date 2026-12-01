@@ -510,3 +510,264 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---------------------------------------------------------------------------
+// Foundation 2 closed loop: resolve -> play -> byte-truth probe -> outcome ->
+// the next resolve ranks with verified container facts.
+// ---------------------------------------------------------------------------
+
+fn ebml(id: u32, body: &[u8]) -> Vec<u8> {
+    let id = id.to_be_bytes();
+    let skip = id.iter().position(|&b| b != 0).unwrap_or(3);
+    let mut out = id[skip..].to_vec();
+    let mut size = (body.len() as u64).to_be_bytes();
+    size[0] = 0x01;
+    out.extend_from_slice(&size);
+    out.extend_from_slice(body);
+    out
+}
+
+fn ebml_uint(id: u32, value: u64) -> Vec<u8> {
+    ebml(id, &value.to_be_bytes())
+}
+
+/// A 2160p HEVC Matroska file with English AC-3 5.1 and TrueHD 7.1 tracks.
+fn synthetic_mkv() -> Vec<u8> {
+    let track = |n: u64, kind: u64, codec: &str, extra: Vec<u8>| {
+        ebml(0xAE, &[ebml_uint(0xD7, n), ebml_uint(0x83, kind), ebml(0x86, codec.as_bytes()), extra].concat())
+    };
+    let tracks = ebml(
+        0x1654_AE6B,
+        &[
+            track(1, 1, "V_MPEGH/ISO/HEVC", ebml(0xE0, &[ebml_uint(0xB0, 3840), ebml_uint(0xBA, 2160)].concat())),
+            track(2, 2, "A_AC3", [ebml(0x22B59C, b"eng"), ebml(0xE1, &ebml_uint(0x9F, 6))].concat()),
+            track(3, 2, "A_TRUEHD", [ebml(0x22B59C, b"eng"), ebml(0xE1, &ebml_uint(0x9F, 8))].concat()),
+        ]
+        .concat(),
+    );
+    let info = ebml(0x1549_A966, &[ebml_uint(0x2AD7B1, 1_000_000), ebml(0x4489, &8_160_000.0f64.to_be_bytes())].concat());
+    let cluster = ebml(0x1F43_B675, &vec![0u8; 256 * 1024]);
+    let header = ebml(0x1A45_DFA3, &[ebml_uint(0x4286, 1), ebml(0x4282, b"matroska")].concat());
+    [header, ebml(0x1853_8067, &[info, tracks, cluster].concat())].concat()
+}
+
+async fn serve_cdn(bytes: Vec<u8>) -> String {
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::IntoResponse;
+    let bytes = Arc::new(bytes);
+    let app = axum::Router::new().route(
+        "/dl/matrix.mkv",
+        axum::routing::get(move |headers: HeaderMap| {
+            let bytes = bytes.clone();
+            async move {
+                let total = bytes.len() as u64;
+                let range = headers
+                    .get(header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("bytes="))
+                    .and_then(|v| v.split_once('-'))
+                    .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)));
+                match range {
+                    Some((a, b)) if a < total => {
+                        let b = b.min(total - 1);
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            [(header::CONTENT_RANGE, format!("bytes {a}-{b}/{total}"))],
+                            bytes[a as usize..=b as usize].to_vec(),
+                        )
+                            .into_response()
+                    }
+                    _ => (StatusCode::OK, bytes.as_ref().clone()).into_response(),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/dl/matrix.mkv", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+struct ClosedLoopTransport {
+    cdn_url: String,
+}
+
+impl HttpTransport for ClosedLoopTransport {
+    fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let cdn_url = self.cdn_url.clone();
+        let inner = StaticTransport.send(req.clone());
+        Box::pin(async move {
+            if req.url.host_str() == Some("www.premiumize.me") && req.url.path() == "/api/transfer/directdl" {
+                let body = json!({
+                    "status": "success",
+                    "content": [{
+                        "path": "The.Matrix.1999.2160p.WEB-DL.HEVC.AC3.5.1.mkv",
+                        "size": 16_500_000_000u64,
+                        "link": cdn_url,
+                    }]
+                });
+                return Ok(OutboundResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: serde_json::to_vec(&body).unwrap(),
+                });
+            }
+            inner.await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank() {
+    let Some(torrentio) = require_plugin("torrentio") else {
+        return;
+    };
+    let Some(premiumize) = require_plugin("premiumize") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("velvet-e2e-loop-{}", uuid::Uuid::new_v4()));
+    let plugins_dir = root.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    std::fs::copy(&torrentio, plugins_dir.join("torrentio.component.wasm")).unwrap();
+    std::fs::copy(&premiumize, plugins_dir.join("premiumize.component.wasm")).unwrap();
+    let config = BrainConfig {
+        data_dir: root.join("data"),
+        plugins_dir,
+        secrets_path: root.join("secrets.toml"),
+        enable_mdns: Some(false),
+        require_auth: false,
+        ..Default::default()
+    };
+    let secrets = SecretConfig { premiumize_api_key: Some("pm-e2e-secret".into()), ..Default::default() };
+    let cdn_url = serve_cdn(synthetic_mkv()).await;
+    let transport = Arc::new(ClosedLoopTransport { cdn_url: cdn_url.clone() });
+    let state = Arc::new(
+        BrainState::new_with_plugin_transport(config, secrets, transport)
+            .await
+            .unwrap()
+            .with_local_preflight(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_state = state.clone();
+    let server = tokio::spawn(async move {
+        let _ = velvet_brain::http::serve(listener, server_state).await;
+    });
+    let client = reqwest::Client::new();
+    let device = DeviceProfile::fire_tv_aftdct31("fire-tv-loop");
+    client
+        .post(format!("{base}/api/v1/devices/register"))
+        .json(&device)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let resolve = || async {
+        client
+            .post(format!("{base}/api/v1/streams/resolve"))
+            .json(&StreamResolveRequest {
+                media_id: "movie:603".into(),
+                ids: ExternalIds { tmdb: Some(603), imdb: Some("tt0133093".into()), trakt: None },
+                kind: MediaKind::Movie,
+                title: "The Matrix".into(),
+                year: Some(1999),
+                season: None,
+                episode: None,
+                device_id: Some("fire-tv-loop".into()),
+                preferred_audio_lang: None,
+                preferred_subtitle_lang: None,
+                original_language: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<StreamResolveResponse>()
+            .await
+            .unwrap()
+    };
+
+    let first = resolve().await;
+    let winner = first.auto_play.expect("cached optical winner");
+    assert_eq!(winner.info_hash.as_deref(), Some(HASH_OPTICAL));
+    assert!(winner.veto == 0 && winner.score > 0);
+    let remux = first.candidates.iter().find(|c| c.info_hash.as_deref() == Some(HASH_HEAVY)).unwrap();
+    assert_eq!(remux.veto, 0, "an inferred profile 7 is demoted, not vetoed");
+    assert!(!velvet_ranker::Why(winner.why).verified());
+
+    let play: serde_json::Value = client
+        .post(format!("{base}/api/v1/streams/play"))
+        .json(&json!({
+            "stream_id": winner.id,
+            "info_hash": winner.info_hash,
+            "file_idx": winner.file_idx,
+            "debrid_provider": winner.debrid_provider,
+            "media_id": "movie:603",
+            "device_id": "fire-tv-loop",
+            "candidate": winner,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(play["direct_url"], cdn_url.as_str());
+    let playback_id = play["playback_id"].as_str().expect("playback id").to_string();
+
+    // The background probe stores byte truth for (hash, file_idx 0).
+    let key = (HASH_OPTICAL.to_string(), 0i64);
+    let mut facts = None;
+    for _ in 0..60 {
+        let rows = state.db.release_facts(std::slice::from_ref(&key)).await.unwrap();
+        if let Some(row) = rows.get(&key) {
+            facts = Some(row.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let facts = facts.expect("preflight stored release facts");
+    assert_eq!((facts.container.as_str(), facts.vcodec.as_deref()), ("mkv", Some("hevc")));
+    assert_eq!((facts.width, facts.height), (Some(3840), Some(2160)));
+    assert!(facts.audio_tracks_json.contains("ac3") && facts.audio_tracks_json.contains("truehd"));
+    assert!(facts.os_file_hash.as_deref().is_some_and(|h| h.len() == 16));
+
+    // One outcome per attempt.
+    let outcome = |id: &str| {
+        let body = json!({ "playback_id": id, "result": "ok", "ttff_ms": 840 });
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            client
+                .post(format!("{base}/api/v1/playback/outcome"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let recorded = outcome(&playback_id).await;
+    assert_eq!((recorded["recorded"].as_bool(), recorded["plays_ok"].as_i64()), (Some(true), Some(1)));
+    assert_eq!(outcome(&playback_id).await["recorded"], false);
+
+    // The next rank reads the bytes and the outcome.
+    let second = resolve().await;
+    let winner = second.auto_play.expect("winner");
+    assert_eq!(winner.info_hash.as_deref(), Some(HASH_OPTICAL));
+    let why = velvet_ranker::Why(winner.why);
+    assert!(why.verified() && why.proven());
+    assert_eq!((why.audio(), why.channels()), (Some(velvet_ranker::WhyAudio::Ac3), Some("5.1")));
+    assert!(winner.provenance.as_deref().unwrap().contains("DD 5.1"));
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}

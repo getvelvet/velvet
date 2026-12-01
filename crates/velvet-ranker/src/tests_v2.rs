@@ -1,0 +1,1133 @@
+use super::*;
+use std::time::{Duration, Instant};
+use velvet_proto::{DeviceProfile, OpticalAudioBadge, ParsedRelease, StreamCandidate};
+
+const GB: u64 = 1_000_000_000;
+
+// Release.tags, mirrored from ranker.goose.
+const TAG_DUAL_AUDIO: u16 = 1;
+const TAG_MULTI_SUB: u16 = 2;
+const TAG_RAW: u16 = 4;
+const TAG_HARDSUB: u16 = 8;
+const TAG_UPSCALE: u16 = 32;
+const TAG_HDTV: u16 = 64;
+const TAG_DUB: u16 = 128;
+const TAG_FLAC: u16 = 256;
+const TAG_OPUS: u16 = 512;
+
+fn fire_tv() -> DeviceCaps {
+    DeviceCaps::from(&DeviceProfile::fire_tv_aftdct31("v2"))
+}
+
+fn earc() -> DeviceCaps {
+    DeviceCaps {
+        audio_output: AudioOutputProfile::HdmiEarc,
+        ..fire_tv()
+    }
+}
+
+fn movie() -> RoomPrefs {
+    RoomPrefs {
+        domain: Domain::Movie,
+        audio_mode: AudioMode::Original,
+        duration_secs: 7200,
+        duration_trusted: true,
+    }
+}
+
+fn anime(mode: AudioMode) -> RoomPrefs {
+    RoomPrefs {
+        domain: Domain::Anime,
+        audio_mode: mode,
+        duration_secs: 1440,
+        duration_trusted: true,
+    }
+}
+
+fn plain() -> CandidateSignals {
+    CandidateSignals::default()
+}
+
+fn with_truth(truth: ContainerTruth) -> CandidateSignals {
+    CandidateSignals {
+        truth: Some(truth),
+        ..CandidateSignals::default()
+    }
+}
+
+fn score(
+    title: &str,
+    caps: &DeviceCaps,
+    room: &RoomPrefs,
+    signals: &CandidateSignals,
+) -> ScoreResult {
+    score_release_v2(title, None, 10 * GB, 50, true, caps, room, signals)
+}
+
+fn mkv_truth() -> ContainerTruth {
+    ContainerTruth {
+        container: TruthContainer::Mkv,
+        vcodec: Some(TruthCodec::Hevc),
+        height: 2160,
+        bit_depth: 10,
+        cues: TruthCues::Present,
+        tracks_complete: true,
+        ..ContainerTruth::default()
+    }
+}
+
+fn candidate(id: usize, title: &str, size_bytes: u64) -> StreamCandidate {
+    StreamCandidate {
+        id: id.to_string(),
+        provider: "scraper".into(),
+        debrid_provider: None,
+        raw_title: title.into(),
+        filename: None,
+        info_hash: None,
+        file_idx: None,
+        direct_url: None,
+        size_bytes,
+        seeders: 40,
+        cached: true,
+        parsed: ParsedRelease::default(),
+        score: 0,
+        optical_badge: OpticalAudioBadge::Unknown,
+        veto: 0,
+        why: 0,
+        provenance: None,
+    }
+}
+
+// Field extractors for the Movie/TV block (bits 29..12).
+fn hdr_fit(result: ScoreResult) -> u64 {
+    (result.key >> 22) & 7
+}
+
+fn audio_fit(result: ScoreResult) -> u64 {
+    (result.key >> 19) & 7
+}
+
+fn bitrate_fit(result: ScoreResult) -> u64 {
+    (result.key >> 12) & 15
+}
+
+#[test]
+fn parser_reads_bit_depth_revisions_and_anime_tags() {
+    let hi10 = KernelRelease::parse("[Group] Show - 01v2 [1080p Hi10P].mkv", None);
+    assert_eq!(
+        (hi10.height, hi10.bit_depth, hi10.codec, hi10.revision),
+        (1080, 10, 1, 2)
+    );
+
+    let bd = KernelRelease::parse(
+        "Show S01E01 1080p BD x264 10bit FLAC Dual Audio Multi-Subs",
+        None,
+    );
+    assert_eq!((bd.bit_depth, bd.source, bd.codec), (10, 1, 1));
+    assert_eq!(
+        bd.tags & (TAG_DUAL_AUDIO | TAG_MULTI_SUB | TAG_FLAC),
+        TAG_DUAL_AUDIO | TAG_MULTI_SUB | TAG_FLAC
+    );
+
+    let raws = KernelRelease::parse(
+        "[Leopard-Raws] Show - 03 (BS11 1280x720 x264 AAC).mp4",
+        None,
+    );
+    assert_ne!(raws.tags & TAG_RAW, 0);
+    // A film titled "Raw" names no release metadata before the word.
+    assert_eq!(
+        KernelRelease::parse("Raw (2016) 1080p BluRay x264", None).tags & TAG_RAW,
+        0
+    );
+    assert_ne!(
+        KernelRelease::parse("Show 1080p RAW x264", None).tags & TAG_RAW,
+        0
+    );
+
+    for (label, tag) in [
+        ("Show 1080p WEB-DL Opus 2.0", TAG_OPUS),
+        ("Show 2160p WEB-DL AI Upscale", TAG_UPSCALE),
+        ("Show 720p HDTV x264", TAG_HDTV),
+        ("Show 1080p WEB-DL HC", TAG_HARDSUB),
+        ("Show [Hardsub] 1080p", TAG_HARDSUB),
+        ("Show 1080p English Dub", TAG_DUB),
+        ("Show 1080p WEB-DL Dual", TAG_DUAL_AUDIO),
+    ] {
+        assert_ne!(KernelRelease::parse(label, None).tags & tag, 0, "{label}");
+    }
+    // Bare "HC" or "Dual" before any metadata is a title word.
+    assert_eq!(
+        KernelRelease::parse("HC 1080p WEB-DL", None).tags & TAG_HARDSUB,
+        0
+    );
+    assert_eq!(
+        KernelRelease::parse("Dual 2022 1080p WEB-DL", None).tags & TAG_DUAL_AUDIO,
+        0
+    );
+
+    assert_eq!(KernelRelease::parse("Show v3 1080p", None).revision, 3);
+    assert_eq!(
+        KernelRelease::parse("Show S01E03v4 1080p", None).revision,
+        0,
+        "S01E03v4 is one word"
+    );
+    assert_eq!(KernelRelease::parse("Show - 03v4 1080p", None).revision, 4);
+    assert_eq!(
+        KernelRelease::parse("Show.2160p.HDR10.HEVC", None).bit_depth,
+        0
+    );
+    assert_eq!(KernelRelease::parse("Film.12bit.2160p", None).bit_depth, 12);
+    assert_eq!(KernelRelease::parse("Film BDRemux 1080p", None).source, 4);
+    // The filename's tags merge with the label's.
+    let merged = KernelRelease::parse("Show 1080p Dual Audio", Some("Show.01v2.10bit.mkv"));
+    assert_eq!((merged.bit_depth, merged.revision), (10, 2));
+    assert_ne!(merged.tags & TAG_DUAL_AUDIO, 0);
+}
+
+#[test]
+fn every_veto_bit_fires_on_its_evidence() {
+    let fire = fire_tv();
+    let room = movie();
+    let sabrina = DeviceCaps::from(&DeviceProfile::chromecast_sabrina("v2"));
+
+    assert_eq!(
+        score("Film.2160p.WEB-DL.AV1.AC3.5.1", &sabrina, &room, &plain()).veto,
+        VETO_CODEC_UNSUPPORTED
+    );
+    assert_eq!(
+        score("Film.2160p.WEB-DL.AV1.AC3.5.1", &fire, &room, &plain()).veto,
+        0
+    );
+
+    // Hi10P: AVC at 10 bits without a hardware decoder, from the name or the bytes.
+    assert_eq!(
+        score("Show.1080p.x264.10bit.AAC", &fire, &room, &plain()).veto,
+        VETO_HI10P_NO_HW_DECODE
+    );
+    assert_eq!(
+        score("Show.1080p.x265.10bit.AAC", &fire, &room, &plain()).veto,
+        0
+    );
+    let hi10_hw = DeviceCaps {
+        has_hi10p_hw: true,
+        ..fire
+    };
+    assert_eq!(
+        score("Show.1080p.x264.10bit.AAC", &hi10_hw, &room, &plain()).veto,
+        0
+    );
+    let avc10 = with_truth(ContainerTruth {
+        vcodec: Some(TruthCodec::Avc),
+        height: 1080,
+        ..mkv_truth()
+    });
+    assert_eq!(
+        score("Show.1080p.WEB-DL.AAC", &fire, &room, &avc10).veto,
+        VETO_HI10P_NO_HW_DECODE
+    );
+
+    // Dolby Vision: explicit FEL without an HDR10 base cannot play on a non-FEL display.
+    let fel = "Film.2160p.BluRay.REMUX.DV7.FEL.HEVC.TrueHD.7.1";
+    assert_eq!(
+        score(fel, &fire, &room, &plain()).veto,
+        VETO_DV_EL_UNSUPPORTED
+    );
+    assert_eq!(
+        score(
+            fel,
+            &DeviceCaps {
+                supports_dv_fel: true,
+                ..fire
+            },
+            &room,
+            &plain()
+        )
+        .veto,
+        0
+    );
+    assert_eq!(
+        score(
+            "Film.2160p.BluRay.REMUX.DV7.FEL.HDR10.HEVC.TrueHD.7.1",
+            &fire,
+            &room,
+            &plain()
+        )
+        .veto,
+        0
+    );
+    let no_dv = DeviceCaps {
+        supports_dolby_vision: false,
+        ..fire
+    };
+    assert_eq!(
+        score("Film.2160p.WEB-DL.DV5.HEVC.AC3", &no_dv, &room, &plain()).veto,
+        VETO_DV_EL_UNSUPPORTED
+    );
+
+    // Over the link budget: 65 Mbps * 1.15 is about 67.3 GB over two hours.
+    let uhd = "Film.2160p.WEB-DL.HDR10.HEVC.AC3.5.1";
+    let link = |size, room: &RoomPrefs, signals: &CandidateSignals| {
+        score_release_v2(uhd, None, size, 10, true, &fire, room, signals).veto
+    };
+    assert_eq!(link(70 * GB, &room, &plain()), VETO_OVER_LINK);
+    assert_eq!(link(60 * GB, &room, &plain()), 0);
+    assert_eq!(
+        link(
+            70 * GB,
+            &RoomPrefs {
+                duration_trusted: false,
+                ..room
+            },
+            &plain()
+        ),
+        0,
+        "guessed runtime"
+    );
+    let pack = CandidateSignals {
+        size_trusted: false,
+        ..plain()
+    };
+    assert_eq!(link(70 * GB, &room, &pack), 0, "season-pack size");
+    assert_eq!(
+        link(u64::MAX, &room, &plain()),
+        VETO_OVER_LINK,
+        "overflow-safe"
+    );
+    // A verified per-file size counts even when the scraper's does not.
+    let verified = CandidateSignals {
+        size_trusted: false,
+        ..with_truth(ContainerTruth {
+            verified_size_bytes: 70 * GB,
+            verified_duration_secs: 7200,
+            ..mkv_truth()
+        })
+    };
+    assert_ne!(
+        link(
+            GB,
+            &RoomPrefs {
+                duration_trusted: false,
+                ..room
+            },
+            &verified
+        ) & VETO_OVER_LINK,
+        0
+    );
+
+    assert_eq!(
+        score("Film.2024.1080p.HDCAM.x264.AAC", &fire, &room, &plain()).veto,
+        VETO_CAM
+    );
+
+    let sbs = score("Film.1080p.3D.HSBS.BluRay.AC3", &fire, &room, &plain());
+    assert_eq!((sbs.veto, sbs.compat_score()), (VETO_3D_SBS, i32::MIN));
+    assert_eq!(
+        score("Show.S01E01.1080p.SBS.WEB-DL.AAC", &fire, &room, &plain()).veto,
+        0,
+        "SBS broadcaster"
+    );
+    let stereo_mode = with_truth(ContainerTruth {
+        stereo_3d: true,
+        ..mkv_truth()
+    });
+    assert_eq!(
+        score("Film.1080p.BluRay.AC3", &fire, &room, &stereo_mode).veto,
+        VETO_3D_SBS
+    );
+
+    let legacy = CandidateSignals {
+        legacy_container: true,
+        ..plain()
+    };
+    assert_eq!(
+        score("Film.720p.XviD.AC3", &fire, &room, &legacy).veto,
+        VETO_LEGACY_CONTAINER
+    );
+    let avi = with_truth(ContainerTruth {
+        container: TruthContainer::Avi,
+        ..ContainerTruth::default()
+    });
+    assert_eq!(
+        score("Film.720p.AC3", &fire, &room, &avi).veto,
+        VETO_LEGACY_CONTAINER
+    );
+
+    let no_cues = with_truth(ContainerTruth {
+        cues: TruthCues::Absent,
+        ..mkv_truth()
+    });
+    assert_eq!(score(uhd, &fire, &room, &no_cues).veto, VETO_NOT_SEEKABLE);
+    let unknown_cues = with_truth(ContainerTruth {
+        cues: TruthCues::Unknown,
+        ..mkv_truth()
+    });
+    assert_eq!(score(uhd, &fire, &room, &unknown_cues).veto, 0);
+
+    let ordered = with_truth(ContainerTruth {
+        has_ordered_chapters: true,
+        ..mkv_truth()
+    });
+    assert_eq!(
+        score(uhd, &fire, &room, &ordered).veto,
+        VETO_ORDERED_CHAPTERS
+    );
+    let follows = DeviceCaps {
+        supports_ordered_chapters: true,
+        ..fire
+    };
+    assert_eq!(score(uhd, &follows, &room, &ordered).veto, 0);
+
+    let ambiguous = CandidateSignals {
+        identity: IdentityTier::Ambiguous,
+        ..plain()
+    };
+    assert_eq!(
+        score(uhd, &fire, &room, &ambiguous).veto,
+        VETO_IDENTITY_AMBIGUOUS
+    );
+
+    // Raw anime: vetoed for an anime room only.
+    let raw = "[Ohys-Raws] Show - 01 (BS11 1280x720 x264 AAC).mp4";
+    assert_eq!(
+        score(raw, &fire, &anime(AudioMode::Sub), &plain()).veto,
+        VETO_NO_TARGET_SUB_OR_AUDIO
+    );
+    assert_eq!(score(raw, &fire, &room, &plain()).veto, 0);
+    let mute = with_truth(ContainerTruth {
+        vcodec: Some(TruthCodec::Avc),
+        bit_depth: 8,
+        height: 1080,
+        ..mkv_truth()
+    });
+    assert_eq!(
+        score(
+            "[G] Show - 01 [1080p]",
+            &fire,
+            &anime(AudioMode::Sub),
+            &mute
+        )
+        .veto,
+        VETO_NO_TARGET_SUB_OR_AUDIO
+    );
+    let partial = with_truth(ContainerTruth {
+        tracks_complete: false,
+        ..mkv_truth()
+    });
+    assert_eq!(
+        score(
+            "[G] Show - 01 [1080p HEVC]",
+            &fire,
+            &anime(AudioMode::Sub),
+            &partial
+        )
+        .veto,
+        0
+    );
+
+    let failing = |fails| CandidateSignals {
+        outcome: OutcomeSignal {
+            decoder_fails: fails,
+            ..Default::default()
+        },
+        ..plain()
+    };
+    assert_eq!(
+        score(uhd, &fire, &room, &failing(2)).veto,
+        VETO_OUTCOME_FAILED
+    );
+    assert_eq!(score(uhd, &fire, &room, &failing(1)).veto, 0);
+
+    let hd_tv = DeviceCaps {
+        max_height: 1080,
+        ..fire
+    };
+    assert_eq!(
+        score(uhd, &hd_tv, &room, &plain()).veto,
+        VETO_OVER_RESOLUTION
+    );
+    assert_eq!(
+        score("Film.1080p.WEB-DL.AC3", &hd_tv, &room, &plain()).veto,
+        0
+    );
+}
+
+#[test]
+fn resolution_outranks_dynamic_range_and_vetoed_prints_sort_last() {
+    let mut ranked = vec![
+        candidate(0, "Film.2024.720p.WEB-DL.DV.HEVC.AC3.5.1", 3 * GB),
+        candidate(1, "Film.2024.1080p.WEB-DL.DV.HEVC.AC3.5.1", 8 * GB),
+        candidate(
+            2,
+            "Film.2024.2160p.BluRay.REMUX.HDR10.HEVC.AC3.5.1",
+            50 * GB,
+        ),
+        candidate(3, "Film.2024.2160p.HDCAM.x264.AC3", GB),
+        candidate(4, "Film.2024.2160p.WEB-DL.DV.HDR10.HEVC.AC3.5.1", 18 * GB),
+    ];
+    ranked[3].seeders = 9_999;
+    rank_candidates_v2(&mut ranked, &fire_tv(), &movie(), &[]);
+    let ids: Vec<_> = ranked.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["4", "2", "1", "0", "3"]);
+    assert_eq!(ranked[4].veto, VETO_CAM);
+    assert_eq!(ranked[4].score, i32::MIN);
+    assert!(ranked[..4].iter().all(|c| c.score > 0 && c.veto == 0));
+    assert!(ranked.windows(2).all(|pair| pair[0].score >= pair[1].score));
+}
+
+#[test]
+fn container_truth_solves_the_optical_remux_paradox() {
+    let fire = fire_tv();
+    let remux = "Film.2024.2160p.BluRay.REMUX.HDR10.HEVC.TrueHD.7.1";
+    let named = score(remux, &fire, &movie(), &plain());
+    assert_eq!(
+        (named.optical_badge(), audio_fit(named)),
+        (OpticalAudioBadge::OpticalHeavy, 1)
+    );
+
+    // Track 1 TrueHD 7.1, track 2 AC-3 5.1 (eligible language, not commentary).
+    let tracks = with_truth(ContainerTruth {
+        hdr: Some(TruthHdr::Hdr10),
+        audio_codec_mask: AUDIO_TRUEHD | AUDIO_AC3,
+        optical_channels: 6,
+        best_channels: 8,
+        ..mkv_truth()
+    });
+    let verified = score(remux, &fire, &movie(), &tracks);
+    assert_eq!(
+        (verified.optical_badge(), audio_fit(verified)),
+        (OpticalAudioBadge::OpticalNative, 7)
+    );
+    assert!(verified.key > named.key);
+    let why = Why(verified.why);
+    assert_eq!(
+        (why.audio(), why.channels()),
+        (Some(WhyAudio::Ac3), Some("5.1"))
+    );
+    assert_eq!(why.line().as_deref(), Some("HDR10 · DD 5.1 · Remux"));
+    assert!(
+        why.verified(),
+        "the client styles checked facts from why & 1"
+    );
+
+    // eARC plays the lossless track and reports it.
+    let lossless = Why(score(remux, &earc(), &movie(), &tracks).why);
+    assert_eq!(
+        (lossless.audio(), lossless.channels()),
+        (Some(WhyAudio::TrueHd), Some("7.1"))
+    );
+}
+
+#[test]
+fn container_truth_overrides_and_never_erases_stronger_name_evidence() {
+    let fire = fire_tv();
+    let room = movie();
+    // The name says nothing about HDR and the file omits Matroska Colour; the
+    // HEVC SPS VUI still reports PQ.
+    let silent = "Film.2024.2160p.WEB-DL.HEVC.DDP5.1";
+    let vui = with_truth(ContainerTruth {
+        hdr: Some(TruthHdr::Hdr10),
+        ..mkv_truth()
+    });
+    assert_eq!(hdr_fit(score(silent, &fire, &room, &plain())), 2);
+    let found = score(silent, &fire, &room, &vui);
+    assert_eq!((hdr_fit(found), Why(found.why).hdr_class()), (5, 2));
+
+    // dvcC: Profile 8, compatibility 1.
+    let p81 = with_truth(ContainerTruth {
+        hdr: Some(TruthHdr::DvHdr10),
+        dv_profile: Some(8),
+        dv_bl_compat: Some(1),
+        ..mkv_truth()
+    });
+    let dv = score(silent, &fire, &room, &p81);
+    assert_eq!(hdr_fit(dv), 7);
+    assert_eq!(
+        (
+            Why(dv.why).dv_compat(),
+            Why(dv.why).line().unwrap().split(" · ").next()
+        ),
+        (1, Some("DV"))
+    );
+
+    // PQ in the stream without a DV configuration record plays as HDR10 (the
+    // player signals Dolby Vision only from that record), whatever the name says.
+    let named_dv = score(
+        "Film.2024.2160p.WEB-DL.DV.HDR10.HEVC.DDP5.1",
+        &fire,
+        &room,
+        &vui,
+    );
+    assert_eq!((Why(named_dv.why).hdr_class(), hdr_fit(named_dv)), (2, 5));
+    // An unknown profile (AV1 profile 10) is not reported as profile 8.
+    let p10 = with_truth(ContainerTruth {
+        hdr: Some(TruthHdr::Dv),
+        dv_profile: Some(10),
+        ..mkv_truth()
+    });
+    assert_eq!(
+        Why(score(silent, &fire, &room, &p10).why).dv_profile(),
+        None
+    );
+
+    // A DV remux without a profile tag is demoted, not vetoed...
+    let likely = "Film.2024.2160p.BluRay.REMUX.DV.HEVC.TrueHD.7.1";
+    let inferred = score(likely, &fire, &room, &plain());
+    assert_eq!((inferred.veto, hdr_fit(inferred)), (0, 3));
+    // ...and its dvcC (profile 7, EL present, HDR10-compatible base) lifts it.
+    let p7 = with_truth(ContainerTruth {
+        hdr: Some(TruthHdr::DvHdr10),
+        dv_profile: Some(7),
+        dv_bl_compat: Some(6),
+        dv_has_el: true,
+        ..mkv_truth()
+    });
+    let rescued = score(likely, &fire, &room, &p7);
+    assert_eq!((rescued.veto, hdr_fit(rescued)), (0, 4));
+    assert!(Why(rescued.why).line().unwrap().starts_with("DV 7 · "));
+    // A profile 5 record on a display without Dolby Vision is vetoed.
+    let p5 = with_truth(ContainerTruth {
+        hdr: Some(TruthHdr::Dv),
+        dv_profile: Some(5),
+        ..mkv_truth()
+    });
+    let no_dv = DeviceCaps {
+        supports_dolby_vision: false,
+        ..fire
+    };
+    assert_eq!(
+        score("Film.2160p.WEB-DL.HDR10.HEVC", &no_dv, &room, &p5).veto,
+        VETO_DV_EL_UNSUPPORTED
+    );
+
+    // Verified 1080p in a name that claimed 2160p.
+    let hd = with_truth(ContainerTruth {
+        height: 1080,
+        ..mkv_truth()
+    });
+    let mut ranked = vec![candidate(0, "Film.2024.2160p.WEB-DL.HEVC.AC3.5.1", 10 * GB)];
+    rank_candidates_v2(&mut ranked, &fire, &room, &[hd]);
+    assert_eq!(ranked[0].parsed.resolution, 1080);
+    assert_eq!(ranked[0].parsed.hdr, "SDR");
+}
+
+#[test]
+fn dynamic_range_fit_follows_the_display() {
+    let fire = fire_tv();
+    let room = movie();
+    let fit = |title: &str, caps: &DeviceCaps| hdr_fit(score(title, caps, &room, &plain()));
+    assert_eq!(fit("Film.2160p.WEB-DL.DV.P8.HEVC.AC3", &fire), 7);
+    assert_eq!(fit("Film.2160p.WEB-DL.HDR10+.HEVC.AC3", &fire), 6);
+    assert_eq!(fit("Film.2160p.WEB-DL.HDR10.HEVC.AC3", &fire), 5);
+    assert_eq!(fit("Film.2160p.REMUX.DV.P7.HDR10.HEVC.AC3", &fire), 4);
+    assert_eq!(fit("Film.2160p.WEB-DL.HLG.HEVC.AC3", &fire), 3);
+    assert_eq!(fit("Film.2160p.WEB-DL.HEVC.AC3", &fire), 2);
+    // MEL plays as single-layer DV on a non-FEL display.
+    assert_eq!(fit("Film.2160p.REMUX.DV.P7.MEL.HEVC.AC3", &fire), 7);
+
+    let sdr = DeviceCaps {
+        supports_dolby_vision: false,
+        supports_hdr10: false,
+        ..fire
+    };
+    assert!(fit("Film.2160p.WEB-DL.HEVC.AC3", &sdr) > fit("Film.2160p.WEB-DL.HLG.HEVC.AC3", &sdr));
+    assert!(
+        fit("Film.2160p.WEB-DL.HLG.HEVC.AC3", &sdr) > fit("Film.2160p.WEB-DL.HDR10.HEVC.AC3", &sdr)
+    );
+    assert_eq!(
+        score("Film.2160p.WEB-DL.DV.HDR10.HEVC.AC3", &sdr, &room, &plain()).veto,
+        VETO_DV_EL_UNSUPPORTED
+    );
+}
+
+#[test]
+fn audio_fit_follows_the_output_path() {
+    let fire = fire_tv();
+    let room = movie();
+    let fit = |label: &str, caps: &DeviceCaps| {
+        audio_fit(score(
+            &format!("Film.1080p.WEB-DL.{label}"),
+            caps,
+            &room,
+            &plain(),
+        ))
+    };
+    // Optical: native > clean 2.0 > E-AC-3 > unknown > lossy surround > heavy.
+    let optical: Vec<u64> = [
+        "AC3.5.1",
+        "AAC2.0",
+        "DDP5.1",
+        "x264",
+        "AAC5.1",
+        "TrueHD.7.1",
+    ]
+    .iter()
+    .map(|label| fit(label, &fire))
+    .collect();
+    assert_eq!(optical, [7, 6, 5, 4, 3, 1]);
+    assert_eq!(fit("TrueHD.7.1.AC3", &fire), 7, "compatibility track");
+    // eARC: lossless surround > E-AC-3 > AC-3 > lossy surround > unknown > lossy stereo.
+    let hdmi: Vec<u64> = [
+        "TrueHD.7.1",
+        "DDP5.1",
+        "AC3.5.1",
+        "AAC5.1",
+        "x264",
+        "AAC2.0",
+    ]
+    .iter()
+    .map(|label| fit(label, &earc()))
+    .collect();
+    assert_eq!(hdmi, [7, 6, 5, 4, 3, 2]);
+    let stereo = DeviceCaps {
+        audio_output: AudioOutputProfile::StereoPcm,
+        ..fire
+    };
+    assert_eq!(fit("FLAC.2.0", &stereo), 7);
+    assert_eq!(fit("Opus.2.0", &stereo), 7);
+    assert_eq!(fit("AAC", &stereo), 5);
+    assert_eq!(fit("TrueHD.7.1", &stereo), 1);
+}
+
+#[test]
+fn bitrate_fit_rewards_headroom_and_ranks_unknown_below_verified_budget() {
+    let fire = fire_tv();
+    let fit = |size| {
+        bitrate_fit(score_release_v2(
+            "Film.2160p.WEB-DL.HEVC.AC3",
+            None,
+            size,
+            10,
+            true,
+            &fire,
+            &movie(),
+            &plain(),
+        ))
+    };
+    // 65 Mbps over two hours is 58.5 GB.
+    assert_eq!(fit(0), 6);
+    assert_eq!(fit(2 * GB), 7);
+    assert!(fit(20 * GB) > fit(5 * GB));
+    assert_eq!(fit(40 * GB), 15);
+    assert!(fit(57 * GB) < 15 && fit(57 * GB) > 6);
+    assert_eq!(fit(64 * GB), 2);
+}
+
+#[test]
+fn anime_curve_prefers_native_masters_clean_stereo_and_curation() {
+    let fire = fire_tv();
+    let sub = anime(AudioMode::Sub);
+    let key = |title: &str, signals: &CandidateSignals| score(title, &fire, &sub, signals).key;
+
+    // A native 1080p BD beats an unverified 2160p web print (likely an upscale).
+    assert!(
+        key("[G] Show - 01 [1080p BD x265 10bit FLAC]", &plain())
+            > key("[G] Show - 01 [2160p WEB-DL HEVC AAC]", &plain())
+    );
+    // 1080p and native 2160p share a resolution tier: the source decides.
+    assert!(
+        key("[G] Show - 01 [1080p BD HEVC FLAC]", &plain())
+            > key("[G] Show - 01 [2160p WEB-DL HDR10 HEVC AAC]", &plain())
+    );
+    assert!(
+        key("[G] Show - 01 [2160p WEB-DL HDR10 HEVC AAC]", &plain())
+            > key("[G] Show - 01 [2160p WEB-DL AI Upscale HEVC AAC]", &plain())
+    );
+    // FLAC/Opus 2.0 decode to clean LPCM on optical; TrueHD 5.1 does not.
+    let flac = score(
+        "[G] Show - 01 [1080p BD HEVC FLAC 2.0]",
+        &fire,
+        &sub,
+        &plain(),
+    );
+    let truehd = score(
+        "[G] Show - 01 [1080p BD HEVC TrueHD 5.1]",
+        &fire,
+        &sub,
+        &plain(),
+    );
+    assert!(flac.key > truehd.key);
+    assert_eq!(flac.optical_badge(), OpticalAudioBadge::OpticalNative);
+    assert!(
+        key("[G] Show - 01 [1080p WEB HEVC Opus]", &plain())
+            > key("[G] Show - 01 [1080p WEB HEVC DDP5.1]", &plain())
+    );
+
+    // SeaDex curation outranks source and audio.
+    let best = CandidateSignals {
+        curation: CurationTier::Best,
+        ..plain()
+    };
+    let alt = CandidateSignals {
+        curation: CurationTier::Alt,
+        ..plain()
+    };
+    assert!(
+        key("[G] Show - 01 [1080p WEB-DL AAC]", &best)
+            > key("[G] Show - 01 [1080p WEB-DL AAC]", &alt)
+    );
+    assert!(
+        key("[G] Show - 01 [1080p WEB-DL AAC]", &alt)
+            > key("[G] Show - 01 [1080p BD FLAC]", &plain())
+    );
+    assert_eq!(
+        Why(score("[G] Show - 01 [1080p BD HEVC FLAC 2.0]", &fire, &sub, &best).why)
+            .line()
+            .as_deref(),
+        Some("FLAC 2.0 · Community pick")
+    );
+
+    // Hardsubs are the weakest source; a v2 revision beats v1.
+    assert!(
+        key("[G] Show - 01 [1080p HDTV x264 AAC]", &plain())
+            > key("[G] Show - 01 [1080p WEB Hardsub AAC]", &plain())
+    );
+    assert!(
+        key("[G] Show - 01v2 [1080p WEB AAC]", &plain())
+            > key("[G] Show - 01 [1080p WEB AAC]", &plain())
+    );
+
+    // Dub rooms prefer dual-audio prints; verified dubs with Signs & Songs top them.
+    let dub = anime(AudioMode::Dub);
+    let dub_key = |title: &str, signals: &CandidateSignals| score(title, &fire, &dub, signals).key;
+    assert!(
+        dub_key("[G] Show - 01 [1080p WEB Dual Audio AAC]", &plain())
+            > dub_key("[G] Show - 01 [1080p WEB AAC]", &plain())
+    );
+    let verified_dub = with_truth(ContainerTruth {
+        vcodec: Some(TruthCodec::Hevc),
+        height: 1080,
+        has_target_audio: true,
+        has_target_sub: true,
+        has_styled_sub: true,
+        has_signs_songs: true,
+        has_dual_audio: true,
+        audio_codec_mask: AUDIO_AAC,
+        has_stereo_audio: true,
+        best_channels: 2,
+        ..mkv_truth()
+    });
+    let top = score("[G] Show - 01 [1080p WEB AAC]", &fire, &dub, &verified_dub);
+    assert!(top.key > dub_key("[G] Show - 01 [1080p WEB Dual Audio AAC]", &plain()));
+    let why = Why(top.why);
+    assert!(why.dual_audio() && why.signs_songs() && why.verified());
+    assert_eq!(why.domain(), Domain::Anime);
+}
+
+#[test]
+fn playback_outcomes_close_the_loop() {
+    let fire = fire_tv();
+    let uhd = "Film.2160p.WEB-DL.HDR10.HEVC.AC3.5.1";
+    let outcome = |plays_ok, decoder_fails| CandidateSignals {
+        outcome: OutcomeSignal {
+            plays_ok,
+            decoder_fails,
+            heavy_drops: false,
+        },
+        ..plain()
+    };
+    let proven = score(uhd, &fire, &movie(), &outcome(3, 0));
+    let neutral = score(uhd, &fire, &movie(), &outcome(0, 0));
+    let failed_once = score(uhd, &fire, &movie(), &outcome(0, 1));
+    assert!(proven.key > neutral.key && neutral.key > failed_once.key);
+    assert!(Why(proven.why).proven() && !Why(neutral.why).proven());
+    assert_eq!(
+        score(uhd, &fire, &movie(), &outcome(9, 2)).veto,
+        VETO_OUTCOME_FAILED
+    );
+}
+
+#[test]
+fn shared_top_bits_dominate_quality() {
+    let fire = fire_tv();
+    let hd = "Film.720p.WEB-DL.AAC";
+    let uhd = "Film.2160p.BluRay.REMUX.DV.P8.HEVC.AC3.5.1";
+    let uncached = score_release_v2(uhd, None, 40 * GB, 127, false, &fire, &movie(), &plain());
+    assert!(
+        score(hd, &fire, &movie(), &plain()).key > uncached.key,
+        "cached first"
+    );
+    let exact = CandidateSignals {
+        identity: IdentityTier::Exact,
+        ..plain()
+    };
+    assert!(score(hd, &fire, &movie(), &exact).key > score(uhd, &fire, &movie(), &plain()).key);
+    let pinned = CandidateSignals {
+        pin_lineage_match: true,
+        ..plain()
+    };
+    assert!(score(hd, &fire, &movie(), &pinned).key > score(uhd, &fire, &movie(), &plain()).key);
+    let foreign = CandidateSignals {
+        lang_fit: 0,
+        ..plain()
+    };
+    assert!(score(hd, &fire, &movie(), &plain()).key > score(uhd, &fire, &movie(), &foreign).key);
+    // Verified seekable beats unknown at equal quality.
+    let seekable = with_truth(ContainerTruth {
+        cues: TruthCues::Present,
+        ..ContainerTruth::default()
+    });
+    let unknown = with_truth(ContainerTruth {
+        cues: TruthCues::Unknown,
+        ..ContainerTruth::default()
+    });
+    assert_eq!(
+        score(uhd, &fire, &movie(), &seekable).key & (1 << 7),
+        1 << 7
+    );
+    assert_eq!(score(uhd, &fire, &movie(), &unknown).key & (1 << 7), 0);
+}
+
+#[test]
+fn ranking_is_stable_and_fills_compatible_wire_fields() {
+    let fire = fire_tv();
+    let mut ranked = vec![
+        candidate(0, "Film.2024.2160p.WEB-DL.HDR10.HEVC.AC3.5.1", 16 * GB),
+        candidate(1, "Film.2024.2160p.WEB-DL.HDR10.HEVC.AC3.5.1", 16 * GB),
+        candidate(2, "Film.1080p.3D.HSBS.BluRay.AC3", GB),
+        candidate(3, "Film.2024.2160p.WEB-DL.HDR10.HEVC.AC3.5.1", 16 * GB),
+    ];
+    rank_candidates_v2(&mut ranked, &fire, &movie(), &[]);
+    let ids: Vec<_> = ranked.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["0", "1", "3", "2"]);
+    assert_eq!(ranked[0].optical_badge, OpticalAudioBadge::OpticalNative);
+    assert_eq!(
+        ranked[0].provenance.as_deref(),
+        Some("HDR10 · DD 5.1 · WEB-DL")
+    );
+    assert_eq!(ranked[0].parsed.resolution, 2160);
+    assert_eq!((ranked[3].veto, ranked[3].score), (VETO_3D_SBS, i32::MIN));
+    // Signals line up with candidates by input position.
+    let mut pair = vec![
+        candidate(0, "Film.2024.1080p.WEB-DL.AC3.5.1", 8 * GB),
+        candidate(1, "Film.2024.1080p.WEB-DL.AC3.5.1", 8 * GB),
+    ];
+    let signals = [
+        CandidateSignals {
+            identity: IdentityTier::Ambiguous,
+            ..plain()
+        },
+        plain(),
+    ];
+    rank_candidates_v2(&mut pair, &fire, &movie(), &signals);
+    assert_eq!(
+        (pair[0].id.as_str(), pair[1].veto),
+        ("1", VETO_IDENTITY_AMBIGUOUS)
+    );
+}
+
+#[test]
+fn why_decodes_every_field() {
+    let why = Why(score(
+        "Film.2024.2160p.UHD.BluRay.REMUX.DV.P7.FEL.HDR10.HEVC.TrueHD.7.1.Atmos",
+        &earc(),
+        &movie(),
+        &plain(),
+    )
+    .why);
+    assert!(!why.verified());
+    assert_eq!(why.height(), 2160);
+    assert_eq!(why.hdr_class(), 5);
+    assert_eq!(
+        why.dv_profile(),
+        Some(velvet_proto::DolbyVisionProfile::Fel)
+    );
+    assert_eq!(
+        (why.audio(), why.channels()),
+        (Some(WhyAudio::TrueHd), Some("7.1"))
+    );
+    assert_eq!(why.source_class(), 4);
+    assert!(why.cached());
+    assert_eq!(
+        why.optical_badge(),
+        OpticalAudioBadge::Unknown,
+        "not an optical output"
+    );
+    assert_eq!(why.line().as_deref(), Some("DV 7 FEL · TrueHD 7.1 · Remux"));
+    assert_eq!(Why(0).line(), None);
+    let ten = Why(score("Show.1080p.x265.10bit.AAC", &fire_tv(), &movie(), &plain()).why);
+    assert!(ten.ten_bit());
+}
+
+#[test]
+fn ranks_500_candidates_v2_under_one_millisecond() {
+    let device = fire_tv();
+    let room = movie();
+    let fixtures = [
+        candidate(0, "Sketch 2024 1080p WEBRip\n👤 100 💾 1.55 GB ⚙️ YTS", GB),
+        candidate(
+            0,
+            "Weapons (2025) mkv 720p WEB-DL DDP 5 1 iTA ENG H264 - FHC",
+            4 * GB,
+        ),
+        candidate(
+            0,
+            "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1.Atmos",
+            65 * GB,
+        ),
+        candidate(
+            0,
+            "Dune.Part.Two.2024.2160p.WEB-DL.HDR10.AV1.AC3.5.1",
+            10 * GB,
+        ),
+        candidate(0, "Dune.Part.Two.2024.2160p.HDCAM.H.264.AC3.5.1", 2 * GB),
+    ];
+    let template: Vec<_> = (0..500)
+        .map(|i| {
+            let mut c = fixtures[i % fixtures.len()].clone();
+            c.id = i.to_string();
+            c.seeders = (i % 113) as u32;
+            c.cached = i % 4 != 0;
+            c
+        })
+        .collect();
+    let signals: Vec<_> = (0..500)
+        .map(|i| {
+            if i % 10 == 0 {
+                with_truth(mkv_truth())
+            } else {
+                plain()
+            }
+        })
+        .collect();
+    let mut samples = Vec::with_capacity(7);
+    for _ in 0..7 {
+        let mut candidates = template.clone();
+        let start = Instant::now();
+        rank_candidates_v2(&mut candidates, &device, &room, &signals);
+        samples.push(start.elapsed());
+        assert!(
+            candidates
+                .windows(2)
+                .all(|pair| pair[0].score >= pair[1].score)
+        );
+        assert_eq!(candidates[0].parsed.resolution, 2160);
+    }
+    samples.sort();
+    let median = samples[samples.len() / 2];
+    println!(
+        "goose v2 ranked 500 candidates: median {median:?} (min {:?})",
+        samples[0]
+    );
+    if std::env::var_os("VELVET_PERF_GATES").is_some() {
+        assert!(
+            median < Duration::from_millis(5),
+            "v2 ranking took {median:?}"
+        );
+        if !cfg!(debug_assertions) {
+            assert!(
+                median < Duration::from_millis(1),
+                "v2 ranking median {median:?} exceeds 1 ms"
+            );
+        }
+    }
+}
+
+#[test]
+fn provenance_line_shows_what_this_display_and_output_will_play() {
+    let fire = fire_tv();
+    let room = movie();
+    let line = |title: &str, caps: &DeviceCaps| {
+        let result = score(title, caps, &room, &plain());
+        Why(result.why).line_for(caps, result.veto)
+    };
+    let dual = "Film.2160p.WEB-DL.DV.HDR10.HEVC.DDP5.1";
+    assert_eq!(line(dual, &fire).as_deref(), Some("DV · DD+ 5.1 · WEB-DL"));
+    let hdr10_tv = DeviceCaps {
+        supports_dolby_vision: false,
+        ..fire
+    };
+    assert_eq!(
+        line(dual, &hdr10_tv).as_deref(),
+        Some("HDR10 · DD+ 5.1 · WEB-DL")
+    );
+    // FEL plays its HDR10 base on a display without FEL, and as FEL where it can.
+    let fel = "Film.2160p.BluRay.REMUX.DV.P7.FEL.HDR10.HEVC.TrueHD.7.1";
+    assert_eq!(
+        line(fel, &earc()).as_deref(),
+        Some("HDR10 · TrueHD 7.1 · Remux")
+    );
+    let fel_tv = DeviceCaps {
+        supports_dv_fel: true,
+        ..earc()
+    };
+    assert_eq!(
+        line(fel, &fel_tv).as_deref(),
+        Some("DV 7 FEL · TrueHD 7.1 · Remux")
+    );
+    // A vetoed print keeps the label that explains the veto.
+    assert_eq!(
+        line("Film.2160p.REMUX.DV7.FEL.HEVC.TrueHD.7.1", &fire).as_deref(),
+        Some("DV 7 FEL · TrueHD 7.1 · Remux")
+    );
+    // An SDR display never shows HDR labels; SDR itself is silent.
+    let sdr = DeviceCaps {
+        supports_dolby_vision: false,
+        supports_hdr10: false,
+        ..fire
+    };
+    assert_eq!(
+        line("Film.1080p.BluRay.HDR10.x265.AC3.5.1", &sdr).as_deref(),
+        Some("DD 5.1 · Blu-ray")
+    );
+    assert_eq!(
+        line("Film.720p.WEB-DL.AAC2.0", &fire).as_deref(),
+        Some("AAC 2.0 · WEB-DL")
+    );
+    assert_eq!(line("Film", &fire), None);
+    // Anime dual audio and curation.
+    let sub = anime(AudioMode::Sub);
+    let best = CandidateSignals {
+        curation: CurationTier::Best,
+        ..plain()
+    };
+    let result = score(
+        "[G] Show - 01 [1080p BD HEVC FLAC 2.0 Dual Audio]",
+        &fire,
+        &sub,
+        &best,
+    );
+    assert_eq!(
+        Why(result.why).line_for(&fire, result.veto).as_deref(),
+        Some("FLAC 2.0 · Dual audio · Community pick")
+    );
+    let alt = CandidateSignals {
+        curation: CurationTier::Alt,
+        ..plain()
+    };
+    let result = score("[G] Show - 01 [1080p BD HEVC FLAC 2.0]", &fire, &sub, &alt);
+    assert_eq!(
+        Why(result.why).line().as_deref(),
+        Some("FLAC 2.0 · Blu-ray")
+    );
+}
+
+#[test]
+fn reported_audio_carries_its_own_tracks_channels() {
+    // Japanese FLAC 2.0 beside an English AC-3 5.1 dub (both eligible).
+    let mut channels_by_codec = [0u8; 10];
+    channels_by_codec[7] = 2;
+    channels_by_codec[1] = 6;
+    let tracks = with_truth(ContainerTruth {
+        audio_codec_mask: AUDIO_FLAC | AUDIO_AC3,
+        optical_channels: 6,
+        best_channels: 6,
+        lossless_channels: 2,
+        channels_by_codec,
+        has_stereo_audio: true,
+        ..mkv_truth()
+    });
+    let title = "Film.1080p.BluRay.x265";
+    let hdmi = score(title, &earc(), &movie(), &tracks);
+    let why = Why(hdmi.why);
+    assert_eq!(
+        (why.audio(), why.channels()),
+        (Some(WhyAudio::Flac), Some("2.0")),
+        "never FLAC 5.1"
+    );
+    assert_eq!(audio_fit(hdmi), 5, "FLAC 2.0 is not lossless surround");
+    let optical = Why(score(title, &fire_tv(), &movie(), &tracks).why);
+    assert_eq!(
+        (optical.audio(), optical.channels()),
+        (Some(WhyAudio::Ac3), Some("5.1"))
+    );
+}
