@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use velvet_artwork::{public_artwork_client, sha256_hex};
+use velvet_plugins::{AddonSubtitleSource, PluginHost, ScrapeTarget};
 use velvet_proto::{ExternalSubtitle, MediaKind, SubtitleSearchRequest, SubtitleSearchResponse};
 
 const DEFAULT_OPENSUBTITLES_BASE: &str = "https://opensubtitles-v3.strem.io";
@@ -42,18 +43,41 @@ struct RegisteredSubtitle {
     mime_type: String,
 }
 
+/// A subtitle from a custom Stremio addon: only the plugin host's opaque
+/// ticket, never the addon's URL (which can carry its secret config).
+#[derive(Clone)]
+struct AddonRegistration {
+    ticket: String,
+    mime_type: &'static str,
+}
+
+/// What a file token stands for.
+#[derive(Clone)]
+enum RegistryEntry {
+    /// An OpenSubtitles URL.
+    Upstream(RegisteredSubtitle),
+    Addon(AddonRegistration),
+}
+
+impl From<RegisteredSubtitle> for RegistryEntry {
+    fn from(value: RegisteredSubtitle) -> Self {
+        Self::Upstream(value)
+    }
+}
+
 #[derive(Default)]
 struct TokenRegistry {
-    entries: HashMap<String, RegisteredSubtitle>,
+    entries: HashMap<String, RegistryEntry>,
     order: VecDeque<String>,
 }
 
 impl TokenRegistry {
-    fn get(&self, key: &str) -> Option<&RegisteredSubtitle> {
+    fn get(&self, key: &str) -> Option<&RegistryEntry> {
         self.entries.get(key)
     }
 
-    fn insert(&mut self, key: String, value: RegisteredSubtitle, capacity: usize) {
+    fn insert(&mut self, key: String, value: impl Into<RegistryEntry>, capacity: usize) {
+        let value = value.into();
         if self.entries.contains_key(&key) {
             self.order.retain(|existing| existing != &key);
         }
@@ -66,6 +90,13 @@ impl TokenRegistry {
                 break;
             }
         }
+    }
+
+    /// Keep only the entries `keep` accepts (order records included).
+    fn retain(&mut self, mut keep: impl FnMut(&RegistryEntry) -> bool) {
+        self.entries.retain(|_, entry| keep(entry));
+        let entries = &self.entries;
+        self.order.retain(|key| entries.contains_key(key));
     }
 }
 
@@ -80,14 +111,19 @@ struct CachedSearch {
 struct CachedFile {
     mime_type: String,
     bytes: Vec<u8>,
+    /// Set for addon subtitles: the cached bytes are only served while the
+    /// ticket still resolves (its addon unchanged).
+    addon_ticket: Option<String>,
 }
 
 /// External subtitle search + UTF-8 normalizing proxy for the Velvet Brain.
 ///
 /// The TV client never calls third-party subtitle hosts directly (respecting
-/// Android's `PlaybackHttp` SSRF guard). Instead, Brain queries OpenSubtitles v3,
-/// registers each validated upstream URL under an opaque SHA-256 token, and
-/// serves clean UTF-8 `.srt`/`.vtt`/`.ass` files from `/api/v1/subtitles/file/{token}.{ext}`.
+/// Android's `PlaybackHttp` SSRF guard). Instead, Brain queries OpenSubtitles v3
+/// and the custom Stremio addons that offer subtitles, registers each result
+/// under an opaque SHA-256 token (an OpenSubtitles URL, or an addon's plugin
+/// host ticket: addon URLs never leave the plugin host), and serves clean
+/// UTF-8 `.srt`/`.vtt`/`.ass` files from `/api/v1/subtitles/file/{token}.{ext}`.
 pub struct SubtitleService {
     http: reqwest::Client,
     opensubtitles_base: String,
@@ -95,6 +131,8 @@ pub struct SubtitleService {
     search_cache: Mutex<HashMap<String, CachedSearch>>,
     tokens: Mutex<TokenRegistry>,
     file_cache: Mutex<HashMap<String, CachedFile>>,
+    /// Fetches addon subtitles by ticket; set by the first addon search.
+    addons: OnceLock<AddonSubtitleSource>,
 }
 
 impl SubtitleService {
@@ -108,6 +146,7 @@ impl SubtitleService {
             search_cache: Mutex::new(HashMap::new()),
             tokens: Mutex::new(TokenRegistry::default()),
             file_cache: Mutex::new(HashMap::new()),
+            addons: OnceLock::new(),
         })
     }
 
@@ -124,6 +163,7 @@ impl SubtitleService {
             search_cache: Mutex::new(HashMap::new()),
             tokens: Mutex::new(TokenRegistry::default()),
             file_cache: Mutex::new(HashMap::new()),
+            addons: OnceLock::new(),
         }
     }
 
@@ -318,18 +358,33 @@ impl SubtitleService {
     }
 
     /// Fetch, normalize to UTF-8, and serve a previously registered subtitle file.
+    ///
+    /// `Ok(None)` (a 404) for an unknown token or an addon subtitle whose
+    /// ticket no longer resolves (expired, or its addon changed or was
+    /// removed); `Err` (a 502) when the upstream fetch itself failed.
     pub async fn fetch_file(&self, filename: &str) -> Result<Option<(String, Vec<u8>)>> {
         let Some((token, ext)) = parse_token_filename(filename) else {
             return Ok(None);
         };
         let key = format!("{token}.{ext}");
 
-        if let Some(cached) = self.file_cache.lock().unwrap().get(&key).cloned() {
-            return Ok(Some((cached.mime_type, cached.bytes)));
+        let cached = self.file_cache.lock().unwrap().get(&key).cloned();
+        if let Some(cached) = cached {
+            match &cached.addon_ticket {
+                Some(ticket) if !self.addon_ticket_live(ticket) => {
+                    self.file_cache.lock().unwrap().remove(&key);
+                    return Ok(None);
+                }
+                _ => return Ok(Some((cached.mime_type, cached.bytes))),
+            }
         }
 
-        let Some(registered) = self.tokens.lock().unwrap().get(&key).cloned() else {
+        let Some(entry) = self.tokens.lock().unwrap().get(&key).cloned() else {
             return Ok(None);
+        };
+        let registered = match entry {
+            RegistryEntry::Upstream(registered) => registered,
+            RegistryEntry::Addon(addon) => return self.fetch_addon_file(key, addon).await,
         };
 
         let resp = self
@@ -366,11 +421,119 @@ impl SubtitleService {
                 CachedFile {
                     mime_type: registered.mime_type.clone(),
                     bytes: normalized.clone(),
+                    addon_ticket: None,
                 },
             );
         }
 
         Ok(Some((registered.mime_type, normalized)))
+    }
+
+    fn addon_ticket_live(&self, ticket: &str) -> bool {
+        self.addons.get().is_some_and(|source| source.is_live(ticket))
+    }
+
+    /// Serve an addon subtitle through the plugin host (2 MiB cap, the
+    /// addon's network rules) and the same UTF-8 normalizer.
+    async fn fetch_addon_file(&self, key: String, addon: AddonRegistration) -> Result<Option<(String, Vec<u8>)>> {
+        let Some(source) = self.addons.get() else {
+            return Ok(None);
+        };
+        let raw = match source.fetch(&addon.ticket).await {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Ok(None),
+            // Fixed text: never the addon URL or an upstream body.
+            Err(err) => return Err(anyhow!("addon subtitle download failed: {err}")),
+        };
+        let normalized = normalize_subtitle_bytes_for_format(&raw, addon.mime_type)?;
+        {
+            let mut cache = self.file_cache.lock().unwrap();
+            if cache.len() >= FILE_CACHE_CAPACITY {
+                cache.clear();
+            }
+            cache.insert(
+                key,
+                CachedFile {
+                    mime_type: addon.mime_type.to_string(),
+                    bytes: normalized.clone(),
+                    addon_ticket: Some(addon.ticket),
+                },
+            );
+        }
+        Ok(Some((addon.mime_type.to_string(), normalized)))
+    }
+
+    /// Search the custom Stremio addons that offer subtitles for `target`
+    /// (fails soft: an addon problem only drops that addon's results).
+    /// Results rank by the viewer's language order, then addon order, then
+    /// non-SDH before SDH, capped like an OpenSubtitles search; each gets a
+    /// file token that holds the plugin host's ticket, never a URL.
+    pub async fn search_addons(
+        &self,
+        plugins: &PluginHost,
+        target: &ScrapeTarget,
+        languages: &[String],
+    ) -> Vec<ExternalSubtitle> {
+        let wanted = normalize_wanted_languages(languages);
+        let mut found = plugins.addon_subtitles(target, &wanted).await;
+        if found.is_empty() {
+            return Vec::new();
+        }
+        self.addons.get_or_init(|| plugins.addon_subtitle_source());
+        let names: HashMap<String, String> = plugins.custom_addons().into_iter().map(|a| (a.id, a.name)).collect();
+        let rank = |lang: &str| wanted.iter().position(|w| w == lang).unwrap_or(usize::MAX);
+        found.sort_by_key(|s| (rank(&s.lang), s.hearing_impaired, s.forced));
+        found.truncate(MAX_RESULTS_PER_SEARCH);
+
+        let mut per_label: HashMap<(String, String), usize> = HashMap::new();
+        let mut registry = self.tokens.lock().unwrap();
+        let mut out = Vec::with_capacity(found.len());
+        for sub in found {
+            let token = sha256_hex(format!("addon\u{0}{}\u{0}{}", sub.addon_id, sub.ticket).as_bytes());
+            let mime_type = mime_for_format(sub.format);
+            let file_key = format!("{token}.{}", sub.format);
+            registry.insert(
+                file_key.clone(),
+                RegistryEntry::Addon(AddonRegistration { ticket: sub.ticket.clone(), mime_type }),
+                TOKEN_REGISTRY_CAPACITY,
+            );
+            let name = names.get(&sub.addon_id).cloned().unwrap_or_else(|| sub.addon_id.clone());
+            let count = per_label.entry((sub.addon_id.clone(), sub.lang.clone())).or_insert(0);
+            *count += 1;
+            let mut label = format!("{name} #{count}");
+            if sub.forced {
+                label.push_str(" · Forced");
+            } else if sub.hearing_impaired {
+                label.push_str(" · SDH");
+            }
+            out.push(ExternalSubtitle {
+                id: format!("addon-{}", &token[..12]),
+                provider: name,
+                language_name: language_display_name(&sub.lang).to_string(),
+                language: sub.lang,
+                label,
+                format: sub.format.to_string(),
+                mime_type: mime_type.to_string(),
+                url: format!("/api/v1/subtitles/file/{file_key}"),
+                hearing_impaired: sub.hearing_impaired,
+                forced: sub.forced,
+            });
+        }
+        out
+    }
+
+    /// Drop addon subtitle tokens and cached files whose tickets no longer
+    /// resolve (call after the configured addons change).
+    pub fn forget_dead_addon_subtitles(&self) {
+        let Some(source) = self.addons.get() else { return };
+        self.tokens.lock().unwrap().retain(|entry| match entry {
+            RegistryEntry::Addon(addon) => source.is_live(&addon.ticket),
+            RegistryEntry::Upstream(_) => true,
+        });
+        self.file_cache
+            .lock()
+            .unwrap()
+            .retain(|_, file| file.addon_ticket.as_deref().is_none_or(|ticket| source.is_live(ticket)));
     }
 
     fn cached_search(&self, key: &str) -> Option<Vec<ExternalSubtitle>> {
@@ -695,6 +858,28 @@ fn parse_token_filename(filename: &str) -> Option<(&str, &str)> {
     Some((token, ext))
 }
 
+/// MIME type for a subtitle format (`srt`, `vtt`, `ass`).
+fn mime_for_format(format: &str) -> &'static str {
+    match format {
+        "vtt" => "text/vtt",
+        "ass" => "text/x-ssa",
+        _ => "application/x-subrip",
+    }
+}
+
+/// OpenSubtitles results first in each wanted language, then addon results;
+/// languages in the viewer's order. Both lists are already ranked.
+pub fn merge_results(
+    opensubtitles: Vec<ExternalSubtitle>,
+    addons: Vec<ExternalSubtitle>,
+    languages: &[String],
+) -> Vec<ExternalSubtitle> {
+    let wanted = normalize_wanted_languages(languages);
+    let mut merged: Vec<ExternalSubtitle> = opensubtitles.into_iter().chain(addons).collect();
+    merged.sort_by_key(|s| wanted.iter().position(|w| *w == s.language).unwrap_or(usize::MAX));
+    merged
+}
+
 fn detect_subtitle_format(url: &str) -> (&'static str, &'static str) {
     let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     if path.ends_with(".vtt") || path.ends_with(".vtt.gz") {
@@ -936,55 +1121,10 @@ pub fn normalize_wanted_languages(langs: &[String]) -> Vec<String> {
 }
 
 /// Normalize ISO 639-1, ISO 639-2 (T & B), and OpenSubtitles custom codes to
-/// canonical 2-letter BCP-47 primary tags.
+/// canonical 2-letter BCP-47 primary tags. One table, shared with the plugin
+/// host's addon subtitle filter.
 pub fn normalize_lang_code(raw: &str) -> Option<String> {
-    let cleaned = raw.trim().to_ascii_lowercase().replace('_', "-");
-    if cleaned.is_empty()
-        || matches!(
-            cleaned.as_str(),
-            "und" | "xx" | "unknown" | "zxx" | "mis" | "mul" | "device_default" | "original"
-        )
-    {
-        return None;
-    }
-    let primary = cleaned.split('-').next().unwrap_or("");
-    let mapped = match primary {
-        "en" | "eng" | "english" => "en",
-        "zh" | "chi" | "zho" | "zhs" | "zht" | "zhc" | "cn" | "yue" | "cmn" | "chinese" => "zh",
-        "ja" | "jpn" | "japanese" => "ja",
-        "es" | "spa" | "spanish" => "es",
-        "fr" | "fre" | "fra" | "french" => "fr",
-        "de" | "ger" | "deu" | "german" => "de",
-        "pt" | "por" | "pob" | "portuguese" => "pt",
-        "it" | "ita" | "italian" => "it",
-        "ko" | "kor" | "korean" => "ko",
-        "ru" | "rus" | "russian" => "ru",
-        "ar" | "ara" | "arabic" => "ar",
-        "nl" | "dut" | "nld" | "dutch" => "nl",
-        "pl" | "pol" | "polish" => "pl",
-        "tr" | "tur" | "turkish" => "tr",
-        "vi" | "vie" | "vietnamese" => "vi",
-        "th" | "tha" | "thai" => "th",
-        "he" | "heb" | "iw" | "hebrew" => "he",
-        "el" | "gre" | "ell" | "greek" => "el",
-        "sv" | "swe" | "swedish" => "sv",
-        "no" | "nor" | "nob" | "nno" | "norwegian" => "no",
-        "da" | "dan" | "danish" => "da",
-        "fi" | "fin" | "finnish" => "fi",
-        "cs" | "cze" | "ces" | "czech" => "cs",
-        "ro" | "rum" | "ron" | "romanian" => "ro",
-        "hu" | "hun" | "hungarian" => "hu",
-        "uk" | "ukr" | "ukrainian" => "uk",
-        "id" | "ind" | "indonesian" => "id",
-        "hi" | "hin" | "hindi" => "hi",
-        "sk" | "slo" | "slk" | "slovak" => "sk",
-        "bg" | "bul" | "bulgarian" => "bg",
-        "hr" | "hrv" | "croatian" => "hr",
-        "sr" | "srp" | "serbian" => "sr",
-        other if other.len() == 2 && other.bytes().all(|b| b.is_ascii_alphabetic()) => other,
-        _ => return None,
-    };
-    Some(mapped.to_string())
+    velvet_plugins::normalize_subtitle_lang(raw)
 }
 
 pub fn language_display_name(code: &str) -> &'static str {

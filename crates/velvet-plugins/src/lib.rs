@@ -16,6 +16,8 @@
 //!   host-side client ([`addons`]) next to the Wasm scrapers, so their URLs
 //!   never enter plugin memory either.
 
+mod addon_caps;
+mod addon_subtitles;
 mod addons;
 mod bindings;
 mod policy;
@@ -49,6 +51,7 @@ pub use addons::{
     addon_id_from_name, addon_timeout, is_reserved_addon_id,
     normalize_addon_url, sanitize_label, valid_addon_id,
 };
+pub use addon_subtitles::{AddonSubtitle, AddonSubtitleSource, normalize_subtitle_lang};
 use bindings::{catalog, debrid, scraper, wit_http, wit_types};
 pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
 pub use target::{AnimeIds, ScrapeTarget};
@@ -318,6 +321,11 @@ struct Inner {
     /// Base URLs of addons whose links turned out to stream through their
     /// own proxy: their links are skipped instead of offered.
     proxy_addons: Arc<Mutex<HashSet<String>>>,
+    /// Manifest capabilities (`resources`, `types`, `idPrefixes`) of the
+    /// configured addons, refreshed off the warm scrape path.
+    caps: Arc<addon_caps::CapsCache>,
+    /// Addon subtitle URLs behind opaque tickets (never handed out).
+    subtitle_tickets: Arc<Mutex<addon_subtitles::SubtitleTickets>>,
 }
 
 impl Drop for Inner {
@@ -533,6 +541,14 @@ impl PluginHost {
             transport,
             redactions,
         });
+        // Manifest caps and subtitle tickets of removed or re-pointed addons
+        // go too; a late manifest fetch for them can never publish again.
+        self.inner.caps.retain(routes.addons.iter().map(|a| addon_caps::CapsKey::of(a)));
+        self.inner
+            .subtitle_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, base| routes.addons.iter().any(|a| a.id == id && a.url.secret_str() == base));
         *self.inner.routes.write().unwrap() = routes;
     }
 
@@ -619,6 +635,10 @@ impl PluginHost {
             )),
             playback_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PLAYBACK_RESOLVES)),
             proxy_addons: Arc::default(),
+            caps: Arc::new(addon_caps::CapsCache::new()),
+            subtitle_tickets: Arc::new(Mutex::new(
+                addon_subtitles::SubtitleTickets::new().context("system randomness unavailable for subtitle tickets")?,
+            )),
         };
 
         let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
@@ -708,6 +728,7 @@ impl PluginHost {
 
         inner.scrapers = inner.plugins.iter().filter(|p| matches!(p.kind, PluginKind::Scraper(_))).cloned().collect();
         let routes = inner.compute_routes(&inner.context().secrets);
+        inner.caps.retain(routes.addons.iter().map(|a| addon_caps::CapsKey::of(a)));
         inner.routes = RwLock::new(Arc::new(routes));
         Ok(Self { inner: Arc::new(inner) })
     }
@@ -902,27 +923,23 @@ impl PluginHost {
                 }))
             }
         });
-        let custom = self.scrape_addons(ids.imdb.as_deref(), target.kind, target.season, target.episode);
+        let custom = self.scrape_addons(target);
         let (mut outcomes, custom) = tokio::join!(wasm, custom);
         outcomes.extend(custom);
         merge_scrape_outcomes(outcomes)
     }
 
     /// Scrape every configured custom addon concurrently, each under its own
-    /// timeout. Outcomes come back in addon (id) order.
-    async fn scrape_addons(
-        &self,
-        imdb: Option<&str>,
-        kind: MediaKind,
-        season: Option<u16>,
-        episode: Option<u16>,
-    ) -> Vec<ScrapeOutcome> {
+    /// timeout, with the first `(type, id)` pair its manifest accepts (see
+    /// [`addon_caps`]; one request per addon). Addons without a stream
+    /// resource are skipped. Outcomes come back in addon (id) order.
+    async fn scrape_addons(&self, target: &ScrapeTarget) -> Vec<ScrapeOutcome> {
         let addons = self.inner.routes().addons.clone();
         if addons.is_empty() {
             return Vec::new();
         }
-        let target = match addons::stremio_target(imdb, kind, season, episode) {
-            Ok(target) => Arc::new(target),
+        let candidates = match addon_caps::candidates(target) {
+            Ok(candidates) => Arc::new(candidates),
             Err(err) => return addons.iter().map(|a| (a.id.clone(), 0, Err(format!("{}: {err}", a.id)))).collect(),
         };
         let mut set = JoinSet::new();
@@ -931,13 +948,17 @@ impl PluginHost {
             let permits = self.inner.addon_permits.clone();
             let tickets = self.inner.tickets.clone();
             let proxy_addons = self.inner.proxy_addons.clone();
-            let target = target.clone();
+            let (caps, candidates) = (self.inner.caps.clone(), candidates.clone());
             set.spawn(async move {
                 let started = std::time::Instant::now();
-                // Waiting for a permit counts against the addon's own budget.
+                // Waiting for a cold manifest (bounded, non-IMDb targets only)
+                // and for a permit counts against the addon's own budget.
                 let scrape = async {
+                    let cold = candidates.cold_policy(addon.timeout);
+                    let caps = addon_caps::caps_for(&caps, &addon, &transport, cold).await;
+                    let pair = candidates.for_streams(caps.as_deref()).ok_or(AddonError::MissingId)?;
                     let _permit = permits.acquire().await.map_err(|_| AddonError::Network)?;
-                    addon.scrape(transport.as_ref(), &target).await
+                    addon.scrape(transport.as_ref(), &pair.target, pair.episode).await
                 };
                 let res = match tokio::time::timeout(addon.timeout, scrape).await {
                     Ok(res) => res,
@@ -1011,7 +1032,7 @@ impl PluginHost {
         let probes = routes.addons.iter().take(limit).map(|addon| {
             let transport = self.inner.addon_transports.for_scope(addon.scope);
             async move {
-                let status = match addons::probe_manifest(transport.as_ref(), &addon.url, addon.scope).await {
+                let status = match addon_caps::probe_configured(&self.inner.caps, addon, transport.as_ref()).await {
                     Ok(_) => ProviderStatus::Ok,
                     Err(err) => err.provider_status(),
                 };
@@ -1038,7 +1059,7 @@ impl PluginHost {
         let mut info = routes.addon_listing.iter().find(|a| a.id == id)?.clone();
         if let Some(addon) = routes.addons.iter().find(|a| a.id == id) {
             let transport = self.inner.addon_transports.for_scope(addon.scope);
-            info.status = match addons::probe_manifest(transport.as_ref(), &addon.url, addon.scope).await {
+            info.status = match addon_caps::probe_configured(&self.inner.caps, addon, transport.as_ref()).await {
                 Ok(_) => ProviderStatus::Ok,
                 Err(err) => err.provider_status(),
             };
@@ -1047,7 +1068,7 @@ impl PluginHost {
     }
 
     /// Validate a candidate addon URL (not yet configured) by fetching its
-    /// manifest under `scope`.
+    /// manifest under `scope`. Never writes the manifest-caps cache.
     pub async fn probe_addon_url(&self, url: &AddonUrl, scope: NetworkScope) -> Result<ManifestProbe, AddonError> {
         let transport = self.inner.addon_transports.for_scope(scope);
         addons::probe_manifest(transport.as_ref(), url, scope).await
@@ -1129,6 +1150,28 @@ impl PluginHost {
             size_bytes: entry.size_bytes,
             headers: Vec::new(),
         })
+    }
+
+    /// Subtitles from every configured addon whose `subtitles` resource
+    /// accepts one of `target`'s `(type, id)` pairs, in the languages `langs`
+    /// names (normalized ISO 639-1 codes; empty for any), at most 100 per
+    /// addon. Each subtitle carries an opaque ticket; its URL stays in the
+    /// host (see [`Self::fetch_addon_subtitle`]).
+    pub async fn addon_subtitles(&self, target: &ScrapeTarget, langs: &[String]) -> Vec<AddonSubtitle> {
+        addon_subtitles::search(&self.inner, target, langs).await
+    }
+
+    /// Fetch an addon subtitle file by ticket: `Ok(None)` when the ticket is
+    /// unknown, expired, or its addon was changed or removed; `Err` (fixed
+    /// text) when the fetch itself failed. At most 2 MiB, raw bytes.
+    pub async fn fetch_addon_subtitle(&self, ticket: &str) -> Result<Option<Vec<u8>>, AddonError> {
+        addon_subtitles::fetch(&self.inner, ticket).await
+    }
+
+    /// A cloneable handle for fetching addon subtitles by ticket later (the
+    /// brain's subtitle registry keeps one).
+    pub fn addon_subtitle_source(&self) -> AddonSubtitleSource {
+        AddonSubtitleSource { inner: self.inner.clone() }
     }
 
     /// Scrape a well-known title once to count torrent (info-hash) streams
