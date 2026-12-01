@@ -48,8 +48,8 @@ use velvet_proto::{
 };
 
 use super::{
-    DbCache, VelvetDb, canonical_history_key, commit_or_rollback, in_clause, item_is_anime,
-    nullable_text, parse_timestamp, read, write,
+    DbCache, VelvetDb, canonical_history_key, commit_or_rollback, item_is_anime, nullable_text,
+    parse_timestamp, read, write,
 };
 use text::title_tokens;
 pub(crate) use text::{normalize_title, sort_title_for};
@@ -292,6 +292,26 @@ fn values_clause(rows: usize, cols: usize) -> String {
         out.push(')');
     }
     out
+}
+
+/// `IN (...)` lists are padded to one of a few sizes (repeating the last
+/// value, which IN ignores) so `prepare_cached` holds a bounded set of
+/// statement shapes.
+const IN_BUCKETS: [usize; 6] = [1, 4, 16, 64, 256, IN_CHUNK];
+
+/// `IN (?{first}, ...)` for `len` values padded to their bucket; pads
+/// `params` (whose last element is the last value) in place.
+fn padded_in(first: usize, len: usize, params: &mut Vec<TursoValue>) -> String {
+    let size = IN_BUCKETS
+        .iter()
+        .copied()
+        .find(|&b| b >= len)
+        .unwrap_or(len);
+    if let Some(last) = params.last().cloned() {
+        params.resize(params.len() + (size - len), last);
+    }
+    let list: Vec<String> = (first..first + size).map(|i| format!("?{i}")).collect();
+    format!("IN ({})", list.join(", "))
 }
 
 /// Statement text for a fixed multi-row shape, built once per shape.
@@ -651,7 +671,9 @@ impl LegacyBridge {
                     "DELETE FROM watch_receipts WHERE viewer_id = 'household' AND cut = 'default' \
                      AND work_id = ?1 AND {PROJECTION_PREDICATE}"
                 );
-                conn.execute(&sql, (work.work_id,))
+                conn.prepare_cached(&sql)
+                    .await?
+                    .execute((work.work_id,))
                     .await
                     .context("failed to clear projected receipts")?;
             }
@@ -1002,13 +1024,15 @@ async fn catalog_anime_keys(conn: &Connection, keys: &[&str]) -> Result<HashSet<
     }
     let mut out = HashSet::new();
     for chunk in ids.chunks(IN_CHUNK) {
+        let mut params: Vec<TursoValue> = chunk.iter().cloned().map(TursoValue::Text).collect();
         let sql = format!(
             "SELECT id, payload FROM catalog_items WHERE id {}",
-            in_clause(chunk.len())
+            padded_in(1, chunk.len(), &mut params)
         );
-        let params: Vec<TursoValue> = chunk.iter().cloned().map(TursoValue::Text).collect();
         let mut rows = conn
-            .query(&sql, params)
+            .prepare_cached(&sql)
+            .await?
+            .query(params)
             .await
             .context("failed to read catalog evidence")?;
         while let Some(row) = rows.next().await? {
@@ -1047,30 +1071,31 @@ async fn adoptable_works(
         }
         let exts: Vec<&str> = keys_by_ext.keys().copied().collect();
         for chunk in exts.chunks(IN_CHUNK) {
-            let placeholders: Vec<String> = (3..3 + chunk.len()).map(|i| format!("?{i}")).collect();
-            let sql = format!(
-                "SELECT a.external_id, a.work_id, w.entity_kind, w.domain FROM entity_aliases a \
-                 JOIN works w ON w.work_id = a.work_id WHERE a.namespace = ?1 AND a.entity_kind = ?2 \
-                 AND a.external_id IN ({}) AND a.state = 'confirmed' AND a.span_json IS NULL",
-                placeholders.join(", ")
-            );
             let mut params = vec![text(namespace), text(kind)];
             params.extend(chunk.iter().map(|e| text(*e)));
+            let sql = format!(
+                "SELECT external_id, work_id FROM entity_aliases WHERE namespace = ?1 AND entity_kind = ?2 \
+                 AND external_id {} AND state = 'confirmed' AND span_json IS NULL",
+                padded_in(3, chunk.len(), &mut params)
+            );
+            let mut found = Vec::new();
             let mut rows = conn
-                .query(&sql, params)
+                .prepare_cached(&sql)
+                .await?
+                .query(params)
                 .await
                 .context("failed to probe adoptable works")?;
             while let Some(row) = rows.next().await? {
-                let ext = col_text(&row, 0)?;
-                let (Some(entity_kind), Some(domain)) = (
-                    EntityKind::parse(&col_text(&row, 2)?),
-                    WorkDomain::parse(&col_text(&row, 3)?),
-                ) else {
+                found.push((col_text(&row, 0)?, col_i64(&row, 1)?));
+            }
+            drop(rows);
+            for (ext, work_id) in found {
+                let Some((entity_kind, domain)) = work_shape(conn, work_id).await? else {
                     continue;
                 };
                 for key in keys_by_ext.get(ext.as_str()).into_iter().flatten() {
                     hits.entry((*key).to_string()).or_default().push((
-                        col_i64(&row, 1)?,
+                        work_id,
                         entity_kind,
                         domain,
                     ));
@@ -1102,16 +1127,21 @@ async fn create_legacy_works(
     {
         let keys: Vec<&str> = evidence.iter().map(|(k, _)| k.as_str()).collect();
         for chunk in keys.chunks(IN_CHUNK) {
+            let mut params: Vec<TursoValue> = chunk.iter().map(|k| text(*k)).collect();
             let sql = format!(
-                "SELECT a.external_id, a.work_id, w.domain FROM entity_aliases a JOIN works w ON w.work_id = a.work_id \
-                 WHERE a.namespace = 'legacy' AND a.entity_kind = 'work' AND a.external_id {}",
-                in_clause(chunk.len())
+                "SELECT external_id, work_id FROM entity_aliases \
+                 WHERE namespace = 'legacy' AND entity_kind = 'work' AND external_id {}",
+                padded_in(1, chunk.len(), &mut params)
             );
-            let params: Vec<TursoValue> = chunk.iter().map(|k| text(*k)).collect();
-            let mut rows = conn.query(&sql, params).await?;
+            let mut found = Vec::new();
+            let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
             while let Some(row) = rows.next().await? {
-                if let Some(domain) = WorkDomain::parse(&col_text(&row, 2)?) {
-                    existing.insert(col_text(&row, 0)?, (col_i64(&row, 1)?, domain));
+                found.push((col_text(&row, 0)?, col_i64(&row, 1)?));
+            }
+            drop(rows);
+            for (key, work_id) in found {
+                if let Some((_, domain)) = work_shape(conn, work_id).await? {
+                    existing.insert(key, (work_id, domain));
                 }
             }
         }
@@ -1151,8 +1181,7 @@ async fn create_legacy_works(
         max_work_id(conn).await?
     };
     let mut work_rows = Vec::new();
-    let mut legacy_rows = Vec::new();
-    let mut seed_rows = Vec::new();
+    let mut alias_rows = Vec::new();
     let mut token_rows = Vec::new();
     let mut promotions = Vec::new();
     // A work belongs to at most one legacy title key (also enforced by
@@ -1174,7 +1203,7 @@ async fn create_legacy_works(
             && compatible(kind)
             && taken.insert(work_id)
         {
-            legacy_rows.push(alias_params(
+            alias_rows.push(alias_params(
                 LEGACY_NAMESPACE,
                 LEGACY_ALIAS_KIND,
                 &key,
@@ -1202,7 +1231,7 @@ async fn create_legacy_works(
         record.sort_title = sort_title_for(&record.canonical_title);
         work_rows.push(work_params(Some(work_id), &record, &now)?);
         taken.insert(work_id);
-        legacy_rows.push(alias_params(
+        alias_rows.push(alias_params(
             LEGACY_NAMESPACE,
             LEGACY_ALIAS_KIND,
             &key,
@@ -1211,7 +1240,7 @@ async fn create_legacy_works(
             &now,
         ));
         if let Some((ns, kind, ext)) = seed {
-            seed_rows.push(alias_params(ns, kind, &ext, work_id, None, &now));
+            alias_rows.push(alias_params(ns, kind, &ext, work_id, None, &now));
         }
         let mut tokens = Vec::new();
         title_tokens(&normalize_title(&record.canonical_title), &mut tokens);
@@ -1219,10 +1248,10 @@ async fn create_legacy_works(
         pending.set(key, LegacyWork { work_id, domain });
     }
     insert_works_with_ids(conn, work_rows).await?;
-    // Legacy identity rows must land (a conflict is a real fault and aborts
-    // the transaction); seed aliases are best-effort.
-    insert_aliases(conn, legacy_rows, false).await?;
-    insert_aliases(conn, seed_rows, true).await?;
+    // Plain INSERT: legacy keys were checked above, adopted works are
+    // untaken, and seed aliases of brand-new works cannot collide, so any
+    // conflict is a real fault and aborts the transaction.
+    insert_aliases(conn, alias_rows).await?;
     insert_tokens(conn, token_rows).await?;
     for work_id in promotions {
         conn.prepare_cached("UPDATE works SET domain = 'anime', updated_at = ?2 WHERE work_id = ?1 AND domain = 'tv'")
@@ -1233,15 +1262,30 @@ async fn create_legacy_works(
     Ok(())
 }
 
-async fn max_work_id(conn: &Connection) -> Result<i64> {
+/// `(entity_kind, domain)` of one work, if it exists with known vocabulary.
+async fn work_shape(conn: &Connection, work_id: i64) -> Result<Option<(EntityKind, WorkDomain)>> {
     let mut rows = conn
-        .query("SELECT COALESCE(MAX(work_id), 0) FROM works", ())
-        .await?;
-    let row = rows
-        .next()
+        .prepare_cached("SELECT entity_kind, domain FROM works WHERE work_id = ?1")
         .await?
-        .ok_or_else(|| anyhow!("MAX(work_id) returned no row"))?;
-    col_i64(&row, 0)
+        .query((work_id,))
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    Ok(EntityKind::parse(&col_text(&row, 0)?).zip(WorkDomain::parse(&col_text(&row, 1)?)))
+}
+
+async fn max_work_id(conn: &Connection) -> Result<i64> {
+    // Turso plans MAX(work_id) as a full scan; the rowid order is O(log n).
+    let mut rows = conn
+        .prepare_cached("SELECT work_id FROM works ORDER BY work_id DESC LIMIT 1")
+        .await?
+        .query(())
+        .await?;
+    match rows.next().await? {
+        Some(row) => col_i64(&row, 0),
+        None => Ok(0),
+    }
 }
 
 const WORK_INSERT_COLS: usize = 15;
@@ -1306,33 +1350,18 @@ fn alias_params(
     ]
 }
 
-async fn insert_aliases(
-    conn: &Connection,
-    rows: Vec<Vec<TursoValue>>,
-    ignore_conflicts: bool,
-) -> Result<()> {
+async fn insert_aliases(conn: &Connection, rows: Vec<Vec<TursoValue>>) -> Result<()> {
     static SINGLE: OnceLock<String> = OnceLock::new();
     static MULTI: OnceLock<String> = OnceLock::new();
-    static SINGLE_IGNORE: OnceLock<String> = OnceLock::new();
-    static MULTI_IGNORE: OnceLock<String> = OnceLock::new();
-    let build = |n, tail: &str| {
+    let build = |n| {
         format!(
             "INSERT INTO entity_aliases (namespace, entity_kind, external_id, work_id, span_json, confidence, \
-             provenance, state, updated_at) VALUES {}{tail}",
+             provenance, state, updated_at) VALUES {}",
             values_clause(n, ALIAS_INSERT_COLS)
         )
     };
-    let (single, multi) = if ignore_conflicts {
-        (
-            cached_shape(&SINGLE_IGNORE, || build(1, " ON CONFLICT DO NOTHING")),
-            cached_shape(&MULTI_IGNORE, || build(CHUNK, " ON CONFLICT DO NOTHING")),
-        )
-    } else {
-        (
-            cached_shape(&SINGLE, || build(1, "")),
-            cached_shape(&MULTI, || build(CHUNK, "")),
-        )
-    };
+    let single = cached_shape(&SINGLE, || build(1));
+    let multi = cached_shape(&MULTI, || build(CHUNK));
     execute_rows(conn, single, multi, ALIAS_INSERT_COLS, rows)
         .await
         .context("failed to insert aliases")?;

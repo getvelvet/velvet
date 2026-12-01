@@ -13,7 +13,7 @@ use velvet_proto::{
 
 use super::text::{self, prefix_successor, query_terms, title_tokens};
 use super::*;
-use crate::{canonical_history_key, in_clause, read};
+use crate::{canonical_history_key, read};
 
 /// Ordered unit slot used by [`VelvetDb::next_unwatched_unit`].
 struct Slot<'a> {
@@ -1272,13 +1272,13 @@ impl VelvetDb {
             works.iter().map(|w| (w.work_id, w.domain)).collect();
         let mut receipts: HashMap<i64, Vec<WatchReceipt>> = HashMap::new();
         for chunk in ids.chunks(IN_CHUNK) {
-            let sql = format!(
-                "SELECT {RECEIPT_COLS} FROM watch_receipts WHERE viewer_id = ?1 AND work_id {} AND unit_kind != 'recap'",
-                in_clause_from(chunk.len(), 2)
-            );
             let mut params = vec![text(viewer_id)];
             params.extend(chunk.iter().map(|id| int(*id)));
-            let mut rows = conn.query(&sql, params).await?;
+            let sql = format!(
+                "SELECT {RECEIPT_COLS} FROM watch_receipts WHERE viewer_id = ?1 AND work_id {} AND unit_kind != 'recap'",
+                padded_in(2, chunk.len(), &mut params)
+            );
+            let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
             while let Some(row) = rows.next().await? {
                 let work_id = col_i64(&row, 1)?;
                 if let Some(r) = decode_receipt(&row, domains[&work_id])? {
@@ -1626,12 +1626,12 @@ pub(super) async fn fetch_works(
     unique.dedup();
     let mut out = HashMap::with_capacity(unique.len());
     for chunk in unique.chunks(IN_CHUNK) {
+        let mut params: Vec<TursoValue> = chunk.iter().map(|id| int(*id)).collect();
         let sql = format!(
             "SELECT {WORK_COLS} FROM works WHERE work_id {}",
-            in_clause(chunk.len())
+            padded_in(1, chunk.len(), &mut params)
         );
-        let params: Vec<TursoValue> = chunk.iter().map(|id| int(*id)).collect();
-        let mut rows = conn.query(&sql, params).await?;
+        let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
         while let Some(row) = rows.next().await? {
             if let Some(work) = decode_work(&row)? {
                 out.insert(work.work_id, work);
@@ -1644,13 +1644,13 @@ pub(super) async fn fetch_works(
 async fn fetch_titles(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, Vec<WorkTitle>>> {
     let mut out: HashMap<i64, Vec<WorkTitle>> = HashMap::new();
     for chunk in ids.chunks(IN_CHUNK) {
+        let mut params: Vec<TursoValue> = chunk.iter().map(|id| int(*id)).collect();
         let sql = format!(
             "SELECT work_id, title_kind, lang, title, norm_title FROM work_titles WHERE work_id {} \
              ORDER BY work_id, title_kind, title",
-            in_clause(chunk.len())
+            padded_in(1, chunk.len(), &mut params)
         );
-        let params: Vec<TursoValue> = chunk.iter().map(|id| int(*id)).collect();
-        let mut rows = conn.query(&sql, params).await?;
+        let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
         while let Some(row) = rows.next().await? {
             let Some(title_kind) = TitleKind::parse(&col_text(&row, 1)?) else {
                 continue;
@@ -1751,12 +1751,12 @@ async fn edges_conn(
     };
     let mut out = Vec::new();
     for chunk in ids.chunks(IN_CHUNK) {
-        let mut sql = format!(
-            "SELECT {EDGE_COLS} FROM entity_edges WHERE {kind_col} = ?1 AND {id_col} {}",
-            in_clause_from(chunk.len(), 2)
-        );
         let mut params = vec![text(kind.as_str())];
         params.extend(chunk.iter().map(|id| text(id.clone())));
+        let mut sql = format!(
+            "SELECT {EDGE_COLS} FROM entity_edges WHERE {kind_col} = ?1 AND {id_col} {}",
+            padded_in(2, chunk.len(), &mut params)
+        );
         if !kinds.is_empty() {
             sql.push_str(&format!(
                 " AND edge_kind {}",
@@ -1764,7 +1764,7 @@ async fn edges_conn(
             ));
             params.extend(kinds.iter().map(|k| text(k.as_str())));
         }
-        let mut rows = conn.query(&sql, params).await?;
+        let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
         while let Some(row) = rows.next().await? {
             out.extend(decode_edge(&row)?);
         }
