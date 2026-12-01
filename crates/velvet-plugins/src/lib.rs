@@ -1661,13 +1661,31 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
         for mut scraped in streams {
             scrub_raw(&mut scraped.raw, secrets);
             // A hash or URL that spells a credential is not a stream.
+            // Fields that could never become a candidate are dropped first,
+            // so the checks below stay bounded.
+            if scraped.raw.direct_url.as_ref().is_some_and(|u| u.len() > MAX_GUEST_STRING_BYTES) {
+                scraped.raw.direct_url = None;
+            }
+            if scraped.raw.info_hash.as_ref().is_some_and(|h| h.len() > 64) {
+                scraped.raw.info_hash = None;
+            }
             let reveals = |s: Option<&str>| {
                 s.is_some_and(|s| secrets.iter().any(|ctx| ctx.secret_matcher.contains(s.as_bytes())))
             };
-            // The hash as given and as it will be stored (lowercased).
-            let lowered = scraped.raw.info_hash.as_deref().map(|h| h.trim().to_ascii_lowercase());
+            // A hash is stored lowercased: it must not be a case-folded
+            // spelling of (part of) a credential either.
+            let hash_folds_a_secret = scraped.raw.info_hash.as_deref().is_some_and(|h| {
+                let h = h.trim().to_ascii_lowercase();
+                !h.is_empty()
+                    && secrets.iter().any(|ctx| {
+                        ctx.secret_values.iter().any(|v| {
+                            let v = String::from_utf8_lossy(v).to_ascii_lowercase();
+                            v.contains(&h) || (v.len() >= 8 && h.contains(&v))
+                        })
+                    })
+            });
             if reveals(scraped.raw.info_hash.as_deref())
-                || reveals(lowered.as_deref())
+                || hash_folds_a_secret
                 || reveals(scraped.raw.direct_url.as_deref())
             {
                 tracing::warn!(plugin = %plugin_id, "stream dropped: its hash or URL carries a configured credential");

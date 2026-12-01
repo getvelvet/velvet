@@ -874,7 +874,8 @@ Sol rejected `1dec060` on one P0 and two P1s (round 5 counted only defects reach
 - **Playback targets are checked against the admitted credentials too.** The ticket's route and its credential context are read as one snapshot; the redirect target must spell neither those credentials nor the current ones, and is checked before it is cached or returned (a cached target is checked again). The ticket filename is scrubbed against both.
 - **Each primary scrape decides its own marks.** For every hash a remapped primary scrape found, the mark is set when only TMDb-numbered routes found it and cleared otherwise, so an earlier scrape's mark never outlives an IMDb-numbered find of the same torrent. (Eviction needs more than 8,192 newer marks, which only TMDb-only finds under a remap create.)
 - **A rate limit is recorded when its headers arrive.** The transport reports status and headers to the calling guest's meter through a task-local the moment they are received, so a whole-call deadline (the 5 s cache check) that cancels the call while the body stalls still leaves the backoff signal; the fan-out reads the meter after a timeout.
-- **Smaller fixes.** A scraped hash is checked as given and as stored (lowercased); the worded-wait parser is case-insensitive; ticket metadata is scrubbed outside the ticket lock.
+- **Smaller fixes.** A scraped hash is checked as given and as stored (lowercased), and must not be a case-folded spelling of (part of) a credential; fields that could never become a candidate (an oversized URL or hash) are dropped before any check; the worded-wait parser is case-insensitive; ticket metadata is scrubbed outside the ticket lock.
+- **Neon's round 5** approved with changes: its P1 is the playback item above; the v1 boundary test now runs through the TMDb catalog plugin (whose items are not scrubbed again afterwards) with a percent-escaped echo.
 
 ## Finding map (final re-check, round 5)
 
@@ -884,6 +885,9 @@ Sol rejected `1dec060` on one P0 and two P1s (round 5 counted only defects reach
 | Sol RC5 P1 stale marks | Rev. 12 (note / clear per scrape; unit test) |
 | Sol RC5 P1 whole-call deadline | Rev. 12 (header-time observation; cancelled-call socket test) |
 | Sol RC5 P2 lowercase hash, worded case, ticket lock | Rev. 12 |
+| Neon RC5 P1-1 playback snapshot | Same item as Sol RC5 P0 (Rev. 12) |
+| Neon RC5 P2-1 v1 boundary test | Rev. 12 (escaped echo through the v1 TMDb catalog plugin) |
+| Neon RC5 P2-2 bounded / case-folded hash checks | Rev. 12 (test with an upper-case configured key) |
 
 ## Measurements
 

@@ -438,6 +438,11 @@ async fn credential_hot_reload_reroutes_precomputed_catalog_plugins() {
     assert_eq!(trending_calls(), 2);
 }
 
+/// Every byte of `s` as `%XX`.
+fn escaped(s: &str) -> String {
+    s.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tmdb_feed_injects_key_enriches_heroes_and_redacts_echo() {
     let staged = staged!("dist" / "tmdb");
@@ -448,7 +453,10 @@ async fn tmdb_feed_injects_key_enriches_heroes_and_redacts_echo() {
                 tmdb_list_item(603, "The Matrix", "Neo wakes up."),
                 tmdb_list_item(604, "The Matrix Reloaded", "Zion."),
                 tmdb_list_item(605, "The Matrix Revolutions", "War."),
-                tmdb_list_item(624860, "The Matrix Resurrections", &format!("leaked {TMDB_KEY} here")),
+                // Literal and percent-escaped: the v1 boundary scrubs both
+                // before the guest copies the text into its item (catalog
+                // items are not scrubbed again afterwards).
+                tmdb_list_item(624860, "The Matrix Resurrections", &format!("leaked {TMDB_KEY} here {}", escaped(TMDB_KEY))),
             ]}))
         } else if let Some(id) = path.strip_prefix("/3/movie/") {
             Reply::json(tmdb_details(id.parse().unwrap()))
@@ -478,7 +486,7 @@ async fn tmdb_feed_injects_key_enriches_heroes_and_redacts_echo() {
     assert_eq!(fourth.runtime_mins, None);
     assert_eq!(fourth.genres, ["Action", "Science Fiction"]);
     assert_eq!(fourth.poster_path.as_deref(), Some("https://image.tmdb.org/t/p/w500/poster624860.jpg"));
-    assert_eq!(fourth.overview, "leaked [redacted] here", "secret echoed upstream must be redacted");
+    assert_eq!(fourth.overview, "leaked [redacted] here [redacted]", "secret echoed upstream must be redacted");
     assert_no_secrets("feed", &serde_json::to_string(&items).unwrap());
 
     let reqs = mock.requests();
@@ -1928,8 +1936,9 @@ async fn a_stream_whose_hash_spells_a_credential_is_dropped() {
             {"name": "x", "title": "leak\n💾 1 GB", "infoHash": KEY_HASH}
         ]})),
     });
+    // Configured in upper case: the lowercased hash is a case-folded spelling.
     let mut configured = secrets();
-    configured.realdebrid_api_key = Some(KEY_HASH.into());
+    configured.realdebrid_api_key = Some(KEY_HASH.to_ascii_uppercase());
     let host = load(&dir, with_addons(configured, &[("aio", addon("https://aio.example.com/x"))]), &mock).await;
     let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
     assert!(streams.iter().any(|c| c.info_hash.as_deref() == Some(ADDON_HASH_A)));
