@@ -111,6 +111,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_aliases_identity
     ON entity_aliases(namespace, entity_kind, external_id, work_id, COALESCE(span_json, ''));
 CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_aliases_legacy
     ON entity_aliases(entity_kind, external_id) WHERE namespace = 'legacy';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_aliases_legacy_work
+    ON entity_aliases(work_id) WHERE namespace = 'legacy';
 
 CREATE TABLE IF NOT EXISTS work_titles (
     work_id     INTEGER NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
@@ -1093,7 +1095,6 @@ async fn create_legacy_works(
     pending: &mut PendingIndex,
     evidence: Vec<(String, KeyEvidence)>,
 ) -> Result<()> {
-    let _ = cache;
     let now = now_ts();
     // Repair path: a legacy alias on disk the index does not know (only
     // possible after an interrupted publish) is adopted, never duplicated.
@@ -1150,9 +1151,14 @@ async fn create_legacy_works(
         max_work_id(conn).await?
     };
     let mut work_rows = Vec::new();
-    let mut alias_rows = Vec::new();
+    let mut legacy_rows = Vec::new();
+    let mut seed_rows = Vec::new();
     let mut token_rows = Vec::new();
     let mut promotions = Vec::new();
+    // A work belongs to at most one legacy title key (also enforced by
+    // `idx_entity_aliases_legacy_work`): never adopt one that is taken.
+    let mut taken: HashSet<i64> = pending.upserts.iter().map(|(_, w)| w.work_id).collect();
+    taken.extend(read(&cache.works).key_by_work.keys().copied());
     for (key, ev) in evidence {
         if let Some(&(work_id, domain)) = existing.get(&key) {
             pending.set(key, LegacyWork { work_id, domain });
@@ -1166,8 +1172,9 @@ async fn create_legacy_works(
         };
         if let Some(&(work_id, kind, existing_domain)) = adopt.get(&key)
             && compatible(kind)
+            && taken.insert(work_id)
         {
-            alias_rows.push(alias_params(
+            legacy_rows.push(alias_params(
                 LEGACY_NAMESPACE,
                 LEGACY_ALIAS_KIND,
                 &key,
@@ -1194,7 +1201,8 @@ async fn create_legacy_works(
         let mut record = WorkRecord::new(entity_kind, domain, title);
         record.sort_title = sort_title_for(&record.canonical_title);
         work_rows.push(work_params(Some(work_id), &record, &now)?);
-        alias_rows.push(alias_params(
+        taken.insert(work_id);
+        legacy_rows.push(alias_params(
             LEGACY_NAMESPACE,
             LEGACY_ALIAS_KIND,
             &key,
@@ -1203,7 +1211,7 @@ async fn create_legacy_works(
             &now,
         ));
         if let Some((ns, kind, ext)) = seed {
-            alias_rows.push(alias_params(ns, kind, &ext, work_id, None, &now));
+            seed_rows.push(alias_params(ns, kind, &ext, work_id, None, &now));
         }
         let mut tokens = Vec::new();
         title_tokens(&normalize_title(&record.canonical_title), &mut tokens);
@@ -1211,7 +1219,10 @@ async fn create_legacy_works(
         pending.set(key, LegacyWork { work_id, domain });
     }
     insert_works_with_ids(conn, work_rows).await?;
-    insert_aliases_ignore(conn, alias_rows).await?;
+    // Legacy identity rows must land (a conflict is a real fault and aborts
+    // the transaction); seed aliases are best-effort.
+    insert_aliases(conn, legacy_rows, false).await?;
+    insert_aliases(conn, seed_rows, true).await?;
     insert_tokens(conn, token_rows).await?;
     for work_id in promotions {
         conn.prepare_cached("UPDATE works SET domain = 'anime', updated_at = ?2 WHERE work_id = ?1 AND domain = 'tv'")
@@ -1295,18 +1306,33 @@ fn alias_params(
     ]
 }
 
-async fn insert_aliases_ignore(conn: &Connection, rows: Vec<Vec<TursoValue>>) -> Result<()> {
+async fn insert_aliases(
+    conn: &Connection,
+    rows: Vec<Vec<TursoValue>>,
+    ignore_conflicts: bool,
+) -> Result<()> {
     static SINGLE: OnceLock<String> = OnceLock::new();
     static MULTI: OnceLock<String> = OnceLock::new();
-    let build = |n| {
+    static SINGLE_IGNORE: OnceLock<String> = OnceLock::new();
+    static MULTI_IGNORE: OnceLock<String> = OnceLock::new();
+    let build = |n, tail: &str| {
         format!(
             "INSERT INTO entity_aliases (namespace, entity_kind, external_id, work_id, span_json, confidence, \
-             provenance, state, updated_at) VALUES {} ON CONFLICT DO NOTHING",
+             provenance, state, updated_at) VALUES {}{tail}",
             values_clause(n, ALIAS_INSERT_COLS)
         )
     };
-    let single = cached_shape(&SINGLE, || build(1));
-    let multi = cached_shape(&MULTI, || build(CHUNK));
+    let (single, multi) = if ignore_conflicts {
+        (
+            cached_shape(&SINGLE_IGNORE, || build(1, " ON CONFLICT DO NOTHING")),
+            cached_shape(&MULTI_IGNORE, || build(CHUNK, " ON CONFLICT DO NOTHING")),
+        )
+    } else {
+        (
+            cached_shape(&SINGLE, || build(1, "")),
+            cached_shape(&MULTI, || build(CHUNK, "")),
+        )
+    };
     execute_rows(conn, single, multi, ALIAS_INSERT_COLS, rows)
         .await
         .context("failed to insert aliases")?;

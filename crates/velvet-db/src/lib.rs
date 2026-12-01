@@ -271,7 +271,11 @@ impl VelvetDb {
     async fn recover_cancelled_holder(&self, conn: &Connection, dangling: bool) {
         if dangling {
             tracing::warn!("rolling back a transaction abandoned by a cancelled database call");
-            if let Err(err) = conn.execute("ROLLBACK", ()).await {
+            // Turso may already have rolled back its own dropped transaction
+            // guard on this call; only a still-open transaction is a fault.
+            if let Err(err) = conn.execute("ROLLBACK", ()).await
+                && !conn.is_autocommit().unwrap_or(false)
+            {
                 tracing::error!(error = %err, "failed to roll back an abandoned transaction");
                 return;
             }

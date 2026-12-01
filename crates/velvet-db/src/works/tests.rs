@@ -620,6 +620,33 @@ async fn resolve_legacy_media_id_handles_every_spelling() {
         .await
         .unwrap();
     assert_eq!(legacy_work(&db, "movie:603").await, native);
+    // Two spellings of one IMDb title never share a work (one key's
+    // projection must never clobber another's): the second gets its own.
+    db.upsert_watch_progress_batch(&[film("movie:tt0111161", 10.0, 6), film("tt0111161", 20.0, 7)])
+        .await
+        .unwrap();
+    let (a, b) = (
+        legacy_work(&db, "movie:tt0111161").await,
+        legacy_work(&db, "tt0111161").await,
+    );
+    assert_ne!(a, b);
+    assert_eq!(projection(&db, a).await.len(), 1);
+    assert_eq!(projection(&db, b).await.len(), 1);
+    {
+        let conn = db.conn.lock().await;
+        let err = conn
+            .execute(
+                "INSERT INTO entity_aliases (namespace, entity_kind, external_id, work_id, updated_at) \
+                 VALUES ('legacy', 'work', 'movie:other', ?1, 'x')",
+                (a,),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("UNIQUE"),
+            "one legacy key per work: {err}"
+        );
+    }
     cleanup(&path);
 }
 
