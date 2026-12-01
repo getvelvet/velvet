@@ -1309,13 +1309,17 @@ async fn create_legacy_works(
             .as_mut()
             .expect("an allocator exists whenever a work may be created")
             .next_id();
-        let title = if ev.title.trim().is_empty() {
-            key.clone()
-        } else {
-            ev.title.clone()
+        // Legacy titles are not validated on write: trim and bound them like
+        // native ones, falling back to the key when nothing printable is left.
+        let bounded = |t: &str| {
+            text::clamp_bytes(t.trim(), MAX_TITLE_BYTES)
+                .trim()
+                .to_string()
         };
-        // Legacy titles are not validated on write: bound them like native ones.
-        let title = text::clamp_bytes(&title, MAX_TITLE_BYTES).to_string();
+        let title = match bounded(&ev.title) {
+            t if t.is_empty() => bounded(&key),
+            t => t,
+        };
         let mut record = WorkRecord::new(entity_kind, domain, title);
         record.sort_title = sort_title_for(&record.canonical_title);
         work_rows.push(work_params(Some(work_id), &record, &now)?);
@@ -1638,11 +1642,13 @@ impl VelvetDb {
     /// open; a consistent database costs two narrow scans and no writes.
     pub(crate) async fn reconcile_works(&self) -> Result<ReconcileReport> {
         let conn = self.lock_conn().await?;
+        // Tokens first: everything reconcile writes then uses the current
+        // tokenizer, and a crash between the two can never leave stale
+        // tokens under a current version stamp.
+        ensure_tokenizer_version(&conn).await?;
         let index = load_index(&conn).await?;
         *write(&self.cache.works) = index;
-        let report = reconcile_conn(&conn, &self.cache).await?;
-        ensure_tokenizer_version(&conn).await?;
-        Ok(report)
+        reconcile_conn(&conn, &self.cache).await
     }
 }
 
@@ -1651,9 +1657,10 @@ impl VelvetDb {
 pub(crate) const TOKENIZER_VERSION: &str = "4";
 const TOKENIZER_KEY: &str = "works.tokenizer_version";
 
-/// Record the tokenizer version; rebuild all title tokens (one transaction)
-/// when the stored version is older. A database without a stored version
-/// only ever saw this tokenizer.
+/// Make the stored tokenizer version current, rebuilding every work's
+/// title tokens (one transaction) whenever it differs — including when it
+/// is absent from a database that already has works (an interrupted
+/// earlier upgrade). Only a database without works is simply stamped.
 async fn ensure_tokenizer_version(conn: &Connection) -> Result<()> {
     let mut rows = conn
         .query(
@@ -1673,13 +1680,15 @@ async fn ensure_tokenizer_version(conn: &Connection) -> Result<()> {
         .await
         .context("failed to begin tokenizer upgrade")?;
     let result: Result<()> = async {
-        if stored.is_some() {
-            let mut ids = Vec::new();
+        let mut ids = Vec::new();
+        {
             let mut rows = conn.query("SELECT work_id FROM works ORDER BY work_id", ()).await?;
             while let Some(row) = rows.next().await? {
                 ids.push(col_i64(&row, 0)?);
             }
             drop(rows);
+        }
+        if !ids.is_empty() {
             tracing::info!(works = ids.len(), from = ?stored, to = TOKENIZER_VERSION, "rebuilding title search tokens");
             for id in ids {
                 api::reindex_tokens(conn, id).await?;
@@ -2022,15 +2031,22 @@ fn validate_vocab(field: &str, value: &str) -> Result<()> {
 /// search tokens index complete titles, so this bounds the token size.
 pub(crate) const MAX_TITLE_BYTES: usize = 1024;
 
+/// Applied when a canonical title is written (create, or an update that
+/// changes it); existing longer titles stay editable otherwise.
+fn validate_title_length(title: &str) -> Result<()> {
+    ensure!(
+        title.len() <= MAX_TITLE_BYTES,
+        "canonical_title must be at most {MAX_TITLE_BYTES} bytes"
+    );
+    Ok(())
+}
+
 fn validate_work(w: &WorkRecord) -> Result<()> {
     ensure!(
         !w.canonical_title.trim().is_empty(),
         "canonical_title must not be blank"
     );
-    ensure!(
-        w.canonical_title.len() <= MAX_TITLE_BYTES,
-        "canonical_title must be at most {MAX_TITLE_BYTES} bytes"
-    );
+
     ensure!(w.metadata.is_object(), "metadata must be a JSON object");
     if let Some(lang) = &w.original_lang {
         ensure!(

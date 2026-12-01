@@ -3302,3 +3302,106 @@ fn frontier_prefers_known_progress_later_in_the_current_season() {
         (Some(1), Some(12), Some(40.0), false)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Re-check #3 regressions (GPT-6.2 Sol, fourth pass)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_interrupted_tokenizer_upgrade_is_rebuilt_on_the_next_open() {
+    let (db, path) = open("tokenizer-interrupted").await;
+    let w = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Arrival", None).await;
+    {
+        // Tokens from an older tokenizer committed, version stamp never written.
+        let conn = db.conn.lock().await;
+        conn.execute("DELETE FROM work_title_tokens WHERE work_id = ?1", (w,))
+            .await
+            .unwrap();
+        conn.execute(
+            "INSERT INTO work_title_tokens (token, work_id) VALUES ('arrival', ?1)",
+            (w,),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "DELETE FROM brain_kv WHERE key = 'works.tokenizer_version'",
+            (),
+        )
+        .await
+        .unwrap();
+    }
+    drop(db);
+    let db = VelvetDb::open(&path).await.unwrap();
+    let hit = &db.search_works("The A", None, 1).await.unwrap()[0];
+    assert_eq!(
+        (hit.work.work_id, hit.tier),
+        (w, MatchTier::Prefix),
+        "whole-title tokens rebuilt"
+    );
+    assert_eq!(
+        db.kv_get("works.tokenizer_version")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(TOKENIZER_VERSION)
+    );
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn existing_long_titles_stay_editable_and_legacy_titles_are_never_blank() {
+    let (db, path) = open("title-bounds").await;
+    let long = "z".repeat(MAX_TITLE_BYTES + 1);
+    let w = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "placeholder",
+        None,
+    )
+    .await;
+    {
+        // A title stored before the bound existed.
+        let conn = db.conn.lock().await;
+        conn.execute(
+            "UPDATE works SET canonical_title = ?2 WHERE work_id = ?1",
+            (w, long.clone()),
+        )
+        .await
+        .unwrap();
+    }
+    let mut edit = db.get_work(w).await.unwrap().unwrap();
+    edit.year = Some(2016);
+    assert!(
+        db.update_work(&edit).await.unwrap(),
+        "unrelated edits keep working"
+    );
+    edit.canonical_title = format!("{long}!");
+    assert!(
+        db.update_work(&edit).await.is_err(),
+        "a new over-long title is rejected"
+    );
+    // A whitespace-padded legacy title keeps its printable part.
+    let mut padded = film("movie:4242", 10.0, 1);
+    padded.title = format!("{}Dune", " ".repeat(MAX_TITLE_BYTES));
+    db.upsert_watch_progress(&padded).await.unwrap();
+    let legacy = db
+        .get_work(legacy_work(&db, "movie:4242").await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy.canonical_title, "Dune");
+    let mut blank = film("movie:4243", 10.0, 2);
+    blank.title = " ".repeat(2000);
+    db.upsert_watch_progress(&blank).await.unwrap();
+    let fallback = db
+        .get_work(legacy_work(&db, "movie:4243").await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fallback.canonical_title, "movie:4243");
+    let mut year_only = legacy.clone();
+    year_only.year = Some(2021);
+    assert!(db.update_work(&year_only).await.unwrap());
+    cleanup(&path);
+}

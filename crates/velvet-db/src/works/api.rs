@@ -75,6 +75,7 @@ impl VelvetDb {
     /// `updated_at` are assigned; an empty `sort_title` is derived.
     pub async fn create_work(&self, work: &WorkRecord) -> Result<i64> {
         validate_work(work)?;
+        validate_title_length(&work.canonical_title)?;
         let mut record = work.clone();
         record.sort_title = normalized_sort_title(&record);
         let conn = self.lock_conn().await?;
@@ -98,6 +99,9 @@ impl VelvetDb {
         let Some(stored) = fetch_work(&conn, work.work_id).await? else {
             return Ok(false);
         };
+        if work.canonical_title != stored.canonical_title {
+            validate_title_length(&work.canonical_title)?;
+        }
         let mut record = work.clone();
         // A sort title still derived from the old canonical title follows a
         // rename; a custom one is kept (normalized).
