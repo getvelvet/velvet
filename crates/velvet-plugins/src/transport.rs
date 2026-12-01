@@ -84,6 +84,34 @@ pub trait HttpTransport: Send + Sync + 'static {
             })
         })
     }
+
+    /// Like [`HttpTransport::send`] but never follows a redirect: a 3xx comes
+    /// back as the response, so the caller authorizes (and meters) every hop
+    /// itself. Used for every `velvet:provider@0.2.0` request. The default
+    /// sends normally, which suits transports that never follow redirects
+    /// (test mocks).
+    fn send_no_redirect(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        self.send(req)
+    }
+
+    /// Like [`HttpTransport::send`] but fails with `response exceeds
+    /// {max_bytes} bytes` as soon as the body grows past `max_bytes`, so a
+    /// small-capped request (an addon manifest) never buffers more than its
+    /// cap. The default checks after the transfer.
+    fn send_capped(
+        &self,
+        req: OutboundRequest,
+        max_bytes: usize,
+    ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let sent = self.send(req);
+        Box::pin(async move {
+            let response = sent.await?;
+            if response.body.len() > max_bytes {
+                return Err(format!("response exceeds {max_bytes} bytes"));
+            }
+            Ok(response)
+        })
+    }
 }
 
 /// Production transport: rustls reqwest client with a DNS resolver that
@@ -92,16 +120,22 @@ pub trait HttpTransport: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
+    /// The same client configuration with redirects disabled
+    /// ([`HttpTransport::send_no_redirect`]).
+    no_redirect: reqwest::Client,
 }
 
 impl ReqwestTransport {
     pub fn new() -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(3))
-            .dns_resolver(Arc::new(PublicOnlyResolver))
-            // Never leak the (possibly key-bearing) URL in a Referer header.
-            .referer(false)
+        let builder = || {
+            reqwest::Client::builder()
+                .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(3))
+                .dns_resolver(Arc::new(PublicOnlyResolver))
+                // Never leak the (possibly key-bearing) URL in a Referer header.
+                .referer(false)
+        };
+        let client = builder()
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let allowed = attempt
                     .previous()
@@ -110,7 +144,8 @@ impl ReqwestTransport {
                 if allowed { attempt.follow() } else { attempt.stop() }
             }))
             .build()?;
-        Ok(Self { client })
+        let no_redirect = builder().redirect(reqwest::redirect::Policy::none()).build()?;
+        Ok(Self { client, no_redirect })
     }
 }
 
@@ -124,12 +159,15 @@ impl ReqwestTransport {
     }
 
     pub(crate) fn for_addons_with_lookup(scope: NetworkScope, lookup: Arc<dyn Lookup>) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(3))
-            .dns_resolver(Arc::new(ScopedResolver { scope, lookup }))
-            .no_proxy()
-            .referer(false)
+        let builder = || {
+            reqwest::Client::builder()
+                .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(3))
+                .dns_resolver(Arc::new(ScopedResolver { scope, lookup: lookup.clone() }))
+                .no_proxy()
+                .referer(false)
+        };
+        let client = builder()
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let allowed = attempt
                     .previous()
@@ -138,13 +176,17 @@ impl ReqwestTransport {
                 if allowed { attempt.follow() } else { attempt.stop() }
             }))
             .build()?;
-        Ok(Self { client })
+        let no_redirect = builder().redirect(reqwest::redirect::Policy::none()).build()?;
+        Ok(Self { client, no_redirect })
     }
 }
 
 impl ReqwestTransport {
     fn start(&self, req: OutboundRequest) -> BoxFuture<'static, Result<reqwest::Response, String>> {
-        let client = self.client.clone();
+        Self::start_on(self.client.clone(), req)
+    }
+
+    fn start_on(client: reqwest::Client, req: OutboundRequest) -> BoxFuture<'static, Result<reqwest::Response, String>> {
         Box::pin(async move {
             let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
             let mut builder = client.request(method, req.url).timeout(req.timeout);
@@ -159,6 +201,29 @@ impl ReqwestTransport {
             })
         })
     }
+}
+
+/// Read a response body, failing as soon as it grows past `max_bytes`.
+fn read_capped(
+    started: BoxFuture<'static, Result<reqwest::Response, String>>,
+    max_bytes: usize,
+) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+    Box::pin(async move {
+        let mut resp = started.await?;
+        let status = resp.status().as_u16();
+        let headers = response_headers(&resp);
+        // Size the buffer once from Content-Length (capped) instead of
+        // re-growing it chunk by chunk.
+        let hint = resp.content_length().map_or(0, |n| n.min(max_bytes as u64) as usize);
+        let mut body = Vec::with_capacity(hint);
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+            if body.len() + chunk.len() > max_bytes {
+                return Err(format!("response exceeds {max_bytes} bytes"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(OutboundResponse { status, headers, body })
+    })
 }
 
 fn response_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
@@ -180,23 +245,19 @@ impl HttpTransport for ReqwestTransport {
 
     fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
         // Errors are URL-stripped in `start`: the URL may carry an injected key.
-        let started = self.start(req);
-        Box::pin(async move {
-            let mut resp = started.await?;
-            let status = resp.status().as_u16();
-            let headers = response_headers(&resp);
-            // Size the buffer once from Content-Length (capped) instead of
-            // re-growing it chunk by chunk.
-            let hint = resp.content_length().map_or(0, |n| n.min(MAX_RESPONSE_BYTES as u64) as usize);
-            let mut body = Vec::with_capacity(hint);
-            while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
-                if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                    return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(OutboundResponse { status, headers, body })
-        })
+        read_capped(self.start(req), MAX_RESPONSE_BYTES)
+    }
+
+    fn send_no_redirect(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        read_capped(Self::start_on(self.no_redirect.clone(), req), MAX_RESPONSE_BYTES)
+    }
+
+    fn send_capped(
+        &self,
+        req: OutboundRequest,
+        max_bytes: usize,
+    ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        read_capped(self.start(req), max_bytes.min(MAX_RESPONSE_BYTES))
     }
 }
 

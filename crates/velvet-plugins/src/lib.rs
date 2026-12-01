@@ -19,6 +19,7 @@
 mod addons;
 mod bindings;
 mod policy;
+mod target;
 mod transport;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -50,6 +51,7 @@ pub use addons::{
 };
 use bindings::{catalog, debrid, scraper, wit_http, wit_types};
 pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
+pub use target::{AnimeIds, ScrapeTarget};
 pub use transport::{
     ADDON_POLICY_REFUSAL, HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, OutboundResponse, ReqwestTransport,
 };
@@ -870,16 +872,19 @@ impl PluginHost {
         season: Option<u16>,
         episode: Option<u16>,
     ) -> Vec<StreamCandidate> {
+        self.scrape_all_target(&ScrapeTarget::new(ids, kind, title, year, season, episode)).await
+    }
+
+    /// [`Self::scrape_all`] for a full [`ScrapeTarget`] (anime ids and every
+    /// episode coordinate).
+    pub async fn scrape_all_target(&self, target: &ScrapeTarget) -> Vec<StreamCandidate> {
+        let ids = &target.ids;
         let query = Arc::new(wit_types::ScrapeQuery {
             ids: wit_types::ExternalIds { tmdb: ids.tmdb, imdb: ids.imdb.clone(), trakt: ids.trakt },
-            kind: media_kind_to_wit(kind),
-            title: title.to_string(),
-            year,
-            episode: match (season, episode) {
-                (Some(season), Some(episode)) => Some(wit_types::EpisodeRef { season, episode }),
-                (None, Some(episode)) => Some(wit_types::EpisodeRef { season: 1, episode }),
-                _ => None,
-            },
+            kind: media_kind_to_wit(target.kind),
+            title: target.title.clone(),
+            year: target.year,
+            episode: target.provider_episode().map(|(season, episode)| wit_types::EpisodeRef { season, episode }),
         });
         let builtin: &[Arc<LoadedPlugin>] = if self.builtin_scrapers_enabled() { &self.inner.scrapers } else { &[] };
         let wasm = self.fan_out(builtin, SCRAPE_TIMEOUT, move |plugin, mut store| {
@@ -897,7 +902,7 @@ impl PluginHost {
                 }))
             }
         });
-        let custom = self.scrape_addons(ids.imdb.as_deref(), kind, season, episode);
+        let custom = self.scrape_addons(ids.imdb.as_deref(), target.kind, target.season, target.episode);
         let (mut outcomes, custom) = tokio::join!(wasm, custom);
         outcomes.extend(custom);
         merge_scrape_outcomes(outcomes)

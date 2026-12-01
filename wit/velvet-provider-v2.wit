@@ -352,7 +352,7 @@ interface evidence-provider {
 
     meta: func() -> plugin-meta;
     capabilities: func() -> list<capability>;
-    lookup: func(ids: external-ids, kind: option<media-kind>, page: page-request) -> result<page-result, provider-error>;
+    lookup-work: func(ids: external-ids, kind: option<media-kind>, page: page-request) -> result<page-result, provider-error>;
     search: func(query: string, kind: option<media-kind>, page: page-request) -> result<page-result, provider-error>;
     /// A provider-side named list: `trending`, `popular`, `seasonal:2026:fall`, ...
     /// (`[a-z0-9:_-]{1,64}`, validated by the host).

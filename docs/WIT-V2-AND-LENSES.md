@@ -162,7 +162,7 @@ Foundation 3B adds three things without breaking anything that ships today:
 ### A8. Interfaces (the `.wit` file is normative)
 
 - **`types`.** `external-ids` has the nine Foundation 1 namespaces plus `others: list<other-id>`, with namespaces `[a-z0-9_]{1,32}`, so a new provider never needs an ABI release. `episode-ref` and `plugin-meta` are unchanged.
-- **`evidence-provider`.** Typed evidence comes back in a `page-result`.
+- **`evidence-provider`.** Typed evidence comes back in a `page-result` (`lookup-work`, `search`, `read-lens`, `credits`, `relations`, `changes`; the lookup export is `lookup-work` because a bare `lookup` collides with a local in Wasmtime 51's `bindgen!` output).
   - **Work fields.** `work-assertion` carries:
     - **Identity and titles:** `kind: entity-kind`, `domain`, titles by kind, and `aliases: list<alias-assertion {namespace, kind, id, span, confidence}>`, which covers Foundation 1 spans.
     - **Classification:** spoiler-flagged ranked tags and `status`.
