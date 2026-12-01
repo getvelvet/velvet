@@ -72,6 +72,7 @@ pub(crate) fn apply_tmdb_art(item: &mut MediaItem, art: &TmdbArt) {
     }
     if let Some(backdrop) = &art.backdrop {
         item.backdrop_path = Some(backdrop.clone());
+        item.backdrop_is_composed = false;
         item.landscape_path = Some(art.landscape.clone().unwrap_or_else(|| backdrop.clone()));
     } else if let Some(landscape) = &art.landscape {
         item.landscape_path = Some(landscape.clone());
@@ -184,8 +185,8 @@ pub(crate) async fn streaming_episodes(state: &BrainState, anilist_id: u64) -> V
     // One fetch per work: concurrent detail/units opens share the leader's result.
     let _guard = match crate::anime::enter_single_flight(state, &key) {
         crate::anime::SingleFlight::Leader(guard) => guard,
-        crate::anime::SingleFlight::Follower(notify) => {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(6), notify.notified()).await;
+        crate::anime::SingleFlight::Follower(waiter) => {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(6), waiter).await;
             return match state.db.kv_get(&key).await.ok().flatten() {
                 Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
                 None => stale(),
@@ -392,16 +393,30 @@ pub(crate) async fn unify_anime_cards(state: &BrainState, items: &mut [MediaItem
         && let Ok(found) = state.db.native_work_ids_for_media(&ids).await
     {
         for item in items.iter_mut().filter(|i| i.work_id.is_none()) {
-            let Some(&wid) = found.get(&item.id) else { continue };
-            if let Some(tmdb) = velvet_db::parse_tmdb_media_id(&item.id)
-                && !crate::anime_crosswalk::legacy_progress_covered(state, tmdb).await
-            {
-                continue;
+            if let Some(&wid) = found.get(&item.id) {
+                item.work_id = Some(wid);
             }
-            item.work_id = Some(wid);
         }
     }
+    clear_uncovered_legacy_work_ids(state, items).await;
     latinize_anime_titles(state, items, bg).await;
+}
+
+/// A legacy TMDb anime card keeps opening the legacy TMDb view while its
+/// newest bookmark is one no crosswalk span covers — including a card whose
+/// `work_id` was cached earlier (catalog row, stored rail) before that
+/// bookmark existed. Clears such a `work_id` back to `None`.
+pub(crate) async fn clear_uncovered_legacy_work_ids(state: &BrainState, items: &mut [MediaItem]) {
+    for item in items.iter_mut() {
+        if item.work_id.is_none() || item.kind == MediaKind::Movie || !is_anime_card(item) {
+            continue;
+        }
+        if let Some(tmdb) = velvet_db::parse_tmdb_media_id(&item.id)
+            && !crate::anime_crosswalk::legacy_progress_covered(state, tmdb).await
+        {
+            item.work_id = None;
+        }
+    }
 }
 
 /// One anime, one card: a legacy `anime:<tmdb>` card and a native `al:` /
@@ -617,10 +632,11 @@ mod tests {
             "genres": [], "poster_path": "https://s4.anilist.co/cover.jpg", "landscape_path": "https://s4.anilist.co/banner.jpg",
             "backdrop_path": "https://s4.anilist.co/banner.jpg", "clearlogo_path": null, "trailer_youtube_key": null,
             "palette": {"focus_rgb": [1, 2, 3], "ambient_rgb": [1, 2, 3], "on_focus_rgb": [1, 2, 3]},
-            "progress": null, "poster_has_title": false
+            "progress": null, "poster_has_title": false, "backdrop_is_composed": true
         }))
         .unwrap();
         assert!(!item.poster_has_title);
+        assert!(item.backdrop_is_composed);
         apply_tmdb_art(
             &mut item,
             &TmdbArt {
@@ -632,13 +648,33 @@ mod tests {
             },
         );
         assert!(item.poster_has_title);
+        assert!(!item.backdrop_is_composed, "a TMDb 16:9 backdrop is never composed");
         assert_eq!(item.poster_path.as_deref(), Some("/api/v1/artwork/poster/p.webp"));
         assert_eq!(item.backdrop_path.as_deref(), Some("/api/v1/artwork/backdrop/b.webp"));
         assert_eq!(item.landscape_path.as_deref(), Some("/api/v1/artwork/backdrop/b.webp"));
         assert_eq!(item.clearlogo_path.as_deref(), Some("/api/v1/artwork/clearlogo/l.webp"));
-        // Serialized textless flag round-trips; `true` is omitted from JSON.
+        // Serialized flags round-trip; defaults are omitted from JSON.
         let json = serde_json::to_value(&item).unwrap();
         assert!(json.get("poster_has_title").is_none());
+        assert!(json.get("backdrop_is_composed").is_none());
+
+        // TMDb landscape only (no TMDb backdrop): the AniList backdrop stays composed.
+        let mut banner_only: MediaItem = serde_json::from_value(serde_json::json!({
+            "id": "al:1", "ids": {"tmdb": null, "imdb": null, "trakt": null}, "kind": "anime",
+            "title": "X", "year": null, "premiered": null, "overview": "", "rating": null,
+            "mdblist_score": null, "runtime_mins": null, "certification": null, "director": null,
+            "genres": [], "poster_path": null, "landscape_path": null,
+            "backdrop_path": "https://s4.anilist.co/banner.jpg", "clearlogo_path": null, "trailer_youtube_key": null,
+            "palette": {"focus_rgb": [1, 2, 3], "ambient_rgb": [1, 2, 3], "on_focus_rgb": [1, 2, 3]},
+            "progress": null, "backdrop_is_composed": true
+        }))
+        .unwrap();
+        apply_tmdb_art(
+            &mut banner_only,
+            &TmdbArt { landscape: Some("/api/v1/artwork/landscape/l.webp".into()), ..Default::default() },
+        );
+        assert!(banner_only.backdrop_is_composed);
+        assert_eq!(serde_json::to_value(&banner_only).unwrap()["backdrop_is_composed"], serde_json::json!(true));
     }
 
     #[test]

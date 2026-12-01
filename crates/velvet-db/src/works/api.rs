@@ -1501,6 +1501,20 @@ impl VelvetDb {
         work_id: i64,
         policy: NextUnitPolicy,
     ) -> Result<Option<NextUnit>> {
+        self.next_unwatched_unit_with(viewer_id, work_id, policy, &HashMap::new())
+            .await
+    }
+
+    /// [`Self::next_unwatched_unit`] with `extra` receipts merged in per work
+    /// (e.g. legacy TMDb progress mapped onto spine units), so units watched
+    /// elsewhere are never offered again.
+    pub async fn next_unwatched_unit_with(
+        &self,
+        viewer_id: &str,
+        work_id: i64,
+        policy: NextUnitPolicy,
+        extra: &HashMap<i64, Vec<WatchReceipt>>,
+    ) -> Result<Option<NextUnit>> {
         let conn = self.lock_conn().await?;
         let spine = franchise_spine_conn(&conn, work_id).await?;
         let works: Vec<WorkRecord> = spine
@@ -1532,6 +1546,11 @@ impl VelvetDb {
             }
         }
         drop(conn);
+        for (wid, more) in extra {
+            if domains.contains_key(wid) {
+                receipts.entry(*wid).or_default().extend(more.iter().cloned());
+            }
+        }
         for list in receipts.values_mut() {
             list.sort_by_key(|r| std::cmp::Reverse(r.last_played));
         }

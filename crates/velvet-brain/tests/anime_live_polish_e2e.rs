@@ -427,3 +427,190 @@ async fn anilist_discovered_works_link_to_tmdb_and_partial_cour_resume_wins() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const HASH_PACK: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+/// Torrentio finds one 38-episode pack for `tt22248376:1:30`; Premiumize
+/// reports it cached and serves its files `Frieren.S01E01..S01E38`.
+#[derive(Clone)]
+struct PackTransport;
+
+impl HttpTransport for PackTransport {
+    fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        Box::pin(async move {
+            let host = req.url.host_str().unwrap_or_default().to_string();
+            let path = req.url.path().to_string();
+            let json_resp = |body: Value| OutboundResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::to_vec(&body).unwrap(),
+            };
+            if host.contains("torrentio") {
+                let streams = if path.contains("tt22248376:1:30") {
+                    json!([{
+                        "name": "Torrentio\n1080p",
+                        "title": "Frieren.S01.1080p.WEB-DL.AAC.2.0.H.264\n👤 120 💾 38.0 GB ⚙️ Pack",
+                        "infoHash": HASH_PACK,
+                        "fileIdx": 29,
+                        "behaviorHints": { "filename": "Frieren.S01E30.1080p.WEB-DL.mkv" }
+                    }])
+                } else {
+                    json!([])
+                };
+                return Ok(json_resp(json!({ "streams": streams })));
+            }
+            if host == "www.premiumize.me" && path == "/api/cache/check" {
+                let count = req.url.query_pairs().filter(|(k, _)| k == "items[]").count().max(1);
+                return Ok(json_resp(json!({ "status": "success", "response": vec![true; count] })));
+            }
+            if host == "www.premiumize.me" && path == "/api/transfer/directdl" {
+                let content: Vec<Value> = (1..=38)
+                    .map(|n| json!({
+                        "path": format!("Frieren.S01/Frieren.S01E{n:02}.1080p.WEB-DL.mkv"),
+                        "size": 1_000_000_000u64 + n,
+                        "link": format!("https://cdn.example.com/frieren-s01e{n:02}.mkv"),
+                    }))
+                    .collect();
+                return Ok(json_resp(json!({ "status": "success", "content": content })));
+            }
+            Ok(OutboundResponse { status: 404, headers: vec![], body: b"{}".to_vec() })
+        })
+    }
+}
+
+#[tokio::test]
+async fn native_cour_plays_pick_the_show_numbered_file_from_imdb_packs() {
+    use velvet_proto::AliasSpan;
+    use velvet_proto::works::{EdgeKind, EntityAlias, EntityEdge, EntityKind, WorkDomain, WorkRecord};
+    use velvet_proto::{StreamResolveRequest, StreamResolveResponse};
+    let dir = std::env::temp_dir().join(format!("velvet-anime-pack-{}", uuid::Uuid::new_v4()));
+    let plugins_dir = dir.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    for name in ["torrentio", "premiumize"] {
+        if !copy_component(&plugins_dir, name) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+    }
+    let config = BrainConfig {
+        data_dir: dir.clone(),
+        plugins_dir,
+        secrets_path: dir.join("secrets.toml"),
+        enable_mdns: Some(false),
+        require_auth: false,
+        segments_online: false,
+        prewarm_artwork: false,
+        ..Default::default()
+    };
+    let secrets = SecretConfig { premiumize_api_key: Some("pm-secret-test-key-123456".into()), ..Default::default() };
+    let state = Arc::new(BrainState::new_with_plugin_transport(config, secrets, Arc::new(PackTransport)).await.unwrap());
+
+    // Frieren: two cours crosswalk-linked to TMDb 209867's flat 38-episode season.
+    let mut c1 = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Frieren: Beyond Journey's End");
+    c1.episode_count = Some(28);
+    let mut c2 = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Frieren: Beyond Journey's End Season 2");
+    c2.episode_count = Some(10);
+    let cour1 = state.db.create_work(&c1).await.unwrap();
+    let cour2 = state.db.create_work(&c2).await.unwrap();
+    state.db.upsert_alias(&EntityAlias::new("anilist", "anime", "154587", cour1)).await.unwrap();
+    state.db.upsert_alias(&EntityAlias::new("anilist", "anime", "182255", cour2)).await.unwrap();
+    state.db.upsert_edge(&EntityEdge::between_works(cour2, EdgeKind::SequelTo, cour1)).await.unwrap();
+    for (wid, start, end) in [(cour1, 1, 28), (cour2, 29, 38)] {
+        let mut a = EntityAlias::new("tmdb", "tv", "209867", wid);
+        a.provenance = "crosswalk".into();
+        a.span = Some(AliasSpan { season: Some(1), ep_start: Some(start), ep_end: Some(end), work_ep_start: Some(1) });
+        state.db.upsert_alias(&a).await.unwrap();
+    }
+    let mut show = catalog_item("anime:209867", "Frieren: Beyond Journey's End", Some(209_867), Some(2023));
+    show.ids.imdb = Some("tt22248376".into());
+    state.db.upsert_catalog_item(&show).await.unwrap();
+    // Cinemeta agrees with TMDb (no remap); cached so the test never leaves the machine.
+    let cinemeta: Vec<Value> = (1..=38).map(|e| json!({ "s": 1, "e": e })).collect();
+    state.db.kv_set("cinemeta:series:tt22248376", &serde_json::to_string(&cinemeta).unwrap()).await.unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = state.clone();
+    tokio::spawn(async move {
+        let _ = velvet_brain::http::serve(listener, served).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Cour 2 episode 2 natively: Torrentio is asked for TMDb/IMDb S01E30.
+    let resolved: StreamResolveResponse = client
+        .post(format!("{base}/api/v1/streams/resolve"))
+        .json(&StreamResolveRequest {
+            media_id: "al:182255".into(),
+            ids: ExternalIds::default(),
+            kind: MediaKind::Anime,
+            title: "Frieren: Beyond Journey's End Season 2".into(),
+            year: Some(2026),
+            season: Some(1),
+            episode: Some(2),
+            device_id: None,
+            preferred_audio_lang: None,
+            preferred_subtitle_lang: None,
+            original_language: Some("ja".into()),
+            work_id: Some(cour2),
+            unit: Some(2),
+            audio_mode: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pick = resolved.candidates.iter().find(|c| c.info_hash.as_deref() == Some(HASH_PACK)).expect("the pack was found at S01E30");
+
+    // Playing it selects S01E30 from the pack, never S01E02.
+    let play: Value = client
+        .post(format!("{base}/api/v1/streams/play"))
+        .json(&json!({
+            "stream_id": pick.id,
+            "info_hash": HASH_PACK,
+            "file_idx": pick.file_idx,
+            "debrid_provider": "premiumize",
+            "media_id": "al:182255",
+            "season": 1,
+            "episode": 2,
+            "unit": 2,
+            "candidate": pick,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(play["direct_url"], "https://cdn.example.com/frieren-s01e30.mkv", "{play}");
+
+    // A hash with no recorded numbering for this unit (another cour, or a play after a
+    // restart) tries the cour-local file first: cour 1 episode 2 is S01E02 either way.
+    let cour1_play: Value = client
+        .post(format!("{base}/api/v1/streams/play"))
+        .json(&json!({
+            "info_hash": HASH_PACK,
+            "debrid_provider": "premiumize",
+            "media_id": "al:154587",
+            "season": 1,
+            "episode": 2,
+            "unit": 2,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cour1_play["direct_url"], "https://cdn.example.com/frieren-s01e02.mkv");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

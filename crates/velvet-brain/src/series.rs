@@ -1976,6 +1976,7 @@ mod tests {
             work_id: None,
             airing: None,
             poster_has_title: true,
+            backdrop_is_composed: false,
         };
         let page = CachedFeedPage {
             has_more: true,
@@ -2030,6 +2031,7 @@ mod tests {
             work_id: None,
             airing: None,
             poster_has_title: true,
+            backdrop_is_composed: false,
         };
         let out = dedupe_by_id(vec![make("movie:1"), make("movie:2"), make("movie:1")]);
         let ids: Vec<&str> = out.iter().map(|i| i.id.as_str()).collect();
@@ -2076,6 +2078,7 @@ mod tests {
                 work_id: None,
                 airing: None,
                 poster_has_title: true,
+                backdrop_is_composed: false,
             }],
         };
         state

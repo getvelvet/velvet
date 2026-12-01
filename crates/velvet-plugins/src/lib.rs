@@ -2762,6 +2762,7 @@ fn media_item_from_wit(item: wit_types::CatalogItem) -> MediaItem {
         work_id: None,
         airing: None,
         poster_has_title: true,
+        backdrop_is_composed: false,
     }
 }
 

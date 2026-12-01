@@ -222,6 +222,7 @@ fn demo_item(seed: &DemoSeed, artwork: &DemoArtworkSet) -> MediaItem {
         work_id: None,
         airing: None,
         poster_has_title: true,
+        backdrop_is_composed: false,
     }
 }
 

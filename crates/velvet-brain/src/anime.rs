@@ -8,6 +8,7 @@
 //!   with unaired-episode clamping and Latin-safe TV display titles.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -115,18 +116,28 @@ impl Drop for SingleFlightGuard {
 
 pub(crate) enum SingleFlight {
     Leader(SingleFlightGuard),
-    Follower(Arc<Notify>),
+    /// Already registered with the leader's `Notify` (under the map lock), so
+    /// the leader's `notify_waiters()` can never slip past it.
+    Follower(Pin<Box<tokio::sync::futures::OwnedNotified>>),
 }
 
 pub(crate) fn enter_single_flight(state: &BrainState, key: &str) -> SingleFlight {
-    let mut map = state.single_flight.lock().unwrap_or_else(|e| e.into_inner());
+    enter_single_flight_in(&state.single_flight, key)
+}
+
+fn enter_single_flight_in(shared: &Arc<SingleFlightMap>, key: &str) -> SingleFlight {
+    let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(notify) = map.get(key) {
-        return SingleFlight::Follower(notify.clone());
+        // Registered while the map lock is held: the leader removes its key
+        // under this lock before `notify_waiters()`, so the wake can't be missed.
+        let mut waiter = Box::pin(notify.clone().notified_owned());
+        waiter.as_mut().enable();
+        return SingleFlight::Follower(waiter);
     }
     let notify = Arc::new(Notify::new());
     map.insert(key.to_string(), notify.clone());
     SingleFlight::Leader(SingleFlightGuard {
-        map: state.single_flight.clone(),
+        map: shared.clone(),
         key: key.to_string(),
         notify,
     })
@@ -323,8 +334,8 @@ async fn import_anilist_lens_inner(
     }
     let _guard = match enter_single_flight(state, &stamp_key) {
         SingleFlight::Leader(g) => g,
-        SingleFlight::Follower(notify) => {
-            let _ = tokio::time::timeout(Duration::from_secs(8), notify.notified()).await;
+        SingleFlight::Follower(waiter) => {
+            let _ = tokio::time::timeout(Duration::from_secs(8), waiter).await;
             return (0, true);
         }
     };
@@ -420,8 +431,8 @@ pub async fn hydrate_anilist_work(state: &BrainState, anilist_id: u64) -> Option
     }
     let _guard = match enter_single_flight(state, &stamp_key) {
         SingleFlight::Leader(g) => g,
-        SingleFlight::Follower(notify) => {
-            let _ = tokio::time::timeout(Duration::from_secs(8), notify.notified()).await;
+        SingleFlight::Follower(waiter) => {
+            let _ = tokio::time::timeout(Duration::from_secs(8), waiter).await;
             return match state
                 .db
                 .resolve_work("anilist", "anime", &anilist_id.to_string(), None)
@@ -972,6 +983,8 @@ pub(crate) async fn work_to_media_item(state: &BrainState, work: &WorkRecord, me
         }),
         // Raw AniList `coverImage` key art is usually textless.
         poster_has_title: work.poster_url.is_none(),
+        // A raw AniList banner / cover becomes a composed 16:9 backdrop.
+        backdrop_is_composed: work.backdrop_url.is_some() || work.poster_url.is_some(),
     }
 }
 
@@ -1070,6 +1083,8 @@ async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaI
         airing,
         // Raw AniList `coverImage` key art is usually textless.
         poster_has_title: item.poster_url.is_none(),
+        // A raw AniList banner / cover becomes a composed 16:9 backdrop.
+        backdrop_is_composed: item.backdrop_url.is_some() || item.poster_url.is_some(),
     };
     let mut warm = LensWarm::default();
     match ext.tmdb_link {
@@ -1454,26 +1469,65 @@ fn strip_franchise_prefix<'a>(root: &str, title: &'a str) -> Option<&'a str> {
     }
 }
 
+/// A stripped title remainder made presentable: leading separators and
+/// opening brackets go (`: `, ` -`, `(`, `[`), then unbalanced closing
+/// brackets and trailing separators (`)`, `]`, `-`, `~`): `(2011)` → `2011`,
+/// `[Unlimited Blade Works]` → `Unlimited Blade Works`, `-Ultra Romantic-` →
+/// `Ultra Romantic`. Balanced pairs inside stay (`Season 2 (Part 2)`).
+fn tidy_remainder(raw: &str) -> String {
+    let mut out = raw.trim_start_matches(|c: char| !c.is_alphanumeric()).trim_end().to_string();
+    while let Some(last) = out.chars().last() {
+        let unbalanced = |open: char, close: char| out.matches(open).count() < out.matches(close).count();
+        let drop = match last {
+            ')' => unbalanced('(', ')'),
+            ']' => unbalanced('[', ']'),
+            '}' => unbalanced('{', '}'),
+            '-' | '~' | '\u{2013}' | '\u{2014}' | ':' | '/' | ',' | '\u{30FB}' => true,
+            c => c.is_whitespace(),
+        };
+        if !drop {
+            break;
+        }
+        out.pop();
+    }
+    out
+}
+
+/// A bare release year (`2011`): a qualifier, never a part name.
+fn is_year(rest: &str) -> bool {
+    rest.len() == 4 && rest.parse::<u16>().is_ok_and(|y| (1900..=2100).contains(&y))
+}
+
 /// Season-rail labels for a Franchise Spine: the shared franchise prefix is
 /// stripped so every part reads distinctly (`Season 1`, `Season 2`,
-/// `The Final Season Part 2`, `Movie: The Last Attack`). Entries that don't
-/// share the root's title keep their full title (`None`). A single-entry
-/// spine needs no labels.
+/// `The Final Season Part 2`, `Movie: The Last Attack`). `None` keeps the
+/// full title:
+///
+/// - entries that don't share the root's title;
+/// - a non-root entry whose remainder is only punctuation (`Kaguya-sama: Love
+///   Is War?`, `K-ON!!`, `Gintama'`, `Gintama°`): only the root is `Season 1`;
+/// - a film whose remainder is a number (`Jujutsu Kaisen 0`, never
+///   `Season 0`), and any bare year (`Hunter x Hunter (2011)`);
+/// - labels that would collide with another entry's.
+///
+/// A single-entry spine needs no labels.
 fn spine_labels(entries: &[(&str, EntityKind)]) -> Vec<Option<String>> {
     if entries.len() < 2 {
         return vec![None; entries.len()];
     }
-    let Some(root) = entries.iter().find(|(_, k)| is_main_cour(*k)).or(entries.first()).map(|(t, _)| *t) else {
-        return vec![None; entries.len()];
-    };
-    entries
+    let root_idx = entries.iter().position(|(_, k)| is_main_cour(*k)).unwrap_or(0);
+    let root = entries[root_idx].0;
+    let mut labels: Vec<Option<String>> = entries
         .iter()
-        .map(|(title, kind)| {
-            let rest = strip_franchise_prefix(root, title)?
-                .trim_start_matches(|c: char| !c.is_alphanumeric())
-                .trim_end();
+        .enumerate()
+        .map(|(i, (title, kind))| {
+            let rest = tidy_remainder(strip_franchise_prefix(root, title)?);
             let movie = *kind == EntityKind::Movie;
+            let numeric = !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
             if rest.is_empty() {
+                if i != root_idx {
+                    return None;
+                }
                 return if movie {
                     Some("Movie".to_string())
                 } else if is_main_cour(*kind) {
@@ -1482,15 +1536,40 @@ fn spine_labels(entries: &[(&str, EntityKind)]) -> Vec<Option<String>> {
                     None
                 };
             }
-            Some(if rest.chars().all(|c| c.is_ascii_digit()) {
-                format!("Season {rest}")
-            } else if movie {
-                format!("Movie: {rest}")
-            } else {
-                rest.to_string()
-            })
+            if numeric && (movie || is_year(&rest)) {
+                return None;
+            }
+            if movie {
+                let lower = rest.to_lowercase();
+                let names_itself = ["movie", "the movie", "film", "the film", "gekijouban"]
+                    .iter()
+                    .any(|p| lower == *p || lower.starts_with(&format!("{p} ")) || lower.starts_with(&format!("{p}:")));
+                return Some(if names_itself { rest } else { format!("Movie: {rest}") });
+            }
+            if numeric {
+                // `Season 2`; never `Season 0` or a zero-padded oddity.
+                return rest
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| (1..=99).contains(n) && !rest.starts_with('0'))
+                    .map(|n| format!("Season {n}"));
+            }
+            if is_year(&rest) {
+                return None;
+            }
+            Some(rest)
         })
-        .collect()
+        .collect();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for label in labels.iter().flatten() {
+        *seen.entry(label.to_lowercase()).or_default() += 1;
+    }
+    for label in &mut labels {
+        if label.as_ref().is_some_and(|l| seen[&l.to_lowercase()] > 1) {
+            *label = None;
+        }
+    }
+    labels
 }
 
 /// Per-unit watch state merged from native receipts and legacy overlay rows.
@@ -1817,21 +1896,22 @@ pub async fn fetch_work_detail(
     } else {
         legacy_frontier(&spine_raw.entries, &overlay, newest_native, &optional_ids)
     };
+    // 3. Native receipts with mapped legacy watches merged in: an episode
+    //    already watched under the TMDb id is never offered again.
     let native_next = if resume_next.is_some() || legacy_next.is_some() {
         None
     } else {
+        let legacy_watched = velvet_db::overlay_watched_receipts(&overlay);
         state
             .db
-            .next_unwatched_unit(HOUSEHOLD_VIEWER, work_id, NextUnitPolicy::Frontier)
+            .next_unwatched_unit_with(HOUSEHOLD_VIEWER, work_id, NextUnitPolicy::Frontier, &legacy_watched)
             .await?
     };
     let next_up = match resume_next.or(legacy_next).or(native_next) {
         Some(nu) => {
             let sched = schedule_by_work.get(&nu.work.work_id);
             let unit_num = nu.unit.unwrap_or(1);
-            let aired_cap = max_aired_episode(&nu.work, sched);
-            let is_aired = nu.work.status != Some(WorkStatus::Upcoming)
-                && aired_cap.is_none_or(|cap| unit_num <= cap);
+            let is_aired = velvet_db::unit_has_aired(&nu.work, sched.and_then(|s| s.next_episode), unit_num);
             if is_aired && !optional_ids.contains(&nu.work.work_id) {
                 let target_title = title_by_work
                     .get(&nu.work.work_id)
@@ -1956,6 +2036,8 @@ pub async fn fetch_work_detail(
             season_year: sched.and_then(|s| s.season_year),
         }),
         poster_has_title: work.poster_url.is_none(),
+        // A raw AniList banner / cover becomes a composed 16:9 backdrop.
+        backdrop_is_composed: work.backdrop_url.is_some() || work.poster_url.is_some(),
     };
     // Detail open: hydrate linked TMDb art (16:9 backdrop, clearlogo, titled poster).
     let art_tmdb = match tmdb_id {
@@ -2112,6 +2194,110 @@ mod tests {
         assert_eq!(distinct.len(), frieren.len());
         assert!(aot.iter().flatten().all(|l| l.chars().count() <= 24));
         assert_eq!(spine_labels(&[("Solo", EntityKind::Cour)]), [None]);
+    }
+
+    #[track_caller]
+    fn assert_labels(entries: &[(&str, EntityKind)], want: &[Option<&str>]) {
+        let got = spine_labels(entries);
+        assert_eq!(got.iter().map(Option::as_deref).collect::<Vec<_>>(), want, "{entries:?}");
+    }
+
+    #[test]
+    fn only_the_root_is_season_one_and_punctuation_sequels_keep_full_titles() {
+        assert_labels(
+            &[
+                ("Kaguya-sama: Love Is War", EntityKind::Cour),
+                ("Kaguya-sama: Love Is War?", EntityKind::Cour),
+                ("Kaguya-sama: Love Is War -Ultra Romantic-", EntityKind::Cour),
+                ("Kaguya-sama: Love Is War -The First Kiss That Never Ends-", EntityKind::Movie),
+            ],
+            &[Some("Season 1"), None, Some("Ultra Romantic"), Some("Movie: The First Kiss That Never Ends")],
+        );
+        assert_labels(
+            &[("K-ON!", EntityKind::Cour), ("K-ON!!", EntityKind::Cour), ("K-ON! Movie", EntityKind::Movie)],
+            &[Some("Season 1"), None, Some("Movie")],
+        );
+        assert_labels(
+            &[
+                ("Gintama", EntityKind::Series),
+                ("Gintama'", EntityKind::Series),
+                ("Gintama': Enchousen", EntityKind::Series),
+                ("Gintama\u{b0}", EntityKind::Series),
+                ("Gintama.", EntityKind::Series),
+                ("Gintama: The Movie", EntityKind::Movie),
+            ],
+            &[Some("Season 1"), None, Some("Enchousen"), None, None, Some("The Movie")],
+        );
+    }
+
+    #[test]
+    fn bracketed_qualifiers_years_and_numbered_films_read_cleanly() {
+        // A release year is a qualifier, never `Season 2011` or `2011)`.
+        assert_labels(
+            &[("Hunter x Hunter", EntityKind::Series), ("Hunter x Hunter (2011)", EntityKind::Series)],
+            &[Some("Season 1"), None],
+        );
+        assert_labels(
+            &[
+                ("Fate/stay night", EntityKind::Series),
+                ("Fate/stay night [Unlimited Blade Works]", EntityKind::Movie),
+                ("Fate/stay night: Unlimited Blade Works", EntityKind::Cour),
+                ("Fate/stay night: Unlimited Blade Works 2nd Season", EntityKind::Cour),
+            ],
+            &[
+                Some("Season 1"),
+                Some("Movie: Unlimited Blade Works"),
+                Some("Unlimited Blade Works"),
+                Some("Unlimited Blade Works 2nd Season"),
+            ],
+        );
+        // Jujutsu Kaisen 0 is never `Season 0`.
+        assert_labels(
+            &[
+                ("Jujutsu Kaisen", EntityKind::Cour),
+                ("Jujutsu Kaisen 0", EntityKind::Movie),
+                ("Jujutsu Kaisen Season 2", EntityKind::Cour),
+            ],
+            &[Some("Season 1"), None, Some("Season 2")],
+        );
+        assert_labels(
+            &[
+                ("Frieren: Beyond Journey's End", EntityKind::Cour),
+                ("Frieren: Beyond Journey\u{2019}s End Season 2", EntityKind::Cour),
+                ("Frieren: Beyond Journey's End (Part 2)", EntityKind::Ova),
+            ],
+            &[Some("Season 1"), Some("Season 2"), Some("Part 2")],
+        );
+        assert_labels(&[("Show", EntityKind::Cour), ("Show 0", EntityKind::Cour)], &[Some("Season 1"), None]);
+    }
+
+    #[test]
+    fn colliding_labels_fall_back_to_full_titles() {
+        assert_labels(
+            &[("Show", EntityKind::Cour), ("Show: Part 2", EntityKind::Cour), ("Show (Part 2)", EntityKind::Ova)],
+            &[Some("Season 1"), None, None],
+        );
+        // A second `Season 1` makes both read their full titles.
+        assert_labels(&[("Show", EntityKind::Cour), ("Show 1", EntityKind::Cour)], &[None, None]);
+    }
+
+    #[tokio::test]
+    async fn single_flight_followers_wake_when_the_leader_finishes_before_they_poll() {
+        let shared: Arc<SingleFlightMap> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let SingleFlight::Leader(guard) = enter_single_flight_in(&shared, "k") else {
+            panic!("first entrant leads");
+        };
+        let SingleFlight::Follower(waiter) = enter_single_flight_in(&shared, "k") else {
+            panic!("second entrant follows");
+        };
+        // The leader finishes before the follower ever awaits: the wake must
+        // still land (no 8 s timeout).
+        drop(guard);
+        tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("follower registered before the leader's notify_waiters()");
+        assert!(shared.lock().unwrap().is_empty());
+        assert!(matches!(enter_single_flight_in(&shared, "k"), SingleFlight::Leader(_)));
     }
 
     #[test]

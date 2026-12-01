@@ -5231,6 +5231,29 @@ test "poster_has_title defaults to true and only an explicit false asks for a ti
     try std.testing.expect(!copy.poster_has_title);
 }
 
+test "detail stage prefers landscape framing only for composed AniList backdrops" {
+    const alloc = std.testing.allocator;
+    var page = try json_parse.parseFeedPage(alloc,
+        \\{"feed":"lens:season:2026:summer","title":"Summer 2026","section":"anime","page":1,"has_more":false,"items":[
+        \\ {"id":"al:2","kind":"anime","title":"Banner","overview":"","backdrop_path":"/api/v1/artwork/backdrop/raw.webp","landscape_path":"/api/v1/artwork/landscape/framed.webp","backdrop_is_composed":true},
+        \\ {"id":"al:3","kind":"anime","title":"TMDb art","overview":"","backdrop_path":"/api/v1/artwork/backdrop/tmdb.webp","landscape_path":"/api/v1/artwork/landscape/tmdb.webp"},
+        \\ {"id":"series:9","kind":"series","title":"Series","overview":"","backdrop_path":"/api/v1/artwork/backdrop/s.webp","landscape_path":"/api/v1/artwork/landscape/s.webp"},
+        \\ {"id":"al:4","kind":"anime","title":"Composed, no landscape","overview":"","backdrop_path":"/api/v1/artwork/backdrop/only.webp","backdrop_is_composed":true}
+        \\]}
+    );
+    defer page.deinit(alloc);
+    const items = page.items;
+    try std.testing.expectEqualStrings("/api/v1/artwork/landscape/framed.webp", items[0].stageArtKey());
+    // Anime with TMDb art (not composed) keeps the sharper backdrop, like any series.
+    try std.testing.expect(!items[1].backdrop_is_composed);
+    try std.testing.expectEqualStrings("/api/v1/artwork/backdrop/tmdb.webp", items[1].stageArtKey());
+    try std.testing.expectEqualStrings("/api/v1/artwork/backdrop/s.webp", items[2].stageArtKey());
+    try std.testing.expectEqualStrings("/api/v1/artwork/backdrop/only.webp", items[3].stageArtKey());
+    var copy = try items[0].clone(alloc);
+    defer copy.deinit(alloc);
+    try std.testing.expect(copy.backdrop_is_composed);
+}
+
 fn animeFeedJson(alloc: std.mem.Allocator, feed: []const u8, n: usize) ![]u8 {
     var list = std.ArrayList(u8).init(alloc);
     errdefer list.deinit();

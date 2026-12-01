@@ -1200,8 +1200,23 @@ async fn play_stream(
     } else {
         request.season
     };
+    // Native cours linked to a TMDb show: a torrent's files follow either the
+    // show's numbering (found by an IMDb/TMDb-numbered scraper, e.g. Frieren
+    // cour 2 E2 = S01E30 in a S01E01..S01E38 pack) or the cour's own (a SeaDex
+    // or Nyaa find). The resolve recorded which; try that first, then the other.
+    let native_plan: Vec<FileCoords> = match (request.media_id.as_deref(), req_episode) {
+        (Some(media_id), Some(unit)) if is_native_media => {
+            let local = (Some(1u16), Some(unit));
+            let show = match state.preflight.native_numbering(media_id, unit, &info_hash) {
+                Some(n) => Some(((Some(n.season), Some(n.episode)), n.show_first)),
+                None => state.native_show_coords(media_id, unit).await.map(|(s, e)| ((Some(s), Some(e)), false)),
+            };
+            native_file_plan(local, show)
+        }
+        _ => Vec::new(),
+    };
     let mapped = match (request.media_id.as_deref(), req_season, req_episode) {
-        // Native `al:` / `work:` episodes are already cour-relative.
+        // Native `al:` / `work:` episodes follow `native_plan` instead.
         _ if is_native_media => None,
         // Found by the TMDb-numbered retry: its files follow TMDb's numbering.
         (Some(media_id), Some(s), Some(e)) if state.preflight.is_tmdb_numbered(media_id, s, e, &info_hash) => None,
@@ -1211,9 +1226,10 @@ async fn play_stream(
         }
         _ => None,
     };
-    let (play_season, play_episode) = match mapped {
-        Some(m) => (Some(m.season), Some(m.episode)),
-        None => (req_season, req_episode),
+    let (play_season, play_episode) = match (mapped, native_plan.first()) {
+        (Some(m), _) => (Some(m.season), Some(m.episode)),
+        (None, Some(&first)) => first,
+        (None, None) => (req_season, req_episode),
     };
 
     // Identical plays (a double press, an automatic retry) share one resolve.
@@ -1256,6 +1272,11 @@ async fn play_stream(
             .await;
         }
     }
+    if let (Err(err), Some(&(season, episode))) = (&result, native_plan.get(1))
+        && err.contains("no file matches")
+    {
+        result = resolve_debrid_budgeted(&state, debrid.as_deref(), &info_hash, file_idx, season, episode).await;
+    }
     let playback: ResolvedPlayback = result.map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
     let playback_id = after_debrid_play(
         &state,
@@ -1276,6 +1297,20 @@ async fn play_stream(
         "headers": playback.headers,
         "playback_id": playback_id,
     })))
+}
+
+/// `(season, episode)` handed to debrid file selection.
+type FileCoords = (Option<u16>, Option<u16>);
+
+/// Debrid file-selection order for a native cour unit: the cour-local
+/// `S01E<unit>` and, when the work is linked to a TMDb show, that show's
+/// coordinates (`show.1`: the torrent was found at them) — show first then.
+fn native_file_plan(local: FileCoords, show: Option<(FileCoords, bool)>) -> Vec<FileCoords> {
+    match show {
+        Some((coords, true)) if coords != local => vec![coords, local],
+        Some((coords, false)) if coords != local => vec![local, coords],
+        _ => vec![local],
+    }
 }
 
 /// Byte-truth bookkeeping after a successful debrid play (cache truth is

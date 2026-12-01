@@ -2918,14 +2918,10 @@ pub const VelvetUi = struct {
             });
             close();
         } else {
-            // Anime hero backdrops are composed for the left-text hero window (top-pinned
+            // Composed AniList backdrops are framed for the left-text hero window (top-pinned
             // banners, right-flush covers), so the centered 16:9 stage takes their centered
-            // landscape framing; everything else keeps the sharper 1280px backdrop.
-            const prefer_landscape = item.kind == .anime or core.state.isNativeWorkId(item.id);
-            const still = if (prefer_landscape)
-                item.landscape_path orelse item.backdrop_path orelse item.poster_path orelse item.id
-            else
-                item.backdrop_path orelse item.landscape_path orelse item.poster_path orelse item.id;
+            // landscape framing; real 16:9 backdrops keep the sharper 1280px backdrop.
+            const still = item.stageArtKey();
             const elem = custom.CustomElement{ .kind = .media_card, .payload = .{ .media_card = .{
                 .art_key = still,
                 .fallback_title = "",

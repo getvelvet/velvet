@@ -36,7 +36,7 @@ use std::time::Duration;
 use chrono::Utc;
 use serde::Deserialize;
 use velvet_proto::lenses::WorkEvidence;
-use velvet_proto::works::{AliasSpan, AliasState, EntityAlias, EntityKind, TitleKind};
+use velvet_proto::works::{AliasSpan, AliasState, EntityAlias, EntityKind, TitleKind, WorkStatus};
 use velvet_proto::{MediaKind, WatchProgress};
 
 use crate::BrainState;
@@ -52,6 +52,12 @@ const XWALK_NEGATIVE_TTL_SECS: u64 = 24 * 3600;
 const XWALK_POSITIVE_TTL_SECS: u64 = 30 * 24 * 3600;
 /// Links are re-reconciled after this long (new sequels, new TMDb seasons).
 const XWALK_SPANS_TTL_SECS: u64 = 12 * 3600;
+/// Retry throttle for a show whose last reconcile could only write the
+/// whole-show fallback (TMDb seasons unknown), or for a linked show missing a
+/// span on the cour being opened: retried soon, never on every request.
+const XWALK_SPANS_RETRY_SECS: u64 = 15 * 60;
+/// Suffix on the spans stamp when only the whole-show fallback was written.
+const SPANS_WHOLE_SUFFIX: &str = ":whole";
 const LINK_CONFIDENCE: f64 = 0.9;
 /// Lowest score a match may have (an exact synonym title + a year one off +
 /// an ONA scores exactly this; anything weaker is not a match).
@@ -116,6 +122,13 @@ struct TmdbSeasonLite {
 pub(crate) struct CourShape {
     pub work_id: i64,
     pub episodes: Option<u32>,
+    /// Still airing: AniList's planned total may run past what TMDb lists.
+    pub releasing: bool,
+}
+
+/// Episodic main-line formats (the only works a TMDb TV show can link onto).
+pub(crate) const fn is_episodic(kind: EntityKind) -> bool {
+    matches!(kind, EntityKind::Cour | EntityKind::Series | EntityKind::Ona | EntityKind::Short)
 }
 
 /// Lay TMDb regular seasons (`(season_number, episode_count)`, ascending)
@@ -126,9 +139,10 @@ pub(crate) struct CourShape {
 ///   (each cour gets one span, `work_ep_start = 1`);
 /// - one long AniList entry spanning several TMDb seasons (Naruto Shippuden,
 ///   One Piece): one span per TMDb season with a cumulative `work_ep_start`;
-/// - a trailing airing cour (unknown episode count) claims the rest of the
-///   current season and every later one; its last span stays open-ended
-///   (`ep_end: None`) so newly aired episodes keep mapping.
+/// - a trailing airing cour (unknown episode count, or a releasing cour whose
+///   planned AniList total runs past what TMDb lists so far) claims the rest
+///   of the current season and every later one; its last span stays
+///   open-ended (`ep_end: None`) so newly aired episodes keep mapping.
 ///
 /// Stops at the first cour that doesn't fit (more episodes than TMDb has left,
 /// an empty season), so a mismatch never produces a wrong span.
@@ -140,10 +154,16 @@ pub(crate) fn lay_spans(seasons: &[(u16, u32)], cours: &[CourShape]) -> Vec<(i64
         if s_idx >= seasons.len() {
             break;
         }
-        match cour.episodes {
+        let remaining: u64 = u64::from(seasons[s_idx].1.saturating_sub(offset))
+            + seasons[s_idx + 1..].iter().map(|(_, c)| u64::from(*c)).sum::<u64>();
+        let trailing = cours[i + 1..].iter().all(|c| c.episodes.is_none());
+        let episodes = match cour.episodes {
+            // Airing past TMDb's listing: lay it like an unknown-length cour.
+            Some(n) if cour.releasing && trailing && u64::from(n) > remaining => None,
+            other => other,
+        };
+        match episodes {
             Some(n) if n > 0 => {
-                let remaining: u64 = u64::from(seasons[s_idx].1.saturating_sub(offset))
-                    + seasons[s_idx + 1..].iter().map(|(_, c)| u64::from(*c)).sum::<u64>();
                 if u64::from(n) > remaining {
                     break;
                 }
@@ -172,7 +192,7 @@ pub(crate) fn lay_spans(seasons: &[(u16, u32)], cours: &[CourShape]) -> Vec<(i64
                 }
                 out.extend(spans.into_iter().map(|s| (cour.work_id, s)));
             }
-            None if cours[i + 1..].iter().all(|c| c.episodes.is_none()) => {
+            None if trailing => {
                 let mut work_ep = 1u32;
                 while let Some(&(season, season_eps)) = seasons.get(s_idx) {
                     let last = s_idx + 1 == seasons.len();
@@ -285,21 +305,19 @@ struct TmdbTvSearch {
 
 /// Score a TMDb TV search hit against an AniList franchise root's titles;
 /// `None` = not the same show. Needs an exact folded `name` / `original_name`,
-/// a year within one, and an anime signal (Japanese, JP origin or the TMDb
-/// Animation genre).
+/// a year within one, and the TMDb Animation genre (16): a Japanese live-action
+/// adaptation with the same title and year is never linked.
 pub(crate) fn score_tmdb_hit(hit: &TmdbTvHit, wanted_titles: &[String], year: Option<u16>) -> Option<i32> {
     let wanted: Vec<String> = wanted_titles.iter().map(|t| fold_title(t)).filter(|t| !t.is_empty()).collect();
     let name = hit.name.as_deref().map(fold_title).filter(|t| wanted.contains(t)).map(|_| 40);
     let original = hit.original_name.as_deref().map(fold_title).filter(|t| wanted.contains(t)).map(|_| 36);
     let title_score = name.max(original)?;
-    let anime = hit.original_language.as_deref() == Some("ja")
-        || hit.origin_country.iter().any(|c| c == "JP")
-        || hit.genre_ids.contains(&16);
-    if !anime {
+    if !hit.genre_ids.contains(&16) {
         return None;
     }
+    let japanese = hit.original_language.as_deref() == Some("ja") || hit.origin_country.iter().any(|c| c == "JP");
     let found_year = hit.first_air_date.as_deref().and_then(|d| d.get(..4)).and_then(|y| y.parse().ok());
-    let score = title_score + year_score(found_year, year)? + 20;
+    let score = title_score + year_score(found_year, year)? + if japanese { 20 } else { 10 };
     (score >= MIN_MATCH_SCORE).then_some(score)
 }
 
@@ -322,8 +340,8 @@ async fn cached_decision(state: &BrainState, key: &str) -> Option<Option<u64>> {
     velvet_db::is_fresh(updated_at, Utc::now(), XWALK_POSITIVE_TTL_SECS).then_some(Some(id))
 }
 
-async fn wait_for_leader(notify: std::sync::Arc<tokio::sync::Notify>) {
-    let _ = tokio::time::timeout(FOLLOWER_WAIT, notify.notified()).await;
+async fn wait_for_leader(waiter: std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>) {
+    let _ = tokio::time::timeout(FOLLOWER_WAIT, waiter).await;
 }
 
 pub(crate) async fn tmdb_show_lite(state: &BrainState, tmdb_id: u64) -> Option<TmdbShowLite> {
@@ -403,17 +421,19 @@ async fn search_anilist_for(state: &BrainState, show: &TmdbShowLite) -> XwalkSea
     decide(&scores, executed, retryable)
 }
 
-/// Turn collected scores into an outcome. A unique winner is found even when a
-/// later query failed; a miss is only genuine when every query ran.
-fn decide(scores: &HashMap<u64, i32>, executed: bool, retryable: bool) -> XwalkSearch {
-    if let Some(id) = unique_best(scores) {
-        return XwalkSearch::Found(id);
+/// Turn collected scores into an outcome. Only a complete search decides: if
+/// any query failed, hit a 429 or got no rate-limit slot, the result is
+/// retryable (the missing query could have produced a better or tying
+/// candidate). A complete search yields the unique best, or a genuine miss
+/// (nothing matched, or distinct works tied for the top score).
+pub(crate) fn decide(scores: &HashMap<u64, i32>, executed: bool, retryable: bool) -> XwalkSearch {
+    if retryable || !executed {
+        return XwalkSearch::Retryable;
     }
-    if !scores.is_empty() && executed {
-        // Distinct works tied for the top score: ambiguous, a genuine "no".
-        return XwalkSearch::NotFound;
+    match unique_best(scores) {
+        Some(id) => XwalkSearch::Found(id),
+        None => XwalkSearch::NotFound,
     }
-    if executed && !retryable { XwalkSearch::NotFound } else { XwalkSearch::Retryable }
 }
 
 /// TMDb `/search/tv` for an AniList franchise root (English, then Romaji).
@@ -444,9 +464,6 @@ async fn search_tmdb_for(state: &BrainState, titles: &[String], year: Option<u16
             }
             None => retryable = true,
         }
-        if unique_best(&scores).is_some_and(|id| scores[&id] >= 80) {
-            break;
-        }
     }
     decide(&scores, executed, retryable)
 }
@@ -455,7 +472,7 @@ async fn search_tmdb_for(state: &BrainState, titles: &[String], year: Option<u16
 /// prequels before sequels), skipping films, OVAs, specials and recaps.
 async fn main_cours_from(state: &BrainState, start_work: i64) -> Vec<CourShape> {
     let Ok(spine) = state.db.franchise_spine(start_work).await else {
-        return vec![CourShape { work_id: start_work, episodes: None }];
+        return vec![CourShape { work_id: start_work, episodes: None, releasing: false }];
     };
     let mut started = false;
     let mut out = Vec::new();
@@ -467,29 +484,63 @@ async fn main_cours_from(state: &BrainState, start_work: i64) -> Vec<CourShape> 
         if !started {
             continue;
         }
-        if !matches!(w.entity_kind, EntityKind::Cour | EntityKind::Series | EntityKind::Ona | EntityKind::Short) {
+        if !is_episodic(w.entity_kind) {
             continue;
         }
-        out.push(CourShape { work_id: w.work_id, episodes: w.episode_count.filter(|&n| n > 0) });
+        out.push(CourShape {
+            work_id: w.work_id,
+            episodes: w.episode_count.filter(|&n| n > 0),
+            releasing: w.status == Some(WorkStatus::Releasing),
+        });
         if out.len() >= MAX_LINKED_COURS {
             break;
         }
     }
     if out.is_empty() {
-        out.push(CourShape { work_id: start_work, episodes: None });
+        out.push(CourShape { work_id: start_work, episodes: None, releasing: false });
     }
     out
 }
 
 /// The franchise's first main cour (the spine root a TMDb show starts on).
+/// `None` when the franchise has no episodic main cour (a film-only or
+/// OVA-only franchise has no TMDb TV show to link).
 async fn franchise_root_cour(state: &BrainState, work_id: i64) -> Option<i64> {
     let spine = state.db.franchise_spine(work_id).await.ok()?;
-    spine
-        .entries
-        .iter()
-        .find(|e| matches!(e.work.entity_kind, EntityKind::Cour | EntityKind::Series | EntityKind::Ona | EntityKind::Short))
-        .map(|e| e.work.work_id)
-        .or(Some(work_id))
+    spine.entries.iter().find(|e| is_episodic(e.work.entity_kind)).map(|e| e.work.work_id)
+}
+
+/// True when `work_id` is an episodic main-line work.
+async fn work_is_episodic(state: &BrainState, work_id: i64) -> bool {
+    state.db.get_work(work_id).await.ok().flatten().is_some_and(|w| is_episodic(w.entity_kind))
+}
+
+fn spans_key(tmdb_id: u64) -> String {
+    format!("{XWALK_SPANS_PREFIX}{tmdb_id}")
+}
+
+/// The spine root a linked TMDb show starts on, from its spans stamp.
+async fn linked_root(state: &BrainState, tmdb_id: u64) -> Option<i64> {
+    let (value, _) = state.db.kv_get_with_updated_at(&spans_key(tmdb_id)).await.ok().flatten()?;
+    value.trim_end_matches(SPANS_WHOLE_SUFFIX).parse().ok()
+}
+
+/// Inside the crosswalk write lock: the work of *another* franchise that
+/// `tmdb_id` is already linked to (an existing link is never re-pointed).
+async fn foreign_link(state: &BrainState, tmdb_id: u64, root: i64) -> Option<i64> {
+    let other = state
+        .db
+        .native_work_ids_for_media(&[format!("anime:{tmdb_id}").as_str()])
+        .await
+        .ok()
+        .and_then(|m| m.into_values().next())?;
+    let members: HashSet<i64> = state
+        .db
+        .franchise_spine(root)
+        .await
+        .map(|s| s.entries.iter().map(|e| e.work.work_id).collect())
+        .unwrap_or_default();
+    (other != root && !members.contains(&other)).then_some(other)
 }
 
 fn crosswalk_alias(tmdb_id: u64, work_id: i64, span: Option<AliasSpan>) -> EntityAlias {
@@ -504,8 +555,13 @@ fn crosswalk_alias(tmdb_id: u64, work_id: i64, span: Option<AliasSpan>) -> Entit
 /// Write (or refresh) the crosswalk aliases of one TMDb show onto the spine
 /// that starts at `root_work`: the laid spans when TMDb's seasons are known,
 /// else a whole-show alias on the root cour. Stale crosswalk aliases of this
-/// show are removed, but known-good spans are never downgraded to a
-/// whole-show guess because TMDb was unreachable this time.
+/// show are removed only after the desired ones are written (a reader never
+/// sees the show unlinked mid-reconcile), and known-good spans are never
+/// downgraded to a whole-show guess because TMDb was unreachable this time.
+///
+/// The spans stamp is marked fresh only when real spans exist; a whole-show
+/// fallback is stamped `:whole` and retried after [`XWALK_SPANS_RETRY_SECS`].
+/// Callers hold [`BrainState::crosswalk_write`].
 pub(crate) async fn reconcile_links(state: &BrainState, tmdb_id: u64, show: Option<&TmdbShowLite>, root_work: i64) {
     let cours = main_cours_from(state, root_work).await;
     let seasons = show.map(TmdbShowLite::regular_seasons).unwrap_or_default();
@@ -518,36 +574,48 @@ pub(crate) async fn reconcile_links(state: &BrainState, tmdb_id: u64, show: Opti
         .into_iter()
         .filter(|a| a.provenance == CROSSWALK_PROVENANCE)
         .collect();
+    let whole_only = laid.is_empty();
     let desired: Vec<(i64, Option<AliasSpan>)> = if !laid.is_empty() {
         laid.into_iter().map(|(w, s)| (w, Some(s))).collect()
     } else if existing.iter().any(|a| a.span.is_some()) {
-        // TMDb seasons unknown right now: keep the spans we have.
+        // TMDb seasons unknown right now: keep the spans we have, and retry
+        // soon rather than calling them fresh.
+        let _ = state.db.kv_set(&spans_key(tmdb_id), &format!("{root_work}{SPANS_WHOLE_SUFFIX}")).await;
         return;
     } else {
         vec![(root_work, None)]
     };
-    for alias in &existing {
-        if !desired.iter().any(|(w, s)| *w == alias.work_id && *s == alias.span) {
-            let _ = state.db.delete_alias(alias.alias_id).await;
-        }
-    }
-    for (work_id, span) in desired {
+    let mut all_written = true;
+    for &(work_id, span) in &desired {
         if let Err(err) = state.db.upsert_alias(&crosswalk_alias(tmdb_id, work_id, span)).await {
+            all_written = false;
             tracing::debug!(tmdb_id, work_id, error = %err, "crosswalk alias write failed");
         }
     }
-    let _ = state.db.kv_set(&format!("{XWALK_SPANS_PREFIX}{tmdb_id}"), &root_work.to_string()).await;
+    if all_written {
+        for alias in &existing {
+            if !desired.iter().any(|(w, s)| *w == alias.work_id && *s == alias.span) {
+                let _ = state.db.delete_alias(alias.alias_id).await;
+            }
+        }
+    }
+    let stamp = if whole_only || !all_written { format!("{root_work}{SPANS_WHOLE_SUFFIX}") } else { root_work.to_string() };
+    let _ = state.db.kv_set(&spans_key(tmdb_id), &stamp).await;
 }
 
 /// Re-reconcile a linked show when its spans are stale (the AniList side may
-/// have learned new sequels, TMDb may have added seasons). Never blocks behind
-/// another refresh of the same show.
-async fn refresh_links_if_stale(state: &BrainState, tmdb_id: u64, root_work: i64) {
-    let key = format!("{XWALK_SPANS_PREFIX}{tmdb_id}");
-    if let Ok(Some((_, updated_at))) = state.db.kv_get_with_updated_at(&key).await
-        && velvet_db::is_fresh(updated_at, Utc::now(), XWALK_SPANS_TTL_SECS)
-    {
-        return;
+/// have learned new sequels, TMDb may have added seasons), when only a
+/// whole-show fallback exists, or — with `missing_span` — when the cour being
+/// opened has no span yet. The last two retry on the short throttle. Never
+/// blocks behind another refresh of the same show.
+async fn refresh_links_if_stale(state: &BrainState, tmdb_id: u64, root_work: i64, missing_span: bool) {
+    let key = spans_key(tmdb_id);
+    if let Ok(Some((value, updated_at))) = state.db.kv_get_with_updated_at(&key).await {
+        let whole = value.ends_with(SPANS_WHOLE_SUFFIX);
+        let ttl = if whole || missing_span { XWALK_SPANS_RETRY_SECS } else { XWALK_SPANS_TTL_SECS };
+        if velvet_db::is_fresh(updated_at, Utc::now(), ttl) {
+            return;
+        }
     }
     let SingleFlight::Leader(_guard) = crate::anime::enter_single_flight(state, &key) else {
         return;
@@ -556,6 +624,10 @@ async fn refresh_links_if_stale(state: &BrainState, tmdb_id: u64, root_work: i64
         let _ = crate::anime::hydrate_anilist_work(state, al).await;
     }
     let show = tmdb_show_lite(state, tmdb_id).await;
+    let _write = state.crosswalk_write.lock().await;
+    if foreign_link(state, tmdb_id, root_work).await.is_some() {
+        return;
+    }
     reconcile_links(state, tmdb_id, show.as_ref(), root_work).await;
 }
 
@@ -568,15 +640,18 @@ pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64) -> Option<i
     }
     let media_id = format!("anime:{tmdb_id}");
     let linked = |found: HashMap<String, i64>| found.get(&media_id).copied();
+    // Only episodic works resolve here (the db filters films / OVAs), so a
+    // poisoned link onto a non-episodic work is ignored and re-resolved.
     if let Some(wid) = state.db.native_work_ids_for_media(&[media_id.as_str()]).await.ok().and_then(linked) {
-        refresh_links_if_stale(state, tmdb_id, wid).await;
+        let root = linked_root(state, tmdb_id).await.unwrap_or(wid);
+        refresh_links_if_stale(state, tmdb_id, root, false).await;
         return Some(wid);
     }
     let key = tmdb_key(tmdb_id);
     let _guard = match crate::anime::enter_single_flight(state, &key) {
         SingleFlight::Leader(guard) => guard,
-        SingleFlight::Follower(notify) => {
-            wait_for_leader(notify).await;
+        SingleFlight::Follower(waiter) => {
+            wait_for_leader(waiter).await;
             return state.db.native_work_ids_for_media(&[media_id.as_str()]).await.ok().and_then(linked);
         }
     };
@@ -585,8 +660,17 @@ pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64) -> Option<i
         return None;
     }
     let show = tmdb_show_lite(state, tmdb_id).await;
-    let outcome = match cached.flatten() {
-        Some(al) => XwalkSearch::Found(al),
+    // A cached positive onto a non-episodic work (written before the format
+    // guards) is ignored and searched again.
+    let mut cached_root = None;
+    if let Some(al) = cached.flatten()
+        && let Some(root) = crate::anime::hydrate_anilist_work(state, al).await
+        && work_is_episodic(state, root).await
+    {
+        cached_root = Some((al, root));
+    }
+    let outcome = match cached_root {
+        Some((al, _)) => XwalkSearch::Found(al),
         None => match &show {
             Some(show) => search_anilist_for(state, show).await,
             None => XwalkSearch::Retryable,
@@ -596,7 +680,18 @@ pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64) -> Option<i
         XwalkSearch::Found(anilist_id) => {
             // The matched cour is where this TMDb show starts (title + first-air
             // year), even when the franchise has earlier entries.
-            let root = crate::anime::hydrate_anilist_work(state, anilist_id).await?;
+            let root = match cached_root {
+                Some((_, root)) => root,
+                None => crate::anime::hydrate_anilist_work(state, anilist_id).await?,
+            };
+            if !work_is_episodic(state, root).await {
+                return None;
+            }
+            let _write = state.crosswalk_write.lock().await;
+            // A concurrent reverse link may have claimed this show meanwhile.
+            if let Some(other) = foreign_link(state, tmdb_id, root).await {
+                return Some(other);
+            }
             let _ = state.db.kv_set(&key, &anilist_id.to_string()).await;
             reconcile_links(state, tmdb_id, show.as_ref(), root).await;
             Some(root)
@@ -612,10 +707,24 @@ pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64) -> Option<i
 /// The TMDb show of an AniList-discovered work (This Season, Studios, Genres),
 /// linking it on first use through TMDb `/search/tv` on the franchise root
 /// cour's English / Romaji titles. Needs a TMDb key; `None` when TMDb has no
-/// strict match. A TMDb show already linked to another franchise is never
-/// re-pointed.
+/// strict match, and always `None` for a non-episodic work (a standalone film,
+/// OVA or special never links to a TMDb TV show). A TMDb show already linked
+/// to another franchise is never re-pointed. An existing link whose spans are
+/// stale, whole-show only, or missing for this cour is re-reconciled.
 pub(crate) async fn link_anilist_work_to_tmdb(state: &BrainState, work_id: i64) -> Option<u64> {
-    if let Some((tmdb, _)) = tmdb_link_for_work(state, work_id).await {
+    if !work_is_episodic(state, work_id).await {
+        return None;
+    }
+    if let Some((tmdb, span)) = tmdb_link_for_work(state, work_id).await {
+        if state.has_secret("tmdb") {
+            let root = match linked_root(state, tmdb).await {
+                Some(root) => Some(root),
+                None => franchise_root_cour(state, work_id).await,
+            };
+            if let Some(root) = root {
+                refresh_links_if_stale(state, tmdb, root, span.is_none()).await;
+            }
+        }
         return Some(tmdb);
     }
     if !state.has_secret("tmdb") {
@@ -625,14 +734,18 @@ pub(crate) async fn link_anilist_work_to_tmdb(state: &BrainState, work_id: i64) 
     if root != work_id
         && let Some((tmdb, _)) = tmdb_link_for_work(state, root).await
     {
+        // The franchise is linked but this cour has no span yet (a sequel
+        // AniList learned about later): refresh on the short throttle.
+        let show_root = linked_root(state, tmdb).await.unwrap_or(root);
+        refresh_links_if_stale(state, tmdb, show_root, true).await;
         return Some(tmdb);
     }
     let anilist_root = anilist_id_of(state, root).await?;
     let key = anilist_key(anilist_root);
     let _guard = match crate::anime::enter_single_flight(state, &key) {
         SingleFlight::Leader(guard) => guard,
-        SingleFlight::Follower(notify) => {
-            wait_for_leader(notify).await;
+        SingleFlight::Follower(waiter) => {
+            wait_for_leader(waiter).await;
             return tmdb_link_for_work(state, work_id).await.map(|(t, _)| t);
         }
     };
@@ -647,28 +760,18 @@ pub(crate) async fn link_anilist_work_to_tmdb(state: &BrainState, work_id: i64) 
     };
     match outcome {
         XwalkSearch::Found(tmdb) => {
-            let other = state
-                .db
-                .native_work_ids_for_media(&[format!("anime:{tmdb}").as_str()])
-                .await
-                .ok()
-                .and_then(|m| m.into_values().next());
-            if let Some(other) = other {
-                let members: HashSet<i64> = state
-                    .db
-                    .franchise_spine(root)
-                    .await
-                    .map(|s| s.entries.iter().map(|e| e.work.work_id).collect())
-                    .unwrap_or_default();
-                if !members.contains(&other) {
-                    tracing::debug!(tmdb, work_id, "TMDb show already linked to another franchise");
-                    let _ = state.db.kv_set(&key, XWALK_NONE).await;
-                    return None;
-                }
+            let show = tmdb_show_lite(state, tmdb).await;
+            // Serialized with the forward direction and refreshes; the
+            // conflict check runs inside the lock so two directions can never
+            // both claim one TMDb show.
+            let _write = state.crosswalk_write.lock().await;
+            if foreign_link(state, tmdb, root).await.is_some() {
+                tracing::debug!(tmdb, work_id, "TMDb show already linked to another franchise");
+                let _ = state.db.kv_set(&key, XWALK_NONE).await;
+                return None;
             }
             let _ = state.db.kv_set(&key, &tmdb.to_string()).await;
             let _ = state.db.kv_set(&tmdb_key(tmdb), &anilist_root.to_string()).await;
-            let show = tmdb_show_lite(state, tmdb).await;
             reconcile_links(state, tmdb, show.as_ref(), root).await;
             Some(tmdb)
         }
@@ -780,20 +883,7 @@ pub(crate) async fn resolve_tmdb_anime(state: &BrainState, tmdb_id: u64) -> Opti
 /// A whole-show alias (no span) maps season 1 episode N to unit N; an
 /// open-ended span (`ep_end: None`) keeps mapping newly aired episodes.
 pub(crate) fn span_unit(span: Option<&AliasSpan>, season: u16, episode: u16) -> Option<u32> {
-    let episode = u32::from(episode);
-    match span {
-        None => (season == 1 && episode >= 1).then_some(episode),
-        Some(s) => {
-            if s.season.unwrap_or(1) != season {
-                return None;
-            }
-            let start = s.ep_start.unwrap_or(1);
-            if episode < start || s.ep_end.is_some_and(|end| episode > end) {
-                return None;
-            }
-            Some(s.work_ep_start.unwrap_or(1) + (episode - start))
-        }
-    }
+    velvet_db::crosswalk_span_unit(span, season, episode)
 }
 
 /// TMDb `(season, episode)` of a work-relative unit inside one alias span.
@@ -853,40 +943,10 @@ pub(crate) async fn tmdb_spans_for_work(state: &BrainState, work_id: i64) -> Opt
 
 /// Legacy TMDb progress mapped onto spine units: `work_id → unit → newest row`
 /// (rows renumbered to `season = 1, episode = unit`, normalized at the 88%
-/// anime threshold). Only crosswalk spans are trusted.
+/// anime threshold). Only crosswalk spans are trusted; see
+/// [`velvet_db::Database::legacy_overlay`].
 pub(crate) async fn legacy_overlay(state: &BrainState, work_ids: &[i64]) -> HashMap<i64, HashMap<u32, WatchProgress>> {
-    let mut out: HashMap<i64, HashMap<u32, WatchProgress>> = HashMap::new();
-    let mut rows_by_tmdb: HashMap<u64, Vec<WatchProgress>> = HashMap::new();
-    for &wid in work_ids {
-        let Ok(aliases) = state.db.get_aliases_for_work(wid).await else { continue };
-        for alias in aliases.into_iter().filter(|a| {
-            a.namespace == "tmdb"
-                && a.entity_kind == "tv"
-                && a.provenance == CROSSWALK_PROVENANCE
-                && a.state == AliasState::Confirmed
-        }) {
-            let Ok(tmdb) = alias.external_id.parse::<u64>() else { continue };
-            if let std::collections::hash_map::Entry::Vacant(slot) = rows_by_tmdb.entry(tmdb) {
-                let mut rows = state.db.series_watch_progress(tmdb).await.unwrap_or_default();
-                for row in &mut rows {
-                    velvet_db::normalize_watched(row, Some(MediaKind::Anime));
-                }
-                slot.insert(rows);
-            }
-            for row in &rows_by_tmdb[&tmdb] {
-                let (Some(season), Some(episode)) = (row.season, row.episode) else { continue };
-                let Some(unit) = span_unit(alias.span.as_ref(), season, episode) else { continue };
-                let mut mapped = row.clone();
-                mapped.season = Some(1);
-                mapped.episode = u16::try_from(unit).ok();
-                let slot = out.entry(wid).or_default().entry(unit).or_insert_with(|| mapped.clone());
-                if mapped.last_played > slot.last_played {
-                    *slot = mapped;
-                }
-            }
-        }
-    }
-    out
+    state.db.legacy_overlay(work_ids).await.unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -896,7 +956,11 @@ mod tests {
     use velvet_proto::lenses::{EvidenceIds, EvidenceTitle};
 
     fn cour(work_id: i64, episodes: Option<u32>) -> CourShape {
-        CourShape { work_id, episodes }
+        CourShape { work_id, episodes, releasing: false }
+    }
+
+    fn airing(work_id: i64, episodes: u32) -> CourShape {
+        CourShape { work_id, episodes: Some(episodes), releasing: true }
     }
 
     fn span(season: u16, start: u32, end: u32) -> AliasSpan {
@@ -959,6 +1023,20 @@ mod tests {
     }
 
     #[test]
+    fn releasing_trailing_cour_past_tmdb_listing_stays_open_ended() {
+        // AniList plans 12 episodes for the airing cour; TMDb lists 5 so far.
+        let laid = lay_spans(&[(1, 28), (2, 5)], &[cour(1, Some(28)), airing(2, 12)]);
+        assert_eq!(laid, vec![(1, span(1, 1, 28)), (2, span_w(2, 1, None, 1))]);
+        assert_eq!(span_unit(Some(&laid[1].1), 2, 9), Some(9), "episode 9 airs after the link");
+        // Same shape but finished: a count mismatch never guesses.
+        assert_eq!(lay_spans(&[(1, 28), (2, 5)], &[cour(1, Some(28)), cour(2, Some(12))]), vec![(1, span(1, 1, 28))]);
+        // A releasing cour that fits what TMDb lists keeps its closed span.
+        assert_eq!(lay_spans(&[(1, 12)], &[airing(1, 12)]), vec![(1, span(1, 1, 12))]);
+        // Only the trailing cour may run open-ended.
+        assert_eq!(lay_spans(&[(1, 5)], &[airing(1, 12), cour(2, Some(12))]), vec![]);
+    }
+
+    #[test]
     fn spans_round_trip_tmdb_numbering() {
         let s2 = span(1, 29, 38);
         assert_eq!(span_unit(Some(&s2), 1, 30), Some(2), "TMDb S1E30 is cour 2 episode 2");
@@ -1016,12 +1094,18 @@ mod tests {
     }
 
     #[test]
-    fn ties_are_ambiguous_and_misses_only_cache_when_a_search_ran() {
+    fn ties_are_ambiguous_and_only_complete_searches_decide() {
         let tied: HashMap<u64, i32> = [(1, 90), (2, 90)].into();
         assert_eq!(unique_best(&tied), None);
         assert_eq!(decide(&tied, true, false), XwalkSearch::NotFound);
+        assert_eq!(decide(&tied, true, true), XwalkSearch::Retryable, "an incomplete tie is never a cached miss");
         let clear: HashMap<u64, i32> = [(1, 90), (2, 60)].into();
-        assert_eq!(decide(&clear, true, true), XwalkSearch::Found(1), "a unique winner survives a later failure");
+        assert_eq!(decide(&clear, true, false), XwalkSearch::Found(1));
+        assert_eq!(
+            decide(&clear, true, true),
+            XwalkSearch::Retryable,
+            "the failed query could have produced a better or tying candidate"
+        );
         let none = HashMap::new();
         assert_eq!(decide(&none, true, false), XwalkSearch::NotFound);
         assert_eq!(decide(&none, true, true), XwalkSearch::Retryable, "a failed query may have matched");
@@ -1030,20 +1114,28 @@ mod tests {
     }
 
     #[test]
-    fn tmdb_hits_need_title_year_and_an_anime_signal() {
+    fn tmdb_hits_need_title_year_and_the_animation_genre() {
         let titles = vec!["Dragon Ball Super: Beerus".to_string(), "Dragon Ball Daima".to_string()];
         let anime = TmdbTvHit {
             id: 1,
             name: Some("Dragon Ball Super: Beerus".into()),
             first_air_date: Some("2025-10-04".into()),
             original_language: Some("ja".into()),
+            genre_ids: vec![16, 10759],
             ..Default::default()
         };
         assert!(score_tmdb_hit(&anime, &titles, Some(2025)).is_some());
-        let live_action = TmdbTvHit { original_language: Some("en".into()), ..anime_clone(&anime) };
-        assert!(score_tmdb_hit(&live_action, &titles, Some(2025)).is_none(), "no anime signal");
-        let animated_us = TmdbTvHit { original_language: Some("en".into()), genre_ids: vec![16], ..anime_clone(&anime) };
-        assert!(score_tmdb_hit(&animated_us, &titles, Some(2025)).is_some(), "TMDb Animation genre counts");
+        let live_action_jp = TmdbTvHit { genre_ids: vec![18], origin_country: vec!["JP".into()], ..anime_clone(&anime) };
+        assert!(
+            score_tmdb_hit(&live_action_jp, &titles, Some(2025)).is_none(),
+            "a Japanese live-action adaptation is never linked"
+        );
+        let animated_us = TmdbTvHit { original_language: Some("en".into()), ..anime_clone(&anime) };
+        assert!(score_tmdb_hit(&animated_us, &titles, Some(2025)).is_some(), "TMDb Animation genre is the signal");
+        assert!(
+            score_tmdb_hit(&anime, &titles, Some(2025)) > score_tmdb_hit(&animated_us, &titles, Some(2025)),
+            "Japanese animation outranks a same-titled western cartoon"
+        );
         assert!(score_tmdb_hit(&anime, &titles, Some(2019)).is_none(), "wrong year");
         let other = TmdbTvHit { name: Some("Dragon Ball".into()), ..anime_clone(&anime) };
         assert!(score_tmdb_hit(&other, &titles, Some(2025)).is_none(), "exact titles only");

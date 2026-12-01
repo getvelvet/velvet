@@ -225,6 +225,8 @@ fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.
         .work_id = getI64(obj, "work_id"),
         // Omitted means titled art (every TMDb poster); only explicit `false` asks for a scrim.
         .poster_has_title = getBoolOpt(obj, "poster_has_title") orelse true,
+        // Omitted means a real 16:9 backdrop; only explicit `true` prefers the landscape framing.
+        .backdrop_is_composed = getBoolOpt(obj, "backdrop_is_composed") orelse false,
     };
     if (obj.get("airing")) |av| {
         if (av == .object) {

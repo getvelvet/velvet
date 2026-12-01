@@ -141,6 +141,9 @@ pub const MediaItem = struct {
     airing: ?AnimeAiringInfo = null,
     /// False for textless key art (raw AniList `coverImage`): poster walls set a quiet title scrim.
     poster_has_title: bool = true,
+    /// True when `backdrop_path` is a raw AniList banner / cover composed for the left-text
+    /// hero window (no TMDb 16:9 backdrop replaced it): the detail stage takes `landscape_path`.
+    backdrop_is_composed: bool = false,
 
     pub fn deinit(self: *MediaItem, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -176,6 +179,7 @@ pub const MediaItem = struct {
             .work_id = self.work_id,
             .airing = self.airing,
             .poster_has_title = self.poster_has_title,
+            .backdrop_is_composed = self.backdrop_is_composed,
             .ids = .{ .tmdb = self.ids.tmdb, .trakt = self.ids.trakt },
         };
         errdefer out.deinit(allocator);
@@ -213,6 +217,16 @@ pub const MediaItem = struct {
     /// Textless poster art that needs the title set over a bottom scrim on the card.
     pub fn needsPosterCaption(self: *const MediaItem) bool {
         return !self.poster_has_title and self.poster_path != null;
+    }
+
+    /// Art for the centered 16:9 detail stage. A composed backdrop (raw AniList banner /
+    /// cover framed for the left-text hero window) yields to its centered landscape framing;
+    /// a real 16:9 backdrop (TMDb, including TMDb art on AniList-built anime) stays the
+    /// sharper 1280px backdrop.
+    pub fn stageArtKey(self: *const MediaItem) []const u8 {
+        if (self.backdrop_is_composed)
+            return self.landscape_path orelse self.backdrop_path orelse self.poster_path orelse self.id;
+        return self.backdrop_path orelse self.landscape_path orelse self.poster_path orelse self.id;
     }
 
     pub fn hasResume(self: *const MediaItem) bool {
