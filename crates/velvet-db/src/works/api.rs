@@ -17,6 +17,48 @@ use super::text::{
 use super::*;
 use crate::{canonical_history_key, read};
 
+/// Most titles one work holds before evidence imports stop adding new
+/// ones (existing titles still update): bounds the table and an import.
+pub(crate) const MAX_WORK_TITLES: usize = 64;
+/// Most stale tags one tag replacement deletes (see `tx_replace_work_tags`).
+pub(crate) const MAX_STALE_TAG_DELETES: usize = 64;
+/// Import statements, shared with the plan tests.
+pub(crate) const IMPORT_TITLE_COUNT_SQL: &str = "SELECT 1 FROM work_titles WHERE work_id = ?1 LIMIT ?2";
+pub(crate) const IMPORT_TITLE_ROW_SQL: &str =
+    "SELECT lang, norm_title FROM work_titles WHERE work_id = ?1 AND title_kind = ?2 AND title = ?3";
+pub(crate) const IMPORT_TAG_SCAN_SQL: &str =
+    "SELECT tag_slug FROM work_tags WHERE work_id = ?1 ORDER BY tag_slug LIMIT ?2";
+
+/// One spelling per span meaning: empty is no span, and the documented
+/// default `work_ep_start = 1` is stored (and compared) as omitted.
+pub(crate) fn canonical_span(span: Option<AliasSpan>) -> Option<AliasSpan> {
+    let mut span = span.filter(|s| !s.is_empty())?;
+    if span.work_ep_start == Some(1) {
+        span.work_ep_start = None;
+    }
+    Some(span)
+}
+
+impl VelvetDb {
+    /// The bounds above, for the importer's tests.
+    #[cfg(test)]
+    pub(crate) const MAX_WORK_TITLES: usize = MAX_WORK_TITLES;
+    #[cfg(test)]
+    pub(crate) const MAX_STALE_TAG_DELETES: usize = MAX_STALE_TAG_DELETES;
+    /// `(sql, expected index search)` of every bounded import read, for the
+    /// plan tests.
+    #[cfg(test)]
+    pub(crate) const IMPORT_READS: [(&'static str, &'static str); 3] = [
+        (IMPORT_TITLE_COUNT_SQL, "sqlite_autoindex_work_titles_1 (work_id=?)"),
+        (IMPORT_TITLE_ROW_SQL, "sqlite_autoindex_work_titles_1 (work_id=? AND title_kind=? AND title=?)"),
+        (IMPORT_TAG_SCAN_SQL, "sqlite_autoindex_work_tags_1 (work_id=?)"),
+    ];
+
+    pub(crate) fn canonical_alias_span(span: Option<AliasSpan>) -> Option<AliasSpan> {
+        canonical_span(span)
+    }
+}
+
 /// How a spine work's units are enumerated.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Numbering {
@@ -1435,10 +1477,9 @@ impl VelvetDb {
         } else {
             external_id.trim().to_string()
         };
-        let span_key = span
-            .filter(|s| !s.is_empty())
-            .map(span_json)
-            .unwrap_or_default();
+        // Spans compare by meaning, not spelling: the bounded fan-out is
+        // decoded and canonicalized (an omitted `work_ep_start` is 1).
+        let want = canonical_span(span.copied());
         let mut rows = conn
             .prepare_cached(
                 "SELECT work_id, COALESCE(span_json, '') FROM entity_aliases INDEXED BY idx_entity_aliases_lookup \
@@ -1456,7 +1497,17 @@ impl VelvetDb {
         let mut out = Vec::new();
         while let Some(row) = rows.next().await? {
             raw += 1;
-            if col_text(&row, 1)? == span_key {
+            let stored = col_text(&row, 1)?;
+            let stored = if stored.is_empty() {
+                None
+            } else {
+                // An undecodable span never equals anything asserted.
+                match serde_json::from_str::<AliasSpan>(&stored) {
+                    Ok(s) => canonical_span(Some(s)),
+                    Err(_) => continue,
+                }
+            };
+            if stored == want {
                 out.push(col_i64(&row, 0)?);
             }
         }
@@ -1511,10 +1562,10 @@ impl VelvetDb {
             alias.confidence.is_finite() && (0.0..=1.0).contains(&alias.confidence),
             "confidence must be 0..=1"
         );
-        let span = alias.span.filter(|s| !s.is_empty());
-        if let Some(span) = &span {
-            validate_span(span)?;
+        if let Some(span) = alias.span.filter(|s| !s.is_empty()) {
+            validate_span(&span)?;
         }
+        let span = canonical_span(alias.span);
         let span_key = span.as_ref().map(span_json).unwrap_or_default();
         ensure!(
             fetch_work(conn, alias.work_id).await?.is_some(),
@@ -1619,28 +1670,86 @@ impl VelvetDb {
             fetch_work(conn, work_id).await?.is_some(),
             "work {work_id} does not exist"
         );
-        let mut changed = 0;
-        for t in titles {
-            changed += conn
-                .prepare_cached(
-                    "INSERT INTO work_titles (work_id, title_kind, lang, title, norm_title) VALUES (?1, ?2, ?3, ?4, ?5) \
-                     ON CONFLICT (work_id, title_kind, title) DO UPDATE SET lang = excluded.lang, \
-                     norm_title = excluded.norm_title \
-                     WHERE work_titles.lang IS NOT excluded.lang OR work_titles.norm_title IS NOT excluded.norm_title",
-                )
+        // Bounded work per title: one primary-key read, one write, and the
+        // title's own tokens. Titles are only ever added or updated here, so
+        // the token index grows incrementally (never a whole-work rebuild);
+        // a title whose normal form changed keeps its old tokens too, a
+        // harmless superset for search. New titles stop at MAX_WORK_TITLES.
+        let mut held = {
+            let mut rows = conn
+                .prepare_cached(IMPORT_TITLE_COUNT_SQL)
                 .await?
-                .execute(vec![
-                    int(work_id),
-                    text(t.title_kind.as_str()),
-                    opt_text(t.lang.as_deref()),
-                    text(t.title.clone()),
-                    text(normalize_title(&t.title)),
-                ])
-                .await
-                .context("failed to upsert work title")?;
+                .query((work_id, MAX_WORK_TITLES as i64))
+                .await?;
+            let mut n = 0usize;
+            while rows.next().await?.is_some() {
+                n += 1;
+            }
+            n
+        };
+        let mut changed = 0;
+        let mut tokens = Vec::new();
+        for t in titles {
+            let norm = normalize_title(&t.title);
+            let existing = {
+                let mut rows = conn
+                    .prepare_cached(IMPORT_TITLE_ROW_SQL)
+                    .await?
+                    .query(vec![int(work_id), text(t.title_kind.as_str()), text(t.title.clone())])
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => Some((col_opt_text(&row, 0)?, col_text(&row, 1)?)),
+                    None => None,
+                }
+            };
+            match existing {
+                None if held >= MAX_WORK_TITLES => {}
+                None => {
+                    changed += conn
+                        .prepare_cached(
+                            "INSERT INTO work_titles (work_id, title_kind, lang, title, norm_title) \
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                        )
+                        .await?
+                        .execute(vec![
+                            int(work_id),
+                            text(t.title_kind.as_str()),
+                            opt_text(t.lang.as_deref()),
+                            text(t.title.clone()),
+                            text(norm.clone()),
+                        ])
+                        .await
+                        .context("failed to insert work title")?;
+                    held += 1;
+                    title_tokens(&norm, &mut tokens);
+                }
+                Some((lang, stored_norm)) if lang != t.lang || stored_norm != norm => {
+                    changed += conn
+                        .prepare_cached(
+                            "UPDATE work_titles SET lang = ?4, norm_title = ?5 \
+                             WHERE work_id = ?1 AND title_kind = ?2 AND title = ?3",
+                        )
+                        .await?
+                        .execute(vec![
+                            int(work_id),
+                            text(t.title_kind.as_str()),
+                            text(t.title.clone()),
+                            opt_text(t.lang.as_deref()),
+                            text(norm.clone()),
+                        ])
+                        .await
+                        .context("failed to update work title")?;
+                    if stored_norm != norm {
+                        title_tokens(&norm, &mut tokens);
+                    }
+                }
+                Some(_) => {}
+            }
         }
-        if changed > 0 {
-            reindex_tokens(conn, work_id).await?;
+        tokens.sort_unstable();
+        tokens.dedup();
+        if !tokens.is_empty() {
+            insert_tokens(conn, tokens.into_iter().map(|t| vec![text(t), int(work_id)]).collect()).await?;
         }
         Ok(changed)
     }
@@ -1670,16 +1779,20 @@ impl VelvetDb {
             fetch_work(conn, work_id).await?.is_some(),
             "work {work_id} does not exist"
         );
+        // Bounded: at most `keep + MAX_STALE_TAG_DELETES` rows are read (in
+        // primary-key order) and at most MAX_STALE_TAG_DELETES stale ones
+        // deleted, so a work carrying many tags from other writers converges
+        // over later replacements instead of costing one unbounded pass.
         let keep: HashSet<&str> = tags.iter().map(|t| t.tag_slug.as_str()).collect();
         let mut rows = conn
-            .prepare_cached("SELECT tag_slug FROM work_tags WHERE work_id = ?1")
+            .prepare_cached(IMPORT_TAG_SCAN_SQL)
             .await?
-            .query((work_id,))
+            .query((work_id, (keep.len() + MAX_STALE_TAG_DELETES) as i64))
             .await?;
         let mut stale = Vec::new();
         while let Some(row) = rows.next().await? {
             let slug = col_text(&row, 0)?;
-            if !keep.contains(slug.as_str()) {
+            if !keep.contains(slug.as_str()) && stale.len() < MAX_STALE_TAG_DELETES {
                 stale.push(slug);
             }
         }

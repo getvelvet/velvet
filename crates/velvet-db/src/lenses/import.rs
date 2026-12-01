@@ -21,7 +21,12 @@
 //!   schedule fields. Aliases are inserted when new and never rewritten,
 //!   and nothing is ever deleted except a replaced tag.
 //! * **Edges** attach only when the work-ref's primary alias resolves to
-//!   exactly one work; corroborating ids can only veto.
+//!   exactly one work; corroborating ids can only veto. Credits and
+//!   relations never create works: an unresolved end skips the assertion.
+//! * **Bounded writes.** Spans are canonical (an omitted `work_ep_start` is
+//!   1); aliases already held are not rewritten; titles index their own
+//!   tokens incrementally (at most `MAX_WORK_TITLES` per work); a tag
+//!   replacement deletes at most `MAX_STALE_TAG_DELETES` stale rows.
 
 use std::collections::BTreeSet;
 
@@ -113,7 +118,9 @@ fn clean_span(span: Option<AliasSpan>) -> Result<Option<AliasSpan>, ()> {
     if span.work_ep_start.is_some() && span.ep_start.is_none() {
         return Err(());
     }
-    Ok(Some(span))
+    // One spelling per meaning: an explicit `work_ep_start = 1` is the
+    // documented default and is the same span as an omitted one.
+    Ok(VelvetDb::canonical_alias_span(Some(span)))
 }
 
 fn asserted(
@@ -437,9 +444,18 @@ async fn insert_aliases(
 async fn apply_work(conn: &Connection, provider: &str, plan: &WorkPlan) -> Result<Outcome> {
     let mut out = Outcome::default();
     let mut matched = BTreeSet::new();
+    // Aliases the graph already holds (on the one matched work) are not
+    // written again: spans compare by meaning, so a re-spelled one would
+    // otherwise add a second row for the same identity.
+    let mut fresh = Vec::new();
     for a in &plan.aliases {
         match exact(conn, a).await? {
-            Some(works) if works.len() <= 1 => matched.extend(works),
+            Some(works) if works.len() <= 1 => {
+                if works.is_empty() {
+                    fresh.push(a.clone());
+                }
+                matched.extend(works);
+            }
             _ => {
                 out.ambiguous = 1;
                 return Ok(out);
@@ -487,7 +503,7 @@ async fn apply_work(conn: &Connection, provider: &str, plan: &WorkPlan) -> Resul
             (id, legacy)
         }
     };
-    out.aliases = insert_aliases(conn, &plan.aliases, work_id, provider).await?;
+    out.aliases = insert_aliases(conn, &fresh, work_id, provider).await?;
     if !plan.titles.is_empty() {
         VelvetDb::tx_upsert_work_titles(conn, work_id, &plan.titles).await?;
     }
@@ -632,39 +648,12 @@ async fn apply_relation(
             out.ambiguous = 1;
             return Ok(out);
         }
+        // Both ends must already resolve to exactly one work: a relation
+        // never creates a work (work assertions establish identities), so
+        // a rejected edge can never leave a half-asserted work behind.
         RefMatch::Unknown => {
-            // A target the graph does not know yet is created when the
-            // evidence names its kind and title (franchise parents, sequels
-            // not imported yet), carrying its ids so it is found next time.
-            let title = r
-                .target_title
-                .as_deref()
-                .map(|t| truncate(t, MAX_TITLE_BYTES))
-                .unwrap_or_default();
-            let (Some(kind), Some(primary)) = (r.target.kind, from_alias(&r.target.primary))
-            else {
-                out.unknown = 1;
-                return Ok(out);
-            };
-            if title.is_empty() {
-                out.unknown = 1;
-                return Ok(out);
-            }
-            let mut aliases = vec![primary];
-            aliases.extend(id_aliases(&r.target.corroborating, ref_screen(&r.target), 1.0));
-            let aliases = dedup_aliases(aliases);
-            // The corroborating ids must not already name another work.
-            for a in &aliases[1..] {
-                if !matches!(exact(conn, a).await?.as_deref(), Some([])) {
-                    out.ambiguous = 1;
-                    return Ok(out);
-                }
-            }
-            let id = VelvetDb::tx_create_work(conn, &WorkRecord::new(kind, subject_work.domain, title))
-                .await?;
-            out.created = 1;
-            out.aliases = insert_aliases(conn, &aliases, id, provider).await?;
-            id
+            out.unknown = 1;
+            return Ok(out);
         }
     };
     if target == subject {

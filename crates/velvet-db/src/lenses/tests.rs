@@ -836,6 +836,18 @@ async fn every_statement_shape_pins_its_index_with_bound_columns() {
         assert_plan(&plan, &[want], sql);
         assert!(!plan.contains("SORTER"), "{plan}");
     }
+    // Import title and tag reads: the production statements, each a
+    // primary-key search under a row cap.
+    for (sql, want) in VelvetDb::IMPORT_READS {
+        let params = if sql.matches('?').count() == 3 {
+            vec![TursoValue::Integer(1), TursoValue::Text("canonical".into()), TursoValue::Text("x".into())]
+        } else {
+            vec![TursoValue::Integer(1), TursoValue::Integer(64)]
+        };
+        let plan = plan_of(&conn, sql, params).await;
+        assert_plan(&plan, &[want], sql);
+        assert!(!plan.contains("SORTER"), "{plan}");
+    }
     drop(conn);
     cleanup(&path);
 }
@@ -1732,8 +1744,10 @@ async fn evidence_import_creates_updates_and_attaches_with_exact_identity() {
     let studio = credits.iter().find(|e| e.edge_kind == EdgeKind::ProducedBy).unwrap();
     assert_eq!(studio.dst_kind, EdgeNodeKind::Studio);
 
-    // Relations: sequel reads "target sequel_to subject"; franchise creates
-    // the named franchise and reads "subject part_of_franchise target".
+    // Relations: sequel reads "target sequel_to subject"; franchise reads
+    // "subject part_of_franchise target". A relation never creates a work:
+    // an unknown end is skipped, titled or not, until a work assertion
+    // establishes it.
     let s2 = db.resolve_work_id("anilist", "anime", "182255", None).await.unwrap().unwrap();
     let sequel = RelationEvidence {
         subject: subject(),
@@ -1747,18 +1761,39 @@ async fn evidence_import_creates_updates_and_attaches_with_exact_identity() {
         target: WorkRef { primary: ev_alias("wikidata", "work", "Q110925", None), corroborating: EvidenceIds::default(), kind: Some(EntityKind::Franchise) },
         target_title: Some("Frieren (franchise)".into()),
     };
-    let dangling = RelationEvidence { target_title: None, ..franchise.clone() };
-    let report = db.import_evidence("anilist", &[], &[], &[sequel, dangling, franchise.clone()]).await.unwrap();
-    assert_eq!((report.edges, report.created, report.skipped_unknown_subject), (2, 1, 1));
+    // A franchise relation whose (unknown) target is a movie: the edge
+    // would be rejected, and no movie may be committed on the way.
+    let movie_target = RelationEvidence {
+        target: WorkRef {
+            primary: ev_alias("tmdb", "movie", "999001", None),
+            corroborating: ids(|i| i.imdb = Some("tt0999001".into())),
+            kind: Some(EntityKind::Movie),
+        },
+        target_title: Some("Not A Franchise".into()),
+        ..franchise.clone()
+    };
+    let report = db.import_evidence("anilist", &[], &[], &[sequel, franchise.clone(), movie_target]).await.unwrap();
+    assert_eq!((report.edges, report.created, report.skipped_unknown_subject), (1, 0, 2));
+    assert!(db.resolve_work_id("wikidata", "work", "Q110925", None).await.unwrap().is_none());
+    assert!(db.resolve_work_id("tmdb", "movie", "999001", None).await.unwrap().is_none(), "no half-asserted work");
+    assert!(db.resolve_work_id("imdb", "movie", "tt0999001", None).await.unwrap().is_none());
     let rel = db.work_relations(work).await.unwrap();
     assert!(rel.iter().any(|e| e.edge_kind == EdgeKind::SequelTo && e.src_id == s2.to_string() && e.dst_id == work.to_string()));
+    // The franchise's own work assertion establishes it.
+    let parent = work_ev(
+        EntityKind::Franchise,
+        WorkDomain::Anime,
+        "Frieren (franchise)",
+        ids(|i| i.wikidata = Some("Q110925".into())),
+    );
+    assert_eq!(db.import_evidence("wikidata", &[parent], &[], &[]).await.unwrap().created, 1);
     let fid = db.resolve_work_id("wikidata", "work", "Q110925", None).await.unwrap().unwrap();
     assert_eq!(db.get_work(fid).await.unwrap().unwrap().entity_kind, EntityKind::Franchise);
-    let parts = db.edges_from(EdgeNodeKind::Work, &work.to_string(), &[EdgeKind::PartOfFranchise]).await.unwrap();
-    assert_eq!(parts[0].dst_id, fid.to_string());
     // Replaying the relation page attaches to the now-known franchise.
     let report = db.import_evidence("anilist", &[], &[], &[franchise]).await.unwrap();
     assert_eq!((report.created, report.edges), (0, 1));
+    let parts = db.edges_from(EdgeNodeKind::Work, &work.to_string(), &[EdgeKind::PartOfFranchise]).await.unwrap();
+    assert_eq!(parts[0].dst_id, fid.to_string());
 
     // TMDb kinds collide: a movie id and a tv id with the same number are
     // different works.
@@ -1913,12 +1948,161 @@ fn cursor_payload_positions_follow_the_last_visited_row() {
     assert_eq!(p.position().unwrap(), at);
 }
 
+/// An omitted `work_ep_start` and an explicit `1` are one span: either
+/// spelling finds the work stored under the other, and the equivalent alias
+/// is never written a second time.
+#[tokio::test]
+async fn equivalent_span_spellings_share_one_work_identity() {
+    let (db, path) = open("span-canon").await;
+    let explicit = |season: u16, a: u32, b: u32| {
+        Some(AliasSpan { season: Some(season), ep_start: Some(a), ep_end: Some(b), work_ep_start: Some(1) })
+    };
+    // Another writer stored the explicit default.
+    let cour = db.create_work(&WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Cour 2")).await.unwrap();
+    let mut alias = EntityAlias::new("tmdb", "tv", "1429", cour);
+    alias.span = explicit(1, 25, 47);
+    alias.state = AliasState::Confirmed;
+    db.upsert_alias(&alias).await.unwrap();
+    // The importer asserts the omitted spelling: same work, no new alias.
+    let mut ev = work_ev(EntityKind::Cour, WorkDomain::Anime, "Cour 2", ids(|i| i.kitsu = Some(8671)));
+    ev.aliases = vec![ev_alias("tmdb", "tv", "1429", span(1, 25, 47))];
+    let report = db.import_evidence("kitsu", &[ev], &[], &[]).await.unwrap();
+    assert_eq!((report.created, report.updated, report.skipped_ambiguous), (0, 1, 0), "{report:?}");
+    assert_eq!(db.resolve_work_id("kitsu", "anime", "8671", None).await.unwrap(), Some(cour));
+    let tmdb = |aliases: Vec<EntityAlias>| aliases.into_iter().filter(|a| a.namespace == "tmdb").count();
+    assert_eq!(tmdb(db.get_aliases_for_work(cour).await.unwrap()), 1, "the equivalent alias is not duplicated");
+
+    // The other direction: imported omitted, asserted explicit.
+    let mut first = work_ev(EntityKind::Cour, WorkDomain::Anime, "Cour 3", ids(|i| i.kitsu = Some(9000)));
+    first.aliases = vec![ev_alias("tmdb", "tv", "1429", span(2, 1, 12))];
+    assert_eq!(db.import_evidence("kitsu", &[first.clone()], &[], &[]).await.unwrap().created, 1);
+    let mut again = first.clone();
+    again.aliases = vec![ev_alias("tmdb", "tv", "1429", explicit(2, 1, 12))];
+    let report = db.import_evidence("kitsu", &[again], &[], &[]).await.unwrap();
+    assert_eq!((report.created, report.updated, report.aliases), (0, 1, 0), "{report:?}");
+    let cour3 = db.resolve_work_id("kitsu", "anime", "9000", None).await.unwrap().unwrap();
+    assert_eq!(tmdb(db.get_aliases_for_work(cour3).await.unwrap()), 1);
+    drop(db);
+    cleanup(&path);
+}
+
+async fn rows_for(db: &VelvetDb, table: &str, work: i64) -> i64 {
+    let conn = db.lock_conn().await.unwrap();
+    let mut rows = conn.query(format!("SELECT COUNT(*) FROM {table} WHERE work_id = ?1"), (work,)).await.unwrap();
+    rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+}
+
+/// A small import against a heavily populated work does bounded work: no
+/// whole-work title reindex (a token no title produces survives), new titles
+/// stop at the per-work cap, and stale tags left by other writers go at most
+/// `MAX_STALE_TAG_DELETES` per replacement, converging over later imports.
+#[tokio::test]
+async fn small_imports_do_bounded_work_on_heavily_populated_works() {
+    let (db, path) = open("import-bounds").await;
+    let mut ev = work_ev(EntityKind::Series, WorkDomain::Tv, "Heavy", ids(|i| i.tmdb = Some(4242)));
+    ev.tags = vec![tag("drama", 90, false)];
+    db.import_evidence("tmdb", &[ev.clone()], &[], &[]).await.unwrap();
+    let work = db.resolve_work_id("tmdb", "tv", "4242", None).await.unwrap().unwrap();
+    // Other writers: 200 tags, 10 titles, and a token no title produces.
+    {
+        let conn = db.lock_conn().await.unwrap();
+        for i in 0..200 {
+            conn.execute(
+                "INSERT INTO work_tags (work_id, tag_slug, tag_name) VALUES (?1, ?2, 'Legacy')",
+                (work, format!("legacy-{i:03}")),
+            )
+            .await
+            .unwrap();
+        }
+        for i in 0..10 {
+            conn.execute(
+                "INSERT INTO work_titles (work_id, title_kind, title, norm_title) VALUES (?1, 'synonym', ?2, ?3)",
+                (work, format!("Legacy Title {i}"), format!("legacy title {i}")),
+            )
+            .await
+            .unwrap();
+        }
+        conn.execute("INSERT INTO work_title_tokens (token, work_id) VALUES ('zzsentinel', ?1)", (work,))
+            .await
+            .unwrap();
+    }
+    let token = |t: &'static str| {
+        let db = &db;
+        async move {
+            let conn = db.lock_conn().await.unwrap();
+            let mut rows = conn
+                .query("SELECT 1 FROM work_title_tokens WHERE token = ?1 AND work_id = ?2", (t, work))
+                .await
+                .unwrap();
+            rows.next().await.unwrap().is_some()
+        }
+    };
+
+    // One new title: its own tokens are added, nothing is rebuilt.
+    let tokens_before = rows_for(&db, "work_title_tokens", work).await;
+    let mut small = ev.clone();
+    small.titles = vec![EvidenceTitle { kind: TitleKind::En, lang: None, title: "Quixotic Heavy".into() }];
+    db.import_evidence("tmdb", &[small.clone()], &[], &[]).await.unwrap();
+    assert!(token("zzsentinel").await, "no whole-work token rebuild");
+    assert!(token("quixotic").await, "the new title is searchable");
+    assert!(rows_for(&db, "work_title_tokens", work).await > tokens_before);
+    assert_eq!(rows_for(&db, "work_titles", work).await, 11);
+
+    // Stale tags: at most MAX_STALE_TAG_DELETES per replacement, converging.
+    let mut counts = Vec::new();
+    for _ in 0..5 {
+        db.import_evidence("tmdb", &[ev.clone()], &[], &[]).await.unwrap();
+        counts.push(rows_for(&db, "work_tags", work).await);
+    }
+    let per = VelvetDb::MAX_STALE_TAG_DELETES as i64;
+    // The first replacement (above, with the title) already removed one batch.
+    assert_eq!(counts, [201 - 2 * per, 201 - 3 * per, 1, 1, 1], "201 rows, {per} stale per import");
+
+    // The title cap: past MAX_WORK_TITLES a new title is not added (an
+    // existing one still updates).
+    {
+        let conn = db.lock_conn().await.unwrap();
+        for i in 10..VelvetDb::MAX_WORK_TITLES {
+            conn.execute(
+                "INSERT INTO work_titles (work_id, title_kind, title, norm_title) VALUES (?1, 'synonym', ?2, ?3)",
+                (work, format!("Legacy Title {i}"), format!("legacy title {i}")),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let held = rows_for(&db, "work_titles", work).await;
+    let mut capped = ev.clone();
+    capped.titles = vec![
+        EvidenceTitle { kind: TitleKind::En, lang: None, title: "Zephyr Overflow".into() },
+        EvidenceTitle { kind: TitleKind::En, lang: Some("en".into()), title: "Quixotic Heavy".into() },
+    ];
+    db.import_evidence("tmdb", &[capped], &[], &[]).await.unwrap();
+    assert_eq!(rows_for(&db, "work_titles", work).await, held, "no new title past the cap");
+    assert!(!token("zephyr").await);
+    let titles = db.work_titles(work).await.unwrap();
+    assert_eq!(titles.iter().find(|t| t.title == "Quixotic Heavy").unwrap().lang.as_deref(), Some("en"));
+    drop(db);
+    cleanup(&path);
+}
+
 // ---------------------------------------------------------------------------
 // Release performance
 // ---------------------------------------------------------------------------
 
+/// p95 budget of every representative lens page (the Part C page target).
+const REPRESENTATIVE_P95: Duration = Duration::from_millis(5);
+/// p95 regression ceiling of the budget-bound worst cases (a walk that
+/// spends its whole 4,096-row visit budget): a bound, not the page target.
+const BUDGET_BOUND_P95: Duration = Duration::from_millis(15);
+
+/// Release lens latency, gated (and reported) only under
+/// `VELVET_PERF_GATES` (`./scripts/verify.sh --perf`): representative pages
+/// against [`REPRESENTATIVE_P95`], budget-bound worst cases against
+/// [`BUDGET_BOUND_P95`]. Ungated runs still exercise every page.
 #[tokio::test]
-async fn release_perf_pages_stay_under_five_ms() {
+async fn release_perf_pages_meet_their_named_p95_budgets() {
+    let gates = std::env::var_os("VELVET_PERF_GATES").is_some();
     let (db, path) = open("perf").await;
     let f = fixture(42, 5_000);
     seed(&db, &f).await;
@@ -1929,7 +2113,7 @@ async fn release_perf_pages_stay_under_five_ms() {
         deep.cursor = page.next_cursor;
     }
     // Representative lenses: every preset, each driver, walk residuals,
-    // spoiler opt-in hydration, and a deep page. Gated at p95 < 5 ms.
+    // spoiler opt-in hydration, and a deep page. Gated at REPRESENTATIVE_P95.
     let representative: Vec<(&str, LensParams)> = vec![
         ("unfiltered year_desc (27 partitions)", params("limit=24")),
         ("under_95_min", params("preset=under_95_min")),
@@ -1947,8 +2131,8 @@ async fn release_perf_pages_stay_under_five_ms() {
         ("deep page 6 unfiltered", deep),
     ];
     // Budget-bound worst cases: ~1% selectivity with an overflowing driver,
-    // so the walk spends its whole 4,096-row visit budget. Reported, and
-    // gated at a regression bound rather than the 5 ms page target.
+    // so the walk spends its whole 4,096-row visit budget. Gated at
+    // BUDGET_BOUND_P95, a regression ceiling rather than the page target.
     let worst_case: Vec<(&str, LensParams)> = vec![
         ("tags_all+finished, 27 partitions (budget-bound)", params("tags_all=magic,school&airing_status=finished")),
         ("tags_all+finished, anime only (budget-bound)", params("domain=anime&tags_all=magic,school&airing_status=finished")),
@@ -1970,7 +2154,8 @@ async fn release_perf_pages_stay_under_five_ms() {
             samples.sort();
             let p50 = samples[samples.len() / 2];
             let p95 = samples[samples.len() * 95 / 100];
-            println!(
+            if gates {
+                println!(
                 "lens perf {name:<48} p50={p50:>9.2?} p95={p95:>9.2?} plan={:<14} items={:<3} total={:?} partial={} fetched={} debited={} stmts={} drivers={}",
                 stats.plan,
                 page.items.len(),
@@ -1980,7 +2165,8 @@ async fn release_perf_pages_stay_under_five_ms() {
                 stats.walk_debited,
                 stats.statements,
                 stats.driver_rows
-            );
+                );
+            }
             if group {
                 all.extend(samples.iter().copied());
             }
@@ -1990,18 +2176,17 @@ async fn release_perf_pages_stay_under_five_ms() {
     all.sort();
     let p50 = all[all.len() / 2];
     let p95 = all[all.len() * 95 / 100];
-    println!(
-        "lens perf representative overall over {} works: p50={p50:?} p95={p95:?} max={:?}",
-        f.works.len(),
-        all.last().unwrap()
-    );
-    if std::env::var_os("VELVET_PERF_GATES").is_some() {
+    if gates {
+        println!(
+            "lens perf representative overall over {} works: p50={p50:?} p95={p95:?} max={:?}",
+            f.works.len(),
+            all.last().unwrap()
+        );
         for (name, p50, p95, representative) in &gated {
-            let bound = if *representative { 5_000 } else { 15_000 };
-            assert!(p95.as_micros() < bound, "{name}: p95 {p95:?} (p50 {p50:?}) over {bound} µs");
+            let budget = if *representative { REPRESENTATIVE_P95 } else { BUDGET_BOUND_P95 };
+            assert!(*p95 < budget, "{name}: p95 {p95:?} (p50 {p50:?}) over its {budget:?} budget");
         }
     }
     drop(db);
     cleanup(&path);
 }
-
