@@ -14,6 +14,9 @@ use velvet_proto::{
     UpNextRef, WatchProgress,
 };
 
+mod releases;
+pub use releases::{CacheState, CacheStateRow, OutcomeReport, PlaybackOutcomeKind, ReleaseFactsRow, ReleaseOutcomeRow};
+
 const CONTINUE_RAIL_LIMIT: usize = 24;
 
 pub struct ShowWatchState<'a> {
@@ -421,6 +424,7 @@ impl VelvetDb {
             )
             .await?;
         }
+        releases::init_schema(&conn).await?;
         Ok(())
     }
 
