@@ -364,6 +364,12 @@ class AnimeTrackPolicyTest {
         assertEquals(4, coldNextResolve.getInt("episode"))
         assertEquals(4, coldNextResolve.getInt("unit"))
 
+        // Auto-fallback retrying the unbound cold Continue Watching context must keep the Part 2 spine anchor!
+        coldQueue.advanceTo(cwBase)
+        assertEquals(2, coldQueue.currentSeason)
+        assertEquals(2, coldQueue.loadedSeason)
+        assertEquals(43L, coldQueue.workId)
+
         // Rebinding from root Cour 1 (carrying ids.tmdb=209867) to Cour 2 via series detail
         // (`seasonIsSpineIndex = true`) must NOT leak Cour 1's TMDb/IMDb IDs onto Cour 2!
         val rootWithTmdb = JSONObject(adapted.getJSONObject("item").toString())

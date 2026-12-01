@@ -3136,7 +3136,12 @@ class MainActivity :
         brain.postEpisodeTimeline(queue.tmdbId, season, episode, workId, actualDurationMs, body) { segments ->
             if (segments == null) return@postEpisodeTimeline
             if (isDestroyed || generation != playbackQueueGeneration || playbackQueue !== queue) return@postEpisodeTimeline
-            if (queue.currentSeason != season || queue.currentEpisode != episode) return@postEpisodeTimeline
+            val sameTarget = if (workId != null && workId > 0L) {
+                queue.workId == workId && queue.currentEpisode == episode
+            } else {
+                queue.currentSeason == season && queue.currentEpisode == episode
+            }
+            if (!sameTarget) return@postEpisodeTimeline
             queue.setExternalSegments(segments, rank = 3)
             pushPlaybackQueueJson(queue, playback.snapshot().durationSecs)
             sendDeviceStateIfActive()
@@ -3154,7 +3159,7 @@ class MainActivity :
         if (workId != null && workId > 0L && episode > 0) {
             brain.fetchWorkUnitTimeline(workId, episode, actualDurationMs = actualDurationMs) { segments ->
                 if (isDestroyed || generation != playbackQueueGeneration || playbackQueue !== queue) return@fetchWorkUnitTimeline
-                if (queue.currentSeason != season || queue.currentEpisode != episode) return@fetchWorkUnitTimeline
+                if (queue.workId != workId || queue.currentEpisode != episode) return@fetchWorkUnitTimeline
                 queue.setExternalSegments(segments, rank = rank)
                 pushPlaybackQueueJson(queue)
                 sendDeviceStateIfActive()

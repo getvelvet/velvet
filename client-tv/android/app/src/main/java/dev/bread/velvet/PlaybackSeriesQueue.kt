@@ -139,14 +139,26 @@ class PlaybackSeriesQueue(
 
     fun episodesFor(season: Int): List<JSONObject> = episodesBySeason[season].orEmpty()
 
+    private fun anchorSeasonForNative(): Int? =
+        seasons.firstOrNull { s ->
+            (initialWorkId != null && s.longOrNull("work_id") == initialWorkId) ||
+                s.str("media_id") == seriesId
+        }?.intOrNull("season_number")
+
     /**
      * Reuses fetched seasons, episode lists, and show metadata when advancing within the same
      * show. A [SegmentPrefetch] for the new episode is promoted (chapters only when
      * [streamUrl] matches the prefetched URL) and then cleared.
      */
     fun advanceTo(context: PlayContext, streamUrl: String? = null): PlaybackSeriesQueue {
-        needsInitialSpineAnchor = false
-        currentSeason = context.season ?: currentSeason
+        if (isNativeWorkSeries && context.wireWorkId == null && context.wireMediaId == null) {
+            val anchored = anchorSeasonForNative()
+            currentSeason = anchored ?: (context.season ?: currentSeason)
+            needsInitialSpineAnchor = anchored == null
+        } else {
+            needsInitialSpineAnchor = false
+            currentSeason = context.season ?: currentSeason
+        }
         currentEpisode = context.episode ?: currentEpisode
         loadedSeason = currentSeason
         ended = false
@@ -389,10 +401,7 @@ class PlaybackSeriesQueue(
             seasons.addAll(parsedSeasons)
             if (needsInitialSpineAnchor) {
                 needsInitialSpineAnchor = false
-                val matchedSeason = parsedSeasons.firstOrNull { s ->
-                    (initialWorkId != null && s.longOrNull("work_id") == initialWorkId) ||
-                        s.str("media_id") == seriesId
-                }?.intOrNull("season_number")
+                val matchedSeason = anchorSeasonForNative()
                 if (matchedSeason != null && matchedSeason != currentSeason) {
                     if (loadedSeason == currentSeason) {
                         loadedSeason = matchedSeason
@@ -629,7 +638,12 @@ class PlaybackSeriesQueue(
         val base = PlayContext.of(seriesId, seriesItem, season, episode).withOriginalLanguage(originalLanguage)
         if (!isNativeWorkSeries) return base
         val seasonObj = seasons.firstOrNull { it.optInt("season_number", -1) == season }
-        return WorkDetailAdapter.bindSpinePart(base, adaptedDetail = null, seasonObjOverride = seasonObj)
+        return WorkDetailAdapter.bindSpinePart(
+            base,
+            adaptedDetail = null,
+            seasonObjOverride = seasonObj,
+            seasonIsSpineIndex = true,
+        )
     }
 
     /** Bounded set of art keys for active overlays so mega-seasons stay light on decode & GLRAM. */
