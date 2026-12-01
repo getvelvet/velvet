@@ -2040,3 +2040,111 @@ async fn addon_subtitles_resolve_through_tickets_without_exposing_urls() {
     assert_eq!(source.fetch(&found[1].ticket).await, Ok(None));
     assert_eq!(host.probe_addon("subs").await.unwrap().status, ProviderStatus::Ok, "subtitle-only manifests are valid");
 }
+
+// ---------------------------------------------------------------------------
+// velvet:provider@0.2.0 evidence providers
+// ---------------------------------------------------------------------------
+
+/// The evidence fixture's upstream: an ETag on the lens, `304` when it is
+/// revalidated with it.
+fn evidence_mock() -> MockTransport {
+    MockTransport::new(|req| match req.url.path() {
+        "/lens/trending" if header(req, "if-none-match") == Some("\"lens-v1\"") => Reply::status(304, ""),
+        "/lens/trending" => Reply::json(json!({"ok": true})).header("ETag", "\"lens-v1\""),
+        _ => Reply::status(404, "{}"),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn evidence_v2_pages_through_bound_handles_and_revalidates_with_etags() {
+    use velvet_plugins::{EvidenceFailure, EvidenceOp, EvidencePageRequest};
+    let staged = staged!("dist-test" / "evidence-v2");
+    let mock = evidence_mock();
+    let host = load(&staged, secrets(), &mock).await;
+    assert_eq!(host.evidence_provider_ids(), ["evidence-v2"]);
+    let lens = EvidenceOp::ReadLens { lens: "trending".into() };
+    let first = EvidencePageRequest { limit: 20, ..Default::default() };
+
+    // Three pages, walked through opaque host handles.
+    let (page1, meter) = host.evidence("evidence-v2", &lens, &first).await;
+    let page1 = page1.unwrap();
+    assert_eq!(meter.op("read-lens"), 1);
+    assert_eq!(page1.works.iter().map(|w| w.title.as_str()).collect::<Vec<_>>(), ["Frieren", "Apothecary"]);
+    let cursor = page1.next_cursor.clone().unwrap();
+    assert!(cursor.starts_with("ec_") && !cursor.contains("p2"), "the guest cursor never leaves the host: {cursor}");
+    let etag = page1.etag.clone().unwrap();
+    assert!(etag.starts_with("et_") && !etag.contains("lens-v1"), "{etag}");
+    let next = |cursor: &str| EvidencePageRequest { cursor: Some(cursor.to_string()), limit: 20, ..Default::default() };
+    let page2 = host.evidence("evidence-v2", &lens, &next(&cursor)).await.0.unwrap();
+    assert_eq!(page2.works.len(), 2);
+    // A retry of the same page works (handles are reusable until expiry).
+    let retry = host.evidence("evidence-v2", &lens, &next(&cursor)).await.0.unwrap();
+    assert_eq!((retry.works, retry.has_more), (page2.works.clone(), page2.has_more));
+    let page3 = host.evidence("evidence-v2", &lens, &next(page2.next_cursor.as_deref().unwrap())).await.0.unwrap();
+    assert_eq!((page3.works.len(), page3.has_more, page3.next_cursor.is_none()), (1, false, true));
+
+    // Typed assertions, Foundation 1 vocabulary, spans and spoilers intact.
+    let frieren = &page1.works[0];
+    assert_eq!((frieren.ids.anilist, frieren.ids.mal), (Some(1), Some(1001)));
+    assert_eq!(frieren.kind, velvet_proto::EntityKind::Cour);
+    assert_eq!(frieren.season, Some(velvet_proto::lenses::AnimeSeason::Fall));
+    assert!(frieren.tags.iter().any(|t| t.slug == "major-character-death" && t.spoiler));
+    assert_eq!(frieren.aliases[0].span.and_then(|s| s.ep_end), Some(28));
+
+    // Revalidating page one with its ETag handle: a 304 through the host.
+    let revalidate = EvidencePageRequest { if_none_match: Some(etag.clone()), limit: 20, ..Default::default() };
+    let (same, meter) = host.evidence("evidence-v2", &lens, &revalidate).await;
+    let same = same.unwrap();
+    assert!(same.not_modified && same.works.is_empty() && !same.has_more);
+    assert_eq!(meter.not_modified, 1);
+    let conditional = mock.requests().into_iter().rev().find(|r| r.url.path() == "/lens/trending").unwrap();
+    assert_eq!(header(&conditional, "if-none-match"), Some("\"lens-v1\""));
+
+    // Handles are bound: another lens, another page size, a forged value.
+    let other = EvidenceOp::Search { query: "Frieren".into(), kind: None };
+    let replay = host.evidence("evidence-v2", &other, &next(&cursor)).await.0;
+    assert_eq!(replay.unwrap_err(), EvidenceFailure::BadHandle);
+    let wrong_size = EvidencePageRequest { if_none_match: Some(etag), limit: 5, ..Default::default() };
+    assert_eq!(host.evidence("evidence-v2", &lens, &wrong_size).await.0.unwrap_err(), EvidenceFailure::BadHandle);
+    assert_eq!(host.evidence("evidence-v2", &lens, &next("ec_forged")).await.0.unwrap_err(), EvidenceFailure::BadHandle);
+    // A credential change retires every handle.
+    host.update_secrets(secrets());
+    assert_eq!(host.evidence("evidence-v2", &lens, &next(&cursor)).await.0.unwrap_err(), EvidenceFailure::BadHandle);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn evidence_v2_refuses_unadvertised_ops_and_broken_pages() {
+    use velvet_plugins::{EvidenceFailure, EvidenceOp, EvidencePageRequest};
+    use velvet_proto::lenses::{CreditRole, EvidenceIds, RelationKind};
+    let staged = staged!("dist-test" / "evidence-v2");
+    let mock = evidence_mock();
+    let host = load(&staged, secrets(), &mock).await;
+    let page = EvidencePageRequest { limit: 20, ..Default::default() };
+    let lens = |name: &str| EvidenceOp::ReadLens { lens: name.into() };
+
+    // `changes` is not advertised: refused without calling the guest.
+    let (changes, meter) = host.evidence("evidence-v2", &EvidenceOp::Changes { since_epoch: 0 }, &page).await;
+    assert_eq!((changes.unwrap_err(), meter.requests), (EvidenceFailure::Unsupported, 0));
+    // Arguments are validated before any call.
+    assert!(matches!(host.evidence("evidence-v2", &lens("../etc"), &page).await.0, Err(EvidenceFailure::BadRequest(_))));
+    // Contract breaks are refused, never passed on.
+    assert!(matches!(host.evidence("evidence-v2", &lens("huge-cursor"), &page).await.0, Err(EvidenceFailure::BadPage(_))));
+    assert!(matches!(host.evidence("evidence-v2", &lens("lying-not-modified"), &page).await.0, Err(EvidenceFailure::BadPage(_))));
+    // Items of the wrong variant for the op are dropped and counted.
+    let mixed = host.evidence("evidence-v2", &lens("wrong-variant"), &page).await.0.unwrap();
+    assert_eq!((mixed.works.len(), mixed.changes.len(), mixed.dropped), (1, 0, 1));
+    // Typed provider errors.
+    let limited = host.evidence("evidence-v2", &lens("rate-limited"), &page).await.0.unwrap_err();
+    assert_eq!(limited, EvidenceFailure::RateLimited { retry_after: Some(Duration::from_secs(7)) });
+    assert_eq!(host.evidence("evidence-v2", &lens("nope"), &page).await.0.unwrap_err(), EvidenceFailure::NotFound);
+
+    // Credits and relations name works by a primary alias.
+    let ids = EvidenceIds { anilist: Some(1), ..Default::default() };
+    let credits = host.evidence("evidence-v2", &EvidenceOp::Credits { ids: ids.clone(), kind: None }, &page).await.0.unwrap();
+    assert_eq!(credits.credits.len(), 3);
+    assert_eq!(credits.credits[0].role, CreditRole::Studio);
+    assert_eq!(credits.credits[0].subject.primary.namespace, "anilist");
+    let relations = host.evidence("evidence-v2", &EvidenceOp::Relations { ids, kind: None }, &page).await.0.unwrap();
+    assert_eq!(relations.relations[0].kind, RelationKind::Sequel);
+    assert_eq!(relations.relations[0].target.primary.id, "2");
+}

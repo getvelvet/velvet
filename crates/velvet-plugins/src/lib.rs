@@ -20,6 +20,7 @@ mod addon_caps;
 mod addon_subtitles;
 mod addons;
 mod bindings;
+mod evidence;
 mod policy;
 mod target;
 mod transport;
@@ -63,6 +64,7 @@ pub use v2::{
     canonical_info_hash,
 };
 use v2::{CallContext, CallMode};
+pub use evidence::{ChangeEvidence, EvidenceFailure, EvidenceOp, EvidencePage, EvidencePageRequest};
 pub use transport::{
     ADDON_POLICY_REFUSAL, HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, OutboundResponse, ReqwestTransport,
 };
@@ -302,6 +304,7 @@ enum PluginKind {
     Catalog(catalog::CatalogPluginPre<PluginState>),
     Scraper(scraper::ScraperPluginPre<PluginState>),
     Debrid(debrid::DebridPluginPre<PluginState>),
+    EvidenceV2(b2::evidence::EvidencePluginPre<PluginState>, Arc<Vec<b2::wit_evidence::Capability>>),
     ScraperV2(b2::scraper::ScraperPluginPre<PluginState>, Arc<Vec<b2::wit_scraper::KeyKind>>),
     DebridV2(b2::debrid::DebridPluginPre<PluginState>, DebridCaps),
 }
@@ -309,7 +312,7 @@ enum PluginKind {
 impl PluginKind {
     fn world_roles(&self) -> &'static [&'static str] {
         match self {
-            PluginKind::Catalog(_) => policy::CATALOG_ROLES,
+            PluginKind::Catalog(_) | PluginKind::EvidenceV2(..) => policy::CATALOG_ROLES,
             PluginKind::Scraper(_) | PluginKind::ScraperV2(..) => &["scraper"],
             PluginKind::Debrid(_) | PluginKind::DebridV2(..) => policy::DEBRID_ROLES,
         }
@@ -318,7 +321,7 @@ impl PluginKind {
     fn abi(&self) -> Abi {
         match self {
             PluginKind::Catalog(_) | PluginKind::Scraper(_) | PluginKind::Debrid(_) => Abi::V1,
-            PluginKind::ScraperV2(..) | PluginKind::DebridV2(..) => Abi::V2,
+            PluginKind::EvidenceV2(..) | PluginKind::ScraperV2(..) | PluginKind::DebridV2(..) => Abi::V2,
         }
     }
 
@@ -336,6 +339,9 @@ struct LoadedPlugin {
     roles: Arc<Vec<String>>,
     allowed_hosts: Arc<Vec<String>>,
     kind: PluginKind,
+    /// SHA-256 prefix of the component bytes (binds evidence handles to
+    /// the exact build that minted them).
+    digest: [u8; 8],
 }
 
 impl LoadedPlugin {
@@ -392,6 +398,8 @@ struct Inner {
     /// `(provider, info hash) -> (account ref, generation)` from v2
     /// `account-hashes`, handed back to `resolve`.
     account_refs: Mutex<AccountRefs>,
+    /// Evidence cursor and ETag handles.
+    evidence_handles: Mutex<evidence::Handles>,
     /// Manifest capabilities (`resources`, `types`, `idPrefixes`) of the
     /// configured addons, refreshed off the warm scrape path.
     caps: Arc<addon_caps::CapsCache>,
@@ -795,6 +803,7 @@ impl PluginHost {
             proxy_addons: Arc::default(),
             generation: std::sync::atomic::AtomicU64::new(0),
             account_refs: Mutex::default(),
+            evidence_handles: Mutex::default(),
             caps: Arc::new(addon_caps::CapsCache::new()),
             subtitle_tickets: Arc::new(Mutex::new(
                 addon_subtitles::SubtitleTickets::new().context("system randomness unavailable for subtitle tickets")?,
@@ -865,7 +874,8 @@ impl PluginHost {
                     continue;
                 }
             };
-            match inner.instantiate_plugin(&linker, &component, &path).await {
+            let digest = component_digest(&path);
+            match inner.instantiate_plugin(&linker, &component, &path, digest).await {
                 Ok(plugin) => loaded.push(plugin),
                 Err(e) => tracing::warn!(path = %path.display(), error = %e, "failed to load plugin; skipping"),
             }
@@ -1923,6 +1933,95 @@ impl PluginHost {
     }
 }
 
+impl PluginHost {
+    /// Loaded `velvet:provider@0.2.0` evidence providers, in load order.
+    pub fn evidence_provider_ids(&self) -> Vec<String> {
+        self.inner
+            .plugins
+            .iter()
+            .filter(|p| matches!(p.kind, PluginKind::EvidenceV2(..)) && self.inner.slot_configured(&p.info.id))
+            .map(|p| p.info.id.clone())
+            .collect()
+    }
+
+    /// One page of typed evidence from `provider`. Cursors and ETags cross
+    /// this boundary only as bound host handles (see [`EvidencePageRequest`]);
+    /// an op the provider doesn't advertise is refused without a call.
+    pub async fn evidence(
+        &self,
+        provider: &str,
+        op: &EvidenceOp,
+        page: &EvidencePageRequest,
+    ) -> (Result<EvidencePage, EvidenceFailure>, MeterSnapshot) {
+        let none = MeterSnapshot::default();
+        if let Err(e) = evidence::validate_op(op) {
+            return (Err(e), none);
+        }
+        let Some(plugin) = self
+            .inner
+            .plugins
+            .iter()
+            .find(|p| p.info.id == provider && matches!(p.kind, PluginKind::EvidenceV2(..)))
+            .cloned()
+        else {
+            return (Err(EvidenceFailure::Host(format!("no evidence provider '{provider}'"))), none);
+        };
+        let PluginKind::EvidenceV2(pre, caps) = &plugin.kind else { unreachable!() };
+        if !evidence::has_capability(caps, op) {
+            return (Err(EvidenceFailure::Unsupported), none);
+        }
+        let mut store = self.inner.plugin_store_with(&plugin, CallMode::Standard, None);
+        let generation = store.data().ctx.generation;
+        let needles = store.data().ctx.redactions.clone();
+        let meter = store.data().call.meter.clone();
+        let binding = evidence::binding(Abi::V2, provider, plugin.digest, generation, op);
+        let request = {
+            let handles = self.inner.evidence_handles.lock().unwrap_or_else(|e| e.into_inner());
+            match evidence::resolve_page(&handles, &binding, page) {
+                Ok(request) => request,
+                Err(e) => return (Err(e), none),
+            }
+        };
+        let res = with_timeout(&self.inner, provider, CATALOG_TIMEOUT, async {
+            let inst = pre.instantiate_async(&mut store).await?;
+            let guest = inst.velvet_provider_evidence_provider();
+            let answer = match op {
+                EvidenceOp::Lookup { ids, kind } => {
+                    guest
+                        .call_lookup_work(&mut store, &evidence::ids_to_wit(ids), kind.map(evidence::media_kind_to_wit), &request)
+                        .await?
+                }
+                EvidenceOp::Search { query, kind } => {
+                    guest.call_search(&mut store, query, kind.map(evidence::media_kind_to_wit), &request).await?
+                }
+                EvidenceOp::ReadLens { lens } => guest.call_read_lens(&mut store, lens, &request).await?,
+                EvidenceOp::Credits { ids, kind } => {
+                    guest
+                        .call_credits(&mut store, &evidence::ids_to_wit(ids), kind.map(evidence::media_kind_to_wit), &request)
+                        .await?
+                }
+                EvidenceOp::Relations { ids, kind } => {
+                    guest
+                        .call_relations(&mut store, &evidence::ids_to_wit(ids), kind.map(evidence::media_kind_to_wit), &request)
+                        .await?
+                }
+                EvidenceOp::Changes { since_epoch } => guest.call_changes(&mut store, *since_epoch, &request).await?,
+            };
+            Ok(Ok(answer))
+        })
+        .await;
+        let result = match res {
+            Ok(Ok(page_result)) => {
+                let mut handles = self.inner.evidence_handles.lock().unwrap_or_else(|e| e.into_inner());
+                evidence::accept_page(&mut handles, &binding, op, page, page_result)
+            }
+            Ok(Err(e)) => Err(EvidenceFailure::from_wit(e, &needles)),
+            Err(host) => Err(EvidenceFailure::Host(host)),
+        };
+        (result, meter.snapshot())
+    }
+}
+
 /// The `Retry-After` a v2 rate-limit failure carries in its legacy text
 /// (`… retry after 12 s`), so a string-based caller can honour the delay of
 /// the attempt that produced it.
@@ -1960,6 +2059,7 @@ impl Inner {
         linker: &Linker<PluginState>,
         component: &Component,
         path: &Path,
+        digest: [u8; 8],
     ) -> Result<LoadedPlugin> {
         let ty = component.component_type();
         let exports: Vec<String> = ty.exports(&self.engine).map(|(name, _)| name.to_string()).collect();
@@ -1994,6 +2094,15 @@ impl Inner {
                     let inst = pre.instantiate_async(&mut store).await?;
                     let meta = inst.velvet_provider_debrid_provider().call_meta(&mut store).await?;
                     (PluginKind::Debrid(pre), meta)
+                }
+                (Abi::V2, "evidence-provider") => {
+                    let pre = b2::evidence::EvidencePluginPre::new(pre).map_err(|e| wasmtime::Error::msg(format!("{e:#}")))?;
+                    let inst = pre.instantiate_async(&mut store).await?;
+                    let guest = inst.velvet_provider_evidence_provider();
+                    let meta = guest.call_meta(&mut store).await?;
+                    let mut caps = guest.call_capabilities(&mut store).await?;
+                    caps.truncate(16);
+                    (PluginKind::EvidenceV2(pre, Arc::new(caps)), v1_meta(meta))
                 }
                 (Abi::V2, "scraper-provider") => {
                     let pre = b2::scraper::ScraperPluginPre::new(pre).map_err(|e| wasmtime::Error::msg(format!("{e:#}")))?;
@@ -2061,8 +2170,19 @@ impl Inner {
             roles: Arc::new(roles),
             allowed_hosts: Arc::new(allowed_hosts),
             kind,
+            digest,
         })
     }
+}
+
+/// SHA-256 prefix of a component file (zeros when unreadable: such a file
+/// never compiles anyway).
+fn component_digest(path: &Path) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    if let Ok(bytes) = std::fs::read(path) {
+        out.copy_from_slice(&sha2::Sha256::digest(&bytes)[..8]);
+    }
+    out
 }
 
 /// The `velvet:provider/*-provider@<ver>` interface a component exports,
