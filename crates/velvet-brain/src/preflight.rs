@@ -974,7 +974,8 @@ impl<K: std::hash::Hash + Eq + Clone, V> Bounded<K, V> {
 
 /// TMDb-numbering marks, least recently noted evicted first: noting a mark
 /// again makes it the newest (stale queue entries are skipped lazily and
-/// compacted), so a torrent still on screen is never the next to go.
+/// compacted), so a torrent still on screen is never the next to go. A
+/// cleared mark is removed, never refreshed.
 #[derive(Default)]
 struct Marks {
     map: HashMap<String, (bool, u64)>,
@@ -997,6 +998,11 @@ impl Marks {
             let map = &self.map;
             self.order.retain(|(k, s)| map.get(k).is_some_and(|(_, current)| current == s));
         }
+    }
+
+    /// Drops a mark without refreshing anything: its queue entry lapses.
+    fn forget(&mut self, key: &str) {
+        self.map.remove(key);
     }
 
     fn get(&self, key: &str) -> Option<bool> {
@@ -1059,13 +1065,11 @@ impl PreflightService {
     }
 
     /// A later scrape found `info_hash` through an IMDb-numbered route too:
-    /// an earlier mark no longer holds (nothing is added when unmarked).
+    /// an earlier mark no longer holds. It is removed (never refreshed, so a
+    /// cleared entry never displaces a live mark).
     pub fn forget_tmdb_numbered(&self, media_id: &str, season: u16, episode: u16, info_hash: &str) {
         let key = Self::tmdb_numbered_key(media_id, season, episode, info_hash);
-        let mut marks = self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner());
-        if marks.get(&key).is_some() {
-            marks.note(key, false, TMDB_NUMBERED_CAPACITY);
-        }
+        self.tmdb_numbered.lock().unwrap_or_else(|e| e.into_inner()).forget(&key);
     }
 
     /// Whether a play of `info_hash` for these TMDb coordinates selects its

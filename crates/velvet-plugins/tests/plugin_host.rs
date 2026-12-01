@@ -1921,6 +1921,54 @@ async fn tmdb_numbered_routes_are_reported_per_hash() {
     assert!(host.scrape_all_target_numbered(&target).await.tmdb_numbered.is_empty());
 }
 
+/// Numbering is decided per torrent, not per spelling: an IMDb route's find
+/// under one spelling (base32 or hex) clears every spelling the TMDb route
+/// found it under, whichever addon answers first; a torrent only the TMDb
+/// route found is listed under each of its spellings.
+#[tokio::test(flavor = "multi_thread")]
+async fn tmdb_numbering_is_decided_per_torrent_across_spellings() {
+    const MIXED_A: &str = "3333333333333333333333333333333333333333";
+    const MIXED_B: &str = "4444444444444444444444444444444444444444";
+    const TMDB_ONLY: &str = "5555555555555555555555555555555555555555";
+    let (mixed_a32, mixed_b32, tmdb_only32) = (hex_to_base32(MIXED_A), hex_to_base32(MIXED_B), hex_to_base32(TMDB_ONLY));
+    let (ta, tb, to) = (mixed_a32.clone(), mixed_b32.clone(), tmdb_only32.clone());
+    let mock = MockTransport::new(move |req| match (req.url.host_str(), req.url.path()) {
+        (Some("tmdb.example.com"), p) if p.ends_with("/manifest.json") => Reply::json(
+            json!({"id": "t", "resources": ["stream"], "types": ["series"], "idPrefixes": ["tmdb:"]}),
+        ),
+        (Some(_), p) if p.ends_with("/manifest.json") => {
+            Reply::json(json!({"id": "i", "resources": ["stream"], "types": ["series"], "idPrefixes": ["tt"]}))
+        }
+        // The TMDb route: A in hex, B in base32, and a TMDb-only torrent in both.
+        (Some("tmdb.example.com"), "/x/stream/series/tmdb:1429:1:30.json") => Reply::json(json!({"streams": [
+            addon_stream(MIXED_A, 3), addon_stream(&tb, 3), addon_stream(TMDB_ONLY, 3), addon_stream(&to, 3)
+        ]})),
+        // The IMDb route: A in base32, B in hex.
+        (Some("imdb.example.com"), "/x/stream/series/tt2560140:2:5.json") => {
+            Reply::json(json!({"streams": [addon_stream(&ta, 9), addon_stream(MIXED_B, 9)]}))
+        }
+        _ => Reply::status(404, "{}"),
+    });
+    // Addons answer in id order: the TMDb route first, then last.
+    let (tmdb, imdb) = (addon("https://tmdb.example.com/x"), addon("https://imdb.example.com/x"));
+    for order in [[("a-tmdb", tmdb.clone()), ("b-imdb", imdb.clone())], [("a-imdb", imdb.clone()), ("b-tmdb", tmdb.clone())]] {
+        let dir = empty_plugin_dir();
+        let host = load(&dir, with_addons(secrets(), &order), &mock).await;
+        host.probe_addons().await;
+        let ids = ExternalIds { tmdb: Some(1429), imdb: Some("tt2560140".into()), trakt: None };
+        let mut target = velvet_plugins::ScrapeTarget::new(&ids, MediaKind::Series, "Show", None, Some(2), Some(5));
+        target.tmdb_episode = Some((1, 30));
+        let scraped = host.scrape_all_target_numbered(&target).await;
+        let hashes: Vec<_> = scraped.candidates.iter().filter_map(|c| c.info_hash.as_deref()).collect();
+        for spelling in [MIXED_A, &mixed_a32, MIXED_B, &mixed_b32, TMDB_ONLY, &tmdb_only32] {
+            assert!(hashes.contains(&spelling), "{spelling} missing from {hashes:?}");
+        }
+        let mut expected = vec![TMDB_ONLY.to_string(), tmdb_only32.clone()];
+        expected.sort();
+        assert_eq!(scraped.tmdb_numbered, expected, "addon order {:?}", order.map(|(id, _)| id));
+    }
+}
+
 /// A stream whose hash (or URL) spells a configured credential is dropped:
 /// it would carry the credential in `info_hash` and the candidate id.
 #[tokio::test(flavor = "multi_thread")]

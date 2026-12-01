@@ -810,6 +810,39 @@ fn torrents_from_the_tmdb_retry_are_played_at_tmdb_numbering() {
     assert!(preflight.is_tmdb_numbered("anime:1429", 1, 30, &format!("{:040x}", 0)));
 }
 
+#[test]
+fn a_cleared_mark_never_displaces_a_live_one_and_the_queue_stays_compact() {
+    const CAP: usize = 4;
+    let mut marks = Marks::default();
+    for key in ["a", "b", "c", "d"] {
+        marks.note(key.into(), true, CAP);
+    }
+    marks.note("x".into(), true, CAP); // evicts "a"
+    // Repeated IMDb finds of "x" clear it without keeping it resident.
+    for _ in 0..3 {
+        marks.forget("x");
+    }
+    assert_eq!(marks.get("x"), None);
+    marks.note("e".into(), true, CAP);
+    for key in ["b", "c", "d", "e"] {
+        assert_eq!(marks.get(key), Some(true), "{key} is live and fits");
+    }
+    assert_eq!(marks.get("a"), None);
+    // Refreshing one mark many times compacts the queue, evicting nothing.
+    for _ in 0..100 {
+        marks.note("e".into(), true, CAP);
+    }
+    assert!(marks.order.len() <= 2 * CAP, "queue {}", marks.order.len());
+    assert!(marks.map.len() <= CAP);
+    for key in ["b", "c", "d", "e"] {
+        assert_eq!(marks.get(key), Some(true));
+    }
+    // The oldest live mark is still the next to go.
+    marks.note("f".into(), true, CAP);
+    assert_eq!(marks.get("b"), None);
+    assert_eq!(marks.get("e"), Some(true));
+}
+
 fn playback(url: &str) -> velvet_plugins::ResolvedPlayback {
     velvet_plugins::ResolvedPlayback {
         direct_url: url.into(),

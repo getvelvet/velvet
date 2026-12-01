@@ -1662,8 +1662,9 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
         }
     }
     let mut out: Vec<StreamCandidate> = Vec::new();
-    // Hash -> (found by a TMDb-numbered route, found by any other route).
-    let mut numbering: HashMap<String, (bool, bool)> = HashMap::new();
+    // Torrent (canonical hash) -> (found by a TMDb-numbered route, found by
+    // any other route, the spellings it was found under).
+    let mut numbering: HashMap<String, (bool, bool, Vec<String>)> = HashMap::new();
     let mut index: HashMap<(String, Option<u32>), usize> = HashMap::new();
     for (plugin_id, elapsed_ms, outcome) in outcomes {
         tracing::debug!(
@@ -1687,9 +1688,11 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
             if scraped.raw.direct_url.as_ref().is_some_and(|u| u.len() > MAX_GUEST_STRING_BYTES) {
                 scraped.raw.direct_url = None;
             }
-            if scraped.raw.info_hash.as_ref().is_some_and(|h| h.trim().len() > 64) {
-                scraped.raw.info_hash = None;
-            }
+            // Trimmed first, so padding never reaches the matchers below.
+            scraped.raw.info_hash = scraped.raw.info_hash.take().and_then(|h| {
+                let trimmed = h.trim();
+                (trimmed.len() <= 64).then(|| trimmed.to_owned())
+            });
             let reveals = |s: Option<&str>| {
                 s.is_some_and(|s| secrets.iter().any(|ctx| ctx.secret_matcher.contains(s.as_bytes())))
             };
@@ -1716,8 +1719,12 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
                 },
             };
             if let Some(hash) = &candidate.info_hash {
-                let seen = numbering.entry(hash.clone()).or_default();
+                let torrent = canonical_info_hash(hash).unwrap_or_else(|| hash.clone());
+                let seen = numbering.entry(torrent).or_default();
                 if tmdb_numbered { seen.0 = true } else { seen.1 = true }
+                if !seen.2.contains(hash) {
+                    seen.2.push(hash.clone());
+                }
             }
             // Ticketed streams have neither a hash nor a URL: key them by id.
             let key = (
@@ -1747,9 +1754,14 @@ fn merge_scrape_outcomes(outcomes: Vec<ScrapeOutcome>, secrets: &[&Arc<HostConte
             }
         }
     }
-    // Only where every route that found a hash numbers like TMDb.
-    let mut tmdb_numbered: Vec<String> =
-        numbering.into_iter().filter(|(_, (tmdb, other))| *tmdb && !*other).map(|(hash, _)| hash).collect();
+    // Only where every route that found a torrent, under any spelling,
+    // numbers like TMDb; then every spelling of it is listed (so the
+    // decision never depends on which spelling came last).
+    let mut tmdb_numbered: Vec<String> = numbering
+        .into_values()
+        .filter(|(tmdb, other, _)| *tmdb && !*other)
+        .flat_map(|(_, _, spellings)| spellings)
+        .collect();
     tmdb_numbered.sort();
     ScrapeResult { candidates: out, tmdb_numbered }
 }

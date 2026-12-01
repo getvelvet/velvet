@@ -1,6 +1,6 @@
 # Foundation 3B: WIT v2, addon `idPrefixes`, and Declarative Lenses
 
-Status: **design, revision 6.** Revision 6 closes Sol's fifth-round items (one P0: verifiable path identity). Revision 5 closed the fourth round (Neon: APPROVE-WITH-CHANGES, zero P0s; Sol: two remaining P0s, both now implemented and tested). Revision 4 folded in the third round (Sol: REJECT on a short list of precise blockers; Neon: APPROVE-WITH-CHANGES, "implementation can proceed without another full design round"); its amendments supersede everything above them. Revision 2 answered the Coding Triad's first design review (GPT-6.2 Sol: REJECT, 13 P0s; Gemini 4 Neon: APPROVE-WITH-CHANGES, 7 P0 / 7 P1). Revision 3 folds in the second round (Sol: REJECT on refinements; Neon: APPROVE-WITH-CHANGES, "no further full round once the surgical fixes land"). Where the reviewers disagreed, the stricter answer won, and the reason is given inline. The two finding maps at the end trace every finding to its resolution. Sign-offs and measurements are appended once the work is implemented.
+Status: **implemented, revision 14.** The design closed at revision 6; revisions 7–14 record what the implementation reviews changed, and the last section records the final sign-offs and gate runs. Revision 6 closes Sol's fifth-round items (one P0: verifiable path identity). Revision 5 closed the fourth round (Neon: APPROVE-WITH-CHANGES, zero P0s; Sol: two remaining P0s, both now implemented and tested). Revision 4 folded in the third round (Sol: REJECT on a short list of precise blockers; Neon: APPROVE-WITH-CHANGES, "implementation can proceed without another full design round"); its amendments supersede everything above them. Revision 2 answered the Coding Triad's first design review (GPT-6.2 Sol: REJECT, 13 P0s; Gemini 4 Neon: APPROVE-WITH-CHANGES, 7 P0 / 7 P1). Revision 3 folds in the second round (Sol: REJECT on refinements; Neon: APPROVE-WITH-CHANGES, "no further full round once the surgical fixes land"). Where the reviewers disagreed, the stricter answer won, and the reason is given inline. The finding maps trace every finding to its resolution.
 
 Foundation 3B adds three things without breaking anything that ships today:
 
@@ -907,6 +907,21 @@ Sol's delta re-check of `2500387` confirmed the playback-rotation P0 and the can
 | Sol RC6 P2 quadratic mark update | Rev. 13 |
 | Neon RC6 P2 case-folded check on invalid hashes | Rev. 13 (gated on a valid info hash) |
 | Neon RC6 P2 per-candidate secret folding | Rev. 13 (folded once per merge; contexts deduplicated) |
+
+## Revision 14 amendments (final re-check, round 6b delta)
+
+Sol's narrow confirmation of `2f407c4` found five of the six round-6 items resolved and the numbering marks still partial in one case: within one scrape, numbering was decided per spelling, so an IMDb-numbered find of a torrent in base32 and a TMDb-numbered find of it in hex left a mark when the TMDb candidate came last.
+
+- **Numbering is decided per torrent within a scrape.** The host groups the routes that found a hash by its canonical hash before deciding, and lists every spelling of a torrent that only TMDb-numbered routes found; an IMDb-numbered find under one spelling clears the others, whichever addon answers first.
+- **Smaller fixes.** A scraped hash is trimmed before the length cap, so padding never reaches the credential matchers; clearing a mark removes it instead of refreshing it, so a cleared entry never displaces a live mark.
+
+## Finding map (final re-check, round 6b delta)
+
+| Finding | Resolution |
+| :--- | :--- |
+| Sol RC6b P1 mixed spellings in one scrape | Rev. 14 (canonical grouping; test in both addon orders, failing without the change) |
+| Sol RC6b P2 padded hash reaches the matchers | Rev. 14 (trimmed before the cap) |
+| Sol RC6b P2 clearing refreshes a mark | Rev. 14 (removed; unit test with queue compaction under repeated refresh) |
 
 ## Measurements
 
