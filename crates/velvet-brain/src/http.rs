@@ -804,7 +804,12 @@ async fn resolve_debrid_budgeted(
         // Unused prepaid requests (an account-ref fast path, an early
         // failure) go back to this provider's bucket.
         permit.settle(metered.meter.requests as f64);
-        let (result, generation) = (metered.result, metered.generation);
+        let (result, generation, meter) = (metered.result, metered.generation, metered.meter);
+        // The upstream's own backoff (a 429, or a 503 with Retry-After),
+        // however the plugin worded its answer.
+        if meter.rate_limited {
+            state.preflight.budget.penalize(provider, meter.retry_after.unwrap_or(RATE_LIMIT_COOLDOWN));
+        }
         // Each provider's own answer updates its own cache truth, inside the
         // flight: a success proves `ready`, a definitive miss clears it.
         match result {
@@ -819,7 +824,7 @@ async fn resolve_debrid_budgeted(
             }
             Err(err) => {
                 let message = format!("{err:#}");
-                if is_rate_limited(&message) {
+                if is_rate_limited(&message) && !meter.rate_limited {
                     let cooldown = velvet_plugins::retry_after_from_message(&message).unwrap_or(RATE_LIMIT_COOLDOWN);
                     state.preflight.budget.penalize(provider, cooldown);
                 }

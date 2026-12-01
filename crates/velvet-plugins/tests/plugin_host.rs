@@ -894,6 +894,12 @@ async fn realdebrid_cache_check_and_resolve_flow() {
     assert_eq!(body_str(&reqs[1]), format!("magnet=magnet%3A%3Fxt%3Durn%3Abtih%3A{HASH_A}"));
     assert_eq!(body_str(&reqs[3]), "files=3");
     assert_eq!(body_str(&reqs[5]), "link=https%3A%2F%2Freal-debrid.com%2Fd%2FMATRIXLINK");
+    // The typed surface meters a v1 resolve too.
+    let before = mock.requests().len();
+    let typed = host.resolve_debrid_on("realdebrid", HASH_A, &velvet_plugins::FileSelector::Best(Some(2))).await;
+    assert!(typed.result.is_ok(), "{:?}", typed.result);
+    assert_eq!(typed.meter.requests as usize, mock.requests().len() - before);
+    assert!(typed.meter.requests >= 1);
 
     // v1 requests are metered too, so the brain's budget settlement charges
     // what a v1 check actually sent upstream (never a free refund).
@@ -1691,6 +1697,11 @@ async fn realdebrid_v2_worst_case_resolve_keeps_its_cleanup_inside_the_allowance
     assert_eq!(flow_since(before)[0], "POST /torrents/addMagnet", "an old generation's ref is never used");
     let page = host.debrid_account_hashes("realdebrid", None, None).await;
     assert_eq!(page.generation, host.credential_generation());
+    // A cursor read under the old generation never goes out with the new key.
+    let before = mock.requests().len();
+    let stale = host.debrid_account_hashes("realdebrid", Some("2"), Some(generation)).await;
+    assert_eq!(stale.result.unwrap_err(), DebridFailure::Host("credentials rotated".into()));
+    assert_eq!((stale.meter.requests, mock.requests().len()), (0, before));
 }
 
 /// Both shipped v2 debrid plugins report a rate-limited cache check as a
@@ -1756,6 +1767,72 @@ async fn a_later_rate_limited_chunk_keeps_earlier_answers_and_flags_the_backoff(
     assert!(meter.rate_limited, "{meter:?}");
     assert_eq!(meter.retry_after, Some(Duration::from_secs(20)));
     assert_eq!(calls.load(Ordering::SeqCst), 2, "no chunk after the limit");
+}
+
+/// A 503 asking for a wait (generic body the plugin reads as an upstream
+/// error) stops the call's remaining chunks at the host, keeps the answers
+/// read, and carries a clamped backoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_503_with_retry_after_stops_the_remaining_chunks_at_the_host() {
+    use velvet_plugins::CacheAnswer;
+    let staged = staged!("dist" / "realdebrid");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mock = MockTransport::new(move |req| {
+        let path = req.url.path().trim_start_matches("/rest/1.0");
+        let Some(hashes) = path.strip_prefix("/torrents/instantAvailability/") else {
+            return Reply::status(404, "{}");
+        };
+        if seen.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Reply::status(503, r#"{"error":"service_unavailable"}"#).header("Retry-After", "86400");
+        }
+        let mut out = serde_json::Map::new();
+        for h in hashes.split('/') {
+            out.insert(h.to_string(), json!({"rd": [{"1": {"filename": "a.mkv", "filesize": 1}}]}));
+        }
+        Reply::json(Value::Object(out))
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    // Three chunks of 40: answered, limited, never sent.
+    let hashes: Vec<String> = (1..=120).map(|i| format!("{i:040x}")).collect();
+    let check = host.check_debrid_cache_by_provider(&hashes).await;
+    let answers = check.outcomes[0].1.as_ref().unwrap();
+    assert!(answers[..40].iter().all(|a| *a == CacheAnswer::Ready));
+    assert!(answers[40..].iter().all(|a| *a == CacheAnswer::Unknown));
+    let meter = &check.meters[0].1;
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the third chunk never reached the transport");
+    assert_eq!((meter.requests, meter.refused, meter.rate_limited), (2, 1, true), "{meter:?}");
+    assert_eq!(meter.retry_after, Some(Duration::from_secs(600)), "a day is clamped to the 10-minute bound");
+}
+
+/// Spellings stay the caller's: a torrent's hex and base32 hashes in one
+/// check are two keys, each answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn hex_and_base32_spellings_of_one_torrent_are_each_answered() {
+    use velvet_plugins::CacheAnswer;
+    let staged = staged!("dist" / "realdebrid");
+    let mock = realdebrid_v2_mock();
+    let host = load(&staged, secrets(), &mock).await;
+    let base32 = hex_to_base32(HASH_A);
+    let check = host.check_debrid_cache_by_provider(&[HASH_A.into(), base32.clone()]).await;
+    assert_eq!(check.hashes, vec![HASH_A.to_string(), base32.clone()]);
+    assert_eq!(check.outcomes[0].1.as_ref().unwrap(), &vec![CacheAnswer::Ready, CacheAnswer::Ready]);
+    assert_eq!(check.originals[&base32], base32);
+}
+
+fn hex_to_base32(hex: &str) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    let (mut out, mut acc, mut bits) = (String::new(), 0u32, 0u32);
+    for b in bytes {
+        acc = (acc << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((acc >> bits) & 31) as usize] as char);
+        }
+    }
+    out
 }
 
 #[tokio::test(flavor = "multi_thread")]

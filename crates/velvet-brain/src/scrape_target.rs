@@ -42,8 +42,9 @@ pub(crate) async fn anime_coordinates(
     let Some(tmdb) = tmdb.filter(|id| *id > 0) else { return AnimeCoordinates::default() };
     let entity_kind = if kind == MediaKind::Movie { "movie" } else { "tv" };
     let hint = episode.map(|ep| EpisodeHint::new(season, Some(u32::from(ep))));
-    let resolved = match db.resolve_work("tmdb", entity_kind, &tmdb.to_string(), hint).await {
-        Ok(Resolution::Resolved(resolved)) => resolved,
+    // Bounded: a TMDb id carried by too many aliases resolves to nothing.
+    let resolved = match db.scrape_resolve_work("tmdb", entity_kind, &tmdb.to_string(), hint).await {
+        Ok(Some(Resolution::Resolved(resolved))) => resolved,
         Ok(_) => return AnimeCoordinates::default(),
         Err(err) => {
             tracing::debug!(tmdb, error = %err, "work resolution for scrape ids failed");
@@ -151,9 +152,47 @@ pub(crate) fn target(
     target
 }
 
+/// The play path's scrape targets: the primary one at the (possibly
+/// IMDb-remapped) `scrape` coordinates, and, when they were remapped, the
+/// retry at TMDb's own coordinates. The retry carries no IMDb id: an IMDb id
+/// only ever travels with IMDb numbering.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn play_targets(
+    ids: &ExternalIds,
+    kind: MediaKind,
+    title: &str,
+    year: Option<u16>,
+    scrape: (Option<u16>, Option<u16>),
+    remapped_from: Option<(u16, u16)>,
+    coordinates: &AnimeCoordinates,
+) -> (ScrapeTarget, Option<ScrapeTarget>) {
+    let primary = target(ids, kind, title, year, scrape.0, scrape.1, remapped_from, coordinates);
+    let retry = remapped_from.map(|(season, episode)| {
+        let tmdb_numbered = ExternalIds { imdb: None, ..ids.clone() };
+        target(&tmdb_numbered, kind, title, year, Some(season), Some(episode), None, coordinates)
+    });
+    (primary, retry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_remap_retry_never_sends_an_imdb_id_with_tmdb_numbering() {
+        let ids = ExternalIds { tmdb: Some(1429), imdb: Some("tt2560140".into()), trakt: None };
+        let coords = AnimeCoordinates::default();
+        // TMDb S1E30 is IMDb S2E5.
+        let (primary, retry) = play_targets(&ids, MediaKind::Anime, "Show", None, (Some(2), Some(5)), Some((1, 30)), &coords);
+        assert_eq!((primary.ids.imdb.as_deref(), primary.season, primary.episode), (Some("tt2560140"), Some(2), Some(5)));
+        assert_eq!(primary.tmdb_episode, Some((1, 30)), "tmdb ids keep TMDb's numbering");
+        let retry = retry.expect("a remapped scrape has a retry");
+        assert_eq!((retry.ids.imdb.as_deref(), retry.ids.tmdb), (None, Some(1429)));
+        assert_eq!((retry.season, retry.episode, retry.tmdb_episode), (Some(1), Some(30), None));
+        assert!(!retry.tmdb_numbering_differs());
+        let (_, none) = play_targets(&ids, MediaKind::Anime, "Show", None, (Some(1), Some(30)), None, &coords);
+        assert!(none.is_none(), "no remap, no retry");
+    }
     use velvet_proto::works::{EntityKind, WorkDomain, WorkRecord};
 
     fn span(season: Option<u16>, ep_start: Option<u32>, ep_end: Option<u32>, work_ep_start: Option<u32>) -> AliasSpan {

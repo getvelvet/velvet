@@ -229,6 +229,8 @@ struct HeldTransport {
 }
 
 const OLD_KEY: &str = "rd-OLD-key-0123456789";
+/// Not a secret when first served; configured later.
+const FUTURE_KEY: &str = "rd-FUTURE-key-1234567890";
 
 impl HttpTransport for HeldTransport {
     fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
@@ -243,8 +245,12 @@ impl HttpTransport for HeldTransport {
                     "id": "anime", "version": "1.0.0", "resources": ["subtitles"], "types": ["series"], "idPrefixes": ["kitsu"]
                 })),
                 ("anime.example.com", p) if p.ends_with("/subtitles/series/kitsu:8671:6.json") => json(json!({"subtitles": [
-                    {"id": "en", "lang": "eng", "url": "https://cdn.example-subs.com/held.srt"}
+                    {"id": "en", "lang": "eng", "url": "https://cdn.example-subs.com/held.srt"},
+                    {"id": "en2", "lang": "eng", "url": "https://cdn.example-subs.com/future.srt"}
                 ]})),
+                ("cdn.example-subs.com", "/future.srt") => {
+                    (200, format!("1\r\n00:00:01,000 --> 00:00:02,000\r\nkey {FUTURE_KEY}\r\n").into_bytes())
+                }
                 ("cdn.example-subs.com", "/held.srt") => {
                     if !held.swap(true, std::sync::atomic::Ordering::SeqCst) {
                         gate.notified().await;
@@ -325,7 +331,7 @@ async fn a_rotation_mid_download_still_refuses_an_echo_of_the_old_secret() {
         .json()
         .await
         .unwrap();
-    assert_eq!(found.subtitles.len(), 1, "{:#?}", found.subtitles);
+    assert_eq!(found.subtitles.len(), 2, "{:#?}", found.subtitles);
     let url = format!("{base}{}", found.subtitles[0].url);
     let download = tokio::spawn({
         let client = client.clone();
@@ -338,7 +344,7 @@ async fn a_rotation_mid_download_still_refuses_an_echo_of_the_old_secret() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let rotated = SecretConfig { realdebrid_api_key: Some("rd-NEW-key-9876543210".into()), ..secrets };
+    let rotated = SecretConfig { realdebrid_api_key: Some("rd-NEW-key-9876543210".into()), ..secrets.clone() };
     velvet_brain::config::write_secrets_atomic(&config.secrets_path, &rotated).unwrap();
     state.reload_secrets_from_disk().unwrap();
     transport.gate.notify_one();
@@ -347,6 +353,20 @@ async fn a_rotation_mid_download_still_refuses_an_echo_of_the_old_secret() {
     let body = resp.text().await.unwrap();
     assert!(!body.contains(OLD_KEY), "{body}");
     assert_no_addon_url("refused body", &body);
+
+    // A cached file is checked again once credentials change: content that
+    // was clean when cached but spells a key configured since is refused.
+    let future = format!("{base}{}", found.subtitles[1].url);
+    assert_eq!(client.get(&future).send().await.unwrap().status(), 200, "clean when first served (and cached)");
+    let now_secret = SecretConfig { realdebrid_api_key: Some(FUTURE_KEY.into()), ..secrets };
+    velvet_brain::config::write_secrets_atomic(&config.secrets_path, &now_secret).unwrap();
+    state.reload_secrets_from_disk().unwrap();
+    let fetches = transport.log.lock().unwrap().iter().filter(|p| p.ends_with("/future.srt")).count();
+    let refused = client.get(&future).send().await.unwrap();
+    assert_eq!(refused.status(), 502);
+    assert!(!refused.text().await.unwrap().contains(FUTURE_KEY));
+    let after = transport.log.lock().unwrap().iter().filter(|p| p.ends_with("/future.srt")).count();
+    assert_eq!(after, fetches, "served from cache, re-checked, refused");
 
     server.abort();
     let _ = std::fs::remove_dir_all(&root);

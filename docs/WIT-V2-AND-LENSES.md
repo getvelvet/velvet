@@ -781,6 +781,35 @@ Sol rejected `886b249` again (ten findings on deeper interleavings); Neon approv
 | Neon RC1 P2-3 v1 meter on `resolve_debrid_on` | Rev. 8 |
 | Neon RC1 P2-4 candidate base32 | Rev. 8 (declined in favour of Sol P1-7: spellings stay; each is answered) |
 
+## Revision 9 amendments (final re-check, round 2)
+
+Sol rejected `801a908` (four P0, four P1 on interleavings and bounds); Neon approved with changes (two P1 on backoff, P2s). These amendments supersede the matching Rev. 8 text.
+
+- **Subtitle publication.** The fetch captures its secret set and ticket after it is admitted (holding its addon permit). The brain then runs one validation per credential snapshot (secrets of the request and of the snapshot, plus ticket liveness), publishes the bytes stamped with that generation, and serves them only if the generation is still the same; otherwise it validates again (three tries, then a refusal, never unchecked bytes). A cached entry carries a serial: a re-check re-stamps only the entry it checked, never a replacement.
+- **Redaction coverage.** Decoded config values are no longer truncated (the segment's length bounds them) and the JSON walk is iterative. Both scrubbers (the verbatim matcher and the guest-bound `redact_encoded`) decode the standard JSON escapes (`\/`, `\\`, `\"`, `\b`, `\f`, `\n`, `\r`, `\t`) besides `%XX` and `\uXXXX`. A matcher that cannot be built fails closed (every check matches).
+- **Bounded scrape resolution.** The play path resolves its TMDb id through `scrape_resolve_work`: a capped prefix probe of the external id's aliases (`LIMIT 65`) first, and no resolution past the cap.
+- **The remap retry is TMDb-numbered throughout.** It carries the TMDb (and anime) ids at TMDb's coordinates and no IMDb id.
+- **Account refs.** A ref is never overwritten by one from an older generation; publication checks the generation under the refs lock; a rotation retires only older-generation refs; a resolve that sent no request (refused while queueing) or was rate limited evicts nothing.
+- **Backoff.** `Retry-After` is read as delta-seconds or an IMF-fixdate; the meter's wait is clamped to 1 s ..= 10 min. After an upstream limit a v2 call sends nothing more except cleanup (the host refuses it), so a 503 the guest reads as an upstream error still stops the remaining chunks. The resolve path and the account refresh back off on the meter's flag as the cache check does.
+- **Aliases.** An identity probe that fills its 33-row window without finding the alias fails closed (no insert). Imports keep every asserted identity (dropping one could split a work later); the scrape read stays capped and withholds ids past it.
+- **Token rebuilds are bounded.** A re-normalization rebuilds the token index only while the work holds at most 4,096 token rows (an indexed `LIMIT 4097` probe); otherwise the stored form is kept and nothing is deleted.
+- **Kept as is:** guest-bound scrubbing keeps the exact per-secret escape matcher (`redact_encoded`) rather than the matcher fast path, so overlapping escape spellings stay covered; its cost is `memchr`-bounded per secret on responses capped at `MAX_RESPONSE_BYTES`.
+
+## Finding map (final re-check, round 2)
+
+| Finding | Resolution |
+| :--- | :--- |
+| Sol RC2 P0-1 subtitle validation races | Rev. 9 (admitted capture; single-snapshot validate; generation-fenced publish; serial-scoped re-stamp; cached re-check test) |
+| Sol RC2 P0-2 / Neon RC2 P2-3 decoded credentials | Rev. 9 (no truncation; JSON escapes in both scrubbers; fail-closed matcher; 17-value and `\/` tests) |
+| Sol RC2 P0-3 unbounded external-id lookup | Rev. 9 (`scrape_resolve_work`; plan test) |
+| Sol RC2 P0-4 retry numbering | Rev. 9 (`play_targets`; unit test of both targets) |
+| Sol RC2 P1-5 ref races | Rev. 9 (generation-ordered insert, locked publication, retire-before, no eviction without sends; unit test) |
+| Sol RC2 P1-6 / Neon RC2 P1-1, P1-2 backoff | Rev. 9 (HTTP-date; clamp; host stop after a limit; resolve and refresh penalties; 503 three-chunk test) |
+| Sol RC2 P1-7 / Neon RC2 P2-4 alias overflow | Rev. 9 (fail-closed probe; identities kept; scrape cap) |
+| Sol RC2 P1-8 token delete | Rev. 9 (token-range probe; overflow test) |
+| Neon RC2 P2-5 scrub fast path | Kept as is (exactness of guest-bound scrubbing) |
+| Neon RC2 P2-6 test gaps | Cached re-check, stale page generation, v1 `resolve_debrid_on` meter, hex + base32 in one call |
+
 ## Measurements
 
 **Component sizes** (`plugins/build.sh`, release, `wasm-tools validate`d; clean rebuilds vary by a few bytes):

@@ -796,8 +796,9 @@ pub(crate) fn secret_values(secrets: &SecretConfig) -> Vec<Vec<u8>> {
 }
 
 /// The byte an escape at `i` spells, and where the escape ends: `%XX`
-/// (either hex case), JSON `\uXXXX` of an ASCII character, or the byte
-/// itself.
+/// (either hex case), JSON `\uXXXX` of an ASCII character, the standard
+/// JSON escapes (`\/`, `\\`, `\"`, `\b`, `\f`, `\n`, `\r`, `\t`), or the
+/// byte itself.
 fn decode_at(data: &[u8], i: usize) -> (u8, usize) {
     fn hex(b: u8) -> Option<u8> {
         match b {
@@ -822,6 +823,17 @@ fn decode_at(data: &[u8], i: usize) -> (u8, usize) {
             }
             if value < 0x80 { (value as u8, i + 6) } else { (b'\\', i + 1) }
         }
+        b'\\' if i + 1 < data.len() => match data[i + 1] {
+            b'/' => (b'/', i + 2),
+            b'\\' => (b'\\', i + 2),
+            b'"' => (b'"', i + 2),
+            b'b' => (0x08, i + 2),
+            b'f' => (0x0c, i + 2),
+            b'n' => (b'\n', i + 2),
+            b'r' => (b'\r', i + 2),
+            b't' => (b'\t', i + 2),
+            _ => (b'\\', i + 1),
+        },
         b => (b, i + 1),
     }
 }
@@ -853,18 +865,30 @@ fn match_encoded(data: &[u8], start: usize, secret: &[u8]) -> Option<usize> {
 pub(crate) struct SecretMatcher {
     literal: Option<aho_corasick::AhoCorasick>,
     decoded: Option<aho_corasick::AhoCorasick>,
+    /// An automaton could not be built: every check fails closed.
+    broken: bool,
 }
 
 impl SecretMatcher {
     pub(crate) fn new(needles: &[Vec<u8>], values: &[Vec<u8>]) -> Self {
-        let build = |patterns: &[Vec<u8>]| {
+        let mut broken = false;
+        let mut build = |patterns: &[Vec<u8>]| {
             let patterns: Vec<&[u8]> = patterns.iter().filter(|p| !p.is_empty()).map(Vec::as_slice).collect();
-            (!patterns.is_empty()).then(|| aho_corasick::AhoCorasick::new(patterns).ok()).flatten()
+            if patterns.is_empty() {
+                return None;
+            }
+            let built = aho_corasick::AhoCorasick::new(patterns).ok();
+            broken |= built.is_none();
+            built
         };
-        Self { literal: build(needles), decoded: build(values) }
+        let (literal, decoded) = (build(needles), build(values));
+        Self { literal, decoded, broken }
     }
 
     pub(crate) fn contains(&self, data: &[u8]) -> bool {
+        if self.broken {
+            return true;
+        }
         if self.literal.as_ref().is_some_and(|ac| ac.is_match(data)) {
             return true;
         }
@@ -945,11 +969,41 @@ pub(crate) fn response_last_modified(headers: &[(String, String)]) -> Option<Str
 /// A rate-limit answer's `Retry-After` as delta-seconds, capped at a day.
 /// An HTTP-date is not interpreted (the caller's default backoff applies).
 pub(crate) fn retry_after_secs(headers: &[(String, String)]) -> Option<u32> {
+    retry_after_at(headers, std::time::SystemTime::now())
+}
+
+/// [`retry_after_secs`] at `now`: delta-seconds, or an IMF-fixdate turned
+/// into the seconds until it (a date in the past is no wait). Capped at a
+/// day here; callers clamp to their own backoff bounds.
+pub(crate) fn retry_after_at(headers: &[(String, String)], now: std::time::SystemTime) -> Option<u32> {
     let value = header_value(headers, "retry-after")?;
-    if value.is_empty() || value.len() > 9 || !value.bytes().all(|b| b.is_ascii_digit()) {
+    if !value.is_empty() && value.len() <= 9 && value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse::<u32>().ok().map(|s| s.min(86_400));
+    }
+    let at = http_date_epoch(value)?;
+    let now = now.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some(at.saturating_sub(now).clamp(0, 86_400) as u32)
+}
+
+/// Seconds since the epoch of a valid IMF-fixdate.
+fn http_date_epoch(value: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    if !valid_http_date(value) {
         return None;
     }
-    value.parse::<u32>().ok().map(|s| s.min(86_400))
+    let num = |range: std::ops::Range<usize>| value[range].parse::<i64>().ok();
+    let (day, year) = (num(5..7)?, num(12..16)?);
+    let month = MONTHS.iter().position(|m| *m == &value[8..11])? as i64 + 1;
+    let (hour, minute, second) = (num(17..19)?, num(20..22)?, num(23..25)?);
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -1105,6 +1159,16 @@ mod v2_tests {
     }
 
     #[test]
+    fn standard_json_escapes_are_secret_spellings_too() {
+        let secret = b"https://aio.example.com/abc/def-0123456789".to_vec();
+        let echo = br#"{"u":"https:\/\/aio.example.com\/abc\/def-0123456789"}"#.to_vec();
+        let matcher = SecretMatcher::new(&[], std::slice::from_ref(&secret));
+        assert!(matcher.contains(&echo));
+        let out = String::from_utf8(redact_encoded(echo, std::slice::from_ref(&secret))).unwrap();
+        assert_eq!(out, r#"{"u":"[redacted]"}"#);
+    }
+
+    #[test]
     fn verbatim_content_is_checked_for_every_secret_spelling() {
         let secrets = SecretConfig { realdebrid_api_key: Some("rd-SECRET-55aa77ee".into()), ..Default::default() };
         let matcher = SecretMatcher::new(&redaction_needles(&secrets), &secret_values(&secrets));
@@ -1170,14 +1234,27 @@ mod v2_tests {
     }
 
     #[test]
+    fn retry_after_reads_http_dates_as_the_wait_until_them() {
+        let h = |v: &str| vec![("Retry-After".to_string(), v.to_string())];
+        assert_eq!(http_date_epoch("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(784_111_777 - 45);
+        assert_eq!(retry_after_at(&h("Sun, 06 Nov 1994 08:49:37 GMT"), now), Some(45));
+        let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs(784_111_777 + 10);
+        assert_eq!(retry_after_at(&h("Sun, 06 Nov 1994 08:49:37 GMT"), later), Some(0), "a past date is no wait");
+        assert_eq!(retry_after_at(&h("Sunday, 06-Nov-94 08:49:37 GMT"), now), None);
+    }
+
+    #[test]
     fn retry_after_is_read_as_bounded_delta_seconds() {
         let h = |v: &str| vec![("Retry-After".to_string(), v.to_string())];
         assert_eq!(retry_after_secs(&h("12")), Some(12));
         assert_eq!(retry_after_secs(&h(" 7 ")), Some(7));
         assert_eq!(retry_after_secs(&h("999999999")), Some(86_400), "capped at a day");
-        for bad in ["", "-1", "1.5", "12s", "1234567890", "Wed, 21 Oct 2015 07:28:00 GMT"] {
+        for bad in ["", "-1", "1.5", "12s", "1234567890"] {
             assert_eq!(retry_after_secs(&h(bad)), None, "{bad:?}");
         }
+        // A date in the past is a valid HTTP-date: no wait.
+        assert_eq!(retry_after_secs(&h("Wed, 21 Oct 2015 07:28:00 GMT")), Some(0));
         assert_eq!(retry_after_secs(&[]), None);
     }
 }

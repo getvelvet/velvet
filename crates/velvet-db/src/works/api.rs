@@ -23,16 +23,20 @@ pub(crate) const MAX_WORK_TITLES: usize = 64;
 /// Most tag rows one work may hold for an evidence import to replace its
 /// tags: a replacement reads at most this many (+1) and is all-or-nothing.
 pub(crate) const MAX_WORK_TAG_ROWS: usize = 512;
-/// Most aliases one work holds before evidence imports stop adding more, and
-/// most a scrape reads for a work (more is withheld as ambiguous).
+/// Most aliases a scrape reads for a work or an external id (more is
+/// withheld as ambiguous rather than read whole).
 pub(crate) const MAX_WORK_ALIASES: usize = 64;
 /// Bounded statements, shared with the plan tests.
 pub(crate) const IMPORT_TITLE_COUNT_SQL: &str = "SELECT 1 FROM work_titles WHERE work_id = ?1 LIMIT ?2";
-pub(crate) const WORK_ALIAS_COUNT_SQL: &str =
-    "SELECT 1 FROM entity_aliases INDEXED BY idx_entity_aliases_work WHERE work_id = ?1 LIMIT ?2";
 pub(crate) const ALIAS_IDENTITY_SQL: &str = "SELECT COALESCE(span_json, '') FROM entity_aliases \
      INDEXED BY idx_entity_aliases_identity \
      WHERE namespace = ?1 AND entity_kind = ?2 AND external_id = ?3 AND work_id = ?4 LIMIT ?5";
+pub(crate) const EXTERNAL_ALIAS_PROBE_SQL: &str = "SELECT 1 FROM entity_aliases INDEXED BY idx_entity_aliases_lookup \
+     WHERE namespace = ?1 AND entity_kind = ?2 AND external_id = ?3 LIMIT ?4";
+pub(crate) const WORK_TOKEN_PROBE_SQL: &str =
+    "SELECT 1 FROM work_title_tokens INDEXED BY idx_work_title_tokens_work WHERE work_id = ?1 LIMIT ?2";
+/// Most token rows a work may hold for an import to rebuild its token index.
+pub(crate) const MAX_WORK_TOKENS: usize = 4096;
 pub(crate) const SCRAPE_ALIASES_SQL: &str = "SELECT alias_id, namespace, entity_kind, external_id, work_id, \
      span_json, confidence, provenance, state, updated_at FROM entity_aliases \
      INDEXED BY idx_entity_aliases_work WHERE work_id = ?1 LIMIT ?2";
@@ -59,14 +63,17 @@ impl VelvetDb {
     pub(crate) const MAX_WORK_TAG_ROWS: usize = MAX_WORK_TAG_ROWS;
     #[cfg(test)]
     pub(crate) const MAX_WORK_ALIASES: usize = MAX_WORK_ALIASES;
+    #[cfg(test)]
+    pub(crate) const MAX_WORK_TOKENS: usize = MAX_WORK_TOKENS;
     /// `(sql, parameter count, expected index search)` of every bounded
     /// import and scrape read, for the plan tests.
     #[cfg(test)]
-    pub(crate) const BOUNDED_READS: [(&'static str, &'static str); 6] = [
+    pub(crate) const BOUNDED_READS: [(&'static str, &'static str); 7] = [
+        (EXTERNAL_ALIAS_PROBE_SQL, "idx_entity_aliases_lookup (namespace=? AND entity_kind=? AND external_id=?)"),
+        (WORK_TOKEN_PROBE_SQL, "idx_work_title_tokens_work (work_id=?)"),
         (IMPORT_TITLE_COUNT_SQL, "sqlite_autoindex_work_titles_1 (work_id=?)"),
         (IMPORT_TITLE_ROW_SQL, "sqlite_autoindex_work_titles_1 (work_id=? AND title_kind=? AND title=?)"),
         (IMPORT_TAG_SCAN_SQL, "sqlite_autoindex_work_tags_1 (work_id=?)"),
-        (WORK_ALIAS_COUNT_SQL, "idx_entity_aliases_work (work_id=?)"),
         (SCRAPE_ALIASES_SQL, "idx_entity_aliases_work (work_id=?)"),
         (
             ALIAS_IDENTITY_SQL,
@@ -76,6 +83,39 @@ impl VelvetDb {
 
     pub(crate) fn canonical_alias_span(span: Option<AliasSpan>) -> Option<AliasSpan> {
         canonical_span(span)
+    }
+
+    /// [`Self::resolve_work`] for the play path's scrape ids, bounded: an
+    /// external id carried by more than [`MAX_WORK_ALIASES`] aliases is not
+    /// resolved (`None`) rather than read and sorted whole.
+    pub async fn scrape_resolve_work(
+        &self,
+        namespace: &str,
+        entity_kind: &str,
+        external_id: &str,
+        hint: Option<EpisodeHint>,
+    ) -> Result<Option<Resolution>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .prepare_cached(EXTERNAL_ALIAS_PROBE_SQL)
+            .await?
+            .query(vec![
+                text(namespace),
+                text(entity_kind),
+                text(external_id),
+                int((MAX_WORK_ALIASES + 1) as i64),
+            ])
+            .await?;
+        let mut n = 0usize;
+        while rows.next().await?.is_some() {
+            n += 1;
+        }
+        drop(rows);
+        if n > MAX_WORK_ALIASES {
+            return Ok(None);
+        }
+        let candidates = aliases_for_external_conn(&conn, namespace, entity_kind, external_id).await?;
+        Ok(Some(choose_alias(candidates, hint)))
     }
 
     /// Aliases a work holds, at most [`MAX_WORK_ALIASES`] of them read by
@@ -95,20 +135,6 @@ impl VelvetDb {
             out.extend(decode_alias(&row)?);
         }
         Ok((seen <= MAX_WORK_ALIASES).then_some(out))
-    }
-
-    /// Aliases `work_id` holds, counted up to `MAX_WORK_ALIASES + 1`.
-    pub(crate) async fn tx_work_alias_count(conn: &Connection, work_id: i64) -> Result<usize> {
-        let mut rows = conn
-            .prepare_cached(WORK_ALIAS_COUNT_SQL)
-            .await?
-            .query((work_id, (MAX_WORK_ALIASES + 1) as i64))
-            .await?;
-        let mut n = 0usize;
-        while rows.next().await?.is_some() {
-            n += 1;
-        }
-        Ok(n)
     }
 }
 
@@ -1639,7 +1665,9 @@ impl VelvetDb {
             ])
             .await?;
         let mut exists = false;
+        let mut read = 0usize;
         while let Some(row) = rows.next().await? {
+            read += 1;
             let stored = col_text(&row, 0)?;
             let stored = if stored.is_empty() {
                 None
@@ -1655,6 +1683,11 @@ impl VelvetDb {
             }
         }
         drop(rows);
+        // Past the window the equivalent row may simply be unseen: fail
+        // closed (no insert) rather than risk overriding a user decision.
+        if read >= 33 {
+            exists = true;
+        }
         if exists {
             return Ok(false);
         }
@@ -1754,6 +1787,21 @@ impl VelvetDb {
             }
             n
         };
+        // A rebuild deletes the work's whole token range: only when that
+        // range is bounded too (other writers may have left many rows).
+        let tokens_bounded = {
+            let mut rows = conn
+                .prepare_cached(WORK_TOKEN_PROBE_SQL)
+                .await?
+                .query((work_id, (MAX_WORK_TOKENS + 1) as i64))
+                .await?;
+            let mut n = 0usize;
+            while rows.next().await?.is_some() {
+                n += 1;
+            }
+            n <= MAX_WORK_TOKENS
+        };
+        let renormalize = |held: usize| held <= MAX_WORK_TITLES && tokens_bounded;
         let mut changed = 0;
         let mut tokens = Vec::new();
         let mut reindex = false;
@@ -1791,8 +1839,8 @@ impl VelvetDb {
                     held += 1;
                     title_tokens(&norm, &mut tokens);
                 }
-                Some((lang, stored_norm)) if lang != t.lang || (stored_norm != norm && held <= MAX_WORK_TITLES) => {
-                    let renorm = stored_norm != norm && held <= MAX_WORK_TITLES;
+                Some((lang, stored_norm)) if lang != t.lang || (stored_norm != norm && renormalize(held)) => {
+                    let renorm = stored_norm != norm && renormalize(held);
                     let norm = if renorm { norm } else { stored_norm };
                     changed += conn
                         .prepare_cached(

@@ -533,26 +533,29 @@ pub(crate) fn is_live(inner: &Inner, ticket: &str) -> bool {
 /// streaming, same-origin redirects only (the addon transports), and the
 /// raw bytes: the caller normalizes encodings.
 pub(crate) async fn fetch(inner: &Inner, ticket: &str) -> Result<Option<FetchedSubtitle>, AddonError> {
-    // The credentials in force when the request goes out: a rotation during
-    // the download must not retire the secrets the response is checked for.
-    let secrets = inner.context().secret_matcher.clone();
-    let Some((addon, url)) = live_entry(inner, ticket) else { return Ok(None) };
-    let scope = link_scope(&addon.url, addon.scope, &url);
-    if !link_reachable(&url, scope) {
-        return Err(AddonError::Blocked);
+    if !is_live(inner, ticket) {
+        return Ok(None);
     }
-    let transport = inner.addon_transports.for_scope(scope);
     let fetch = async {
         let _permit = inner.addon_permits.acquire().await.map_err(|_| AddonError::Network)?;
-        get_raw(transport.as_ref(), url, scope, SUBTITLE_FETCH_TIMEOUT, MAX_SUBTITLE_FILE_BYTES, "*/*").await
+        // Admitted: the credentials and ticket in force as the request goes
+        // out. A rotation during the download must not retire the secrets
+        // the response is checked for.
+        let secrets = inner.context().secret_matcher.clone();
+        let Some((addon, url)) = live_entry(inner, ticket) else { return Ok(None) };
+        let scope = link_scope(&addon.url, addon.scope, &url);
+        if !link_reachable(&url, scope) {
+            return Err(AddonError::Blocked);
+        }
+        let transport = inner.addon_transports.for_scope(scope);
+        let result = get_raw(transport.as_ref(), url, scope, SUBTITLE_FETCH_TIMEOUT, MAX_SUBTITLE_FILE_BYTES, "*/*").await;
+        if let Err(err) = &result {
+            tracing::warn!(addon = %addon.id, error = %err, "addon subtitle fetch failed");
+        }
+        result.map(|bytes| Some(FetchedSubtitle { bytes: Arc::from(bytes), secrets }))
     };
     match tokio::time::timeout(SUBTITLE_FETCH_TIMEOUT, fetch).await {
-        Ok(result) => {
-            if let Err(err) = &result {
-                tracing::warn!(addon = %addon.id, error = %err, "addon subtitle fetch failed");
-            }
-            result.map(|bytes| Some(FetchedSubtitle { bytes, secrets }))
-        }
+        Ok(result) => result,
         Err(_) => Err(AddonError::Timeout(SUBTITLE_FETCH_TIMEOUT.as_millis() as u64)),
     }
 }
@@ -560,7 +563,7 @@ pub(crate) async fn fetch(inner: &Inner, ticket: &str) -> Result<Option<FetchedS
 /// A downloaded addon subtitle and the secret set in force when it was
 /// requested.
 pub struct FetchedSubtitle {
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<[u8]>,
     secrets: Arc<crate::policy::SecretMatcher>,
 }
 
@@ -602,17 +605,38 @@ impl AddonSubtitleSource {
         self.inner.context().secret_matcher.contains(decoded)
     }
 
-    /// [`Self::reveals_secret`] against both the secrets in force when
-    /// `fetched` was requested and the current ones.
-    pub fn fetched_reveals_secret(&self, fetched: &FetchedSubtitle, decoded: &[u8]) -> bool {
-        fetched.secrets.contains(decoded) || self.reveals_secret(decoded)
+    /// One validation against one credential snapshot: whether `decoded`
+    /// (the exact bytes to be served) spells no secret configured when
+    /// `fetched` was requested (if given) or in the snapshot, and `ticket`
+    /// still resolves. Returns that snapshot's generation on success; the
+    /// caller publishes only while the generation is unchanged.
+    pub fn validate(&self, fetched: Option<&FetchedSubtitle>, decoded: &[u8], ticket: &str) -> Validation {
+        let ctx = self.inner.context();
+        if fetched.is_some_and(|f| f.secrets.contains(decoded)) || ctx.secret_matcher.contains(decoded) {
+            return Validation::RevealsSecret;
+        }
+        if !self.is_live(ticket) {
+            return Validation::Gone;
+        }
+        Validation::Clean { generation: ctx.generation }
     }
 
-    /// The credential generation: cached content checked under another one
-    /// is checked again before it is served.
+    /// The credential generation: content checked under another one is
+    /// checked again before it is served.
     pub fn generation(&self) -> u64 {
         self.inner.context().generation
     }
+}
+
+/// [`AddonSubtitleSource::validate`]'s verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Validation {
+    /// Spells a secret: refused, never cached.
+    RevealsSecret,
+    /// The ticket no longer resolves (its addon changed or was removed).
+    Gone,
+    /// Clean under the credential snapshot of `generation`.
+    Clean { generation: u64 },
 }
 
 #[cfg(test)]

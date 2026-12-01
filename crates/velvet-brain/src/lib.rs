@@ -1435,25 +1435,20 @@ impl BrainState {
             tmdb: request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id)),
             ..request.ids.clone()
         };
-        let target = |season: Option<u16>, episode: Option<u16>, tmdb_episode: Option<(u16, u16)>| {
-            scrape_target::target(
-                &scrape_ids,
-                request.kind,
-                &request.title,
-                request.year,
-                season,
-                episode,
-                tmdb_episode,
-                &anime,
-            )
-        };
-        // Remapped coordinates are IMDb's: TMDb ids keep the request's own.
-        let mut candidates = self
-            .plugins
-            .scrape_all_target(&target(scrape_season, scrape_episode, remapped_from))
-            .await;
+        // Remapped coordinates are IMDb's: TMDb ids keep the request's own,
+        // and the retry (TMDb numbering) carries no IMDb id.
+        let (primary, retry) = scrape_target::play_targets(
+            &scrape_ids,
+            request.kind,
+            &request.title,
+            request.year,
+            (scrape_season, scrape_episode),
+            remapped_from,
+            &anime,
+        );
+        let mut candidates = self.plugins.scrape_all_target(&primary).await;
         if candidates.is_empty()
-            && let Some((orig_s, orig_e)) = remapped_from
+            && let (Some((orig_s, orig_e)), Some(retry)) = (remapped_from, retry)
         {
             tracing::debug!(
                 media_id = %request.media_id,
@@ -1463,10 +1458,7 @@ impl BrainState {
                 orig_episode = orig_e,
                 "remapped scrape returned 0 candidates; falling back to original TMDb episode"
             );
-            candidates = self
-                .plugins
-                .scrape_all_target(&target(Some(orig_s), Some(orig_e), None))
-                .await;
+            candidates = self.plugins.scrape_all_target(&retry).await;
         }
         let hashes: Vec<String> = candidates
             .iter()

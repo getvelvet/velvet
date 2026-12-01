@@ -53,7 +53,7 @@ pub use addons::{
     addon_id_from_name, addon_timeout, is_reserved_addon_id,
     normalize_addon_url, sanitize_label, valid_addon_id,
 };
-pub use addon_subtitles::{AddonSubtitle, AddonSubtitleSource, FetchedSubtitle, normalize_subtitle_lang};
+pub use addon_subtitles::{AddonSubtitle, AddonSubtitleSource, FetchedSubtitle, Validation, normalize_subtitle_lang};
 use bindings::{catalog, debrid, scraper, wit_http, wit_types};
 use bindings::v2 as b2;
 pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
@@ -422,8 +422,13 @@ struct AccountRefs {
 }
 
 impl AccountRefs {
+    /// Record a ref read under `generation`; never over one a newer
+    /// account published (a late page from rotated credentials loses).
     fn insert(&mut self, provider: &str, hash: &str, account_ref: String, generation: u64) {
         let key = (provider.to_string(), hash.to_string());
+        if self.map.get(&key).is_some_and(|(_, g)| *g > generation) {
+            return;
+        }
         if self.map.insert(key.clone(), (account_ref, generation)).is_none() {
             self.order.push_back(key);
         }
@@ -454,9 +459,11 @@ impl AccountRefs {
         }
     }
 
-    fn clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
+    /// Drop every ref read under a generation older than `current`.
+    fn retire_before(&mut self, current: u64) {
+        self.map.retain(|_, (_, g)| *g >= current);
+        let map = &self.map;
+        self.order.retain(|k| map.contains_key(k));
     }
 }
 
@@ -775,8 +782,9 @@ impl PluginHost {
             .retain(|id, base| routes.addons.iter().any(|a| a.id == id && a.url.secret_str() == base));
         *self.inner.routes.write().unwrap() = routes;
         drop(ctx);
-        // Refs belong to the old credentials.
-        self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // Refs of the old credentials go; a ref the new account already
+        // published (between the swap above and here) stays.
+        self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner()).retire_before(generation);
     }
 
     /// Bumped on every credential change. Anything derived from provider
@@ -1461,7 +1469,7 @@ impl PluginHost {
     /// unknown, expired, or its addon was changed or removed; `Err` (fixed
     /// text) when the fetch itself failed. At most 2 MiB, raw bytes.
     pub async fn fetch_addon_subtitle(&self, ticket: &str) -> Result<Option<Vec<u8>>, AddonError> {
-        Ok(addon_subtitles::fetch(&self.inner, ticket).await?.map(|fetched| fetched.bytes))
+        Ok(addon_subtitles::fetch(&self.inner, ticket).await?.map(|fetched| fetched.bytes.to_vec()))
     }
 
     /// A cloneable handle for fetching addon subtitles by ticket later (the
@@ -1965,14 +1973,19 @@ impl PluginHost {
         };
         // A play through the ref failed (and, having tried the account's own
         // link, the plugin did not fall back to the add flow): the next play
-        // takes the add flow instead. A rate limit says nothing about the ref.
+        // takes the add flow instead. A rate limit says nothing about the
+        // ref, and neither does a call that never sent a request (refused
+        // while queueing).
+        let sent = meter.snapshot();
         if let Err(failure) = &result
             && account_ref.is_some()
+            && sent.requests > 0
+            && !sent.rate_limited
             && !matches!(failure, DebridFailure::RateLimited { .. })
         {
             self.forget_account_ref(id, hash, generation);
         }
-        DebridResolveOutcome { result, meter: meter.snapshot(), generation }
+        DebridResolveOutcome { result, meter: sent, generation }
     }
 
     /// A torrent's file inventory from a v2 provider that advertises
@@ -2056,16 +2069,17 @@ impl PluginHost {
             Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles, meter.retry_after())),
             Err(host) => Err(DebridFailure::Host(host)),
         };
-        match &result {
-            Ok(page) if self.inner.context().generation == generation => {
-                let mut refs = self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(page) = &result {
+            // Checked under the refs lock: a rotation either happened before
+            // (nothing is published) or retires these refs after.
+            let mut refs = self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner());
+            if self.inner.context().generation == generation {
                 for hash in &page.hashes {
                     if let Some(account_ref) = &hash.account_ref {
                         refs.insert(provider, &hash.info_hash, account_ref.clone(), generation);
                     }
                 }
             }
-            _ => {}
         }
         AccountHashesOutcome { result, meter: meter.snapshot(), generation }
     }
@@ -2831,6 +2845,19 @@ mod tests {
         })
         .await;
         assert_eq!(slow, Err(Exec::TimedOut));
+    }
+
+    #[test]
+    fn account_refs_keep_the_newest_generation() {
+        let mut refs = AccountRefs::default();
+        refs.insert("rd", "h", "B".into(), 2);
+        refs.insert("rd", "h", "A".into(), 1);
+        assert_eq!(refs.get("rd", "h", 2).as_deref(), Some("B"), "a late page from old credentials loses");
+        refs.remove("rd", "h", 1);
+        assert_eq!(refs.get("rd", "h", 2).as_deref(), Some("B"), "an old failure evicts nothing newer");
+        refs.insert("rd", "old", "X".into(), 1);
+        refs.retire_before(2);
+        assert_eq!((refs.get("rd", "h", 2).as_deref(), refs.map.len()), (Some("B"), 1));
     }
 
     #[test]

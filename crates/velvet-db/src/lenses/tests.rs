@@ -841,6 +841,12 @@ async fn every_statement_shape_pins_its_index_with_bound_columns() {
     for (sql, want) in VelvetDb::BOUNDED_READS {
         let params = match sql.matches('?').count() {
             3 => vec![TursoValue::Integer(1), TursoValue::Text("canonical".into()), TursoValue::Text("x".into())],
+            4 => vec![
+                TursoValue::Text("tmdb".into()),
+                TursoValue::Text("tv".into()),
+                TursoValue::Text("1".into()),
+                TursoValue::Integer(65),
+            ],
             5 => vec![
                 TursoValue::Text("tmdb".into()),
                 TursoValue::Text("tv".into()),
@@ -2104,12 +2110,36 @@ async fn small_imports_do_bounded_work_on_heavily_populated_works() {
     db.import_evidence("tmdb", &[small.clone()], &[], &[]).await.unwrap();
     assert!(!token("zzold").await, "the old form's tokens are dropped");
     assert!(token("quixotic").await && token("legacy").await, "every title is indexed again");
-
-    // Aliases: a work holds at most MAX_WORK_ALIASES; a scrape reads at most
-    // that many (more is withheld as ambiguous).
+    // A rebuild deletes the work's whole token range, so it only happens
+    // while that range is bounded: past MAX_WORK_TOKENS rows (left by other
+    // writers) the stored form is kept and nothing is deleted.
     {
         let conn = db.lock_conn().await.unwrap();
-        let held = VelvetDb::tx_work_alias_count(&conn, work).await.unwrap();
+        for i in 0..=VelvetDb::MAX_WORK_TOKENS {
+            conn.execute("INSERT INTO work_title_tokens (token, work_id) VALUES (?1, ?2)", (format!("zjunk{i:05}"), work))
+                .await
+                .unwrap();
+        }
+        conn.execute(
+            "UPDATE work_titles SET norm_title = 'zzold2 quixotic heavy' WHERE work_id = ?1 AND title = 'Quixotic Heavy'",
+            (work,),
+        )
+        .await
+        .unwrap();
+    }
+    let crowded = rows_for(&db, "work_title_tokens", work).await;
+    db.import_evidence("tmdb", &[small.clone()], &[], &[]).await.unwrap();
+    assert_eq!(rows_for(&db, "work_title_tokens", work).await, crowded, "no unbounded delete");
+    let titles = db.work_titles(work).await.unwrap();
+    let kept = titles.iter().find(|t| t.title == "Quixotic Heavy").unwrap();
+    assert_eq!(kept.norm_title, "zzold2 quixotic heavy", "the stored form is kept");
+
+    // Aliases: every asserted identity is kept (dropping one could split
+    // the work later), and a scrape reads at most MAX_WORK_ALIASES of them
+    // (more is withheld as ambiguous).
+    let held = rows_for(&db, "entity_aliases", work).await as usize;
+    {
+        let conn = db.lock_conn().await.unwrap();
         for i in held..VelvetDb::MAX_WORK_ALIASES {
             conn.execute(
                 "INSERT INTO entity_aliases (namespace, entity_kind, external_id, work_id, confidence, provenance, state, updated_at) \
@@ -2124,18 +2154,9 @@ async fn small_imports_do_bounded_work_on_heavily_populated_works() {
     let mut more = ev.clone();
     more.ids.anilist = Some(31337);
     let report = db.import_evidence("tmdb", &[more], &[], &[]).await.unwrap();
-    assert_eq!((report.updated, report.aliases), (1, 0), "no alias past the cap");
-    {
-        let conn = db.lock_conn().await.unwrap();
-        conn.execute(
-            "INSERT INTO entity_aliases (namespace, entity_kind, external_id, work_id, confidence, provenance, state, updated_at) \
-             VALUES ('extra', 'tv', 'overflow', ?1, 1.0, 'seed', 'confirmed', '2026-01-01T00:00:00Z')",
-            (work,),
-        )
-        .await
-        .unwrap();
-    }
-    assert_eq!(db.scrape_aliases_for_work(work).await.unwrap(), None, "over the cap: withheld");
+    assert_eq!((report.updated, report.aliases), (1, 1), "a new identity is kept past the scrape cap");
+    assert_eq!(db.resolve_work_id("anilist", "anime", "31337", None).await.unwrap(), Some(work));
+    assert_eq!(db.scrape_aliases_for_work(work).await.unwrap(), None, "over the cap: withheld at scrape time");
 
     // The title cap: past MAX_WORK_TITLES a new title is not added (an
     // existing one still updates).

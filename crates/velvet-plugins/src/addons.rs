@@ -598,47 +598,46 @@ pub(crate) fn resolve_addons(
 /// public addon host never scrubs unrelated plugin responses.
 /// Shortest decoded token treated as a credential (debrid keys are 16+).
 const MIN_DECODED_SECRET: usize = 16;
-/// Decoded values kept per URL segment.
-const MAX_DECODED_VALUES: usize = 16;
 
 /// Credential-shaped values inside an addon's config segment, as an echo
 /// could spell them decoded: the percent-decoded segment, its long
-/// `[A-Za-z0-9._-]` tokens (`realdebrid=<key>|...`), and the string values
-/// of a base64(url) JSON config (and their tokens).
+/// `[A-Za-z0-9._-]` tokens (`realdebrid=<key>|...`), and every long string
+/// value of a base64(url) JSON config (and their tokens). Nothing is
+/// dropped: the segment's own length bounds how many values it can hold
+/// (each is at least 16 bytes of it).
 fn decoded_config_values(segment: &str) -> Vec<String> {
-    fn tokens(text: &str, out: &mut Vec<String>) {
-        for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))) {
-            if token.len() >= MIN_DECODED_SECRET && !out.iter().any(|v| v == token) {
-                out.push(token.to_string());
-            }
+    fn keep(value: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+        if value.len() >= MIN_DECODED_SECRET && seen.insert(value.to_string()) {
+            out.push(value.to_string());
         }
     }
-    fn json_strings(value: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
-        match value {
-            serde_json::Value::String(s) if s.len() >= MIN_DECODED_SECRET => {
-                if !out.iter().any(|v| v == s) {
-                    out.push(s.clone());
-                }
-                tokens(s, out);
-            }
-            serde_json::Value::Array(items) if depth < 8 => items.iter().for_each(|v| json_strings(v, out, depth + 1)),
-            serde_json::Value::Object(map) if depth < 8 => map.values().for_each(|v| json_strings(v, out, depth + 1)),
-            _ => {}
+    fn tokens(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+        for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))) {
+            keep(token, out, seen);
         }
     }
     let mut out = Vec::new();
+    let mut seen = HashSet::from([segment.to_string()]);
     let decoded = percent_decode(segment);
-    if decoded != segment && decoded.len() >= MIN_DECODED_SECRET {
-        out.push(decoded.clone());
-    }
-    tokens(&decoded, &mut out);
+    keep(&decoded, &mut out, &mut seen);
+    tokens(&decoded, &mut out, &mut seen);
     if let Some(json) = base64_decode(decoded.trim_end_matches('='))
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
     {
-        json_strings(&json, &mut out, 0);
+        // Iterative walk: serde's own recursion limit bounds the depth.
+        let mut stack = vec![&json];
+        while let Some(value) = stack.pop() {
+            match value {
+                serde_json::Value::String(s) => {
+                    keep(s, &mut out, &mut seen);
+                    tokens(s, &mut out, &mut seen);
+                }
+                serde_json::Value::Array(items) => stack.extend(items),
+                serde_json::Value::Object(map) => stack.extend(map.values()),
+                _ => {}
+            }
+        }
     }
-    out.retain(|v| v != segment);
-    out.truncate(MAX_DECODED_VALUES);
     out
 }
 
@@ -2286,6 +2285,17 @@ mod tests {
         assert!(values.contains(&"ABCDEF0123456789ABCDEF0123456789".to_string()), "{values:?}");
         assert!(values.contains(&"providers=yts|realdebrid=ABCDEF0123456789ABCDEF0123456789".to_string()), "{values:?}");
         assert!(!values.iter().any(|v| v == "short" || v == "yts"), "{values:?}");
+        // Seventeen credential-length values: none is dropped.
+        let mut many = BTreeMap::new();
+        many.insert(
+            "many".to_string(),
+            AddonSecret { url: "https://m.example.com/eyJrZXkwMCI6ImNyZWRlbnRpYWwtdmFsdWUtMDAtQUJDREVGR0giLCJrZXkwMSI6ImNyZWRlbnRpYWwtdmFsdWUtMDEtQUJDREVGR0giLCJrZXkwMiI6ImNyZWRlbnRpYWwtdmFsdWUtMDItQUJDREVGR0giLCJrZXkwMyI6ImNyZWRlbnRpYWwtdmFsdWUtMDMtQUJDREVGR0giLCJrZXkwNCI6ImNyZWRlbnRpYWwtdmFsdWUtMDQtQUJDREVGR0giLCJrZXkwNSI6ImNyZWRlbnRpYWwtdmFsdWUtMDUtQUJDREVGR0giLCJrZXkwNiI6ImNyZWRlbnRpYWwtdmFsdWUtMDYtQUJDREVGR0giLCJrZXkwNyI6ImNyZWRlbnRpYWwtdmFsdWUtMDctQUJDREVGR0giLCJrZXkwOCI6ImNyZWRlbnRpYWwtdmFsdWUtMDgtQUJDREVGR0giLCJrZXkwOSI6ImNyZWRlbnRpYWwtdmFsdWUtMDktQUJDREVGR0giLCJrZXkxMCI6ImNyZWRlbnRpYWwtdmFsdWUtMTAtQUJDREVGR0giLCJrZXkxMSI6ImNyZWRlbnRpYWwtdmFsdWUtMTEtQUJDREVGR0giLCJrZXkxMiI6ImNyZWRlbnRpYWwtdmFsdWUtMTItQUJDREVGR0giLCJrZXkxMyI6ImNyZWRlbnRpYWwtdmFsdWUtMTMtQUJDREVGR0giLCJrZXkxNCI6ImNyZWRlbnRpYWwtdmFsdWUtMTQtQUJDREVGR0giLCJrZXkxNSI6ImNyZWRlbnRpYWwtdmFsdWUtMTUtQUJDREVGR0giLCJrZXkxNiI6ImNyZWRlbnRpYWwtdmFsdWUtMTYtQUJDREVGR0gifQ/manifest.json".into(), ..Default::default() },
+        );
+        let values = redaction_values(&many);
+        for i in 0..17 {
+            let want = format!("credential-value-{i:02}-ABCDEFGH");
+            assert!(values.contains(&want), "{want} missing from {values:?}");
+        }
         assert!(!values.iter().any(|v| v == "stremio" || v == "uuid" || v == "blob"), "{values:?}");
     }
 

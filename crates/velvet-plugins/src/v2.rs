@@ -153,10 +153,12 @@ impl CallMeter {
     /// The upstream's own backoff, read host-side from the answers this call
     /// received, so a guest that reports `rate-limited(none)` still carries
     /// the wait without parsing headers itself.
+    /// Clamped to the backoff bounds (1 s ..= 10 min): an upstream asking
+    /// for a day never locks a provider out for that long.
     pub(crate) fn retry_after(&self) -> Option<Duration> {
         match self.retry_after.load(Ordering::Relaxed) {
             0 => None,
-            secs => Some(Duration::from_secs(secs as u64)),
+            secs => Some(Duration::from_secs(secs as u64).clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER)),
         }
     }
 
@@ -315,6 +317,12 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
             Err(e) => return refuse(e),
         };
         policy::apply_injections(&mut url, &mut headers, injections);
+    }
+    // After an upstream rate limit, a call sends nothing more except the
+    // cleanup of what it already added: the remaining work waits for the
+    // backoff (answers already read are kept by the guest).
+    if meter.rate_limited.load(Ordering::Relaxed) && OP_NAMES[op] != "cleanup" {
+        return refuse("rate limited by the upstream: no further requests in this call".into());
     }
     // Admission: one dispatch spends one prepaid request.
     if let Some(limit) = state.call.allowance

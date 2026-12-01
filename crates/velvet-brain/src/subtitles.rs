@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -7,7 +8,7 @@ use anyhow::{Context, Result, anyhow};
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use velvet_artwork::{public_artwork_client, sha256_hex};
-use velvet_plugins::{AddonSubtitleSource, PluginHost, ScrapeTarget};
+use velvet_plugins::{AddonSubtitleSource, PluginHost, ScrapeTarget, Validation};
 use velvet_proto::{ExternalSubtitle, MediaKind, SubtitleSearchRequest, SubtitleSearchResponse};
 
 const DEFAULT_OPENSUBTITLES_BASE: &str = "https://opensubtitles-v3.strem.io";
@@ -117,6 +118,9 @@ struct CachedFile {
     /// The credential generation the bytes were last checked for secrets
     /// under (addon subtitles only).
     checked_generation: u64,
+    /// Identifies this entry (a replacement gets a new one), so a re-check
+    /// only ever re-stamps the bytes it checked.
+    serial: u64,
 }
 
 /// External subtitle search + UTF-8 normalizing proxy for the Velvet Brain.
@@ -134,6 +138,7 @@ pub struct SubtitleService {
     search_cache: Mutex<HashMap<String, CachedSearch>>,
     tokens: Mutex<TokenRegistry>,
     file_cache: Mutex<HashMap<String, CachedFile>>,
+    file_serial: AtomicU64,
     /// Fetches addon subtitles by ticket; set by the first addon search.
     addons: OnceLock<AddonSubtitleSource>,
 }
@@ -149,6 +154,7 @@ impl SubtitleService {
             search_cache: Mutex::new(HashMap::new()),
             tokens: Mutex::new(TokenRegistry::default()),
             file_cache: Mutex::new(HashMap::new()),
+            file_serial: AtomicU64::new(0),
             addons: OnceLock::new(),
         })
     }
@@ -166,6 +172,7 @@ impl SubtitleService {
             search_cache: Mutex::new(HashMap::new()),
             tokens: Mutex::new(TokenRegistry::default()),
             file_cache: Mutex::new(HashMap::new()),
+            file_serial: AtomicU64::new(0),
             addons: OnceLock::new(),
         }
     }
@@ -427,6 +434,7 @@ impl SubtitleService {
                     bytes: normalized.clone(),
                     addon_ticket: None,
                     checked_generation: 0,
+                    serial: self.file_serial.fetch_add(1, AtomicOrdering::Relaxed),
                 },
             );
         }
@@ -450,57 +458,97 @@ impl SubtitleService {
             // Fixed text: never the addon URL or an upstream body.
             Err(err) => return Err(anyhow!("addon subtitle download failed: {err}")),
         };
+        // Checked on the decoded bytes (a gzip or UTF-16 body hides nothing).
         let normalized = normalize_subtitle_bytes_for_format(&fetched.bytes, addon.mime_type)?;
-        // Checked on the decoded bytes (a gzip or UTF-16 body hides nothing)
-        // before anything is cached or served, against the secrets in force
-        // when the request went out and the current ones.
-        let checked_generation = source.generation();
-        if source.fetched_reveals_secret(&fetched, &normalized) {
-            tracing::warn!("addon subtitle refused: its content echoes a configured secret");
-            return Err(anyhow!("addon subtitle refused: content echoes a configured secret"));
-        }
-        // The addon may have changed while the download ran.
-        if !source.is_live(&addon.ticket) {
-            return Ok(None);
-        }
-        {
-            let mut cache = self.file_cache.lock().unwrap();
-            if cache.len() >= FILE_CACHE_CAPACITY {
-                cache.clear();
-            }
-            cache.insert(
-                key,
-                CachedFile {
-                    mime_type: addon.mime_type.to_string(),
-                    bytes: normalized.clone(),
-                    addon_ticket: Some(addon.ticket),
-                    checked_generation,
-                },
-            );
-        }
-        Ok(Some((addon.mime_type.to_string(), normalized)))
+        self.publish_addon_file(source, &key, &addon.ticket, addon.mime_type, Some(&fetched), normalized, None)
     }
 
     /// A cached addon subtitle (its ticket still live). Bytes checked under
-    /// older credentials are checked again first: a file that reveals a
-    /// secret configured since is dropped, never served.
-    fn serve_cached_addon_file(&self, key: &str, mut cached: CachedFile) -> Result<Option<(String, Vec<u8>)>> {
+    /// the current credentials are served as they are; otherwise they are
+    /// checked again first, and a file that reveals a secret configured since
+    /// is dropped, never served.
+    fn serve_cached_addon_file(&self, key: &str, cached: CachedFile) -> Result<Option<(String, Vec<u8>)>> {
         let Some(source) = self.addons.get() else {
             return Ok(None);
         };
-        let generation = source.generation();
-        if cached.checked_generation != generation {
-            if source.reveals_secret(&cached.bytes) {
-                self.file_cache.lock().unwrap().remove(key);
-                tracing::warn!("cached addon subtitle refused: its content echoes a configured secret");
-                return Err(anyhow!("addon subtitle refused: content echoes a configured secret"));
+        if cached.checked_generation == source.generation() {
+            return Ok(Some((cached.mime_type, cached.bytes)));
+        }
+        let ticket = cached.addon_ticket.clone().unwrap_or_default();
+        self.publish_addon_file(source, key, &ticket, &cached.mime_type, None, cached.bytes, Some(cached.serial))
+    }
+
+    /// Validate `bytes` (exactly what is served) against one credential
+    /// snapshot (plus, for a fresh download, the secrets in force when it was
+    /// requested), publish them to the cache stamped with that snapshot's
+    /// generation, and serve them only when no rotation happened meanwhile;
+    /// otherwise validate again. A re-check of a cached entry (`serial`)
+    /// re-stamps that very entry only, never a replacement. Credentials that
+    /// keep changing get a refusal, never unchecked bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_addon_file(
+        &self,
+        source: &AddonSubtitleSource,
+        key: &str,
+        ticket: &str,
+        mime_type: &str,
+        fetched: Option<&velvet_plugins::FetchedSubtitle>,
+        bytes: Vec<u8>,
+        serial: Option<u64>,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        for _ in 0..3 {
+            let generation = match source.validate(fetched, &bytes, ticket) {
+                Validation::RevealsSecret => {
+                    self.drop_cached(key, serial);
+                    tracing::warn!("addon subtitle refused: its content echoes a configured secret");
+                    return Err(anyhow!("addon subtitle refused: content echoes a configured secret"));
+                }
+                Validation::Gone => {
+                    self.drop_cached(key, serial);
+                    return Ok(None);
+                }
+                Validation::Clean { generation } => generation,
+            };
+            {
+                let mut cache = self.file_cache.lock().unwrap();
+                match serial {
+                    // Re-stamp the entry that was checked, if it is still there.
+                    Some(serial) => {
+                        if let Some(entry) = cache.get_mut(key).filter(|e| e.serial == serial) {
+                            entry.checked_generation = generation;
+                        }
+                    }
+                    None => {
+                        if cache.len() >= FILE_CACHE_CAPACITY {
+                            cache.clear();
+                        }
+                        cache.insert(
+                            key.to_string(),
+                            CachedFile {
+                                mime_type: mime_type.to_string(),
+                                bytes: bytes.clone(),
+                                addon_ticket: Some(ticket.to_string()),
+                                checked_generation: generation,
+                                serial: self.file_serial.fetch_add(1, AtomicOrdering::Relaxed),
+                            },
+                        );
+                    }
+                }
             }
-            cached.checked_generation = generation;
-            if let Some(entry) = self.file_cache.lock().unwrap().get_mut(key) {
-                entry.checked_generation = generation;
+            if source.generation() == generation {
+                return Ok(Some((mime_type.to_string(), bytes)));
             }
         }
-        Ok(Some((cached.mime_type, cached.bytes)))
+        self.drop_cached(key, serial);
+        Err(anyhow!("addon subtitle refused: credentials changed while it was checked"))
+    }
+
+    /// Drop the cached entry for `key` (only the one with `serial`, if given).
+    fn drop_cached(&self, key: &str, serial: Option<u64>) {
+        let mut cache = self.file_cache.lock().unwrap();
+        if cache.get(key).is_some_and(|e| serial.is_none_or(|s| e.serial == s)) {
+            cache.remove(key);
+        }
     }
 
     /// Search the custom Stremio addons that offer subtitles for `target`
