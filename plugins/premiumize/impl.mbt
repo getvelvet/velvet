@@ -160,6 +160,10 @@ pub fn resolve(
   account_ref : String?,
 ) -> Result[ResolvedFile, DebridError] {
   ignore(account_ref)
+  // Refused before `directdl`: torrent order is never established here.
+  if selector is Exact({ file_idx: Some(_), .. }) {
+    return Err(Unsupported)
+  }
   let magnet = "magnet:?xt=urn:btih:" + info_hash
   let reply = match
     @common.form_reply(

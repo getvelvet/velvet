@@ -1612,8 +1612,11 @@ impl PluginHost {
     ) -> DebridCacheCheck {
         let mut check = DebridCacheCheck::default();
         for h in info_hashes {
-            let n = h.trim().to_ascii_lowercase();
-            if is_valid_info_hash(&n) && !check.originals.contains_key(&n) {
+            // Canonical hex (base32 is converted); `originals` keeps the
+            // caller's spelling for the answer keys.
+            if let Some(n) = canonical_info_hash(h)
+                && !check.originals.contains_key(&n)
+            {
                 check.originals.insert(n.clone(), h.clone());
                 check.hashes.push(n);
             }
@@ -1628,13 +1631,13 @@ impl PluginHost {
             .filter(|p| providers.is_none_or(|ids| ids.iter().any(|id| id == &p.info.id)))
             .cloned()
             .collect();
-        let needles = Arc::new(self.inner.context().redactions.clone());
         let allowance = check_cache_allowance(check.hashes.len());
         // fan_out returns answers in plugin load order.
         let outcomes = self
             .fan_out(&debrids, CACHE_CHECK_TIMEOUT, (CallMode::ReadOnly, Some(allowance)), move |plugin, mut store| {
                 let hashes = hashes.clone();
-                let needles = needles.clone();
+                // The store's own credential snapshot scrubs its errors.
+                let needles = store.data().ctx.redactions.clone();
                 async move {
                     let answer: Result<Vec<CacheAnswer>, DebridFailure> = match &plugin.kind {
                         PluginKind::Debrid(pre) => {
@@ -1686,10 +1689,38 @@ impl PluginHost {
         season: Option<u16>,
         episode: Option<u16>,
     ) -> Result<ResolvedPlayback> {
-        let hash = info_hash.trim().to_ascii_lowercase();
-        if !is_valid_info_hash(&hash) {
+        self.resolve_debrid_metered(debrid_id, info_hash, file_idx, season, episode).await.0
+    }
+
+    /// [`Self::resolve_debrid`], plus what the attempt cost upstream (every
+    /// provider tried, v1 and v2), so a prepaid budget can be settled.
+    pub async fn resolve_debrid_metered(
+        &self,
+        debrid_id: Option<&str>,
+        info_hash: &str,
+        file_idx: Option<u32>,
+        season: Option<u16>,
+        episode: Option<u16>,
+    ) -> (Result<ResolvedPlayback>, MeterSnapshot) {
+        let mut meter = MeterSnapshot::default();
+        let result = self.resolve_debrid_counted(debrid_id, info_hash, file_idx, season, episode, &mut meter).await;
+        (result, meter)
+    }
+
+    async fn resolve_debrid_counted(
+        &self,
+        debrid_id: Option<&str>,
+        info_hash: &str,
+        file_idx: Option<u32>,
+        season: Option<u16>,
+        episode: Option<u16>,
+        meter: &mut MeterSnapshot,
+    ) -> Result<ResolvedPlayback> {
+        // Canonical lowercase hex: base32 and hex spellings of one torrent
+        // share account refs, snapshots and cache truth.
+        let Some(hash) = canonical_info_hash(info_hash) else {
             bail!("invalid info hash '{info_hash}'");
-        }
+        };
         let debrids = self.debrids();
         let candidates: Vec<Arc<LoadedPlugin>> = match debrid_id {
             Some(id) => {
@@ -1722,6 +1753,7 @@ impl PluginHost {
                             .await
                     })
                     .await;
+                    meter.absorb(&store.data().call.meter.snapshot());
                     match res {
                         Ok(stream) if valid_direct_url(&stream.direct_url) => {
                             return Ok(ResolvedPlayback {
@@ -1745,6 +1777,7 @@ impl PluginHost {
                 }
                 PluginKind::DebridV2(..) => {
                     let outcome = self.resolve_v2(plugin, &hash, &selector).await;
+                    meter.absorb(&outcome.meter);
                     match outcome.result {
                         Ok(playback) => return Ok(playback),
                         Err(failure) => errors.push(format!(
@@ -1877,7 +1910,7 @@ impl PluginHost {
         }
         let mut store = self.inner.plugin_store_with(&plugin, CallMode::ReadOnly, Some(INSPECT_ALLOWANCE));
         let meter = store.data().call.meter.clone();
-        let needles = self.inner.context().redactions.clone();
+        let needles = store.data().ctx.redactions.clone();
         let res = with_timeout(&self.inner, provider, INSPECT_TIMEOUT, async {
             let inst = pre.instantiate_async(&mut store).await?;
             Ok(Ok(inst.velvet_provider_debrid_provider().call_inspect(&mut store, &hash).await?))

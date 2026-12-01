@@ -1429,9 +1429,15 @@ impl BrainState {
         } else {
             scrape_target::AnimeCoordinates::default()
         };
+        // The TMDb id the anime coordinates came from scrapes too, even when
+        // only the media id carried it.
+        let scrape_ids = velvet_proto::ExternalIds {
+            tmdb: request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id)),
+            ..request.ids.clone()
+        };
         let target = |season: Option<u16>, episode: Option<u16>, tmdb_episode: Option<(u16, u16)>| {
             scrape_target::target(
-                &request.ids,
+                &scrape_ids,
                 request.kind,
                 &request.title,
                 request.year,

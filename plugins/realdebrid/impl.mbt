@@ -416,6 +416,12 @@ pub fn resolve(
   selector : FileSelector,
   account_ref : String?,
 ) -> Result[ResolvedFile, DebridError] {
+  // A selector this provider can never honour is refused before any
+  // request: no account probe, no magnet added and removed.
+  match selector {
+    Exact({ file_idx: Some(_), .. }) | Exact({ file_path: None, .. }) => return Err(Unsupported)
+    _ => ()
+  }
   match account_ref {
     Some(r) =>
       match from_account(r, info_hash, selector) {

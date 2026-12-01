@@ -207,6 +207,10 @@ pub async fn refresh(
     let mut cursor = tick.cursor;
     let mut failed = false;
     for _ in 0..PAGES_PER_TICK {
+        // Rotated credentials: stop before spending budget on another account.
+        if plugins.credential_generation() != generation {
+            break;
+        }
         let deadline = tokio::time::Instant::now() + PAGE_BUDGET_WAIT;
         let cost = velvet_plugins::ACCOUNT_PAGE_ALLOWANCE as f64;
         let permit = match budget.acquire(&[provider.as_str()], Priority::Background, cost, deadline).await {

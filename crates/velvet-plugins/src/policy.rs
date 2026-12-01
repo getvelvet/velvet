@@ -789,6 +789,9 @@ pub(crate) fn secret_values(secrets: &SecretConfig) -> Vec<Vec<u8>> {
     .collect();
     values.sort();
     values.dedup();
+    // Longest first (like `redaction_needles`): a secret that contains
+    // another is replaced whole, never leaving its tail behind.
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
     values
 }
 
@@ -1052,6 +1055,20 @@ mod v2_tests {
         for tail in [&b"rd-SECRET-55aa77e%6"[..], br"\u00", b"%", br"\"] {
             let _ = redact_encoded(tail.to_vec(), &secrets);
         }
+    }
+
+    #[test]
+    fn overlapping_secrets_are_scrubbed_whole_through_escapes() {
+        let secrets = SecretConfig {
+            extra_slots: [("a".to_string(), "abcd1234".to_string()), ("b".to_string(), "abcd1234XYZ999".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let values = secret_values(&secrets);
+        assert_eq!(values[0], b"abcd1234XYZ999".to_vec(), "longest first");
+        let out = String::from_utf8(redact_encoded(b"k=%61bcd1234XYZ999;".to_vec(), &values)).unwrap();
+        assert_eq!(out, "k=[redacted];", "no tail of the longer secret survives");
     }
 
     #[test]

@@ -797,11 +797,13 @@ async fn resolve_debrid_budgeted(
                 continue;
             }
         };
-        let result = state
+        let (result, meter) = state
             .plugins
-            .resolve_debrid(Some(provider), info_hash, file_idx, season, episode)
+            .resolve_debrid_metered(Some(provider), info_hash, file_idx, season, episode)
             .await;
-        drop(permit);
+        // Unused prepaid requests (an account-ref fast path, an early
+        // failure) go back to this provider's bucket.
+        permit.settle(meter.requests as f64);
         // Each provider's own answer updates its own cache truth, inside the
         // flight: a success proves `ready`, a definitive miss clears it.
         match result {
@@ -821,6 +823,7 @@ async fn resolve_debrid_budgeted(
                     state.preflight.budget.penalize(provider, cooldown);
                 }
                 if is_definitive_miss(provider, &message) {
+                    forget_failed_play(state, provider, info_hash);
                     let db = state.db.clone();
                     let (provider, hash) = (provider.clone(), info_hash.to_string());
                     tokio::spawn(async move {
@@ -832,6 +835,17 @@ async fn resolve_debrid_budgeted(
         }
     }
     Err(errors.join("; "))
+}
+
+/// A definitive miss through `provider`, settled at once rather than after a
+/// DB write: the account snapshot stops serving the hash (and fences any
+/// sweep page read before now from bringing it back), and the plugin host
+/// forgets its account ref. The `debrid_cache_state` tombstone follows.
+fn forget_failed_play(state: &BrainState, provider: &str, info_hash: &str) {
+    if let Some(hash) = velvet_plugins::canonical_info_hash(info_hash) {
+        state.preflight.accounts.invalidate(provider, &hash, chrono::Utc::now());
+        state.plugins.forget_account_ref(provider, &hash);
+    }
 }
 
 /// How long one provider's budget may delay a play before the next is tried.
@@ -2205,6 +2219,43 @@ mod tests {
         assert_no_addon_secret("probe", &serde_json::to_string(&report).unwrap());
         server.abort();
         drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_failed_play_stops_the_account_snapshot_serving_its_hash_at_once() {
+        use velvet_plugins::{AccountHash, CacheAnswer, HashPage};
+        let (_base, state, dir) = test_server().await;
+        let hash = "e".repeat(40);
+        let generation = state.plugins.credential_generation();
+        let accounts = &state.preflight.accounts;
+        // Sweeps in the past: one completed 20 minutes ago, one started 9.
+        let t0 = chrono::Utc::now() - chrono::Duration::minutes(20);
+        let page = HashPage {
+            hashes: vec![AccountHash { info_hash: hash.clone(), state: CacheAnswer::Ready, account_ref: None }],
+            has_more: false,
+            next_cursor: None,
+        };
+        let tick = accounts.claim("realdebrid", generation, t0).unwrap();
+        accounts.publish("realdebrid", generation, tick.sweep_started, &page, t0);
+        accounts.release("realdebrid", generation, false, t0);
+        assert!(accounts.ready_since("realdebrid", &hash, generation, chrono::Utc::now()).is_some());
+        // A later sweep is in flight when the play fails.
+        let late = accounts.claim("realdebrid", generation, t0 + chrono::Duration::minutes(11));
+
+        // An uppercase spelling of the same hash: canonicalized before eviction.
+        forget_failed_play(&state, "realdebrid", &hash.to_uppercase());
+        assert_eq!(accounts.ready_since("realdebrid", &hash, generation, chrono::Utc::now()), None);
+        assert!(late.is_some(), "the snapshot is due a refresh sweep");
+        if let Some(late) = late {
+            accounts.publish("realdebrid", generation, late.sweep_started, &page, chrono::Utc::now());
+            accounts.release("realdebrid", generation, false, chrono::Utc::now());
+            assert_eq!(
+                accounts.ready_since("realdebrid", &hash, generation, chrono::Utc::now()),
+                None,
+                "a sweep that started before the failure cannot resurrect the hash"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

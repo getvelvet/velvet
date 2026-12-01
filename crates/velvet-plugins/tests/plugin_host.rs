@@ -1693,6 +1693,36 @@ async fn realdebrid_v2_worst_case_resolve_keeps_its_cleanup_inside_the_allowance
     assert_eq!(page.generation, host.credential_generation());
 }
 
+/// Both shipped v2 debrid plugins report a rate-limited cache check as a
+/// typed failure carrying the upstream's `Retry-After` (read host-side), and
+/// refuse a selector they can never honour before any upstream request.
+#[tokio::test(flavor = "multi_thread")]
+async fn shipped_v2_debrid_plugins_type_rate_limits_and_refuse_unsupported_selectors_up_front() {
+    use velvet_plugins::{DebridFailure, FileSelector};
+    let staged = staged!("dist" / "realdebrid", "dist" / "premiumize");
+    let mock = MockTransport::new(|_| {
+        Reply::status(429, r#"{"status":"error","message":"Too many requests","error":"too_many_requests","error_code":34}"#)
+            .header("Retry-After", "90")
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    let check = host.check_debrid_cache_by_provider(&[HASH_A.into(), HASH_C.into()]).await;
+    assert_eq!(check.outcomes.len(), 2);
+    for (provider, outcome) in &check.outcomes {
+        let limited = DebridFailure::RateLimited { retry_after: Some(Duration::from_secs(90)) };
+        assert_eq!(outcome.as_ref().unwrap_err(), &limited, "{provider}: a 429 is never an Ok of unknowns");
+    }
+
+    let before = mock.requests().len();
+    let by_index = FileSelector::Exact { file_idx: Some(2), provider_file_id: None, file_path: None, byte_length: None };
+    let bare = FileSelector::Exact { file_idx: None, provider_file_id: Some("3".into()), file_path: None, byte_length: Some(9) };
+    for (provider, selector) in [("realdebrid", &by_index), ("realdebrid", &bare), ("premiumize", &by_index)] {
+        let outcome = host.resolve_debrid_on(provider, HASH_A, selector).await;
+        assert_eq!(outcome.result.unwrap_err(), DebridFailure::Unsupported, "{provider}");
+        assert_eq!(outcome.meter.requests, 0, "{provider}: {:?}", outcome.meter);
+    }
+    assert_eq!(mock.requests().len(), before, "no account was touched");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn debrid_v2_probe_is_contained_by_read_only_mode_and_allowances() {
     use velvet_plugins::FileSelector;
@@ -1746,6 +1776,19 @@ async fn debrid_v2_probe_is_contained_by_read_only_mode_and_allowances() {
     assert!(filename.contains("mut-conditional-good => ok:304"), "{filename}");
     let etag = mock.requests()[before..].iter().find(|r| r.url.path() == "/etag").cloned().unwrap();
     assert_eq!(header(&etag, "if-none-match"), Some("\"v1\""));
+    // A guest that ignores an exact selection and serves another file: the
+    // host re-verifies the served identity and never hands out its URL.
+    let exact = FileSelector::Exact {
+        file_idx: None,
+        provider_file_id: Some("2".into()),
+        file_path: Some("Show/E02.mkv".into()),
+        byte_length: None,
+    };
+    let lied = host.resolve_debrid_on("realdebrid", HASH_A, &exact).await;
+    assert_eq!(
+        lied.result.unwrap_err(),
+        velvet_plugins::DebridFailure::Host("served file does not match the exact selection".into())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

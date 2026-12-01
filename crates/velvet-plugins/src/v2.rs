@@ -168,6 +168,17 @@ pub struct MeterSnapshot {
 }
 
 impl MeterSnapshot {
+    /// Add another call's counts (a resolve that tried several providers).
+    pub fn absorb(&mut self, other: &MeterSnapshot) {
+        self.requests += other.requests;
+        self.refused += other.refused;
+        self.not_modified += other.not_modified;
+        for (mine, theirs) in self.by_op.iter_mut().zip(other.by_op) {
+            *mine += theirs;
+        }
+        self.retry_after = self.retry_after.max(other.retry_after);
+    }
+
     /// Requests dispatched with this op name.
     pub fn op(&self, name: &str) -> u32 {
         OP_NAMES.iter().position(|n| *n == name).map_or(0, |i| self.by_op[i])
@@ -247,8 +258,10 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         return refuse("request body too large".into());
     }
     let mut headers = policy::v2_headers(req.headers.into_iter().map(|h| (h.name, h.value)).collect());
-    let conditional = req.conditional.is_some();
-    if let Some(c) = req.conditional {
+    // Only a validator makes a request conditional: an empty `conditional`
+    // is ignored, so a 304 can never be reported for an unconditional GET.
+    let conditional = req.conditional.as_ref().is_some_and(|c| c.if_none_match.is_some() || c.if_modified_since.is_some());
+    if let Some(c) = req.conditional.filter(|_| conditional) {
         if !read {
             return refuse("conditional requests must be GET or HEAD".into());
         }
