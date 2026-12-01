@@ -1,310 +1,512 @@
 # Foundation 3B: WIT v2, addon `idPrefixes`, and Declarative Lenses
 
-Status: **design (pre-implementation)**. This record is the contract the Coding Triad reviews before code lands; sign-offs and measurements are appended at the end.
+Status: **design, revision 2.** This revision answers the Coding Triad's first design review: GPT-6.2 Sol's REJECT with 13 P0s, and Gemini 4 Neon's APPROVE-WITH-CHANGES with 7 P0s and 7 P1s. Where the reviewers disagreed, the stricter answer won, and the reason is given inline. The finding map at the end traces every finding to the section that resolves it. Sign-offs and measurements are appended once the work is implemented.
 
 Foundation 3B adds three things without breaking anything that ships today:
 
-- **Part A: `velvet:provider@0.2.0`.** A second WIT package next to `@0.1.0`, a dual-version Wasmtime loader, and v2 Real-Debrid + Premiumize builds. v2 gives typed cache truth, a non-mutating inventory call, exact file selection, account hashes, opaque host-owned cursors, conditional requests, and per-request metering.
-- **Part B: Stremio addon `idPrefixes`.** Custom addons get scraped with whatever id they declare (`kitsu:`, `tmdb:`, `tt`), not only IMDb.
-- **Part C: Declarative Lenses.** A typed `LensQuery`, an index-only SQL compiler over Foundation 1's `works` graph, keyset pagination, and `POST|GET /api/v1/discovery`.
+- **Part A: `velvet:provider@0.2.0`.** A second WIT package next to the frozen `@0.1.0`, a deterministic dual-version Wasmtime loader, and v2 Real-Debrid and Premiumize builds. v2 gives typed cache truth, a non-mutating inventory call, exact file selection with host-verified identity, account hashes, opaque host-owned cursors, conditional requests, and per-request metering under prepaid allowances.
+- **Part B: Stremio addon `idPrefixes`.** Custom addons are scraped with whatever `(type, id)` their manifest declares (`kitsu:`, `tmdb:`, `tt`), and **addon subtitles work end to end**.
+- **Part C: Declarative Lenses.** A typed `LensQuery`, a bounded index-pinned executor over Foundation 1's `works` graph, authenticated keyset cursors, an evidence import path that actually fills the graph, and `POST|GET /api/v1/discovery`.
 
 ## Invariants (non-negotiable)
 
-1. **Every `@0.1.0` component keeps loading and behaving byte-for-byte as before.** `wit/velvet-provider.wit` is untouched. All seven shipping plugins and both fixtures keep their worlds, and the host keeps every v1 code path.
-2. **Secrets never enter guest memory.** v2 keeps `auth-slot` injection, the four-way slot check, method + path allowlists, and response redaction. New typed request fields (`conditional`, `op`) are validated host-side, and a guest can't use them to smuggle a header the v1 filter would refuse.
-3. **No speculative account mutation.** v2 `check-cache`, `inspect`, and `account-hashes` run in a host-enforced **read-only call mode**: a credentialed request outside the slot's read-only route table is refused before it reaches the network. Only `resolve` may add a magnet or unrestrict a link. The brain only calls it on a real play.
-4. **Sandbox limits are unchanged.** One memory (128 MiB), table and instance caps, epoch preemption, a 64-fetch budget per call, list caps (500), string caps (32 KiB), and a fresh `Store` per call. New guest-returned collections get explicit caps.
-5. **No full-table scans on lens paths.** Every compiled lens statement has an `EXPLAIN QUERY PLAN` test. A plan line `SCAN <table>` without `USING … INDEX` fails the test. Turso 0.8.4 rules apply: no `fts5`, no `MAX(id)`, `prepare_cached` fixed shapes, and `lock_conn` everywhere.
-6. **Backward-compatible HTTP.** `GET /api/v1/discovery` with no query string still returns the byte-identical `DiscoveryCatalog` the TV parses today (`VelvetBrainClient.kt:511`). `/api/v1/home`, `/api/v1/media/{id}`, and `/api/v1/series/{tmdb_id}` are untouched.
-7. **No conflict with Foundation 3A.** Only the files listed in the brief are touched. Shared files (`velvet-db/src/lib.rs`, `velvet-proto/src/lib.rs`, `velvet-brain/src/lib.rs`, `http.rs`) get one-to-three-line hooks placed away from where 3A's `pins`/`timeline` declarations will land.
+1. **v1 is frozen.** `wit/velvet-provider.wit` is byte-for-byte unchanged, and a test pins its SHA-256. All seven shipping v1 plugins keep their worlds and paths. The v1 debrid builds keep running as fixtures (`dist-test/{realdebrid,premiumize}-v1`) against today's suite. v1 host policy and route tables don't change.
+2. **Secrets never enter guest memory.**
+   - **What's guaranteed:** the host never writes a configured secret into guest memory, and it scrubs literal and percent-encoded echoes from every response field it hands back: status, headers, body, `etag`, `last-modified`, and redirect `location`. All of it is extracted from the already-redacted response.
+   - **Trust boundary:** upstream APIs are trusted not to return credentials in transformed form, and the plugin directory (brain-owned, operator-installed) is trusted for plugin identity.
+   - **v2 is stricter:** a v2 plugin may only use the credential slot whose name equals its own plugin id (see A2).
+3. **No speculative account mutation.** v2 `check-cache`, `inspect`, and `account-hashes` run in a **read-only call mode** fixed at `Store` creation, before instantiation. Every credentialed request must be `GET` or `HEAD`, carry no body, and match an **exact** read-only route pattern with validated segments and query keys. Only `resolve` may mutate, and the brain only calls it for a real play. v2 never auto-follows redirects: every hop is a new, fully authorized, metered request.
+4. **The sandbox is bounded at lift time, not after.** Every guest call runs with a per-call Wasmtime **hostcall-lift fuel**, `Store::set_hostcall_fuel`, which charges host allocation for every lifted string and list, including export results. The limits are v2 4 MiB and v1 16 MiB (down from Wasmtime's 128 MiB default). The other limits are unchanged:
+   - one memory (128 MiB), table and instance caps, and epoch preemption;
+   - a 64-fetch budget (v1), and per-op allowances in v2;
+   - caps on every nested collection.
+
+   Retained heap after repeated v2 calls is gated at `0.00 MiB`, meaning under 5 KiB of growth over 100 calls.
+5. **Bounded lens work.** Every lens statement pins its index with `INDEXED BY`. `EXPLAIN QUERY PLAN` tests assert the **bound columns** of each seek, not just the absence of `SCAN`. Each request has a hard visit budget. Turso 0.8.4 rules apply: no `fts5`, no `MAX(id)`, `prepare_cached` only for fixed-shape SQL, and `lock_conn` everywhere.
+6. **Backward-compatible HTTP.** `GET /api/v1/discovery` with no query string, or an empty one (`?`), delegates to today's handler: the byte-identical `DiscoveryCatalog`, pinned by a router-level test that includes `Content-Type`. `/api/v1/home`, `/api/v1/media/{id}`, and `/api/v1/series/{tmdb_id}` are untouched.
+7. **No conflict with Foundation 3A.** No edits to 3A's files. The shared files get one-to-three-line hooks:
+   - `velvet-{db,proto}/src/lib.rs` get a `pub mod lenses;` placed away from where 3A's `pins` and `timeline` declarations will land, plus one schema call in `migrate()`.
+   - `velvet-brain/src/http.rs` gets two route lines and one allowance constant swap in `resolve_debrid_budgeted`.
+   - `velvet-brain/src/lib.rs` gets the scrape-target and subtitle hooks.
 
 ---
 
 ## Part A: `velvet:provider@0.2.0`
 
-### File layout and parsing
+### A0. Files and parsing
 
-`wit/velvet-provider-v2.wit` declares `package velvet:provider@0.2.0;`. A WIT directory is parsed as one package, and two package names in `wit/` can't share a resolve. So every consumer now names **files**, not the directory:
+`wit/velvet-provider-v2.wit` declares `package velvet:provider@0.2.0`. A WIT directory resolves as one package, so every consumer names a file:
 
-| Consumer | v1 | v2 |
-| :--- | :--- | :--- |
-| `crates/velvet-plugins/src/bindings.rs` (`wasmtime::component::bindgen!`) | `path: "../../wit/velvet-provider.wit"` | `path: "../../wit/velvet-provider-v2.wit"` (module `bindings::v2`) |
-| `plugins/build.sh` (`wit-bindgen moonbit`, `wasm-tools component embed`) | `$WIT/velvet-provider.wit` | `$WIT/velvet-provider-v2.wit` |
+- `bindings.rs`: `path: "../../wit/velvet-provider.wit"` and `"../../wit/velvet-provider-v2.wit"`.
+- `build.sh`: the per-ABI `wit_file`.
 
-The v1 file's bytes don't change, and a test pins its SHA-256 so a stray edit fails CI.
+### A1. `http` (v2)
 
-### Interfaces (summary; the `.wit` file is normative)
+- **`request`** = `{ method: enum(get|head|post|put|patch|delete), url, headers, body, auth-slot, timeout-ms, conditional: option<{if-none-match, if-modified-since}>, op: op-tag }`.
+  - **`op` is required.** The brief said "optional"; making it required is deliberate. Metering needs every request classified, and `other` exists for anything else.
+- **Headers.** v2 accepts only a **positive allowlist**: `accept`, `accept-language`, `content-type`. At most 16 headers, each value ≤ 1 KiB, visible ASCII. Anything else is dropped. That includes `authorization`, method overrides, and `if-*`.
+- **`conditional`** is allowed on `GET`/`HEAD` only:
+  - `if-none-match` must be 1..=256 bytes of visible ASCII in strong or weak entity-tag syntax (`"…"`, `W/"…"`, or a comma list of those);
+  - `if-modified-since` must parse as an IMF-fixdate.
 
-**`http` (v2).** `request` gains two fields:
+  An invalid value is a request error, never silently forwarded. The host builds those headers itself.
+- **`response`** = `{ status, headers, body, etag, last-modified, not-modified }`.
+  - `etag` and `last-modified` come from the **redacted** headers, re-validated with the same rules.
+  - `not-modified` is true only for `304` on a conditional request, and the body is forced empty.
+  - A 3xx is returned to the guest as-is, with `location` redacted. It's never followed.
 
-- `op: op-tag`, required: `lookup | search | read-lens | credits | relations | changes | cache-check | inventory | account | resolve | unrestrict | cleanup | other`.
-- `conditional: option<conditional>`, which carries `if-none-match` and `if-modified-since`.
+### A2. Credentials and call modes
 
-`response` gains two fields:
+- **v2 slot grant.** The slot must be a known slot, the plugin's world must grant the slot's role, and **the slot name must equal the plugin id** (`realdebrid` → `realdebrid`). A v2 debrid plugin can no longer ask for another provider's key. v1 keeps its role-based rule.
+- **Duplicate ids** resolve deterministically (A6), so the id → slot binding is unambiguous.
+- **Call modes.** `CallMode` is set on `PluginState` when the `Store` is created, before instantiation:
 
-- `etag: option<string>`: the response `ETag`, validated as visible ASCII and ≤ 256 bytes.
-- `not-modified: bool`: true only for a `304` answer to a conditional request. The host forces an empty body.
+| Mode | Used by | Network | Credentialed requests |
+| :--- | :--- | :--- | :--- |
+| `Init` | `meta`, `capabilities`, `accepted-keys` at load | none (empty allowlist) | refused |
+| `ReadOnly(allowance)` | `check-cache`, `inspect`, `account-hashes` | allowlist + SSRF | `GET`/`HEAD`, no body, exact `READ_ONLY_ROUTES` |
+| `Mutating(allowance)` | `resolve` | allowlist + SSRF | slot routes (v2 table) |
+| `Standard` | evidence, scrape | allowlist + SSRF, 64 fetches | slot routes (v2 table) |
 
-The host does four things with these fields:
+- **Exact route patterns.** v2 route tables use `RouteMatch::{Exact, Prefix, Pattern}` with segment validators. `GET /rest/1.0/torrents` is **Exact**, so it no longer opens the subtree. `READ_ONLY_ROUTES` (v2 only):
+  - `realdebrid`:
+    - `GET /rest/1.0/torrents` (query keys ⊆ `page, limit`)
+    - `GET /rest/1.0/torrents/info/{id}` (id `[A-Za-z0-9]{1,64}`)
+    - `GET /rest/1.0/torrents/instantAvailability/{h}(/{h}){0,99}` (each h hex-40 or base32-32)
+    - `GET /rest/1.0/user`
+  - `premiumize`: `GET /api/cache/check` (query keys ⊆ `items[]`).
+  - `torbox`: `GET /v1/api/torrents/checkcached`, `GET /v1/api/torrents/mylist`.
+  - `alldebrid`: `GET /v4/magnet/status`, `GET /v4/user`.
+- **Premiumize `directdl` is excluded from read-only.** Neon would allow it for `inspect`, but the stricter view wins: Premiumize documents it as link generation, so read-only stays GET-only. Premiumize therefore advertises **no** `inspect`.
+- **New v2-only routes.** The v2 credential tables add `GET /rest/1.0/torrents` (Exact). v1 tables are unchanged.
 
-- Builds `If-None-Match` / `If-Modified-Since` from `conditional` itself. A guest-supplied header with either name is dropped, so there's exactly one typed path.
-- Counts every upstream request per guest call by `op` into a `CallMeter { requests, by_op[13], not_modified }`. The op is guest-declared and used for attribution only; the count is host truth.
-- In read-only call mode, refuses any credentialed request whose `(method, path)` isn't in that slot's `READ_ONLY_ROUTES`, whatever op it claims.
-- Keeps every v1 rule: allowlist, SSRF guards, slot/role/domain/route check, redaction, the 1 MiB request cap, and the 8 MiB response cap.
+### A3. Allowances, metering, typed failures (Foundation 2 budget)
 
-**`types` (v2).** `external-ids` = `tmdb, imdb, trakt, tvdb, anilist, mal, anidb, kitsu, wikidata`. These are exactly the Foundation 1 `entity_aliases.namespace` spellings, and a test pins the mapping. The record also keeps `episode-ref` and `plugin-meta` (unchanged).
+- **Prepaid allowances are the request caps.** The brain prepays tokens before a call (the existing `DebridBudgetPool::acquire`). The host enforces a per-call request allowance **equal to what was prepaid**, admitting each request at dispatch. A request beyond the allowance is refused before it reaches the network and counted as `refused`. There is no post-call debt, and concurrent calls can't overspend.
 
-**`evidence-provider` (catalog/metadata v2).**
-
-```wit
-enum capability { lookup, search, read-lens, credits, relations, changes }
-variant evidence { work(work-assertion), credit(credit-assertion),
-                   relation(relation-assertion), change(change-assertion) }
-record page-request { cursor: option<string>, if-none-match: option<string>, limit: u32 }
-record page-result  { items: list<evidence>, has-more: bool, next-cursor: option<string>,
-                      etag: option<string>, not-modified: bool }
-meta / capabilities
-lookup(ids, kind, page) / search(query, kind, page) / read-lens(lens, page)
-credits(ids, page) / relations(ids, page) / changes(since-epoch, page)   -> result<page-result, string>
-```
-
-- **Typed evidence.** `work-assertion` carries Foundation 1's vocabulary: `entity-kind`, `work-domain`, `work-status`, titles by kind, spoiler-flagged ranked tags, `season`/`season-year`, `next-airing-at`, plus artwork and ids. Credits, relations, and changes carry typed roles and kinds that map 1:1 onto `EdgeKind`.
-- **Checked against the op and capabilities.** The host drops items whose variant doesn't match the op, and refuses an op the plugin didn't advertise in `capabilities()`.
-- **Opaque, host-owned cursors.** The guest's `next-cursor` (printable ASCII, ≤ 1 KiB) never leaves the host as-is. The host returns `vc2.<b64url(plugin ‖ op ‖ guest-cursor)>.<b64url(HMAC-SHA256₁₆)>` under a per-boot key, the same construction as playback tickets. On the next call it verifies the MAC in constant time and the plugin/op binding before handing the guest its own cursor back.
-- **Why sealed.** Clients can't inject arbitrary strings into guest calls, can't replay one plugin's cursor against another, and never see upstream page tokens.
-- **No length heuristics.** `has-more` is authoritative, which retires the `raw_items.len() >= 15` pagination guesses.
-- **Conditional reads.** The caller passes `if-none-match` from the last page's `etag`. A `304` comes back as `not-modified: true` with no items.
-
-**`scraper-provider` (v2).**
-
-```wit
-variant scrape-key { imdb(string), tmdb(u64), anilist(u64), kitsu(u64), anidb(u64), title-query(title-query) }
-record title-query  { titles: list<string>, year: option<u16>, airing-window: option<airing-window>, episode-count: option<u32> }
-record scrape-query { keys: list<scrape-key>, kind: media-kind, episode: option<episode-ref>, absolute-episode: option<u32> }
-enum size-scope { file, pack, unknown }
-record raw-stream { …v1 fields…, size-scope, release-group: option<string>, sub-langs: list<string>,
-                    curation-hint: option<string>, matched-key: option<key-kind> }
-```
-
-- **Every known key in one call.** The host sends all keys it has, best first, and the guest uses the first kind it supports. That's one request per scraper, not one per key.
-- **Deliberate deviation from the brief.** `episode` and `absolute-episode` live on the query, not inside `title-query`. One episode coordinate applies to every key, so a scraper can never receive an IMDb key and a title query that disagree about the episode.
-- **Pack sizes, closed at the ABI.** `size-scope` settles Phase 0's pack-size provenance. The host's rank size is `file` → bytes, `pack` → none, and `unknown` → bytes for movies and none for episodes. That last case is exactly today's v1 rule.
-
-**`debrid-provider` (v2).**
-
-```wit
-enum cache-state { ready, pending, unavailable, unknown }
-enum debrid-capability { inspect, account-hashes }
-variant debrid-error { not-cached, no-matching-file, rate-limited(option<u32>), auth-failed, unsupported, upstream(string) }
-record inventory-file    { file-idx: u32, file-path: string, byte-length: u64, provider-file-id: option<string> }
-record torrent-inventory { cache: cache-state, files: list<inventory-file> }
-variant file-selector    { file-idx(u32), provider-file-id(string), episode(episode-hint), best(option<u32>) }
-record episode-hint      { season: option<u16>, episode: u16, file-idx-hint: option<u32> }
-record selected-file     { file-idx: u32, provider-file-id: option<string>, filename: string, byte-length: u64 }
-record resolved-file     { direct-url: string, file: selected-file, expires-at-epoch: option<u64>, headers: list<tuple<string,string>> }
-record account-hash      { info-hash: string, state: cache-state }
-record hash-page         { hashes: list<account-hash>, has-more: bool, next-cursor: option<string> }
-meta / capabilities
-check-cache(info-hashes)  -> result<list<cache-state>, debrid-error>      // read-only mode
-inspect(info-hash)        -> result<torrent-inventory, debrid-error>      // read-only mode
-account-hashes(cursor)    -> result<hash-page, debrid-error>              // read-only mode
-resolve(info-hash, file-selector) -> result<resolved-file, debrid-error>  // the only mutating call
-```
-
-**`file-selector` semantics.**
-
-- `file-idx` and `provider-file-id` are **exact**: a pinned print (Foundation 3A `print_pin_files`) gets that file or a `no-matching-file` error.
-- `episode` and `best` preserve today's `select_file` heuristics, so the scraper's `fileIdx` stays a *hint*. The brain maps today's `(file_idx, season, episode)` triple onto `episode(...)` or `best(file_idx)`.
-- **Typed errors** replace the brittle string matching in `http.rs::is_definitive_miss` and `is_rate_limited` for v2 providers. v1 providers keep the string fallback.
-
-**Read-only route tables** (credentialed requests during `check-cache`, `inspect`, `account-hashes`):
-
-| Slot | Allowed |
+| Call | Allowance (= prepaid tokens) |
 | :--- | :--- |
-| `realdebrid` | `GET /rest/1.0/torrents`, `GET /rest/1.0/torrents/info/*`, `GET /rest/1.0/torrents/instantAvailability/*`, `GET /rest/1.0/user` |
-| `premiumize` | `GET\|POST /api/cache/check`, `GET /api/transfer/list`, `GET /api/item/details`, `POST /api/transfer/directdl` (cache-only direct link; doesn't add a transfer) |
-| `torbox` | `GET /v1/api/torrents/checkcached`, `GET /v1/api/torrents/mylist` |
-| `alldebrid` | `GET /v4/magnet/status`, `GET /v4/user` |
+| `check-cache(n)` | `velvet_plugins::check_cache_allowance(n) = min(1 + n/40, 10)`, which `oracle::check_cost` now delegates to |
+| `inspect` | 4 |
+| `account-hashes` | 1 per page (Background priority) |
+| `resolve` | `PluginHost::resolve_allowance(provider)`: v1 → 5 (today's charge, unchanged), v2 `realdebrid` → 7 (account-ref probe + 5 + cleanup), v2 `premiumize` → 2, other v2 → 7 |
 
-The general `CREDENTIAL_ROUTES` table gains `GET /rest/1.0/torrents` (exact) and `GET /api/transfer/list`. Both are reads.
+- **The one `http.rs` edit.** `resolve_debrid_budgeted` charges `resolve_allowance(provider)` instead of the literal `5.0`.
+- **`CallMeter`.** Atomic counters survive traps and cancellation: requests by op, `refused`, `not_modified`. They come back with every outcome (`DebridCacheCheck.meters`, `DebridResolveOutcome.meter`) and are logged at debug.
+- **Refunds.** Oracle-driven calls refund unused allowance through a new `BudgetPermit::refund(tokens)`. It's clamped to `burst`, wakes waiters, and ignores non-finite or non-positive values. A play resolve doesn't refund, because its permit lives in `http.rs`. That's a documented over-charge of at most one allowance per play.
+- **`DebridFailure`** = `NotCached | NoMatchingFile | RateLimited { retry_after: Option<Duration> } | AuthFailed | Unsupported | Upstream(String) | Host(String)`.
+  - `retry_after` is clamped to 1..=600 s.
+  - `Upstream` is capped at 512 bytes and redacted.
+  - `Host` covers traps, timeouts, policy refusals, and fuel exhaustion.
+- **Typed check outcomes.** `DebridCacheCheck.outcomes: Vec<(String, Result<Vec<CacheAnswer>, DebridFailure>)>`. `oracle::check_provider` penalizes with the typed `retry_after` (default 30 s) instead of matching `"429"`.
+- **Legacy string paths keep their exact wording** whenever a v2 failure flows through `resolve_debrid`'s `anyhow` error:
 
-### Host: dual-version loader (`crates/velvet-plugins`)
+| Failure | Wording |
+| :--- | :--- |
+| `NotCached` | `{id}: torrent is not cached` (`is_definitive_miss`) |
+| `NoMatchingFile` | `{id}: no file matches the requested episode`, or `{id}: no playable video file in torrent` for `best` (the anime retry chain) |
+| `RateLimited` | `{id}: rate limited (HTTP 429)` (`is_rate_limited`) |
+| `AuthFailed` | `{id}: authentication failed` |
 
-- **One engine, one linker, both packages.** `@0.1.0` and `@0.2.0` are distinct instance names in Wasmtime's linker, and 0.x minors are never semver-compatible, so the two `http` hosts coexist. `PluginState` implements both `Host` traits over one shared fetch core (`fetch_core(…, V2Extras)`), so policy can't drift between versions.
-- **Detection.** The loader reads `component_type().exports()` and dispatches on the export name *with its version*: `velvet:provider/{catalog,scraper,debrid}-provider@0.1.0` gives a v1 kind, and `velvet:provider/{evidence,scraper,debrid}-provider@0.2.0` gives a v2 kind. An unknown version is skipped with a warning.
-- **`PluginKind`** grows `EvidenceV2`, `ScraperV2`, and `DebridV2`. Role derivation (`world_roles`) maps `EvidenceV2` to the catalog roles, so credential role checks are identical across versions.
-- **Routing.** Debrid routes hold both versions in load order. Scrape fan-out sends v1 scrapers the v1 query and v2 scrapers the v2 query, built from a new `ScrapeTarget` that also carries anime ids and the absolute episode. `scrape_all(…)` stays as a thin wrapper, so no call site has to change.
-- **Typed cache answers.** `DebridCacheCheck.outcomes` becomes `Vec<(String, Result<Vec<CacheAnswer>, String>)>`. v1 `true` maps to `Ready` and v1 `false` to `Unknown`, because a v1 negative proves nothing (Foundation 2's own note). v2 answers map 1:1.
-- **New host API.** `debrid_capabilities(id)`, `inspect_debrid(id, hash)`, `debrid_account_hashes(id, cursor)`, and `resolve_debrid_on(id, hash, selector)`. That last one returns `DebridResolveOutcome { result: Result<ResolvedPlayback, DebridFailure>, meter }`. `ResolvedPlayback` gains `selected: Option<SelectedFile>`.
-- **Evidence API.** `evidence_{lookup,search,read_lens,credits,relations,changes}` all return `EvidencePage` with sealed cursors.
+### A4. Cache truth and account inventory (kept separate)
 
-### Brain: Debrid v2 bridge (Foundation 2 integration)
+- **Durable misses need authority.** `CacheAnswer::Unavailable` is persisted (30 min) **only** from an authoritative, successful, cardinality-checked answer about that specific hash. In practice:
+  - **Real-Debrid never emits `unavailable`.** `instantAvailability` is gone from RD's public API, so empty variants and disabled answers are `unknown`.
+  - **Premiumize** `/api/cache/check` `status=success` with `response.len() == chunk.len()` gives `false` → `unavailable`. Missing or malformed gives `unknown`.
+  - `Pending` and `Unknown` are never stored. Newest-wins and `invalidate_ready`'s tombstone are unchanged, and a later `ready` supersedes a negative.
+- **Per-provider ask.** `check_cached` now asks each provider only for hashes *that provider* has no fresh row for, so Premiumize's fresh `unavailable` isn't re-asked because Real-Debrid is `unknown`.
+- **Account inventory is not cache truth.** `AccountSnapshot` lives in memory in `PreflightService`, one per provider:
+  - **Bound to `PluginHost::credential_generation()`.** It's dropped when that changes, and a refresh flight publishes only if the generation it started under is still current.
+  - **Positive-only.** Absence proves nothing. Entries answer only "ready in this account on provider P".
+  - **Capped** at 50,000 hashes per provider. Hashes are canonicalized: base32 → hex, lowercase.
+- **Refresh.** Stale-while-revalidate:
+  - **Off the foreground path.** A refresh is triggered from `check_cached` when the snapshot is older than 10 min, spawned on a detached task, single-flight per provider, **never awaited**.
+  - **Bounded.** Background priority, at most 3 pages per tick. A continuation cursor carries across ticks until the account has been covered, then the cycle restarts.
+  - **Backoff and reset.** Failures back off 2 min, and credential changes clear the snapshot.
+  - **Use.** Foreground checks consult the snapshot before `plan()`.
+- **Account refs.** RD account hashes carry an `account-ref` (the RD torrent id). The host keeps a bounded `(provider, generation) → hash → ref` map (16,384 entries, LRU) filled by `account-hashes`, and passes the ref to `resolve`. RD then serves the play from the existing torrent with no `addMagnet` when the requested file is already selected there, and falls back to the add flow otherwise.
+- **Premiumize** advertises **no** `account-hashes`. Its transfer list has no documented info-hash field.
 
-- **Cache truth (`preflight/oracle.rs`).** `absorb` persists `Ready` for 6 h, as before, and now also `Unavailable` for 30 min, *only* when the provider answered with typed v2 truth. `Pending` and `Unknown` aren't stored. `plan()` already honours `unavailable` rows, so `known_uncached` starts working for v2 providers with no change to `plan`.
-- **Account hashes.** When a provider advertises `account-hashes`, `check_cached` refreshes that provider's account snapshot at most every 10 min, single-flight per provider. The refresh costs 1 to 3 pages, under **background** priority, so it never starves a play. It upserts `Ready` rows for downloaded hashes before planning, so hashes already in the user's cloud are cache hits with no magnet added.
-- **Metering.** `resolve_debrid_budgeted` uses `resolve_debrid_on`, maps typed `DebridFailure` to the penalize / invalidate decisions, and reconciles the budget: it acquires with the 5-token estimate, then calls `DebridBudgetPool::charge(provider, actual - estimate)` when the metered count exceeds it. That method is new: a debit that can't block and can take a bucket negative, so the next acquire waits for the refill.
-- **No new speculative mutations.** Inspect and account reads are read-only by construction (see invariant 3), and nothing calls `resolve` outside a play.
+### A5. File identity
 
-### MoonBit (`plugins/`)
+- **`file-idx` is always 0-based torrent order (normative in the WIT).** `provider-file-id` is the provider's native opaque id:
+  - **RD:** the decimal 1-based file id, with `idx = id.checked_sub(1)`.
+  - **Premiumize:** the in-torrent path. Premiumize can't prove array position is torrent order, so an **exact `file-idx` selector returns `unsupported`** there, and only `provider-file-id` (path) is exact.
+- **Exact selectors** (`file-idx`, `provider-file-id`) must hit a video file (`is_video`) or fail with `no-matching-file`. They never fall back to heuristics.
+- **The host verifies returned identity.** For an exact selector it checks `resolved.file.file-idx` / `provider-file-id` against the request, and a mismatch is an error that's never played.
+- **Bounded inventory.** `torrent-inventory` carries `complete: bool`, so partial views (one availability variant, a host cap of 2,048 files) are flagged.
+- **The memo key in `http.rs` is unchanged.** It already includes `file_idx`, `season`, and `episode`, which is the full heuristic selector, and the memo is cleared on credential change. Exact selectors are only reachable through `resolve_debrid_on`, which has no fallback.
+- **The anime retry chain in `http.rs` is pre-existing and heuristic-only.** It's kept as-is, outside 3B's scope, and the wording in A3 keeps it working.
 
-- **`common/` split by ABI.** `json.mbt`, `text.mbt`, and `files.mbt` are ABI-neutral and stay put. `http.mbt` and `stremio.mbt` move to `common/v1/`. `common/v2/http.mbt` is the v2 wrapper, which takes a required `op` and an optional conditional. `build.sh` copies `common/*.mbt` plus `common/<abi>/*.mbt` into the staged `common` package. The generated MoonBit package paths carry no version, so `@http` and `@types` resolve the same way under both ABIs.
-- **`build.sh`.** The `PLUGINS` entries grow an ABI column (`name:src:world:out:kind:abi`). The world, export interface, WIT file, and common shim are chosen per ABI. The input fingerprint covers only that ABI's WIT file and shim, and `wasm-tools validate` still runs on every component. Each build prints the component's byte size, and a size budget (`VELVET_WASM_BUDGET_*`) fails the build when `realdebrid` exceeds 121,863 B (+10% over the 110,785 B baseline).
-- **Real-Debrid v2.** `check-cache` maps `instantAvailability` to typed states: `disabled_endpoint` or 404/410 give `unknown`, never `false`. `inspect` reads the user's own torrent list and `torrents/info` with **no `addMagnet`**, falling back to `instantAvailability` variants. `account-hashes` pages `GET /torrents?page=N&limit=100`, where `downloaded` gives `ready` and other statuses give `pending`. `resolve` keeps today's flow behind exact or heuristic selection and returns the selected file. Typed errors cover not-cached, rate-limited (429 / error codes 34, 5), and bad-token.
-- **Premiumize v2.** `check-cache` returns typed `ready` / `unavailable` from `/api/cache/check`, which is a definitive answer. `inspect` uses `directdl` content listing. `account-hashes` uses `/api/transfer/list` filtered to finished transfers. `resolve` uses exact or heuristic selection.
-- **Shipping v1 plugins** (`tmdb`, `trakt`, `torrentio`, `comet`, `torz`) are unchanged and keep loading side by side.
-- **The v1 debrid builds stay available** as `realdebrid` / `premiumize` at `0.1.0` for one release. `dist/` ships the v2 builds (same plugin ids). A v1 debrid component in a user's plugin dir still loads and works.
-- **Fixtures** (`plugins/fixtures/`, built to `dist-test/`):
-  - `evidence-v2` exercises capabilities, a three-page opaque cursor walk, `ETag` → `304 Not Modified`, op tags, and a hostile oversize cursor.
-  - `scraper-v2` covers `kitsu`, `anilist`, and `title-query` keys, `size-scope` file / pack / unknown, and `matched-key`.
-  - `debrid-v2-probe` tries mutating routes during `check-cache` and `inspect`, which the read-only mode must refuse.
+### A6. Deterministic loader
+
+- **One export.** A component must export exactly **one** `velvet:provider/*-provider@{0.1.x|0.2.x}` interface, or it's rejected.
+- **Same-version imports.** Its `velvet:provider/*` imports must all come from that export's version, so a component can't import both `http@0.1.0` and `http@0.2.0`.
+- **Duplicate ids:** the higher ABI wins. Within one ABI, the first by sorted filename wins, and the others are skipped with a warning.
+- **Linker.** One linker registers `http` and `types` for each version exactly once.
+- **Capability probes.** `capabilities()` and `accepted-keys()` are called once at load in the `Init` store and cached on `LoadedPlugin`.
+
+### A7. Cursors (evidence)
+
+- **A host-side handle store, not a signed payload.** Cursors are bounded at 4,096 entries, TTL 30 min, with LRU eviction. A handle is `ec_<32 hex>` from `getrandom`.
+- **What an entry binds:** `{ abi, plugin id, component digest (SHA-256 prefix), credential generation, op, sha256(canonical op args, page excluded), guest cursor }`.
+  - **Verification** checks every binding, so a cursor from `search("Naruto")` can't continue `search("Bleach")`. Failures are a fixed `cursor expired or does not match this request` error.
+  - **Reuse.** Handles stay usable until expiry, so retrying a page works.
+  - **Visibility.** Clients never see guest or upstream tokens.
+- **Page validation.**
+  - `not-modified` requires empty `items`, `has-more=false`, and no cursor; otherwise the page is an error.
+  - `has-more` requires `next-cursor` (≤ 1 KiB printable ASCII).
+  - `!has-more` drops any cursor.
+  - Items whose variant doesn't match the op are dropped. Ops not advertised in `capabilities()` are refused without a call.
+
+### A8. Interfaces (the `.wit` file is normative)
+
+- **`types`.** `external-ids` has the nine Foundation 1 namespaces plus `others: list<other-id>`, with namespaces `[a-z0-9_]{1,32}`, so a new provider never needs an ABI release. `episode-ref` and `plugin-meta` are unchanged.
+- **`evidence-provider`.** Typed evidence comes back in a `page-result`.
+  - **Work fields.** `work-assertion` carries:
+    - **Identity and titles:** `kind: entity-kind`, `domain`, titles by kind, and `aliases: list<alias-assertion {namespace, kind, id, span, confidence}>`, which covers Foundation 1 spans.
+    - **Classification:** spoiler-flagged ranked tags and `status`.
+    - **Release and airing:** `season`/`season-year`, `next-airing-at`, `next-airing-episode`.
+    - **Presentation:** artwork, overview, and genres.
+  - **Credits and relations.** Credit roles and relation kinds map 1:1 onto `EdgeKind` with fixed directions (see C6).
+  - **Typed errors.** Errors are `variant provider-error { not-found, rate-limited(option<u32>), auth-failed, unsupported, upstream(string) }`.
+  - **`read-lens`.** Its `lens` is a string the host validates as `[a-z0-9:_-]{1,64}`.
+- **`scraper-provider`.**
+  - `scrape-key` = `imdb | tmdb | tvdb | anilist | mal | kitsu | anidb | title-query`, plus `accepted-keys()`.
+  - `scrape-query` = `{ keys, kind, episode: option<episode-ref> (provider/TMDb coordinates), relative-episode: option<u32> (work-relative, for cour-scoped anime ids), absolute-episode: option<u32> (franchise-absolute) }`. There's one coordinate set per query, so ids and titles can never disagree.
+  - `raw-stream` adds `size-scope`, `release-group`, `sub-langs`, `curation-hint`, and `matched-key`.
+  - **Rank size:** `file` → bytes, `pack` → none, and `unknown` → bytes for movies and none for episodes. That last case is today's v1 rule.
+  - **Hints are host-only for now.** `release-group`, `sub-langs`, `curation-hint`, and `matched-key` are validated and capped host-side, and logged at debug. They aren't put on `StreamCandidate` yet, because that's a TV wire change that 3A's candidate work may also touch, so it lands as a follow-up.
+- **`debrid-provider`.** As shipped in the WIT:
+  - `check-cache`, `inspect`, and `account-hashes(cursor)` are read-only, and `resolve(info-hash, file-selector, account-ref)` is the only mutating call.
+  - Errors are the typed `debrid-error`.
+  - `capabilities()` returns `inspect` / `account-hashes`.
+
+### A9. Nested caps (host-enforced after lift; lift fuel bounds the lift itself)
+
+| Field | Cap |
+| :--- | :--- |
+| Page items | 500 |
+| `titles` | 32 |
+| `tags` | 64 |
+| `aliases` | 16 |
+| `genres` | 32 |
+| `sub-langs` | 32 |
+| `sources` | 16 |
+| Inventory files | 2,048 (with `complete=false` when truncated) |
+| `hash-page.hashes` | 1,000 |
+| `resolved-file.headers` | 32 |
+| `scrape-query.keys` | 8 |
+| `title-query.titles` | 8 |
+| Strings | 32 KiB |
+| URLs | dropped when oversized |
+
+### A10. MoonBit (`plugins/`)
+
+- **ABI-split `common/`.** `json`, `text`, and `files` stay at the top level. `http` and `stremio` move to `common/v1/`, and `common/v2/http.mbt` is the v2 wrapper.
+- **`build.sh`** carries an ABI column per plugin and stages only `common/*.mbt`, `common/<abi>/*.mbt`, and `common/moon.pkg`. Fingerprints cover only that ABI's WIT file, and size budgets are checked on cached builds too:
+  - `realdebrid` ≤ 121,863 B (110,785 B + 10%);
+  - `premiumize` ≤ its measured v1 baseline (107,631 B) + 10%.
+- **Real-Debrid v2.**
+  - `check-cache` returns typed `ready` / `unknown`.
+  - `inspect` reads the user's own `/torrents` (≤ 2 pages) and then `torrents/info`, falling back to `instantAvailability` variants (`complete=false`). It never adds a magnet. A disabled endpoint gives `{unknown, [], complete=false}`.
+  - `account-hashes` pages with `X-Total-Count`.
+  - `resolve` takes an account-ref fast path first, then the add flow with exact or heuristic selectors, and returns typed errors.
+- **Premiumize v2.**
+  - `check-cache` returns typed `ready` / `unavailable` / `unknown`.
+  - It advertises no inspect or account hashes; those calls return `unsupported`.
+  - `resolve` uses `directdl`, exact by path or heuristic, with typed errors.
+- **Fixtures** (in `dist-test/`):
+  - `realdebrid-v1` and `premiumize-v1`: today's sources, frozen;
+  - `evidence-v2`: capabilities, a three-page cursor walk, `ETag` → `304`, typed errors, and a `flood` lens that must trip lift fuel;
+  - `scraper-v2`: kitsu, anilist, and title-query keys, `relative-episode`, size scope, and `matched-key`;
+  - `debrid-v2-probe`: mutation attempts in read-only calls, cross-slot credential use, an allowance overrun, and a header-smuggling attempt.
 
 ---
 
-## Part B: Stremio addon `idPrefixes`
+## Part B: Stremio addon `idPrefixes` and addon subtitles
 
-- **Manifest capabilities.** `WireManifest` decoding grows a bounded `AddonCapabilities { stream: Option<ResourceCaps>, subtitles: Option<ResourceCaps> }`, where `ResourceCaps { id_prefixes: Vec<String> }`. Rules:
-  - A resource object's own `idPrefixes` wins over top-level `manifest.idPrefixes`.
-  - A string resource (`"stream"`) inherits the top-level value.
-  - When neither declares prefixes, the result is `["tt"]`. This is the brief's conservative reading: strict Stremio semantics would mean "any id", but sending `kitsu:` ids to an addon that never asked for them only wastes its budget.
-  - Prefixes are capped at 16 per resource, 1 to 32 visible ASCII bytes each.
-- **Cache.** Capabilities are cached in memory per addon URL in `Inner`:
-  - **Positive answers** live 6 h. Doctor probes (`probe_addons*`) refresh them.
-  - **Failures** are cached as "tt only" for 5 min.
-  - **Single-flight.** Concurrent scrapes share one in-flight fetch per addon.
-  - **Budget.** The fetch spends the addon's own scrape timeout, so it never adds a new wait.
-  - **No dead-ends.** A manifest failure never blocks a scrape: it falls back to today's IMDb-only behaviour.
-  - **Expiry.** Entries go when the addon's URL changes or the addon is removed (same rule as `proxy_addons`). Nothing about the URL is persisted.
-- **Target selection.** `stremio_target_for(&ScrapeIds, kind, episode, prefixes)` builds candidate ids in preference order and returns the first one a declared prefix covers (`id.starts_with(prefix)`, exactly like Stremio):
-  - `tt…[:S:E]`
-  - `kitsu:<id>[:<abs-or-relative ep>]`
+### B1. Manifest capabilities
+
+- **Bounded decoding.** The streaming decoder collects the top-level `types` and `idPrefixes` and every `resources` entry, and **resolves inheritance only after the object ends**, because key order is arbitrary.
+- **Per-resource capabilities.** Each resource (`stream`, `subtitles`) gets `ResourceCaps { types: Option<Vec>, id_prefixes: Prefixes }`, where `Prefixes = Omitted | List(Vec) | Malformed`.
+  - **Inheritance:** a long-form entry's own `types` / `idPrefixes` win, and an absent field inherits the top-level one. A string entry inherits both.
+  - **Multiple entries for one resource union**, up to 16 prefixes.
+- **Effective prefixes:**
+  - `Omitted` or `Malformed` gives `["tt"]` (the brief's conservative default).
+  - An **explicit `[]` matches nothing**, exactly like Stremio core. Neon suggested treating it as absent; protocol fidelity wins.
+  - A prefix is 1..=32 visible ASCII bytes.
+- **Matching.** Stremio's own rule: the requested `type` must be listed when `types` is declared, **and** the id must `starts_with` one prefix.
+
+### B2. Cache (stale-while-revalidate, never on the warm path)
+
+- **Keys and lifetimes.** Entries are keyed by `(addon id, normalized secret URL, scope)`:
+  - **Positive answers** live 6 h. The last good entry is kept through transient failures.
+  - **Failures with no good entry** are cached as "tt-only" for 5 min.
+  - **Changes.** A late refresh never repopulates an addon that has since been removed or changed.
+- **Single-flight.** The fetch runs on a **detached task**, so one caller's timeout never aborts another.
+- **Waiting.**
+  - An IMDb target never waits: it uses the cached caps, or `tt` while cold, and refreshes in the background.
+  - A non-IMDb target with no caps waits at most `min(1.5 s, addon timeout / 3)`, and the remaining scrape deadline goes to the scrape itself.
+- **Size cap at the transport.** Manifests are capped at 1 MiB by a new `HttpTransport::send_capped(req, max)`, which the reqwest transport enforces while streaming. The default implementation checks after the fact.
+- **Who populates it.** Only configured-addon probes (`probe_addons*`) refresh the cache. `probe_addon_url` for an unconfigured URL never writes to it.
+
+### B3. Targets and coordinates
+
+- **`ScrapeTarget`** (`crates/velvet-plugins/src/target.rs`) = `{ ids: ExternalIds, anime: AnimeIds { kitsu, anilist, mal, anidb, tvdb }, kind, title, titles, year, season, episode, relative_episode, absolute_episode }`. It feeds v1 scrapers (unchanged), v2 scrapers (`scrape-query`), and addons. `scrape_all(…)` stays as a wrapper.
+- **Candidate `(type, id)` pairs, in order:**
+  - `tt…[:S:E]` (request coordinates)
+  - `kitsu:<id>[:rel]`, `anilist:<id>[:rel]`, `mal:<id>[:rel]`, `anidb:<id>[:rel]` (work-relative episode)
   - `tmdb:<id>[:S:E]`
-  - `anilist:<id>[:ep]`, `mal:<id>[:ep]`, `anidb:<id>[:ep]`
 
-  Every id component is validated as digits or `tt` + digits, so nothing a client sends becomes a path segment unchecked. That's one request per addon.
-- **Unlocking anime.** The brain fills `ScrapeIds` from Foundation 1 aliases: `resolve_work` gives the work and its relative unit, and the work's `kitsu` / `anilist` / `anidb` / `mal` aliases supply the rest. So anime without an IMDb id reaches `kitsu:` addons with the cour-relative episode.
-- **Error text.** `AddonError::MissingImdb` becomes `MissingId` with fixed text ("no id this addon accepts"). The closed-enum and fixed-text rules hold.
-- **Subtitles.** Resource capabilities and `subtitle_target_for` (same id builder) are parsed, cached, and tested. The addon subtitle **fetch** path (registering addon subtitle URLs in the brain's token registry under the addon network policy) is a listed follow-up: it needs its own secret-URL design, because subtitle URLs from configured addons can embed the config blob.
-- **Security and memory invariants are unchanged.** URLs stay inside `AddonSecret` / `AddonUrl`, errors are closed fixed-text enums, and playback goes through tickets. The manifest decode stays bounded (1 MiB cap, streaming visitor, no `Value` tree). `addon_memory` gains a hostile 1 MiB `idPrefixes` manifest case.
+  The first pair the addon's stream resource accepts is used, so it's one request per addon. Every id component is validated as digits, or `tt` + digits.
+- **Filling the anime ids.** The brain fills `AnimeIds` and `relative_episode` from Foundation 1:
+  - `resolve_work(tmdb, tv, id, hint)` gives `ResolvedWork { work_id, relative_unit }`;
+  - that work's **confirmed** `kitsu` / `anilist` / `mal` / `anidb` aliases supply the ids;
+  - an `Ambiguous` or no-match resolution gives **no** anime ids. It never guesses.
+
+  The richer target is wired through the brain's existing `resolve_streams` path, including its remap fallback.
+- **Error text.** `AddonError::MissingImdb` becomes `MissingId` ("no id this addon accepts"), keeping fixed text.
+
+### B4. Addon subtitles (end to end, in 3B)
+
+- **Plugin host search.** `PluginHost::addon_subtitles(&ScrapeTarget, langs) -> Vec<AddonSubtitle { addon_id, lang, format, ticket }>`.
+  - Each addon whose `subtitles` resource accepts the target gets `GET <base>/subtitles/<type>/<id>.json`, with the same bounded decoder and caps (≤ 100 per addon).
+  - **The URL stays in the host.** Each subtitle URL stays inside a host-side `SubtitleTickets` store: HMAC ids under a per-boot key, TTL 6 h, at most 4,096 entries, and invalidated when the addon changes or is removed.
+- **Plugin host fetch.** `PluginHost::fetch_addon_subtitle(ticket) -> Result<Vec<u8>, AddonError>`:
+  - **Network scope** is the addon's own scope for a same-origin URL, and public `https` only for any other host. Private opt-in never extends to other hosts.
+  - **Limits:** same-origin redirects only, a 2 MiB cap, and fixed errors.
+- **Brain.** `search_subtitles` fans out to addon subtitles in parallel with OpenSubtitles, using the target from the request. With no IMDb id, it resolves via TMDb id + Foundation 1 aliases.
+  - **Results** are merged into `ExternalSubtitle` entries whose `url` is a brain token URL (`/api/v1/subtitles/file/<token>.<ext>`). The registry stores `Addon(ticket)`, never the addon URL. `fetch_file` serves addon tokens through `fetch_addon_subtitle`, and a stale ticket gives a 404.
+  - **Unchanged:** the TV, the wire types, and the OpenSubtitles path.
+- **Secrecy.** No addon URL or config appears in any client response or log, and a log-capture test extends `addon_logs.rs`.
 
 ---
 
 ## Part C: Declarative Lenses
 
-### Wire contract (`velvet-proto/src/lenses.rs`)
+### C1. Wire contract (`velvet-proto/src/lenses.rs`)
 
-- **`LensQuery`.** The normalized, fully specified query. Field order and defaults are as in the brief, plus one addition, `max_episodes: Option<u32>`, which the `miniseries` preset needs.
-  - **Validated by `LensParams::resolve()`**, which returns a closed `LensError` with fixed text.
-  - **Tags** are lowercase slugs `[a-z0-9_:-]{1,64}`, at most 16 per list.
-  - **Ranges:** `min_tag_rank` 0..=100, `season_year` 1900..=2100, `min_year ≤ max_year`, `max_runtime_mins` 1..=1000, and `limit` clamped to 1..=100 (default 24).
-  - **Spellings:** `season` is upper-cased and **requires** `season_year`. `airing_status` uses `WorkStatus` spellings and also accepts AniList's (`RELEASING`, `NOT_YET_RELEASED` → `upcoming`, `HIATUS` → `releasing`).
-  - **Ids:** `studio_id` and `person_id` are 1 to 256 chars, the Foundation 1 endpoint rule.
-- **`LensParams`.** Every field is optional, plus `preset`. The same struct parses the GET query string (comma lists) and the POST JSON body (arrays), with `deny_unknown_fields`. A full `LensQuery` JSON is a valid `LensParams` body. Resolution starts from the preset, applies overrides, then normalizes.
-- **`LensSort`.** `relevance | updated | year_desc | year_asc | runtime_asc | title_asc | next_airing`. `relevance` resolves deterministically to an *effective sort*, which is echoed back:
-  - with positive tag filters: strongest matched tag rank, descending;
-  - otherwise: `year_desc`.
-- **`DiscoveryPage`** carries:
-  - `items: Vec<LensItem>`, `has_more`, `next_cursor`, and `total_estimate: Option<u64>` (first page only, exact count when ≤ 10 000, otherwise `None`);
-  - `applied_lens: AppliedLens { preset, query, effective_sort }`.
-- **`LensItem`.** Work id, `media_id` (from the legacy bridge key or TMDb/IMDb alias, so the TV can open the existing `/api/v1/media/{id}`), kind, domain, title, year, runtime, episode count, status, artwork, season, season year, next airing (epoch seconds and episode), and up to 5 `tags`. Spoiler tags are never included unless `exclude_spoilers=false`.
-- **Cursor.** `lc1.<b64url(json{fp, sort, phase, key, id})>`. `fp` is a 64-bit fingerprint of the normalized query with `cursor` and `limit` removed, so a cursor replayed against a different lens is a 400 `cursor does not match this lens`. A cursor is deterministic and unsigned, and tampering is harmless: every value it carries is a bound parameter and only moves the keyset start.
+- **`LensQuery`.** The normalized, fully specified query: the brief's fields plus `max_episodes: Option<u32>`, which the `miniseries` preset needs.
+  - **Validation.** `LensParams::resolve()` validates and returns a closed `LensError` with fixed text.
+  - **Tags** are slugs `[a-z0-9_:-]{1,64}`, at most 16 per list.
+  - **Ranges:** `min_tag_rank` 0..=100, `season_year` 1900..=2100, `min_year ≤ max_year`, `max_runtime_mins` 1..=1000, `max_episodes` 1..=10,000, and `limit` clamped to 1..=100 (default 24).
+  - **Spellings:** `season` is a closed `AnimeSeason` (`WINTER|SPRING|SUMMER|FALL`, case-insensitive input) and requires `season_year`. `airing_status` is `WorkStatus` (AniList spellings accepted).
+  - **Ids:** `studio_id` and `person_id` are 1..=256 chars.
+- **`LensParams`.** Every field is optional, plus `preset`. GET lists use comma-separated values through a `StringOrSeq` deserializer, and an empty element is an error. POST takes JSON arrays. Both use `deny_unknown_fields`, and a full `LensQuery` JSON parses as a `LensParams` body.
+- **`LensSort`** and its global order (identical in SQL and Rust):
 
-### Storage (`velvet-db/src/lenses.rs`, lens-owned, created idempotently on open)
+| Sort | Key | Direction | Tie |
+| :--- | :--- | :--- | :--- |
+| `year_desc` | `year` | DESC | `work_id` DESC |
+| `year_asc` | `year` | ASC | `work_id` ASC |
+| `runtime_asc` | `runtime_mins` | ASC | `work_id` ASC |
+| `title_asc` | `sort_title` (BINARY = UTF-8 bytewise) | ASC | `work_id` ASC |
+| `updated` | `updated_at` | DESC | `work_id` DESC |
+| `next_airing` | `next_airing_at` | ASC | `work_id` ASC |
+| `relevance` | max visible matched tag rank over `tags_all ∪ tags_any` | DESC | `work_id` ASC |
 
-- **`work_schedule`**: `(work_id PK → works ON DELETE CASCADE, season TEXT, season_year INTEGER, next_airing_at INTEGER, next_episode INTEGER, updated_at TEXT)`. These are frequently changing airing facts, so a weekly next-airing refresh never rewrites a `works` row. Indexes are `(season_year, season, work_id)` and `(next_airing_at, work_id) WHERE next_airing_at IS NOT NULL`. API: `upsert_work_schedules(&[WorkSchedule])` (chunked fixed-shape upserts, one transaction), `work_schedule(work_id)`, and `clear_work_schedule(work_id)`.
-- **Lens indexes on `works`.** Partition-ordered and covering for the keyset columns:
+- **NULL keys** (year, runtime) sort **after** all non-NULL keys in both directions. They're ordered by `work_id` in the sort's tie direction.
+- **`relevance`** resolves to an *effective sort*:
+  - **with positive tags** and the tag driver within the candidate cap: as in the table;
+  - **otherwise:** `year_desc`.
+
+  The effective sort is echoed in `applied_lens`, so a fallback is explicit, never silent.
+- **`DiscoveryPage`** = `{ items, has_more, next_cursor, total_estimate: Option<u64>, partial: bool, applied_lens: AppliedLens { preset, query, effective_sort } }`. `partial` means the visit budget ended this page early. `has_more` and the cursor still continue the walk correctly.
+- **`LensItem`.**
+  - **Identity:** `work_id` and `media_id: Option<String>`.
+  - **Classification:** kind, domain, status, and up to 5 `tags`.
+  - **Display:** title, year, runtime, episode count, and artwork.
+  - **Airing:** season, season year, `next_airing_at`, `next_episode`.
+
+  `media_id` is emitted only when `/api/v1/media/{id}` can serve it:
+  - an **un-spanned confirmed** TMDb alias gives `movie:` / `series:` / `anime:` by `works.domain`;
+  - otherwise the legacy bridge key gives `movie:N` as-is, or `show:N` rewritten to `series:N` / `anime:N` by domain;
+  - otherwise it's `None`. Clients use `work_id` for cours and franchises without a TMDb page.
+
+### C2. Storage (`velvet-db/src/lenses.rs`; lens-owned, created idempotently in `migrate()`)
+
+- **`work_schedule`** = `(work_id PK → works ON DELETE CASCADE, season, season_year, next_airing_at, next_episode, updated_at)`. Indexes:
+  - `idx_work_schedule_season (season_year, season, work_id)`
+  - `idx_work_schedule_next (next_airing_at, work_id) WHERE next_airing_at IS NOT NULL`
+
+  A test proves `delete_work` cascades on Turso 0.8.4.
+- **Lens indexes on `works`.** Only new indexes, with no column change:
   - `idx_works_lens_year (domain, entity_kind, year, work_id)`
   - `idx_works_lens_title (domain, entity_kind, sort_title, work_id)`
   - `idx_works_lens_updated (domain, entity_kind, updated_at, work_id)`
   - `idx_works_lens_runtime (domain, entity_kind, runtime_mins, work_id)`
   - `idx_works_lens_status (status, work_id) WHERE status IS NOT NULL`
+- **Cursor key.** A random 32-byte `lens.cursor_key` is stored once in `brain_kv`, so cursors survive restarts.
 
-  These are only new indexes, with no column change to Foundation 1's table, so no 3A overlap. Works writes are rare (catalog sync), so the write amplification is acceptable.
-- **Read-only from Foundation 1.** `work_tags`, `entity_edges`, `entity_aliases`, and `works` are only read. Studio and person credits use the existing `idx_entity_edges_dst` and the edge PK, and tags use `idx_work_tags_slug_rank` plus the `(work_id, tag_slug)` PK.
+### C3. The bounded executor
 
-### Compiler (two plans, picked statically)
+Probing Turso 0.8.4 (`EXPLAIN QUERY PLAN`, recorded in tests) showed six things:
 
-Probing Turso 0.8.4's planner (recorded in the tests) settled four facts:
+- An equal-key tail seek works: `(domain=? AND entity_kind=? AND year=? AND work_id<?)`.
+- So do strict range seeks (`year<?`) and `IS NULL` seeks (`year=? AND work_id<?`).
+- `INDEXED BY sqlite_autoindex_work_tags_1` reliably pins `(work_id=? AND tag_slug=?)` probes, for both `EXISTS` and `NOT EXISTS`.
+- An unpinned correlated `EXISTS` picks the slug index, which is O(works × hits).
+- An unpinned person `UNION` picks the edge PK on `src_kind` alone.
+- `CROSS JOIN` and `INDEXED BY` pin a schedule-ordered walk.
 
-- Row-value or `OR` keysets don't become range seeks: only a leading-column equality is used.
-- A correlated `EXISTS` on `work_tags` with a spoiler predicate picks the slug index and degrades to O(works × tag hits).
-- `IN (subquery)` and joins driven from `work_tags` or `entity_edges` use their indexes plus a PK probe.
-- `ORDER BY` over a filtered driver adds a sorter.
+So **every statement pins its index**, and work is bounded two ways.
 
-So:
+**Walk (ordered stream, the default).**
+- **Ordered streams:**
+  - one per requested `(domain, entity_kind)` partition, at most 27, over the sort's lens index;
+  - or a single stream over `idx_work_schedule_next` for `next_airing`.
+- **Seeks.** Each stream fetches **chunks of 64 rows** with exact seeks:
+  - an equal-key tail (`col = ?k AND work_id <op> ?id`);
+  - a strict range (`col <op> ?k`, or `col >= ?min` on the first ASC page, which skips NULLs by seek);
+  - then the NULL phase (`col IS NULL AND work_id <op> ?id`).
+- **Residuals in the row.** Each row carries an `ok` column computed in SQL from every residual predicate: year, runtime, episodes, and status checks, plus PK-pinned tag, credit, and schedule probes.
+- **Merge.** Rust k-way-merges the streams in global order, emits `ok` rows, and counts every popped row against a **visit budget of 4,096 rows per request**.
+- **When the budget runs out:**
+  - the page ends with `partial: true`;
+  - `has_more` stays true;
+  - the cursor sits on the last *visited* row, so the next page resumes exactly there.
 
-**Plan A: partition merge (no set predicates).**
-- **Partitions** are the requested (domain × entity_kind) pairs: `domain` or all three, times `formats` or all nine.
-- **One statement per partition.** Each partition runs a single `prepare_cached` statement over the matching lens index: `WHERE domain=?1 AND entity_kind=?2 AND <seekable keyset> AND <residuals> ORDER BY <col> <dir>, work_id <dir> LIMIT n+1`. The keyset is written as `col <op>= ?k AND (col <op> ?k OR work_id <op> ?id)`, so the leading bound is a range seek.
-- **Residuals** are `year`, `runtime`, `status`, and `max_episodes` checks.
-- **NULL sort keys** (year, runtime) always sort **last**. Each partition runs a non-null phase, then a NULL phase ordered by `work_id`, and the cursor's `phase` resumes the right one.
-- **Merge.** A k-way merge in Rust takes `n` and sets `has_more`.
-- **Cost:** O(partitions × n) index reads. That's at most 27 seeks, and in practice about 8 non-empty partitions. There's no sorter and no table scan.
+  Lock time per request is therefore bounded by construction, whatever the selectivity, skew, or depth.
 
-**Plan B: set driver (any of tags, studio, person, season or season year, airing status, or the `next_airing` sort).**
-- **Driver.** The most specific predicate drives the candidate set, using a static priority with a documented rationale: `person_id` → `studio_id` → `season(+year)` → `tags_all` → `tags_any` → `airing_status` → `next_airing`. The driver comes from its own index.
-- **Probing the rest:**
-  - Other set predicates become **joins or `IN` lists on primary keys**. `tags_all` and `tags_any` probes go through the `(work_id, tag_slug)` PK, so the bad correlated-`EXISTS` plan never appears.
-  - `tags_exclude` is a `NOT EXISTS` on the PK (Turso plans this one correctly).
-- **Order.** Results are ordered by the effective sort with the same keyset and NULL phases, plus a sorter over the candidates, then `LIMIT n+1`.
-- **Cost:** O(candidates of the driver). Drivers are selective by construction: one person's credits, one studio, one season, one tag.
-- **`next_airing`** lists only works with a known next airing, soonest first. The driver is the partial schedule index, which is index-ordered with no sorter when it's the sole set predicate.
+**Driver (bounded candidate set).**
+- **When it applies:** a set predicate is present and its candidates are few.
+- **Driver order:** `person_id` → `studio_id` → `season(+year)` → `tags_all` → `tags_any` → `airing_status ∈ {releasing, upcoming, cancelled}`.
+  - **`next_airing` always walks** the schedule index: it's index-ordered with no sorter, so `currently_airing` has no sorter.
+  - **`finished` is never a driver.** It's a walk residual.
+- **Count probe.** The first driver present gets a pinned count probe, `SELECT COUNT(*) FROM (SELECT 1 … LIMIT 1001)`, capped at 1,000 candidates. If it fits, one statement runs:
+  - the driver subquery, one row per work (see below);
+  - joined to `works` by PK;
+  - `ok` residuals and the keyset applied;
+  - `ORDER BY` the effective key with `LIMIT n+1`, which sorts at most 1,000 rows.
 
-**Spoilers.** With `exclude_spoilers=true` (the default), spoiler-flagged tag rows are invisible everywhere. Positive filters, exclusions, relevance rank, and item `tags` all read only `is_spoiler = 0`, so a lens behaves exactly as it would on a database with no spoiler rows. Exclusion ignores `min_tag_rank`: any visible rank excludes.
+  Otherwise the next driver is probed, and if none fits, the request walks.
+- **One row per work:**
+  - `person_id` is **two separate pinned queries** (`idx_entity_edges_dst` for `work directed_by|written_by|scored_by person`; the edge PK for `person acted_in work`), `UNION`-deduped with `CAST(… AS INTEGER)` ids;
+  - `studio_id` covers `work produced_by studio` (and `distributed_by`) through `idx_entity_edges_dst`;
+  - `tags_any` is `GROUP BY work_id` with `MAX(rank)` over visible rows;
+  - `tags_all` is PK-joined;
+  - season and status are unique per work by construction.
+- **`total_estimate`:**
+  - in a driver plan: the exact count of filtered candidates (≤ 1,000);
+  - when a page has `!has_more`: the number of items emitted so far, with no extra query;
+  - otherwise: `None`.
 
-**Presets** (static, listed by `GET /api/v1/discovery/lenses`):
+**Spoilers.** With `exclude_spoilers=true` (the default), spoiler-flagged tag rows are invisible *before* driver membership, exclusions, relevance, the count, and the item `tags`. The proof is a test that runs every preset against a copy with spoiler rows physically deleted, and the results must be identical. Exclusion ignores `min_tag_rank`: any visible rank excludes.
+
+**SQL hygiene.**
+- **`prepare_cached` only for fixed shapes:** walk chunk statements per (sort × bound kind), PK hydration, the tag and alias batch lookups (bucketed `IN` arities 1/4/16/64), and count probes.
+- **Dynamic shapes** (residual combinations) use uncached `prepare`, so the statement cache can't grow without bound.
+
+### C4. Cursor
+
+- **Format.** `lc1.<b64url(payload)>.<b64url(HMAC-SHA256₁₆(key, "lc1" ‖ payload))>`, where payload = `{ fp, sort, phase, key, id }`. MACs are compared in constant time.
+- **`fp`.** SHA-256 of the canonical effective lens, truncated to 64 bits. It covers resolved season defaults and the effective sort, and excludes `limit` and `cursor`.
+- **Validation.**
+  - The key's JSON type must match `(sort, phase)`.
+  - A mismatch is the fixed 400 `cursor does not match this lens`; tampering is the fixed 400 `invalid cursor`.
+- **Live keyset semantics (documented).** A row whose sort key changes during a traversal may be skipped or seen twice. Positions never drift by offset. Phase-0 → phase-1 boundaries are tested at exactly `limit` rows.
+
+### C5. Presets (`GET /api/v1/discovery/lenses`)
 
 | Preset | Vertical | Lens |
 | :--- | :--- | :--- |
 | `under_95_min` | Movie | domain movie · formats [movie] · max runtime 95 · year_desc |
 | `miniseries` | TV | domain tv · formats [series] · max episodes 13 · year_desc |
-| `seasonal_anime` | Anime | domain anime · formats [cour, ona, short] · season + season year (default: the current season from `now`) · title_asc |
-| `currently_airing` | Anime | domain anime · airing status releasing · next_airing |
+| `seasonal_anime` | Anime | domain anime · formats [cour, ona, short] · season + season_year (default: the current season from the request clock) · title_asc |
+| `currently_airing` | Anime | domain anime · status releasing · next_airing |
 | `anime_films` | Anime | domain anime · formats [movie] · year_desc |
 | `anime_ova_ona` | Anime | domain anime · formats [ova, ona, special] · year_desc |
 
-Studio, person, tag-rank, and format lenses are arbitrary parameters on any preset or none, for example `?preset=seasonal_anime&studio_id=anilist:studio:569&min_tag_rank=60&tags_all=mecha`.
+Studio, person, tag-rank, and format lenses are arbitrary parameters on any preset or none.
 
-### HTTP (`velvet-brain/src/lenses.rs` + route lines in `http.rs`)
+### C6. Evidence import (a real data source for lenses)
 
-- **`GET /api/v1/discovery`**
-  - With an empty query string: the legacy `DiscoveryCatalog`, byte-identical (a test pins the JSON).
-  - With any query string: lens parameters, strictly parsed. An unknown parameter is a 400. Returns `DiscoveryPage`.
-- **`POST /api/v1/discovery`.** A `LensParams` / `LensQuery` JSON body, returning `DiscoveryPage`.
+- **Wire types.** `velvet-proto/src/lenses.rs` defines `WorkEvidence`, `CreditEvidence`, and `RelationEvidence`, which mirror the WIT v2 assertions in Foundation 1 vocabulary.
+- **Conversion.** `velvet-plugins` converts lifted `page-result`s into them.
+- **Import.** `VelvetDb::import_evidence(provider, &[WorkEvidence], &[CreditEvidence], &[RelationEvidence])` (`velvet-db/src/lenses.rs`) uses only Foundation 1's public API (`resolve_work_id`, `create_work`, `update_work`, `upsert_alias`, `upsert_work_titles`, `upsert_work_tags`, `upsert_edge`) plus `upsert_work_schedules`.
+
+**Identity.**
+- A work is found through its **confirmed** aliases: the `ids` fields, plus `aliases` with spans.
+- An ambiguous match is skipped and counted, never guessed.
+- With no match, the work is created and every id becomes a confirmed alias with `provenance = <provider>`.
+
+**Ownership.**
+- **Provider fields.** The provider updates `year`, `runtime`, `episode count`, `status`, artwork, `overview`, and `original_lang`. It never touches `sort_title` overrides, and it never touches works that only the legacy bridge owns, beyond adding aliases.
+- **Tags.** Tags are replaced per work on each import, so the last import wins (Foundation 1's tag table has no provenance column; this is documented).
+- **Schedule.** The schedule row is replaced.
+- **Deletes.** Edges and aliases are upserted, never deleted. Imports never delete works.
+
+**Edges.** `<work> directed_by|written_by|scored_by <person:entity-id>`, `<work> produced_by|distributed_by <studio:entity-id>`, `<person> acted_in <work>`. A relation `sequel` reads "target sequel_to subject", and `franchise` reads "subject part_of_franchise target" (only when the target is a franchise work).
+
+**Brain hook.** `lenses::import_evidence_page(state, plugin_id, page)` is the supported import path. It's exercised end to end, from the `evidence-v2` fixture through the real Wasmtime host to the import and a lens query, by an integration test. A **production** evidence plugin (AniList / TMDb v2) is Foundation 4. 3B ships the path, the proof, and no scheduler.
+
+### C7. HTTP (`velvet-brain/src/lenses.rs` + two route lines in `http.rs`)
+
+- **`GET /api/v1/discovery`.** With `uri.query()` empty or absent, it delegates to the existing handler (byte-identical). Otherwise it strictly parses the lens parameters, where an unknown parameter is a 400 with fixed text, and returns a `DiscoveryPage`.
+- **`POST /api/v1/discovery`.** A `LensParams` JSON body.
 - **`GET /api/v1/discovery/lenses`.** Preset descriptors.
-- **Auth and errors.** The same auth layer as the other `/api/v1` routes. `LensError` maps to 400 with its fixed text; a database failure is a 503 with fixed text.
+- **Auth and errors.** The same auth layer as the other `/api/v1` routes. `LensError` is a 400 with its fixed text, and a database failure is a 503 with fixed text.
+- **Admin index.** `http/admin.rs` lists the new routes.
 
 ---
 
 ## Verification plan
 
-- **WIT**
-  - v1 file SHA pinned.
-  - `wasm-tools validate` on every component, with sizes recorded below.
-  - A Rust test asserts the v2 `external-ids` field set equals Foundation 1's alias namespace list.
-- **Host** (`tests/plugin_host.rs` + unit tests)
-  - The v1 suite runs unchanged, plus v1 and v2 loaded side by side in one host.
-  - v2 debrid: typed states, `inspect` with zero mutating requests in the transport log, exact selectors, account-hash paging, typed errors, and metering counts.
-  - Read-only refusal via `debrid-v2-probe`.
-  - Evidence: cursor seal / tamper / cross-plugin replay, `ETag` → `304`, capability gating, and variant/op mismatch drops.
-  - v2 scraper: key preference and `size-scope` mapping.
-  - Retained heap after 100 v2 calls < 1 MiB.
-- **Addons:** prefix parsing (top-level, per-resource, string resources, the default), target selection (`kitsu:` when IMDb is absent), the cache (single-flight, TTL, URL change), the hostile manifest memory case, and the unchanged URL-redaction log test.
-- **Lenses**
-  - Every plan shape has an `EXPLAIN QUERY PLAN` assertion with no `SCAN <table>` lacking `USING … INDEX`, and no sorter on Plan A.
-  - Keyset walk equals the full ordered result: no gaps or duplicates, NULL phases included, page sizes 1/7/24/100, every sort, both plans.
-  - Spoiler invisibility, the preset golden queries, and a cursor/lens mismatch.
-  - Release perf on 5,000 works (tags, edges, schedules), p95 < 5 ms per page, gated by `VELVET_PERF_GATES`.
-- **HTTP:** a legacy-catalog byte pin, GET/POST round trips with cursors, 400 texts, auth required, and `/home` / `/media` / `/series` unchanged (existing tests).
+- **WIT:** v1 SHA pinned, `wasm-tools validate` on every component, size budgets enforced in `build.sh`, and the v2 `external-ids` set equal to Foundation 1's namespace list.
+- **Host:**
+  - the v1 suite against the v1 fixtures, unchanged;
+  - mixed v1 + v2 in one host, including duplicate-id precedence and rejection of cross-version imports and multi-export components;
+  - v2 debrid: typed states, `inspect` with zero mutating requests in the transport log, exact-selector identity verification, account-ref fast path, typed errors and their legacy wording, allowance refusal, and metering;
+  - `debrid-v2-probe`: read-only refusals, cross-slot refusal, header allowlist, and no redirect following;
+  - evidence: cursor binding, tamper, cross-args replay, expiry, `ETag` → `304`, `not-modified` normalization, capability gating, and variant/op drops;
+  - lift fuel tripping on `flood`;
+  - v2 scraper: key preference, relative episode, size scope;
+  - heap: retained < 5 KiB over 100 v2 calls (reported as `0.00 MiB`), and peak bounded under 16 concurrent hostile calls.
+- **Addons:**
+  - prefix and type parsing in any key order, unions, `[]` vs omitted vs malformed;
+  - target selection, including `kitsu:` when IMDb is absent;
+  - the stale-while-revalidate cache: detached single-flight, URL change, no writes from unconfigured probes;
+  - the hostile 1 MiB manifest;
+  - subtitles end to end through `/api/v1/subtitles/search` and the file endpoint;
+  - log redaction.
+- **Lenses:**
+  - **Plans:** pinned-plan assertions with bound columns for every statement shape.
+  - **Correctness:** keyset walk equals the full ordered result (every sort, both plans, NULL phases, page sizes 1/7/24/100, exact-`limit` phase boundaries), plus skewed equal-key runs, empty partitions, deep pages, and budget exhaustion with `partial`.
+  - **Semantics:** dedupe, spoiler-stripped-copy equality, cursor mismatch/tamper, presets, and cascade.
+  - **Import:** evidence import end to end.
+  - **Performance:** release perf on 5,000 works, p95 < 5 ms per page, including first-page `total_estimate` (`VELVET_PERF_GATES`).
+- **HTTP:** legacy-catalog byte and header pin through the router, GET/POST round trips, 400 texts, auth, and the unchanged `/home`, `/media`, and `/series`.
 - **Gates, all unpiped:** `./scripts/verify.sh --tier2`, `./scripts/verify.sh --perf`, `cargo clippy --workspace --all-targets -- -D warnings`, and `git merge-tree --write-tree origin/master HEAD`.
 
-## Questions for reviewers
+## Finding map (design review round 1)
 
-1. **Seal or pass through?** Is sealing evidence cursors in the host (stateless HMAC, per-boot key) preferable to passing guest cursors through unsigned?
-2. **`episode` placement.** Is moving `episode` out of `title-query` onto `scrape-query` acceptable, given the single-coordinate argument?
-3. **PM `directdl` in read-only mode.** Is `POST /api/transfer/directdl` acceptable for Premiumize, given that it's cache-only and doesn't add a transfer?
-4. **Plan A partitions.** Is the 27-seek bound acceptable versus adding `(domain, <sort>, work_id)` indexes and treating formats as a residual?
-5. **Addon subtitles.** Is shipping the subtitle fetch path as a follow-up acceptable, given that addon subtitle URLs can embed config?
+| Finding | Resolution |
+| :--- | :--- |
+| Sol P0-1: read-only enforcement at every dispatch; redirects; headers; PM directdl | A1, A2, Inv. 3 |
+| Sol P0-2: credential grant; host-side sensitive fields | A2, Inv. 2 (guarantee stated precisely; full host-side response projection rejected: it would move every provider's parser into the host and defeat the plugin model) |
+| Sol P0-3 / Neon P0-1: cursor opacity and binding | A7 |
+| Sol P0-4: dispatch-time admission; typed rate limits | A3 |
+| Sol P0-5 / Neon P0-7: account inventory vs cache truth; async refresh | A4 |
+| Sol P0-6: durable-miss authority | A4 |
+| Sol P0-7 / Neon P0-3: selector identity; 0-based; memo; retry | A5, A3 |
+| Sol P0-8 / Neon P0-4: deterministic mixed loading; v1 fixtures | A6, A10 |
+| Sol P0-9 / Neon P1-14: bounded lifting; nested caps; heap gates | Inv. 4, A9 |
+| Sol P0-10 / Neon P0-6 / Neon P1-10: bounded lens work; driver priority; plan assertions | C3 |
+| Sol P0-11 / Neon P0-5: one row per work; edge directions; casts | C3, C6 |
+| Sol P0-12 / Neon P1-12: real data source; truthful `media_id` | C6, C1 |
+| Sol P0-13 vs Neon Q5: addon subtitles | B4 (ships in 3B; stricter view) |
+| Neon P0-2: exact routes; redacted `etag`; conditional validation | A1, A2 |
+| Sol P1 order/cursor / Neon P2-15 | C1, C4 |
+| Sol P1 resource type + prefix / Neon P1-13 | B1, B2 |
+| Sol P1 manifest refresh off warm path | B2 |
+| Sol P1 wire semantics / Neon P1-8 | A8 |
+| Neon P1-9: statement cache; `total_estimate` | C3 |
+| Neon P1-11: per-provider ask; typed outcomes | A4, A3 |
+| Neon P2-16: `StringOrSeq`, `?`, cascade | C1, C7, C2 |
+| Neon P2-17: staging, budgets, refunds | A10, A3 |
+| Sol P2: legacy discovery pin through the router | Inv. 6, C7 |
 
 ## Triad sign-offs and measurements
 
-_Pending._
+_Pending implementation._
