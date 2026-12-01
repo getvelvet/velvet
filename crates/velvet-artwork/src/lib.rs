@@ -118,8 +118,148 @@ pub fn pre_size(img: &DynamicImage, variant: ArtworkVariant) -> DynamicImage {
     let (width, height) = variant.target_size();
     match variant {
         ArtworkVariant::Clearlogo => img.thumbnail(width, height),
+        ArtworkVariant::Backdrop => frame_backdrop(img, width, height),
         _ => img.resize_to_fill(width, height, FilterType::Lanczos3),
     }
+}
+
+/// Source aspect ratios (w / h) at or below this compose a portrait backdrop.
+pub const BACKDROP_PORTRAIT_MAX_ASPECT: f32 = 1.15;
+/// Source aspect ratios above this compose an ultra-wide banner backdrop.
+pub const BACKDROP_ULTRAWIDE_MIN_ASPECT: f32 = 2.35;
+/// Folded into the cache key of backdrops whose framing changed (see
+/// [`artwork_cache_key`]) so crops cached by older builds regenerate.
+pub const BACKDROP_FRAMING_VERSION: &str = "frame-v2";
+/// Brightness of the blurred ambient canvas behind composed backdrops.
+const AMBIENT_BRIGHTNESS: f32 = 0.31;
+
+/// Aspect-aware 1280×720 backdrop framing.
+///
+/// - Standard landscape art (`1.15..=2.35`, every TMDb backdrop) keeps the
+///   exact `resize_to_fill` path, so movies and series look identical.
+/// - Ultra-wide banners (AniList `bannerImage`, ~4.75:1) are never zoomed
+///   and chopped: the whole banner spans the full width, slightly above
+///   center, with feathered top/bottom edges over a blurred, darkened
+///   stretch of itself.
+/// - Portrait art (AniList `coverImage` fallback) is never sliced through
+///   the middle: the full-height poster sits in the hero's right-of-center
+///   art zone (the TV keeps text on the left ~45%) with feathered edges over
+///   the same ambient canvas.
+pub fn frame_backdrop(img: &DynamicImage, width: u32, height: u32) -> DynamicImage {
+    let (src_w, src_h) = (img.width().max(1), img.height().max(1));
+    let aspect = src_w as f32 / src_h as f32;
+    if (BACKDROP_PORTRAIT_MAX_ASPECT..=BACKDROP_ULTRAWIDE_MIN_ASPECT).contains(&aspect) {
+        return img.resize_to_fill(width, height, FilterType::Lanczos3);
+    }
+    let mut canvas = ambient_canvas(img, width, height);
+    if aspect > BACKDROP_ULTRAWIDE_MIN_ASPECT {
+        // Full-width band: every character and focal element stays visible.
+        let band_h = ((width as f32 / aspect).round() as u32).clamp(1, height);
+        let band = img.resize_exact(width, band_h, FilterType::Lanczos3).to_rgb8();
+        let center_y = height as f32 * 0.44;
+        let top = (center_y - band_h as f32 / 2.0).round().clamp(0.0, (height - band_h) as f32) as u32;
+        let feather = (band_h as f32 * 0.16).clamp(6.0, 56.0);
+        composite_feathered(&mut canvas, &band, 0, top, 0.0, feather);
+    } else {
+        // Portrait: fit to height (aspect-preserving, no crop), right-of-center.
+        let fg_h = height;
+        let fg_w = ((height as f32 * aspect).round() as u32).clamp(1, width);
+        let fg = img.resize_exact(fg_w, fg_h, FilterType::Lanczos3).to_rgb8();
+        let center_x = width as f32 * 0.70;
+        let left = (center_x - fg_w as f32 / 2.0).round().clamp(0.0, (width - fg_w) as f32) as u32;
+        // Full height: the top and bottom edges are the canvas edges, so only the
+        // sides feather (heads and feet are never faded or cropped).
+        let feather_x = (fg_w as f32 * 0.14).clamp(8.0, 72.0);
+        composite_feathered(&mut canvas, &fg, left, 0, feather_x, 0.0);
+    }
+    DynamicImage::ImageRgb8(canvas)
+}
+
+/// Heavily blurred, darkened stretch of the source: the palette matches the
+/// art organically and there are never hard letterbox bars.
+fn ambient_canvas(img: &DynamicImage, width: u32, height: u32) -> RgbImage {
+    // Blur at 1/10 scale (cheap), then upscale smoothly.
+    let small_w = (width / 10).max(2);
+    let small_h = (height / 10).max(2);
+    let small = img.resize_exact(small_w, small_h, FilterType::Triangle).to_rgb8();
+    let blurred = image::imageops::blur(&small, 3.5);
+    let mut canvas = image::imageops::resize(&blurred, width, height, FilterType::Triangle);
+    for px in canvas.pixels_mut() {
+        for c in &mut px.0 {
+            *c = (f32::from(*c) * AMBIENT_BRIGHTNESS).round() as u8;
+        }
+    }
+    canvas
+}
+
+/// Alpha-composite `fg` onto `canvas` at (`left`, `top`) with a smoothstep
+/// feather of `feather_x` / `feather_y` pixels on each edge (0 = hard edge).
+fn composite_feathered(
+    canvas: &mut RgbImage,
+    fg: &RgbImage,
+    left: u32,
+    top: u32,
+    feather_x: f32,
+    feather_y: f32,
+) {
+    fn ramp(dist: f32, feather: f32) -> f32 {
+        if feather <= 0.0 {
+            return 1.0;
+        }
+        let t = (dist / feather).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+    let (fw, fh) = fg.dimensions();
+    let (cw, ch) = canvas.dimensions();
+    for y in 0..fh {
+        let cy = top + y;
+        if cy >= ch {
+            break;
+        }
+        let edge_y = (y as f32 + 0.5).min(fh as f32 - y as f32 - 0.5);
+        let ay = ramp(edge_y, feather_y);
+        for x in 0..fw {
+            let cx = left + x;
+            if cx >= cw {
+                break;
+            }
+            let edge_x = (x as f32 + 0.5).min(fw as f32 - x as f32 - 0.5);
+            let a = ay * ramp(edge_x, feather_x);
+            let src = fg.get_pixel(x, y).0;
+            let dst = canvas.get_pixel_mut(cx, cy);
+            for (d, s) in dst.0.iter_mut().zip(src) {
+                let blended = f32::from(s) * a + f32::from(*d) * (1.0 - a);
+                *d = blended.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Content-addressed cache key (SHA-256 hex) for one artwork URL.
+///
+/// Backdrops from sources other than TMDb's 16:9 image CDN (AniList banners
+/// and cover fallbacks) carry [`BACKDROP_FRAMING_VERSION`], so files cropped
+/// by the old unconditional `resize_to_fill` regenerate with aspect-aware
+/// framing instead of being served stale from disk. TMDb backdrops, and every
+/// other variant, keep their existing keys and cached files.
+pub fn artwork_cache_key(variant: ArtworkVariant, url: &str) -> String {
+    sha256_hex(&artwork_cache_key_bytes(variant, url))
+}
+
+fn artwork_cache_key_bytes(variant: ArtworkVariant, url: &str) -> Vec<u8> {
+    let mut key = url.as_bytes().to_vec();
+    if variant == ArtworkVariant::Backdrop && !is_tmdb_image_url(url) {
+        key.extend_from_slice(b"#velvet-backdrop-");
+        key.extend_from_slice(BACKDROP_FRAMING_VERSION.as_bytes());
+    }
+    key
+}
+
+fn is_tmdb_image_url(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().is_some_and(|u| {
+        u.host_str()
+            .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case("image.tmdb.org"))
+    })
 }
 
 /// Encode a pre-sized variant for the cache: baseline JPEG (q84) for opaque
@@ -596,7 +736,8 @@ pub async fn fetch_and_cache(
     variant: ArtworkVariant,
     url: &str,
 ) -> Result<CachedArtwork> {
-    let hash = sha256_hex(url.as_bytes());
+    let key = artwork_cache_key_bytes(variant, url);
+    let hash = sha256_hex(&key);
     let path = artwork_cache_path(data_dir, variant, &hash);
     // Already verified by this process: zero syscalls.
     if let Some((width, height)) = known_cached(&path) {
@@ -630,7 +771,6 @@ pub async fn fetch_and_cache(
     let parsed = validate_artwork_url(url)?;
     let bytes = download_capped(client, parsed, MAX_ARTWORK_BYTES).await?;
     let data_dir = data_dir.to_path_buf();
-    let key = url.as_bytes().to_vec();
     tokio::task::spawn_blocking(move || cache_image_bytes(&data_dir, variant, &key, &bytes))
         .await
         .context("artwork decode task panicked")?
@@ -1107,6 +1247,109 @@ mod tests {
         assert!(logo.height() <= 240);
         assert_eq!(logo.width(), 720, "wide logos fill the 720px hero box 1:1");
         assert!((logo.width() as f32 / logo.height() as f32 - 4.0).abs() < 0.05);
+    }
+
+    /// Source with saturated markers: red in the left (or top) 5%, green in the
+    /// right (or bottom) 5%, mid-blue elsewhere.
+    fn marked_image(width: u32, height: u32, horizontal: bool) -> DynamicImage {
+        let mut img = RgbImage::new(width, height);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let (pos, len) = if horizontal { (x, width) } else { (y, height) };
+            *px = if pos < len / 20 {
+                image::Rgb([230, 20, 20])
+            } else if pos >= len - len / 20 {
+                image::Rgb([20, 220, 30])
+            } else {
+                image::Rgb([40, 60, 200])
+            };
+        }
+        DynamicImage::ImageRgb8(img)
+    }
+
+    fn luma(px: image::Rgb<u8>) -> f32 {
+        0.2126 * f32::from(px.0[0]) + 0.7152 * f32::from(px.0[1]) + 0.0722 * f32::from(px.0[2])
+    }
+
+    #[test]
+    fn standard_backdrops_keep_the_exact_fill_path() {
+        let src = photo_like(1920, 1080);
+        let framed = pre_size(&src, ArtworkVariant::Backdrop).to_rgb8();
+        let fill = src.resize_to_fill(1280, 720, FilterType::Lanczos3).to_rgb8();
+        assert_eq!(framed.dimensions(), (1280, 720));
+        assert!(framed.as_raw() == fill.as_raw(), "16:9 backdrops must be byte-identical to resize_to_fill");
+        // 2.35:1 scope and 4:3 stay on the fill path too.
+        for (w, h) in [(2350, 1000), (1600, 1200)] {
+            let s = photo_like(w, h);
+            let a = pre_size(&s, ArtworkVariant::Backdrop).to_rgb8();
+            let b = s.resize_to_fill(1280, 720, FilterType::Lanczos3).to_rgb8();
+            assert!(a.as_raw() == b.as_raw(), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn ultrawide_banners_span_the_full_width_over_a_dark_ambient_canvas() {
+        // AniList bannerImage proportions (~4.75:1).
+        let framed = pre_size(&marked_image(1900, 400, true), ArtworkVariant::Backdrop).to_rgb8();
+        assert_eq!(framed.dimensions(), (1280, 720));
+        let band_mid = (720.0_f32 * 0.44) as u32;
+        // Both edge markers survive: nothing was chopped off the sides.
+        let left = framed.get_pixel(12, band_mid).0;
+        let right = framed.get_pixel(1267, band_mid).0;
+        assert!(left[0] > 180 && left[1] < 80, "left marker kept: {left:?}");
+        assert!(right[1] > 170 && right[0] < 80, "right marker kept: {right:?}");
+        let center = framed.get_pixel(640, band_mid);
+        assert!(center.0[2] > 160, "banner body at full strength: {:?}", center.0);
+        // Above and below the band: the darkened ambient stretch, no hard bars.
+        for y in [4, 715] {
+            let px = framed.get_pixel(640, y);
+            assert!(luma(*px) < luma(*center) * 0.45, "ambient at y={y} is dark: {:?}", px.0);
+            assert!(px.0.iter().any(|&c| c > 2), "ambient is a tint, not a black bar: {:?}", px.0);
+        }
+        // Feathered edges: luminance ramps between ambient and band.
+        let band_h = (1280.0_f32 / 4.75).round() as u32;
+        let band_top = band_mid - band_h / 2;
+        let edge = luma(*framed.get_pixel(640, band_top + 1));
+        let inside = luma(*framed.get_pixel(640, band_top + band_h / 3));
+        assert!(edge < inside, "top edge feathers into the canvas ({edge} < {inside})");
+    }
+
+    #[test]
+    fn portrait_fallbacks_keep_heads_and_feet_in_the_right_of_center_art_zone() {
+        // AniList coverImage proportions (2:3).
+        let framed = pre_size(&marked_image(460, 690, false), ArtworkVariant::Backdrop).to_rgb8();
+        assert_eq!(framed.dimensions(), (1280, 720));
+        let fg_center = (1280.0_f32 * 0.70) as u32;
+        // Top (head) and bottom (feet) markers both survive: no vertical slicing.
+        let head = framed.get_pixel(fg_center, 6).0;
+        let feet = framed.get_pixel(fg_center, 713).0;
+        assert!(head[0] > 180 && head[1] < 80, "head kept: {head:?}");
+        assert!(feet[1] > 170 && feet[0] < 80, "feet kept: {feet:?}");
+        // The hero's text column (left ~45%) stays on the dark ambient canvas.
+        let body = luma(*framed.get_pixel(fg_center, 360));
+        for x in [40, 300, 520] {
+            let px = framed.get_pixel(x, 360);
+            assert!(luma(*px) < body * 0.5, "text zone x={x} is ambient: {:?}", px.0);
+        }
+        // Side feathering: the poster edge blends rather than cutting hard.
+        let fg_w = (720.0_f32 * 460.0 / 690.0).round() as u32;
+        let left_edge = fg_center - fg_w / 2;
+        assert!(luma(*framed.get_pixel(left_edge + 1, 360)) < body * 0.6);
+        // Odd shapes never panic and always land at exactly 1280x720.
+        for (w, h) in [(1, 1), (3, 4000), (4000, 3), (100, 99)] {
+            let out = pre_size(&test_image([90, 90, 90], w, h), ArtworkVariant::Backdrop);
+            assert_eq!((out.width(), out.height()), (1280, 720), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn non_tmdb_backdrop_keys_carry_the_framing_version() {
+        let tmdb = "https://image.tmdb.org/t/p/original/abc.jpg";
+        let banner = "https://s4.anilist.co/file/anilistcdn/media/anime/banner/154587.jpg";
+        assert_eq!(artwork_cache_key(ArtworkVariant::Backdrop, tmdb), sha256_hex(tmdb.as_bytes()));
+        assert_eq!(artwork_cache_key(ArtworkVariant::Poster, banner), sha256_hex(banner.as_bytes()));
+        let busted = artwork_cache_key(ArtworkVariant::Backdrop, banner);
+        assert_ne!(busted, sha256_hex(banner.as_bytes()), "stale AniList crops regenerate");
+        assert_eq!(busted, artwork_cache_key(ArtworkVariant::Backdrop, banner), "stable");
     }
 
     #[test]

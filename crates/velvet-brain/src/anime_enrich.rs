@@ -1,0 +1,539 @@
+//! Rich anime artwork and episodes for AniList works.
+//!
+//! - **TMDb art via the crosswalk.** When an AniList work is linked to a TMDb
+//!   show, its card and hero prefer TMDb's 16:9 backdrop (over AniList's
+//!   4.75:1 `bannerImage`), TMDb's clearlogo, and TMDb's default (en-US)
+//!   poster, which carries the title in the art. Raw AniList `coverImage`
+//!   posters stay `poster_has_title: false` so the TV sets a title scrim.
+//!   TMDb details are cached through the shared hydrator (`anime:<tmdb>`
+//!   catalog row); feeds only read that cache and warm misses in the
+//!   background, so they never block on TMDb.
+//! - **Episode stills and titles.** `/api/v1/works/{id}/units` maps each unit
+//!   onto its TMDb episode through the crosswalk span (one TMDb season per
+//!   cour, or a flat season offset by prior cours), reusing the cached TMDb
+//!   season JSON, and falls back to AniList `streamingEpisodes` (the
+//!   Brain-private `episodes:<id>` lens) for zero-TMDb simulcasts. Anything
+//!   unavailable degrades to the typographic `Episode N` slate.
+//! - **Latin titles.** Anime cards whose title the TV's Latin atlas can't
+//!   draw (`クレヨンしんちゃん`) take the linked work's English/Romaji title or
+//!   a Latin TMDb alternative title.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use velvet_artwork::ArtworkVariant;
+use velvet_proto::anime::WorkUnitItem;
+use velvet_proto::works::{AliasState, WorkRecord};
+use velvet_proto::{MediaItem, MediaKind};
+
+use crate::BrainState;
+use crate::anime::is_latin_atlas_safe;
+
+const EPISODES_KEY_PREFIX: &str = "anime:episodes:";
+const EPISODES_TTL_SECS: u64 = 12 * 3600;
+/// Background TMDb art warms started per feed page.
+const ART_WARM_PER_PAGE: usize = 8;
+
+/// TMDb artwork for one linked show, as brain artwork paths.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct TmdbArt {
+    pub poster: Option<String>,
+    pub backdrop: Option<String>,
+    pub landscape: Option<String>,
+    pub clearlogo: Option<String>,
+    pub palette: Option<velvet_proto::AdaptivePalette>,
+}
+
+impl TmdbArt {
+    fn from_item(item: &MediaItem) -> Option<Self> {
+        let local = |p: &Option<String>| p.clone().filter(|p| p.starts_with("/api/v1/artwork/"));
+        let art = Self {
+            poster: local(&item.poster_path),
+            backdrop: local(&item.backdrop_path),
+            landscape: local(&item.landscape_path),
+            clearlogo: local(&item.clearlogo_path),
+            palette: (item.palette != velvet_proto::AdaptivePalette::default()).then_some(item.palette),
+        };
+        (art.poster.is_some() || art.backdrop.is_some()).then_some(art)
+    }
+}
+
+/// Overlay TMDb art on an AniList-built card: TMDb poster (titled art), 16:9
+/// backdrop/landscape and clearlogo win; AniList art stays as the fallback.
+pub(crate) fn apply_tmdb_art(item: &mut MediaItem, art: &TmdbArt) {
+    if let Some(poster) = &art.poster {
+        item.poster_path = Some(poster.clone());
+        item.poster_has_title = true;
+        if let Some(palette) = art.palette {
+            item.palette = palette;
+        }
+    }
+    if let Some(backdrop) = &art.backdrop {
+        item.backdrop_path = Some(backdrop.clone());
+        item.landscape_path = Some(art.landscape.clone().unwrap_or_else(|| backdrop.clone()));
+    } else if let Some(landscape) = &art.landscape {
+        item.landscape_path = Some(landscape.clone());
+    }
+    if let Some(logo) = &art.clearlogo {
+        item.clearlogo_path = Some(logo.clone());
+    }
+}
+
+/// Cached TMDb art for a show (`anime:` / `series:` catalog rows), no I/O
+/// beyond the local database.
+pub(crate) async fn cached_tmdb_art(state: &BrainState, tmdb_id: u64) -> Option<TmdbArt> {
+    for id in [format!("anime:{tmdb_id}"), format!("series:{tmdb_id}")] {
+        if let Ok(Some(item)) = state.db.get_catalog_item(&id).await
+            && let Some(art) = TmdbArt::from_item(&item)
+        {
+            return Some(art);
+        }
+    }
+    None
+}
+
+/// TMDb art for a show, hydrating (and caching) it on a miss. Used on
+/// detail open and native Continue Watching / History hydration.
+pub(crate) async fn tmdb_art(state: &BrainState, tmdb_id: u64) -> Option<TmdbArt> {
+    if let Some(art) = cached_tmdb_art(state, tmdb_id).await {
+        return Some(art);
+    }
+    if !state.has_secret("tmdb") {
+        return None;
+    }
+    let item = state
+        .hydrate_media_item(&format!("anime:{tmdb_id}"), MediaKind::Anime, Some(tmdb_id))
+        .await?;
+    TmdbArt::from_item(&item)
+}
+
+/// Warm TMDb art for linked shows off the request path (bounded per call and
+/// deduplicated per show), so the next feed load has it.
+pub(crate) fn spawn_tmdb_art_warm(state: &Arc<BrainState>, tmdb_ids: Vec<u64>) {
+    if tmdb_ids.is_empty() || !state.has_secret("tmdb") {
+        return;
+    }
+    for tmdb_id in tmdb_ids.into_iter().take(ART_WARM_PER_PAGE) {
+        let job = format!("tmdb-art:{tmdb_id}");
+        if !state.try_begin_job(&job) {
+            continue;
+        }
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _ = tmdb_art(&state, tmdb_id).await;
+            state.end_job(&job);
+        });
+    }
+}
+
+/// One AniList `streamingEpisodes` entry (zero-TMDb simulcast fallback).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StreamingEpisode {
+    pub number: u32,
+    pub title: String,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+}
+
+/// Parse the Brain-private `episodes:<anilist id>` lens page: one work
+/// assertion per streaming episode, numbered by its `anilist_episode` span.
+pub(crate) fn streaming_episodes_from_page(works: &[velvet_proto::lenses::WorkEvidence]) -> Vec<StreamingEpisode> {
+    let mut by_number: BTreeMap<u32, StreamingEpisode> = BTreeMap::new();
+    for w in works {
+        let Some(number) = w
+            .aliases
+            .iter()
+            .find(|a| a.namespace == "anilist_episode")
+            .and_then(|a| a.span.as_ref()?.ep_start)
+            .filter(|&n| n > 0)
+        else {
+            continue;
+        };
+        by_number.entry(number).or_insert_with(|| StreamingEpisode {
+            number,
+            title: w.title.trim().to_string(),
+            thumbnail: w.poster_url.clone().filter(|u| u.starts_with("https://")),
+        });
+    }
+    by_number.into_values().collect()
+}
+
+/// AniList streaming episodes for one work, cached in `brain_kv` (misses too).
+/// Never waits on the AniList rate limiter: without a free slot the stale
+/// copy (or nothing) is served.
+pub(crate) async fn streaming_episodes(state: &BrainState, anilist_id: u64) -> Vec<StreamingEpisode> {
+    let key = format!("{EPISODES_KEY_PREFIX}{anilist_id}");
+    let cached = state.db.kv_get_with_updated_at(&key).await.ok().flatten();
+    if let Some((raw, updated_at)) = &cached
+        && velvet_db::is_fresh(*updated_at, Utc::now(), EPISODES_TTL_SECS)
+    {
+        return serde_json::from_str(raw).unwrap_or_default();
+    }
+    let stale = || {
+        cached
+            .as_ref()
+            .and_then(|(raw, _)| serde_json::from_str::<Vec<StreamingEpisode>>(raw).ok())
+            .unwrap_or_default()
+    };
+    if !state.plugins.evidence_provider_ids().iter().any(|id| id == "anilist")
+        || !crate::anime::acquire_anilist_slot(state)
+    {
+        return stale();
+    }
+    let op = velvet_plugins::EvidenceOp::ReadLens { lens: format!("episodes:{anilist_id}") };
+    let (res, _) = state
+        .plugins
+        .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
+        .await;
+    match res {
+        Ok(page) => {
+            let episodes = streaming_episodes_from_page(&page.works);
+            if let Ok(raw) = serde_json::to_string(&episodes) {
+                let _ = state.db.kv_set(&key, &raw).await;
+            }
+            episodes
+        }
+        Err(velvet_plugins::EvidenceFailure::NotFound) => {
+            let _ = state.db.kv_set(&key, "[]").await;
+            Vec::new()
+        }
+        Err(velvet_plugins::EvidenceFailure::RateLimited { retry_after }) => {
+            crate::anime::note_anilist_rate_limit(state, retry_after);
+            stale()
+        }
+        Err(err) => {
+            tracing::debug!(anilist_id, error = %err, "anilist streaming episodes unavailable");
+            stale()
+        }
+    }
+}
+
+fn is_generic_episode_title(title: &str, unit: u32) -> bool {
+    let t = title.trim();
+    t.is_empty() || t.eq_ignore_ascii_case(&format!("Episode {unit}"))
+}
+
+/// Usable display title: non-empty, Latin-atlas safe, not a bare "Episode N".
+fn usable_title(raw: Option<&str>, unit: u32) -> Option<String> {
+    let t = raw?.trim();
+    (!is_generic_episode_title(t, unit) && is_latin_atlas_safe(t)).then(|| t.to_string())
+}
+
+/// Fill episode stills, titles, overviews and air dates for one work's units:
+/// TMDb first (through the crosswalk span), then AniList `streamingEpisodes`.
+/// Stills are brain artwork paths (fetched through on first request and
+/// prewarmed in the background), exactly like TMDb series episodes.
+pub(crate) async fn enrich_units(state: &Arc<BrainState>, work: &WorkRecord, units: &mut [WorkUnitItem]) {
+    if units.is_empty() {
+        return;
+    }
+    let mut prewarm: Vec<String> = Vec::new();
+
+    // 1. TMDb episodes via the crosswalk.
+    if state.has_secret("tmdb")
+        && let Some((tmdb_id, span)) = crate::anime_crosswalk::tmdb_link_for_work(state, work.work_id).await
+    {
+        let coords: Vec<Option<(u16, u32)>> = units
+            .iter()
+            .map(|u| crate::anime_crosswalk::unit_tmdb_coords(span.as_ref(), u.unit))
+            .collect();
+        let seasons: HashSet<u16> = coords.iter().flatten().map(|(s, _)| *s).collect();
+        let mut episodes: HashMap<(u16, u32), crate::series::TmdbEpisodeEntry> = HashMap::new();
+        for season in seasons {
+            match crate::series::load_season_detail(state, tmdb_id, season).await {
+                Ok(detail) => {
+                    for ep in detail.episodes {
+                        let s = ep.season_number.unwrap_or(season);
+                        episodes.insert((s, u32::from(ep.episode_number)), ep);
+                    }
+                }
+                Err(err) => tracing::debug!(tmdb_id, season, error = %err, "tmdb season for anime units unavailable"),
+            }
+        }
+        for (unit, coord) in units.iter_mut().zip(coords) {
+            let Some(ep) = coord.and_then(|c| episodes.get(&c)) else { continue };
+            if let Some(title) = usable_title(ep.name.as_deref(), unit.unit) {
+                unit.title = title;
+            }
+            if unit.overview.trim().is_empty()
+                && let Some(overview) = ep.overview.as_deref().map(str::trim).filter(|o| !o.is_empty())
+            {
+                unit.overview = overview.to_string();
+            }
+            if unit.air_date.is_none() {
+                unit.air_date = ep.air_date.clone().filter(|d| !d.trim().is_empty());
+            }
+            if unit.runtime_mins.is_none() {
+                unit.runtime_mins = ep.runtime.filter(|&r| r > 0);
+            }
+            if unit.still_path.is_none()
+                && let Some(still) = ep.still_path.as_deref().filter(|p| !p.is_empty())
+            {
+                let url = format!("{}/w780{still}", crate::series::TMDB_IMG);
+                if let Some(path) = state.deferred_artwork_path(ArtworkVariant::Landscape, &url) {
+                    unit.still_path = Some(path);
+                    prewarm.push(url);
+                }
+            }
+        }
+    }
+
+    // 2. AniList streamingEpisodes for whatever is still bare.
+    let needs_fallback = units
+        .iter()
+        .any(|u| u.still_path.is_none() || is_generic_episode_title(&u.title, u.unit));
+    if needs_fallback
+        && let Some(anilist_id) = anilist_id_of(state, work.work_id).await
+    {
+        let streaming: HashMap<u32, StreamingEpisode> = streaming_episodes(state, anilist_id)
+            .await
+            .into_iter()
+            .map(|e| (e.number, e))
+            .collect();
+        for unit in units.iter_mut() {
+            let Some(ep) = streaming.get(&unit.unit) else { continue };
+            if is_generic_episode_title(&unit.title, unit.unit)
+                && let Some(title) = usable_title(Some(&ep.title), unit.unit)
+            {
+                unit.title = title;
+            }
+            if unit.still_path.is_none()
+                && let Some(thumb) = &ep.thumbnail
+                && let Some(path) = state.deferred_artwork_path(ArtworkVariant::Landscape, thumb)
+            {
+                unit.still_path = Some(path);
+                prewarm.push(thumb.clone());
+            }
+        }
+    }
+    crate::series::spawn_still_prewarm(state, &format!("work:{}", work.work_id), prewarm);
+}
+
+async fn anilist_id_of(state: &BrainState, work_id: i64) -> Option<u64> {
+    state
+        .db
+        .get_aliases_for_work(work_id)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|a| a.namespace == "anilist" && a.state == AliasState::Confirmed)
+        .and_then(|a| a.external_id.parse().ok())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TmdbAltTitles {
+    #[serde(default)]
+    results: Vec<TmdbAltTitle>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TmdbAltTitle {
+    #[serde(default)]
+    iso_3166_1: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+}
+
+/// Best Latin-atlas-safe TMDb alternative title: US/GB English first, then a
+/// Japanese romanization, then any Latin title.
+pub(crate) fn pick_latin_alt_title(raw: &str) -> Option<String> {
+    let alts: TmdbAltTitles = serde_json::from_str(raw).ok()?;
+    let rank = |a: &TmdbAltTitle| -> u8 {
+        let country = a.iso_3166_1.as_deref().unwrap_or_default();
+        let kind = a.kind.as_deref().unwrap_or_default().to_ascii_lowercase();
+        match country {
+            "US" | "GB" if kind.is_empty() => 0,
+            "US" | "GB" => 1,
+            "JP" if kind.contains("romaj") => 2,
+            _ => 3,
+        }
+    };
+    alts.results
+        .iter()
+        .filter(|a| a.title.as_deref().is_some_and(|t| is_latin_atlas_safe(t.trim())))
+        .min_by_key(|a| rank(a))
+        .and_then(|a| a.title.as_deref().map(|t| t.trim().to_string()))
+}
+
+fn is_anime_card(item: &MediaItem) -> bool {
+    item.kind == MediaKind::Anime || velvet_db::is_native_media_id(&item.id) || item.id.starts_with("anime:")
+}
+
+/// One unified anime identity on every surface: attach the known AniList
+/// `work_id` to anime cards (so the TV opens the Franchise Spine directly)
+/// and give them titles the Latin atlas can draw.
+pub(crate) async fn unify_anime_cards(state: &BrainState, items: &mut [MediaItem]) {
+    let ids: Vec<&str> = items
+        .iter()
+        .filter(|i| i.work_id.is_none() && i.kind != MediaKind::Movie && is_anime_card(i))
+        .map(|i| i.id.as_str())
+        .collect();
+    if !ids.is_empty()
+        && let Ok(found) = state.db.native_work_ids_for_media(&ids).await
+    {
+        for item in items.iter_mut().filter(|i| i.work_id.is_none()) {
+            item.work_id = found.get(&item.id).copied();
+        }
+    }
+    latinize_anime_titles(state, items).await;
+}
+
+/// Latin title for one card, or `None` when nothing better is known.
+async fn latin_title_for(state: &BrainState, item: &MediaItem) -> Option<String> {
+    if let Some(wid) = item.work_id
+        && let Ok(Some(work)) = state.db.get_work(wid).await
+    {
+        let title = crate::anime::latin_display_title(state, &work).await;
+        if is_latin_atlas_safe(title.trim()) {
+            return Some(title);
+        }
+    }
+    let tmdb = velvet_db::parse_tmdb_media_id(&item.id)
+        .or(item.ids.tmdb)
+        .filter(|_| !velvet_db::is_native_media_id(&item.id))?;
+    if !state.has_secret("tmdb") {
+        return None;
+    }
+    let raw = crate::series::tmdb_alt_titles_raw(state, tmdb).await.ok()?;
+    pick_latin_alt_title(&raw)
+}
+
+/// Replace titles the TV's Latin font atlas can't draw on anime cards with
+/// the linked work's English/Romaji title or a Latin TMDb alternative title
+/// (both cached; lookups run concurrently).
+pub(crate) async fn latinize_anime_titles(state: &BrainState, items: &mut [MediaItem]) {
+    let needs: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| is_anime_card(i) && !is_latin_atlas_safe(i.title.trim()))
+        .map(|(idx, _)| idx)
+        .collect();
+    if needs.is_empty() {
+        return;
+    }
+    let titles = futures::future::join_all(needs.iter().map(|&idx| latin_title_for(state, &items[idx]))).await;
+    for (idx, title) in needs.into_iter().zip(titles) {
+        match title {
+            Some(title) => items[idx].title = title,
+            None => tracing::debug!(id = %items[idx].id, "no Latin title known for anime card"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velvet_proto::lenses::{EvidenceAlias, EvidenceIds, WorkEvidence};
+    use velvet_proto::works::AliasSpan;
+    use velvet_proto::{EntityKind, WorkDomain};
+
+    fn episode(n: Option<u32>, title: &str, thumb: Option<&str>) -> WorkEvidence {
+        WorkEvidence {
+            ids: EvidenceIds { anilist: Some(154_587), ..Default::default() },
+            kind: EntityKind::Extra,
+            domain: WorkDomain::Anime,
+            title: title.into(),
+            titles: vec![],
+            year: None,
+            runtime_mins: None,
+            episode_count: None,
+            status: None,
+            season: None,
+            season_year: None,
+            next_airing_at: None,
+            next_airing_episode: None,
+            original_language: None,
+            overview: None,
+            genres: vec![],
+            tags: vec![],
+            poster_url: thumb.map(str::to_string),
+            backdrop_url: None,
+            aliases: n
+                .map(|n| EvidenceAlias {
+                    namespace: "anilist_episode".into(),
+                    kind: "anime".into(),
+                    id: "154587".into(),
+                    span: Some(AliasSpan { season: None, ep_start: Some(n), ep_end: Some(n), work_ep_start: None }),
+                    confidence: 1.0,
+                })
+                .into_iter()
+                .collect(),
+            confidence: 1.0,
+        }
+    }
+
+    #[test]
+    fn streaming_episode_pages_parse_by_span_number() {
+        let page = vec![
+            episode(Some(2), "It Didn't Have to Be Magic...", Some("https://img1.ak.crunchyroll.com/b.jpg")),
+            episode(Some(1), "The Journey's End", Some("https://img1.ak.crunchyroll.com/a.jpg")),
+            episode(None, "No number", None),
+            episode(Some(1), "Duplicate", None),
+            episode(Some(3), "Insecure thumb", Some("http://example.com/c.jpg")),
+        ];
+        let eps = streaming_episodes_from_page(&page);
+        assert_eq!(eps.iter().map(|e| e.number).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(eps[0].title, "The Journey's End");
+        assert_eq!(eps[0].thumbnail.as_deref(), Some("https://img1.ak.crunchyroll.com/a.jpg"));
+        assert_eq!(eps[2].thumbnail, None, "only https thumbnails");
+    }
+
+    #[test]
+    fn episode_titles_must_be_real_and_latin() {
+        assert_eq!(usable_title(Some("The Journey's End"), 1).as_deref(), Some("The Journey's End"));
+        assert_eq!(usable_title(Some("Episode 4"), 4), None);
+        assert_eq!(usable_title(Some("  "), 4), None);
+        assert_eq!(usable_title(Some("冒険の終わり"), 1), None);
+        assert_eq!(usable_title(None, 1), None);
+    }
+
+    #[test]
+    fn tmdb_art_prefers_titled_posters_and_16x9_backdrops() {
+        let mut item: MediaItem = serde_json::from_value(serde_json::json!({
+            "id": "al:154587", "ids": {"tmdb": null, "imdb": null, "trakt": null}, "kind": "anime",
+            "title": "Frieren", "year": 2023, "premiered": null, "overview": "", "rating": null,
+            "mdblist_score": null, "runtime_mins": 24, "certification": null, "director": null,
+            "genres": [], "poster_path": "https://s4.anilist.co/cover.jpg", "landscape_path": "https://s4.anilist.co/banner.jpg",
+            "backdrop_path": "https://s4.anilist.co/banner.jpg", "clearlogo_path": null, "trailer_youtube_key": null,
+            "palette": {"focus_rgb": [1, 2, 3], "ambient_rgb": [1, 2, 3], "on_focus_rgb": [1, 2, 3]},
+            "progress": null, "poster_has_title": false
+        }))
+        .unwrap();
+        assert!(!item.poster_has_title);
+        apply_tmdb_art(
+            &mut item,
+            &TmdbArt {
+                poster: Some("/api/v1/artwork/poster/p.webp".into()),
+                backdrop: Some("/api/v1/artwork/backdrop/b.webp".into()),
+                landscape: None,
+                clearlogo: Some("/api/v1/artwork/clearlogo/l.webp".into()),
+                palette: None,
+            },
+        );
+        assert!(item.poster_has_title);
+        assert_eq!(item.poster_path.as_deref(), Some("/api/v1/artwork/poster/p.webp"));
+        assert_eq!(item.backdrop_path.as_deref(), Some("/api/v1/artwork/backdrop/b.webp"));
+        assert_eq!(item.landscape_path.as_deref(), Some("/api/v1/artwork/backdrop/b.webp"));
+        assert_eq!(item.clearlogo_path.as_deref(), Some("/api/v1/artwork/clearlogo/l.webp"));
+        // Serialized textless flag round-trips; `true` is omitted from JSON.
+        let json = serde_json::to_value(&item).unwrap();
+        assert!(json.get("poster_has_title").is_none());
+    }
+
+    #[test]
+    fn latin_alt_titles_prefer_english_then_romaji() {
+        let raw = r#"{"id":1,"results":[
+            {"iso_3166_1":"JP","title":"クレヨンしんちゃん","type":""},
+            {"iso_3166_1":"JP","title":"Kureyon Shin-chan","type":"Romaji"},
+            {"iso_3166_1":"US","title":"Crayon Shin-chan","type":""}]}"#;
+        assert_eq!(pick_latin_alt_title(raw).as_deref(), Some("Crayon Shin-chan"));
+        let romaji_only = r#"{"results":[{"iso_3166_1":"JP","title":"Kureyon Shin-chan","type":"romaji"},{"iso_3166_1":"KR","title":"짱구는 못말려"}]}"#;
+        assert_eq!(pick_latin_alt_title(romaji_only).as_deref(), Some("Kureyon Shin-chan"));
+        assert_eq!(pick_latin_alt_title(r#"{"results":[{"title":"クレヨン"}]}"#), None);
+        assert_eq!(pick_latin_alt_title("not json"), None);
+    }
+}

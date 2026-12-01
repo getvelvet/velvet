@@ -1,0 +1,286 @@
+//! Live-testing polish (Fire TV + Linux Host), proven end to end through the real
+//! `anilist.component.wasm` over a deterministic AniList mock, with no TMDb key:
+//!
+//! 1. A catalog row poisoned by the old `al:<id>` → TMDb fallback ("Love Me,
+//!    Don't Go" cached under `al:154587`) is purged on startup and rebuilt from
+//!    AniList; Continue Watching never carries the AniList id as a TMDb id.
+//! 2. The Anime `Studios` tab exists on first boot (flagship roster), and a
+//!    studio's first tap warms its works from AniList (`studio:<id>` lens) into
+//!    real cards.
+//! 3. Work units carry AniList `streamingEpisodes` titles and stills.
+//! 4. A legacy TMDb anime (`anime:<tmdb>`) opens the AniList Franchise Spine
+//!    via the crosswalk, its TMDb-era bookmark lands on the right unit, and an
+//!    unmatched show 404s so the TV falls back to the legacy series view.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use velvet_brain::BrainState;
+use velvet_brain::config::BrainConfig;
+use velvet_plugins::{HttpTransport, OutboundRequest, OutboundResponse, SecretConfig};
+use velvet_proto::anime::{AnimeDiscoveryCatalog, WorkDetailResponse, WorkUnitsResponse};
+use velvet_proto::{ExternalIds, FeedPageResponse, MediaItem, MediaKind, WatchProgress};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn copy_component(dest_dir: &Path, name: &str) -> bool {
+    let root = std::env::var_os("VELVET_PLUGIN_FIXTURES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("plugins"));
+    let src = root.join("dist").join(format!("{name}.component.wasm"));
+    if !src.exists() {
+        let skip = std::env::var("VELVET_SKIP_PLUGINS")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if skip && std::env::var_os("VELVET_REQUIRE_PLUGINS").is_none() {
+            return false;
+        }
+        panic!("{} missing — run ./plugins/build.sh", src.display());
+    }
+    std::fs::copy(&src, dest_dir.join(format!("{name}.component.wasm"))).unwrap();
+    true
+}
+
+fn frieren() -> Value {
+    json!({
+        "id": 154587, "idMal": 52991, "format": "TV", "status": "FINISHED",
+        "title": { "english": "Frieren: Beyond Journey's End", "romaji": "Sousou no Frieren", "native": "葬送のフリーレン" },
+        "synonyms": [], "startDate": { "year": 2023 }, "season": "FALL", "seasonYear": 2023,
+        "episodes": 28, "duration": 24, "nextAiringEpisode": null,
+        "genres": ["Adventure", "Fantasy"], "tags": [], "averageScore": 91,
+        "coverImage": { "extraLarge": "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587.jpg" },
+        "bannerImage": "https://s4.anilist.co/file/anilistcdn/media/anime/banner/154587.jpg",
+        "trailer": null,
+        "studios": { "nodes": [{ "id": 11, "name": "Madhouse", "isAnimationStudio": true }] },
+        "description": "An elf mage reflects on a ten-year journey."
+    })
+}
+
+fn frieren_s2() -> Value {
+    json!({
+        "id": 182255, "idMal": 59978, "format": "TV", "status": "FINISHED",
+        "title": { "english": "Frieren: Beyond Journey's End Season 2", "romaji": "Sousou no Frieren 2nd Season", "native": "葬送のフリーレン 第2期" },
+        "synonyms": [], "startDate": { "year": 2026 }, "season": "WINTER", "seasonYear": 2026,
+        "episodes": 10, "duration": 24, "nextAiringEpisode": null,
+        "genres": ["Adventure", "Fantasy"], "tags": [], "averageScore": null,
+        "coverImage": { "extraLarge": null }, "bannerImage": null, "trailer": null,
+        "studios": { "nodes": [{ "id": 11, "name": "Madhouse", "isAnimationStudio": true }] }
+    })
+}
+
+fn jujutsu() -> Value {
+    json!({
+        "id": 113415, "idMal": 40748, "format": "TV", "status": "FINISHED", "type": "ANIME", "isAdult": false,
+        "title": { "english": "JUJUTSU KAISEN", "romaji": "Jujutsu Kaisen", "native": "呪術廻戦" },
+        "synonyms": [], "startDate": { "year": 2020 }, "season": "FALL", "seasonYear": 2020,
+        "episodes": 24, "duration": 24, "nextAiringEpisode": null,
+        "genres": ["Action"], "tags": [], "averageScore": 86,
+        "coverImage": { "extraLarge": null }, "bannerImage": null, "trailer": null,
+        "studios": { "nodes": [{ "id": 569, "name": "MAPPA", "isAnimationStudio": true }] }
+    })
+}
+
+#[derive(Clone)]
+struct MockAniList;
+
+impl HttpTransport for MockAniList {
+    fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        Box::pin(async move {
+            let host = req.url.host_str().unwrap_or("");
+            assert_eq!(host, "graphql.anilist.co", "no TMDb (or any other host) in this test");
+            let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+            let q = body["query"].as_str().unwrap_or("");
+            let id = body["variables"]["id"].as_u64();
+            let payload = if q.contains("relations{") {
+                let edges = if id == Some(154_587) {
+                    json!([{ "relationType": "SEQUEL", "node": { "id": 182255, "idMal": 59978, "type": "ANIME", "format": "TV",
+                        "title": { "english": "Frieren: Beyond Journey's End Season 2" } } }])
+                } else {
+                    json!([{ "relationType": "PREQUEL", "node": { "id": 154587, "idMal": 52991, "type": "ANIME", "format": "TV",
+                        "title": { "english": "Frieren: Beyond Journey's End" } } }])
+                };
+                json!({ "data": { "Media": { "id": id, "idMal": 1, "format": "TV", "relations": { "edges": edges } } } })
+            } else if q.contains("staff(") {
+                json!({ "data": { "Media": { "id": id, "idMal": 1, "format": "TV",
+                    "studios": { "edges": [{ "isMain": true, "node": { "id": 11, "name": "Madhouse", "isAnimationStudio": true } }] },
+                    "staff": { "edges": [] } } } })
+            } else if q.contains("streamingEpisodes") {
+                json!({ "data": { "Media": { "id": id, "streamingEpisodes": [
+                    { "title": "Episode 1 - The Journey's End", "thumbnail": "https://img1.ak.crunchyroll.com/i/f1.jpg" },
+                    { "title": "Episode 2 - It Didn't Have to Be Magic...", "thumbnail": "https://img1.ak.crunchyroll.com/i/f2.jpg" }
+                ] } } })
+            } else if q.contains("Studio(id") {
+                json!({ "data": { "Studio": { "name": "MAPPA", "media": {
+                    "pageInfo": { "hasNextPage": false }, "nodes": [jujutsu()] } } } })
+            } else if q.contains("id_in:$ids") {
+                json!({ "data": { "Page": { "pageInfo": { "hasNextPage": false }, "media": [frieren(), frieren_s2()] } } })
+            } else if q.contains("Media(") {
+                let node = if id == Some(182_255) { frieren_s2() } else { frieren() };
+                json!({ "data": { "Media": node } })
+            } else {
+                // Lenses and `search`: Frieren is the only hit.
+                json!({ "data": { "Page": { "pageInfo": { "hasNextPage": false }, "media": [frieren()] } } })
+            };
+            Ok(OutboundResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::to_vec(&payload).unwrap(),
+            })
+        })
+    }
+}
+
+fn catalog_item(id: &str, title: &str, tmdb: Option<u64>, year: Option<u16>) -> MediaItem {
+    serde_json::from_value(json!({
+        "id": id, "ids": { "tmdb": tmdb, "imdb": null, "trakt": null }, "kind": "anime", "title": title,
+        "year": year, "premiered": null, "overview": "", "rating": null, "mdblist_score": null,
+        "runtime_mins": null, "certification": null, "director": null, "genres": [],
+        "poster_path": "/api/v1/artwork/poster/poisoned.webp", "landscape_path": null,
+        "backdrop_path": "/api/v1/artwork/backdrop/poisoned.webp", "clearlogo_path": null,
+        "trailer_youtube_key": null,
+        "palette": { "focus_rgb": [1, 2, 3], "ambient_rgb": [1, 2, 3], "on_focus_rgb": [1, 2, 3] },
+        "progress": null
+    }))
+    .unwrap()
+}
+
+fn progress(media_id: &str, season: u16, episode: u16, percent: f32, watched: bool, mins_ago: i64) -> WatchProgress {
+    WatchProgress {
+        media_id: media_id.into(),
+        kind: MediaKind::Anime,
+        title: "Show".into(),
+        season: Some(season),
+        episode: Some(episode),
+        position_secs: f64::from(percent) * 14.4,
+        duration_secs: Some(1440.0),
+        percent,
+        watched,
+        last_played: chrono::Utc::now() - chrono::Duration::minutes(mins_ago),
+    }
+}
+
+async fn get_json<T: serde::de::DeserializeOwned>(client: &reqwest::Client, url: String) -> T {
+    client.get(url).send().await.unwrap().error_for_status().unwrap().json().await.unwrap()
+}
+
+#[tokio::test]
+async fn live_polish_poison_heal_studios_episode_stills_and_tmdb_spine() {
+    let dir = std::env::temp_dir().join(format!("velvet-anime-polish-{}", uuid::Uuid::new_v4()));
+    let plugins_dir = dir.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    if !copy_component(&plugins_dir, "anilist") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let config = BrainConfig {
+        data_dir: dir.clone(),
+        plugins_dir,
+        secrets_path: dir.join("secrets.toml"),
+        enable_mdns: Some(false),
+        require_auth: false,
+        segments_online: false,
+        prewarm_artwork: false,
+        ..Default::default()
+    };
+    let state = Arc::new(
+        BrainState::new_with_plugin_transport(config, SecretConfig::default(), Arc::new(MockAniList))
+            .await
+            .unwrap(),
+    );
+
+    // ---- 1. Poisoned `al:` catalog row self-heals on startup ----------------
+    state
+        .db
+        .upsert_catalog_item(&catalog_item("al:154587", "Love Me, Don't Go", Some(154_587), None))
+        .await
+        .unwrap();
+    state.db.upsert_watch_progress(&progress("al:154587", 1, 3, 40.0, false, 30)).await.unwrap();
+    state.initialize().await.unwrap();
+    assert!(state.db.get_catalog_item("al:154587").await.unwrap().is_none(), "poisoned row purged");
+    state.hydrate_continue_watching_metadata().await;
+    let healed = state.db.get_catalog_item("al:154587").await.unwrap().expect("rebuilt from AniList");
+    assert_eq!(healed.title, "Frieren: Beyond Journey's End");
+    assert_eq!(healed.ids.tmdb, None, "an AniList id is never a TMDb id");
+    assert!(healed.work_id.is_some());
+    assert!(!healed.poster_has_title, "raw AniList cover art is textless");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = state.clone();
+    tokio::spawn(async move {
+        let _ = velvet_brain::http::serve(listener, served).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let home = state.home_snapshot().await.unwrap();
+    let cw = home.rails.iter().find(|r| r.id == "continue-anime").unwrap();
+    let card = cw.items.iter().find(|i| i.id == "al:154587").expect("native CW card");
+    assert_eq!(card.title, "Frieren: Beyond Journey's End");
+    assert_eq!(card.ids.tmdb, None);
+    assert!(card.work_id.is_some());
+
+    // ---- 2. Studios on first boot + warm-on-tap -----------------------------
+    let disc: AnimeDiscoveryCatalog = get_json(&client, format!("{base}/api/v1/anime/discovery")).await;
+    let studios: Vec<&str> = disc.categories.iter().filter(|c| c.group == "studio").map(|c| c.label.as_str()).collect();
+    assert!(studios.contains(&"MAPPA") && studios.contains(&"CloverWorks"), "{studios:?}");
+    assert!(studios.len() <= 14, "{studios:?}");
+    assert!(
+        disc.categories.iter().any(|c| c.id == "lens:studio:anilist:studio:6222"),
+        "verified AniList id for CloverWorks"
+    );
+    let mappa: FeedPageResponse =
+        get_json(&client, format!("{base}/api/v1/feed/lens:studio:anilist:studio:569?page=1")).await;
+    assert_eq!(mappa.title, "MAPPA");
+    assert_eq!(mappa.items.len(), 1, "first tap warms the studio's works: {:?}", mappa.items);
+    assert_eq!(mappa.items[0].id, "al:113415");
+    assert_eq!(mappa.items[0].title, "JUJUTSU KAISEN");
+    // Lens cards are persisted for instant Continue Watching metadata.
+    assert!(state.db.get_catalog_item("al:113415").await.unwrap().is_some());
+
+    // ---- 3. Episode titles + stills from AniList streamingEpisodes ----------
+    let work_id = healed.work_id.unwrap();
+    let units: WorkUnitsResponse =
+        get_json(&client, format!("{base}/api/v1/works/{work_id}/units?from=1&limit=5")).await;
+    assert_eq!(units.units[0].title, "The Journey's End");
+    assert_eq!(units.units[1].title, "It Didn't Have to Be Magic...");
+    assert!(units.units[0].still_path.as_deref().is_some_and(|p| p.starts_with("/api/v1/artwork/landscape/")));
+    assert_eq!(units.units[2].title, "Episode 3", "no data degrades to the numeral slate");
+    assert!(units.units[2].still_path.is_none());
+
+    // ---- 4. Legacy TMDb anime opens the AniList Franchise Spine -------------
+    state
+        .db
+        .upsert_catalog_item(&catalog_item("anime:209867", "Frieren: Beyond Journey's End", Some(209_867), Some(2023)))
+        .await
+        .unwrap();
+    // TMDb-era bookmark: S1E5 watched (newer than any native receipt).
+    state.db.upsert_watch_progress(&progress("anime:209867", 1, 5, 96.0, true, 1)).await.unwrap();
+    let spine: WorkDetailResponse = get_json(&client, format!("{base}/api/v1/works/by-media/anime:209867")).await;
+    assert_eq!(spine.anilist_id, Some(154_587), "TMDb show resolved onto AniList");
+    assert_eq!(spine.spine.len(), 2, "multi-cour spine, not TMDb's single lumped season");
+    assert_eq!(spine.spine[0].episode_count, Some(28));
+    assert_eq!(spine.spine[1].episode_count, Some(10));
+    assert_eq!(spine.next_up.as_ref().map(|n| (n.work_id, n.unit)), Some((spine.spine[0].work_id, 6)));
+    assert!(spine.units[4].progress.as_ref().is_some_and(|p| p.watched), "TMDb S1E5 → cour 1 unit 5");
+    // The card itself now carries the work, so the TV opens the spine directly next time.
+    let found = state.db.native_work_ids_for_media(&["anime:209867"]).await.unwrap();
+    assert_eq!(found.get("anime:209867"), Some(&spine.spine[0].work_id));
+
+    // An unmatched TMDb show 404s, so the TV falls back to the legacy series view.
+    state
+        .db
+        .upsert_catalog_item(&catalog_item("anime:999", "Some Other Show", Some(999), Some(2011)))
+        .await
+        .unwrap();
+    let miss = client.get(format!("{base}/api/v1/works/by-media/anime:999")).send().await.unwrap();
+    assert_eq!(miss.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let _ = ExternalIds::default();
+    let _ = std::fs::remove_dir_all(&dir);
+}

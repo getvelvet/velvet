@@ -75,7 +75,7 @@ impl AniListLimiter {
     }
 }
 
-fn acquire_anilist_slot(state: &BrainState) -> bool {
+pub(crate) fn acquire_anilist_slot(state: &BrainState) -> bool {
     state
         .anilist_limiter
         .lock()
@@ -83,7 +83,7 @@ fn acquire_anilist_slot(state: &BrainState) -> bool {
         .try_acquire(Instant::now())
 }
 
-fn note_anilist_rate_limit(state: &BrainState, retry_after: Option<Duration>) {
+pub(crate) fn note_anilist_rate_limit(state: &BrainState, retry_after: Option<Duration>) {
     let wait = retry_after.unwrap_or(Duration::from_secs(60));
     state
         .anilist_limiter
@@ -94,15 +94,17 @@ fn note_anilist_rate_limit(state: &BrainState, retry_after: Option<Duration>) {
 
 /// RAII single-flight guard: removes the job key and wakes all concurrent
 /// waiters on drop even if the leading HTTP request is cancelled mid-flight.
+type SingleFlightMap = std::sync::Mutex<HashMap<String, Arc<Notify>>>;
+
 struct SingleFlightGuard {
-    state: Arc<BrainState>,
+    map: Arc<SingleFlightMap>,
     key: String,
     notify: Arc<Notify>,
 }
 
 impl Drop for SingleFlightGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.state.single_flight.lock() {
+        if let Ok(mut map) = self.map.lock() {
             map.remove(&self.key);
         }
         self.notify.notify_waiters();
@@ -114,7 +116,7 @@ enum SingleFlight {
     Follower(Arc<Notify>),
 }
 
-fn enter_single_flight(state: &Arc<BrainState>, key: &str) -> SingleFlight {
+fn enter_single_flight(state: &BrainState, key: &str) -> SingleFlight {
     let mut map = state.single_flight.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(notify) = map.get(key) {
         return SingleFlight::Follower(notify.clone());
@@ -122,7 +124,7 @@ fn enter_single_flight(state: &Arc<BrainState>, key: &str) -> SingleFlight {
     let notify = Arc::new(Notify::new());
     map.insert(key.to_string(), notify.clone());
     SingleFlight::Leader(SingleFlightGuard {
-        state: state.clone(),
+        map: state.single_flight.clone(),
         key: key.to_string(),
         notify,
     })
@@ -137,6 +139,74 @@ fn is_valid_anilist_lens(lens: &str) -> bool {
         || lens.starts_with("genre:")
         || lens.starts_with("tag:")
         || lens.starts_with("ids:")
+        || lens.starts_with("studio:")
+}
+
+/// Flagship animation studios (AniList studio ids, verified against AniList
+/// GraphQL `Studio(id)` on 2026-12-01) so the Anime `Studios` tab is populated
+/// on first boot, before any lens has imported `produced_by` edges.
+pub const FLAGSHIP_STUDIOS: &[(u64, &str)] = &[
+    (569, "MAPPA"),
+    (43, "ufotable"),
+    (11, "Madhouse"),
+    (2, "Kyoto Animation"),
+    (858, "WIT STUDIO"),
+    (6222, "CloverWorks"),
+    (4, "Bones"),
+    (561, "A-1 Pictures"),
+    (6145, "Science SARU"),
+    (21, "Studio Ghibli"),
+    (803, "Trigger"),
+    (18, "Toei Animation"),
+    (10, "Production I.G"),
+    (44, "Shaft"),
+];
+/// Studios shown in the Anime `Studios` strip.
+const MAX_STUDIOS: usize = 14;
+
+/// Graph entity id the AniList plugin assigns a studio (`anilist:studio:<id>`).
+fn studio_entity_id(anilist_studio_id: u64) -> String {
+    format!("anilist:studio:{anilist_studio_id}")
+}
+
+/// AniList studio id of a `lens:studio:<entity>` entity id.
+fn anilist_studio_id(entity_id: &str) -> Option<u64> {
+    entity_id
+        .strip_prefix("anilist:studio:")
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|&id| id > 0)
+}
+
+/// Display name for a studio entity: the curated flagship spelling first.
+fn flagship_studio_name(entity_id: &str) -> Option<&'static str> {
+    let id = anilist_studio_id(entity_id)?;
+    FLAGSHIP_STUDIOS.iter().find(|(sid, _)| *sid == id).map(|(_, name)| *name)
+}
+
+/// Merge locally discovered studios (most anime works first) with the
+/// flagship roster: deduplicated by entity id, Latin-atlas safe, capped.
+pub fn merge_studio_roster(discovered: &[(String, String, u64)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (entity_id, name, _) in discovered {
+        let display = flagship_studio_name(entity_id).map_or_else(|| name.trim().to_string(), str::to_string);
+        if out.len() >= MAX_STUDIOS {
+            break;
+        }
+        if is_latin_atlas_safe(&display) && seen.insert(entity_id.clone()) {
+            out.push((entity_id.clone(), display));
+        }
+    }
+    for (sid, name) in FLAGSHIP_STUDIOS {
+        if out.len() >= MAX_STUDIOS {
+            break;
+        }
+        let entity_id = studio_entity_id(*sid);
+        if seen.insert(entity_id.clone()) {
+            out.push((entity_id, (*name).to_string()));
+        }
+    }
+    out
 }
 
 /// Current Japanese anime broadcast season and year from the UTC clock.
@@ -319,7 +389,7 @@ pub async fn import_anilist_lens(
 
 /// Hydrate one AniList work + its immediate anime relation targets + studio/staff
 /// credits into Foundation 1 (`works`, `entity_edges`, `work_tags`, `work_schedule`).
-pub async fn hydrate_anilist_work(state: &Arc<BrainState>, anilist_id: u64) -> Option<i64> {
+pub async fn hydrate_anilist_work(state: &BrainState, anilist_id: u64) -> Option<i64> {
     if anilist_id == 0 {
         return None;
     }
@@ -462,7 +532,7 @@ pub async fn hydrate_anilist_work(state: &Arc<BrainState>, anilist_id: u64) -> O
                                     state,
                                     "anilist",
                                     &hpage.works,
-                                    &[],
+                                    &hpage.credits,
                                     &[],
                                 )
                                 .await
@@ -576,17 +646,19 @@ pub async fn anime_discovery_catalog(state: &Arc<BrainState>) -> AnimeDiscoveryC
         .await
         .is_ok_and(|p| !p.items.is_empty());
     if !has_local {
-        // Avoid exposing empty `This Season` / `Studios` shells when AniList is installed
-        // but unreachable or still cold; kick off a non-blocking warm so the next visit is live.
-        if has_anilist {
-            let bg_state = state.clone();
-            tokio::spawn(async move {
-                let _ = import_anilist_lens(&bg_state, "airing", 1, AIRING_WARM_TTL_SECS).await;
-            });
+        if !has_anilist {
+            // Neither AniList nor local anime works: keep the legacy anime categories.
+            return AnimeDiscoveryCatalog {
+                categories: Vec::new(),
+            };
         }
-        return AnimeDiscoveryCatalog {
-            categories: Vec::new(),
-        };
+        // First boot with AniList installed: every lens feed cold-warms on its first
+        // page, so the full tab set (Studios included) is live immediately. Warm
+        // `On Air` in the background so the first visit is already populated.
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            let _ = import_anilist_lens(&bg_state, "airing", 1, AIRING_WARM_TTL_SECS).await;
+        });
     }
     let (cur_season, cur_year) = current_anime_season();
     let (p1_s, p1_y) = prev_season(cur_season, cur_year);
@@ -640,18 +712,11 @@ pub async fn anime_discovery_catalog(state: &Arc<BrainState>) -> AnimeDiscoveryC
         cat("lens:tag:music", "Music", "genre", "anime"),
     ];
 
-    // Studios (group = "studio"): dynamically populated from imported `produced_by` edges.
-    if let Ok(studios) = state.db.top_anime_studios(12).await {
-        for (entity_id, name, _count) in studios {
-            if is_latin_atlas_safe(&name) {
-                cats.push(cat(
-                    &format!("lens:studio:{entity_id}"),
-                    &name,
-                    "studio",
-                    "anime",
-                ));
-            }
-        }
+    // Studios (group = "studio"): imported `produced_by` edges merged with the
+    // flagship roster, so the tab exists on first boot (each studio warms on tap).
+    let discovered = state.db.top_anime_studios(12).await.unwrap_or_default();
+    for (entity_id, name) in merge_studio_roster(&discovered) {
+        cats.push(cat(&format!("lens:studio:{entity_id}"), &name, "studio", "anime"));
     }
 
     // Lists (group = "list")
@@ -786,8 +851,12 @@ fn resolve_lens_feed(feed: &str) -> Option<(String, LensParams, Option<String>)>
         if studio_id.is_empty() || studio_id.len() > 256 {
             return None;
         }
+        // AniList studios warm their works on demand (`studio:<id>` lens), creating
+        // the `produced_by` edges this local query reads.
+        let warm = anilist_studio_id(studio_id).map(|id| format!("studio:{id}"));
+        let title = flagship_studio_name(studio_id).unwrap_or("Studio").to_string();
         return Some((
-            studio_id.to_string(),
+            title,
             LensParams {
                 domain: Some(vec!["anime".into()]),
                 studio_id: Some(studio_id.to_string()),
@@ -795,30 +864,128 @@ fn resolve_lens_feed(feed: &str) -> Option<(String, LensParams, Option<String>)>
                 limit: Some(24),
                 ..Default::default()
             },
-            None,
+            warm,
         ));
     }
     None
 }
 
-async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> MediaItem {
-    let aliases = state
-        .db
-        .get_aliases_for_work(item.work_id)
-        .await
-        .unwrap_or_default();
+/// Confirmed external ids of one work: `(anilist, tmdb whole-or-span, imdb)`.
+async fn work_external_ids(state: &BrainState, work_id: i64) -> (Option<u64>, Option<u64>, Option<String>) {
+    let aliases = state.db.get_aliases_for_work(work_id).await.unwrap_or_default();
     let anilist_id = aliases
         .iter()
         .find(|a| a.namespace == "anilist" && a.state == AliasState::Confirmed)
         .and_then(|a| a.external_id.parse::<u64>().ok());
+    // A crosswalk span (one cour of a TMDb show) still names the TMDb show.
     let tmdb_id = aliases
         .iter()
-        .find(|a| a.namespace == "tmdb" && a.state == AliasState::Confirmed && a.span.is_none())
+        .filter(|a| a.namespace == "tmdb" && a.entity_kind == "tv" && a.state == AliasState::Confirmed)
+        .min_by_key(|a| (a.span.is_some(), a.alias_id))
+        .or_else(|| {
+            aliases
+                .iter()
+                .find(|a| a.namespace == "tmdb" && a.state == AliasState::Confirmed && a.span.is_none())
+        })
         .and_then(|a| a.external_id.parse::<u64>().ok());
     let imdb_id = aliases
         .iter()
         .find(|a| a.namespace == "imdb" && a.state == AliasState::Confirmed && a.span.is_none())
         .map(|a| a.external_id.clone());
+    (anilist_id, tmdb_id, imdb_id)
+}
+
+/// TV card for one native work (Continue Watching / History hydration and
+/// lens feeds share it): Latin-safe title, AniList art (textless cover →
+/// `poster_has_title: false`), airing metadata and `work_id`. `media_id`
+/// overrides the card id (e.g. the `al:<id>` a progress row was saved under).
+pub(crate) async fn work_to_media_item(state: &BrainState, work: &WorkRecord, media_id: Option<String>) -> MediaItem {
+    let (anilist_id, tmdb_id, imdb_id) = work_external_ids(state, work.work_id).await;
+    let id = media_id
+        .or_else(|| anilist_id.map(|al| format!("al:{al}")))
+        .unwrap_or_else(|| format!("work:{}", work.work_id));
+    let kind = if work.entity_kind == EntityKind::Movie {
+        MediaKind::Movie
+    } else if work.domain == velvet_proto::WorkDomain::Anime {
+        MediaKind::Anime
+    } else {
+        MediaKind::Series
+    };
+    let sched = state.db.work_schedule(work.work_id).await.ok().flatten();
+    let tags = state.db.work_tags(work.work_id, false).await.unwrap_or_default();
+    let backdrop = work.backdrop_url.clone().or_else(|| work.poster_url.clone());
+    MediaItem {
+        id,
+        ids: ExternalIds {
+            tmdb: tmdb_id,
+            imdb: imdb_id,
+            trakt: None,
+        },
+        kind,
+        title: latin_display_title(state, work).await,
+        year: work.year,
+        premiered: None,
+        overview: work.overview.clone().unwrap_or_default(),
+        rating: None,
+        mdblist_score: None,
+        runtime_mins: work.runtime_mins,
+        certification: None,
+        director: None,
+        genres: tags.into_iter().take(6).map(|t| t.tag_name).collect(),
+        poster_path: work.poster_url.clone(),
+        landscape_path: backdrop.clone(),
+        backdrop_path: backdrop,
+        clearlogo_path: None,
+        trailer_youtube_key: None,
+        original_language: work.original_lang.clone().or_else(|| Some("ja".into())),
+        palette: AdaptivePalette::default(),
+        progress: None,
+        up_next: None,
+        work_id: Some(work.work_id),
+        airing: Some(AnimeAiringInfo {
+            next_episode: sched.as_ref().and_then(|s| s.next_episode),
+            next_airing_at: sched
+                .as_ref()
+                .and_then(|s| s.next_airing_at)
+                .and_then(|t| u64::try_from(t).ok()),
+            episode_count: work.episode_count,
+            status: work.status,
+            season: sched.as_ref().and_then(|s| s.season),
+            season_year: sched.as_ref().and_then(|s| s.season_year),
+        }),
+        // Raw AniList `coverImage` key art is usually textless.
+        poster_has_title: work.poster_url.is_none(),
+    }
+}
+
+/// Hydrate a native `al:<id>` / `work:<id>` Continue Watching or History
+/// title from the works graph (cold-hydrating AniList), prefer linked TMDb
+/// art, materialize artwork and store it under the progress row's own id.
+/// Never touches TMDb with an AniList id.
+pub(crate) async fn hydrate_native_media_item(state: &BrainState, media_id: &str) -> Option<MediaItem> {
+    let work_id = if let Some(al) = crate::parse_anilist_id(media_id) {
+        hydrate_anilist_work(state, al).await?
+    } else {
+        crate::parse_work_id(media_id)?
+    };
+    let work = state.db.get_work(work_id).await.ok().flatten()?;
+    let mut item = work_to_media_item(state, &work, Some(media_id.to_string())).await;
+    if let Some(tmdb) = item.ids.tmdb
+        && let Some(art) = crate::anime_enrich::tmdb_art(state, tmdb).await
+    {
+        crate::anime_enrich::apply_tmdb_art(&mut item, &art);
+    }
+    let item = state.materialize_catalog_items(vec![item]).await.pop()?;
+    if let Err(err) = state.db.upsert_catalog_item(&item).await {
+        tracing::debug!(media_id, error = %err, "native catalog upsert failed");
+    }
+    Some(item)
+}
+
+/// Lens card plus the linked TMDb show whose art isn't cached yet (warmed in
+/// the background so the next load is rich).
+async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaItem, Option<u64>) {
+    let (anilist_id, tmdb_id, imdb_id) = work_external_ids(state, item.work_id).await;
 
     let id = item
         .media_id
@@ -855,7 +1022,7 @@ async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> MediaIt
         season_year: item.season_year,
     });
 
-    MediaItem {
+    let mut media = MediaItem {
         id,
         ids: ExternalIds {
             tmdb: tmdb_id,
@@ -884,7 +1051,17 @@ async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> MediaIt
         up_next: None,
         work_id: Some(item.work_id),
         airing,
+        // Raw AniList `coverImage` key art is usually textless.
+        poster_has_title: item.poster_url.is_none(),
+    };
+    let mut warm = None;
+    if let Some(tmdb) = tmdb_id {
+        match crate::anime_enrich::cached_tmdb_art(state, tmdb).await {
+            Some(art) => crate::anime_enrich::apply_tmdb_art(&mut media, &art),
+            None => warm = Some(tmdb),
+        }
     }
+    (media, warm)
 }
 
 /// Execute a `lens:*` discovery feed page (`GET /api/v1/feed/lens:...`),
@@ -966,11 +1143,35 @@ pub async fn fetch_lens_feed(
     }
 
     let mut raw_items = Vec::with_capacity(result.items.len());
+    let mut warm_art = Vec::new();
     for li in &result.items {
-        raw_items.push(lens_item_to_media_item(state, li).await);
+        let (item, warm) = lens_item_to_media_item(state, li).await;
+        raw_items.push(item);
+        warm_art.extend(warm);
     }
-    let mut items = state.materialize_catalog_items(raw_items).await;
+    crate::anime_enrich::spawn_tmdb_art_warm(state, warm_art);
+    let items = state.materialize_catalog_items(raw_items).await;
+    // Persist the page's cards so Continue Watching / History / detail have
+    // instant local metadata the moment one of them is opened or played.
+    let mut items = match state.db.upsert_catalog_items(&items).await {
+        Ok(merged) if merged.len() == items.len() => merged,
+        _ => items,
+    };
+    for item in &mut items {
+        item.progress = None;
+    }
     let _ = state.db.attach_latest_progress(&mut items).await;
+    let title = match feed.strip_prefix("lens:studio:") {
+        Some(entity) if flagship_studio_name(entity).is_none() => state
+            .db
+            .studio_name(entity)
+            .await
+            .ok()
+            .flatten()
+            .filter(|n| is_latin_atlas_safe(n))
+            .unwrap_or(title),
+        _ => title,
+    };
 
     Ok(FeedPageResponse {
         feed: feed.to_string(),
@@ -984,6 +1185,9 @@ pub async fn fetch_lens_feed(
 
 /// Resolve a `media_id` (`work:<id>`, `al:<id>`, or legacy `anime:<tmdb>`/`series:<tmdb>`)
 /// to its canonical Foundation 1 `work_id`, cold-hydrating via AniList for `al:<id>`.
+/// TMDb shows land on the AniList Franchise Spine through the crosswalk (on
+/// the cour holding the newest legacy progress); with no AniList match this
+/// errors (`404`) and the TV falls back to the legacy TMDb series view.
 pub async fn resolve_media_to_work_id(state: &Arc<BrainState>, media_id: &str) -> Result<i64> {
     if let Some(wid) = crate::parse_work_id(media_id) {
         if state.db.get_work(wid).await?.is_some() {
@@ -998,17 +1202,16 @@ pub async fn resolve_media_to_work_id(state: &Arc<BrainState>, media_id: &str) -
         return Err(anyhow!("anilist work {al_id} could not be resolved"));
     }
     if let Some(tmdb_id) = crate::parse_tmdb_id(media_id) {
-        let kind = if media_id.starts_with("movie:") {
-            "movie"
-        } else {
-            "tv"
-        };
-        if let Resolution::Resolved(r) = state
-            .db
-            .resolve_work("tmdb", kind, &tmdb_id.to_string(), None)
-            .await?
-        {
-            return Ok(r.work_id);
+        if media_id.starts_with("movie:") {
+            if let Resolution::Resolved(r) = state
+                .db
+                .resolve_work("tmdb", "movie", &tmdb_id.to_string(), None)
+                .await?
+            {
+                return Ok(r.work_id);
+            }
+        } else if let Some(wid) = crate::anime_crosswalk::resolve_tmdb_anime(state, tmdb_id).await {
+            return Ok(wid);
         }
     }
     Err(anyhow!("no canonical work mapped for '{media_id}'"))
@@ -1072,6 +1275,7 @@ fn build_units_slice(
     schedule: Option<&WorkSchedule>,
     media_id: &str,
     receipts: &[velvet_proto::WatchReceipt],
+    overlay: Option<&HashMap<u32, velvet_proto::WatchProgress>>,
     from: u32,
     limit: u32,
 ) -> (Vec<WorkUnitItem>, u32) {
@@ -1142,7 +1346,7 @@ fn build_units_slice(
     };
     let mut out = Vec::with_capacity((end - start + 1) as usize);
     for ep in start..=end {
-        let progress = receipts
+        let native = receipts
             .iter()
             .filter(|r| {
                 r.unit_kind != UnitKind::Recap
@@ -1163,6 +1367,17 @@ fn build_units_slice(
                 watched: r.watched,
                 last_played: r.last_played,
             });
+        // Legacy TMDb progress mapped through the crosswalk span: whichever is newer wins.
+        let legacy = overlay.and_then(|o| o.get(&ep)).map(|p| velvet_proto::WatchProgress {
+            media_id: media_id.to_string(),
+            kind,
+            title: work.canonical_title.clone(),
+            ..p.clone()
+        });
+        let progress = match (native, legacy) {
+            (Some(n), Some(l)) => Some(if l.last_played > n.last_played { l } else { n }),
+            (n, l) => n.or(l),
+        };
         out.push(WorkUnitItem {
             work_id: work.work_id,
             unit_kind,
@@ -1178,6 +1393,100 @@ fn build_units_slice(
         });
     }
     (out, total)
+}
+
+/// Per-unit watch state merged from native receipts and legacy overlay rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct UnitState {
+    watched: bool,
+    position_secs: f64,
+    last_played: chrono::DateTime<Utc>,
+}
+
+/// Longest merged receipt range expanded per work (huge ranges are counted
+/// in full up to this many units).
+const MAX_EXPANDED_UNITS: u32 = 5000;
+
+fn merged_unit_states(
+    receipts: &[velvet_proto::WatchReceipt],
+    overlay: Option<&HashMap<u32, velvet_proto::WatchProgress>>,
+) -> std::collections::BTreeMap<u32, UnitState> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut put = |unit: u32, st: UnitState| {
+        let slot = out.entry(unit).or_insert(st);
+        if st.last_played > slot.last_played {
+            *slot = st;
+        }
+    };
+    for r in receipts.iter().filter(|r| r.unit_kind != UnitKind::Recap) {
+        let Some(start) = r.unit_start else { continue };
+        let end = r.unit_end.unwrap_or(start).max(start).min(start.saturating_add(MAX_EXPANDED_UNITS - 1));
+        for unit in start..=end {
+            put(
+                unit,
+                UnitState {
+                    watched: r.watched || r.percent >= 88.0,
+                    position_secs: r.position_secs,
+                    last_played: r.last_played,
+                },
+            );
+        }
+    }
+    for (unit, p) in overlay.into_iter().flatten() {
+        put(
+            *unit,
+            UnitState { watched: p.watched, position_secs: p.position_secs, last_played: p.last_played },
+        );
+    }
+    out
+}
+
+/// Next Up from legacy TMDb progress when it is the newest franchise activity:
+/// resume an in-progress row, else the unit after the newest watched one
+/// (rolling into the next main spine entry when a cour is finished).
+fn legacy_frontier(
+    entries: &[velvet_db::SpineEntry],
+    overlay: &HashMap<i64, HashMap<u32, velvet_proto::WatchProgress>>,
+    newest_native: Option<chrono::DateTime<Utc>>,
+    optional_ids: &HashSet<i64>,
+) -> Option<velvet_db::NextUnit> {
+    let (wid, unit, row) = overlay
+        .iter()
+        .flat_map(|(wid, units)| units.iter().map(move |(u, p)| (*wid, *u, p)))
+        .max_by_key(|(_, u, p)| (p.last_played, *u))?;
+    if newest_native.is_some_and(|n| n >= row.last_played) {
+        return None;
+    }
+    let pos = entries.iter().position(|e| e.work.work_id == wid)?;
+    let work = &entries[pos].work;
+    let next_unit = |w: &WorkRecord, unit: u32, resume: bool| {
+        let unit_kind = if w.entity_kind == EntityKind::Movie { UnitKind::Film } else { UnitKind::Episode };
+        velvet_db::NextUnit {
+            work: w.clone(),
+            unit_kind,
+            season: None,
+            unit: Some(unit),
+            resume: resume.then_some(velvet_db::ResumePoint {
+                position_secs: row.position_secs,
+                duration_secs: row.duration_secs,
+                percent: row.percent,
+                unit_start: Some(unit),
+                unit_end: Some(unit),
+                cut: WatchCut::Default,
+            }),
+            speculative: false,
+        }
+    };
+    if !row.watched && row.percent > 1.0 {
+        return Some(next_unit(work, unit, true));
+    }
+    if work.episode_count.is_none_or(|n| unit < n) {
+        return Some(next_unit(work, unit + 1, false));
+    }
+    let next = entries[pos + 1..].iter().find(|e| {
+        e.work.entity_kind != EntityKind::Franchise && !optional_ids.contains(&e.work.work_id)
+    })?;
+    Some(next_unit(&next.work, 1, false))
 }
 
 /// Build the full Franchise Spine detail response for `GET /api/v1/works/{work_id}`.
@@ -1244,6 +1553,12 @@ pub async fn fetch_work_detail(
         }
     }
 
+    // Legacy `anime:<tmdb>` progress mapped onto spine units (crosswalk spans),
+    // so a TMDb-era bookmark (S1E30) shows up as cour 2 episode 2.
+    let spine_ids: Vec<i64> = spine_raw.entries.iter().map(|e| e.work.work_id).collect();
+    let overlay = crate::anime_crosswalk::legacy_overlay(state, &spine_ids).await;
+    let mut newest_native: Option<chrono::DateTime<Utc>> = None;
+
     let mut spine: Vec<FranchiseSpineEntry> = Vec::with_capacity(spine_raw.entries.len());
     let mut kind_by_work: HashMap<i64, EntityKind> = HashMap::new();
     let mut title_by_work: HashMap<i64, String> = HashMap::new();
@@ -1280,21 +1595,16 @@ pub async fn fetch_work_detail(
             .watch_receipts_for_work(HOUSEHOLD_VIEWER, wid)
             .await
             .unwrap_or_default();
-        let mut watched_count = 0u32;
-        let mut in_progress_unit: Option<u32> = None;
-        for r in &receipts {
-            if r.watched || r.percent >= 88.0 {
-                let span_len = r
-                    .unit_end
-                    .and_then(|e| r.unit_start.map(|s| e.saturating_sub(s) + 1))
-                    .unwrap_or(1);
-                watched_count = watched_count.saturating_add(span_len);
-            } else if r.position_secs > 5.0
-                && let Some(u) = r.unit_start
-            {
-                in_progress_unit = Some(u);
-            }
+        if let Some(latest) = receipts.iter().map(|r| r.last_played).max() {
+            newest_native = Some(newest_native.map_or(latest, |n| n.max(latest)));
         }
+        let units = merged_unit_states(&receipts, overlay.get(&wid));
+        let watched_count = u32::try_from(units.values().filter(|u| u.watched).count()).unwrap_or(u32::MAX);
+        let in_progress_unit = units
+            .iter()
+            .filter(|(_, u)| !u.watched && u.position_secs > 5.0)
+            .max_by_key(|(_, u)| u.last_played)
+            .map(|(unit, _)| *unit);
 
         spine.push(FranchiseSpineEntry {
             work_id: wid,
@@ -1323,11 +1633,18 @@ pub async fn fetch_work_detail(
     }
 
     // Compute franchise Next Up via Foundation 1, clamped to aired episodes!
-    let next_up = match state
-        .db
-        .next_unwatched_unit(HOUSEHOLD_VIEWER, work_id, NextUnitPolicy::Frontier)
-        .await?
-    {
+    // When the newest activity is a legacy TMDb row (crosswalk overlay), the
+    // frontier comes from it instead, so a TMDb-era bookmark keeps its place.
+    let legacy_next = legacy_frontier(&spine_raw.entries, &overlay, newest_native, &optional_ids);
+    let native_next = if legacy_next.is_some() {
+        None
+    } else {
+        state
+            .db
+            .next_unwatched_unit(HOUSEHOLD_VIEWER, work_id, NextUnitPolicy::Frontier)
+            .await?
+    };
+    let next_up = match legacy_next.or(native_next) {
         Some(nu) => {
             let sched = schedule_by_work.get(&nu.work.work_id);
             let unit_num = nu.unit.unwrap_or(1);
@@ -1382,8 +1699,16 @@ pub async fn fetch_work_detail(
         .watch_receipts_for_work(HOUSEHOLD_VIEWER, active_work_id)
         .await
         .unwrap_or_default();
-    let (units, total_units) =
-        build_units_slice(&active_work, active_sched, &active_media_id, &active_receipts, 1, 100);
+    let (mut units, total_units) = build_units_slice(
+        &active_work,
+        active_sched,
+        &active_media_id,
+        &active_receipts,
+        overlay.get(&active_work_id),
+        1,
+        100,
+    );
+    crate::anime_enrich::enrich_units(state, &active_work, &mut units).await;
 
     let active_pin = state
         .db
@@ -1407,7 +1732,7 @@ pub async fn fetch_work_detail(
         .unwrap_or_else(|| format!("work:{work_id}"));
     let backdrop = work.backdrop_url.clone().or_else(|| work.poster_url.clone());
 
-    let raw_item = MediaItem {
+    let mut raw_item = MediaItem {
         id: media_id,
         ids: ExternalIds {
             tmdb: tmdb_id,
@@ -1449,7 +1774,18 @@ pub async fn fetch_work_detail(
             season: sched.and_then(|s| s.season),
             season_year: sched.and_then(|s| s.season_year),
         }),
+        poster_has_title: work.poster_url.is_none(),
     };
+    // Detail open: hydrate linked TMDb art (16:9 backdrop, clearlogo, titled poster).
+    let art_tmdb = match tmdb_id {
+        Some(t) => Some(t),
+        None => crate::anime_crosswalk::tmdb_link_for_work(state, work_id).await.map(|(t, _)| t),
+    };
+    if let Some(tmdb) = art_tmdb
+        && let Some(art) = crate::anime_enrich::tmdb_art(state, tmdb).await
+    {
+        crate::anime_enrich::apply_tmdb_art(&mut raw_item, &art);
+    }
     let item = state
         .materialize_catalog_items(vec![raw_item])
         .await
@@ -1496,7 +1832,17 @@ pub async fn fetch_work_units(
         .watch_receipts_for_work(HOUSEHOLD_VIEWER, work_id)
         .await
         .unwrap_or_default();
-    let (units, total) = build_units_slice(&work, sched.as_ref(), &media_id, &receipts, from, limit);
+    let overlay = crate::anime_crosswalk::legacy_overlay(state, &[work_id]).await;
+    let (mut units, total) = build_units_slice(
+        &work,
+        sched.as_ref(),
+        &media_id,
+        &receipts,
+        overlay.get(&work_id),
+        from,
+        limit,
+    );
+    crate::anime_enrich::enrich_units(state, &work, &mut units).await;
     Ok(WorkUnitsResponse {
         work_id,
         from: from.max(1),

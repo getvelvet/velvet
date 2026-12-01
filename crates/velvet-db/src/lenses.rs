@@ -1657,6 +1657,27 @@ impl VelvetDb {
         Ok(n > 0)
     }
 
+    /// Display name recorded for one studio graph entity (`anilist:studio:569`).
+    pub async fn studio_name(&self, entity_id: &str) -> Result<Option<String>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .prepare_cached(
+                "SELECT metadata_json FROM entity_edges INDEXED BY idx_entity_edges_dst \
+                 WHERE dst_kind = 'studio' AND dst_id = ?1 AND edge_kind = 'produced_by' LIMIT 1",
+            )
+            .await?
+            .query((entity_id.to_string(),))
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let meta_raw = text_of(&row.get_value(0)?).unwrap_or_default();
+        Ok(serde_json::from_str::<serde_json::Value>(&meta_raw)
+            .ok()
+            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string))
+            .filter(|s| !s.trim().is_empty()))
+    }
+
     /// Top animation studios ordered by anime work count (index-pinned on
     /// `idx_entity_edges_dst`, filtered and aggregated in SQL). Returns
     /// `(entity_id, display_name, work_count)`.

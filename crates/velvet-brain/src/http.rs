@@ -775,6 +775,7 @@ async fn search(
         // paths; downloads, palettes and the catalog upsert finish in the
         // background.
         let mut plugin_results = crate::series::dedupe_by_id(state.defer_catalog_items(plugin_results).await);
+        crate::anime_enrich::unify_anime_cards(&state, &mut plugin_results).await;
         let _ = state.db.attach_latest_progress(&mut plugin_results).await;
         return Ok(Json(plugin_results));
     }
@@ -787,6 +788,7 @@ async fn search(
         .search_catalog(&params.q, kind, 32)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    crate::anime_enrich::unify_anime_cards(&state, &mut local).await;
     if let Err(err) = state.db.attach_latest_progress(&mut local).await {
         tracing::debug!(error = %err, "batched progress lookup failed");
     }

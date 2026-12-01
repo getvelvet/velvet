@@ -1,4 +1,6 @@
 pub mod anime;
+mod anime_crosswalk;
+mod anime_enrich;
 pub mod cli;
 pub mod config;
 pub mod demo;
@@ -91,7 +93,7 @@ pub struct BrainState {
     pub(crate) anilist_limiter: Mutex<crate::anime::AniListLimiter>,
     /// Single-flight in-progress anime hydration/lens jobs with waiter notification
     /// (always cleaned up via RAII Drop guard so HTTP cancellation never leaks locks).
-    pub(crate) single_flight: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    pub(crate) single_flight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     /// LAN URL resolved at startup and again once the listener is bound
     /// (the UDP routing probe is not free, so it never runs per request).
     lan_url: RwLock<String>,
@@ -345,7 +347,7 @@ impl BrainState {
             pending_artwork: Mutex::new(HashMap::new()),
             background_jobs: Mutex::new(HashSet::new()),
             anilist_limiter: Mutex::new(crate::anime::AniListLimiter::new()),
-            single_flight: Mutex::new(HashMap::new()),
+            single_flight: Arc::new(Mutex::new(HashMap::new())),
             lan_url: RwLock::new(lan_url),
             catalog_warm: AtomicBool::new(false),
             feed_pages: Mutex::new(HashMap::new()),
@@ -423,6 +425,16 @@ impl BrainState {
     }
 
     pub async fn initialize(&self) -> Result<()> {
+        // Self-heal native catalog rows poisoned by the old `al:<id>` → TMDb
+        // fallback; the startup Continue Watching / History hydration passes
+        // then rebuild them from AniList.
+        match self.db.purge_poisoned_native_catalog_rows().await {
+            Ok(purged) if !purged.is_empty() => {
+                tracing::info!(count = purged.len(), ids = ?purged, "purged poisoned native catalog rows");
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!(error = %err, "poisoned native catalog scan failed"),
+        }
         let ledgers = self.db.kv_scan_prefix(series::AIR_LEDGER_PREFIX).await?;
         self.air_ledgers
             .write()
@@ -882,9 +894,16 @@ impl BrainState {
     pub async fn home_snapshot(&self) -> Result<HomeSnapshot> {
         self.ensure_warm_catalog().await?;
         let today = Utc::now().date_naive();
-        self.db
+        let mut snapshot = self
+            .db
             .build_home_snapshot_with(&self.config.name, |s| self.resolve_up_next(s, today))
-            .await
+            .await?;
+        // Anime Continue Watching cards carry their AniList work so opening one
+        // lands on the same Franchise Spine as every other anime surface.
+        for rail in snapshot.rails.iter_mut().filter(|r| r.id == "continue-anime") {
+            anime_enrich::unify_anime_cards(self, &mut rail.items).await;
+        }
+        Ok(snapshot)
     }
 
     pub fn resolve_up_next(
@@ -963,7 +982,10 @@ impl BrainState {
         .await;
         for ((position, section, feed, title), result) in sections.into_iter().zip(fetched) {
             match result {
-                Ok(items) if !items.is_empty() => {
+                Ok(mut items) if !items.is_empty() => {
+                    if section == "anime" {
+                        anime_enrich::unify_anime_cards(self, &mut items).await;
+                    }
                     let rail = HomeRail {
                         id: format!("warm-{section}"),
                         section: section.into(),
@@ -1006,20 +1028,36 @@ impl BrainState {
         let mut seen = std::collections::HashSet::new();
         let mut missing = Vec::new();
         for item in continue_items {
-            if item.poster_path.is_none()
-                && item.backdrop_path.is_none()
-                && let Some(tmdb_id) = item.ids.tmdb
-                && seen.insert(item.id.clone())
-            {
-                missing.push((item.id, item.kind, tmdb_id));
+            if item.poster_path.is_some() || item.backdrop_path.is_some() || !seen.insert(item.id.clone()) {
+                continue;
+            }
+            if velvet_db::is_native_media_id(&item.id) {
+                // `al:` / `work:` hydrate from AniList / the works graph, never TMDb.
+                missing.push((item.id, item.kind, None));
+            } else if let Some(tmdb_id) = item.ids.tmdb {
+                missing.push((item.id, item.kind, Some(tmdb_id)));
             }
         }
         futures::stream::iter(missing.into_iter().map(|(id, kind, tmdb_id)| async move {
-            let _ = self.hydrate_media_item(&id, kind, Some(tmdb_id)).await;
+            let _ = self.hydrate_history_item(&id, kind, tmdb_id).await;
         }))
         .buffer_unordered(4)
         .collect::<Vec<_>>()
         .await;
+    }
+
+    /// Hydrate one Continue Watching / History title by namespace: native
+    /// `al:` / `work:` ids from the works graph (AniList), TMDb ids from TMDb.
+    pub(crate) async fn hydrate_history_item(
+        &self,
+        media_id: &str,
+        kind: MediaKind,
+        tmdb_id: Option<u64>,
+    ) -> Option<MediaItem> {
+        if velvet_db::is_native_media_id(media_id) {
+            return anime::hydrate_native_media_item(self, media_id).await;
+        }
+        self.hydrate_media_item(media_id, kind, tmdb_id).await
     }
 
     /// Hydrate metadata and artwork for up to 48 of the most recently played
@@ -1037,7 +1075,7 @@ impl BrainState {
             return;
         };
         futures::stream::iter(candidates.into_iter().map(|(id, kind, tmdb_id)| async move {
-            let _ = self.hydrate_media_item(&id, kind, Some(tmdb_id)).await;
+            let _ = self.hydrate_history_item(&id, kind, tmdb_id).await;
         }))
         .buffer_unordered(4)
         .collect::<Vec<_>>()
@@ -1186,7 +1224,7 @@ impl BrainState {
         if velvet_artwork::validate_artwork_url(url).is_err() {
             return None;
         }
-        let sha = sha256_hex(url.as_bytes());
+        let sha = velvet_artwork::artwork_cache_key(variant, url);
         let path = velvet_artwork::artwork_cache_path(&self.config.data_dir, variant, &sha);
         // Memo check only (no stat): an unknown-but-present file just gets a
         // harmless pending entry the artwork route never needs.
@@ -2170,13 +2208,15 @@ impl BrainState {
                 return cached.map(Hydration::Ready);
             }
         }
-        let tmdb_id = tmdb_hint
-            .or_else(|| cached.as_ref().and_then(|c| c.ids.tmdb))
-            .or_else(|| {
-                media_id
-                    .split_once(':')
-                    .and_then(|(_, raw)| raw.parse::<u64>().ok())
-            });
+        // Native `al:` / `work:` ids are never TMDb ids: only a TMDb-namespaced
+        // media id (or an explicit hint) may reach TMDb.
+        let tmdb_id = if velvet_db::is_native_media_id(media_id) {
+            tmdb_hint
+        } else {
+            tmdb_hint
+                .or_else(|| cached.as_ref().and_then(|c| c.ids.tmdb))
+                .or_else(|| velvet_db::parse_tmdb_media_id(media_id))
+        };
         let Some(tmdb_id) = tmdb_id else {
             return cached.map(Hydration::Ready);
         };
@@ -3081,6 +3121,7 @@ mod tests {
             up_next: None,
             work_id: None,
             airing: None,
+            poster_has_title: true,
         }
     }
 

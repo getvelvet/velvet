@@ -11,7 +11,8 @@
 //!   without calling it.
 //! * **Validated pages.** `not-modified` must carry no items and no
 //!   continuation; `has-more` needs a cursor; items whose variant doesn't
-//!   match the op are dropped; every nested list and string is capped.
+//!   match the op are dropped (work pages may also carry credits for their
+//!   works); every nested list and string is capped.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -295,7 +296,16 @@ pub(crate) fn accept_page(
             (EvidenceOp::Lookup { .. } | EvidenceOp::Search { .. } | EvidenceOp::ReadLens { .. }, e2::Evidence::Work(w)) => {
                 work(w).map(|w| out.works.push(w)).is_some()
             }
-            (EvidenceOp::Credits { .. }, e2::Evidence::Credit(c)) => credit(c).map(|c| out.credits.push(c)).is_some(),
+            // Work pages may carry the credits of their own works (e.g. each
+            // AniList lens card's main animation studio), so a lens warm
+            // creates `produced_by` edges without a second call per work.
+            (
+                EvidenceOp::Credits { .. }
+                | EvidenceOp::Lookup { .. }
+                | EvidenceOp::Search { .. }
+                | EvidenceOp::ReadLens { .. },
+                e2::Evidence::Credit(c),
+            ) => credit(c).map(|c| out.credits.push(c)).is_some(),
             (EvidenceOp::Relations { .. }, e2::Evidence::Relation(r)) => {
                 relation(r).map(|r| out.relations.push(r)).is_some()
             }

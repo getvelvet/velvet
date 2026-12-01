@@ -143,7 +143,8 @@ impl HttpTransport for MockAnimeTransport {
                                 }
                             }
                         })
-                    } else if q.contains("studios(") {
+                    } else if q.contains("staff(") {
+                        // Credits query (lens/lookup pages also select `studios(isMain:true)`).
                         json!({
                             "data": {
                                 "Media": {
