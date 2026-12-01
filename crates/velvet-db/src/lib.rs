@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, anyhow};
@@ -12,6 +13,14 @@ use velvet_proto::{
     AdaptivePalette, CardStyle, DeviceProfile, ExternalIds, HistoryRemoveResponse,
     HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind, TrailerResponse,
     UpNextRef, WatchProgress,
+};
+
+mod works;
+
+pub use works::{
+    EpisodeHint, FranchiseSpine, LEGACY_NAMESPACE, MAX_SPINE_WORKS, MatchTier, NextUnit,
+    NextUnitPolicy, ReconcileReport, Resolution, ResolvedWork, ResumePoint, SpineEntry,
+    WorkSearchHit,
 };
 
 const CONTINUE_RAIL_LIMIT: usize = 24;
@@ -85,9 +94,15 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 
 /// Connection PRAGMAs: a bounded 8 MiB page cache (whole working set of a
 /// home library, without letting the cache grow unbounded), in-memory temp
-/// B-trees, and a busy timeout so a concurrent writer never surfaces as an
-/// immediate SQLITE_BUSY.
-const PRAGMAS: &[&str] = &["PRAGMA busy_timeout = 5000", "PRAGMA cache_size = -8192", "PRAGMA temp_store = MEMORY"];
+/// B-trees, a busy timeout so a concurrent writer never surfaces as an
+/// immediate SQLITE_BUSY, and foreign keys (work cascades; verified by
+/// `works::migrate`).
+const PRAGMAS: &[&str] = &[
+    "PRAGMA busy_timeout = 5000",
+    "PRAGMA cache_size = -8192",
+    "PRAGMA temp_store = MEMORY",
+    "PRAGMA foreign_keys = ON",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EnrolledRole {
@@ -125,6 +140,12 @@ struct DbCache {
     /// Per-title history removal tombstones (`canonical_history_key -> cleared_through`).
     /// Loaded once at open; maintained on remove, restore, and newer-play upserts.
     tombstones: RwLock<HashMap<String, DateTime<Utc>>>,
+    /// Legacy title key ↔ canonical work (Foundation 1), updated after COMMIT.
+    works: RwLock<works::WorkIndex>,
+    /// Set while a COMMIT is in flight until its cache publish ran. Still set
+    /// when the next holder takes the connection lock means the holder was
+    /// cancelled mid-commit: the caches are reloaded from disk.
+    publishing: AtomicBool,
 }
 
 fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -138,14 +159,24 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 impl DbCache {
     /// Mirror one row the database just inserted/updated.
     fn store_progress(&self, progress: &WatchProgress) {
+        self.store_progress_many(std::slice::from_ref(&progress));
+    }
+
+    /// Mirror rows in write order under one cache write lock.
+    fn store_progress_many(&self, written: &[&WatchProgress]) {
+        if written.is_empty() {
+            return;
+        }
         let mut map = write(&self.progress);
-        let rows = map.entry(progress.media_id.clone()).or_default();
-        match rows
-            .iter_mut()
-            .find(|r| r.season == progress.season && r.episode == progress.episode)
-        {
-            Some(row) => *row = progress.clone(),
-            None => rows.push(progress.clone()),
+        for progress in written {
+            let rows = map.entry(progress.media_id.clone()).or_default();
+            match rows
+                .iter_mut()
+                .find(|r| r.season == progress.season && r.episode == progress.episode)
+            {
+                Some(row) => *row = (*progress).clone(),
+                None => rows.push((*progress).clone()),
+            }
         }
     }
 
@@ -220,12 +251,85 @@ impl VelvetDb {
         };
         this.migrate().await?;
         this.load_caches().await?;
+        this.reconcile_works().await?;
         Ok(this)
+    }
+
+    /// Lock the shared connection, first undoing whatever a cancelled holder
+    /// left behind (a dropped request future can stop between any two
+    /// awaits): an open transaction is rolled back, and a COMMIT whose cache
+    /// publish never ran makes the caches reload from disk.
+    pub(crate) async fn lock_conn(&self) -> Result<tokio::sync::MutexGuard<'_, Connection>> {
+        let conn = self.conn.lock().await;
+        let dangling = !conn.is_autocommit().unwrap_or(true);
+        if dangling || self.cache.publishing.load(AtomicOrdering::Acquire) {
+            // On failure the marker (open transaction / publishing flag) stays,
+            // so the next caller retries the repair instead of using a
+            // connection that is mid-transaction or caches that are stale.
+            self.recover_cancelled_holder(&conn, dangling).await?;
+        }
+        Ok(conn)
+    }
+
+    async fn recover_cancelled_holder(&self, conn: &Connection, dangling: bool) -> Result<()> {
+        if dangling {
+            tracing::warn!("rolling back a transaction abandoned by a cancelled database call");
+            // Turso may already have rolled back its own dropped transaction
+            // guard on this call; only a still-open transaction is a fault.
+            if let Err(err) = conn.execute("ROLLBACK", ()).await
+                && !conn.is_autocommit().unwrap_or(false)
+            {
+                return Err(
+                    anyhow::Error::new(err).context("failed to roll back an abandoned transaction")
+                );
+            }
+        }
+        if self.cache.publishing.load(AtomicOrdering::Acquire) {
+            if !dangling {
+                // The COMMIT completed but its publish never ran.
+                tracing::warn!("reloading caches after a cancelled commit");
+                self.reload_caches_from(conn)
+                    .await
+                    .context("cache reload after a cancelled commit failed")?;
+            }
+            self.cache.publishing.store(false, AtomicOrdering::Release);
+        }
+        Ok(())
+    }
+
+    async fn reload_caches_from(&self, conn: &Connection) -> Result<()> {
+        self.load_caches_from(conn).await?;
+        *write(&self.cache.works) = works::load_index(conn).await?;
+        write(&self.cache.devices).clear();
+        self.cache.invalidate_rails();
+        Ok(())
+    }
+
+    /// COMMIT, then run `publish` (cache updates) with no await in between.
+    /// The `publishing` flag brackets the COMMIT so a cancellation inside it
+    /// is detected by the next [`Self::lock_conn`].
+    pub(crate) async fn commit_and_publish(
+        &self,
+        conn: &Connection,
+        context: &'static str,
+        publish: impl FnOnce(),
+    ) -> Result<()> {
+        self.cache.publishing.store(true, AtomicOrdering::Release);
+        let result = commit_or_rollback(conn, context).await;
+        if result.is_ok() {
+            publish();
+        }
+        self.cache.publishing.store(false, AtomicOrdering::Release);
+        result
     }
 
     /// Fill the progress + enrollment caches (one scan each at startup).
     async fn load_caches(&self) -> Result<()> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
+        self.load_caches_from(&conn).await
+    }
+
+    async fn load_caches_from(&self, conn: &Connection) -> Result<()> {
         let mut rows = conn
             .query(&format!("SELECT {PROGRESS_COLS} FROM watch_progress"), ())
             .await
@@ -291,7 +395,7 @@ impl VelvetDb {
     }
 
     async fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         conn
             .execute_batch(
                 r#"
@@ -421,22 +525,68 @@ impl VelvetDb {
             )
             .await?;
         }
+        works::migrate(&conn).await?;
         Ok(())
     }
 
     pub async fn upsert_watch_progress(&self, progress: &WatchProgress) -> Result<u64> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
+        self.upsert_watch_progress_locked(&conn, progress).await
+    }
+
+    /// Single legacy upsert on a locked connection, dual-written into the
+    /// Foundation 1 receipt projection in the same transaction. Proven no-ops
+    /// (per the authoritative progress cache) skip the transaction.
+    pub(crate) async fn upsert_watch_progress_locked(
+        &self,
+        conn: &Connection,
+        progress: &WatchProgress,
+    ) -> Result<u64> {
         let title_key = canonical_history_key(&progress.media_id);
         if let Some(&cleared_through) = read(&self.cache.tombstones).get(&title_key)
             && progress.last_played <= cleared_through
         {
             return Ok(0);
         }
-        let changed = upsert_watch_progress_conn(&conn, progress).await?;
-        if changed > 0 {
-            self.cache.store_progress(progress);
+        // Read-only fast path: the progress cache is authoritative, so a
+        // write it proves stale or identical touches neither store. Every
+        // mutation below runs inside the dual-write transaction.
+        if !works::predicts_change(&self.cache, progress) {
+            return Ok(0);
         }
-        Ok(changed)
+        conn.execute("BEGIN IMMEDIATE", ())
+            .await
+            .context("failed to begin watch progress transaction")?;
+        let mut bridge = works::LegacyBridge::new();
+        let result: Result<u64> = async {
+            let changed = upsert_watch_progress_conn(conn, progress).await?;
+            if changed > 0 {
+                bridge.note_written(progress);
+                bridge.flush(conn, &self.cache).await?;
+            }
+            Ok(changed)
+        }
+        .await;
+        match result {
+            Ok(changed) => {
+                self.commit_and_publish(
+                    conn,
+                    "failed to commit watch progress transaction",
+                    || {
+                        if changed > 0 {
+                            self.cache.store_progress(progress);
+                        }
+                        bridge.publish(&self.cache);
+                    },
+                )
+                .await?;
+                Ok(changed)
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
     }
 
     /// Atomically upsert a batch of watch progress entries inside a single
@@ -445,7 +595,7 @@ impl VelvetDb {
         if items.is_empty() {
             return Ok(0);
         }
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         let eligible: Vec<&WatchProgress> = {
             let map = read(&self.cache.tombstones);
             if map.is_empty() {
@@ -467,6 +617,7 @@ impl VelvetDb {
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin watch progress batch transaction")?;
+        let mut bridge = works::LegacyBridge::new();
         let result: Result<(u64, Vec<&WatchProgress>)> = async {
             let mut changed = 0u64;
             let mut written = Vec::new();
@@ -474,21 +625,27 @@ impl VelvetDb {
                 let n = upsert_watch_progress_conn(&conn, progress).await?;
                 if n > 0 {
                     written.push(progress);
+                    bridge.note_written(progress);
                 }
                 changed += n;
             }
+            bridge.flush(&conn, &self.cache).await?;
             Ok((changed, written))
         }
         .await;
         match result {
             Ok((changed, written)) => {
-                commit_or_rollback(&conn, "failed to commit watch progress batch transaction")
-                    .await?;
-                // Applied in batch order after commit: later rows for the
-                // same key win, exactly as the sequential UPDATEs did.
-                for progress in written {
-                    self.cache.store_progress(progress);
-                }
+                self.commit_and_publish(
+                    &conn,
+                    "failed to commit watch progress batch transaction",
+                    || {
+                        // Applied in batch order after commit: later rows for the
+                        // same key win, exactly as the sequential UPDATEs did.
+                        self.cache.store_progress_many(&written);
+                        bridge.publish(&self.cache);
+                    },
+                )
+                .await?;
                 Ok(changed)
             }
             Err(err) => {
@@ -589,9 +746,34 @@ impl VelvetDb {
 
     pub async fn upsert_catalog_item(&self, item: &MediaItem) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().await;
-        upsert_catalog_items_conn(&conn, std::slice::from_ref(item), &now).await?;
-        Ok(())
+        let conn = self.lock_conn().await?;
+        let items = std::slice::from_ref(item);
+        if !works::catalog_may_promote(&self.cache, items) {
+            upsert_catalog_items_conn(&conn, items, &now).await?;
+            return Ok(());
+        }
+        // A tv-domain legacy title: decide anime promotion from the merged
+        // item, atomically with the catalog write.
+        conn.execute("BEGIN IMMEDIATE", ())
+            .await
+            .context("failed to begin catalog upsert")?;
+        let result = async {
+            let merged = upsert_catalog_items_conn(&conn, items, &now).await?;
+            works::promote_catalog_domains(&conn, &self.cache, &merged).await
+        }
+        .await;
+        match result {
+            Ok(pending) => {
+                self.commit_and_publish(&conn, "failed to commit catalog upsert", || {
+                    pending.publish(&self.cache)
+                })
+                .await
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
     }
 
     /// Upsert a page of items under one lock and one transaction (feed pages
@@ -604,14 +786,22 @@ impl VelvetDb {
             return Ok(Vec::new());
         }
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin catalog upsert")?;
-        let result = upsert_catalog_items_conn(&conn, items, &now).await;
+        let result = async {
+            let merged = upsert_catalog_items_conn(&conn, items, &now).await?;
+            let pending = works::promote_catalog_domains(&conn, &self.cache, &merged).await?;
+            Ok::<_, anyhow::Error>((merged, pending))
+        }
+        .await;
         match result {
-            Ok(merged) => {
-                commit_or_rollback(&conn, "failed to commit catalog upsert").await?;
+            Ok((merged, pending)) => {
+                self.commit_and_publish(&conn, "failed to commit catalog upsert", || {
+                    pending.publish(&self.cache)
+                })
+                .await?;
                 Ok(merged)
             }
             Err(err) => {
@@ -622,7 +812,7 @@ impl VelvetDb {
     }
 
     pub async fn get_catalog_item(&self, id: &str) -> Result<Option<MediaItem>> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
                 "SELECT payload FROM catalog_items WHERE id = ?1",
@@ -646,7 +836,7 @@ impl VelvetDb {
         limit: usize,
     ) -> Result<Vec<MediaItem>> {
         let needle = format!("%{}%", query.to_lowercase());
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         let mut rows = if let Some(kind) = kind {
             conn
                 .query(
@@ -680,12 +870,14 @@ impl VelvetDb {
 
     pub async fn upsert_home_rail(&self, rail: &HomeRail, position: i64) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin home rail transaction")?;
+        let mut promoted = works::PendingIndex::default();
         let result: Result<()> = async {
             let merged_items = upsert_catalog_items_conn(&conn, &rail.items, &now).await?;
+            promoted = works::promote_catalog_domains(&conn, &self.cache, &merged_items).await?;
             let merged_rail = HomeRail {
                 items: merged_items,
                 ..rail.clone()
@@ -718,7 +910,12 @@ impl VelvetDb {
         }
         .await;
         let outcome = match result {
-            Ok(()) => commit_or_rollback(&conn, "failed to commit home rail transaction").await,
+            Ok(()) => {
+                self.commit_and_publish(&conn, "failed to commit home rail transaction", || {
+                    promoted.publish(&self.cache)
+                })
+                .await
+            }
             Err(err) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
                 Err(err)
@@ -735,12 +932,14 @@ impl VelvetDb {
         demo_rail_id: &str,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin warm rail transaction")?;
+        let mut promoted = works::PendingIndex::default();
         let result: Result<()> = async {
             let merged_items = upsert_catalog_items_conn(&conn, &rail.items, &now).await?;
+            promoted = works::promote_catalog_domains(&conn, &self.cache, &merged_items).await?;
             let merged_rail = HomeRail {
                 items: merged_items,
                 ..rail.clone()
@@ -781,7 +980,12 @@ impl VelvetDb {
         }
         .await;
         let outcome = match result {
-            Ok(()) => commit_or_rollback(&conn, "failed to commit warm rail transaction").await,
+            Ok(()) => {
+                self.commit_and_publish(&conn, "failed to commit warm rail transaction", || {
+                    promoted.publish(&self.cache)
+                })
+                .await
+            }
             Err(err) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
                 Err(err)
@@ -796,7 +1000,7 @@ impl VelvetDb {
         if let Some(count) = *read(&self.cache.rail_count) {
             return Ok(count);
         }
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         let mut rows = conn
             .query("SELECT COUNT(*) FROM catalog_rails", ())
             .await
@@ -815,7 +1019,7 @@ impl VelvetDb {
         if let Some(rails) = read(&self.cache.rails).clone() {
             return Ok(rails);
         }
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
                 "SELECT payload FROM catalog_rails ORDER BY position ASC, id ASC",
@@ -838,7 +1042,7 @@ impl VelvetDb {
     }
 
     pub async fn register_device(&self, profile: &DeviceProfile) -> Result<()> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         conn
             .execute(
                 r#"
@@ -868,7 +1072,7 @@ impl VelvetDb {
         if let Some(hit) = read(&self.cache.devices).get(device_id) {
             return Ok(hit.clone());
         }
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
                 "SELECT payload FROM devices WHERE device_id = ?1",
@@ -895,7 +1099,7 @@ impl VelvetDb {
     }
 
     pub async fn devices(&self) -> Result<Vec<DeviceProfile>> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         let mut rows = conn
             .query("SELECT payload FROM devices ORDER BY updated_at DESC", ())
             .await
@@ -909,7 +1113,7 @@ impl VelvetDb {
     }
 
     pub async fn cache_trailer(&self, cache_key: &str, response: &TrailerResponse) -> Result<()> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         conn
             .execute(
                 r#"
@@ -936,7 +1140,7 @@ impl VelvetDb {
         &self,
         cache_key: &str,
     ) -> Result<Option<(TrailerResponse, DateTime<Utc>)>> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
                 "SELECT payload, fetched_at FROM trailer_cache WHERE cache_key = ?1",
@@ -960,7 +1164,7 @@ impl VelvetDb {
         &self,
         key: &str,
     ) -> Result<Option<(String, DateTime<Utc>)>> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
                 "SELECT value, updated_at FROM brain_kv WHERE key = ?1",
@@ -991,7 +1195,7 @@ impl VelvetDb {
             EnrolledRole::Remote => ("remote", None),
             EnrolledRole::Tv(id) => ("tv", Some(id.clone())),
         };
-        let mut conn = self.conn.lock().await;
+        let mut conn = self.lock_conn().await?;
         let tx = conn.transaction().await?;
         let now = Utc::now().to_rfc3339();
         let inserted = tx
@@ -1038,7 +1242,7 @@ impl VelvetDb {
     }
 
     pub async fn kv_set(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         conn
             .execute(
                 r#"
@@ -1053,7 +1257,7 @@ impl VelvetDb {
     }
 
     pub async fn kv_get(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
                 "SELECT value FROM brain_kv WHERE key = ?1",
@@ -1068,7 +1272,7 @@ impl VelvetDb {
     }
 
     pub async fn kv_scan_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         let mut rows = if let Some(upper) = prefix_upper_bound(prefix) {
             conn.query(
                 "SELECT key, value FROM brain_kv WHERE key >= ?1 AND key < ?2",
@@ -1441,11 +1645,11 @@ impl VelvetDb {
     async fn snapshot_qualifying_history_groups(
         &self,
         filter_movies: Option<bool>,
-    ) -> Vec<(String, WatchProgress, bool)> {
+    ) -> Result<Vec<(String, WatchProgress, bool)>> {
         // Brief lock acquires happens-after ordering with any in-flight write
         // transaction before reading `cache.progress`.
         {
-            let _conn = self.conn.lock().await;
+            let _conn = self.lock_conn().await?;
         }
         let map = read(&self.cache.progress);
         let mut groups: HashMap<String, (Option<WatchProgress>, bool)> = HashMap::new();
@@ -1485,7 +1689,7 @@ impl VelvetDb {
                 .cmp(&a.1.last_played)
                 .then_with(|| a.0.cmp(&b.0))
         });
-        out
+        Ok(out)
     }
 
     async fn fetch_catalog_payloads_for_keys(
@@ -1513,7 +1717,7 @@ impl VelvetDb {
         if candidate_ids.is_empty() {
             return Ok(payloads);
         }
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         for chunk in candidate_ids.chunks(500) {
             let sql = format!(
                 "SELECT id, payload FROM catalog_items WHERE id {}",
@@ -1609,7 +1813,9 @@ impl VelvetDb {
             return Ok((Vec::new(), false));
         }
         let filter_movies = Some(section == "movies");
-        let groups = self.snapshot_qualifying_history_groups(filter_movies).await;
+        let groups = self
+            .snapshot_qualifying_history_groups(filter_movies)
+            .await?;
         if groups.is_empty() {
             return Ok((Vec::new(), false));
         }
@@ -1711,7 +1917,7 @@ impl VelvetDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let groups = self.snapshot_qualifying_history_groups(None).await;
+        let groups = self.snapshot_qualifying_history_groups(None).await?;
         if groups.is_empty() {
             return Ok(Vec::new());
         }
@@ -1766,7 +1972,7 @@ impl VelvetDb {
     /// `series:` / `anime:` aliases), record a 24h undo snapshot when rows existed,
     /// and write a per-title tombstone so stale heartbeats or imports cannot resurrect it.
     pub async fn remove_history(&self, media_id: &str) -> Result<HistoryRemoveResponse> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         let title_key = canonical_history_key(media_id);
         let aliases = progress_alias_ids(media_id);
 
@@ -1805,6 +2011,7 @@ impl VelvetDb {
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin history removal transaction")?;
+        let mut bridge = works::LegacyBridge::new();
         let result: Result<()> = async {
             let del_sql = format!(
                 "DELETE FROM watch_progress WHERE media_id {}",
@@ -1858,20 +2065,31 @@ impl VelvetDb {
             )
             .await
             .context("failed to upsert history tombstone")?;
+            // The receipt projection of this title goes with its rows; native
+            // receipts (other viewers, cuts, merged ranges) are untouched.
+            bridge.note_cleared(&title_key, &aliases, effective_cleared_through);
+            bridge.flush(&conn, &self.cache).await?;
             Ok(())
         }
         .await;
 
         match result {
             Ok(()) => {
-                commit_or_rollback(&conn, "failed to commit history removal transaction").await?;
-                {
-                    let mut map = write(&self.cache.progress);
-                    for alias in &aliases {
-                        map.remove(alias);
-                    }
-                }
-                write(&self.cache.tombstones).insert(title_key, effective_cleared_through);
+                self.commit_and_publish(
+                    &conn,
+                    "failed to commit history removal transaction",
+                    || {
+                        {
+                            let mut map = write(&self.cache.progress);
+                            for alias in &aliases {
+                                map.remove(alias);
+                            }
+                        }
+                        write(&self.cache.tombstones).insert(title_key, effective_cleared_through);
+                        bridge.publish(&self.cache);
+                    },
+                )
+                .await?;
                 Ok(HistoryRemoveResponse {
                     removal_id,
                     media_id: media_id.to_string(),
@@ -1901,7 +2119,7 @@ impl VelvetDb {
         &self,
         removal_id: &str,
     ) -> Result<Option<(HistoryRestoreResponse, bool)>> {
-        let conn = self.conn.lock().await;
+        let conn = self.lock_conn().await?;
         let now = Utc::now();
         let cutoff = now - chrono::Duration::hours(24);
         let mut query_rows = conn
@@ -2020,6 +2238,7 @@ impl VelvetDb {
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin history restore transaction")?;
+        let mut bridge = works::LegacyBridge::new();
         let result: Result<Vec<WatchProgress>> = async {
             conn.execute(
                 "DELETE FROM history_tombstones WHERE title_key = ?1",
@@ -2027,11 +2246,13 @@ impl VelvetDb {
             )
             .await
             .context("failed to delete history tombstone")?;
+            bridge.note_tombstone_lifted(&title_key);
             let mut written = Vec::with_capacity(rows.len());
             for progress in &rows {
                 let changed = upsert_watch_progress_conn(&conn, progress).await?;
                 if changed > 0 {
                     written.push(progress.clone());
+                    bridge.note_written(progress);
                 }
             }
             conn.execute(
@@ -2046,17 +2267,24 @@ impl VelvetDb {
             )
             .await
             .context("failed to prune expired history removals")?;
+            bridge.flush(&conn, &self.cache).await?;
             Ok(written)
         }
         .await;
 
         match result {
             Ok(written) => {
-                commit_or_rollback(&conn, "failed to commit history restore transaction").await?;
-                write(&self.cache.tombstones).remove(&title_key);
-                for progress in &written {
-                    self.cache.store_progress(progress);
-                }
+                self.commit_and_publish(
+                    &conn,
+                    "failed to commit history restore transaction",
+                    || {
+                        write(&self.cache.tombstones).remove(&title_key);
+                        let refs: Vec<&WatchProgress> = written.iter().collect();
+                        self.cache.store_progress_many(&refs);
+                        bridge.publish(&self.cache);
+                    },
+                )
+                .await?;
                 let latest_progress = latest_for_title();
                 Ok(Some((
                     HistoryRestoreResponse {
@@ -2159,72 +2387,52 @@ async fn run_pragma(conn: &Connection, pragma: &str) -> Result<()> {
     Ok(())
 }
 
+/// Insert or update one legacy row: a newer-or-equal `last_played` that
+/// changes anything wins. One cached statement; returns rows changed
+/// (0 when the stored row is newer or identical).
 async fn upsert_watch_progress_conn(conn: &Connection, progress: &WatchProgress) -> Result<u64> {
     let season = progress.season.map(i64::from).unwrap_or(-1);
     let episode = progress.episode.map(i64::from).unwrap_or(-1);
-    let kind = progress.kind.as_str().to_string();
-    let last_played = progress.last_played.to_rfc3339();
-    let inserted = conn
-        .execute(
-            r#"
-            INSERT OR IGNORE INTO watch_progress (
-                media_id, kind, title, season, episode, position_secs, duration_secs,
-                percent, watched, last_played
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-            "#,
-            (
-                progress.media_id.clone(),
-                kind.clone(),
-                progress.title.clone(),
-                season,
-                episode,
-                progress.position_secs,
-                progress.duration_secs,
-                f64::from(progress.percent),
-                if progress.watched { 1i64 } else { 0i64 },
-                last_played.clone(),
-            ),
-        )
-        .await
-        .context("failed to insert watch progress")?;
-    if inserted != 0 {
-        return Ok(inserted);
-    }
-
-    let updated = conn
-        .execute(
-            r#"
-            UPDATE watch_progress SET
-                kind = ?2,
-                title = ?3,
-                position_secs = ?6,
-                duration_secs = ?7,
-                percent = ?8,
-                watched = ?9,
-                last_played = ?10
-            WHERE media_id = ?1 AND season = ?4 AND episode = ?5
-              AND last_played <= ?10
-              AND (
-                kind != ?2 OR title != ?3 OR position_secs != ?6 OR
-                duration_secs IS NOT ?7 OR percent != ?8 OR watched != ?9 OR last_played != ?10
-              )
-            "#,
-            (
-                progress.media_id.clone(),
-                kind,
-                progress.title.clone(),
-                season,
-                episode,
-                progress.position_secs,
-                progress.duration_secs,
-                f64::from(progress.percent),
-                if progress.watched { 1i64 } else { 0i64 },
-                last_played,
-            ),
-        )
-        .await
-        .context("failed to update watch progress")?;
-    Ok(updated)
+    conn.prepare_cached(
+        r#"
+        INSERT INTO watch_progress (
+            media_id, kind, title, season, episode, position_secs, duration_secs,
+            percent, watched, last_played
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ON CONFLICT (media_id, season, episode) DO UPDATE SET
+            kind = excluded.kind,
+            title = excluded.title,
+            position_secs = excluded.position_secs,
+            duration_secs = excluded.duration_secs,
+            percent = excluded.percent,
+            watched = excluded.watched,
+            last_played = excluded.last_played
+        WHERE watch_progress.last_played <= excluded.last_played
+          AND (
+            watch_progress.kind != excluded.kind OR watch_progress.title != excluded.title OR
+            watch_progress.position_secs != excluded.position_secs OR
+            watch_progress.duration_secs IS NOT excluded.duration_secs OR
+            watch_progress.percent != excluded.percent OR watch_progress.watched != excluded.watched OR
+            watch_progress.last_played != excluded.last_played
+          )
+        "#,
+    )
+    .await
+    .context("failed to prepare watch progress upsert")?
+    .execute((
+        progress.media_id.clone(),
+        progress.kind.as_str().to_string(),
+        progress.title.clone(),
+        season,
+        episode,
+        progress.position_secs,
+        progress.duration_secs,
+        f64::from(progress.percent),
+        if progress.watched { 1i64 } else { 0i64 },
+        progress.last_played.to_rfc3339(),
+    ))
+    .await
+    .context("failed to upsert watch progress")
 }
 
 fn raw_row_to_progress(row: &turso::Row) -> Result<WatchProgress> {
