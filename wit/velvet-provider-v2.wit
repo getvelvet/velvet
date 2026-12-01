@@ -274,12 +274,13 @@ interface evidence-provider {
         cast,
     }
 
-    /// A work named by ids, narrowed by kind and span when one external id
-    /// covers several works (one TMDb show -> several anime cours).
+    /// A work named by ONE primary alias (namespace, kind, id and the exact
+    /// span it covers, e.g. TMDb tv 1429 season 1 episodes 25..=47), plus
+    /// corroborating ids that must not name a different work.
     record work-ref {
-        ids: external-ids,
+        primary: alias-assertion,
+        corroborating: external-ids,
         kind: option<entity-kind>,
-        span: option<alias-span>,
     }
 
     record credit-assertion {
@@ -317,6 +318,8 @@ interface evidence-provider {
 
     record change-assertion {
         ids: external-ids,
+        /// Movie and TV ids collide in some namespaces (TMDb, Trakt).
+        kind: option<media-kind>,
         /// Unix seconds.
         changed-at: u64,
     }
@@ -364,8 +367,8 @@ interface evidence-provider {
     /// A provider-side named list: `trending`, `popular`, `seasonal:2026:fall`, ...
     /// (`[a-z0-9:_-]{1,64}`, validated by the host).
     read-lens: func(lens: string, page: page-request) -> result<page-result, provider-error>;
-    credits: func(ids: external-ids, page: page-request) -> result<page-result, provider-error>;
-    relations: func(ids: external-ids, page: page-request) -> result<page-result, provider-error>;
+    credits: func(ids: external-ids, kind: option<media-kind>, page: page-request) -> result<page-result, provider-error>;
+    relations: func(ids: external-ids, kind: option<media-kind>, page: page-request) -> result<page-result, provider-error>;
     changes: func(since-epoch: u64, page: page-request) -> result<page-result, provider-error>;
 }
 
@@ -419,7 +422,8 @@ interface scraper-provider {
         /// and `tvdb` keys mean.
         episode: option<episode-ref>,
         /// Work-relative episode (a cour's own numbering): what `anilist`,
-        /// `mal`, `kitsu` and `anidb` keys mean.
+        /// `mal`, `kitsu` and `anidb` keys mean. The host only sends anime
+        /// keys whose own numbering is this one.
         relative-episode: option<u32>,
         /// Franchise-absolute episode number (anime batch packs).
         absolute-episode: option<u32>,

@@ -1,6 +1,6 @@
 # Foundation 3B: WIT v2, addon `idPrefixes`, and Declarative Lenses
 
-Status: **design, revision 3.** Revision 2 answered the Coding Triad's first design review (GPT-6.2 Sol: REJECT, 13 P0s; Gemini 4 Neon: APPROVE-WITH-CHANGES, 7 P0 / 7 P1). Revision 3 folds in the second round (Sol: REJECT on refinements; Neon: APPROVE-WITH-CHANGES, "no further full round once the surgical fixes land"). Where the reviewers disagreed, the stricter answer won, and the reason is given inline. The two finding maps at the end trace every finding to its resolution. Sign-offs and measurements are appended once the work is implemented.
+Status: **design, revision 4.** Revision 4 folds in the third round (Sol: REJECT on a short list of precise blockers; Neon: APPROVE-WITH-CHANGES, "implementation can proceed without another full design round"); its amendments supersede everything above them. Revision 2 answered the Coding Triad's first design review (GPT-6.2 Sol: REJECT, 13 P0s; Gemini 4 Neon: APPROVE-WITH-CHANGES, 7 P0 / 7 P1). Revision 3 folds in the second round (Sol: REJECT on refinements; Neon: APPROVE-WITH-CHANGES, "no further full round once the surgical fixes land"). Where the reviewers disagreed, the stricter answer won, and the reason is given inline. The two finding maps at the end trace every finding to its resolution. Sign-offs and measurements are appended once the work is implemented.
 
 Foundation 3B adds three things without breaking anything that ships today:
 
@@ -582,6 +582,70 @@ These supersede earlier text where they conflict.
 | Neon R2 P1-3: subtitle-only addons, 404 vs 502, cache invalidation | Rev. 3, Part B |
 | Neon R2 P1-4: coordinates, movie kind, type pairs | Rev. 3, Part B |
 | Neon R2 P2-1 / P2-3 / P2-4: slug regex, DISTINCT, partial predicates, refund caps, page validation | Rev. 3, Part C; A3; A7 |
+
+## Revision 4 amendments (design re-check round 3)
+
+These supersede every earlier statement they touch.
+
+**Part A.**
+- **Real-Debrid exact identity.** RD's `id − 1` torrent order stays a **heuristic** for scraper `fileIdx` hints only.
+  - **What RD reports:** `file-idx = none` in `inventory-file` and `selected-file`. `provider-file-id` is the RD file id.
+  - **Exact selection:** an exact selector with a `file-idx` returns `unsupported` on RD. Exact selection goes by `provider-file-id` (from `inspect`), optionally cross-checked by `byte-length`.
+- **Account-ref fast path.** It's taken only when the referenced torrent's hash is the requested one, it has **exactly one** selected file, that file is the chosen one, and there's exactly one link. Otherwise the add flow runs.
+- **Legacy loading.** v1-only components keep the historical export choice (catalog, then scraper, then debrid) when they export several interfaces. The exact-one rule applies to v2 and mixed components, and a v1 fixture pins it.
+- **Echo guarantee at the HTTP boundary.** Every secret a v2 injection places, auxiliary ones included (Trakt's OAuth bearer), must be at least 8 bytes of RFC 3986 unreserved characters. No percent, form, or JSON encoding changes such a value, so the raw-spelling scrubber covers every encoded echo. Other credentials are refused for v2.
+- **Per-attempt `Retry-After`.** There's no provider-wide hint.
+  - **Oracle paths** carry the typed delay in each outcome.
+  - **The play path** carries it in the legacy text (`… retry after N s`), and `velvet_plugins::retry_after_from_message` reads it back for that attempt's penalty. That's the one-line `http.rs` change, besides the allowance constant.
+- **ETag handles** bind to the page they validate (that page's cursor handle) and the effective page size, as well as everything A7 binds.
+- **Account fencing:**
+  - an invalidation records its time, and a staging page observed before it can't republish that hash;
+  - the snapshot is not served once its last completed sweep is older than 30 min;
+  - a fresh `unknown` tombstone in `debrid_cache_state` (what `invalidate_ready` writes after a failed play) newer than a snapshot entry suppresses and evicts that positive, so failed plays evict through Foundation 2's existing write, with no new `http.rs` hook;
+  - snapshots are in memory and generation-bound, so nothing account-dependent is persisted across credential rotation.
+- **Per-key coordinates.** `ScrapeTarget.anime` carries only aliases whose own numbering **is** the work-relative numbering: an un-spanned alias, or a span whose `ep_start` equals its `work_ep_start` and whose season is unset or 1.
+  - **Shifted aliases** are left out of v2 queries and addon targets (a deliberate, documented loss: the IMDb or TMDb coordinates still scrape).
+  - **The un-spanned fallback** to the request episode applies only to season unset or 1.
+- **WIT changes.** `credits`, `relations`, and `change-assertion` carry `kind: option<media-kind>`, because TMDb and Trakt movie and TV ids collide. `work-ref` = `{ primary: alias-assertion (namespace, kind, id, exact span), corroborating: external-ids, kind }`.
+
+**Part C.**
+- **Import identity** never goes through `resolve_work`, which is a playback resolver that can fold cours into whole series. Every asserted id (`ids` fields, `aliases`, a `work-ref`'s primary alias) is looked up **exactly**: `(namespace, entity_kind, external_id, normalized span_json)` on confirmed aliases through `idx_entity_aliases_identity`.
+  - A spanned id matches only the same span.
+  - An un-spanned id matches only `span IS NULL`.
+  - The resolved set of works decides: 0 → create (a work) or skip (a credit or relation); 1 → update or attach; 2 or more → skip and count as ambiguous.
+  - A `work-ref` whose corroborating ids resolve to a different work is skipped as conflicting.
+- **Atomic per assertion.** Each work assertion is one cancellation-safe transaction covering work, aliases, titles, tags, and schedule. Each credit or relation assertion is one transaction. Small additive `pub(crate)` helpers appended to Foundation 1's `impl VelvetDb` reuse its connection recovery and post-commit cache publication.
+- **One driver budget.**
+  - **Shared cap.** Driver probes share **one cumulative raw-hit budget of 1,000 rows** across all branches (16 tags count against the same 1,000).
+  - **Overflow.** An overflow sentinel row rejects the driver; it's never truncated. The executor moves to the next driver, or walks.
+  - **Consistency.** Membership, ordering, and the count come from that one bounded set, read under one connection lock. The brain's single connection mutex makes that a consistent snapshot.
+- **Bounded hydration.**
+  - **Aliases:** at most 8 raw alias rows per work through `idx_entity_aliases_work`; overflow suppresses `media_id`.
+  - **Tags:** a new `idx_work_tags_work_rank (work_id, is_spoiler, rank DESC, tag_slug)` makes top-5 tag hydration a 5-row seek per work.
+- **Cursor order of operations:**
+  1. Authenticate the cursor first.
+  2. Substitute its frozen season defaults only where the request omits them, and its frozen effective sort only when the requested sort is `relevance`.
+  3. Hash **both** the requested and the effective sort, plus the explicit or frozen defaults, into `fp`.
+- **Count semantics.** `total_estimate` is exact for the current request's snapshot. The graph can change between pages.
+
+## Finding map (design review round 3)
+
+| Finding | Resolution |
+| :--- | :--- |
+| Sol R3 P0 exact RD playback | Rev. 4 A (RD `file-idx = none`, exact by provider id, verified single-link fast path) |
+| Sol R3 P0 atomic import / Neon R3 P0-1 identity collapse | Rev. 4 C (exact-span lookup, 0/1/2+ rule, one transaction per assertion) |
+| Sol R3 P0 bounded driver results / Neon R3 P2-3 overflow | Rev. 4 C (shared 1,000-row budget, overflow sentinel, one snapshot, bounded alias hydration) |
+| Sol R3 P0 `work-ref` span ownership | Rev. 4 A (WIT `work-ref.primary`) + C |
+| Sol R3 P0 legacy multi-export loading | Rev. 4 A |
+| Sol R3 P0 v2 echo guarantee | Rev. 4 A (unreserved-charset rule for every injected secret) |
+| Sol R3 P1 ETag binding | Rev. 4 A |
+| Sol R3 P1 per-attempt `Retry-After` / Neon R3 P2-3 stale hint | Rev. 4 A |
+| Sol R3 P1 account fencing / Neon R3 P2-3 eviction wiring | Rev. 4 A (invalidation times, max served age, tombstone-driven eviction) |
+| Sol R3 P1 per-key coordinates / Neon R3 P1-1 | Rev. 4 A (identity-offset aliases only; season guard) |
+| Sol R3 P2 count semantics | Rev. 4 C |
+| Neon R3 P1-2 `kind` on credits, relations, changes | Rev. 4 A (WIT) |
+| Neon R3 P2-1 cursor `fp` order | Rev. 4 C |
+| Neon R3 P2-2 tag hydration index | Rev. 4 C |
 
 ## Triad sign-offs and measurements
 
