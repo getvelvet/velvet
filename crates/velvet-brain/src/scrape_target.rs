@@ -55,8 +55,14 @@ pub(crate) async fn anime_coordinates(
     if episode.is_some() && relative_episode.is_none() {
         return AnimeCoordinates::default();
     }
-    let aliases = match db.get_aliases_for_work(resolved.work_id).await {
-        Ok(aliases) => aliases,
+    // A capped index seek: a work holding more aliases than a scrape may
+    // read gets no anime ids (they can't be told apart from noise).
+    let aliases = match db.scrape_aliases_for_work(resolved.work_id).await {
+        Ok(Some(aliases)) => aliases,
+        Ok(None) => {
+            tracing::debug!(work_id = resolved.work_id, "too many aliases to choose scrape ids from");
+            return AnimeCoordinates::default();
+        }
         Err(err) => {
             tracing::debug!(tmdb, error = %err, "alias lookup for scrape ids failed");
             return AnimeCoordinates::default();

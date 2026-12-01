@@ -80,9 +80,16 @@ pub struct Tick {
 }
 
 impl AccountSnapshots {
+    /// Run `f` on `provider`'s snapshot for `generation`. A newer generation
+    /// resets it; a caller holding an older generation gets an empty
+    /// throwaway, so a stale reader can never wind a newer snapshot back.
     fn with<T>(&self, provider: &str, generation: u64, f: impl FnOnce(&mut Snapshot) -> T) -> T {
         let mut all = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let snap = all.entry(provider.to_string()).or_default();
+        if generation < snap.generation {
+            let mut stale = Snapshot { generation, ..Snapshot::default() };
+            return f(&mut stale);
+        }
         if snap.generation != generation {
             snap.reset(generation);
         }
@@ -98,11 +105,12 @@ impl AccountSnapshots {
         })
     }
 
-    /// A play of `hash` failed: stop serving it, and keep any page observed
-    /// before now from bringing it back.
-    pub fn invalidate(&self, provider: &str, hash: &str, now: DateTime<Utc>) {
+    /// A play of `hash` under `generation` failed: stop serving it, and keep
+    /// any page observed before now from bringing it back. A failure under
+    /// older credentials leaves a newer account's snapshot alone.
+    pub fn invalidate(&self, provider: &str, hash: &str, generation: u64, now: DateTime<Utc>) {
         let mut all = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(snap) = all.get_mut(provider) {
+        if let Some(snap) = all.get_mut(provider).filter(|snap| snap.generation == generation) {
             snap.live.remove(hash);
             snap.staging.remove(hash);
             if snap.fences.len() >= MAX_FENCES {
@@ -220,7 +228,7 @@ pub async fn refresh(
                 break;
             }
         };
-        let outcome = plugins.debrid_account_hashes(&provider, cursor.as_deref()).await;
+        let outcome = plugins.debrid_account_hashes(&provider, cursor.as_deref(), Some(generation)).await;
         permit.settle(outcome.meter.requests as f64);
         if outcome.generation != generation {
             // Read with rotated credentials: it describes another account.
@@ -290,13 +298,31 @@ mod tests {
     }
 
     #[test]
+    fn stale_generations_never_wind_a_snapshot_back() {
+        let snaps = AccountSnapshots::default();
+        let t0 = Utc::now();
+        let tick = snaps.claim("rd", 2, t0).unwrap();
+        snaps.publish("rd", 2, tick.sweep_started, &page(&[(A, CacheAnswer::Ready)], false), t0);
+        snaps.release("rd", 2, false, t0);
+        // A reader, a sweep and a failed play still holding generation 1.
+        assert_eq!(snaps.ready_since("rd", A, 1, t0), None);
+        assert!(snaps.claim("rd", 1, t0).is_some_and(|stale| {
+            !snaps.publish("rd", 1, stale.sweep_started, &page(&[(B, CacheAnswer::Ready)], false), t0)
+        }));
+        snaps.invalidate("rd", A, 1, t0);
+        // Generation 2 is untouched.
+        assert!(snaps.ready_since("rd", A, 2, t0).is_some());
+        assert_eq!(snaps.ready_since("rd", B, 2, t0), None);
+    }
+
+    #[test]
     fn invalidations_and_rotations_fence_out_stale_positives() {
         let snaps = AccountSnapshots::default();
         let t0 = Utc::now();
         let tick = snaps.claim("rd", 1, t0).unwrap();
         // A play fails while the sweep is in flight: the sweep cannot
         // republish the hash.
-        snaps.invalidate("rd", A, t0 + chrono::Duration::seconds(1));
+        snaps.invalidate("rd", A, 1, t0 + chrono::Duration::seconds(1));
         snaps.publish("rd", 1, tick.sweep_started, &page(&[(A, CacheAnswer::Ready)], false), t0);
         snaps.release("rd", 1, false, t0);
         assert_eq!(snaps.ready_since("rd", A, 1, t0), None);

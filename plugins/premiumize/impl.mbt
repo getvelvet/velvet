@@ -97,7 +97,8 @@ pub fn check_cache(info_hashes : Array[String]) -> Result[Array[CacheState], Deb
         } else {
           match classify(r.status, r.body) {
             AuthFailed => return Err(AuthFailed)
-            RateLimited(s) => return Err(RateLimited(s))
+            // Answers already read are kept; the host sees the 429 itself.
+            RateLimited(s) => if start == 0 { return Err(RateLimited(s)) } else { break }
             _ => ()
           }
         }

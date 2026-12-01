@@ -797,13 +797,14 @@ async fn resolve_debrid_budgeted(
                 continue;
             }
         };
-        let (result, meter) = state
+        let metered = state
             .plugins
             .resolve_debrid_metered(Some(provider), info_hash, file_idx, season, episode)
             .await;
         // Unused prepaid requests (an account-ref fast path, an early
         // failure) go back to this provider's bucket.
-        permit.settle(meter.requests as f64);
+        permit.settle(metered.meter.requests as f64);
+        let (result, generation) = (metered.result, metered.generation);
         // Each provider's own answer updates its own cache truth, inside the
         // flight: a success proves `ready`, a definitive miss clears it.
         match result {
@@ -823,7 +824,7 @@ async fn resolve_debrid_budgeted(
                     state.preflight.budget.penalize(provider, cooldown);
                 }
                 if is_definitive_miss(provider, &message) {
-                    forget_failed_play(state, provider, info_hash);
+                    forget_failed_play(state, provider, info_hash, generation);
                     let db = state.db.clone();
                     let (provider, hash) = (provider.clone(), info_hash.to_string());
                     tokio::spawn(async move {
@@ -837,14 +838,15 @@ async fn resolve_debrid_budgeted(
     Err(errors.join("; "))
 }
 
-/// A definitive miss through `provider`, settled at once rather than after a
-/// DB write: the account snapshot stops serving the hash (and fences any
-/// sweep page read before now from bringing it back), and the plugin host
-/// forgets its account ref. The `debrid_cache_state` tombstone follows.
-fn forget_failed_play(state: &BrainState, provider: &str, info_hash: &str) {
+/// A definitive miss through `provider` under credential `generation`,
+/// settled at once rather than after a DB write: the account snapshot stops
+/// serving the hash (and fences any sweep page read before now from bringing
+/// it back), and the plugin host forgets its account ref, both only for that
+/// generation. The `debrid_cache_state` tombstone follows.
+fn forget_failed_play(state: &BrainState, provider: &str, info_hash: &str, generation: u64) {
     if let Some(hash) = velvet_plugins::canonical_info_hash(info_hash) {
-        state.preflight.accounts.invalidate(provider, &hash, chrono::Utc::now());
-        state.plugins.forget_account_ref(provider, &hash);
+        state.preflight.accounts.invalidate(provider, &hash, generation, chrono::Utc::now());
+        state.plugins.forget_account_ref(provider, &hash, generation);
     }
 }
 
@@ -2244,7 +2246,10 @@ mod tests {
         let late = accounts.claim("realdebrid", generation, t0 + chrono::Duration::minutes(11));
 
         // An uppercase spelling of the same hash: canonicalized before eviction.
-        forget_failed_play(&state, "realdebrid", &hash.to_uppercase());
+        // A late failure under older credentials evicts nothing.
+        forget_failed_play(&state, "realdebrid", &hash, generation.wrapping_sub(1));
+        assert!(accounts.ready_since("realdebrid", &hash, generation, chrono::Utc::now()).is_some());
+        forget_failed_play(&state, "realdebrid", &hash.to_uppercase(), generation);
         assert_eq!(accounts.ready_since("realdebrid", &hash, generation, chrono::Utc::now()), None);
         assert!(late.is_some(), "the snapshot is due a refresh sweep");
         if let Some(late) = late {

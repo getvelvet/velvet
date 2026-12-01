@@ -218,3 +218,136 @@ async fn kitsu_addon_serves_subtitles_and_streams_for_a_title_without_imdb() {
     server.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Holds the first `/held.srt` download until released, then answers with a
+/// cue that echoes `OLD_KEY`.
+#[derive(Clone)]
+struct HeldTransport {
+    log: Arc<Mutex<Vec<String>>>,
+    gate: Arc<tokio::sync::Notify>,
+    held: Arc<std::sync::atomic::AtomicBool>,
+}
+
+const OLD_KEY: &str = "rd-OLD-key-0123456789";
+
+impl HttpTransport for HeldTransport {
+    fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let host = req.url.host_str().unwrap_or_default().to_string();
+        let path = req.url.path().to_string();
+        self.log.lock().unwrap().push(format!("{host}{path}"));
+        let (gate, held) = (self.gate.clone(), self.held.clone());
+        Box::pin(async move {
+            let json = |value: serde_json::Value| (200, serde_json::to_vec(&value).unwrap());
+            let (status, body) = match (host.as_str(), path.as_str()) {
+                ("anime.example.com", p) if p.ends_with("/manifest.json") => json(json!({
+                    "id": "anime", "version": "1.0.0", "resources": ["subtitles"], "types": ["series"], "idPrefixes": ["kitsu"]
+                })),
+                ("anime.example.com", p) if p.ends_with("/subtitles/series/kitsu:8671:6.json") => json(json!({"subtitles": [
+                    {"id": "en", "lang": "eng", "url": "https://cdn.example-subs.com/held.srt"}
+                ]})),
+                ("cdn.example-subs.com", "/held.srt") => {
+                    if !held.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        gate.notified().await;
+                    }
+                    (200, format!("1\r\n00:00:01,000 --> 00:00:02,000\r\nkey {OLD_KEY}\r\n").into_bytes())
+                }
+                _ => (404, b"{}".to_vec()),
+            };
+            Ok(OutboundResponse { status, headers: Vec::new(), body })
+        })
+    }
+}
+
+/// A credential rotation while a subtitle downloads cannot let the response
+/// echo a secret that was configured when the request went out: the file is
+/// checked against the secrets in force at request time as well as now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_mid_download_still_refuses_an_echo_of_the_old_secret() {
+    let root = std::env::temp_dir().join(format!("velvet-addon-subs-rotate-{}", uuid::Uuid::new_v4()));
+    let plugins_dir = root.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    let config = BrainConfig {
+        data_dir: root.join("data"),
+        plugins_dir,
+        secrets_path: root.join("secrets.toml"),
+        enable_mdns: Some(false),
+        require_auth: false,
+        ..Default::default()
+    };
+    let addon = AddonSecret {
+        url: format!("https://anime.example.com/stremio/{ADDON_SECRET}/manifest.json"),
+        name: Some("Anime Addon".into()),
+        ..Default::default()
+    };
+    let secrets = SecretConfig {
+        addons: [("anime".to_string(), addon)].into_iter().collect(),
+        realdebrid_api_key: Some(OLD_KEY.into()),
+        ..Default::default()
+    };
+    let transport = HeldTransport { log: Arc::default(), gate: Arc::default(), held: Arc::default() };
+    let state = Arc::new(
+        BrainState::new_with_plugin_transport(config.clone(), secrets.clone(), Arc::new(transport.clone()))
+            .await
+            .unwrap(),
+    );
+    let cour = state.db.create_work(&WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Cour 2")).await.unwrap();
+    let mut tmdb = EntityAlias::new("tmdb", "tv", "1429", cour);
+    tmdb.span = Some(AliasSpan { season: Some(1), ep_start: Some(25), ep_end: Some(47), work_ep_start: None });
+    state.db.upsert_alias(&tmdb).await.unwrap();
+    state.db.upsert_alias(&EntityAlias::new("kitsu", "anime", "8671", cour)).await.unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_state = state.clone();
+    let server = tokio::spawn(async move {
+        let _ = velvet_brain::http::serve(listener, server_state).await;
+    });
+    let client = reqwest::Client::new();
+    let search = SubtitleSearchRequest {
+        kind: MediaKind::Anime,
+        imdb_id: None,
+        tmdb_id: Some(1429),
+        season: Some(1),
+        episode: Some(30),
+        languages: vec!["en".into()],
+        filename: None,
+        info_hash: None,
+        file_idx: None,
+    };
+    let found: SubtitleSearchResponse = client
+        .post(format!("{base}/api/v1/subtitles/search"))
+        .json(&search)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(found.subtitles.len(), 1, "{:#?}", found.subtitles);
+    let url = format!("{base}{}", found.subtitles[0].url);
+    let download = tokio::spawn({
+        let client = client.clone();
+        async move { client.get(url).send().await.unwrap() }
+    });
+    // The download is in flight: rotate the debrid key (the addon stays).
+    for _ in 0..200 {
+        if transport.log.lock().unwrap().iter().any(|p| p.ends_with("/held.srt")) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let rotated = SecretConfig { realdebrid_api_key: Some("rd-NEW-key-9876543210".into()), ..secrets };
+    velvet_brain::config::write_secrets_atomic(&config.secrets_path, &rotated).unwrap();
+    state.reload_secrets_from_disk().unwrap();
+    transport.gate.notify_one();
+    let resp = download.await.unwrap();
+    assert_eq!(resp.status(), 502, "the retired key was configured when the request went out");
+    let body = resp.text().await.unwrap();
+    assert!(!body.contains(OLD_KEY), "{body}");
+    assert_no_addon_url("refused body", &body);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}

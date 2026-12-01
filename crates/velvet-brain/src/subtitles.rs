@@ -114,6 +114,9 @@ struct CachedFile {
     /// Set for addon subtitles: the cached bytes are only served while the
     /// ticket still resolves (its addon unchanged).
     addon_ticket: Option<String>,
+    /// The credential generation the bytes were last checked for secrets
+    /// under (addon subtitles only).
+    checked_generation: u64,
 }
 
 /// External subtitle search + UTF-8 normalizing proxy for the Velvet Brain.
@@ -375,7 +378,8 @@ impl SubtitleService {
                     self.file_cache.lock().unwrap().remove(&key);
                     return Ok(None);
                 }
-                _ => return Ok(Some((cached.mime_type, cached.bytes))),
+                Some(_) => return self.serve_cached_addon_file(&key, cached),
+                None => return Ok(Some((cached.mime_type, cached.bytes))),
             }
         }
 
@@ -422,6 +426,7 @@ impl SubtitleService {
                     mime_type: registered.mime_type.clone(),
                     bytes: normalized.clone(),
                     addon_ticket: None,
+                    checked_generation: 0,
                 },
             );
         }
@@ -439,18 +444,24 @@ impl SubtitleService {
         let Some(source) = self.addons.get() else {
             return Ok(None);
         };
-        let raw = match source.fetch(&addon.ticket).await {
-            Ok(Some(raw)) => raw,
+        let fetched = match source.fetch(&addon.ticket).await {
+            Ok(Some(fetched)) => fetched,
             Ok(None) => return Ok(None),
             // Fixed text: never the addon URL or an upstream body.
             Err(err) => return Err(anyhow!("addon subtitle download failed: {err}")),
         };
-        let normalized = normalize_subtitle_bytes_for_format(&raw, addon.mime_type)?;
+        let normalized = normalize_subtitle_bytes_for_format(&fetched.bytes, addon.mime_type)?;
         // Checked on the decoded bytes (a gzip or UTF-16 body hides nothing)
-        // before anything is cached or served.
-        if source.reveals_secret(&normalized) {
+        // before anything is cached or served, against the secrets in force
+        // when the request went out and the current ones.
+        let checked_generation = source.generation();
+        if source.fetched_reveals_secret(&fetched, &normalized) {
             tracing::warn!("addon subtitle refused: its content echoes a configured secret");
             return Err(anyhow!("addon subtitle refused: content echoes a configured secret"));
+        }
+        // The addon may have changed while the download ran.
+        if !source.is_live(&addon.ticket) {
+            return Ok(None);
         }
         {
             let mut cache = self.file_cache.lock().unwrap();
@@ -463,10 +474,33 @@ impl SubtitleService {
                     mime_type: addon.mime_type.to_string(),
                     bytes: normalized.clone(),
                     addon_ticket: Some(addon.ticket),
+                    checked_generation,
                 },
             );
         }
         Ok(Some((addon.mime_type.to_string(), normalized)))
+    }
+
+    /// A cached addon subtitle (its ticket still live). Bytes checked under
+    /// older credentials are checked again first: a file that reveals a
+    /// secret configured since is dropped, never served.
+    fn serve_cached_addon_file(&self, key: &str, mut cached: CachedFile) -> Result<Option<(String, Vec<u8>)>> {
+        let Some(source) = self.addons.get() else {
+            return Ok(None);
+        };
+        let generation = source.generation();
+        if cached.checked_generation != generation {
+            if source.reveals_secret(&cached.bytes) {
+                self.file_cache.lock().unwrap().remove(key);
+                tracing::warn!("cached addon subtitle refused: its content echoes a configured secret");
+                return Err(anyhow!("addon subtitle refused: content echoes a configured secret"));
+            }
+            cached.checked_generation = generation;
+            if let Some(entry) = self.file_cache.lock().unwrap().get_mut(key) {
+                entry.checked_generation = generation;
+            }
+        }
+        Ok(Some((cached.mime_type, cached.bytes)))
     }
 
     /// Search the custom Stremio addons that offer subtitles for `target`

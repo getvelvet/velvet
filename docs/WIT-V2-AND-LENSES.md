@@ -748,18 +748,51 @@ The implementation review (Sol and Neon, both REJECT at `886b7eb`) found diverge
 | Neon P2-13 torbox/alldebrid query rules | Follow-up (tighten to `Query::Keys` before either ships) |
 | Neon P2-14 lying-guest e2e | Test through `debrid-v2-probe`: the host refuses a mismatched served file |
 
+## Revision 8 amendments (final re-check, round 1)
+
+Sol rejected `886b249` again (ten findings on deeper interleavings); Neon approved with changes (one P1, three P2). These amendments supersede the matching Rev. 7 text.
+
+- **Subtitle refusal holds across rotation.** The host captures the compiled secret set when the download is requested; the brain refuses a file whose decoded content spells a secret from that set **or** the current one, revalidates the ticket before caching or serving, and rechecks cached bytes once the credential generation has changed. The check is one Aho-Corasick pass over the bytes plus one over their escape-decoded view (what a standard decoder reveals), linear whatever the number of secrets. Addon config segments also contribute their decoded credential values: the percent-decoded segment, its long `[A-Za-z0-9._-]` tokens, and the string values of a base64(url) JSON config (≤ 16 per segment).
+- **Generation fences cover dispatch and eviction.** An account page is only sent when the store's generation equals the one the cursor was read under. Ref and snapshot eviction carry the failing resolve's generation (returned by `resolve_debrid_metered`) and touch only state of that generation; a caller holding an older generation never resets a newer snapshot.
+- **A resolve's deadline covers execution only.** Queueing for a guest-call slot is bounded separately (10 s, refused before anything is sent); the 20 s window then belongs to the call, so the 17.5 s worst case (probe + add flow + cleanup) always has its cleanup time.
+- **One coordinate per query.** The v1 query drops a TMDb id whose numbering was remapped for IMDb; the v2 `tvdb` key is sent only when the work-relative numbering it was chosen for equals the provider coordinate; a v2 scraper that accepts only TMDb gets a TMDb-coordinate query (one call per scraper either way).
+- **Alias reads are bounded.** A scrape reads at most 64 aliases per work by an index seek and withholds anime ids beyond that; imports stop adding aliases at 64 per work. An alias is "already held" when any row for the id and work means the same span, whatever its state or spelling, so a user's contested alias is never re-added as confirmed.
+- **Backoff is the upstream's, not the guest's wording.** The meter flags a 429, or a 503 with `Retry-After`, for v1 and v2 calls alike, and the oracle backs off on that flag even when the check returned answers. Guests return `rate-limited` only when nothing was answered yet; a limit on a later chunk keeps the answers already read.
+- **Hash spellings.** `normalize_hash` keeps the caller's lowercased spelling (persisted release facts, outcomes and cache rows stay keyed as before), v1 plugins receive that spelling as they always did, and canonical hex is used for v2 calls and the in-memory snapshot and ref keys. Each spelling is asked and answered under its own key.
+- **Import cleanup is exact.** A tag replacement is all-or-nothing over at most 512 rows (a work holding more is left unchanged). A title whose normal form changed rebuilds the work's token index from at most 65 titles; a work past the title cap keeps the stored form.
+- **Perf labels.** The 27-partition worst case asserts it exhausts the 4,096-row budget (`BUDGET_BOUND_P95`); the anime-only case asserts it finishes inside the budget and is gated as an exhaustive walk (`EXHAUSTIVE_WALK_P95`).
+- **Neon's P2s.** `resolve_debrid_on` meters its v1 fallback. Candidate hashes keep the scraper's spelling (re-keying them would strand persisted rows); duplicate spellings of one torrent are each answered under their own key.
+
+## Finding map (final re-check, round 1)
+
+| Finding | Resolution |
+| :--- | :--- |
+| Sol RC1 P0-1 / Neon RC1 P1-1 subtitle rotation | Rev. 8 (fetch-time + current secret sets, ticket revalidation, cache recheck; decoded config values; rotation router test) |
+| Sol RC1 P0-2 generation fences | Rev. 8 (page admission, generation-scoped eviction, stale-reader throwaway; tests) |
+| Sol RC1 P0-3 cleanup deadline | Rev. 8 (execution-only deadline; queue/timeout unit test) |
+| Sol RC1 P0-4 numbering at the Wasm boundary | Rev. 8 (v1 TMDb drop, TVDB rule, TMDb-coordinate query; unit tests on the guest inputs) |
+| Sol RC1 P0-5 alias fan-out | Rev. 8 (capped seek + per-work cap; plan test; overflow test) |
+| Sol RC1 P1-6 rate limits | Rev. 8 (meter flag + oracle backoff; partial-chunk test) |
+| Sol RC1 P1-7 base32 | Rev. 8 (spellings preserved for persisted keys and v1) |
+| Sol RC1 P1-8 import cleanup | Rev. 8 (atomic tags; bounded re-normalization; tests) |
+| Sol RC1 P1-9 matcher cost | Rev. 8 (Aho-Corasick; 2 MiB / 200-secret linearity test) |
+| Sol RC1 P2-10 perf labels | Rev. 8 |
+| Neon RC1 P2-2 sticky aliases | Rev. 8 (state- and spelling-blind identity; test) |
+| Neon RC1 P2-3 v1 meter on `resolve_debrid_on` | Rev. 8 |
+| Neon RC1 P2-4 candidate base32 | Rev. 8 (declined in favour of Sol P1-7: spellings stay; each is answered) |
+
 ## Measurements
 
 **Component sizes** (`plugins/build.sh`, release, `wasm-tools validate`d; clean rebuilds vary by a few bytes):
 
 | Component | Bytes | Budget | vs v1 baseline |
 | :--- | ---: | ---: | ---: |
-| `realdebrid` (v2) | 127,192 | 133,000 | +14.8% (110,785) |
-| `premiumize` (v2) | 114,218 | 118,394 | +6.1% (107,631) |
+| `realdebrid` (v2) | 127,203 | 133,000 | +14.8% (110,785) |
+| `premiumize` (v2) | 114,242 | 118,394 | +6.1% (107,631) |
 | `realdebrid-v1` fixture | 110,785 | — | frozen |
 | `premiumize-v1` fixture | 107,623 | — | frozen |
 
-**Real-Debrid ablation** (what the extra bytes buy). As approved at `886b7eb`: the v2 ABI with v1-equivalent features was **120,656 B (+8.9%)**, and the full plugin 131,705 B; the extra ~11 KB bought `account-hashes`, read-only `inspect` and the verified account-ref fast path. Re-measured on the final source (variants generated from it by stubbing those features; the v2 JSON helper change since then saves ~4.6 KB in every variant):
+**Real-Debrid ablation** (what the extra bytes buy). As approved at `886b7eb`: the v2 ABI with v1-equivalent features was **120,656 B (+8.9%)**, and the full plugin 131,705 B; the extra ~11 KB bought `account-hashes`, read-only `inspect` and the verified account-ref fast path. Re-measured on the Rev. 7 source (variants generated from it by stubbing those features; the v2 JSON helper change since `886b7eb` saves ~4.6 KB in every variant; Rev. 8 adds 11 B):
 
 | Variant | Bytes | Step |
 | :--- | ---: | ---: |
@@ -770,7 +803,7 @@ The implementation review (Sol and Neon, both REJECT at `886b7eb`) found diverge
 
 **Runtime heap** (`tests/v2_memory.rs`, counting allocator): 100 rounds of v2 debrid calls (typed check, inspect, account hashes, fast-path resolve, add-flow resolve) after warm-up retain **0 bytes**; 16 concurrent hostile evidence floods each fail with the hostcall-fuel trap at a peak host heap of **0.2 MiB**.
 
-**Lens latency** (release, 5,000 works, p95; `VELVET_PERF_GATES`): see "Gates" for the final run. Representative pages stay under `REPRESENTATIVE_P95` (5 ms). The two budget-bound worst cases (~1% selectivity with an overflowing driver) spend the whole 4,096-row visit budget and are gated at `BUDGET_BOUND_P95` (15 ms): lowering the budget to 2,048 was tried and broke first-chunk progress across 27 partitions (the walk-progress tests), so the budget stays and the bound is named.
+**Lens latency** (release, 5,000 works, p95; `VELVET_PERF_GATES`): see "Gates" for the final run. Representative pages stay under `REPRESENTATIVE_P95` (5 ms). Of the two ~1%-selective worst cases (overflowing driver), the 27-partition one spends the whole 4,096-row visit budget (`partial`, gated at `BUDGET_BOUND_P95`, 15 ms) and the anime-only one finishes its walk inside it (gated at `EXHAUSTIVE_WALK_P95`, 15 ms): lowering the budget to 2,048 was tried and broke first-chunk progress across 27 partitions (the walk-progress tests), so the budget stays and the bound is named.
 
 ## Triad sign-offs and measurements
 

@@ -24,9 +24,10 @@
 //!   exactly one work; corroborating ids can only veto. Credits and
 //!   relations never create works: an unresolved end skips the assertion.
 //! * **Bounded writes.** Spans are canonical (an omitted `work_ep_start` is
-//!   1); aliases already held are not rewritten; titles index their own
+//!   1); aliases already held (in any state or spelling) are not rewritten,
+//!   and a work holds at most `MAX_WORK_ALIASES`; titles index their own
 //!   tokens incrementally (at most `MAX_WORK_TITLES` per work); a tag
-//!   replacement deletes at most `MAX_STALE_TAG_DELETES` stale rows.
+//!   replacement is all-or-nothing over at most `MAX_WORK_TAG_ROWS` rows.
 
 use std::collections::BTreeSet;
 
@@ -46,6 +47,8 @@ use crate::VelvetDb;
 
 /// Raw confirmed alias rows read per external id before it is ambiguous.
 pub(crate) const IDENTITY_FAN_OUT: usize = 32;
+/// Aliases one work may hold (see `works::api`).
+const MAX_WORK_ALIASES: usize = 64;
 const MAX_TITLES: usize = 32;
 const MAX_TAGS: usize = 64;
 const MAX_GENRES: usize = 32;
@@ -447,7 +450,7 @@ async fn apply_work(conn: &Connection, provider: &str, plan: &WorkPlan) -> Resul
     // Aliases the graph already holds (on the one matched work) are not
     // written again: spans compare by meaning, so a re-spelled one would
     // otherwise add a second row for the same identity.
-    let mut fresh = Vec::new();
+    let mut fresh: Vec<Asserted> = Vec::new();
     for a in &plan.aliases {
         match exact(conn, a).await? {
             Some(works) if works.len() <= 1 => {
@@ -503,6 +506,13 @@ async fn apply_work(conn: &Connection, provider: &str, plan: &WorkPlan) -> Resul
             (id, legacy)
         }
     };
+    // A work holds at most MAX_WORK_ALIASES aliases: repeated imports can
+    // never grow the set a scrape reads past its bound.
+    let room = MAX_WORK_ALIASES.saturating_sub(VelvetDb::tx_work_alias_count(conn, work_id).await?);
+    if fresh.len() > room {
+        tracing::warn!(work_id, "evidence aliases beyond the per-work cap were not added");
+        fresh.truncate(room);
+    }
     out.aliases = insert_aliases(conn, &fresh, work_id, provider).await?;
     if !plan.titles.is_empty() {
         VelvetDb::tx_upsert_work_titles(conn, work_id, &plan.titles).await?;
@@ -510,8 +520,8 @@ async fn apply_work(conn: &Connection, provider: &str, plan: &WorkPlan) -> Resul
     if !plan.tags.is_empty()
         && (!legacy
             || !exists(conn, "SELECT 1 FROM work_tags WHERE work_id = ?1 LIMIT 1", work_id).await?)
+        && VelvetDb::tx_replace_work_tags(conn, work_id, &plan.tags).await?.is_some()
     {
-        VelvetDb::tx_replace_work_tags(conn, work_id, &plan.tags).await?;
         out.tags = plan.tags.len() as u32;
     }
     if let Some(schedule) = plan.schedule

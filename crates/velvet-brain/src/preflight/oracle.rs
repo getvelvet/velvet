@@ -170,10 +170,12 @@ pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<Stri
     let generation = state.plugins.credential_generation();
     let accounts = &state.preflight.accounts;
     plan.ask.retain(|hash| {
+        // Snapshots are keyed by canonical hex; rows keep the caller's spelling.
+        let canonical = velvet_plugins::canonical_info_hash(hash).unwrap_or_else(|| hash.clone());
         for provider in &providers {
-            let Some(since) = accounts.ready_since(provider, hash, generation, now) else { continue };
+            let Some(since) = accounts.ready_since(provider, &canonical, generation, now) else { continue };
             if tombstoned(&fresh, provider, hash, since) {
-                accounts.invalidate(provider, hash, now);
+                accounts.invalidate(provider, &canonical, generation, now);
                 continue;
             }
             plan.cached.insert(hash.clone(), provider.clone());
@@ -282,6 +284,13 @@ async fn check_provider(
         // Unused prepaid requests go back to this provider's bucket.
         let used = check.meters.iter().map(|(_, m)| m.requests).sum::<u32>();
         permit.settle(used as f64);
+        // The upstream itself said to back off (a 429, or a 503 with
+        // Retry-After), even when the check returned partial answers.
+        for (id, meter) in &check.meters {
+            if meter.rate_limited {
+                state.preflight.budget.penalize(id, meter.retry_after.unwrap_or(Duration::from_secs(30)));
+            }
+        }
         for (id, outcome) in &check.outcomes {
             if let Err(err) = outcome {
                 tracing::warn!(plugin = %id, error = %err, "debrid cache check failed");

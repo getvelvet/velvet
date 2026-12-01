@@ -3699,6 +3699,7 @@ dependencies = [
 name = "velvet-plugins"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "futures",
  "getrandom 0.4.3",

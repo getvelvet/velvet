@@ -842,30 +842,44 @@ fn match_encoded(data: &[u8], start: usize, secret: &[u8]) -> Option<usize> {
     Some(i)
 }
 
-/// True when any configured secret is spelled in `data`: literally,
-/// form-encoded (`needles`, see [`redaction_needles`]), or through `%XX` /
-/// `\uXXXX` escapes (`secrets`, see [`secret_values`]) — the spellings the
-/// redactors replace. For content that is served verbatim (a subtitle file)
-/// and so must be refused rather than rewritten.
-pub(crate) fn contains_secret(data: &[u8], needles: &[Vec<u8>], secrets: &[Vec<u8>]) -> bool {
-    if needles.iter().any(|n| !n.is_empty() && memchr::memmem::find(data, n).is_some()) {
-        return true;
+/// Every configured secret spelling, compiled once per credential change,
+/// for content served verbatim (a subtitle file): one Aho-Corasick pass
+/// finds the literal and form-encoded spellings (`needles`, see
+/// [`redaction_needles`]), and a second pass over the escape-decoded bytes
+/// (`%XX`, `\uXXXX`) finds any mix of escaped characters (`values`, see
+/// [`secret_values`]). The decoded view is exactly what a standard decoder
+/// would reveal. Cost is linear in the content, whatever the number of
+/// configured secrets.
+pub(crate) struct SecretMatcher {
+    literal: Option<aho_corasick::AhoCorasick>,
+    decoded: Option<aho_corasick::AhoCorasick>,
+}
+
+impl SecretMatcher {
+    pub(crate) fn new(needles: &[Vec<u8>], values: &[Vec<u8>]) -> Self {
+        let build = |patterns: &[Vec<u8>]| {
+            let patterns: Vec<&[u8]> = patterns.iter().filter(|p| !p.is_empty()).map(Vec::as_slice).collect();
+            (!patterns.is_empty()).then(|| aho_corasick::AhoCorasick::new(patterns).ok()).flatten()
+        };
+        Self { literal: build(needles), decoded: build(values) }
     }
-    if memchr::memchr2(b'%', b'\\', data).is_none() {
-        return false;
-    }
-    secrets.iter().filter(|s| !s.is_empty()).any(|secret| {
-        let mut from = 0;
-        while from < data.len() {
-            let Some(off) = memchr::memchr3(secret[0], b'%', b'\\', &data[from..]) else { return false };
-            let at = from + off;
-            if match_encoded(data, at, secret).is_some() {
-                return true;
-            }
-            from = at + 1;
+
+    pub(crate) fn contains(&self, data: &[u8]) -> bool {
+        if self.literal.as_ref().is_some_and(|ac| ac.is_match(data)) {
+            return true;
         }
-        false
-    })
+        if memchr::memchr2(b'%', b'\\', data).is_none() {
+            return false;
+        }
+        let mut decoded = Vec::with_capacity(data.len());
+        let mut i = 0;
+        while i < data.len() {
+            let (byte, next) = decode_at(data, i);
+            decoded.push(byte);
+            i = next;
+        }
+        self.decoded.as_ref().is_some_and(|ac| ac.is_match(&decoded))
+    }
 }
 
 /// Replace every spelling of each secret that uses percent (`%41`) or JSON
@@ -1071,20 +1085,39 @@ mod v2_tests {
         assert_eq!(out, "k=[redacted];", "no tail of the longer secret survives");
     }
 
+    /// The verbatim check is linear in the content whatever the number of
+    /// secrets: a 2 MiB clean file full of escape markers against 200
+    /// configured values.
+    #[test]
+    fn verbatim_checks_stay_linear_with_many_secrets_and_escapes() {
+        let secrets = SecretConfig {
+            extra_slots: (0..200).map(|i| (format!("slot{i}"), format!("secret-value-{i:04}-abcdefgh"))).collect(),
+            ..Default::default()
+        };
+        let matcher = SecretMatcher::new(&redaction_needles(&secrets), &secret_values(&secrets));
+        let body: Vec<u8> = b"s%2 \\u00 %zz secret-value-x ".iter().copied().cycle().take(2 * 1024 * 1024).collect();
+        let started = std::time::Instant::now();
+        assert!(!matcher.contains(&body));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        let mut echo = body.clone();
+        echo.extend_from_slice(b"%73ecret-value-0199-abcdefgh");
+        assert!(matcher.contains(&echo));
+    }
+
     #[test]
     fn verbatim_content_is_checked_for_every_secret_spelling() {
         let secrets = SecretConfig { realdebrid_api_key: Some("rd-SECRET-55aa77ee".into()), ..Default::default() };
-        let (needles, values) = (redaction_needles(&secrets), secret_values(&secrets));
+        let matcher = SecretMatcher::new(&redaction_needles(&secrets), &secret_values(&secrets));
         for echo in [
             &b"1\n00:00:01,000 --> 00:00:02,000\nkey rd-SECRET-55aa77ee\n"[..],
             b"q=rd-SECRET-55aa77ee%26",
             b"rd%2DSECRET%2d55aa77ee",
             br"\u0072d-SECRET-55aa77ee",
         ] {
-            assert!(contains_secret(echo, &needles, &values), "{}", String::from_utf8_lossy(echo));
+            assert!(matcher.contains(echo), "{}", String::from_utf8_lossy(echo));
         }
         for clean in [&b"1\n00:00:01,000 --> 00:00:02,000\nHello 100%\n"[..], b"rd-SECRET-55AA77EE", b"", br"\u00"] {
-            assert!(!contains_secret(clean, &needles, &values), "{}", String::from_utf8_lossy(clean));
+            assert!(!matcher.contains(clean), "{}", String::from_utf8_lossy(clean));
         }
     }
 

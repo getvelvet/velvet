@@ -1555,7 +1555,7 @@ async fn realdebrid_v2_typed_cache_inspect_account_and_exact_resolve() {
     assert_eq!((missing.cache, missing.complete, missing.files.len()), (CacheAnswer::Unknown, false, 0));
 
     // Account hashes: canonical hashes, typed states, X-Total-Count paging.
-    let outcome = host.debrid_account_hashes("realdebrid", None).await;
+    let outcome = host.debrid_account_hashes("realdebrid", None, None).await;
     assert_eq!(outcome.generation, host.credential_generation());
     let (page, meter) = (outcome.result.unwrap(), outcome.meter);
     assert_eq!(meter.op("account"), 1);
@@ -1643,7 +1643,7 @@ async fn realdebrid_v2_worst_case_resolve_keeps_its_cleanup_inside_the_allowance
         }
     });
     let host = load(&staged, secrets(), &mock).await;
-    assert!(host.debrid_account_hashes("realdebrid", None).await.result.is_ok());
+    assert!(host.debrid_account_hashes("realdebrid", None, None).await.result.is_ok());
     let flow_since = |before: usize| -> Vec<String> {
         mock.requests()[before..]
             .iter()
@@ -1689,7 +1689,7 @@ async fn realdebrid_v2_worst_case_resolve_keeps_its_cleanup_inside_the_allowance
     let before = mock.requests().len();
     let _ = host.resolve_debrid_on("realdebrid", HASH_A, &FileSelector::Best(None)).await;
     assert_eq!(flow_since(before)[0], "POST /torrents/addMagnet", "an old generation's ref is never used");
-    let page = host.debrid_account_hashes("realdebrid", None).await;
+    let page = host.debrid_account_hashes("realdebrid", None, None).await;
     assert_eq!(page.generation, host.credential_generation());
 }
 
@@ -1721,6 +1721,41 @@ async fn shipped_v2_debrid_plugins_type_rate_limits_and_refuse_unsupported_selec
         assert_eq!(outcome.meter.requests, 0, "{provider}: {:?}", outcome.meter);
     }
     assert_eq!(mock.requests().len(), before, "no account was touched");
+}
+
+/// A rate limit on a later cache-check chunk keeps the chunks already
+/// answered; the host reads the 429 itself, so the meter still tells the
+/// brain to back off (with the upstream's wait).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_rate_limited_chunk_keeps_earlier_answers_and_flags_the_backoff() {
+    use velvet_plugins::CacheAnswer;
+    let staged = staged!("dist" / "realdebrid");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mock = MockTransport::new(move |req| {
+        let path = req.url.path().trim_start_matches("/rest/1.0");
+        let Some(hashes) = path.strip_prefix("/torrents/instantAvailability/") else {
+            return Reply::status(404, "{}");
+        };
+        if seen.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Reply::status(429, r#"{"error":"too_many_requests","error_code":34}"#).header("Retry-After", "20");
+        }
+        let mut out = serde_json::Map::new();
+        for h in hashes.split('/') {
+            out.insert(h.to_string(), json!({"rd": [{"1": {"filename": "a.mkv", "filesize": 1}}]}));
+        }
+        Reply::json(Value::Object(out))
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    let hashes: Vec<String> = (1..=50).map(|i| format!("{i:040x}")).collect();
+    let check = host.check_debrid_cache_by_provider(&hashes).await;
+    let answers = check.outcomes[0].1.as_ref().unwrap();
+    assert!(answers[..40].iter().all(|a| *a == CacheAnswer::Ready), "the first chunk's answers survive");
+    assert!(answers[40..].iter().all(|a| *a == CacheAnswer::Unknown));
+    let meter = &check.meters[0].1;
+    assert!(meter.rate_limited, "{meter:?}");
+    assert_eq!(meter.retry_after, Some(Duration::from_secs(20)));
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "no chunk after the limit");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2211,7 +2246,7 @@ async fn addon_subtitles_resolve_through_tickets_without_exposing_urls() {
     host.update_secrets(configured("https://subs.example.com/NEWCONFIGNEWCONFIG"));
     assert!(!source.is_live(&found[0].ticket));
     assert_eq!(host.fetch_addon_subtitle(&found[0].ticket).await, Ok(None));
-    assert_eq!(source.fetch(&found[1].ticket).await, Ok(None));
+    assert!(matches!(source.fetch(&found[1].ticket).await, Ok(None)));
     assert_eq!(host.probe_addon("subs").await.unwrap().status, ProviderStatus::Ok, "subtitle-only manifests are valid");
 }
 

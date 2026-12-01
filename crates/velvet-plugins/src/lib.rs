@@ -53,7 +53,7 @@ pub use addons::{
     addon_id_from_name, addon_timeout, is_reserved_addon_id,
     normalize_addon_url, sanitize_label, valid_addon_id,
 };
-pub use addon_subtitles::{AddonSubtitle, AddonSubtitleSource, normalize_subtitle_lang};
+pub use addon_subtitles::{AddonSubtitle, AddonSubtitleSource, FetchedSubtitle, normalize_subtitle_lang};
 use bindings::{catalog, debrid, scraper, wit_http, wit_types};
 use bindings::v2 as b2;
 pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
@@ -196,6 +196,8 @@ struct HostContext {
     redactions: Vec<Vec<u8>>,
     /// Raw secret values matched through escapes in v2 responses.
     secret_values: Vec<Vec<u8>>,
+    /// Every spelling of every secret, compiled for content served verbatim.
+    secret_matcher: Arc<policy::SecretMatcher>,
     /// Bumped on every credential change; captured with `secrets` so a call
     /// always sees one consistent pair.
     generation: u64,
@@ -277,6 +279,9 @@ impl wit_http::Host for PluginState {
             Ok(Err(e)) => return Err(policy::redact_str(&e, needles)),
             Err(_) => return Err(format!("request timed out after {} ms", timeout.as_millis())),
         };
+        // Observational for v1: the brain's backoff sees a 429 however the
+        // guest words its error.
+        self.call.meter.observe(resp.status, &resp.headers);
         if resp.body.len() > MAX_RESPONSE_BYTES {
             return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
         }
@@ -439,9 +444,12 @@ impl AccountRefs {
             .map(|(r, _)| r.clone())
     }
 
-    fn remove(&mut self, provider: &str, hash: &str) {
+    /// Forget the ref only when it belongs to `generation`: a late failure
+    /// under old credentials never evicts a ref the new account published.
+    fn remove(&mut self, provider: &str, hash: &str, generation: u64) {
         let key = (provider.to_string(), hash.to_string());
-        if self.map.remove(&key).is_some() {
+        if self.map.get(&key).is_some_and(|(_, g)| *g == generation) {
+            self.map.remove(&key);
             self.order.retain(|k| k != &key);
         }
     }
@@ -658,6 +666,71 @@ async fn with_timeout<T>(
     }
 }
 
+/// The `@0.1.0` query: one coordinate for every id, so a TMDb id stays out
+/// when that coordinate was remapped for IMDb.
+fn v1_scrape_query(target: &ScrapeTarget) -> wit_types::ScrapeQuery {
+    let ids = &target.ids;
+    wit_types::ScrapeQuery {
+        ids: wit_types::ExternalIds {
+            tmdb: ids.tmdb.filter(|_| !target.tmdb_numbering_differs()),
+            imdb: ids.imdb.clone(),
+            trakt: ids.trakt,
+        },
+        kind: media_kind_to_wit(target.kind),
+        title: target.title.clone(),
+        year: target.year,
+        episode: target.provider_episode().map(|(season, episode)| wit_types::EpisodeRef { season, episode }),
+    }
+}
+
+/// Longest a resolve waits for a guest-call slot before it gives up without
+/// sending anything.
+const RESOLVE_QUEUE_WAIT: Duration = Duration::from_secs(10);
+
+/// [`with_timeout`] for calls that must finish their own work (a resolve and
+/// its cleanup): queueing for a call slot is bounded separately (refused
+/// before any request), and `limit` covers only the guest's execution, so a
+/// busy host never eats into the window a resolve's cleanup needs.
+async fn with_exec_timeout<T>(
+    inner: &Inner,
+    plugin_id: &str,
+    limit: Duration,
+    fut: impl Future<Output = wasmtime::Result<Result<T, String>>>,
+) -> Result<T, String> {
+    let run = async {
+        let _active = inner.ticker.enter();
+        fut.await
+    };
+    match exec_after_permit(&inner.call_permits, RESOLVE_QUEUE_WAIT, limit, run).await {
+        Ok(Ok(Ok(v))) => Ok(v),
+        Ok(Ok(Err(e))) => Err(format!("{plugin_id}: {e}")),
+        Ok(Err(trap)) => Err(format!("{plugin_id}: trapped: {trap:#}")),
+        Err(Exec::Busy) => Err(format!("{plugin_id}: busy: no call slot within {} ms", RESOLVE_QUEUE_WAIT.as_millis())),
+        Err(Exec::TimedOut) => Err(format!("{plugin_id}: timed out after {} ms", limit.as_millis())),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Exec {
+    Busy,
+    TimedOut,
+}
+
+/// Wait at most `queue` for a permit, then give `fut` its whole `limit`
+/// (the future is not polled, so nothing is sent, before the permit).
+async fn exec_after_permit<T>(
+    permits: &Semaphore,
+    queue: Duration,
+    limit: Duration,
+    fut: impl Future<Output = T>,
+) -> Result<T, Exec> {
+    let _permit = match tokio::time::timeout(queue, permits.acquire()).await {
+        Ok(Ok(permit)) => permit,
+        _ => return Err(Exec::Busy),
+    };
+    tokio::time::timeout(limit, fut).await.map_err(|_| Exec::TimedOut)
+}
+
 /// The plugin host. Cheap to clone: every clone shares one engine, plugin
 /// set, credentials and caches.
 #[derive(Clone)]
@@ -683,11 +756,13 @@ impl PluginHost {
         let transport = ctx.transport.clone();
         let generation = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let secret_values = policy::secret_values(&secrets);
+        let secret_matcher = Arc::new(policy::SecretMatcher::new(&redactions, &secret_values));
         *ctx = Arc::new(HostContext {
             secrets,
             transport,
             redactions,
             secret_values,
+            secret_matcher,
             generation,
         });
         // Manifest caps and subtitle tickets of removed or re-pointed addons
@@ -767,11 +842,13 @@ impl PluginHost {
 
         let redactions = policy::redaction_needles(&secrets);
         let secret_values = policy::secret_values(&secrets);
+        let secret_matcher = Arc::new(policy::SecretMatcher::new(&redactions, &secret_values));
         let ctx = Arc::new(RwLock::new(Arc::new(HostContext {
             secrets,
             transport,
             redactions,
             secret_values,
+            secret_matcher,
             generation: 0,
         })));
 
@@ -1080,15 +1157,9 @@ impl PluginHost {
     /// [`Self::scrape_all`] for a full [`ScrapeTarget`] (anime ids and every
     /// episode coordinate).
     pub async fn scrape_all_target(&self, target: &ScrapeTarget) -> Vec<StreamCandidate> {
-        let ids = &target.ids;
-        let query = Arc::new(wit_types::ScrapeQuery {
-            ids: wit_types::ExternalIds { tmdb: ids.tmdb, imdb: ids.imdb.clone(), trakt: ids.trakt },
-            kind: media_kind_to_wit(target.kind),
-            title: target.title.clone(),
-            year: target.year,
-            episode: target.provider_episode().map(|(season, episode)| wit_types::EpisodeRef { season, episode }),
-        });
+        let query = Arc::new(v1_scrape_query(target));
         let query_v2 = Arc::new(v2::scrape_query(target));
+        let query_tmdb = Arc::new(v2::scrape_query_tmdb(target));
         let episode = target.provider_episode().is_some()
             || target.relative_episode.is_some()
             || target.absolute_episode.is_some();
@@ -1098,8 +1169,11 @@ impl PluginHost {
                 .iter()
                 .filter(|p| match &p.kind {
                     // A v2 scraper is only called when one of its accepted
-                    // key kinds is in the query.
-                    PluginKind::ScraperV2(_, accepted) => v2::query_has_accepted_key(&query_v2, accepted),
+                    // key kinds is in its query.
+                    PluginKind::ScraperV2(_, accepted) => {
+                        v2::query_has_accepted_key(&query_v2, accepted)
+                            || query_tmdb.as_ref().as_ref().is_some_and(|q| v2::query_has_accepted_key(q, accepted))
+                    }
                     _ => true,
                 })
                 .cloned()
@@ -1110,6 +1184,7 @@ impl PluginHost {
         let wasm = self.fan_out(&builtin, SCRAPE_TIMEOUT, (CallMode::Standard, None), move |plugin, mut store| {
             let query = query.clone();
             let query_v2 = query_v2.clone();
+            let query_tmdb = query_tmdb.clone();
             async move {
                 match &plugin.kind {
                     PluginKind::Scraper(pre) => {
@@ -1120,9 +1195,13 @@ impl PluginHost {
                             streams.into_iter().map(Scraped::torrent).collect::<Vec<_>>()
                         }))
                     }
-                    PluginKind::ScraperV2(pre, _) => {
+                    PluginKind::ScraperV2(pre, accepted) => {
+                        let query = match query_tmdb.as_ref() {
+                            Some(tmdb) if !v2::query_has_accepted_key(&query_v2, accepted) => tmdb,
+                            _ => &*query_v2,
+                        };
                         let inst = pre.instantiate_async(&mut store).await?;
-                        let res = inst.velvet_provider_scraper_provider().call_scrape(&mut store, &query_v2).await?;
+                        let res = inst.velvet_provider_scraper_provider().call_scrape(&mut store, query).await?;
                         Ok(res.map(|streams| {
                             streams
                                 .into_iter()
@@ -1382,7 +1461,7 @@ impl PluginHost {
     /// unknown, expired, or its addon was changed or removed; `Err` (fixed
     /// text) when the fetch itself failed. At most 2 MiB, raw bytes.
     pub async fn fetch_addon_subtitle(&self, ticket: &str) -> Result<Option<Vec<u8>>, AddonError> {
-        addon_subtitles::fetch(&self.inner, ticket).await
+        Ok(addon_subtitles::fetch(&self.inner, ticket).await?.map(|fetched| fetched.bytes))
     }
 
     /// A cloneable handle for fetching addon subtitles by ticket later (the
@@ -1586,11 +1665,12 @@ impl PluginHost {
         }
     }
 
-    /// Forget an account ref (the play through it failed, or the account no
-    /// longer lists the hash).
-    pub fn forget_account_ref(&self, provider: &str, info_hash: &str) {
+    /// Forget an account ref read under `generation` (the play through it
+    /// failed, or the account no longer lists the hash). A ref published
+    /// under newer credentials is kept.
+    pub fn forget_account_ref(&self, provider: &str, info_hash: &str, generation: u64) {
         if let Some(hash) = canonical_info_hash(info_hash) {
-            self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner()).remove(provider, &hash);
+            self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner()).remove(provider, &hash, generation);
         }
     }
 
@@ -1612,11 +1692,10 @@ impl PluginHost {
     ) -> DebridCacheCheck {
         let mut check = DebridCacheCheck::default();
         for h in info_hashes {
-            // Canonical hex (base32 is converted); `originals` keeps the
-            // caller's spelling for the answer keys.
-            if let Some(n) = canonical_info_hash(h)
-                && !check.originals.contains_key(&n)
-            {
+            // Keys keep the caller's (lowercased) spelling, the one persisted
+            // cache truth uses; v2 plugins are handed canonical hex below.
+            let n = h.trim().to_ascii_lowercase();
+            if is_valid_info_hash(&n) && !check.originals.contains_key(&n) {
                 check.originals.insert(n.clone(), h.clone());
                 check.hashes.push(n);
             }
@@ -1648,8 +1727,11 @@ impl PluginHost {
                             }
                         }
                         PluginKind::DebridV2(pre, _) => {
+                            // One canonical hex hash per key, answers in key order.
+                            let canonical: Vec<String> =
+                                hashes.iter().map(|h| canonical_info_hash(h).unwrap_or_else(|| h.clone())).collect();
                             let inst = pre.instantiate_async(&mut store).await?;
-                            match inst.velvet_provider_debrid_provider().call_check_cache(&mut store, &hashes).await? {
+                            match inst.velvet_provider_debrid_provider().call_check_cache(&mut store, &canonical).await? {
                                 Ok(states) => Ok(states.into_iter().map(CacheAnswer::from_wit).collect()),
                                 Err(e) => Err(DebridFailure::from_wit(e, &needles, store.data().call.meter.retry_after())),
                             }
@@ -1689,7 +1771,7 @@ impl PluginHost {
         season: Option<u16>,
         episode: Option<u16>,
     ) -> Result<ResolvedPlayback> {
-        self.resolve_debrid_metered(debrid_id, info_hash, file_idx, season, episode).await.0
+        self.resolve_debrid_metered(debrid_id, info_hash, file_idx, season, episode).await.result
     }
 
     /// [`Self::resolve_debrid`], plus what the attempt cost upstream (every
@@ -1701,12 +1783,16 @@ impl PluginHost {
         file_idx: Option<u32>,
         season: Option<u16>,
         episode: Option<u16>,
-    ) -> (Result<ResolvedPlayback>, MeterSnapshot) {
+    ) -> MeteredResolve {
         let mut meter = MeterSnapshot::default();
-        let result = self.resolve_debrid_counted(debrid_id, info_hash, file_idx, season, episode, &mut meter).await;
-        (result, meter)
+        let mut generation = self.credential_generation();
+        let result = self
+            .resolve_debrid_counted(debrid_id, info_hash, file_idx, season, episode, &mut meter, &mut generation)
+            .await;
+        MeteredResolve { result, meter, generation }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_debrid_counted(
         &self,
         debrid_id: Option<&str>,
@@ -1715,10 +1801,12 @@ impl PluginHost {
         season: Option<u16>,
         episode: Option<u16>,
         meter: &mut MeterSnapshot,
+        generation: &mut u64,
     ) -> Result<ResolvedPlayback> {
-        // Canonical lowercase hex: base32 and hex spellings of one torrent
-        // share account refs, snapshots and cache truth.
-        let Some(hash) = canonical_info_hash(info_hash) else {
+        // v1 plugins keep the caller's (lowercased) spelling, exactly as
+        // before v2; v2 calls, account refs and snapshots use canonical hex.
+        let spelled = info_hash.trim().to_ascii_lowercase();
+        let Some(hash) = canonical_info_hash(&spelled).filter(|_| is_valid_info_hash(&spelled)) else {
             bail!("invalid info hash '{info_hash}'");
         };
         let debrids = self.debrids();
@@ -1746,10 +1834,11 @@ impl PluginHost {
             match &plugin.kind {
                 PluginKind::Debrid(pre) => {
                     let mut store = self.inner.plugin_store(plugin);
-                    let res = with_timeout(&self.inner, &plugin.info.id, RESOLVE_TIMEOUT, async {
+                    *generation = store.data().ctx.generation;
+                    let res = with_exec_timeout(&self.inner, &plugin.info.id, RESOLVE_TIMEOUT, async {
                         let inst = pre.instantiate_async(&mut store).await?;
                         inst.velvet_provider_debrid_provider()
-                            .call_resolve(&mut store, &hash, file_idx, season, episode)
+                            .call_resolve(&mut store, &spelled, file_idx, season, episode)
                             .await
                     })
                     .await;
@@ -1778,6 +1867,7 @@ impl PluginHost {
                 PluginKind::DebridV2(..) => {
                     let outcome = self.resolve_v2(plugin, &hash, &selector).await;
                     meter.absorb(&outcome.meter);
+                    *generation = outcome.generation;
                     match outcome.result {
                         Ok(playback) => return Ok(playback),
                         Err(failure) => errors.push(format!(
@@ -1798,58 +1888,51 @@ impl PluginHost {
     /// fall back to heuristics, and the identity the plugin reports is
     /// re-checked against the request before the URL is returned.
     pub async fn resolve_debrid_on(&self, provider: &str, info_hash: &str, selector: &FileSelector) -> DebridResolveOutcome {
-        let failed = |failure| DebridResolveOutcome { result: Err(failure), meter: MeterSnapshot::default() };
+        let generation = self.credential_generation();
+        let failed =
+            |failure| DebridResolveOutcome { result: Err(failure), meter: MeterSnapshot::default(), generation };
         let Some(hash) = canonical_info_hash(info_hash) else {
             return failed(DebridFailure::Host("invalid info hash".into()));
         };
         let Some(plugin) = self.debrids().iter().find(|p| p.info.id == provider).cloned() else {
             return failed(DebridFailure::Host(format!("no configured debrid plugin '{provider}'")));
         };
-        match &plugin.kind {
-            PluginKind::DebridV2(..) => self.resolve_v2(&plugin, &hash, selector).await,
-            // v1 has no exact selection: only heuristic selectors map onto it.
-            _ => match selector {
-                FileSelector::Exact { .. } => failed(DebridFailure::Unsupported),
-                FileSelector::Episode { season, episode, file_idx_hint } => DebridResolveOutcome {
-                    result: self
-                        .resolve_debrid(Some(provider), &hash, *file_idx_hint, *season, Some(*episode))
-                        .await
-                        .map_err(|e| DebridFailure::Upstream(cap_str(format!("{e:#}")))),
-                    meter: MeterSnapshot::default(),
-                },
-                FileSelector::Best(hint) => DebridResolveOutcome {
-                    result: self
-                        .resolve_debrid(Some(provider), &hash, *hint, None, None)
-                        .await
-                        .map_err(|e| DebridFailure::Upstream(cap_str(format!("{e:#}")))),
-                    meter: MeterSnapshot::default(),
-                },
-            },
+        // v1 has no exact selection: only heuristic selectors map onto it,
+        // and its requests are metered like any other resolve.
+        let (file_idx, season, episode) = match (&plugin.kind, selector) {
+            (PluginKind::DebridV2(..), _) => return self.resolve_v2(&plugin, &hash, selector).await,
+            (_, FileSelector::Exact { .. }) => return failed(DebridFailure::Unsupported),
+            (_, FileSelector::Episode { season, episode, file_idx_hint }) => (*file_idx_hint, *season, Some(*episode)),
+            (_, FileSelector::Best(hint)) => (*hint, None, None),
+        };
+        let metered = self.resolve_debrid_metered(Some(provider), info_hash, file_idx, season, episode).await;
+        DebridResolveOutcome {
+            result: metered.result.map_err(|e| DebridFailure::Upstream(cap_str(format!("{e:#}")))),
+            meter: metered.meter,
+            generation: metered.generation,
         }
     }
 
     async fn resolve_v2(&self, plugin: &LoadedPlugin, hash: &str, selector: &FileSelector) -> DebridResolveOutcome {
-        let PluginKind::DebridV2(pre, _) = &plugin.kind else {
-            return DebridResolveOutcome {
-                result: Err(DebridFailure::Host("not a v2 debrid plugin".into())),
-                meter: MeterSnapshot::default(),
-            };
-        };
-        let id = plugin.info.id.as_str();
-        let wit_selector = match selector.to_wit() {
-            Ok(s) => s,
-            Err(failure) => return DebridResolveOutcome { result: Err(failure), meter: MeterSnapshot::default() },
-        };
         // The ref is looked up under the generation of the credentials this
         // very call runs with: a rotation between the lookup and the store
         // can never hand one account's ref to another account's key.
+        let id = plugin.info.id.as_str();
         let mut store = self.inner.plugin_store_with(plugin, CallMode::Mutating, Some(self.resolve_allowance(id)));
         let generation = store.data().ctx.generation;
+        let failed = |failure| DebridResolveOutcome { result: Err(failure), meter: MeterSnapshot::default(), generation };
+        let PluginKind::DebridV2(pre, _) = &plugin.kind else {
+            return failed(DebridFailure::Host("not a v2 debrid plugin".into()));
+        };
+        let wit_selector = match selector.to_wit() {
+            Ok(s) => s,
+            Err(failure) => return failed(failure),
+        };
         let account_ref =
             self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner()).get(id, hash, generation);
         let meter = store.data().call.meter.clone();
         let needles = store.data().ctx.redactions.clone();
-        let res = with_timeout(&self.inner, id, RESOLVE_TIMEOUT, async {
+        let res = with_exec_timeout(&self.inner, id, RESOLVE_TIMEOUT, async {
             let inst = pre.instantiate_async(&mut store).await?;
             let answer = inst
                 .velvet_provider_debrid_provider()
@@ -1887,9 +1970,9 @@ impl PluginHost {
             && account_ref.is_some()
             && !matches!(failure, DebridFailure::RateLimited { .. })
         {
-            self.forget_account_ref(id, hash);
+            self.forget_account_ref(id, hash, generation);
         }
-        DebridResolveOutcome { result, meter: meter.snapshot() }
+        DebridResolveOutcome { result, meter: meter.snapshot(), generation }
     }
 
     /// A torrent's file inventory from a v2 provider that advertises
@@ -1928,7 +2011,12 @@ impl PluginHost {
     /// that advertises `account-hashes` (read-only, one upstream request).
     /// Account refs on the page are kept for the resolve fast path, bound to
     /// the credential generation the page was read under.
-    pub async fn debrid_account_hashes(&self, provider: &str, cursor: Option<&str>) -> AccountHashesOutcome {
+    pub async fn debrid_account_hashes(
+        &self,
+        provider: &str,
+        cursor: Option<&str>,
+        expected_generation: Option<u64>,
+    ) -> AccountHashesOutcome {
         let failed = |failure| AccountHashesOutcome {
             result: Err(failure),
             meter: MeterSnapshot::default(),
@@ -1948,6 +2036,14 @@ impl PluginHost {
         }
         let mut store = self.inner.plugin_store_with(&plugin, CallMode::ReadOnly, Some(ACCOUNT_PAGE_ALLOWANCE));
         let generation = store.data().ctx.generation;
+        // A cursor read under other credentials never goes out with these.
+        if expected_generation.is_some_and(|expected| expected != generation) {
+            return AccountHashesOutcome {
+                result: Err(DebridFailure::Host("credentials rotated".into())),
+                meter: MeterSnapshot::default(),
+                generation,
+            };
+        }
         let meter = store.data().call.meter.clone();
         let needles = store.data().ctx.redactions.clone();
         let res = with_timeout(&self.inner, provider, INSPECT_TIMEOUT, async {
@@ -2085,6 +2181,18 @@ pub fn check_cache_allowance(hashes: usize) -> u32 {
 pub struct DebridResolveOutcome {
     pub result: Result<ResolvedPlayback, DebridFailure>,
     pub meter: MeterSnapshot,
+    /// The credential generation the resolve ran under.
+    pub generation: u64,
+}
+
+/// [`PluginHost::resolve_debrid_metered`]: the outcome, what it cost
+/// upstream, and the credential generation it ran under (so its failure
+/// only evicts state of that generation).
+#[derive(Debug)]
+pub struct MeteredResolve {
+    pub result: Result<ResolvedPlayback>,
+    pub meter: MeterSnapshot,
+    pub generation: u64,
 }
 
 /// One `account-hashes` page, what it cost, and the credential generation
@@ -2690,6 +2798,51 @@ fn fnv1a(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A resolve's window starts once it holds a call slot: queueing behind
+    /// busy guests never eats into the time its cleanup needs, and a slot
+    /// that never frees is refused before the future runs (nothing sent).
+    #[tokio::test]
+    async fn resolve_deadlines_cover_execution_not_queueing() {
+        let permits = Arc::new(Semaphore::new(1));
+        let held = permits.clone().acquire_owned().await.unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let work = async {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            "done"
+        };
+        let ran = exec_after_permit(&permits, Duration::from_secs(5), Duration::from_millis(100), work).await;
+        assert_eq!(ran, Ok("done"), "150 ms queued + 80 ms run fits a 100 ms execution window");
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        release.await.unwrap();
+
+        let _blocked = permits.clone().acquire_owned().await.unwrap();
+        let polled = std::sync::atomic::AtomicBool::new(false);
+        let never = async { polled.store(true, std::sync::atomic::Ordering::SeqCst) };
+        let refused = exec_after_permit(&permits, Duration::from_millis(30), Duration::from_secs(1), never).await;
+        assert_eq!(refused, Err(Exec::Busy));
+        assert!(!polled.load(std::sync::atomic::Ordering::SeqCst), "nothing runs without a slot");
+        let slow = exec_after_permit(&Semaphore::new(1), Duration::from_secs(1), Duration::from_millis(20), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        })
+        .await;
+        assert_eq!(slow, Err(Exec::TimedOut));
+    }
+
+    #[test]
+    fn v1_queries_drop_a_tmdb_id_whose_numbering_was_remapped() {
+        let ids = ExternalIds { tmdb: Some(1429), imdb: Some("tt2560140".into()), trakt: None };
+        let mut target = ScrapeTarget::new(&ids, MediaKind::Anime, "Show", None, Some(2), Some(5));
+        assert_eq!(v1_scrape_query(&target).ids.tmdb, Some(1429));
+        target.tmdb_episode = Some((1, 30));
+        let query = v1_scrape_query(&target);
+        assert_eq!((query.ids.tmdb, query.ids.imdb.as_deref()), (None, Some("tt2560140")));
+        assert_eq!(query.episode.map(|e| (e.season, e.episode)), Some((2, 5)), "the IMDb coordinate stays");
+    }
 
     #[test]
     fn the_v1_wit_is_frozen() {

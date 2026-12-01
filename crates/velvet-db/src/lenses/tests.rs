@@ -836,13 +836,19 @@ async fn every_statement_shape_pins_its_index_with_bound_columns() {
         assert_plan(&plan, &[want], sql);
         assert!(!plan.contains("SORTER"), "{plan}");
     }
-    // Import title and tag reads: the production statements, each a
-    // primary-key search under a row cap.
-    for (sql, want) in VelvetDb::IMPORT_READS {
-        let params = if sql.matches('?').count() == 3 {
-            vec![TursoValue::Integer(1), TursoValue::Text("canonical".into()), TursoValue::Text("x".into())]
-        } else {
-            vec![TursoValue::Integer(1), TursoValue::Integer(64)]
+    // Import and scrape reads (titles, tags, aliases): the production
+    // statements, each an index search under a row cap.
+    for (sql, want) in VelvetDb::BOUNDED_READS {
+        let params = match sql.matches('?').count() {
+            3 => vec![TursoValue::Integer(1), TursoValue::Text("canonical".into()), TursoValue::Text("x".into())],
+            5 => vec![
+                TursoValue::Text("tmdb".into()),
+                TursoValue::Text("tv".into()),
+                TursoValue::Text("1".into()),
+                TursoValue::Integer(1),
+                TursoValue::Integer(33),
+            ],
+            _ => vec![TursoValue::Integer(1), TursoValue::Integer(65)],
         };
         let plan = plan_of(&conn, sql, params).await;
         assert_plan(&plan, &[want], sql);
@@ -1982,6 +1988,22 @@ async fn equivalent_span_spellings_share_one_work_identity() {
     assert_eq!((report.created, report.updated, report.aliases), (0, 1, 0), "{report:?}");
     let cour3 = db.resolve_work_id("kitsu", "anime", "9000", None).await.unwrap().unwrap();
     assert_eq!(tmdb(db.get_aliases_for_work(cour3).await.unwrap()), 1);
+
+    // A user's decision on an alias holds whatever the spelling: a contested
+    // row stored with the explicit default is not re-added as confirmed.
+    let mut contested = EntityAlias::new("tmdb", "tv", "777", cour);
+    contested.span = explicit(1, 1, 12);
+    contested.state = AliasState::Contested;
+    contested.provenance = "user".into();
+    db.upsert_alias(&contested).await.unwrap();
+    let mut again = work_ev(EntityKind::Cour, WorkDomain::Anime, "Cour 2", ids(|i| i.kitsu = Some(8671)));
+    again.aliases = vec![ev_alias("tmdb", "tv", "777", span(1, 1, 12))];
+    let report = db.import_evidence("kitsu", &[again], &[], &[]).await.unwrap();
+    assert_eq!((report.updated, report.aliases), (1, 0), "{report:?}");
+    let rows: Vec<EntityAlias> =
+        db.get_aliases_for_work(cour).await.unwrap().into_iter().filter(|a| a.external_id == "777").collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, AliasState::Contested);
     drop(db);
     cleanup(&path);
 }
@@ -1993,9 +2015,10 @@ async fn rows_for(db: &VelvetDb, table: &str, work: i64) -> i64 {
 }
 
 /// A small import against a heavily populated work does bounded work: no
-/// whole-work title reindex (a token no title produces survives), new titles
-/// stop at the per-work cap, and stale tags left by other writers go at most
-/// `MAX_STALE_TAG_DELETES` per replacement, converging over later imports.
+/// whole-work title reindex for a new title (a token no title produces
+/// survives), a re-normalized title rebuilds the (capped) token index, new
+/// titles and aliases stop at their per-work caps, and a tag replacement is
+/// all-or-nothing within `MAX_WORK_TAG_ROWS`.
 #[tokio::test]
 async fn small_imports_do_bounded_work_on_heavily_populated_works() {
     let (db, path) = open("import-bounds").await;
@@ -2048,15 +2071,71 @@ async fn small_imports_do_bounded_work_on_heavily_populated_works() {
     assert!(rows_for(&db, "work_title_tokens", work).await > tokens_before);
     assert_eq!(rows_for(&db, "work_titles", work).await, 11);
 
-    // Stale tags: at most MAX_STALE_TAG_DELETES per replacement, converging.
-    let mut counts = Vec::new();
-    for _ in 0..5 {
-        db.import_evidence("tmdb", &[ev.clone()], &[], &[]).await.unwrap();
-        counts.push(rows_for(&db, "work_tags", work).await);
+    // Tags: the import above replaced all 201 rows at once.
+    assert_eq!(rows_for(&db, "work_tags", work).await, 1);
+    // Past MAX_WORK_TAG_ROWS a replacement changes nothing (never half done).
+    {
+        let conn = db.lock_conn().await.unwrap();
+        for i in 0..VelvetDb::MAX_WORK_TAG_ROWS {
+            conn.execute(
+                "INSERT INTO work_tags (work_id, tag_slug, tag_name) VALUES (?1, ?2, 'Legacy')",
+                (work, format!("legacy-{i:04}")),
+            )
+            .await
+            .unwrap();
+        }
     }
-    let per = VelvetDb::MAX_STALE_TAG_DELETES as i64;
-    // The first replacement (above, with the title) already removed one batch.
-    assert_eq!(counts, [201 - 2 * per, 201 - 3 * per, 1, 1, 1], "201 rows, {per} stale per import");
+    let crowded = rows_for(&db, "work_tags", work).await;
+    let report = db.import_evidence("tmdb", &[ev.clone()], &[], &[]).await.unwrap();
+    assert_eq!((report.tags, rows_for(&db, "work_tags", work).await), (0, crowded));
+
+    // A title stored under an older normal form is re-normalized, and the
+    // work's tokens are rebuilt from its titles: the old form's tokens go.
+    {
+        let conn = db.lock_conn().await.unwrap();
+        conn.execute(
+            "UPDATE work_titles SET norm_title = 'zzold quixotic heavy' WHERE work_id = ?1 AND title = 'Quixotic Heavy'",
+            (work,),
+        )
+        .await
+        .unwrap();
+        conn.execute("INSERT INTO work_title_tokens (token, work_id) VALUES ('zzold', ?1)", (work,)).await.unwrap();
+    }
+    db.import_evidence("tmdb", &[small.clone()], &[], &[]).await.unwrap();
+    assert!(!token("zzold").await, "the old form's tokens are dropped");
+    assert!(token("quixotic").await && token("legacy").await, "every title is indexed again");
+
+    // Aliases: a work holds at most MAX_WORK_ALIASES; a scrape reads at most
+    // that many (more is withheld as ambiguous).
+    {
+        let conn = db.lock_conn().await.unwrap();
+        let held = VelvetDb::tx_work_alias_count(&conn, work).await.unwrap();
+        for i in held..VelvetDb::MAX_WORK_ALIASES {
+            conn.execute(
+                "INSERT INTO entity_aliases (namespace, entity_kind, external_id, work_id, confidence, provenance, state, updated_at) \
+                 VALUES ('extra', 'tv', ?1, ?2, 1.0, 'seed', 'confirmed', '2026-01-01T00:00:00Z')",
+                (format!("x{i}"), work),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    assert_eq!(db.scrape_aliases_for_work(work).await.unwrap().map(|a| a.len()), Some(VelvetDb::MAX_WORK_ALIASES));
+    let mut more = ev.clone();
+    more.ids.anilist = Some(31337);
+    let report = db.import_evidence("tmdb", &[more], &[], &[]).await.unwrap();
+    assert_eq!((report.updated, report.aliases), (1, 0), "no alias past the cap");
+    {
+        let conn = db.lock_conn().await.unwrap();
+        conn.execute(
+            "INSERT INTO entity_aliases (namespace, entity_kind, external_id, work_id, confidence, provenance, state, updated_at) \
+             VALUES ('extra', 'tv', 'overflow', ?1, 1.0, 'seed', 'confirmed', '2026-01-01T00:00:00Z')",
+            (work,),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(db.scrape_aliases_for_work(work).await.unwrap(), None, "over the cap: withheld");
 
     // The title cap: past MAX_WORK_TITLES a new title is not added (an
     // existing one still updates).
@@ -2092,9 +2171,13 @@ async fn small_imports_do_bounded_work_on_heavily_populated_works() {
 
 /// p95 budget of every representative lens page (the Part C page target).
 const REPRESENTATIVE_P95: Duration = Duration::from_millis(5);
-/// p95 regression ceiling of the budget-bound worst cases (a walk that
-/// spends its whole 4,096-row visit budget): a bound, not the page target.
+/// p95 regression ceiling of the budget-bound worst case (a walk that
+/// spends its whole 4,096-row visit budget and returns `partial`): a bound,
+/// not the page target.
 const BUDGET_BOUND_P95: Duration = Duration::from_millis(15);
+/// p95 regression ceiling of an exhaustive walk (a ~1%-selective lens whose
+/// walk finishes inside the visit budget, `partial = false`).
+const EXHAUSTIVE_WALK_P95: Duration = Duration::from_millis(15);
 
 /// Release lens latency, gated (and reported) only under
 /// `VELVET_PERF_GATES` (`./scripts/verify.sh --perf`): representative pages
@@ -2130,12 +2213,13 @@ async fn release_perf_pages_meet_their_named_p95_budgets() {
         ("anime tags_none updated (walk residual)", params("domain=anime&tags_none=gore&sort=updated")),
         ("deep page 6 unfiltered", deep),
     ];
-    // Budget-bound worst cases: ~1% selectivity with an overflowing driver,
-    // so the walk spends its whole 4,096-row visit budget. Gated at
-    // BUDGET_BOUND_P95, a regression ceiling rather than the page target.
+    // Worst cases: ~1% selectivity with an overflowing driver. Across 27
+    // partitions the walk spends its whole 4,096-row visit budget (asserted,
+    // gated at BUDGET_BOUND_P95); anime only, it finishes the walk inside
+    // the budget (asserted, gated at EXHAUSTIVE_WALK_P95).
     let worst_case: Vec<(&str, LensParams)> = vec![
         ("tags_all+finished, 27 partitions (budget-bound)", params("tags_all=magic,school&airing_status=finished")),
-        ("tags_all+finished, anime only (budget-bound)", params("domain=anime&tags_all=magic,school&airing_status=finished")),
+        ("tags_all+finished, anime only (exhaustive walk)", params("domain=anime&tags_all=magic,school&airing_status=finished")),
     ];
     let iterations = 40;
     let mut all = Vec::new();
@@ -2144,6 +2228,12 @@ async fn release_perf_pages_meet_their_named_p95_budgets() {
         for (name, p) in lenses.iter() {
             // Warm the statement cache once.
             let (page, stats) = db.discover_with_stats(p, now(), Limits::default()).await.unwrap();
+            if name.ends_with("(budget-bound)") {
+                assert!(page.partial && stats.walk_debited >= super::VISIT_BUDGET as u64, "{name}: {stats:?}");
+            }
+            if name.ends_with("(exhaustive walk)") {
+                assert!(!page.partial && stats.walk_debited < super::VISIT_BUDGET as u64, "{name}: {stats:?}");
+            }
             let mut samples = Vec::with_capacity(iterations);
             for _ in 0..iterations {
                 let start = Instant::now();
@@ -2183,7 +2273,13 @@ async fn release_perf_pages_meet_their_named_p95_budgets() {
             all.last().unwrap()
         );
         for (name, p50, p95, representative) in &gated {
-            let budget = if *representative { REPRESENTATIVE_P95 } else { BUDGET_BOUND_P95 };
+            let budget = if *representative {
+                REPRESENTATIVE_P95
+            } else if name.ends_with("(budget-bound)") {
+                BUDGET_BOUND_P95
+            } else {
+                EXHAUSTIVE_WALK_P95
+            };
             assert!(*p95 < budget, "{name}: p95 {p95:?} (p50 {p50:?}) over its {budget:?} budget");
         }
     }

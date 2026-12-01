@@ -596,6 +596,96 @@ pub(crate) fn resolve_addons(
 /// the configured URL, its normalized form, and its secret path. A root URL
 /// (`https://addon.example.com/`) carries no secret and is skipped, so a
 /// public addon host never scrubs unrelated plugin responses.
+/// Shortest decoded token treated as a credential (debrid keys are 16+).
+const MIN_DECODED_SECRET: usize = 16;
+/// Decoded values kept per URL segment.
+const MAX_DECODED_VALUES: usize = 16;
+
+/// Credential-shaped values inside an addon's config segment, as an echo
+/// could spell them decoded: the percent-decoded segment, its long
+/// `[A-Za-z0-9._-]` tokens (`realdebrid=<key>|...`), and the string values
+/// of a base64(url) JSON config (and their tokens).
+fn decoded_config_values(segment: &str) -> Vec<String> {
+    fn tokens(text: &str, out: &mut Vec<String>) {
+        for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))) {
+            if token.len() >= MIN_DECODED_SECRET && !out.iter().any(|v| v == token) {
+                out.push(token.to_string());
+            }
+        }
+    }
+    fn json_strings(value: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
+        match value {
+            serde_json::Value::String(s) if s.len() >= MIN_DECODED_SECRET => {
+                if !out.iter().any(|v| v == s) {
+                    out.push(s.clone());
+                }
+                tokens(s, out);
+            }
+            serde_json::Value::Array(items) if depth < 8 => items.iter().for_each(|v| json_strings(v, out, depth + 1)),
+            serde_json::Value::Object(map) if depth < 8 => map.values().for_each(|v| json_strings(v, out, depth + 1)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let decoded = percent_decode(segment);
+    if decoded != segment && decoded.len() >= MIN_DECODED_SECRET {
+        out.push(decoded.clone());
+    }
+    tokens(&decoded, &mut out);
+    if let Some(json) = base64_decode(decoded.trim_end_matches('='))
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    {
+        json_strings(&json, &mut out, 0);
+    }
+    out.retain(|v| v != segment);
+    out.truncate(MAX_DECODED_VALUES);
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (bytes[i], bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Standard or URL-safe base64 without padding; `None` on any other byte.
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for b in s.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        } as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
 pub(crate) fn redaction_values(addons: &BTreeMap<String, AddonSecret>) -> Vec<String> {
     let mut values = Vec::new();
     for secret in addons.values() {
@@ -614,9 +704,10 @@ pub(crate) fn redaction_values(addons: &BTreeMap<String, AddonSecret>) -> Vec<St
                     values.push(path.to_string());
                 }
                 // A config blob or key is one long segment, and an echo can
-                // spell it alone (`?config=<segment>`).
+                // spell it alone (`?config=<segment>`), or decoded.
                 for segment in path.split('/').filter(|s| s.len() >= 16) {
                     values.push(segment.to_string());
+                    values.extend(decoded_config_values(segment));
                 }
             }
             // Unparseable entries are still redacted verbatim, unless too
@@ -2172,6 +2263,29 @@ mod tests {
         );
         let values = redaction_values(&addons);
         assert!(values.contains(&"eyJkZWJyaWQiOiJrZXkifQ".to_string()), "{values:?}");
+        // Decoded spellings of a config: base64 JSON string values and the
+        // long tokens of a percent-encoded option string.
+        let mut decoded = BTreeMap::new();
+        decoded.insert(
+            "aio".to_string(),
+            AddonSecret {
+                // {"debridKey":"SECRET-RD-key-0123456789","other":"short"}
+                url: "https://aio.example.com/eyJkZWJyaWRLZXkiOiJTRUNSRVQtUkQta2V5LTAxMjM0NTY3ODkiLCJvdGhlciI6InNob3J0In0/manifest.json".into(),
+                ..Default::default()
+            },
+        );
+        decoded.insert(
+            "torrentio".to_string(),
+            AddonSecret {
+                url: "https://t.example.com/providers=yts%7Crealdebrid=ABCDEF0123456789ABCDEF0123456789/manifest.json".into(),
+                ..Default::default()
+            },
+        );
+        let values = redaction_values(&decoded);
+        assert!(values.contains(&"SECRET-RD-key-0123456789".to_string()), "{values:?}");
+        assert!(values.contains(&"ABCDEF0123456789ABCDEF0123456789".to_string()), "{values:?}");
+        assert!(values.contains(&"providers=yts|realdebrid=ABCDEF0123456789ABCDEF0123456789".to_string()), "{values:?}");
+        assert!(!values.iter().any(|v| v == "short" || v == "yts"), "{values:?}");
         assert!(!values.iter().any(|v| v == "stremio" || v == "uuid" || v == "blob"), "{values:?}");
     }
 

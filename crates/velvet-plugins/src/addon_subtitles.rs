@@ -532,7 +532,10 @@ pub(crate) fn is_live(inner: &Inner, ticket: &str) -> bool {
 /// `accept: */*`, a [`MAX_SUBTITLE_FILE_BYTES`] cap enforced while
 /// streaming, same-origin redirects only (the addon transports), and the
 /// raw bytes: the caller normalizes encodings.
-pub(crate) async fn fetch(inner: &Inner, ticket: &str) -> Result<Option<Vec<u8>>, AddonError> {
+pub(crate) async fn fetch(inner: &Inner, ticket: &str) -> Result<Option<FetchedSubtitle>, AddonError> {
+    // The credentials in force when the request goes out: a rotation during
+    // the download must not retire the secrets the response is checked for.
+    let secrets = inner.context().secret_matcher.clone();
     let Some((addon, url)) = live_entry(inner, ticket) else { return Ok(None) };
     let scope = link_scope(&addon.url, addon.scope, &url);
     if !link_reachable(&url, scope) {
@@ -548,9 +551,22 @@ pub(crate) async fn fetch(inner: &Inner, ticket: &str) -> Result<Option<Vec<u8>>
             if let Err(err) = &result {
                 tracing::warn!(addon = %addon.id, error = %err, "addon subtitle fetch failed");
             }
-            result.map(Some)
+            result.map(|bytes| Some(FetchedSubtitle { bytes, secrets }))
         }
         Err(_) => Err(AddonError::Timeout(SUBTITLE_FETCH_TIMEOUT.as_millis() as u64)),
+    }
+}
+
+/// A downloaded addon subtitle and the secret set in force when it was
+/// requested.
+pub struct FetchedSubtitle {
+    pub bytes: Vec<u8>,
+    secrets: Arc<crate::policy::SecretMatcher>,
+}
+
+impl std::fmt::Debug for FetchedSubtitle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchedSubtitle").field("len", &self.bytes.len()).finish_non_exhaustive()
     }
 }
 
@@ -574,17 +590,28 @@ impl AddonSubtitleSource {
     }
 
     /// See [`crate::PluginHost::fetch_addon_subtitle`].
-    pub async fn fetch(&self, ticket: &str) -> Result<Option<Vec<u8>>, AddonError> {
+    pub async fn fetch(&self, ticket: &str) -> Result<Option<FetchedSubtitle>, AddonError> {
         fetch(&self.inner, ticket).await
     }
 
     /// True when decoded subtitle content (decompressed and transcoded to
-    /// UTF-8, exactly what would be served) spells any configured secret —
-    /// an addon's config, a debrid key — literally, form-encoded or through
-    /// `%XX` / `\uXXXX` escapes. Such a file is refused, never cached.
+    /// UTF-8, exactly what would be served) spells any secret configured
+    /// now — an addon's config, a debrid key — literally, form-encoded or
+    /// through `%XX` / `\uXXXX` escapes. Such a file is refused, never cached.
     pub fn reveals_secret(&self, decoded: &[u8]) -> bool {
-        let ctx = self.inner.context();
-        crate::policy::contains_secret(decoded, &ctx.redactions, &ctx.secret_values)
+        self.inner.context().secret_matcher.contains(decoded)
+    }
+
+    /// [`Self::reveals_secret`] against both the secrets in force when
+    /// `fetched` was requested and the current ones.
+    pub fn fetched_reveals_secret(&self, fetched: &FetchedSubtitle, decoded: &[u8]) -> bool {
+        fetched.secrets.contains(decoded) || self.reveals_secret(decoded)
+    }
+
+    /// The credential generation: cached content checked under another one
+    /// is checked again before it is served.
+    pub fn generation(&self) -> u64 {
+        self.inner.context().generation
     }
 }
 

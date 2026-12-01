@@ -112,12 +112,29 @@ pub struct CallMeter {
     by_op: [AtomicU32; 13],
     /// Longest `Retry-After` (seconds) on a 429/503 answer; 0 when none.
     retry_after: AtomicU32,
+    /// A 429, or a 503 asking for a wait, was received.
+    rate_limited: std::sync::atomic::AtomicBool,
 }
 
 impl CallMeter {
     fn dispatched(&self, op: usize) {
         self.requests.fetch_add(1, Ordering::Relaxed);
         self.by_op[op].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// An answer's rate-limit signals: a 429, or a 503 with `Retry-After`
+    /// (whose delta-seconds wait is kept, the longest one winning).
+    pub(crate) fn observe(&self, status: u16, headers: &[(String, String)]) {
+        if !matches!(status, 429 | 503) {
+            return;
+        }
+        let wait = policy::retry_after_secs(headers);
+        if let Some(secs) = wait {
+            self.retry_after.fetch_max(secs, Ordering::Relaxed);
+        }
+        if status == 429 || wait.is_some() {
+            self.rate_limited.store(true, Ordering::Relaxed);
+        }
     }
 
     /// A v1 request reached the transport (v1 has no op tags).
@@ -150,6 +167,7 @@ impl CallMeter {
             not_modified: self.not_modified.load(Ordering::Relaxed),
             by_op: std::array::from_fn(|i| self.by_op[i].load(Ordering::Relaxed)),
             retry_after: self.retry_after(),
+            rate_limited: self.rate_limited.load(Ordering::Relaxed),
         }
     }
 }
@@ -165,6 +183,10 @@ pub struct MeterSnapshot {
     pub by_op: [u32; 13],
     /// Longest `Retry-After` the upstream sent on a 429/503 during the call.
     pub retry_after: Option<Duration>,
+    /// The upstream rate-limited the call (a 429, or a 503 with
+    /// `Retry-After`), whatever the guest reported: a backoff signal even
+    /// when the call returned partial answers.
+    pub rate_limited: bool,
 }
 
 impl MeterSnapshot {
@@ -177,6 +199,7 @@ impl MeterSnapshot {
             *mine += theirs;
         }
         self.retry_after = self.retry_after.max(other.retry_after);
+        self.rate_limited |= other.rate_limited;
     }
 
     /// Requests dispatched with this op name.
@@ -328,11 +351,7 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
             (name, value)
         })
         .collect();
-    if matches!(resp.status, 429 | 503)
-        && let Some(secs) = policy::retry_after_secs(&headers)
-    {
-        meter.retry_after.fetch_max(secs, Ordering::Relaxed);
-    }
+    meter.observe(resp.status, &headers);
     let etag = policy::response_etag(&headers);
     let last_modified = policy::response_last_modified(&headers);
     let not_modified = conditional && resp.status == 304;
@@ -392,7 +411,14 @@ pub(crate) fn scrape_query(target: &ScrapeTarget) -> s2::ScrapeQuery {
     {
         keys.push(s2::ScrapeKey::Tmdb(id));
     }
-    if let Some(id) = target.anime.tvdb {
+    // The brain keeps a TVDB id only where it numbers episodes like the
+    // work, while `tvdb` keys take the provider coordinate: send it only
+    // when the two agree (no episode, or provider S1E<relative>).
+    let tvdb_fits = match target.provider_episode() {
+        None => true,
+        Some((season, episode)) => season == 1 && target.relative_episode == Some(u32::from(episode)),
+    };
+    if let Some(id) = target.anime.tvdb.filter(|_| tvdb_fits) {
         keys.push(s2::ScrapeKey::Tvdb(id));
     }
     // Anime keys mean work-relative numbering: an episode request without a
@@ -434,14 +460,34 @@ pub(crate) fn scrape_query(target: &ScrapeTarget) -> s2::ScrapeQuery {
     keys.truncate(MAX_SCRAPE_KEYS);
     s2::ScrapeQuery {
         keys,
-        kind: match target.kind {
-            velvet_proto::MediaKind::Movie => t2::MediaKind::Movie,
-            velvet_proto::MediaKind::Series => t2::MediaKind::Series,
-            velvet_proto::MediaKind::Anime => t2::MediaKind::Anime,
-        },
+        kind: wit_kind(target.kind),
         episode: target.provider_episode().map(|(season, episode)| t2::EpisodeRef { season, episode }),
         relative_episode: target.relative_episode,
         absolute_episode: target.absolute_episode,
+    }
+}
+
+/// The query for a scraper that can use none of [`scrape_query`]'s keys but
+/// takes TMDb ids, when the provider coordinates were remapped for IMDb
+/// (and so the TMDb key was withheld there): that key alone, with TMDb's
+/// own coordinates. One call per scraper either way.
+pub(crate) fn scrape_query_tmdb(target: &ScrapeTarget) -> Option<s2::ScrapeQuery> {
+    let id = target.ids.tmdb.filter(|_| target.tmdb_numbering_differs())?;
+    let (season, episode) = target.tmdb_episode?;
+    Some(s2::ScrapeQuery {
+        keys: vec![s2::ScrapeKey::Tmdb(id)],
+        kind: wit_kind(target.kind),
+        episode: Some(t2::EpisodeRef { season, episode }),
+        relative_episode: None,
+        absolute_episode: target.absolute_episode,
+    })
+}
+
+fn wit_kind(kind: velvet_proto::MediaKind) -> t2::MediaKind {
+    match kind {
+        velvet_proto::MediaKind::Movie => t2::MediaKind::Movie,
+        velvet_proto::MediaKind::Series => t2::MediaKind::Series,
+        velvet_proto::MediaKind::Anime => t2::MediaKind::Anime,
     }
 }
 
@@ -851,6 +897,32 @@ mod tests {
         assert!(scrape_query(&target).keys.iter().any(|k| matches!(k, s2::ScrapeKey::Imdb(_))));
         target.tmdb_episode = Some((2, 5));
         assert!(has_tmdb(&target), "a remap that changed nothing keeps the key");
+    }
+
+    #[test]
+    fn tmdb_only_scrapers_get_tmdb_coordinates_and_tvdb_needs_matching_numbering() {
+        let ids = velvet_proto::ExternalIds { tmdb: Some(1429), imdb: Some("tt2560140".into()), trakt: None };
+        let mut target = ScrapeTarget::new(&ids, velvet_proto::MediaKind::Anime, "Show", None, Some(2), Some(5));
+        assert!(scrape_query_tmdb(&target).is_none(), "no remap: the shared query carries the TMDb key");
+        target.tmdb_episode = Some((1, 30));
+        let tmdb = scrape_query_tmdb(&target).unwrap();
+        assert!(matches!(tmdb.keys.as_slice(), [s2::ScrapeKey::Tmdb(1429)]));
+        assert_eq!(tmdb.episode.map(|e| (e.season, e.episode)), Some((1, 30)), "TMDb's own coordinates");
+        assert_eq!(tmdb.relative_episode, None);
+        let accepted = [s2::KeyKind::Tmdb];
+        assert!(!query_has_accepted_key(&scrape_query(&target), &accepted));
+        assert!(query_has_accepted_key(&tmdb, &accepted));
+
+        // TVDB rides the provider coordinate only when it equals the work's.
+        let tvdb = |t: &ScrapeTarget| scrape_query(t).keys.iter().any(|k| matches!(k, s2::ScrapeKey::Tvdb(_)));
+        let mut cour = ScrapeTarget::new(&ids, velvet_proto::MediaKind::Anime, "Cour", None, Some(1), Some(30));
+        cour.anime.tvdb = Some(267440);
+        cour.relative_episode = Some(6);
+        assert!(!tvdb(&cour), "S1E30 is the cour's episode 6");
+        cour.relative_episode = Some(30);
+        assert!(tvdb(&cour));
+        let film = ScrapeTarget { anime: cour.anime.clone(), ..ScrapeTarget::new(&ids, velvet_proto::MediaKind::Movie, "F", None, None, None) };
+        assert!(tvdb(&film));
     }
 
     #[test]

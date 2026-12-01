@@ -410,9 +410,10 @@ pub fn file_key(
 pub const EPISODE_KEY_BASE: i64 = 1_000_000_000;
 
 pub fn normalize_hash(hash: &str) -> String {
-    // Canonical lowercase hex (base32 converted), the key the plugin host,
-    // account snapshots and `debrid_cache_state` all use.
-    velvet_plugins::canonical_info_hash(hash).unwrap_or_else(|| hash.trim().to_ascii_lowercase())
+    // The caller's spelling, lowercased: persisted release facts, outcomes
+    // and cache rows are keyed by it. In-memory account state (snapshots,
+    // refs) uses canonical hex instead.
+    hash.trim().to_ascii_lowercase()
 }
 
 /// Lowercase basename, for comparing a candidate's filename with the file a

@@ -153,8 +153,10 @@ pub fn check_cache(info_hashes : Array[String]) -> Result[Array[CacheState], Deb
         if failed(r) {
           match classify(r.status, r.body) {
             AuthFailed => return Err(AuthFailed)
-            // Every later chunk would be refused too: say so, with the wait.
-            RateLimited(s) => return Err(RateLimited(s))
+            // Every later chunk would be refused too. With nothing answered
+            // yet the limit is the answer; otherwise the answers read so far
+            // are kept (the host sees the 429 itself and backs off).
+            RateLimited(s) => if start == 0 { return Err(RateLimited(s)) } else { break }
             _ => if endpoint_closed(r.status, r.body) { break }
           }
         } else {
