@@ -1439,3 +1439,320 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
         assert_no_addon_secret("playback error", &err.to_string());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Addon manifests: idPrefixes, types, the caps cache, and addon subtitles
+// (Foundation 3B, Part B)
+// ---------------------------------------------------------------------------
+
+/// TMDb S1E30 of show 1429, which Foundation 1 resolves to episode 6 of a
+/// cour carrying kitsu and anilist ids.
+fn cour_target(imdb: Option<&str>) -> velvet_plugins::ScrapeTarget {
+    let ids = ExternalIds { tmdb: Some(1429), imdb: imdb.map(str::to_string), trakt: None };
+    let mut target = velvet_plugins::ScrapeTarget::new(&ids, MediaKind::Anime, "Cour", Some(2013), Some(1), Some(30));
+    target.anime = velvet_plugins::AnimeIds { kitsu: Some(8671), anilist: Some(20958), ..Default::default() };
+    target.relative_episode = Some(6);
+    target
+}
+
+/// `host/path` of every request sent after the first `from`.
+fn sent_since(mock: &MockTransport, from: usize) -> Vec<String> {
+    mock.requests()[from..].iter().map(|r| format!("{}{}", r.url.host_str().unwrap_or_default(), r.url.path())).collect()
+}
+
+fn manifests_sent(mock: &MockTransport, host: &str, path: &str) -> usize {
+    mock.requests().iter().filter(|r| r.url.host_str() == Some(host) && r.url.path() == path).count()
+}
+
+fn kitsu_manifest() -> Reply {
+    Reply::json(json!({"id": "anime", "version": "1.0.0", "resources": ["stream"], "types": ["series"], "idPrefixes": ["kitsu"]}))
+}
+
+#[tokio::test]
+async fn manifests_route_each_addon_to_the_first_pair_it_accepts() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| {
+        if !req.url.path().ends_with("/manifest.json") {
+            return Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]}));
+        }
+        match req.url.host_str() {
+            Some("tio.example.com") => Reply::json(
+                json!({"id": "tio", "resources": ["stream"], "types": ["movie", "series", "anime"], "idPrefixes": ["tt", "kitsu"]}),
+            ),
+            // Key order is arbitrary: top-level fields after `resources`.
+            Some("kitsu.example.com") => Reply::json(
+                json!({"resources": [{"name": "stream", "types": ["anime"], "idPrefixes": ["kitsu:"]}], "types": ["series"], "id": "k"}),
+            ),
+            Some("subs.example.com") => Reply::json(json!({"id": "s", "resources": ["subtitles"], "idPrefixes": ["tt"]})),
+            Some("tmdb.example.com") => {
+                Reply::json(json!({"id": "t", "resources": ["stream"], "types": ["series"], "idPrefixes": ["tmdb:"]}))
+            }
+            // Two clauses: never (anime, tt) nor (series, anything).
+            Some("clause.example.com") => Reply::json(json!({"id": "c", "resources": [
+                {"name": "stream", "types": ["movie"], "idPrefixes": ["tt"]},
+                {"name": "stream", "types": ["anime"], "idPrefixes": ["anilist:"]}
+            ]})),
+            Some("empty.example.com") => Reply::json(json!({"id": "e", "resources": ["stream"], "idPrefixes": []})),
+            _ => Reply::status(404, "{}"),
+        }
+    });
+    let addons = [
+        ("tio", addon("https://tio.example.com/x")),
+        ("kitsuonly", addon("https://kitsu.example.com/x")),
+        ("subsonly", addon("https://subs.example.com/x")),
+        ("tmdbonly", addon("https://tmdb.example.com/x")),
+        ("clause", addon("https://clause.example.com/x")),
+        ("noprefix", addon("https://empty.example.com/x")),
+    ];
+    let host = load(&dir, with_addons(secrets(), &addons), &mock).await;
+    let statuses: Vec<_> = host.probe_addons().await.into_iter().map(|a| a.status).collect();
+    assert!(statuses.iter().all(|s| *s == ProviderStatus::Ok), "subtitle-only addons are valid: {statuses:?}");
+
+    let before = mock.requests().len();
+    let streams = host.scrape_all_target(&cour_target(Some("tt2560140"))).await;
+    let mut sent = sent_since(&mock, before);
+    sent.sort();
+    assert_eq!(
+        sent,
+        [
+            "clause.example.com/x/stream/anime/anilist:20958:6.json",
+            "kitsu.example.com/x/stream/anime/kitsu:8671:6.json",
+            "tio.example.com/x/stream/series/tt2560140:1:30.json",
+            "tmdb.example.com/x/stream/series/tmdb:1429:1:30.json",
+        ],
+        "one request per accepting addon, warm caps never refetched, subtitle-only and `[]` addons skipped"
+    );
+    assert_eq!(streams.len(), 1, "the same hash from every addon merges");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_imdb_targets_wait_briefly_for_a_cold_manifest_then_reuse_it() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => kitsu_manifest().after(100),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let host = load(&dir, with_addons(secrets(), &[("anime", addon("https://anime.example.com/x"))]), &mock).await;
+    let streams = host.scrape_all_target(&cour_target(None)).await;
+    assert_eq!(streams.len(), 1);
+    assert_eq!(sent_since(&mock, 0), ["anime.example.com/x/manifest.json", "anime.example.com/x/stream/series/kitsu:8671:6.json"]);
+    let before = mock.requests().len();
+    assert_eq!(host.scrape_all_target(&cour_target(None)).await.len(), 1);
+    assert_eq!(sent_since(&mock, before), ["anime.example.com/x/stream/series/kitsu:8671:6.json"], "caps are cached");
+
+    // A manifest slower than min(1.5 s, timeout / 3) is not waited for:
+    // without IMDb there is no `tt` fallback, so the addon is skipped, and
+    // the rest of its budget is never spent waiting.
+    let dir = empty_plugin_dir();
+    let slow = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => kitsu_manifest().after(800),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let lazy = AddonSecret { timeout_ms: Some(900), ..addon("https://anime.example.com/x") };
+    let host = load(&dir, with_addons(secrets(), &[("anime", lazy)]), &slow).await;
+    let started = Instant::now();
+    assert!(host.scrape_all_target(&cour_target(None)).await.is_empty());
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(280) && waited < Duration::from_millis(700), "waited {waited:?}");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(host.scrape_all_target(&cour_target(None)).await.len(), 1, "the detached fetch finished and published");
+    assert_eq!(manifests_sent(&slow, "anime.example.com", "/x/manifest.json"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn imdb_targets_never_wait_for_manifests() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => Reply::json(
+            json!({"id": "k", "resources": [{"name": "stream", "types": ["anime"], "idPrefixes": ["kitsu:"]}]}),
+        )
+        .after(1_500),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let host = load(&dir, with_addons(secrets(), &[("anime", addon("https://anime.example.com/x"))]), &mock).await;
+
+    // A plain IMDb target asks exactly what addons were always asked, and
+    // never fetches a manifest for it.
+    let plain = velvet_plugins::ScrapeTarget::new(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None);
+    assert_eq!(host.scrape_all_target(&plain).await.len(), 1);
+    assert_eq!(sent_since(&mock, 0), ["anime.example.com/x/stream/movie/tt0133093.json"]);
+
+    // With anime ids too, a cold addon still gets `tt` at once; its manifest
+    // is fetched in the background.
+    let started = Instant::now();
+    assert_eq!(host.scrape_all_target(&cour_target(Some("tt2560140"))).await.len(), 1);
+    assert!(started.elapsed() < Duration::from_millis(700), "IMDb targets never wait ({:?})", started.elapsed());
+    assert!(sent_since(&mock, 1).contains(&"anime.example.com/x/stream/series/tt2560140:1:30.json".to_string()));
+    tokio::time::sleep(Duration::from_millis(1_700)).await;
+    let before = mock.requests().len();
+    host.scrape_all_target(&cour_target(Some("tt2560140"))).await;
+    assert_eq!(sent_since(&mock, before), ["anime.example.com/x/stream/anime/kitsu:8671:6.json"], "learned caps win");
+    assert_eq!(manifests_sent(&mock, "anime.example.com", "/x/manifest.json"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_scrape_never_cancels_the_shared_manifest_fetch() {
+    let dir = empty_plugin_dir();
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => kitsu_manifest().after(300),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let host = load(&dir, with_addons(secrets(), &[("anime", addon("https://anime.example.com/x"))]), &mock).await;
+    let target = cour_target(None);
+    let cancelled = tokio::time::timeout(Duration::from_millis(50), host.scrape_all_target(&target)).await;
+    assert!(cancelled.is_err(), "the first caller gave up while the manifest was in flight");
+    let (a, b) = tokio::join!(host.scrape_all_target(&target), host.scrape_all_target(&target));
+    assert_eq!((a.len(), b.len()), (1, 1), "later callers joined the surviving fetch");
+    assert_eq!(manifests_sent(&mock, "anime.example.com", "/x/manifest.json"), 1, "single-flight");
+    let kitsu = mock.requests().iter().filter(|r| r.url.path() == "/x/stream/series/kitsu:8671:6.json").count();
+    assert_eq!(kitsu, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn re_pointing_an_addon_drops_its_caps_and_late_fetches_never_repopulate() {
+    let dir = empty_plugin_dir();
+    // `/a` manifests: the probe answers in 600 ms, the next fetch in 600 ms,
+    // the one after in 1200 ms.
+    let a_calls = Arc::new(AtomicUsize::new(0));
+    let calls = a_calls.clone();
+    let mock = MockTransport::new(move |req| match req.url.path() {
+        "/a/manifest.json" => match calls.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => kitsu_manifest().after(600),
+            _ => kitsu_manifest().after(1_200),
+        },
+        "/b/manifest.json" => Reply::json(json!({"id": "b", "resources": ["stream"], "idPrefixes": ["tt"]})),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let at = |path: &str| AddonSecret { timeout_ms: Some(900), ..addon(&format!("https://aio.example.com/{path}")) };
+    let host = load(&dir, with_addons(secrets(), &[("aio", at("a"))]), &mock).await;
+    assert_eq!(host.probe_addon("aio").await.unwrap().status, ProviderStatus::Ok);
+    let before = mock.requests().len();
+    assert_eq!(host.scrape_all_target(&cour_target(None)).await.len(), 1);
+    assert_eq!(sent_since(&mock, before), ["aio.example.com/a/stream/series/kitsu:8671:6.json"]);
+
+    // New URL: the old caps are gone, the new manifest decides (tt only).
+    host.update_secrets(with_addons(secrets(), &[("aio", at("b"))]));
+    let before = mock.requests().len();
+    assert!(host.scrape_all_target(&cour_target(None)).await.is_empty());
+    assert_eq!(sent_since(&mock, before), ["aio.example.com/b/manifest.json"], "no request with the old URL's caps");
+
+    // Back to /a, cold again: start a fetch (600 ms) and give up waiting
+    // (300 ms). Remove and re-add the addon, and let a scrape start the new
+    // generation's own fetch (1200 ms) before the old one lands.
+    host.update_secrets(with_addons(secrets(), &[("aio", at("a"))]));
+    assert!(host.scrape_all_target(&cour_target(None)).await.is_empty(), "the manifest outlasts the 300 ms wait");
+    host.update_secrets(with_addons(secrets(), &[("aio", at("b"))]));
+    host.update_secrets(with_addons(secrets(), &[("aio", at("a"))]));
+    host.scrape_all_target(&cour_target(None)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The old fetch has landed by now; the new one is still running.
+    let before = mock.requests().len();
+    assert!(host.scrape_all_target(&cour_target(None)).await.is_empty());
+    assert!(sent_since(&mock, before).is_empty(), "the late fetch did not publish into the re-added addon");
+    assert_eq!(a_calls.load(Ordering::SeqCst), 3, "the in-flight fetch of the current generation is shared");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let before = mock.requests().len();
+    assert_eq!(host.scrape_all_target(&cour_target(None)).await.len(), 1);
+    assert_eq!(sent_since(&mock, before), ["aio.example.com/a/stream/series/kitsu:8671:6.json"], "its own fetch publishes");
+}
+
+#[tokio::test]
+async fn only_configured_probes_write_the_manifest_cache() {
+    let url = "https://anime.example.com/x";
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => kitsu_manifest(),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let dir = empty_plugin_dir();
+    let host = load(&dir, with_addons(secrets(), &[("anime", addon(url))]), &mock).await;
+    let candidate = velvet_plugins::normalize_addon_url(url, velvet_plugins::NetworkScope::Public).unwrap();
+    host.probe_addon_url(&candidate, velvet_plugins::NetworkScope::Public).await.unwrap();
+    assert_eq!(host.scrape_all_target(&cour_target(None)).await.len(), 1);
+    assert_eq!(manifests_sent(&mock, "anime.example.com", "/x/manifest.json"), 2, "the URL probe cached nothing");
+
+    let configured = MockTransport::new(|req| match req.url.path() {
+        "/x/manifest.json" => kitsu_manifest(),
+        _ => Reply::json(json!({"streams": [addon_stream(ADDON_HASH_A, 1)]})),
+    });
+    let dir = empty_plugin_dir();
+    let host = load(&dir, with_addons(secrets(), &[("anime", addon(url))]), &configured).await;
+    host.probe_addons().await;
+    let before = configured.requests().len();
+    assert_eq!(host.scrape_all_target(&cour_target(None)).await.len(), 1);
+    assert_eq!(sent_since(&configured, before), ["anime.example.com/x/stream/series/kitsu:8671:6.json"]);
+}
+
+const SRT_BODY: &[u8] = b"1\r\n00:00:01,000 --> 00:00:02,000\r\nHello\r\n";
+
+fn subtitles_mock() -> MockTransport {
+    MockTransport::new(|req| {
+        let (host, path) = (req.url.host_str().unwrap_or_default(), req.url.path());
+        match host {
+            "subs.example.com" if path.ends_with("/manifest.json") => Reply::json(json!({"id": "subs", "resources": [
+                {"name": "subtitles", "types": ["series"], "idPrefixes": ["kitsu:"]}
+            ]})),
+            "subs.example.com" if path.ends_with("/subtitles/series/kitsu:8671:6.json") => Reply::json(json!({"subtitles": [
+                {"id": "en-1", "lang": "eng", "url": format!("https://cdn.example-subs.com/{ADDON_SECRET}/cour-06.srt")},
+                {"id": "en-sdh", "lang": "eng", "url": format!("https://subs.example.com/{ADDON_SECRET}/cour-06.sdh.vtt")},
+                {"id": "es", "lang": "spa", "url": "https://cdn.example-subs.com/es.srt"},
+                {"id": "plain", "lang": "eng", "url": "http://cdn.example-subs.com/plain.srt"},
+                {"id": "broken", "lang": "eng", "url": "https://cdn.example-subs.com/broken.srt"},
+                {"id": "huge", "lang": "eng", "url": "https://cdn.example-subs.com/huge.srt"}
+            ]})),
+            "subs.example.com" if path.ends_with(".sdh.vtt") => Reply::raw(b"WEBVTT\n\n00:01.000 --> 00:02.000\n[door]\n".to_vec()),
+            "cdn.example-subs.com" if path.ends_with("/cour-06.srt") => Reply::raw(SRT_BODY.to_vec()),
+            "cdn.example-subs.com" if path == "/broken.srt" => Reply::status(500, &format!("upstream echoes {ADDON_SECRET}")),
+            "cdn.example-subs.com" if path == "/huge.srt" => Reply::raw(vec![b'x'; 3 * 1024 * 1024]),
+            "streams.example.com" if path.ends_with("/manifest.json") => {
+                Reply::json(json!({"id": "st", "resources": ["stream"], "idPrefixes": ["kitsu"]}))
+            }
+            _ => Reply::json(json!({"streams": []})),
+        }
+    })
+}
+
+#[tokio::test]
+async fn addon_subtitles_resolve_through_tickets_without_exposing_urls() {
+    let dir = empty_plugin_dir();
+    let mock = subtitles_mock();
+    let configured = |subs_url: &str| {
+        with_addons(secrets(), &[("subs", addon(subs_url)), ("streamonly", addon("https://streams.example.com/x"))])
+    };
+    let host = load(&dir, configured(&format!("https://subs.example.com/{ADDON_SECRET}")), &mock).await;
+    let target = cour_target(None);
+    let found = host.addon_subtitles(&target, &["en".to_string()]).await;
+    assert_no_addon_secret("addon subtitles", &format!("{found:?}"));
+    let summary: Vec<_> = found.iter().map(|s| (s.addon_id.as_str(), s.lang.as_str(), s.format, s.hearing_impaired)).collect();
+    assert_eq!(
+        summary,
+        [("subs", "en", "srt", false), ("subs", "en", "vtt", true), ("subs", "en", "srt", false), ("subs", "en", "srt", false)],
+        "wanted languages only; plain-http links on another host are dropped"
+    );
+    let on = |host: &str, part: &str| mock.requests().iter().any(|r| r.url.host_str() == Some(host) && r.url.path().contains(part));
+    assert!(!on("streams.example.com", "/subtitles/"), "stream-only addons are never asked for subtitles");
+    host.scrape_all_target(&target).await;
+    assert!(!on("subs.example.com", "/stream/"), "subtitle-only addons are never scraped");
+    assert!(on("streams.example.com", "/stream/series/kitsu:8671:6.json"));
+
+    let bytes = host.fetch_addon_subtitle(&found[0].ticket).await.unwrap().unwrap();
+    assert_eq!(bytes, SRT_BODY, "raw bytes; the brain normalizes them");
+    let file = mock.requests().into_iter().rev().find(|r| r.url.path().ends_with("/cour-06.srt")).unwrap();
+    assert_eq!(header(&file, "accept"), Some("*/*"));
+    assert!(host.fetch_addon_subtitle(&found[1].ticket).await.unwrap().unwrap().starts_with(b"WEBVTT"));
+    let broken = host.fetch_addon_subtitle(&found[2].ticket).await.unwrap_err();
+    assert_eq!(broken, velvet_plugins::AddonError::Status(500));
+    assert_no_addon_secret("fetch error", &broken.to_string());
+    assert_eq!(host.fetch_addon_subtitle(&found[3].ticket).await, Err(velvet_plugins::AddonError::TooLarge));
+    for forged in ["ffffffffffffffffffffffffffffffff", "../../etc/passwd", ""] {
+        assert_eq!(host.fetch_addon_subtitle(forged).await, Ok(None), "{forged}");
+    }
+
+    // Tickets die with their addon's URL.
+    let source = host.addon_subtitle_source();
+    assert!(source.is_live(&found[0].ticket));
+    host.update_secrets(configured("https://subs.example.com/NEWCONFIGNEWCONFIG"));
+    assert!(!source.is_live(&found[0].ticket));
+    assert_eq!(host.fetch_addon_subtitle(&found[0].ticket).await, Ok(None));
+    assert_eq!(source.fetch(&found[1].ticket).await, Ok(None));
+    assert_eq!(host.probe_addon("subs").await.unwrap().status, ProviderStatus::Ok, "subtitle-only manifests are valid");
+}

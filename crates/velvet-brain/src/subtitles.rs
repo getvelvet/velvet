@@ -867,17 +867,28 @@ fn mime_for_format(format: &str) -> &'static str {
     }
 }
 
-/// OpenSubtitles results first in each wanted language, then addon results;
-/// languages in the viewer's order. Both lists are already ranked.
-pub fn merge_results(
-    opensubtitles: Vec<ExternalSubtitle>,
+/// Combine an OpenSubtitles search and an addon search that ran
+/// independently: OpenSubtitles results first in each wanted language, then
+/// addon results, languages in the viewer's order (both lists are already
+/// ranked). A failed OpenSubtitles search never drops addon results; it is
+/// only an error when there is nothing else to show.
+pub fn combine_results(
+    opensubtitles: Result<Vec<ExternalSubtitle>>,
     addons: Vec<ExternalSubtitle>,
     languages: &[String],
-) -> Vec<ExternalSubtitle> {
+) -> Result<Vec<ExternalSubtitle>> {
+    let opensubtitles = match opensubtitles {
+        Ok(found) => found,
+        Err(err) if addons.is_empty() => return Err(err),
+        Err(err) => {
+            tracing::warn!(error = %err, "OpenSubtitles search failed; serving addon subtitles only");
+            Vec::new()
+        }
+    };
     let wanted = normalize_wanted_languages(languages);
     let mut merged: Vec<ExternalSubtitle> = opensubtitles.into_iter().chain(addons).collect();
     merged.sort_by_key(|s| wanted.iter().position(|w| *w == s.language).unwrap_or(usize::MAX));
-    merged
+    Ok(merged)
 }
 
 fn detect_subtitle_format(url: &str) -> (&'static str, &'static str) {
@@ -1655,5 +1666,40 @@ mod tests {
         let hit = svc.cached_search("movie|tt9999999|en|").unwrap();
         assert_eq!(hit.len(), 1);
         assert!(svc.tokens.lock().unwrap().get(&file_key).is_some());
+    }
+
+    fn sub(provider: &str, language: &str) -> ExternalSubtitle {
+        ExternalSubtitle {
+            id: format!("{provider}-{language}"),
+            provider: provider.into(),
+            language: language.into(),
+            language_name: language_display_name(language).into(),
+            label: provider.into(),
+            format: "srt".into(),
+            mime_type: "application/x-subrip".into(),
+            url: format!("/api/v1/subtitles/file/{}.srt", "a".repeat(64)),
+            hearing_impaired: false,
+            forced: false,
+        }
+    }
+
+    #[test]
+    fn opensubtitles_and_addon_searches_fail_independently_and_merge_by_language() {
+        let langs = vec!["ja".to_string(), "en".to_string()];
+        let merged = combine_results(
+            Ok(vec![sub("OpenSubtitles", "en"), sub("OpenSubtitles", "ja")]),
+            vec![sub("Addon", "en"), sub("Addon", "ja")],
+            &langs,
+        )
+        .unwrap();
+        let order: Vec<String> = merged.iter().map(|s| format!("{}:{}", s.provider, s.language)).collect();
+        assert_eq!(order, ["OpenSubtitles:ja", "Addon:ja", "OpenSubtitles:en", "Addon:en"]);
+        // An OpenSubtitles failure never drops addon results...
+        let addon_only = combine_results(Err(anyhow!("subtitle provider returned HTTP 503")), vec![sub("Addon", "en")], &langs);
+        assert_eq!(addon_only.unwrap().len(), 1);
+        // ...and with nothing else to show it is still the caller's 502.
+        assert!(combine_results(Err(anyhow!("subtitle provider returned HTTP 503")), Vec::new(), &langs).is_err());
+        // No addon results never hides OpenSubtitles ones.
+        assert_eq!(combine_results(Ok(vec![sub("OpenSubtitles", "en")]), Vec::new(), &langs).unwrap().len(), 1);
     }
 }

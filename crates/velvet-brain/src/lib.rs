@@ -1780,17 +1780,9 @@ impl BrainState {
         };
         let (opensubtitles, addons): (Result<Vec<velvet_proto::ExternalSubtitle>>, _) =
             tokio::join!(opensubtitles, addons);
-        let opensubtitles = match opensubtitles {
-            Ok(found) => found,
-            Err(err) if addons.is_empty() => return Err(err),
-            Err(err) => {
-                tracing::warn!(error = %err, "OpenSubtitles search failed; serving addon subtitles only");
-                Vec::new()
-            }
-        };
         Ok(SubtitleSearchResponse {
+            subtitles: subtitles::combine_results(opensubtitles, addons, &request.languages)?,
             elapsed_ms: started.elapsed().as_millis() as u64,
-            subtitles: subtitles::merge_results(opensubtitles, addons, &request.languages),
         })
     }
 
