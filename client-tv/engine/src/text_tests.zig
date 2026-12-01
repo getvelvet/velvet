@@ -480,3 +480,53 @@ test "detail sheet worst-case 6-action episodic layout fits cleanly within left 
     try std.testing.expect(saw_removed_rows);
     while (app.popCommand()) |cmd| alloc.free(cmd);
 }
+
+const PosterScan = struct { cards: usize = 0, captioned: usize = 0, scrimmed: usize = 0, captioned_title: []const u8 = "" };
+
+fn scanPosters(cmds: clay.Clay_RenderCommandArray) PosterScan {
+    var arr = cmds;
+    var out = PosterScan{};
+    var i: i32 = 0;
+    while (i < cmds.length) : (i += 1) {
+        const c = clay.Clay_RenderCommandArray_Get(&arr, i);
+        if (c.*.commandType != clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) continue;
+        const el: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData orelse continue));
+        if (el.kind != .media_card) continue;
+        const card = el.payload.media_card;
+        if (card.is_landscape) continue;
+        out.cards += 1;
+        if (card.bottom_scrim > 0.0) out.scrimmed += 1;
+        if (card.title_caption) {
+            out.captioned += 1;
+            out.captioned_title = card.fallback_title;
+        }
+    }
+    return out;
+}
+
+test "poster wall sets a title scrim only on textless (poster_has_title == false) art" {
+    const alloc = std.testing.allocator;
+    const a = try atlas();
+    defer a.deinit();
+    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
+    defer ui.deinit();
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson("{\"brain_name\":\"b\",\"rails\":[{\"id\":\"continue-movies\",\"section\":\"movies\",\"title\":\"CW\",\"card_style\":\"landscape\",\"items\":[]}]}");
+    app.onDpad(.up);
+    app.onDpad(.right); // Trending
+    try app.setFeedJson(
+        \\{"feed":"trending_movies","title":"F","section":"movies","page":1,"has_more":false,"items":[
+        \\ {"id":"movie:1","kind":"movie","title":"Titled Art","overview":"","poster_path":"/api/v1/artwork/poster/a.webp"},
+        \\ {"id":"al:2","kind":"anime","title":"Sousou no Frieren","overview":"","poster_path":"/api/v1/artwork/poster/b.webp","poster_has_title":false},
+        \\ {"id":"movie:3","kind":"movie","title":"Also Titled","overview":"","poster_path":"/api/v1/artwork/poster/c.webp","poster_has_title":true}
+        \\]}
+    , false);
+    const scan = scanPosters(ui.layout(&app));
+    try std.testing.expectEqual(@as(usize, 3), scan.cards);
+    try std.testing.expectEqual(@as(usize, 1), scan.captioned);
+    // Titled posters stay pure artwork: only the textless card carries a scrim.
+    try std.testing.expectEqual(@as(usize, 1), scan.scrimmed);
+    try std.testing.expectEqualStrings("Sousou no Frieren", scan.captioned_title);
+    while (app.popCommand()) |c| alloc.free(c);
+}

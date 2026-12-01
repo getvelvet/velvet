@@ -102,6 +102,8 @@ pub const MediaCard = struct {
     bar_inset: f32 = 14.0, // progress pill side inset (px)
     alpha: f32 = 1.0, // unified overlay opacity (0..1)
     slate: bool = false, // editorial typographic numeral slate when episode still_path is null
+    /// Textless poster art: set `fallback_title` over the bottom scrim once the art has arrived.
+    title_caption: bool = false,
 };
 
 pub const ScaleAnchor = enum(u8) { left, center, right };

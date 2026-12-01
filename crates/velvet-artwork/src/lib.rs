@@ -132,6 +132,9 @@ pub const BACKDROP_ULTRAWIDE_MIN_ASPECT: f32 = 2.35;
 pub const BACKDROP_FRAMING_VERSION: &str = "frame-v2";
 /// Brightness of the blurred ambient canvas behind composed backdrops.
 const AMBIENT_BRIGHTNESS: f32 = 0.31;
+/// Luma ceiling (0..255) of that canvas: bright, pale art (snowy banners) still
+/// falls to a deep tint near Mineral Obsidian instead of a flat gray bar.
+const AMBIENT_MAX_LUMA: f32 = 34.0;
 
 /// Aspect-aware 1280×720 backdrop framing.
 ///
@@ -182,11 +185,20 @@ fn ambient_canvas(img: &DynamicImage, width: u32, height: u32) -> RgbImage {
     let small_w = (width / 10).max(2);
     let small_h = (height / 10).max(2);
     let small = img.resize_exact(small_w, small_h, FilterType::Triangle).to_rgb8();
-    let blurred = image::imageops::blur(&small, 3.5);
+    // Heavy blur: a bright detail stretched to full height must read as a soft
+    // glow, never a streak.
+    let blurred = image::imageops::blur(&small, 9.0);
     let mut canvas = image::imageops::resize(&blurred, width, height, FilterType::Triangle);
     for px in canvas.pixels_mut() {
+        let [r, g, b] = px.0.map(f32::from);
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let scale = if luma * AMBIENT_BRIGHTNESS > AMBIENT_MAX_LUMA {
+            AMBIENT_MAX_LUMA / luma
+        } else {
+            AMBIENT_BRIGHTNESS
+        };
         for c in &mut px.0 {
-            *c = (f32::from(*c) * AMBIENT_BRIGHTNESS).round() as u8;
+            *c = (f32::from(*c) * scale).round().clamp(0.0, 255.0) as u8;
         }
     }
     canvas
@@ -1311,6 +1323,20 @@ mod tests {
         let edge = luma(*framed.get_pixel(640, band_top + 1));
         let inside = luma(*framed.get_pixel(640, band_top + band_h / 3));
         assert!(edge < inside, "top edge feathers into the canvas ({edge} < {inside})");
+    }
+
+    #[test]
+    fn pale_banners_fall_to_a_deep_ambient_tint_not_gray_bars() {
+        let mut pale = RgbImage::new(1900, 400);
+        for px in pale.pixels_mut() {
+            *px = image::Rgb([236, 240, 246]);
+        }
+        let framed = pre_size(&DynamicImage::ImageRgb8(pale), ArtworkVariant::Backdrop).to_rgb8();
+        for y in [4, 715] {
+            let l = luma(*framed.get_pixel(640, y));
+            assert!(l <= AMBIENT_MAX_LUMA + 1.0, "y={y}: ambient luma {l} must stay near obsidian");
+        }
+        assert!(luma(*framed.get_pixel(640, 316)) > 200.0, "the banner itself is untouched");
     }
 
     #[test]

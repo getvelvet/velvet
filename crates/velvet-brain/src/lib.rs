@@ -902,6 +902,7 @@ impl BrainState {
         // lands on the same Franchise Spine as every other anime surface.
         for rail in snapshot.rails.iter_mut().filter(|r| r.id == "continue-anime") {
             anime_enrich::unify_anime_cards(self, &mut rail.items).await;
+            anime_enrich::dedupe_anime_identities(self, &mut rail.items).await;
         }
         Ok(snapshot)
     }

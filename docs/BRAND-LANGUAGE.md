@@ -467,6 +467,7 @@ Every scrim is Mineral Obsidian at varying alpha. There are no black or tinted s
 | Playback OSD, top | `0–280px` | `0.90 → 0` |
 | Playback OSD, bottom | `740–1080px` | `0 → 0.94` |
 | Grid and episode-list bottom fade | to solid canvas | `0 → 1.0` |
+| Textless poster title (`poster_has_title == false`) | bottom of the card, shader-rounded with it | eases in from 34% height, peaks `0.82`; Newsreader Warm Ivory title, ≤2 lines, never under 20px |
 | Caption scrim, Glass | from `y=700` | peaks at `0x47` (≈28%) |
 | Caption scrim, Cinema | from `y=660` | peaks at `0x6B` (≈42%) |
 | TV fallback OSD | `640–1080px` | `0 → 0.92` |

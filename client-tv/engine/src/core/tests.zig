@@ -5201,3 +5201,194 @@ test "playback overlay wire emits distinct credits and preview skip_undo_kind va
     app.update(0.05);
     try expectCmd(&app, "\"skip_undo_kind\":\"preview\"");
 }
+
+// =============================================================================
+// Anime live-testing polish (Fire TV + Linux Host)
+// =============================================================================
+
+test "poster_has_title defaults to true and only an explicit false asks for a title scrim" {
+    const alloc = std.testing.allocator;
+    var page = try json_parse.parseFeedPage(alloc,
+        \\{"feed":"lens:season:2026:summer","title":"Summer 2026","section":"anime","page":1,"has_more":false,"items":[
+        \\ {"id":"movie:603","kind":"movie","title":"TMDb poster","overview":"","poster_path":"/api/v1/artwork/poster/a.webp"},
+        \\ {"id":"al:2","kind":"anime","title":"Textless","overview":"","poster_path":"/api/v1/artwork/poster/b.webp","poster_has_title":false},
+        \\ {"id":"al:3","kind":"anime","title":"Explicit","overview":"","poster_path":"/api/v1/artwork/poster/c.webp","poster_has_title":true},
+        \\ {"id":"al:4","kind":"anime","title":"No art yet","overview":"","poster_has_title":false},
+        \\ {"id":"al:5","kind":"anime","title":"Garbage flag","overview":"","poster_path":"/p.webp","poster_has_title":"no"}
+        \\]}
+    );
+    defer page.deinit(alloc);
+    const items = page.items;
+    try std.testing.expect(items[0].poster_has_title and !items[0].needsPosterCaption());
+    try std.testing.expect(!items[1].poster_has_title and items[1].needsPosterCaption());
+    try std.testing.expect(items[2].poster_has_title and !items[2].needsPosterCaption());
+    // No art yet: the placeholder already draws the serif title, never a second caption.
+    try std.testing.expect(!items[3].poster_has_title and !items[3].needsPosterCaption());
+    try std.testing.expect(items[4].poster_has_title);
+    // Detail/Series screens deep-copy the flag.
+    var copy = try items[1].clone(alloc);
+    defer copy.deinit(alloc);
+    try std.testing.expect(!copy.poster_has_title);
+}
+
+fn animeFeedJson(alloc: std.mem.Allocator, feed: []const u8, n: usize) ![]u8 {
+    var list = std.ArrayList(u8).init(alloc);
+    errdefer list.deinit();
+    const w = list.writer();
+    try std.fmt.format(w, "{{\"feed\":\"{s}\",\"title\":\"F\",\"section\":\"anime\",\"page\":1,\"has_more\":false,\"items\":[", .{feed});
+    for (0..n) |i| {
+        if (i > 0) try w.writeAll(",");
+        try std.fmt.format(w, "{{\"id\":\"al:{d}\",\"kind\":\"anime\",\"title\":\"A{d}\",\"overview\":\"\"}}", .{ 100 + i, i });
+    }
+    try w.writeAll("]}");
+    return list.toOwnedSlice();
+}
+
+test "Back climbs one tier at a time: anime This Season grid -> season strip -> tabs" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    // Drawer -> Anime (lands on the top tabs).
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.anime, app.section);
+    try app.setDiscoveryJson(
+        \\{"categories":[
+        \\  {"id":"lens:on_air","label":"On Air","group":"season","section":"anime"},
+        \\  {"id":"lens:season:2026:summer","label":"Summer 2026","group":"season","section":"anime"},
+        \\  {"id":"lens:studio:anilist:studio:569","label":"MAPPA","group":"studio","section":"anime"}
+        \\]}
+    );
+    app.onDpad(.right); // This Season
+    try std.testing.expectEqualStrings("This Season", app.tabLabel(app.tab));
+    app.onDpad(.down); // tier 2: season strip
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    app.onDpad(.right); // Summer 2026
+    try std.testing.expectEqual(@as(usize, 1), app.anime_season_idx);
+    drainCmds(&app);
+    var key_buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("lens:season:2026:summer", app.desiredFeedKey(&key_buf));
+    const feed = try animeFeedJson(alloc, "lens:season:2026:summer", 14);
+    defer alloc.free(feed);
+    try app.setFeedJson(feed, false);
+    app.onDpad(.down); // tier 3: grid
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    app.onDpad(.down); // second row, so the strip return must not reset the grid
+    const focused_before = app.focused_item_idx;
+
+    app.onDpad(.back); // 3 -> 2
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 1), app.anime_season_idx); // still Summer 2026
+    try std.testing.expectEqual(focused_before, app.focused_item_idx);
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand()); // no feed reload
+    try std.testing.expect(app.feed != null);
+
+    app.onDpad(.back); // 2 -> 1
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    app.onDpad(.back); // top level: the drawer
+    try std.testing.expectEqual(types.FocusZone.drawer, app.focus_zone);
+}
+
+test "Back climbs one tier at a time: Movies Genres grid -> genre strip -> tabs, and plain tabs skip the strip" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    app.onDpad(.up);
+    for (0..3) |_| app.onDpad(.right); // Genres
+    try std.testing.expectEqual(types.FilterTab.genres, app.tab);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    app.onDpad(.right); // second genre
+    const genre = app.genre_idx;
+    drainCmds(&app);
+    var key_buf: [96]u8 = undefined;
+    const key = app.desiredFeedKey(&key_buf);
+    const feed = try feedJson(alloc, key, 1, false, 500, 12, "movie");
+    defer alloc.free(feed);
+    try app.setFeedJson(feed, false);
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    try std.testing.expectEqual(genre, app.genre_idx);
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
+    // A tab without a category strip (Trending) goes 2 -> 1 straight to the tabs.
+    var plain = try appWithTrending(alloc, 12);
+    defer plain.deinit();
+    try std.testing.expectEqual(types.FocusZone.content_grid, plain.focus_zone);
+    try std.testing.expect(!plain.tabHasCategoryStrip(plain.tab));
+    plain.onDpad(.back);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, plain.focus_zone);
+}
+
+test "legacy anime:<tmdb> cards open the AniList spine first and fall back to TMDb seasons on 404" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    const home_json =
+        \\{"brain_name":"b","rails":[{"id":"trending","section":"anime","title":"Anime","items":[
+        \\  {"id":"anime:209867","ids":{"tmdb":209867},"kind":"anime","title":"Frieren","work_id":42,"overview":""},
+        \\  {"id":"anime:5114","ids":{"tmdb":5114},"kind":"anime","title":"Obscure","overview":""}
+        \\]}]}
+    ;
+    app.section = .anime;
+    app.tab = .trending;
+    try app.setHomeJson(home_json);
+    drainCmds(&app);
+    if (app.focus_zone != .content_grid) app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    try std.testing.expectEqual(@as(u64, 0), app.series.tmdb_id);
+    try std.testing.expectEqual(@as(u64, 209867), app.series.fallback_tmdb_id);
+    try expectCmd(&app, "{\"cmd\":\"load_work\",\"media_id\":\"anime:209867\",\"work_id\":42,\"tmdb_id\":209867}");
+
+    // The shell answers with the adapted AniList spine (item = the cour's native id).
+    try app.setSeriesJson(
+        \\{"item":{"id":"al:154587","ids":{"tmdb":209867},"kind":"anime","title":"Frieren","overview":"","work_id":42},
+        \\ "work_native":true,"request_media_id":"anime:209867","active_season":2,
+        \\ "seasons":[{"season_number":1,"name":"Frieren","overview":"","episode_count":28},
+        \\            {"season_number":2,"name":"Frieren Season 2","overview":"","episode_count":10}],
+        \\ "episodes":[{"season":2,"episode":2,"title":"Episode 2","overview":"","progress":{"percent":40.0,"watched":false,"position_secs":600}}],
+        \\ "next_up":{"season":2,"episode":2,"title":"Episode 2","resume_secs":600.0,"is_resume":true}}
+    );
+    try std.testing.expectEqual(@as(usize, 2), app.series.seasons.len);
+    try std.testing.expectEqualStrings("al:154587", app.series.mediaId());
+    try std.testing.expectEqual(@as(u64, 0), app.series.tmdb_id);
+    try std.testing.expectEqual(@as(?i64, 42), app.series.work_id);
+    try std.testing.expectEqual(@as(u16, 2), app.series.active_season);
+    drainCmds(&app);
+    app.onDpad(.left);
+    app.onDpad(.up);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"load_work_season\",\"media_id\":\"al:154587\",\"season\":1");
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
+
+    // No AniList match: the shell falls back to the legacy TMDb series (answering as series:).
+    drainCmds(&app);
+    app.onDpad(.right);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_work\",\"media_id\":\"anime:5114\",\"tmdb_id\":5114}");
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:5114","ids":{"tmdb":5114},"kind":"series","title":"Obscure","overview":""},
+        \\ "active_season":1,
+        \\ "seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":12},
+        \\            {"season_number":2,"name":"Season 2","overview":"","episode_count":12}],
+        \\ "episodes":[{"season":1,"episode":1,"title":"Pilot","overview":""}]}
+    );
+    try std.testing.expectEqual(@as(usize, 2), app.series.seasons.len);
+    try std.testing.expectEqual(@as(u64, 5114), app.series.tmdb_id);
+    try std.testing.expectEqualStrings("anime:5114", app.series.mediaId());
+    drainCmds(&app);
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_season\",\"tmdb_id\":5114,\"season\":2}");
+}

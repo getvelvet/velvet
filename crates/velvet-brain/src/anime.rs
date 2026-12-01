@@ -870,29 +870,44 @@ fn resolve_lens_feed(feed: &str) -> Option<(String, LensParams, Option<String>)>
     None
 }
 
-/// Confirmed external ids of one work: `(anilist, tmdb whole-or-span, imdb)`.
-async fn work_external_ids(state: &BrainState, work_id: i64) -> (Option<u64>, Option<u64>, Option<String>) {
+/// External ids of one work.
+struct WorkExternalIds {
+    anilist: Option<u64>,
+    /// Card-facing TMDb id: a confirmed whole-work alias only. Crosswalk links
+    /// stay internal: a cour-relative unit is not TMDb episode numbering, so
+    /// exposing the show id would make stream resolve scrape the wrong episode.
+    tmdb: Option<u64>,
+    imdb: Option<String>,
+    /// Any confirmed TMDb TV link, crosswalk spans included (art + episodes).
+    tmdb_link: Option<u64>,
+}
+
+async fn work_external_ids(state: &BrainState, work_id: i64) -> WorkExternalIds {
     let aliases = state.db.get_aliases_for_work(work_id).await.unwrap_or_default();
-    let anilist_id = aliases
+    let anilist = aliases
         .iter()
         .find(|a| a.namespace == "anilist" && a.state == AliasState::Confirmed)
         .and_then(|a| a.external_id.parse::<u64>().ok());
-    // A crosswalk span (one cour of a TMDb show) still names the TMDb show.
-    let tmdb_id = aliases
+    let tmdb = aliases
+        .iter()
+        .find(|a| {
+            a.namespace == "tmdb"
+                && a.state == AliasState::Confirmed
+                && a.span.is_none()
+                && a.provenance != crate::anime_crosswalk::CROSSWALK_PROVENANCE
+        })
+        .and_then(|a| a.external_id.parse::<u64>().ok());
+    let tmdb_link = aliases
         .iter()
         .filter(|a| a.namespace == "tmdb" && a.entity_kind == "tv" && a.state == AliasState::Confirmed)
         .min_by_key(|a| (a.span.is_some(), a.alias_id))
-        .or_else(|| {
-            aliases
-                .iter()
-                .find(|a| a.namespace == "tmdb" && a.state == AliasState::Confirmed && a.span.is_none())
-        })
-        .and_then(|a| a.external_id.parse::<u64>().ok());
-    let imdb_id = aliases
+        .and_then(|a| a.external_id.parse::<u64>().ok())
+        .or(tmdb);
+    let imdb = aliases
         .iter()
         .find(|a| a.namespace == "imdb" && a.state == AliasState::Confirmed && a.span.is_none())
         .map(|a| a.external_id.clone());
-    (anilist_id, tmdb_id, imdb_id)
+    WorkExternalIds { anilist, tmdb, imdb, tmdb_link }
 }
 
 /// TV card for one native work (Continue Watching / History hydration and
@@ -900,9 +915,9 @@ async fn work_external_ids(state: &BrainState, work_id: i64) -> (Option<u64>, Op
 /// `poster_has_title: false`), airing metadata and `work_id`. `media_id`
 /// overrides the card id (e.g. the `al:<id>` a progress row was saved under).
 pub(crate) async fn work_to_media_item(state: &BrainState, work: &WorkRecord, media_id: Option<String>) -> MediaItem {
-    let (anilist_id, tmdb_id, imdb_id) = work_external_ids(state, work.work_id).await;
+    let ext = work_external_ids(state, work.work_id).await;
     let id = media_id
-        .or_else(|| anilist_id.map(|al| format!("al:{al}")))
+        .or_else(|| ext.anilist.map(|al| format!("al:{al}")))
         .unwrap_or_else(|| format!("work:{}", work.work_id));
     let kind = if work.entity_kind == EntityKind::Movie {
         MediaKind::Movie
@@ -917,8 +932,8 @@ pub(crate) async fn work_to_media_item(state: &BrainState, work: &WorkRecord, me
     MediaItem {
         id,
         ids: ExternalIds {
-            tmdb: tmdb_id,
-            imdb: imdb_id,
+            tmdb: ext.tmdb,
+            imdb: ext.imdb,
             trakt: None,
         },
         kind,
@@ -970,7 +985,7 @@ pub(crate) async fn hydrate_native_media_item(state: &BrainState, media_id: &str
     };
     let work = state.db.get_work(work_id).await.ok().flatten()?;
     let mut item = work_to_media_item(state, &work, Some(media_id.to_string())).await;
-    if let Some(tmdb) = item.ids.tmdb
+    if let Some(tmdb) = work_external_ids(state, work_id).await.tmdb_link
         && let Some(art) = crate::anime_enrich::tmdb_art(state, tmdb).await
     {
         crate::anime_enrich::apply_tmdb_art(&mut item, &art);
@@ -985,12 +1000,12 @@ pub(crate) async fn hydrate_native_media_item(state: &BrainState, media_id: &str
 /// Lens card plus the linked TMDb show whose art isn't cached yet (warmed in
 /// the background so the next load is rich).
 async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaItem, Option<u64>) {
-    let (anilist_id, tmdb_id, imdb_id) = work_external_ids(state, item.work_id).await;
+    let ext = work_external_ids(state, item.work_id).await;
 
     let id = item
         .media_id
         .clone()
-        .or_else(|| anilist_id.map(|al| format!("al:{al}")))
+        .or_else(|| ext.anilist.map(|al| format!("al:{al}")))
         .unwrap_or_else(|| format!("work:{}", item.work_id));
 
     // Anime films MUST map to MediaKind::Movie so TV plays them as films rather than TV series.
@@ -1025,8 +1040,8 @@ async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaI
     let mut media = MediaItem {
         id,
         ids: ExternalIds {
-            tmdb: tmdb_id,
-            imdb: imdb_id,
+            tmdb: ext.tmdb,
+            imdb: ext.imdb,
             trakt: None,
         },
         kind,
@@ -1055,7 +1070,7 @@ async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaI
         poster_has_title: item.poster_url.is_none(),
     };
     let mut warm = None;
-    if let Some(tmdb) = tmdb_id {
+    if let Some(tmdb) = ext.tmdb_link {
         match crate::anime_enrich::cached_tmdb_art(state, tmdb).await {
             Some(art) => crate::anime_enrich::apply_tmdb_art(&mut media, &art),
             None => warm = Some(tmdb),
@@ -1520,9 +1535,15 @@ pub async fn fetch_work_detail(
         .iter()
         .find(|a| a.namespace == "mal" && a.state == AliasState::Confirmed)
         .and_then(|a| a.external_id.parse::<u64>().ok());
+    // Card-facing TMDb id: never a crosswalk link (cour units aren't TMDb numbering).
     let tmdb_id = aliases
         .iter()
-        .find(|a| a.namespace == "tmdb" && a.state == AliasState::Confirmed && a.span.is_none())
+        .find(|a| {
+            a.namespace == "tmdb"
+                && a.state == AliasState::Confirmed
+                && a.span.is_none()
+                && a.provenance != crate::anime_crosswalk::CROSSWALK_PROVENANCE
+        })
         .and_then(|a| a.external_id.parse::<u64>().ok());
     let imdb_id = aliases
         .iter()

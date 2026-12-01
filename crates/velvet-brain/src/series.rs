@@ -325,6 +325,7 @@ async fn fetch_history_feed_page(
 
     if section == "anime" {
         crate::anime_enrich::unify_anime_cards(state, &mut items).await;
+        crate::anime_enrich::dedupe_anime_identities(state, &mut items).await;
     }
 
     Ok(FeedPageResponse {

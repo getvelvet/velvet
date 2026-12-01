@@ -934,6 +934,20 @@ pub const VelvetUi = struct {
         } } };
     }
 
+    /// Bottom scrim strength under a textless poster's title (obsidian, rounded with the card).
+    const POSTER_CAPTION_SCRIM: f32 = 0.82;
+
+    /// Poster card; textless key art (`poster_has_title == false`) gets a quiet editorial title
+    /// scrim, titled posters stay pure artwork.
+    fn posterCardElem(app: *const core.AppState, item: *const core.MediaItem, idx: usize, cols: usize, art_key: []const u8, fallback_px: u16, progress: f32) custom.CustomElement {
+        var card = mediaCardElem(app, item, idx, cols, art_key, false, fallback_px, 0.0, progress);
+        if (item.needsPosterCaption()) {
+            card.payload.media_card.title_caption = true;
+            card.payload.media_card.bottom_scrim = POSTER_CAPTION_SCRIM;
+        }
+        return card;
+    }
+
     const GridWindow = struct { first: usize, last: usize };
 
     /// Opens the clipped grid region and emits a spacer for culled rows above. The effective scroll is
@@ -991,7 +1005,7 @@ pub const VelvetUi = struct {
                 const item = &items[idx];
                 const art = item.poster_path orelse item.landscape_path orelse item.id;
                 const prog: f32 = if (item.hasResume()) item.progress.?.percent / 100.0 else -1.0;
-                self.customBox(S.POSTER_W, S.POSTER_H, mediaCardElem(app, item, idx, cols, art, false, 30, 0.0, prog));
+                self.customBox(S.POSTER_W, S.POSTER_H, posterCardElem(app, item, idx, cols, art, 30, prog));
             }
             close();
         }
@@ -1291,7 +1305,7 @@ pub const VelvetUi = struct {
                     const item = &items[item_cursor];
                     item_cursor += 1;
                     const art = item.poster_path orelse item.landscape_path orelse item.id;
-                    self.customBox(S.SEARCH_POSTER_W, S.SEARCH_POSTER_H, mediaCardElem(app, item, idx, cols, art, false, 26, 0.0, -1.0));
+                    self.customBox(S.SEARCH_POSTER_W, S.SEARCH_POSTER_H, posterCardElem(app, item, idx, cols, art, 26, -1.0));
                 }
                 close();
             }

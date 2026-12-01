@@ -632,6 +632,9 @@ pub const SeriesState = struct {
     loading_secs: f32 = 0.0,
     tmdb_id: u64 = 0,
     work_id: ?i64 = null,
+    /// TMDb id of a legacy `anime:<tmdb>` card opened through the AniList spine; used only if
+    /// the shell falls back to the legacy TMDb series view (the Brain had no AniList match).
+    fallback_tmdb_id: u64 = 0,
     media_id_buf: [96]u8 = undefined,
     media_id_len: usize = 0,
 
@@ -661,6 +664,7 @@ pub const SeriesState = struct {
         self.loading_secs = 0.0;
         self.tmdb_id = 0;
         self.work_id = null;
+        self.fallback_tmdb_id = 0;
         self.media_id_len = 0;
     }
 
@@ -1341,18 +1345,25 @@ pub const AppState = struct {
         };
         switch (payload) {
             .detail => |*d| {
-                if (!self.seriesMatches(d.item.id, d.item.ids.tmdb orelse 0)) {
+                if (!self.seriesMatches(d.item.id, d.item.ids.tmdb orelse 0, d.request_media_id)) {
                     payload.deinit(self.allocator);
                     return;
                 }
                 const keep_id_buf = self.series.media_id_buf;
                 const keep_id_len = self.series.media_id_len;
-                const effective_id = if (keep_id_len > 0) keep_id_buf[0..keep_id_len] else d.item.id;
-                const is_native_work = std.mem.startsWith(u8, effective_id, "al:") or
-                    std.mem.startsWith(u8, effective_id, "work:");
-                // Native `al:` / `work:` details keep `tmdb_id = 0` even when a confirmed
-                // TMDb alias exists on the work, so season switches stay on `load_work_season`.
-                const tmdb: u64 = if (is_native_work) 0 else (d.item.ids.tmdb orelse self.series.tmdb_id);
+                const fallback_tmdb = self.series.fallback_tmdb_id;
+                const requested_id = if (keep_id_len > 0) keep_id_buf[0..keep_id_len] else d.item.id;
+                const requested_native = isNativeWorkId(requested_id);
+                // A legacy `anime:<tmdb>` open answered by the AniList spine continues under the
+                // spine's native id, so season switches, plays and progress are all work-native.
+                const adopt_native = d.work_native and !requested_native and isNativeWorkId(d.item.id);
+                const is_native_work = requested_native or d.work_native;
+                // Native details keep `tmdb_id = 0` even when a confirmed TMDb alias exists on the
+                // work, so season switches stay on `load_work_season`. A legacy fallback detail
+                // (no AniList match) takes the card's TMDb id.
+                const tmdb: u64 = if (is_native_work) 0 else (d.item.ids.tmdb orelse if (fallback_tmdb != 0) fallback_tmdb else self.series.tmdb_id);
+                if (d.request_media_id) |r| self.allocator.free(r);
+                d.request_media_id = null;
                 self.series.clear(self.allocator);
                 self.series.item = d.item;
                 self.series.seasons = d.seasons;
@@ -1360,7 +1371,10 @@ pub const AppState = struct {
                 self.series.next_up = d.next_up;
                 self.series.active_season = d.active_season;
                 self.series.tmdb_id = tmdb;
-                if (keep_id_len > 0) {
+                if (is_native_work) self.series.work_id = d.item.work_id;
+                if (adopt_native) {
+                    self.series.setMediaId(d.item.id);
+                } else if (keep_id_len > 0) {
                     self.series.media_id_buf = keep_id_buf;
                     self.series.media_id_len = keep_id_len;
                 } else {
@@ -3762,7 +3776,10 @@ pub const AppState = struct {
                     self.focus_zone = .search_keyboard;
                     self.syncFocusTargets(false);
                 } else {
-                    self.focus_zone = .top_tabs;
+                    // Climb exactly one tier: grid → category strip (keeping the selected
+                    // category, its feed and scroll) → top tabs; tabs without a strip go
+                    // straight to the tabs, same as Up from the top row.
+                    self.focus_zone = if (self.tabHasCategoryStrip(self.tab)) .category_strip else .top_tabs;
                     self.syncFocusTargets(false);
                 }
             },
@@ -4775,8 +4792,14 @@ pub const AppState = struct {
         const copy = item.clone(self.allocator) catch return;
         self.series.clear(self.allocator);
         self.series.item = copy;
-        const is_native_work = std.mem.startsWith(u8, item.id, "al:") or std.mem.startsWith(u8, item.id, "work:");
-        self.series.tmdb_id = if (is_native_work) 0 else (item.ids.tmdb orelse parseTrailingId(item.id));
+        const is_native_work = isNativeWorkId(item.id);
+        const legacy_tmdb: u64 = item.ids.tmdb orelse parseTrailingId(item.id);
+        // Every episodic anime (Search, Popular, Trending, warm shelves, Watchlist, History,
+        // Continue Watching) opens on the AniList Franchise Spine first; the shell quietly falls
+        // back to the legacy TMDb series view only when the Brain has no AniList match (404).
+        const route_work = is_native_work or item.kind == .anime;
+        self.series.tmdb_id = if (route_work) 0 else legacy_tmdb;
+        self.series.fallback_tmdb_id = if (route_work and !is_native_work) legacy_tmdb else 0;
         self.series.work_id = item.work_id;
         self.series.setMediaId(item.id);
         self.series.loading = true;
@@ -4803,6 +4826,9 @@ pub const AppState = struct {
             std.json.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
             if (self.series.work_id) |wid| {
                 if (wid > 0) std.fmt.format(w, ",\"work_id\":{d}", .{wid}) catch return;
+            }
+            if (self.series.fallback_tmdb_id > 0) {
+                std.fmt.format(w, ",\"tmdb_id\":{d}", .{self.series.fallback_tmdb_id}) catch return;
             }
             w.writeAll("}") catch return;
         } else {
@@ -4841,10 +4867,15 @@ pub const AppState = struct {
         self.syncFocusTargets(false);
     }
 
-    fn seriesMatches(self: *const AppState, media_id: []const u8, tmdb: u64) bool {
+    fn seriesMatches(self: *const AppState, media_id: []const u8, tmdb: u64, request_id: ?[]const u8) bool {
         if (self.screen_mode != .series_detail) return false;
         if (self.series.media_id_len == 0 and self.series.tmdb_id == 0) return true;
         if (tmdb != 0 and tmdb == self.series.tmdb_id) return true;
+        // A legacy anime card's legacy-fallback detail may answer as `series:<tmdb>`.
+        if (tmdb != 0 and tmdb == self.series.fallback_tmdb_id) return true;
+        if (request_id) |r| {
+            if (std.mem.eql(u8, r, self.series.mediaId())) return true;
+        }
         return std.mem.eql(u8, media_id, self.series.mediaId());
     }
 
@@ -7149,6 +7180,11 @@ fn railContains(items: []const types.MediaItem, id: []const u8) bool {
 /// Extracts the trailing numeric id from keys like "series:105248" (0 if none).
 /// Parses a TMDb id ONLY from TMDb-prefixed legacy media ids (`movie:`, `series:`, `anime:`, `tv:`, `show:`).
 /// Never parses AniList (`al:`) or canonical work (`work:`) ids as TMDb ids.
+/// Work-graph media ids (`al:<anilist>` / `work:<velvet work>`): the AniList Franchise Spine.
+pub fn isNativeWorkId(id: []const u8) bool {
+    return std.mem.startsWith(u8, id, "al:") or std.mem.startsWith(u8, id, "work:");
+}
+
 pub fn parseTrailingId(s: []const u8) u64 {
     const colon = std.mem.indexOfScalar(u8, s, ':') orelse {
         return std.fmt.parseInt(u64, s, 10) catch 0;

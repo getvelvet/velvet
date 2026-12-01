@@ -268,9 +268,30 @@ async fn live_polish_poison_heal_studios_episode_stills_and_tmdb_spine() {
     assert_eq!(spine.spine[1].episode_count, Some(10));
     assert_eq!(spine.next_up.as_ref().map(|n| (n.work_id, n.unit)), Some((spine.spine[0].work_id, 6)));
     assert!(spine.units[4].progress.as_ref().is_some_and(|p| p.watched), "TMDb S1E5 → cour 1 unit 5");
+    // Crosswalk links stay internal: a cour-relative unit is not TMDb numbering, so native
+    // cards never expose the TMDb show id that stream resolve would scrape with.
+    assert_eq!(spine.item.ids.tmdb, None);
+    let units_after_link: WorkUnitsResponse =
+        get_json(&client, format!("{base}/api/v1/works/{}/units?from=1&limit=2", spine.spine[1].work_id)).await;
+    assert_eq!(units_after_link.units.len(), 2);
     // The card itself now carries the work, so the TV opens the spine directly next time.
     let found = state.db.native_work_ids_for_media(&["anime:209867"]).await.unwrap();
     assert_eq!(found.get("anime:209867"), Some(&spine.spine[0].work_id));
+
+    // One anime, one Continue Watching card: the newer legacy bookmark replaces the linked
+    // native cour card instead of showing Frieren twice.
+    state.db.upsert_watch_progress(&progress("anime:209867", 1, 6, 50.0, false, 0)).await.unwrap();
+    let home = state.home_snapshot().await.unwrap();
+    let cw = home.rails.iter().find(|r| r.id == "continue-anime").unwrap();
+    let ids: Vec<&str> = cw.items.iter().map(|i| i.id.as_str()).collect();
+    assert!(ids.contains(&"anime:209867") && !ids.contains(&"al:154587"), "{ids:?}");
+    let legacy_card = cw.items.iter().find(|i| i.id == "anime:209867").unwrap();
+    assert_eq!(legacy_card.work_id, Some(spine.spine[0].work_id), "opens the spine directly");
+    let resumed: WorkDetailResponse =
+        get_json(&client, format!("{base}/api/v1/works/{}", spine.spine[0].work_id)).await;
+    let next = resumed.next_up.expect("legacy resume point");
+    assert_eq!((next.unit, next.is_resume), (6, true), "TMDb S1E6 at 50% resumes cour 1 unit 6");
+    assert!(next.resume_secs > 600.0);
 
     // An unmatched TMDb show 404s, so the TV falls back to the legacy series view.
     state

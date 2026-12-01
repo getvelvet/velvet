@@ -143,7 +143,12 @@ sealed interface EngineCommand {
     data class LoadFeed(val feed: String, val page: Int, val append: Boolean) : EngineCommand
     data class LoadSeries(val tmdbId: Long, val mediaId: String?) : EngineCommand
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
-    data class LoadWork(val mediaId: String, val workId: Long?) : EngineCommand
+    /**
+     * Work-native detail (AniList Franchise Spine). [fallbackTmdbId] is set for legacy
+     * `anime:<tmdb>` cards: the shell loads the legacy TMDb series view only when the Brain
+     * answers 404 (no AniList match, or the `anilist` plugin is disabled).
+     */
+    data class LoadWork(val mediaId: String, val workId: Long?, val fallbackTmdbId: Long? = null) : EngineCommand
     data class LoadWorkSeason(val mediaId: String, val season: Int) : EngineCommand
     data object PlaybackToggle : EngineCommand
     data object PlaybackPlay : EngineCommand
@@ -292,7 +297,11 @@ sealed interface EngineCommand {
                     if (tmdbId == null || season == null || season < 0) null else LoadSeason(tmdbId, season)
                 }
                 "load_work" -> o.str("media_id")?.let {
-                    LoadWork(it, o.longOrNull("work_id")?.takeIf { w -> w > 0L })
+                    LoadWork(
+                        it,
+                        o.longOrNull("work_id")?.takeIf { w -> w > 0L },
+                        o.longOrNull("tmdb_id")?.takeIf { t -> t > 0L },
+                    )
                 }
                 "load_work_season" -> {
                     val id = o.str("media_id")
@@ -505,6 +514,14 @@ data class MediaRef(val kind: String, val tmdbId: Long?) {
 /** One show can arrive as `series:<tmdb>`, `anime:<tmdb>` or TMDb's own `tv:<tmdb>`. */
 object MediaIds {
     private val SERIES_PREFIXES = listOf("series:", "anime:", "tv:")
+
+    /** Work-graph ids (`al:<anilist>` / `work:<velvet work>`) open the AniList Franchise Spine. */
+    fun isNativeWork(mediaId: String): Boolean {
+        val raw = mediaId.removePrefix("al:").takeIf { it != mediaId }
+            ?: mediaId.removePrefix("work:").takeIf { it != mediaId }
+            ?: return false
+        return raw.isNotEmpty() && raw.all { it in '0'..'9' }
+    }
 
     /** `tv:<id>` is what the catalog calls `series:<id>`. Anything else is unchanged. */
     fun normalize(mediaId: String): String =
@@ -1714,6 +1731,10 @@ object WorkDetailAdapter {
             .put("seasons", seasonsArr)
             .put("active_season", activeSeason)
             .put("episodes", episodesArr)
+            // Tells the engine this is the AniList spine (season switches stay work-native) and,
+            // for a legacy `anime:<tmdb>` open, which request it answers.
+            .put("work_native", true)
+        if (fallbackMediaId != null) out.put("request_media_id", fallbackMediaId)
 
         workDetail.optJSONObject("next_up")?.let { nu ->
             val nuWorkId = nu.longOrNull("work_id") ?: activeWorkId

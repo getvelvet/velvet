@@ -382,6 +382,57 @@ pub(crate) async fn unify_anime_cards(state: &BrainState, items: &mut [MediaItem
     latinize_anime_titles(state, items).await;
 }
 
+/// One anime, one card: a legacy `anime:<tmdb>` card and a native `al:` /
+/// `work:` card for a cour the crosswalk links to that TMDb show are the same
+/// title (e.g. after a TMDb-era bookmark continued on the AniList spine).
+/// Keeps whichever was played most recently; order is otherwise preserved.
+pub(crate) async fn dedupe_anime_identities(state: &BrainState, items: &mut Vec<MediaItem>) {
+    let native: Vec<(usize, i64)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| velvet_db::is_native_media_id(&it.id))
+        .filter_map(|(idx, it)| it.work_id.map(|w| (idx, w)))
+        .collect();
+    if native.is_empty() {
+        return;
+    }
+    let mut drop: HashSet<usize> = HashSet::new();
+    for (li, legacy) in items.iter().enumerate() {
+        if legacy.kind == MediaKind::Movie {
+            continue;
+        }
+        let Some(tmdb) = velvet_db::parse_tmdb_media_id(&legacy.id) else { continue };
+        let Ok(aliases) = state.db.aliases_for_external("tmdb", "tv", &tmdb.to_string()).await else {
+            continue;
+        };
+        let linked: HashSet<i64> = aliases
+            .iter()
+            .filter(|a| a.provenance == crate::anime_crosswalk::CROSSWALK_PROVENANCE && a.state == AliasState::Confirmed)
+            .map(|a| a.work_id)
+            .collect();
+        for &(ni, wid) in &native {
+            if !linked.contains(&wid) || drop.contains(&ni) || drop.contains(&li) {
+                continue;
+            }
+            let played = |idx: usize| items[idx].progress.as_ref().map(|p| p.last_played);
+            if played(li) >= played(ni) {
+                drop.insert(ni);
+            } else {
+                drop.insert(li);
+            }
+        }
+    }
+    if drop.is_empty() {
+        return;
+    }
+    let mut idx = 0usize;
+    items.retain(|_| {
+        let keep = !drop.contains(&idx);
+        idx += 1;
+        keep
+    });
+}
+
 /// Latin title for one card, or `None` when nothing better is known.
 async fn latin_title_for(state: &BrainState, item: &MediaItem) -> Option<String> {
     if let Some(wid) = item.work_id
