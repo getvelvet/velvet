@@ -1,8 +1,10 @@
 # Velvet provider plugins (MoonBit → Wasm Components)
 
 Every catalog, scraper, and debrid provider is a WebAssembly Component that targets
-[`wit/velvet-provider.wit`](../wit/velvet-provider.wit). They're written in MoonBit
-and loaded by `crates/velvet-plugins` (Wasmtime 51, Component Model).
+one of two ABIs: the frozen [`wit/velvet-provider.wit`](../wit/velvet-provider.wit)
+(`velvet:provider@0.1.0`) or [`wit/velvet-provider-v2.wit`](../wit/velvet-provider-v2.wit)
+(`velvet:provider@0.2.0`). They're written in MoonBit and loaded by `crates/velvet-plugins`
+(Wasmtime 51, Component Model), both ABIs side by side.
 
 | Plugin | World | What it does |
 | --- | --- | --- |
@@ -11,11 +13,13 @@ and loaded by `crates/velvet-plugins` (Wasmtime 51, Component Model).
 | `torrentio` | `scraper-plugin` | Torrentio Stremio addon (`torrentio.strem.fun`) |
 | `comet` | `scraper-plugin` | Comet Stremio addon in torrent-only mode |
 | `torz` | `scraper-plugin` | StremThru Torz Stremio addon (P2P store; MediaFusion uses the same format) |
-| `premiumize` | `debrid-plugin` | `/api/cache/check` and `/api/transfer/directdl`, with episode-aware file pick |
-| `realdebrid` | `debrid-plugin` | `instantAvailability`, then `addMagnet` → `selectFiles` → `unrestrict/link` |
+| `premiumize` | `debrid-plugin` @0.2.0 | Typed `/api/cache/check`, `/api/transfer/directdl` with exact or episode-aware file pick |
+| `realdebrid` | `debrid-plugin` @0.2.0 | Typed cache check, read-only `inspect`, account hashes, account fast path, then `addMagnet` → `selectFiles` → `unrestrict/link` |
 
-`fixtures/sandbox-probe` (a hostile plugin) and `fixtures/spin` (a guest that spins the CPU forever)
-are test-only. They build into `dist-test/`, never into `dist/`.
+Test-only fixtures build into `dist-test/`, never into `dist/`: `fixtures/sandbox-probe` (a hostile
+plugin), `fixtures/spin` (a guest that spins the CPU forever), the frozen v1 debrid builds
+(`realdebrid-v1`, `premiumize-v1`, from `realdebrid/v1/` and `premiumize/v1/`), and the v2 fixtures
+`fixtures/evidence-v2`, `fixtures/scraper-v2` and `fixtures/debrid-v2-probe`.
 
 ## Build
 
@@ -25,18 +29,23 @@ are test-only. They build into `dist-test/`, never into `dist/`.
 ```
 
 You need `moon`, `wit-bindgen` (with `moonbit` support), and `wasm-tools` on `PATH`. The
-script adds `~/.local/bin` and `~/.moon/bin` to `PATH` itself. For each plugin it generates
-fresh guest bindings in `plugins/_build/<name>/`, copies in `common/` and the plugin's
-`*.mbt`, compiles with `moon build --target wasm --release`, then runs
-`wasm-tools component embed --encoding utf16`, `component new`, and `validate`.
-Output goes to `plugins/dist/<name>.component.wasm` (gitignored).
+script adds `~/.local/bin` and `~/.moon/bin` to `PATH` itself. Each plugin's line in `PLUGINS`
+names its ABI (`v1` or `v2`). For each plugin the script generates fresh guest bindings from that
+ABI's WIT file in `plugins/_build/<name>/`, copies in the ABI-neutral `common/*.mbt`, that ABI's
+shims from `common/v1/` or `common/v2/`, and the plugin's own `*.mbt`, compiles with
+`moon build --target wasm --release`, then runs `wasm-tools component embed --encoding utf16`,
+`component new`, and `validate`. Output goes to `plugins/dist/<name>.component.wasm` (gitignored).
+
+Every build is checked against a size budget (`VELVET_WASM_BUDGET_<NAME>` overrides it, in bytes),
+on cached builds too, so a plugin can't quietly grow.
 
 ## Writing a plugin
 
 Implement the export functions of your world, such as `meta`, `scrape`, `check_cache`, or
-`resolve`, in `plugins/<name>/impl.mbt`. Then add a line to `PLUGINS` in `build.sh`.
-`common/` has the HTTP wrapper, forgiving JSON accessors, Stremio stream parsing, and
-torrent file selection.
+`resolve`, in `plugins/<name>/impl.mbt`. Then add a line to `PLUGINS` in `build.sh` with its ABI.
+New plugins should target v2. `common/` has forgiving JSON accessors and torrent file selection;
+`common/v1/` and `common/v2/` have each ABI's HTTP wrapper (v2 requests always say what they're
+for, with an `op`) and, for v1, Stremio stream parsing.
 
 Plugins **never handle credentials**. They make requests with `slot=Some("tmdb")` (or
 `trakt`, `mdblist`, `premiumize`, `realdebrid`, `torbox`, `alldebrid`). The host injects

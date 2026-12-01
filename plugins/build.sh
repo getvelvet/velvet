@@ -63,8 +63,10 @@ PLUGINS=(
   # The frozen v1 debrid builds: prove 0.1.0 debrid components keep working.
   "realdebrid-v1:realdebrid/v1:debrid-plugin:$TEST_DIST:fixture:v1"
   "premiumize-v1:premiumize/v1:debrid-plugin:$TEST_DIST:fixture:v1"
-  # Deterministic v2 fixtures: v2 scrape keys and coordinates, and a debrid
-  # guest that tries to mutate the account in read-only calls.
+  # Deterministic v2 fixtures: evidence pages/cursors/ETags, v2 scrape keys and
+  # coordinates, and a debrid guest that tries to mutate the account in
+  # read-only calls.
+  "evidence-v2:fixtures/evidence-v2:evidence-plugin:$TEST_DIST:fixture:v2"
   "scraper-v2:fixtures/scraper-v2:scraper-plugin:$TEST_DIST:fixture:v2"
   "debrid-v2-probe:fixtures/debrid-v2-probe:debrid-plugin:$TEST_DIST:fixture:v2"
 )

@@ -1,6 +1,15 @@
 # Provider Plugins (Wasmtime 51 + MoonBit WIT)
 
-Velvet never runs untrusted Python addons inside the TV process. Every catalog, stream scraper, and Debrid resolver is a WebAssembly Component targeting [`wit/velvet-provider.wit`](../wit/velvet-provider.wit), loaded and isolated by `crates/velvet-plugins` on **Wasmtime 51** (Component Model + async). The one exception is [your own Stremio addons](#custom-stremio-addons): their URLs are secrets, so a host-side client scrapes them next to the plugins.
+Velvet never runs untrusted Python addons inside the TV process. Every catalog, stream scraper, and Debrid resolver is a WebAssembly Component, loaded and isolated by `crates/velvet-plugins` on **Wasmtime 51** (Component Model + async). The one exception is [your own Stremio addons](#custom-stremio-addons): their URLs are secrets, so a host-side client scrapes them next to the plugins.
+
+There are two provider ABIs, and the brain loads both side by side:
+
+| ABI | WIT | What it's for |
+| :--- | :--- | :--- |
+| `velvet:provider@0.1.0` | [`wit/velvet-provider.wit`](../wit/velvet-provider.wit) | Frozen. Every v1 component keeps loading and behaving exactly as before. |
+| `velvet:provider@0.2.0` | [`wit/velvet-provider-v2.wit`](../wit/velvet-provider-v2.wit) | Typed evidence pages with host-owned cursors, scrapers keyed by any id (not just IMDb), and debrid plugins with typed cache states, a non-mutating `inspect`, exact file selection and account hashes. |
+
+[`docs/WIT-V2-AND-LENSES.md`](WIT-V2-AND-LENSES.md) is the full design record.
 
 ## Shipped Plugins (`plugins/`)
 
@@ -13,12 +22,14 @@ All seven production providers are written in **MoonBit** and share common helpe
 | `torrentio` | `scraper-plugin` | Torrentio Stremio addon (`torrentio.strem.fun`) |
 | `comet` | `scraper-plugin` | Comet Stremio addon in torrent-only mode |
 | `torz` | `scraper-plugin` | StremThru Torz Stremio addon (P2P store; compatible with MediaFusion format) |
-| `premiumize` | `debrid-plugin` | `/api/cache/check` and `/api/transfer/directdl` with episode-aware file selection |
-| `realdebrid` | `debrid-plugin` | `instantAvailability`, plus `addMagnet` → `selectFiles` → `unrestrict/link` |
+| `premiumize` | `debrid-plugin` @0.2.0 | Typed `/api/cache/check` answers (a definitive `unavailable` only from a well-formed answer), `/api/transfer/directdl` resolves with exact selection by in-torrent path |
+| `realdebrid` | `debrid-plugin` @0.2.0 | Typed cache states (never a durable miss), read-only `inspect` of your own torrents, account hashes, a verified single-link fast path from a torrent already in your account, then `addMagnet` → `selectFiles` → `unrestrict/link` |
 
-Two additional test-only fixtures live under `plugins/fixtures/` and compile into `dist-test/` (never `dist/`):
+Test-only fixtures live under `plugins/fixtures/` and compile into `dist-test/` (never `dist/`):
 - `sandbox-probe` — exercises hostile URL/host/secret-exfiltration attempts against the policy layer.
 - `spin` — infinite-loop guest verifying epoch-based CPU preemption and timeouts.
+- `realdebrid-v1`, `premiumize-v1` — the frozen `@0.1.0` debrid builds, so the v1 suite keeps proving v1 components work.
+- `evidence-v2`, `scraper-v2`, `debrid-v2-probe` — deterministic `@0.2.0` guests: cursor walks and `ETag`/`304`, v2 scrape keys and size scopes, and a hostile debrid guest that tries to mutate your account in read-only calls.
 
 ## Capability & Secret Security Model
 
@@ -33,6 +44,19 @@ The host policy lives in [`crates/velvet-plugins/src/policy.rs`](../crates/velve
 - **Response redaction:** Any accidental echo of a configured secret in an HTTP response is scrubbed before bytes reach the guest.
 - **Strict SSRF & host allowlisting:** Every request must use `https` on port `443`, carry no userinfo, target a hostname listed in the plugin's `meta().allowed-hosts`, and resolve exclusively to public IP addresses (IP literals, `localhost`/`.local` names, private/loopback DNS answers, and unsafe cross-host redirects are rejected).
 - **Per-call isolation & preemption:** Each plugin invocation runs in a fresh Wasmtime `Store` with memory caps and `epoch_deadline_async_yield_and_update(1)` so a stuck guest cancels cleanly when its timeout expires.
+
+## What `velvet:provider@0.2.0` adds
+
+Everything above still holds for v2. On top of it:
+
+- **Call modes, fixed before the guest starts.** A debrid plugin's `check-cache`, `inspect` and `account-hashes` run read-only: every request must be `GET`/`HEAD` with no body, and a credentialed one must match an exact read-only route (for Real-Debrid: your torrent list, one torrent's info, availability, your user). Adding, selecting, unrestricting or deleting is only possible inside `resolve`.
+- **Your slot, nobody else's.** A v2 plugin can only use the credential slot named after its own id: `realdebrid` gets the `realdebrid` key, and a plugin claiming to be `premiumize` can't ask for it.
+- **Prepaid requests.** Every debrid call runs on an allowance the brain has already paid for out of its debrid budget (one request per 40 hashes for a cache check, a fixed few for `inspect` and `resolve`). A request past the allowance is refused before it leaves the host.
+- **No surprises on the wire.** Requests take a fixed header allowlist (`accept`, `accept-language`, `content-type`); `If-None-Match` and `If-Modified-Since` only come from the typed, validated `conditional` field; redirects are handed back to the plugin instead of followed; and nothing retries behind its back.
+- **Echoes are scrubbed in every spelling.** Besides literal and form-encoded copies, the host removes secrets spelled with `%XX` or JSON `\u00XX` escapes before a response reaches the plugin. v2 credentials must be at least 8 characters of `A-Z a-z 0-9 - . _`.
+- **Results are bounded before they exist.** Each v2 call gets a 4 MiB allowance for everything the host lifts out of the guest; a result past it traps the call instead of being allocated.
+- **Typed answers.** Cache checks say `ready`, `pending`, `unavailable` or `unknown`; failures say `not-cached`, `no-matching-file`, `rate-limited` (with `Retry-After`), `auth-failed`, `unsupported` or `upstream`. The brain only stores a cache miss when a v2 plugin says `unavailable`.
+- **Exact files.** `resolve` can be asked for one exact file (a provider file id plus its in-torrent path and size), and the host checks the file the plugin says it served before the URL goes anywhere.
 
 ## Custom Stremio addons
 
