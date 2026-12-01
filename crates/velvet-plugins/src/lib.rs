@@ -1006,6 +1006,12 @@ impl PluginHost {
         self.inner.plugins.iter().map(|p| p.info.clone()).collect()
     }
 
+    /// True when catalog plugin `id` is loaded *and* has its credential, i.e.
+    /// [`Self::fetch_feed`] would actually route feeds to it.
+    pub fn has_catalog(&self, id: &str) -> bool {
+        self.catalogs().iter().any(|p| p.info.id == id)
+    }
+
     /// Configured catalog plugins, TMDb first (recomputed only on reload).
     fn catalogs(&self) -> Arc<[Arc<LoadedPlugin>]> {
         self.inner.routes().catalogs.clone()

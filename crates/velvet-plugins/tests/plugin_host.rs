@@ -504,6 +504,69 @@ async fn tmdb_feed_injects_key_enriches_heroes_and_redacts_echo() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tmdb_studio_and_network_shelves_send_curated_discover_unions() {
+    let staged = staged!("dist" / "tmdb");
+    let mock = MockTransport::new(|req| match req.url.path() {
+        "/3/discover/movie" => Reply::json(json!({"page": 1, "results": [tmdb_list_item(545611, "Everything Everywhere All at Once", "Multiverse.")]})),
+        "/3/discover/tv" => Reply::json(json!({"page": 1, "results": [
+            {"id": 1396, "name": "Breaking Bad", "first_air_date": "2008-01-20", "overview": "Chemistry.",
+             "genre_ids": [18, 80], "original_language": "en", "poster_path": "/bb.jpg"},
+            // Untagged Japanese anime: the network backstop keeps it in Anime.
+            {"id": 37854, "name": "One Piece", "first_air_date": "1999-10-20", "overview": "Pirates.",
+             "genre_ids": [16, 10759], "original_language": "ja", "poster_path": "/op.jpg"}
+        ]})),
+        p if p.starts_with("/3/movie/") || p.starts_with("/3/tv/") => Reply::status(404, "{}"),
+        _ => Reply::status(500, "unexpected"),
+    });
+    let host = load(&staged, secrets(), &mock).await;
+
+    let films = host.fetch_feed("studio:movie:127929|43", 2).await.unwrap();
+    assert_eq!(films.len(), 1);
+    assert_eq!(films[0].id, "movie:545611");
+    let shows = host.fetch_feed("network:tv:4|332|3|100", 1).await.unwrap();
+    assert_eq!(shows.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["series:1396"]);
+
+    let reqs = mock.requests();
+    let studio = reqs.iter().find(|r| r.url.path() == "/3/discover/movie").unwrap();
+    // `|` is TMDb's OR and must reach TMDb percent-encoded.
+    assert!(studio.url.query().unwrap().contains("with_companies=127929%7C43&"), "{}", studio.url);
+    assert_eq!(query(studio, "with_companies").as_deref(), Some("127929|43"));
+    assert_eq!(query(studio, "without_genres").as_deref(), Some("10770"));
+    assert_eq!(query(studio, "with_runtime.gte").as_deref(), Some("60"));
+    assert_eq!(query(studio, "vote_count.gte").as_deref(), Some("100"));
+    assert_eq!(query(studio, "sort_by").as_deref(), Some("popularity.desc"));
+    assert_eq!(query(studio, "include_adult").as_deref(), Some("false"));
+    assert_eq!(query(studio, "page").as_deref(), Some("2"));
+    let network = reqs.iter().find(|r| r.url.path() == "/3/discover/tv").unwrap();
+    assert!(network.url.query().unwrap().contains("with_networks=4%7C332%7C3%7C100&"), "{}", network.url);
+    assert_eq!(query(network, "without_genres").as_deref(), Some("10762|10763|10764|10766|10767"));
+    assert_eq!(query(network, "without_keywords").as_deref(), Some("210024"));
+    assert_eq!(query(network, "vote_count.gte").as_deref(), Some("100"));
+    for r in &reqs {
+        assert_eq!(query(r, "api_key").as_deref(), Some(TMDB_KEY), "host injects the key");
+    }
+
+    // Malformed keys never become a TMDb request (no query smuggling).
+    let before = mock.requests().len();
+    for bad in [
+        "studio:movie:",
+        "studio:movie:41077&api_key=x",
+        "studio:movie:41077|",
+        "studio:movie:|41077",
+        "studio:movie:041077",
+        "studio:movie:1|2|3|4|5",
+        "studio:movie:4107a",
+        "network:tv:49,3186",
+        "network:tv:1234567890",
+        "genre:movie:53&with_companies=1",
+        "genre:tv:",
+    ] {
+        assert!(host.fetch_feed(bad, 1).await.is_err(), "{bad} must be refused");
+    }
+    assert_eq!(mock.requests().len(), before, "refused keys must not reach the network");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tmdb_unconfigured_falls_back_to_trakt_with_injected_headers() {
     let staged = staged!("dist" / "tmdb", "dist" / "trakt");
     let mock = MockTransport::new(|req| match req.url.path() {

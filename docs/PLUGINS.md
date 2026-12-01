@@ -17,13 +17,23 @@ All seven production providers are written in **MoonBit** and share common helpe
 
 | Plugin | WIT World | Responsibility |
 | :--- | :--- | :--- |
-| `tmdb` | `catalog-plugin` | Trending and popular movies, TV, and anime; search; artwork; `details:<movie\|tv>:<id>` enrichment (IMDb ID, runtime, certification, clearlogo, trailer key) |
+| `tmdb` | `catalog-plugin` | Trending and popular movies, TV, and anime; `genre:` shelves; Movies → Studios (`studio:movie:<ids>`) and Series → Networks (`network:tv:<ids>`) shelves; search; artwork; `details:<movie\|tv>:<id>` enrichment (IMDb ID, runtime, certification, clearlogo, trailer key) |
 | `trakt` | `catalog-plugin` | Trending and popular movies, shows, and anime |
 | `torrentio` | `scraper-plugin` | Torrentio Stremio addon (`torrentio.strem.fun`) |
 | `comet` | `scraper-plugin` | Comet Stremio addon in torrent-only mode |
 | `torz` | `scraper-plugin` | StremThru Torz Stremio addon (P2P store; compatible with MediaFusion format) |
 | `premiumize` | `debrid-plugin` @0.2.0 | Typed `/api/cache/check` answers (a definitive `unavailable` only from a well-formed answer), `/api/transfer/directdl` resolves with exact selection by in-torrent path |
 | `realdebrid` | `debrid-plugin` @0.2.0 | Typed cache states (never a durable miss), read-only `inspect` of your own torrents, account hashes, a verified single-link fast path from a torrent already in your account, then `addMagnet` → `selectFiles` → `unrestrict/link` |
+
+### Studios & Networks shelves
+
+Movies and Series promote their third tab to **Studios** / **Networks** from TMDb `/discover` (see [`docs/BRAND-LANGUAGE.md`](BRAND-LANGUAGE.md) §6.1 for the tab cadence):
+
+- **Keys.** `studio:movie:<company ids>` and `network:tv:<network ids>`, where `|` ORs up to four TMDb ids for a house that spans several entries (`studio:movie:127929|43` is Searchlight Pictures + Fox Searchlight, `network:tv:4|332|3|100` is BBC One–Four). The plugin accepts only digit ids (no leading zero, at most four) and sends `|` as `%7C`; anything else is refused before a request is made. The brain serves only the curated keys in `series.rs` (`is_unknown_shelf_feed`, an HTTP `400` otherwise), so clients can't mint arbitrary discover queries or cache rows. Shelf pages stay fresh for 12 hours.
+- **Studios** read like a cinema shelf: `with_runtime.gte=60` and `without_genres=10770` drop shorts and TV movies (Pixar goes from 103 entries to 32 features), `vote_count.gte=100` hides unreleased placeholders, `sort_by=popularity.desc` puts new releases above the canon.
+- **Networks** keep scripted, animated and documentary series: `without_genres` drops Kids, News, Reality, Soap and Talk (`10762|10763|10764|10766|10767`), `vote_count.gte=100` drops low-signal entries, and `without_keywords=210024` (TMDb's "anime" keyword) plus a plugin-side backstop keep Japanese anime in Velvet's Anime section.
+- **Availability.** The shelves need TMDb: `GET /api/v1/discovery` leaves the `studio` / `network` groups out unless the TMDb catalog plugin is loaded and keyed, and the TV then keeps its `Popular` tab.
+- **Verification.** Every id was checked against TMDb's daily `production_company_ids` / `tv_network_ids` exports and live `/discover` (2026-12-01). Same-name regional stubs (a GB "A24" with 1 film, an empty "Neon", Canadian/Czech "HBO") are deliberately left out. NEON's TMDb production credits are thin (~9 features): its famous releases are distribution credits, which `with_companies` does not index. `series.rs` pins the roster in a test, so any change has to be re-verified.
 
 Test-only fixtures live under `plugins/fixtures/` and compile into `dist-test/` (never `dist/`):
 - `sandbox-probe` — exercises hostile URL/host/secret-exfiltration attempts against the policy layer.

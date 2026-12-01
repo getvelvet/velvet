@@ -10,6 +10,9 @@ Checks:
      client-tv/engine/build.zig, and client-tv/android/app/build.gradle.kts.
   4. Web Remote subsetted font byte budgets.
   5. Goose ranker source hash vs generated/ranker.goose.sha256.
+  6. Discovery catalog parity: velvet-brain series.rs `build_discovery_catalog` vs the TV
+     engine's `BUILTIN_CATEGORIES` defaults (ids, labels, groups, sections, order), including
+     the Movies Studios / Series Networks shelves.
 """
 
 from __future__ import annotations
@@ -328,6 +331,30 @@ def check_goose_freshness() -> None:
     print("  [ok] Goose ranker source hash matches generated/ranker.goose.sha256")
 
 
+def check_discovery_catalog_parity() -> None:
+    series_rs = (ROOT / "crates/velvet-brain/src/series.rs").read_text(encoding="utf-8")
+    state_zig = (ROOT / "client-tv/engine/src/core/state.zig").read_text(encoding="utf-8")
+    rs_block = re.search(r"fn build_discovery_catalog\(\)[^{]*\{(.*?)DiscoveryCatalog \{ categories", series_rs, re.S)
+    assert rs_block, "build_discovery_catalog not found in series.rs"
+    rs_cats = re.findall(r'cat\("([^"]+)",\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]+)"\)', rs_block.group(1))
+    zig_block = re.search(r"const BUILTIN_CATEGORIES = \[_\]BuiltinCategory\{(.*?)\n\};", state_zig, re.S)
+    assert zig_block, "BUILTIN_CATEGORIES not found in state.zig"
+    zig_cats = re.findall(
+        r'\.id = "([^"]+)",\s*\.label = "([^"]+)",\s*\.group = "([^"]+)",\s*\.section = "([^"]+)"',
+        zig_block.group(1),
+    )
+    if not rs_cats or rs_cats != zig_cats:
+        only_rs = [c for c in rs_cats if c not in zig_cats]
+        only_zig = [c for c in zig_cats if c not in rs_cats]
+        raise AssertionError(
+            "Discovery catalog drift between series.rs and state.zig BUILTIN_CATEGORIES "
+            f"(order or content): only in Rust={only_rs[:5]} only in Zig={only_zig[:5]}"
+        )
+    studios = sum(1 for c in rs_cats if c[2] == "studio")
+    networks = sum(1 for c in rs_cats if c[2] == "network")
+    print(f"  [ok] Discovery catalog parity: {len(rs_cats)} categories ({studios} studios, {networks} networks) match Rust <-> Zig")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify with nm -D")
@@ -338,6 +365,7 @@ def main() -> int:
     check_toolchain_pins()
     check_web_font_budgets()
     check_goose_freshness()
+    check_discovery_catalog_parity()
     return 0
 
 

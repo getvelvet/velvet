@@ -151,7 +151,9 @@ pub const CategoryRef = struct {
 
 const BuiltinCategory = struct { id: []const u8, label: []const u8, group: []const u8, section: []const u8 };
 
-/// Sensible defaults mirroring `velvet-brain::series::discovery_catalog()` until `nativeSetDiscoveryJson` arrives.
+/// Sensible defaults mirroring `velvet-brain::series::discovery_catalog()` until `nativeSetDiscoveryJson` arrives
+/// (kept in sync by `scripts/check-contracts.py`). The Studios / Networks rows are inert until a Brain
+/// confirms TMDb can serve them: tabs only promote from *discovered* groups (`activeTabPromotion`).
 const BUILTIN_CATEGORIES = [_]BuiltinCategory{
     .{ .id = "trending_movies", .label = "Trending Now", .group = "list", .section = "movies" },
     .{ .id = "popular_movies", .label = "Popular Movies", .group = "list", .section = "movies" },
@@ -171,6 +173,22 @@ const BUILTIN_CATEGORIES = [_]BuiltinCategory{
     .{ .id = "genre:movie:14", .label = "Fantasy", .group = "genre", .section = "movies" },
     .{ .id = "genre:movie:16", .label = "Animation", .group = "genre", .section = "movies" },
     .{ .id = "genre:movie:99", .label = "Documentary", .group = "genre", .section = "movies" },
+    .{ .id = "studio:movie:41077", .label = "A24", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:90733", .label = "NEON", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:127929|43", .label = "Searchlight", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:10146", .label = "Focus Features", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:3172", .label = "Blumhouse", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:3", .label = "Pixar", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:10342", .label = "Studio Ghibli", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:11537", .label = "Laika", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:521", .label = "DreamWorks", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:2|6125", .label = "Disney", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:174", .label = "Warner Bros.", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:33", .label = "Universal", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:4", .label = "Paramount", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:5|34", .label = "Sony Pictures", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:420", .label = "Marvel Studios", .group = "studio", .section = "movies" },
+    .{ .id = "studio:movie:1", .label = "Lucasfilm", .group = "studio", .section = "movies" },
     .{ .id = "trending_tv", .label = "Trending Shows", .group = "list", .section = "tv" },
     .{ .id = "popular_tv", .label = "Popular Shows", .group = "list", .section = "tv" },
     .{ .id = "top_rated_tv", .label = "Top Rated Shows", .group = "list", .section = "tv" },
@@ -183,6 +201,19 @@ const BUILTIN_CATEGORIES = [_]BuiltinCategory{
     .{ .id = "genre:tv:18", .label = "Drama", .group = "genre", .section = "tv" },
     .{ .id = "genre:tv:35", .label = "Comedy", .group = "genre", .section = "tv" },
     .{ .id = "genre:tv:99", .label = "Documentary", .group = "genre", .section = "tv" },
+    .{ .id = "network:tv:49|3186", .label = "HBO", .group = "network", .section = "tv" },
+    .{ .id = "network:tv:2552", .label = "Apple TV", .group = "network", .section = "tv" },
+    .{ .id = "network:tv:88|1035", .label = "FX", .group = "network", .section = "tv" },
+    .{ .id = "network:tv:174|4661", .label = "AMC", .group = "network", .section = "tv" },
+    .{ .id = "network:tv:4|332|3|100", .label = "BBC", .group = "network", .section = "tv" },
+    .{ .id = "network:tv:213", .label = "Netflix", .group = "network", .section = "tv" },
+    .{ .id = "network:tv:453", .label = "Hulu", .group = "network", .section = "tv" },
+    .{ .id = "network:tv:1024", .label = "Prime Video", .group = "network", .section = "tv" },
+    .{ .id = "network:tv:2739", .label = "Disney+", .group = "network", .section = "tv" },
+    .{ .id = "network:tv:67", .label = "Showtime", .group = "network", .section = "tv" },
+    .{ .id = "network:tv:318", .label = "Starz", .group = "network", .section = "tv" },
+    .{ .id = "network:tv:4330", .label = "Paramount+", .group = "network", .section = "tv" },
+    .{ .id = "network:tv:80", .label = "Adult Swim", .group = "network", .section = "tv" },
     .{ .id = "trending_anime", .label = "Trending Anime", .group = "list", .section = "anime" },
     .{ .id = "popular_anime", .label = "All-Time Popular", .group = "list", .section = "anime" },
     .{ .id = "genre:anime:10759", .label = "Shonen & Action", .group = "genre", .section = "anime" },
@@ -718,8 +749,10 @@ pub const AppState = struct {
     discovery: ?types.DiscoveryCatalog = null,
     genre_idx: usize = 0,
     list_idx: usize = 0,
-    anime_season_idx: usize = 0,
-    anime_studio_idx: usize = 0,
+    /// Strip selection for a promoted Trending tab (Anime `This Season`).
+    trending_strip_idx: usize = 0,
+    /// Strip selection for a promoted Popular tab (Movies `Studios`, Series `Networks`, Anime `Studios`).
+    popular_strip_idx: usize = 0,
 
     // Detail & Trailer sheet
     detail_item: ?types.MediaItem = null,
@@ -1321,13 +1354,13 @@ pub const AppState = struct {
         self.discovery = cat;
         self.genre_idx = @min(self.genre_idx, self.categoryCount(.genres) -| 1);
         self.list_idx = @min(self.list_idx, self.categoryCount(.lists) -| 1);
-        self.anime_season_idx = @min(self.anime_season_idx, self.categoryCount(.trending) -| 1);
-        self.anime_studio_idx = @min(self.anime_studio_idx, self.categoryCount(.popular) -| 1);
+        self.trending_strip_idx = @min(self.trending_strip_idx, self.categoryCount(.trending) -| 1);
+        self.popular_strip_idx = @min(self.popular_strip_idx, self.categoryCount(.popular) -| 1);
         if (self.screen_mode == .browse and self.section.isBrowsable()) {
             self.ensureValidBrowseFocus();
-            // When Anime's This Season / Studios promotion arrives asynchronously after mount,
-            // refresh the active feed if its desired key changed to a lens feed.
-            if (self.section == .anime and (self.tab == .trending or self.tab == .popular)) {
+            // When a tab promotion (Anime This Season / Studios, Movies Studios, Series Networks)
+            // arrives or leaves asynchronously after mount, refresh the active feed if its key changed.
+            if (self.tab == .trending or self.tab == .popular) {
                 var new_key_buf: [96]u8 = undefined;
                 const new_key = self.desiredFeedKey(&new_key_buf);
                 if (new_key.len > 0 and !std.mem.eql(u8, old_key_copy[0..old_key_len], new_key)) {
@@ -2962,23 +2995,93 @@ pub const AppState = struct {
         return false;
     }
 
-    /// Context-aware tab label: Anime promotes `This Season` and `Studios` once discovery has data,
-    /// gracefully falling back to `Trending` / `Popular` when empty (never showing an empty shell).
+    /// A tab that turns into a discovery-backed category strip for one section.
+    pub const TabPromotion = struct {
+        /// Discovery `group` whose categories fill the strip.
+        group: []const u8,
+        /// Tab bar label while promoted.
+        label: []const u8,
+        /// Lowercase noun for one strip entry (footer `Switch studio`, empty `Try another studio.`).
+        noun: []const u8,
+    };
+
+    /// The one table of tab promotions. Slot 3 reads the same everywhere:
+    /// `Continue Watching | Trending | Studios / Networks | Genres | Lists | History`
+    /// (Anime also promotes Trending to `This Season`).
+    fn tabPromotionFor(section: types.Section, tab: types.FilterTab) ?TabPromotion {
+        return switch (section) {
+            .anime => switch (tab) {
+                .trending => .{ .group = "season", .label = "This Season", .noun = "season" },
+                .popular => .{ .group = "studio", .label = "Studios", .noun = "studio" },
+                else => null,
+            },
+            .movies => if (tab == .popular) .{ .group = "studio", .label = "Studios", .noun = "studio" } else null,
+            .tv_shows => if (tab == .popular) .{ .group = "network", .label = "Networks", .noun = "network" } else null,
+            .search, .settings => null,
+        };
+    }
+
+    /// The promotion in effect for `tab`: only when discovery supplies its group, so a Brain
+    /// without that catalog (e.g. no TMDb for Studios / Networks) keeps the plain
+    /// `Trending` / `Popular` tab instead of an empty shell.
+    pub fn activeTabPromotion(self: *const AppState, tab: types.FilterTab) ?TabPromotion {
+        const promo = tabPromotionFor(self.section, tab) orelse return null;
+        return if (self.hasDiscoveredGroup(promo.group)) promo else null;
+    }
+
+    /// Context-aware tab label (`This Season`, `Studios`, `Networks`), falling back to the plain label.
     pub fn tabLabel(self: *const AppState, tab: types.FilterTab) []const u8 {
-        if (self.section == .anime) {
-            if (tab == .trending and self.hasDiscoveredGroup("season")) return "This Season";
-            if (tab == .popular and self.hasDiscoveredGroup("studio")) return "Studios";
-        }
+        if (self.activeTabPromotion(tab)) |promo| return promo.label;
         return tab.label();
     }
 
     pub fn tabHasCategoryStrip(self: *const AppState, tab: types.FilterTab) bool {
-        if (tab.hasCategoryStrip()) return true;
-        if (self.section == .anime) {
-            if (tab == .trending and self.hasDiscoveredGroup("season")) return true;
-            if (tab == .popular and self.hasDiscoveredGroup("studio")) return true;
+        return tab.hasCategoryStrip() or self.activeTabPromotion(tab) != null;
+    }
+
+    /// Lowercase noun for one entry of `tab`'s strip: `studio`, `network`, `season`, `genre`, `list`.
+    pub fn categoryNoun(self: *const AppState, tab: types.FilterTab) []const u8 {
+        if (self.activeTabPromotion(tab)) |promo| return promo.noun;
+        return switch (tab) {
+            .lists => "list",
+            .genres => "genre",
+            else => "category",
+        };
+    }
+
+    /// Browse copy that names the tier the viewer is in, so a studio or network shelf never
+    /// sends them elsewhere ("Try another studio.", not "Try another tab, genre or list.").
+    pub const BrowseCopy = struct {
+        /// Footer hint while the category strip has focus.
+        switch_hint: []const u8,
+        /// Empty-state sub while the feed is still arriving.
+        waiting_sub: []const u8,
+        /// Empty-state sub once the feed answered with nothing.
+        empty_sub: []const u8,
+    };
+
+    pub fn browseCopy(self: *const AppState, tab: types.FilterTab) BrowseCopy {
+        const fresh = "Fresh picks arrive from your Velvet Brain in a moment.";
+        if (!self.tabHasCategoryStrip(tab)) {
+            return .{ .switch_hint = "Left / Right  Switch category", .waiting_sub = fresh, .empty_sub = "Try another tab, genre or list." };
         }
-        return false;
+        const noun = self.categoryNoun(tab);
+        if (std.mem.eql(u8, noun, "studio")) return .{
+            .switch_hint = "Left / Right  Switch studio",
+            .waiting_sub = if (self.section == .movies)
+                "This studio’s films arrive from your Velvet Brain in a moment."
+            else
+                "This studio’s titles arrive from your Velvet Brain in a moment.",
+            .empty_sub = "Try another studio.",
+        };
+        if (std.mem.eql(u8, noun, "network")) return .{
+            .switch_hint = "Left / Right  Switch network",
+            .waiting_sub = "This network’s shows arrive from your Velvet Brain in a moment.",
+            .empty_sub = "Try another network.",
+        };
+        if (std.mem.eql(u8, noun, "season")) return .{ .switch_hint = "Left / Right  Switch season", .waiting_sub = fresh, .empty_sub = "Try another season." };
+        if (std.mem.eql(u8, noun, "list")) return .{ .switch_hint = "Left / Right  Switch list", .waiting_sub = fresh, .empty_sub = "Try another list." };
+        return .{ .switch_hint = "Left / Right  Switch genre", .waiting_sub = fresh, .empty_sub = "Try another genre." };
     }
 
     /// Writes the feed key the current (section, tab, category) wants into `buf`; "" for Continue Watching.
@@ -3001,10 +3104,7 @@ pub const AppState = struct {
     }
 
     fn groupKey(self: *const AppState, tab: types.FilterTab) []const u8 {
-        if (self.section == .anime) {
-            if (tab == .trending) return "season";
-            if (tab == .popular) return "studio";
-        }
+        if (tabPromotionFor(self.section, tab)) |promo| return promo.group;
         return if (tab == .lists) "list" else "genre";
     }
 
@@ -3057,8 +3157,8 @@ pub const AppState = struct {
     pub fn categoryIndex(self: *const AppState, tab: types.FilterTab) usize {
         return switch (tab) {
             .lists => self.list_idx,
-            .trending => self.anime_season_idx,
-            .popular => self.anime_studio_idx,
+            .trending => self.trending_strip_idx,
+            .popular => self.popular_strip_idx,
             else => self.genre_idx,
         };
     }
@@ -3577,8 +3677,8 @@ pub const AppState = struct {
         self.focused_item_idx = 0;
         self.genre_idx = 0;
         self.list_idx = 0;
-        self.anime_season_idx = 0;
-        self.anime_studio_idx = 0;
+        self.trending_strip_idx = 0;
+        self.popular_strip_idx = 0;
         self.settings_tab = .audio;
         self.settings_idx = 0;
         self.settings_option_idx = 0;
@@ -3641,8 +3741,8 @@ pub const AppState = struct {
         const count = self.categoryCount(self.tab);
         const idx_ptr: *usize = switch (self.tab) {
             .lists => &self.list_idx,
-            .trending => &self.anime_season_idx,
-            .popular => &self.anime_studio_idx,
+            .trending => &self.trending_strip_idx,
+            .popular => &self.popular_strip_idx,
             else => &self.genre_idx,
         };
         switch (action) {

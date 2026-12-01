@@ -1,8 +1,9 @@
 //! Foundation 3B Part C HTTP: Declarative Lenses.
 //!
 //! * `GET /api/v1/discovery` with no query string, or an empty one (`?`),
-//!   is today's static discovery catalog, byte for byte. Any other query
-//!   string is a strict lens request (an unknown parameter is a 400).
+//!   is the static discovery catalog, byte for byte (minus the TMDb-only
+//!   Studios / Networks shelves when no TMDb catalog is configured). Any
+//!   other query string is a strict lens request (an unknown parameter is a 400).
 //! * `POST /api/v1/discovery` takes a `LensParams` JSON body.
 //! * `GET /api/v1/discovery/lenses` lists the presets.
 //!
@@ -58,9 +59,11 @@ async fn run(state: &BrainState, params: LensParams) -> Response {
     }
 }
 
-/// Today's `GET /api/v1/discovery` handler, unchanged.
-fn legacy_catalog() -> Response {
-    Json(crate::series::discovery_catalog()).into_response()
+/// The legacy `GET /api/v1/discovery` catalog: static, except that the
+/// Studios / Networks shelves only ship when TMDb can actually serve them.
+fn legacy_catalog(state: &BrainState) -> Response {
+    let tmdb = state.plugins.has_catalog("tmdb");
+    Json(crate::series::served_discovery_catalog(tmdb)).into_response()
 }
 
 pub async fn discovery_get(
@@ -68,7 +71,7 @@ pub async fn discovery_get(
     RawQuery(query): RawQuery,
 ) -> Response {
     match query.as_deref() {
-        None | Some("") => legacy_catalog(),
+        None | Some("") => legacy_catalog(&state),
         Some(raw) => match LensParams::from_query(raw) {
             Ok(params) => run(&state, params).await,
             Err(err) => lens_error(err),
@@ -215,7 +218,17 @@ mod tests {
     async fn legacy_discovery_is_byte_identical_through_the_router() {
         let (base, _state, dir) = server(false).await;
         let client = reqwest::Client::new();
-        let want = serde_json::to_vec(crate::series::discovery_catalog()).unwrap();
+        // No TMDb catalog here: the static catalog without Studios / Networks.
+        let want = serde_json::to_vec(crate::series::served_discovery_catalog(false)).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&want).unwrap();
+        assert!(
+            body["categories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["group"] != "studio" && c["group"] != "network"),
+            "TMDb-only shelves must not ship without a TMDb catalog"
+        );
         for url in [format!("{base}/api/v1/discovery"), format!("{base}/api/v1/discovery?")] {
             let response = client.get(&url).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);

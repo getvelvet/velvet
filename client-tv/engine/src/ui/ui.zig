@@ -727,7 +727,7 @@ pub const VelvetUi = struct {
                             self.buildHintsEx("Back", "Menu", if (can_enter) "Browse" else "", "Left / Right  Switch tab", 10);
                         },
                         .category_strip => {
-                            self.buildHintsEx("Back", "Tabs", if (focused != null) "Browse" else "", "Left / Right  Switch category", 10);
+                            self.buildHintsEx("Back", "Tabs", if (focused != null) "Browse" else "", app.browseCopy(app.tab).switch_hint, 10);
                         },
                         else => {
                             const ok_label: []const u8 = if (focused) |it|
@@ -788,11 +788,11 @@ pub const VelvetUi = struct {
                 else
                     "Everything you play lands here, newest first.")
             else if (waiting)
-                "Fresh picks arrive from your Velvet Brain in a moment."
+                app.browseCopy(app.tab).waiting_sub
             else if (app.feed_failed)
                 "Press Down to try again."
             else
-                "Try another tab, genre or list.";
+                app.browseCopy(app.tab).empty_sub;
             text(msg, theme.FONT_SERIF, 56, theme.COLOR_INK, 66);
             text(sub, theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.COLOR_STONE, 34);
             close();

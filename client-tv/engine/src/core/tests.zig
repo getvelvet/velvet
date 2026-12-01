@@ -5290,7 +5290,7 @@ test "Back climbs one tier at a time: anime This Season grid -> season strip -> 
     app.onDpad(.down); // tier 2: season strip
     try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
     app.onDpad(.right); // Summer 2026
-    try std.testing.expectEqual(@as(usize, 1), app.anime_season_idx);
+    try std.testing.expectEqual(@as(usize, 1), app.trending_strip_idx);
     drainCmds(&app);
     var key_buf: [96]u8 = undefined;
     try std.testing.expectEqualStrings("lens:season:2026:summer", app.desiredFeedKey(&key_buf));
@@ -5304,7 +5304,7 @@ test "Back climbs one tier at a time: anime This Season grid -> season strip -> 
 
     app.onDpad(.back); // 3 -> 2
     try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
-    try std.testing.expectEqual(@as(usize, 1), app.anime_season_idx); // still Summer 2026
+    try std.testing.expectEqual(@as(usize, 1), app.trending_strip_idx); // still Summer 2026
     try std.testing.expectEqual(focused_before, app.focused_item_idx);
     try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand()); // no feed reload
     try std.testing.expect(app.feed != null);
@@ -5414,4 +5414,192 @@ test "legacy anime:<tmdb> cards open the AniList spine first and fall back to TM
     app.onDpad(.down);
     app.onDpad(.select);
     try expectCmd(&app, "{\"cmd\":\"load_season\",\"tmdb_id\":5114,\"season\":2}");
+}
+
+/// A Brain with TMDb: Movies Studios + Series Networks alongside their Lists (Popular kept there).
+const STUDIOS_NETWORKS_DISCOVERY =
+    \\{"categories":[
+    \\  {"id":"trending_movies","label":"Trending Now","group":"list","section":"movies"},
+    \\  {"id":"popular_movies","label":"Popular Movies","group":"list","section":"movies"},
+    \\  {"id":"genre:movie:53","label":"Thriller","group":"genre","section":"movies"},
+    \\  {"id":"studio:movie:41077","label":"A24","group":"studio","section":"movies"},
+    \\  {"id":"studio:movie:90733","label":"NEON","group":"studio","section":"movies"},
+    \\  {"id":"studio:movie:127929|43","label":"Searchlight","group":"studio","section":"movies"},
+    \\  {"id":"trending_tv","label":"Trending Shows","group":"list","section":"tv"},
+    \\  {"id":"popular_tv","label":"Popular Shows","group":"list","section":"tv"},
+    \\  {"id":"genre:tv:18","label":"Drama","group":"genre","section":"tv"},
+    \\  {"id":"network:tv:49|3186","label":"HBO","group":"network","section":"tv"},
+    \\  {"id":"network:tv:2552","label":"Apple TV","group":"network","section":"tv"}
+    \\]}
+;
+
+/// The same Brain without TMDb: it serves no Studios / Networks groups.
+const NO_TMDB_DISCOVERY =
+    \\{"categories":[
+    \\  {"id":"popular_movies","label":"Popular Movies","group":"list","section":"movies"},
+    \\  {"id":"popular_tv","label":"Popular Shows","group":"list","section":"tv"}
+    \\]}
+;
+
+test "Movies promote Studios and Series promote Networks in slot 3, with Popular kept in Lists" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setDiscoveryJson(STUDIOS_NETWORKS_DISCOVERY);
+    var buf: [96]u8 = undefined;
+
+    app.section = .movies;
+    const movie_tabs = [_][]const u8{ "Continue Watching", "Trending", "Studios", "Genres", "Lists", "History" };
+    for (movie_tabs, 0..) |want, i| try std.testing.expectEqualStrings(want, app.tabLabel(@enumFromInt(i)));
+    try std.testing.expect(app.tabHasCategoryStrip(.popular));
+    try std.testing.expect(!app.tabHasCategoryStrip(.trending));
+    try std.testing.expectEqual(@as(usize, 3), app.categoryCount(.popular));
+    try std.testing.expectEqualStrings("studio", app.categoryNoun(.popular));
+    app.tab = .popular;
+    try std.testing.expectEqualStrings("studio:movie:41077", app.desiredFeedKey(&buf));
+    try std.testing.expectEqualStrings("A24", app.selectedCategory(.popular).?.label);
+    try std.testing.expectEqualStrings("Left / Right  Switch studio", app.browseCopy(.popular).switch_hint);
+    try std.testing.expectEqualStrings("This studio’s films arrive from your Velvet Brain in a moment.", app.browseCopy(.popular).waiting_sub);
+    try std.testing.expectEqualStrings("Try another studio.", app.browseCopy(.popular).empty_sub);
+    app.tab = .trending;
+    try std.testing.expectEqualStrings("trending_movies", app.desiredFeedKey(&buf));
+    var has_popular_movies = false;
+    var lists = app.categories(.lists);
+    while (lists.next()) |c| has_popular_movies = has_popular_movies or std.mem.eql(u8, c.id, "popular_movies");
+    try std.testing.expect(has_popular_movies);
+
+    app.section = .tv_shows;
+    const series_tabs = [_][]const u8{ "Continue Watching", "Trending", "Networks", "Genres", "Lists", "History" };
+    for (series_tabs, 0..) |want, i| try std.testing.expectEqualStrings(want, app.tabLabel(@enumFromInt(i)));
+    try std.testing.expectEqual(@as(usize, 2), app.categoryCount(.popular));
+    app.tab = .popular;
+    try std.testing.expectEqualStrings("network:tv:49|3186", app.desiredFeedKey(&buf));
+    try std.testing.expectEqualStrings("HBO", app.selectedCategory(.popular).?.label);
+    try std.testing.expectEqualStrings("Left / Right  Switch network", app.browseCopy(.popular).switch_hint);
+    try std.testing.expectEqualStrings("This network’s shows arrive from your Velvet Brain in a moment.", app.browseCopy(.popular).waiting_sub);
+    try std.testing.expectEqualStrings("Try another network.", app.browseCopy(.popular).empty_sub);
+    var has_popular_tv = false;
+    lists = app.categories(.lists);
+    while (lists.next()) |c| has_popular_tv = has_popular_tv or std.mem.eql(u8, c.id, "popular_tv");
+    try std.testing.expect(has_popular_tv);
+
+    // Genres / Lists name their own tier too; plain tabs keep the generic copy.
+    try std.testing.expectEqualStrings("Left / Right  Switch genre", app.browseCopy(.genres).switch_hint);
+    try std.testing.expectEqualStrings("Try another list.", app.browseCopy(.lists).empty_sub);
+    try std.testing.expectEqualStrings("Try another tab, genre or list.", app.browseCopy(.trending).empty_sub);
+
+    // Anime keeps its own promotions (no studio/season data here: plain tabs).
+    app.section = .anime;
+    try std.testing.expectEqualStrings("Trending", app.tabLabel(.trending));
+    try std.testing.expectEqualStrings("Popular", app.tabLabel(.popular));
+}
+
+test "Studios / Networks fall back to Popular when the Brain has no TMDb shelves" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    var buf: [96]u8 = undefined;
+    // Before discovery: built-in defaults carry the shelves, but tabs promote only from a Brain's catalog.
+    for ([_]types.Section{ .movies, .tv_shows }) |sec| {
+        app.section = sec;
+        app.tab = .popular;
+        try std.testing.expectEqualStrings("Popular", app.tabLabel(.popular));
+        try std.testing.expect(!app.tabHasCategoryStrip(.popular));
+    }
+    try app.setDiscoveryJson(NO_TMDB_DISCOVERY);
+    app.section = .movies;
+    try std.testing.expectEqualStrings("Popular", app.tabLabel(.popular));
+    try std.testing.expectEqualStrings("popular_movies", app.desiredFeedKey(&buf));
+    app.section = .tv_shows;
+    try std.testing.expectEqualStrings("Popular", app.tabLabel(.popular));
+    try std.testing.expectEqualStrings("popular_tv", app.desiredFeedKey(&buf));
+    try std.testing.expectEqualStrings("Left / Right  Switch category", app.browseCopy(.popular).switch_hint);
+}
+
+test "late discovery swaps an open Popular tab to its Studios shelf and back without stale feeds" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    app.onDpad(.up);
+    app.onDpad(.right);
+    app.onDpad(.right); // Popular (no discovery yet)
+    try std.testing.expectEqual(types.FilterTab.popular, app.tab);
+    try expectCmd(&app, "\"feed\":\"trending_movies\"");
+    try expectCmd(&app, "\"feed\":\"popular_movies\"");
+    drainCmds(&app);
+
+    try app.setDiscoveryJson(STUDIOS_NETWORKS_DISCOVERY);
+    try std.testing.expectEqualStrings("Studios", app.tabLabel(app.tab));
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"studio:movie:41077\",\"page\":1,\"append\":false}");
+
+    // A Brain without TMDb (e.g. after switching brains) restores Popular and its feed.
+    try app.setDiscoveryJson(NO_TMDB_DISCOVERY);
+    try std.testing.expectEqualStrings("Popular", app.tabLabel(app.tab));
+    try std.testing.expect(app.focus_zone != .category_strip);
+    try expectCmd(&app, "\"feed\":\"popular_movies\"");
+}
+
+test "Back climbs one tier at a time on Movies Studios (A24) and Series Networks (HBO)" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    try app.setDiscoveryJson(STUDIOS_NETWORKS_DISCOVERY);
+    var key_buf: [96]u8 = undefined;
+
+    // ---- Movies -> Studios: NEON, then grid.
+    app.onDpad(.up);
+    app.onDpad(.right);
+    app.onDpad(.right);
+    try std.testing.expectEqualStrings("Studios", app.tabLabel(app.tab));
+    app.onDpad(.down); // tier 2: the studio strip
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    try std.testing.expectEqualStrings("A24", app.selectedCategory(app.tab).?.label);
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 1), app.popular_strip_idx);
+    try std.testing.expectEqualStrings("NEON", app.selectedCategory(app.tab).?.label);
+    drainCmds(&app);
+    try std.testing.expectEqualStrings("studio:movie:90733", app.desiredFeedKey(&key_buf));
+    const films = try feedJson(alloc, "studio:movie:90733", 1, false, 700, 14, "movie");
+    defer alloc.free(films);
+    try app.setFeedJson(films, false);
+    app.onDpad(.down); // tier 3: the grid
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    app.onDpad(.down);
+    const focused_before = app.focused_item_idx;
+    app.onDpad(.back); // 3 -> 2: back on NEON, nothing reloads
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 1), app.popular_strip_idx);
+    try std.testing.expectEqual(focused_before, app.focused_item_idx);
+    try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
+    app.onDpad(.back); // 2 -> 1
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    app.onDpad(.back); // 1 -> drawer
+    try std.testing.expectEqual(types.FocusZone.drawer, app.focus_zone);
+
+    // ---- Drawer -> TV Shows: the strip selection resets to HBO, slot 3 is Networks.
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.tv_shows, app.section);
+    try std.testing.expectEqual(@as(usize, 0), app.popular_strip_idx);
+    try std.testing.expectEqual(types.FilterTab.popular, app.tab);
+    try std.testing.expectEqualStrings("Networks", app.tabLabel(app.tab));
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"network:tv:49|3186\",\"page\":1,\"append\":false}");
+    drainCmds(&app);
+    if (app.focus_zone != .top_tabs) app.onDpad(.up);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    app.onDpad(.down); // tier 2: network strip on HBO
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    try std.testing.expectEqualStrings("HBO", app.selectedCategory(app.tab).?.label);
+    const shows = try feedJson(alloc, "network:tv:49|3186", 1, false, 900, 14, "series");
+    defer alloc.free(shows);
+    try app.setFeedJson(shows, false);
+    app.onDpad(.down); // tier 3
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    try std.testing.expectEqualStrings("HBO", app.selectedCategory(app.tab).?.label);
+    app.onDpad(.back);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
 }
