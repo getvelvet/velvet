@@ -141,7 +141,11 @@ fn analyze(bytes: &SparseBytes) -> Analysis {
             walked_all = true;
             break;
         }
+        // Never read a child header past its parent.
         let avail = bytes.available_from(at);
+        let avail = &avail[..avail
+            .len()
+            .min(usize::try_from(moov_end - at).unwrap_or(usize::MAX))];
         let h = match read_box(avail) {
             Hdr::Ok(h) => h,
             Hdr::Short => {
@@ -154,6 +158,9 @@ fn analyze(bytes: &SparseBytes) -> Analysis {
             Hdr::Bad => break,
         };
         let size = h.size.unwrap_or(moov_end - at);
+        if size < h.len as u64 {
+            break;
+        }
         let Some(end) = at.checked_add(size).filter(|e| *e <= moov_end) else {
             break;
         };

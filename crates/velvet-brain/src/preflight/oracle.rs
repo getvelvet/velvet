@@ -140,56 +140,95 @@ pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<Stri
     let plan = plan(&normalized, &providers, &fresh);
     let mut cached = plan.cached;
     if !plan.ask.is_empty() {
-        let names: Vec<&str> = providers.iter().map(String::as_str).collect();
-        let deadline = tokio::time::Instant::now() + CHECK_BUDGET_WAIT;
-        match state
-            .preflight
-            .budget
-            .acquire(
-                &names,
-                Priority::Interactive,
-                check_cost(plan.ask.len()),
-                deadline,
-            )
-            .await
-        {
-            Ok(permit) => {
-                let check = state
-                    .plugins
-                    .check_debrid_cache_by_provider(&plan.ask)
-                    .await;
-                drop(permit);
-                for (provider, outcome) in &check.outcomes {
-                    if let Err(err) = outcome {
-                        tracing::warn!(plugin = %provider, error = %err, "debrid cache check failed");
-                    }
-                }
-                let (found, rows) = absorb(&check, now);
-                for (hash, provider) in found {
-                    cached.entry(hash).or_insert(provider);
-                }
-                let prune = state.preflight.take_prune_slot();
-                if !rows.is_empty() || prune {
-                    let db = state.db.clone();
-                    tokio::spawn(async move {
-                        if !rows.is_empty()
-                            && let Err(err) = db.upsert_debrid_cache_states(&rows).await
-                        {
-                            tracing::warn!(error = %err, "failed to store debrid cache state");
-                        }
-                        if prune && let Err(err) = db.prune_debrid_cache_states(Utc::now()).await {
-                            tracing::debug!(error = %err, "failed to prune debrid cache state");
-                        }
-                    });
-                }
+        // Each provider is asked under its own budget, in bounded batches, so a
+        // rate-limited provider only delays its own answers.
+        let checks = providers
+            .iter()
+            .map(|provider| check_provider(state, provider, &plan.ask, now));
+        let mut rows = Vec::new();
+        // `join_all` keeps provider (load) order, so the first provider wins.
+        for (found, provider_rows) in futures::future::join_all(checks).await {
+            rows.extend(provider_rows);
+            for (hash, provider) in found {
+                cached.entry(hash).or_insert(provider);
             }
-            Err(err) => tracing::warn!(error = %err, "debrid cache check skipped"),
+        }
+        let prune = state.preflight.take_prune_slot();
+        if !rows.is_empty() || prune {
+            let db = state.db.clone();
+            tokio::spawn(async move {
+                if !rows.is_empty()
+                    && let Err(err) = db.upsert_debrid_cache_states(&rows).await
+                {
+                    tracing::warn!(error = %err, "failed to store debrid cache state");
+                }
+                if prune && let Err(err) = db.prune_debrid_cache_states(Utc::now()).await {
+                    tracing::debug!(error = %err, "failed to prune debrid cache state");
+                }
+            });
         }
     }
     cached
         .into_iter()
         .filter_map(|(hash, provider)| Some((originals.get(&hash)?.clone(), provider)))
         .collect()
+}
+
+/// Hashes per cache-check call: about four upstream requests per batch.
+const CHECK_BATCH: usize = 160;
+
+/// One provider's answers for `hashes`, batch by batch, each batch under the
+/// interactive budget for that provider alone.
+async fn check_provider(
+    state: &BrainState,
+    provider: &str,
+    hashes: &[String],
+    now: DateTime<Utc>,
+) -> (HashMap<String, String>, Vec<CacheStateRow>) {
+    let mut found = HashMap::new();
+    let mut rows = Vec::new();
+    let scope = [provider.to_string()];
+    let deadline = tokio::time::Instant::now() + CHECK_BUDGET_WAIT;
+    for batch in hashes.chunks(CHECK_BATCH) {
+        let permit = match state
+            .preflight
+            .budget
+            .acquire(
+                &[provider],
+                Priority::Interactive,
+                check_cost(batch.len()),
+                deadline,
+            )
+            .await
+        {
+            Ok(permit) => permit,
+            Err(err) => {
+                tracing::debug!(plugin = provider, error = %err, "debrid cache check skipped");
+                break;
+            }
+        };
+        let check = state
+            .plugins
+            .check_debrid_cache_with(Some(&scope), batch)
+            .await;
+        drop(permit);
+        for (id, outcome) in &check.outcomes {
+            if let Err(err) = outcome {
+                tracing::warn!(plugin = %id, error = %err, "debrid cache check failed");
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("429")
+                    || lower.contains("rate limit")
+                    || lower.contains("too many requests")
+                {
+                    state.preflight.budget.penalize(id, Duration::from_secs(30));
+                }
+            }
+        }
+        let (batch_found, batch_rows) = absorb(&check, now);
+        found.extend(batch_found);
+        rows.extend(batch_rows);
+    }
+    (found, rows)
 }
 
 /// A successful resolve proves the hash is cached on that provider.
@@ -218,15 +257,22 @@ pub async fn invalidate_ready(
     info_hash: &str,
     started: DateTime<Utc>,
 ) {
+    // An `unknown` marker observed at the failed play's start replaces any
+    // older `ready` row and, because writes are newest-wins, also rejects a
+    // slower check's positive observed before it; a newer observation stays.
     let hash = super::normalize_hash(info_hash);
-    for provider in providers {
-        // One guarded statement: a newer `ready` written meanwhile survives.
-        if let Err(err) = db
-            .delete_ready_debrid_cache_state_before(provider, &hash, started)
-            .await
-        {
-            tracing::debug!(error = %err, "failed to clear debrid cache state");
-        }
+    let rows: Vec<CacheStateRow> = providers
+        .iter()
+        .map(|provider| CacheStateRow {
+            provider_id: provider.clone(),
+            info_hash: hash.clone(),
+            state: CacheState::Unknown,
+            observed_at: started,
+            expires_at: started + chrono::Duration::from_std(READY_TTL).unwrap_or_default(),
+        })
+        .collect();
+    if let Err(err) = db.upsert_debrid_cache_states(&rows).await {
+        tracing::debug!(error = %err, "failed to mark debrid cache state unknown");
     }
 }
 
@@ -256,7 +302,7 @@ enum Slot {
 /// reuses its result for a couple of minutes. Errors are never memoized.
 #[derive(Default)]
 pub struct ResolveMemo {
-    slots: Mutex<HashMap<ResolveKey, Slot>>,
+    slots: std::sync::Arc<Mutex<HashMap<ResolveKey, Slot>>>,
     next_flight: Mutex<u64>,
 }
 
@@ -264,9 +310,10 @@ pub const RESOLVE_REUSE: Duration = Duration::from_secs(120);
 const MEMO_CAPACITY: usize = 256;
 
 impl ResolveMemo {
-    /// Resolve once per key. The flight runs on its own task, so a play whose
-    /// caller disconnects still finishes (and releases its debrid permit)
-    /// instead of sitting suspended in the memo.
+    /// Resolve once per key. The flight runs on its own task, which publishes
+    /// its result (or drops its slot) as soon as it finishes: a play whose
+    /// caller disconnects still completes, releases its debrid permit, and
+    /// never leaves a stale link behind for a much later caller.
     pub async fn resolve<F, Fut>(
         &self,
         key: ResolveKey,
@@ -276,21 +323,18 @@ impl ResolveMemo {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<ResolvedPlayback, String>> + Send + 'static,
     {
-        let (id, flight) = {
+        let flight = {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             match slots.get(&key) {
                 Some(Slot::Done(playback, at)) if at.elapsed() < RESOLVE_REUSE => {
                     return Ok(playback.clone());
                 }
-                Some(Slot::InFlight(id, flight)) if flight.peek().is_none_or(Result::is_ok) => {
-                    (*id, flight.clone())
-                }
+                Some(Slot::InFlight(_, flight)) => flight.clone(),
                 _ => {
                     if slots.len() >= MEMO_CAPACITY {
                         slots.retain(|_, slot| match slot {
                             Slot::Done(_, at) => at.elapsed() < RESOLVE_REUSE,
-                            // A finished flight nobody collected is stale too.
-                            Slot::InFlight(_, flight) => flight.peek().is_none(),
+                            Slot::InFlight(..) => true,
                         });
                     }
                     let id = {
@@ -298,7 +342,28 @@ impl ResolveMemo {
                         *next += 1;
                         *next
                     };
-                    let task = tokio::spawn(start());
+                    let work = start();
+                    let owner = self.slots.clone();
+                    let owner_key = key.clone();
+                    let task = tokio::spawn(async move {
+                        let result = work.await;
+                        let mut slots = owner.lock().unwrap_or_else(|e| e.into_inner());
+                        if matches!(slots.get(&owner_key), Some(Slot::InFlight(current, _)) if *current == id)
+                        {
+                            match &result {
+                                Ok(playback) => {
+                                    slots.insert(
+                                        owner_key,
+                                        Slot::Done(playback.clone(), std::time::Instant::now()),
+                                    );
+                                }
+                                Err(_) => {
+                                    slots.remove(&owner_key);
+                                }
+                            }
+                        }
+                        result
+                    });
                     let flight = async move {
                         task.await
                             .unwrap_or_else(|err| Err(format!("resolve task failed: {err}")))
@@ -306,20 +371,18 @@ impl ResolveMemo {
                     .boxed()
                     .shared();
                     slots.insert(key.clone(), Slot::InFlight(id, flight.clone()));
-                    (id, flight)
+                    flight
                 }
             }
         };
         let result = flight.await;
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(slots.get(&key), Some(Slot::InFlight(current, _)) if *current == id) {
-            match &result {
-                Ok(playback) => {
-                    slots.insert(key, Slot::Done(playback.clone(), std::time::Instant::now()));
-                }
-                Err(_) => {
-                    slots.remove(&key);
-                }
+        if result.is_err() {
+            // A panicked task never reached its own cleanup.
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(Slot::InFlight(_, current)) = slots.get(&key)
+                && current.peek().is_some_and(Result::is_err)
+            {
+                slots.remove(&key);
             }
         }
         result

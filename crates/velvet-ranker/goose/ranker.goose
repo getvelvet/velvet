@@ -834,31 +834,16 @@ fn sound_of(release: const Release&, truth: const Truth&, verified: bool) -> Sou
     return sound;
 }
 
-fn optical_native(sound: const Sound&) -> bool {
-    return sound.compat || (sound.mask & (M_AC3 | M_DTS | M_PCM)) != 0;
+fn class_bit(class: u32) -> u16 {
+    return match class {
+        A_AAC => M_AAC, A_PCM => M_PCM, A_FLAC => M_FLAC, A_OPUS => M_OPUS, A_AC3 => M_AC3,
+        A_EAC3 => M_EAC3, A_DTS => M_DTS, A_DTS_HD => M_DTS_HD, A_TRUEHD => M_TRUEHD,
+        A_OTHER => M_OTHER, _ => 0,
+    };
 }
 
-fn clean_stereo(sound: const Sound&) -> bool {
-    return sound.stereo_ok && (sound.stereo_mask & (M_FLAC | M_OPUS | M_AAC | M_PCM | M_AC3)) != 0;
-}
-
-// TrueHD/DTS-HD with unknown channels (a release name) are assumed surround;
-// counted channels must show it.
-fn lossless_surround(sound: const Sound&) -> bool {
-    return ((sound.mask & (M_TRUEHD | M_DTS_HD)) != 0 && sound.lossless_ch == 0) ||
-        ((sound.mask & (M_TRUEHD | M_DTS_HD | M_PCM | M_FLAC)) != 0 && sound.lossless_ch >= 6);
-}
-
-fn stereo_class(mask: u16) -> u32 {
-    if (mask & M_FLAC) != 0 { return A_FLAC; }
-    if (mask & M_PCM) != 0 { return A_PCM; }
-    if (mask & M_OPUS) != 0 { return A_OPUS; }
-    if (mask & M_AAC) != 0 { return A_AAC; }
-    if (mask & M_AC3) != 0 { return A_AC3; }
-    return 0;
-}
-
-fn best_class(mask: u16) -> u32 {
+// Codecs the TV leaves unlisted for an output, most channels first.
+fn unlisted_pick(mask: u16) -> u32 {
     if (mask & M_TRUEHD) != 0 { return A_TRUEHD; }
     if (mask & M_DTS_HD) != 0 { return A_DTS_HD; }
     if (mask & M_FLAC) != 0 { return A_FLAC; }
@@ -872,63 +857,99 @@ fn best_class(mask: u16) -> u32 {
     return 0;
 }
 
-// The track the TV would play for this output, as (audio class, channel count).
-fn reported_audio(sound: const Sound&, output: u8) -> u32 {
-    var class: u32 = 0;
-    var channels: u8 = sound.best_ch;
+// The track the TV plays for this output: its preferred MIME order per output
+// (DeviceProfiles.kt), then the rest by channel count (TrackCatalog.kt).
+fn tv_pick(sound: const Sound&, output: u8) -> u32 {
+    var mask = sound.mask;
+    // A compatibility track named beside heavy main audio is AC-3/DTS/PCM.
+    if sound.compat { mask |= M_AC3; }
     if output == OPTICAL {
-        if (sound.mask & M_AC3) != 0 { class = A_AC3; channels = sound.native_ch; }
-        else if (sound.mask & M_DTS) != 0 { class = A_DTS; channels = sound.native_ch; }
-        else if (sound.mask & M_PCM) != 0 { class = A_PCM; channels = sound.native_ch; }
-        else if clean_stereo(sound) { class = stereo_class(sound.stereo_mask); channels = 2; }
-        else if (sound.mask & M_EAC3) != 0 { class = A_EAC3; }
-        else { class = best_class(sound.mask); }
-    } else if output == STEREO_PCM && sound.stereo_ok {
-        class = stereo_class(sound.stereo_mask);
-        channels = 2;
+        if (mask & M_AC3) != 0 { return A_AC3; }
+        if (mask & M_DTS) != 0 { return A_DTS; }
+        if (mask & M_PCM) != 0 { return A_PCM; }
+        if (mask & M_AAC) != 0 { return A_AAC; }
+        if (mask & M_EAC3) != 0 { return A_EAC3; }
+    } else if output == EARC {
+        if (mask & M_TRUEHD) != 0 { return A_TRUEHD; }
+        if (mask & M_DTS_HD) != 0 { return A_DTS_HD; }
+        if (mask & M_EAC3) != 0 { return A_EAC3; }
+        if (mask & M_AC3) != 0 { return A_AC3; }
+        if (mask & M_DTS) != 0 { return A_DTS; }
     } else {
-        class = best_class(sound.mask);
+        if (mask & M_PCM) != 0 { return A_PCM; }
+        if (mask & M_AAC) != 0 { return A_AAC; }
+        if (mask & M_AC3) != 0 { return A_AC3; }
+    }
+    return unlisted_pick(mask);
+}
+
+fn picked_stereo(sound: const Sound&, class: u32) -> bool {
+    return sound.stereo_ok && (sound.stereo_mask & class_bit(class)) != 0;
+}
+
+// The picked track as (audio class, channel count). Rust replaces the count
+// with the picked codec's own track when container facts know it.
+fn reported_audio(sound: const Sound&, output: u8) -> u32 {
+    let class = tv_pick(sound, output);
+    var channels: u8 = sound.best_ch;
+    if picked_stereo(sound, class) && output != EARC {
+        channels = 2;
+    } else if class == A_AC3 || class == A_DTS || class == A_PCM {
+        channels = sound.native_ch;
+    } else if class == A_TRUEHD || class == A_DTS_HD || class == A_FLAC {
+        channels = sound.lossless_ch;
     }
     return class | (channel_class(channels) << 4);
 }
 
 fn movie_audio_fit(sound: const Sound&, output: u8) -> u64 {
+    if sound.mask == 0 && !sound.compat {
+        return if output == EARC { 3 } else { 4 };
+    }
+    let class = tv_pick(sound, output);
+    let stereo = picked_stereo(sound, class);
     if output == OPTICAL {
-        if optical_native(sound) { return 7; }
-        if clean_stereo(sound) { return 6; }
-        if (sound.mask & M_EAC3) != 0 { return 5; }
-        if sound.mask == 0 { return 4; }
-        if (sound.mask & (M_AAC | M_OPUS | M_FLAC | M_OTHER)) != 0 { return 3; }
-        return 1;
+        return match class {
+            A_AC3 => 7, A_DTS => 7, A_PCM => 7,
+            A_EAC3 => 5,
+            A_TRUEHD => 1, A_DTS_HD => 1,
+            _ => if stereo { 6 } else { 3 },
+        };
     }
     if output == EARC {
-        if lossless_surround(sound) { return 7; }
-        if (sound.mask & M_EAC3) != 0 { return 6; }
-        if (sound.mask & (M_AC3 | M_DTS | M_PCM | M_FLAC)) != 0 { return 5; }
-        if (sound.mask & (M_AAC | M_OPUS)) != 0 && sound.best_ch >= 6 { return 4; }
-        if sound.mask == 0 { return 3; }
-        return 2;
+        let surround = sound.lossless_ch == 0 || sound.lossless_ch >= 6;
+        return match class {
+            A_TRUEHD => if surround { 7 } else { 5 },
+            A_DTS_HD => if surround { 7 } else { 5 },
+            A_EAC3 => 6,
+            A_AC3 => 5, A_DTS => 5,
+            A_FLAC => if sound.lossless_ch >= 6 { 7 } else { 5 },
+            A_PCM => if sound.lossless_ch >= 6 { 7 } else { 5 },
+            _ => if sound.best_ch >= 6 { 4 } else { 2 },
+        };
     }
-    if sound.stereo_ok { return 7; }
-    if (sound.mask & (M_AAC | M_PCM | M_AC3 | M_FLAC | M_OPUS)) != 0 && sound.best_ch == 0 { return 5; }
-    if sound.mask == 0 { return 4; }
+    let friendly = class == A_PCM || class == A_AAC || class == A_AC3 || class == A_FLAC || class == A_OPUS;
+    if friendly && stereo { return 7; }
+    if friendly && sound.best_ch == 0 { return 5; }
     return 1;
 }
 
 fn anime_audio_fit(sound: const Sound&, output: u8) -> u64 {
-    if sound.mask == 0 { return 1; }
+    if sound.mask == 0 && !sound.compat { return 1; }
+    let class = tv_pick(sound, output);
+    let stereo = picked_stereo(sound, class);
     if output == OPTICAL {
         // FLAC/Opus/AAC 2.0 decode to clean LPCM stereo over S/PDIF.
-        if optical_native(sound) || clean_stereo(sound) ||
-            ((sound.mask & (M_FLAC | M_OPUS)) != 0 && sound.best_ch == 0) { return 3; }
-        if (sound.mask & M_EAC3) != 0 { return 2; }
+        if class == A_AC3 || class == A_DTS || class == A_PCM { return 3; }
+        if (class == A_FLAC || class == A_OPUS || class == A_AAC) && (stereo || sound.best_ch == 0) { return 3; }
+        if class == A_EAC3 { return 2; }
         return 0;
     }
     if output == EARC {
-        if (sound.mask & (M_TRUEHD | M_DTS_HD | M_FLAC | M_PCM)) != 0 { return 3; }
+        if class == A_TRUEHD || class == A_DTS_HD || class == A_FLAC || class == A_PCM { return 3; }
         return 2;
     }
-    if sound.stereo_ok { return 3; }
+    if stereo { return 3; }
     if sound.best_ch == 0 { return 2; }
     return 0;
 }
@@ -1056,12 +1077,14 @@ export fn velvet_score_v2(
             // Profiles 4, 9 and 10 (AVC/AV1 bases) carry no profile code here.
             // The record's EL flag cannot tell MEL from FEL, so a name that
             // says MEL or FEL keeps that classification.
-            let named_layer = release.dv_profile == MEL || release.dv_profile == FEL;
-            // A profile 7 record without an enhancement layer plays single-layer, like MEL.
+            // A profile 7 record without an enhancement layer plays single-layer,
+            // like MEL, whatever the name says; with one, a name's MEL or FEL
+            // says which layer it is.
             let has_el = (truth.flags & T_DV_EL) != 0;
+            let named_layer = release.dv_profile == MEL || release.dv_profile == FEL;
             dv_profile = match truth.dv_profile {
                 5 => PROFILE_5,
-                7 => if named_layer { release.dv_profile } else if has_el { PROFILE_7 } else { MEL },
+                7 => if !has_el { MEL } else if named_layer { release.dv_profile } else { PROFILE_7 },
                 8 => PROFILE_8,
                 _ => 0,
             };
@@ -1213,9 +1236,14 @@ export fn velvet_score_v2(
     // ---- provenance ----
     var badge: u32 = 0;
     if caps.output == OPTICAL {
-        if optical_native(sound) || clean_stereo(sound) { badge = OPTICAL_NATIVE; }
-        else if (sound.mask & M_EAC3) != 0 { badge = OPTICAL_DOWNMIX; }
-        else if (sound.mask & (M_TRUEHD | M_DTS_HD)) != 0 { badge = OPTICAL_HEAVY; }
+        let picked = tv_pick(sound, OPTICAL);
+        if picked == A_AC3 || picked == A_DTS || picked == A_PCM || picked_stereo(sound, picked) {
+            badge = OPTICAL_NATIVE;
+        } else if picked == A_EAC3 {
+            badge = OPTICAL_DOWNMIX;
+        } else if picked == A_TRUEHD || picked == A_DTS_HD {
+            badge = OPTICAL_HEAVY;
+        }
     }
     let dual = (release.tags & TAG_DUAL_AUDIO) != 0 || (verified && (truth.flags & T_DUAL_AUDIO) != 0);
     var why: u32 = 0;

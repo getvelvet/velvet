@@ -1293,6 +1293,17 @@ impl PluginHost {
     /// are cached, keeping each provider's answer (or error) separate so the
     /// brain can tell a definitive "not cached" from a failed check.
     pub async fn check_debrid_cache_by_provider(&self, info_hashes: &[String]) -> DebridCacheCheck {
+        self.check_debrid_cache_with(None, info_hashes).await
+    }
+
+    /// [`Self::check_debrid_cache_by_provider`] limited to `providers` (all
+    /// configured debrid plugins when `None`), so each provider can be checked
+    /// under its own budget.
+    pub async fn check_debrid_cache_with(
+        &self,
+        providers: Option<&[String]>,
+        info_hashes: &[String],
+    ) -> DebridCacheCheck {
         let mut check = DebridCacheCheck::default();
         for h in info_hashes {
             let n = h.trim().to_ascii_lowercase();
@@ -1305,7 +1316,12 @@ impl PluginHost {
             return check;
         }
         let hashes = Arc::new(check.hashes.clone());
-        let debrids = self.debrids();
+        let debrids: Vec<Arc<LoadedPlugin>> = self
+            .debrids()
+            .iter()
+            .filter(|p| providers.is_none_or(|ids| ids.iter().any(|id| id == &p.info.id)))
+            .cloned()
+            .collect();
         // fan_out returns answers in plugin load order.
         let outcomes = self
             .fan_out(&debrids, CACHE_CHECK_TIMEOUT, move |plugin, mut store| {

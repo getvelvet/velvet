@@ -1598,11 +1598,13 @@ impl BrainState {
                 };
                 let primary = preflight::file_key(kind, c.file_idx, request.season, request.episode);
                 let episode = preflight::file_key(kind, None, request.season, request.episode);
-                let mut keys = vec![(hash.clone(), primary)];
+                // The episode key describes what plays for this request (an
+                // episode match beats a stale index), so it is read first.
                 if kind != MediaKind::Movie && c.file_idx.is_some() && episode != -1 {
-                    keys.push((hash, episode));
+                    vec![(hash.clone(), episode), (hash, primary)]
+                } else {
+                    vec![(hash, primary)]
                 }
-                keys
             })
             .collect();
         let unique: Vec<(String, i64)> = keys
@@ -1756,24 +1758,33 @@ impl BrainState {
     /// Byte truth for the playing file (by its release key, or by the filename
     /// `/streams/play` served), for hash-matched subtitles.
     async fn subtitle_hint(&self, request: &SubtitleSearchRequest) -> subtitles::VideoHint {
-        let explicit = request
+        // The keys a play may have stored facts under: the explicit index, the
+        // episode key (an unconfirmed pack index), then the served filename.
+        let mut keys: Vec<(String, i64)> = Vec::new();
+        if let Some(hash) = request
             .info_hash
             .as_deref()
             .map(preflight::normalize_hash)
             .filter(|h| velvet_plugins::is_valid_info_hash(h))
-            .map(|hash| {
-                let key = preflight::file_key(request.kind, request.file_idx, request.season, request.episode);
-                (hash, key)
-            });
-        let Some(key) = explicit.or_else(|| {
-            request.filename.as_deref().and_then(|name| self.preflight.release_for_filename(name))
-        }) else {
+        {
+            let episode = preflight::file_key(request.kind, None, request.season, request.episode);
+            if request.kind != MediaKind::Movie && request.file_idx.is_some() && episode != -1 {
+                keys.push((hash.clone(), episode));
+            }
+            keys.push((hash, preflight::file_key(request.kind, request.file_idx, request.season, request.episode)));
+        }
+        if let Some(known) = request.filename.as_deref().and_then(|name| self.preflight.release_for_filename(name))
+            && !keys.contains(&known)
+        {
+            keys.push(known);
+        }
+        if keys.is_empty() {
+            return subtitles::VideoHint::default();
+        }
+        let Ok(rows) = self.db.release_facts(&keys).await else {
             return subtitles::VideoHint::default();
         };
-        let Ok(rows) = self.db.release_facts(std::slice::from_ref(&key)).await else {
-            return subtitles::VideoHint::default();
-        };
-        let Some(row) = rows.get(&key) else {
+        let Some(row) = keys.iter().find_map(|key| rows.get(key)) else {
             return subtitles::VideoHint::default();
         };
         let fps_milli = match (row.fps_num, row.fps_den) {

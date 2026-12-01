@@ -92,8 +92,10 @@ Top-level boxes are walked by size, and a `moov` after `mdat` costs one hop. A `
   prompt, next-episode prefetch, MCP). So probes only read URLs the TV is already playing:
   `/streams/play` resolves the stream, and the brain then probes it in the background.
 - Probes run only when the requesting TV shares the brain's LAN. A debrid then sees one public
-  IP, never the brain at home and a remote TV at once. A request carrying proxy headers
-  (`Forwarded`, `X-Forwarded-For`, `X-Real-IP`, Tailscale identity) never counts as local.
+  IP, never the brain at home and a remote TV at once. Only private LAN addresses count:
+  loopback never does (a TV is never on the brain's own host, so a loopback peer is a local
+  proxy), and neither does a request carrying proxy headers (`Forwarded`, `X-Forwarded-For`,
+  `X-Real-IP`, Tailscale identity).
 - Budget: 2.5 s per probe including queueing, at most 6 windows including the OpenSubtitles
   tail, 4 MiB per targeted window, 8 MiB buffered, 4 probes in flight.
 - The Range client uses the same public-IP-only resolver and per-hop redirect validation as
@@ -117,10 +119,12 @@ non-null key:
 
 A debrid may serve a different file than the index asked for when an episode match wins. So a
 series index keys facts only when the served filename matches the candidate's; otherwise the
-facts go to the episode key, and ranking reads both keys (the index first). A movie's index
+facts go to the episode key, and ranking reads both keys (the episode key first, since an
+episode match beats a stale index). A movie's index
 stands unless the names disagree, in which case nothing is stored. A probe that stopped at its
-budget stores partial facts (`tracks_complete` false), which may be probed again after an hour;
-complete facts never are.
+budget stores partial facts, which may be probed again after an hour. Facts are settled for good
+only when the track inventory, the Cues lookup and (for files of 128 KiB or more) the
+OpenSubtitles tail all completed.
 
 ## 3. Goose v2
 
@@ -197,10 +201,14 @@ Field scales (higher is better):
   non-DV display) 5, DV EL with an HDR10 base on a non-FEL DV display 4, HLG or an inferred
   profile 7 3, SDR 2, PQ on a DV-only display 1. On an SDR display: SDR 3, HLG 2, PQ 1, DV
   vetoed.
-- `audio_fit` (Movie/TV). Optical: AC-3/DTS/PCM 7, clean 2.0 (AAC/FLAC/Opus) 6, E-AC-3 5,
-  unknown 4, multichannel lossy or FLAC 3, TrueHD/DTS-HD only 1. eARC: lossless surround 7,
-  E-AC-3 6, AC-3/DTS/PCM/FLAC 5, lossy surround 4, unknown 3, lossy stereo 2. Stereo output:
-  clean 2.0 7, stereo-friendly codec with unknown channels 5, unknown 4, surround or heavy 1.
+- `audio_fit` scores the track the TV will actually play: its preferred MIME order for the
+  output (`DeviceProfiles.kt`: optical AC-3 > DTS > PCM > AAC > E-AC-3; eARC TrueHD > DTS-HD >
+  E-AC-3 > AC-3 > DTS; stereo PCM > AAC > AC-3), then unlisted codecs by channel count
+  (`TrackCatalog.kt`). Movie/TV, optical: AC-3/DTS/PCM 7, a stereo AAC/FLAC/Opus pick 6,
+  E-AC-3 5, unknown 4, multichannel lossy or FLAC 3, TrueHD/DTS-HD 1. eARC: TrueHD/DTS-HD or
+  PCM/FLAC with surround channels 7, E-AC-3 6, AC-3/DTS or lossless stereo 5, lossy surround 4,
+  unknown 3, lossy stereo 2. Stereo output: a stereo friendly pick 7, unknown channels 5,
+  unknown 4, surround or heavy 1.
 - `source` (Movie/TV): Remux 5, BluRay encode or WEB-DL 4, WEBRip 3, unknown 2, HDTV 1.
 - `bitrate_fit` as a share of the link budget: up to 60% rises from 7 to 15, 60-85% holds at 15,
   85-100% falls to 10, 100-115% scores 2, above that 1 (vetoed when trusted); unknown 6.
@@ -256,8 +264,9 @@ nobody holds a permit while waiting for tokens.
 - A background request is never granted while an interactive request waits, and never takes
   reserved permits or tokens. Waiters in the same class are served in arrival order, except that
   a waiter stuck on its own provider's tokens or cooldown never holds back a waiter for other
-  providers. A cache check costs 1 token per 40 hashes (up to 10) per provider; a resolve costs
-  5. A resolve failure that names a rate limit pauses that provider for 30 s.
+  providers. Each provider's cache check runs under its own budget in batches of 160 hashes
+  (1 token per 40 hashes, so about one token per upstream request); a resolve costs 5. A
+  failure that names a rate limit pauses only the provider that returned it, for 30 s.
 - Every acquisition has a deadline. A dropped waiter leaves the queue at once, and a dropped
   permit wakes the next waiter.
 - `penalize(provider, retry_after)` pauses one provider (HTTP 429) without slowing the others.
@@ -271,15 +280,17 @@ today; `unavailable` rows are honoured when present, ready for typed answers in 
 error is never stored. Fresh rows answer first. A fresh `ready` row marks
 the hash cached via that provider (load order wins). A hash every configured provider recently
 called unavailable is known uncached. Only the remaining hashes reach the plugins. A successful
-play refreshes `ready`. A failed play drops that provider's `ready` row only if it was observed
-before the play started, in one guarded statement, so a newer observation survives. Budget waits,
-rate limits and packs with no matching episode leave cache truth alone.
+play refreshes `ready`. A failed play writes an `unknown` marker observed at the play's start. Writes are newest-wins,
+so the marker replaces an older `ready` row and also rejects a slower check's positive observed
+before it, while a newer observation survives. The next resolve then asks the provider live.
+Budget waits, rate limits, timeouts and packs with no matching episode leave cache truth alone.
 
 ### 4.3 Shared play resolves
 
 `/streams/play` resolves through a single-flight memo keyed by `(debrid, hash, file_idx, season,
-episode)`. Each flight runs on its own task, so a play whose caller disconnects still finishes and
-releases its debrid permit. A double press or an automatic retry joins the resolve already
+episode)`. Each flight runs on its own task, which publishes its result (or drops its slot) as
+soon as it finishes, so a play whose caller disconnects still completes, releases its debrid
+permit, and never leaves a stale link for a much later caller. A double press or an automatic retry joins the resolve already
 running, or reuses its result for 2 minutes. Errors are never memoized, and a credential change
 clears the memo.
 
@@ -377,3 +388,12 @@ rows a plain-words reason.
 | Hex-only hashes in the brain | The plugin host's validator, base32 included (Neon, final review) |
 | DTS Express as DTS-HD; `BitsPerChannel` over the bitstream | Lossy DTS; the bitstream's bit depth wins (Neon, final review) |
 | Expired cache rows kept forever | Pruned at most hourly on cache checks (Neon, final review) |
+| Memo slots left in flight after an abandoned play | The owned task publishes or drops its own slot (Sol, re-check) |
+| One budget acquisition across all providers per cache check | Per-provider, 160-hash batches; only the 429ing provider cools down (Sol, re-check) |
+| Deleting `ready` on failure | A newest-wins `unknown` marker at the play's start (Sol, re-check) |
+| Index key before episode key for packs | Episode key first (Sol, re-check) |
+| Audio fit from the best codec present | The TV's MIME order per output picks the track that is scored and reported (Sol, re-check) |
+| A FEL name over a verified P7 without an EL | The verified absence wins (Sol, re-check) |
+| MP4 child headers read past `moov`; settled rows missing Cues or hash; a skipped nested SeekHead | Bounded to the parent; retried after an hour; Cues stay unknown (Sol, re-check) |
+| Loopback peers as LAN | Never: a loopback peer is a local proxy (Sol, re-check) |
+| Outcome writes tied to the request | An owned write task (Sol, re-check) |

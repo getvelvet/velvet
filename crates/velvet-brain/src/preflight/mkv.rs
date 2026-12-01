@@ -415,6 +415,9 @@ fn read_seek_index(bytes: &SparseBytes, scan: &Scan, seg_data: u64) -> SeekIndex
         if !followed_nested && nested.is_some() {
             followed_nested = true;
             next = nested;
+        } else if nested.is_some() {
+            // A further nested SeekHead is never followed, so Cues stay unknown.
+            complete = false;
         }
     }
     index.complete = complete;

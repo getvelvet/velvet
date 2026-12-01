@@ -489,6 +489,7 @@ fn container_truth_solves_the_optical_remux_paradox() {
         hdr: Some(TruthHdr::Hdr10),
         audio_codec_mask: AUDIO_TRUEHD | AUDIO_AC3,
         optical_channels: 6,
+        lossless_channels: 8,
         best_channels: 8,
         ..mkv_truth()
     });
@@ -1117,14 +1118,36 @@ fn reported_audio_carries_its_own_tracks_channels() {
         ..mkv_truth()
     });
     let title = "Film.1080p.BluRay.x265";
+    // The TV lists DD for eARC and leaves FLAC unlisted, so DD 5.1 plays.
     let hdmi = score(title, &earc(), &movie(), &tracks);
     let why = Why(hdmi.why);
     assert_eq!(
         (why.audio(), why.channels()),
-        (Some(WhyAudio::Flac), Some("2.0")),
+        (Some(WhyAudio::Ac3), Some("5.1")),
         "never FLAC 5.1"
     );
-    assert_eq!(audio_fit(hdmi), 5, "FLAC 2.0 is not lossless surround");
+    assert_eq!(audio_fit(hdmi), 5);
+    // FLAC alone plays as FLAC 2.0, which is not lossless surround.
+    let mut flac_only = [0u8; 10];
+    flac_only[7] = 2;
+    let stereo_flac = with_truth(ContainerTruth {
+        audio_codec_mask: AUDIO_FLAC,
+        best_channels: 2,
+        lossless_channels: 2,
+        channels_by_codec: flac_only,
+        stereo_codecs: AUDIO_FLAC,
+        has_stereo_audio: true,
+        ..mkv_truth()
+    });
+    let hdmi = score(title, &earc(), &movie(), &stereo_flac);
+    assert_eq!(
+        (
+            Why(hdmi.why).audio(),
+            Why(hdmi.why).channels(),
+            audio_fit(hdmi)
+        ),
+        (Some(WhyAudio::Flac), Some("2.0"), 5)
+    );
     let optical = Why(score(title, &fire_tv(), &movie(), &tracks).why);
     assert_eq!(
         (optical.audio(), optical.channels()),
@@ -1196,7 +1219,8 @@ fn verified_colour_and_layers_beat_release_names() {
             &room,
             &stereo_truehd
         )),
-        2
+        5,
+        "lossless stereo, like PCM or FLAC 2.0"
     );
     assert_eq!(
         audio_fit(score("Film.1080p.BluRay.TrueHD", &earc(), &room, &plain())),
@@ -1259,6 +1283,33 @@ fn stereo_picks_name_the_codec_that_has_the_stereo_track() {
     assert_eq!((result.veto, hdr_fit(result)), (0, 7));
     assert_eq!(
         Why(result.why).line_for(&fire_tv(), result.veto).as_deref(),
+        Some("DV 7 · DD 5.1 · Remux")
+    );
+}
+
+#[test]
+fn a_verified_missing_enhancement_layer_beats_a_fel_name() {
+    let single = with_truth(ContainerTruth {
+        hdr: Some(TruthHdr::DvHdr10),
+        dv_profile: Some(7),
+        dv_bl_compat: Some(6),
+        dv_has_el: false,
+        ..mkv_truth()
+    });
+    let result = score(
+        "Film.2160p.BluRay.REMUX.DV.P7.FEL.HEVC.AC3.5.1",
+        &fire_tv(),
+        &movie(),
+        &single,
+    );
+    let why = Why(result.why);
+    assert_eq!((result.veto, hdr_fit(result)), (0, 7));
+    assert_eq!(
+        why.dv_profile(),
+        Some(velvet_proto::DolbyVisionProfile::Mel)
+    );
+    assert_eq!(
+        why.line_for(&fire_tv(), result.veto).as_deref(),
         Some("DV 7 · DD 5.1 · Remux")
     );
 }

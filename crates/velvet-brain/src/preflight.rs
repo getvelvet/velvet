@@ -426,16 +426,18 @@ pub fn normalized_basename(name: &str) -> Option<String> {
 }
 
 /// A peer that shares the brain's LAN (and so its public IP). Tailscale's
-/// CGNAT range may be anywhere, so it does not count.
+/// CGNAT range may be anywhere, so it does not count, and neither does
+/// loopback: a TV is never on the brain's own host, so a loopback peer is a
+/// local proxy that may be forwarding a remote client.
 pub fn peer_on_lan(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return peer_on_lan(IpAddr::V4(v4));
             }
             let seg = v6.segments();
-            v6.is_loopback() || (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80
+            (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80
         }
     }
 }
@@ -1000,10 +1002,16 @@ impl PreflightService {
             let service = guard.0.clone();
             // Complete facts are immutable. A partial row (a probe that hit its
             // budget) may be filled in again after a cool-down.
+            // Settled means every read the probe makes succeeded: the track
+            // inventory, the Cues lookup and (for files of 128 KiB or more)
+            // the OpenSubtitles tail. Anything less is retried after an hour.
             let settled = match db.release_facts(std::slice::from_ref(&key)).await {
                 Ok(rows) => rows.get(&key).is_some_and(|row| {
-                    row.evidence & EVIDENCE_TRACKS_COMPLETE != 0
-                        || Utc::now() - row.probed_at < chrono::Duration::hours(1)
+                    let hash_due = row.size_bytes.is_some_and(|s| s >= OS_HASH_MIN_SIZE as i64);
+                    let complete = row.evidence & EVIDENCE_TRACKS_COMPLETE != 0
+                        && row.has_cues != CuesState::Unknown.as_db()
+                        && (row.os_file_hash.is_some() || !hash_due);
+                    complete || Utc::now() - row.probed_at < chrono::Duration::hours(1)
                 }),
                 Err(_) => true,
             };

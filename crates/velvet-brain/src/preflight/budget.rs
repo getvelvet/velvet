@@ -337,20 +337,25 @@ impl DebridBudgetPool {
             return Grant::WaitUntil(None);
         };
         ahead.extend(own.iter().take(position).cloned().map(|w| (w, token_floor)));
+        // A waiter stuck behind a stuck waiter on a shared provider is stuck
+        // too, so blocked providers accumulate as the queue is walked.
+        let mut blocked: Vec<String> = Vec::new();
         for (waiter, floor) in &ahead {
             let shares = waiter.providers.iter().any(|p| mine.contains(p));
-            let stuck = Self::blocked_until(
-                &mut state,
-                config,
-                &waiter.providers,
-                waiter.cost,
-                *floor,
-                now,
-            )
-            .is_some();
+            let stuck = waiter.providers.iter().any(|p| blocked.contains(p))
+                || Self::blocked_until(
+                    &mut state,
+                    config,
+                    &waiter.providers,
+                    waiter.cost,
+                    *floor,
+                    now,
+                )
+                .is_some();
             if shares || !stuck {
                 return Grant::WaitUntil(None);
             }
+            blocked.extend(waiter.providers.iter().cloned());
         }
         if state.available <= permit_floor {
             return Grant::WaitUntil(None);
@@ -665,6 +670,35 @@ mod tests {
         assert!(!rd.is_finished());
         assert!(rd.await.unwrap().is_ok());
         assert!(started.elapsed() >= Duration::from_secs(29));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocking_never_spreads_to_disjoint_providers_through_a_chain() {
+        let pool = pool(6, 1);
+        pool.penalize("rd", Duration::from_secs(30));
+        let spawn = |providers: &'static [&'static str]| {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                pool.acquire(providers, Priority::Interactive, 1.0, soon(60))
+                    .await
+            })
+        };
+        // rd+pm is stuck on rd; pm alone queues behind it (shared pm)...
+        let first = spawn(&["rd", "pm"]);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let second = spawn(&["pm"]);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        // ...but AllDebrid shares nothing with either and proceeds at once.
+        let started = Instant::now();
+        drop(
+            pool.acquire(&["ad"], Priority::Interactive, 1.0, soon(5))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(!second.is_finished());
+        assert!(first.await.unwrap().is_ok());
+        assert!(second.await.unwrap().is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

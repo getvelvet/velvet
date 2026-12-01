@@ -425,7 +425,11 @@ fn file_keys_are_canonical_and_never_collide_across_episodes() {
         Some("show.s01e02.mkv")
     );
     assert!(peer_on_lan("192.168.1.20".parse().unwrap()));
-    assert!(peer_on_lan("::1".parse().unwrap()));
+    assert!(
+        !peer_on_lan("127.0.0.1".parse().unwrap()),
+        "loopback is a proxy"
+    );
+    assert!(!peer_on_lan("::1".parse().unwrap()));
     assert!(
         !peer_on_lan("100.101.102.103".parse().unwrap()),
         "Tailscale may be remote"
@@ -952,4 +956,55 @@ fn undetermined_tracks_never_prove_a_target_track_is_missing() {
     assert!(
         truth_from_facts(&tagged, &langs, MediaKind::Anime, AudioMode::Sub, true).tracks_complete
     );
+}
+
+#[tokio::test]
+async fn a_failed_play_marks_cache_truth_unknown_and_rejects_older_positives() {
+    let dir = std::env::temp_dir().join(format!("velvet-oracle-{}", uuid::Uuid::new_v4()));
+    let db = velvet_db::VelvetDb::open(dir.join("velvet.db"))
+        .await
+        .unwrap();
+    let hash = "d".repeat(40);
+    let now = Utc::now();
+    let ready = |at: chrono::DateTime<Utc>| CacheStateRow {
+        provider_id: "realdebrid".into(),
+        info_hash: hash.clone(),
+        state: CacheState::Ready,
+        observed_at: at,
+        expires_at: at + chrono::Duration::hours(6),
+    };
+    db.upsert_debrid_cache_states(&[ready(now - chrono::Duration::minutes(5))])
+        .await
+        .unwrap();
+    let started = now - chrono::Duration::minutes(1);
+    oracle::invalidate_ready(&db, &["realdebrid".to_string()], &hash, started).await;
+    let state = |rows: Vec<CacheStateRow>| rows.into_iter().map(|r| r.state).collect::<Vec<_>>();
+    let fresh = db
+        .fresh_debrid_cache_states(std::slice::from_ref(&hash), now)
+        .await
+        .unwrap();
+    assert_eq!(state(fresh), [CacheState::Unknown]);
+    // A slower check's positive, observed before the play started, cannot resurrect it.
+    db.upsert_debrid_cache_states(&[ready(now - chrono::Duration::minutes(2))])
+        .await
+        .unwrap();
+    let fresh = db
+        .fresh_debrid_cache_states(std::slice::from_ref(&hash), now)
+        .await
+        .unwrap();
+    assert_eq!(state(fresh), [CacheState::Unknown]);
+    // A newer observation wins.
+    db.upsert_debrid_cache_states(&[ready(now)]).await.unwrap();
+    let fresh = db
+        .fresh_debrid_cache_states(std::slice::from_ref(&hash), now)
+        .await
+        .unwrap();
+    assert_eq!(state(fresh), [CacheState::Ready]);
+    let plan = oracle::plan(
+        std::slice::from_ref(&hash),
+        &["realdebrid".to_string()],
+        &[],
+    );
+    assert_eq!(plan.ask, vec![hash.clone()]);
+    let _ = std::fs::remove_dir_all(dir);
 }

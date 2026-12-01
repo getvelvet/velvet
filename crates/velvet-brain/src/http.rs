@@ -763,11 +763,18 @@ async fn resolve_debrid_budgeted(
         .resolve_debrid(debrid, info_hash, file_idx, season, episode)
         .await
         .map_err(|err| format!("{err:#}"));
-    if let Err(err) = &result
-        && is_rate_limited(err)
-    {
+    if let Err(err) = &result {
+        // The plugin host joins per-provider failures as `id: message; ...`:
+        // cool down only the providers whose own failure names a rate limit.
         for provider in &providers {
-            state.preflight.budget.penalize(provider, RATE_LIMIT_COOLDOWN);
+            let own = err
+                .split("; ")
+                .map(|part| part.trim_start_matches("debrid resolve failed: "))
+                .any(|part| part.starts_with(&format!("{provider}:")) && is_rate_limited(part));
+            let only = providers.len() == 1 && is_rate_limited(err);
+            if own || only {
+                state.preflight.budget.penalize(provider, RATE_LIMIT_COOLDOWN);
+            }
         }
     }
     result
@@ -784,7 +791,12 @@ fn is_rate_limited(err: &str) -> bool {
 /// Only a real provider answer about this hash may clear its cache truth:
 /// never a budget wait, a rate limit, or a pack with no matching episode.
 fn invalidates_cache_truth(err: &str) -> bool {
-    !err.starts_with(BUDGET_ERROR_PREFIX) && !err.contains("no file matches") && !is_rate_limited(err)
+    let lower = err.to_ascii_lowercase();
+    !err.starts_with(BUDGET_ERROR_PREFIX)
+        && !err.contains("no file matches")
+        && !is_rate_limited(err)
+        && !lower.contains("timed out")
+        && !lower.contains("timeout")
 }
 
 /// A request a reverse proxy forwarded: its socket peer is the proxy, not the TV.
@@ -1149,16 +1161,22 @@ async fn playback_outcome(
         error_code: request.error_code.map(|code| code.chars().take(64).collect()),
         at: chrono::Utc::now(),
     };
-    let row = match state.db.record_release_outcome(&report).await {
-        Ok(row) => row,
-        Err(err) => {
-            // Let the client retry the same attempt after a transient failure.
-            if let Some(id) = attempt_id {
-                state.preflight.release_attempt(id);
-            }
-            return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
+    // The write runs on its own task: a client that disconnects mid-write
+    // never loses the report, and a failed write frees the attempt for retry.
+    let write_state = state.clone();
+    let attempt = attempt_id.map(str::to_owned);
+    let written = tokio::spawn(async move {
+        let result = write_state.db.record_release_outcome(&report).await;
+        if result.is_err()
+            && let Some(id) = attempt.as_deref()
+        {
+            write_state.preflight.release_attempt(id);
         }
-    };
+        result
+    })
+    .await
+    .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    let row = written.map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
     Ok(Json(json!({
         "ok": true,
         "recorded": true,
